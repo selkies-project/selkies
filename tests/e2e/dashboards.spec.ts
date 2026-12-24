@@ -2598,6 +2598,56 @@ async function longStatsBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/**
+ * Answers the file manager's listings in the server's place: a
+ * folder that cannot be read, one that takes two seconds, and one named like a
+ * member of every object.
+ */
+async function standInFolders(page: Page): Promise<void> {
+    const entry = (path: string, dir: boolean) => ({ name: path.split('/').at(-1), path, is_dir: dir, size: dir ? null : 1, mtime: '2026-01-01T00:00:00Z' });
+    await page.route('**/api/file-manager/browse**', async (route) => {
+        const path = new URL(route.request().url()).searchParams.get('path') ?? '';
+        if (path === 'locked') return route.fulfill({ status: 403, json: { status: 'error', message: 'Permission denied' } });
+        if (path === 'slow') await sleep(2000);
+        const entries = path ? [entry(`${path}/inside.txt`, false)] : ['locked', 'slow', 'constructor'].map((name) => entry(name, true));
+        return route.fulfill({ json: { status: 'ok', entries } });
+    });
+}
+
+/** Open the file manager's dialog from the sidebar. */
+async function openFileManager(page: Page): Promise<Locator> {
+    await sidebarSection(page, 'Files');
+    await page.locator('.sidebar button:has-text("Download Files")').click();
+    const dialog = page.locator('[role="dialog"]');
+    await dialog.getByRole('button', { name: 'locked' }).first().waitFor({ timeout: 5000 });
+    return dialog;
+}
+
+/** A folder that fails to list says so by itself: its parent lists again, in the file manager and in an application's prompt. */
+async function failedFolderBlock(host: Host): Promise<Checks> {
+    const res = new Checks('failed-folder');
+    await tappedSidebar(host, 'failed-folder', async (page) => {
+        await standInFolders(page);
+        const denied = page.locator('[role="dialog"]').getByText('Permission denied');
+        const manager = await openFileManager(page);
+        await manager.getByRole('button', { name: 'locked' }).first().click();
+        await denied.waitFor({ timeout: 5000 });
+        await manager.getByRole('button', { name: 'Go back' }).click();
+        await sleep(500);
+        res.check("the file manager's error goes with the folder it is about", (await denied.count()) === 0 && (await manager.getByText('slow').count()) > 0);
+        await page.keyboard.press('Escape');
+        await manager.waitFor({ state: 'detached', timeout: 5000 });
+        await post(page, { type: 'fileDialog', request: { id: 'e2e', mode: 'open', title: '', name: '', multiple: false, directory: false, accept: [], accept_label: '' } });
+        await page.getByRole('button', { name: 'Session files' }).click();
+        await page.getByRole('option', { name: 'locked/' }).click();
+        await denied.waitFor({ timeout: 5000 });
+        await page.getByRole('button', { name: 'Up', exact: true }).click();
+        await sleep(500);
+        res.check('the prompt lists the folder above one that failed', (await denied.count()) === 0 && (await page.getByRole('option').count()) === 3);
+    });
+    return res;
+}
+
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
 const ENGINES: readonly Engine[] = ['chromium', 'firefox', 'webkit'];
 type Run = (host: Host) => Promise<Checks[]>;
@@ -2637,6 +2687,7 @@ const RUNS: Record<string, Run> = {
     'dialog-keys': async (h) => [await dialogKeysBlock(h)],
     'hidden-sidebar-keys': async (h) => [await hiddenSidebarKeysBlock(h)],
     'long-stats': async (h) => [await longStatsBlock(h)],
+    'failed-folder': async (h) => [await failedFolderBlock(h)],
     'app-name': async (h) => {
         const out: Checks[] = [];
         for (const mode of ['websockets', 'webrtc']) for (const appName of [APP_NAME, undefined, '']) out.push(await appNameBlock(h, mode, appName));

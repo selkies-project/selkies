@@ -69,6 +69,7 @@ function SessionFiles({ request, onAnswer, footer }: {
   const go = (to: string) => {
     setDir(to);
     setEntries(null);
+    setError("");
     setPicked([]);
   };
   useEffect(() => {
