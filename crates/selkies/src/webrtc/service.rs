@@ -1362,6 +1362,13 @@ impl WebRtcService {
                 self.engine.stop_rtc_connection(&peer, role_now).await;
                 continue;
             };
+            if !self
+                .engine
+                .peer_holds_input_authority(client_type, Some(&token))
+                && let Some(input) = self.input()
+            {
+                input.release_midi_for_conn(conn);
+            }
             if let Some(channel) = &channel {
                 self.engine
                     .send_collab_state(channel, client_type, Some(&token));

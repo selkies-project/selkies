@@ -919,9 +919,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		keysOn: mediaKeys.on,
 	});
 
+	/** Whether the server has said the page's role, which with a token is not the URL's. It says so after its settings. */
+	let roleTold = false;
 	/** The client's MIDI devices, handed to the session (lib/midi.ts). */
 	const midi = createMidi({
-		plays: (): boolean => storageDisplayId === 'primary' && !isSharedMode && clientRole !== CLIENT_VIEWER,
+		plays: (): boolean => roleTold && storageDisplayId === 'primary' && !isSharedMode && clientRole !== CLIENT_VIEWER,
 		send: (message: string): void => { webrtc?.sendDataChannelMessage(message); },
 		readStored: (key: string): string | null => getStringParam(key, null),
 		store: setBoolParam,
@@ -3852,6 +3854,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					const granted = action.slice('mk_access,'.length) === '1';
 					collabInputGranted = granted;
 					publishViewerGrants({ input: granted });
+					if (granted) midi.permitted();
 					if (input) {
 						if (granted) {
 							if (!input.isInputAttached()) {
@@ -3893,6 +3896,8 @@ perms = parsed;
 					clientRole = perms.role === CLIENT_CONTROLLER ? CLIENT_CONTROLLER : CLIENT_VIEWER;
 					clientSlot = (perms.slot === null || perms.slot === undefined) ? null : perms.slot;
 					playerInputTargetIndex = slotPlayerIndex(clientSlot);
+					roleTold = true;
+					midi.permitted();
 					console.log(`Server role verdict: role=${clientRole}, slot=${clientSlot}`);
 					if (slotsFromVerdict) publishViewerGrants({ pad: slotList(clientSlot) !== null });
 					if (input) {

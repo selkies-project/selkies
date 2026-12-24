@@ -290,6 +290,52 @@ async function pagesRound(host: Host, res: Checks, transport: string): Promise<v
     res.check("on by the operator's word, the primary display's page alone asks", JSON.stringify(Object.values(asked)) === '[1,0,0]', asked);
 }
 
+/** The token that names the others in secure mode. */
+const MASTER = 'e2e-midi-master';
+
+/** Secure mode, where a token names the page's role and the keyboard and mouse are handed from one controller to another. */
+async function secureRound(host: Host, graph: Graph, res: Checks, transport: string): Promise<void> {
+    const { url } = await host.start({
+        label: `${transport}-secure`, mode: transport,
+        env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_MIDI_ENABLED: 'true', SELKIES_MASTER_TOKEN: MASTER, PIPEWIRE_RUNTIME_DIR: graph.dir },
+    });
+    /** Hands the input to one of the two controllers. */
+    const drives = async (token: string): Promise<boolean> => (await fetch(`${url}/api/tokens`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${MASTER}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...Object.fromEntries(['one', 'two'].map((t) => [t, { role: 'controller', slot: null, mk_control: t === token }])), watcher: { role: 'viewer', slot: null } }),
+    })).ok;
+    res.check('the tokens are taken', await drives('two'));
+    const watcher = await launch(url, transport, '?token=watcher');
+    try {
+        const told = await waitFor(async () => (await inPage(watcher.page, 'window.__midi.told')) === true, 30);
+        await inPage(watcher.page, 'new Promise((done) => setTimeout(done, 1000))');
+        const asked = await inPage(watcher.page, 'window.__midi.asked');
+        res.check("a page whose token is a viewer's is not asked for its devices", told && asked === 0, { told, asked });
+    } finally {
+        await watcher.browser.close();
+    }
+    const { browser, page } = await launch(url, transport, '?token=one');
+    try {
+        await waitFor(() => taken(page, 'keys'), 30);
+        await drives('one');
+        res.check('a page handed the input has its devices in the session', await waitFor(() => graph.inputs().length === 2, 10), graph.inputs());
+        graph.listen(DEVICES.keys);
+        await waitFor(async () => { await play(page, 'keys', 0x90, 50, 100); return graph.notes().some(({ key }) => key === 'D3'); }, 10);
+        const from = graph.heard().length;
+        await play(page, 'keys', 0x90, 77, 100);
+        await waitFor(() => graph.notes(from).some(({ key, on }) => key === 'F5' && on), 5, 0.1);
+        await drives('two');
+        await inPage(page, 'new Promise((done) => setTimeout(done, 500))');
+        await play(page, 'keys', 0x80, 77, 64);
+        res.check('a key held as the input is handed on is let go of',
+            await waitFor(() => graph.notes(from).some(({ key, on }) => key === 'F5' && !on), 5, 0.1), graph.notes(from));
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+}
+
 for (const transport of ['websockets', 'webrtc']) {
     test(transport, async () => {
         const res = new Checks(`midi-${transport}`);
@@ -301,6 +347,7 @@ for (const transport of ['websockets', 'webrtc']) {
             else await playedRound(host, graph, res, transport);
             await nowhereRound(host, res, transport);
             await pagesRound(host, res, transport);
+            if (!why) await secureRound(host, graph, res, transport);
         } finally {
             graph.stop();
             await host.close();

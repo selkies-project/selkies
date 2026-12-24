@@ -620,6 +620,12 @@ impl Dispatcher {
         self.release_pen(Some(conn));
         self.drop_pointer_echo(conn);
         self.gamepads.release_conn(conn);
+        self.release_midi_for_conn(conn);
+    }
+
+    /// Let go of what the connection's MIDI inputs hold and leave them to the next page: a token
+    /// table that takes the input from a connection refuses its keys' releases as well.
+    pub fn release_midi_for_conn(&self, conn: ConnId) {
         if let Some(midi) = self.midi.get() {
             midi.release_conn(conn);
         }

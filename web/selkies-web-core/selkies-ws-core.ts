@@ -9294,7 +9294,8 @@ class WorkerWebSocket {
         const hasAccess = (accessLevel === 1);
         console.log(`Received MK_ACCESS update: ${hasAccess}`);
         publishViewerGrants({ input: hasAccess });
-        
+        if (hasAccess) midi.permitted();
+
         if (window.webrtcInput) {
             if (hasAccess) {
                 if (!window.webrtcInput.isInputAttached()) {

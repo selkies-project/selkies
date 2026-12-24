@@ -36,8 +36,12 @@ use crate::pipewire::*;
 const BUFFER_SIZE: usize = 2 * MAX_MESSAGE;
 /// The least a buffer may be, as in PipeWire's own MIDI nodes.
 const BUFFER_MIN: i32 = 4096;
-/// Messages the process callback has at hand.
-const READY: usize = 1024;
+/// The most the messages of one cycle come to in a reader, whose mixer writes them, as MIDI 2.0
+/// packets for some, into a buffer that may be as small as this, and loses the whole cycle where
+/// they do not fit.
+const CYCLE_MAX: usize = 4096;
+/// Messages the process callback has at hand, more than one cycle plays.
+const READY: usize = 256;
 /// How long a new node may take to reach the graph.
 const CONNECT: Duration = Duration::from_secs(3);
 /// How long a graph that runs may go without a cycle before messages are no longer kept for it:
@@ -131,6 +135,12 @@ impl<'a> Sequence<'a> {
     }
 }
 
+/// What a message of `len` bytes comes to in a reader at most: a control for each MIDI 2.0 packet,
+/// which holds six bytes of a SysEx, or any other message whole.
+fn read_size(len: usize) -> usize {
+    (Sequence::CONTROL + 8) * len.div_ceil(6)
+}
+
 /// The stretch of time whose messages one graph cycle plays: the cycle's length, up to the moment
 /// it began.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -181,13 +191,16 @@ struct Pending {
     queue: Receiver<Queued>,
     /// What has come off the queue and is not due yet. It is made as large as it gets.
     ahead: VecDeque<Queued>,
+    /// Takes back what is done with, since freeing a SysEx here could wait for another thread.
+    spent: SyncSender<Queued>,
 }
 
 impl Pending {
     /// Write the messages `cycle` plays into `out` and return the length of the pod, how many
     /// messages are done with, and how many of those no such buffer can hold, which are lost. A
     /// message of an earlier `run` was for a listener that is gone, and is dropped; without a cycle
-    /// everything is played at once.
+    /// everything is played at once. What comes to more than [`CYCLE_MAX`] is left to the next
+    /// cycle, and a message that does by itself has a cycle of its own.
     fn fill(&mut self, out: &mut [u8], cycle: Option<Cycle>, run: u32) -> (usize, usize, usize) {
         while self.ahead.len() < READY
             && let Ok(queued) = self.queue.try_recv()
@@ -199,11 +212,16 @@ impl Pending {
         };
         let mut done = 0;
         let mut lost = 0;
+        let mut size = Sequence::HEAD;
         while let Some(Queued { event, run: of }) = self.ahead.front() {
             if *of == run {
                 let Some(frame) = cycle.map_or(Some(0), |c| c.frame(event.due)) else {
                     break;
                 };
+                size += read_size(event.message.bytes().len());
+                if size > CYCLE_MAX && !pod.is_empty() {
+                    break;
+                }
                 if !pod.push(frame, event.message.bytes()) {
                     if !pod.is_empty() {
                         break;
@@ -211,7 +229,9 @@ impl Pending {
                     lost += 1;
                 }
             }
-            self.ahead.pop_front();
+            if let Some(queued) = self.ahead.pop_front() {
+                let _ = self.spent.try_send(queued);
+            }
             done += 1;
         }
         (pod.finish(), done, lost)
@@ -317,6 +337,7 @@ pub struct Node {
     _hook: Box<[u64; 8]>,
     _events: Box<PwFilterEvents>,
     queue: SyncSender<Queued>,
+    spent: Receiver<Queued>,
     shared: Arc<Shared>,
     /// Whether the graph has stopped taking messages.
     stalled: bool,
@@ -332,6 +353,8 @@ impl Node {
         let api = *api()?;
         let name = CString::new(name).map_err(|_| "a name cannot hold a NUL".to_string())?;
         let (queue, received) = sync_channel(READY);
+        // Room for all there can be, those a message is sent beside included.
+        let (done, spent) = sync_channel(2 * READY + 1);
         let shared = Arc::new(Shared {
             api,
             port: AtomicPtr::new(ptr::null_mut()),
@@ -343,6 +366,7 @@ impl Node {
             pending: UnsafeCell::new(Pending {
                 queue: received,
                 ahead: VecDeque::with_capacity(READY),
+                spent: done,
             }),
         });
         unsafe {
@@ -363,6 +387,7 @@ impl Node {
                     ..PwFilterEvents::empty()
                 }),
                 queue,
+                spent,
                 shared,
                 stalled: false,
             };
@@ -473,6 +498,7 @@ impl Node {
     /// the node, as a key pressed on an instrument nobody plugged in, or the graph stands still.
     pub fn send(&mut self, event: Event) -> bool {
         self.tell_lost();
+        while self.spent.try_recv().is_ok() {}
         let mut queued = Queued { event, run: 0 };
         let mut last = (self.cycles(), Instant::now());
         while self.state() == PW_FILTER_STATE_STREAMING {
@@ -618,6 +644,7 @@ mod tests {
         Pending {
             queue: received,
             ahead: VecDeque::with_capacity(READY),
+            spent: sync_channel(READY).0,
         }
     }
 
@@ -710,6 +737,23 @@ mod tests {
         let (len, done, lost) = pending.fill(&mut out, None, 2);
         assert_eq!((done, lost), (2, 0));
         assert_eq!(read(&out[..len]), [(0, vec![0x90, 62, 100])]);
+    }
+
+    #[test]
+    fn a_cycle_is_no_more_than_a_reader_holds() {
+        let sysex = [&[0xF0][..], &[1; 4000], &[0xF7]].concat();
+        let mut events: Vec<(i64, &[u8], u32)> = vec![(0, &[0xB0, 1, 5], 1); 200];
+        events.extend([(0, &sysex[..], 1), (0, &[0x80, 60, 0], 1)]);
+        let mut pending = pending(&events);
+        let mut out = vec![0; BUFFER_SIZE];
+        let mut heard = Vec::new();
+        while heard.iter().sum::<usize>() < events.len() {
+            let (len, done, lost) = pending.fill(&mut out, None, 1);
+            assert_eq!((read(&out[..len]).len(), lost), (done, 0));
+            assert!(done == 1 || len <= CYCLE_MAX);
+            heard.push(done);
+        }
+        assert_eq!(heard, [170, 30, 1, 1], "the SysEx in a cycle of its own");
     }
 
     #[test]

@@ -54,6 +54,8 @@ export interface Midi extends SettingToggle {
   held: () => boolean;
   /** Takes the server's word that the session has nowhere to publish an input. */
   unavailable: () => void;
+  /** Tells that the server has said what the page may do, by which it takes the inputs or not, and was not told of them while it might not. */
+  permitted: () => void;
   /** Tells that the connection is gone, and with it all the server was told. */
   disconnected: () => void;
   /** Gives the machine's inputs back as the core is torn down, and leaves the user's pick. */
@@ -103,6 +105,10 @@ export function createMidi(io: StoredPicks & { plays: () => boolean; send: (mess
     tell(`midi,c,${port},${stringToBase64(input.name ?? '')},${pageTabId() ?? ''}`);
   }
 
+  function nameAll(): void {
+    for (const [input, port] of ports) name(input, port);
+  }
+
   function play(port: number, { data, timeStamp }: MIDIMessageEvent): void {
     if (!data || data[0] === ACTIVE_SENSING) return;
     let hex = '';
@@ -135,8 +141,8 @@ export function createMidi(io: StoredPicks & { plays: () => boolean; send: (mess
     asking = true;
     try {
       const given = await requestAccess();
-      // Turned off while the user was being asked.
-      if (!setting.on()) return;
+      // Turned off, or made a viewer's page, while the user was being asked.
+      if (!setting.on() || !io.plays()) return;
       access = given;
       access.onstatechange = follow;
       follow();
@@ -180,7 +186,7 @@ export function createMidi(io: StoredPicks & { plays: () => boolean; send: (mess
     resolve: (serverSettings) => {
       if (!connected) {
         connected = true;
-        for (const [input, port] of ports) name(input, port);
+        nameAll();
       }
       setting.resolve(serverSettings);
     },
@@ -188,6 +194,10 @@ export function createMidi(io: StoredPicks & { plays: () => boolean; send: (mess
     unavailable: () => {
       console.warn('The session has nowhere to publish MIDI inputs.');
       giveUp();
+    },
+    permitted: () => {
+      apply();
+      nameAll();
     },
     disconnected: () => { connected = false; },
     close: () => {

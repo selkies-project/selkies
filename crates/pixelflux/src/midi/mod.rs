@@ -53,7 +53,8 @@ pub const NAME_MAX: usize = sequencer::NAME_LEN - 1 - NAME_PREFIX.len();
 /// has, so that it can change all of them at once.
 const MAX_INPUTS: usize = 64;
 /// Messages an input holds before it drops further ones: more than a second of a USB device
-/// sending as fast as it can, which a stall of the network hands over all at once.
+/// sending as fast as it can, which a stall of the network hands over all at once. A long SysEx
+/// counts as several ([`weight`]).
 const QUEUE: usize = 4096;
 /// How long after an attempt an input that lacks its node tries again.
 const RETRY: Duration = Duration::from_secs(5);
@@ -105,7 +106,7 @@ impl Drop for Slot {
 /// thread; [`MidiInput::close`] waits for that.
 pub struct MidiInput {
     commands: Sender<Command>,
-    /// Messages sent and not yet given to the sinks.
+    /// The [`weight`] of the messages sent and not yet given to the sinks.
     waiting: Arc<AtomicUsize>,
     /// Whether the last message was dropped.
     lost: bool,
@@ -161,7 +162,7 @@ impl MidiInput {
             return false;
         }
         self.lost = false;
-        self.waiting.fetch_add(1, Ordering::Relaxed);
+        self.waiting.fetch_add(weight(&message), Ordering::Relaxed);
         self.commands
             .send(Command::Play(Event { due, message }))
             .is_ok()
@@ -232,8 +233,9 @@ impl Player {
             };
             match command {
                 Ok(Command::Play(event)) => {
+                    let weight = weight(&event.message);
                     self.play(event);
-                    unplayed.fetch_sub(1, Ordering::Relaxed);
+                    unplayed.fetch_sub(weight, Ordering::Relaxed);
                 }
                 Ok(Command::Release) => self.release(),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -283,6 +285,11 @@ impl Player {
             }
         }
     }
+}
+
+/// How many of the messages in [`QUEUE`] one stands for: one, and a further one for every 256 bytes.
+fn weight(message: &Message) -> usize {
+    1 + message.bytes().len() / 256
 }
 
 /// How long it is until `due`; zero once it has passed.

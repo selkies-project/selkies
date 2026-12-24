@@ -2366,6 +2366,9 @@ impl WsService {
                 }
             }
             let access = self.mk_access_verdict(new_role, Some(&token));
+            if !access && let Some(input) = self.input() {
+                input.release_midi_for_conn(client.id);
+            }
             let verdict = if access { "MK_ACCESS,1" } else { "MK_ACCESS,0" };
             if client.send(Frame::text(verdict)).await.is_ok() && access {
                 self.send_current_cursor(&client).await;

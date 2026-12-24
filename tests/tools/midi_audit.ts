@@ -75,8 +75,8 @@ const { createMidi } = await import('../../web/selkies-web-core/lib/midi.ts');
 const sent: string[] = [];
 const stored = new Map<string, string>();
 let changes = 0;
-const page = (plays = true): ReturnType<typeof createMidi> => createMidi({
-    plays: () => plays,
+const page = (plays = (): boolean => true): ReturnType<typeof createMidi> => createMidi({
+    plays,
     send: (message) => { sent.push(message); },
     readStored: (key) => stored.get(key) ?? null,
     store: (key, on) => { stored.set(key, String(on)); },
@@ -162,13 +162,29 @@ await settle();
 check('a core torn down gives them back and leaves the choice', !midi.held() && pads.closed === open + 1 && pads.onmidimessage === null
     && said() === '' && stored.get('midi_enabled') === 'true', [...stored]);
 
-midi = page(false);
+midi = page(() => false);
 asked.length = 0;
 midi.push({ midi_enabled: true });
 midi.resolve(settings(true, true));
 midi.pick('setMidi', true);
 await settle();
 check('a second display\'s page or a viewer\'s asks for none, however the setting is on', asked.length === 0 && !midi.held(), asked);
+
+let mayPlay = false;
+midi = page(() => mayPlay);
+midi.resolve(settings(true, true));
+midi.permitted();
+await settle();
+check('nor does one the server has yet to say plays them', asked.length === 0 && !midi.held(), asked);
+mayPlay = true;
+midi.permitted();
+await settle();
+said();
+midi.permitted();
+check('which takes them once it has, and names them again each time it is told', asked.length === 1 && midi.held()
+    && said() === `${named(0, 'Clavier maître 61')} ${named(1, 'Pads')}`, asked);
+midi.close();
+said();
 
 midi = page();
 asked.length = 0;
