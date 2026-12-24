@@ -5347,6 +5347,21 @@ function awaitResumedFrame(): void {
 }
 
 /**
+ * Asks for a viewer's video on a new socket of a tab that shows. It ends the
+ * pause of a hidden tab too: one shown while no socket was open had nowhere to
+ * send its resume.
+ * @param socket
+ */
+function startSharedVideo(socket: SessionSocket): void {
+  if (sharedVideoPaused) {
+    sharedVideoPaused = false;
+    awaitResumedFrame();
+  }
+  socket.send('START_VIDEO');
+  console.log("Shared mode: Sent START_VIDEO after initial STOP_VIDEO.");
+}
+
+/**
  * Proves a stream the returning tab believes is running: a reconnect or
  * reload while hidden can leave the server holding this display stopped, and
  * a screen with no damage since sends nothing to repaint the cleared canvas
@@ -9698,8 +9713,7 @@ class WorkerWebSocket {
                                 sharedVideoPaused = true;
                                 console.log("Shared mode: hidden on init, leaving video paused.");
                             } else {
-                                websocket.send('START_VIDEO');
-                                console.log("Shared mode: Sent START_VIDEO after initial STOP_VIDEO.");
+                                startSharedVideo(websocket);
                             }
                         }
                     }, 250);
@@ -9834,8 +9848,7 @@ class WorkerWebSocket {
                             sharedVideoPaused = true;
                             console.log("Shared mode: hidden on init, leaving video paused.");
                         } else {
-                            websocket.send('START_VIDEO');
-                            console.log("Shared mode: Sent START_VIDEO after initial STOP_VIDEO.");
+                            startSharedVideo(websocket);
                         }
                     }
                 }, 250);

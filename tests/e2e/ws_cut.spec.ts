@@ -24,7 +24,9 @@
 // A reconnect that cannot be quick (the relay refuses connections for a
 // while) shows the notice once it has waited, and the stream comes back after.
 // So it does where the first new socket's worker never says a word, as one that
-// did not start: that attempt ends in time and the next one lands.
+// did not start: that attempt ends in time and the next one lands. A tab shown
+// while no socket is open gets its picture on the next one, a viewer's as a
+// session owner's.
 //
 // firefox runs the typing cut and the paused, hidden and late ones alone:
 // Gecko routes the worker socket through the page's thread.
@@ -356,6 +358,71 @@ async function session(engine: Engine): Promise<void> {
     }
     res.finish();
 }
+
+/** The page's video chunks, wherever they are decoded. */
+const chunks = (page: Page): Promise<number> => within(page.evaluate<number>('window.videoChunksReceived || 0'));
+
+/** Whether `done` holds within `seconds`. */
+async function until(done: () => Promise<boolean>, seconds: number): Promise<boolean> {
+    for (const end = Date.now() + seconds * 1000; Date.now() < end; await sleep(250)) if (await done()) return true;
+    return done();
+}
+
+/**
+ * Hide the tab, cut its socket and show it while the relay refuses the next
+ * one, on a screen that keeps moving, and see it stream again.
+ */
+async function shownInGap(label: string, hash: string, run: (res: Checks, page: Page, back: () => Promise<boolean>) => Promise<void>): Promise<void> {
+    const res = new Checks(`ws-cut-${label}`);
+    const host = new Host(suiteOf(import.meta.filename));
+    let relay: CutRelay | null = null;
+    try {
+        const { port, url } = await host.start({ label, mode: 'websockets' });
+        const taps = relay = await CutRelay.start(RELAY_PORT, port);
+        const churn = await host.churn(600, 400, process.env.E2E_DISPLAY ?? '');
+        const [browser, ctx] = await launch('chromium');
+        try {
+            if (hash) {
+                const owner = await ctx.newPage();
+                await owner.goto(url, { waitUntil: 'load' });
+                res.check('the owner streams', (await waitWsVideo(owner, 30)) !== null);
+            }
+            const page = await ctx.newPage();
+            await page.goto(`http://127.0.0.1:${RELAY_PORT}/${hash}`, { waitUntil: 'load' });
+            res.check('the page streams through the relay', (await waitWsVideo(page, 30)) !== null);
+            await sleep(1000);
+            await run(res, page, async () => {
+                await hide(page, true);
+                await sleep(1000);
+                taps.cut({ refuseS: 4 });
+                await sleep(1500);
+                const from = await chunks(page);
+                await hide(page, false);
+                return until(async () => (await chunks(page)) > from + 20, 20);
+            });
+        } finally {
+            await browser.close();
+            await churn.release();
+        }
+    } finally {
+        await host.stop();
+        await relay?.stop();
+        await host.close();
+    }
+    res.finish();
+}
+
+test('viewer shown in the gap', () => shownInGap('viewer-gap', '#shared', async (res, page, back) => {
+    res.check('the picture comes back', await back(), await chunks(page));
+    const fresh = await until(() => within(page.evaluate<boolean>('window.videoStale === false')), 4);
+    res.check('and is known for a fresh one', fresh);
+    await hide(page, true);
+    await sleep(2500);
+    const from = await chunks(page);
+    await sleep(2500);
+    const after = await chunks(page);
+    res.check('the next hide pauses it again', after === from, [from, after]);
+}));
 
 for (const engine of ['chromium', 'firefox'] as const) {
     test(engine, async () => { await session(engine); });
