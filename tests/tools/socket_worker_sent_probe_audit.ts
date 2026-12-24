@@ -14,7 +14,8 @@
  * count staying up is probed, that the server's echo discounts what the count
  * still holds of the bytes sent before the probe and nothing sent after it,
  * that a stale echo changes nothing, and that a browser whose count is honest
- * reports exactly what it did before.
+ * reports exactly what it did before. The worker answers the server's
+ * `_ping,<n>` too.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -151,5 +152,14 @@ check('and reported in full meanwhile', honestStalled === 200000 + '_sent,2'.len
 check('its echo discounts nothing', honestAfterEcho === 0, honestAfterEcho);
 check('the next message is counted in full', honestNext === 30000, honestNext);
 check('an unanswered probe is repeated no sooner than every 2 s', honestReprobes <= 3, honestReprobes);
+// The server's own ping is answered where the socket is read, its number as it came: past what
+// a page's `Number` holds.
+post(scope, { type: 'open', url: 'ws://stub', primary: true });
+s = opened();
+const toldBefore = toPage.length;
+receive(s, '_ping,9223372036854775809');
+check("the server's ping is answered as it came, the page not told",
+  s.sent.at(-1) === '_pong,9223372036854775809' && toPage.length === toldBefore, s.sent);
+
 console.log(`[socket-worker-sent-probe] ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
