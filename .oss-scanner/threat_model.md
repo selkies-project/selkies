@@ -77,7 +77,10 @@
   microphone Opus and RED in `crates/pcmflux/src/red.rs`, the Computer Use action and recorder requests in
   `crates/pixelflux/src/computer_use.rs` (JSON a token holder sends), and untrusted Wayland buffers and local
   recording, webcam, and Ogg sockets, and what a VNC server sends the capture source `crates/pixelflux/src/vnc`
-  connects to where `CaptureSettings::vnc_url` names one: the operator picks the server and nobody else does, but its
+  connects to where `CaptureSettings::vnc_url` names one (`SELKIES_VNC_URL`, its password `SELKIES_VNC_PASSWORD`; no
+  client reads or sets either, and the diagnostics leave both out). A controller's keys, pointer, clipboard text, and
+  size then go to that server under the rules they pass for this host's desktop, and never to that desktop
+  (`crates/selkies/src/remote`). The operator picks the server and nobody else does, but its
   bytes are not trusted, so every size, length, and compressed stream decodes within a fixed bound or ends the
   connection, and the text it gives the log or an error is one printable line. The server's password is never
   logged; plain VNC carries it weakly and the session in the clear. pixelflux's own token-gated HTTP server for those requests

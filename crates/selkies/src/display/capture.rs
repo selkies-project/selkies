@@ -18,6 +18,7 @@ use log::info;
 use pixelflux::CaptureSettings;
 use pixelflux::encoders::{CAPPED_VBV_FRAMES, Codec};
 use pixelflux::sink::CursorImage;
+use pixelflux::vnc::Password;
 
 use super::wayland::wayland_output_id;
 use crate::settings::{self, Settings};
@@ -264,6 +265,10 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
     cs.use_wayland = Some(p.is_wayland);
     cs.recording_socket = server.recording_socket().to_string();
     cs.wayland_host_display = server.wayland_host_display().to_string();
+    if p.display_id == crate::core::PRIMARY_DISPLAY && !server.vnc_url().is_empty() {
+        cs.vnc_url = server.vnc_url().to_string();
+        cs.vnc_password = Password::new(server.vnc_password());
+    }
     cs.cursor_size = server.cursor_size() as i32;
     cs.cursor_size_cap = if p.cursor_size_cap_hint > 0 {
         p.cursor_size_cap_hint

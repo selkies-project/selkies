@@ -40,6 +40,7 @@ pub mod media;
 pub mod pelorus;
 #[cfg(target_os = "linux")]
 pub mod quarantine;
+pub mod remote;
 pub mod server;
 pub mod session_screens;
 pub mod settings;

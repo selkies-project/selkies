@@ -205,9 +205,11 @@ impl WebRtcService {
         if (realized_w, realized_h) != (target_w, target_h) {
             info!(target: "webrtc", "resize_display realized {realized_w}x{realized_h} for request {target_w}x{target_h}");
         }
-        // A monitor is captured whole, whatever size it took.
+        // A monitor is captured whole, whatever size it took, and so is another machine's screen,
+        // whose capture follows it.
         let monitors = self.deps.display.host_monitors();
-        let (stream_w, stream_h) = if !monitors
+        let whole = monitors || self.deps.display.remote();
+        let (stream_w, stream_h) = if !whole
             && (realized_w, realized_h) != (target_w, target_h)
             && realized_w >= target_w
             && realized_h >= target_h

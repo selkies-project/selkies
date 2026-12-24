@@ -813,6 +813,22 @@ impl Settings {
         }
     }
 
+    /// Another machine's screen (`vnc_url`) needs no compositor here: the session is driven the way
+    /// an X server is, with the machine in its place, whatever `wayland` says.
+    fn resolve_remote_display(&mut self) {
+        if self.vnc_url().is_empty() || !self.bool_setting("wayland").on {
+            return;
+        }
+        info!(target: "settings", "vnc_url names the display; no Wayland compositor is started for it.");
+        self.values.insert(
+            "wayland",
+            Value::Bool(BoolSetting {
+                on: false,
+                locked: true,
+            }),
+        );
+    }
+
     /// Manual-resolution mode follows a positive manual width or height override, or an
     /// explicit `manual_resolution`: 0 is both the built-in default and the no-manual-width
     /// sentinel, so a templated launcher emitting `--manual-width 0` must not lock the display
@@ -879,6 +895,7 @@ impl Settings {
 
     fn post_process(&mut self) {
         self.read_password_file();
+        self.resolve_remote_display();
         let subfolder = self
             .str_value("subfolder")
             .trim()
@@ -1893,6 +1910,7 @@ fn is_redacted_diagnostic_setting(def: &SettingDef) -> bool {
                 | "audit_webhook_token"
                 | "pelorus_api_key"
                 | "pelorus_endpoint"
+                | "vnc_url"
                 | "run_after_connect"
                 | "run_after_disconnect"
         )

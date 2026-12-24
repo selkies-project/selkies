@@ -42,7 +42,11 @@ use crate::settings::{settings, socket_dir};
 /// on; the facts a log reader needs before any client line makes sense.
 pub fn startup_summary() -> String {
     let s = settings();
-    let backend = platform::backend(&s);
+    let backend = if s.vnc_url().is_empty() {
+        platform::backend(&s)
+    } else {
+        "another machine over VNC".into()
+    };
     let (lo, hi) = s.framerate();
     let fps = if lo == hi {
         format!("{lo}")
@@ -153,11 +157,13 @@ pub async fn run() -> Result<(), String> {
 /// Build the stream server, register its services, and run with optional in-process lifecycle
 /// hooks.
 pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
-    use crate::clipboard::{Clipboard, Policy};
+    use crate::clipboard::{Clipboard, CompositorClipboard, Policy};
     use crate::files::{self, FilesConfig, FilesState, Hooks};
     use crate::gamepad::GamepadSlots;
     use crate::http::{self, AppState, HttpConfig, Server};
     use crate::input::{Dispatcher, GamepadSink, InputConfig};
+    use crate::remote::Machine;
+    use crate::remote::display::RemoteDisplay;
     use crate::session_screens::SessionScreens;
     use crate::webrtc::WebRtcService;
     use crate::webrtc::host::{PixelPipelines, ServerPlane, WebRtcDeps};
@@ -194,7 +200,9 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     }
 
     let is_wayland = settings().wayland().on;
-    if !is_wayland {
+    // A session that shows another machine leaves this host's desktop as it is.
+    let machine = Machine::from_settings(&settings());
+    if !is_wayland && machine.is_none() {
         let (dpi, locked, cursor) = {
             let s = settings();
             (
@@ -281,12 +289,25 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         files: files_state.clone(),
         present: AtomicBool::new(false),
     });
+    let display = |screens: Arc<SessionScreens>| -> Arc<dyn ws::host::Display> {
+        match &machine {
+            Some(machine) => Arc::new(RemoteDisplay::new(machine.clone())),
+            None => Arc::new(wiring::ServerDisplay::new(screens)),
+        }
+    };
+    let captures = Arc::new(wiring::Captures {
+        remote: machine.clone(),
+    });
+    let copies = || match &machine {
+        Some(machine) => Some(machine.clone() as Arc<dyn CompositorClipboard>),
+        None => compositor.clipboard(),
+    };
     let late_clipboard = Arc::new(stack::LateClipboard::default());
     let service = WsService::new(WsDeps {
         tokens: Arc::new(state.tokens.clone()),
         clipboard: late_clipboard.clone(),
-        display: Arc::new(wiring::ServerDisplay::new(screens.clone())),
-        captures: Arc::new(wiring::Captures),
+        display: display(screens.clone()),
+        captures: captures.clone(),
         audio: Arc::new(wiring::EngineAudio(crate::audio::AudioEngine::new(
             crate::audio::Framing::Headered,
         ))),
@@ -303,7 +324,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     let pointer = stack::WsPointerSink(service.clone().into());
     let apps = Arc::new(crate::session_screens::AppsRunner::default());
     let dispatcher = Dispatcher::new(
-        InputConfig::from_settings(),
+        InputConfig::from_settings().driving(machine.clone()),
         Arc::new(wiring::WsInputHost {
             service: service.clone(),
             screens: screens.clone(),
@@ -318,7 +339,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     let clipboard = Clipboard::new(
         service.clone(),
         dispatcher.clone(),
-        compositor.clipboard(),
+        copies(),
         Policy::from_settings(),
     );
     dispatcher.set_clipboard(Arc::new(clipboard.clone()));
@@ -348,12 +369,8 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         WebRtcDeps {
             tokens: Arc::new(state.tokens.clone()),
             clipboard: rtc_policy.clone(),
-            display: Arc::new(ServerPlane(Arc::new(wiring::ServerDisplay::new(
-                rtc_screens.clone(),
-            )))),
-            pipelines: Arc::new(PixelPipelines {
-                captures: Arc::new(wiring::Captures),
-            }),
+            display: Arc::new(ServerPlane(display(rtc_screens.clone()))),
+            pipelines: Arc::new(PixelPipelines { captures }),
             audio: Some(Arc::new(crate::audio::AudioEngine::new(
                 crate::audio::Framing::Raw,
             ))),
@@ -368,7 +385,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         ice_topology(Vec::new())?,
     )?;
     let rtc_dispatcher = Dispatcher::new(
-        InputConfig::from_settings(),
+        InputConfig::from_settings().driving(machine.clone()),
         Arc::new(RtcInputHost {
             service: rtc_service.clone(),
             screens: rtc_screens.clone(),
@@ -388,7 +405,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     let rtc_clipboard = Clipboard::new(
         RtcClipboardHost::new(rtc_service.engine().clone()),
         rtc_dispatcher.clone(),
-        compositor.clipboard(),
+        copies(),
         Policy::from_settings(),
     );
     rtc_dispatcher.set_clipboard(Arc::new(rtc_clipboard.clone()));

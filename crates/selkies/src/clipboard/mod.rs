@@ -365,8 +365,13 @@ pub trait Session: Send + Sync + 'static {
 
 /// pixelflux's clipboard surface as the Wayland rungs call it: the capture compositor's
 /// selection (sink and offer) and the data-control client to an app compositor's socket.
-/// Implemented for [`pixelflux::ScreenCapture`]; errors are the message pixelflux gave.
+/// Implemented for [`pixelflux::ScreenCapture`], and for another machine the session shows
+/// ([`crate::remote::Machine`]); errors are the message pixelflux gave.
 pub trait CompositorClipboard: Send + Sync + 'static {
+    /// Whose clipboard it is, for the log.
+    fn name(&self) -> &'static str {
+        "Wayland"
+    }
     /// Register the consumer of what client applications copy to the capture compositor's
     /// clipboard; every registration stages a read of the whole current selection.
     fn set_clipboard_sink(
@@ -1117,7 +1122,7 @@ impl Clipboard {
                             true
                         }
                         Err(e) => {
-                            warn!(target: "input", "native wayland clipboard set failed: {e}");
+                            warn!(target: "input", "native {} clipboard set failed: {e}", comp.name());
                             false
                         }
                     },

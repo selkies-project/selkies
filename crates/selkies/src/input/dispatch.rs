@@ -27,9 +27,7 @@ use log::{debug, error, info, warn};
 
 use super::ConnId;
 use super::authority::{Admission, Sender, admit};
-use super::handler::{
-    Dispatcher, KeyItem, MAX_PRESSED_KEYS, PASTE_CHORDS, run_xdotool, xdotool_type_args,
-};
+use super::handler::{Dispatcher, KeyItem, MAX_PRESSED_KEYS, PASTE_CHORDS, xdotool_type_args};
 use super::keysyms::{
     KEYSYM_ALT_L, KEYSYM_LEFT_ARROW, KEYSYM_RIGHT_ARROW, is_modifier, is_printable,
     printable_codepoint,
@@ -576,7 +574,7 @@ impl Dispatcher {
                     if !self.type_text_xtest(text, neutralize).await {
                         let args = xdotool_type_args(text);
                         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                        run_xdotool(&args, Duration::from_millis(500)).await;
+                        self.xdotool(&args, Duration::from_millis(500)).await;
                     }
                 }
             }
@@ -1169,9 +1167,10 @@ impl Dispatcher {
     /// `pointer_at` for a pointer at rest, which on X11 asks the server on a worker thread, so a
     /// warp of an application's own shows; the answer comes after every move sent before it, and
     /// the tracking goes on from it unless the pointer moved while it was asked. None where the
-    /// session cannot say where its pointer is.
+    /// session cannot say where its pointer is. Another machine does not say where its is, so that
+    /// is where it was put last.
     async fn pointer_at_rest(&self) -> Option<PointerAt> {
-        if self.cfg.is_wayland {
+        if self.cfg.is_wayland || self.cfg.remote.is_some() {
             return self.pointer_at();
         }
         self.x()?;

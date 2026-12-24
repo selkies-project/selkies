@@ -30,6 +30,11 @@ pub trait DisplayPlane: Send + Sync {
     async fn ensure_window_manager(&self, display_count: usize);
     /// X11: retire every display's output or monitor.
     async fn retire_displays(&self);
+    /// Whether the one display is another machine's screen ([`Display::remote`]).
+    fn remote(&self) -> bool {
+        false
+    }
+
     /// Whether the displays are the host's monitors ([`Display::host_monitors`]).
     fn host_monitors(&self) -> bool {
         false
@@ -115,6 +120,10 @@ impl DisplayPlane for ServerPlane {
         self.0.host_monitors()
     }
 
+    fn remote(&self) -> bool {
+        self.0.remote()
+    }
+
     async fn host_monitor_count(&self) -> Option<usize> {
         self.0.host_monitor_count().await
     }
@@ -136,7 +145,7 @@ impl DisplayPlane for ServerPlane {
     }
 
     async fn resize_display(&self, res: &str, fps: f64) -> Option<(i32, i32)> {
-        crate::display::resize::resize_display(res, Some(fps), None).await
+        self.0.resize_display(res, fps).await
     }
 
     async fn apply_extended_layout(&self, layouts: &mut Layouts, w: i32, h: i32, fps: f64) -> bool {

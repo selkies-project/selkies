@@ -209,6 +209,12 @@ pub trait Display: Send + Sync {
         false
     }
 
+    /// Whether the one display is another machine's screen (`crate::remote`), whose size its
+    /// capture reports and follows as it runs, as a compositor's output does.
+    fn remote(&self) -> bool {
+        false
+    }
+
     /// The host's monitors, how many there are, where the displays are those.
     async fn host_monitor_count(&self) -> Option<usize> {
         None
@@ -226,6 +232,12 @@ pub trait Display: Send + Sync {
 
     /// X11: grow the framebuffer without a mode change; whether it took (`grow_framebuffer`).
     async fn grow_framebuffer(&self, w: i32, h: i32) -> bool;
+
+    /// X11: give a lone display the size `res` (`WxH`); the size it has then, `None` where that is
+    /// not known (`resize_display`).
+    async fn resize_display(&self, res: &str, fps: f64) -> Option<(i32, i32)> {
+        crate::display::resize::resize_display(res, Some(fps), None).await
+    }
 
     /// X11: drive the server into an extended desktop covering `layouts`, an output per
     /// display where it has pluggable outputs, logical monitors otherwise, fitting `layouts`

@@ -366,21 +366,18 @@ fn a_size_asked_for_reaches_a_server_that_takes_one() {
     assert_eq!(remote.size(), None);
     let mut screen = [0; 20];
     screen[0] = 1;
-    // Before the server showed that it takes a size, none is sent.
+    // None is sent before the server showed that it takes a size, and the last one asked for once
+    // it did.
     peer.hear_until(|m| matches!(m, Heard::Request { .. }));
+    remote.resize(90, 90);
     remote.resize(100, 100);
     remote.key(0x61, true, None);
     assert!(matches!(peer.hear(), Heard::Key(_)));
     peer.update([0, 0, 64, 64], -308, &screen);
-    peer.hear_until(|m| {
-        matches!(
-            m,
-            Heard::Request {
-                incremental: true,
-                ..
-            }
-        )
-    });
+    let (_, size) = peer.hear_until(|m| matches!(m, Heard::Size(..)));
+    assert_eq!(size, Heard::Size(100, 100));
+    // The request that follows the update, so the next one heard follows the size's.
+    peer.hear_until(|m| matches!(m, Heard::Request { .. }));
 
     remote.resize(128, 80);
     let (_, size) = peer.hear_until(|m| matches!(m, Heard::Size(..)));

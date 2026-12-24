@@ -1799,12 +1799,18 @@ impl WsService {
             .await;
     }
 
+    /// Whether a display's size is read back from its running capture: the compositor's output on
+    /// Wayland, and another machine's screen.
+    fn capture_says_size(&self) -> bool {
+        Self::is_wayland() || self.deps.display.remote()
+    }
+
     /// Reconcile a display's state with the compositor's realized geometry (it may even-mask
     /// dimensions or keep the old mode), the Wayland counterpart of X11's realized clamp. The
     /// read is a barrier too: answered only after any queued capture start finished. A size the
     /// page asked for after the pass laid its display out stays the display's request.
     pub(crate) async fn sync_wayland_realized_geometry(&self, display_id: &str, broadcast: bool) {
-        if !Self::is_wayland() || !self.reg.lock().running.contains(display_id) {
+        if !self.capture_says_size() || !self.reg.lock().running.contains(display_id) {
             return;
         }
         let Some(capture) = self.capture_of(display_id) else {
@@ -1855,7 +1861,7 @@ impl WsService {
                 st.seeds.display_height = h;
             }
         }
-        info!(target: "ws", "Wayland realized geometry for '{display_id}': {w}x{h} @ scale {scale}");
+        info!(target: "ws", "Capture realized geometry for '{display_id}': {w}x{h} @ scale {scale}");
         if broadcast {
             self.broadcast_stream_resolution().await;
         }
@@ -2116,6 +2122,9 @@ impl WsService {
             let s = settings();
             if !s.second_screen().on {
                 return (false, "Second screens are disabled on this server.".into());
+            }
+            if self.deps.display.remote() {
+                return (false, crate::remote::ONE_DISPLAY.into());
             }
             if !s.wayland().on {
                 return (true, String::new());
@@ -5103,8 +5112,9 @@ impl WsService {
 
     /// X11, kept captures: grow first, shrink after, since a region outside the root fails the
     /// grab and kills the capture thread. At the framebuffer's bound a layout past the root
-    /// restarts after the mode-set. The host's monitors have no region to move:
-    /// `take_monitor_sizes` restarts those that changed.
+    /// restarts after the mode-set. The host's monitors have no region to move, and
+    /// `take_monitor_sizes` restarts those that changed; another machine's screen has none either,
+    /// and its capture follows it.
     async fn retarget_kept_x11(
         &self,
         layouts: &Layouts,
@@ -5112,7 +5122,7 @@ impl WsService {
         total_w: i32,
         total_h: i32,
     ) {
-        if keep.is_empty() || self.deps.display.host_monitors() {
+        if keep.is_empty() || self.deps.display.host_monitors() || self.deps.display.remote() {
             return;
         }
         let (cur_w, cur_h) = self
@@ -5395,7 +5405,7 @@ impl WsService {
             if !active {
                 continue;
             }
-            if wayland {
+            if self.capture_says_size() {
                 // Barrier: the read answers only after the queued start finished.
                 self.sync_wayland_realized_geometry(display_id, false).await;
             }

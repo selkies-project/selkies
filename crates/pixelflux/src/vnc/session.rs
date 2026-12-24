@@ -53,6 +53,10 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
                     fb.height()
                 );
                 controls.set_error(None);
+                // Open before the start is told, so what its caller sends at once is taken. The
+                // encodings go first, with a request for every pixel.
+                controls.outbox.open();
+                controls.outbox.push(Outbound::Encodings);
                 let _ = started.send(Ok(()));
                 established = true;
                 Failure::Lost(serve(controls, from, to, fb))
@@ -110,7 +114,8 @@ fn connect(
     Ok((from, to, init.name, fb))
 }
 
-/// Read the server's messages until the connection ends, and why it did.
+/// Read the server's messages until the connection ends, and why it did, writing what the outbox
+/// took since it was opened.
 fn serve(
     controls: &Arc<Controls>,
     mut from: Incoming,
@@ -125,9 +130,6 @@ fn serve(
     if let Err(e) = format {
         return format!("write: {e}");
     }
-    controls.outbox.open();
-    // The encodings go with a request for every pixel.
-    controls.outbox.push(Outbound::Encodings);
     let writer = {
         let (controls, peer, heard) = (controls.clone(), peer.clone(), from.heard());
         thread::Builder::new()
@@ -211,7 +213,9 @@ fn tell(controls: &Controls, peer: &Peer, event: Event) {
             }
         }
         Event::TakesSize(screen) => {
-            *peer.screen.lock().unwrap_or_else(PoisonError::into_inner) = Some(screen);
+            if let Some(early) = peer.takes_size(screen) {
+                controls.outbox.push(early);
+            }
         }
         Event::SizeRefused(why) => println!("[VNC] The server refused the size: {why}"),
         Event::TakesKeyNumbers => peer.key_numbers.store(true, Ordering::Relaxed),

@@ -146,6 +146,8 @@ const SECTIONS: &[Section] = &[
             "vm_controls",
             "wayland_host_display",
             "wayland_socket_index",
+            "vnc_url",
+            "vnc_password",
             "computer_use_bind",
             "computer_use_token",
         ],

@@ -855,6 +855,9 @@ impl WebRtcService {
         if !self.policy.lock().second_screen {
             return (false, "Second screens are disabled on this server.".into());
         }
+        if self.deps.display.remote() {
+            return (false, crate::remote::ONE_DISPLAY.into());
+        }
         if !self.wayland() {
             return (true, String::new());
         }

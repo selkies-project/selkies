@@ -2106,6 +2106,34 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: true,
     },
     SettingDef {
+        name: "vnc_url",
+        kind: Kind::Str,
+        default: "",
+        help: "VNC server whose screen the primary display streams in place of this host's desktop, as a virtual machine's console before its system runs: tcp://host[:port] or vnc://host[:port], port 5900 where none is given, or ws://host[:port]/path for one behind a WebSocket. The keyboard, the pointer, the clipboard's text, and the display's size then go to it and never to this host's desktop, on WebSockets and WebRTC alike; there is one display, and gamepads, audio, and files stay this host's. The connection is not encrypted, so a server past a network anyone else reads belongs behind a tunnel. Empty streams this host's desktop.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "vnc_password",
+        kind: Kind::Str,
+        default: "",
+        help: "Password for the server vnc_url names, where it asks for one.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: true,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "recording_socket",
         kind: Kind::Str,
         default: "",
@@ -3603,6 +3631,14 @@ impl Settings {
 
     pub fn wayland_host_display(&self) -> &str {
         self.str_value("wayland_host_display")
+    }
+
+    pub fn vnc_url(&self) -> &str {
+        self.str_value("vnc_url").trim()
+    }
+
+    pub fn vnc_password(&self) -> &str {
+        self.str_value("vnc_password")
     }
 
     pub fn recording_socket(&self) -> &str {

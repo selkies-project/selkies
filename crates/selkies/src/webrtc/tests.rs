@@ -14,6 +14,8 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use selkies_rtc::ice::IceTopology;
@@ -26,22 +28,26 @@ use crate::audio::AudioPacket;
 use crate::clipboard::outbound::ClipboardHost;
 use crate::clipboard::{Clipboard, Payload, Policy as ClipboardPolicy, Session};
 use crate::display::{Layout, Layouts};
+use crate::http::testing::rerun_alone;
+use crate::remote::display::RemoteDisplay;
+use crate::remote::{ONE_DISPLAY, tests as remote};
 use crate::stats::StreamWatch;
 use crate::webrtc::channel::{ChannelOut, ChannelTx};
 use crate::webrtc::engine::{EngineHost, PeerRequest, RtcEngine};
-use crate::webrtc::host::{DisplayPlane, PipelineFactory, WebRtcDeps};
-use crate::webrtc::peer::ChannelKind;
+use crate::webrtc::host::{DisplayPlane, PipelineFactory, PixelPipelines, ServerPlane, WebRtcDeps};
+use crate::webrtc::peer::{ChannelKind, PeerState};
 use crate::webrtc::pipeline::{
     MediaPipeline, PipelineAudio, PipelineConfig, PipelineHost, PixelPipeline,
 };
 use crate::webrtc::service::{Timings, WebRtcService};
-use crate::webrtc::wiring::RtcClipboardHost;
+use crate::webrtc::wiring::{RtcClipboardHost, RtcInputHost};
 use crate::ws::host::{CaptureHandle, LayoutOutcome};
 use crate::ws::steer::{RateHold, START_KBPS, start_kbps};
 use crate::ws::testkit::{
     FakeCapture, FakeClipboard, FakeInput, FakeStats, FakeSupervisor, FakeTokens, FakeWebcam,
     settings_installed,
 };
+use crate::ws::wiring::{Captures, DispatcherInput};
 
 type Log = Arc<Mutex<Vec<String>>>;
 type Rect = (i32, i32, i32, i32);
@@ -465,6 +471,11 @@ struct Rig {
 
 impl Rig {
     fn new(root: (i32, i32), timings: Timings) -> Rig {
+        Rig::with(root, timings, |_| {})
+    }
+
+    /// A rig whose service is wired with what `edit` leaves of the stand-ins.
+    fn with(root: (i32, i32), timings: Timings, edit: impl FnOnce(&mut WebRtcDeps)) -> Rig {
         settings_installed();
         let log: Log = Log::default();
         let plane = FakePlane::new(&log, root);
@@ -475,23 +486,21 @@ impl Rig {
         let input = Arc::new(FakeInput::default());
         let tokens = Arc::new(FakeTokens::default());
         let supervisor = Arc::new(FakeSupervisor::default());
-        let service = WebRtcService::with_timings(
-            WebRtcDeps {
-                tokens: tokens.clone(),
-                clipboard: Arc::new(FakeClipboard),
-                display: plane.clone(),
-                pipelines: factory.clone(),
-                audio: None,
-                webcam: Arc::new(FakeWebcam),
-                stats: Arc::new(FakeStats),
-                supervisor: supervisor.clone(),
-                metrics: None,
-                rtc_metrics: None,
-            },
-            IceTopology::default(),
-            timings,
-        )
-        .expect("the service builds");
+        let mut deps = WebRtcDeps {
+            tokens: tokens.clone(),
+            clipboard: Arc::new(FakeClipboard),
+            display: plane.clone(),
+            pipelines: factory.clone(),
+            audio: None,
+            webcam: Arc::new(FakeWebcam),
+            stats: Arc::new(FakeStats),
+            supervisor: supervisor.clone(),
+            metrics: None,
+            rtc_metrics: None,
+        };
+        edit(&mut deps);
+        let service = WebRtcService::with_timings(deps, IceTopology::default(), timings)
+            .expect("the service builds");
         service.attach_input(input.clone());
         {
             let mut policy = service.policy.lock();
@@ -1389,7 +1398,6 @@ async fn a_channel_takes_still_updates_once_asked_clears_at_once_and_tiles_as_it
 /// nothing; a repeated one, and a heal through which nothing was sent, do not.
 #[tokio::test]
 async fn a_peer_that_connects_or_heals_asks_its_display_for_a_key_frame() {
-    use crate::webrtc::peer::PeerState;
     let (engine, host) = engine_rig();
     start(&engine, "p", ClientType::Controller, "primary").await;
     engine.on_connection_state("p", PeerState::Connected).await;
@@ -3494,4 +3502,94 @@ async fn what_waits_is_told_the_primary_displays_controllers_as_they_connect() {
         assert!(waiting.iter().all(|m| m["data"] == player));
     }
     rig.service.shutdown().await;
+}
+
+// Another machine's screen.
+
+/// A page over WebRTC on a session that shows another machine: its size, input, and clipboard are
+/// the machine's, as over WebSockets (`remote::tests`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webrtc_page_shows_and_drives_another_machine() {
+    if rerun_alone("webrtc::tests::a_webrtc_page_shows_and_drives_another_machine") {
+        return;
+    }
+    let peer = remote::Peer::serve((1024, 768), true);
+    remote::settings_for(&peer);
+    let machine = remote::machine();
+    let rig = Rig::with((0, 0), quick(), |deps| {
+        deps.display = Arc::new(ServerPlane(Arc::new(RemoteDisplay::new(machine.clone()))));
+        deps.pipelines = Arc::new(PixelPipelines {
+            captures: Arc::new(Captures {
+                remote: Some(machine.clone()),
+            }),
+        });
+    });
+    let dispatcher = remote::dispatcher(
+        &machine,
+        Arc::new(RtcInputHost {
+            service: rig.service.clone(),
+            screens: remote::screens(),
+        }),
+    );
+    dispatcher.connect().await;
+    let engine = rig.service.engine().clone();
+    let clipboard = Clipboard::new(
+        RtcClipboardHost::new(engine.clone()),
+        dispatcher.clone(),
+        Some(machine.clone()),
+        ClipboardPolicy::from_settings(),
+    );
+    dispatcher.set_clipboard(Arc::new(clipboard.clone()));
+    rig.service
+        .attach_input(Arc::new(DispatcherInput(dispatcher.clone())));
+
+    rig.service.begin().await.unwrap();
+    rig.peer("page", ClientType::Controller, "primary").await;
+    let (channel, mut told) = ChannelTx::recording();
+    {
+        let mut peers = engine.peers.lock();
+        let entry = peers.get_mut("page").unwrap();
+        entry.channel = Some(channel);
+        entry.state = PeerState::Connected;
+    }
+    let say = async |message: &str| {
+        engine
+            .on_input_channel_message(Message::Text(message.into()), ChannelKind::Input, "page")
+            .await;
+    };
+    say("r,1280x720").await;
+    rig.service.start_primary_media().await;
+    remote::shown(&machine, (1280, 720)).await;
+    remote::a_page_drives_the_machine(&peer, &clipboard, &say).await;
+
+    typed(&mut told);
+    say("r,800x600").await;
+    remote::shown(&machine, (800, 600)).await;
+    assert_eq!(peer.hears(), [remote::Said::Size(800, 600)]);
+    let resized = typed(&mut told)
+        .iter()
+        .any(|message| message.to_string().contains("800x600"));
+    assert!(resized, "the page is told the size it got");
+    assert_eq!(
+        rig.service.second_screen_availability(),
+        (false, ONE_DISPLAY.to_string())
+    );
+
+    // What the machine copies reaches the page.
+    clipboard.spawn_monitor();
+    let copied = BASE64.encode("from the machine");
+    let mut arrived = false;
+    for _ in 0..50 {
+        peer.copies("from the machine");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        arrived = typed(&mut told)
+            .iter()
+            .any(|message| message["data"]["content"] == copied.as_str());
+        if arrived {
+            break;
+        }
+    }
+    assert!(arrived);
+    clipboard.stop();
+    engine.stop_all_rtc_connections().await;
 }

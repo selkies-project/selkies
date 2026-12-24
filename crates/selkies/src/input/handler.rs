@@ -46,13 +46,15 @@ use super::pointer::caret_message;
 use super::pointer::{PointerEcho, PointerTracker};
 use super::seat::{CAPS_LOCKED, WaylandSeat};
 use super::wayland_keymap::WaylandKeymapOwner;
-use super::x11_link::X11Link;
+use super::x11_link::{X11Link, XLink};
 use super::x11_worker::XWorker;
 use super::{ClipboardSink, GamepadSink, InputHost, NullSink, PointerSink, VirtualDeviceSink};
 use crate::clipboard::{PasteKeys, Pasted, Session};
 use crate::gamepad::ConnId;
 #[cfg(target_os = "linux")]
 use crate::gamepad::virtual_device::InterposedPen;
+use crate::remote::Machine;
+use crate::remote::link::RemoteLink;
 use crate::session_screens::app_jobs::{JobOp, Refused};
 use crate::session_screens::{AppCompositor, AppsRunner, JobHost};
 
@@ -124,6 +126,9 @@ pub struct InputConfig {
     /// Whether an X11 session reads the focused text field's caret off the accessibility bus
     /// (`Settings::atspi_caret`).
     pub atspi_caret: bool,
+    /// The machine the session shows in place of this host's desktop, which takes all of the
+    /// input then.
+    pub remote: Option<Arc<Machine>>,
 }
 
 impl Default for InputConfig {
@@ -148,6 +153,7 @@ impl Default for InputConfig {
             secure: false,
             xkb_defaults: Default::default(),
             atspi_caret: false,
+            remote: None,
         }
     }
 }
@@ -182,6 +188,21 @@ impl InputConfig {
             xkb_defaults: ["LAYOUT", "VARIANT", "OPTIONS", "MODEL", "RULES"]
                 .map(|n| std::env::var(format!("XKB_DEFAULT_{n}")).unwrap_or_default()),
             atspi_caret: s.atspi_caret().on,
+            remote: None,
+        }
+    }
+
+    /// This configuration for a session that shows `machine`, with none of what reaches or reads
+    /// this host's own desktop.
+    pub fn driving(self, machine: Option<Arc<Machine>>) -> Self {
+        if machine.is_none() {
+            return self;
+        }
+        Self {
+            remote: machine,
+            atspi_caret: false,
+            uinput_mouse_socket: String::new(),
+            ..self
         }
     }
 }
@@ -622,7 +643,7 @@ impl Dispatcher {
             }
         }));
         #[cfg(target_os = "windows")]
-        {
+        if self.cfg.remote.is_none() {
             let me = Arc::downgrade(self);
             let monitor = std::thread::Builder::new()
                 .name("windows-cursor".into())
@@ -669,10 +690,14 @@ impl Dispatcher {
     /// until the health tick tries again, and is an error once, not per try.
     async fn open_x(&self) {
         let display = self.cfg.x_display.clone();
+        let remote = self.cfg.remote.clone();
         self.state.lock().x_tried_at = Some(Instant::now());
         let opened = tokio::task::spawn_blocking(move || {
-            let link = X11Link::connect(display.as_deref())?;
-            XWorker::spawn(Arc::new(link)).map_err(|e| e.to_string())
+            let link: Arc<dyn XLink> = match remote {
+                Some(machine) => Arc::new(RemoteLink::new(machine)),
+                None => Arc::new(X11Link::connect(display.as_deref())?),
+            };
+            XWorker::spawn(link).map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| e.to_string())
@@ -1381,7 +1406,10 @@ impl Dispatcher {
                 }
             }
             let action = if down { "keydown" } else { "keyup" };
-            match run_xdotool(&[action, name], Duration::from_millis(500)).await {
+            match self
+                .xdotool(&[action, name], Duration::from_millis(500))
+                .await
+            {
                 Some(true) => return,
                 Some(false) => {
                     warn!(target: "input", "xdotool {action} failed for keysym {keysym}")
@@ -1434,6 +1462,15 @@ impl Dispatcher {
         }
     }
 
+    /// Run `xdotool` on this host's desktop; `None` without a try where the session shows another
+    /// machine, whose keys must not land here.
+    pub(crate) async fn xdotool(&self, args: &[&str], timeout: Duration) -> Option<bool> {
+        if self.cfg.remote.is_some() {
+            return None;
+        }
+        run_xdotool(args, timeout).await
+    }
+
     /// Deliver a keysym the primary injector could not, resolving the newest mechanism first
     /// and degrading rung by rung. Wayland is subprocess-free: the keysym becomes text and goes
     /// through the in-process virtual-keyboard client, then the clipboard paste. X11 falls to
@@ -1461,13 +1498,16 @@ impl Dispatcher {
             None => return,
         };
         let action = if down { "keydown" } else { "keyup" };
-        match run_xdotool(&[action, &key_arg], Duration::from_secs(1)).await {
+        match self
+            .xdotool(&[action, &key_arg], Duration::from_secs(1))
+            .await
+        {
             Some(true) | None => {}
             Some(false) => {
                 if down && let Some(ch) = char_fallback {
                     let cp = ch as u32;
                     if ((0x20..=0x7E).contains(&cp) || cp >= 0xA0) && !ch.is_control() {
-                        run_xdotool(
+                        self.xdotool(
                             &["type", "--clearmodifiers", "--", &ch.to_string()],
                             Duration::from_secs(1),
                         )
@@ -2428,9 +2468,10 @@ impl Dispatcher {
     }
 
     /// One-shot fetch of the current X cursor as a client message, for seeding a newly connected
-    /// client; None when unavailable or on Wayland.
+    /// client; None when unavailable, on Wayland, or for another machine's, which come with the
+    /// picture.
     pub async fn current_cursor(self: &Arc<Self>) -> Option<CursorMessage> {
-        if self.cfg.is_wayland || !self.cfg.enable_cursors {
+        if self.cfg.is_wayland || self.cfg.remote.is_some() || !self.cfg.enable_cursors {
             return None;
         }
         let x = self.x()?;
@@ -2763,8 +2804,20 @@ impl AppCompositor for Dispatcher {
 }
 
 impl Session for Dispatcher {
+    /// Another machine's clipboard is reached as a compositor's is: through its capture.
     fn is_wayland(&self) -> bool {
-        self.cfg.is_wayland
+        self.cfg.is_wayland || self.cfg.remote.is_some()
+    }
+
+    /// This host's X server, which is no part of a session that shows another machine.
+    fn x11_display(&self) -> Option<String> {
+        if self.cfg.remote.is_some() {
+            return None;
+        }
+        std::env::var("DISPLAY")
+            .ok()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
     }
 
     fn is_host_capture(&self) -> bool {

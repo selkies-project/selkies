@@ -762,6 +762,16 @@ impl Rig {
     }
 
     pub fn with_timings(timings: Timings) -> Rig {
+        Rig::with(timings, |_| {}, |_, fake| fake)
+    }
+
+    /// A rig whose service is wired with what `edit` leaves of the stand-ins and fed the input
+    /// `stack` builds over it, or the stand-in it is handed.
+    pub fn with(
+        timings: Timings,
+        edit: impl FnOnce(&mut WsDeps),
+        stack: impl FnOnce(&Arc<WsService>, Arc<dyn Input>) -> Arc<dyn Input>,
+    ) -> Rig {
         settings_installed();
         let captures = Arc::new(FakeCaptures::default());
         let display = Arc::new(FakeDisplay::default());
@@ -770,7 +780,7 @@ impl Rig {
         let input = Arc::new(FakeInput::default());
         let metrics = Arc::new(FakeMetrics::default());
         let supervisor = Arc::new(FakeSupervisor::default());
-        let deps = WsDeps {
+        let mut deps = WsDeps {
             tokens: tokens.clone(),
             clipboard: Arc::new(FakeClipboard),
             display: display.clone(),
@@ -781,8 +791,9 @@ impl Rig {
             supervisor: supervisor.clone(),
             metrics: Some(metrics.clone()),
         };
+        edit(&mut deps);
         let service = WsService::with_timings(deps, timings);
-        service.attach_input(input.clone());
+        service.attach_input(stack(&service, input.clone()));
         Rig {
             service,
             captures,

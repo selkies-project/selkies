@@ -23,10 +23,11 @@ use tokio::sync::broadcast;
 
 use crate::audio::{AudioEngine, AudioPacket, MicWrite, MicrophoneUplink};
 use crate::capture::{DisplayCapture, FrameBatch};
-use crate::core::{DisplayId, Role};
+use crate::core::{DisplayId, PRIMARY_DISPLAY, Role};
 use crate::display::{Layouts, WaylandOutputs, wayland_output_id};
 use crate::input::authority::Sender;
 use crate::input::{ConnId, CursorMessage, Dispatcher, InputHost};
+use crate::remote::Machine;
 use crate::session_screens::{ScreenTransport, SessionScreens, layout};
 use crate::settings::settings;
 use crate::stats::StreamSource;
@@ -137,16 +138,20 @@ impl CaptureHandle for DisplayCapture {
         }
     }
 
-    #[cfg(windows)]
-    fn realized_geometry(&self, _output: u32) -> Result<Option<(i32, i32, f64)>, String> {
-        Ok(None)
-    }
-
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     fn realized_geometry(&self, output: u32) -> Result<Option<(i32, i32, f64)>, String> {
+        if let Some(machine) = self.machine() {
+            return Ok(machine.shown_size());
+        }
         self.inner()
             .get_realized_geometry(output)
             .map_err(|e| e.to_string())
+    }
+
+    /// A monitor's capture has no compositor output, whose geometry this is.
+    #[cfg(windows)]
+    fn realized_geometry(&self, _output: u32) -> Result<Option<(i32, i32, f64)>, String> {
+        Ok(self.machine().and_then(|machine| machine.shown_size()))
     }
 
     fn capture_state(&self, output: u32) -> (String, Option<String>) {
@@ -155,11 +160,21 @@ impl CaptureHandle for DisplayCapture {
 }
 
 /// Each display's persistent `capture::DisplayCapture`.
-pub struct Captures;
+pub struct Captures {
+    /// The machine the primary display shows, where that is another one.
+    pub remote: Option<Arc<Machine>>,
+}
 
 impl CaptureFactory for Captures {
     fn capture(&self, display_id: &str) -> Arc<dyn CaptureHandle> {
-        Arc::new(DisplayCapture::new(display_id.to_string()))
+        let machine = self
+            .remote
+            .clone()
+            .filter(|_| display_id == PRIMARY_DISPLAY);
+        Arc::new(match machine {
+            Some(machine) => DisplayCapture::of_machine(display_id.to_string(), machine),
+            None => DisplayCapture::new(display_id.to_string()),
+        })
     }
 }
 

@@ -73,15 +73,36 @@ pub struct Peer {
     size: AtomicU32,
     /// Whether the server takes key numbers.
     pub key_numbers: AtomicBool,
-    /// The screen to name in a request for a size, once the server takes any.
-    pub screen: Mutex<Option<Screen>>,
+    sizing: Mutex<Sizing>,
     /// When the picture last changed, on the capture clock.
     pub changed_ns: AtomicI64,
     /// The picture changed several times within a second.
     pub busy: AtomicBool,
 }
 
+/// What the server's framebuffer may be asked to be.
+#[derive(Default)]
+struct Sizing {
+    /// The screen to name in a request, once the server said it takes any.
+    screen: Option<Screen>,
+    /// The size asked for before it did.
+    early: Option<(u16, u16)>,
+}
+
 impl Peer {
+    fn sizing(&self) -> MutexGuard<'_, Sizing> {
+        self.sizing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The server takes sizes, for `screen`. The request that came too early for it, to be
+    /// queued again.
+    pub fn takes_size(&self, screen: Screen) -> Option<Outbound> {
+        let mut sizing = self.sizing();
+        sizing.screen = Some(screen);
+        let (width, height) = sizing.early.take()?;
+        Some(Outbound::Size { width, height })
+    }
+
     pub fn set_size(&self, width: u16, height: u16) {
         self.size.store(
             u32::from(width) << 16 | u32::from(height),
@@ -262,11 +283,13 @@ fn write(
         ),
         Outbound::Text(text) => message::cut_text(text),
         Outbound::Size { width, height } => {
-            let screen = *peer.screen.lock().unwrap_or_else(PoisonError::into_inner);
-            match screen {
+            let mut sizing = peer.sizing();
+            match sizing.screen {
                 Some(screen) => message::set_desktop_size(*width, *height, screen),
                 None => {
-                    println!("[VNC] The server takes no size; it stays as it is");
+                    // The server says that it takes sizes with an update, if at all.
+                    sizing.early = Some((*width, *height));
+                    crate::log::debug!("[VNC] The server has not said that it takes a size");
                     return Ok(());
                 }
             }

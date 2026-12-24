@@ -30,7 +30,9 @@ impl PublishedDevices {
         let (wanted, dir) = {
             let s = settings();
             (
-                publish_wanted(s.publish_input_devices().on, s.wayland_host_display()),
+                // Another machine's keys are not for this host's applications.
+                s.vnc_url().is_empty()
+                    && publish_wanted(s.publish_input_devices().on, s.wayland_host_display()),
                 crate::settings::socket_dir(s.js_socket_path()),
             )
         };

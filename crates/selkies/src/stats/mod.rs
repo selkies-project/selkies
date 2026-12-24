@@ -209,9 +209,12 @@ pub fn stream_info_message(report: &StreamInfo) -> Map<String, Json> {
     map
 }
 
-/// The size a stream description says its Wayland capture runs at.
+/// The size a stream description says its capture took from what it shows: a Wayland output's, or
+/// another machine's screen's.
 pub fn described_size(info: &Map<String, Json>) -> Option<(i32, i32)> {
-    info.get("renderer")?;
+    if info.get("capture").and_then(Json::as_str) != Some("RFB") {
+        info.get("renderer")?;
+    }
     let side = |key: &str| {
         info.get(key)
             .and_then(Json::as_i64)

@@ -95,6 +95,7 @@ Full color (4:4:4 chroma, `--video-fullcolor`) is carried by H.264 and H.265 on 
 |---|---|---|---|---|
 | X.Org / X11 (via `pixelflux`) | `DISPLAY` environment | XTEST/XFixes through [`x11rb`](https://github.com/psychon/x11rb) | Linux | Default backend |
 | Wayland (via `pixelflux`) | headless compositor started by Selkies (`--wayland=true` / `SELKIES_WAYLAND=true`), or an external compositor captured through its screencopy and portal protocols (`--wayland-host-display`) | input injection through the `pixelflux` Wayland backend | Linux | Native Wayland mode; Mac and Windows support is planned |
+| Another machine's screen over VNC (via `pixelflux`) | `--vnc-url` / `SELKIES_VNC_URL` | the VNC connection | Linux, Windows | One display; see [Another machine's screen](../usage.md#another-machines-screen) |
 
 ### Audio Encoder
 
