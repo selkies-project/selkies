@@ -101,7 +101,7 @@ pub struct InputConfig {
     /// The uinput mouse helper socket; empty for XTEST.
     pub uinput_mouse_socket: String,
     /// The compositor apps run under when it differs from the capture compositor; empty
-    /// auto-detects.
+    /// auto-detects, and `none` keeps the capture compositor.
     pub app_wayland_display: String,
     /// Whether the seat types with its layout's own keys alone
     /// ([`WaylandKeymapOwner::physical`]).
@@ -1883,6 +1883,9 @@ impl Dispatcher {
         };
         let capture = self.wayland_display_name();
         let override_ = self.cfg.app_wayland_display.trim();
+        if override_ == "none" {
+            return capture;
+        }
         if !override_.is_empty() {
             return self.adopt_app_wl_display(override_, &capture, "configured");
         }

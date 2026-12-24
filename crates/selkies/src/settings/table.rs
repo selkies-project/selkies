@@ -2011,7 +2011,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "app_wayland_display",
         kind: Kind::Str,
         default: "",
-        help: "Wayland socket where applications run — the target for input injection and clipboard — when it differs from the pixelflux capture compositor (e.g. a nested session that pixelflux captures). Empty auto-detects the nested compositor socket in XDG_RUNTIME_DIR, falling back to the capture compositor when nothing is nested.",
+        help: "Wayland socket where applications run — the target for input injection and clipboard — when it differs from the pixelflux capture compositor (e.g. a nested session that pixelflux captures). Empty auto-detects the nested compositor socket in XDG_RUNTIME_DIR, falling back to the capture compositor when nothing is nested; none keeps the capture compositor whatever else listens there, such as the desktop of the user the server runs as.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
