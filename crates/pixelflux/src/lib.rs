@@ -3715,10 +3715,7 @@ fn start_capture_on_display(
     // A failed connect leaves this display compositing locally, so its frames follow the
     // local renderer again.
     let host_capture = host_capture && state.host.is_some();
-    // A directly driven Mutter that can scales its monitor as the display is scaled, with a
-    // scale it offers for the size, which gives up a few pixels where that takes it. Asked only
-    // once the host is connected: connecting is what finds the Mutter it drives.
-    let monitor_scale = (host_capture
+    let mut monitor_scale = (host_capture
         && state.host.as_ref().is_some_and(|h| h.scales_monitor()))
     .then(|| {
         let (size, scale) = crate::wayland::mutterclient::fit_scale(
@@ -3804,6 +3801,14 @@ fn start_capture_on_display(
                 settings.width = current_w;
                 settings.height = current_h;
                 settings.scale = current_scale;
+                if let Some(scale) = monitor_scale.as_mut() {
+                    *scale = crate::wayland::mutterclient::fit_scale(
+                        (current_w, current_h),
+                        current_scale,
+                        settings.codec.is_video(),
+                    )
+                    .1;
+                }
                 settings.display_fps = f64::from(current_refresh) / 1000.0;
                 settings.target_fps = settings.target_fps.min(settings.display_fps);
             } else {

@@ -283,7 +283,7 @@ pub(crate) fn reported_scale(pod: &[u8]) -> Option<f32> {
     let mut entries = struct_strings(info)?.into_iter();
     while let (Some(key), Some(value)) = (entries.next(), entries.next()) {
         if key == "org.gnome.scale" {
-            return value.parse().ok().filter(|s: &f32| *s >= 1.0);
+            return value.parse().ok().filter(|s: &f32| (1.0..=4.0).contains(s));
         }
     }
     None
@@ -435,12 +435,17 @@ fn enum_format_pod(spa_format: u32, modifiers: Option<&[u64]>, cfg: &StreamConfi
 /// The rate asked for, in millihertz. Mutter holds on to a monitor's configuration, its scale
 /// with it, while the mode it names is there, and tells modes of one size apart by their rates,
 /// to 0.001 Hz. A rate a hair lower for each scale above 1 makes a mode of every scale, so one
-/// that changes alone takes hold too.
+/// that changes alone takes hold too. A capture too slow to leave room for every hair above
+/// Mutter's 1 Hz asks for the slowest rate that does.
 fn asked_milli(cfg: &StreamConfig) -> u32 {
-    let hair = cfg
-        .scale
-        .map_or(0, |s| ((s - 1.0) * 24.0).round().max(0.0) as u32);
-    cfg.fps_milli.saturating_sub(hair).max(1000)
+    const MAX_HAIR: u32 = 72;
+    match cfg.scale {
+        None => cfg.fps_milli.max(1000),
+        Some(s) => {
+            let hair = (((s - 1.0) * 24.0).round().max(0.0) as u32).min(MAX_HAIR);
+            cfg.fps_milli.max(1000 + MAX_HAIR) - hair
+        }
+    }
 }
 
 /// The tag Mutter (50 and later) takes a virtual monitor's scale from when it next makes the
@@ -1662,7 +1667,7 @@ mod tests {
     }
 
     /// Mutter would keep the old scale for a mode it takes for the same one, so no two scales
-    /// may ask for rates within its 0.001 Hz, and none for more than the capture's.
+    /// may ask for rates within its 0.001 Hz, and none for more than a capture's that leaves room.
     #[test]
     fn a_new_scale_alone_is_a_new_mode() {
         let at = |scale| StreamConfig {

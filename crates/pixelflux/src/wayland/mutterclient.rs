@@ -309,6 +309,7 @@ mod tests {
             .collect()
     }
 
+    /// Nothing is cut off at scale 1, whatever the size, nor for a scale nearest to it.
     #[test]
     fn a_scale_is_one_mutter_offers_for_the_size_it_comes_with() {
         let video = |w, h, want| fit_scale((w, h), want, true);
@@ -317,7 +318,6 @@ mod tests {
         assert_eq!(video(2400, 1233, 1.5), ((2400, 1230), 1.5));
         assert_eq!(video(2560, 1312, 1.3), ((2560, 1312), 4.0 / 3.0));
         assert_eq!(fit_scale((1605, 825), 1.25, false), ((1605, 825), 1.25));
-        // Nothing is cut off at scale 1, whatever the size, nor for a scale nearest to it.
         assert_eq!(fit_scale((1601, 823), 1.0, false), ((1601, 823), 1.0));
         assert_eq!(video(1600, 822, 1.1), ((1600, 822), 1.0));
     }

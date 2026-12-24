@@ -1939,7 +1939,8 @@ impl HostSession {
     }
 
     /// Whether the grown display is a virtual monitor of a Mutter that takes its scale from the
-    /// stream that consumes it (`pwcapture::scale_tag`).
+    /// stream that consumes it (`pwcapture::scale_tag`). Known once the host is connected:
+    /// connecting is what finds the Mutter it drives.
     pub fn scales_monitor(&self) -> bool {
         self.scales_monitor
     }
