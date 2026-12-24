@@ -559,7 +559,7 @@ impl WebRtcService {
                 .map(|(peer, _)| peer.clone())
                 .collect();
             let shown = old.clone().unwrap_or_else(|| "none".into());
-            info!(target: "webrtc", "The owner of '{display}' {why} owns the display now (tab {}, the old owner's {}).", &tab[..tab.len().min(8)], &shown[..shown.len().min(8)]);
+            info!(target: "webrtc", "The owner of '{display}' {why} owns the display now (tab {tab:.8}, the old owner's {shown:.8}).");
             (old, old_pages)
         };
         self.forget_path(display);

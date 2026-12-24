@@ -2861,6 +2861,41 @@ async fn owner_only_a_page_streaming_beside_the_owner_is_beside_it() {
     rig.service.shutdown().await;
 }
 
+/// A page names its tab as it likes: a name that is not ASCII takes and gives a display too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_tabs_of_any_name_take_the_display() {
+    // The names are logged, so the log has to take them; lowered, it would drop what the tests
+    // beside this one read from it.
+    log::set_max_level(log::max_level().max(log::LevelFilter::Info));
+    let (first, second) = ("\u{30bf}\u{30d6}\u{4e00}", "\u{30bf}\u{30d6}\u{4e8c}");
+    let rig = Rig::new(
+        (1920, 1080),
+        Timings {
+            hidden_owner_handoff_s: 0.0,
+            ..quick()
+        },
+    );
+    rig.service.begin().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    rig.peer("a", ClientType::Controller, "primary").await;
+    rig.peer("b", ClientType::Controller, "primary").await;
+    {
+        let mut st = rig.service.st.lock();
+        st.peer_tabs.insert("a".into(), Some(first.into()));
+        st.peer_tabs.insert("b".into(), Some(second.into()));
+        st.owner_tabs.insert("primary".into(), first.into());
+    }
+    rig.service
+        .on_peer_data_message("PAGE_SHOWN".into(), "primary", "b")
+        .await;
+    rig.service
+        .on_peer_data_message("PAGE_HIDDEN".into(), "primary", "a")
+        .await;
+    let owner = rig.service.st.lock().owner_tabs.get("primary").cloned();
+    assert_eq!(owner.as_deref(), Some(second));
+    rig.service.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_a_page_beside_it_is_held_back_until_it_owns_the_display() {
     let rig = Rig::new(
