@@ -11438,7 +11438,9 @@ impl ScreenCapture {
             .map_err(Error::Capture)
     }
 
-    /// Mimes the app compositor's current selection offers (empty = nothing copied).
+    /// Mimes the app compositor's current selection offers (empty = nothing copied). Where the
+    /// host's Mutter session carries the clipboard ([`Self::clipboard_session_app`]), this also
+    /// names the selection the calling thread's next `clipboard_read_app` calls may read.
     pub fn clipboard_types_app(&self, display: &str) -> Result<Vec<String>, Error> {
         if let Some(hub) = session_hub(display) {
             return hub.types().map_err(Error::Capture);
@@ -11447,7 +11449,11 @@ impl ScreenCapture {
     }
 
     /// The app compositor selection's payload for `mime`, or None when nothing is
-    /// copied or the selection does not offer that mime.
+    /// copied or the selection does not offer that mime. Where the host's Mutter session carries
+    /// the clipboard, the selection is read only where it is the one the calling thread was last
+    /// told the types of by `clipboard_types_app`, and is None otherwise: a caller that judges a
+    /// selection by its types, a password by its hint among them, gets the bytes of that selection
+    /// and of no other. Ask the types, then read, on one thread.
     pub fn clipboard_read_app(&self, display: &str, mime: &str) -> Result<Option<Vec<u8>>, Error> {
         if let Some(hub) = session_hub(display) {
             return hub.read(mime).map_err(Error::Capture);

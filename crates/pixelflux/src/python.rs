@@ -1609,7 +1609,9 @@ impl PyScreenCapture {
             .map_err(PyErr::from)
     }
 
-    /// Mimes the app compositor's current selection offers (empty = nothing copied).
+    /// Mimes the app compositor's current selection offers (empty = nothing copied). Where the
+    /// host's Mutter session carries the clipboard (`clipboard_session_app`), this also
+    /// names the selection the calling thread's next `clipboard_read_app` calls may read.
     fn clipboard_types_app(&self, py: Python<'_>, display: String) -> PyResult<Vec<String>> {
         let c = self.0.clone();
         py.detach(move || c.clipboard_types_app(&display))
@@ -1617,7 +1619,11 @@ impl PyScreenCapture {
     }
 
     /// The app compositor selection's payload for `mime`, or None when nothing is
-    /// copied or the selection does not offer that mime.
+    /// copied or the selection does not offer that mime. Where the host's Mutter session carries
+    /// the clipboard, the selection is read only where it is the one the calling thread was last
+    /// told the types of by `clipboard_types_app`, and is None otherwise: a caller that judges a
+    /// selection by its types, a password by its hint among them, gets the bytes of that selection
+    /// and of no other. Ask the types, then read, on one thread.
     fn clipboard_read_app(
         &self,
         py: Python<'_>,
