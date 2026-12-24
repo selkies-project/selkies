@@ -20,15 +20,27 @@ pub(crate) fn now_ns() -> i64 {
     t.tv_sec * 1_000_000_000 + t.tv_nsec
 }
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryPerformanceCounter(count: *mut i64) -> i32;
+    fn QueryPerformanceFrequency(frequency: *mut i64) -> i32;
+}
+
 /// Nanoseconds of the performance counter, the clock Windows stamps captured frames with.
 #[cfg(windows)]
 pub(crate) fn now_ns() -> i64 {
+    let mut count = 0;
+    // SAFETY: the call writes the one integer it is handed.
+    unsafe { QueryPerformanceCounter(&mut count) };
+    from_counter(count)
+}
+
+/// The nanoseconds a reading `count` of the performance counter stands for, as Desktop Duplication
+/// stamps a frame.
+#[cfg(windows)]
+pub(crate) fn from_counter(count: i64) -> i64 {
     use std::sync::OnceLock;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn QueryPerformanceCounter(count: *mut i64) -> i32;
-        fn QueryPerformanceFrequency(frequency: *mut i64) -> i32;
-    }
     static FREQUENCY: OnceLock<i64> = OnceLock::new();
     let frequency = *FREQUENCY.get_or_init(|| {
         let mut frequency = 0;
@@ -36,8 +48,5 @@ pub(crate) fn now_ns() -> i64 {
         unsafe { QueryPerformanceFrequency(&mut frequency) };
         frequency.max(1)
     });
-    let mut count = 0;
-    // SAFETY: as above.
-    unsafe { QueryPerformanceCounter(&mut count) };
     (i128::from(count) * 1_000_000_000 / i128::from(frequency)) as i64
 }

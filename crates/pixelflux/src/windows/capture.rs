@@ -9,21 +9,22 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::Controls;
+use super::monitors::{self, OutputDesc};
+use super::run::{self, Controls, Sinks};
 use crate::encoders::Codec;
 use crate::encoders::reference::ReferenceReport;
 use crate::encoders::software::EncodedStripe;
+use crate::sink::Delivery;
 use crate::{CaptureSettings, Error, LiveTunables, SHUTDOWN, join_within, report};
 
-/// How long a start waits for its first pipeline to come up.
+/// How long a start waits for its source and its encoder to come up.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// One monitor as `(id, x, y, width, height, scale, capturing)`.
-pub type OutputDesc = (u32, i32, i32, i32, i32, f64, bool);
+/// How long the process's end waits for the captures to let their encoders go.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 /// What a capture streams and how it got there (`ScreenCapture::stream_info`). `renderer` is a
 /// Wayland compositor's, which no Windows capture has.
@@ -41,12 +42,9 @@ pub struct StreamStats {
     pub peaks: report::StreamPeaks,
 }
 
-/// The controls of every live capture, so a shutdown reaches those whose handle is gone.
-static LIVE: OnceLock<Mutex<Vec<Arc<Controls>>>> = OnceLock::new();
-
-fn live() -> &'static Mutex<Vec<Arc<Controls>>> {
-    LIVE.get_or_init(|| Mutex::new(Vec::new()))
-}
+/// The controls of every live capture, which its thread holds one of until it ends, so a shutdown
+/// reaches those whose handle is gone.
+static LIVE: Mutex<Vec<Arc<Controls>>> = Mutex::new(Vec::new());
 
 /// The capture a handle runs.
 #[derive(Default)]
@@ -73,36 +71,31 @@ impl ScreenCapture {
         Self::default()
     }
 
-    fn controls(&self) -> Option<Arc<Controls>> {
-        self.inner.lock().unwrap().controls.clone()
-    }
-
-    /// Hand what a client said of a frame to the capture. Its session predicts from the picture
-    /// before alone, so a lost or withheld one is repaired with a key frame.
-    fn hand_report(&self, report: ReferenceReport) {
-        if matches!(
-            report,
-            ReferenceReport::Lost(_) | ReferenceReport::Withheld(_)
-        ) && let Some(c) = self.controls()
-        {
-            c.force_idr.store(true, Ordering::Release);
+    /// Have `with` tell the running capture something; nothing without one.
+    fn tell(&self, with: impl FnOnce(&Controls)) -> Result<(), Error> {
+        let controls = self.inner.lock().unwrap().controls.clone();
+        if let Some(controls) = controls {
+            with(&controls);
         }
+        Ok(())
     }
 
-    /// Stop this capture: flag its thread, which tears the session down as it exits, then join it
-    /// and the delivery thread behind it. A stop arriving on either thread cannot join itself, so
-    /// it leaves them to exit on the flag, and a capture still starting is only flagged: its
-    /// start joins it and publishes nothing.
+    /// The controls of a capture that came up.
+    fn running(&self) -> Option<Arc<Controls>> {
+        let state = self.inner.lock().unwrap();
+        state.controls.clone().filter(|_| state.running)
+    }
+
+    /// Stop this capture: flag its thread, which lets the source and the encoder go as it ends,
+    /// then join it and the delivery thread behind it. A stop arriving on either thread cannot
+    /// join itself, so it leaves them to end on the flag, and a capture still starting is only
+    /// flagged: its start joins it and publishes nothing.
     pub fn stop_capture(&self) -> Result<(), Error> {
         let state = std::mem::take(&mut *self.inner.lock().unwrap());
         let Some(controls) = state.controls else {
             return Ok(());
         };
         controls.stop.store(true, Ordering::Relaxed);
-        live()
-            .lock()
-            .unwrap()
-            .retain(|c| !Arc::ptr_eq(c, &controls));
         let here = thread::current().id();
         let threads = [
             (state.handle, "capture"),
@@ -122,16 +115,19 @@ impl ScreenCapture {
         Ok(())
     }
 
-    /// The codec this capture streams, by name; None before a start and after a stop.
+    /// The codec this capture streams, by name: the one asked for, or the one its encoder was
+    /// demoted to. None before a start and after a stop.
     pub fn active_codec(&self) -> Result<Option<String>, Error> {
-        let running = self.inner.lock().unwrap().running;
-        Ok(running.then(|| Codec::H264.name().to_string()))
+        Ok(self
+            .running()
+            .and_then(|c| Codec::from_id(c.codec.load(Ordering::Relaxed)))
+            .map(|codec| codec.name().to_string()))
     }
 
     /// What this capture streams and how it got there, or None before a start and after a stop.
     pub fn stream_info(&self) -> Option<StreamInfo> {
         Some(StreamInfo {
-            info: self.controls()?.report.info(),
+            info: self.running()?.report.info(),
             renderer: None,
         })
     }
@@ -139,7 +135,7 @@ impl ScreenCapture {
     /// Cumulative counters of this capture since it started and the extremes since the previous
     /// read, or None without one.
     pub fn stream_stats(&self) -> Option<StreamStats> {
-        let report = self.controls()?.report.clone();
+        let report = self.running()?.report.clone();
         Some(StreamStats {
             totals: report.totals(),
             peaks: report.take_peaks(),
@@ -147,110 +143,141 @@ impl ScreenCapture {
     }
 
     pub fn request_idr_frame(&self) -> Result<(), Error> {
-        if let Some(c) = self.controls() {
-            c.force_idr.store(true, Ordering::Release);
-        }
-        Ok(())
+        self.tell(|c| c.force_idr.store(true, Ordering::Release))
     }
 
-    /// A client lost frame `frame_id`, or its sender `withheld` it to hold the stream to a rate.
+    /// Send every tile of a still screen again without a key frame (`StillUpdate::Restart`), for a
+    /// client that asked for them after the key frame it joined on. Nothing where the capture
+    /// sends none (`CaptureSettings::still_lossless`).
+    pub fn request_still(&self) -> Result<(), Error> {
+        self.tell(|c| c.still_wanted.store(true, Ordering::Relaxed))
+    }
+
+    /// A client lost frame `frame_id`, or its sender `withheld` it to hold the stream to a rate:
+    /// the frames after it stop predicting from it, or a key frame follows where the encoder
+    /// cannot leave it out.
     pub fn invalidate_reference(&self, frame_id: u16, withheld: bool) -> Result<(), Error> {
-        self.hand_report(if withheld {
-            ReferenceReport::Withheld(frame_id)
-        } else {
-            ReferenceReport::Lost(frame_id)
-        });
-        Ok(())
+        self.tell(|c| {
+            c.reference_reports.lock().unwrap().push(if withheld {
+                ReferenceReport::Withheld(frame_id)
+            } else {
+                ReferenceReport::Lost(frame_id)
+            });
+        })
     }
 
-    /// Every client holds frame `frame_id`, or where not `held` was sent it.
+    /// Every client holds frame `frame_id`, or where not `held` was sent it, which an encoder
+    /// that keeps long-term references predicts its recovery from.
     pub fn acknowledge_reference(&self, frame_id: u16, held: bool) -> Result<(), Error> {
-        self.hand_report(if held {
-            ReferenceReport::Held(frame_id)
-        } else {
-            ReferenceReport::Sent(frame_id)
-        });
-        Ok(())
+        self.tell(|c| {
+            c.reference_reports.lock().unwrap().push(if held {
+                ReferenceReport::Held(frame_id)
+            } else {
+                ReferenceReport::Sent(frame_id)
+            });
+        })
     }
 
     /// Apply a live target-bitrate (kbps) change to the running capture.
     pub fn update_video_bitrate(&self, kbps: i32) -> Result<(), Error> {
-        if let Some(c) = self.controls() {
+        self.tell(|c| {
             c.bitrate_kbps.store(kbps, Ordering::Relaxed);
             c.rate_dirty.store(true, Ordering::Release);
-        }
-        Ok(())
+        })
     }
 
     /// Apply the rate (kbps) the path the stream crosses carries, 0 where nothing measures it.
     pub fn update_link_rate(&self, kbps: i32) -> Result<(), Error> {
-        if let Some(c) = self.controls() {
-            c.link_kbps.store(kbps, Ordering::Relaxed);
-        }
-        Ok(())
+        self.tell(|c| c.link_kbps.store(kbps, Ordering::Relaxed))
     }
 
     pub fn update_framerate(&self, fps: f64) -> Result<(), Error> {
-        if let Some(c) = self.controls() {
+        self.tell(|c| {
             c.fps_bits.store(fps.max(1.0).to_bits(), Ordering::Relaxed);
             c.rate_dirty.store(true, Ordering::Release);
-        }
+        })
+    }
+
+    /// The display's own refresh (`CaptureSettings::display_fps`), which on Windows is the
+    /// monitor's mode and not a capture's to set.
+    pub fn update_display_rate(&self, _fps: f64) -> Result<(), Error> {
         Ok(())
     }
 
     /// Live CBR VBV change, as a multiple of one frame's bit budget (<= 0 = policy default).
     pub fn update_vbv_multiplier(&self, multiplier: f64) -> Result<(), Error> {
-        if let Some(c) = self.controls() {
-            c.vbv_multiplier_milli
+        self.tell(|c| {
+            c.vbv_mult_milli
                 .store((multiplier * 1000.0).round() as i32, Ordering::Relaxed);
             c.rate_dirty.store(true, Ordering::Release);
-        }
-        Ok(())
+        })
     }
 
     /// Retune the live per-frame knobs (`LiveTunables::from_settings`) of a running capture.
     pub fn update_tunables(&self, settings: &CaptureSettings) -> Result<(), Error> {
-        if let Some(c) = self.controls() {
+        self.tell(|c| {
             *c.tunables.lock().unwrap() = Some(LiveTunables::from_settings(settings));
-            c.tunables_dirty.store(true, Ordering::Release);
-        }
-        Ok(())
+        })
     }
 
+    /// Have the pointer drawn into the captured pictures, in place of handing it to the cursor
+    /// sink's consumer to draw.
+    pub fn set_cursor_rendering(&self, enabled: bool) -> Result<(), Error> {
+        self.tell(|c| *c.cursor_rendering.lock().unwrap() = Some(enabled))
+    }
+
+    /// # Errors
+    /// Always: a capture is of a whole monitor, and follows its mode by itself.
+    pub fn update_capture_region(
+        &self,
+        _x: i32,
+        _y: i32,
+        _width: i32,
+        _height: i32,
+    ) -> Result<(), Error> {
+        Err(Error::Capture(
+            "update_capture_region is X11-only; a Windows capture is of a whole monitor".into(),
+        ))
+    }
+
+    /// Whether the capture delivers what its monitor shows: false once it stopped, failed, or has
+    /// been without its monitor or its device for seconds.
     pub fn is_capturing(&self) -> bool {
-        let state = self.inner.lock().unwrap();
-        state.running
-            && state
-                .controls
-                .as_ref()
-                .is_some_and(|c| !c.stop.load(Ordering::Relaxed))
+        self.running()
+            .is_some_and(|c| !c.stop.load(Ordering::Relaxed) && !c.gone.load(Ordering::Acquire))
     }
 
-    /// Lifecycle of this capture as `(state, last_error)`: `running`, `failed`, or `idle`, and
-    /// why it failed.
+    /// Lifecycle of this capture as `(state, last_error)`: `running`, with why where its source is
+    /// being opened again, `failed` with the reason, or `idle`.
     pub fn capture_state(&self, _display_id: u32) -> (String, Option<String>) {
-        let err = {
+        let (ended, lost) = {
             let state = self.inner.lock().unwrap();
-            state.err.as_ref().and_then(|e| e.lock().unwrap().clone())
+            (
+                state.err.as_ref().and_then(|e| e.lock().unwrap().clone()),
+                state
+                    .controls
+                    .as_ref()
+                    .and_then(|c| c.lost.lock().unwrap().clone()),
+            )
         };
         let state = if self.is_capturing() {
             "running"
-        } else if err.is_some() {
+        } else if ended.is_some() || lost.is_some() {
             "failed"
         } else {
             "idle"
         };
-        (state.to_string(), err)
+        (state.to_string(), ended.or(lost))
     }
 
     /// Every monitor, whether or not this handle captures it.
     pub fn list_outputs(&self) -> Result<Vec<OutputDesc>, Error> {
-        Ok(super::outputs())
+        Ok(monitors::outputs())
     }
 
     /// Begin a capture of monitor `settings.display_id` delivering every frame to `sink`, once
-    /// whatever this handle captured before has stopped. Returns when frames flow, or why none
-    /// will.
+    /// whatever this handle captured before has stopped. Returns when the source and the encoder
+    /// are up, or why they are not.
     pub fn start_capture(
         &self,
         sink: Arc<dyn crate::sink::FrameSink>,
@@ -259,48 +286,67 @@ impl ScreenCapture {
         self.stop_capture()?;
         crate::log::set_debug(settings.debug_logging);
         SHUTDOWN.store(false, Ordering::Relaxed);
-        let mut settings = settings;
-        // The hardware session codes H.264 at a constant rate alone.
-        if settings.codec != Codec::H264 || !settings.video_cbr_mode {
-            settings.use_cpu = true;
-        }
         println!(
-            "[Windows] Configuring Output: {}x{} @ {:.2} FPS",
-            settings.width, settings.height, settings.target_fps
+            "[Windows] Configuring Output: {}x{} @ {:.2} FPS (Monitor: {}, Encode Node: {})",
+            settings.width,
+            settings.height,
+            settings.target_fps,
+            settings.display_id,
+            settings.encode_node_index
         );
+        if !settings.recording_socket.is_empty() {
+            eprintln!("[Windows] The recording socket is a Unix one; nothing is served on it.");
+        }
+        if !settings.watermark_path.is_empty() {
+            eprintln!("[Windows] The watermark is not drawn.");
+        }
 
-        let controls = Arc::new(Controls::new());
+        let controls = Arc::new(Controls::new(&settings));
         let err: Arc<Mutex<Option<String>>> = Arc::default();
-        // One frame in flight: a slower consumer holds the encoder back by exactly that and no
+        // One batch in flight: a slower consumer holds the encoder back by exactly that and no
         // frame is dropped, and encode(N+1) never waits behind deliver(N).
-        let (deliver_tx, deliver_rx) = std::sync::mpsc::sync_channel::<Vec<EncodedStripe>>(1);
+        let (deliver_tx, deliver_rx) = std::sync::mpsc::sync_channel::<Delivery>(1);
+        let opening = crate::still::opening(settings.width, settings.height);
         let deliver_handle = thread::spawn(move || {
-            while let Ok(frame) = deliver_rx.recv() {
-                if !SHUTDOWN.load(Ordering::Relaxed) {
-                    sink.frames(frame);
+            sink.still(opening);
+            while let Ok(delivery) = deliver_rx.recv() {
+                if SHUTDOWN.load(Ordering::Relaxed) {
+                    continue;
+                }
+                match delivery {
+                    Delivery::Frame(frame) => sink.frames(frame),
+                    Delivery::Still(updates) => sink.still(updates),
                 }
             }
         });
         let report = controls.report.clone();
-        let on_frame = move |frame: Vec<EncodedStripe>| {
-            report.tally(&frame);
-            let _ = deliver_tx.send(frame);
+        let still_tx = settings.still_lossless.then(|| deliver_tx.clone());
+        let sinks = Sinks {
+            frames: Box::new(move |frame: Vec<EncodedStripe>| {
+                report.tally(&frame);
+                let _ = deliver_tx.send(Delivery::Frame(frame));
+            }),
+            still: still_tx.map(|tx| -> crate::still::StillSink {
+                Box::new(move |updates| {
+                    let _ = tx.send(Delivery::Still(updates));
+                })
+            }),
         };
 
         let (started_tx, started_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         self.inner.lock().unwrap().controls = Some(controls.clone());
-        live().lock().unwrap().push(controls.clone());
+        LIVE.lock().unwrap().push(controls.clone());
         let handle = {
             let (controls, err) = (controls.clone(), err.clone());
             thread::spawn(move || {
-                let started = started_tx.clone();
-                let ended = super::run_capture(settings, controls.clone(), started, on_frame);
+                let ended = run::run(settings, controls.clone(), &started_tx, sinks);
                 controls.stop.store(true, Ordering::Release);
                 if let Err(e) = ended {
                     eprintln!("[Windows] capture error: {e}");
                     *err.lock().unwrap() = Some(e.clone());
                     let _ = started_tx.send(Err(e));
                 }
+                LIVE.lock().unwrap().retain(|c| !Arc::ptr_eq(c, &controls));
             })
         };
         let failure = match started_rx.recv_timeout(START_TIMEOUT) {
@@ -328,16 +374,12 @@ impl ScreenCapture {
         }
         if ours {
             *state = State {
-                err: Some(err),
+                err: Some(Arc::new(Mutex::new(failure.clone()))),
                 ..State::default()
             };
         }
         drop(state);
         controls.stop.store(true, Ordering::Relaxed);
-        live()
-            .lock()
-            .unwrap()
-            .retain(|c| !Arc::ptr_eq(c, &controls));
         join_within(handle, "capture");
         join_within(deliver_handle, "delivery");
         // A stop or a newer start took this one's place, and its outcome is theirs.
@@ -348,20 +390,397 @@ impl ScreenCapture {
     }
 }
 
-/// Flag a dropped handle's capture to stop; its threads own all they touched and exit alone.
+/// Flag a dropped handle's capture to stop; its threads own all they touched and end alone.
 impl Drop for ScreenCapture {
     fn drop(&mut self) {
-        if let Some(c) = self.controls() {
-            c.stop.store(true, Ordering::Relaxed);
-        }
+        let _ = self.tell(|c| c.stop.store(true, Ordering::Relaxed));
     }
 }
 
 /// Stop every live capture ahead of the process's exit, and raise the consumer-gone gate first
-/// so no thread left behind calls a sink again.
+/// so no thread left behind calls a sink again. Each capture lets its encoder go on its own
+/// thread, which is waited for, bounded: a process that ends within it leaves the driver a
+/// session to clean up.
 pub fn shutdown() {
     SHUTDOWN.store(true, Ordering::Relaxed);
-    for c in live().lock().unwrap().drain(..) {
+    for c in LIVE.lock().unwrap().iter() {
         c.stop.store(true, Ordering::Relaxed);
+    }
+    let until = Instant::now() + SHUTDOWN_WAIT;
+    while !LIVE.lock().unwrap().is_empty() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::webcam::decode::{Decoder, VideoDecoder};
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::sync::mpsc::{Receiver, channel};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        CDS_FULLSCREEN, ChangeDisplaySettingsW, CreateSolidBrush, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
+        DM_PELSHEIGHT, DM_PELSWIDTH, DeleteObject, FillRect, GetDC, ReleaseDC,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOPMOST, MSG,
+        PM_REMOVE, PeekMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
+        WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_POPUP,
+    };
+    use windows::core::{PCWSTR, w};
+
+    /// How long any one thing may take on a slow machine.
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    unsafe extern "system" fn procedure(
+        window: HWND,
+        message: u32,
+        w: WPARAM,
+        l: LPARAM,
+    ) -> LRESULT {
+        // SAFETY: hands the message on as it came.
+        unsafe { DefWindowProcW(window, message, w, l) }
+    }
+
+    /// The desktop is one, so the tests that draw on it take turns.
+    static DESKTOP: Mutex<()> = Mutex::new(());
+
+    /// A window over the top left of the primary monitor in one gray, on a thread of its own.
+    struct Window {
+        gray: Arc<AtomicU32>,
+        stop: Arc<AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Window {
+        const SIZE: i32 = 400;
+
+        fn open(gray: u8) -> Self {
+            let gray = Arc::new(AtomicU32::new(u32::from(gray)));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (g, s) = (gray.clone(), stop.clone());
+            let thread = thread::spawn(move || {
+                // SAFETY: the window, its class, and its messages are this thread's own.
+                unsafe {
+                    let class = w!("pixelflux capture test");
+                    RegisterClassW(&WNDCLASSW {
+                        lpfnWndProc: Some(procedure),
+                        lpszClassName: class,
+                        ..Default::default()
+                    });
+                    let window = CreateWindowExW(
+                        WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                        class,
+                        PCWSTR::null(),
+                        WS_POPUP,
+                        0,
+                        0,
+                        Self::SIZE,
+                        Self::SIZE,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    let _ = SetWindowPos(
+                        window,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        Self::SIZE,
+                        Self::SIZE,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    let mut drawn = (u32::MAX, Instant::now());
+                    while !s.load(Ordering::Relaxed) {
+                        let mut message = MSG::default();
+                        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                            DispatchMessageW(&message);
+                        }
+                        let gray = g.load(Ordering::Relaxed);
+                        if gray != drawn.0 {
+                            let context = GetDC(Some(window));
+                            let brush = CreateSolidBrush(COLORREF(gray * 0x0001_0101));
+                            let whole = RECT {
+                                left: 0,
+                                top: 0,
+                                right: Self::SIZE,
+                                bottom: Self::SIZE,
+                            };
+                            FillRect(context, &whole, brush);
+                            let _ = DeleteObject(brush.into());
+                            ReleaseDC(Some(window), context);
+                            drawn = (gray, Instant::now());
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    let _ = DestroyWindow(window);
+                }
+            });
+            Self {
+                gray,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn show(&self, gray: u8) {
+            self.gray.store(u32::from(gray), Ordering::Relaxed);
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = self.thread.take().map(thread::JoinHandle::join);
+        }
+    }
+
+    /// A capture's frames as a client shows them.
+    struct Client {
+        frames: Receiver<Vec<EncodedStripe>>,
+        decoder: VideoDecoder,
+        count: usize,
+        keys: usize,
+        numbers: Vec<i32>,
+    }
+
+    impl Client {
+        /// The gray in the middle of the window, as the stream shows it by now.
+        fn gray(&mut self, monitor: (u32, u32)) -> Option<u8> {
+            while let Ok(frame) = self.frames.try_recv() {
+                for stripe in frame {
+                    self.count += 1;
+                    self.numbers.push(stripe.frame_id);
+                    self.keys += usize::from(
+                        stripe.reference == crate::encoders::reference::Reference::None,
+                    );
+                    self.decoder.decode(&stripe.data).expect("a frame decodes");
+                }
+            }
+            let picture = self.decoder.frame()?;
+            let at = |size: usize, of: u32| size * Window::SIZE as usize / 2 / of as usize;
+            let (x, y) = (at(picture.width, monitor.0), at(picture.height, monitor.1));
+            Some(picture.y[y * picture.y_stride + x])
+        }
+
+        /// Wait until the stream shows a luma that `is` what is looked for.
+        fn sees(&mut self, monitor: (u32, u32), is: impl Fn(u8) -> bool) -> Option<Duration> {
+            let start = Instant::now();
+            while start.elapsed() < PATIENCE {
+                if self.gray(monitor).is_some_and(&is) {
+                    return Some(start.elapsed());
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            None
+        }
+    }
+
+    fn settings(codec: Codec, use_cpu: bool) -> CaptureSettings {
+        CaptureSettings {
+            codec,
+            use_cpu,
+            width: 640,
+            height: 480,
+            target_fps: 30.0,
+            video_cbr_mode: true,
+            video_bitrate_kbps: 4_000,
+            omit_stripe_headers: true,
+            ..Default::default()
+        }
+    }
+
+    fn started(settings: &CaptureSettings) -> (ScreenCapture, Client, (u32, u32)) {
+        let capture = ScreenCapture::new();
+        let (tx, frames) = channel();
+        let tx = Mutex::new(tx);
+        capture
+            .start_capture(
+                Arc::new(move |frame: Vec<EncodedStripe>| {
+                    let _ = tx.lock().unwrap().send(frame);
+                }),
+                settings.clone(),
+            )
+            .expect("the desktop is captured");
+        let info = capture.stream_info().unwrap().info;
+        let client = Client {
+            frames,
+            decoder: VideoDecoder::new(settings.codec).unwrap(),
+            count: 0,
+            keys: 0,
+            numbers: Vec::new(),
+        };
+        let monitor = (info.source_width as u32, info.source_height as u32);
+        (capture, client, monitor)
+    }
+
+    /// What the screen shows reaches the client however briefly it moved: each single change is
+    /// streamed without a key frame being asked for, and nothing is streamed after the cleanup of
+    /// a screen that stands still.
+    fn every_change_arrives(settings: &CaptureSettings) {
+        let _turn = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+        let window = Window::open(200);
+        thread::sleep(Duration::from_millis(300));
+        let (capture, mut client, monitor) = started(settings);
+        let bright = |y: u8| y > 150;
+        let dark = |y: u8| y < 90;
+        client.sees(monitor, bright).expect("the first picture");
+        for _ in 0..4 {
+            window.show(20);
+            client.sees(monitor, dark).expect("the dark window");
+            window.show(200);
+            client.sees(monitor, bright).expect("the bright window");
+        }
+        // Two changes within one frame's time: the second is what stays.
+        window.show(20);
+        thread::sleep(Duration::from_millis(12));
+        window.show(200);
+        thread::sleep(Duration::from_millis(12));
+        window.show(20);
+        client
+            .sees(monitor, dark)
+            .expect("the last of three changes");
+        let info = capture.stream_info().unwrap().info;
+        println!("{info:?}, {} frames, {} keys", client.count, client.keys);
+        assert_eq!(
+            capture.active_codec().unwrap().as_deref(),
+            Some(info.codec),
+            "the codec streamed is the codec told"
+        );
+        assert!(capture.is_capturing());
+        capture.stop_capture().unwrap();
+        assert!(!capture.is_capturing());
+        assert_eq!(capture.active_codec().unwrap(), None);
+    }
+
+    #[test]
+    fn every_change_of_the_desktop_arrives() {
+        every_change_arrives(&settings(Codec::H264, true));
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA GPU"]
+    fn gpu_every_change_of_the_desktop_arrives_through_nvenc() {
+        for codec in [Codec::H264, Codec::H265, Codec::Av1] {
+            every_change_arrives(&settings(codec, false));
+        }
+    }
+
+    /// Whatever is retuned, within reason or not, the capture goes on, and its stream with it.
+    #[test]
+    fn a_retune_never_ends_the_capture() {
+        let _turn = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+        let window = Window::open(200);
+        let mut wanted = settings(Codec::H264, true);
+        let (capture, mut client, monitor) = started(&wanted);
+        client
+            .sees(monitor, |y| y > 150)
+            .expect("the first picture");
+        let mut gray = 200;
+        for (kbps, fps, vbv) in [
+            (1, 1.0, -3.0),
+            (100_000, 240.0, 10.0),
+            (0, 0.0, 0.0),
+            (4_000, 60.0, 1.5),
+        ] {
+            capture.update_video_bitrate(kbps).unwrap();
+            capture.update_framerate(fps).unwrap();
+            capture.update_vbv_multiplier(vbv).unwrap();
+            capture.update_link_rate(kbps).unwrap();
+            wanted.video_streaming_mode ^= true;
+            wanted.capture_cursor ^= true;
+            capture.update_tunables(&wanted).unwrap();
+            capture.invalidate_reference(3, false).unwrap();
+            capture.acknowledge_reference(4, true).unwrap();
+            gray = 220 - gray;
+            window.show(gray);
+            client
+                .sees(monitor, |y| (y > 125) == (gray > 125))
+                .unwrap_or_else(|| panic!("the stream goes on at {kbps} kbps, {fps} fps"));
+            assert_eq!(capture.capture_state(0), ("running".into(), None));
+        }
+        capture.stop_capture().unwrap();
+    }
+
+    /// Put the primary monitor in a mode of `width` x `height`, or with `None` in its own again.
+    fn set_mode(size: Option<(u32, u32)>) -> bool {
+        let mode = size.map(|(width, height)| DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            dmFields: DM_PELSWIDTH | DM_PELSHEIGHT,
+            dmPelsWidth: width,
+            dmPelsHeight: height,
+            ..Default::default()
+        });
+        let mode = mode.as_ref().map(std::ptr::from_ref);
+        // SAFETY: the call reads the mode whose size it is told, for this session alone.
+        unsafe { ChangeDisplaySettingsW(mode, CDS_FULLSCREEN) == DISP_CHANGE_SUCCESSFUL }
+    }
+
+    /// A monitor that changes its mode is captured on, at its new size and under running frame
+    /// numbers, and so it is in its old mode again.
+    #[test]
+    fn a_mode_change_is_followed() {
+        let _turn = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+        let window = Window::open(200);
+        let mut wanted = settings(Codec::H264, true);
+        wanted.auto_adjust_screen_capture_size = true;
+        let (capture, mut client, before) = started(&wanted);
+        client.sees(before, |y| y > 150).expect("the first picture");
+        let smaller = (800, 600);
+        assert!(set_mode(Some(smaller)), "the monitor has a mode of 800x600");
+        let follows = |client: &mut Client, to: (u32, u32)| {
+            let start = Instant::now();
+            loop {
+                client.gray(to);
+                let picture = client.decoder.frame().unwrap();
+                if (picture.width as u32, picture.height as u32) == to {
+                    break;
+                }
+                assert!(start.elapsed() < PATIENCE, "the stream stays as it was");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let info = capture.stream_info().unwrap().info;
+            assert_eq!((info.source_width as u32, info.source_height as u32), to);
+            println!("followed to {to:?} within {:?}", start.elapsed());
+        };
+        follows(&mut client, smaller);
+        window.show(20);
+        client
+            .sees(smaller, |y| y < 90)
+            .expect("the smaller desktop");
+        assert!(set_mode(None));
+        follows(&mut client, before);
+        window.show(200);
+        client
+            .sees(before, |y| y > 150)
+            .expect("the desktop as it was");
+        assert!(
+            client.numbers.windows(2).all(|n| n[1] > n[0]),
+            "{:?}",
+            client.numbers
+        );
+        assert!(capture.is_capturing());
+        capture.stop_capture().unwrap();
+    }
+
+    /// A monitor that is not there fails the start, and the handle says why.
+    #[test]
+    fn a_missing_monitor_fails_the_start() {
+        let capture = ScreenCapture::new();
+        let refused = capture.start_capture(
+            Arc::new(|_: Vec<EncodedStripe>| {}),
+            CaptureSettings {
+                display_id: 77,
+                ..settings(Codec::H264, true)
+            },
+        );
+        assert!(refused.unwrap_err().to_string().contains("monitor 77"));
+        assert!(!capture.is_capturing());
+        let (state, why) = capture.capture_state(77);
+        assert_eq!(state, "failed");
+        assert!(why.unwrap().contains("monitor 77"));
     }
 }

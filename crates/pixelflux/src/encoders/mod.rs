@@ -237,10 +237,10 @@ fn probe_node(encode_node_index: i32) -> ProbeAnswer {
     answer
 }
 
-/// There is no render node to ask off Linux; a session asks its own adapter.
-#[cfg(not(target_os = "linux"))]
-fn probe_node(_encode_node_index: i32) -> ProbeAnswer {
-    Err(("none", "no render node on this system".to_string()))
+/// [`hardware_encoders`] of the adapter at that index, with why it has none.
+#[cfg(windows)]
+fn probe_node(encode_node_index: i32) -> ProbeAnswer {
+    crate::windows::probe_adapter(encode_node_index.max(0))
 }
 
 /// Whether the software encoder of a codec carries a 4:4:4 (`video_fullcolor`) request: x264
@@ -2057,12 +2057,17 @@ pub fn driver_name(driver: &str) -> &str {
 }
 
 /// How a session's frames arrive: Wayland dmabufs (with the EGL display NVENC imports them
-/// through), or packed host pixels in R,G,B,A (`rgba`) or B,G,R,A byte order.
+/// through), the textures of a Windows capture (with the `ID3D11Device` they lie on), or packed
+/// host pixels in R,G,B,A (`rgba`) or B,G,R,A byte order.
 #[derive(Clone, Copy)]
 pub enum FrameSource {
     #[cfg(target_os = "linux")]
     Dmabuf {
         egl_display: *const c_void,
+    },
+    #[cfg(windows)]
+    Texture {
+        device: *const std::ffi::c_void,
     },
     Host {
         rgba: bool,
@@ -2087,8 +2092,8 @@ fn threads_desc(threads: i32) -> String {
 ///    and on a Jetson the vendor V4L2 encoder before either, since that board publishes no
 ///    render node driver to select on. A compatible NVENC session handed over in `prior` is
 ///    reconfigured in place instead of rebuilt. A hardware refusal is logged and falls through.
-/// 2. A dmabuf source stops here: software cannot read dmabufs, and the caller's readback path
-///    then runs this ladder again with host frames.
+/// 2. A dmabuf or texture source stops here: software cannot read either, and the caller's
+///    readback path then runs this ladder again with host frames.
 /// 3. The software encoder of the codec, except JPEG and H.264, whose software path is the CPU
 ///    path's.
 /// 4. Where the codec has no path at all, the other video codecs this host serves, the encode
@@ -2109,12 +2114,9 @@ pub fn select_frame_encoder(
     }
     // A dmabuf source stops here, its readback path running the ladder again on host frames,
     // and H.264 has come up on the CPU path the caller encodes itself.
-    #[cfg(target_os = "linux")]
     let FrameSource::Host { .. } = source else {
         return None;
     };
-    #[cfg(not(target_os = "linux"))]
-    let FrameSource::Host { .. } = source;
     if requested == Codec::H264 {
         return None;
     }
@@ -2316,6 +2318,10 @@ fn select_for_codec(
                 FrameSource::Dmabuf { egl_display } => {
                     NvencEncoder::new(settings, egl_display).map(Nvenc::Cuda)
                 }
+                #[cfg(windows)]
+                FrameSource::Texture { device } => {
+                    crate::windows::open_texture_encoder(settings, device).map(Nvenc::Texture)
+                }
                 FrameSource::Host { .. } => {
                     NvencEncoder::new(settings, std::ptr::null()).map(Nvenc::Cuda)
                 }
@@ -2406,12 +2412,9 @@ fn select_for_codec(
         crate::log::debug!("[{tag}] Software encoding selected (use_cpu or encode_node_index -1).");
         crate::report::encoder_reason("software encoding selected");
     }
-    #[cfg(target_os = "linux")]
     let FrameSource::Host { rgba } = source else {
         return None;
     };
-    #[cfg(not(target_os = "linux"))]
-    let FrameSource::Host { rgba } = source;
     software_fallback(settings, rgba, tag)
 }
 

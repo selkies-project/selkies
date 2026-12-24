@@ -104,6 +104,7 @@ pub mod recorder;
 #[cfg(target_os = "linux")]
 pub mod recording_sink;
 /// Which GPU renders and encodes.
+#[cfg_attr(windows, path = "windows/render_node.rs")]
 mod render_node;
 /// What each capture streams and how it got there, as values a caller reads.
 pub mod report;
