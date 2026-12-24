@@ -17,10 +17,10 @@
 //! known belongs to the connection it was learned for. One from an unknown address is only ever
 //! STUN: a request names its connection in the USERNAME (`local:remote` fragments); a response
 //! answers a transaction that an attachment registered when it sent the request, a connectivity
-//! check or a server-reflexive query. A peer's address is learned from its request once the
-//! connection has authenticated it (`Attachment::learn_peer`), or from its answer to a check,
-//! never from a STUN server's answer, so a STUN server shared by every session maps to none of
-//! them. Anything else is dropped.
+//! check or a server-reflexive query. A peer's address is learned from its request or its answer
+//! to a check once the connection has authenticated it (`Attachment::learn_peer`), never from a
+//! STUN server's answer, so a STUN server shared by every session maps to none of them. Anything
+//! else is dropped.
 //!
 //! ICE-TCP (RFC 6544) rides the TCP port. Each accepted stream carries RFC 4571 frames, a
 //! 16-bit length ahead of every packet, and its first frame must be the peer's STUN binding
@@ -92,13 +92,12 @@ struct Route {
 /// Bookkeeping of one shared socket or listener on one local address.
 ///
 /// Attached routes are keyed by their local username fragment, learned peers by remote
-/// address, and STUN transactions in flight by transaction id together with whether their
-/// answer identifies a peer.
+/// address, and STUN transactions in flight by transaction id.
 #[derive(Default)]
 struct Table {
     by_ufrag: HashMap<String, Route>,
     by_addr: HashMap<SocketAddr, Route>,
-    by_tid: HashMap<Tid, (Route, bool)>,
+    by_tid: HashMap<Tid, Route>,
 }
 
 impl Table {
@@ -113,7 +112,7 @@ impl Table {
     fn detach(&mut self, id: u64) {
         self.by_ufrag.retain(|_, r| r.id != id);
         self.by_addr.retain(|_, r| r.id != id);
-        self.by_tid.retain(|_, (r, _)| r.id != id);
+        self.by_tid.retain(|_, r| r.id != id);
     }
 
     fn learn(&mut self, addr: SocketAddr, route: &Route, local: SocketAddr) {
@@ -139,7 +138,7 @@ impl Table {
     ///
     /// A learned peer's datagrams are routed without a look inside; only STUN from an unknown
     /// address is parsed, to find the connection it names.
-    fn route(&mut self, data: &[u8], addr: SocketAddr, local: SocketAddr) -> Option<Route> {
+    fn route(&self, data: &[u8], addr: SocketAddr) -> Option<Route> {
         if let Some(route) = self.by_addr.get(&addr) {
             return Some(route.clone());
         }
@@ -147,15 +146,9 @@ impl Table {
             return None;
         }
         let message = stun::parse(data).ok()?;
+        // Learned only once the connection authenticates it (`learn_peer`).
         match stun::class(&message) {
-            Class::Success | Class::Error => {
-                let (route, names_peer) = self.by_tid.get(&message.transaction_id.0)?.clone();
-                if names_peer {
-                    self.learn(addr, &route, local);
-                }
-                Some(route)
-            }
-            // Learned only once the connection authenticates it (`learn_peer`).
+            Class::Success | Class::Error => self.by_tid.get(&message.transaction_id.0).cloned(),
             Class::Request => self
                 .by_ufrag
                 .get(&stun::username_fragment(&message)?)
@@ -225,7 +218,7 @@ impl UdpPoint {
             if data.is_empty() {
                 continue;
             }
-            let route = point.table.lock().unwrap().route(&data, peer, point.local);
+            let route = point.table.lock().unwrap().route(&data, peer);
             let Some(route) = route else {
                 debug!(target: "ice.mux", "{} dropped {} bytes from unknown peer {peer}", point.local, data.len());
                 continue;
@@ -858,13 +851,10 @@ impl Attachment {
     }
 
     /// Route the answer to a STUN request this connection sends back to it.
-    ///
-    /// `names_peer` says the request is an ICE check, so the answer's source is the peer and
-    /// is learned; a STUN server's answer is not.
-    pub fn expect_response(&self, transaction_id: Tid, names_peer: bool) {
+    pub fn expect_response(&self, transaction_id: Tid) {
         let mut table = self.table();
         if let Some(route) = table.route_by_id(self.id) {
-            table.by_tid.insert(transaction_id, (route, names_peer));
+            table.by_tid.insert(transaction_id, route);
         }
     }
 
@@ -873,7 +863,8 @@ impl Attachment {
         self.table().by_tid.remove(transaction_id);
     }
 
-    /// Route `addr`'s datagrams to this connection: a check from it authenticated.
+    /// Route `addr`'s datagrams to this connection: a check from it, or its answer to one,
+    /// authenticated.
     pub fn learn_peer(&self, addr: SocketAddr) {
         let local = self.local_addr();
         let mut table = self.table();

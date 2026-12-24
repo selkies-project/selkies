@@ -155,9 +155,9 @@ impl LocalPoint {
         }
     }
 
-    fn expect_response(&self, tid: [u8; 12], names_peer: bool) {
+    fn expect_response(&self, tid: [u8; 12]) {
         if let Sender::Mux(attachment) = &self.sender {
-            attachment.expect_response(tid, names_peer);
+            attachment.expect_response(tid);
         }
     }
 
@@ -532,7 +532,7 @@ impl IceConnection {
                     if let Some(server) = addrs.find(|a| a.is_ipv4()) {
                         for point in host_points.iter().filter(|p| p.bound.is_ipv4()) {
                             if let Ok(request) = stun::plain_binding_request() {
-                                point.expect_response(request.transaction_id.0, false);
+                                point.expect_response(request.transaction_id.0);
                                 let _ = point.send(server, &request.raw);
                                 queries.push(SrflxQuery {
                                     point: point.clone(),
@@ -1090,7 +1090,7 @@ impl IceConnection {
         if let Ok(message) = stun::parse(data)
             && stun::class(&message) == Class::Request
         {
-            point.expect_response(message.transaction_id.0, true);
+            point.expect_response(message.transaction_id.0);
             self.outstanding
                 .push_back((now, index, message.transaction_id.0));
         }

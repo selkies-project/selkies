@@ -1229,6 +1229,57 @@ async fn checks_need_credentials() {
     mux.close().await;
 }
 
+/// An answer that names a check in flight and does not authenticate teaches the mux nothing,
+/// however many addresses send one.
+#[tokio::test]
+async fn an_unauthenticated_answer_names_no_peer() {
+    let mux = Arc::new(UdpMux::new(free_udp_port()));
+    mux.open(&[LOOPBACK]).await.unwrap();
+    let mut server = Harness::new(mux_config(&mux, true)).await;
+    let addr = server_addr(&server);
+    let client = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+    let client_addr = client.local_addr().unwrap();
+    server.conn.set_remote_parameters(IceParameters {
+        username_fragment: "clientfrag".into(),
+        password: "clientpasswordclientpassword".into(),
+        ice_lite: false,
+    });
+    server.conn.add_remote_candidate(
+        Instant::now(),
+        Some(
+            Candidate::from_sdp(&format!(
+                "1 1 udp 2113937151 {LOOPBACK} {} typ host",
+                client_addr.port()
+            ))
+            .unwrap(),
+        ),
+    );
+    server.start();
+    let mut buf = [0u8; 1500];
+    let (checked, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buf)),
+        server.run_for(Duration::from_millis(500))
+    );
+    let (n, _) = checked.expect("the server checks").unwrap();
+    let check = stun::parse(&buf[..n]).unwrap();
+    let forged = stun::binding_success(&check, client_addr, "not-the-password").unwrap();
+    let mut strangers = Vec::new();
+    for _ in 0..100 {
+        let stranger = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+        stranger.send_to(&forged, addr).await.unwrap();
+        strangers.push(stranger);
+    }
+    server.run_for(Duration::from_millis(300)).await;
+    assert_eq!(mux.learned_peers(LOOPBACK), Vec::<SocketAddr>::new());
+    let answer =
+        stun::binding_success(&check, client_addr, "clientpasswordclientpassword").unwrap();
+    client.send_to(&answer, addr).await.unwrap();
+    server.run_for(Duration::from_millis(300)).await;
+    assert_eq!(mux.learned_peers(LOOPBACK), vec![client_addr]);
+    server.conn.close();
+    mux.close().await;
+}
+
 #[tokio::test]
 async fn srflx_through_the_mux() {
     let responder = Arc::new(UdpSocket::bind((LOOPBACK, 0)).await.unwrap());
