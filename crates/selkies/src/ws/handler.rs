@@ -332,7 +332,8 @@ type Early<E> = VecDeque<Option<Result<Message, E>>>;
 /// ping is answered, so the pong is timed and answered (`WsService::seed_floor`) as it arrives.
 /// Behind the handling it would take the waits there for the path's round trip: seconds where no
 /// sound server answers a handshake, a capture's start with the first `SETTINGS`. What the page
-/// sent ahead of the pong goes to `early`.
+/// sent ahead of the pong goes to `early`. Nothing is read before that ping went: until then the
+/// handshake may still wait to know who the peer is.
 pub(crate) async fn read_beside<T, E>(
     client: &Client,
     stream: &mut (impl Stream<Item = Result<Message, E>> + Unpin),
@@ -342,6 +343,11 @@ pub(crate) async fn read_beside<T, E>(
     tokio::pin!(handling);
     let size = |m: &Message| m.as_payload().len().max(64);
     let mut held: usize = early.iter().flatten().flatten().map(size).sum();
+    tokio::select! {
+        biased;
+        handled = &mut handling => return handled,
+        () = client.opening_ping_went() => {}
+    }
     loop {
         let open = early
             .back()

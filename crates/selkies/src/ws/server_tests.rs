@@ -3566,6 +3566,26 @@ async fn a_pong_behind_the_first_settings_is_read_while_they_start_the_capture()
     assert_eq!(coded, 2000);
 }
 
+/// A handshake that waits before the opening ping, for the table that says who the peer is, has
+/// nothing of the peer's read into memory.
+#[tokio::test]
+async fn nothing_is_read_before_the_opening_ping_went() {
+    use tokio_websockets::Message;
+    let page = crate::ws::client::testing::Page::new(1, "controller");
+    let (tx, mut socket) = futures::channel::mpsc::unbounded::<Result<Message, ()>>();
+    tx.unbounded_send(Ok(Message::text("kd,97"))).unwrap();
+    let mut early = std::collections::VecDeque::new();
+    let waits = tokio::time::sleep(Duration::from_millis(50));
+    crate::ws::handler::read_beside(&page.client, &mut socket, &mut early, waits).await;
+    assert!(early.is_empty(), "read while the peer is unknown");
+    let greets = async {
+        page.client.ping_opening(|_| {});
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    crate::ws::handler::read_beside(&page.client, &mut socket, &mut early, greets).await;
+    assert_eq!(early.len(), 1, "read once the ping went");
+}
+
 /// The opening ping's pong is timed as it arrives, not once the handshake lets the read loop
 /// run, and what the page sent ahead of it is kept in order.
 #[tokio::test]

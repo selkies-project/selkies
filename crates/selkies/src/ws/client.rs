@@ -414,6 +414,8 @@ pub struct Client {
     /// The round trip of the ping the socket opened with, in milliseconds
     /// ([`Client::ping_opening`]).
     opening_rtt_ms: OnceLock<f64>,
+    /// Whether that ping went.
+    opening_ping: watch::Sender<bool>,
     tx: mpsc::UnboundedSender<Outgoing>,
     queued: AtomicUsize,
     closed: AtomicBool,
@@ -500,6 +502,7 @@ impl Client {
             still_tiles: StillTiles::default(),
             pong_answers: Mutex::new(Vec::new()),
             opening_rtt_ms: OnceLock::new(),
+            opening_ping: watch::Sender::new(false),
             stale_audio: AtomicU64::new(0),
             audio_written: AtomicU64::new(0),
             red: Mutex::new(RedShed::default()),
@@ -1111,6 +1114,13 @@ impl Client {
                 answered(&client);
             }
         }));
+        self.opening_ping.send_replace(true);
+    }
+
+    /// Resolve once the socket's opening ping went.
+    pub async fn opening_ping_went(&self) {
+        // The sender is this client's own, so the wait ends in the ping alone.
+        let _ = self.opening_ping.subscribe().wait_for(|went| *went).await;
     }
 
     /// The round trip of the socket's opening ping in milliseconds, `None` until its pong.
