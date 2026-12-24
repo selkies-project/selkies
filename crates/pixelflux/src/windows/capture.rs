@@ -271,6 +271,12 @@ impl ScreenCapture {
             .is_some_and(|c| !c.stop.load(Ordering::Relaxed) && !c.gone.load(Ordering::Acquire))
     }
 
+    /// Why the capture's thread ended by itself, once it has.
+    pub(crate) fn ended(&self) -> Option<String> {
+        let state = self.inner.lock().unwrap();
+        state.err.as_ref()?.lock().unwrap().clone()
+    }
+
     /// Lifecycle of this capture as `(state, last_error)`: `running`, with why where its source is
     /// being opened again, `failed` with the reason, or `idle`.
     pub fn capture_state(&self, _display_id: u32) -> (String, Option<String>) {
@@ -426,11 +432,13 @@ impl Drop for ScreenCapture {
 }
 
 /// Stop every live capture ahead of the process's exit, and raise the consumer-gone gate first
-/// so no thread left behind calls a sink again. Each capture lets its encoder go on its own
+/// so no thread left behind calls a sink again. An active recording is finalized ahead of them, so
+/// its last frame is written. Each capture lets its encoder go on its own
 /// thread, which is waited for, bounded: a process that ends within it leaves the driver a
 /// session to clean up.
 pub fn shutdown() {
     SHUTDOWN.store(true, Ordering::Relaxed);
+    crate::recorder::finalize_on_exit();
     cursor::shutdown();
     for c in LIVE.lock().unwrap().iter() {
         c.stop.store(true, Ordering::Relaxed);

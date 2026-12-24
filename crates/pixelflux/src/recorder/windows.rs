@@ -4,20 +4,19 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Native Windows recording: one independent WGC H.264 capture per selected monitor, with
-//! Opus packets delivered directly by the host's WASAPI capture into the shared MP4 writer.
+//! The recorder on Windows: a capture of its own for each recorded monitor, the sound the host hands
+//! over, and the files it creates.
 //!
-//! There is no delivery-layer tap on Windows because separate WGC sessions are independent of
-//! the streaming session. Every capture feeds the same bounded, non-blocking queue contract as
-//! X11, so a slow disk drops frames instead of delaying an encoder or a live desktop stream.
-//! The first selected monitor's file carries the audio; every other monitor gets its own file.
+//! Captures of one monitor are independent of each other, so there is no streaming session to
+//! tap. Each feeds the bounded queue every backend's does, so a slow disk drops frames of the
+//! recording and delays nothing. The first monitor's file carries the sound; every other
+//! monitor gets a file of its own.
 
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-#[cfg(test)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{
     QUEUE_CAP, RecShared, RecordDir, RecordOptions, RecordingStatus, SETTLE, ScreenOut, Tap,
@@ -28,7 +27,7 @@ use super::{
 /// A directory the caller opened.
 pub type DirHandle = std::fs::File;
 
-/// Serialize start/stop without holding the status slot across WGC or audio startup.
+/// Serialize start/stop without holding the status slot while a capture comes up.
 static LIFECYCLE: Mutex<()> = Mutex::new(());
 /// The one recording the process allows, and the last one's finalized status.
 static ACTIVE: Mutex<Option<ActiveRecording>> = Mutex::new(None);
@@ -79,16 +78,13 @@ struct ActiveRecording {
 }
 
 impl ActiveRecording {
-    /// Read each capture's own failure report and release a failed screen's queue. The writer
-    /// can then finalize its last fragment instead of waiting forever for another frame.
+    /// Release the queue of a screen whose capture ended, so its writer closes its file rather
+    /// than wait for another frame. One that lost its monitor or its device opens it again, and
+    /// goes on in the same file, or in the next where the picture's size changed.
     fn refresh_capture_health(&mut self) {
         for screen in &mut self.screens {
-            let (state, reason) = screen.capture.capture_state(screen.display_id);
-            if state == "failed" {
-                self.shared
-                    .set_error(reason.unwrap_or_else(|| {
-                        format!("display {} capture failed", screen.display_id)
-                    }));
+            if let Some(why) = screen.capture.ended() {
+                self.shared.set_error(why);
                 drop(screen.audio.take());
                 screen.tx.take();
             }
@@ -99,7 +95,7 @@ impl ActiveRecording {
         self.refresh_capture_health();
         assemble_status(
             &self.path,
-            "wgc",
+            "windows",
             "own-capture",
             self.display_id,
             &self.shared,
@@ -195,7 +191,7 @@ pub fn write_audio_error(error: &str) {
     }
 }
 
-/// Start one monitor's writer and WGC capture, the first monitor's writer taking the
+/// Start one monitor's writer and capture, the first monitor's writer taking the
 /// recording's already-opened named file. The writer removes that file where no recordable
 /// frame reaches it; already-started siblings are stopped by the caller.
 fn start_screen(
@@ -258,7 +254,7 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
         return Err("a recording is already active".to_string());
     }
     if opts.backend.is_some() {
-        return Err("the Windows recorder captures through native WGC, not X11 or Wayland".into());
+        return Err("there is no X11 or Wayland to record on Windows".into());
     }
     if opts.path.is_empty() {
         return Err("recording path is empty".to_string());
@@ -310,7 +306,7 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
         }
     }
     println!(
-        "[recorder] recording to {} (wgc own-capture, {} display{})",
+        "[recorder] recording to {} (windows own-capture, {} display{})",
         active.path,
         active.screens.len(),
         if active.screens.len() == 1 { "" } else { "s" }
@@ -349,23 +345,23 @@ pub fn finalize_on_exit() {
     }
 }
 
-/// `PIXELFLUX_RECORD=<path>` starts a video-only recording unless the caller supplies native
-/// audio settings through `RecordOptions`; the environment's Unix-socket setting is not a
-/// WASAPI device selector.
+/// `PIXELFLUX_RECORD=<path>`: record from process start, without sound, as soon as the desktop has
+/// a monitor. Tries again for as long as the Linux recorder does.
 pub fn autostart_from_env() {
     static STARTED: OnceLock<()> = OnceLock::new();
-    let Ok(path) = std::env::var("PIXELFLUX_RECORD") else {
-        return;
-    };
-    if path.is_empty() || STARTED.get().is_some() {
-        return;
-    }
-    if STARTED.set(()).is_err() {
+    let path = std::env::var("PIXELFLUX_RECORD").unwrap_or_default();
+    if path.is_empty() || STARTED.set(()).is_err() {
         return;
     }
     thread::spawn(move || {
-        if let Err(error) = start(RecordOptions::from_env(path)) {
-            eprintln!("[recorder] PIXELFLUX_RECORD autostart failed: {error}");
+        let options = RecordOptions::from_env(path);
+        let until = Instant::now() + Duration::from_secs(300);
+        while let Err(error) = start(options.clone()) {
+            if Instant::now() >= until || crate::SHUTDOWN.load(Ordering::Relaxed) {
+                eprintln!("[recorder] PIXELFLUX_RECORD autostart gave up: {error}");
+                return;
+            }
+            thread::sleep(Duration::from_millis(250));
         }
     });
 }
@@ -458,7 +454,7 @@ fn checked_windows_recording(file: &std::fs::File) -> std::io::Result<()> {
     // SAFETY: the open file owns the borrowed handle for the call, and the information
     // structure is the output this API expects.
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut information) }
-        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+        .map_err(io)?;
     if information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -501,6 +497,17 @@ fn create_by_path(path: &str, exclusive: bool) -> std::io::Result<(std::fs::File
     }
 }
 
+/// A Win32 failure as the error the standard library would have made of it, whose kind says that a
+/// name is taken or a file denied. The bindings wrap its code in an `HRESULT`.
+fn io(e: ::windows::core::Error) -> std::io::Error {
+    let code = e.code().0;
+    std::io::Error::from_raw_os_error(if code as u32 >> 16 == 0x8007 {
+        code & 0xffff
+    } else {
+        code
+    })
+}
+
 /// Owned Windows process-token handle, closed after the recording DACL is applied.
 struct ProcessToken(::windows::Win32::Foundation::HANDLE);
 
@@ -527,8 +534,7 @@ fn restrict_file_access(file: &std::fs::File) -> std::io::Result<()> {
 
     let mut raw_token = HANDLE::default();
     // SAFETY: GetCurrentProcess is a borrowed pseudo-handle, and raw_token is writable output.
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) }
-        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) }.map_err(io)?;
     let token = ProcessToken(raw_token);
     let mut needed = 0u32;
     // SAFETY: the first call sizes the token buffer; its expected insufficient-buffer result
@@ -550,7 +556,7 @@ fn restrict_file_access(file: &std::fs::File) -> std::io::Result<()> {
             &mut needed,
         )
     }
-    .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+    .map_err(io)?;
     // SAFETY: the successful token query produced exactly a TOKEN_USER in token_info.
     let sid = unsafe { (*token_info.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     // SAFETY: Sid points into the live token_info buffer from a successful token query.
@@ -582,7 +588,7 @@ fn restrict_file_access(file: &std::fs::File) -> std::io::Result<()> {
             )
         })
     }
-    .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+    .map_err(io)?;
     // SAFETY: the open file owns this borrowed handle for the call, and all pointer inputs
     // remain live. Only its DACL is changed; owner, group, and SACL are untouched.
     let status = unsafe {
@@ -699,7 +705,6 @@ mod tests {
     use super::super::{Existing, PreferredBackend, file_name};
     use super::*;
     use std::path::Path;
-    use std::time::Duration;
 
     /// A caller that asks for a non-Windows backend is refused before any capture or file opens.
     #[test]
@@ -707,7 +712,7 @@ mod tests {
         let mut options = RecordOptions::from_env("unused-foreign-backend.mp4".to_string());
         options.backend = Some(PreferredBackend::X11);
         let error = start(options).expect_err("X11 is not Windows capture");
-        assert!(error.contains("native WGC"));
+        assert!(error.contains("no X11 or Wayland"));
     }
 
     /// A direct Opus producer is dated by its sample clock and accepted only while its
@@ -743,10 +748,9 @@ mod tests {
         assert_eq!(shared.enqueued.load(Ordering::Relaxed), 2);
     }
 
-    /// Capture every interactive monitor through the recorder's public lifecycle. The server
-    /// integration test supplies real WASAPI audio separately; the library needs no audio crate.
+    /// Every monitor of the desktop is recorded into a file of its own, from its start to its
+    /// stop.
     #[test]
-    #[ignore = "requires an interactive Windows desktop"]
     fn desktop_recording_writes_fragmented_mp4() {
         let path =
             std::env::temp_dir().join(format!("selkies-recorder-{}.mp4", std::process::id()));
@@ -783,7 +787,7 @@ mod tests {
         }) {
             assert!(
                 Instant::now() < deadline,
-                "every monitor must deliver its initial WGC keyframe"
+                "every monitor must deliver its first key frame"
             );
             thread::sleep(Duration::from_millis(20));
         }
@@ -809,6 +813,24 @@ mod tests {
                 .open(dir)
                 .unwrap(),
         ))
+    }
+
+    /// A file with another name, or a taken one where a new one is asked for, is refused and left
+    /// as it is, and the refusal says which it was.
+    #[test]
+    fn a_file_that_is_not_the_recordings_own_is_left_alone() {
+        let tmp = scratch("alone");
+        let p = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+        std::fs::write(p("own.mp4"), b"kept").unwrap();
+        std::fs::hard_link(p("own.mp4"), p("second.mp4")).unwrap();
+        for dir in [RecordDir::Path, held(tmp.path())] {
+            assert!(dir.create(&p("second.mp4"), false).is_err());
+            let taken = dir.create(&p("own.mp4"), true).unwrap_err();
+            assert_eq!(taken.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(p("own.mp4")).unwrap(), b"kept");
+        }
+        let denied = io(::windows::Win32::Foundation::E_ACCESSDENIED.into());
+        assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     /// A recording that keeps the files already there creates its named file new at the first
