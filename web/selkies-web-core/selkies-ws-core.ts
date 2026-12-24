@@ -896,6 +896,8 @@ let handleResizeUI_globalRef: (() => void) | null = null;
 /** One stripe's decoder and what it is waiting on. */
 interface StripeDecoder {
   decoder: VideoDecoder;
+  /** What the decoder is configured with, once the engine has taken it. */
+  config: VideoDecoderConfig | null;
   /** Chunks that arrived before the decoder was configured. */
   pendingChunks: EncodedVideoChunkInit[];
   width: number;
@@ -9522,6 +9524,7 @@ class WorkerWebSocket {
                 probePageHardware(decoderConfig);
                 vncStripeDecoders[vncStripeYStart] = {
                     decoder: newStripeDecoder,
+                    config: null,
                     pendingChunks: [],
                     width: stripeWidth,
                     height: stripeHeight,
@@ -9529,12 +9532,13 @@ class WorkerWebSocket {
                     description: description,
                     hasReceivedKeyframe: false
                 };
-                decoderInfo = vncStripeDecoders[vncStripeYStart];
+                const built = decoderInfo = vncStripeDecoders[vncStripeYStart];
 
                 if (!firstConfigAskedAt) firstConfigAskedAt = performance.now();
                 supportedDecoderConfig(decoderConfig)
                     .then((config: VideoDecoderConfig | null): void | Promise<never> => {
                         if (config) {
+                            built.config = config;
                             return newStripeDecoder.configure(config);
                         } else {
                             // The catch below closes the decoder while the map entry still points at it.
@@ -9563,10 +9567,11 @@ class WorkerWebSocket {
                 }
                 if (chunkType === 'key') decoderInfo.hasReceivedKeyframe = true;
                 // A frame naming its reference is let go and named, so the encoder
-                // predicts past it; a key frame is asked for only where that cannot help.
+                // predicts past it; a key frame is asked for only where that cannot help,
+                // and one that finds the decoder behind takes the place of its backlog.
                 const queued = decoderInfo.decoder.decodeQueueSize;
                 const decision = pageGate.decide(chunkType === 'key', vncFrameID, referenceFrameId, queued);
-                pagePace.decided(queued, decision === 'lost' || decision === 'overload');
+                pagePace.decided(queued, decision === 'lost' || decision === 'overload' || decision === 'flush');
                 if (decision === 'lost') {
                     sendLostFrame(vncFrameID);
                     return;
@@ -9575,6 +9580,15 @@ class WorkerWebSocket {
                     decoderInfo.hasReceivedKeyframe = false;
                     requestKeyframe();
                     return;
+                }
+                if (decision === 'flush' && decoderInfo.config) {
+                    try {
+                        decoderInfo.decoder.reset();
+                        decoderInfo.decoder.configure(decoderInfo.config);
+                    } catch (e) {
+                        initiateFallback(asError(e), `stripe_flush_Y=${vncStripeYStart}`);
+                        return;
+                    }
                 }
                 const chunkTimestamp = chunkStamp();
                 const chunkData = {

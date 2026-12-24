@@ -14,6 +14,8 @@
  * inherit the pace or erase the previous codec's entry; a fast device stores
  * nothing; and when a previously slow device keeps up, `DecodePace` lifts
  * upward after `LIFT_S` (20 s) instead of staying stuck for the session.
+ * Until a pace is learned, a key frame that finds the page's decoder behind is
+ * decoded in place of its backlog, rather than shown once that has gone by.
  * @module
  */
 import type { ConsoleMessage, Page } from '@playwright/test';
@@ -128,6 +130,48 @@ async function readStoredPaces(page: Page): Promise<Map<string, StoredEntry>> {
     }
     return out;
 }
+
+/** Notes the chunks waiting in a page decoder as each key frame reaches it, and the decoder's resets. */
+const KEYS_JS = `(() => {
+  const proto = VideoDecoder.prototype;
+  const { decode, reset } = proto;
+  window.__keys = { behind: [], resets: 0, peak: 0 };
+  proto.decode = function (chunk) {
+    if (chunk.type === 'key') window.__keys.behind.push(this.decodeQueueSize);
+    window.__keys.peak = Math.max(window.__keys.peak, this.decodeQueueSize);
+    return decode.call(this, chunk);
+  };
+  proto.reset = function () { window.__keys.resets++; return reset.call(this); };
+})();`;
+
+test('backlog', async () => {
+    const res = new Checks('decode-pace-backlog');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        const { url } = await host.start({ label: 'backlog', mode: 'websockets', env: { ...TURBO, SELKIES_USE_CPU: 'true' } });
+        const browser = await launchBrowser('chromium');
+        try {
+            const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+            await context.addInitScript("localStorage.setItem('__slow_decode_ms', '100')");
+            await context.addInitScript(slowDecoderShimJs());
+            await context.addInitScript(KEYS_JS);
+            const page = await context.newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            res.check('video flowing', await waitWsVideo(page, 30));
+            await sleep(10_000);
+            const seen: unknown = await within(page.evaluate('window.__keys'));
+            const { behind, resets } = isRecord(seen) ? seen : {};
+            const keys = Array.isArray(behind) ? behind.map(Number) : [];
+            res.check('key frames come to a decoder that is behind', keys.length > 1, seen);
+            res.check('and each is decoded in place of what waited ahead of it', Number(resets) > 0 && keys.every((queued) => queued <= 6), seen);
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});
 
 for (const engine of ENGINES) {
     test(engine, async () => {
