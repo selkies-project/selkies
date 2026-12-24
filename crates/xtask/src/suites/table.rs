@@ -422,7 +422,12 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/ws_cut.spec.ts",
         tier: "e2e",
         timeout: 900,
-        selectors: &["chromium", "firefox", "viewer shown in the gap"],
+        selectors: &[
+            "chromium",
+            "firefox",
+            "viewer shown in the gap",
+            "owner shown in the gap",
+        ],
         name: None,
     },
     Suite {

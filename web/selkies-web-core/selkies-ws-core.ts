@@ -10566,7 +10566,8 @@ class WorkerWebSocket {
       reconnectingInPlace = true;
       inputHeldSince = performance.now();
       carriedPipelines = {
-        toggled: new Set(pipelinesToggledByUser), video: isVideoPipelineActive, audio: isAudioPipelineActive,
+        // What a hidden tab paused, the user left on.
+        toggled: new Set(pipelinesToggledByUser), video: isVideoPipelineActive || videoPausedForHiddenTab, audio: isAudioPipelineActive,
         microphone: isMicrophoneActive, webcam: isWebcamActive,
       };
     }

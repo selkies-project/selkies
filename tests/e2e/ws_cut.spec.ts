@@ -424,6 +424,15 @@ test('viewer shown in the gap', () => shownInGap('viewer-gap', '#shared', async 
     res.check('the next hide pauses it again', after === from, [from, after]);
 }));
 
+test('owner shown in the gap', () => shownInGap('owner-gap', '', async (res, page, back) => {
+    // Off and on again, so the video is the user's own choice from here on.
+    for (const enabled of [false, true]) {
+        await post(page, `{type: 'pipelineControl', pipeline: 'video', enabled: ${enabled}}`);
+        await sleep(1500);
+    }
+    res.check('the picture comes back', await back(), await chunks(page));
+}));
+
 for (const engine of ['chromium', 'firefox'] as const) {
     test(engine, async () => { await session(engine); });
 }
