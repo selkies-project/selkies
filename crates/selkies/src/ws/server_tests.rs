@@ -3798,6 +3798,34 @@ fn sized(rig: &Rig) -> Vec<String> {
         .collect()
 }
 
+/// A density the desktop refused is asked of it again by the next settings that carry it, and one
+/// it took is not.
+#[tokio::test]
+async fn a_density_the_desktop_refused_is_tried_again() {
+    let rig = Rig::new();
+    let mut page = rig.controller().await;
+    page.say(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a"}"#)
+        .await;
+    let tried = || {
+        std::mem::take(&mut *rig.display.calls.lock())
+            .into_iter()
+            .filter(|c| c.starts_with("dpi"))
+            .collect::<Vec<_>>()
+    };
+    tried();
+    let settings = r#"SETTINGS,{"scaling_dpi":192}"#;
+    *rig.display.refuses_dpi.lock() = true;
+    page.say(settings).await;
+    assert_eq!(tried(), ["dpi 192"]);
+    rig.service.handle_scaling(192.0, PRIMARY_DISPLAY).await;
+    assert_eq!(tried(), ["dpi 192"]);
+    *rig.display.refuses_dpi.lock() = false;
+    page.say(settings).await;
+    assert_eq!(tried(), ["dpi 192"], "refused by both ways to ask for it");
+    page.say(settings).await;
+    assert!(tried().is_empty(), "taken, it is no change any more");
+}
+
 /// A nested session's screen is its own compositor's, so the in-place resize carries it along;
 /// the Wayland setting is read once per process.
 #[tokio::test]

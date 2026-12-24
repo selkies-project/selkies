@@ -293,6 +293,8 @@ pub struct FakeDisplay {
     pub shown: Mutex<Option<(i32, i32)>>,
     /// Holds the next layout request, once it is taken, until notified: a pass in flight.
     pub hold_layout: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Whether the desktop refuses a density.
+    pub refuses_dpi: Mutex<bool>,
 }
 
 #[async_trait]
@@ -339,7 +341,7 @@ impl Display for FakeDisplay {
 
     async fn set_dpi(&self, dpi: i32) -> bool {
         self.calls.lock().push(format!("dpi {dpi}"));
-        true
+        !*self.refuses_dpi.lock()
     }
 
     async fn set_cursor_size(&self, _size: i32) -> bool {
