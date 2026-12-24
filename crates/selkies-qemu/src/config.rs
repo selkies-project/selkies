@@ -49,7 +49,7 @@ Bridge options:
   --fixed-resolution WxH    Lock Selkies manual resolution in integrated mode or --print-selkies-env
   --print-selkies-env       Print SELKIES_* env vars tailored to this VM and exit
   --env-format FORMAT       shell or dotenv for --print-selkies-env [shell]
-  --log-level LEVEL         error, warn, info, or debug [info]
+  --debug                   Log every step, as for the server
   -h, --help                Print this help
   --version                 Print the version
 
@@ -130,7 +130,6 @@ pub struct Config {
     pub dmabuf: bool,
     pub shared_map: bool,
     pub fixed_resolution: Option<(u32, u32)>,
-    pub log_level: String,
 }
 
 impl Config {
@@ -176,7 +175,6 @@ impl Config {
         let mut print_selkies_env = false;
         let mut env_format = EnvFormat::Shell;
         let mut fixed_resolution: Option<(u32, u32)> = None;
-        let mut log_level = nonempty(env("LOG_LEVEL")).unwrap_or_else(|| "info".to_owned());
 
         let mut args = args
             .into_iter()
@@ -237,7 +235,6 @@ impl Config {
                 "print-selkies-env" => print_selkies_env = parse_optional_bool(inline.as_deref())?,
                 "env-format" => env_format = EnvFormat::parse(&value(name)?)?,
                 "fixed-resolution" => fixed_resolution = Some(parse_resolution(&value(name)?)?),
-                "log-level" => log_level = value(name)?,
                 _ => return Err(format!("unknown option --{name}\n{USAGE}")),
             }
         }
@@ -270,12 +267,6 @@ impl Config {
         };
 
         if print_selkies_env {
-            let log_level = log_level.trim().to_ascii_lowercase();
-            if !matches!(log_level.as_str(), "error" | "warn" | "info" | "debug") {
-                return Err(format!(
-                    "log level {log_level:?} must be error, warn, info, or debug"
-                ));
-            }
             if audio_mode != AudioMode::Pulse && pulse_server.is_some() {
                 return Err("--pulse-server requires --audio-mode pulse".to_owned());
             }
@@ -292,7 +283,6 @@ impl Config {
                 clipboard,
                 fixed_resolution,
                 format: env_format,
-                log_level,
             })));
         }
 
@@ -318,7 +308,6 @@ impl Config {
             dmabuf,
             shared_map,
             fixed_resolution,
-            log_level,
         };
         config.validate()?;
         Ok(Action::Run(Box::new(config)))
@@ -326,15 +315,8 @@ impl Config {
 
     fn validate(&mut self) -> Result<(), String> {
         self.wayland_display = self.wayland_display.trim().to_owned();
-        self.log_level = self.log_level.trim().to_ascii_lowercase();
         if self.wayland_display.is_empty() || self.wayland_display.contains('\0') {
             return Err("the Wayland display name must not be empty or contain NUL".to_owned());
-        }
-        if !matches!(self.log_level.as_str(), "error" | "warn" | "info" | "debug") {
-            return Err(format!(
-                "log level {:?} must be error, warn, info, or debug",
-                self.log_level
-            ));
         }
         if self.audio_mode != AudioMode::Pulse && self.pulse_server.is_some() {
             return Err("--pulse-server requires --audio-mode pulse".to_owned());
@@ -367,7 +349,6 @@ impl Config {
             clipboard: self.clipboard,
             fixed_resolution: self.fixed_resolution,
             format: EnvFormat::Dotenv,
-            log_level: self.log_level.clone(),
         }
     }
 
@@ -551,7 +532,6 @@ mod tests {
         let none = |_: &str| None::<String>;
         assert!(Config::parse(["--consoles", "3"], none).is_err());
         assert!(Config::parse(["--audio-mode", "wav"], none).is_err());
-        assert!(Config::parse(["--log-level", "trace"], none).is_err());
         assert!(Config::parse(["--dbus-fd", "2"], none).is_err());
         assert!(
             Config::parse(

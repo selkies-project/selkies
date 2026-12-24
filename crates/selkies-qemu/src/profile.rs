@@ -66,7 +66,6 @@ pub struct ProfileRequest {
     pub clipboard: bool,
     pub fixed_resolution: Option<(u32, u32)>,
     pub format: EnvFormat,
-    pub log_level: String,
 }
 
 /// Effective VM capabilities translated into `SELKIES_*` server settings.

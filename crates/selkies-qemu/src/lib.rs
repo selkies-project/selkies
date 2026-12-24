@@ -18,7 +18,6 @@ pub mod config;
 pub mod dbus;
 pub mod event;
 pub mod keymap;
-pub mod log;
 pub mod profile;
 pub mod qmp;
 pub mod session;

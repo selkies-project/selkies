@@ -49,7 +49,6 @@ const QEMU_VALUE_FLAGS: &[&str] = &[
     "pulse-server",
     "env-format",
     "fixed-resolution",
-    "log-level",
 ];
 
 /// QEMU boolean flags (`--flag` or `--flag=BOOL`).
@@ -185,15 +184,19 @@ pub fn parse_args(argv: &[String]) -> Parsed {
                 .to_owned(),
         );
     }
-    if (attach || print_selkies_env) && !selkies_args.is_empty() {
+    let server_option = selkies_args
+        .iter()
+        .find(|arg| *arg != "--debug" && !arg.starts_with("--debug="));
+    if (attach || print_selkies_env)
+        && let Some(option) = server_option
+    {
         let mode = if print_selkies_env {
             "--print-selkies-env"
         } else {
             "--attach"
         };
         return Parsed::Error(format!(
-            "unexpected option {:?} (Selkies server options are only accepted in integrated mode, not with {mode})",
-            selkies_args[0]
+            "unexpected option {option:?} (Selkies server options are only accepted in integrated mode, not with {mode})"
         ));
     }
 
@@ -273,8 +276,14 @@ pub fn main(argv: &[String], prog: &str) -> i32 {
             println!("{}", crate::http::embedded::summary());
             0
         }
-        Action::PrintSelkiesEnv(request) => run_print_env(&request, prog),
-        Action::Run(config) if parsed.attach => run_attach(&config, prog),
+        Action::PrintSelkiesEnv(request) => {
+            crate::log::configure(debug_wanted(&parsed.selkies_args));
+            run_print_env(&request, prog)
+        }
+        Action::Run(config) if parsed.attach => {
+            crate::log::configure(debug_wanted(&parsed.selkies_args));
+            run_attach(&config, prog)
+        }
         Action::Run(config) => run_integrated(
             config,
             &parsed.selkies_args,
@@ -284,8 +293,14 @@ pub fn main(argv: &[String], prog: &str) -> i32 {
     }
 }
 
+/// The server's own debug setting, for the modes that start no server.
+fn debug_wanted(selkies_args: &[String]) -> bool {
+    Settings::parse(selkies_args, &|name| std::env::var(name).ok())
+        .debug()
+        .on
+}
+
 fn run_print_env(request: &ProfileRequest, prog: &str) -> i32 {
-    selkies_qemu::log::init(&request.log_level);
     let runtime = match build_runtime(2) {
         Ok(rt) => rt,
         Err(error) => {
@@ -317,7 +332,6 @@ fn run_print_env(request: &ProfileRequest, prog: &str) -> i32 {
 }
 
 fn run_attach(config: &Config, prog: &str) -> i32 {
-    selkies_qemu::log::init(&config.log_level);
     let runtime = match build_runtime(2) {
         Ok(rt) => rt,
         Err(error) => {
@@ -391,7 +405,7 @@ fn run_integrated(
         return refused.exit_code();
     }
 
-    crate::log::configure(preflight.debug().on || config.log_level == "debug");
+    crate::log::configure(preflight.debug().on);
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     server::configure_video_allocations();
 
@@ -452,7 +466,7 @@ fn run_integrated(
         return refused.exit_code();
     }
 
-    crate::log::configure(resolved.debug().on || config.log_level == "debug");
+    crate::log::configure(resolved.debug().on);
     for token in &resolved.unknown_args {
         if token.starts_with('-') {
             warn!(
@@ -724,7 +738,11 @@ mod tests {
         };
         assert!(via_display.attach);
 
-        // Server options are rejected in attach mode and --print-selkies-env.
+        // `--debug` is the log's in every mode; the server's other options need the server.
+        let Parsed::Run(debugged) = parse_args(&argv(&["--print-selkies-env", "--debug"])) else {
+            panic!("expected a profile run");
+        };
+        assert!(debug_wanted(&debugged.selkies_args));
         assert!(matches!(
             parse_args(&argv(&[
                 "--attach",

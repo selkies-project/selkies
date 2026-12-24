@@ -174,14 +174,14 @@ qemu-system-x86_64 \
 ```
 
 Stream the VM in one command (embedded Wayland Selkies server + QEMU bridge +
-automatic capability-pruned dashboard profile; basic authentication is enabled
-by default, so pass `--password` or `--enable-basic-auth=false` on a trusted
-local interface):
+automatic capability-pruned dashboard profile):
 
 ```sh
-selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output --password your-password
+selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output \
+  --basic-auth-password=mypasswd
 ```
 
+The server asks for a login by default and does not start without a password.
 Pass any Selkies server flags right alongside (or after `--`), for example:
 
 ```sh
@@ -199,8 +199,8 @@ With libvirt `<graphics type='dbus'/>` (which runs a private per-VM
 `dbus-daemon`) or standalone QEMU `-display dbus,addr=unix:path=...`:
 
 ```sh
-selkies qemu --dbus-addr "unix:path=/run/libvirt/qemu/dbus/my-vm-dbus.sock" \
-  --audio-sink output --password your-password
+selkies qemu --dbus-addr "unix:path=/run/libvirt/qemu/dbus/my-vm-dbus.sock" --audio-sink output \
+  --basic-auth-password=mypasswd
 ```
 
 Use `--dbus-dest NAME` if QEMU owns a bus name other than `org.qemu`, `--p2p`
@@ -220,6 +220,27 @@ selkies qemu --attach --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink out
 ```
 
 Run `selkies qemu --help` for every option and environment variable.
+
+### Which user may connect
+
+QEMU's peer-to-peer D-Bus server knows the bridge by the credentials of its
+socket, so access is a matter of who can open the QMP socket:
+
+| The bridge, seen from QEMU | Signs in |
+| --- | --- |
+| same user | yes |
+| another user, same PID namespace | yes, once it may open the QMP socket |
+| same user, another PID namespace (two containers) | only through `DBUS_COOKIE_SHA1`: share QEMU's `~/.dbus-keyrings` and name it in `G_DBUS_COOKIE_SHA1_KEYRING_DIR` |
+| another user, another PID namespace | no |
+
+Two containers that share a PID namespace (`docker run --pid=container:NAME`,
+`pid: "service:NAME"` in Compose) need no keyring.
+
+### When QEMU or the guest goes away
+
+A guest's reboot keeps the session. When QEMU itself ends, `selkies qemu` ends
+with exit status 1; whatever restarts both can use `--wait`, with which the
+bridge waits for QEMU's socket.
 
 ## Tests
 
