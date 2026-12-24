@@ -213,4 +213,15 @@ const touchstart = (ids: number[], changed: number[]): TouchEvent => standIn<Tou
           && input._trackpadGestureMode === null);
 }
 
+{
+    const input = makeInput();
+    let told = 0;
+    input.onkeysreleased = () => { told += 1; };
+    input.releaseInput();
+    check('a release with no key held tells the dashboard nothing', told === 0, told);
+    input._keyDownList = { ControlLeft: 0xffe3, KeyA: 0x61 };
+    input.releaseInput();
+    check('one that let go of held keys tells it once, for the soft keys it shows held', told === 1 && input.keysReleased === 2, told);
+}
+
 process.exit(failed ? 1 : 0);

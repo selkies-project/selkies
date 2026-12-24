@@ -2005,6 +2005,8 @@ export class Input {
     onfullscreenhotkey!: (() => void);
     ongaminghotkey!: (() => void);
     ongamepadhotkey!: (() => void) | null;
+    /** Told when held keys were all released at once, their keyups not coming. */
+    onkeysreleased!: (() => void) | null;
     ongamepadconnected!: ((gamepadId: string) => void) | null;
     ongamepaddisconnected!: (() => void) | null;
     listeners!: (ListenerRecord | null)[];
@@ -2217,6 +2219,7 @@ export class Input {
         this.onfullscreenhotkey = this.enterFullscreen;
         this.ongaminghotkey = this.toggleGamingMode;
         this.ongamepadhotkey = null;
+        this.onkeysreleased = null;
         this.ongamepadconnected = null;
         this.ongamepaddisconnected = null;
         this.listeners = [];
@@ -3018,16 +3021,19 @@ export class Input {
      * (`_doubtChordKey`), and stops the heartbeat; the autorepeat timing
      * measured stays, being the OS's. The armed Windows AltGr timer is
      * canceled so it cannot synthesize a Control keydown after the reset,
-     * while the page is hidden or detached.
+     * while the page is hidden or detached. Where any key was held the
+     * dashboard is told (`onkeysreleased`), whose soft keys show what is held.
      */
     resetKeyboard(): void {
         this._stopKeyHeartbeat();
         clearTimeout(this._altGrTimeout);
         this._altGrArmed = false;
-        for (const code in this._keyDownList) {
+        const held = Object.keys(this._keyDownList);
+        for (const code of held) {
             this._sendKeyEvent(this._keyDownList[code], code, false);
         }
         this._keyDownList = {};
+        if (held.length > 0) this.onkeysreleased?.();
         this._altKeysymByCode.clear();
         this._suppressDeadComposition = false;
         this._suppressDeadCompositionArmedAt = 0;

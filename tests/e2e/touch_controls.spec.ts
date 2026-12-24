@@ -688,6 +688,33 @@ test('turned', async () => {
     res.finish();
 });
 
+test('held-soft-key', async () => {
+    const res = new Checks('touch-controls-held-soft-key');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        await touchPage(host, 'held-soft-key', async ({ page }) => {
+            await openSidebar(page);
+            const control = page.locator('[data-soft-keys] button', { hasText: 'CTRL' }).first();
+            const look = (): Promise<string | null> => control.getAttribute('class');
+            const idle = await look();
+            await control.click();
+            await sleep(300);
+            const held = await look();
+            const holds = async (): Promise<unknown> => js(page, "Object.values(window.webrtcInput._keyDownList).length");
+            res.check('the soft Control is held and shows it', held !== idle && (await holds()) === 1, await holds());
+            await js(page, "window.dispatchEvent(new Event('blur'))");
+            await sleep(300);
+            res.check('the page losing the focus releases it, and it shows released', (await look()) === idle && (await holds()) === 0, await holds());
+            await control.click();
+            await sleep(300);
+            res.check('one tap holds it again', (await look()) === held && (await holds()) === 1, await holds());
+        });
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});
+
 for (const which of ['x11', 'wl']) {
     test(which, async () => {
         const res = new Checks(`touch-controls-${which}`);

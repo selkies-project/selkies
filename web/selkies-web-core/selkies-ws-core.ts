@@ -5798,6 +5798,9 @@ const initializeInput = (): void => {
   inputInstance.ongamepadhotkey = (): void => {
     window.postMessage({ type: 'toggleTouchGamepad' }, window.location.origin);
   };
+  inputInstance.onkeysreleased = (): void => {
+    window.postMessage({ type: 'keysReleased' }, window.location.origin);
+  };
   inputInstance.gamingMode = gamingModeActive;
   inputInstance.ongamingmode = (active: boolean): void => {
     gamingModeActive = active;

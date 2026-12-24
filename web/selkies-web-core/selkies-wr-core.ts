@@ -3763,6 +3763,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			input.ongamepadhotkey = (): void => {
 				window.postMessage({ type: 'toggleTouchGamepad' }, window.location.origin);
 			}
+			input.onkeysreleased = (): void => {
+				window.postMessage({ type: 'keysReleased' }, window.location.origin);
+			}
 			input.gamingMode = gamingModeActive;
 			input.ongamingmode = (active: boolean): void => {
 				gamingModeActive = active;

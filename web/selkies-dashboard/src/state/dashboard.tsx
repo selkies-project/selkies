@@ -17,7 +17,8 @@
  * buttons for what they hold), `viewerGrants` (the gamepad slot and the input
  * a viewer holds, `lib/viewer-grants.ts`), `serverSettings` (the payload
  * every visibility flag derives from), `trackpadModeUpdate`,
- * `gamingModeUpdate`, and the core-owned hotkey message `toggleTouchGamepad`;
+ * `gamingModeUpdate`, `keysReleased` (the core let go of every held key, the
+ * soft keys' modifiers among them), and the core-owned hotkey message `toggleTouchGamepad`;
  * `toggleDashboard` (Ctrl+Shift+M) is each layout's own, since what folds
  * differs. The touch overlay is driven with `TOUCH_GAMEPAD_SETUP` and
  * `TOUCH_GAMEPAD_VISIBILITY`; the soft keys dispatch synthetic
@@ -358,6 +359,13 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
               setGridView(true);
             }
           }
+          break;
+        case "keysReleased":
+          setHeldKeys((held) => {
+            if (!Object.values(held).some(Boolean)) return held;
+            post({ type: "setSynth", value: false });
+            return { Control: false, Alt: false, Meta: false };
+          });
           break;
       }
     });
