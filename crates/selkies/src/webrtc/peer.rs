@@ -186,6 +186,7 @@ enum Command {
     EncoderBps(u64),
     SteeredBps(Option<u64>),
     RaiseSteeredBps(u64),
+    PathWidened,
     FrameFloor(usize),
     RepairBudget(Option<f64>, Option<f64>),
     Padding(f64, f64),
@@ -747,6 +748,12 @@ impl Peer {
         let _ = self.commands.send(Command::RaiseSteeredBps(bps));
     }
 
+    /// Take the pacer's brake back (`Pacer::path_widened`): the steer took what the trains sent
+    /// here read (`ask_path`) for a path that widened.
+    pub fn path_widened(&self) {
+        let _ = self.commands.send(Command::PathWidened);
+    }
+
     /// The largest cleanup frame the pacer takes whole.
     pub fn set_frame_floor(&self, bytes: usize) {
         let _ = self.commands.send(Command::FrameFloor(bytes));
@@ -1059,6 +1066,12 @@ impl Media {
                     pacer.raise_steered_bps(bps, now);
                 }
                 self.paced.twcc_state().restart_window(now);
+            }
+            Command::PathWidened => {
+                let now = clock::monotonic();
+                if let Some(pacer) = self.paced.pacer() {
+                    pacer.path_widened(now);
+                }
             }
             Command::FrameFloor(bytes) => {
                 if let Some(pacer) = self.paced.pacer() {

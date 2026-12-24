@@ -76,7 +76,8 @@
 //!   estimate measured on a feedback window the wire cut in several places, at most one
 //!   brake per `BRAKE_HOLD_S`; recovery is +25%/s toward `PACE_FACTOR` x the steered target
 //!   (the target itself under a hold), or the configured target without one, and only a brake
-//!   resets its clock.
+//!   resets its clock. A raised setting (`raise_steered_bps`) and a path that trains of padding
+//!   read as widened (`path_widened`) take the brake back whole.
 
 use std::collections::VecDeque;
 
@@ -470,11 +471,24 @@ impl Pacer {
     /// old target would hold the new one's frames in the queue until they overflow it, and says
     /// nothing of a path that was asked for less.
     pub fn raise_steered_bps(&mut self, bps: u64, now: f64) {
+        self.forget_brake(now);
+        self.steered_bps = Some(bps.max(MIN_PACE_BPS));
+        self.refresh_windows(now);
+    }
+
+    /// Trains of padding read the path as wider than a cut had left it: a brake from before says
+    /// nothing of it now. Kept, it would recover by a quarter a second behind a target that
+    /// doubles in one, whose frames would overflow the queue again and again.
+    pub fn path_widened(&mut self, now: f64) {
+        self.forget_brake(now);
+        self.refresh_windows(now);
+    }
+
+    /// Give the active target its whole pace again, until the next brake.
+    fn forget_brake(&mut self, now: f64) {
         self.ever_overflowed = false;
         self.brake_hold_until = self.brake_hold_until.min(now);
         self.last_pace_update_at = now;
-        self.steered_bps = Some(bps.max(MIN_PACE_BPS));
-        self.refresh_windows(now);
     }
 
     /// While a backlog stands on the path (`PATH_HOLD_BACKLOG_S`), or a shallower queue whose wire
@@ -1880,6 +1894,44 @@ mod tests {
         assert_eq!(p.pace_bps(), braked, "a steered target keeps the brake");
         p.raise_steered_bps(4_000_000, 10.1);
         assert_eq!(p.pace_bps(), 10_000_000);
+    }
+
+    /// Frames sent at a target that climbs as on a path trains of padding read as widened, a
+    /// factor of four and then two a second, to a pacer braked while the path was narrow: with the
+    /// brake kept, they wait behind a pace that recovers by a quarter a second and overflow the
+    /// queue, a key frame each time.
+    #[test]
+    fn a_widened_path_takes_back_the_brake_its_target_would_outrun() {
+        let climb = |widened: bool| {
+            let mut now = 10.0;
+            let mut p = Pacer::new(8_000_000, 0.0);
+            p.set_steered_bps(Some(600_000), 0.0);
+            p.force_braked(800_000, now);
+            if widened {
+                p.path_widened(now);
+                assert_eq!(p.pace_bps(), 1_500_000, "the target's own pace");
+            }
+            let mut out = Vec::new();
+            for target in [2_400_000, 4_800_000, 8_000_000] {
+                p.set_steered_bps(Some(target), now);
+                for _ in 0..60 {
+                    for _ in 0..target / 60 / 8 / 1200 {
+                        p.send(packet(), Class::Video, None, now);
+                    }
+                    if p.gop_dead {
+                        p.note_keyframe(20_000, false, now);
+                    }
+                    for _ in 0..16 {
+                        now += 1.0 / 960.0;
+                        p.drain(now, &mut out);
+                    }
+                }
+            }
+            p.stats().gop_resets
+        };
+        assert_eq!(climb(true), 0);
+        let kept = climb(false);
+        assert!(kept > 1, "{kept} resets behind the brake");
     }
 
     #[test]
