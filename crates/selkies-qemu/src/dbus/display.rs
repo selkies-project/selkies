@@ -40,6 +40,7 @@ pub struct ConsoleState {
     absolute: [AtomicBool; 2],
     keyboard: [AtomicBool; 2],
     multitouch: [AtomicBool; 2],
+    caps_lock: [AtomicBool; 2],
 }
 
 impl Default for ConsoleState {
@@ -51,6 +52,7 @@ impl Default for ConsoleState {
             absolute: [AtomicBool::new(true), AtomicBool::new(true)],
             keyboard: [AtomicBool::new(true), AtomicBool::new(false)],
             multitouch: [AtomicBool::new(false), AtomicBool::new(false)],
+            caps_lock: [AtomicBool::new(false), AtomicBool::new(false)],
         }
     }
 }
@@ -120,6 +122,18 @@ impl ConsoleState {
         if let Some(slot) = slot(console) {
             self.multitouch[slot].store(available, Ordering::Release);
         }
+    }
+
+    /// Records whether the guest's Caps Lock light is on, from `Keyboard.Modifiers`.
+    pub fn set_caps_lock(&self, console: u32, on: bool) {
+        if let Some(slot) = slot(console) {
+            self.caps_lock[slot].store(on, Ordering::Release);
+        }
+    }
+
+    /// Whether the guest last reported Caps Lock on, with no Caps Lock key sent since.
+    pub fn caps_lock(&self, console: u32) -> bool {
+        slot(console).is_some_and(|slot| self.caps_lock[slot].load(Ordering::Acquire))
     }
 
     /// Whether multi-touch events can be delivered to this console.

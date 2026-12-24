@@ -232,9 +232,11 @@ impl Console {
 struct Keyboard {
     state: Arc<MockState>,
     console: u32,
+    leds: u32,
 }
 
-#[zbus::interface(name = "org.qemu.Display1.Keyboard")]
+// In order, as QEMU takes them.
+#[zbus::interface(name = "org.qemu.Display1.Keyboard", spawn = false)]
 impl Keyboard {
     fn press(&self, keycode: u32) {
         let _ = self.state.observed_tx.send(Observed::Key {
@@ -254,7 +256,7 @@ impl Keyboard {
 
     #[zbus(property, name = "Modifiers")]
     fn modifiers(&self) -> u32 {
-        0
+        self.leds
     }
 }
 
@@ -400,6 +402,8 @@ struct PeerOptions {
     consoles: Vec<(u32, &'static str, bool)>,
     with_audio: bool,
     with_clipboard: bool,
+    /// What `Keyboard.Modifiers` says.
+    leds: u32,
 }
 
 struct MockPeer {
@@ -420,6 +424,7 @@ impl MockPeer {
             consoles: specs,
             with_audio: true,
             with_clipboard: true,
+            leds: 0,
         })
     }
 
@@ -472,6 +477,7 @@ impl MockPeer {
                         Keyboard {
                             state: Arc::clone(&server_state),
                             console,
+                            leds: options.leds,
                         },
                     )
                     .serve_at(
@@ -1228,6 +1234,89 @@ async fn keyboard_focus_routes_to_secondary_and_shutdown_releases_owner() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caps_lock_left_on_in_the_guest_is_taken_back() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let peer = MockPeer::start_with(PeerOptions {
+            consoles: vec![(0, "Graphic", true)],
+            with_audio: false,
+            with_clipboard: false,
+            leds: 1 << 2,
+        });
+        let (display_sender, _display_receiver) = display_channel();
+        let (_stop, stopped) = watch::channel(false);
+        let client = QemuClient::connect(
+            &config(&peer, 1, AudioMode::Off, false),
+            display_sender,
+            AudioOut::new(),
+            Microphone::new(MICROPHONE_CAPACITY),
+            None,
+            stopped.clone(),
+        )
+        .await
+        .unwrap();
+        let state = client.console_state();
+        let (input, receiver) = mpsc::channel(32);
+        tokio::spawn(async move { client.run_input(receiver, None, stopped).await });
+        let tap = async |code| {
+            for pressed in [true, false] {
+                let key = InputEvent::Key {
+                    console: 0,
+                    evdev_code: code,
+                    pressed,
+                };
+                input.send(key).await.unwrap();
+            }
+        };
+        let light = async |leds: u32| {
+            let control = peer.state.control.get().unwrap();
+            let keyboard = control
+                .object_server()
+                .interface::<_, Keyboard>(console_path(0))
+                .await
+                .unwrap();
+            keyboard.get_mut().await.leds = leds;
+            let emitter = keyboard.signal_emitter();
+            keyboard
+                .get()
+                .await
+                .modifiers_changed(emitter)
+                .await
+                .unwrap();
+            while state.caps_lock(0) != (leds & 4 != 0) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let expect = async |keys: &[u32]| {
+            for &key in keys {
+                for pressed in [true, false] {
+                    let seen = peer.next_input().await;
+                    let wanted = Observed::Key {
+                        console: 0,
+                        key,
+                        pressed,
+                    };
+                    assert_eq!(seen, wanted);
+                }
+            }
+        };
+        // On since before the session: one Caps Lock ahead of the first letter, none after it,
+        // whether or not the guest has reported yet.
+        tap(30).await;
+        tap(31).await;
+        expect(&[58, 30, 31]).await;
+        light(0).await;
+        // A Caps Lock that was passed on stays.
+        tap(58).await;
+        expect(&[58]).await;
+        light(1 << 2).await;
+        tap(30).await;
+        expect(&[30]).await;
+    })
+    .await
+    .expect("caps lock test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn text_consoles_and_missing_audio_are_skipped_gracefully() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let peer = MockPeer::start_with(PeerOptions {
@@ -1238,6 +1327,7 @@ async fn text_consoles_and_missing_audio_are_skipped_gracefully() {
             ],
             with_audio: false,
             with_clipboard: false,
+            leds: 0,
         });
         let (display_sender, _display_receiver) = display_channel();
         let (_stop_tx, stop_rx) = watch::channel(false);
