@@ -18,7 +18,8 @@
 // those fails, so the coverage cannot shrink unnoticed. Each view is read with
 // every scrolling container swept to its end, at rest, with every control
 // hovered (a pointer's client) and with every control focused, the states
-// forced through the DevTools protocol. Text reads 4.5:1 against the surface
+// forced through the DevTools protocol, once what fades or slides has settled
+// and no dialog is loading; the apps are a fixed catalog's. Text reads 4.5:1 against the surface
 // composited under it (3:1 when large); an icon, a switch's edge and its
 // knob, a field's edge (a text input, select or text area), a slider's empty
 // track and its filled part, and a focus indicator (what focus adds: an
@@ -61,6 +62,19 @@ const PHONE: BrowserContextOptions = { viewport: { width: 390, height: 844 }, de
 // Each layout's rhythm (--field-gap, --stack-gap), as rendered between rows, and how far a gap may stray from it.
 const RHYTHM: Record<string, [number, number]> = { default: [6, 14], wish: [6, 16], edge: [6, 16] };
 const SLACK = 2;
+// The apps dialog's catalog, its icons left to fail: the tiles show the app's initial.
+const CATALOG = `include:
+  - name: lookone
+    full_name: Look One
+    description: An application of the stand-in catalog
+    icon: lookone.png
+    category: WebBrowser
+  - name: looktwo
+    full_name: Look Two
+    description: Another one, with a description long enough to take a second line in its tile
+    icon: looktwo.png
+    category: Office
+`;
 // Sections whose rows are a list or a figure with its own rhythm.
 const FREE_SECTIONS = ['stats-content', 'sharing-content'];
 
@@ -147,6 +161,13 @@ async function sliders(page: Page, view: string): Promise<Row[]> {
     return out;
 }
 
+/** Waits until no dialog shows its loader and nothing on the page is part way through a fade, a slide or a transition. */
+async function settled(page: Page): Promise<void> {
+    await page.waitForFunction(() => document.querySelector('[role="dialog"] [role="status"]') === null
+        && document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getComputedTiming().endTime === Infinity),
+    undefined, { timeout: 15_000 });
+}
+
 /**
  * Every control (INTERACTIVE) held in the CSS `states` through the DevTools
  * protocol while `body` runs, as a pointer over it or the keyboard on it would
@@ -162,6 +183,7 @@ async function forced(page: Page, states: string[], body: () => Promise<void>): 
         ids = (await cdp.send('DOM.querySelectorAll', { nodeId: root, selector: INTERACTIVE })).nodeIds;
         for (const nodeId of ids) await cdp.send('CSS.forcePseudoState', { nodeId, forcedPseudoClasses: states });
         await sleep(400);
+        await settled(page);
         await body();
     } finally {
         for (const nodeId of ids) await cdp.send('CSS.forcePseudoState', { nodeId, forcedPseudoClasses: [] }).catch(() => undefined);
@@ -206,6 +228,7 @@ interface Walk {
 /** One view at rest, hovered (where a pointer hovers) and focused, scrolled through each time. */
 async function audit(page: Page, view: string, w: Walk): Promise<void> {
     await sleep(500);
+    await settled(page);
     w.views.push(view);
     await sweep(page, view, 'rest', w.found);
     if (!w.touch) await forced(page, ['hover'], () => sweep(page, view, 'hovered', w.found));
@@ -423,6 +446,8 @@ async function pageFor(browser: Browser, url: string, theme: string, client: Bro
     const ctx = await browser.newContext(client);
     await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = 'websockets'; try { localStorage.setItem('theme', '${theme}'); } catch (e) {}` });
     const page = await ctx.newPage();
+    await page.route('**/proot-apps/**', (route) => (route.request().url().endsWith('/metadata.yml')
+        ? route.fulfill({ status: 200, contentType: 'text/yaml', body: CATALOG }) : route.abort()));
     await page.goto(`${url}/`, { waitUntil: 'load' });
     await waitChunk(page, 30);
     const size = client.viewport;
