@@ -15,7 +15,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { Browser, BrowserContext, Locator, Page } from '@playwright/test';
+import type { Browser, BrowserContext, Locator, Page, Route } from '@playwright/test';
 import { chromium, test } from '@playwright/test';
 
 import { BROWSER_ARGS, launchBrowser, launchChromium, type Engine } from '../lib/browsers.ts';
@@ -2741,12 +2741,14 @@ async function audioDevicesBlock(host: Host): Promise<Checks> {
     return res;
 }
 
-/** Fills the page's `localStorage` until it takes nothing more, before any script of the page runs. */
-const FULL_STORAGE_JS = `if (!localStorage.getItem('fill0')) {
+/** Fills a store of the page until it takes nothing more, before any script of the page runs. */
+const fullStorageJs = (store: 'localStorage' | 'sessionStorage'): string => `if (!${store}.getItem('fill0')) {
     for (let size = 1 << 20, n = 0; size >= 1; ) {
-        try { localStorage.setItem('fill' + n, 'x'.repeat(size)); n++; } catch { size >>= 1; }
+        try { ${store}.setItem('fill' + n, 'x'.repeat(size)); n++; } catch { size >>= 1; }
     }
 }`;
+/** Firefox's preferences with cookies blocked, where both stores throw as they are read. */
+const NO_STORAGE_PREFS = { 'network.cookie.cookieBehavior': 2 };
 
 /**
  * A browser without storage to give keeps the dashboard, and a switch in it
@@ -2758,11 +2760,11 @@ async function noStorageBlock(host: Host, layout: string, refused = false): Prom
     const res = new Checks(name);
     const url = await dashboardServer(host, name, layout, 'websockets', { SELKIES_RATE_CONTROL_MODE: 'crf' });
     try {
-        const browser = refused ? await launchBrowser('firefox', { 'network.cookie.cookieBehavior': 2 }) : await launchChromium();
+        const browser = refused ? await launchBrowser('firefox', NO_STORAGE_PREFS) : await launchChromium();
         try {
             const ctx = await modeContext(browser, 'websockets');
             await ctx.addInitScript({ content: WIRE_TAP_JS });
-            if (!refused) await ctx.addInitScript({ content: FULL_STORAGE_JS });
+            if (!refused) await ctx.addInitScript({ content: fullStorageJs('localStorage') });
             const page = await ctx.newPage();
             await page.goto(url, { waitUntil: 'load' });
             await sleep(5000);
@@ -2780,6 +2782,50 @@ async function noStorageBlock(host: Host, layout: string, refused = false): Prom
             await browser.close();
         }
     } finally {
+        await host.stop();
+    }
+    return res;
+}
+
+/**
+ * A browser without storage to give (`refused`, or full) and the reloads a
+ * page asks for itself: one whose requests stay 401 stops after two, and one
+ * that starts the transport the server does not serve turns to the other.
+ */
+async function reloadWithoutStorageBlock(host: Host, refused: boolean): Promise<Checks> {
+    const name = `${refused ? 'refused' : 'full'}-storage-reload`;
+    const res = new Checks(name);
+    const url = await dashboardServer(host, name, 'default', 'webrtc');
+    const browser = refused ? await launchBrowser('firefox', NO_STORAGE_PREFS) : await launchChromium();
+    /** Opens a page whose question for the server's transport is answered as `status` says, and lists the transport each of its loads starts. */
+    const open = async (ctx: BrowserContext, status: (route: Route) => Promise<void>): Promise<{ modes: string[]; close: () => Promise<void> }> => {
+        if (!refused) for (const store of ['localStorage', 'sessionStorage'] as const) await ctx.addInitScript({ content: fullStorageJs(store) });
+        await ctx.route('**/api/status', status);
+        const page = await ctx.newPage();
+        const modes: string[] = [];
+        page.on('console', (m) => {
+            const mode = /Streaming mode determined to be: (\w+)/.exec(m.text());
+            if (mode) modes.push(mode[1]);
+        });
+        await page.goto(url, { waitUntil: 'commit' });
+        return { modes, close: () => ctx.close() };
+    };
+    try {
+        const asking = await modeContext(browser, 'webrtc');
+        await asking.addInitScript({ content: "addEventListener('load', () => setTimeout(() => fetch('api/status'), 1000))" });
+        const walled = await open(asking, (route) => route.fulfill({ status: 401 }));
+        await sleep(15_000);
+        const loads = walled.modes.length;
+        await sleep(3000);
+        res.check('a page whose requests stay 401 reloads twice and stops', loads === 3 && walled.modes.length === 3, walled.modes);
+        await walled.close();
+        const other = await open(await browser.newContext(), (route) => route.abort());
+        for (const until = Date.now() + 20_000; Date.now() < until && other.modes.at(-1) !== 'webrtc';) await sleep(250);
+        await sleep(5000);
+        res.check('a page that starts the other transport turns to the one served', other.modes.join() === 'websockets,webrtc', other.modes);
+        await other.close();
+    } finally {
+        await browser.close();
         await host.stop();
     }
     return res;
@@ -3072,6 +3118,7 @@ const RUNS: Record<string, Run> = {
     'refused-storage': async (h) => [await noStorageBlock(h, 'default', true)],
     'copy-plain-http': async (h) => [await plainHttpCopyBlock(h)],
     'typed-clipboard': async (h) => [await typedClipboardBlock(h, 'wish'), await typedClipboardBlock(h, 'edge')],
+    'storage-reload': async (h) => [await reloadWithoutStorageBlock(h, true), await reloadWithoutStorageBlock(h, false)],
     'failed-folder': async (h) => [await failedFolderBlock(h)],
     'folder-loading': async (h) => [await folderLoadingBlock(h)],
     'handle-keys': async (h) => [await handleKeysBlock(h)],

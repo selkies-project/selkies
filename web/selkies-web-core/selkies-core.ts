@@ -31,6 +31,7 @@
 
 import { storeItem } from "./lib/page-storage.ts";
 import { getStorageAppName } from "./lib/util.ts";
+import { storedStreamMode, storeStreamMode } from "./lib/mode-switch.ts";
 import { titleFromManifest } from "./lib/page-title.ts";
 import { fields, stringOr } from "./lib/narrow.ts";
 import webrtc from "./selkies-wr-core.ts";
@@ -63,7 +64,6 @@ const STREAM_MODE_WEBTRANSPORT = "webtransport";
 /** Origin plus pathname, the string the legacy key prefix was derived from. */
 const urlForKey: string = window.location.origin + window.location.pathname;
 const storageAppName: string = getStorageAppName();
-const getPrefixedKey = (key: string): string => {return `${storageAppName}_${key}`}
 
 /**
  * Migrates settings from the legacy key prefix and prunes token-scoped keys.
@@ -138,7 +138,7 @@ const transportNamed = (value: unknown): string | undefined =>
  */
 function determineStreamingMode(): string {
     const runtimeMode = (typeof window !== 'undefined' && window.__SELKIES_STREAMING_MODE__) ? window.__SELKIES_STREAMING_MODE__ : undefined;
-    const wanted = runtimeMode || localStorage.getItem(getPrefixedKey('stream_mode'));
+    const wanted = runtimeMode || storedStreamMode();
     const finalMode = transportNamed(wanted) ?? STREAM_MODE_WEBSOCKETS;
     console.log(`Streaming mode determined to be: ${finalMode}`);
     return finalMode;
@@ -159,7 +159,7 @@ function handleMessage(event: MessageEvent<{ type?: string; mode?: string }>): v
     const mode = message.type === "mode" ? transportNamed(message.mode) : undefined;
     if (mode) {
         console.log(`Switching streaming mode to: ${mode}`);
-        storeItem(getPrefixedKey('stream_mode'), mode);
+        storeStreamMode(mode);
         if ((mode === STREAM_MODE_WEBRTC) === (window.__SELKIES_STREAMING_MODE__ === STREAM_MODE_WEBRTC)) return;
 
         setTimeout(() => {
@@ -174,7 +174,7 @@ function handleMessage(event: MessageEvent<{ type?: string; mode?: string }>): v
  * @throws On any other mode.
  */
 function switchStreamingMode(newMode: string): void {
-    storeItem(getPrefixedKey('stream_mode'), newMode);
+    storeStreamMode(newMode);
     window.__SELKIES_STREAMING_MODE__ = newMode;
     switch (newMode) {
         case STREAM_MODE_WEBRTC:

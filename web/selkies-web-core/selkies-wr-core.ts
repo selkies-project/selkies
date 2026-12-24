@@ -121,6 +121,7 @@ import { FRAMERATE_DISPLAY, requestedFramerate, watchDisplayRefresh } from './li
 import { operatorScalingDpi, screenScopedKey, watchScreen } from './lib/screen-scaling.ts';
 import type { ScreenWatch } from './lib/screen-scaling.ts';
 import { storeItem } from './lib/page-storage.ts';
+import { flipStreamMode, streamModeSettled } from './lib/mode-switch.ts';
 import { DISPLAY_SETTINGS, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks, storedChoice, withoutHeldDerived } from './lib/held-settings.ts';
 import type { ClipboardChannelMessage, CursorData, DisplayConfig, DisplaySettingsPayload, PrintDocument, SettingsPayload } from './lib/webrtc.ts';
 import type { ClipboardDigest, ClipboardSkip } from './lib/clipboard-sync.ts';
@@ -3458,11 +3459,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					signaling.retry();
 					return;
 				}
-				let flipGuard = null;
-				try { flipGuard = sessionStorage.getItem('selkies_mode_flip'); } catch (e) { /* ignore */ }
-				if (!flipGuard && res.status === 409) {
-					try { sessionStorage.setItem('selkies_mode_flip', '1'); } catch (e) { /* ignore */ }
-					setStringParam('stream_mode', 'websockets');
+				if (res.status === 409 && flipStreamMode('websockets')) {
 					console.warn('[signaling] Server is serving WebSockets (endpoint 409); switching stored mode.');
 				}
 				location.reload();
@@ -3662,7 +3659,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 						transportAdvised = false;
 						window.postMessage({ type: 'transportAdvice', offer: null }, window.location.origin);
 					}
-					try { sessionStorage.removeItem('selkies_mode_flip'); } catch (e) { /* ignore */ }
+					streamModeSettled();
 					void entryPageTag(sessionAuthHeaders()).then((tag: string | null): void => {
 						if (tag === null) return;
 						if (entryPageBaseline === null) entryPageBaseline = tag;

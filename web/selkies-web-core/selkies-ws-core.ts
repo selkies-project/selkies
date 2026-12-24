@@ -164,6 +164,7 @@ import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
 import { storeItem } from './lib/page-storage.ts';
+import { flipStreamMode, storeStreamMode, streamModeSettled } from './lib/mode-switch.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, isHeldSetting, releaseHeldSettings, restoreHeldPicks, storedChoice, withoutHeldDerived } from './lib/held-settings.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream, selectedDisplayId, rememberSelectedDisplay, isDisplayId, webTransportBar } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
@@ -8956,7 +8957,7 @@ class WorkerWebSocket {
     webTransportFailed = 0;
     webTransportOutcome = null;
     window.__SELKIES_STREAMING_MODE__ = mode;
-    storeItem(`${storageAppName}_stream_mode`, mode);
+    storeStreamMode(mode);
     const moves = wanted ? webTransportBar() === null && websocket instanceof WorkerWebSocket : webTransportOn;
     if (!moves) { tellTransport(); return; }
     console.log(`[websockets] The server streams over ${wanted ? 'WebTransport' : 'the WebSocket'} now; going over to it.`);
@@ -9162,7 +9163,7 @@ class WorkerWebSocket {
     // The first answer is the baseline; a later one that differs is a new build.
     void entryPageChanged().then((changed: boolean): void => { if (changed) location.reload(); });
     wsEverOpened = true;
-    try { sessionStorage.removeItem('selkies_mode_flip'); } catch (e) { /* ignore */ }
+    streamModeSettled();
     if (typeof DecompressionStream !== 'undefined') {
       try { websocket!.send('_gz,1'); } catch (e) { /* handshake is best-effort */ }
     }
@@ -10857,18 +10858,12 @@ async function entryPageChanged(): Promise<boolean> {
 /**
  * Reloads the page, the reconnect ladder's last rung. A 409 on the transport
  * endpoint means the server is serving WebRTC, and the stored stream mode is
- * switched first. The switch is tried once per connect cycle, and only if
- * this session never connected, so a client whose stored mode disagrees with
- * the server converges instead of loop-reloading.
+ * switched first (`flipStreamMode`), only if this session never connected.
  * @param res The endpoint's answer (`serverAnswers`).
  * @returns
  */
 function reloadPossiblyFlippingMode(res: Response): void {
-  let flipGuard = null;
-  try { flipGuard = sessionStorage.getItem('selkies_mode_flip'); } catch (e) { /* ignore */ }
-  if (!wsEverOpened && !flipGuard && res.status === 409) {
-    try { sessionStorage.setItem('selkies_mode_flip', '1'); } catch (e) { /* ignore */ }
-    storeItem(`${storageAppName}_stream_mode`, 'webrtc');
+  if (!wsEverOpened && res.status === 409 && flipStreamMode('webrtc')) {
     console.warn('[websockets] Server is serving WebRTC (endpoint 409); switching stored mode.');
   }
   location.reload();

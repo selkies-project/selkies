@@ -37,7 +37,10 @@ for (let i = 0; i < 45; i++) {
   samples.push({ fps: 60 - (i % 5), mbps: 4.5, rtt_ms: 12 });
 }
 
+const store = { length: 0, getItem: () => null, setItem: () => undefined, removeItem: () => undefined };
 const mockWindow: StandIn<Window> = {
+  localStorage: store,
+  sessionStorage: store,
   location: standIn<Location>({ pathname: '/selkies/', hash: '' }),
   devicePixelRatio: 2,
   innerWidth: 1920,
@@ -61,11 +64,7 @@ const mockWindow: StandIn<Window> = {
 
 Object.assign(globalThis, {
   window: mockWindow,
-  sessionStorage: {
-    getItem: () => null,
-    setItem: () => undefined,
-    removeItem: () => undefined,
-  },
+  sessionStorage: store,
 });
 
 const diag = await import('../../web/selkies-web-core/lib/diagnostics.ts');
