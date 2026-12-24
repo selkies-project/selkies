@@ -12,6 +12,7 @@
 // the browser stored.
 // picture: a picture opened full size says what it shows and closes by Escape,
 // and the focus is back on the small one.
+// draft: a prompt typed and not sent is there again when its tab is.
 import type { Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -93,4 +94,17 @@ test('picture', () => pelorusPage('picture', {}, async (page, res) => {
     await page.mouse.click(640, 400);
     await sleep(500);
     res.check('and a press anywhere closes it as before', await page.getByRole('dialog').count() === 0);
+}));
+
+test('draft', () => pelorusPage('draft', {}, async (page, res, sent) => {
+    const box = page.getByRole('textbox');
+    await box.fill('half a thought');
+    await page.getByRole('button', { name: 'New chat' }).click();
+    res.check('a new conversation starts with an empty prompt', await box.inputValue() === '', await box.inputValue());
+    await page.getByRole('button', { name: 'Chat 1' }).click();
+    res.check('the draft is there again on its own tab', await box.inputValue() === 'half a thought', await box.inputValue());
+    await box.fill('whole');
+    await page.keyboard.press('Enter');
+    await sleep(500);
+    res.check('and gone once it is sent', sent.length === 1 && await box.inputValue() === '', [sent.length, await box.inputValue()]);
 }));

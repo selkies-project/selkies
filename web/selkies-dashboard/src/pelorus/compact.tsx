@@ -36,6 +36,7 @@ import { conversationFor, describeCall, type Exchange } from "@/pelorus/conversa
 import { useFollowEnd } from "@/pelorus/follow";
 import { unseal, useHeld } from "@/pelorus/keys";
 import { Inline, Markdown } from "@/pelorus/markdown";
+import { useDraft } from "@/pelorus/prompt";
 
 interface PelorusCompactProps {
   /** The API's address, the prefixed `/api/pelorus`. */
@@ -106,7 +107,7 @@ function CompactExchange({ exchange }: { exchange: Exchange }) {
 export function PelorusCompact({ base, popoutHref }: PelorusCompactProps) {
   const conversation = conversationFor(base);
   const { exchanges, running } = React.useSyncExternalStore(conversation.subscribe, conversation.read);
-  const [prompt, setPrompt] = React.useState("");
+  const [prompt, setPrompt] = useDraft(conversation);
   const [config, setConfig] = React.useState<ModelConfig | undefined>();
   const held = useHeld(config?.sealed ?? "");
   const { scroller, content, stick } = useFollowEnd(exchanges);

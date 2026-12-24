@@ -62,6 +62,7 @@ import logoUrl from "@/pelorus/logo.svg";
 import { unseal, useHeld } from "@/pelorus/keys";
 import { listingKey, useModelNames } from "@/pelorus/names";
 import { Choice, ModelPicker } from "@/pelorus/pickers";
+import { useDraft } from "@/pelorus/prompt";
 import { ModelSettings } from "@/pelorus/settings";
 
 /** What this browser keeps of the person's own choices. */
@@ -259,7 +260,7 @@ function TabLabel({ base, id, number, active, closable, onSelect, onClose }: { b
 function Pane({ base, id, list, config, model, effort, client, onOpen }: { base: string; id: number; list: ModelList; config: string; model: string; effort: string; client: ClientSettings; onOpen: (shot: Enlarged) => void }) {
   const conversation = conversationFor(base, String(id));
   const { exchanges, running } = React.useSyncExternalStore(conversation.subscribe, conversation.read);
-  const [prompt, setPrompt] = React.useState("");
+  const [prompt, setPrompt] = useDraft(conversation);
   const { scroller, content, stick } = useFollowEnd(exchanges);
 
   const selected = list.models.find((m) => m.id === config);
