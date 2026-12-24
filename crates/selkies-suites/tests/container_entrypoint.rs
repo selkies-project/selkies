@@ -294,3 +294,48 @@ fn the_turn_server_hands_out_a_reachable_address() {
     );
     checks.finish("");
 }
+
+#[test]
+fn a_service_reads_back_every_value_the_container_was_given() {
+    let mut checks = Checks::new("container-env");
+    let work = scratch("container-env");
+    let env_file = work.join("container-env");
+    let text = entrypoint();
+    let (_, rest) = text
+        .split_once("# Persist the environment")
+        .expect("the part that writes the environment");
+    let (writes, _) = rest
+        .split_once("# Derive the service set")
+        .expect("its end");
+    let file = work.join("write.sh");
+    script(
+        &file,
+        &format!(
+            "set -e\nENV_FILE='{0}'\n#{writes}\nenv -i PATH=\"$PATH\" bash -c \
+             'set -e; . \"$1\"; printf \"%s\" \"$CERT\"' _ '{0}'\n",
+            env_file.display()
+        ),
+    );
+    for (what, name, value) in [
+        (
+            "a certificate",
+            "CERT",
+            "-----BEGIN-----\nMIIB+/=\n-----END-----",
+        ),
+        ("lines that name variables", "CERT", "{\nPATH=/nowhere\n}"),
+        ("a name no shell takes", "app.kubernetes.io", "x"),
+    ] {
+        let mut writer = Command::new("bash");
+        writer
+            .arg(&file)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env(name, value);
+        let ran = run_within(&mut writer, Duration::from_secs(30)).expect("bash ran");
+        let (out, err, ok) = (ran.stdout, ran.stderr, ran.status.success());
+        let whole = if name == "CERT" { value } else { "" };
+        checks.check(what, ok && out == whole, format!("{out:?} {err}"));
+    }
+    let _ = std::fs::remove_dir_all(&work);
+    checks.finish("");
+}
