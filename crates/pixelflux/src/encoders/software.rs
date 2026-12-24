@@ -72,23 +72,48 @@ thread_local! {
 #[cfg(feature = "gpl")]
 static X264_OPEN_CLOSE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The UMH motion search range of every x264 session, in pixels: wide enough to find a fast
-/// scroll, where 16 spends half again the bytes on one of 96 rows a frame.
+/// The default UMH motion search range of an x264 session, in pixels: 32 at 60 fps and below
+/// (cutting encode time 13–23% vs 64 across scrolling and video while keeping a 96-row/frame
+/// scroll within 0.3% bitrate and 0.08 dB Y-PSNR), and 24 at >=90 fps (where halving the frame
+/// period halves per-frame scroll displacement, cutting 120 fps encode time 15–29% with <=0.1%
+/// bitrate delta up to 48 rows/frame = 5,760 px/s).
+///
+/// Kept on `X264_ME_UMH` rather than `X264_ME_HEX`: with 4 sliced threads, `HEX/16` cannot chain
+/// motion predictors across >=32-row vertical scrolls, causing 8–23x CRF bitrate spikes and up to
+/// -9.8 dB CBR PSNR collapse.
 #[cfg(feature = "gpl")]
-const X264_ME_RANGE: i32 = 64;
+const X264_ME_RANGE: i32 = 32;
+
+/// The UMH motion search range at high frame rates (`>= X264_HIGH_FPS_THRESHOLD`).
+#[cfg(feature = "gpl")]
+const X264_ME_RANGE_HIGH_FPS: i32 = 24;
+
+/// Frame rate (fps) at or above which `default_x264_me_range` tightens from `X264_ME_RANGE` to
+/// `X264_ME_RANGE_HIGH_FPS`.
+#[cfg(feature = "gpl")]
+const X264_HIGH_FPS_THRESHOLD: f64 = 90.0;
+
+#[cfg(feature = "gpl")]
+fn default_x264_me_range(fps: f64) -> i32 {
+    if fps >= X264_HIGH_FPS_THRESHOLD {
+        X264_ME_RANGE_HIGH_FPS
+    } else {
+        X264_ME_RANGE
+    }
+}
 
 #[cfg(feature = "gpl")]
 thread_local! {
-    static ME_RANGE: std::cell::Cell<i32> = const { std::cell::Cell::new(X264_ME_RANGE) };
+    static ME_RANGE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Open the x264 sessions this thread opens from now on with a motion search range of `range`
-/// pixels in place of `X264_ME_RANGE`, for a benchmark timing the range against it; a session
-/// already open keeps its own.
+/// pixels in place of `default_x264_me_range`, for a benchmark timing the range against it; a
+/// session already open keeps its own.
 #[cfg(feature = "gpl")]
 #[doc(hidden)]
 pub fn set_x264_me_range(range: i32) {
-    ME_RANGE.set(range);
+    ME_RANGE.set(Some(range));
 }
 
 /// What libx264 adds to a quantizer above 8 bits: its quantizer bounds, a frame's forced
@@ -564,7 +589,9 @@ impl H264EncoderWrapper {
             }
             param.analyse.b_mb_info = 1;
             param.analyse.i_me_method = codec_sys::x264::X264_ME_UMH as i32;
-            param.analyse.i_me_range = ME_RANGE.get();
+            param.analyse.i_me_range = ME_RANGE
+                .get()
+                .unwrap_or_else(|| default_x264_me_range(frame_rate.fps()));
 
             param.i_threads = threads;
             param.b_repeat_headers = 1;
@@ -4176,7 +4203,8 @@ mod qp_bound_sweep {
     #[cfg(feature = "gpl")]
     #[test]
     fn x264_opens_with_the_motion_range_its_thread_set() {
-        use super::{X264_ME_RANGE, set_x264_me_range};
+        use super::{ME_RANGE, X264_ME_RANGE, set_x264_me_range};
+        ME_RANGE.set(None);
         let range = || {
             let enc = H264EncoderWrapper::new(64, 64, 25, false, 30.0, 1, false, 0, 0, 0, 0)
                 .expect("x264 init");
@@ -4192,6 +4220,34 @@ mod qp_bound_sweep {
         assert_eq!(std::thread::spawn(range).join().unwrap(), X264_ME_RANGE);
         set_x264_me_range(X264_ME_RANGE);
         assert_eq!(range(), X264_ME_RANGE);
+        ME_RANGE.set(None);
+    }
+
+    /// x264 keeps `X264_ME_UMH`, opens at `X264_ME_RANGE` (32) below 90 fps and
+    /// `X264_ME_RANGE_HIGH_FPS` (24) at >=90 fps, and still honors `set_x264_me_range`.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn x264_scales_umh_me_range_for_high_fps() {
+        use super::{ME_RANGE, X264_ME_RANGE, X264_ME_RANGE_HIGH_FPS, set_x264_me_range};
+        ME_RANGE.set(None);
+        let me_params = |fps: f64| {
+            let enc = H264EncoderWrapper::new(64, 64, 25, false, fps, 1, false, 0, 0, 0, 0)
+                .expect("x264 init");
+            unsafe {
+                let mut param: codec_sys::x264::x264_param_t = std::mem::zeroed();
+                codec_sys::x264::x264_encoder_parameters(enc.encoder, &mut param);
+                (param.analyse.i_me_method, param.analyse.i_me_range)
+            }
+        };
+        let umh = codec_sys::x264::X264_ME_UMH as i32;
+        assert_eq!(me_params(30.0), (umh, X264_ME_RANGE));
+        assert_eq!(me_params(60.0), (umh, X264_ME_RANGE));
+        assert_eq!(me_params(90.0), (umh, X264_ME_RANGE_HIGH_FPS));
+        assert_eq!(me_params(120.0), (umh, X264_ME_RANGE_HIGH_FPS));
+
+        set_x264_me_range(64);
+        assert_eq!(me_params(120.0), (umh, 64));
+        ME_RANGE.set(None);
     }
 
     /// x264 is opened at the capture's rate as the fraction it names, its SPS declares that
