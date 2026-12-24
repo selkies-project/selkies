@@ -5,57 +5,264 @@
  */
 
 //! The keymap a host's EIS keyboard types text with.
+//!
+//! A compositor driven over EIS types a key by the keymap it holds itself, so a character none
+//! of its layouts has (é on a US layout, an emoji, an input method's commit) has no key to send.
+//! Mutter (50 on) takes a keymap from the session that drives it (`SetKeymap`); this builds the
+//! one it is handed: the compositor's own keymap, every layout and name kept, with such
+//! characters bound to its spare keys. A spare key is one an X client can receive (at most
+//! 255) that the compositor's keymap names but gives no symbol in any layout, so a key that
+//! arrives after the binds are gone types nothing rather than F13 or a kana key; every layout
+//! of xkeyboard-config 2.46 leaves at least 15 (measured, `us` 17). A bound key has one level,
+//! which Caps Lock cannot change, and one layout, which every layout wraps to. Its symbol is
+//! the code point's keysym written as a number, as xkbcommon writes it back.
+//!
+//! The binds stand until they are reset, and a text with more new characters than there are
+//! spare keys takes the keys of the oldest binds, one keymap change at a time. The name of the
+//! symbols section carries [`MARKER`], so a later session can tell binds left by one that died
+//! from a keymap the user chose. xkbcommon writes a section name back with every character but
+//! letters, digits, `_` and parentheses replaced (Mutter hands `pc+us+inet(evdev)` on as
+//! `pc_us_inet(evdev)`), so the marker is made of those alone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
+
+use smithay::input::keyboard::xkb;
+
+use crate::wayland::keymap::compile_keymap;
 
 /// What the symbols section of a keymap carrying binds of ours is named with.
-pub(crate) const MARKER: &str = "+selkies-text";
+pub(crate) const MARKER: &str = "_selkies_text";
+
+const SHIFT_L: u32 = 0xffe1;
+const ISO_LEVEL3_SHIFT: u32 = 0xfe03;
 
 /// The compositor's keymap, and characters its layouts lack bound to its spare keys.
 pub(crate) struct TextKeymap {
-    _layouts: Vec<HashMap<u32, (u32, u32)>>,
+    base: String,
+    /// Per layout, each keysym's key (xkb keycode) and level, the lowest level first.
+    layouts: Vec<HashMap<u32, (u32, u32)>>,
+    /// The keys that give Shift and AltGr (`ISO_Level3_Shift`), in the first layout that has
+    /// them.
+    shift: Option<u32>,
+    altgr: Option<u32>,
+    /// Spare keys by name and xkb keycode, the highest keycode first.
+    spares: Vec<(String, u32)>,
+    /// Bound keysym by spare keycode, and the reverse.
+    bound: HashMap<u32, u32>,
+    by_sym: HashMap<u32, u32>,
+    /// Spare keycodes holding a bind, the least recently asked for first.
+    lru: VecDeque<u32>,
 }
 
 impl TextKeymap {
-    /// The keymap over `base`, or `None` where it does not compile.
+    /// The keymap over the compositor's own `base`, with nothing bound; `None` where it does
+    /// not compile.
     pub(crate) fn new(base: String) -> Option<Self> {
-        let _ = base;
-        None
+        let keymap = compile_keymap(&base)?;
+        let layouts = keymap.num_layouts();
+        let mut maps = vec![HashMap::new(); layouts as usize];
+        let mut spares = Vec::new();
+        let (lo, hi) = (keymap.min_keycode().raw(), keymap.max_keycode().raw());
+        for kc in lo..=hi {
+            let code = xkb::Keycode::new(kc);
+            if keymap.num_layouts_for_key(code) == 0 {
+                if (9..=255).contains(&kc)
+                    && let Some(name) = keymap.key_get_name(code)
+                {
+                    spares.push((name.to_string(), kc));
+                }
+            }
+        }
+        for (layout, map) in maps.iter_mut().enumerate() {
+            let layout = layout as u32;
+            for level in 0..4 {
+                for kc in lo..=hi {
+                    let code = xkb::Keycode::new(kc);
+                    if keymap.num_layouts_for_key(code) <= layout
+                        || keymap.num_levels_for_key(code, layout) <= level
+                    {
+                        continue;
+                    }
+                    for sym in keymap.key_get_syms_by_level(code, layout, level) {
+                        if sym.raw() != 0 {
+                            map.entry(sym.raw()).or_insert((kc, level));
+                        }
+                    }
+                }
+            }
+        }
+        let first = |sym: u32| {
+            maps.iter()
+                .find_map(|m| m.get(&sym).filter(|(_, l)| *l == 0).map(|(kc, _)| *kc))
+        };
+        spares.sort_by_key(|(_, kc)| std::cmp::Reverse(*kc));
+        Some(Self {
+            shift: first(SHIFT_L),
+            altgr: first(ISO_LEVEL3_SHIFT),
+            base,
+            layouts: maps,
+            spares,
+            bound: HashMap::new(),
+            by_sym: HashMap::new(),
+            lru: VecDeque::new(),
+        })
     }
 
-    /// How many characters can be bound at once.
+    /// How many characters can be bound at once: the spare keys.
     pub(crate) fn capacity(&self) -> usize {
-        0
+        self.spares.len()
     }
 
-    /// The key that types `sym` on `layout`, and the modifier keys its level needs.
+    /// The key (xkb keycode) that types `sym` with `layout` active, and the modifier keys its
+    /// level needs: a key of that layout at a level Shift and AltGr reach, else a spare key
+    /// bound to it.
     pub(crate) fn key(&self, sym: u32, layout: u32) -> Option<(u32, Vec<u32>)> {
-        let _ = (sym, layout);
-        None
+        let own = self.layouts.get(layout as usize).and_then(|m| m.get(&sym));
+        if let Some(&(kc, level)) = own {
+            let mods = match level {
+                0 => Some(Vec::new()),
+                1 => self.shift.map(|s| vec![s]),
+                2 => self.altgr.map(|a| vec![a]),
+                3 => self.shift.zip(self.altgr).map(|(s, a)| vec![s, a]),
+                _ => None,
+            };
+            if let Some(mods) = mods {
+                return Some((kc, mods));
+            }
+        }
+        self.by_sym.get(&sym).map(|&kc| (kc, Vec::new()))
     }
 
-    /// Bind `syms` to spare keys; the keys taken.
+    /// Bind each of `syms` not bound yet to a spare key, a free one first, else the one whose
+    /// bind was asked for longest ago and not by this call; at most every spare key at once,
+    /// the rest left unbound. The keycodes taken, whose meaning the next keymap changes.
     pub(crate) fn bind(&mut self, syms: &[u32]) -> Vec<u32> {
-        let _ = syms;
-        Vec::new()
+        let mut kept = HashSet::new();
+        let mut taken = Vec::new();
+        for &sym in syms {
+            if kept.len() == self.spares.len() {
+                break;
+            }
+            if let Some(&kc) = self.by_sym.get(&sym) {
+                self.lru.retain(|&c| c != kc);
+                self.lru.push_back(kc);
+                kept.insert(kc);
+                continue;
+            }
+            let free = self
+                .spares
+                .iter()
+                .map(|(_, kc)| *kc)
+                .find(|kc| !self.bound.contains_key(kc));
+            let kc = match free {
+                Some(kc) => kc,
+                None => {
+                    let Some(at) = self.lru.iter().position(|kc| !kept.contains(kc)) else {
+                        break;
+                    };
+                    let kc = self.lru.remove(at).expect("position is in range");
+                    if let Some(old) = self.bound.remove(&kc) {
+                        self.by_sym.remove(&old);
+                    }
+                    kc
+                }
+            };
+            self.bound.insert(kc, sym);
+            self.by_sym.insert(sym, kc);
+            self.lru.push_back(kc);
+            kept.insert(kc);
+            taken.push(kc);
+        }
+        taken
     }
 
-    /// The keymap text with the binds.
+    /// The keymap text to hand the compositor: its own, the symbols section named with
+    /// [`MARKER`] and carrying the binds.
     pub(crate) fn text(&self) -> String {
-        String::new()
+        let Some(sym_at) = self.base.find("xkb_symbols") else {
+            return self.base.clone();
+        };
+        let Some(close) = section_close(&self.base, sym_at) else {
+            return self.base.clone();
+        };
+        let mut text = String::with_capacity(self.base.len() + self.bound.len() * 80);
+        let head = &self.base[..close];
+        match head[sym_at..].find('"').map(|q| sym_at + q + 1) {
+            Some(open) => match head[open..].find('"').map(|q| open + q) {
+                Some(end) => {
+                    text.push_str(&head[..end]);
+                    text.push_str(MARKER);
+                    text.push_str(&head[end..]);
+                }
+                None => text.push_str(head),
+            },
+            None => text.push_str(head),
+        }
+        for (name, kc) in &self.spares {
+            if let Some(sym) = self.bound.get(kc) {
+                let _ = writeln!(
+                    text,
+                    "\tkey <{name}> {{ type= \"ONE_LEVEL\", symbols[Group1]= [ {sym:#x} ] }};"
+                );
+            }
+        }
+        text.push_str(&self.base[close..]);
+        text
     }
 }
 
-/// Whether keymap `text` types every one of `syms` on a key of its own.
-pub(crate) fn carries(text: &str, syms: &[u32]) -> bool {
-    let _ = (text, syms);
-    false
+/// Byte offset of the `}` closing the block that opens at or after `from`.
+fn section_close(text: &str, from: usize) -> Option<usize> {
+    let open = from + text[from..].find('{')?;
+    let mut depth = 0usize;
+    for (i, ch) in text[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
-/// Whether keymap `text` carries binds of ours.
+/// Whether keymap `text` types every one of `syms` on some key, as the keymap a compositor
+/// hands back after taking binds does.
+pub(crate) fn carries(text: &str, syms: &[u32]) -> bool {
+    let Some(keymap) = compile_keymap(text) else {
+        return false;
+    };
+    let mut have = HashSet::new();
+    for kc in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
+        let code = xkb::Keycode::new(kc);
+        for layout in 0..keymap.num_layouts_for_key(code) {
+            for level in 0..keymap.num_levels_for_key(code, layout) {
+                have.extend(
+                    keymap
+                        .key_get_syms_by_level(code, layout, level)
+                        .iter()
+                        .map(|s| s.raw()),
+                );
+            }
+        }
+    }
+    syms.iter().all(|s| have.contains(s))
+}
+
+/// Whether keymap `text` carries binds of ours: its symbols section is named with
+/// [`MARKER`].
 pub(crate) fn marked(text: &str) -> bool {
-    let _ = text;
-    false
+    text.find("xkb_symbols").is_some_and(|at| {
+        text[at..]
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains(MARKER))
+    })
 }
 
 #[cfg(test)]
@@ -172,7 +379,7 @@ mod tests {
         }
         let over: Vec<u32> = (0..n as u32 + 5).map(|i| 0x0100_6e00 + i).collect();
         assert_eq!(keymap.bind(&over).len(), n);
-        assert_eq!(keymap.key(over[0], 0).map(|k| k.0).is_some(), true);
+        assert!(keymap.key(over[0], 0).is_some());
         assert!(keymap.key(over[n], 0).is_none());
     }
 }
