@@ -84,7 +84,7 @@ interface KeyArg {
 const textOf = (arg: string | KeyArg): string => (typeof arg === 'string' ? arg : arg.key);
 
 /** One recorded event of a composition: a key event, or the text of a composition or text event. */
-type ComposeStep = ['keydown' | 'keyup', KeyArg]
+type ComposeStep = ['keydown' | 'keypress' | 'keyup', KeyArg]
     | ['compositionstart' | 'compositionupdate' | 'compositionend' | 'textInput', string];
 
 // A page with no body yet, which no interface of the DOM describes.
@@ -139,6 +139,10 @@ const ENGINES: Record<string, Engine> = {
         platform: 'Linux x86_64', ua: 'Mozilla/5.0 (X11; Linux) Gecko Firefox/140', chrome: false,
         key: { AltRight: 'AltGraph' },
         flags: (down) => ({ altGraph: down.has('AltRight'), alt: down.has('AltLeft') }),
+    },
+    'gecko-win': {
+        platform: 'Win32', ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:157.0) Gecko/20100101 Firefox/157.0', chrome: false,
+        flags: (down) => ({ altGraph: down.has('AltRight') }),
     },
     'legacy-pc': {
         // Engines before the AltGraph flag reported AltGr as its Ctrl+Alt pair.
@@ -536,15 +540,22 @@ async function compose(engineName: string, steps: ComposeStep[]): Promise<string
     input._pendingChord = null;
     input._chordKeySent = false;
     input._clearCompositionHostSoon = () => {};
+    input._afterDeadKey = false;
     const target = standIn<Element>({ classList: { contains: () => false }, parentElement: null });
+    let canceled = false;
     for (const [type, arg] of steps) {
-        const base = { type, target, isTrusted: true, timeStamp: 0, preventDefault() {}, stopPropagation() {} };
-        if (type === 'keydown' || type === 'keyup') {
+        const base = { type, target, isTrusted: true, timeStamp: 0, preventDefault() { if (type === 'keydown') canceled = true; }, stopPropagation() {} };
+        if (type === 'keydown') canceled = false;
+        // No keypress follows a canceled keydown.
+        if (type === 'keypress' && canceled) continue;
+        if (type === 'keydown' || type === 'keypress' || type === 'keyup') {
             const event = standIn<KeyboardEvent>({ ...base, key: arg.key, code: arg.code, location: LOCATION[arg.code] || 0,
                             keyCode: arg.keyCode || 0, isComposing: !!arg.composing, repeat: false,
                             altKey: !!arg.alt, ctrlKey: false, metaKey: false, shiftKey: false,
                             getModifierState: (name: string) => name === 'Alt' && !!arg.alt });
-            if (type === 'keydown') input._handleKeyDown(event); else input._handleKeyUp(event);
+            if (type === 'keydown') input._handleKeyDown(event);
+            else if (type === 'keypress') input._handleKeyPress(event);
+            else input._handleKeyUp(event);
         } else if (type === 'compositionstart') input._compositionStart(standIn<CompositionEvent>({ ...base, data: textOf(arg) }));
         else if (type === 'compositionupdate') input._compositionUpdate(standIn<CompositionEvent>({ ...base, data: textOf(arg) }));
         else if (type === 'compositionend') input._compositionEnd(standIn<CompositionEvent>({ ...base, data: textOf(arg) }));
@@ -573,6 +584,41 @@ for (const [engineName, steps] of Object.entries(DEAD_KEY)) {
     check(`${engineName}: Option+E then E leaves the e-acute typed`, typed(sent) === 'é',
           `${JSON.stringify(typed(sent))} from ${sent.join(' ')}`);
     check(`${engineName}: and its dead key is no Alt+E`, !sent.includes(`kd,${XK.Alt_L}`), sent.join(' '));
+}
+
+// Windows dead keys in Gecko, whose key after one names both characters where
+// the two do not combine, and which gives each its keypress (KeyboardLayout.cpp).
+const quote: ComposeStep[] = [['keydown', { key: 'Dead', code: 'Quote' }], ['keyup', { key: 'Dead', code: 'Quote' }]];
+const press = (code: string, text: string): ComposeStep[] => [
+    ['keydown', { key: text, code }], ...[...text].map((key): ComposeStep => ['keypress', { key, code }]), ['keyup', { key: text, code }]];
+for (const [text, steps] of [
+    ["it's", [...press('KeyI', 'i'), ...press('KeyT', 't'), ...quote, ...press('KeyS', "'s")]],
+    ["''", [...quote, ...press('Quote', "''")]],
+    ['é', [...quote, ...press('KeyE', 'é')]],
+    ["'x", [...quote, ...press('Space', "'"), ...press('KeyX', 'x')]],
+] satisfies [string, ComposeStep[]][]) {
+    const sent = await compose('gecko-win', steps);
+    check(`gecko-win: dead keys write ${text}`, typed(sent) === text, `${JSON.stringify(typed(sent))} from ${sent.join(' ')}`);
+}
+
+// The key after a dead one is still a key: held, it is held in the session too,
+// which a game asks for, and what it writes before its own character is typed.
+const named = (key: string): ComposeStep[] => [['keydown', { key, code: key }], ['keyup', { key, code: key }]];
+for (const [name, engineName, key, before, writes] of [
+    ['Enter, then W,', 'legacy-pc', 'w', named('Enter'), 'w'],
+    ['ArrowRight, then W,', 'legacy-pc', 'w', named('ArrowRight'), "'w"],
+    ['ArrowRight, then W,', 'gecko-win', "'w", named('ArrowRight'), "'w"],
+    ["' again", 'gecko-win', "''", [], "''"],
+    ['E', 'legacy-pc', 'é', [], 'é'],
+] satisfies [string, string, string, ComposeStep[], string][]) {
+    const code = { w: 'KeyW', "'": 'Quote', 'é': 'KeyE' }[writes.at(-1)!]!;
+    const down: ComposeStep[] = [...quote, ...before, ['keydown', { key, code }], ...[...writes].map((char): ComposeStep => ['keypress', { key: char, code }])];
+    const keysym = writes.codePointAt(writes.length - 1)!;
+    const held = await compose(engineName, down);
+    const sent = await compose(engineName, [...down, ['keyup', { key, code }]]);
+    check(`${engineName}: a dead key, ${name} writes ${writes} and holds the last until its keyup`,
+          typed(sent.filter((m) => !/,(65293|65363)$/.test(m))) === writes && held.at(-1) === `kd,${keysym}` &&
+          sent.slice(held.length).join(' ') === `ku,${keysym}`, sent.join(' '));
 }
 
 // A shortcut's key whose keyup the OS swallowed has to be let go once its

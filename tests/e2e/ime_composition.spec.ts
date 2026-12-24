@@ -37,6 +37,10 @@
 // all. The wire must carry the preedit as a rolling diff and the commit
 // exactly once.
 //
+// The `dead-keys` block types on a US-International keyboard as Chromium on
+// Windows forwards it, where the key after a dead one it does not combine with
+// writes two characters (it's).
+//
 // The page is tools/ime_client_page.html. The `client` block runs every
 // branch twice, once for each `ime_preedit`: `remote` streams the preedit into
 // the session as above; `page` shows it in a box on the page, so mid-syllable
@@ -378,6 +382,49 @@ async function runSoftChord(res: Checks, url: string): Promise<void> {
     }
 }
 
+/** One key press as Chromium on Windows forwards it: the key it names, and the characters Windows wrote for it. */
+type WindowsKey = readonly [key: string, code: string, virtualKey: number, chars: string];
+
+const QUOTE: WindowsKey = ['Dead', 'Quote', 222, ''];
+/** A US-International keyboard: what is pressed, and the text Windows makes of it. */
+const DEAD_KEYS: readonly (readonly [string, readonly WindowsKey[]])[] = [
+    ['é', [QUOTE, ['é', 'KeyE', 69, 'é']]],
+    ["it's", [['i', 'KeyI', 73, 'i'], ['t', 'KeyT', 84, 't'], QUOTE, ['s', 'KeyS', 83, "'s"]]],
+    ["''", [QUOTE, ['Dead', 'Quote', 222, "''"]]],
+    ["'x", [QUOTE, ["'", 'Space', 32, "'"], ['x', 'KeyX', 88, 'x']]],
+];
+
+/**
+ * A dead key and the key after it write what Windows writes for them: the
+ * composed character, or the accent and then the key's own character where the
+ * two do not combine. Each key goes through Chromium's own path as its Windows
+ * window sends it, a raw keydown and then a char event per character.
+ */
+async function runDeadKeys(res: Checks, url: string): Promise<void> {
+    const browser = await chromium.launch({ headless: true });
+    try {
+        const page = await browser.newPage();
+        const cdp = await page.context().newCDPSession(page);
+        const userAgentMetadata = { brands: [{ brand: 'Chromium', version: '131' }], platform: 'Windows', platformVersion: '15.0.0', architecture: 'x86', model: '', mobile: false };
+        await cdp.send('Emulation.setUserAgentOverride', { userAgent: WIN_UA, platform: 'Win32', userAgentMetadata });
+        await ready(page, url);
+        for (const [text, keys] of DEAD_KEYS) {
+            await js(page, 'window.__sent = []');
+            for (const [key, code, windowsVirtualKeyCode, chars] of keys) {
+                await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode });
+                for (const char of chars) await cdp.send('Input.dispatchKeyEvent', { type: 'char', key: char, code, text: char, unmodifiedText: char, windowsVirtualKeyCode: char.charCodeAt(0) });
+                await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode });
+            }
+            await sleep(100);
+            const got = await js(page, 'window.__decodeWire()');
+            res.check(`dead keys on Windows write ${text}`, got === text, `wire=${r(got)} of ${r(await js(page, 'window.__sent'))}`);
+        }
+        res.check('the overlay keeps none of it', (await js(page, "document.getElementById('overlayInput').value")) === '');
+    } finally {
+        await browser.close();
+    }
+}
+
 /**
  * The host IME places its candidates at the composition's caret, so a click on
  * the stream moves the overlay's caret there (selkies#667): an IME composition
@@ -686,6 +733,17 @@ test('client', async () => {
         await runBranches(res, url, 'remote');
         await runBranches(res, url, 'page');
         await runSwitch(res, url);
+    } finally {
+        await served.close();
+    }
+    res.finish();
+});
+
+test('dead-keys', async () => {
+    const res = new Checks('ime-dead-keys');
+    const served = await serveTypeScript(REPO);
+    try {
+        await runDeadKeys(res, served.url);
     } finally {
         await served.close();
     }

@@ -2041,6 +2041,10 @@ export class Input {
     _compositionBox!: HTMLElement | null;
     _suppressDeadComposition!: boolean;
     _suppressDeadCompositionArmedAt!: number;
+    /** Whether a Windows dead key waits for the character key after it (`_writesByKeypress`). */
+    _afterDeadKey!: boolean;
+    /** The keydown last seen, where it left its text to the keypress events after it (`_handleKeyPress`), else null. */
+    _writingKey!: { key: string; code: string } | null;
     _pendingChord!: PendingChord | null;
     _momentaryChordMods!: Set<number>;
     _momentaryChordModsTimer!: ReturnType<typeof setTimeout> | null;
@@ -2278,6 +2282,8 @@ export class Input {
         this._suppressDeadComposition = false;
         /** Timestamp of a macOS Option dead-key keydown that may trigger a composition immediately after. */
         this._suppressDeadCompositionArmedAt = 0;
+        this._afterDeadKey = false;
+        this._writingKey = null;
         /** Shortcut chord that arrived mid-composition, held until the commit lands so it applies after the text. */
         this._pendingChord = null;
         /**
@@ -3150,6 +3156,7 @@ export class Input {
      * still streams to the remote desktop.
      */
     _handleKeyDown(event: KeyboardEvent): void {
+        this._writingKey = null;
         if (!event.ctrlKey) this._releaseZoomControl();
         this._noteKeyPress(event);
         if (this._escapeHatch(event)) {
@@ -3262,6 +3269,12 @@ export class Input {
             } else {
                 this._sendKeyEvent(KeyTable.XK_Control_L, "ControlLeft", true);
             }
+        }
+
+        if (this._writesByKeypress(event)) {
+            this._writingKey = { key: event.key, code };
+            event.stopPropagation();
+            return;
         }
 
         if (keysym !== null && !this._composesText(event) &&
@@ -3403,6 +3416,53 @@ export class Input {
         }
         this._sendKeyEvent(keysym, code, true);
         if (tap) this._sendKeyEvent(keysym, code, false);
+    }
+
+    /**
+     * Whether a keydown leaves its text to the keypress events after it: on
+     * Windows, a dead key and the character key that follows it. Where the two
+     * do not combine (`'` then S on a US-International layout, `^` twice) the
+     * second key writes both characters, which its keydown cannot say: Blink
+     * names the key's own character alone, Gecko both in one `key`. Windows
+     * sends one character message for each character and both engines make each
+     * a keypress, unless the keydown was canceled.
+     *
+     * A named key between the two (Shift, an arrow) leaves the wait standing,
+     * and a key that writes one character after all is typed all the same. A
+     * shortcut chord is no text, nor is a keydown the page dispatched, which
+     * no keypress follows.
+     * @param event
+     * @returns
+     */
+    _writesByKeypress(event: KeyboardEvent): boolean {
+        if (!browser.isWindows() || event.isTrusted === false) return false;
+        const dead = event.key === 'Dead';
+        if (!dead && /^[A-Z][A-Za-z0-9]+$/.test(event.key)) return false;
+        const writes = dead || this._afterDeadKey;
+        this._afterDeadKey = dead;
+        return writes && (event.getModifierState('AltGraph') || !(event.ctrlKey || event.altKey || event.metaKey));
+    }
+
+    /**
+     * Keypress handler: types the character where the keydown left it to this
+     * event (`_writesByKeypress`). The key's own character, the last its keydown
+     * names, is held until its keyup as any key is; the dead key's is a tap.
+     */
+    _handleKeyPress(event: KeyboardEvent): void {
+        const writing = this._writingKey;
+        if (writing === null || !this._guac_markEvent(event)) return;
+        _stopEvent(event);
+        if (!_isCharacterKey(event.key)) return;
+        const { key, code } = writing;
+        const own = key !== 'Dead' && code !== 'Unidentified' && [...key].at(-1) === event.key;
+        const keysym = own ? Keysyms.lookup(event.key.codePointAt(0)!) : null;
+        if (!keysym) {
+            this._typeText(event.key);
+            return;
+        }
+        // The key wrote its character twice.
+        this._sendKeyEvent(keysym, code, false);
+        this._sendKeyEvent(keysym, code, true);
     }
 
     /** Keyup handler: releases the keysym the key went down with, with the macOS Command and Windows Shift cleanups. */
@@ -7366,6 +7426,7 @@ export class Input {
             }
         }
         this.listeners_context.push(addListener(window, 'keydown', this._handleKeyDown, this, true));
+        this.listeners_context.push(addListener(window, 'keypress', this._handleKeyPress, this, true));
         this.listeners_context.push(addListener(window, 'keyup', this._handleKeyUp, this, true));
         this.listeners_context.push(addListener(window, 'blur', this.releaseInput, this));
         this.listeners_context.push(addListener(document, 'visibilitychange', this._onVisibilityChange, this));

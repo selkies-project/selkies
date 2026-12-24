@@ -223,6 +223,7 @@ pub static SUITES: &[Suite] = &[
         timeout: 300,
         selectors: &[
             "client",
+            "dead-keys",
             "completion-x11",
             "completion-wl",
             "completion-wl-kwin",
