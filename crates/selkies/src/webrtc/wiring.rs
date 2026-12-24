@@ -165,8 +165,13 @@ impl ClipboardHost for RtcClipboardHost {
         else {
             return false;
         };
-        if self.marks.lock().get(&client).is_some_and(|m| m.undrained) {
-            return false;
+        if let Some(marks) = self.marks.lock().get_mut(&client)
+            && marks.undrained
+        {
+            if message.starts_with("clipboard_data,") || message == "clipboard_finish" {
+                return false;
+            }
+            marks.undrained = false;
         }
         if let Some((msg_type, data)) = self.translate(client, &message) {
             channel.send_typed(msg_type, &data);

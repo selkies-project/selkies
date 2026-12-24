@@ -2519,6 +2519,30 @@ fn typed(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ChannelOut>) -> Vec<Json>
     out
 }
 
+/// A chunk its channel did not take ends that payload for the client, not the ones after it.
+#[tokio::test]
+async fn clip_a_payload_after_a_stalled_one_is_sent() {
+    let rig = clip_rig();
+    let host = RtcClipboardHost::new(rig.engine.clone());
+    let (conn, _stalled) = clip_peer(&rig, "p", ClientType::Controller).await;
+    let channel = |open: bool| {
+        let (channel, rx) = ChannelTx::recording();
+        if !open {
+            channel.mark_closed();
+        }
+        rig.engine.peers.lock().get_mut("p").unwrap().channel = Some(channel);
+        rx
+    };
+    let _closed = channel(false);
+    host.bulk_window(conn, 1).await;
+    let mut rx = channel(true);
+    for rest in ["clipboard_data,AAAA", "clipboard_finish"] {
+        assert!(!host.send_text(conn, rest.into()).await, "{rest}");
+    }
+    assert!(host.send_text(conn, "clipboard,aGk=".into()).await);
+    assert_eq!(typed(&mut rx).len(), 1);
+}
+
 fn types(messages: &[Json]) -> Vec<String> {
     messages
         .iter()
