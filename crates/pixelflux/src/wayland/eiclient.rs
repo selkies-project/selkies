@@ -1450,6 +1450,10 @@ mod tests {
         sets: Vec<(Option<String>, u32)>,
         lost: usize,
         refused: usize,
+        /// How long the next keymap change waits before it is carried out.
+        delay_ms: u64,
+        /// A layout switch of the user's that lands just ahead of the next keymap change.
+        switch_on_set: Option<String>,
     }
 
     /// A request to the fake Mutter's thread: a `SetKeymap` and where to answer it, or the
@@ -1562,7 +1566,7 @@ mod tests {
     /// The thread of [`FakeMutter`].
     fn fake_mutter(
         sock: UnixStream,
-        base: String,
+        mut base: String,
         mut layout: u32,
         seen: Arc<Mutex<Mutter>>,
         ctl: mpsc::Receiver<Ctl>,
@@ -1643,16 +1647,30 @@ mod tests {
                             out.lost += 1;
                             continue;
                         };
-                        let _ = device;
                         let code = xkb::Keycode::new(k.key + EVDEV_OFFSET);
-                        if matches!(k.state, eis::keyboard::KeyState::Press) {
+                        let changed = if matches!(k.state, eis::keyboard::KeyState::Press) {
                             let text = state.key_get_utf8(code);
                             if !text.chars().any(char::is_control) {
                                 out.typed.push_str(&text);
                             }
-                            state.update_key(code, xkb::KeyDirection::Down);
+                            state.update_key(code, xkb::KeyDirection::Down)
                         } else {
-                            state.update_key(code, xkb::KeyDirection::Up);
+                            state.update_key(code, xkb::KeyDirection::Up)
+                        };
+                        if changed != 0
+                            && let Some(kbd) = device.interface::<eis::Keyboard>()
+                        {
+                            let mods = |c| state.serialize_mods(c);
+                            let (dep, lat, lock) = (
+                                mods(xkb::STATE_MODS_DEPRESSED),
+                                mods(xkb::STATE_MODS_LATCHED),
+                                mods(xkb::STATE_MODS_LOCKED),
+                            );
+                            let group = state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE);
+                            handle.with_next_serial(|serial| {
+                                kbd.modifiers(serial, dep, lat, lock, group)
+                            });
+                            let _ = handle.flush();
                         }
                     }
                     _ => {}
@@ -1660,7 +1678,21 @@ mod tests {
             }
             match ctl.try_recv() {
                 Ok(Ctl::Set(text, index, reply)) => {
-                    seen.lock().unwrap().sets.push((text.clone(), index));
+                    let (delay, switch) = {
+                        let mut out = seen.lock().unwrap();
+                        out.sets.push((text.clone(), index));
+                        (out.delay_ms, out.switch_on_set.take())
+                    };
+                    if let Some(switched) = switch {
+                        if let Some((device, _)) = keyboard.take() {
+                            device.remove();
+                        }
+                        base = switched;
+                        layout = 0;
+                        keyboard = Some(add(&base, layout));
+                        std::thread::sleep(Duration::from_millis(3));
+                    }
+                    std::thread::sleep(Duration::from_millis(delay));
                     if let Some((device, _)) = keyboard.take() {
                         device.remove();
                         let _ = handle.flush();
@@ -1679,6 +1711,7 @@ mod tests {
                     }
                     layout = index;
                     keyboard = Some(add(&text, layout));
+                    base = text;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => return,
@@ -1814,6 +1847,61 @@ mod tests {
         injector.type_text("éc");
         assert_eq!(mutter.wait_typed("abxc"), "abxc");
         assert_eq!(mutter.seen.lock().unwrap().refused, 1);
+    }
+
+    /// A keymap change Mutter carries out after the injector gave up on it still leaves a
+    /// keymap with binds on the desktop, and it is given back like any other.
+    #[test]
+    fn a_keymap_change_carried_out_late_is_still_given_back() {
+        let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
+        mutter.seen.lock().unwrap().delay_ms = 700;
+        let injector = mutter.injector();
+        injector.type_text("é");
+        std::thread::sleep(Duration::from_millis(1200));
+        mutter.seen.lock().unwrap().delay_ms = 0;
+        drop(injector);
+        assert_eq!(mutter.wait_reset().last(), Some(&(None, 0)));
+    }
+
+    /// A layout switch of the user's that lands between the call and the keyboard it asked for
+    /// does not end the hold: the text goes out once a keymap over the new layout stands, the
+    /// layout's own characters on its own keys.
+    #[test]
+    fn a_layout_switch_racing_a_bind_types_on_the_new_layout() {
+        let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
+        mutter.seen.lock().unwrap().switch_on_set = Some(rmlvo("de"));
+        let injector = mutter.injector();
+        injector.type_text("éz");
+        assert_eq!(mutter.wait_typed("éz"), "éz");
+        assert_eq!(mutter.seen.lock().unwrap().lost, 0);
+    }
+
+    /// On a layout that defines no space, Return or Tab of its own, those keys are the first
+    /// layout's, as xkb wraps them, and are typed as they are rather than bound.
+    #[test]
+    fn on_a_second_layout_space_is_typed_on_its_own_key() {
+        let mut mutter = FakeMutter::start(&rmlvo("de,us"), 1);
+        mutter.refuse.store(true, Ordering::Relaxed);
+        let injector = mutter.injector();
+        injector.type_text("a b");
+        assert_eq!(mutter.wait_typed("a b"), "a b");
+    }
+
+    /// Text comes out as sent whatever the user has locked or holds: Caps Lock does not raise
+    /// it, and a held Shift does not either.
+    #[test]
+    fn locked_and_held_modifiers_leave_text_as_sent() {
+        let mut mutter = FakeMutter::start(&rmlvo("de"), 0);
+        let injector = mutter.injector();
+        injector.key(66, None, true);
+        injector.key(66, None, false);
+        injector.type_text("äÖ");
+        injector.key(66, None, true);
+        injector.key(66, None, false);
+        injector.key(50, None, true);
+        injector.type_text("äÖ");
+        injector.key(50, None, false);
+        assert_eq!(mutter.wait_typed("äÖäÖ"), "äÖäÖ");
     }
 
     /// The injector, run against a minimal in-process EIS server, emits the protocol a
