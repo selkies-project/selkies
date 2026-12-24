@@ -3242,7 +3242,9 @@ mod tests {
     }
 
     /// The burst behind a key frame keeps its number of frames as a shed capture rate climbs back
-    /// past the one the cleanup before it was counted at.
+    /// past the one the cleanup before it was counted at. OpenH264 has not refined the picture by
+    /// then, so its key frame starts another cleanup in place of a burst.
+    #[cfg(feature = "gpl")]
     #[test]
     fn a_burst_behind_a_cleanup_at_a_shed_capture_rate_keeps_its_frames() {
         use crate::CaptureSettings;
