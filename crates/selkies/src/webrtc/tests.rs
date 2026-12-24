@@ -1992,6 +1992,28 @@ async fn media_pipeline_starts_only_what_was_asked() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_box_whose_origin_is_no_number_is_ignored() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.begin().await.unwrap();
+    rig.service
+        .st
+        .lock()
+        .layouts
+        .insert("primary".into(), Default::default());
+    let kept = || {
+        let st = rig.service.st.lock();
+        st.displays["primary"].client_stream_box
+    };
+    for (x, y) in [(f64::NAN, 0.0), (0.0, f64::NAN), (f64::INFINITY, 0.0)] {
+        rig.service.set_client_stream_box("primary", x, y, 1.0, 1.0);
+        assert!(kept().is_none(), "{x} {y}");
+    }
+    rig.service
+        .set_client_stream_box("primary", 10.0, 20.0, 1.0, 1.0);
+    assert_eq!(kept(), Some((10.0, 20.0, 1.0, 1.0)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn media_service_settles_captures_on_consumers() {
     let rig = Rig::new((1920, 1080), quick());
     rig.service.begin().await.unwrap();
