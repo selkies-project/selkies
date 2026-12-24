@@ -38,7 +38,7 @@ use crate::capture::still::StillTiles;
 use crate::files::pacing::{SessionPing, UplinkClock};
 use crate::settings::WS_MESSAGE_SIZE_HARD_CAP;
 use crate::ws::audio::RedShed;
-use crate::ws::flight::{FLIGHT_LATE_S, Flight, Said, frame_id, key_frame};
+use crate::ws::flight::{FLIGHT_LATE_S, Flight, Said, frame_id, key_frame, opens_stream};
 use crate::ws::now;
 use crate::ws::protocol::{
     OPCODE_PIECE, OPCODE_VIDEO, PIECE_FIRST, PIECE_LAST, PIECE_NARROWED, PIECE_STARVES,
@@ -1150,6 +1150,17 @@ impl Client {
         back
     }
 
+    /// The ids of the display's frames start over (`Flight::renumbered`).
+    pub fn renumbered(&self) {
+        self.flight.lock().renumbered();
+    }
+
+    /// Whether an ack that counts `received` bytes names a frame of the numbering before the
+    /// last (`Flight::names_an_earlier_frame`).
+    pub fn names_an_earlier_frame(&self, received: u64) -> bool {
+        self.flight.lock().names_an_earlier_frame(received)
+    }
+
     /// How long its way back holds what the page sends, by its stamps: the least of the last
     /// few (`Flight::held_back`), which one ack read late or delayed on its own does not
     /// move.
@@ -1520,6 +1531,9 @@ pub async fn run_writer<S>(
         {
             {
                 let mut flight = client.flight.lock();
+                if opens_stream(&cut.data) {
+                    flight.opened(cut.counted());
+                }
                 flight.wrote(
                     cut.counted(),
                     now(),
@@ -1539,13 +1553,14 @@ pub async fn run_writer<S>(
         let bulk = out.bulk.is_some();
         // What the page counts of it: the bytes of a binary message, and the frame it will
         // name once it has it.
-        let (counted, frame, key) = match &out.frame {
+        let (counted, frame, key, opens) = match &out.frame {
             Frame::Binary(data) => (
                 data.len(),
                 frame_id(data).filter(|_| bulk),
                 bulk && key_frame(data),
+                bulk && opens_stream(data),
             ),
-            _ => (0, None, false),
+            _ => (0, None, false, false),
         };
         let began = now();
         let message = out.frame.into_message();
@@ -1564,10 +1579,11 @@ pub async fn run_writer<S>(
                     .min(cut.deadline());
             }
             let waited = at - began > FLIGHT_WRITE_WAIT_S;
-            client
-                .flight
-                .lock()
-                .wrote(counted, at, bulk, frame, key, waited);
+            let mut flight = client.flight.lock();
+            if opens {
+                flight.opened(counted);
+            }
+            flight.wrote(counted, at, bulk, frame, key, waited);
         }
         let failed = result.is_err();
         if let Some(done) = out.done {
