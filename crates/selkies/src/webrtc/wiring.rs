@@ -572,7 +572,7 @@ pub struct RtcStreaming {
     pub clipboard: Arc<crate::clipboard::Clipboard>,
     pub gamepads: Arc<crate::gamepad::GamepadSlots>,
     /// The published keyboard and pointer, which the first transport to run opens.
-    pub devices: Arc<crate::server::stack::PublishedDevices>,
+    pub devices: Arc<crate::server::devices::PublishedDevices>,
     pub screens: Arc<crate::session_screens::SessionScreens>,
     pub stop: tokio::sync::Notify,
 }

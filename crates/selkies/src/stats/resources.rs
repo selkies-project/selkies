@@ -201,7 +201,7 @@ impl<T> Latch<T> {
     }
 
     /// `None` before the first use, `Some(true)` once initialized, `Some(false)` once failed.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn status(&self) -> Option<bool> {
         match &*self.state.lock().unwrap_or_else(|e| e.into_inner()) {
             LatchState::Untried => None,
@@ -844,17 +844,21 @@ fn stat_value(path: &Path, key: &str) -> Option<u64> {
 
 /// The processors this process may run on.
 fn allowed_cores() -> f64 {
-    // SAFETY: a zeroed cpu_set_t is a valid empty set, and the call writes within its size.
-    let count = unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
-            libc::CPU_COUNT(&set)
-        } else {
-            0
+    // Elsewhere the standard library's count has the process's affinity in it.
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: a zeroed cpu_set_t is a valid empty set, and the call writes within its size.
+        let count = unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
+                libc::CPU_COUNT(&set)
+            } else {
+                0
+            }
+        };
+        if count > 0 {
+            return f64::from(count);
         }
-    };
-    if count > 0 {
-        return f64::from(count);
     }
     std::thread::available_parallelism()
         .map(|n| n.get() as f64)
@@ -1406,7 +1410,7 @@ impl ResourceMonitor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     //! The host's CPU and memory under each cgroup layout, the DRM and NVIDIA GPU readers, and the
     //! monitor's sampling gate, driven against fabricated `/sys` and `/proc` trees with a clock the

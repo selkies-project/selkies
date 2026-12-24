@@ -24,6 +24,7 @@
 //! fails leaves the track without artwork.
 
 use std::io::{Cursor, Read};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -125,10 +126,11 @@ fn inline(body: &str) -> Result<Bytes, String> {
 
 /// Read a regular file; opened so that a pipe or a device in its place blocks nothing.
 fn read_file(path: PathBuf) -> std::io::Result<Bytes> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let file = options.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::other("it is no regular file"));
@@ -358,23 +360,25 @@ mod tests {
             .unwrap();
         assert_eq!(inline.id, from_file.id);
 
-        for other in [
-            "file:///dev/zero",
-            "file:///",
-            "ftp://example.com/a.png",
-            "art.png",
-        ] {
+        for other in ["ftp://example.com/a.png", "art.png"] {
             assert!(load(other).await.is_err(), "{other}");
         }
-        let pipe = dir.path().join("pipe");
-        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
-        let address = Url::from_file_path(&pipe).unwrap();
-        assert!(
-            load(address.as_str()).await.is_err(),
-            "a pipe is not waited on"
-        );
+        #[cfg(unix)]
+        {
+            for other in ["file:///dev/zero", "file:///"] {
+                assert!(load(other).await.is_err(), "{other}");
+            }
+            let pipe = dir.path().join("pipe");
+            nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            let address = Url::from_file_path(&pipe).unwrap();
+            assert!(
+                load(address.as_str()).await.is_err(),
+                "a pipe is not waited on"
+            );
+        }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_link_is_followed_to_a_picture_and_to_nothing_else() {
         let dir = tempfile::tempdir().unwrap();

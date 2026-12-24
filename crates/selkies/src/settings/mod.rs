@@ -2283,6 +2283,7 @@ mod tests {
     /// The catalog is read from the URL the setting names, from a file where it names a path,
     /// and from a local repository over either, and the page is told the URL only where it reads
     /// one itself.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_apps_catalog_follows_the_setting_and_a_local_repository() {
         let s = parse(&[], &[]);

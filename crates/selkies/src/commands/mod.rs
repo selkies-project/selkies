@@ -13,15 +13,24 @@
 //! by (`selkies resize`), as a console script of its own would. `session` lives here; the two
 //! display tools are the display and stats modules', which hand them in through
 //! [`install_tool`] at startup, so a build that lacks one says so rather than guessing.
+//! Those two and what a bundle carries for them are Linux's.
 //! `selkies --help` lists the commands after the server's options ([`help_epilog`]).
 
+#[cfg(target_os = "linux")]
 pub mod bundle;
+#[cfg(target_os = "linux")]
 pub mod carried;
+#[cfg(target_os = "linux")]
 pub mod payload;
+#[cfg(target_os = "linux")]
 pub mod qemu;
+#[cfg(target_os = "linux")]
 pub mod session;
+#[cfg(target_os = "linux")]
 pub mod session_gpu;
+#[cfg(target_os = "linux")]
 pub mod sessions;
+#[cfg(target_os = "linux")]
 pub mod standalone;
 
 use std::collections::HashMap;
@@ -36,10 +45,12 @@ pub struct Command {
 
 /// The commands, in the order `--help` lists them.
 pub const COMMANDS: &[Command] = &[
+    #[cfg(target_os = "linux")]
     Command {
         name: "session",
         summary: "start a desktop session and Selkies streaming it",
     },
+    #[cfg(target_os = "linux")]
     Command {
         name: "qemu",
         summary: "stream a running QEMU D-Bus VM through Selkies",
@@ -107,9 +118,11 @@ pub fn run(argv: &[String]) -> Option<i32> {
     let command = COMMANDS.iter().find(|c| c.name == name)?;
     let prog = format!("selkies {}", command.name);
     let args = &argv[2..];
+    #[cfg(target_os = "linux")]
     if command.name == "session" {
         return Some(session::main(args, &prog));
     }
+    #[cfg(target_os = "linux")]
     if command.name == "qemu" {
         return Some(qemu::main(args, &prog));
     }
@@ -151,12 +164,14 @@ mod tests {
         assert_eq!(run(&argv(&["selkies", "resize-me"])), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn session_takes_its_own_arguments_under_its_own_name() {
         assert_eq!(run(&argv(&["selkies", "session", "--help"])), Some(0));
         assert_eq!(run(&argv(&["selkies", "session", "--session"])), Some(2));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn qemu_takes_its_own_arguments_under_its_own_name() {
         assert_eq!(run(&argv(&["selkies", "qemu", "--help"])), Some(0));

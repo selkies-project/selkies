@@ -7,7 +7,9 @@
 //! The choice of player, what is read of one, and the listener against a bus of its own.
 
 use super::*;
+#[cfg(target_os = "linux")]
 use std::io::BufRead;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 fn plays(status: Status, title: &str) -> Playback {
@@ -137,6 +139,7 @@ fn a_player_nobody_listened_for_is_not_silent() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_stream_is_told_by_its_process_or_its_name() {
     let mut child = std::process::Command::new("sleep")
@@ -469,6 +472,7 @@ fn a_position_is_told_again_only_where_it_jumped() {
 }
 
 /// A player of one track that records the methods it is called with.
+#[cfg(target_os = "linux")]
 struct Fake {
     status: &'static str,
     calls: Arc<Mutex<Vec<&'static str>>>,
@@ -479,6 +483,7 @@ struct Fake {
     artwork: String,
 }
 
+#[cfg(target_os = "linux")]
 #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
 impl Fake {
     async fn play(&mut self, #[zbus(signal_emitter)] on: zbus::object_server::SignalEmitter<'_>) {
@@ -584,11 +589,13 @@ impl Fake {
 }
 
 /// A session bus of the test's own, ended with it.
+#[cfg(target_os = "linux")]
 struct Bus {
     daemon: std::process::Child,
     address: String,
 }
 
+#[cfg(target_os = "linux")]
 impl Bus {
     fn start() -> Bus {
         let mut daemon = std::process::Command::new("dbus-daemon")
@@ -607,6 +614,7 @@ impl Bus {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Bus {
     fn drop(&mut self) {
         let _ = self.daemon.kill();
@@ -614,6 +622,7 @@ impl Drop for Bus {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for(what: &str, holds: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !holds() {
@@ -622,6 +631,7 @@ fn wait_for(what: &str, holds: impl Fn() -> bool) {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_player_on_the_bus_is_told_and_takes_the_keys() {
     let bus = Bus::start();

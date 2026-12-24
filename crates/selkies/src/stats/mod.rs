@@ -44,6 +44,7 @@
 #[cfg(feature = "frame-log")]
 pub mod frame_log;
 pub mod gpu_probe;
+#[cfg(target_os = "linux")]
 mod gpu_probe_helpers;
 pub mod metrics;
 pub mod resources;
@@ -84,6 +85,7 @@ pub const PEAK_WINDOW_S: f64 = 10.0;
 /// The monotonic clock in nanoseconds, the one pixelflux stamps its frames with
 /// (`CLOCK_MONOTONIC`), so a frame's capture time and the moment it reaches the wire are
 /// on one axis.
+#[cfg(target_os = "linux")]
 pub fn now_ns() -> i64 {
     let mut t = libc::timespec {
         tv_sec: 0,
@@ -92,6 +94,12 @@ pub fn now_ns() -> i64 {
     // SAFETY: `t` is a valid, writable timespec and CLOCK_MONOTONIC is always available.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
     t.tv_sec * 1_000_000_000 + t.tv_nsec
+}
+
+/// The monotonic clock in nanoseconds, the one pixelflux stamps its frames with.
+#[cfg(windows)]
+pub fn now_ns() -> i64 {
+    pixelflux::clock::now_ns()
 }
 
 /// Round to `digits` decimals the way the figures are published.
@@ -181,15 +189,18 @@ pub fn stream_info_message(report: &StreamInfo) -> Map<String, Json> {
     map.insert("striped".into(), json!(info.stripes > 1));
     map.insert("gpu".into(), json!(info.gpu));
     map.insert("driver".into(), json!(info.driver));
-    let encode_node = if info.hardware {
+    let encode_node = if info.hardware && info.encode_node >= 0 {
         pixelflux::render_node_path(info.encode_node)
     } else {
         String::new()
     };
     map.insert("encode_node".into(), json!(encode_node));
-    if let Some(renderer) = &report.renderer {
+    // X11 tells no size.
+    if info.width > 0 && info.height > 0 {
         map.insert("width".into(), json!(info.width));
         map.insert("height".into(), json!(info.height));
+    }
+    if let Some(renderer) = &report.renderer {
         map.insert("renderer".into(), json!(renderer.kind));
         map.insert("render_node".into(), json!(renderer.node));
         map.insert("render_gpu".into(), json!(renderer.gpu));
@@ -200,6 +211,7 @@ pub fn stream_info_message(report: &StreamInfo) -> Map<String, Json> {
 
 /// The size a stream description says its Wayland capture runs at.
 pub fn described_size(info: &Map<String, Json>) -> Option<(i32, i32)> {
+    info.get("renderer")?;
     let side = |key: &str| {
         info.get(key)
             .and_then(Json::as_i64)
