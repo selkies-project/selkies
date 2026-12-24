@@ -439,6 +439,11 @@ impl AppPipeline {
             self.pending_force_idr = true;
             return;
         }
+        if settings.encode_node_index != self.settings.encode_node_index {
+            self.surface = Surface::Untried;
+            self.surface_failures = 0;
+            self.drawn = None;
+        }
         self.requested = settings.clone();
         self.settings = settings;
         self.prefer_dmabuf = prefer_dmabuf;
@@ -1885,6 +1890,27 @@ mod tests {
             let flags = unsafe { libc::fcntl(drawn.planes[0].fd, libc::F_GETFD) };
             assert!(flags >= 0, "the frame kept for a still picture is closed");
         }
+    }
+
+    /// Settings that name another encode node have the GPU surface brought up there: one that
+    /// came up, or did not, on the node before says nothing of it.
+    #[test]
+    fn another_encode_node_gets_a_surface_of_its_own() {
+        let settings = CaptureSettings {
+            width: 64,
+            height: 64,
+            codec: Codec::H264,
+            use_cpu: true,
+            encode_node_index: 98,
+            ..Default::default()
+        };
+        let mut pipe = AppPipeline::new(settings.clone(), true);
+        assert!(pipe.surface().is_err(), "no such node");
+        assert!(matches!(pipe.surface, Surface::Unavailable));
+        let mut other = settings;
+        other.encode_node_index = 99;
+        pipe.reconfigure(other, true);
+        assert!(matches!(pipe.surface, Surface::Untried));
     }
 
     /// A frame whose rows do not fit the bytes handed with it is dropped, not read past.
