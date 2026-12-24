@@ -33,7 +33,8 @@
 //! since, at any step before the bytes come back, reads as nothing, and its change reaches the
 //! watch as any other. Mutter keeps a copy of every selection and
 //! puts it in place when the owner goes, this side's own included; that copy reaches the watch as
-//! the change of owner it is, except the copy of a password, which reads as nothing ([`Owner`]).
+//! the change of owner it is, except the copy of a password, which reads as nothing ([`Owner`]),
+//! in the session that saw the password go and in every session after it.
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -181,6 +182,9 @@ struct State {
     held: Vec<String>,
     /// Numbers each `held`, so a read can be held to the one its caller saw.
     shown: u64,
+    /// Which owner may be Mutter's copy of a password, as the last session left it: the next
+    /// session is told of that copy as the owner it finds ([`Owner::carried`]).
+    secret_kept: Option<Kept>,
     /// Numbers the writes and clears; `settled` is the last one Mutter answered.
     no: u64,
     settled: u64,
@@ -454,6 +458,15 @@ impl Hub {
         self.changed.notify_all();
     }
 
+    /// The session's worker folded in a change of owner, after which `kept` may be Mutter's copy of
+    /// a password.
+    fn keep_secret(&self, link: &Arc<Link>, kept: Option<Kept>) {
+        let mut s = self.lock();
+        if s.carried_by(link) {
+            s.secret_kept = kept;
+        }
+    }
+
     /// Wait until the clipboard is wanted; false once the session ended first.
     fn wait_wanted(&self, link: &Link) -> bool {
         let s = self
@@ -617,7 +630,10 @@ enum Report {
 /// that drops the owner, and the session hears of each change before the manager does, so its
 /// signals are the owner going (no types), then the copy, with nothing between: the owner after a
 /// marked one went, offering only the type Mutter keeps it under, is that copy and reads as
-/// nothing. The rule mirrors Mutter's private table rather than any interface, and it has two
+/// nothing. A session Mutter enables is told of the owner it holds, so the next session is seeded
+/// from the hub with what this one left ([`Owner::carried`]): the copy found there reads as
+/// nothing too, and so does one found after a password the last session saw as the owner. The
+/// rule mirrors Mutter's private table rather than any interface, and it has two
 /// gaps, both on the safe side: where Mutter's fetch had not finished there is no copy, and a
 /// person's next copy offering that one type alone reads as nothing too; and Mutter 46 does not
 /// cancel the fetch from an earlier owner, which may land late and become the copy of a later
@@ -630,6 +646,8 @@ struct Owner {
     mimes: Vec<String>,
     /// Which next change of owner may be Mutter's copy of a password, while one may be.
     secret_kept: Option<Kept>,
+    /// The owner is what may be Mutter's copy of a password, which read as nothing.
+    hidden: Option<Kept>,
     report: Option<Report>,
     /// Counts the changes folded in, so a read can tell whether one came while it was served.
     changes: u64,
@@ -640,6 +658,7 @@ impl Owner {
     fn changed(&mut self, mimes: Vec<String>, own: bool) {
         let before = std::mem::replace(&mut self.mimes, mimes);
         let secret_kept = self.secret_kept.take();
+        let hidden = self.hidden.take();
         self.changes += 1;
         self.own = own;
         self.report = (!own).then_some(Report::Copy);
@@ -649,14 +668,25 @@ impl Owner {
         if self.mimes.is_empty() {
             self.secret_kept = if is_secret(&before) {
                 kept_mime(&before).map(Kept::Under)
-            } else if before.is_empty() {
-                secret_kept
             } else {
-                None
+                hidden.or(secret_kept.filter(|_| before.is_empty()))
             };
         } else if secret_kept.is_some_and(|kept| kept.may_be_copy(&self.mimes)) {
             self.mimes.clear();
+            self.hidden = secret_kept;
         }
+    }
+
+    /// Which owner may be Mutter's copy of a password for a session that starts now: Mutter
+    /// announces the owner it holds to a session it enables, so where the owner is a password, or
+    /// the copy of one that read as nothing, that copy may be what the next session finds.
+    fn carried(&self) -> Option<Kept> {
+        self.secret_kept.or(self.hidden).or_else(|| {
+            is_secret(&self.mimes)
+                .then(|| kept_mime(&self.mimes))
+                .flatten()
+                .map(Kept::Under)
+        })
     }
 
     /// Changes of owner were dropped, so who owns the selection is not known: it reads as nothing
@@ -666,6 +696,7 @@ impl Owner {
         self.own = false;
         self.changes += 1;
         self.secret_kept = Some(Kept::Unknown);
+        self.hidden = None;
         self.report = Some(Report::Look);
     }
 }
@@ -714,7 +745,10 @@ fn carry(hub: &Arc<Hub>, link: &Arc<Link>, bus: impl Bus) {
             hub,
             link,
             bus,
-            owner: Owner::default(),
+            owner: Owner {
+                secret_kept: hub.lock().secret_kept,
+                ..Owner::default()
+            },
             offered: None,
             pastes: Arc::default(),
             ended: false,
@@ -789,8 +823,14 @@ impl<B: Bus> Worker<'_, B> {
 
     fn event(&mut self, event: Event) {
         match event {
-            Event::Owner { mimes, own } => self.owner.changed(mimes, own),
-            Event::Lost => self.owner.lost(),
+            Event::Owner { mimes, own } => {
+                self.owner.changed(mimes, own);
+                self.hub.keep_secret(self.link, self.owner.carried());
+            }
+            Event::Lost => {
+                self.owner.lost();
+                self.hub.keep_secret(self.link, self.owner.carried());
+            }
             Event::Transfer { mime, serial } => self.paste(mime, serial),
             Event::Work => {}
             Event::Ended => self.ended = true,
@@ -852,6 +892,7 @@ impl<B: Bus> Worker<'_, B> {
         if enable {
             self.bus.enable(&mimes)?;
             self.owner.changed(mimes, true);
+            self.hub.keep_secret(self.link, self.owner.carried());
         } else {
             self.bus.select(&mimes)?;
         }
