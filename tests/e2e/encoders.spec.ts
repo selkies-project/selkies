@@ -18,6 +18,9 @@
 //         from the default encoder onto jpeg and back; the server restarts
 //         the capture each way and the picture survives. Over WebRTC the same
 //         select offers the full-frame encoders alone.
+// start:  over WebSockets a jpeg stream shows its first frame whole, which can
+//         come before the video worker is ready for it, where the screen then
+//         changes in one place alone.
 // return: over WebSockets a session leaves jpeg while the screen moves, with
 //         stripes still in the worker's decoder, and comes back to it: what
 //         is painted last, with nothing after it, is on the screen.
@@ -251,6 +254,36 @@ async function blockSwitch(host: Host, mode: string, wayland: boolean, res: Chec
         await host.stop();
     }
 }
+
+async function blockStart(host: Host, res: Checks): Promise<void> {
+    // No paint-over: what stands still is sent once, and nothing repairs what is not shown of it.
+    const { url } = await host.start({ label: 'start', mode: 'websockets', env: { SELKIES_ENCODER: 'jpeg', SELKIES_USE_PAINT_OVER_QUALITY: 'false' } });
+    const picture = new Picture(host, false, true);
+    await picture.paint();
+    const [owner, page] = await openPage(url, 'websockets', 'chromium');
+    try {
+        res.check('start: stream up', Boolean(await waitVideo(page, 'websockets')), '');
+        const divert = await waitDivert(page, true, 15, true);
+        res.check('start: jpeg decodes in the video worker', divert.on && divert.rows > 0, divert);
+        const sample = await picture.wait(page, 5);
+        res.check('start: the picture is on the screen beside what changes', picture.matches(sample), sample);
+    } finally {
+        await owner.close();
+        await picture.clear();
+        await host.stop();
+    }
+}
+
+test('jpeg start', async () => {
+    const res = new Checks('encoders-jpeg-start');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        await blockStart(host, res);
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});
 
 /** Holds every JPEG the video worker decodes for a second, so the stream leaves JPEG with some in flight. */
 const SLOW_JPEG_JS = `(() => {

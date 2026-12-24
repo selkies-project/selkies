@@ -613,6 +613,12 @@ let sinkPlayRefused = false;
  */
 let canvasGeomDirty = true;
 let jpegStripeRenderQueue: { image: StripeImage; startY: number; frameId: number; at: number }[] = [];
+/**
+ * The newest JPEG stripe of each row the page took itself, as it came, oldest
+ * first. A still screen sends a row once, so what came before the video worker
+ * was ready is handed over as its divert turns on.
+ */
+const jpegStripesTaken = new Map<number, ArrayBuffer>();
 /** JPEG stripes handed to a decoder that have not reached the queue yet. */
 let jpegStripeDecodesPending = 0;
 let isVideoPipelineActive = true;
@@ -2788,10 +2794,11 @@ const chunkStamp = createChunkStamp();
 let stripedOn = false, wirePort = null;
 let jpegLastRow = {}, jpegRowHeights = {}, jpegPending = 0;
 // Stripes are numbered as they arrive, which is the order a row's are drawn
-// in: frame ids start over with every stream. Those up to jpegEndedAt came
-// before striped mode last ended: their decodes still count out of jpegPending
-// as they land, and are never drawn.
-let jpegArrivals = 0, jpegEndedAt = 0;
+// in: frame ids start over with every stream. Those the page hands over came
+// before any off the wire, so theirs run below zero. jpegEpoch counts the
+// times striped mode ended: a decode begun before the last of them still
+// counts out of jpegPending as it lands, and is never drawn.
+let jpegArrivals = 0, jpegHandedOver = -(2 ** 32), jpegEpoch = 0;
 let stripeBack = null, stripeBackCtx = null;
 let stripeGeomW = 0, stripeGeomH = 0, stripeGeomKnown = false;
 let stripePendingId = null, stripeDirty = false, stripeBottom = false;
@@ -2800,7 +2807,7 @@ let presentedFrames = 0, wireDimsW = 0, wireDimsH = 0;
 const stripeClock = createStripeClock();
 
 function closeStripeState() {
-  jpegLastRow = {}; jpegRowHeights = {}; jpegEndedAt = jpegArrivals;
+  jpegLastRow = {}; jpegRowHeights = {}; jpegEpoch++;
   stripePendingId = null; stripeDirty = false; stripeBottom = false;
   if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
 }
@@ -2886,10 +2893,11 @@ function stripeMaybePresent() {
 
 // Draws one decoded stripe at its row offset; always consumes the image. at is
 // when the stripe arrived; the composite dates from its newest.
-function stripeCompose(image, y, h, frameId, at) {
+function stripeCompose(image, y, h, frameId, arrival, at) {
   const w = image.displayWidth !== undefined ? image.displayWidth : image.width;
   if (!stripeEnsureBack(w, y + h)) { try { image.close(); } catch (err) {} return; }
-  stripeBoundary(frameId);
+  // A handed-over row joins the frame the wire is on, if it has begun one.
+  if (arrival > 0 || stripePendingId === null) stripeBoundary(frameId);
   if (at > compositeArrival) compositeArrival = at;
   try { stripeBackCtx.drawImage(image, 0, y); stripeDirty = true; } catch (err) {}
   try { image.close(); } catch (err) {}
@@ -2897,20 +2905,24 @@ function stripeCompose(image, y, h, frameId, at) {
   stripeMaybePresent();
 }
 
-function onJpegStripe(buffer, at) {
+// One stripe off the wire, or one the page took before the divert reached the
+// socket's thread and hands over: it counted that one itself.
+function onJpegStripe(buffer, at, handedOver) {
   if (buffer.byteLength < 7) return;
   const head = new Uint8Array(buffer, 0, 6);
   const frameId = (head[2] << 8) | head[3];
   const y = (head[4] << 8) | head[5];
-  wireChunks++;
-  if (frameId !== wireLastId) { wireFrames++; wireLastId = frameId; }
-  stripeClock.note(frameId);
+  if (!handedOver) {
+    wireChunks++;
+    if (frameId !== wireLastId) { wireFrames++; wireLastId = frameId; }
+    stripeClock.note(frameId);
+  }
   const data = buffer.slice(6);
   if (data.byteLength === 0) return;
-  const arrival = ++jpegArrivals;
+  const arrival = handedOver ? ++jpegHandedOver : ++jpegArrivals, epoch = jpegEpoch;
   const done = (image) => {
     jpegPending--;
-    if (image && arrival <= jpegEndedAt) { try { image.close(); } catch (err) {} image = null; }
+    if (image && epoch !== jpegEpoch) { try { image.close(); } catch (err) {} image = null; }
     if (!image) { stripeMaybePresent(); return; }
     if (jpegLastRow[y] > arrival) {
       try { image.close(); } catch (err) {}
@@ -2920,7 +2932,7 @@ function onJpegStripe(buffer, at) {
     jpegLastRow[y] = arrival;
     const h = image.displayHeight !== undefined ? image.displayHeight : image.height;
     jpegRowHeights[y] = h;
-    stripeCompose(image, y, h, frameId, at);
+    stripeCompose(image, y, h, frameId, arrival, at);
   };
   if (typeof ImageDecoder !== 'undefined') {
     let d = null;
@@ -2944,7 +2956,7 @@ function onWire(message) {
   statsBytes += buffer.byteLength;
   if (stripedOn) {
     const type = new Uint8Array(buffer, 0, 1)[0];
-    if (type === 0x03) onJpegStripe(buffer, at);
+    if (type === 0x03) onJpegStripe(buffer, at, false);
     return;
   }
   if (buffer.byteLength < 13) return;
@@ -3027,6 +3039,7 @@ self.onmessage = (e) => {
     startWireStats();
     return;
   }
+  if (m.type === 'stripe') { if (stripedOn) onJpegStripe(m.buffer, NaN, true); return; }
   if (m.type === 'tellNextFrame') { tellNextFrame = true; return; }
   if (m.type === 'wireMode') {
     const striped = !!m.striped;
@@ -3327,11 +3340,21 @@ function updateVideoDivert(force?: boolean): void {
       // The worker decodes now; a page-built decoder would only sit
       // configured behind it until the next resize or reconnect.
       clearAllVncStripeDecoders();
+      // Newest first, whose frame id is the one the worker then acks.
+      for (const buffer of [...jpegStripesTaken.values()].reverse()) handStripeOver(buffer);
       cleanupJpegStripeQueue();
     }
     syncWireGeom();
     activateWorkerSinkDisplay();
   }
+}
+
+/**
+ * Gives the video worker a JPEG stripe that reached the page.
+ * @param buffer The stripe's message, which moves to the worker.
+ */
+function handStripeOver(buffer: ArrayBuffer): void {
+  try { videoWorker?.postMessage({ type: 'stripe', buffer }, [buffer]); } catch (e) { /* respawns fresh */ }
 }
 
 /** Sink descriptions already announced, so a re-handshake never repeats one. */
@@ -9438,6 +9461,10 @@ class WorkerWebSocket {
 
         if (canProcessJpeg) {
           if (jpegDataBuffer.byteLength === 0) return;
+          // Under way as the divert turned on.
+          if (videoDivertOn && videoDivertStriped) { handStripeOver(arrayBuffer); return; }
+          jpegStripesTaken.delete(stripe_y_start);
+          jpegStripesTaken.set(stripe_y_start, arrayBuffer);
           void decodeAndQueueJpegStripe(stripe_y_start, jpegDataBuffer, jpegFrameId, arrival);
         }
 
@@ -10854,6 +10881,7 @@ function cleanupJpegStripeQueue(): void {
     }
   }
   if (closedCount > 0) console.log(`Cleanup: Closed ${closedCount} JPEG stripe images.`);
+  jpegStripesTaken.clear();
   lastDrawnJpegStripeFrameId = {};
   stripePendingFrameId = null;
   stripePendingDirty = false;

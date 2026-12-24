@@ -1013,6 +1013,7 @@ pub static SUITES: &[Suite] = &[
             "wr-x11",
             "ws-wl",
             "wr-wl",
+            "jpeg start",
             "jpeg return",
             "jpeg restart",
         ],

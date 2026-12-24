@@ -14,7 +14,9 @@
  * is presented with no later frame to push it out. Frame ids start over with a
  * stream, so a row's order is its arrival's: a restarted stream's low ids are
  * drawn, whatever of the old one came before them, and a decode that lands
- * after a newer one of its row is not.
+ * after a newer one of its row is not. Rows the page took before the worker
+ * read the wire are drawn where the wire has brought none, and acknowledged by
+ * the newest of their ids until it brings a frame.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -35,8 +37,16 @@ class FakeCanvas {
   height: number;
   draws = 0;
   constructor(width = 0, height = 0) { this.width = width; this.height = height; }
-  getContext(): object { return { drawImage: (): void => { this.draws++; } }; }
+  getContext(): object {
+    return { drawImage: (_image: unknown, _x: number, y: number): void => {
+      this.draws++;
+      if (this !== screen) drawnAt.push(y);
+    } };
+  }
 }
+
+/** Where each stripe was drawn on the back-buffer. */
+const drawnAt: number[] = [];
 
 /** Decodes the audit holds back, and whether it does. */
 const held: (() => void)[] = [];
@@ -136,6 +146,33 @@ await frame(port, 230);
 presented.length = 0;
 await frame(wire(2), 5);
 check('a new socket is shown from its first frame', JSON.stringify(presented) === '[5]', presented);
+
+/** What the page hands over: one stripe's message. */
+function handOver(id: number, y: number): void {
+  post(scope, { type: 'stripe', buffer: new Uint8Array([3, 0, id >> 8, id & 255, y >> 8, y & 255, 1, 2]).buffer });
+}
+/** A worker back from the video codec, reading a socket of its own. */
+function startOver(gen: number): Port {
+  post(scope, { type: 'wireMode', striped: false, codec: 'h264' });
+  post(scope, { type: 'wireMode', striped: true, codec: null });
+  presented.length = 0;
+  drawnAt.length = 0;
+  return wire(gen);
+}
+const early = startOver(3);
+handOver(8, 0);
+handOver(0, 64);
+await wait(20);
+check('rows the page hands over are shown, by the newest of their ids', JSON.stringify([presented, [...drawnAt].sort()]) === '[[8],[0,64]]', { presented, drawnAt });
+await frame(early, 9);
+check('and the wire goes on from them', presented.at(-1) === 9, presented);
+
+const late = startOver(4);
+stripe(late, 9, 0);
+handOver(8, 0);
+handOver(0, 64);
+await wait(20);
+check('a row the wire has brought is not drawn over', JSON.stringify([...drawnAt].sort()) === '[0,64]' && presented.every((id) => id === 9), { presented, drawnAt });
 
 console.log(`[worker-stripes] ${failed ? 'FAILED' : 'OK'}`);
 process.exit(failed ? 1 : 0);
