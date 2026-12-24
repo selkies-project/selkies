@@ -65,7 +65,11 @@
   points include browser webcam bitstreams and H.264 SPS input in `crates/pixelflux/src/{webcam,encoders/sps.rs}`,
   microphone Opus and RED in `crates/pcmflux/src/red.rs`, the Computer Use action and recorder requests in
   `crates/pixelflux/src/computer_use.rs` (JSON a token holder sends), and untrusted Wayland buffers and local
-  recording, webcam, and Ogg sockets. pixelflux's own token-gated HTTP server for those requests
+  recording, webcam, and Ogg sockets, and what a VNC server sends the capture source `crates/pixelflux/src/vnc`
+  connects to where `CaptureSettings::vnc_url` names one: the operator picks the server and nobody else does, but its
+  bytes are not trusted, so every size, length, and compressed stream decodes within a fixed bound or ends the
+  connection, and the text it gives the log or an error is one printable line. The server's password is never
+  logged; plain VNC carries it weakly and the session in the clear. pixelflux's own token-gated HTTP server for those requests
   (`crates/pixelflux/src/computer_use/server.rs`, the `computer-use-server` feature) is built into its Python
   wheel alone (`PIXELFLUX_CU`); the `selkies` executable does not carry it.
 - `selkies qemu` (`crates/selkies-qemu`): what a virtual machine's guest controls reaches this process through QEMU,

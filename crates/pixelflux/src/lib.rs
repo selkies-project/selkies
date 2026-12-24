@@ -72,11 +72,14 @@ mod app_surface;
 /// The handle a consumer captures a screen with, on either backend.
 #[cfg(target_os = "linux")]
 mod capture;
+/// The handle of a capture that comes over the network: all of the capture where the platform has
+/// no screen capture of its own.
+#[cfg(not(target_os = "linux"))]
+mod capture_remote;
 /// The contract between a system's screen capture and the encoders.
 pub mod capturer;
 /// The clock frames are stamped with.
 mod clock;
-/// A cursor's image as a consumer takes it, from any backend.
 /// Encoder backends and the codec identities, wire framing, and rate-control policy they share.
 pub mod encoders;
 /// The one error type the public API returns.
@@ -114,11 +117,12 @@ pub mod screen_change;
 pub mod sink;
 /// The exact pixels of a still screen, laid over a 4:2:0 video stream.
 pub mod still;
+/// What a consumer reads of a running capture.
+mod stream_info;
 /// Kernel uinput devices, the first rung of host-capture input injection.
 #[cfg(target_os = "linux")]
 pub mod uinput;
 /// A remote framebuffer captured over VNC (RFB).
-#[cfg(target_os = "linux")]
 pub mod vnc;
 /// Headless Wayland compositor and cursor rendering.
 #[cfg(target_os = "linux")]
@@ -156,12 +160,15 @@ pub mod webcam;
 pub use capture::start_computer_use;
 #[cfg(target_os = "linux")]
 pub use capture::{
-    ScreenCapture, StreamInfo, StreamStats, recording_status, screenshot_png, shutdown,
-    start_recording, start_recording_screens, stop_recording,
+    ScreenCapture, recording_status, screenshot_png, shutdown, start_recording,
+    start_recording_screens, stop_recording,
 };
+#[cfg(not(any(target_os = "linux", windows)))]
+pub use capture_remote::{ScreenCapture, shutdown};
 pub use encoders::nvenc;
 pub use encoders::software::StripeState;
 pub use render_node::{hardware_encoders, render_node_name, render_node_path};
+pub use stream_info::{StreamInfo, StreamStats};
 #[cfg(target_os = "linux")]
 pub use wayland::compositor::{
     Compositor, OutputDesc, ThreadCommand, WaylandGpuProbe, WindowDesc, XWAYLAND_VAR, desktop_mode,
@@ -171,8 +178,8 @@ pub use wayland::compositor::{
 
 #[cfg(windows)]
 pub use crate::windows::{
-    OutputDesc, ScreenCapture, StreamInfo, StreamStats, recording_status, screenshot_png, shutdown,
-    start_recording, start_recording_screens, stop_recording,
+    OutputDesc, ScreenCapture, recording_status, screenshot_png, shutdown, start_recording,
+    start_recording_screens, stop_recording,
 };
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
@@ -341,8 +348,12 @@ pub struct CaptureSettings {
     pub video_max_qp: i32,
     /// The VNC server whose picture is streamed in place of a local screen (`vnc`):
     /// `tcp://host:port`, or `ws://host:port/path` behind a WebSocket bridge. Empty, the
-    /// default, captures the display and backend the other settings name.
+    /// default, captures the display and backend the other settings name. With it set those are
+    /// left unread, the capture's position, size, and scale among them: the stream is the
+    /// server's framebuffer at its own size.
     pub vnc_url: String,
+    /// The password for a VNC server that asks for one, empty for none.
+    pub vnc_password: vnc::Password,
 }
 
 /// The per-frame decision/quality knobs every encoder re-reads from the settings on each
@@ -457,6 +468,7 @@ impl Default for CaptureSettings {
             video_min_qp: 0,
             video_max_qp: 0,
             vnc_url: String::new(),
+            vnc_password: vnc::Password::default(),
         }
     }
 }
@@ -921,6 +933,10 @@ pub(crate) fn boost_thread_priority(nice: libc::c_int) {
         });
     }
 }
+
+/// No level is asked for where the scheduler is not told apart by one yet.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn boost_thread_priority(_nice: i32) {}
 
 #[cfg(test)]
 mod annexb_frame_type_tests {

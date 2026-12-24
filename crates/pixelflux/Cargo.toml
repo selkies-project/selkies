@@ -59,6 +59,10 @@ base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 cfg-if = "1"
+# The VNC source (src/vnc): the cipher of VNC authentication, and the proof of a WebSocket's
+# handshake.
+des = "0.9"
+sha1 = "0.11"
 
 # The Linux capture backends: the headless Smithay compositor with the portals and virtual devices
 # it serves, the X11 capture paths, and VA-API.

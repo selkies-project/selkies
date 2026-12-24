@@ -228,6 +228,7 @@ pub(crate) fn extract_settings(settings: &Bound<'_, PyAny>) -> PyResult<CaptureS
             .and_then(|v| v.extract::<i32>().ok())
             .unwrap_or(0),
         vnc_url: text("vnc_url"),
+        vnc_password: crate::vnc::Password::new(text("vnc_password")),
         video_max_qp: settings
             .getattr("video_max_qp")
             .ok()
@@ -1069,6 +1070,9 @@ struct PyCaptureSettings {
     /// `ws://host:port/path`; empty captures the display.
     #[pyo3(get, set)]
     vnc_url: String,
+    /// Password of a VNC server that asks for one.
+    #[pyo3(get, set)]
+    vnc_password: String,
     #[pyo3(get, set)]
     auto_adjust_screen_capture_size: bool,
     /// Emit the bare encoded payload without the wire header; with H.264 each frame is one
@@ -1157,6 +1161,7 @@ impl PyCaptureSettings {
             video_min_qp: 0,
             video_max_qp: 0,
             vnc_url: String::new(),
+            vnc_password: String::new(),
             auto_adjust_screen_capture_size: false,
             omit_stripe_headers: false,
             acknowledge_references: false,
@@ -1755,6 +1760,26 @@ impl PyScreenCapture {
         let c = self.0.clone();
         py.detach(move || c.set_cursor_rendering(enabled))
             .map_err(PyErr::from)
+    }
+
+    /// Press or release the key typing X `keysym` on the machine a VNC capture shows, `number`
+    /// its XT key number where the caller knows it. False where nothing took it: no VNC capture
+    /// runs here, or its connection is down.
+    #[pyo3(signature = (keysym, down, number=None))]
+    fn vnc_key(&self, keysym: u32, down: bool, number: Option<u32>) -> bool {
+        self.0.remote().is_some_and(|r| r.key(keysym, down, number))
+    }
+
+    /// Put that machine's pointer at `(x, y)` in the picture's pixels, `buttons` held by the
+    /// protocol's mask: bits 0 to 2 left, middle, and right, 3 to 6 the wheel's steps up, down,
+    /// left, and right.
+    fn vnc_pointer(&self, x: u16, y: u16, buttons: u8) -> bool {
+        self.0.remote().is_some_and(|r| r.pointer(x, y, buttons))
+    }
+
+    /// Ask that machine for a screen of this size, which its VNC server may refuse.
+    fn vnc_resize(&self, width: u16, height: u16) -> bool {
+        self.0.remote().is_some_and(|r| r.resize(width, height))
     }
 
     /// `cb(msg_type: str, png: bytes, hot_x: int, hot_y: int)` for whichever backend runs,

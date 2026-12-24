@@ -1,0 +1,566 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! The messages of a running session (RFC 6143, sections 7.5 to 7.8, and the community's
+//! registered extensions): the ones the client writes, and [`Reader`], which reads the server's.
+//!
+//! The server's messages carry no length of their own, so one whose type or encoding is unknown
+//! cannot be read past: it ends the connection. Everything the client asked for or the protocol
+//! lets a server send unasked is read: the bell is dropped, the entries of a color map the
+//! client's pixel format does not use are read past, and text the server copied is handed on up
+//! to [`MAX_TEXT`] bytes, the rest of a longer one read past up to [`MAX_SKIPPED_TEXT`].
+//!
+//! Extensions are used as the protocol wants them, after the server shows it has them: a size is
+//! asked for once an ExtendedDesktopSize rectangle came, keys carry their key number once the
+//! server answered the QEMU key event's pseudo-encoding.
+
+use std::io::Read;
+
+use super::framebuffer::{Framebuffer, Rect};
+use super::{rects, wire};
+
+/// The encodings and pseudo-encodings by number.
+mod encoding {
+    pub const RAW: i32 = 0;
+    pub const COPY_RECT: i32 = 1;
+    pub const RRE: i32 = 2;
+    pub const HEXTILE: i32 = 5;
+    pub const DESKTOP_SIZE: i32 = -223;
+    pub const LAST_RECT: i32 = -224;
+    pub const CURSOR: i32 = -239;
+    pub const EXTENDED_KEYS: i32 = -258;
+    pub const EXTENDED_DESKTOP_SIZE: i32 = -308;
+}
+
+/// The longest text taken from or given to the server's clipboard, in bytes of Latin-1.
+pub const MAX_TEXT: u32 = 1 << 20;
+/// The longest text read past; a longer one ends the connection.
+const MAX_SKIPPED_TEXT: u32 = 1 << 26;
+/// The largest edge of a cursor.
+const MAX_CURSOR: u16 = 1024;
+
+/// The pixel format the client asks for: 32 bits a pixel, depth 24, true color, little-endian,
+/// blue in the lowest byte, which is the order the encoders read.
+pub const PIXEL_FORMAT: [u8; 16] = [
+    32, 24, 0, 1, // bits per pixel, depth, big-endian, true color
+    0, 255, 0, 255, 0, 255, // red, green, and blue maximum
+    16, 8, 0, // red, green, and blue shift
+    0, 0, 0,
+];
+
+/// The screen a SetDesktopSize names again, as the server described it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Screen {
+    pub id: u32,
+    pub flags: u32,
+}
+
+/// SetPixelFormat with [`PIXEL_FORMAT`].
+pub fn set_pixel_format() -> Vec<u8> {
+    let mut message = vec![0, 0, 0, 0];
+    message.extend_from_slice(&PIXEL_FORMAT);
+    message
+}
+
+/// SetEncodings: what [`Reader`] reads, the encoding preferred first. Without `cursor` the
+/// server is not told the client draws the pointer, and paints it into the framebuffer itself.
+pub fn set_encodings(cursor: bool) -> Vec<u8> {
+    let mut encodings = vec![
+        encoding::COPY_RECT,
+        encoding::HEXTILE,
+        encoding::RRE,
+        encoding::RAW,
+        encoding::EXTENDED_DESKTOP_SIZE,
+        encoding::DESKTOP_SIZE,
+        encoding::LAST_RECT,
+        encoding::EXTENDED_KEYS,
+    ];
+    if cursor {
+        encodings.push(encoding::CURSOR);
+    }
+    let mut message = vec![2, 0];
+    message.extend_from_slice(&(encodings.len() as u16).to_be_bytes());
+    message.extend(encodings.into_iter().flat_map(i32::to_be_bytes));
+    message
+}
+
+/// FramebufferUpdateRequest for a whole framebuffer: what changed since the last update, or
+/// where not `incremental` every pixel.
+pub fn update_request(incremental: bool, width: u16, height: u16) -> Vec<u8> {
+    let mut message = vec![3, u8::from(incremental), 0, 0, 0, 0];
+    message.extend_from_slice(&width.to_be_bytes());
+    message.extend_from_slice(&height.to_be_bytes());
+    message
+}
+
+/// KeyEvent, or with a key number the QEMU extended key event, which only a server that offered
+/// it reads.
+pub fn key(keysym: u32, down: bool, number: Option<u32>) -> Vec<u8> {
+    let mut message = match number {
+        None => vec![4, u8::from(down), 0, 0],
+        Some(_) => vec![255, 0, 0, u8::from(down)],
+    };
+    message.extend_from_slice(&keysym.to_be_bytes());
+    message.extend(number.into_iter().flat_map(u32::to_be_bytes));
+    message
+}
+
+/// PointerEvent.
+pub fn pointer(x: u16, y: u16, buttons: u8) -> Vec<u8> {
+    let mut message = vec![5, buttons];
+    message.extend_from_slice(&x.to_be_bytes());
+    message.extend_from_slice(&y.to_be_bytes());
+    message
+}
+
+/// ClientCutText, which carries Latin-1 with bare newlines: a character outside it goes as a
+/// question mark, and a text past [`MAX_TEXT`] is cut there.
+pub fn cut_text(text: &str) -> Vec<u8> {
+    let latin: Vec<u8> = text
+        .replace("\r\n", "\n")
+        .chars()
+        .take(MAX_TEXT as usize)
+        .map(|c| match c {
+            '\r' => b'\n',
+            _ => u8::try_from(u32::from(c)).unwrap_or(b'?'),
+        })
+        .collect();
+    let mut message = vec![6, 0, 0, 0];
+    message.extend_from_slice(&(latin.len() as u32).to_be_bytes());
+    message.extend(latin);
+    message
+}
+
+/// SetDesktopSize to one screen that fills `width` by `height`.
+pub fn set_desktop_size(width: u16, height: u16, screen: Screen) -> Vec<u8> {
+    let mut message = vec![251, 0];
+    message.extend_from_slice(&width.to_be_bytes());
+    message.extend_from_slice(&height.to_be_bytes());
+    message.extend_from_slice(&[1, 0]);
+    message.extend_from_slice(&screen.id.to_be_bytes());
+    message.extend_from_slice(&[0; 4]);
+    message.extend_from_slice(&width.to_be_bytes());
+    message.extend_from_slice(&height.to_be_bytes());
+    message.extend_from_slice(&screen.flags.to_be_bytes());
+    message
+}
+
+/// The pointer's image as the server sent it: pixels in the framebuffer's format and a mask with
+/// a bit for each, rows padded to whole bytes, the leftmost pixel in a byte's highest bit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    pub width: u16,
+    pub height: u16,
+    pub hot_x: u16,
+    pub hot_y: u16,
+    pub pixels: Vec<u8>,
+    pub mask: Vec<u8>,
+}
+
+/// What a message brought besides pixels, told as it is read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Cursor(Cursor),
+    /// Text the server copied.
+    Text(String),
+    /// The server takes requests for a size, and `Screen` is the one to name in them.
+    TakesSize(Screen),
+    /// The server refused the size asked for, with the protocol's reason.
+    SizeRefused(&'static str),
+    /// The server takes key numbers beside keysyms.
+    TakesKeyNumbers,
+}
+
+/// What reading one message leaves to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum After {
+    /// An update came whole; the next one is to be asked for, all of it where `whole`, as after
+    /// a DesktopSize rectangle, whose server may count the framebuffer as lost.
+    Update { whole: bool },
+    /// A message that asks for nothing.
+    Other,
+}
+
+/// The server's messages, read into the framebuffer they describe.
+pub struct Reader {
+    pub fb: Framebuffer,
+}
+
+impl Reader {
+    /// A reader for a connection that starts with `fb`.
+    pub fn new(fb: Framebuffer) -> Self {
+        Self { fb }
+    }
+
+    /// Read one message. An error leaves the stream at no known place, so the connection is over.
+    pub fn read(
+        &mut self,
+        from: &mut impl Read,
+        tell: &mut impl FnMut(Event),
+    ) -> Result<After, String> {
+        match wire::u8(from)? {
+            0 => {
+                let whole = self.update(from, tell)?;
+                Ok(After::Update { whole })
+            }
+            1 => {
+                let [_, _, _, high, low] = wire::array(from)?;
+                wire::skip(from, u64::from(u16::from_be_bytes([high, low])) * 6)?;
+                Ok(After::Other)
+            }
+            2 => Ok(After::Other),
+            3 => {
+                let [_, _, _] = wire::array(from)?;
+                if let Some(text) = text(from)? {
+                    tell(Event::Text(text));
+                }
+                Ok(After::Other)
+            }
+            other => Err(format!(
+                "the server sent a message of the unknown type {other}"
+            )),
+        }
+    }
+
+    /// Read a FramebufferUpdate; whether the next has to bring every pixel.
+    fn update(
+        &mut self,
+        from: &mut impl Read,
+        tell: &mut impl FnMut(Event),
+    ) -> Result<bool, String> {
+        let [_, high, low] = wire::array(from)?;
+        let mut whole = false;
+        for _ in 0..u16::from_be_bytes([high, low]) {
+            let rect = Rect::new(
+                wire::u16(from)?,
+                wire::u16(from)?,
+                wire::u16(from)?,
+                wire::u16(from)?,
+            );
+            let encoding = i32::from_be_bytes(wire::array(from)?);
+            match encoding {
+                encoding::LAST_RECT => break,
+                encoding::DESKTOP_SIZE => {
+                    whole |= (rect.w, rect.h) != (self.fb.width(), self.fb.height());
+                    self.fb.resize(rect.w, rect.h)?;
+                }
+                encoding::EXTENDED_DESKTOP_SIZE => self.extended_size(from, rect, tell)?,
+                encoding::EXTENDED_KEYS => tell(Event::TakesKeyNumbers),
+                encoding::CURSOR => tell(Event::Cursor(cursor(from, rect)?)),
+                _ => self.pixels(from, rect, encoding)?,
+            }
+        }
+        Ok(whole)
+    }
+
+    /// Read a rectangle of pixels.
+    fn pixels(&mut self, from: &mut impl Read, rect: Rect, encoding: i32) -> Result<(), String> {
+        self.fb.admit(rect)?;
+        match encoding {
+            encoding::RAW => rects::raw(from, &mut self.fb, rect)?,
+            encoding::COPY_RECT => rects::copy(from, &mut self.fb, rect)?,
+            encoding::RRE => rects::rre(from, &mut self.fb, rect)?,
+            encoding::HEXTILE => rects::hextile(from, &mut self.fb, rect)?,
+            other => {
+                return Err(format!(
+                    "the server sent a rectangle in encoding {other}, which was not asked for"
+                ));
+            }
+        }
+        self.fb.note(rect);
+        Ok(())
+    }
+
+    /// Read an ExtendedDesktopSize rectangle, whose position says who asked for the size and how
+    /// that went. One that answers this client with a refusal describes no size.
+    fn extended_size(
+        &mut self,
+        from: &mut impl Read,
+        rect: Rect,
+        tell: &mut impl FnMut(Event),
+    ) -> Result<(), String> {
+        let [screens, _, _, _] = wire::array(from)?;
+        for i in 0..screens {
+            let screen: [u8; 16] = wire::array(from)?;
+            if i == 0 {
+                let field = |at: usize| u32::from_be_bytes([0, 1, 2, 3].map(|i| screen[at + i]));
+                tell(Event::TakesSize(Screen {
+                    id: field(0),
+                    flags: field(12),
+                }));
+            }
+        }
+        if screens == 0 {
+            tell(Event::TakesSize(Screen::default()));
+        }
+        let (asked_here, status) = (rect.x == 1, rect.y);
+        if asked_here && status != 0 {
+            // A forwarded request is answered again with the size once the guest took it.
+            if status != 4 {
+                tell(Event::SizeRefused(match status {
+                    1 => "resizing is prohibited",
+                    2 => "out of resources",
+                    3 => "the size is invalid",
+                    _ => "no reason given",
+                }));
+            }
+            return Ok(());
+        }
+        self.fb.resize(rect.w, rect.h)
+    }
+}
+
+/// Read a Cursor rectangle, whose position is the hotspot.
+fn cursor(from: &mut impl Read, rect: Rect) -> Result<Cursor, String> {
+    if rect.w > MAX_CURSOR || rect.h > MAX_CURSOR {
+        return Err(format!("the server sent a {}x{} cursor", rect.w, rect.h));
+    }
+    let (width, height) = (usize::from(rect.w), usize::from(rect.h));
+    let mut pixels = vec![0; width * height * 4];
+    let mut mask = vec![0; width.div_ceil(8) * height];
+    wire::fill(from, &mut pixels)?;
+    wire::fill(from, &mut mask)?;
+    Ok(Cursor {
+        width: rect.w,
+        height: rect.h,
+        hot_x: rect.x,
+        hot_y: rect.y,
+        pixels,
+        mask,
+    })
+}
+
+/// Read a ServerCutText's text; None for one too long to hand on, which is read past.
+fn text(from: &mut impl Read) -> Result<Option<String>, String> {
+    let length = wire::u32(from)?;
+    if length > MAX_SKIPPED_TEXT {
+        return Err(format!("the server copied a text of {length} bytes"));
+    }
+    if length > MAX_TEXT {
+        wire::skip(from, u64::from(length))?;
+        return Ok(None);
+    }
+    let mut latin = vec![0; length as usize];
+    wire::fill(from, &mut latin)?;
+    Ok(Some(latin.into_iter().map(char::from).collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A FramebufferUpdate that says it holds `count` rectangles.
+    fn update(count: u16, rects: &[(Rect, i32, Vec<u8>)]) -> Vec<u8> {
+        let mut wire = vec![0, 0];
+        wire.extend(count.to_be_bytes());
+        for (rect, encoding, data) in rects {
+            wire.extend(
+                [rect.x, rect.y, rect.w, rect.h]
+                    .iter()
+                    .flat_map(|v| v.to_be_bytes()),
+            );
+            wire.extend(encoding.to_be_bytes());
+            wire.extend(data);
+        }
+        wire
+    }
+
+    fn reader() -> Reader {
+        Reader::new(Framebuffer::new(8, 6).unwrap())
+    }
+
+    /// Read every message of `wire`.
+    fn read(reader: &mut Reader, wire: &[u8]) -> Result<(Vec<After>, Vec<Event>), String> {
+        let (mut from, mut after, mut events) = (wire, Vec::new(), Vec::new());
+        while !from.is_empty() {
+            after.push(reader.read(&mut from, &mut |event| events.push(event))?);
+        }
+        Ok((after, events))
+    }
+
+    fn pixels(count: usize, blue: u8) -> Vec<u8> {
+        [blue, 0, 0, 0].repeat(count)
+    }
+
+    #[test]
+    fn a_bell_a_color_map_and_a_copied_text_pass_without_ending_the_session() {
+        let mut wire = vec![2, 1, 0, 0, 9, 0, 2];
+        wire.extend([7; 12]);
+        wire.extend([3, 0, 0, 0, 0, 0, 0, 5]);
+        wire.extend(b"tab\xe9\n");
+        wire.extend(update(1, &[(Rect::new(0, 0, 1, 1), 0, pixels(1, 9))]));
+        let mut reader = reader();
+        let (after, events) = read(&mut reader, &wire).unwrap();
+        assert_eq!(
+            after,
+            [
+                After::Other,
+                After::Other,
+                After::Other,
+                After::Update { whole: false }
+            ]
+        );
+        assert_eq!(events, [Event::Text("tab\u{e9}\n".into())]);
+        assert_eq!(reader.fb.pixels()[0], 9);
+    }
+
+    #[test]
+    fn a_text_past_the_bound_is_read_past_and_one_without_end_refused() {
+        let text = |length: u32| {
+            let mut wire = vec![3, 0, 0, 0];
+            wire.extend(length.to_be_bytes());
+            wire
+        };
+        let mut long = text(MAX_TEXT + 1);
+        long.resize(long.len() + MAX_TEXT as usize + 1, b'a');
+        long.push(2);
+        let (after, events) = read(&mut reader(), &long).unwrap();
+        assert_eq!((after.len(), events.len()), (2, 0));
+        assert!(read(&mut reader(), &text(u32::MAX)).is_err());
+        assert!(read(&mut reader(), &text(MAX_TEXT)).is_err(), "cut short");
+    }
+
+    #[test]
+    fn a_last_rectangle_ends_an_update_of_unknown_length() {
+        let wire = update(
+            65535,
+            &[
+                (Rect::new(1, 1, 2, 1), 0, pixels(2, 4)),
+                (Rect::default(), -224, vec![]),
+            ],
+        );
+        let mut reader = reader();
+        let (after, _) = read(&mut reader, &[wire, vec![2]].concat()).unwrap();
+        assert_eq!(after, [After::Update { whole: false }, After::Other]);
+        assert_eq!(reader.fb.damage(), [Rect::new(1, 1, 2, 1)]);
+    }
+
+    #[test]
+    fn a_desktop_size_asks_for_every_pixel_once_the_size_changed() {
+        let size = |w, h| update(1, &[(Rect::new(3, 3, w, h), -223, vec![])]);
+        let mut reader = reader();
+        let (after, _) = read(&mut reader, &[size(20, 10), size(20, 10)].concat()).unwrap();
+        assert_eq!(
+            after,
+            [
+                After::Update { whole: true },
+                After::Update { whole: false }
+            ]
+        );
+        assert_eq!((reader.fb.width(), reader.fb.height()), (20, 10));
+        assert!(read(&mut reader, &size(0, 10)).is_err());
+    }
+
+    /// An ExtendedDesktopSize rectangle: who asked, how it went, the size, and one screen.
+    fn extended(who: u16, status: u16, w: u16, h: u16) -> Vec<u8> {
+        let mut data = vec![1, 0, 0, 0];
+        data.extend(77u32.to_be_bytes());
+        data.extend([0; 8]);
+        data.extend(5u32.to_be_bytes());
+        update(1, &[(Rect::new(who, status, w, h), -308, data)])
+    }
+
+    #[test]
+    fn an_extended_size_names_the_screen_and_is_never_answered_with_a_whole_request() {
+        let mut reader = reader();
+        let (after, events) = read(&mut reader, &extended(0, 0, 30, 20)).unwrap();
+        assert_eq!(after, [After::Update { whole: false }]);
+        assert_eq!(events, [Event::TakesSize(Screen { id: 77, flags: 5 })]);
+        assert_eq!((reader.fb.width(), reader.fb.height()), (30, 20));
+    }
+
+    #[test]
+    fn a_refused_size_changes_nothing_and_says_why() {
+        let mut reader = reader();
+        let (_, events) = read(&mut reader, &extended(1, 1, 30, 20)).unwrap();
+        assert_eq!(events[1..], [Event::SizeRefused("resizing is prohibited")]);
+        let (_, events) = read(&mut reader, &extended(1, 4, 30, 20)).unwrap();
+        assert_eq!(events.len(), 1, "a forwarded request is not refused");
+        assert_eq!((reader.fb.width(), reader.fb.height()), (8, 6));
+    }
+
+    #[test]
+    fn a_cursor_comes_with_its_hotspot_its_pixels_and_its_mask() {
+        let mut data = pixels(18, 3);
+        data.extend([1, 2, 3, 4]);
+        let wire = update(1, &[(Rect::new(4, 1, 9, 2), -239, data)]);
+        let (_, events) = read(&mut reader(), &wire).unwrap();
+        let [Event::Cursor(cursor)] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!((cursor.width, cursor.height), (9, 2));
+        assert_eq!((cursor.hot_x, cursor.hot_y), (4, 1));
+        assert_eq!(
+            (cursor.pixels.len(), &cursor.mask[..]),
+            (72, &[1, 2, 3, 4][..])
+        );
+        let huge = update(1, &[(Rect::new(0, 0, 65535, 65535), -239, vec![])]);
+        assert!(read(&mut reader(), &huge).is_err());
+    }
+
+    #[test]
+    fn rectangles_outside_the_framebuffer_are_refused_in_every_encoding() {
+        for encoding in [0, 1, 2, 5] {
+            for rect in [
+                Rect::new(0, 0, 65535, 65535),
+                Rect::new(7, 0, 2, 1),
+                Rect::new(0, 6, 1, 1),
+            ] {
+                let wire = update(1, &[(rect, encoding, vec![0; 64])]);
+                let refused = read(&mut reader(), &wire).unwrap_err();
+                assert!(refused.contains("outside"), "{encoding}: {refused}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_was_not_asked_for_ends_the_connection_by_name() {
+        let wire = update(1, &[(Rect::new(0, 0, 1, 1), 7, vec![])]);
+        assert!(
+            read(&mut reader(), &wire)
+                .unwrap_err()
+                .contains("encoding 7")
+        );
+        assert!(
+            read(&mut reader(), &[200])
+                .unwrap_err()
+                .contains("type 200")
+        );
+    }
+
+    #[test]
+    fn the_clients_messages_have_the_protocols_layout() {
+        assert_eq!(set_pixel_format().len(), 20);
+        let encodings = set_encodings(true);
+        assert_eq!(encodings[..4], [2, 0, 0, 9]);
+        assert_eq!(encodings.len(), 4 + 9 * 4);
+        assert_eq!(set_encodings(false).len(), 4 + 8 * 4);
+        assert_eq!(
+            update_request(false, 258, 3),
+            [3, 0, 0, 0, 0, 0, 1, 2, 0, 3]
+        );
+        assert_eq!(key(0xffe3, true, None), [4, 1, 0, 0, 0, 0, 0xff, 0xe3]);
+        assert_eq!(
+            key(0xff53, false, Some(0xcd)),
+            [255, 0, 0, 0, 0, 0, 0xff, 0x53, 0, 0, 0, 0xcd]
+        );
+        assert_eq!(pointer(536, 557, 1), [5, 1, 2, 0x18, 2, 0x2d]);
+        assert_eq!(
+            set_desktop_size(800, 600, Screen { id: 9, flags: 1 }),
+            [
+                251, 0, 3, 32, 2, 88, 1, 0, 0, 0, 0, 9, 0, 0, 0, 0, 3, 32, 2, 88, 0, 0, 0, 1
+            ]
+        );
+    }
+
+    #[test]
+    fn a_text_goes_out_as_latin_1_with_bare_newlines() {
+        assert_eq!(
+            cut_text("a\r\nb\rc\u{e9}\u{d55c}")[4..],
+            [0, 0, 0, 7, b'a', b'\n', b'b', b'\n', b'c', 0xe9, b'?']
+        );
+    }
+}

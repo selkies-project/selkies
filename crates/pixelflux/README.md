@@ -146,6 +146,22 @@ once, and the cadence then follows the input's phase, so a pointer moving at the
 rate is captured as it lands instead of up to a frame later. The frames pulled forward come out
 of a small budget, which keeps the sustained rate within a few percent of `target_fps`.
 
+### VNC servers
+
+Setting `vnc_url` to a VNC server streams **its** framebuffer in place of a local screen, on every
+platform: `tcp://host:port` (port 5900 where none is given), or `ws://host:port/path` behind a
+WebSocket bridge. That is how a machine without a desktop of its own to capture, such as a virtual
+machine in its firmware or its installer, is streamed. `vnc_password` answers a server that asks for
+one. The stream has the server's size and follows its changes; `capture_width`, `capture_height`,
+and the other settings of a local screen are not read, the encoder's are.
+
+`ScreenCapture.vnc_key(keysym, down, number)`, `vnc_pointer(x, y, buttons)`, and
+`vnc_resize(width, height)` drive the machine, the cursor callback gets its pointer, and the
+clipboard calls exchange text with it (Latin-1, as the protocol has no other). A connection that is
+lost is made again while the last picture stays. RFB 3.3, 3.7, and 3.8 are spoken, without
+authentication or with VNC authentication; neither encrypts, so a connection that leaves the machine
+belongs in a tunnel.
+
 ### Host capture (external compositors)
 
 Setting `wayland_host_display` to another compositor's socket captures **that** session instead
@@ -261,6 +277,8 @@ settings.capture_y = 0
 settings.capture_cursor = True
 settings.target_fps = 60.0
 settings.scale = 1.0  # Fractional scaling (Wayland only)
+settings.vnc_url = ""                               # Stream a VNC server's framebuffer instead of a local screen
+settings.vnc_password = ""                          # Its password, where it asks for one
 settings.wayland_host_display = ""                  # Capture from an EXTERNAL compositor instead of the built-in one (host-capture mode)
 
 # --- Codec ---

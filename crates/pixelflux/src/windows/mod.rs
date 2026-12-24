@@ -39,7 +39,7 @@ mod wait;
 mod wgc;
 
 pub(crate) use adapters::{open_texture_encoder, probe as probe_adapter};
-pub use capture::{ScreenCapture, StreamInfo, StreamStats, screenshot_png, shutdown};
+pub use capture::{ScreenCapture, screenshot_png, shutdown};
 pub use monitors::OutputDesc;
 pub use recording::{recording_status, start_recording, start_recording_screens, stop_recording};
 

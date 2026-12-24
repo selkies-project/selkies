@@ -5,7 +5,8 @@
  */
 
 //! [`ScreenCapture`] on Windows, the handle a consumer starts, steers, and stops a capture of one
-//! monitor with, and the shutdown that acts on every capture of the process.
+//! monitor with, or of a VNC server the settings name, and the shutdown that acts on every capture
+//! of the process.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -20,28 +21,16 @@ use crate::encoders::Codec;
 use crate::encoders::reference::ReferenceReport;
 use crate::encoders::software::EncodedStripe;
 use crate::sink::Delivery;
-use crate::{CaptureSettings, Error, LiveTunables, SHUTDOWN, join_within, report};
+use crate::vnc::Remote;
+use crate::{
+    CaptureSettings, Error, LiveTunables, SHUTDOWN, StreamInfo, StreamStats, capture_remote,
+    join_within,
+};
 
 /// How long a start waits for its source and its encoder to come up.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the process's end waits for the captures to let their encoders go.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
-
-/// What a capture streams and how it got there (`ScreenCapture::stream_info`). `renderer` is a
-/// Wayland compositor's, which no Windows capture has.
-#[derive(Clone, Debug)]
-pub struct StreamInfo {
-    pub info: report::StreamInfo,
-    pub renderer: Option<report::Renderer>,
-}
-
-/// A capture's counters (`ScreenCapture::stream_stats`): the totals since it started and the
-/// extremes since the previous read.
-#[derive(Clone, Copy, Debug)]
-pub struct StreamStats {
-    pub totals: report::StreamTotals,
-    pub peaks: report::StreamPeaks,
-}
 
 /// The controls of every live capture, which its thread holds one of until it ends, so a shutdown
 /// reaches those whose handle is gone.
@@ -66,6 +55,8 @@ pub struct ScreenCapture {
     /// The number its cursor sink is registered under.
     id: u64,
     inner: Mutex<State>,
+    /// The capture of a VNC server, which holds one while the settings name one.
+    remote: capture_remote::ScreenCapture,
 }
 
 impl Default for ScreenCapture {
@@ -80,6 +71,7 @@ impl ScreenCapture {
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             inner: Mutex::default(),
+            remote: capture_remote::ScreenCapture::new(),
         }
     }
 
@@ -103,6 +95,7 @@ impl ScreenCapture {
     /// join itself, so it leaves them to end on the flag, and a capture still starting is only
     /// flagged: its start joins it and publishes nothing.
     pub fn stop_capture(&self) -> Result<(), Error> {
+        self.remote.stop_capture()?;
         let state = std::mem::take(&mut *self.inner.lock().unwrap());
         let Some(controls) = state.controls else {
             return Ok(());
@@ -130,6 +123,9 @@ impl ScreenCapture {
     /// The codec this capture streams, by name: the one asked for, or the one its encoder was
     /// demoted to. None before a start and after a stop.
     pub fn active_codec(&self) -> Result<Option<String>, Error> {
+        if self.remote.holds() {
+            return self.remote.active_codec();
+        }
         Ok(self
             .running()
             .and_then(|c| Codec::from_id(c.codec.load(Ordering::Relaxed)))
@@ -138,6 +134,9 @@ impl ScreenCapture {
 
     /// What this capture streams and how it got there, or None before a start and after a stop.
     pub fn stream_info(&self) -> Option<StreamInfo> {
+        if self.remote.holds() {
+            return self.remote.stream_info();
+        }
         Some(StreamInfo {
             info: self.running()?.report.info(),
             renderer: None,
@@ -147,6 +146,9 @@ impl ScreenCapture {
     /// Cumulative counters of this capture since it started and the extremes since the previous
     /// read, or None without one.
     pub fn stream_stats(&self) -> Option<StreamStats> {
+        if self.remote.holds() {
+            return self.remote.stream_stats();
+        }
         let report = self.running()?.report.clone();
         Some(StreamStats {
             totals: report.totals(),
@@ -155,6 +157,9 @@ impl ScreenCapture {
     }
 
     pub fn request_idr_frame(&self) -> Result<(), Error> {
+        if self.remote.holds() {
+            return self.remote.request_idr_frame();
+        }
         self.tell(|c| c.force_idr.store(true, Ordering::Release))
     }
 
@@ -162,6 +167,9 @@ impl ScreenCapture {
     /// client that asked for them after the key frame it joined on. Nothing where the capture
     /// sends none (`CaptureSettings::still_lossless`).
     pub fn request_still(&self) -> Result<(), Error> {
+        if self.remote.holds() {
+            return self.remote.request_still();
+        }
         self.tell(|c| c.still_wanted.store(true, Ordering::Relaxed))
     }
 
@@ -169,6 +177,9 @@ impl ScreenCapture {
     /// the frames after it stop predicting from it, or a key frame follows where the encoder
     /// cannot leave it out.
     pub fn invalidate_reference(&self, frame_id: u16, withheld: bool) -> Result<(), Error> {
+        if self.remote.holds() {
+            return self.remote.invalidate_reference(frame_id, withheld);
+        }
         self.tell(|c| {
             c.reference_reports.lock().unwrap().push(if withheld {
                 ReferenceReport::Withheld(frame_id)
@@ -181,6 +192,9 @@ impl ScreenCapture {
     /// Every client holds frame `frame_id`, or where not `held` was sent it, which an encoder
     /// that keeps long-term references predicts its recovery from.
     pub fn acknowledge_reference(&self, frame_id: u16, held: bool) -> Result<(), Error> {
+        if self.remote.holds() {
+            return self.remote.acknowledge_reference(frame_id, held);
+        }
         self.tell(|c| {
             c.reference_reports.lock().unwrap().push(if held {
                 ReferenceReport::Held(frame_id)
@@ -192,6 +206,9 @@ impl ScreenCapture {
 
     /// Apply a live target-bitrate (kbps) change to the running capture.
     pub fn update_video_bitrate(&self, kbps: i32) -> Result<(), Error> {
+        if self.remote.holds() {
+            return self.remote.update_video_bitrate(kbps);
+        }
         self.tell(|c| {
             c.bitrate_kbps.store(kbps, Ordering::Relaxed);
             c.rate_dirty.store(true, Ordering::Release);
@@ -200,10 +217,16 @@ impl ScreenCapture {
 
     /// Apply the rate (kbps) the path the stream crosses carries, 0 where nothing measures it.
     pub fn update_link_rate(&self, kbps: i32) -> Result<(), Error> {
+        if self.remote.holds() {
+            return self.remote.update_link_rate(kbps);
+        }
         self.tell(|c| c.link_kbps.store(kbps, Ordering::Relaxed))
     }
 
     pub fn update_framerate(&self, fps: f64) -> Result<(), Error> {
+        if self.remote.holds() {
+            return self.remote.update_framerate(fps);
+        }
         self.tell(|c| {
             c.fps_bits.store(fps.max(1.0).to_bits(), Ordering::Relaxed);
             c.rate_dirty.store(true, Ordering::Release);
@@ -218,6 +241,9 @@ impl ScreenCapture {
 
     /// Live CBR VBV change, as a multiple of one frame's bit budget (<= 0 = policy default).
     pub fn update_vbv_multiplier(&self, multiplier: f64) -> Result<(), Error> {
+        if self.remote.holds() {
+            return self.remote.update_vbv_multiplier(multiplier);
+        }
         self.tell(|c| {
             c.vbv_mult_milli
                 .store((multiplier * 1000.0).round() as i32, Ordering::Relaxed);
@@ -227,6 +253,9 @@ impl ScreenCapture {
 
     /// Retune the live per-frame knobs (`LiveTunables::from_settings`) of a running capture.
     pub fn update_tunables(&self, settings: &CaptureSettings) -> Result<(), Error> {
+        if self.remote.holds() {
+            return self.remote.update_tunables(settings);
+        }
         self.tell(|c| {
             cursor::set_size_cap(settings.cursor_size_cap);
             *c.tunables.lock().unwrap() = Some(LiveTunables::from_settings(settings));
@@ -236,6 +265,9 @@ impl ScreenCapture {
     /// Have the pointer drawn into the captured pictures, in place of handing it to the cursor
     /// sink's consumer to draw.
     pub fn set_cursor_rendering(&self, enabled: bool) -> Result<(), Error> {
+        if self.remote.holds() {
+            return self.remote.set_cursor_rendering(enabled);
+        }
         self.tell(|c| *c.cursor_rendering.lock().unwrap() = Some(enabled))
     }
 
@@ -246,6 +278,7 @@ impl ScreenCapture {
         &self,
         sink: Option<Arc<dyn crate::sink::CursorSink>>,
     ) -> Result<(), Error> {
+        self.remote.set_cursor_sink(sink.clone())?;
         cursor::set_sink(self.id, sink);
         Ok(())
     }
@@ -267,6 +300,9 @@ impl ScreenCapture {
     /// Whether the capture delivers what its monitor shows: false once it stopped, failed, or has
     /// been without its monitor or its device for seconds.
     pub fn is_capturing(&self) -> bool {
+        if self.remote.holds() {
+            return self.remote.is_capturing();
+        }
         self.running()
             .is_some_and(|c| !c.stop.load(Ordering::Relaxed) && !c.gone.load(Ordering::Acquire))
     }
@@ -279,7 +315,10 @@ impl ScreenCapture {
 
     /// Lifecycle of this capture as `(state, last_error)`: `running`, with why where its source is
     /// being opened again, `failed` with the reason, or `idle`.
-    pub fn capture_state(&self, _display_id: u32) -> (String, Option<String>) {
+    pub fn capture_state(&self, display_id: u32) -> (String, Option<String>) {
+        if self.remote.holds() {
+            return self.remote.capture_state(display_id);
+        }
         let (ended, lost) = {
             let state = self.inner.lock().unwrap();
             (
@@ -305,7 +344,25 @@ impl ScreenCapture {
         Ok(monitors::outputs())
     }
 
-    /// Begin a capture of monitor `settings.display_id` delivering every frame to `sink`, once
+    /// The remote machine the capture shows, for its keys, pointer, and size, where it is one.
+    pub fn remote(&self) -> Option<Remote> {
+        self.remote.remote()
+    }
+
+    /// Give the server of a remote capture the text among `entries`.
+    pub fn set_clipboard(&self, entries: Vec<(String, Vec<u8>)>) -> Result<(), Error> {
+        self.remote.set_clipboard(entries)
+    }
+
+    /// Register the consumer of what the server of a remote capture copies.
+    pub fn set_clipboard_sink(
+        &self,
+        sink: Arc<dyn crate::sink::ClipboardSink>,
+    ) -> Result<(), Error> {
+        self.remote.set_clipboard_sink(sink)
+    }
+
+    /// Begin a capture of the VNC server `settings` name, or else of monitor `settings.display_id`, delivering every frame to `sink`, once
     /// whatever this handle captured before has stopped. Returns when the source and the encoder
     /// are up, or why they are not.
     pub fn start_capture(
@@ -314,6 +371,9 @@ impl ScreenCapture {
         settings: CaptureSettings,
     ) -> Result<(), Error> {
         self.stop_capture()?;
+        if !settings.vnc_url.is_empty() {
+            return self.remote.start_capture(sink, settings);
+        }
         crate::log::set_debug(settings.debug_logging);
         SHUTDOWN.store(false, Ordering::Relaxed);
         cursor::set_size_cap(settings.cursor_size_cap);
@@ -440,6 +500,7 @@ pub fn shutdown() {
     SHUTDOWN.store(true, Ordering::Relaxed);
     crate::recorder::finalize_on_exit();
     cursor::shutdown();
+    crate::vnc::shutdown();
     for c in LIVE.lock().unwrap().iter() {
         c.stop.store(true, Ordering::Relaxed);
     }

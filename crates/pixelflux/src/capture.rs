@@ -18,6 +18,8 @@ use crate::encoders::software::EncodedStripe;
 use crate::error::Error;
 use crate::render_node::{auto_render_node, first_render_node_index, render_node_index};
 use crate::sink::Delivery;
+use crate::stream_info::{StreamInfo, StreamStats};
+use crate::vnc::{Remote, VncCapture};
 use crate::wayland::compositor::{
     CURSOR_REGISTRATIONS, OutputDesc, PENDING_CURSOR_CALLBACK, ThreadCommand, WAYLAND_BACKEND,
     WindowDesc, ensure_compositor, running_compositor, wayland_active_codec, wayland_alive,
@@ -46,7 +48,7 @@ pub(crate) fn live_x11() -> &'static Mutex<Vec<Arc<crate::x11::Controls>>> {
 /// X11 controls and thread handle, and the capture / encode thread ids used to detect a re-entrant
 /// stop.
 struct ScState {
-    /// 0 = idle, 1 = X11, 2 = Wayland, 3 = VNC (remote framebuffer).
+    /// 0 = idle, 1 = X11, 2 = Wayland; a VNC capture is `vnc`.
     backend: u8,
     /// This capture holds one reference on the shared X11 cursor monitor. Set in
     /// the same locked section as `backend = 1` and TAKEN in the same locked
@@ -63,10 +65,8 @@ struct ScState {
     /// capture. A stop or a newer start in that window ends that capture, which is then never
     /// published.
     starting: Option<Arc<crate::x11::Controls>>,
-    /// The controls of the VNC capture this instance runs (backend == 3), set when its thread
-    /// is spawned, before the start has proven the connection live, so a stop arriving while it
-    /// still dials reaches the flag the capture loop reads.
-    vnc_controls: Option<Arc<crate::vnc::Controls>>,
+    /// The VNC capture this instance runs or is connecting, in place of either backend.
+    vnc: Option<Arc<VncCapture>>,
     handle: Option<thread::JoinHandle<()>>,
     cap_thread_id: Option<thread::ThreadId>,
     /// The internal encode thread's id, so a re-entrant stop arriving on it is
@@ -109,23 +109,6 @@ impl ScState {
 /// Unified capture handle, the one a consumer holds. Drives the X11 capture directly or delegates to the
 /// shared Wayland backend, chosen at `start_capture` time. Exposes start_capture / stop_capture /
 /// request_idr_frame / update_* / is_capturing, plus the Wayland input-injection methods.
-/// What a capture streams and how it got there (`ScreenCapture::stream_info`): the report
-/// with the encoder's GPU named, and the compositor's renderer where the capture runs on
-/// Wayland.
-#[derive(Clone, Debug)]
-pub struct StreamInfo {
-    pub info: report::StreamInfo,
-    pub renderer: Option<report::Renderer>,
-}
-
-/// A capture's counters (`ScreenCapture::stream_stats`): the totals since it started and the
-/// extremes since the previous read.
-#[derive(Clone, Copy, Debug)]
-pub struct StreamStats {
-    pub totals: report::StreamTotals,
-    pub peaks: report::StreamPeaks,
-}
-
 pub struct ScreenCapture {
     id: u64,
     inner: Mutex<ScState>,
@@ -174,6 +157,10 @@ impl ScreenCapture {
     /// next encode, or the shared Wayland backend.
     fn hand_report(&self, report: encoders::reference::ReferenceReport) {
         use encoders::reference::ReferenceReport;
+        if let Some(vnc) = self.vnc() {
+            vnc.hand_report(report);
+            return;
+        }
         let (backend, controls, did) = {
             let st = self.inner.lock().unwrap();
             (st.backend, st.x11_controls(), st.wl_display)
@@ -219,6 +206,10 @@ impl ScreenCapture {
     /// deliver thread cannot join itself, so it detaches and lets the threads exit on the stop flag.
     /// An X11 capture still starting is only signaled: its start joins it and publishes nothing.
     fn stop_internal(&self) -> Result<(), Error> {
+        let vnc = self.inner.lock().unwrap().vnc.take();
+        if let Some(vnc) = vnc {
+            vnc.stop();
+        }
         let (handle, deliver_handle, same_thread, backend, controls, wl_display, cursor_ref) = {
             let mut st = self.inner.lock().unwrap();
             if let Some(c) = &st.controls {
@@ -226,10 +217,6 @@ impl ScreenCapture {
             }
             if let Some(c) = st.starting.take() {
                 c.stop.store(true, Ordering::Relaxed);
-            }
-            if let Some(c) = st.vnc_controls.take() {
-                c.stop.store(true, Ordering::Relaxed);
-                crate::vnc::clear_live_input(&c);
             }
             let cur = Some(thread::current().id());
             if st.encode_thread_id.is_none()
@@ -312,6 +299,9 @@ impl ScreenCapture {
 impl ScreenCapture {
     /// The report of the capture this handle runs, whichever backend it is on.
     fn report(&self) -> Option<Arc<report::StreamReport>> {
+        if let Some(vnc) = self.vnc() {
+            return Some(vnc.report());
+        }
         let st = self.inner.lock().unwrap();
         match st.backend {
             1 => st.controls.as_ref().map(|c| c.report.clone()),
@@ -320,14 +310,13 @@ impl ScreenCapture {
                 .unwrap()
                 .get(&st.wl_display)
                 .cloned(),
-            3 => st.vnc_controls.as_ref().map(|c| c.report.clone()),
             _ => None,
         }
     }
 
-    /// The controls of the VNC capture this handle runs or is starting.
-    fn vnc_controls(&self) -> Option<Arc<crate::vnc::Controls>> {
-        self.inner.lock().unwrap().vnc_controls.clone()
+    /// The VNC capture this handle runs or is connecting.
+    fn vnc(&self) -> Option<Arc<VncCapture>> {
+        self.inner.lock().unwrap().vnc.clone()
     }
 }
 
@@ -340,7 +329,7 @@ impl ScreenCapture {
                 cursor_ref: false,
                 controls: None,
                 starting: None,
-                vnc_controls: None,
+                vnc: None,
                 handle: None,
                 cap_thread_id: None,
                 encode_thread_id: None,
@@ -357,6 +346,9 @@ impl ScreenCapture {
     /// requested one, or the one the selection ladder demoted it to when no encoder could
     /// serve the request. None before the first frame or after a stop.
     pub fn active_codec(&self) -> Result<Option<String>, Error> {
+        if let Some(vnc) = self.vnc() {
+            return Ok(Codec::from_id(vnc.codec()).map(|c| c.name().to_string()));
+        }
         let (backend, controls, wl_display) = {
             let st = self.inner.lock().unwrap();
             (st.backend, st.controls.clone(), st.wl_display)
@@ -425,8 +417,8 @@ impl ScreenCapture {
     }
 
     pub fn request_idr_frame(&self) -> Result<(), Error> {
-        if let Some(c) = self.vnc_controls() {
-            c.force_idr.store(true, Ordering::Relaxed);
+        if let Some(vnc) = self.vnc() {
+            vnc.request_idr();
             return Ok(());
         }
         let (backend, controls, did) = {
@@ -455,6 +447,10 @@ impl ScreenCapture {
     /// client that asked for them after the key frame it joined on. Nothing where the capture
     /// sends none (`CaptureSettings::still_lossless`).
     pub fn request_still(&self) -> Result<(), Error> {
+        if let Some(vnc) = self.vnc() {
+            vnc.request_still();
+            return Ok(());
+        }
         let (backend, controls, did) = {
             let st = self.inner.lock().unwrap();
             (st.backend, st.x11_controls(), st.wl_display)
@@ -512,9 +508,8 @@ impl ScreenCapture {
     /// On the X11 path the dirty flag is Release-published after the payload store, so the encode
     /// thread's Acquire read can never observe the flag set against a stale bitrate.
     pub fn update_video_bitrate(&self, kbps: i32) -> Result<(), Error> {
-        if let Some(c) = self.vnc_controls() {
-            c.bitrate_kbps.store(kbps, Ordering::Relaxed);
-            c.rate_dirty.store(true, Ordering::Release);
+        if let Some(vnc) = self.vnc() {
+            vnc.update_bitrate(kbps);
             return Ok(());
         }
         let (backend, controls, did) = {
@@ -538,8 +533,8 @@ impl ScreenCapture {
     /// a still screen's constant-rate cleanup may run at; 0 where the transport has no measure,
     /// which keeps the cleanup to the stream's rate.
     pub fn update_link_rate(&self, kbps: i32) -> Result<(), Error> {
-        if let Some(c) = self.vnc_controls() {
-            c.link_kbps.store(kbps, Ordering::Relaxed);
+        if let Some(vnc) = self.vnc() {
+            vnc.update_link_rate(kbps);
             return Ok(());
         }
         let (backend, controls, did) = {
@@ -559,9 +554,8 @@ impl ScreenCapture {
     }
 
     pub fn update_framerate(&self, fps: f64) -> Result<(), Error> {
-        if let Some(c) = self.vnc_controls() {
-            c.fps_bits.store(fps.max(1.0).to_bits(), Ordering::Relaxed);
-            c.rate_dirty.store(true, Ordering::Release);
+        if let Some(vnc) = self.vnc() {
+            vnc.update_framerate(fps);
             return Ok(());
         }
         let (backend, controls, did) = {
@@ -616,10 +610,8 @@ impl ScreenCapture {
 
     /// Live CBR VBV change, as a multiple of one frame's bit budget (<= 0 = policy default).
     pub fn update_vbv_multiplier(&self, multiplier: f64) -> Result<(), Error> {
-        if let Some(c) = self.vnc_controls() {
-            c.vbv_multiplier_milli
-                .store((multiplier * 1000.0).round() as i32, Ordering::Relaxed);
-            c.rate_dirty.store(true, Ordering::Release);
+        if let Some(vnc) = self.vnc() {
+            vnc.update_vbv_multiplier(multiplier);
             return Ok(());
         }
         let (backend, controls, did) = {
@@ -652,6 +644,12 @@ impl ScreenCapture {
         width: i32,
         height: i32,
     ) -> Result<(), Error> {
+        if self.vnc().is_some() {
+            return Err(Error::Capture(
+                "a VNC capture has the server's whole framebuffer; ask for a size through remote()"
+                    .into(),
+            ));
+        }
         let controls = {
             let st = self.inner.lock().unwrap();
             if st.backend == 2 {
@@ -666,7 +664,16 @@ impl ScreenCapture {
         Ok(())
     }
 
+    /// The remote machine the VNC capture this handle runs shows, for its keys, pointer, and
+    /// size; None while it runs no such capture, whose input is the local session's.
+    pub fn remote(&self) -> Option<Remote> {
+        self.vnc().map(|vnc| vnc.remote())
+    }
+
     pub fn is_capturing(&self) -> bool {
+        if let Some(vnc) = self.vnc() {
+            return vnc.is_running();
+        }
         let st = self.inner.lock().unwrap();
         match st.backend {
             1 => st
@@ -678,10 +685,6 @@ impl ScreenCapture {
                 wayland_owners().lock().unwrap().get(&st.wl_display) == Some(&self.id)
                     && wayland_alive().lock().unwrap().contains(&st.wl_display)
             }
-            3 => st
-                .vnc_controls
-                .as_ref()
-                .is_some_and(|c| !c.stop.load(Ordering::Relaxed)),
             _ => false,
         }
     }
@@ -1070,6 +1073,10 @@ impl ScreenCapture {
     /// out-of-band cursor callback): the X11 grab re-reads the flag per frame, Wayland
     /// forwards to the compositor.
     pub fn set_cursor_rendering(&self, enabled: bool) -> Result<(), Error> {
+        if let Some(vnc) = self.vnc() {
+            vnc.set_cursor_rendering(enabled);
+            return Ok(());
+        }
         let controls = self.inner.lock().unwrap().x11_controls();
         if let Some(c) = &controls {
             c.capture_cursor.store(enabled, Ordering::Relaxed);
@@ -1084,6 +1091,9 @@ impl ScreenCapture {
 
     /// Compositor-side clipboard offer: serve one payload per `(mime, data)` entry.
     pub fn set_clipboard(&self, entries: Vec<(String, Vec<u8>)>) -> Result<(), Error> {
+        if let Some(vnc) = self.vnc() {
+            return vnc.set_clipboard(&entries);
+        }
         match running_compositor() {
             Some(be) => be.set_clipboard(entries),
             None => Err(Error::Capture("wayland backend not running".into())),
@@ -1130,14 +1140,16 @@ impl ScreenCapture {
     /// Wayland outcome is recorded by the compositor thread; the X11 outcome is the capture
     /// thread's own exit error. `display_id` selects a Wayland output; X11 ignores it.
     pub fn capture_state(&self, display_id: u32) -> (String, Option<String>) {
+        if let Some(vnc) = self.vnc() {
+            return vnc.state();
+        }
         let (backend, running, err) = {
             let st = self.inner.lock().unwrap();
             let running = st
                 .controls
                 .as_ref()
-                .map(|c| &c.stop)
-                .or(st.vnc_controls.as_ref().map(|c| &c.stop))
-                .is_some_and(|stop| !stop.load(Ordering::Relaxed));
+                .map(|c| !c.stop.load(Ordering::Relaxed))
+                .unwrap_or(false);
             let err = st
                 .err
                 .as_ref()
@@ -1145,7 +1157,7 @@ impl ScreenCapture {
             (st.backend, running, err)
         };
         match backend {
-            1 | 3 => {
+            1 => {
                 let state = if running {
                     "running"
                 } else if err.is_some() {
@@ -1271,7 +1283,7 @@ impl ScreenCapture {
 
         if !rs.vnc_url.is_empty() {
             SHUTDOWN.store(false, Ordering::Relaxed);
-            return self.start_vnc_capture(sink, rs);
+            return self.start_vnc(sink, rs);
         }
 
         if wants_wayland {
@@ -1458,137 +1470,25 @@ impl ScreenCapture {
         Ok(())
     }
 
-    /// How long a VNC start waits for the handshake. A console bridged over a cluster API,
-    /// such as KubeVirt's `virtctl vnc --proxy-only`, was measured taking about 20 s to send
-    /// ServerInit on a fresh connection, so the local desktop's shorter start budget does not
-    /// fit a remote framebuffer.
-    const VNC_START_TIMEOUT: Duration = Duration::from_secs(60);
-
-    /// Start the VNC capture: dial `settings.vnc_url`, decode its framebuffer into BGRA,
-    /// and encode it through the software H.264 session: a delivery thread bounded at one
-    /// in-flight frame, and a capture thread whose `started` handshake this waits for.
-    fn start_vnc_capture(
+    /// Start the capture of the VNC server `settings` name. It is this handle's from before it
+    /// connects, so a stop, a newer start, or a change of the settings reaches it meanwhile; a
+    /// capture one of those ended reports nothing.
+    fn start_vnc(
         &self,
         sink: Arc<dyn crate::sink::FrameSink>,
         settings: CaptureSettings,
     ) -> Result<(), Error> {
-        let mut rs = settings;
-        // The VNC encoder runs the software H.264 rung regardless of what was asked;
-        // say so where the ask would have gone elsewhere.
-        if rs.codec != Codec::H264 {
-            eprintln!(
-                "[VNC] {} is not served by the VNC source; streaming H264 instead",
-                rs.codec.display()
-            );
-            rs.codec = Codec::H264;
-        }
-        if rs.video_bitrate_kbps <= 0 {
-            rs.video_bitrate_kbps = 8_000;
-        }
-        println!(
-            "[VNC] Configuring remote framebuffer capture: {}x{} @ {:.2} FPS",
-            rs.width, rs.height, rs.target_fps
-        );
-
-        let controls = crate::vnc::Controls::new();
-        let cb = sink;
-        let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let err_slot2 = err_slot.clone();
-
-        // The delivery thread: one in-flight frame, backpressure by exactly one frame, nothing
-        // dropped.
-        let (deliver_tx, deliver_rx) = std::sync::mpsc::sync_channel::<Vec<EncodedStripe>>(1);
-        let deliver_handle = thread::spawn(move || {
-            crate::boost_thread_priority(-10);
-            while let Ok(frame) = deliver_rx.recv() {
-                if SHUTDOWN.load(Ordering::Relaxed) {
-                    continue;
-                }
-                cb.frames(frame);
-            }
-        });
-        let deliver_thread_id = deliver_handle.thread().id();
-
-        let on_frame = move |frame: Vec<EncodedStripe>| {
-            let _ = deliver_tx.send(frame);
-        };
-
-        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
-        let (started_tx, started_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-        let started_err = started_tx.clone();
-        {
+        let capture = Arc::new(VncCapture::new(&settings)?);
+        self.inner.lock().unwrap().vnc = Some(capture.clone());
+        let started = capture.start(sink, settings);
+        if started.is_err() {
             let mut st = self.inner.lock().unwrap();
-            if let Some(other) = st.vnc_controls.replace(controls.clone()) {
-                other.stop.store(true, Ordering::Relaxed);
-            }
-        }
-        let c2 = controls.clone();
-        let c3 = controls.clone();
-        let handle = thread::spawn(move || {
-            crate::boost_thread_priority(-15);
-            let _ = tid_tx.send(thread::current().id());
-            let res = crate::vnc::run_capture(rs, c2, started_tx, on_frame);
-            c3.stop.store(true, Ordering::Release);
-            if let Err(e) = res {
-                let _ = started_err.send(Err(e.clone()));
-                eprintln!("[VNC] capture error: {e}");
-                if let Ok(mut g) = err_slot2.lock() {
-                    *g = Some(e);
-                }
-            }
-        });
-        let tid = tid_rx.recv().ok();
-        let failure = match started_rx.recv_timeout(Self::VNC_START_TIMEOUT) {
-            Ok(Ok(())) => None,
-            Ok(Err(msg)) => Some(msg),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(
-                err_slot
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .unwrap_or_else(|| "the VNC capture thread exited during start".to_string()),
-            ),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                controls.stop.store(true, Ordering::Relaxed);
-                Some("the VNC capture did not come up within 60 s".to_string())
-            }
-        };
-        if let Some(msg) = failure {
-            let superseded = {
-                let st = self.inner.lock().unwrap();
-                !st.vnc_controls
-                    .as_ref()
-                    .is_some_and(|c| Arc::ptr_eq(c, &controls))
-            };
-            join_within(handle, "capture");
-            join_within(deliver_handle, "delivery");
-            if superseded {
+            if !st.vnc.as_ref().is_some_and(|c| Arc::ptr_eq(c, &capture)) {
                 return Ok(());
             }
-            return Err(Error::Capture(msg));
+            st.vnc = None;
         }
-        let mut st = self.inner.lock().unwrap();
-        if !st
-            .vnc_controls
-            .as_ref()
-            .is_some_and(|c| Arc::ptr_eq(c, &controls))
-        {
-            drop(st);
-            join_within(handle, "capture");
-            join_within(deliver_handle, "delivery");
-            return Ok(());
-        }
-        // The connection is live: the session's keys and pointer route into the RFB
-        // event stream while this capture owns the instance.
-        crate::vnc::set_live_input(&controls);
-        st.backend = 3;
-        st.handle = Some(handle);
-        st.cap_thread_id = tid;
-        st.deliver_handle = Some(deliver_handle);
-        st.deliver_thread_id = Some(deliver_thread_id);
-        st.err = Some(err_slot);
-        drop(st);
-        Ok(())
+        started
     }
 
     /// Retune the live per-frame knobs (`LiveTunables::from_settings`) of a running capture
@@ -1596,9 +1496,8 @@ impl ScreenCapture {
     pub fn update_tunables(&self, settings: &CaptureSettings) -> Result<(), Error> {
         let rs = settings;
         let t = LiveTunables::from_settings(rs);
-        if let Some(c) = self.vnc_controls() {
-            *c.tunables.lock().unwrap() = Some(t);
-            c.tunables_dirty.store(true, Ordering::Release);
+        if let Some(vnc) = self.vnc() {
+            vnc.update_tunables(t);
             return Ok(());
         }
         let (backend, controls, did) = {
@@ -1625,6 +1524,10 @@ impl ScreenCapture {
         &self,
         sink: Arc<dyn crate::sink::ClipboardSink>,
     ) -> Result<(), Error> {
+        if let Some(vnc) = self.vnc() {
+            vnc.set_clipboard_sink(sink);
+            return Ok(());
+        }
         match running_compositor() {
             Some(be) => be.set_clipboard_sink(sink),
             None => Err(Error::Compositor("wayland backend not running".into())),
@@ -1654,10 +1557,7 @@ impl ScreenCapture {
 impl Drop for ScreenCapture {
     fn drop(&mut self) {
         if let Ok(mut st) = self.inner.lock() {
-            if let Some(c) = &st.vnc_controls {
-                c.stop.store(true, Ordering::Relaxed);
-                crate::vnc::clear_live_input(c);
-            }
+            drop(st.vnc.take());
             if let Some(c) = &st.controls {
                 c.stop.store(true, Ordering::Relaxed);
             }
@@ -1726,6 +1626,7 @@ pub fn shutdown() {
     crate::recorder::finalize_on_exit();
     *PENDING_CURSOR_CALLBACK.lock().unwrap() = None;
     crate::x11::cursor::shutdown();
+    crate::vnc::shutdown();
     crate::wayland::dcclient::unwatch_all();
     if let Some(compositor) = running_compositor() {
         compositor.host_clipboard.unwatch();

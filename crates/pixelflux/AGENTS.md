@@ -412,6 +412,11 @@ not change. On Intel's iHD the VA-API rate control itself is bounded per codec
 (`vaapi::ConstantRate`): under the session's
 buffer of a frame and a half it skips every block and pads the frame to the target.
 
+A VNC server's framebuffer is a capture source of its own (`src/vnc`, `CaptureSettings::vnc_url`), beside both
+backends and on every platform: decoded into one framebuffer, published update by update, and coded by the
+`X11Pipeline` every host frame takes, told every change as a compositor tells them. Its decoders were written from
+RFC 6143 and hold to it; what a server sends is bounded where it is read (the `vnc` module docblock).
+
 Host capture of an external Wayland compositor (`wayland/host.rs`, `wayland_host_display`) picks each
 rung per capability from the host's registry, never by a setting: frames through
 `ext-image-copy-capture` or `wlr-screencopy` into pixelflux-allocated dmabufs, else through an

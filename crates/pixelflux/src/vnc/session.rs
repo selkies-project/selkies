@@ -1,0 +1,219 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! The session with the server: connect, shake hands, and read what it sends for as long as the
+//! capture runs, connecting again when the connection is lost.
+//!
+//! The first connection decides whether the capture starts at all, so its failure is the start's
+//! answer and is not repeated. Once a picture streamed, a lost connection is the server
+//! restarting or a network that comes back: the last picture stays on screen while new
+//! connections are tried, half a second apart at first and up to [`MAX_BACKOFF`], the wait
+//! starting over once a connection held for a while. A refusal that would be the same every time
+//! ([`Failure::Refused`]) ends the capture with the server's reason.
+
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use super::framebuffer::Framebuffer;
+use super::handshake::{self, Failure};
+use super::message::{self, After, Event, Reader};
+use super::transport::{Both, Incoming, Outgoing, Target};
+use super::writer::{self, Outbound, Peer};
+use super::{Controls, cursor};
+
+/// The first wait before connecting again, doubled by each failure.
+const MIN_BACKOFF: Duration = Duration::from_millis(500);
+/// The longest wait before connecting again.
+const MAX_BACKOFF: Duration = Duration::from_secs(15);
+/// How long a connection has to hold for the wait to start over.
+const SETTLED: Duration = Duration::from_secs(10);
+/// How many changes within [`BUSY_WINDOW`] make a picture that is changing.
+const BUSY_CHANGES: usize = 3;
+const BUSY_WINDOW: Duration = Duration::from_secs(1);
+
+/// Run the session until the capture stops, telling `started` how the first connection went.
+pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<(), String>>) {
+    let _report = crate::report::enter(&controls.report);
+    let mut backoff = MIN_BACKOFF;
+    let mut established = false;
+    while !controls.stopped() {
+        let since = std::time::Instant::now();
+        let failure = match connect(controls, target) {
+            Ok((from, to, name, fb)) => {
+                println!(
+                    "[VNC] Capturing {target} ({name:?}), {}x{}",
+                    fb.width(),
+                    fb.height()
+                );
+                controls.set_error(None);
+                let _ = started.send(Ok(()));
+                established = true;
+                Failure::Lost(serve(controls, from, to, fb))
+            }
+            Err(failure) => failure,
+        };
+        controls.outbox.cut();
+        if controls.stopped() {
+            break;
+        }
+        let why = format!("VNC server {target}: {}", failure.reason());
+        if !established || matches!(failure, Failure::Refused(_)) {
+            eprintln!("[VNC] capture error: {why}");
+            controls.fail(why.clone());
+            let _ = started.send(Err(why));
+            break;
+        }
+        if since.elapsed() >= SETTLED {
+            backoff = MIN_BACKOFF;
+        }
+        eprintln!(
+            "[VNC] {why}; connecting again in {:.1} s",
+            backoff.as_secs_f64()
+        );
+        controls.set_error(Some(why));
+        controls.rest(backoff);
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+    cursor::forget(controls);
+}
+
+/// Connect and shake hands, up to the server's first word on its framebuffer.
+fn connect(
+    controls: &Arc<Controls>,
+    target: &Target,
+) -> Result<(Incoming, Outgoing, String, Framebuffer), Failure> {
+    let connection = target.connect(|switch| {
+        controls.outbox.hold(switch);
+        // A stop between the last look and the hold found no connection to cut.
+        if controls.stopped() {
+            controls.outbox.cut();
+        }
+    })?;
+    let pongs = controls.clone();
+    let (mut from, mut to) = connection.split(move |payload| {
+        if pongs.outbox.push(Outbound::Pong(payload.clone())) {
+            Ok(())
+        } else {
+            Err(payload)
+        }
+    });
+    let init = handshake::open(&mut Both(&mut from, &mut to), controls.password.reveal())?;
+    from.established();
+    let fb = Framebuffer::new(init.width, init.height)?;
+    Ok((from, to, init.name, fb))
+}
+
+/// Read the server's messages until the connection ends, and why it did.
+fn serve(
+    controls: &Arc<Controls>,
+    mut from: Incoming,
+    mut to: Outgoing,
+    fb: Framebuffer,
+) -> String {
+    let peer = Arc::new(Peer::default());
+    peer.set_size(fb.width(), fb.height());
+    peer.changed_ns
+        .store(crate::clock::now_ns(), Ordering::Relaxed);
+    let format = std::io::Write::write_all(&mut to, &message::set_pixel_format());
+    if let Err(e) = format {
+        return format!("write: {e}");
+    }
+    controls.outbox.open();
+    // The encodings go with a request for every pixel.
+    controls.outbox.push(Outbound::Encodings);
+    let writer = {
+        let (controls, peer, heard) = (controls.clone(), peer.clone(), from.heard());
+        thread::Builder::new()
+            .name("vnc-writer".into())
+            .spawn(move || {
+                let draws_cursor = || !controls.capture_cursor.load(Ordering::Relaxed);
+                writer::run(&controls.outbox, &mut to, &peer, heard, draws_cursor)
+            })
+    };
+    let writer = match writer {
+        Ok(writer) => writer,
+        Err(e) => return format!("cannot start a thread: {e}"),
+    };
+    let ended = read(controls, &mut from, &peer, Reader::new(fb));
+    controls.outbox.cut();
+    // The writer's own reason came first where it has one: its cut is what ended the read.
+    writer.join().ok().flatten().unwrap_or(ended)
+}
+
+/// Read messages into the framebuffer and publish it, up to the error that ends the connection.
+fn read(controls: &Controls, from: &mut Incoming, peer: &Peer, mut reader: Reader) -> String {
+    let mut changes: VecDeque<i64> = VecDeque::with_capacity(BUSY_CHANGES);
+    let mut size = (reader.fb.width(), reader.fb.height());
+    loop {
+        if controls.stopped() {
+            return "stopped".to_string();
+        }
+        let after = match reader.read(from, &mut |event| tell(controls, peer, event)) {
+            Ok(after) => after,
+            Err(why) => return why,
+        };
+        let After::Update { whole } = after else {
+            continue;
+        };
+        let now_size = (reader.fb.width(), reader.fb.height());
+        if now_size != size {
+            println!(
+                "[VNC] The server's framebuffer is {}x{} now, from {}x{}",
+                now_size.0, now_size.1, size.0, size.1
+            );
+            size = now_size;
+            peer.set_size(size.0, size.1);
+        }
+        // Asked for ahead of the publication, which may wait for the encoder: the server gets
+        // to work meanwhile.
+        controls.outbox.push(Outbound::Update { whole });
+        if controls.screen.publish(&mut reader.fb) {
+            let now = crate::clock::now_ns();
+            peer.changed_ns.store(now, Ordering::Relaxed);
+            if changes.len() == BUSY_CHANGES {
+                changes.pop_front();
+            }
+            changes.push_back(now);
+            let recent = changes[0] >= now - BUSY_WINDOW.as_nanos() as i64;
+            if changes.len() == BUSY_CHANGES && recent {
+                peer.busy.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Act on what a message brought besides pixels.
+fn tell(controls: &Controls, peer: &Peer, event: Event) {
+    match event {
+        Event::Cursor(cursor) => {
+            if !controls.stopped() {
+                cursor::deliver(controls, &cursor);
+            }
+        }
+        Event::Text(text) => {
+            let sink = controls
+                .clipboard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(sink) = sink
+                && !controls.stopped()
+                && !crate::SHUTDOWN.load(Ordering::Relaxed)
+            {
+                sink.selection(vec![(super::TEXT_MIME.to_string(), text.into_bytes())]);
+            }
+        }
+        Event::TakesSize(screen) => {
+            *peer.screen.lock().unwrap_or_else(PoisonError::into_inner) = Some(screen);
+        }
+        Event::SizeRefused(why) => println!("[VNC] The server refused the size: {why}"),
+        Event::TakesKeyNumbers => peer.key_numbers.store(true, Ordering::Relaxed),
+    }
+}

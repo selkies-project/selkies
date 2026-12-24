@@ -4,2067 +4,524 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! The VNC capture source: a remote framebuffer as a pixelflux capture, so any
-//! RFB server's console streams through the same pipeline as a local desktop.
+//! The VNC capture source: a remote framebuffer as a pixelflux capture, so the picture any VNC
+//! (RFB, RFC 6143) server shows streams through the same pipeline as a local desktop.
 //!
-//! Why a network source beside the local captures: the machine's display exists
-//! from power-on — BIOS screens, boot menus, OS installers — and no desktop
-//! capture API can see it, because there is no desktop yet. A VNC connection
-//! to the virtual machine's framebuffer can. This module brings that framebuffer into pixelflux:
-//! the RFB stream is decoded into BGRA, the shared software pipeline encodes
-//! it, and the frames fan out over the same `FrameSink` every other backend
-//! uses. Interaction flows the other way as RFB events: the session's keysyms
-//! become `KeyEvent`s and its pointer becomes a `PointerEvent`, so the remote
-//! machine is driven, not merely watched.
+//! Why a network source beside the local captures: a machine's display exists from power-on --
+//! firmware screens, boot menus, operating system installers -- and no capture on that machine
+//! can see it, because there is no desktop yet. A VNC connection to a virtual machine's
+//! framebuffer can. The server's updates are decoded into 32-bit pixels, the shared pipeline
+//! encodes them with whatever encoder the settings select, and the frames go to the same
+//! `FrameSink` every backend feeds. Interaction flows the other way through a [`Remote`]: keysyms
+//! become key events and the pointer a pointer event, so the remote machine is driven and not
+//! only watched.
 //!
-//! The capture is additive and selected by `CaptureSettings::vnc_url` (empty,
-//! the default, is the local capture). Shapes:
-//! `tcp://host:port` for a classic VNC server, `ws://host:port/path` for one
-//! behind a WebSocket bridge.
+//! `CaptureSettings::vnc_url` selects it on every platform, in place of the local backend; empty,
+//! the default, leaves that one alone. `CaptureSettings::vnc_password` answers a server that asks
+//! for a password.
 //!
-//! Encoding strategy: Raw and CopyRect, requested beside the DesktopSize and Cursor pseudo
-//! encodings. CopyRect carries a moved region (a dragged window, a scrolled pane) as a source
-//! position. The
-//! cursor's shape arrives as cursor rects and is handed
-//! to the registered `CursorSink` as a PNG, so the client draws it at its own
-//! pointer position instead of waiting for the server to composite it into
-//! the framebuffer — a composited cursor trails the mouse by a frame time
-//! plus encode and decode latency, which reads as pointer lag. RFB is
-//! on-demand — the server sends only the regions that
-//! changed — and a console's changes are small text areas, so Raw's cost
-//! tracks the actual change rate rather than the screen's area.
+//! ## Parts
 //!
-//! Threading: one thread, a nonblocking socket, and a state machine. A
-//! classic blocking reader would hold the socket while waiting for the next
-//! update — which on a still screen is indefinitely — and starve the input
-//! the user is typing in exactly that stillness. The poll loop reads what
-//! arrived, drains the input channel, and encodes on the frame pace, so keys
-//! and motion leave immediately without a second thread or shared socket
-//! state.
+//! | Module | What it holds |
+//! |--------|---------------|
+//! | `transport` | The server's address and the connection: TCP, or `websocket` over it |
+//! | `handshake` | Protocol versions 3.3, 3.7, and 3.8, and the security types |
+//! | `message` | The messages both ways and the pseudo-encodings |
+//! | `rects` | The encodings that carry pixels |
+//! | `framebuffer` | The picture they are decoded into, and what changed |
+//! | `screen` | The picture as published to the encoder, update by update |
+//! | `session` | Connecting, reading, and connecting again |
+//! | `writer` | The queue to the server, and the watch for updates that stopped |
+//! | `encode` | The published picture through the frame pipeline |
+//! | `cursor` | The server's pointer as cursor images |
 //!
-//! Input ordering: `inject_key` sends from the caller's thread through the
-//! unbounded channel in [`Controls`], and the capture thread forwards events
-//! before reading, so a keypress reaches the guest while the connection is
-//! otherwise idle — the case the blocked-reader design above would hang.
+//! ## Threads
+//!
+//! A capture runs four. The session's thread waits on the socket and decodes; the writer's sends
+//! what input and the session queue, so a key leaves while the connection is still or an update
+//! is half read; the encoder's paces and codes the published picture; and the delivery's calls
+//! the consumer, one frame in flight, as every backend's does.
+//!
+//! ## What the server may do
+//!
+//! The server is not trusted. Whatever it sends either decodes within fixed bounds (the
+//! framebuffer's size, the bytes an encoding may take for a rectangle, the length of a text) or
+//! ends the connection, which is then made again with growing waits.
 
-use std::io::{self, Read, Write};
-use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+mod cursor;
+mod encode;
+mod framebuffer;
+mod handshake;
+mod message;
+mod rects;
+mod screen;
+mod session;
+mod transport;
+mod websocket;
+mod wire;
+mod writer;
+
+#[cfg(test)]
+mod tests;
+
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
-use base64::Engine;
+pub(crate) use cursor::set_sink as set_cursor_sink;
 
-use crate::CaptureSettings;
-use crate::encoders::codec::Codec;
-use crate::encoders::software::EncodedStripe;
-use crate::pipeline::X11Pipeline;
-use crate::sink::{CursorImage, CursorSink};
+use crate::encoders::reference::ReferenceReport;
+use crate::report::StreamReport;
+use crate::sink::{ClipboardSink, Delivery, FrameSink};
+use crate::{CaptureSettings, Error, LiveTunables, SHUTDOWN, join_within};
+use screen::Screen;
+use transport::Target;
+use writer::{Outbound, Outbox};
 
-/// An event the session injects into the remote machine.
-///
-/// Keysyms travel as themselves: RFB's `KeyEvent` carries exactly the X
-/// keysym the web client produced, and the VNC server owns the keysym-to-key
-/// mapping for its own guest — the conversion the X11 path does host-side is
-/// the guest's business here.
-#[derive(Clone, Copy, Debug)]
-pub enum VncInput {
-    /// One key transition by X keysym.
-    Key { keysym: u32, down: bool },
-    /// The pointer's absolute position in framebuffer pixels with the RFB
-    /// button mask (bit 0 the primary button, then middle, right, and the
-    /// wheel's up/down as bits 3 and 4 — the X core pointer's own numbering).
-    Pointer { x: u16, y: u16, mask: u8 },
+/// How long a start waits for the server's first framebuffer size. A console bridged over a
+/// cluster's API was measured taking 20 s.
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The type the server's text goes to the clipboard sink as.
+const TEXT_MIME: &str = "text/plain;charset=utf-8";
+
+/// A password, which neither a log line nor a settings value printed for debugging shows.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Password(String);
+
+impl Password {
+    pub fn new(password: impl Into<String>) -> Self {
+        Self(password.into())
+    }
+
+    fn reveal(&self) -> &str {
+        &self.0
+    }
 }
 
-/// The live controls of a VNC capture: the shared knobs a local capture
-/// takes, plus the input channel.
-///
-/// The `ScreenCapture` rate and report arms treat a VNC capture as a local one once they have its
-/// controls — with the input sender replacing what a local capture needs no
-/// channel for. `inject_key`/`inject_keys` hold a clone; a send failing after
-/// the connection died is dropped, the way a stopped capture drops input.
-pub struct Controls {
-    pub stop: AtomicBool,
-    pub force_idr: AtomicBool,
-    /// The capture and encoder's current geometry report for this session.
-    pub report: Arc<crate::report::StreamReport>,
-    /// The remote framebuffer's size (what the guest runs at).
-    pub source_width: AtomicI32,
-    pub source_height: AtomicI32,
-    /// The encoded output's size; equal to the source while the capture does
-    /// not rescale (the console needs the machine's own pixels, not a fit).
-    pub output_width: AtomicI32,
-    pub output_height: AtomicI32,
-    /// FPS as `f64::to_bits`, read by the capture loop after `rate_dirty`.
-    pub fps_bits: AtomicU64,
-    pub bitrate_kbps: AtomicI32,
-    pub link_kbps: AtomicI32,
-    pub vbv_multiplier_milli: AtomicI32,
-    pub rate_dirty: AtomicBool,
-    /// The latest display tunables payload, replaced wholesale between jobs.
-    pub tunables: Mutex<Option<crate::LiveTunables>>,
-    pub tunables_dirty: AtomicBool,
-    /// The input queue `ScreenCapture::inject_key` feeds from its caller's
-    /// thread; the capture loop drains it so events leave without waiting
-    /// for the next framebuffer update.
-    pub input: std::sync::mpsc::Sender<VncInput>,
-    /// The channel's receiving end, parked until the capture thread takes
-    /// it with [`Controls::take_input`] — at most one loop drains the queue.
-    input_rx: Mutex<Option<std::sync::mpsc::Receiver<VncInput>>>,
+impl fmt::Debug for Password {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_empty() { "unset" } else { "set" })
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a capture's threads and its consumer share. The consumer's changes are posted here and
+/// applied on the thread that owns what they change, as `x11::Controls` does for that backend.
+struct Controls {
+    stop: AtomicBool,
+    /// The encode thread returned, and with it the encoder's session is gone.
+    finished: AtomicBool,
+    password: Password,
+
+    force_idr: AtomicBool,
+    still_wanted: AtomicBool,
+    reference_reports: Mutex<Vec<ReferenceReport>>,
+    /// Published after the rates below, which always hold the current values.
+    rate_dirty: AtomicBool,
+    bitrate_kbps: AtomicI32,
+    vbv_mult_milli: AtomicI32,
+    fps_bits: AtomicU64,
+    link_kbps: AtomicI32,
+    tunables: Mutex<Option<LiveTunables>>,
+    /// Whether the pointer is part of the picture, where the server then paints it.
+    capture_cursor: AtomicBool,
+    cursor_cap: AtomicI32,
+
+    /// The codec the pipeline streams, as `Codec::id`; `u32::MAX` until it is built.
+    codec: AtomicU32,
+    report: Arc<StreamReport>,
+    /// Why the capture failed, or what a running one is getting over.
+    error: Mutex<Option<String>>,
+    clipboard: Mutex<Option<Arc<dyn ClipboardSink>>>,
+
+    screen: Screen,
+    outbox: Outbox,
 }
 
 impl Controls {
-    /// New controls with an open input channel; the capture loop keeps the
-    /// receiving end.
-    pub fn new() -> Arc<Self> {
-        let (input_tx, input_rx) = std::sync::mpsc::channel::<VncInput>();
-        Arc::new(Self {
-            report: crate::report::StreamReport::new("vnc"),
+    fn new(settings: &CaptureSettings) -> Self {
+        Self {
             stop: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            password: settings.vnc_password.clone(),
             force_idr: AtomicBool::new(false),
-            source_width: AtomicI32::new(0),
-            source_height: AtomicI32::new(0),
-            output_width: AtomicI32::new(0),
-            output_height: AtomicI32::new(0),
-            fps_bits: AtomicU64::new(30.0f64.to_bits()),
-            bitrate_kbps: AtomicI32::new(8_000),
-            link_kbps: AtomicI32::new(0),
-            vbv_multiplier_milli: AtomicI32::new(1_500),
+            still_wanted: AtomicBool::new(false),
+            reference_reports: Mutex::default(),
             rate_dirty: AtomicBool::new(false),
-            tunables: Mutex::new(None),
-            tunables_dirty: AtomicBool::new(false),
-            input: input_tx,
-            input_rx: Mutex::new(Some(input_rx)),
-        })
-    }
-
-    /// The receiving end of the input queue, taken once by the capture
-    /// thread that owns the drain.
-    pub fn take_input(&self) -> Option<std::sync::mpsc::Receiver<VncInput>> {
-        self.input_rx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-    }
-
-    /// Seed the shared controls with the values the session was opened with.
-    fn seed(&self, settings: &CaptureSettings) {
-        self.fps_bits
-            .store(settings.target_fps.to_bits(), Ordering::Relaxed);
-        self.bitrate_kbps
-            .store(settings.video_bitrate_kbps, Ordering::Relaxed);
-        self.vbv_multiplier_milli.store(
-            (settings.video_vbv_multiplier * 1000.0).round() as i32,
-            Ordering::Relaxed,
-        );
-        self.link_kbps
-            .store(settings.video_link_kbps, Ordering::Relaxed);
-        self.rate_dirty.store(false, Ordering::Release);
-        self.tunables_dirty.store(false, Ordering::Release);
-    }
-
-    /// Record the framebuffer geometry on the controls and the report.
-    fn record_geometry(&self, width: u16, height: u16) {
-        crate::report::size(i32::from(width), i32::from(height));
-        self.source_width.store(i32::from(width), Ordering::Relaxed);
-        self.source_height
-            .store(i32::from(height), Ordering::Relaxed);
-        self.output_width.store(i32::from(width), Ordering::Relaxed);
-        self.output_height
-            .store(i32::from(height), Ordering::Relaxed);
-    }
-
-    /// The pending tunables, taking them so a dirty flag never replays a
-    /// payload already applied.
-    fn take_tunables(&self) -> Option<crate::LiveTunables> {
-        let payload = {
-            let mut guard = self.tunables.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
-        };
-        if payload.is_some() {
-            self.tunables_dirty.store(false, Ordering::Release);
-        }
-        payload
-    }
-}
-
-// ── The live capture's input target ──────────────────────────────────────────
-
-/// The one live VNC capture's input queue, published when its connection is
-/// proven and withdrawn when that same capture stops. The session's input
-/// layer reads it (`live_input`) and routes keys and pointer into the RFB
-/// event stream instead of the local injector while a VNC backend streams.
-///
-/// Keyed by the controls' identity, so a stop of a superseded capture never
-/// withdraws a newer capture's queue: clearing checks the pointer first.
-static LIVE_INPUT: Mutex<Option<(Arc<Controls>, std::sync::mpsc::Sender<VncInput>)>> =
-    Mutex::new(None);
-
-/// Publish `controls`' input queue as the live VNC input target, replacing
-/// any earlier one (last-wins, the session's VNC takeover rule).
-pub fn set_live_input(controls: &Arc<Controls>) {
-    let mut slot = LIVE_INPUT.lock().unwrap_or_else(|e| e.into_inner());
-    *slot = Some((controls.clone(), controls.input.clone()));
-}
-
-/// Withdraw the input target, but only when it is still `controls`' — a
-/// newer capture that published meanwhile keeps its queue.
-pub fn clear_live_input(controls: &Arc<Controls>) {
-    let mut slot = LIVE_INPUT.lock().unwrap_or_else(|e| e.into_inner());
-    let matches = slot
-        .as_ref()
-        .is_some_and(|(live, _)| Arc::ptr_eq(live, controls));
-    if matches {
-        *slot = None;
-    }
-}
-
-/// The live VNC capture's input queue, or None while a local capture runs.
-pub fn live_input() -> Option<std::sync::mpsc::Sender<VncInput>> {
-    let slot = LIVE_INPUT.lock().unwrap_or_else(|e| e.into_inner());
-    slot.as_ref().map(|(_, tx)| tx.clone())
-}
-
-// ── Transport: plain TCP and a minimal RFC 6455 WebSocket client ─────────────
-
-/// One byte source the RFB protocol reads a message framing from.
-enum Transport {
-    Tcp(TcpStream),
-    /// A WebSocket whose payload bytes are exactly the RFB stream. Only
-    /// `ws://` is served: `wss://` needs a TLS stack this module does not carry.
-    Ws(WsClient),
-}
-
-impl Transport {
-    fn connect(url: &str) -> Result<Self, String> {
-        if let Some(rest) = url.strip_prefix("tcp://") {
-            let stream = tcp_connect(rest)?;
-            return Ok(Self::Tcp(stream));
-        }
-        if let Some(rest) = url.strip_prefix("ws://") {
-            let client = WsClient::connect(rest)?;
-            return Ok(Self::Ws(client));
-        }
-        Err(format!(
-            "unsupported VNC URL {url:?}: use tcp://host:port or ws://host:port/path \
-             (wss:// needs a TLS stack the VNC source does not carry)"
-        ))
-    }
-
-    /// One protocol byte, blocking. Setup-time reads use this; the main loop
-    /// reads through [`Transport::read_poll`] instead.
-    fn read_exact_blocking(&mut self, buf: &mut [u8]) -> Result<(), String> {
-        match self {
-            Self::Tcp(stream) => stream.read_exact(buf).map_err(|e| format!("VNC read: {e}")),
-            Self::Ws(ws) => ws.read_exact_blocking(buf),
+            bitrate_kbps: AtomicI32::new(settings.video_bitrate_kbps),
+            vbv_mult_milli: AtomicI32::new((settings.video_vbv_multiplier * 1000.0).round() as i32),
+            fps_bits: AtomicU64::new(settings.target_fps.to_bits()),
+            link_kbps: AtomicI32::new(settings.video_link_kbps),
+            tunables: Mutex::default(),
+            capture_cursor: AtomicBool::new(settings.capture_cursor),
+            cursor_cap: AtomicI32::new(settings.cursor_size_cap),
+            codec: AtomicU32::new(u32::MAX),
+            report: StreamReport::new("vnc"),
+            error: Mutex::default(),
+            clipboard: Mutex::default(),
+            screen: Screen::default(),
+            outbox: Outbox::default(),
         }
     }
 
-    fn write_all_blocking(&mut self, buf: &[u8]) -> Result<(), String> {
-        match self {
-            Self::Tcp(stream) => stream.write_all(buf).map_err(|e| format!("VNC write: {e}")),
-            Self::Ws(ws) => ws.write_all_blocking(buf),
-        }
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
     }
 
-    /// Switch to the main loop's polling mode: reads become nonblocking.
-    fn into_polling(mut self) -> Result<Self, String> {
-        match &mut self {
-            Self::Tcp(stream) => {
-                stream
-                    .set_nonblocking(true)
-                    .map_err(|e| format!("VNC nonblocking: {e}"))?;
-            }
-            Self::Ws(ws) => ws
-                .stream
-                .set_nonblocking(true)
-                .map_err(|e| format!("VNC nonblocking: {e}"))?,
-        }
-        Ok(self)
+    /// Tell every thread to end, waking those that wait.
+    fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.outbox.cut();
+        self.screen.wake();
     }
 
-    /// Read what arrived without blocking: `Ok(n)` payload bytes (possibly
-    /// fewer than asked), `Ok(0)` an orderly close, `Err(WouldBlock)` nothing
-    /// yet, other errors fatal.
-    fn read_poll(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Tcp(stream) => stream.read(out),
-            Self::Ws(ws) => ws.read_poll(out),
-        }
+    /// End the capture for `why`.
+    fn fail(&self, why: String) {
+        self.set_error(Some(why));
+        self.signal_stop();
     }
 
-    /// Send one RFB message. The stream is nonblocking by now, but a write
-    /// this small never blocks on a sane socket buffer, and a short write is
-    /// retried around `WouldBlock` up to a bounded spin.
-    fn write_all_polling(&mut self, buf: &[u8]) -> Result<(), String> {
-        match self {
-            Self::Tcp(stream) => write_all_nonblocking(stream, buf),
-            Self::Ws(ws) => {
-                let frame = ws.build_frame(buf);
-                write_all_nonblocking(&mut ws.stream, &frame)
-            }
-        }
+    fn set_error(&self, why: Option<String>) {
+        *lock(&self.error) = why;
     }
 
-    fn shutdown(&mut self) {
-        match self {
-            Self::Tcp(stream) => {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-            }
-            Self::Ws(ws) => {
-                // A close frame is a courtesy: the peer's FIN follows or the
-                // drop does the job.
-                let frame = ws.build_close_frame();
-                let _ = write_all_nonblocking(&mut ws.stream, &frame);
-                let _ = ws.stream.shutdown(std::net::Shutdown::Both);
-            }
-        }
-    }
-}
-
-fn tcp_connect(host_port: &str) -> Result<TcpStream, String> {
-    let (host, port) = host_port
-        .rsplit_once(':')
-        .ok_or_else(|| format!("VNC URL {host_port:?} has no :port"))?;
-    let port: u16 = port
-        .parse()
-        .map_err(|_| format!("VNC port {port:?} is not a number"))?;
-    TcpStream::connect((host, port)).map_err(|e| format!("connect {host}:{port}: {e}"))
-}
-
-/// Bounded nonblocking write: a socket buffer that is genuinely full spins on
-/// `WouldBlock` with a 1 ms breather rather than failing the stream.
-fn write_all_nonblocking(stream: &mut TcpStream, mut buf: &[u8]) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !buf.is_empty() {
-        match stream.write(buf) {
-            Ok(0) => return Err("VNC write: socket closed".to_string()),
-            Ok(n) => buf = &buf[n..],
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if Instant::now() > deadline {
-                    return Err("VNC write: the socket stayed full for 5 s".to_string());
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            Err(e) => return Err(format!("VNC write: {e}")),
-        }
-    }
-    Ok(())
-}
-
-/// A minimal RFC 6455 client: handshake over a blocking stream, then framed
-/// binary reads/writes on the same socket. Only what this RFB client needs is
-/// implemented — client frames are always masked binary frames, server frames
-/// may be binary or control — and the `Sec-WebSocket-Accept` proof is not
-/// verified, which RFC 6455 §4.1 leaves to the client and a wrong accept on
-/// the loopback bridge would still fail at the first RFB byte.
-struct WsClient {
-    stream: TcpStream,
-    /// Payload bytes decoded from frames but not yet handed to the reader.
-    pending: Vec<u8>,
-    /// Bytes of a frame header read so far; the socket nonblocking, a
-    /// header can straddle poll rounds and is resumed from here.
-    header: Vec<u8>,
-    /// A frame whose payload is still arriving: its opcode, its total
-    /// payload length, and the bytes accumulated so far.
-    partial: Option<(u8, usize, Vec<u8>)>,
-}
-
-impl WsClient {
-    /// Connect, upgrade, and leave the socket blocking for the caller's
-    /// setup reads.
-    fn connect(host_port_path: &str) -> Result<Self, String> {
-        let (host_port, path) = match host_port_path.split_once('/') {
-            Some((hp, p)) => (hp, format!("/{p}")),
-            None => (host_port_path, "/".to_string()),
-        };
-        let mut stream = tcp_connect(host_port)?;
-        // Sec-WebSocket-Key: 16 bytes. The value's job is uniqueness, not
-        // security — entropy from the clock and the process id.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let seed = nanos ^ (u128::from(std::process::id()) << 64);
-        let mut key = [0u8; 16];
-        for (i, slot) in key.iter_mut().enumerate() {
-            *slot = seed
-                .wrapping_mul(0x9E3779B97F4A7C15)
-                .wrapping_shr(i as u32 * 5) as u8;
-        }
-        let key_b64 = base64::engine::general_purpose::STANDARD.encode(key);
-        let request = format!(
-            "GET {path} HTTP/1.1\r\n\
-             Host: {host_port}\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Key: {key_b64}\r\n\
-             Sec-WebSocket-Version: 13\r\n\
-             \r\n"
-        );
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|e| format!("websocket handshake: {e}"))?;
-        // Read the response head, byte by byte, to stop exactly at the CRLFCRLF.
-        let mut head = Vec::new();
-        let mut byte = [0u8; 1];
-        loop {
-            stream
-                .read_exact(&mut byte)
-                .map_err(|e| format!("websocket handshake: {e}"))?;
-            head.push(byte[0]);
-            if head.ends_with(b"\r\n\r\n") {
+    /// Wait `time`, or until the capture stops.
+    fn rest(&self, time: Duration) {
+        let until = Instant::now() + time;
+        let mut picture = self.screen.lock();
+        while !self.stopped() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 break;
             }
-            if head.len() > 16 * 1024 {
-                return Err("websocket handshake: response head exceeds 16 KiB".to_string());
-            }
+            picture = self.screen.wait(picture, left);
         }
-        let head = String::from_utf8_lossy(&head);
-        let mut lines = head.lines();
-        let status = lines.next().unwrap_or("");
-        if !status.contains(" 101 ") {
-            return Err(format!(
-                "websocket handshake: the server answered {status:?} — not an upgrade \
-                 (check the URL path and any auth the bridge requires)"
-            ));
-        }
+    }
+
+    fn fps(&self) -> f64 {
+        f64::from_bits(self.fps_bits.load(Ordering::Relaxed)).max(1.0)
+    }
+
+    fn vbv_multiplier(&self) -> f64 {
+        f64::from(self.vbv_mult_milli.load(Ordering::Relaxed)) / 1000.0
+    }
+}
+
+/// The threads of a capture a stop waits for.
+struct Threads {
+    encode: JoinHandle<()>,
+    deliver: JoinHandle<()>,
+}
+
+/// Every capture that runs, for the shutdown of the process.
+static LIVE: Mutex<Vec<Weak<Controls>>> = Mutex::new(Vec::new());
+
+/// One capture of a VNC server's framebuffer, which `ScreenCapture` holds while
+/// `CaptureSettings::vnc_url` names one.
+pub(crate) struct VncCapture {
+    target: Target,
+    controls: Arc<Controls>,
+    threads: Mutex<Option<Threads>>,
+    /// The first connection succeeded.
+    started: AtomicBool,
+}
+
+impl VncCapture {
+    /// A capture of the server `settings` name, not yet connected.
+    pub fn new(settings: &CaptureSettings) -> Result<Self, Error> {
         Ok(Self {
-            stream,
-            pending: Vec::new(),
-            header: Vec::new(),
-            partial: None,
+            target: Target::parse(&settings.vnc_url).map_err(Error::Settings)?,
+            controls: Arc::new(Controls::new(settings)),
+            threads: Mutex::default(),
+            started: AtomicBool::new(false),
         })
     }
 
-    /// Blocking read of exactly `buf` — the setup path, before polling mode.
-    fn read_exact_blocking(&mut self, buf: &mut [u8]) -> Result<(), String> {
-        let mut filled = 0usize;
-        while filled < buf.len() {
-            if self.pending.is_empty() {
-                self.pending = self.next_frame_payload_blocking()?;
-                continue;
+    /// Connect and stream to `sink`: returns once the server described its framebuffer, or with
+    /// the reason it did not. A [`Self::stop`] meanwhile ends the wait, which is then no error.
+    pub fn start(&self, sink: Arc<dyn FrameSink>, settings: CaptureSettings) -> Result<(), Error> {
+        let controls = &self.controls;
+        crate::log::debug!("[VNC] Connecting to {}", self.target);
+        {
+            let _report = crate::report::enter(&controls.report);
+            crate::report::capture("RFB", false);
+            crate::report::capture_reason("the picture comes over the network");
+        }
+        let failed = |what: &str, e: std::io::Error| {
+            controls.signal_stop();
+            Error::Capture(format!("cannot start the VNC {what} thread: {e}"))
+        };
+        let (started_tx, started) = mpsc::channel();
+        {
+            let (controls, target) = (controls.clone(), self.target.clone());
+            thread::Builder::new()
+                .name("vnc-session".into())
+                .spawn(move || {
+                    crate::boost_thread_priority(-15);
+                    session::run(&controls, &target, &started_tx);
+                })
+                .map_err(|e| failed("session", e))?;
+        }
+        match started.recv_timeout(START_TIMEOUT) {
+            Ok(Ok(())) => {}
+            _ if controls.stopped() && lock(&controls.error).is_none() => return Ok(()),
+            Ok(Err(why)) => return Err(Error::Capture(why)),
+            Err(e) => {
+                let why = match e {
+                    RecvTimeoutError::Timeout => {
+                        format!("did not answer within {} s", START_TIMEOUT.as_secs())
+                    }
+                    RecvTimeoutError::Disconnected => "session ended while it started".into(),
+                };
+                let why = format!("VNC server {}: {why}", self.target);
+                controls.fail(why.clone());
+                return Err(Error::Capture(why));
             }
-            let take = (buf.len() - filled).min(self.pending.len());
-            buf[filled..filled + take].copy_from_slice(&self.pending[..take]);
-            self.pending.drain(..take);
-            filled += take;
+        }
+
+        let (deliver_tx, deliver_rx) = mpsc::sync_channel::<Delivery>(1);
+        let opening = crate::still::opening(settings.width, settings.height);
+        let deliver = thread::Builder::new()
+            .name("vnc-deliver".into())
+            .spawn(move || {
+                crate::boost_thread_priority(-10);
+                sink.still(opening);
+                while let Ok(delivery) = deliver_rx.recv() {
+                    if SHUTDOWN.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    match delivery {
+                        Delivery::Frame(frame) => sink.frames(frame),
+                        Delivery::Still(updates) => sink.still(updates),
+                    }
+                }
+            })
+            .map_err(|e| failed("delivery", e))?;
+        let encode = {
+            let ended = Ended(controls.clone());
+            thread::Builder::new()
+                .name("vnc-encode".into())
+                .spawn(move || {
+                    crate::boost_thread_priority(-10);
+                    // Blocks while the consumer is more than a frame behind, so nothing queues.
+                    encode::run(&ended.0, settings, &|delivery| {
+                        let _ = deliver_tx.send(delivery);
+                    });
+                })
+                .map_err(|e| failed("encode", e))?
+        };
+        let mut live = lock(&LIVE);
+        live.retain(|other| other.strong_count() > 0);
+        live.push(Arc::downgrade(controls));
+        drop(live);
+        *lock(&self.threads) = Some(Threads { encode, deliver });
+        self.started.store(true, Ordering::Release);
+        // A stop that came before the threads were stored could not join them.
+        if controls.stopped() {
+            self.stop();
         }
         Ok(())
     }
 
-    /// The next binary frame's payload, blocking until one arrives. Control
-    /// frames are answered inline; text and close frames end the stream.
-    fn next_frame_payload_blocking(&mut self) -> Result<Vec<u8>, String> {
-        loop {
-            let mut header = [0u8; 2];
-            self.stream
-                .read_exact(&mut header)
-                .map_err(|e| format!("websocket read: {e}"))?;
-            let opcode = header[0] & 0x0F;
-            let mut len = (header[1] & 0x7F) as usize;
-            if len == 126 {
-                let mut ext = [0u8; 2];
-                self.stream
-                    .read_exact(&mut ext)
-                    .map_err(|e| format!("websocket read: {e}"))?;
-                len = u16::from_be_bytes(ext) as usize;
-            } else if len == 127 {
-                let mut ext = [0u8; 8];
-                self.stream
-                    .read_exact(&mut ext)
-                    .map_err(|e| format!("websocket read: {e}"))?;
-                len = u64::from_be_bytes(ext) as usize;
-            }
-            // Server frames are unmasked (RFC 6455 §5.1); a masked one is a
-            // protocol error and a mask slot this client does not parse.
-            if header[1] & 0x80 != 0 {
-                return Err("websocket read: the server sent a masked frame".to_string());
-            }
-            match opcode {
-                0x2 | 0x0 => {
-                    let mut payload = vec![0u8; len];
-                    self.stream
-                        .read_exact(&mut payload)
-                        .map_err(|e| format!("websocket read: {e}"))?;
-                    return Ok(payload);
-                }
-                0x9 => {
-                    // Ping: the answer is a masked pong with the same payload.
-                    let mut payload = vec![0u8; len];
-                    self.stream
-                        .read_exact(&mut payload)
-                        .map_err(|e| format!("websocket read: {e}"))?;
-                    self.send_frame(0xA, &payload)?;
-                }
-                0x8 => return Err("websocket closed by the server".to_string()),
-                other => return Err(format!("websocket frame opcode {other} is not served")),
-            }
-        }
-    }
-
-    fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
-        let frame = Self::encode_frame(opcode, payload);
-        self.stream
-            .write_all(&frame)
-            .map_err(|e| format!("websocket write: {e}"))
-    }
-
-    fn write_all_blocking(&mut self, buf: &[u8]) -> Result<(), String> {
-        self.send_frame(0x2, buf)
-    }
-
-    /// One client frame: FIN + opcode, the masked length, a mask from the
-    /// key seed, and the payload XORed with it.
-    fn encode_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
-        let mut frame = Vec::with_capacity(payload.len() + 14);
-        frame.push(0x80 | opcode);
-        let mask: [u8; 4] = [0x1B, 0x3C, 0x5E, 0x7D];
-        let len = payload.len();
-        if len < 126 {
-            frame.push(0x80 | len as u8);
-        } else if len <= u16::MAX as usize {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&(len as u16).to_be_bytes());
-        } else {
-            frame.push(0x80 | 127);
-            frame.extend_from_slice(&(len as u64).to_be_bytes());
-        }
-        frame.extend_from_slice(&mask);
-        for (i, byte) in payload.iter().enumerate() {
-            frame.push(byte ^ mask[i % 4]);
-        }
-        frame
-    }
-
-    fn build_frame(&self, payload: &[u8]) -> Vec<u8> {
-        Self::encode_frame(0x2, payload)
-    }
-
-    fn build_close_frame(&self) -> Vec<u8> {
-        Self::encode_frame(0x8, &[])
-    }
-
-    /// Nonblocking payload read for the main loop.
-    ///
-    /// A frame may straddle poll rounds — the socket nonblocking, a big RFB
-    /// update arrives over several TCP segments — so the reader keeps its
-    /// place: header bytes in `header`, a half-read payload in `partial`,
-    /// and a `WouldBlock` anywhere in between simply resumes next round.
-    /// The caller never sees the seams.
-    fn read_poll(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        // Payload decoded earlier feeds the caller first.
-        let take = out.len().min(self.pending.len());
-        if take > 0 {
-            out[..take].copy_from_slice(&self.pending[..take]);
-            self.pending.drain(..take);
-            return Ok(take);
-        }
-        loop {
-            // Finish the header: 2 bytes plus the extended length when the
-            // base length is 126/127.
-            let mut byte = [0u8; 1];
-            while self.header.len() < 2 {
-                match self.stream.read(&mut byte) {
-                    Ok(0) => return Ok(0),
-                    Ok(_) => self.header.push(byte[0]),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
-                    Err(e) => return Err(e),
-                }
-            }
-            let base_len = (self.header[1] & 0x7F) as usize;
-            let ext_bytes = match base_len {
-                126 => 2,
-                127 => 8,
-                _ => 0,
-            };
-            while self.header.len() < 2 + ext_bytes {
-                match self.stream.read(&mut byte) {
-                    Ok(0) => return Ok(0),
-                    Ok(_) => self.header.push(byte[0]),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
-                    Err(e) => return Err(e),
-                }
-            }
-            if self.header[1] & 0x80 != 0 {
-                return Err(io::Error::other("the server sent a masked frame"));
-            }
-            let opcode = self.header[0] & 0x0F;
-            let len = match base_len {
-                126 => u16::from_be_bytes([self.header[2], self.header[3]]) as usize,
-                127 => u64::from_be_bytes(self.header[2..10].try_into().unwrap()) as usize,
-                _ => base_len,
-            };
-            self.header.clear();
-            if self.partial.is_none() {
-                self.partial = Some((opcode, len, Vec::with_capacity(len)));
-            }
-            // Fill the payload as far as the socket lets us this round,
-            // appending behind what earlier rounds parked.
-            {
-                let partial = self.partial.as_mut().unwrap();
-                while partial.2.len() < partial.1 {
-                    let start = partial.2.len();
-                    partial.2.resize(partial.1, 0);
-                    match self.stream.read(&mut partial.2[start..]) {
-                        Ok(0) => return Ok(0),
-                        Ok(n) => partial.2.truncate(start + n),
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-            let (frame_opcode, payload) = match self.partial.take() {
-                Some((opcode, _, buf)) => (opcode, buf),
-                None => return Err(io::Error::other("frame state vanished")),
-            };
-            match frame_opcode {
-                0x2 | 0x0 => {
-                    self.pending = payload;
-                    if self.pending.is_empty() {
-                        continue;
-                    }
-                    let take = out.len().min(self.pending.len());
-                    out[..take].copy_from_slice(&self.pending[..take]);
-                    self.pending.drain(..take);
-                    return Ok(take);
-                }
-                0x9 => {
-                    // Ping: answer with a masked pong carrying the same
-                    // payload, then keep reading for the data frame.
-                    self.send_frame(0xA, &payload).map_err(io::Error::other)?;
-                }
-                0x8 => return Ok(0),
-                other => {
-                    return Err(io::Error::other(format!(
-                        "websocket frame opcode {other} is not served"
-                    )));
-                }
-            }
-        }
-    }
-}
-
-// ── RFB protocol ─────────────────────────────────────────────────────────────
-
-/// What the handshake learned about the remote framebuffer.
-pub struct ServerInit {
-    pub width: u16,
-    pub height: u16,
-}
-
-/// RFB version exchange: read the server's line, answer 3.8.
-///
-/// Anything under 3.8 is refused honestly — the security-result message the
-/// rest of the handshake depends on is 3.8's, and a 3.3 server would skip it
-/// and desynchronize the read loop.
-const CLIENT_VERSION: &[u8; 12] = b"RFB 003.008\n";
-
-fn read_version(transport: &mut Transport) -> Result<(), String> {
-    let mut line = [0u8; 12];
-    transport.read_exact_blocking(&mut line)?;
-    if &line[..4] != b"RFB " {
-        return Err(format!(
-            "VNC: the server greeted with {:?}, not an RFB version line",
-            String::from_utf8_lossy(&line)
-        ));
-    }
-    let minor: u8 = std::str::from_utf8(&line[8..11])
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    if minor < 8 {
-        return Err(format!(
-            "VNC: the server speaks RFB 3.{minor}; this client needs 3.8 or newer"
-        ));
-    }
-    Ok(())
-}
-
-/// Security negotiation: pick `None` (type 1), refuse VNC DES auth honestly.
-///
-/// A password-protected server can be reached once DES challenge/response is worth
-/// the dependency.
-fn negotiate_security(transport: &mut Transport) -> Result<(), String> {
-    let mut count = [0u8; 1];
-    transport.read_exact_blocking(&mut count)?;
-    if count[0] == 0 {
-        // A failure reason follows: u32 length + text.
-        let mut len = [0u8; 4];
-        transport.read_exact_blocking(&mut len)?;
-        let len = u32::from_be_bytes(len) as usize;
-        let mut reason = vec![0u8; len];
-        transport.read_exact_blocking(&mut reason)?;
-        return Err(format!(
-            "VNC: the server refused the handshake: {}",
-            String::from_utf8_lossy(&reason)
-        ));
-    }
-    let mut types = vec![0u8; count[0] as usize];
-    transport.read_exact_blocking(&mut types)?;
-    if !types.contains(&1) {
-        return Err(
-            "VNC: the server offers no None security type (its types are \
-             password-authenticated; this client does not carry VNC DES auth)"
-                .to_string(),
-        );
-    }
-    transport.write_all_blocking(&[1])?;
-    // 3.8 answers every security choice with a result.
-    let mut result = [0u8; 4];
-    transport.read_exact_blocking(&mut result)?;
-    if result != [0, 0, 0, 0] {
-        return Err("VNC: the server rejected the None security choice".to_string());
-    }
-    Ok(())
-}
-
-/// The pixel format this client sets: 32bpp little-endian, depth 24, shifts
-/// blue 0 / green 8 / red 16 — byte order B, G, R, pad, exactly the packed
-/// BGRA the shared pipeline takes without a swizzle.
-///
-/// The 16-byte RFB pixel-format struct itself: bits-per-pixel, depth, the
-/// big-endian flag (RFC 6143 §7.4: non-zero means multi-byte pixels are
-/// big-endian, so little-endian is 0), the true-color flag, then the three
-/// maxes as U16 big-endian (RFB's multi-byte order), the three shifts, and
-/// three padding bytes. With the flag set a conforming server (QEMU) sends
-/// R, G, B, pad instead, and every channel but green comes out swapped.
-fn pixel_format() -> [u8; 16] {
-    let mut format = [0u8; 16];
-    format[0] = 32; // bits per pixel
-    format[1] = 24; // depth
-    format[2] = 0; // big-endian flag: 0 = little-endian pixel values
-    format[3] = 1; // true color
-    format[5] = 255; // red max (U16 big-endian, low half)
-    format[7] = 255; // green max
-    format[9] = 255; // blue max
-    format[10] = 16; // red shift
-    format[11] = 8; // green shift
-    format[12] = 0; // blue shift
-    format
-}
-
-/// The consumer of cursor images this backend feeds, registered from
-/// `ScreenCapture::set_cursor_sink` on every platform. Read per cursor rect,
-/// so a registration before or after capture start both land; `None`
-/// withdraws it, exactly as the compositor slots do.
-static CURSOR_SINK: Mutex<Option<Arc<dyn CursorSink>>> = Mutex::new(None);
-
-/// Register this backend's cursor sink; `None` withdraws it.
-pub(crate) fn set_cursor_sink(sink: Option<Arc<dyn CursorSink>>) {
-    if let Ok(mut held) = CURSOR_SINK.lock() {
-        *held = sink;
-    }
-}
-
-/// One cursor rect's pixels and bitmask as straight-alpha RGBA: the pixels
-/// arrive in the format this client set (BGRA quads), the mask's row-major
-/// MSB-first bits say which of them are opaque.
-fn cursor_rgba(pixels: &[u8], mask: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let row_bytes = width.div_ceil(8);
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    for y in 0..height {
-        for x in 0..width {
-            let at = (y * width + x) * 4;
-            let (b, g, r) = (
-                pixels.get(at).copied().unwrap_or(0),
-                pixels.get(at + 1).copied().unwrap_or(0),
-                pixels.get(at + 2).copied().unwrap_or(0),
-            );
-            let byte = y * row_bytes + x / 8;
-            let opaque = mask
-                .get(byte)
-                .is_some_and(|bits| bits & (1 << (7 - x % 8)) != 0);
-            rgba.extend_from_slice(&[r, g, b, u8::from(opaque) * 255]);
-        }
-    }
-    rgba
-}
-
-/// Hand one decoded cursor rect to the registered sink as a PNG cursor
-/// image, its hotspot from the rect header. No sink, no conversion: the
-/// shape only matters where someone draws it.
-fn emit_cursor(rect: &Rect, pixels: &[u8], mask: &[u8]) {
-    let sink = CURSOR_SINK.lock().ok().and_then(|held| held.clone());
-    let Some(sink) = sink else { return };
-    let (width, height) = (rect.w as usize, rect.h as usize);
-    let rgba = cursor_rgba(pixels, mask, width, height);
-    if let Ok(png) =
-        crate::computer_use::encode_png_rgba(&rgba, u32::from(rect.w), u32::from(rect.h))
-    {
-        sink.cursor(CursorImage {
-            kind: "png",
-            png,
-            hot_x: i32::from(rect.x),
-            hot_y: i32::from(rect.y),
-        });
-    }
-}
-
-/// The RFB messages this client sends.
-mod client_message {
-    /// `SetPixelFormat` (type 0): type byte, three padding bytes, and the
-    /// 16-byte pixel format — 20 octets as the protocol fixes the length.
-    pub fn set_pixel_format() -> Vec<u8> {
-        let mut msg = Vec::with_capacity(20);
-        msg.push(0);
-        msg.extend_from_slice(&[0, 0, 0]);
-        msg.extend_from_slice(&super::pixel_format());
-        msg
-    }
-
-    /// `SetEncodings` (type 2): Raw (0) and CopyRect (1) for pixels, the DesktopSize pseudo
-    /// encoding (-223) so a guest's resolution change arrives as a resize
-    /// event instead of a stream of garbage rows, and the Cursor pseudo
-    /// encoding (-239) so the guest's pointer shape arrives as cursor rects
-    /// the client draws itself, at its own pointer position, with no frame
-    /// latency.
-    pub fn set_encodings() -> Vec<u8> {
-        let mut msg = Vec::with_capacity(20);
-        msg.push(2);
-        msg.push(0); // padding
-        msg.extend_from_slice(&4u16.to_be_bytes());
-        msg.extend_from_slice(&0i32.to_be_bytes());
-        msg.extend_from_slice(&1i32.to_be_bytes());
-        msg.extend_from_slice(&(-223i32).to_be_bytes());
-        msg.extend_from_slice(&(-239i32).to_be_bytes());
-        msg
-    }
-
-    /// `FramebufferUpdateRequest` (type 3): `incremental` false re-sends the
-    /// whole framebuffer (a resize or a reconnect asks for this once), true
-    /// only the damage since the last answer.
-    pub fn framebuffer_update_request(incremental: bool, width: u16, height: u16) -> Vec<u8> {
-        let mut msg = Vec::with_capacity(10);
-        msg.push(3);
-        msg.push(u8::from(incremental));
-        msg.extend_from_slice(&0u16.to_be_bytes());
-        msg.extend_from_slice(&0u16.to_be_bytes());
-        msg.extend_from_slice(&width.to_be_bytes());
-        msg.extend_from_slice(&height.to_be_bytes());
-        msg
-    }
-
-    /// `KeyEvent` (type 4).
-    pub fn key_event(keysym: u32, down: bool) -> Vec<u8> {
-        let mut msg = Vec::with_capacity(8);
-        msg.push(4);
-        msg.push(u8::from(down));
-        msg.extend_from_slice(&0u16.to_be_bytes());
-        msg.extend_from_slice(&keysym.to_be_bytes());
-        msg
-    }
-
-    /// `PointerEvent` (type 5).
-    pub fn pointer_event(x: u16, y: u16, mask: u8) -> Vec<u8> {
-        let mut msg = Vec::with_capacity(6);
-        msg.push(5);
-        msg.push(mask);
-        msg.extend_from_slice(&x.to_be_bytes());
-        msg.extend_from_slice(&y.to_be_bytes());
-        msg
-    }
-}
-
-/// The server's `ServerInit`: its framebuffer size, and the name it calls
-/// itself (read and discarded — the report carries the namespace elsewhere).
-fn read_server_init(transport: &mut Transport) -> Result<ServerInit, String> {
-    let mut head = [0u8; 24];
-    transport.read_exact_blocking(&mut head)?;
-    let width = u16::from_be_bytes([head[0], head[1]]);
-    let height = u16::from_be_bytes([head[2], head[3]]);
-    let name_len = u32::from_be_bytes([head[20], head[21], head[22], head[23]]) as usize;
-    if name_len > 4096 {
-        return Err(format!(
-            "VNC: the desktop name length {name_len} is implausible"
-        ));
-    }
-    let mut name = vec![0u8; name_len];
-    transport.read_exact_blocking(&mut name)?;
-    Ok(ServerInit { width, height })
-}
-
-// ── Encoder: the shared software pipeline over decoded BGRA ──────────────────
-
-/// The H.264 session a VNC capture encodes through.
-///
-/// An RFB decode is already tightly packed BGRA on the CPU,
-/// so the pipeline takes it directly. No rescaling — the console's value is
-/// the machine's own pixels, and a scale knob can join when the stream's
-/// settings page wants one.
-struct Encoder {
-    pipeline: X11Pipeline,
-    width: usize,
-    height: usize,
-}
-
-impl Encoder {
-    fn new(width: u16, height: u16, settings: &CaptureSettings) -> Self {
-        let mut settings = settings.clone();
-        // The shared pipeline is forced to its software H.264 rung: it would
-        // otherwise try a GPU path that has no texture to encode here.
-        settings.use_cpu = true;
-        settings.codec = Codec::H264;
-        settings.width = i32::from(width);
-        settings.height = i32::from(height);
-        Self {
-            pipeline: X11Pipeline::new(settings),
-            width: width as usize,
-            height: height as usize,
-        }
-    }
-
-    fn update_rate(&mut self, bitrate_kbps: i32, vbv_multiplier: f64, fps: f64) {
-        self.pipeline.update_rate(bitrate_kbps, vbv_multiplier, fps);
-    }
-
-    fn set_link_rate(&mut self, kbps: i32) {
-        self.pipeline.set_link_rate(kbps);
-    }
-
-    fn update_tunables(&mut self, tunables: &crate::LiveTunables) {
-        self.pipeline.update_tunables(tunables);
-    }
-
-    /// Encode the whole framebuffer. The pipeline applies its own scheduled
-    /// GOP and decides whether an otherwise-static frame needs sending.
-    fn encode(&mut self, framebuffer: &[u8], force_idr: bool) -> Vec<EncodedStripe> {
-        if force_idr {
-            self.pipeline.request_idr();
-        }
-        self.pipeline.process(framebuffer, self.width * 4)
-    }
-}
-
-// ── The capture loop ─────────────────────────────────────────────────────────
-
-/// How long without a damage update marks a stall worth repairing.
-const STALL_QUIET: Duration = Duration::from_secs(1);
-/// The least interval between two stall-repair forced requests.
-const FORCE_MIN_INTERVAL: Duration = Duration::from_secs(5);
-/// How long without any update forces a repair even without recent activity.
-const FAILSAFE_QUIET: Duration = Duration::from_secs(15);
-
-/// Whether a stalled update stream should be repaired with one
-/// non-incremental request: the server discards a queued update job when
-/// the guest replaces its display surface (a secure-desktop switch does),
-/// losing that update while the client's one incremental request is
-/// already consumed, so the client waits forever for a frame the server
-/// will never send. A forced request re-dirties the whole area and heals
-/// it. Arming on a burst of updates or on input keeps an idle, static
-/// screen from paying for full frames; the failsafe bounds the worst case.
-fn stall_force_due(
-    last_damage: Instant,
-    last_force: Option<Instant>,
-    burst_armed: bool,
-    input_armed: bool,
-    now: Instant,
-) -> bool {
-    let quiet_for = now.duration_since(last_damage);
-    let since_force = last_force.map(|t| now.duration_since(t));
-    let failsafe = quiet_for >= FAILSAFE_QUIET && since_force.is_none_or(|d| d >= FAILSAFE_QUIET);
-    let armed = quiet_for >= STALL_QUIET
-        && (burst_armed || input_armed)
-        && since_force.is_none_or(|d| d >= FORCE_MIN_INTERVAL);
-    failsafe || armed
-}
-
-/// Run the VNC capture: dial `settings.vnc_url`, decode its framebuffer
-/// updates into BGRA, and encode them into [`EncodedStripe`]s handed to
-/// `on_frame`, until `controls.stop`.
-///
-/// This is the body of the capture thread `start_vnc_capture` spawns: signal `started` once the
-/// pipeline is live (`Err` where it came up short), then produce frames until
-/// the stop flag or the connection dies.
-pub fn run_capture<F>(
-    settings: CaptureSettings,
-    controls: Arc<Controls>,
-    started: std::sync::mpsc::Sender<Result<(), String>>,
-    mut on_frame: F,
-) -> Result<(), String>
-where
-    F: FnMut(Vec<EncodedStripe>),
-{
-    let _report = crate::report::enter(&controls.report);
-    let url = settings.vnc_url.clone();
-    println!("[VNC] Connecting to {url}");
-
-    // Setup runs blocking: the handshake is a fixed number of round trips.
-    let mut transport = Transport::connect(&url)?;
-    handshake(&mut transport, &settings)?;
-
-    // ClientInit (shared = 1) precedes ServerInit in RFB: the server waits for it before
-    // sending the framebuffer size. Sharing keeps updates coming while another viewer is
-    // attached, which a second window on the same console is free to do.
-    transport
-        .write_all_blocking(&[1])
-        .map_err(|e| format!("VNC ClientInit write: {e}"))?;
-    let init = read_server_init(&mut transport)?;
-    transport
-        .write_all_blocking(&client_message::set_pixel_format())
-        .map_err(|e| format!("VNC SetPixelFormat write: {e}"))?;
-    transport
-        .write_all_blocking(&client_message::set_encodings())
-        .map_err(|e| format!("VNC SetEncodings write: {e}"))?;
-    transport
-        .write_all_blocking(&client_message::framebuffer_update_request(
-            false,
-            init.width,
-            init.height,
-        ))
-        .map_err(|e| format!("VNC update request write: {e}"))?;
-
-    let mut encoder = Encoder::new(init.width, init.height, &settings);
-    let mut framebuffer = vec![0u8; init.width as usize * init.height as usize * 4];
-    controls.seed(&settings);
-    controls.record_geometry(init.width, init.height);
-    let mut pending_tunables = None;
-
-    let kbps = settings.video_bitrate_kbps;
-    println!(
-        "[VNC] Capture started: {}x{} framebuffer from {url}, software H264, CBR {kbps}",
-        init.width, init.height
-    );
-    let _ = started.send(Ok(()));
-
-    let mut transport = transport.into_polling()?;
-    let mut reader = FrameReader::new(init.width as usize, init.height as usize);
-    let mut dirty = false;
-    let mut period = Duration::from_secs_f64(1.0 / settings.target_fps.max(1.0));
-    let mut next_frame = Instant::now();
-    let mut idle;
-    let input_rx = controls
-        .take_input()
-        .ok_or_else(|| "the VNC input queue is already being drained".to_string())?;
-    // Stall repair state (see `stall_force_due`): a burst of damage updates
-    // or any input arms one forced request if damage updates then stop
-    // arriving. Cursor-only updates do not count: the pointer moving over a
-    // frozen screen must not defer the repair.
-    let mut last_damage = Instant::now();
-    let mut last_force: Option<Instant> = None;
-    let mut recent_updates: std::collections::VecDeque<Instant> = std::collections::VecDeque::new();
-    let mut burst_armed = false;
-    let mut input_armed = false;
-
-    loop {
-        if controls.stop.load(Ordering::Relaxed) {
-            break;
-        }
-
-        // Input first: a keypress the user typed reaches the guest before
-        // any network wait, the property the single-thread poll loop exists
-        // for.
-        while let Ok(event) = input_rx.try_recv() {
-            let message = match event {
-                VncInput::Key { keysym, down } => client_message::key_event(keysym, down),
-                VncInput::Pointer { x, y, mask } => client_message::pointer_event(x, y, mask),
-            };
-            transport.write_all_polling(&message)?;
-            input_armed = true;
-        }
-
-        // Live rate changes.
-        if controls.rate_dirty.load(Ordering::Acquire) {
-            let fps = f64::from_bits(controls.fps_bits.load(Ordering::Relaxed)).max(1.0);
-            period = Duration::from_secs_f64(1.0 / fps);
-            let vbv = f64::from(controls.vbv_multiplier_milli.load(Ordering::Relaxed)) / 1000.0;
-            encoder.update_rate(controls.bitrate_kbps.load(Ordering::Relaxed), vbv, fps);
-            controls.rate_dirty.store(false, Ordering::Release);
-        }
-        if controls.tunables_dirty.load(Ordering::Acquire) {
-            pending_tunables = controls.take_tunables();
-        }
-        if let Some(tunables) = pending_tunables.take() {
-            encoder.update_tunables(&tunables);
-        }
-
-        // Network: read whatever arrived and parse whole messages out of it.
-        match transport.read_poll(reader.space()) {
-            Ok(0) => return Err("the VNC server closed the connection".to_string()),
-            Ok(n) => {
-                idle = false;
-                reader.filled(n);
-                for message in reader.messages()? {
-                    match message {
-                        ServerMessage::FramebufferUpdate { rects } => {
-                            let mut damage = false;
-                            for decoded in rects {
-                                match decoded {
-                                    DecodedRect::Pixels { rect, pixels } => {
-                                        blit(
-                                            &mut framebuffer,
-                                            reader.width,
-                                            reader.height,
-                                            rect,
-                                            &pixels,
-                                        )?;
-                                        dirty = true;
-                                        damage = true;
-                                    }
-                                    DecodedRect::DesktopSize { w, h } => {
-                                        println!(
-                                            "[VNC] Framebuffer resized to {w}x{h}; re-encoding at the new size"
-                                        );
-                                        framebuffer = vec![0u8; w as usize * h as usize * 4];
-                                        encoder = Encoder::new(w, h, &settings);
-                                        reader = FrameReader::new(w as usize, h as usize);
-                                        controls.record_geometry(w, h);
-                                        dirty = true;
-                                        damage = true;
-                                        transport.write_all_polling(
-                                            &client_message::framebuffer_update_request(
-                                                false, w, h,
-                                            ),
-                                        )?;
-                                    }
-                                    DecodedRect::Cursor { rect, pixels, mask } => {
-                                        emit_cursor(&rect, &pixels, &mask);
-                                    }
-                                    DecodedRect::CopyRect { rect, src_x, src_y } => {
-                                        copy_rect(
-                                            &mut framebuffer,
-                                            reader.width,
-                                            reader.height,
-                                            rect,
-                                            src_x,
-                                            src_y,
-                                        )?;
-                                        dirty = true;
-                                        damage = true;
-                                    }
-                                }
-                            }
-                            if damage {
-                                last_damage = Instant::now();
-                                recent_updates.push_back(last_damage);
-                                while recent_updates
-                                    .front()
-                                    .is_some_and(|t| last_damage.duration_since(*t) > STALL_QUIET)
-                                {
-                                    recent_updates.pop_front();
-                                }
-                                if recent_updates.len() >= 3 {
-                                    burst_armed = true;
-                                }
-                            }
-                            // Ask for the next round the moment this one is
-                            // consumed: the server pushes only changes, so
-                            // this is the continuous-update pattern classic
-                            // clients use, not a poll flood.
-                            transport.write_all_polling(
-                                &client_message::framebuffer_update_request(
-                                    true,
-                                    reader.width as u16,
-                                    reader.height as u16,
-                                ),
-                            )?;
-                        }
-                    }
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => idle = true,
-            Err(e) => return Err(format!("VNC read: {e}")),
-        }
-
-        // Stall repair: one non-incremental request when updates stop after
-        // activity (see `stall_force_due`), rate-limited inside it.
-        let now = Instant::now();
-        if stall_force_due(last_damage, last_force, burst_armed, input_armed, now) {
-            println!(
-                "[VNC] No framebuffer damage for {}s; requesting a full frame",
-                now.duration_since(last_damage).as_secs()
-            );
-            transport.write_all_polling(&client_message::framebuffer_update_request(
-                false,
-                reader.width as u16,
-                reader.height as u16,
-            ))?;
-            last_force = Some(now);
-            burst_armed = false;
-            input_armed = false;
-            recent_updates.clear();
-        }
-
-        // Encode on the frame pace: an update decodes immediately, the
-        // encoder sees it at most once per period, and a still screen sends
-        // nothing.
-        let force_idr = controls.force_idr.swap(false, Ordering::Relaxed);
-        if dirty || force_idr {
-            let now = Instant::now();
-            if now >= next_frame {
-                next_frame = now + period;
-                dirty = false;
-                let stripes = encoder.encode(&framebuffer, force_idr);
-                if !stripes.is_empty() {
-                    on_frame(stripes);
-                }
-            }
-        }
-
-        // The idle breather: 1 ms keeps the loop responsive to input and
-        // rate changes while costing nothing on a still screen.
-        if idle {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    transport.shutdown();
-    println!("[VNC] Capture stopped");
-    Ok(())
-}
-
-/// The full RFB handshake: version, security, and nothing else — the client
-/// messages follow in `run_capture`, where the shared flag and the pixel
-/// format order themselves around `ServerInit`.
-fn handshake(transport: &mut Transport, _settings: &CaptureSettings) -> Result<(), String> {
-    read_version(transport)?;
-    transport.write_all_blocking(CLIENT_VERSION)?;
-    negotiate_security(transport)?;
-    Ok(())
-}
-
-/// A parsed RFB server-to-client message this client serves.
-enum ServerMessage {
-    /// One `FramebufferUpdate`: every rect decoded. Only Raw and CopyRect
-    /// rects and the DesktopSize and Cursor pseudo rects arrive — the
-    /// encodings list asked for exactly those, and anything else is a server
-    /// bug worth refusing loudly.
-    FramebufferUpdate { rects: Vec<DecodedRect> },
-}
-
-/// One RFB rectangle: its position and size in framebuffer pixels, the
-/// geometry the head of every rect in a `FramebufferUpdate` carries.
-struct Rect {
-    x: u16,
-    y: u16,
-    w: u16,
-    h: u16,
-}
-
-enum DecodedRect {
-    /// Raw pixel data for one rect: its `w*h` BGRA quads, ready to blit.
-    Pixels { rect: Rect, pixels: Vec<u8> },
-    /// The DesktopSize pseudo rect: the framebuffer changed size, no pixels.
-    DesktopSize { w: u16, h: u16 },
-    /// One Cursor pseudo rect: the header's x/y are the hotspot, w/h the
-    /// cursor's size, then `w*h` BGRA pixels and the `ceil(w/8)*h`-byte mask.
-    Cursor {
-        rect: Rect,
-        pixels: Vec<u8>,
-        mask: Vec<u8>,
-    },
-    /// One CopyRect rect: copy the `rect`-sized block at (`src_x`, `src_y`)
-    /// in the framebuffer to the rect's own position — a moved window or a
-    /// scrolled pane as four payload bytes instead of the pixels again.
-    CopyRect { rect: Rect, src_x: u16, src_y: u16 },
-}
-
-/// The incremental message reader: bytes accumulate until whole RFB messages
-/// can be parsed out of them, whatever way the network chose to split them.
-struct FrameReader {
-    buf: Vec<u8>,
-    consumed: usize,
-    width: usize,
-    height: usize,
-}
-
-impl FrameReader {
-    fn new(width: usize, height: usize) -> Self {
-        Self {
-            buf: Vec::new(),
-            consumed: 0,
-            width,
-            height,
-        }
-    }
-
-    /// Writeable space at the end of the buffer, grown when the last read
-    /// used all of it. A full read does not mean a full message: unparsed bytes
-    /// stay in place until `messages` finds the end of their RFB update.
-    fn space(&mut self) -> &mut [u8] {
-        if self.consumed == 0 {
-            self.buf.clear();
-        }
-        let need = 64 * 1024;
-        if self.buf.len() < self.consumed + need {
-            self.buf.resize(self.consumed + need, 0);
-        }
-        &mut self.buf[self.consumed..]
-    }
-
-    fn filled(&mut self, n: usize) {
-        self.consumed += n;
-    }
-
-    /// Parse every whole message buffered so far, leaving the tail.
-    fn messages(&mut self) -> Result<Vec<ServerMessage>, String> {
-        let mut out = Vec::new();
-        let data = &self.buf[..self.consumed];
-        let mut at = 0usize;
-        while at < data.len() {
-            let remaining = &data[at..];
-            if remaining.is_empty() {
-                break;
-            }
-            match remaining[0] {
-                0 => {
-                    // FramebufferUpdate: 1 pad, u16 nrects, then rects.
-                    if remaining.len() < 4 {
-                        break;
-                    }
-                    let nrects = u16::from_be_bytes([remaining[2], remaining[3]]) as usize;
-                    // Completeness scan first, with no side effects, so no
-                    // rect is decoded twice on the retry.
-                    {
-                        let mut scan_at = 4usize;
-                        let mut complete = true;
-                        for _ in 0..nrects {
-                            if remaining.len() < scan_at + 12 {
-                                complete = false;
-                                break;
-                            }
-                            let head = &remaining[scan_at..scan_at + 12];
-                            let (w, h) = (
-                                u16::from_be_bytes([head[4], head[5]]),
-                                u16::from_be_bytes([head[6], head[7]]),
-                            );
-                            let encoding =
-                                i32::from_be_bytes([head[8], head[9], head[10], head[11]]);
-                            let payload = match encoding {
-                                -223 => 0,
-                                -239 => {
-                                    if w > 1024 || h > 1024 {
-                                        return Err(format!(
-                                            "VNC: cursor {w}x{h} exceeds the largest cursor \
-                                             this client accepts"
-                                        ));
-                                    }
-                                    let (cw, ch) = (w as usize, h as usize);
-                                    cw * ch * 4 + cw.div_ceil(8) * ch
-                                }
-                                1 => 4,
-                                0 => w as usize * h as usize * 4,
-                                other => {
-                                    return Err(format!(
-                                        "VNC: the server sent encoding {other}, which this \
-                                         client did not request (it asks for Raw and CopyRect)"
-                                    ));
-                                }
-                            };
-                            if remaining.len() < scan_at + 12 + payload {
-                                complete = false;
-                                break;
-                            }
-                            scan_at += 12 + payload;
-                        }
-                        if !complete {
-                            break;
-                        }
-                    }
-                    let mut rects = Vec::with_capacity(nrects);
-                    let mut at_rect = 4usize;
-                    let mut complete = true;
-                    for _ in 0..nrects {
-                        // Rect head: x, y, w, h, encoding = 12 bytes.
-                        if remaining.len() < at_rect + 12 {
-                            complete = false;
-                            break;
-                        }
-                        let head = &remaining[at_rect..at_rect + 12];
-                        let (x, y) = (
-                            u16::from_be_bytes([head[0], head[1]]),
-                            u16::from_be_bytes([head[2], head[3]]),
-                        );
-                        let (w, h) = (
-                            u16::from_be_bytes([head[4], head[5]]),
-                            u16::from_be_bytes([head[6], head[7]]),
-                        );
-                        let encoding = i32::from_be_bytes([head[8], head[9], head[10], head[11]]);
-                        if encoding == -223 {
-                            // DesktopSize: no payload.
-                            rects.push(DecodedRect::DesktopSize { w, h });
-                            at_rect += 12;
-                            continue;
-                        }
-                        if encoding == -239 {
-                            // Cursor: hotspot in the header, then the pixels
-                            // and the bitmask. A cursor larger than this is a
-                            // server bug (or a desync), never a client crash.
-                            if w > 1024 || h > 1024 {
-                                return Err(format!(
-                                    "VNC: cursor {w}x{h} exceeds the largest cursor \
-                                     this client accepts"
-                                ));
-                            }
-                            let (cw, ch) = (w as usize, h as usize);
-                            let bytes = cw * ch * 4 + cw.div_ceil(8) * ch;
-                            if remaining.len() < at_rect + 12 + bytes {
-                                complete = false;
-                                break;
-                            }
-                            let at = at_rect + 12;
-                            rects.push(DecodedRect::Cursor {
-                                rect: Rect { x, y, w, h },
-                                pixels: remaining[at..at + cw * ch * 4].to_vec(),
-                                mask: remaining[at + cw * ch * 4..at + bytes].to_vec(),
-                            });
-                            at_rect += 12 + bytes;
-                            continue;
-                        }
-                        if encoding == 1 {
-                            // CopyRect: source x/y follow the header.
-                            if remaining.len() < at_rect + 12 + 4 {
-                                complete = false;
-                                break;
-                            }
-                            let src = &remaining[at_rect + 12..at_rect + 16];
-                            rects.push(DecodedRect::CopyRect {
-                                rect: Rect { x, y, w, h },
-                                src_x: u16::from_be_bytes([src[0], src[1]]),
-                                src_y: u16::from_be_bytes([src[2], src[3]]),
-                            });
-                            at_rect += 12 + 4;
-                            continue;
-                        }
-                        if encoding != 0 {
-                            return Err(format!(
-                                "VNC: the server sent encoding {encoding}, which this \
-                                 client did not request (it asks for Raw and CopyRect)"
-                            ));
-                        }
-                        let bytes = w as usize * h as usize * 4;
-                        if remaining.len() < at_rect + 12 + bytes {
-                            complete = false;
-                            break;
-                        }
-                        let pixels = remaining[at_rect + 12..at_rect + 12 + bytes].to_vec();
-                        rects.push(DecodedRect::Pixels {
-                            rect: Rect { x, y, w, h },
-                            pixels,
-                        });
-                        at_rect += 12 + bytes;
-                    }
-                    if !complete {
-                        break;
-                    }
-                    out.push(ServerMessage::FramebufferUpdate { rects });
-                    at += at_rect;
-                }
-                other => {
-                    return Err(format!(
-                        "VNC: the server sent message type {other}, which this client \
-                         did not ask for"
-                    ));
-                }
-            }
-        }
-        // Move the unparsed tail to the front.
-        self.buf.copy_within(at..self.consumed, 0);
-        self.consumed -= at;
-        Ok(out)
-    }
-}
-
-/// Blit one raw rect into the framebuffer. A rect running past the
-/// framebuffer is a server bug (or a resize race) — clipped, never a panic.
-fn blit(
-    framebuffer: &mut [u8],
-    fb_width: usize,
-    fb_height: usize,
-    rect: Rect,
-    pixels: &[u8],
-) -> Result<(), String> {
-    let (x, y, w, h) = (
-        rect.x as usize,
-        rect.y as usize,
-        rect.w as usize,
-        rect.h as usize,
-    );
-    if x >= fb_width || y >= fb_height {
-        return Err(format!(
-            "VNC: a rect at {x},{y} falls outside the {fb_width}x{fb_height} framebuffer"
-        ));
-    }
-    let width = w.min(fb_width - x);
-    let height = h.min(fb_height - y);
-    let row_bytes = width * 4;
-    for row in 0..height {
-        let source = &pixels[row * w * 4..row * w * 4 + row_bytes];
-        let target_start = (y + row) * fb_width * 4 + x * 4;
-        framebuffer[target_start..target_start + row_bytes].copy_from_slice(source);
-    }
-    Ok(())
-}
-
-/// Copy one framebuffer block onto another position, for a CopyRect rect.
-/// Clipped like [`blit`], and staged through a scratch copy so overlapping
-/// source and destination cannot smear each other row by row.
-fn copy_rect(
-    framebuffer: &mut [u8],
-    fb_width: usize,
-    fb_height: usize,
-    rect: Rect,
-    src_x: u16,
-    src_y: u16,
-) -> Result<(), String> {
-    let (dx, dy) = (rect.x as usize, rect.y as usize);
-    let (sx, sy) = (src_x as usize, src_y as usize);
-    if dx >= fb_width || dy >= fb_height || sx >= fb_width || sy >= fb_height {
-        return Err(format!(
-            "VNC: a copy from ({sx},{sy}) to ({dx},{dy}) falls outside the \
-             {fb_width}x{fb_height} framebuffer"
-        ));
-    }
-    let width = (rect.w as usize).min(fb_width - sx).min(fb_width - dx);
-    let height = (rect.h as usize).min(fb_height - sy).min(fb_height - dy);
-    if width == 0 || height == 0 {
-        return Ok(());
-    }
-    let row = width * 4;
-    let mut staged = Vec::with_capacity(row * height);
-    for r in 0..height {
-        let at = ((sy + r) * fb_width + sx) * 4;
-        staged.extend_from_slice(&framebuffer[at..at + row]);
-    }
-    for r in 0..height {
-        let at = ((dy + r) * fb_width + dx) * 4;
-        framebuffer[at..at + row].copy_from_slice(&staged[r * row..r * row + row]);
-    }
-    Ok(())
-}
-
-/// Convenience for tests: the handshake + setup a client performs against a
-/// scripted server, as one call.
-#[cfg(test)]
-fn connect_and_setup(stream: TcpStream, width: u16, height: u16) -> Result<(), String> {
-    let mut transport = Transport::Tcp(stream);
-    read_version(&mut transport)?;
-    transport.write_all_blocking(CLIENT_VERSION)?;
-    negotiate_security(&mut transport)?;
-    transport.write_all_blocking(&[1])?; // ClientInit precedes ServerInit
-    read_server_init(&mut transport)?;
-    transport.write_all_blocking(&client_message::set_pixel_format())?;
-    transport.write_all_blocking(&client_message::set_encodings())?;
-    transport.write_all_blocking(&client_message::framebuffer_update_request(
-        false, width, height,
-    ))?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A scripted VNC server for one test: performs the 3.8 handshake with a
-    /// None security type, announces a framebuffer, and hands the caller the
-    /// accepted stream plus what the client sent after setup.
-    struct ScriptedServer {
-        handle: std::thread::JoinHandle<std::io::Result<TcpStream>>,
-    }
-
-    impl ScriptedServer {
-        fn spawn(width: u16, height: u16) -> (Self, TcpStream) {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            let port = listener.local_addr().expect("addr").port();
-            let handle = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept()?;
-                stream.set_nodelay(true).ok();
-                // Version: the server greets first, then reads the client's.
-                stream.write_all(b"RFB 003.008\n")?;
-                let mut greeting = [0u8; 12];
-                stream.read_exact(&mut greeting)?;
-                assert_eq!(&greeting[..4], b"RFB ");
-                // Security: exactly None.
-                stream.write_all(&[1, 1])?;
-                let mut chosen = [0u8; 1];
-                stream.read_exact(&mut chosen)?;
-                assert_eq!(chosen[0], 1);
-                stream.write_all(&[0, 0, 0, 0])?;
-                // ClientInit precedes ServerInit in RFB; the server holds its framebuffer
-                // description until the client says whether it will share the console.
-                let mut shared = [0u8; 1];
-                stream.read_exact(&mut shared)?;
-                assert_eq!(shared[0], 1);
-                let mut init = Vec::new();
-                init.extend_from_slice(&width.to_be_bytes());
-                init.extend_from_slice(&height.to_be_bytes());
-                init.extend_from_slice(&pixel_format());
-                let name = b"test";
-                init.extend_from_slice(&(name.len() as u32).to_be_bytes());
-                init.extend_from_slice(name);
-                stream.write_all(&init)?;
-                Ok(stream)
-            });
-            let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-            (Self { handle }, stream)
-        }
-
-        fn join(self) -> std::io::Result<TcpStream> {
-            self.handle.join().expect("server thread")
-        }
-    }
-
-    #[test]
-    fn handshake_and_setup_complete_the_rfb_exchange() {
-        let (server, client) = ScriptedServer::spawn(64, 48);
-        connect_and_setup(client, 64, 48).expect("client setup");
-        let mut server = server.join().expect("server");
-        // SetPixelFormat (20 bytes): type, 3 pad, then the format struct.
-        let mut msg = [0u8; 20];
-        server.read_exact(&mut msg).expect("SetPixelFormat");
-        assert_eq!(msg[0], 0);
-        assert_eq!(msg[4], 32, "bits per pixel");
-        assert_eq!(msg[5], 24, "depth");
-        assert_eq!(msg[6], 0, "big-endian flag: little-endian pixel values");
-        assert_eq!(msg[9], 255, "red max");
-        assert_eq!(msg[11], 255, "green max");
-        assert_eq!(msg[14], 16, "red shift");
-        // SetEncodings (4 encodings).
-        let mut msg = [0u8; 20];
-        server.read_exact(&mut msg).expect("SetEncodings");
-        assert_eq!(msg[0], 2);
-        assert_eq!(u16::from_be_bytes([msg[2], msg[3]]), 4);
-        let mut encodings = [
-            i32::from_be_bytes([msg[4], msg[5], msg[6], msg[7]]),
-            i32::from_be_bytes([msg[8], msg[9], msg[10], msg[11]]),
-            i32::from_be_bytes([msg[12], msg[13], msg[14], msg[15]]),
-            i32::from_be_bytes([msg[16], msg[17], msg[18], msg[19]]),
-        ];
-        encodings.sort_unstable();
-        assert_eq!(
-            encodings,
-            [-239, -223, 0, 1],
-            "the encodings list is Cursor, DesktopSize, Raw, and CopyRect"
-        );
-        // Non-incremental update request.
-        let mut msg = [0u8; 10];
-        server.read_exact(&mut msg).expect("FBUR");
-        assert_eq!(msg[0], 3);
-        assert_eq!(msg[1], 0);
-    }
-
-    #[test]
-    fn key_and_pointer_events_use_the_rfb_wire_encoding() {
-        assert_eq!(
-            client_message::key_event(0xffe3, true),
-            [4, 1, 0, 0, 0, 0, 0xff, 0xe3]
-        );
-        assert_eq!(
-            client_message::key_event(0xffe3, false),
-            [4, 0, 0, 0, 0, 0, 0xff, 0xe3]
-        );
-        assert_eq!(
-            client_message::pointer_event(536, 557, 1),
-            [5, 1, 0x02, 0x18, 0x02, 0x2d]
-        );
-        assert_eq!(
-            client_message::pointer_event(536, 557, 0),
-            [5, 0, 0x02, 0x18, 0x02, 0x2d]
-        );
-    }
-
-    #[test]
-    fn raw_rects_decode_into_the_framebuffer() {
-        let mut framebuffer = vec![0u8; 8 * 4 * 4];
-        // One 3x2 rect at 2,1 of BGRA quads.
-        let mut pixels = Vec::new();
-        for i in 0..3 * 2 {
-            pixels.extend_from_slice(&[(i * 7) as u8, 0, 0, 255]);
-        }
-        blit(
-            &mut framebuffer,
-            8,
-            4,
-            Rect {
-                x: 2,
-                y: 1,
-                w: 3,
-                h: 2,
-            },
-            &pixels,
-        )
-        .expect("blit");
-        assert_eq!(framebuffer[8 * 4 + 2 * 4], 0, "first pixel's blue");
-        assert_eq!(framebuffer[8 * 4 + 2 * 4 + 3], 255, "first pixel's pad");
-        assert_eq!(framebuffer[2 * 8 * 4 + 4 * 4], 5 * 7, "last pixel's blue");
-        // A rect running past the edge is clipped, not a panic.
-        blit(
-            &mut framebuffer,
-            8,
-            4,
-            Rect {
-                x: 6,
-                y: 3,
-                w: 8,
-                h: 8,
-            },
-            &vec![9u8; 8 * 8 * 4],
-        )
-        .expect("clipped blit");
-        assert_eq!(framebuffer[3 * 8 * 4 + 6 * 4], 9);
-        assert_eq!(framebuffer[3 * 8 * 4 + 7 * 4], 9);
-    }
-
-    #[test]
-    fn a_partial_update_waits_for_its_tail_and_a_full_one_parses() {
-        let mut reader = FrameReader::new(4, 4);
-        // One 2x1 raw rect at 0,0: header + 8 bytes of pixels.
-        let mut update = vec![0u8, 0, 0, 1];
-        update.extend_from_slice(&0u16.to_be_bytes());
-        update.extend_from_slice(&0u16.to_be_bytes());
-        update.extend_from_slice(&2u16.to_be_bytes());
-        update.extend_from_slice(&1u16.to_be_bytes());
-        update.extend_from_slice(&0i32.to_be_bytes());
-        update.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-
-        // Split the update in half across two reads.
-        let (head, tail) = update.split_at(update.len() / 2);
-        let space = reader.space();
-        space[..head.len()].copy_from_slice(head);
-        reader.filled(head.len());
-        assert!(
-            reader.messages().expect("parse").is_empty(),
-            "half an update parses to nothing"
-        );
-        let space = reader.space();
-        space[..tail.len()].copy_from_slice(tail);
-        reader.filled(tail.len());
-        let messages = reader.messages().expect("parse");
-        assert_eq!(messages.len(), 1);
-        match &messages[0] {
-            ServerMessage::FramebufferUpdate { rects } => {
-                assert_eq!(rects.len(), 1);
-                match &rects[0] {
-                    DecodedRect::Pixels { rect, pixels } => {
-                        assert_eq!((rect.x, rect.y, rect.w, rect.h), (0, 0, 2, 1));
-                        assert_eq!(pixels, &[1, 2, 3, 4, 5, 6, 7, 8]);
-                    }
-                    _ => panic!("expected a pixel rect"),
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_cursor_rect_parses_with_its_hotspot_pixels_and_mask() {
-        let mut reader = FrameReader::new(4, 4);
-        // One 2x1 cursor rect: hotspot (5, 7), encoding -239, 8 pixel bytes,
-        // one mask byte with only the leftmost pixel opaque.
-        let mut update = vec![0u8, 0, 0, 1];
-        for value in [5u16, 7, 2, 1] {
-            update.extend_from_slice(&value.to_be_bytes());
-        }
-        update.extend_from_slice(&(-239i32).to_be_bytes());
-        update.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-        update.push(0x80);
-        let space = reader.space();
-        space[..update.len()].copy_from_slice(&update);
-        reader.filled(update.len());
-        let messages = reader.messages().expect("parse");
-        assert_eq!(messages.len(), 1);
-        match &messages[0] {
-            ServerMessage::FramebufferUpdate { rects } => match &rects[0] {
-                DecodedRect::Cursor { rect, pixels, mask } => {
-                    assert_eq!((rect.x, rect.y, rect.w, rect.h), (5, 7, 2, 1));
-                    assert_eq!(pixels, &[1, 2, 3, 4, 5, 6, 7, 8]);
-                    assert_eq!(mask, &[0x80]);
-                }
-                _ => panic!("expected a cursor rect"),
-            },
-        }
-    }
-
-    #[test]
-    fn a_cursor_converts_bgra_and_mask_to_straight_rgba() {
-        // Two BGRA pixels; mask 0x80 keeps only the first opaque.
-        let rgba = cursor_rgba(&[10, 20, 30, 255, 40, 50, 60, 255], &[0x80], 2, 1);
-        assert_eq!(rgba, [30, 20, 10, 255, 60, 50, 40, 0]);
-    }
-
-    #[test]
-    fn a_copyrect_parses_and_copies_without_smearing() {
-        let mut reader = FrameReader::new(4, 4);
-        let mut update = vec![0u8, 0, 0, 1];
-        for value in [1u16, 1, 2, 2] {
-            update.extend_from_slice(&value.to_be_bytes());
-        }
-        update.extend_from_slice(&1i32.to_be_bytes());
-        update.extend_from_slice(&0u16.to_be_bytes());
-        update.extend_from_slice(&0u16.to_be_bytes());
-        let space = reader.space();
-        space[..update.len()].copy_from_slice(&update);
-        reader.filled(update.len());
-        let messages = reader.messages().expect("parse");
-        match &messages[0] {
-            ServerMessage::FramebufferUpdate { rects } => match &rects[0] {
-                DecodedRect::CopyRect { rect, src_x, src_y } => {
-                    assert_eq!((rect.x, rect.y, rect.w, rect.h), (1, 1, 2, 2));
-                    assert_eq!((*src_x, *src_y), (0, 0));
-                }
-                _ => panic!("expected a copyrect"),
-            },
-        }
-        // Each pixel quad holds its row-major index in every byte but pad.
-        let mut framebuffer = vec![0u8; 4 * 4 * 4];
-        for (i, px) in framebuffer.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            px[0] = i as u8;
-            px[1] = i as u8;
-            px[2] = i as u8;
-            px[3] = 255;
-        }
-        copy_rect(
-            &mut framebuffer,
-            4,
-            4,
-            Rect {
-                x: 1,
-                y: 1,
-                w: 2,
-                h: 2,
-            },
-            0,
-            0,
-        )
-        .expect("copy");
-        let at = |x: usize, y: usize| framebuffer[(y * 4 + x) * 4];
-        assert_eq!(at(1, 1), 0);
-        assert_eq!(at(2, 1), 1);
-        assert_eq!(at(1, 2), 4);
-        assert_eq!(at(2, 2), 5);
-    }
-
-    #[test]
-    fn a_stall_after_activity_is_repaired_once_and_rate_limited() {
-        let now = Instant::now();
-        let at = |ago: Duration| now - ago;
-        // Quiet for a second after a burst: repair.
-        assert!(stall_force_due(
-            at(Duration::from_secs(2)),
-            None,
-            true,
-            false,
-            now
-        ));
-        // Quiet for a second with no burst and no input: an idle screen is
-        // left alone.
-        assert!(!stall_force_due(
-            at(Duration::from_secs(2)),
-            None,
-            false,
-            false,
-            now
-        ));
-        // Input arms the same repair.
-        assert!(stall_force_due(
-            at(Duration::from_secs(2)),
-            None,
-            false,
-            true,
-            now
-        ));
-        // Still receiving updates: no repair however armed.
-        assert!(!stall_force_due(
-            at(Duration::from_millis(200)),
-            None,
-            true,
-            true,
-            now
-        ));
-        // A repair just went out: rate-limited even though still quiet.
-        assert!(!stall_force_due(
-            at(Duration::from_secs(2)),
-            Some(at(Duration::from_secs(2))),
-            true,
-            true,
-            now
-        ));
-        // Fifteen quiet seconds force a repair with nothing armed.
-        assert!(stall_force_due(
-            at(Duration::from_secs(20)),
-            None,
-            false,
-            false,
-            now
-        ));
-    }
-
-    #[test]
-    fn a_full_read_does_not_discard_an_unfinished_update() {
-        let mut reader = FrameReader::new(128, 128);
-        let mut update = vec![0u8, 0, 0, 1];
-        for value in [0u16, 0, 128, 128] {
-            update.extend_from_slice(&value.to_be_bytes());
-        }
-        update.extend_from_slice(&0i32.to_be_bytes());
-        let pixel_bytes = 128 * 128 * 4;
-        update.resize(update.len() + pixel_bytes, 0x5a);
-
-        let (head, tail) = update.split_at(64 * 1024);
-        let space = reader.space();
-        space[..head.len()].copy_from_slice(head);
-        reader.filled(head.len());
-        assert!(reader.messages().expect("partial update").is_empty());
-        let space = reader.space();
-        space[..tail.len()].copy_from_slice(tail);
-        reader.filled(tail.len());
-        let messages = reader
-            .messages()
-            .expect("the full read preserved the unfinished update");
-        assert_eq!(messages.len(), 1);
-        match &messages[0] {
-            ServerMessage::FramebufferUpdate { rects } => {
-                assert_eq!(rects.len(), 1);
-                match &rects[0] {
-                    DecodedRect::Pixels { rect, pixels } => {
-                        assert_eq!((rect.x, rect.y, rect.w, rect.h), (0, 0, 128, 128));
-                        assert_eq!(pixels.len(), pixel_bytes);
-                        assert!(pixels.iter().all(|byte| *byte == 0x5a));
-                    }
-                    _ => panic!("expected a pixel rect"),
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_white_vnc_frame_stays_white_through_h264_encoding() {
-        const WIDTH: u16 = 64;
-        const HEIGHT: u16 = 64;
-        let mut settings = CaptureSettings {
-            width: i32::from(WIDTH),
-            height: i32::from(HEIGHT),
-            codec: Codec::H264,
-            video_bitrate_kbps: 8_000,
-            target_fps: 60.0,
-            ..Default::default()
+    /// End the capture and wait for its encoder and its last delivery. From within a delivery it
+    /// only signals: the threads end once the consumer returns. The session's thread is not
+    /// waited for, since a connection being made cannot be interrupted; it holds nothing but
+    /// the connection and hands out nothing once stopped.
+    pub fn stop(&self) {
+        self.controls.signal_stop();
+        let Some(Threads { encode, deliver }) = lock(&self.threads).take() else {
+            return;
         };
-        settings.use_cpu = true;
-        let mut encoder = Encoder::new(WIDTH, HEIGHT, &settings);
-        let source = vec![u8::MAX; WIDTH as usize * HEIGHT as usize * 4];
-        let frames = encoder.encode(&source, true);
-        assert!(!frames.is_empty());
-        use crate::encoders::codec::VIDEO_HEADER_LEN;
-        use crate::webcam::decode::{Decoder as _, VideoDecoder};
-        let mut decoder = VideoDecoder::new(Codec::H264).expect("decoder");
-        for frame in frames {
-            assert!(
-                decoder
-                    .decode(&frame.data[VIDEO_HEADER_LEN..])
-                    .expect("decode")
-            );
-        }
-        let shown = decoder.frame().expect("decoded frame");
-        let mut total = 0usize;
-        for y in 0..usize::from(HEIGHT) {
-            let start = y * shown.y_stride;
-            let row = &shown.y[start..start + usize::from(WIDTH)];
-            total += row.iter().map(|value| usize::from(*value)).sum::<usize>();
-        }
-        let mean = total / (usize::from(WIDTH) * usize::from(HEIGHT));
-        assert!(
-            mean > 100,
-            "the white framebuffer decoded with mean luma {mean}"
-        );
-    }
-
-    #[test]
-    fn a_desktop_size_rect_resizes_without_pixels() {
-        let mut reader = FrameReader::new(4, 4);
-        let mut update = vec![0u8, 0, 0, 1];
-        update.extend_from_slice(&0u16.to_be_bytes());
-        update.extend_from_slice(&0u16.to_be_bytes());
-        update.extend_from_slice(&80u16.to_be_bytes());
-        update.extend_from_slice(&60u16.to_be_bytes());
-        update.extend_from_slice(&(-223i32).to_be_bytes());
-        let space = reader.space();
-        space[..update.len()].copy_from_slice(&update);
-        reader.filled(update.len());
-        let messages = reader.messages().expect("parse");
-        match &messages[0] {
-            ServerMessage::FramebufferUpdate { rects } => match &rects[0] {
-                DecodedRect::DesktopSize { w, h } => assert_eq!((*w, *h), (80, 60)),
-                _ => panic!("expected a desktop size"),
-            },
+        let here: ThreadId = thread::current().id();
+        if encode.thread().id() != here && deliver.thread().id() != here {
+            join_within(encode, "VNC encode");
+            join_within(deliver, "VNC delivery");
         }
     }
 
-    #[test]
-    fn an_unrequested_encoding_is_refused_not_decoded() {
-        let mut reader = FrameReader::new(4, 4);
-        // A 2x1 rect with encoding 5 (Hextile), which was never requested.
-        let mut update = vec![0u8, 0, 0, 1];
-        update.extend_from_slice(&0u16.to_be_bytes());
-        update.extend_from_slice(&0u16.to_be_bytes());
-        update.extend_from_slice(&2u16.to_be_bytes());
-        update.extend_from_slice(&1u16.to_be_bytes());
-        update.extend_from_slice(&5i32.to_be_bytes());
-        update.extend_from_slice(&[0u8; 8]);
-        let space = reader.space();
-        space[..update.len()].copy_from_slice(&update);
-        reader.filled(update.len());
-        assert!(reader.messages().is_err(), "Hextile is refused loudly");
+    /// Whether the capture streams, a connection being made again included.
+    pub fn is_running(&self) -> bool {
+        self.started.load(Ordering::Acquire) && !self.controls.stopped()
     }
 
-    #[test]
-    fn websocket_frames_round_trip_masked_out_and_plain_in() {
-        // A fake ws server: answer the upgrade, send one binary frame, read
-        // the client's masked frame back.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept()?;
-            use std::io::{Read, Write};
-            // The client's upgrade request head, read and discarded: the
-            // frames the test checks come after it on the same stream.
-            let mut request = Vec::new();
-            let mut byte = [0u8; 1];
-            loop {
-                stream.read_exact(&mut byte)?;
-                request.push(byte[0]);
-                if request.ends_with(b"\r\n\r\n") {
-                    break;
-                }
-            }
-            stream.write_all(
-                b"HTTP/1.1 101 Switching Protocols\r\n\
-                  Upgrade: websocket\r\n\
-                  Connection: Upgrade\r\n\
-                  Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
-                  \r\n",
-            )?;
-            // One FIN binary frame, unmasked, payload "hello".
-            stream.write_all(&[0x82, 0x05, b'h', b'e', b'l', b'l', b'o'])?;
-            // Read the client's frame: header, then the masked payload.
-            let mut header = [0u8; 2];
-            stream.read_exact(&mut header)?;
-            assert_eq!(header[0] & 0x0F, 0x2, "binary frame");
-            assert!(header[1] & 0x80 != 0, "client frames are masked");
-            let len = (header[1] & 0x7F) as usize;
-            let mut mask = [0u8; 4];
-            stream.read_exact(&mut mask)?;
-            let mut payload = vec![0u8; len];
-            stream.read_exact(&mut payload)?;
-            for (i, byte) in payload.iter_mut().enumerate() {
-                *byte ^= mask[i % 4];
-            }
-            assert_eq!(payload, b"ping");
-            Ok::<(), std::io::Error>(())
-        });
-        let mut ws =
-            WsClient::connect(&format!("127.0.0.1:{port}/console/vnc")).expect("ws connect");
-        let mut out = [0u8; 16];
-        let n = ws.read_poll(&mut out).expect("read");
-        assert_eq!(&out[..n], b"hello");
-        let frame = ws.build_frame(b"ping");
-        ws.stream.write_all(&frame).expect("write");
-        server.join().expect("server thread").expect("server io");
+    /// `ScreenCapture::capture_state` for this capture.
+    pub fn state(&self) -> (String, Option<String>) {
+        let error = lock(&self.controls.error).clone();
+        let state = if self.is_running() {
+            "running"
+        } else if error.is_some() {
+            "failed"
+        } else {
+            "idle"
+        };
+        (state.to_string(), error)
     }
 
-    #[test]
-    fn unsupported_url_schemes_are_refused_honestly() {
-        assert!(Transport::connect("https://host/vnc").is_err());
-        assert!(Transport::connect("no-scheme").is_err());
-        assert!(Transport::connect("tcp://no-port").is_err());
+    pub fn report(&self) -> Arc<StreamReport> {
+        self.controls.report.clone()
+    }
+
+    /// The codec streamed, as `Codec::id`.
+    pub fn codec(&self) -> u32 {
+        self.controls.codec.load(Ordering::Relaxed)
+    }
+
+    pub fn request_idr(&self) {
+        self.controls.force_idr.store(true, Ordering::Relaxed);
+    }
+
+    pub fn request_still(&self) {
+        self.controls.still_wanted.store(true, Ordering::Relaxed);
+    }
+
+    pub fn hand_report(&self, report: ReferenceReport) {
+        lock(&self.controls.reference_reports).push(report);
+    }
+
+    pub fn update_bitrate(&self, kbps: i32) {
+        self.controls.bitrate_kbps.store(kbps, Ordering::Relaxed);
+        self.controls.rate_dirty.store(true, Ordering::Release);
+    }
+
+    pub fn update_vbv_multiplier(&self, multiplier: f64) {
+        self.controls
+            .vbv_mult_milli
+            .store((multiplier * 1000.0).round() as i32, Ordering::Relaxed);
+        self.controls.rate_dirty.store(true, Ordering::Release);
+    }
+
+    pub fn update_framerate(&self, fps: f64) {
+        self.controls
+            .fps_bits
+            .store(fps.to_bits(), Ordering::Relaxed);
+        self.controls.rate_dirty.store(true, Ordering::Release);
+        self.controls.screen.wake();
+    }
+
+    pub fn update_link_rate(&self, kbps: i32) {
+        self.controls.link_kbps.store(kbps, Ordering::Relaxed);
+    }
+
+    pub fn update_tunables(&self, tunables: LiveTunables) {
+        self.controls
+            .cursor_cap
+            .store(tunables.cursor_size_cap, Ordering::Relaxed);
+        self.set_cursor_rendering(tunables.capture_cursor);
+        *lock(&self.controls.tunables) = Some(tunables);
+    }
+
+    /// Have the server paint its pointer into the picture, or hand it to the cursor sink.
+    pub fn set_cursor_rendering(&self, painted: bool) {
+        let before = self
+            .controls
+            .capture_cursor
+            .swap(painted, Ordering::Relaxed);
+        if before != painted {
+            self.controls.outbox.push(Outbound::Encodings);
+        }
+    }
+
+    /// Hand what the server copies to `sink`, for as long as this capture lives.
+    pub fn set_clipboard_sink(&self, sink: Arc<dyn ClipboardSink>) {
+        *lock(&self.controls.clipboard) = Some(sink);
+    }
+
+    /// Give the server's clipboard the text among `entries`; an error where there is none, as it
+    /// takes nothing else.
+    pub fn set_clipboard(&self, entries: &[(String, Vec<u8>)]) -> Result<(), Error> {
+        let text = entries
+            .iter()
+            .find(|(mime, _)| mime.starts_with("text/plain"))
+            .map(|(_, data)| String::from_utf8_lossy(data).into_owned())
+            .ok_or_else(|| {
+                Error::Unavailable("a VNC server's clipboard takes text alone".into())
+            })?;
+        self.controls.outbox.push(Outbound::Text(text));
+        Ok(())
+    }
+
+    /// The handle input goes through.
+    pub fn remote(&self) -> Remote {
+        Remote(self.controls.clone())
+    }
+}
+
+impl Drop for VncCapture {
+    /// Signal without joining: the consumer may be dropped from a thread its delivery waits for.
+    fn drop(&mut self) {
+        self.controls.signal_stop();
+    }
+}
+
+/// Marks the encode thread's end on whichever way it leaves, a panic included, which must not
+/// leave a capture that looks alive and streams nothing.
+struct Ended(Arc<Controls>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.fail("the VNC encode thread panicked".to_string());
+        }
+        self.0.finished.store(true, Ordering::Release);
+    }
+}
+
+/// The remote machine a VNC capture shows, to be driven (`ScreenCapture::remote`). It holds no
+/// lock of the capture and never waits for the server, so an input thread keeps one. What is sent
+/// while the connection is down, or after the capture stopped, goes nowhere: each call returns
+/// whether it was queued.
+#[derive(Clone)]
+pub struct Remote(Arc<Controls>);
+
+impl Remote {
+    /// Press or release the key that types X `keysym`. `number` is the key's XT number with 0x80
+    /// set for an extended key, which a server emulating a keyboard prefers to the keysym since
+    /// it needs no guess at the layout; None where the caller has none.
+    pub fn key(&self, keysym: u32, down: bool, number: Option<u32>) -> bool {
+        self.0.outbox.push(Outbound::Key {
+            keysym,
+            down,
+            number,
+        })
+    }
+
+    /// Put the pointer at `(x, y)` in the picture's pixels with `buttons` held: bit 0 the left
+    /// one, then the middle and the right, and a press and release of bits 3 to 6 a wheel's step
+    /// up, down, left, and right.
+    pub fn pointer(&self, x: u16, y: u16, buttons: u8) -> bool {
+        self.0.outbox.push(Outbound::Pointer { x, y, buttons })
+    }
+
+    /// Ask the server for a framebuffer of this size. It may refuse, and one that changes sizes
+    /// for nobody is not asked; the picture says what it is.
+    pub fn resize(&self, width: u16, height: u16) -> bool {
+        width > 0 && height > 0 && self.0.outbox.push(Outbound::Size { width, height })
+    }
+
+    /// The picture's size, None before the first update.
+    pub fn size(&self) -> Option<(u16, u16)> {
+        let picture = self.0.screen.lock();
+        (picture.published > 0).then_some((picture.width, picture.height))
+    }
+}
+
+/// Stop every capture ahead of the process's exit, and wait for their encoders, whose sessions
+/// may not be released while the process goes down around them.
+pub(crate) fn shutdown() {
+    set_cursor_sink(None);
+    let live: Vec<Arc<Controls>> = lock(&LIVE).iter().filter_map(Weak::upgrade).collect();
+    live.iter().for_each(|controls| controls.signal_stop());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for controls in live {
+        while !controls.finished.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }
