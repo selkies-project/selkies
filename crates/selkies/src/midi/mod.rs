@@ -377,7 +377,7 @@ impl MidiInputs {
 /// Linux names a device by its port on the sequencer, `Pads:Pads MIDI 1 24:0`.
 fn device_name(encoded: &str) -> Result<String, String> {
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded.get(..NAME_SENT_MAX).unwrap_or(encoded))
+        .decode(cut(encoded, NAME_SENT_MAX))
         .map_err(|_| "a name that is not base64")?;
     let name: String = String::from_utf8_lossy(&bytes)
         .chars()
