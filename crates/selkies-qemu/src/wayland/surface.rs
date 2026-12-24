@@ -662,14 +662,33 @@ impl WaylandState {
         let Some(slot) = console_slot(console) else {
             return;
         };
+        // A frame that starts within a row is part of a wider framebuffer. The buffer then takes
+        // whole rows, which is all a pool holds of them, and the viewport shows the part.
+        let left = offset % stride;
+        let (offset, buffer_width, crop) = if left == 0 {
+            (offset, width, None)
+        } else {
+            (
+                offset - left,
+                stride / 4,
+                Some((left / 4, 0, width, height)),
+            )
+        };
+        if crop.is_some() && self.viewporter.is_none() {
+            warn!(
+                target: "wayland",
+                "console {console} shares its framebuffer and requires wp_viewporter"
+            );
+            return;
+        }
         let (Some(format), Some(size)) =
             (native_wl_format(format), pool_size(offset, height, stride))
         else {
             return;
         };
-        let (Ok(offset), Ok(width_i32), Ok(height_i32), Ok(stride)) = (
+        let (Ok(offset), Ok(buffer_width), Ok(height_i32), Ok(stride)) = (
             i32::try_from(offset),
-            i32::try_from(width),
+            i32::try_from(buffer_width),
             i32::try_from(height),
             i32::try_from(stride),
         ) else {
@@ -680,7 +699,7 @@ impl WaylandState {
         };
         let key = ScanoutBufferKey {
             offset,
-            width: width_i32,
+            width: buffer_width,
             height: height_i32,
             stride,
             format,
@@ -697,6 +716,7 @@ impl WaylandState {
                     busy,
                     width,
                     height,
+                    crop,
                 },
                 damage,
                 queue,
@@ -713,6 +733,7 @@ impl WaylandState {
                 busy,
                 width,
                 height,
+                crop,
             },
             damage,
             queue,
@@ -1334,16 +1355,12 @@ impl DisplaySurface {
         let logical_h_i32 = i32::try_from(logical_h).unwrap_or(0);
 
         if let Some(viewport) = self.viewport.as_ref() {
-            if let ActiveBuffer::Dmabuf {
-                crop: Some((x, y, width, height)),
-                ..
-            } = active
-            {
+            if let Some((x, y, width, height)) = active.crop() {
                 let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
-                    i32::try_from(*x),
-                    i32::try_from(*y),
-                    i32::try_from(*width),
-                    i32::try_from(*height),
+                    i32::try_from(x),
+                    i32::try_from(y),
+                    i32::try_from(width),
+                    i32::try_from(height),
                 ) else {
                     return;
                 };
@@ -1461,16 +1478,12 @@ impl DisplaySurface {
             });
             layer.active_y_invert = y_invert;
         }
-        if let ActiveBuffer::Dmabuf {
-            crop: Some((x, y, width, height)),
-            ..
-        } = active
-        {
+        if let Some((x, y, width, height)) = active.crop() {
             if let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
-                i32::try_from(*x),
-                i32::try_from(*y),
-                i32::try_from(*width),
-                i32::try_from(*height),
+                i32::try_from(x),
+                i32::try_from(y),
+                i32::try_from(width),
+                i32::try_from(height),
             ) {
                 layer.viewport.set_source(
                     f64::from(x),
@@ -1594,6 +1607,7 @@ enum ActiveBuffer {
         busy: BufferBusy,
         width: u32,
         height: u32,
+        crop: Option<(u32, u32, u32, u32)>,
     },
     Inline(InlineShmPair),
     Dmabuf {
@@ -1621,17 +1635,18 @@ impl ActiveBuffer {
         }
     }
 
-    fn crop_origin(&self) -> (i32, i32) {
+    /// The part of the buffer the console shows, where that is not all of it.
+    fn crop(&self) -> Option<(u32, u32, u32, u32)> {
         match self {
-            Self::Dmabuf {
-                crop: Some((x, y, _, _)),
-                ..
-            } => (
-                i32::try_from(*x).unwrap_or(0),
-                i32::try_from(*y).unwrap_or(0),
-            ),
-            _ => (0, 0),
+            Self::Map { crop, .. } | Self::Dmabuf { crop, .. } => *crop,
+            Self::Inline(_) => None,
         }
+    }
+
+    fn crop_origin(&self) -> (i32, i32) {
+        self.crop().map_or((0, 0), |(x, y, _, _)| {
+            (i32::try_from(x).unwrap_or(0), i32::try_from(y).unwrap_or(0))
+        })
     }
 
     fn dimensions(&self) -> (u32, u32) {

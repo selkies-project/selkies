@@ -23,6 +23,9 @@ use wayland_protocols::ext::data_control::v1::server::{
 use wayland_protocols::wp::linux_dmabuf::zv1::server::{
     zwp_linux_buffer_params_v1 as params, zwp_linux_dmabuf_v1 as dmabuf,
 };
+use wayland_protocols::wp::viewporter::server::{
+    wp_viewport as viewport, wp_viewporter as viewporter,
+};
 use wayland_protocols::xdg::shell::server::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_server::backend::{ClientData, GlobalId, ObjectId};
 use wayland_server::protocol::{
@@ -51,6 +54,9 @@ struct Stand {
     fullscreen: Vec<Option<wl_output::WlOutput>>,
     /// Commits that attached a buffer.
     frames: usize,
+    pool_size: i32,
+    /// The corner of the last viewport source.
+    source: Option<(f64, f64)>,
     /// Buffers of `create` requests not answered yet, with the time each arrived.
     imports: Vec<(params::ZwpLinuxBufferParamsV1, Instant)>,
     /// How long an import takes.
@@ -120,6 +126,7 @@ impl Rig {
             dh.create_global::<Stand, xdg_wm_base::XdgWmBase, _>(6, ());
             dh.create_global::<Stand, wl_seat::WlSeat, _>(9, ());
             dh.create_global::<Stand, dmabuf::ZwpLinuxDmabufV1, _>(3, ());
+            dh.create_global::<Stand, viewporter::WpViewporter, _>(1, ());
             dh.create_global::<Stand, manager::ExtDataControlManagerV1, _>(1, ());
             dh.create_global::<Stand, wl_output::WlOutput, _>(4, ());
             dh.insert_client(theirs, Arc::new(Connected)).unwrap();
@@ -231,6 +238,29 @@ async fn a_guest_flipping_faster_than_imports_finish_is_still_shown() {
     }
     let shown = rig.on_host(|stand, _| stand.frames).await;
     assert!(shown >= 10, "{shown} of 50 flips were shown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_right_half_of_a_shared_framebuffer_is_shown_from_whole_rows() {
+    let rig = Rig::start(1);
+    rig.until("the primary is shown", |s| s.fullscreen.len() == 1)
+        .await;
+    let framebuffer = tempfile::tempfile().unwrap();
+    framebuffer.set_len(128 * 4 * 64).unwrap();
+    let right = crate::dbus::display::shared_scanout(
+        0,
+        framebuffer.into(),
+        64 * 4,
+        64,
+        64,
+        128 * 4,
+        crate::event::PIXMAN_X8R8G8B8,
+    );
+    rig.display.push(right.unwrap());
+    rig.until("the right half", |s| {
+        s.frames > 0 && s.source == Some((64.0, 0.0))
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -368,6 +398,7 @@ plain_globals!(
     wl_output::WlOutput,
     dmabuf::ZwpLinuxDmabufV1,
     manager::ExtDataControlManagerV1,
+    viewporter::WpViewporter,
 );
 
 /// A request handler naming only what it uses.
@@ -423,14 +454,36 @@ impl Dispatch<wl_surface::WlSurface, std::sync::atomic::AtomicBool> for Stand {
     }
 }
 
-requests!(wl_shm::WlShm, |_state, _it, request, init| {
-    if let wl_shm::Request::CreatePool { id, .. } = request {
+requests!(wl_shm::WlShm, |state, _it, request, init| {
+    if let wl_shm::Request::CreatePool { id, size, .. } = request {
+        state.pool_size = size;
         init.init(id, ());
     }
 });
-requests!(wl_shm_pool::WlShmPool, |_state, _it, request, init| {
-    if let wl_shm_pool::Request::CreateBuffer { id, .. } = request {
+requests!(wl_shm_pool::WlShmPool, |state, it, request, init| {
+    if let wl_shm_pool::Request::CreateBuffer {
+        id,
+        offset,
+        height,
+        stride,
+        ..
+    } = request
+    {
+        // Smithay's own check, which ends the client.
+        if offset > state.pool_size - stride * height {
+            it.post_error(wl_shm::Error::InvalidStride, "offset is too large");
+        }
         init.init(id, ());
+    }
+});
+requests!(viewporter::WpViewporter, |_state, _it, request, init| {
+    if let viewporter::Request::GetViewport { id, .. } = request {
+        init.init(id, ());
+    }
+});
+requests!(viewport::WpViewport, |state, _it, request, _init| {
+    if let viewport::Request::SetSource { x, y, .. } = request {
+        state.source = Some((x, y));
     }
 });
 requests!(xdg_wm_base::XdgWmBase, |_state, _it, request, init| {

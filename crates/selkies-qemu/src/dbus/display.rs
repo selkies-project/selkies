@@ -501,12 +501,18 @@ pub fn shared_scanout(
     if !metadata.file_type().is_file() {
         return Err("scanout descriptor is not a regular file".to_owned());
     }
-    let frame_bytes = u64::from(height)
-        .checked_mul(u64::from(stride))
-        .ok_or_else(|| "scanout size overflow".to_owned())?;
-    let end = u64::from(offset)
-        .checked_add(frame_bytes)
-        .ok_or_else(|| "scanout offset overflow".to_owned())?;
+    // A console may show part of a framebuffer that holds more: two screens side by side start
+    // within a row. Its rows must not run into the next ones, and the last of them ends with the
+    // framebuffer's own row. Refused, QEMU sends the pixels inline instead, and reads the whole
+    // last row from the offset on, past the framebuffer's end.
+    if u64::from(offset % stride) + u64::from(width) * 4 > u64::from(stride)
+        || !offset.is_multiple_of(4)
+    {
+        return Err(format!(
+            "{width} pixels at offset {offset} do not fit rows of {stride} bytes"
+        ));
+    }
+    let end = (u64::from(offset / stride) + u64::from(height)) * u64::from(stride);
     if end > metadata.len() || end > u64::try_from(i32::MAX).expect("positive i32 fits u64") {
         return Err(format!(
             "scanout needs {end} bytes, backing has {}",
@@ -670,6 +676,32 @@ mod tests {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&vec![0; 8192]).unwrap();
         assert!(shared_scanout(0, file.into(), 0, 16, 16, 64, 0).is_err());
+    }
+
+    /// A guest with its two screens side by side in one framebuffer: the second one starts within
+    /// the first row, and the buffer ends with the last pixel shown.
+    #[test]
+    fn the_right_half_of_a_shared_framebuffer_is_a_valid_scanout() {
+        let framebuffer = || {
+            let file = tempfile::tempfile().unwrap();
+            file.set_len(2560 * 4 * 720).unwrap();
+            OwnedFd::from(file)
+        };
+        let scanout = |offset, width| {
+            shared_scanout(
+                0,
+                framebuffer(),
+                offset,
+                width,
+                720,
+                2560 * 4,
+                PIXMAN_X8R8G8B8,
+            )
+        };
+        assert!(scanout(0, 1280).is_ok());
+        assert!(scanout(1280 * 4, 1280).is_ok());
+        assert!(scanout(1280 * 4, 1281).is_err(), "rows run into the next");
+        assert!(scanout(2560 * 4, 1280).is_err(), "a row past the end");
     }
 
     #[test]
