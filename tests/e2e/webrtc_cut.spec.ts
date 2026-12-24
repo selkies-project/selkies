@@ -19,7 +19,9 @@
 // peer connection reads `disconnected` and then runs on takes keys again once
 // the connection is back, whether it healed in place or was replaced. The
 // microphone and the webcam that were on go out over a session started in place,
-// and the video and sound the user switched off stay off over it.
+// and the video and sound the user switched off stay off over it. A cut told
+// with a TCP reset, which reaches the page as an error and a close, is answered
+// with one new signaling socket.
 import { spawn } from 'node:child_process';
 
 import type { Browser, BrowserContext, Page } from '@playwright/test';
@@ -377,6 +379,31 @@ test('toggles', () => devices('toggles', async (res, page, relay, host) => {
         pulseUnload(tone);
         await churn.release();
     }
+}));
+
+/** Counts the sockets the page opens and the errors they report. */
+const SOCKETS_JS = `(() => {
+  window.__sockets = { opened: 0, errors: 0 };
+  window.WebSocket = new Proxy(window.WebSocket, { construct(target, args) {
+    const socket = Reflect.construct(target, args);
+    window.__sockets.opened++;
+    socket.addEventListener('error', () => { window.__sockets.errors++; });
+    return socket;
+  } });
+})();`;
+
+test('reset', () => devices('reset', async (res, page, relay) => {
+    await page.addInitScript({ content: SOCKETS_JS });
+    await page.reload({ waitUntil: 'load' });
+    res.check('stream up again', Boolean(await waitWrVideo(page)));
+    await sleep(2000);
+    const sockets = (): Promise<{ opened: number; errors: number }> => within(page.evaluate<{ opened: number; errors: number }>('({...window.__sockets})'));
+    const before = await sockets();
+    relay.cut({ reset: true });
+    await sleep(5000);
+    const after = await sockets();
+    res.check('the reset reaches the page as an error', after.errors > before.errors, [before, after]);
+    res.check('one new socket resumes the session', after.opened === before.opened + 1, [before, after]);
 }));
 
 for (const engine of ['chromium', 'firefox'] as const) {

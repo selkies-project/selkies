@@ -321,10 +321,14 @@ export class WebRTCSignaling {
         this._scheduleRetry();
     }
 
-    /** Socket error: retries when the socket is already closed, else the close event does. */
+    /**
+     * Socket error: retries a handshake that failed with the socket already
+     * closed. Any other is followed by the close event, which decides, and a
+     * retry beside the reconnect it makes would open a second socket.
+     */
     _onServerError(): void {
         this._setStatus("Connection error, retrying.");
-        if (this._ws_conn!.readyState === this._ws_conn!.CLOSED) {
+        if (this.state === 'connecting' && this._ws_conn!.readyState === this._ws_conn!.CLOSED) {
             this._scheduleRetry();
         }
     }

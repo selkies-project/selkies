@@ -141,17 +141,19 @@ export class CutRelay {
     /**
      * Abort every open connection, the server's side too unless `serverSide`
      * is false, refuse new ones for `refuseS`, and hold the video frames of
-     * those opened in the next `holdVideoS` for that long.
+     * those opened in the next `holdVideoS` for that long. `reset` tells the
+     * page's side with a TCP reset rather than the end of its stream.
      * @returns How many connections there were.
      */
-    cut(options: { serverSide?: boolean; refuseS?: number; holdVideoS?: number } = {}): number {
-        const { serverSide = true, refuseS = 0, holdVideoS = 0 } = options;
+    cut(options: { serverSide?: boolean; refuseS?: number; holdVideoS?: number; reset?: boolean } = {}): number {
+        const { serverSide = true, refuseS = 0, holdVideoS = 0, reset = false } = options;
         this.refuseUntil = Date.now() + refuseS * 1000;
         this.holdVideoUntil = Date.now() + holdVideoS * 1000;
         const count = this.pairs.size;
         for (const pair of [...this.pairs]) {
             pair.halfOpen = !serverSide;
-            pair.client.destroy();
+            if (reset) pair.client.resetAndDestroy();
+            else pair.client.destroy();
             if (serverSide) pair.upstream.destroy();
         }
         return count;
