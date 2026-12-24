@@ -87,7 +87,7 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
-use nvenc::NvencEncoder;
+use nvenc::{Nvenc, NvencEncoder};
 #[cfg(target_os = "linux")]
 use smithay::backend::allocator::dmabuf::Dmabuf;
 
@@ -1167,7 +1167,7 @@ mod tests {
 /// produced the frames.
 #[allow(clippy::large_enum_variant)]
 pub enum FrameEncoder {
-    Nvenc(NvencEncoder),
+    Nvenc(Nvenc),
     /// A VA-API session on a render node, hardware.
     #[cfg(target_os = "linux")]
     Vaapi(vaapi::VaapiEncoder),
@@ -1338,7 +1338,8 @@ impl FrameEncoder {
     ) -> Result<Vec<u8>, String> {
         match self {
             FrameEncoder::Nvenc(enc) => {
-                enc.encode_cpu_packed(pixels, stride, rgba, frame_number, qp, force_idr)
+                enc.cuda()?
+                    .encode_cpu_packed(pixels, stride, rgba, frame_number, qp, force_idr)
             }
             #[cfg(target_os = "linux")]
             FrameEncoder::Vaapi(enc) => {
@@ -1383,17 +1384,22 @@ impl FrameEncoder {
             #[cfg(target_os = "linux")]
             Payload::Dmabuf(dmabuf) => self.encode_dmabuf(dmabuf, frame_number, qp, force_idr),
             #[cfg(windows)]
-            Payload::Texture(_) => Err(format!(
-                "the {} session codes no textures",
-                self.backend_name()
-            )),
+            Payload::Texture(texture) => match self {
+                FrameEncoder::Nvenc(Nvenc::Texture(enc)) => {
+                    enc.encode(texture, frame_number, qp, force_idr)
+                }
+                _ => Err(format!(
+                    "the {} session codes no textures",
+                    self.backend_name()
+                )),
+            },
         }
     }
 
     /// Whether the device reads the packed frames [`Self::encode_host`] is given by DMA from
     /// where they lie: NVENC, which page-locks them; every other session reads them on the CPU.
     pub fn reads_by_dma(&self) -> bool {
-        matches!(self, FrameEncoder::Nvenc(_))
+        matches!(self, FrameEncoder::Nvenc(Nvenc::Cuda(_)))
     }
 
     /// The picture a capture may convert for this session itself, which
@@ -1446,9 +1452,15 @@ impl FrameEncoder {
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
         match self {
-            FrameEncoder::Nvenc(enc) => {
-                enc.encode_client_packed(pixels, owner, stride, rgba, frame_number, qp, force_idr)
-            }
+            FrameEncoder::Nvenc(enc) => enc.cuda()?.encode_client_packed(
+                pixels,
+                owner,
+                stride,
+                rgba,
+                frame_number,
+                qp,
+                force_idr,
+            ),
             _ => self.encode_host(pixels, stride, rgba, frame_number, qp, force_idr),
         }
     }
@@ -1458,7 +1470,7 @@ impl FrameEncoder {
     /// hash to the caller.
     pub fn hash_next_upload(&mut self, rows: u32) -> bool {
         match self {
-            FrameEncoder::Nvenc(enc) => enc.hash_next_upload(rows),
+            FrameEncoder::Nvenc(enc) => enc.cuda().is_ok_and(|enc| enc.hash_next_upload(rows)),
             _ => false,
         }
     }
@@ -1466,7 +1478,7 @@ impl FrameEncoder {
     /// The band hashes `hash_next_upload` asked for, once the frame is coded.
     pub fn take_upload_hashes(&mut self) -> Option<Vec<u64>> {
         match self {
-            FrameEncoder::Nvenc(enc) => enc.take_upload_hashes(),
+            FrameEncoder::Nvenc(enc) => enc.cuda().ok()?.take_upload_hashes(),
             _ => None,
         }
     }
@@ -1956,7 +1968,9 @@ impl FrameEncoder {
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
         match self {
-            FrameEncoder::Nvenc(enc) => enc.encode_desc(dmabuf, frame_number, qp, force_idr),
+            FrameEncoder::Nvenc(enc) => {
+                enc.cuda()?.encode_desc(dmabuf, frame_number, qp, force_idr)
+            }
             FrameEncoder::Vaapi(enc) => enc.encode_dmabuf_desc(dmabuf, frame_number, qp, force_idr),
             _ => Err(format!(
                 "the {} session takes host frames",
@@ -1991,7 +2005,8 @@ impl FrameEncoder {
     ) -> Result<Vec<u8>, String> {
         match self {
             FrameEncoder::Nvenc(enc) => {
-                enc.encode_desc_after_blit(dmabuf, frame_number, qp, force_idr)
+                enc.cuda()?
+                    .encode_desc_after_blit(dmabuf, frame_number, qp, force_idr)
             }
             _ => Err(format!(
                 "the {} session waits on no blit semaphore",
@@ -2006,7 +2021,7 @@ impl FrameEncoder {
     #[cfg(target_os = "linux")]
     pub fn blit_semaphore_fd(&mut self) -> Option<Result<std::os::fd::OwnedFd, String>> {
         match self {
-            FrameEncoder::Nvenc(enc) => Some(enc.blit_semaphore_fd()),
+            FrameEncoder::Nvenc(enc) => Some(enc.cuda().and_then(NvencEncoder::blit_semaphore_fd)),
             _ => None,
         }
     }
@@ -2296,12 +2311,16 @@ fn select_for_codec(
                     ),
                 }
             }
-            let egl_display = match source {
+            let opened = match source {
                 #[cfg(target_os = "linux")]
-                FrameSource::Dmabuf { egl_display } => egl_display,
-                FrameSource::Host { .. } => std::ptr::null(),
+                FrameSource::Dmabuf { egl_display } => {
+                    NvencEncoder::new(settings, egl_display).map(Nvenc::Cuda)
+                }
+                FrameSource::Host { .. } => {
+                    NvencEncoder::new(settings, std::ptr::null()).map(Nvenc::Cuda)
+                }
             };
-            match NvencEncoder::new(settings, egl_display) {
+            match opened {
                 Ok(enc) => {
                     println!(
                         "[{tag}] Encoder: NVENC {} {} {}-bit at {}x{} on {} ({place}, {} driver), {}.",

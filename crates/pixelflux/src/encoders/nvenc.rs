@@ -57,6 +57,10 @@ use crate::CaptureSettings;
 use nvcodec_sys::cuda::*;
 use nvcodec_sys::*;
 
+#[cfg(windows)]
+#[path = "nvenc_d3d11.rs"]
+pub(crate) mod d3d11;
+
 /// Opaque CUDA module and kernel handles; the driver API's own types, which the committed
 /// bindings do not carry.
 type CUmodule = *mut c_void;
@@ -1087,7 +1091,11 @@ pub(crate) fn probe_codecs(encode_node_index: i32) -> Result<Vec<(Codec, super::
             (cuda.cuDevicePrimaryCtxRelease_v2)(cu_device);
             return Err("Failed to make the primary CUDA context current".into());
         }
-        let result = probe_session_codecs(&nvenc_lib, cu_context);
+        let result = probe_session_codecs(
+            &nvenc_lib,
+            NV_ENC_DEVICE_TYPE::NV_ENC_DEVICE_TYPE_CUDA,
+            cu_context as *mut c_void,
+        );
         (cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
         (cuda.cuDevicePrimaryCtxRelease_v2)(cu_device);
         result
@@ -1168,11 +1176,13 @@ fn set_bit_depth(config: &mut NV_ENC_CONFIG, codec: Codec, bit_depth: u32, api: 
     }
 }
 
-/// Open a bare NVENC session on a current CUDA context, list the codecs its device encodes
-/// and the formats past 8-bit 4:2:0 it encodes each in, and close it.
+/// Open a bare NVENC session on `device`, a current CUDA context or whatever else `device_type`
+/// names, list the codecs it encodes and the formats past 8-bit 4:2:0 it encodes each in, and
+/// close it.
 unsafe fn probe_session_codecs(
     nvenc_lib: &NvencLibrary,
-    cu_context: CUcontext,
+    device_type: NV_ENC_DEVICE_TYPE,
+    device: *mut c_void,
 ) -> Result<Vec<(Codec, super::Formats)>, String> {
     let mut function_list = NV_ENCODE_API_FUNCTION_LIST {
         version: sv(NvStruct::FunctionList),
@@ -1189,8 +1199,8 @@ unsafe fn probe_session_codecs(
     };
     let mut session_params = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
         version: sv(NvStruct::OpenSessionExParams),
-        deviceType: NV_ENC_DEVICE_TYPE::NV_ENC_DEVICE_TYPE_CUDA,
-        device: cu_context as *mut c_void,
+        deviceType: device_type,
+        device,
         apiVersion: neg_api(),
         ..Default::default()
     };
@@ -1203,7 +1213,7 @@ unsafe fn probe_session_codecs(
         .into_iter()
         .filter_map(|codec| {
             let guid = codec_guid(codec)
-                .filter(|guid| NvencEncoder::device_encodes(&function_list, session, guid))?;
+                .filter(|guid| NvencSession::device_encodes(&function_list, session, guid))?;
             let fullcolor = codec.fullcolor()
                 && query_cap(
                     &function_list,
@@ -1731,9 +1741,9 @@ impl BandHash {
     }
 }
 
-/// A live NVENC encoder session with its CUDA context and interop resources.
+/// A live NVENC session with its CUDA context and interop resources.
 ///
-/// One instance owns a CUDA context bound to a specific GPU plus an NVENC session and everything
+/// One instance owns a CUDA context bound to a specific GPU plus an [`NvencSession`] and everything
 /// the two input paths need:
 ///
 /// - **Packed path**: a pitched device buffer (`input_device_ptr` / `input_pitch`) registered and
@@ -1746,24 +1756,69 @@ impl BandHash {
 ///   registered in place (`DmaBufInput::Direct`) unless `direct_dmabuf` was switched off, anything
 ///   else is copied into the packed input each frame.
 ///
-/// `bitstream_buffers` is a ring of `BITSTREAM_BUFFERS` output buffers (`current_buffer_idx`
-/// cycles it).
 /// `pinned_hosts` maps each page-locked host upload source's base pointer to its registered length,
 /// with a `0` length recording a failed registration so that address is never re-pinned.
 /// `client_pins` holds the page-locked rows of client buffers, each at a mapping of its own.
-/// `codec` and `fullcolor` name the session's codec and negotiated chroma; `current_qp` tracks the
-/// live ConstQP so a paint-over reconfigure is skipped when unchanged. `encode_config` and
-/// `init_params` are retained so in-place reconfigure can resubmit them.
-/// `omit_stripe_headers` drops the wire
-/// header, and `node_index` is the effective CUDA device this session is bound to — a reuse across
-/// captures that now targets a different device must rebuild rather than reconfigure.
 pub struct NvencEncoder {
-    encoder_session: *mut c_void,
+    session: NvencSession,
     cuda_context: CUcontext,
     cuda_device: CUdevice,
+    egl_display: EGLDisplay,
+    input_device_ptr: CUdeviceptr,
+    input_pitch: usize,
+    input_format: NV_ENC_BUFFER_FORMAT,
+    registered_input_resource: NV_ENC_REGISTERED_PTR,
+    mapped_input_buffer: NV_ENC_INPUT_PTR,
+    dmabuf_cache: HashMap<i32, CachedDmaBuf>,
+    external_inputs: Vec<ExternalInput>,
+    pinned_hosts: HashMap<usize, usize>,
+    client_pins: ClientPins,
+    cuda: Arc<CudaFunctions>,
+    /// The EGL entry points a dmabuf import takes, loaded for a session given an EGL display.
+    egl: Option<Arc<EglFunctions>>,
+    /// Resolved once at init from `PIXELFLUX_NVENC_PIN`: page-lock the host upload sources so the
+    /// copy is a direct pinned DMA rather than a pageable copy staged through a bounce buffer.
+    pin_uploads: bool,
+    /// Resolved once at init from `PIXELFLUX_NVENC_DIRECT`: register pitch-linear dmabuf imports
+    /// with NVENC in place instead of copying them into the packed input each frame.
+    direct_dmabuf: bool,
+    /// The 4:2:0 chroma convert, where the driver took the kernel and the session is not 4:4:4.
+    /// `None` leaves NVENC's own conversion in place.
+    csc: Option<ChromaConvert>,
+    /// The X server's blit semaphore imported into this context (`blit_semaphore_fd`), which
+    /// `encode_after_blit` queues each frame's wait on; null until one is made.
+    blit_semaphore: CUexternalSemaphore,
+    /// The band hash (`band_hashes`), loaded by the first frame that asks for one; `Some(None)`
+    /// where the driver refused it.
+    band_hash: Option<Option<BandHash>>,
+    /// The bands of rows the next host upload is hashed in on the device (`hash_next_upload`),
+    /// the words that hash left for the frame being coded, and its hashes once read back
+    /// (`take_upload_hashes`).
+    upload_hash: Option<u32>,
+    upload_words: Option<usize>,
+    upload_hashes: Option<Vec<u64>>,
+}
+
+/// An open NVENC session and all that is decided on it, whichever device it was opened on: its
+/// configuration, its rate control and held frames, the references its frames predict from, and
+/// the bitstream they come back in.
+///
+/// A device adds the memory its frames are read from and maps each into the session, which
+/// [`Self::submit_frame`] codes: [`NvencEncoder`] for CUDA's, and on Windows the Direct3D 11
+/// session (`nvenc_d3d11`) for a texture where it lies. Neither configures anything itself, so
+/// a stream is the same stream on both.
+///
+/// `bitstream_buffers` is a ring of `BITSTREAM_BUFFERS` output buffers (`current_buffer_idx`
+/// cycles it). `codec` and `fullcolor` name the session's codec and negotiated chroma;
+/// `current_qp` tracks the live ConstQP so a paint-over reconfigure is skipped when unchanged.
+/// `encode_config` and `init_params` are retained so in-place reconfigure can resubmit them.
+/// `omit_stripe_headers` drops the wire header, and `node_index` is the device this session is
+/// bound to: a reuse across captures that now targets a different one must rebuild rather than
+/// reconfigure.
+pub struct NvencSession {
+    encoder_session: *mut c_void,
     /// The GPU's marketing name, for the one line that says which device encodes.
     device_name: String,
-    egl_display: EGLDisplay,
     codec: Codec,
     fullcolor: bool,
     /// The bits per sample the session codes.
@@ -1821,33 +1876,12 @@ pub struct NvencEncoder {
     last_bytes: Option<usize>,
     encode_config: NV_ENC_CONFIG,
     init_params: NV_ENC_INITIALIZE_PARAMS,
-    input_device_ptr: CUdeviceptr,
-    input_pitch: usize,
-    input_format: NV_ENC_BUFFER_FORMAT,
-    registered_input_resource: NV_ENC_REGISTERED_PTR,
-    mapped_input_buffer: NV_ENC_INPUT_PTR,
     bitstream_buffers: Vec<NV_ENC_OUTPUT_PTR>,
     current_buffer_idx: usize,
-    dmabuf_cache: HashMap<i32, CachedDmaBuf>,
-    external_inputs: Vec<ExternalInput>,
-    pinned_hosts: HashMap<usize, usize>,
-    client_pins: ClientPins,
-    cuda: Arc<CudaFunctions>,
-    /// The EGL entry points a dmabuf import takes, loaded for a session given an EGL display.
-    egl: Option<Arc<EglFunctions>>,
     _nvenc_lib: Arc<NvencLibrary>,
     nvenc_funcs: NV_ENCODE_API_FUNCTION_LIST,
     omit_stripe_headers: bool,
     node_index: i32,
-    /// Resolved once at init from `PIXELFLUX_NVENC_PIN`: page-lock the host upload sources so the
-    /// copy is a direct pinned DMA rather than a pageable copy staged through a bounce buffer.
-    pin_uploads: bool,
-    /// Resolved once at init from `PIXELFLUX_NVENC_DIRECT`: register pitch-linear dmabuf imports
-    /// with NVENC in place instead of copying them into the packed input each frame.
-    direct_dmabuf: bool,
-    /// The 4:2:0 chroma convert, where the driver took the kernel and the session is not 4:4:4.
-    /// `None` leaves NVENC's own conversion in place.
-    csc: Option<ChromaConvert>,
     /// The decoded picture buffer the session declares, in frames, which a resize lowers where
     /// the new level admits fewer and never raises.
     dpb: u32,
@@ -1862,21 +1896,111 @@ pub struct NvencEncoder {
     /// frame where the counter wraps, which a loss covering it costs a key frame for, comes once
     /// in 65536 frames instead of 256.
     frame_num: WideFrameNum,
-    /// The X server's blit semaphore imported into this context (`blit_semaphore_fd`), which
-    /// `encode_after_blit` queues each frame's wait on; null until one is made.
-    blit_semaphore: CUexternalSemaphore,
-    /// The band hash (`band_hashes`), loaded by the first frame that asks for one; `Some(None)`
-    /// where the driver refused it.
-    band_hash: Option<Option<BandHash>>,
-    /// The bands of rows the next host upload is hashed in on the device (`hash_next_upload`),
-    /// the words that hash left for the frame being coded, and its hashes once read back
-    /// (`take_upload_hashes`).
-    upload_hash: Option<u32>,
-    upload_words: Option<usize>,
-    upload_hashes: Option<Vec<u64>>,
+}
+
+unsafe impl Send for NvencSession {}
+
+impl NvencSession {
+    /// Destroy the bitstream buffers and the session, once: the device's part of a session frees
+    /// what it registered before, and the device itself after.
+    unsafe fn close(&mut self) {
+        if self.encoder_session.is_null() {
+            return;
+        }
+        for bs in self.bitstream_buffers.drain(..) {
+            (self.nvenc_funcs.nvEncDestroyBitstreamBuffer.unwrap())(self.encoder_session, bs);
+        }
+        (self.nvenc_funcs.nvEncDestroyEncoder.unwrap())(self.encoder_session);
+        self.encoder_session = ptr::null_mut();
+    }
+}
+
+impl Drop for NvencSession {
+    fn drop(&mut self) {
+        unsafe { self.close() };
+    }
+}
+
+impl std::ops::Deref for NvencEncoder {
+    type Target = NvencSession;
+
+    fn deref(&self) -> &NvencSession {
+        &self.session
+    }
+}
+
+impl std::ops::DerefMut for NvencEncoder {
+    fn deref_mut(&mut self) -> &mut NvencSession {
+        &mut self.session
+    }
 }
 
 unsafe impl Send for NvencEncoder {}
+
+/// An NVENC encoder on whichever device its frames lie on, driven alike as the [`NvencSession`]
+/// it is.
+#[allow(clippy::large_enum_variant)]
+pub enum Nvenc {
+    /// Frames of the CPU's, uploaded, and dmabufs, imported.
+    Cuda(NvencEncoder),
+    /// Textures of a Windows capture.
+    #[cfg(windows)]
+    Texture(d3d11::TextureEncoder),
+}
+
+impl std::ops::Deref for Nvenc {
+    type Target = NvencSession;
+
+    fn deref(&self) -> &NvencSession {
+        match self {
+            Nvenc::Cuda(enc) => enc,
+            #[cfg(windows)]
+            Nvenc::Texture(enc) => enc,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Nvenc {
+    fn deref_mut(&mut self) -> &mut NvencSession {
+        match self {
+            Nvenc::Cuda(enc) => enc,
+            #[cfg(windows)]
+            Nvenc::Texture(enc) => enc,
+        }
+    }
+}
+
+impl Nvenc {
+    /// The encoder of the CPU's frames and of dmabufs.
+    ///
+    /// # Errors
+    /// The session codes textures.
+    pub fn cuda(&mut self) -> Result<&mut NvencEncoder, String> {
+        match self {
+            Nvenc::Cuda(enc) => Ok(enc),
+            #[cfg(windows)]
+            Nvenc::Texture(_) => Err("the session codes textures".into()),
+        }
+    }
+
+    /// Follow a capture's restart in place (`NvencEncoder::reconfigure_resolution`).
+    pub fn reconfigure_resolution(&mut self, settings: &CaptureSettings) -> Result<bool, String> {
+        match self {
+            Nvenc::Cuda(enc) => enc.reconfigure_resolution(settings),
+            #[cfg(windows)]
+            Nvenc::Texture(enc) => enc.reconfigure_resolution(settings),
+        }
+    }
+
+    /// Let go of the capture's memory, ahead of the capture that owns it.
+    pub fn release_pinned_hosts(&mut self) {
+        match self {
+            Nvenc::Cuda(enc) => enc.release_pinned_hosts(),
+            #[cfg(windows)]
+            Nvenc::Texture(enc) => enc.release_inputs(),
+        }
+    }
+}
 
 /// Release every GPU resource the session holds, in the one teardown order the drivers
 /// tolerate, so nothing leaks and no still-referenced handle is ever freed out from under the
@@ -1887,10 +2011,10 @@ unsafe impl Send for NvencEncoder {}
 /// pop it first and the frees silently do nothing, leaking device memory. Within that, resources
 /// go inner-handle before the outer handle that owns it, since freeing an owner first orphans or
 /// faults on what still points into it: unmap the packed input before unregistering it, free its
-/// device buffer, destroy the bitstream buffers, and release every cached dmabuf
+/// device buffer, and release every cached dmabuf
 /// import (`release_dmabuf_import`: its NVENC mapping and registration, then the CUDA resource and
-/// the EGLImage) — all session-owned — before the encoder session itself, and destroy that
-/// session before releasing the device's primary CUDA context it was opened against (the retain is
+/// the EGLImage) — all session-owned — before the bitstream buffers and the encoder session
+/// itself, and destroy that session before releasing the device's primary CUDA context it was opened against (the retain is
 /// refcounted, so the context lives until the last session on that device releases it). The
 /// page-locked host sources are unpinned in the same pass, each only when its recorded length is
 /// non-zero (a `0` marks a registration that failed and so was never pinned).
@@ -1922,10 +2046,6 @@ impl Drop for NvencEncoder {
                 (self.cuda.cuMemFree_v2)(self.input_device_ptr);
             }
 
-            for &bs in &self.bitstream_buffers {
-                (self.nvenc_funcs.nvEncDestroyBitstreamBuffer.unwrap())(self.encoder_session, bs);
-            }
-
             let imports: Vec<CachedDmaBuf> = self.dmabuf_cache.drain().map(|(_, c)| c).collect();
             for cache in imports {
                 self.release_dmabuf_import(cache);
@@ -1944,9 +2064,7 @@ impl Drop for NvencEncoder {
                 destroy(self.blit_semaphore);
             }
 
-            if !self.encoder_session.is_null() {
-                (self.nvenc_funcs.nvEncDestroyEncoder.unwrap())(self.encoder_session);
-            }
+            self.session.close();
 
             (self.cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
             (self.cuda.cuDevicePrimaryCtxRelease_v2)(self.cuda_device);
@@ -2284,8 +2402,9 @@ impl NvencEncoder {
         tuning: NvencTuning,
     ) -> Result<Self, String> {
         let codec = settings.codec;
-        let codec_guid =
-            codec_guid(codec).ok_or_else(|| format!("NVENC has no {} encoder", codec.display()))?;
+        if codec_guid(codec).is_none() {
+            return Err(format!("NVENC has no {} encoder", codec.display()));
+        }
         crate::log::debug!("[NVENC] Initializing {}...", codec.display());
 
         let egl = if egl_display.is_null() {
@@ -2380,387 +2499,24 @@ impl NvencEncoder {
                 return Err("Failed to allocate ARGB input buffer on GPU".into());
             }
 
-            let mut function_list = NV_ENCODE_API_FUNCTION_LIST {
-                version: sv(NvStruct::FunctionList),
-                ..Default::default()
-            };
-            if (nvenc_lib.create_instance)(&mut function_list) != NVENCSTATUS::NV_ENC_SUCCESS {
-                (cuda.cuMemFree_v2)(input_device_ptr);
-                (cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
-                (cuda.cuDevicePrimaryCtxRelease_v2)(cu_device);
-                return Err("NvEncodeAPICreateInstance failed".into());
-            }
-
-            let mut session_params = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
-                version: sv(NvStruct::OpenSessionExParams),
-                deviceType: NV_ENC_DEVICE_TYPE::NV_ENC_DEVICE_TYPE_CUDA,
-                device: cu_context as *mut c_void,
-                apiVersion: neg_api(),
-                ..Default::default()
-            };
-
-            let mut encoder_session: *mut c_void = ptr::null_mut();
-            let open_fn = function_list.nvEncOpenEncodeSessionEx.unwrap();
-            let status = open_fn(&mut session_params, &mut encoder_session);
-            if status != NVENCSTATUS::NV_ENC_SUCCESS {
-                (cuda.cuMemFree_v2)(input_device_ptr);
-                (cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
-                (cuda.cuDevicePrimaryCtxRelease_v2)(cu_device);
-                return Err(session_refusal(status));
-            }
-
-            // The device's engine list decides whether the codec exists here at all (AV1
-            // arrived with Ada), and a refusal has to name that rather than fail an init.
-            if !Self::device_encodes(&function_list, encoder_session, &codec_guid) {
-                (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
-                (cuda.cuMemFree_v2)(input_device_ptr);
-                (cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
-                (cuda.cuDevicePrimaryCtxRelease_v2)(cu_device);
-                return Err(format!(
-                    "this GPU's NVENC has no {} engine",
-                    codec.display()
-                ));
-            }
-
-            // Query caps so init degrades instead of failing opaquely: a 4:4:4 request on a GPU
-            // or codec without it drops to 4:2:0, and a capture beyond the encoder's max
-            // dimensions declines NVENC so the caller falls back to software.
-            let caps_444 = if codec.fullcolor() {
-                query_cap(
-                    &function_list,
-                    encoder_session,
-                    codec_guid,
-                    NV_ENC_CAPS::NV_ENC_CAPS_SUPPORT_YUV444_ENCODE,
-                )
-            } else {
-                Some(0)
-            };
-            let caps_wmax = query_cap(
-                &function_list,
-                encoder_session,
-                codec_guid,
-                NV_ENC_CAPS::NV_ENC_CAPS_WIDTH_MAX,
-            );
-            let caps_hmax = query_cap(
-                &function_list,
-                encoder_session,
-                codec_guid,
-                NV_ENC_CAPS::NV_ENC_CAPS_HEIGHT_MAX,
-            );
-            let caps = decide_caps(
-                settings.video_fullcolor,
-                width as i32,
-                height as i32,
-                caps_444,
-                caps_wmax,
-                caps_hmax,
-            );
-            if let Some((mw, mh)) = caps.too_large {
-                (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
-                (cuda.cuMemFree_v2)(input_device_ptr);
-                (cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
-                (cuda.cuDevicePrimaryCtxRelease_v2)(cu_device);
-                return Err(format!(
-                    "NVENC maximum encode size {mw}x{mh} exceeded by {width}x{height}; using software"
-                ));
-            }
-            if caps.downgraded_color && super::software_fullcolor(codec) {
-                (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
-                (cuda.cuMemFree_v2)(input_device_ptr);
-                (cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
-                (cuda.cuDevicePrimaryCtxRelease_v2)(cu_device);
-                return Err(format!(
-                    "this GPU's NVENC engine encodes no {} 4:4:4, which the software encoder does",
-                    codec.display()
-                ));
-            }
-            if caps.downgraded_color {
-                eprintln!(
-                    "[NVENC] {} 4:4:4 (YUV444) encoding unsupported on this GPU; encoding 4:2:0.",
-                    codec.display()
-                );
-            }
-            if tuning.temporal_aq
-                && query_cap(
-                    &function_list,
-                    encoder_session,
-                    codec_guid,
-                    NV_ENC_CAPS::NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ,
-                ) == Some(0)
-            {
-                (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
-                (cuda.cuMemFree_v2)(input_device_ptr);
-                (cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
-                (cuda.cuDevicePrimaryCtxRelease_v2)(cu_device);
-                return Err(format!(
-                    "{} temporal AQ is not supported by this GPU",
-                    codec.display()
-                ));
-            }
-
-            let is_444 = caps.fullcolor;
-            let bit_depth = if settings.video_bit_depth >= 10
-                && codes_ten_bit(&function_list, encoder_session, codec, codec_guid)
-            {
-                10
-            } else {
-                8
-            };
-            let invalidation = query_cap(
-                &function_list,
-                encoder_session,
-                codec_guid,
-                NV_ENC_CAPS::NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION,
-            ) == Some(1);
-
-            let mut config = NV_ENC_CONFIG {
-                version: sv(NvStruct::Config),
-                ..Default::default()
-            };
-            let mut preset_config = NV_ENC_PRESET_CONFIG {
-                version: sv(NvStruct::PresetConfig),
-                presetCfg: config,
-                ..Default::default()
-            };
-
-            let get_preset_ex = function_list.nvEncGetEncodePresetConfigEx.unwrap();
-            let preset_status = get_preset_ex(
-                encoder_session,
-                codec_guid,
-                tuning.preset,
-                NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
-                &mut preset_config,
-            );
-            if preset_status != NVENCSTATUS::NV_ENC_SUCCESS {
-                eprintln!(
-                    "[NVENC] nvEncGetEncodePresetConfigEx failed ({preset_status:?}): {}",
-                    last_error(&function_list, encoder_session)
-                );
-            }
-
-            config = preset_config.presetCfg;
-            config.version = sv(NvStruct::Config);
-            config.profileGUID = profile_guid(codec, is_444, bit_depth);
-            if settings.video_cbr_mode {
-                let bps = cbr_bps(settings);
-                log_held_rate(settings, bps);
-                config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
-                config.rcParams.multiPass = if tuning.multipass
-                    == NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION
-                    && NVENC_SINGLE_PASS.load(Ordering::Relaxed)
-                {
-                    NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED
-                } else {
-                    tuning.multipass
-                };
-                set_cbr_rate(&mut config.rcParams, bps, cbr_vbv(settings, bps));
-                let lo = codec.hardware_quantizer_bound(Hardware::Nvenc, settings.video_min_qp);
-                if lo > 0 {
-                    config.rcParams.set_enableMinQP(1);
-                    config.rcParams.minQP.qpInterP = lo;
-                    config.rcParams.minQP.qpInterB = lo;
-                    config.rcParams.minQP.qpIntra = lo;
-                }
-                let hi = codec.hardware_quantizer_bound(Hardware::Nvenc, settings.video_max_qp);
-                if hi > 0 {
-                    config.rcParams.set_enableMaxQP(1);
-                    config.rcParams.maxQP.qpInterP = hi;
-                    config.rcParams.maxQP.qpInterB = hi;
-                    config.rcParams.maxQP.qpIntra = hi;
-                }
-            } else {
-                let q = codec.hardware_quantizer(Hardware::Nvenc, settings.video_crf);
-                config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CONSTQP;
-                config.rcParams.constQP.qpInterP = q;
-                config.rcParams.constQP.qpInterB = q;
-                config.rcParams.constQP.qpIntra = q;
-            }
-            config.rcParams.set_enableAQ(u32::from(tuning.spatial_aq));
-            config
-                .rcParams
-                .set_enableTemporalAQ(u32::from(tuning.temporal_aq));
-            config.frameIntervalP = 1;
-            config.gopLength = 0xFFFFFFFF;
-            config.rcParams.set_zeroReorderDelay(1);
-            config.rcParams.set_strictGOPTarget(1);
-            config.rcParams.set_enableLookahead(0);
-            config.rcParams.lookaheadDepth = 0;
-            let rate = FrameRate::of(settings.target_fps);
-            let level_at = |weighted| {
-                nvenc_level(
-                    codec,
-                    width,
-                    height,
-                    rate.ceil(),
-                    level_rate(codec, u64::from(config.rcParams.maxBitRate), weighted),
-                    tuning.hevc_high_tier,
-                )
-            };
-            let level = level_at(NVENC_AV1_WEIGHTED.load(Ordering::Relaxed));
-            let weighted_level = level_at(true);
-            let dpb = match codec {
-                Codec::H265 => h265_dpb_frames(level, width, height),
-                Codec::Av1 => AV1_REFERENCES,
-                _ => h264_dpb_frames(level, width, height),
-            };
-            let dpb = if codec == Codec::Av1 {
-                dpb
-            } else {
-                dpb.min(crate::encoders::reference_frames(settings))
-            };
-            let ltr = query_cap(
-                &function_list,
-                encoder_session,
-                codec_guid,
-                NV_ENC_CAPS::NV_ENC_CAPS_NUM_MAX_LTR_FRAMES,
-            );
-            let anchors = anchor_count(
-                codec,
-                nvenc_cur_ver().0,
-                invalidation,
-                ltr,
-                dpb,
-                settings.acknowledge_references,
-            );
-            Self::configure_codec(
-                &mut config,
-                codec,
-                is_444,
-                bit_depth,
-                level,
-                dpb,
-                anchors,
+            let mut session = match NvencSession::open(
+                nvenc_lib,
+                NV_ENC_DEVICE_TYPE::NV_ENC_DEVICE_TYPE_CUDA,
+                cu_context as *mut c_void,
+                device_name,
+                settings,
                 &tuning,
-            );
-            #[cfg(test)]
-            if let Some(refs) = tuning.ref_l0 {
-                match codec {
-                    Codec::H265 => config.encodeCodecConfig.hevcConfig.numRefL0 = refs,
-                    Codec::Av1 => config.encodeCodecConfig.av1Config.numFwdRefs = refs,
-                    _ => config.encodeCodecConfig.h264Config.numRefL0 = refs,
+            ) {
+                Ok(session) => session,
+                Err(e) => {
+                    (cuda.cuMemFree_v2)(input_device_ptr);
+                    (cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
+                    (cuda.cuDevicePrimaryCtxRelease_v2)(cu_device);
+                    return Err(e);
                 }
-            }
-            let engines = query_cap(
-                &function_list,
-                encoder_session,
-                codec_guid,
-                NV_ENC_CAPS::NV_ENC_CAPS_NUM_ENCODER_ENGINES,
-            );
-            let split = split_mode(codec, width, height, engines, nvenc_cur_ver());
-            #[cfg(test)]
-            let split = tuning.split.unwrap_or(split);
-
-            let mut init_params = NV_ENC_INITIALIZE_PARAMS {
-                version: sv(NvStruct::InitializeParams),
-                encodeGUID: codec_guid,
-                presetGUID: tuning.preset,
-                tuningInfo: NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
-                encodeWidth: width,
-                encodeHeight: height,
-                darWidth: width,
-                darHeight: height,
-                frameRateNum: rate.num,
-                frameRateDen: rate.den,
-                enablePTD: 1,
-                encodeConfig: &mut config,
-                maxEncodeWidth: nvenc_headroom(width, HEADROOM_WIDTH, caps_wmax),
-                maxEncodeHeight: nvenc_headroom(height, HEADROOM_HEIGHT, caps_hmax),
-                ..Default::default()
             };
-            init_params.set_splitEncodeMode(split as u32);
-
-            let init_fn = function_list.nvEncInitializeEncoder.unwrap();
-            let mut headroom_status =
-                init_fn(encoder_session, &mut Negotiated::new(init_params).value);
-            if headroom_status != NVENCSTATUS::NV_ENC_SUCCESS && weighted_level != level {
-                // A driver holding AV1 to `NVENC_AV1_RATE` refuses the Annex A level as invalid,
-                // and a refused encoder stays refused: the weighted level opens a session of its
-                // own.
-                (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
-                encoder_session = ptr::null_mut();
-                if open_fn(&mut session_params, &mut encoder_session) != NVENCSTATUS::NV_ENC_SUCCESS
-                {
-                    (cuda.cuMemFree_v2)(input_device_ptr);
-                    (cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
-                    (cuda.cuDevicePrimaryCtxRelease_v2)(cu_device);
-                    return Err("Failed to reopen the AV1 session at the weighted level".into());
-                }
-                config.encodeCodecConfig.av1Config.level = weighted_level;
-                init_params.encodeConfig = &mut config;
-                headroom_status = init_fn(encoder_session, &mut Negotiated::new(init_params).value);
-                if headroom_status == NVENCSTATUS::NV_ENC_SUCCESS {
-                    NVENC_AV1_WEIGHTED.store(true, Ordering::Relaxed);
-                    eprintln!(
-                        "[NVENC] The driver refused AV1 level {level} at {} kbps; declaring {weighted_level}",
-                        config.rcParams.maxBitRate / 1000
-                    );
-                }
-            }
-            if headroom_status == NVENCSTATUS::NV_ENC_ERR_INVALID_PARAM
-                && config.rcParams.multiPass
-                    == NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION
-            {
-                (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
-                encoder_session = ptr::null_mut();
-                if open_fn(&mut session_params, &mut encoder_session) != NVENCSTATUS::NV_ENC_SUCCESS
-                {
-                    (cuda.cuMemFree_v2)(input_device_ptr);
-                    (cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
-                    (cuda.cuDevicePrimaryCtxRelease_v2)(cu_device);
-                    return Err("Failed to reopen the session for a single pass".into());
-                }
-                config.rcParams.multiPass = NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
-                init_params.encodeConfig = &mut config;
-                headroom_status = init_fn(encoder_session, &mut Negotiated::new(init_params).value);
-                if headroom_status == NVENCSTATUS::NV_ENC_SUCCESS
-                    && !NVENC_SINGLE_PASS.swap(true, Ordering::Relaxed)
-                {
-                    eprintln!(
-                        "[NVENC] The driver refused the quarter-resolution first pass; coding CBR in a single pass"
-                    );
-                }
-            }
-            if headroom_status != NVENCSTATUS::NV_ENC_SUCCESS {
-                eprintln!(
-                    "[NVENC] Init with {}x{} resize headroom failed ({headroom_status:?}): {}",
-                    init_params.maxEncodeWidth,
-                    init_params.maxEncodeHeight,
-                    last_error(&function_list, encoder_session)
-                );
-                // An encoder the driver refused to initialize stays refused, so the retry at the
-                // exact capture size needs a session of its own rather than this one.
-                (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
-                encoder_session = ptr::null_mut();
-                let reopened = open_fn(&mut session_params, &mut encoder_session)
-                    == NVENCSTATUS::NV_ENC_SUCCESS;
-                init_params.maxEncodeWidth = width;
-                init_params.maxEncodeHeight = height;
-                init_params.encodeConfig = &mut config;
-                let exact_status = if reopened {
-                    init_fn(encoder_session, &mut Negotiated::new(init_params).value)
-                } else {
-                    NVENCSTATUS::NV_ENC_ERR_NO_ENCODE_DEVICE
-                };
-                if exact_status != NVENCSTATUS::NV_ENC_SUCCESS {
-                    let detail = if reopened {
-                        let d = last_error(&function_list, encoder_session);
-                        (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
-                        d
-                    } else {
-                        "could not reopen the session".to_string()
-                    };
-                    (cuda.cuMemFree_v2)(input_device_ptr);
-                    (cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
-                    (cuda.cuDevicePrimaryCtxRelease_v2)(cu_device);
-                    return Err(format!(
-                        "Failed to initialize {} encoder at {width}x{height} ({exact_status:?}): {detail}",
-                        codec.display()
-                    ));
-                }
-                eprintln!("[NVENC] Running without resize headroom.");
-            }
-
-            init_params.encodeConfig = ptr::null_mut();
+            let (encoder_session, function_list) = (session.encoder_session, session.nvenc_funcs);
+            let (is_444, bit_depth) = (session.fullcolor, session.bit_depth);
 
             let mut reg_res = NV_ENC_REGISTER_RESOURCE {
                 version: sv(NvStruct::RegisterResource),
@@ -2776,7 +2532,7 @@ impl NvencEncoder {
 
             let register_fn = function_list.nvEncRegisterResource.unwrap();
             if register_fn(encoder_session, &mut reg_res) != NVENCSTATUS::NV_ENC_SUCCESS {
-                (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
+                session.close();
                 (cuda.cuMemFree_v2)(input_device_ptr);
                 (cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
                 (cuda.cuDevicePrimaryCtxRelease_v2)(cu_device);
@@ -2794,41 +2550,11 @@ impl NvencEncoder {
                     encoder_session,
                     reg_res.registeredResource,
                 );
-                (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
+                session.close();
                 (cuda.cuMemFree_v2)(input_device_ptr);
                 (cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
                 (cuda.cuDevicePrimaryCtxRelease_v2)(cu_device);
                 return Err("Failed to map input buffer".into());
-            }
-
-            let mut bitstream_buffers = Vec::new();
-            let create_bs_fn = function_list.nvEncCreateBitstreamBuffer.unwrap();
-            for _ in 0..BITSTREAM_BUFFERS {
-                let mut bitstream_params = NV_ENC_CREATE_BITSTREAM_BUFFER {
-                    version: sv(NvStruct::CreateBitstreamBuffer),
-                    ..Default::default()
-                };
-                if create_bs_fn(encoder_session, &mut bitstream_params)
-                    != NVENCSTATUS::NV_ENC_SUCCESS
-                {
-                    for &bs in &bitstream_buffers {
-                        (function_list.nvEncDestroyBitstreamBuffer.unwrap())(encoder_session, bs);
-                    }
-                    (function_list.nvEncUnmapInputResource.unwrap())(
-                        encoder_session,
-                        map_params.mappedResource,
-                    );
-                    (function_list.nvEncUnregisterResource.unwrap())(
-                        encoder_session,
-                        reg_res.registeredResource,
-                    );
-                    (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
-                    (cuda.cuMemFree_v2)(input_device_ptr);
-                    (cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
-                    (cuda.cuDevicePrimaryCtxRelease_v2)(cu_device);
-                    return Err("Failed to create bitstream buffer".into());
-                }
-                bitstream_buffers.push(bitstream_params.bitstreamBuffer);
             }
 
             // 8-bit 4:4:4 subsamples nothing and needs no kernel; a driver that refuses the
@@ -2849,9 +2575,6 @@ impl NvencEncoder {
                 )
             });
             if bit_depth > 8 && csc.is_none() {
-                for buffer in &bitstream_buffers {
-                    (function_list.nvEncDestroyBitstreamBuffer.unwrap())(encoder_session, *buffer);
-                }
                 (function_list.nvEncUnmapInputResource.unwrap())(
                     encoder_session,
                     map_params.mappedResource,
@@ -2860,7 +2583,7 @@ impl NvencEncoder {
                     encoder_session,
                     reg_res.registeredResource,
                 );
-                (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
+                session.close();
                 (cuda.cuMemFree_v2)(input_device_ptr);
                 (cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
                 (cuda.cuDevicePrimaryCtxRelease_v2)(cu_device);
@@ -2875,83 +2598,24 @@ impl NvencEncoder {
             );
 
             Ok(Self {
-                encoder_session,
+                session,
                 cuda_context: cu_context,
                 cuda_device: cu_device,
-                device_name,
                 egl_display: egl_display as EGLDisplay,
-                codec,
-                fullcolor: is_444,
-                bit_depth,
-                asked: (
-                    settings.video_fullcolor && codec.fullcolor(),
-                    settings.video_bit_depth >= 10,
-                ),
-                width,
-                height,
-                current_qp: codec.hardware_quantizer(Hardware::Nvenc, settings.video_crf),
-                peak: peak_of(settings),
-                open_rc: config.rcParams,
-                last_avg_qp: 0,
-                last_capped: false,
-                deferred: None,
-                refused_bind: None,
-                held_qp: None,
-                held_band: None,
-                slice_layout: tuning.slices.map_or((0, 0), |n| (SLICE_MODE_COUNT, n)),
-                cap: None,
-                refit: None,
-                hold_refused: false,
-                band_log: VecDeque::new(),
-                lost_cleanup: false,
-                held_bytes: 0,
-                qp_map: Vec::new(),
-                refinement: None,
-                delta_mapped: false,
-                refine_refused: false,
-                last_quality: None,
-                last_bytes: None,
-                encode_config: config,
-                init_params,
                 input_device_ptr,
                 input_pitch,
                 input_format: NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
                 registered_input_resource: reg_res.registeredResource,
                 mapped_input_buffer: map_params.mappedResource,
-                bitstream_buffers,
-                current_buffer_idx: 0,
                 dmabuf_cache: HashMap::new(),
                 external_inputs: Vec::new(),
                 pinned_hosts: HashMap::new(),
                 client_pins: ClientPins::new(),
                 cuda,
                 egl,
-                _nvenc_lib: nvenc_lib,
-                nvenc_funcs: function_list,
-                omit_stripe_headers: settings.omit_stripe_headers,
-                node_index: settings.encode_node_index.max(0),
                 pin_uploads: std::env::var("PIXELFLUX_NVENC_PIN").as_deref() != Ok("0"),
                 direct_dmabuf: std::env::var("PIXELFLUX_NVENC_DIRECT").as_deref() != Ok("0"),
                 csc,
-                dpb,
-                engines,
-                references: invalidation.then(|| {
-                    if anchors > 0 {
-                        let mut w =
-                            ReferenceWindow::with_anchors(window_frames(codec, dpb, true), anchors);
-                        if settings.acknowledge_references {
-                            w.set_acknowledged();
-                        }
-                        if codec == Codec::Av1 {
-                            w.lend_free_anchors();
-                        }
-                        w
-                    } else {
-                        ReferenceWindow::new(dpb)
-                    }
-                }),
-                last_reference: Reference::Untracked,
-                frame_num: WideFrameNum::default(),
                 blit_semaphore: ptr::null_mut(),
                 band_hash: None,
                 upload_hash: None,
@@ -2959,6 +2623,459 @@ impl NvencEncoder {
                 upload_hashes: None,
             })
         }
+    }
+}
+
+impl NvencSession {
+    /// Open a session on `device`, of the kind `device_type` names, and program it for `settings`:
+    /// steps 4 to 6 of [`NvencEncoder::new`] and the bitstream buffers, the same whatever the
+    /// device. An error leaves nothing open.
+    ///
+    /// # Safety
+    /// `device` is a live device of that kind, and outlives the session.
+    unsafe fn open(
+        nvenc_lib: Arc<NvencLibrary>,
+        device_type: NV_ENC_DEVICE_TYPE,
+        device: *mut c_void,
+        device_name: String,
+        settings: &CaptureSettings,
+        tuning: &NvencTuning,
+    ) -> Result<Self, String> {
+        let codec = settings.codec;
+        let codec_guid =
+            codec_guid(codec).ok_or_else(|| format!("NVENC has no {} encoder", codec.display()))?;
+        let width = settings.width as u32;
+        let height = settings.height as u32;
+        let mut function_list = NV_ENCODE_API_FUNCTION_LIST {
+            version: sv(NvStruct::FunctionList),
+            ..Default::default()
+        };
+        if (nvenc_lib.create_instance)(&mut function_list) != NVENCSTATUS::NV_ENC_SUCCESS {
+            return Err("NvEncodeAPICreateInstance failed".into());
+        }
+
+        let mut session_params = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
+            version: sv(NvStruct::OpenSessionExParams),
+            deviceType: device_type,
+            device,
+            apiVersion: neg_api(),
+            ..Default::default()
+        };
+
+        let mut encoder_session: *mut c_void = ptr::null_mut();
+        let open_fn = function_list.nvEncOpenEncodeSessionEx.unwrap();
+        let status = open_fn(&mut session_params, &mut encoder_session);
+        if status != NVENCSTATUS::NV_ENC_SUCCESS {
+            return Err(session_refusal(status));
+        }
+
+        // The device's engine list decides whether the codec exists here at all (AV1
+        // arrived with Ada), and a refusal has to name that rather than fail an init.
+        if !Self::device_encodes(&function_list, encoder_session, &codec_guid) {
+            (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
+            return Err(format!(
+                "this GPU's NVENC has no {} engine",
+                codec.display()
+            ));
+        }
+
+        // Query caps so init degrades instead of failing opaquely: a 4:4:4 request on a GPU
+        // or codec without it drops to 4:2:0, and a capture beyond the encoder's max
+        // dimensions declines NVENC so the caller falls back to software.
+        let caps_444 = if codec.fullcolor() {
+            query_cap(
+                &function_list,
+                encoder_session,
+                codec_guid,
+                NV_ENC_CAPS::NV_ENC_CAPS_SUPPORT_YUV444_ENCODE,
+            )
+        } else {
+            Some(0)
+        };
+        let caps_wmax = query_cap(
+            &function_list,
+            encoder_session,
+            codec_guid,
+            NV_ENC_CAPS::NV_ENC_CAPS_WIDTH_MAX,
+        );
+        let caps_hmax = query_cap(
+            &function_list,
+            encoder_session,
+            codec_guid,
+            NV_ENC_CAPS::NV_ENC_CAPS_HEIGHT_MAX,
+        );
+        let caps = decide_caps(
+            settings.video_fullcolor,
+            width as i32,
+            height as i32,
+            caps_444,
+            caps_wmax,
+            caps_hmax,
+        );
+        if let Some((mw, mh)) = caps.too_large {
+            (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
+            return Err(format!(
+                "NVENC maximum encode size {mw}x{mh} exceeded by {width}x{height}; using software"
+            ));
+        }
+        if caps.downgraded_color && super::software_fullcolor(codec) {
+            (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
+            return Err(format!(
+                "this GPU's NVENC engine encodes no {} 4:4:4, which the software encoder does",
+                codec.display()
+            ));
+        }
+        if caps.downgraded_color {
+            eprintln!(
+                "[NVENC] {} 4:4:4 (YUV444) encoding unsupported on this GPU; encoding 4:2:0.",
+                codec.display()
+            );
+        }
+        if tuning.temporal_aq
+            && query_cap(
+                &function_list,
+                encoder_session,
+                codec_guid,
+                NV_ENC_CAPS::NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ,
+            ) == Some(0)
+        {
+            (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
+            return Err(format!(
+                "{} temporal AQ is not supported by this GPU",
+                codec.display()
+            ));
+        }
+
+        let is_444 = caps.fullcolor;
+        let bit_depth = if settings.video_bit_depth >= 10
+            && codes_ten_bit(&function_list, encoder_session, codec, codec_guid)
+        {
+            10
+        } else {
+            8
+        };
+        let invalidation = query_cap(
+            &function_list,
+            encoder_session,
+            codec_guid,
+            NV_ENC_CAPS::NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION,
+        ) == Some(1);
+
+        let mut config = NV_ENC_CONFIG {
+            version: sv(NvStruct::Config),
+            ..Default::default()
+        };
+        let mut preset_config = NV_ENC_PRESET_CONFIG {
+            version: sv(NvStruct::PresetConfig),
+            presetCfg: config,
+            ..Default::default()
+        };
+
+        let get_preset_ex = function_list.nvEncGetEncodePresetConfigEx.unwrap();
+        let preset_status = get_preset_ex(
+            encoder_session,
+            codec_guid,
+            tuning.preset,
+            NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+            &mut preset_config,
+        );
+        if preset_status != NVENCSTATUS::NV_ENC_SUCCESS {
+            eprintln!(
+                "[NVENC] nvEncGetEncodePresetConfigEx failed ({preset_status:?}): {}",
+                last_error(&function_list, encoder_session)
+            );
+        }
+
+        config = preset_config.presetCfg;
+        config.version = sv(NvStruct::Config);
+        config.profileGUID = profile_guid(codec, is_444, bit_depth);
+        if settings.video_cbr_mode {
+            let bps = cbr_bps(settings);
+            log_held_rate(settings, bps);
+            config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
+            config.rcParams.multiPass = if tuning.multipass
+                == NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION
+                && NVENC_SINGLE_PASS.load(Ordering::Relaxed)
+            {
+                NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED
+            } else {
+                tuning.multipass
+            };
+            set_cbr_rate(&mut config.rcParams, bps, cbr_vbv(settings, bps));
+            let lo = codec.hardware_quantizer_bound(Hardware::Nvenc, settings.video_min_qp);
+            if lo > 0 {
+                config.rcParams.set_enableMinQP(1);
+                config.rcParams.minQP.qpInterP = lo;
+                config.rcParams.minQP.qpInterB = lo;
+                config.rcParams.minQP.qpIntra = lo;
+            }
+            let hi = codec.hardware_quantizer_bound(Hardware::Nvenc, settings.video_max_qp);
+            if hi > 0 {
+                config.rcParams.set_enableMaxQP(1);
+                config.rcParams.maxQP.qpInterP = hi;
+                config.rcParams.maxQP.qpInterB = hi;
+                config.rcParams.maxQP.qpIntra = hi;
+            }
+        } else {
+            let q = codec.hardware_quantizer(Hardware::Nvenc, settings.video_crf);
+            config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CONSTQP;
+            config.rcParams.constQP.qpInterP = q;
+            config.rcParams.constQP.qpInterB = q;
+            config.rcParams.constQP.qpIntra = q;
+        }
+        config.rcParams.set_enableAQ(u32::from(tuning.spatial_aq));
+        config
+            .rcParams
+            .set_enableTemporalAQ(u32::from(tuning.temporal_aq));
+        config.frameIntervalP = 1;
+        config.gopLength = 0xFFFFFFFF;
+        config.rcParams.set_zeroReorderDelay(1);
+        config.rcParams.set_strictGOPTarget(1);
+        config.rcParams.set_enableLookahead(0);
+        config.rcParams.lookaheadDepth = 0;
+        let rate = FrameRate::of(settings.target_fps);
+        let level_at = |weighted| {
+            nvenc_level(
+                codec,
+                width,
+                height,
+                rate.ceil(),
+                level_rate(codec, u64::from(config.rcParams.maxBitRate), weighted),
+                tuning.hevc_high_tier,
+            )
+        };
+        let level = level_at(NVENC_AV1_WEIGHTED.load(Ordering::Relaxed));
+        let weighted_level = level_at(true);
+        let dpb = match codec {
+            Codec::H265 => h265_dpb_frames(level, width, height),
+            Codec::Av1 => AV1_REFERENCES,
+            _ => h264_dpb_frames(level, width, height),
+        };
+        let dpb = if codec == Codec::Av1 {
+            dpb
+        } else {
+            dpb.min(crate::encoders::reference_frames(settings))
+        };
+        let ltr = query_cap(
+            &function_list,
+            encoder_session,
+            codec_guid,
+            NV_ENC_CAPS::NV_ENC_CAPS_NUM_MAX_LTR_FRAMES,
+        );
+        let anchors = anchor_count(
+            codec,
+            nvenc_cur_ver().0,
+            invalidation,
+            ltr,
+            dpb,
+            settings.acknowledge_references,
+        );
+        Self::configure_codec(
+            &mut config,
+            codec,
+            is_444,
+            bit_depth,
+            level,
+            dpb,
+            anchors,
+            tuning,
+        );
+        #[cfg(test)]
+        if let Some(refs) = tuning.ref_l0 {
+            match codec {
+                Codec::H265 => config.encodeCodecConfig.hevcConfig.numRefL0 = refs,
+                Codec::Av1 => config.encodeCodecConfig.av1Config.numFwdRefs = refs,
+                _ => config.encodeCodecConfig.h264Config.numRefL0 = refs,
+            }
+        }
+        let engines = query_cap(
+            &function_list,
+            encoder_session,
+            codec_guid,
+            NV_ENC_CAPS::NV_ENC_CAPS_NUM_ENCODER_ENGINES,
+        );
+        let split = split_mode(codec, width, height, engines, nvenc_cur_ver());
+        #[cfg(test)]
+        let split = tuning.split.unwrap_or(split);
+
+        let mut init_params = NV_ENC_INITIALIZE_PARAMS {
+            version: sv(NvStruct::InitializeParams),
+            encodeGUID: codec_guid,
+            presetGUID: tuning.preset,
+            tuningInfo: NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+            encodeWidth: width,
+            encodeHeight: height,
+            darWidth: width,
+            darHeight: height,
+            frameRateNum: rate.num,
+            frameRateDen: rate.den,
+            enablePTD: 1,
+            encodeConfig: &mut config,
+            maxEncodeWidth: nvenc_headroom(width, HEADROOM_WIDTH, caps_wmax),
+            maxEncodeHeight: nvenc_headroom(height, HEADROOM_HEIGHT, caps_hmax),
+            ..Default::default()
+        };
+        init_params.set_splitEncodeMode(split as u32);
+
+        let init_fn = function_list.nvEncInitializeEncoder.unwrap();
+        let mut headroom_status = init_fn(encoder_session, &mut Negotiated::new(init_params).value);
+        if headroom_status != NVENCSTATUS::NV_ENC_SUCCESS && weighted_level != level {
+            // A driver holding AV1 to `NVENC_AV1_RATE` refuses the Annex A level as invalid,
+            // and a refused encoder stays refused: the weighted level opens a session of its
+            // own.
+            (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
+            encoder_session = ptr::null_mut();
+            if open_fn(&mut session_params, &mut encoder_session) != NVENCSTATUS::NV_ENC_SUCCESS {
+                return Err("Failed to reopen the AV1 session at the weighted level".into());
+            }
+            config.encodeCodecConfig.av1Config.level = weighted_level;
+            init_params.encodeConfig = &mut config;
+            headroom_status = init_fn(encoder_session, &mut Negotiated::new(init_params).value);
+            if headroom_status == NVENCSTATUS::NV_ENC_SUCCESS {
+                NVENC_AV1_WEIGHTED.store(true, Ordering::Relaxed);
+                eprintln!(
+                    "[NVENC] The driver refused AV1 level {level} at {} kbps; declaring {weighted_level}",
+                    config.rcParams.maxBitRate / 1000
+                );
+            }
+        }
+        if headroom_status == NVENCSTATUS::NV_ENC_ERR_INVALID_PARAM
+            && config.rcParams.multiPass == NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION
+        {
+            (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
+            encoder_session = ptr::null_mut();
+            if open_fn(&mut session_params, &mut encoder_session) != NVENCSTATUS::NV_ENC_SUCCESS {
+                return Err("Failed to reopen the session for a single pass".into());
+            }
+            config.rcParams.multiPass = NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
+            init_params.encodeConfig = &mut config;
+            headroom_status = init_fn(encoder_session, &mut Negotiated::new(init_params).value);
+            if headroom_status == NVENCSTATUS::NV_ENC_SUCCESS
+                && !NVENC_SINGLE_PASS.swap(true, Ordering::Relaxed)
+            {
+                eprintln!(
+                    "[NVENC] The driver refused the quarter-resolution first pass; coding CBR in a single pass"
+                );
+            }
+        }
+        if headroom_status != NVENCSTATUS::NV_ENC_SUCCESS {
+            eprintln!(
+                "[NVENC] Init with {}x{} resize headroom failed ({headroom_status:?}): {}",
+                init_params.maxEncodeWidth,
+                init_params.maxEncodeHeight,
+                last_error(&function_list, encoder_session)
+            );
+            // An encoder the driver refused to initialize stays refused, so the retry at the
+            // exact capture size needs a session of its own rather than this one.
+            (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
+            encoder_session = ptr::null_mut();
+            let reopened =
+                open_fn(&mut session_params, &mut encoder_session) == NVENCSTATUS::NV_ENC_SUCCESS;
+            init_params.maxEncodeWidth = width;
+            init_params.maxEncodeHeight = height;
+            init_params.encodeConfig = &mut config;
+            let exact_status = if reopened {
+                init_fn(encoder_session, &mut Negotiated::new(init_params).value)
+            } else {
+                NVENCSTATUS::NV_ENC_ERR_NO_ENCODE_DEVICE
+            };
+            if exact_status != NVENCSTATUS::NV_ENC_SUCCESS {
+                let detail = if reopened {
+                    let d = last_error(&function_list, encoder_session);
+                    (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
+                    d
+                } else {
+                    "could not reopen the session".to_string()
+                };
+                return Err(format!(
+                    "Failed to initialize {} encoder at {width}x{height} ({exact_status:?}): {detail}",
+                    codec.display()
+                ));
+            }
+            eprintln!("[NVENC] Running without resize headroom.");
+        }
+
+        init_params.encodeConfig = ptr::null_mut();
+
+        let mut bitstream_buffers = Vec::new();
+        let create_bs_fn = function_list.nvEncCreateBitstreamBuffer.unwrap();
+        for _ in 0..BITSTREAM_BUFFERS {
+            let mut bitstream_params = NV_ENC_CREATE_BITSTREAM_BUFFER {
+                version: sv(NvStruct::CreateBitstreamBuffer),
+                ..Default::default()
+            };
+            if create_bs_fn(encoder_session, &mut bitstream_params) != NVENCSTATUS::NV_ENC_SUCCESS {
+                for &bs in &bitstream_buffers {
+                    (function_list.nvEncDestroyBitstreamBuffer.unwrap())(encoder_session, bs);
+                }
+                (function_list.nvEncDestroyEncoder.unwrap())(encoder_session);
+                return Err("Failed to create bitstream buffer".into());
+            }
+            bitstream_buffers.push(bitstream_params.bitstreamBuffer);
+        }
+
+        Ok(Self {
+            encoder_session,
+            device_name,
+            codec,
+            fullcolor: is_444,
+            bit_depth,
+            asked: (
+                settings.video_fullcolor && codec.fullcolor(),
+                settings.video_bit_depth >= 10,
+            ),
+            width,
+            height,
+            current_qp: codec.hardware_quantizer(Hardware::Nvenc, settings.video_crf),
+            peak: peak_of(settings),
+            open_rc: config.rcParams,
+            last_avg_qp: 0,
+            last_capped: false,
+            deferred: None,
+            refused_bind: None,
+            held_qp: None,
+            held_band: None,
+            slice_layout: tuning.slices.map_or((0, 0), |n| (SLICE_MODE_COUNT, n)),
+            cap: None,
+            refit: None,
+            hold_refused: false,
+            band_log: VecDeque::new(),
+            lost_cleanup: false,
+            held_bytes: 0,
+            qp_map: Vec::new(),
+            refinement: None,
+            delta_mapped: false,
+            refine_refused: false,
+            last_quality: None,
+            last_bytes: None,
+            encode_config: config,
+            init_params,
+            bitstream_buffers,
+            current_buffer_idx: 0,
+            _nvenc_lib: nvenc_lib,
+            nvenc_funcs: function_list,
+            omit_stripe_headers: settings.omit_stripe_headers,
+            node_index: settings.encode_node_index.max(0),
+            dpb,
+            engines,
+            references: invalidation.then(|| {
+                if anchors > 0 {
+                    let mut w =
+                        ReferenceWindow::with_anchors(window_frames(codec, dpb, true), anchors);
+                    if settings.acknowledge_references {
+                        w.set_acknowledged();
+                    }
+                    if codec == Codec::Av1 {
+                        w.lend_free_anchors();
+                    }
+                    w
+                } else {
+                    ReferenceWindow::new(dpb)
+                }
+            }),
+            last_reference: Reference::Untracked,
+            frame_num: WideFrameNum::default(),
+        })
     }
 
     /// Whether the open session's device lists an encode engine for `codec`.
@@ -3259,7 +3376,9 @@ impl NvencEncoder {
     pub fn bit_depth(&self) -> u32 {
         self.bit_depth
     }
+}
 
+impl NvencEncoder {
     /// Follow a capture restart on the live session, folding in the current rate / QP / fps,
     /// without tearing it down.
     ///
@@ -3293,47 +3412,13 @@ impl NvencEncoder {
     pub fn reconfigure_resolution(&mut self, settings: &CaptureSettings) -> Result<bool, String> {
         let new_w = settings.width as u32;
         let new_h = settings.height as u32;
-        let is_cbr = self.encode_config.rcParams.rateControlMode
-            == NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
-        if settings.encode_node_index.max(0) != self.node_index {
-            return Err("encode device changed".into());
-        }
-        if settings.codec != self.codec {
-            return Err("codec changed".into());
-        }
-        let fullcolor = settings.video_fullcolor && self.codec.fullcolor();
-        if fullcolor != self.asked.0 && fullcolor != self.fullcolor {
-            return Err("chroma format changed".into());
-        }
-        let ten_bit = settings.video_bit_depth >= 10;
-        if ten_bit != self.asked.1
-            && ten_bit != (self.bit_depth > 8)
-            && matches!(self.codec, Codec::H265 | Codec::Av1)
-        {
-            return Err("bit depth changed".into());
-        }
-        if settings.video_cbr_mode != is_cbr {
-            return Err("rate-control mode changed".into());
-        }
-        if new_w == 0
-            || new_h == 0
-            || new_w > self.init_params.maxEncodeWidth
-            || new_h > self.init_params.maxEncodeHeight
-        {
-            return Err(format!(
-                "{}x{} outside reconfigure headroom {}x{}",
-                new_w, new_h, self.init_params.maxEncodeWidth, self.init_params.maxEncodeHeight
-            ));
-        }
+        self.check_resize(settings)?;
         if (new_w, new_h) == (self.width, self.height) {
             self.release_pinned_hosts();
             self.reconfigure_rate(settings);
             self.omit_stripe_headers = settings.omit_stripe_headers;
             return Ok(false);
         }
-        let rate = FrameRate::of(settings.target_fps);
-        let dpb = self.dpb_frames_at(new_w, new_h, rate.ceil()).min(self.dpb);
-
         unsafe {
             let _ = (self.cuda.cuCtxPushCurrent_v2)(self.cuda_context);
             self.unmap_external_inputs();
@@ -3369,66 +3454,9 @@ impl NvencEncoder {
             }
             self.client_pins.release(&*self.cuda);
 
-            if is_cbr {
-                let bps = cbr_bps(settings);
-                set_cbr_rate(
-                    &mut self.encode_config.rcParams,
-                    bps,
-                    cbr_vbv(settings, bps),
-                );
-            } else {
-                let qp = self
-                    .codec
-                    .hardware_quantizer(Hardware::Nvenc, settings.video_crf);
-                self.encode_config.rcParams.constQP.qpInterP = qp;
-                self.encode_config.rcParams.constQP.qpInterB = qp;
-                self.encode_config.rcParams.constQP.qpIntra = qp;
-                self.current_qp = qp;
-            }
-            self.set_level(new_w, new_h, rate.ceil());
-            match self.codec {
-                Codec::H265 => {
-                    self.encode_config
-                        .encodeCodecConfig
-                        .hevcConfig
-                        .maxNumRefFramesInDPB = dpb
-                }
-                Codec::Av1 => {
-                    self.encode_config
-                        .encodeCodecConfig
-                        .av1Config
-                        .maxNumRefFramesInDPB = dpb
-                }
-                _ => {
-                    self.encode_config
-                        .encodeCodecConfig
-                        .h264Config
-                        .maxNumRefFrames = dpb
-                }
-            }
-            self.init_params.encodeWidth = new_w;
-            self.init_params.encodeHeight = new_h;
-            self.init_params.darWidth = new_w;
-            self.init_params.darHeight = new_h;
-            self.init_params.frameRateNum = rate.num;
-            self.init_params.frameRateDen = rate.den;
-            self.init_params.set_splitEncodeMode(split_mode(
-                self.codec,
-                new_w,
-                new_h,
-                self.engines,
-                nvenc_cur_ver(),
-            ) as u32);
-            if self.reconfigure(true, true) != NVENCSTATUS::NV_ENC_SUCCESS {
+            if let Err(e) = self.session.resize(settings) {
                 (self.cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
-                return Err("NvEncReconfigureEncoder rejected the resolution change".into());
-            }
-            self.width = new_w;
-            self.height = new_h;
-            self.dpb = dpb;
-            if let Some(references) = &mut self.references {
-                references.set_capacity(window_frames(self.codec, dpb, references.anchored()));
-                references.reset();
+                return Err(e);
             }
 
             let mut input_device_ptr: CUdeviceptr = 0;
@@ -3614,6 +3642,122 @@ impl NvencEncoder {
         self.registered_input_resource = reg_res.registeredResource;
         self.mapped_input_buffer = map_params.mappedResource;
         self.input_format = format;
+        Ok(())
+    }
+}
+
+impl NvencSession {
+    /// Whether the session can follow `settings` in place: the same device, codec, chroma, depth,
+    /// and rate-control mode, at a size within its headroom.
+    fn check_resize(&self, settings: &CaptureSettings) -> Result<(), String> {
+        let new_w = settings.width as u32;
+        let new_h = settings.height as u32;
+        let is_cbr = self.encode_config.rcParams.rateControlMode
+            == NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
+        if settings.encode_node_index.max(0) != self.node_index {
+            return Err("encode device changed".into());
+        }
+        if settings.codec != self.codec {
+            return Err("codec changed".into());
+        }
+        let fullcolor = settings.video_fullcolor && self.codec.fullcolor();
+        if fullcolor != self.asked.0 && fullcolor != self.fullcolor {
+            return Err("chroma format changed".into());
+        }
+        let ten_bit = settings.video_bit_depth >= 10;
+        if ten_bit != self.asked.1
+            && ten_bit != (self.bit_depth > 8)
+            && matches!(self.codec, Codec::H265 | Codec::Av1)
+        {
+            return Err("bit depth changed".into());
+        }
+        if settings.video_cbr_mode != is_cbr {
+            return Err("rate-control mode changed".into());
+        }
+        if new_w == 0
+            || new_h == 0
+            || new_w > self.init_params.maxEncodeWidth
+            || new_h > self.init_params.maxEncodeHeight
+        {
+            return Err(format!(
+                "{}x{} outside reconfigure headroom {}x{}",
+                new_w, new_h, self.init_params.maxEncodeWidth, self.init_params.maxEncodeHeight
+            ));
+        }
+        Ok(())
+    }
+
+    /// Restart the stream at the size, rate, and quantizer of `settings`, which
+    /// [`Self::check_resize`] admits, with a key frame next: step 4 of
+    /// [`NvencEncoder::reconfigure_resolution`]. The device has let go of every input mapped into
+    /// the session before.
+    fn resize(&mut self, settings: &CaptureSettings) -> Result<(), String> {
+        let new_w = settings.width as u32;
+        let new_h = settings.height as u32;
+        let is_cbr = settings.video_cbr_mode;
+        let rate = FrameRate::of(settings.target_fps);
+        let dpb = self.dpb_frames_at(new_w, new_h, rate.ceil()).min(self.dpb);
+
+        if is_cbr {
+            let bps = cbr_bps(settings);
+            set_cbr_rate(
+                &mut self.encode_config.rcParams,
+                bps,
+                cbr_vbv(settings, bps),
+            );
+        } else {
+            let qp = self
+                .codec
+                .hardware_quantizer(Hardware::Nvenc, settings.video_crf);
+            self.encode_config.rcParams.constQP.qpInterP = qp;
+            self.encode_config.rcParams.constQP.qpInterB = qp;
+            self.encode_config.rcParams.constQP.qpIntra = qp;
+            self.current_qp = qp;
+        }
+        self.set_level(new_w, new_h, rate.ceil());
+        match self.codec {
+            Codec::H265 => {
+                self.encode_config
+                    .encodeCodecConfig
+                    .hevcConfig
+                    .maxNumRefFramesInDPB = dpb
+            }
+            Codec::Av1 => {
+                self.encode_config
+                    .encodeCodecConfig
+                    .av1Config
+                    .maxNumRefFramesInDPB = dpb
+            }
+            _ => {
+                self.encode_config
+                    .encodeCodecConfig
+                    .h264Config
+                    .maxNumRefFrames = dpb
+            }
+        }
+        self.init_params.encodeWidth = new_w;
+        self.init_params.encodeHeight = new_h;
+        self.init_params.darWidth = new_w;
+        self.init_params.darHeight = new_h;
+        self.init_params.frameRateNum = rate.num;
+        self.init_params.frameRateDen = rate.den;
+        self.init_params.set_splitEncodeMode(split_mode(
+            self.codec,
+            new_w,
+            new_h,
+            self.engines,
+            nvenc_cur_ver(),
+        ) as u32);
+        if unsafe { self.reconfigure(true, true) } != NVENCSTATUS::NV_ENC_SUCCESS {
+            return Err("NvEncReconfigureEncoder rejected the resolution change".into());
+        }
+        self.width = new_w;
+        self.height = new_h;
+        self.dpb = dpb;
+        if let Some(references) = &mut self.references {
+            references.set_capacity(window_frames(self.codec, dpb, references.anchored()));
+            references.reset();
+        }
         Ok(())
     }
 
@@ -4036,6 +4180,8 @@ impl NvencEncoder {
     ///
     /// The shared tail of all three encode paths:
     ///
+    /// `submitted` runs once each picture is handed to the engine, ahead of the wait for it.
+    ///
     /// 1. **Pick an output buffer** from the ring (`current_buffer_idx` advances modulo the ring
     ///    length) and submit the picture with `nvEncEncodePicture`; `force_idr` sets the force-IDR
     ///    pic flag. Once the session codes through a QP delta map, every picture names one, a
@@ -4057,6 +4203,7 @@ impl NvencEncoder {
         buffer_format: NV_ENC_BUFFER_FORMAT,
         frame_number: u64,
         force_idr: bool,
+        submitted: &mut dyn FnMut(),
     ) -> Result<Vec<u8>, String> {
         let output_bitstream = self.bitstream_buffers[self.current_buffer_idx];
         self.current_buffer_idx = (self.current_buffer_idx + 1) % self.bitstream_buffers.len();
@@ -4218,6 +4365,7 @@ impl NvencEncoder {
             frame_number,
             held_qp.is_some(),
             anchor,
+            submitted,
         );
         let retry = match (held_qp, held, &result) {
             (Some(crf), Some(rc), Ok(coded))
@@ -4253,6 +4401,7 @@ impl NvencEncoder {
                 frame_number,
                 true,
                 anchor,
+                submitted,
             );
         }
         self.refit = None;
@@ -4299,6 +4448,7 @@ impl NvencEncoder {
                     frame_number,
                     true,
                     anchor,
+                    submitted,
                 );
                 self.refit = Some(end);
             }
@@ -4443,28 +4593,14 @@ impl NvencEncoder {
         frame_number: u64,
         held: bool,
         anchor: Option<u8>,
+        submitted: &mut dyn FnMut(),
     ) -> Result<Vec<u8>, String> {
         let encode_fn = self.nvenc_funcs.nvEncEncodePicture.unwrap();
         let res = encode_fn(self.encoder_session, pic_params);
         if res != NVENCSTATUS::NV_ENC_SUCCESS {
             return Err(format!("Encode Picture failed: {:?}", res));
         }
-        // A host upload's band hash asked for (`hash_next_upload`), queued once its encode is, so
-        // it runs on the CUDA cores beside the encode engine and holds nothing up.
-        if let Some(rows) = self.upload_hash.take() {
-            let (src, pitch, width, height) = (
-                self.input_device_ptr,
-                self.input_pitch,
-                self.width,
-                self.height,
-            );
-            let cuda = &self.cuda;
-            self.upload_words = self
-                .band_hash
-                .get_or_insert_with(|| BandHash::new(cuda))
-                .as_mut()
-                .and_then(|h| h.launch(cuda, src, pitch, width, height, rows));
-        }
+        submitted();
 
         let mut negotiated = Negotiated::new(NV_ENC_LOCK_BITSTREAM {
             version: sv(NvStruct::LockBitstream),
@@ -4551,7 +4687,9 @@ impl NvencEncoder {
         (self.nvenc_funcs.nvEncUnlockBitstream.unwrap())(self.encoder_session, output_bitstream);
         Ok(output)
     }
+}
 
+impl NvencEncoder {
     /// Encode a dmabuf frame zero-copy, by importing it through EGL into CUDA and, where the
     /// driver allows, handing the mapped plane to NVENC as its input.
     ///
@@ -4933,7 +5071,7 @@ impl NvencEncoder {
                 }
             };
 
-            let result = self.submit_frame(mapped, format, frame_number, force_idr);
+            let result = self.submit_frame(mapped, format, frame_number, force_idr, &mut || {});
             if result.is_err() {
                 (self.cuda.cuStreamSynchronize)(ptr::null_mut());
             }
@@ -5162,7 +5300,31 @@ impl NvencEncoder {
                         return Err(e);
                     }
                 };
-            let result = self.submit_frame(mapped, submitted, frame_number, force_idr);
+            let (width, height) = (self.width, self.height);
+            let Self {
+                session,
+                cuda,
+                band_hash,
+                upload_hash,
+                upload_words,
+                input_device_ptr,
+                input_pitch,
+                ..
+            } = &mut *self;
+            // The band hash asked for (`hash_next_upload`) is queued once its encode is, so it runs
+            // on the CUDA cores beside the encode engine and holds nothing up.
+            let mut hash = || {
+                if let Some(rows) = upload_hash.take() {
+                    *upload_words = band_hash
+                        .get_or_insert_with(|| BandHash::new(cuda))
+                        .as_mut()
+                        .and_then(|h| {
+                            h.launch(cuda, *input_device_ptr, *input_pitch, width, height, rows)
+                        });
+                }
+            };
+            let result =
+                session.submit_frame(mapped, submitted, frame_number, force_idr, &mut hash);
             if result.is_err() {
                 (self.cuda.cuStreamSynchronize)(ptr::null_mut());
             }
@@ -5268,7 +5430,9 @@ impl NvencEncoder {
             None => Ok(None),
         }
     }
+}
 
+impl NvencSession {
     /// The geometry the session is currently initialized for.
     pub fn width(&self) -> u32 {
         self.width
@@ -5278,7 +5442,9 @@ impl NvencEncoder {
     pub fn height(&self) -> u32 {
         self.height
     }
+}
 
+impl NvencEncoder {
     /// Make this session's CUDA context current on the calling thread, so a capture source can
     /// allocate its frames in the very context the encoder reads them from — the whole basis of
     /// a zero-copy hand-over. Paired with [`NvencEncoder::pop_context`].
@@ -5457,7 +5623,7 @@ impl NvencEncoder {
                     return Err(e);
                 }
             };
-            let result = self.submit_frame(mapped, submitted, frame_number, force_idr);
+            let result = self.submit_frame(mapped, submitted, frame_number, force_idr, &mut || {});
             if result.is_err() {
                 (self.cuda.cuStreamSynchronize)(ptr::null_mut());
             }
@@ -5536,7 +5702,7 @@ mod tests {
                     version: sv(NvStruct::Config),
                     ..Default::default()
                 };
-                NvencEncoder::configure_codec(
+                NvencSession::configure_codec(
                     &mut config,
                     codec,
                     fullcolor,
@@ -5616,7 +5782,7 @@ mod tests {
     fn av1_anchor_configuration_matches_the_reference_window() {
         for anchors in [0, 1] {
             let mut config = NV_ENC_CONFIG::default();
-            NvencEncoder::configure_codec(
+            NvencSession::configure_codec(
                 &mut config,
                 Codec::Av1,
                 false,
@@ -7282,8 +7448,8 @@ pub(crate) mod gpu_tests {
         enc.dpb = REFERENCE_FRAMES;
         s.width = 1280;
         s.height = 720;
-        let prior = Some(FrameEncoder::Nvenc(enc));
-        let Some(FrameEncoder::Nvenc(mut enc)) =
+        let prior = Some(FrameEncoder::Nvenc(Nvenc::Cuda(enc)));
+        let Some(FrameEncoder::Nvenc(Nvenc::Cuda(mut enc))) =
             select_frame_encoder(&mut s, FrameSource::Host { rgba: false }, prior, "test")
         else {
             panic!("the ladder rebuilt no NVENC session");
@@ -10512,13 +10678,9 @@ pub(crate) mod gpu_tests {
                     ..Default::default()
                 };
                 assert_eq!((enc.cuda.cuMemcpy2D_v2)(&copy), CUresult::CUDA_SUCCESS);
-                enc.submit_frame(
-                    enc.mapped_input_buffer,
-                    enc.input_format,
-                    1 + i as u64,
-                    false,
-                )
-                .expect("submit");
+                let (mapped, format) = (enc.mapped_input_buffer, enc.input_format);
+                enc.submit_frame(mapped, format, 1 + i as u64, false, &mut || {})
+                    .expect("submit");
                 (enc.cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
             },
         );
