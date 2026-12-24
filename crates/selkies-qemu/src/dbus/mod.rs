@@ -864,7 +864,6 @@ struct InputDriver {
     last_absolute: [(u32, u32); 2],
     last_surface_pointer: [Option<(f64, f64)>; 2],
     relative_remainder: [(f64, f64); 2],
-    has_relative_pointer: bool,
     requested_sizes: [(u32, u32); 2],
 }
 
@@ -879,7 +878,6 @@ impl InputDriver {
             last_absolute: [(0, 0); 2],
             last_surface_pointer: [None, None],
             relative_remainder: [(0.0, 0.0); 2],
-            has_relative_pointer: false,
             requested_sizes: [(0, 0); 2],
         }
     }
@@ -925,6 +923,7 @@ impl InputDriver {
                 surface_width,
                 surface_height,
                 enter,
+                delta,
             } => {
                 if self.state.is_absolute(console) {
                     if let Some(slot) = console_slot(console) {
@@ -935,21 +934,13 @@ impl InputDriver {
                     self.set_absolute(console, gx, gy).await?;
                 } else if let Some(slot) = console_slot(console) {
                     // Guest is in relative mouse mode (e.g., BIOS/GRUB or no usb-tablet).
-                    // When `zwp_relative_pointer_v1` is active, it is the sole authoritative
-                    // relative-motion source so clamped surface/letterbox edges never stall
-                    // motion and split-frame compositors never double-apply movement.
+                    // The compositor's own delta goes on where the position stops at an edge;
+                    // without one, re-anchor on pointer enter to avoid a jump.
                     let previous = self.last_surface_pointer[slot].replace((x, y));
-                    if !self.has_relative_pointer
-                        && !enter
-                        && let Some((px, py)) = previous
-                    {
-                        let (dx, dy) = self.scale_relative(
-                            console,
-                            x - px,
-                            y - py,
-                            surface_width,
-                            surface_height,
-                        );
+                    let moved = delta.or(previous.map(|(px, py)| (x - px, y - py)));
+                    if !enter && let Some((dx, dy)) = moved {
+                        let (dx, dy) =
+                            self.scale_relative(console, dx, dy, surface_width, surface_height);
                         self.send_relative(console, dx, dy).await?;
                     }
                 }
@@ -960,24 +951,9 @@ impl InputDriver {
                 dy,
                 surface_width,
                 surface_height,
-                paired_with_absolute,
             } => {
-                // On absolute-pointer guests, suppress relative deltas that already accompanied
-                // a `wl_pointer.motion` in the same frame so one physical move never shifts the
-                // tablet cursor twice. On relative guests (or pointer-locked absolute guests where
-                // `wl_pointer.motion` is withheld), apply the unclipped scaled delta.
-                if self.state.is_absolute(console) && paired_with_absolute {
-                    return Ok(());
-                }
                 let (dx, dy) = self.scale_relative(console, dx, dy, surface_width, surface_height);
                 self.send_relative(console, dx, dy).await?;
-            }
-            InputEvent::RelativePointerAvailable(available) => {
-                if self.has_relative_pointer != available {
-                    self.has_relative_pointer = available;
-                    self.last_surface_pointer = [None, None];
-                    self.relative_remainder = [(0.0, 0.0); 2];
-                }
             }
             InputEvent::PointerButton {
                 console,
@@ -1361,6 +1337,7 @@ fn push_coalesced(batch: &mut Vec<InputEvent>, event: InputEvent) {
                 surface_width: previous_width,
                 surface_height: previous_height,
                 enter: false,
+                delta: previous_delta,
             }),
             InputEvent::PointerAbsolute {
                 console,
@@ -1369,8 +1346,12 @@ fn push_coalesced(batch: &mut Vec<InputEvent>, event: InputEvent) {
                 surface_width,
                 surface_height,
                 enter: false,
+                delta,
             },
-        ) if *previous_console == console => {
+        ) if *previous_console == console && previous_delta.is_some() == delta.is_some() => {
+            if let (Some(previous), Some(next)) = (previous_delta, delta) {
+                *previous = (previous.0 + next.0, previous.1 + next.1);
+            }
             *previous_x = x;
             *previous_y = y;
             *previous_width = surface_width;
@@ -1383,7 +1364,6 @@ fn push_coalesced(batch: &mut Vec<InputEvent>, event: InputEvent) {
                 dy: previous_dy,
                 surface_width: previous_width,
                 surface_height: previous_height,
-                paired_with_absolute: previous_paired,
             }),
             InputEvent::PointerRelative {
                 console,
@@ -1391,12 +1371,10 @@ fn push_coalesced(batch: &mut Vec<InputEvent>, event: InputEvent) {
                 dy,
                 surface_width,
                 surface_height,
-                paired_with_absolute,
             },
         ) if *previous_console == console
             && *previous_width == surface_width
-            && *previous_height == surface_height
-            && *previous_paired == paired_with_absolute =>
+            && *previous_height == surface_height =>
         {
             *previous_dx += dx;
             *previous_dy += dy;
@@ -1462,6 +1440,7 @@ mod tests {
             surface_width: 100,
             surface_height: 100,
             enter: false,
+            delta: None,
         })
         .unwrap();
         tx.try_send(InputEvent::Key {
@@ -1476,7 +1455,6 @@ mod tests {
             dy: -2.0,
             surface_width: 100,
             surface_height: 100,
-            paired_with_absolute: false,
         })
         .unwrap();
         tx.try_send(InputEvent::PointerRelative {
@@ -1485,7 +1463,6 @@ mod tests {
             dy: 3.0,
             surface_width: 100,
             surface_height: 100,
-            paired_with_absolute: false,
         })
         .unwrap();
         let batch = coalesce_input_batch(
@@ -1496,6 +1473,7 @@ mod tests {
                 surface_width: 100,
                 surface_height: 100,
                 enter: false,
+                delta: None,
             },
             &mut rx,
             8,

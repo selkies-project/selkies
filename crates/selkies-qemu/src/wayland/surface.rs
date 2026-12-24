@@ -331,7 +331,6 @@ impl WaylandState {
             )
         {
             self.relative_pointer = Some(manager.get_relative_pointer(pointer, queue, ()));
-            self.emit_input(InputEvent::RelativePointerAvailable(true));
         }
     }
 

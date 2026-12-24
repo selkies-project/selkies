@@ -132,6 +132,7 @@ fn merge_motion(last: &mut InputEvent, next: &InputEvent) -> bool {
                 surface_width: last_width,
                 surface_height: last_height,
                 enter: false,
+                delta: last_delta,
             },
             InputEvent::PointerAbsolute {
                 console,
@@ -140,8 +141,12 @@ fn merge_motion(last: &mut InputEvent, next: &InputEvent) -> bool {
                 surface_width,
                 surface_height,
                 enter: false,
+                delta,
             },
-        ) if *last_console == *console => {
+        ) if *last_console == *console && last_delta.is_some() == delta.is_some() => {
+            if let (Some(last), Some(next)) = (last_delta, delta) {
+                *last = (last.0 + next.0, last.1 + next.1);
+            }
             *last_x = *x;
             *last_y = *y;
             *last_width = *surface_width;
@@ -155,7 +160,6 @@ fn merge_motion(last: &mut InputEvent, next: &InputEvent) -> bool {
                 dy: last_dy,
                 surface_width: last_width,
                 surface_height: last_height,
-                paired_with_absolute: last_paired,
             },
             InputEvent::PointerRelative {
                 console,
@@ -163,12 +167,10 @@ fn merge_motion(last: &mut InputEvent, next: &InputEvent) -> bool {
                 dy,
                 surface_width,
                 surface_height,
-                paired_with_absolute,
             },
         ) if *last_console == *console
             && *last_width == *surface_width
-            && *last_height == *surface_height
-            && *last_paired == *paired_with_absolute =>
+            && *last_height == *surface_height =>
         {
             *last_dx += *dx;
             *last_dy += *dy;
@@ -272,7 +274,8 @@ impl SeatInputState {
     }
 
     fn record_relative_motion(&mut self, dx: f64, dy: f64) {
-        if dx == 0.0 && dy == 0.0 {
+        let position_gone = self.frame_had_absolute && self.frame_absolute.is_none();
+        if position_gone || (dx == 0.0 && dy == 0.0) {
             return;
         }
         match &mut self.frame_relative {
@@ -284,47 +287,40 @@ impl SeatInputState {
         }
     }
 
-    /// Extracts pending absolute and unclipped relative motion before a discrete pointer event
-    /// (such as a button press) or at `wl_pointer.frame`. When both arrive in the same frame,
-    /// `PointerRelative` is tagged `paired_with_absolute: true` so `InputDriver` uses only
-    /// `PointerAbsolute` for absolute-tablet guests and only unclipped `PointerRelative` for
-    /// relative-mode guests (preventing both double motion and edge clamping).
+    /// Extracts pending motion before a discrete pointer event (such as a button press) while
+    /// preserving per-frame suppression flags until `wl_pointer.frame` so a trailing opposite-kind
+    /// motion event in the same frame cannot double-deliver movement.
     fn take_pending_motion(
         &mut self,
         console: u32,
         surface_width: u32,
         surface_height: u32,
-    ) -> (Option<InputEvent>, Option<InputEvent>) {
-        let paired = self.frame_had_absolute || self.frame_absolute.is_some();
-        let abs_event = self
-            .frame_absolute
-            .take()
-            .map(|abs| InputEvent::PointerAbsolute {
+    ) -> Option<InputEvent> {
+        if let Some(abs) = self.frame_absolute.take() {
+            return Some(InputEvent::PointerAbsolute {
                 console: abs.console,
                 x: abs.x,
                 y: abs.y,
                 surface_width: abs.surface_width,
                 surface_height: abs.surface_height,
                 enter: false,
+                delta: self.frame_relative.take(),
             });
-        let rel_event = self
-            .frame_relative
-            .take()
-            .filter(|&(dx, dy)| dx != 0.0 || dy != 0.0)
-            .map(|(dx, dy)| {
-                if !paired {
-                    self.frame_emitted_relative = true;
-                }
-                InputEvent::PointerRelative {
-                    console,
-                    dx,
-                    dy,
-                    surface_width,
-                    surface_height,
-                    paired_with_absolute: paired,
-                }
+        }
+        if !self.frame_had_absolute
+            && let Some((dx, dy)) = self.frame_relative.take()
+            && (dx != 0.0 || dy != 0.0)
+        {
+            self.frame_emitted_relative = true;
+            return Some(InputEvent::PointerRelative {
+                console,
+                dx,
+                dy,
+                surface_width,
+                surface_height,
             });
-        (abs_event, rel_event)
+        }
+        None
     }
 
     fn finish_pointer_frame(
@@ -332,15 +328,14 @@ impl SeatInputState {
         console: u32,
         surface_width: u32,
         surface_height: u32,
-    ) -> (Option<InputEvent>, Option<InputEvent>, Option<InputEvent>) {
-        let (abs_event, rel_event) =
-            self.take_pending_motion(console, surface_width, surface_height);
+    ) -> (Option<InputEvent>, Option<InputEvent>) {
+        let motion = self.take_pending_motion(console, surface_width, surface_height);
         self.frame_had_absolute = false;
         self.frame_emitted_relative = false;
         self.frame_absolute = None;
         self.frame_relative = None;
         let axis = self.take_axis(console);
-        (abs_event, rel_event, axis)
+        (motion, axis)
     }
 
     fn axis_120(&mut self, axis: wl_pointer::Axis, value: i32) {
@@ -461,7 +456,6 @@ impl Dispatch<WlSeat, ()> for WaylandState {
             } else if !pointer && let Some(pointer) = state.pointer.take() {
                 if let Some(relative) = state.relative_pointer.take() {
                     relative.destroy();
-                    state.emit_input(InputEvent::RelativePointerAvailable(false));
                 }
                 pointer.release();
                 state.pointer_leave();
@@ -500,14 +494,11 @@ impl WaylandState {
     fn flush_pointer_motion(&mut self) {
         let console = self.pointer_console;
         let (surface_width, surface_height) = self.pointer_surface_dimensions(console);
-        let (abs_event, rel_event) =
+        if let Some(motion) =
             self.seat_state
-                .take_pending_motion(console, surface_width, surface_height);
-        if let Some(abs_event) = abs_event {
-            self.emit_input(abs_event);
-        }
-        if let Some(rel_event) = rel_event {
-            self.emit_input(rel_event);
+                .take_pending_motion(console, surface_width, surface_height)
+        {
+            self.emit_input(motion);
         }
     }
 
@@ -530,6 +521,7 @@ impl WaylandState {
                 surface_width,
                 surface_height,
                 enter: false,
+                delta: None,
             });
         }
     }
@@ -540,17 +532,12 @@ impl WaylandState {
         } else if dx != 0.0 || dy != 0.0 {
             let console = self.pointer_console;
             let (surface_width, surface_height) = self.pointer_surface_dimensions(console);
-            // Without wl_pointer.frame (wl_seat < 5), wl_pointer.motion and relative_motion
-            // cannot be grouped into one frame; mark paired_with_absolute=true so absolute-pointer
-            // guests never double-deliver both events, while relative-mode guests still use
-            // PointerRelative as their sole authoritative unclipped motion source.
             self.emit_input(InputEvent::PointerRelative {
                 console,
                 dx,
                 dy,
                 surface_width,
                 surface_height,
-                paired_with_absolute: true,
             });
         }
     }
@@ -558,14 +545,11 @@ impl WaylandState {
     fn flush_pointer_frame(&mut self) {
         let console = self.pointer_console;
         let (surface_width, surface_height) = self.pointer_surface_dimensions(console);
-        let (abs_event, rel_event, axis) =
+        let (motion, axis) =
             self.seat_state
                 .finish_pointer_frame(console, surface_width, surface_height);
-        if let Some(abs_event) = abs_event {
-            self.emit_input(abs_event);
-        }
-        if let Some(rel_event) = rel_event {
-            self.emit_input(rel_event);
+        if let Some(motion) = motion {
+            self.emit_input(motion);
         }
         if let Some(axis) = axis {
             self.emit_input(axis);
@@ -665,6 +649,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                     surface_width,
                     surface_height,
                     enter: true,
+                    delta: None,
                 });
             }
             wl_pointer::Event::Motion {
@@ -929,15 +914,15 @@ mod tests {
     }
 
     #[test]
-    fn pointer_frame_tags_paired_relative_motion_and_preserves_unclipped_deltas() {
+    fn a_pointer_frame_is_one_event_with_its_position_and_its_delta() {
         let mut seat = SeatInputState::default();
         // Standard compositor order: wl_pointer.motion followed by relative_motion in one frame.
         seat.record_absolute_motion(0, 120.0, 80.0, 1920, 1080);
         seat.record_relative_motion(10.0, -5.0);
-        let (abs, rel, axis) = seat.finish_pointer_frame(0, 1920, 1080);
+        let (motion, axis) = seat.finish_pointer_frame(0, 1920, 1080);
         assert!(axis.is_none());
         assert_eq!(
-            abs,
+            motion,
             Some(InputEvent::PointerAbsolute {
                 console: 0,
                 x: 120.0,
@@ -945,26 +930,16 @@ mod tests {
                 surface_width: 1920,
                 surface_height: 1080,
                 enter: false,
-            })
-        );
-        assert_eq!(
-            rel,
-            Some(InputEvent::PointerRelative {
-                console: 0,
-                dx: 10.0,
-                dy: -5.0,
-                surface_width: 1920,
-                surface_height: 1080,
-                paired_with_absolute: true,
+                delta: Some((10.0, -5.0)),
             })
         );
 
         // Reversed order: relative_motion before wl_pointer.motion in the same frame.
         seat.record_relative_motion(10.0, -5.0);
         seat.record_absolute_motion(0, 130.0, 75.0, 1920, 1080);
-        let (abs, rel, _) = seat.finish_pointer_frame(0, 1920, 1080);
+        let (motion, _) = seat.finish_pointer_frame(0, 1920, 1080);
         assert_eq!(
-            abs,
+            motion,
             Some(InputEvent::PointerAbsolute {
                 console: 0,
                 x: 130.0,
@@ -972,45 +947,33 @@ mod tests {
                 surface_width: 1920,
                 surface_height: 1080,
                 enter: false,
-            })
-        );
-        assert_eq!(
-            rel,
-            Some(InputEvent::PointerRelative {
-                console: 0,
-                dx: 10.0,
-                dy: -5.0,
-                surface_width: 1920,
-                surface_height: 1080,
-                paired_with_absolute: true,
+                delta: Some((10.0, -5.0)),
             })
         );
 
-        // Pointer lock: only relative_motion arrives in the frame -> unpaired.
+        // Pointer lock: only relative_motion arrives in the frame -> forwarded with surface size.
         seat.record_relative_motion(4.0, -2.5);
         seat.record_relative_motion(1.5, 0.5);
-        let (abs, rel, _) = seat.finish_pointer_frame(0, 960, 540);
-        assert!(abs.is_none());
+        let (motion, _) = seat.finish_pointer_frame(0, 960, 540);
         assert_eq!(
-            rel,
+            motion,
             Some(InputEvent::PointerRelative {
                 console: 0,
                 dx: 5.5,
                 dy: -2.0,
                 surface_width: 960,
                 surface_height: 540,
-                paired_with_absolute: false,
             })
         );
     }
 
     #[test]
-    fn pointer_button_flushes_motion_in_order_and_tags_trailing_relative_paired() {
+    fn pointer_button_flushes_motion_in_order_and_keeps_relative_suppressed_until_frame() {
         let mut seat = SeatInputState::default();
         seat.record_absolute_motion(0, 50.0, 60.0, 100, 100);
-        let (abs, rel) = seat.take_pending_motion(0, 100, 100);
+        let before_button = seat.take_pending_motion(0, 100, 100);
         assert_eq!(
-            abs,
+            before_button,
             Some(InputEvent::PointerAbsolute {
                 console: 0,
                 x: 50.0,
@@ -1018,55 +981,41 @@ mod tests {
                 surface_width: 100,
                 surface_height: 100,
                 enter: false,
+                delta: None,
             })
         );
-        assert!(rel.is_none());
-        // A trailing relative_motion in the same frame stays tagged paired_with_absolute=true.
+        // A trailing relative_motion in the same frame is still suppressed.
         seat.record_relative_motion(8.0, 4.0);
-        let (at_frame_abs, at_frame_rel, _) = seat.finish_pointer_frame(0, 100, 100);
-        assert!(at_frame_abs.is_none());
-        assert_eq!(
-            at_frame_rel,
-            Some(InputEvent::PointerRelative {
-                console: 0,
-                dx: 8.0,
-                dy: 4.0,
-                surface_width: 100,
-                surface_height: 100,
-                paired_with_absolute: true,
-            })
-        );
+        let (at_frame, _) = seat.finish_pointer_frame(0, 100, 100);
+        assert!(at_frame.is_none());
     }
 
     #[test]
     fn pointer_button_flushing_relative_suppresses_later_absolute_in_same_frame() {
         let mut seat = SeatInputState::default();
-        // relative_motion -> button (flushes unpaired relative) -> wl_pointer.motion -> frame
+        // relative_motion -> button (flushes relative) -> wl_pointer.motion -> frame
         seat.record_relative_motion(6.0, -3.0);
-        let (abs, rel) = seat.take_pending_motion(0, 1920, 1080);
-        assert!(abs.is_none());
+        let before_button = seat.take_pending_motion(0, 1920, 1080);
         assert_eq!(
-            rel,
+            before_button,
             Some(InputEvent::PointerRelative {
                 console: 0,
                 dx: 6.0,
                 dy: -3.0,
                 surface_width: 1920,
                 surface_height: 1080,
-                paired_with_absolute: false,
             })
         );
         // Trailing absolute motion in the same frame must not double-deliver movement.
         seat.record_absolute_motion(0, 106.0, 97.0, 1920, 1080);
-        let (at_frame_abs, at_frame_rel, _) = seat.finish_pointer_frame(0, 1920, 1080);
-        assert!(at_frame_abs.is_none());
-        assert!(at_frame_rel.is_none());
+        let (at_frame, _) = seat.finish_pointer_frame(0, 1920, 1080);
+        assert!(at_frame.is_none());
 
         // Next frame starts fresh and delivers absolute motion normally.
         seat.record_absolute_motion(0, 110.0, 95.0, 1920, 1080);
-        let (next_abs, next_rel, _) = seat.finish_pointer_frame(0, 1920, 1080);
+        let (next_frame, _) = seat.finish_pointer_frame(0, 1920, 1080);
         assert_eq!(
-            next_abs,
+            next_frame,
             Some(InputEvent::PointerAbsolute {
                 console: 0,
                 x: 110.0,
@@ -1074,9 +1023,9 @@ mod tests {
                 surface_width: 1920,
                 surface_height: 1080,
                 enter: false,
+                delta: None,
             })
         );
-        assert!(next_rel.is_none());
     }
 
     #[test]
@@ -1095,6 +1044,7 @@ mod tests {
                 surface_width: 800,
                 surface_height: 600,
                 enter: false,
+                delta: None,
             }
         );
 
@@ -1107,20 +1057,18 @@ mod tests {
                 dy: 7.0,
                 surface_width: 0,
                 surface_height: 0,
-                paired_with_absolute: true,
             }
         );
     }
 
     #[test]
-    fn wayland_state_pointer_frame_emits_paired_relative_for_unclipped_relative_guests() {
+    fn wayland_state_pointer_frame_emits_single_motion_event_for_dual_motion_frame() {
         let (sender, mut receiver) = mpsc::channel(8);
         let mut state = WaylandState::new(2, sender, None);
         state.pointer_console = 0;
-        // Clamped at surface boundary while unclipped relative_motion arrives in the same frame.
         state
             .seat_state
-            .record_absolute_motion(0, 1920.0, 540.0, 1920, 1080);
+            .record_absolute_motion(0, 400.0, 300.0, 1920, 1080);
         state.seat_state.record_relative_motion(12.0, -7.0);
         state.flush_pointer_frame();
 
@@ -1128,27 +1076,17 @@ mod tests {
             receiver.try_recv().unwrap(),
             InputEvent::PointerAbsolute {
                 console: 0,
-                x: 1920.0,
-                y: 540.0,
+                x: 400.0,
+                y: 300.0,
                 surface_width: 1920,
                 surface_height: 1080,
                 enter: false,
-            }
-        );
-        assert_eq!(
-            receiver.try_recv().unwrap(),
-            InputEvent::PointerRelative {
-                console: 0,
-                dx: 12.0,
-                dy: -7.0,
-                surface_width: 0,
-                surface_height: 0,
-                paired_with_absolute: true,
+                delta: Some((12.0, -7.0)),
             }
         );
         assert!(receiver.try_recv().is_err());
 
-        // Relative-only frame (pointer lock) emits unpaired PointerRelative.
+        // Relative-only frame (pointer lock) emits exactly one PointerRelative event.
         state.pointer_console = 1;
         state.seat_state.record_relative_motion(-5.0, 9.0);
         state.flush_pointer_frame();
@@ -1160,7 +1098,6 @@ mod tests {
                 dy: 9.0,
                 surface_width: 0,
                 surface_height: 0,
-                paired_with_absolute: false,
             }
         );
         assert!(receiver.try_recv().is_err());
@@ -1189,6 +1126,7 @@ mod tests {
                     surface_width: 100,
                     surface_height: 100,
                     enter: false,
+                    delta: None,
                 }
             } else {
                 InputEvent::Key {
@@ -1241,6 +1179,7 @@ mod tests {
                     surface_width: 500,
                     surface_height: 100,
                     enter: false,
+                    delta: None,
                 },
             );
             if index == 100 {

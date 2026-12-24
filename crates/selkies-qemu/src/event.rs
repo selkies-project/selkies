@@ -212,6 +212,9 @@ pub enum InputEvent {
         surface_width: u32,
         surface_height: u32,
         enter: bool,
+        /// The movement behind it, where the compositor reports that too. The position stops at
+        /// the output's edge and this does not, so a guest in relative mode follows it.
+        delta: Option<(f64, f64)>,
     },
     PointerRelative {
         console: u32,
@@ -219,9 +222,7 @@ pub enum InputEvent {
         dy: f64,
         surface_width: u32,
         surface_height: u32,
-        paired_with_absolute: bool,
     },
-    RelativePointerAvailable(bool),
     PointerButton {
         console: u32,
         linux_button: u32,
