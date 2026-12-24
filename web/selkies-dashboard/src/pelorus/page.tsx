@@ -42,6 +42,7 @@
  * @module
  */
 import * as React from "react";
+import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
 import { ArrowUp, ChevronRight, Loader2, Moon, Plus, Settings2, Square, Sun, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -126,19 +127,44 @@ function BarModelPicker({ base, config, value, onChange }: { base: string; confi
   return <ModelPicker className="order-first w-full md:order-none md:w-72" value={value} names={names} onChange={(model) => onChange(model || config.model)} />;
 }
 
+/** The picture shown full size, and what it shows. */
+interface Enlarged {
+  source: string;
+  label: string;
+}
+
 /** A picture of the screen, small in the account and full size on a press. */
-function Shot({ image, type, label, onOpen, wide }: { image: string; type: "jpeg" | "png"; label: string; onOpen: (source: string) => void; wide?: boolean }) {
+function Shot({ image, type, label, onOpen, wide }: { image: string; type: "jpeg" | "png"; label: string; onOpen: (shot: Enlarged) => void; wide?: boolean }) {
   const source = `data:image/${type};base64,${image}`;
   return (
     <button type="button" className={`block w-full cursor-zoom-in overflow-hidden rounded-md border border-border ${wide ? "" : "max-w-3xl"}`}
-      title={label} onClick={() => onOpen(source)}>
+      title={label} onClick={() => onOpen({ source, label })}>
       <img className="block w-full" alt={label} src={source} loading="lazy" />
     </button>
   );
 }
 
+/**
+ * A picture at full size over the page, a dialog all of which is the button
+ * that closes it: a press anywhere, Enter, Space, or Escape, which hand the
+ * focus back to the small one.
+ */
+function EnlargedShot({ shot, onClose }: { shot: Enlarged; onClose: () => void }) {
+  return (
+    <DialogPrimitive.Root open onOpenChange={(open) => { if (!open) onClose(); }}>
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Popup aria-label={shot.label} className="fixed inset-0 z-[3000] bg-black/85 outline-none">
+          <DialogPrimitive.Close aria-label={t("common.close")} className="flex size-full cursor-zoom-out items-center justify-center p-4 outline-none">
+            <img className="max-h-full max-w-full rounded-md" alt="" src={shot.source} />
+          </DialogPrimitive.Close>
+        </DialogPrimitive.Popup>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
+  );
+}
+
 /** One step: its reasoning, what the model said, and its tool calls with what each returned. */
-function StepView({ step, onOpen }: { step: Step; onOpen: (source: string) => void }) {
+function StepView({ step, onOpen }: { step: Step; onOpen: (shot: Enlarged) => void }) {
   return (
     <div className="flex flex-col gap-1.5 border-b border-border py-2 last:border-b-0">
       <div className="text-xs font-semibold tracking-wide text-primary uppercase">{t("pelorus.step", { number: step.number })}</div>
@@ -163,7 +189,7 @@ function StepView({ step, onOpen }: { step: Step; onOpen: (source: string) => vo
 }
 
 /** One task: the message, the screen before, the steps under their toggle, and the answer with the screen after. */
-function ExchangeView({ exchange, onOpen }: { exchange: Exchange; onOpen: (source: string) => void }) {
+function ExchangeView({ exchange, onOpen }: { exchange: Exchange; onOpen: (shot: Enlarged) => void }) {
   const [open, setOpen] = React.useState<boolean | null>(null);
   const shown = open ?? exchange.running;
   return (
@@ -230,7 +256,7 @@ function TabLabel({ base, id, number, active, closable, onSelect, onClose }: { b
  * names a model or an effort of its own, so a run under the lock leaves out the choices this
  * browser remembers from an unlocked session, which its bar no longer shows to clear.
  */
-function Pane({ base, id, list, config, model, effort, client, onOpen }: { base: string; id: number; list: ModelList; config: string; model: string; effort: string; client: ClientSettings; onOpen: (source: string) => void }) {
+function Pane({ base, id, list, config, model, effort, client, onOpen }: { base: string; id: number; list: ModelList; config: string; model: string; effort: string; client: ClientSettings; onOpen: (shot: Enlarged) => void }) {
   const conversation = conversationFor(base, String(id));
   const { exchanges, running } = React.useSyncExternalStore(conversation.subscribe, conversation.read);
   const [prompt, setPrompt] = React.useState("");
@@ -306,7 +332,7 @@ export function PelorusPage({ base }: { base: string }) {
   const [active, setActive] = React.useState(1);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [client, setClient] = React.useState<ClientSettings>(() => loadStored(CLIENT_KEY, CLIENT_DEFAULTS));
-  const [enlarged, setEnlarged] = React.useState<string | null>(null);
+  const [enlarged, setEnlarged] = React.useState<Enlarged | null>(null);
   const nextTab = React.useRef(2);
 
   const apply = React.useCallback((next: ModelList) => {
@@ -464,11 +490,7 @@ export function PelorusPage({ base }: { base: string }) {
         </DialogContent>
       </Dialog>
 
-      {enlarged && (
-        <div className="fixed inset-0 z-[3000] flex cursor-zoom-out items-center justify-center bg-black/85 p-4" role="dialog" aria-modal="true" onClick={() => setEnlarged(null)}>
-          <img className="max-h-full max-w-full rounded-md" alt="" src={enlarged} />
-        </div>
-      )}
+      {enlarged && <EnlargedShot shot={enlarged} onClose={() => setEnlarged(null)} />}
     </div>
   );
 }

@@ -10,6 +10,8 @@
 //
 // theme: the first press of the theme button changes the theme, whichever one
 // the browser stored.
+// picture: a picture opened full size says what it shows and closes by Escape,
+// and the focus is back on the small one.
 import type { Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -72,4 +74,23 @@ test('theme', () => pelorusPage('theme', { stored: { theme: 'system' } }, async 
     await page.getByRole('button', { name: 'Toggle theme' }).click();
     await sleep(300);
     res.check('the first press of the theme button shows it dark', await dark());
+}));
+
+test('picture', () => pelorusPage('picture', {}, async (page, res) => {
+    await page.getByRole('textbox').fill('look');
+    await page.keyboard.press('Enter');
+    const small = page.getByRole('button', { name: 'After' });
+    await small.focus();
+    await page.keyboard.press('Enter');
+    const large = page.getByRole('dialog', { name: 'After' });
+    await sleep(500);
+    res.check('Enter on a picture opens a dialog named by it', await large.count() === 1);
+    await page.keyboard.press('Escape');
+    await sleep(500);
+    res.check('Escape closes it', await page.getByRole('dialog').count() === 0);
+    res.check('the focus is on the picture again', await small.evaluate((button) => button === document.activeElement));
+    await small.click();
+    await page.mouse.click(640, 400);
+    await sleep(500);
+    res.check('and a press anywhere closes it as before', await page.getByRole('dialog').count() === 0);
 }));
