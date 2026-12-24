@@ -1609,9 +1609,9 @@ struct BandHash {
 }
 
 /// The threads of a `band_hash` block, as the kernel sizes its reduction, and the blocks a band
-/// is split into across its columns, so a frame's few bands fill the GPU: a P100 hashed 1080p in
-/// 0.08 ms this way and in 0.12 with a block a band, its 34 bands leaving 22 of the 56
-/// multiprocessors idle.
+/// is split into across its columns, so a frame's few bands fill the GPU: in bands of 32 rows a
+/// P100 hashed 1080p in 0.08 ms this way and in 0.12 with a block a band, 34 bands leaving 22 of
+/// the 56 multiprocessors idle.
 const HASH_THREADS: u32 = 256;
 const HASH_SEGMENTS: u32 = 4;
 
@@ -9366,24 +9366,27 @@ pub(crate) mod gpu_tests {
 
     /// On a real GPU: a host frame asked to be hashed is hashed where it was uploaded, beside its
     /// encode, its band hashes taken with the frame: one a band, the same for the same picture,
-    /// different only in the band a caret changed, and none for a frame that did not ask; and
+    /// different only in the bands a caret changed, and none for a frame that did not ask; and
     /// what that costs the encode. Ignored by default.
     #[test]
     #[ignore]
     fn gpu_an_uploaded_frame_is_hashed_beside_its_encode() {
-        let (w, h, rows) = (1920usize, 1080usize, 32u32);
+        let (w, h, rows) = (1920usize, 1080usize, crate::pipeline::DAMAGE_BAND_ROWS);
         let mut enc = host_session(&settings(w as i32, h as i32, 60.0)).expect("NVENC init");
         let mut picture = frame(w, h, 3);
         let encode = |enc: &mut NvencEncoder, picture: &[u8], n: u64, hash: bool| {
             if hash {
-                assert!(enc.hash_next_upload(rows), "the driver takes the band hash");
+                assert!(
+                    enc.hash_next_upload(rows as u32),
+                    "the driver takes the band hash"
+                );
             }
             let out = enc.encode_cpu_packed(picture, w * 4, false, n, 23, n == 0);
             assert!(out.is_ok_and(|o| !o.is_empty()), "frame {n} encodes");
             enc.take_upload_hashes()
         };
         let first = encode(&mut enc, &picture, 0, true).expect("hashes come with the frame");
-        assert_eq!(first.len(), h.div_ceil(rows as usize));
+        assert_eq!(first.len(), h.div_ceil(rows));
         assert_eq!(
             encode(&mut enc, &picture, 1, true),
             Some(first.clone()),
@@ -9397,7 +9400,8 @@ pub(crate) mod gpu_tests {
         }
         let caret = encode(&mut enc, &picture, 3, true).unwrap();
         let changed: Vec<usize> = (0..first.len()).filter(|&i| first[i] != caret[i]).collect();
-        assert_eq!(changed, vec![200 / rows as usize], "a 2x20 caret");
+        let reached: Vec<usize> = (200 / rows..=219 / rows).collect();
+        assert_eq!(changed, reached, "a 2x20 caret");
 
         let mut timed = |hash: bool, from: u64| {
             let t = std::time::Instant::now();
@@ -9415,13 +9419,13 @@ pub(crate) mod gpu_tests {
         );
     }
 
-    /// On a real GPU: the band hash reads a caret as the one band it is in and two pixels
-    /// swapped as a change, but neither the alpha byte nor the pitch's padding as one; and what
-    /// it costs a 1080p frame against the encode of it. Ignored by default.
+    /// On a real GPU: the band hash reads a caret as the bands it is in and two pixels swapped
+    /// as a change, but neither the alpha byte nor the pitch's padding as one; and what it costs
+    /// a 1080p frame against the encode of it. Ignored by default.
     #[test]
     #[ignore]
     fn gpu_band_hash_reads_the_bands_that_changed() {
-        let (w, h, rows) = (1920usize, 1080usize, 32usize);
+        let (w, h, rows) = (1920usize, 1080usize, crate::pipeline::DAMAGE_BAND_ROWS);
         let pitch = w * 4 + 64;
         let mut enc = host_session(&settings(w as i32, h as i32, 60.0)).expect("NVENC init");
         let (cu, ctx) = (enc.cuda.clone(), enc.cuda_context);
@@ -9466,7 +9470,8 @@ pub(crate) mod gpu_tests {
         }
         upload(&host);
         let caret = hash(&mut enc).unwrap();
-        assert_eq!(changed(&first, &caret), vec![200 / rows], "a 2x20 caret");
+        let reached: Vec<usize> = (200 / rows..=219 / rows).collect();
+        assert_eq!(changed(&first, &caret), reached, "a 2x20 caret");
 
         for y in 0..h {
             for x in 0..w {

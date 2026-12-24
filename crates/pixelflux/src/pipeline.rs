@@ -1872,15 +1872,16 @@ fn decide_constant_quality(
     d
 }
 
-/// Rows per band of the content hash a full-frame X11 session reads its damage from: one band is
-/// under `SMALL_AREA` of a screen from 720 rows up, so a caret or a clock reads as the small
-/// change it is.
-pub(crate) const DAMAGE_BAND_ROWS: usize = 32;
+/// Rows per band of the content hash a full-frame X11 session reads its damage from. A change
+/// counts as every band it reaches into, so the bands are thinner than a caret is tall: one of 18
+/// rows counts as four bands at most, within `SMALL_AREA` of a screen from 512 rows up, so a caret
+/// or a clock reads as the small change it is wherever it stands.
+pub(crate) const DAMAGE_BAND_ROWS: usize = 8;
 
 /// Which bands of `DAMAGE_BAND_ROWS` rows of a host frame (`stride` bytes per row, `height` rows)
 /// changed against the frame before, read from a content hash per band
 /// (`StripeState::content_dirty`, one state per band in `bands`, with its damage blocks). The
-/// bands hash in turn on the calling thread: a band takes tens of microseconds, less than waking
+/// bands hash in turn on the calling thread: a band takes microseconds, less than waking
 /// the rayon pool for it costs, which on a many-core host spent several times the hash in CPU
 /// and added milliseconds waiting on the slowest worker.
 fn hash_bands(
@@ -6570,24 +6571,50 @@ mod tests {
         );
     }
 
+    /// A caret reads as the small change it is at every height of a 720-row screen, whichever
+    /// bands it stands across.
+    #[test]
+    fn a_caret_is_a_small_change_wherever_it_stands() {
+        let (w, h, caret) = (4usize, 720usize, 18usize);
+        let frame = vec![7u8; w * 4 * h];
+        for top in 0..=h - caret {
+            let mut bands = Vec::new();
+            hash_damage(&mut bands, &frame, w * 4, h, 10, 20);
+            let mut blinked = frame.clone();
+            for row in top..top + caret {
+                blinked[row * w * 4] = 0;
+            }
+            let damage = hash_damage(&mut bands, &blinked, w * 4, h, 10, 20);
+            assert!(
+                damage.is_dirty() && !damage.is_motion(),
+                "{damage:?} with the caret from row {top}"
+            );
+        }
+    }
+
     /// The rows a band hash found changed map onto full-width rectangles, one per run of bands,
     /// the last clipped to the frame; before any hash the whole frame is dirty.
     #[test]
     fn band_rects_cover_the_runs_of_changed_bands() {
         let r = |y: i32, h: i32| Rectangle::new((0, y).into(), (64, h).into());
-        assert_eq!(band_rects(&[], 64, 100), vec![r(0, 100)]);
-        assert_eq!(band_rects(&[false, false, false, false], 64, 100), vec![]);
+        let band = DAMAGE_BAND_ROWS as i32;
+        let height = 3 * band + 4;
+        assert_eq!(band_rects(&[], 64, height), vec![r(0, height)]);
         assert_eq!(
-            band_rects(&[true, true, false, true], 64, 100),
-            vec![r(0, 64), r(96, 4)]
+            band_rects(&[false, false, false, false], 64, height),
+            vec![]
+        );
+        assert_eq!(
+            band_rects(&[true, true, false, true], 64, height),
+            vec![r(0, 2 * band), r(3 * band, 4)]
         );
         assert_eq!(band_damage(&[true, true, false, true]), Damage::Area(0.75));
         assert_eq!(band_damage(&[]), Damage::Area(1.0));
     }
 
     /// Band hashes taken elsewhere read as the share of the bands that changed: a caret's band of
-    /// a 1080p screen is a small change and three are motion; a first frame, or one of another
-    /// height, is all new.
+    /// a 1080p screen is a small change and a window's 96 rows are motion; a first frame, or one
+    /// of another height, is all new.
     #[test]
     fn hashed_damage_reports_the_bands_that_changed() {
         let n = 1080usize.div_ceil(DAMAGE_BAND_ROWS);
@@ -6601,7 +6628,7 @@ mod tests {
         assert_eq!(d, Damage::Area(1.0 / n as f32));
         assert!(!d.is_motion());
         let mut window = caret.clone();
-        for band in &mut window[10..13] {
+        for band in &mut window[320 / DAMAGE_BAND_ROWS..416 / DAMAGE_BAND_ROWS] {
             *band ^= 1;
         }
         assert!(hashed_damage(&mut last, window).is_motion());
