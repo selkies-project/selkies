@@ -1280,6 +1280,35 @@ async fn an_unauthenticated_answer_names_no_peer() {
     mux.close().await;
 }
 
+/// A NAT hands one peer's address to another while the first's session is still held: the
+/// second's checks reach the session they name.
+#[tokio::test]
+async fn a_check_from_another_session_s_address_reaches_the_one_it_names() {
+    let mux = Arc::new(UdpMux::new(free_udp_port()));
+    mux.open(&[LOOPBACK]).await.unwrap();
+    let mut first = Harness::new(mux_config(&mux, false)).await;
+    let mut second = Harness::new(mux_config(&mux, false)).await;
+    let addr = server_addr(&first);
+    let mut peer = FakePeer::new(&first.conn).await;
+    let (answer, ()) = tokio::join!(
+        peer.check(addr, false, true),
+        first.run_for(Duration::from_millis(300))
+    );
+    assert_eq!(stun::class(&answer.expect("answered")), Class::Success);
+    let params = second.conn.local_parameters();
+    peer.server_ufrag = params.username_fragment;
+    peer.server_pwd = params.password;
+    let (answer, (), ()) = tokio::join!(
+        peer.check(addr, false, true),
+        first.run_for(Duration::from_millis(300)),
+        second.run_for(Duration::from_millis(300))
+    );
+    assert_eq!(stun::class(&answer.expect("answered")), Class::Success);
+    first.conn.close();
+    second.conn.close();
+    mux.close().await;
+}
+
 #[tokio::test]
 async fn srflx_through_the_mux() {
     let responder = Arc::new(UdpSocket::bind((LOOPBACK, 0)).await.unwrap());

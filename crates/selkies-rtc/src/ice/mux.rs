@@ -13,11 +13,12 @@
 //! its local username fragment; the connection sees a datagram path and never learns that the
 //! socket is shared.
 //!
-//! Demultiplexing follows the ICE handshake itself. A datagram from a remote address already
-//! known belongs to the connection it was learned for. One from an unknown address is only ever
-//! STUN: a request names its connection in the USERNAME (`local:remote` fragments); a response
-//! answers a transaction that an attachment registered when it sent the request, a connectivity
-//! check or a server-reflexive query. A peer's address is learned from its request or its answer
+//! Demultiplexing follows the ICE handshake itself. STUN names its connection whatever address it
+//! comes from, since a NAT can hand an address one connection still holds to another's peer: a
+//! request in the USERNAME (`local:remote` fragments); a response by the transaction it answers,
+//! which an attachment registered when it sent the request, a connectivity check or a
+//! server-reflexive query. Everything else, and STUN that names none, belongs to the connection
+//! its remote address was learned for. A peer's address is learned from its request or its answer
 //! to a check once the connection has authenticated it (`Attachment::learn_peer`), never from a
 //! STUN server's answer, so a STUN server shared by every session maps to none of them. Anything
 //! else is dropped.
@@ -136,25 +137,18 @@ impl Table {
 
     /// The attached route a datagram from `addr` belongs to, or None.
     ///
-    /// A learned peer's datagrams are routed without a look inside; only STUN from an unknown
-    /// address is parsed, to find the connection it names.
+    /// STUN goes to the connection it names, and all else to the one its source was learned for.
     fn route(&self, data: &[u8], addr: SocketAddr) -> Option<Route> {
-        if let Some(route) = self.by_addr.get(&addr) {
-            return Some(route.clone());
-        }
-        if !stun::is_stun(data) {
-            return None;
-        }
-        let message = stun::parse(data).ok()?;
         // Learned only once the connection authenticates it (`learn_peer`).
-        match stun::class(&message) {
-            Class::Success | Class::Error => self.by_tid.get(&message.transaction_id.0).cloned(),
-            Class::Request => self
-                .by_ufrag
-                .get(&stun::username_fragment(&message)?)
-                .cloned(),
-            Class::Indication => None,
-        }
+        let named = stun::is_stun(data)
+            .then(|| stun::parse(data).ok())
+            .flatten()
+            .and_then(|message| match stun::class(&message) {
+                Class::Success | Class::Error => self.by_tid.get(&message.transaction_id.0),
+                Class::Request => self.by_ufrag.get(&stun::username_fragment(&message)?),
+                Class::Indication => None,
+            });
+        named.or_else(|| self.by_addr.get(&addr)).cloned()
     }
 }
 
