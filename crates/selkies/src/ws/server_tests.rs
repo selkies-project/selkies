@@ -341,6 +341,74 @@ async fn frames_fan_out_as_pixelflux_framed_them_and_acks_measure_the_owner() {
     }
 }
 
+/// A clock's ping goes to a page that answers them itself as text, past a proxy that would
+/// answer a protocol ping, and its answer is the clock's round trip but no word of the page's.
+#[tokio::test]
+async fn a_page_that_says_so_answers_the_clocks_pings_itself() {
+    let rig = Rig::new();
+    let mut owner = rig.written("a").await;
+    let pings = |page: &RigPage| {
+        let sent = page.page.sent.lock();
+        let protocol = sent.iter().filter(|f| matches!(f, Frame::Ping(_))).count();
+        (protocol, sent.len())
+    };
+    owner.clear().await;
+    owner.client().ping_behind();
+    settle().await;
+    assert_eq!(pings(&owner).0, 1, "a page that said nothing");
+    owner.say("_ping,1").await;
+    settle().await;
+    owner.clear().await;
+    let counter = owner.client().ping_behind();
+    owner.client().fire_ahead(Frame::Ping(Bytes::new()));
+    settle().await;
+    assert!(owner.has(&format!("_ping,{counter}")).await);
+    assert_eq!(pings(&owner).0, 1, "the heartbeat stays the socket's");
+    assert!(owner.client().uplink.lock().ping_outstanding(counter));
+    owner.say(&format!("_pong,{counter}")).await;
+    assert!(!owner.client().uplink.lock().ping_outstanding(counter));
+}
+
+/// The opening ping's answer is a proxy's until the page says it answers pings itself: that
+/// reading goes, and the page's own takes its place.
+#[tokio::test]
+async fn a_page_that_answers_pings_replaces_the_openings_round_trip() {
+    let rig = Rig::new();
+    let mut owner = rig.written("a").await;
+    let client = owner.client().clone();
+    client.ping_opening(|_| {});
+    let proxied = client.uplink.lock().next_ping - 1;
+    client.note_pong(&proxied.to_be_bytes());
+    assert!(client.opening_rtt_ms().is_some());
+    let late = client.ping_behind();
+    client.uplink.lock().observe_floor(250, 1.0);
+    owner.say("_ping,1").await;
+    assert_eq!(client.opening_rtt_ms(), None);
+    client.note_pong(&proxied.to_be_bytes());
+    client.note_pong(&late.to_be_bytes());
+    assert_eq!(client.uplink.lock().rtt_us, None, "nor in the ping clock");
+    assert_eq!(
+        client.uplink.lock().observe_floor(42_000, 2.0),
+        42_000,
+        "nor in its floor"
+    );
+    assert_eq!(
+        client.opening_rtt_ms(),
+        None,
+        "a late answer of the proxy's"
+    );
+    let own = client.uplink.lock().next_ping - 1;
+    assert!(own > proxied);
+    owner.say("_ping,1").await;
+    assert_eq!(
+        client.uplink.lock().next_ping - 1,
+        own,
+        "said again, it pings no more"
+    );
+    owner.say(&format!("_pong,{own}")).await;
+    assert!(client.opening_rtt_ms().is_some());
+}
+
 /// An encoder that restarts numbers its frames from the start again, and the page's acks of the
 /// frames before it are still on their way: none of them answers the new frame of its id.
 #[tokio::test]

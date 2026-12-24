@@ -43,7 +43,8 @@
  * deepened by (AUDIO_PATH_HOLD_MS).
  * From the client: `0x02` microphone Opus, `0x06` webcam frames
  * (startWebcamCapture), and `0x05` gzipped large text once the server echoed
- * `_gz,1`. Text messages are control. The client sends `SETTINGS,{json}`,
+ * `_gz,1`. Text messages are control. `_ping,<n>` is answered `_pong,<n>` at
+ * once, which the client advertises as `_ping,1`. The client sends `SETTINGS,{json}`,
  * `r,WxH,displayId`, `START_VIDEO`, `STOP_VIDEO`, `START_AUDIO`, `STOP_AUDIO`,
  * `REQUEST_KEYFRAME`, `LOST_FRAME <id>` (a frame the decoder dropped, which
  * the encoder then predicts past), `DECODE_PACE <fps>` (the rate the decoder
@@ -7600,6 +7601,8 @@ self.onmessage = (e) => {
           d = whole.buffer;
         }
       }
+      // Answered here, at once: the server reads this path by it.
+      else if (d.startsWith('_ping,')) { try { send('_pong,' + d.slice(6)); } catch (err) {} return; }
       const at = statsOn ? performance.timeOrigin + performance.now() : 0;
       if (audioPort && audioOn && primary && d instanceof ArrayBuffer &&
           d.byteLength >= 2 && new Uint8Array(d, 0, 1)[0] === 0x01) {
@@ -8514,7 +8517,12 @@ class WorkerWebSocket {
     direct.binaryType = 'arraybuffer';
     let received = 0;
     const countReceived = (event: MessageEvent): void => {
-      if (event.data instanceof ArrayBuffer) received += event.data.byteLength;
+      const data: unknown = event.data;
+      if (data instanceof ArrayBuffer) received += data.byteLength;
+      else if (typeof data === 'string' && data.startsWith('_ping,')) {
+        event.stopImmediatePropagation();
+        try { direct.send('_pong,' + data.slice(6)); } catch (e) { /* a closing socket */ }
+      }
     };
     direct.addEventListener('message', countReceived);
     directReceived = () => received;
@@ -8703,6 +8711,9 @@ class WorkerWebSocket {
     if (typeof DecompressionStream !== 'undefined') {
       try { websocket!.send('_gz,1'); } catch (e) { /* handshake is best-effort */ }
     }
+    // The server's `_ping,<n>` is answered where the socket is read, past proxies that answer
+    // a protocol ping themselves.
+    try { websocket!.send('_ping,1'); } catch (e) { /* handshake is best-effort */ }
     // Padding frames (0x07) are dropped unread, so the server may probe this path with them.
     try { websocket!.send('_pad,1'); } catch (e) { /* handshake is best-effort */ }
     // Pieces (0x09) of a large message are joined back before anything reads them.
