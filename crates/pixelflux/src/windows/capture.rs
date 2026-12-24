@@ -7,12 +7,13 @@
 //! [`ScreenCapture`] on Windows, the handle a consumer starts, steers, and stops a capture of one
 //! monitor with, and the shutdown that acts on every capture of the process.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::cursor;
 use super::monitors::{self, OutputDesc};
 use super::run::{self, Controls, Sinks};
 use crate::encoders::Codec;
@@ -61,14 +62,25 @@ struct State {
 }
 
 /// The capture handle a consumer holds: one monitor at a time, on threads of its own.
-#[derive(Default)]
 pub struct ScreenCapture {
+    /// The number its cursor sink is registered under.
+    id: u64,
     inner: Mutex<State>,
+}
+
+impl Default for ScreenCapture {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ScreenCapture {
     pub fn new() -> Self {
-        Self::default()
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            inner: Mutex::default(),
+        }
     }
 
     /// Have `with` tell the running capture something; nothing without one.
@@ -216,6 +228,7 @@ impl ScreenCapture {
     /// Retune the live per-frame knobs (`LiveTunables::from_settings`) of a running capture.
     pub fn update_tunables(&self, settings: &CaptureSettings) -> Result<(), Error> {
         self.tell(|c| {
+            cursor::set_size_cap(settings.cursor_size_cap);
             *c.tunables.lock().unwrap() = Some(LiveTunables::from_settings(settings));
         })
     }
@@ -224,6 +237,17 @@ impl ScreenCapture {
     /// sink's consumer to draw.
     pub fn set_cursor_rendering(&self, enabled: bool) -> Result<(), Error> {
         self.tell(|c| *c.cursor_rendering.lock().unwrap() = Some(enabled))
+    }
+
+    /// Register this capture's consumer of cursor images, or withdraw it with `None`. The pointer
+    /// is the desktop's, so the latest registration of the process is served, and as it leaves
+    /// the one before it again.
+    pub fn set_cursor_sink(
+        &self,
+        sink: Option<Arc<dyn crate::sink::CursorSink>>,
+    ) -> Result<(), Error> {
+        cursor::set_sink(self.id, sink);
+        Ok(())
     }
 
     /// # Errors
@@ -286,6 +310,7 @@ impl ScreenCapture {
         self.stop_capture()?;
         crate::log::set_debug(settings.debug_logging);
         SHUTDOWN.store(false, Ordering::Relaxed);
+        cursor::set_size_cap(settings.cursor_size_cap);
         println!(
             "[Windows] Configuring Output: {}x{} @ {:.2} FPS (Monitor: {}, Encode Node: {})",
             settings.width,
@@ -339,6 +364,7 @@ impl ScreenCapture {
         let handle = {
             let (controls, err) = (controls.clone(), err.clone());
             thread::spawn(move || {
+                let watched = cursor::Watched::new();
                 let ended = run::run(settings, controls.clone(), &started_tx, sinks);
                 controls.stop.store(true, Ordering::Release);
                 if let Err(e) = ended {
@@ -347,6 +373,7 @@ impl ScreenCapture {
                     let _ = started_tx.send(Err(e));
                 }
                 LIVE.lock().unwrap().retain(|c| !Arc::ptr_eq(c, &controls));
+                drop(watched);
             })
         };
         let failure = match started_rx.recv_timeout(START_TIMEOUT) {
@@ -394,6 +421,7 @@ impl ScreenCapture {
 impl Drop for ScreenCapture {
     fn drop(&mut self) {
         let _ = self.tell(|c| c.stop.store(true, Ordering::Relaxed));
+        cursor::set_sink(self.id, None);
     }
 }
 
@@ -403,6 +431,7 @@ impl Drop for ScreenCapture {
 /// session to clean up.
 pub fn shutdown() {
     SHUTDOWN.store(true, Ordering::Relaxed);
+    cursor::shutdown();
     for c in LIVE.lock().unwrap().iter() {
         c.stop.store(true, Ordering::Relaxed);
     }

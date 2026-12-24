@@ -15,6 +15,7 @@
 //! | `wgc`, `dda`, `gdi` | The ways in, each a `capturer::Capturer` |
 //! | `stage`, `draw` | A texture on its way to the encoder: scaled, mapped to 8 bits, read back |
 //! | `adapters`, `monitors` | What the machine has |
+//! | `cursor` | The pointer's image as it changes |
 //! | `wait` | Waits finer than the system's tick |
 
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -24,6 +25,7 @@ use windows::Win32::UI::HiDpi::{
 
 pub(crate) mod adapters;
 mod capture;
+mod cursor;
 mod dda;
 mod draw;
 mod gdi;

@@ -15,7 +15,7 @@
 //! What a capture decides without asking its system sits beside the contract, so that every
 //! system tests it: when a frame is due and when a lost source is opened again (`cadence`), which
 //! adapter captures and which encodes (`adapters`), the size a monitor is streamed at (`fit`),
-//! and how an HDR picture is shown at 8 bits (`tone`).
+//! how an HDR picture is shown at 8 bits (`tone`), and the pointer's own picture (`pointer`).
 
 use std::time::Duration;
 
@@ -24,6 +24,7 @@ use crate::geometry::{Physical, Rectangle};
 pub mod adapters;
 pub mod cadence;
 pub mod fit;
+pub mod pointer;
 pub mod tone;
 
 /// The pixels of one picture, where its capture has them.
