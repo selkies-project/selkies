@@ -9286,6 +9286,17 @@ impl Compositor {
     }
 }
 
+/// Refuse a clipboard offer of a type with a NUL byte: a Wayland string holds none, and the event
+/// that offers the type panics on one.
+fn check_clipboard_types(entries: &[(String, Vec<u8>)]) -> Result<(), Error> {
+    match entries.iter().find(|(mime, _)| mime.contains('\0')) {
+        Some((mime, _)) => Err(Error::Settings(format!(
+            "clipboard type {mime:?} holds a NUL byte"
+        ))),
+        None => Ok(()),
+    }
+}
+
 impl Compositor {
     /// Construct the backend and spawn the long-lived compositor thread, handing it the
     /// strongest scheduling edge (nice -15) because it drives the calloop, input dispatch, the render
@@ -9616,6 +9627,7 @@ impl Compositor {
     /// the text the source itself wrote, instead of both taking whichever flavor was
     /// picked for them.
     pub fn set_clipboard(&self, entries: Vec<(String, Vec<u8>)>) -> Result<(), Error> {
+        check_clipboard_types(&entries)?;
         self.send(ThreadCommand::SetClipboard { entries })
             .map_err(|e| Error::Compositor(format!("Failed to set clipboard: {e}")))?;
         Ok(())
@@ -11170,6 +11182,7 @@ impl ScreenCapture {
         display: &str,
         entries: Vec<(String, Vec<u8>)>,
     ) -> Result<(), Error> {
+        check_clipboard_types(&entries)?;
         (crate::wayland::dcclient::write(&app_socket_path(display)?, entries))
             .map_err(Error::Capture)
     }
