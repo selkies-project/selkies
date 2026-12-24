@@ -2527,6 +2527,38 @@ async fn typing_does_not_paste_through_a_clipboard_that_cannot_hold_primary() {
     );
 }
 
+/// The guard asks where the clipboard goes as it types, not the answer the cooldown holds: at
+/// startup the probe runs before the host connects and is held for the cooldown, while the
+/// clipboard already goes through Mutter's session once the host is up.
+#[tokio::test(flavor = "multi_thread")]
+async fn typing_does_not_paste_through_mutters_session_the_last_probe_missed() {
+    let comp = FakeCompositor::new();
+    *comp.session_app.lock() = Some(Err("no host compositor is connected".into()));
+    comp.with_app(&[("text/plain", b"copied")]);
+    let h = Clipboard::new(
+        controller(),
+        FakeSession::host_wayland(true, "wayland-0"),
+        Some(comp.clone()),
+        policy("true", true),
+    );
+    assert_eq!(h.host_xwayland_bridge().await, None);
+    *comp.session_app.lock() = Some(Ok(true));
+    let keys = FakeKeys::new(&[], None);
+    assert_eq!(
+        h.inject_text_via_clipboard("\u{e9}", &keys).await,
+        Pasted::Failed
+    );
+    assert!(
+        !keys.keys.lock().iter().any(|(k, _)| *k == INSERT),
+        "no chord: {:?}",
+        keys.keys.lock()
+    );
+    assert!(
+        comp.app_writes.lock().is_empty(),
+        "the clipboard is left as it was"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rich_clipboard_is_restored_as_its_flavors() {
     let (h, comp) = typing_handler(None, true);
