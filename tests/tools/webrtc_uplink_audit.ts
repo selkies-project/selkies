@@ -1,0 +1,160 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/**
+ * The microphone and the camera over a WebRTC reconnect in place.
+ *
+ * `WebRTCClient` (lib/webrtc.ts) runs over a stand-in peer connection whose
+ * offers reserve both uplinks, so it is pinned that the devices that were on
+ * go out over the next connection without being asked for again, the camera in
+ * the codec picked for it; that a track that ended meanwhile, and a device
+ * turned off before the next offer, do not; and that one turned on in between
+ * goes out with that offer.
+ *
+ * Prints one PASS/FAIL line per check and exits non-zero if any failed.
+ * @module
+ */
+import type { WebRTCSignaling } from '../../web/selkies-web-core/lib/signaling.ts';
+import { standIn } from './stand_in.ts';
+
+let failed = 0;
+
+/** Prints one check's line and counts a failure. */
+function check(label: string, ok: boolean, detail: unknown = ''): void {
+  if (!ok) failed++;
+  console.log(`${ok ? 'PASS' : 'FAIL'}  [webrtc-uplink] ${label}  ${JSON.stringify(detail)}`);
+}
+
+/** A device's track. */
+class FakeTrack {
+  readonly kind: string;
+  readyState = 'live';
+  constructor(kind: string) { this.kind = kind; }
+  stop(): void { this.readyState = 'ended'; }
+  addEventListener(): void {}
+}
+
+interface Encoding { active: boolean; codec?: { mimeType: string } }
+
+/** An uplink's sender: the track it sends and its one encoding. A closed connection's takes no track. */
+class FakeSender {
+  track: FakeTrack | null = null;
+  encodings: Encoding[] = [{ active: true }];
+  closed = false;
+  getParameters(): object {
+    return { encodings: this.encodings, codecs: ['video/H264', 'video/VP9'].map((mimeType) => ({ mimeType, clockRate: 90000 })) };
+  }
+  setParameters(params: { encodings: Encoding[] }): Promise<void> { this.encodings = params.encodings; return Promise.resolve(); }
+  replaceTrack(track: FakeTrack | null): Promise<void> {
+    if (this.closed) return Promise.reject(new DOMException('closed', 'InvalidStateError'));
+    this.track = track;
+    return Promise.resolve();
+  }
+}
+
+/** The peer connections made, each with an uplink for the microphone and one for the camera. */
+const peers: FakePeer[] = [];
+class FakePeer {
+  signalingState = 'stable';
+  connectionState = 'new';
+  localDescription = { type: 'answer', sdp: '' };
+  mic = new FakeSender();
+  cam = new FakeSender();
+  constructor() { peers.push(this); }
+  getTransceivers(): object[] {
+    return [{ mid: 'mic', direction: 'recvonly', sender: this.mic }, { mid: 'cam', direction: 'recvonly', sender: this.cam }];
+  }
+  getReceivers(): object[] { return []; }
+  setRemoteDescription(): Promise<void> { return Promise.resolve(); }
+  createAnswer(): Promise<object> { return Promise.resolve({ type: 'answer', sdp: '' }); }
+  setLocalDescription(): Promise<void> { return Promise.resolve(); }
+  close(): void { this.mic.closed = this.cam.closed = true; }
+}
+
+let prompts = 0;
+const store = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+const page = globalThis;
+Object.assign(page, { window: page, addEventListener: () => {}, localStorage: store, sessionStorage: store, RTCPeerConnection: FakePeer });
+Object.defineProperty(page, 'navigator', { configurable: true, value: { userAgent: '', mediaDevices: {
+  getUserMedia: (want: { audio: unknown }) => {
+    prompts++;
+    const tracks = [new FakeTrack(want.audio ? 'audio' : 'video')];
+    return Promise.resolve({ getTracks: () => tracks, getAudioTracks: () => tracks, getVideoTracks: () => tracks });
+  },
+} } });
+console.warn = () => {};
+const said = console.log;
+const { WebRTCClient } = await import('../../web/selkies-web-core/lib/webrtc.ts');
+
+const OFFER = 'v=0\r\nm=audio 9 X 1\r\na=mid:mic\r\na=recvonly\r\nm=video 9 X 1\r\na=mid:cam\r\na=recvonly\r\n';
+type Client = InstanceType<typeof WebRTCClient>;
+
+/** A connected client whose first offer is answered. */
+async function connected(): Promise<Client> {
+  const client = new WebRTCClient(standIn<WebRTCSignaling>({ connect: () => {}, leave: () => {}, sendSDP: () => {} }), standIn<HTMLVideoElement>({}), 1);
+  client.connect();
+  await offer(client);
+  return client;
+}
+
+/** The server's offer on the client's current connection, answered; what the answer logs is left out. */
+async function offer(client: Client): Promise<FakePeer> {
+  console.log = () => {};
+  client._onSDP(standIn<RTCSessionDescription>({ type: 'offer', sdp: OFFER }));
+  await new Promise((resolve) => { setTimeout(resolve, 5); });
+  console.log = said;
+  const peer = peers.at(-1);
+  if (!peer) throw new Error('no peer connection');
+  return peer;
+}
+
+/** What a connection's uplinks send. */
+const sends = (peer: FakePeer): unknown => ({ mic: peer.mic.track?.readyState ?? null, cam: peer.cam.track?.readyState ?? null, codec: peer.cam.encodings[0]?.codec?.mimeType ?? null, prompts });
+
+{
+  const client = await connected();
+  await client.setMicrophone(true);
+  await client.setWebcam(true, null, { codec: 'h264' });
+  await client.setWebcamCodec('vp9');
+  prompts = 0;
+  client.reset();
+  const peer = await offer(client);
+  check('the microphone and the camera go out over the next connection, the camera in its codec',
+    JSON.stringify(sends(peer)) === JSON.stringify({ mic: 'live', cam: 'live', codec: 'video/VP9', prompts: 0 }), sends(peer));
+  await client.setMicrophone(false);
+  await client.setWebcam(false);
+  client.reset();
+  const later = await offer(client);
+  check('turned off, neither does', later.mic.track === null && later.cam.track === null, sends(later));
+}
+{
+  const client = await connected();
+  await client.setMicrophone(true);
+  await client.setWebcam(true);
+  client._micStream?.getTracks()[0]?.stop();
+  client.webcamTrack?.stop();
+  client.reset();
+  const peer = await offer(client);
+  check('a track that ended meanwhile is left out', peer.mic.track === null && peer.cam.track === null, sends(peer));
+}
+{
+  const client = await connected();
+  client.reset();
+  const on = await Promise.all([client.setMicrophone(true), client.setWebcam(true)]).catch(String);
+  const peer = await offer(client);
+  check('a device turned on before the next offer goes out with it',
+    String(on) === 'true,true' && peer.mic.track?.readyState === 'live' && peer.cam.track?.readyState === 'live', { on, sends: sends(peer) });
+}
+{
+  const client = await connected();
+  const [mic] = peers.slice(-1).map((peer) => peer.mic);
+  if (mic) mic.closed = true;
+  const refused = await client.setMicrophone(true).then(() => false, () => true);
+  check('a microphone its sender refuses is let go', refused && !client._micStream, { refused, held: Boolean(client._micStream) });
+}
+
+console.log(`[webrtc-uplink] ${failed ? 'FAILED' : 'OK'}`);
+process.exit(failed ? 1 : 0);

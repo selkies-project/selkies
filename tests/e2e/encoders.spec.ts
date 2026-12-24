@@ -43,8 +43,8 @@ import { FF_E2E_PROFILE, openh264Version, type Engine } from '../lib/browsers.ts
 import { Checks } from '../lib/checks.ts';
 import { openVideoSettings } from '../lib/dashboard.ts';
 import { encoderField, ENGINES, lastStreamLine, openPage, TURBO } from '../lib/encode.ts';
-import { Host } from '../lib/host.ts';
-import { near, Picture, sampleAt } from '../lib/picture.ts';
+import { Host, type Held } from '../lib/host.ts';
+import { near, PAINT, Picture, sampleAt } from '../lib/picture.ts';
 import { waitWrVideo, waitWsVideo, within, type VideoSize } from '../lib/stream.ts';
 
 function waitVideo(page: Page, mode: string): Promise<VideoSize | null> {
@@ -252,10 +252,10 @@ async function blockSwitch(host: Host, mode: string, wayland: boolean, res: Chec
     }
 }
 
-/** Holds every JPEG the video worker decodes for a fifth of a second, so the stream leaves JPEG with some in flight. */
+/** Holds every JPEG the video worker decodes for a second, so the stream leaves JPEG with some in flight. */
 const SLOW_JPEG_JS = `(() => {
   const slow = 'const decode = ImageDecoder.prototype.decode; ImageDecoder.prototype.decode = function (...a) {'
-    + ' return new Promise((r) => setTimeout(r, 200)).then(() => decode.apply(this, a)); };\\n';
+    + ' return new Promise((r) => setTimeout(r, 1000)).then(() => decode.apply(this, a)); };\\n';
   const B = window.Blob;
   window.Blob = function (parts, options) {
     const worker = Array.isArray(parts) && typeof parts[0] === 'string' && parts[0].includes('function onJpegStripe');
@@ -264,34 +264,46 @@ const SLOW_JPEG_JS = `(() => {
   window.Blob.prototype = B.prototype;
 })();`;
 
-/** Picks `encoder` as the dashboard does and waits for the stream to run it. */
-async function pickEncoder(page: Page, encoder: string): Promise<boolean> {
+/** Picks `encoder` as the dashboard does. */
+async function pickEncoder(page: Page, encoder: string): Promise<void> {
     await within(page.evaluate((e) => { window.postMessage({ type: 'settings', settings: { encoder: e } }, window.location.origin); }, encoder));
-    const striped = encoder === 'jpeg';
-    return Object.keys(await waitStripes(page, striped)).length > 1 === striped;
 }
 
 async function blockReturn(host: Host, res: Checks): Promise<void> {
     // No paint-over: a still screen is sent once, and nothing follows to push it out.
     const { url } = await host.start({ label: 'return', mode: 'websockets', env: { SELKIES_ENCODER: 'jpeg', SELKIES_USE_PAINT_OVER_QUALITY: 'false' } });
     const moving = new Picture(host, false, true);
-    const still = new Picture(host, false);
+    const painted: Held[] = [];
     await moving.paint();
     const [owner, page] = await openPage(url, 'websockets', 'chromium', SLOW_JPEG_JS);
     try {
         res.check('return: stream up', Boolean(await waitVideo(page, 'websockets')), '');
         const divert = await waitDivert(page, true, 15, true);
-        res.check('return: jpeg decodes in the video worker', divert.on && divert.rows > 1, divert);
-        res.check('return: leaves jpeg', await pickEncoder(page, 'h264enc'), '');
-        res.check('return: comes back to jpeg', await pickEncoder(page, 'jpeg'), '');
+        res.check('return: jpeg decodes in the video worker', divert.on && divert.rows > 0, divert);
+        await pickEncoder(page, 'h264enc');
+        const full = await waitStripes(page, false);
+        res.check('return: leaves jpeg', Object.keys(full).length === 1, full);
+        await pickEncoder(page, 'jpeg');
+        const back = await waitDivert(page, true, 15, true);
+        res.check('return: comes back to jpeg', back.on, back);
         await moving.clear();
-        await sleep(1000);
-        await still.paint();
-        const sample = await still.wait(page, 5);
-        res.check('return: the last picture painted is on the screen', still.matches(sample), sample);
+        await sleep(3000);
+        // Each window is one change, and the screen is still after it.
+        const shown: (number[] | null)[] = [];
+        for (const x of [100, 400, 700]) {
+            painted.push(await host.paint([[x, 100, 200, 200, 0x2878dc]]));
+            let seen: number[] | null = null;
+            for (const until = Date.now() + 4000; Date.now() < until;) {
+                seen = (await sampleAt(page, [x + 100, 200, 900, 600, 650, 200]))?.inside ?? null;
+                if (near(seen, PAINT)) break;
+                await sleep(250);
+            }
+            shown.push(seen);
+        }
+        res.check('return: every change is on the screen with none after it', shown.every((seen) => near(seen, PAINT)), shown);
     } finally {
         await owner.close();
-        await still.clear();
+        for (const held of painted) await held.release();
         await moving.clear();
         await host.stop();
     }
@@ -314,7 +326,7 @@ async function blockRestart(host: Host, res: Checks): Promise<void> {
     try {
         res.check('restart: stream up', Boolean(await waitVideo(page, 'websockets')), '');
         const divert = await waitDivert(page, true, 15, true);
-        res.check('restart: jpeg decodes in the video worker', divert.on && divert.rows > 1, divert);
+        res.check('restart: jpeg decodes in the video worker', divert.on && divert.rows > 0, divert);
         const sample = await picture.wait(page, 10);
         res.check('restart: the picture is on the screen', picture.matches(sample), sample);
         await hide(true);

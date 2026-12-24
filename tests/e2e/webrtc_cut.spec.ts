@@ -17,7 +17,8 @@
 // resumes the same way. A relay refusing the page past the server's hold ends
 // the session, and the page starts a new one. A server that stalls until the
 // peer connection reads `disconnected` and then runs on takes keys again once
-// the connection is back, whether it healed in place or was replaced.
+// the connection is back, whether it healed in place or was replaced. The
+// microphone and the webcam that were on go out over a session started in place.
 import { spawn } from 'node:child_process';
 
 import type { Browser, BrowserContext, Page } from '@playwright/test';
@@ -29,6 +30,7 @@ import { CutRelay, cutState, HEIGHT, HOOKS, keycodes, longestStall, pageNow, pos
 import { pulseSine, pulseUnload } from '../lib/desktop.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host, suitesBin, type InputWatch } from '../lib/host.ts';
+import { launchMic } from '../lib/microphone.ts';
 import { PC_TAP_JS } from '../lib/page.ts';
 import { closeBrowser, waitWrVideo, within } from '../lib/stream.ts';
 
@@ -264,6 +266,73 @@ async function session(engine: Engine): Promise<void> {
     }
     res.finish();
 }
+
+interface Uplinks {
+    /** The packets each device's sender has sent over the page's last connection. */
+    audio: number;
+    video: number;
+    /** The page's peer connections, and the state of the last. */
+    count: number;
+    state: string;
+}
+
+/** What the page's last peer connection sends of the microphone and the webcam. */
+function uplinks(page: Page): Promise<Uplinks> {
+    return within(page.evaluate<Uplinks>(`(async () => {
+  const pc = window.__pcs.at(-1);
+  const out = {audio: 0, video: 0, count: window.__pcs.length, state: pc.connectionState};
+  if (pc.connectionState !== 'closed') (await pc.getStats()).forEach((r) => { if (r.type === 'outbound-rtp') out[r.kind] += r.packetsSent || 0; });
+  return out;
+})()`));
+}
+
+/** Cut the page off for longer than the server holds its session, and wait for the one it starts. */
+async function startAgain(page: Page, relay: CutRelay): Promise<Uplinks> {
+    const { count } = await uplinks(page);
+    relay.cut({ refuseS: SESSION_HOLD_S + 2 });
+    let now = await uplinks(page);
+    for (const until = Date.now() + 30_000; Date.now() < until && !(now.count > count && now.state === 'connected'); now = await uplinks(page)) await sleep(250);
+    return now;
+}
+
+/** A page of Chromium's with its fake microphone and camera, its signaling through a relay. */
+async function devices(label: string, run: (res: Checks, page: Page, relay: CutRelay) => Promise<void>): Promise<void> {
+    const res = new Checks(`webrtc-cut-${label}`);
+    const host = new Host(suiteOf(import.meta.filename));
+    let relay: CutRelay | null = null;
+    try {
+        const { port } = await host.start({ label, mode: 'webrtc', env: { SELKIES_STUN_HOST: '', SELKIES_TURN_REST_URI: '' } });
+        relay = await CutRelay.start(RELAY_PORT, port);
+        const [browser, page, errors] = await launchMic(`http://127.0.0.1:${RELAY_PORT}`, 'webrtc');
+        try {
+            await page.context().grantPermissions(['microphone', 'camera']);
+            await page.addInitScript({ content: PC_TAP_JS });
+            await page.reload({ waitUntil: 'load' });
+            res.check('stream up', Boolean(await waitWrVideo(page)));
+            await run(res, page, relay);
+            res.check('no page errors', errors.length === 0, errors.join('; ').slice(0, 300));
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+        await relay?.stop();
+        await host.close();
+    }
+    res.finish();
+}
+
+test('uplinks', () => devices('uplinks', async (res, page, relay) => {
+    for (const pipeline of ['microphone', 'webcam']) await post(page, `{type: 'pipelineControl', pipeline: '${pipeline}', enabled: true}`);
+    await sleep(3000);
+    const before = await uplinks(page);
+    res.check('the microphone and the webcam go out', before.audio > 20 && before.video > 20, before);
+    const again = await startAgain(page, relay);
+    res.check('the page starts a new session', again.count > before.count && again.state === 'connected', again);
+    await sleep(3000);
+    const after = await uplinks(page);
+    res.check('both go out over it too', after.audio > 20 && after.video > 20, after);
+}));
 
 for (const engine of ['chromium', 'firefox'] as const) {
     test(engine, async () => { await session(engine); });

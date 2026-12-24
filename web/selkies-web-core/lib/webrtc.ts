@@ -432,6 +432,10 @@ export class WebRTCClient {
     _webcamTransceiver!: RTCRtpTransceiver | null | undefined;
     _webcamStream!: MediaStream | null | undefined;
     _webcamPending!: { withdrawn: boolean } | null | undefined;
+    /** Whether the transceivers above are the current connection's; between a `reset` and the next offer they are the last one's. */
+    _uplinksReserved = false;
+    /** The `webcam_encoder` name the camera was last sent as. */
+    _webcamCodec = 'auto';
     onstatus!: ((...args: [string]) => void) | null;
     ondebug!: ((...args: [string]) => void) | null;
     onerror!: ((...args: [string]) => void) | null;
@@ -727,6 +731,7 @@ export class WebRTCClient {
 					const local = this.peerConnection!.localDescription!;
 					const surroundTaken = local.sdp !== plain && local.sdp.indexOf('multiopus') !== -1;
 					this.signaling.sendSDP(surroundTaken && !decodesSurround() ? { type: 'answer', sdp: plain } : local);
+					void this._resumeUplinks();
 				}).catch((e: unknown): void => {
 					this._setError("Error setting local description: " + e);
 				});
@@ -781,12 +786,35 @@ export class WebRTCClient {
 		};
 		this._micTransceiver = reserve(recvonlyMids.audio);
 		this._webcamTransceiver = reserve(recvonlyMids.video);
+		this._uplinksReserved = true;
+	}
+
+	/**
+	 * Sends the microphone and the camera that are on over the connection just
+	 * negotiated, the camera as the codec it was sent as: a `reset` keeps the
+	 * devices open, so nothing prompts again, and the new senders start with no
+	 * track. A track that ended meanwhile is left out.
+	 */
+	async _resumeUplinks(): Promise<void> {
+		const resume = async (transceiver: RTCRtpTransceiver | null | undefined, track: MediaStreamTrack | null | undefined): Promise<void> => {
+			if (!transceiver || !track || track.readyState !== 'live' || transceiver.sender.track === track) return;
+			try {
+				await transceiver.sender.replaceTrack(track);
+			} catch (e) {
+				this._setError(`Could not send the ${track.kind} device over the new connection: ${String(e)}`);
+			}
+		};
+		await resume(this._micTransceiver, this._micStream && this._micStream.getAudioTracks()[0]);
+		await resume(this._webcamTransceiver, this.webcamTrack);
+		if (this._webcamStream) await this.setWebcamCodec(this._webcamCodec);
 	}
 
 	/**
 	 * Enables or disables the microphone: attaches a getUserMedia track to the
 	 * reserved sendonly transceiver (the browser encodes Opus over RTP), or
-	 * detaches and stops it.
+	 * detaches and stops it. Enabled while a reconnect waits for its offer, the
+	 * track goes out with that offer's answer (`_resumeUplinks`), as the camera's
+	 * does.
 	 * @param enabled
 	 * @param deviceId Capture device, the default one when null.
 	 * @returns False when getUserMedia is unavailable;
@@ -794,7 +822,8 @@ export class WebRTCClient {
 	 *     was pending, the stream it got released at once.
 	 * @throws When the server withheld the microphone m-line (the
 	 *     microphone is disabled server-side); raised before prompting for
-	 *     permission so the UI never claims an active mic that streams nothing.
+	 *     permission so the UI never claims an active mic that streams nothing;
+	 *     or when the sender refuses the track, the microphone released again.
 	 */
 	async setMicrophone(enabled: boolean, deviceId: string | null | undefined = null): Promise<boolean | null | undefined> {
 		if (enabled) {
@@ -818,8 +847,15 @@ export class WebRTCClient {
 			}
 			this._micStream = stream;
 			const track = this._micStream!.getAudioTracks()[0];
-			if (this._micTransceiver && this._micTransceiver.sender && track) {
-				await this._micTransceiver.sender.replaceTrack(track);
+			if (this._uplinksReserved && this._micTransceiver && this._micTransceiver.sender && track) {
+				try {
+					await this._micTransceiver.sender.replaceTrack(track);
+				} catch (e) {
+					// Kept, a microphone reported as off would go out over the next connection.
+					stream.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
+					if (this._micStream === stream) this._micStream = null;
+					throw e;
+				}
 			}
 			return true;
 		}
@@ -875,7 +911,7 @@ export class WebRTCClient {
 			}
 			const track = stream.getVideoTracks()[0];
 			try {
-				if (track) {
+				if (track && this._uplinksReserved) {
 					await this._setSenderActive(this._webcamTransceiver.sender, true);
 					await this._webcamTransceiver.sender.replaceTrack(track);
 				}
@@ -912,6 +948,7 @@ export class WebRTCClient {
 	 * @returns Whether the named codec is what goes out.
 	 */
 	async setWebcamCodec(codec: string): Promise<boolean> {
+		this._webcamCodec = codec;
 		const sender = this._webcamTransceiver && this._webcamTransceiver.sender;
 		if (!sender || !sender.track) return false;
 		const wanted = `video/${String(codec || 'auto').toLowerCase()}`;
@@ -1671,10 +1708,12 @@ export class WebRTCClient {
 	/**
 	 * Resets the connection: forgets the cursor cache, closes the data channel
 	 * and the peer connection, and reconnects, after a three-second pause when
-	 * signaling was not stable.
+	 * signaling was not stable. A microphone or camera that is on stays open for
+	 * the next connection (`_resumeUplinks`).
 	 */
 	reset(): void {
 		this.cursor_cache = new Map();
+		this._uplinksReserved = false;
 
 		var signalState = this.peerConnection!.signalingState;
 		if (this._send_channel !== null && this._send_channel.readyState === "open") {
