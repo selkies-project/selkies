@@ -534,8 +534,9 @@ impl AppPipeline {
         let source = if unscaled {
             dmabuf
         } else {
-            scaled = self.surface()?.draw_dmabuf(dmabuf, tw, th)?;
+            // A draw that fails may have given up the target the last host frame is in.
             self.drawn = None;
+            scaled = self.surface()?.draw_dmabuf(dmabuf, tw, th)?;
             &scaled
         };
         self.reshape(tw, th);
@@ -1839,6 +1840,51 @@ mod tests {
             "cbr {video_cbr_mode}: bytes sent each second of a still picture: {per_second:?}"
         );
         assert_eq!(per_second[9], 0, "a still picture settles to nothing sent");
+    }
+
+    /// A dmabuf the surface could not read has already taken the surface's last target, so the
+    /// still host frame after it is drawn again rather than encoded from the target given up,
+    /// whose descriptor is closed by then or another file's.
+    #[test]
+    #[ignore = "needs a render node with NVENC, which has the surface scale a dmabuf"]
+    fn gpu_dmabuf_a_refused_dmabuf_leaves_no_drawn_frame_behind() {
+        let settings = CaptureSettings {
+            width: 320,
+            height: 240,
+            target_fps: 60.0,
+            codec: Codec::H264,
+            use_cpu: false,
+            encode_node_index: std::env::var("PIXELFLUX_TEST_RENDER_NODE")
+                .ok()
+                .and_then(|node| node.parse().ok())
+                .unwrap_or(0),
+            video_streaming_mode: true,
+            ..Default::default()
+        };
+        let mut pipe = AppPipeline::new(settings, true);
+        let frame = test_rgba(320, 240, 3);
+        let sent = pipe.push_host(&frame, 320 * 4, 320, 240, true, Damage::Area(1.0));
+        assert_eq!(sent.len(), 1, "the frame goes");
+        assert!(pipe.drawn.is_some(), "drawn on the GPU");
+        let file = tempfile::tempfile().expect("a file that is no dmabuf");
+        let bogus = DmabufDesc::single_plane(
+            64,
+            64,
+            DRM_FORMAT_ABGR8888,
+            DRM_FORMAT_MOD_LINEAR,
+            file.as_raw_fd(),
+            0,
+            256,
+        );
+        assert!(
+            pipe.push_dmabuf_scaled(&bogus, 640, 480, Damage::Area(1.0))
+                .is_err()
+        );
+        if let Some(drawn) = pipe.drawn {
+            // SAFETY: a query of a descriptor's flags, whether it is open or not.
+            let flags = unsafe { libc::fcntl(drawn.planes[0].fd, libc::F_GETFD) };
+            assert!(flags >= 0, "the frame kept for a still picture is closed");
+        }
     }
 
     /// A frame whose rows do not fit the bytes handed with it is dropped, not read past.
