@@ -206,7 +206,9 @@ pub enum InputEvent {
         dy: f64,
         surface_width: u32,
         surface_height: u32,
+        paired_with_absolute: bool,
     },
+    RelativePointerAvailable(bool),
     PointerButton {
         console: u32,
         linux_button: u32,

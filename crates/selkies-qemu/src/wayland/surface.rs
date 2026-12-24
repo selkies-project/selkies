@@ -66,8 +66,6 @@ pub(crate) struct OutputInfo {
     pub(crate) scale: i32,
 }
 
-const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
-
 struct PendingDmabuf {
     console: u32,
     generation: u64,
@@ -91,6 +89,7 @@ pub(crate) struct WaylandState {
     next_dmabuf_id: u64,
     pending_dmabufs: HashMap<u64, PendingDmabuf>,
     dmabuf_generation: [u64; 2],
+    dmabuf_scanout_failed: [bool; 2],
     pub(crate) viewporter: Option<WpViewporter>,
     pub(crate) subcompositor: Option<WlSubcompositor>,
     pub(crate) single_pixel: Option<WpSinglePixelBufferManagerV1>,
@@ -143,6 +142,7 @@ impl WaylandState {
             next_dmabuf_id: 0,
             pending_dmabufs: HashMap::new(),
             dmabuf_generation: [0; 2],
+            dmabuf_scanout_failed: [false; 2],
             viewporter: None,
             subcompositor: None,
             single_pixel: None,
@@ -312,6 +312,7 @@ impl WaylandState {
             )
         {
             self.relative_pointer = Some(manager.get_relative_pointer(pointer, queue, ()));
+            self.emit_input(InputEvent::RelativePointerAvailable(true));
         }
     }
 
@@ -377,6 +378,7 @@ impl WaylandState {
 
     fn bump_dmabuf_generation(&mut self, console: u32) -> u64 {
         if let Some(slot) = console_slot(console) {
+            self.dmabuf_scanout_failed[slot] = false;
             self.dmabuf_generation[slot] = self.dmabuf_generation[slot].wrapping_add(1);
             self.dmabuf_generation[slot]
         } else {
@@ -384,21 +386,34 @@ impl WaylandState {
         }
     }
 
+    fn mark_dmabuf_failed(&mut self, console: u32) {
+        if let Some(slot) = console_slot(console) {
+            self.dmabuf_scanout_failed[slot] = true;
+        }
+    }
+
+    fn dmabuf_update_blocked(&self, console: u32) -> bool {
+        let Some(slot) = console_slot(console) else {
+            return false;
+        };
+        if self.dmabuf_scanout_failed[slot] {
+            return true;
+        }
+        let generation = self.dmabuf_generation[slot];
+        self.pending_dmabufs
+            .values()
+            .any(|pending| pending.console == console && pending.generation == generation)
+    }
+
     fn dmabuf_format_supported(&self, fourcc: u32, modifier: u64) -> bool {
         if !self.dmabuf_modifiers.is_empty() {
-            if modifier == DRM_FORMAT_MOD_INVALID {
-                return self.dmabuf_modifiers.iter().any(|&(fmt, _)| fmt == fourcc)
-                    || self.dmabuf_formats.contains(&fourcc);
-            }
-            return self.dmabuf_modifiers.contains(&(fourcc, modifier))
-                || self
-                    .dmabuf_modifiers
-                    .contains(&(fourcc, DRM_FORMAT_MOD_INVALID));
+            return self.dmabuf_modifiers.contains(&(fourcc, modifier));
         }
         if !self.dmabuf_formats.is_empty() {
             return self.dmabuf_formats.contains(&fourcc);
         }
-        // Compositor advertises v4 feedback without legacy format/modifier events; let `create` decide.
+        // Fallback when no format/modifier events arrived (e.g. compositor bound below v3 or
+        // mocked in tests): defer acceptance to asynchronous `params.create()`.
         true
     }
 
@@ -490,7 +505,13 @@ impl WaylandState {
                 );
             }
             DisplayEvent::UpdateDmabuf { console, damage } => {
-                self.damage_active(console, damage, true, queue);
+                // While an async `params.create()` is in flight or after the latest DMA-BUF
+                // scanout on this console was rejected, do not commit damage against a stale
+                // previous buffer; a successful `Created` attaches the new buffer with full-frame
+                // damage.
+                if !self.dmabuf_update_blocked(console) {
+                    self.damage_active(console, damage, true, queue);
+                }
             }
             DisplayEvent::CursorDefine {
                 width,
@@ -832,7 +853,14 @@ impl WaylandState {
         y0_top: bool,
         queue: &QueueHandle<Self>,
     ) {
-        let Some(dmabuf) = self.dmabuf.as_ref().filter(|proxy| proxy.version() >= 2) else {
+        let generation = self.bump_dmabuf_generation(console);
+        let Some(dmabuf) = self
+            .dmabuf
+            .as_ref()
+            .filter(|proxy| proxy.version() >= 2)
+            .cloned()
+        else {
+            self.mark_dmabuf_failed(console);
             if !self.dmabuf_warned {
                 self.dmabuf_warned = true;
                 warn!(
@@ -843,6 +871,7 @@ impl WaylandState {
             return;
         };
         if !self.dmabuf_format_supported(fourcc, modifier) {
+            self.mark_dmabuf_failed(console);
             warn!(
                 target: "wayland",
                 "console {console} DMA-BUF fourcc=0x{fourcc:08x} modifier=0x{modifier:016x} not advertised by compositor; ignoring"
@@ -851,6 +880,7 @@ impl WaylandState {
         }
         let cropped = crop.0 != 0 || crop.1 != 0 || crop.2 != backing.0 || crop.3 != backing.1;
         if cropped && self.viewporter.is_none() {
+            self.mark_dmabuf_failed(console);
             warn!(
                 target: "wayland",
                 "console {console} cropped DMA-BUF requires wp_viewporter"
@@ -860,10 +890,9 @@ impl WaylandState {
         let (Ok(backing_width), Ok(backing_height)) =
             (i32::try_from(backing.0), i32::try_from(backing.1))
         else {
+            self.mark_dmabuf_failed(console);
             return;
         };
-        let dmabuf = dmabuf.clone();
-        let generation = self.bump_dmabuf_generation(console);
         self.next_dmabuf_id = self.next_dmabuf_id.wrapping_add(1);
         let request_id = self.next_dmabuf_id;
         let params = dmabuf.create_params(queue, request_id);
@@ -872,6 +901,7 @@ impl WaylandState {
         for (plane, fd) in fds.iter().enumerate() {
             let Ok(plane_index) = u32::try_from(plane) else {
                 params.destroy();
+                self.mark_dmabuf_failed(console);
                 return;
             };
             params.add(
@@ -1681,7 +1711,10 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     }
                 }
                 "zwp_linux_dmabuf_v1" => {
-                    state.dmabuf = Some(registry.bind(name, version.min(4), queue, ()));
+                    // Bind at v3 max so both v3 and v4+ compositors emit legacy `format`/`modifier`
+                    // events on bind, populating our format filter without requiring v4 feedback
+                    // memfd table parsing.
+                    state.dmabuf = Some(registry.bind(name, version.min(3), queue, ()));
                 }
                 "wp_viewporter" => {
                     state.viewporter = Some(registry.bind(name, version.min(1), queue, ()));
@@ -1998,6 +2031,12 @@ impl Dispatch<ZwpLinuxBufferParamsV1, u64> for WaylandState {
                 );
             }
             zwp_linux_buffer_params_v1::Event::Failed => {
+                if let Some(pending) = pending
+                    && console_slot(pending.console)
+                        .is_some_and(|slot| state.dmabuf_generation[slot] == pending.generation)
+                {
+                    state.mark_dmabuf_failed(pending.console);
+                }
                 warn!(target: "wayland", "compositor rejected a DMA-BUF scanout");
             }
             _ => {}
@@ -2073,15 +2112,54 @@ mod tests {
         let mut state = WaylandState::new(1, sender, None);
         const XRGB8888: u32 = 0x3432_5258;
         const ARGB8888: u32 = 0x3432_5241;
-        // Empty table (v4 feedback-only compositor): defer rejection to async params.create().
+        const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+        // Empty table (no legacy events received): defer rejection to async params.create().
         assert!(state.dmabuf_format_supported(XRGB8888, 0));
 
-        // Once compositor advertises legacy modifiers, reject unadvertised pairs up front.
+        // Once compositor advertises v3 modifiers, require exact (fourcc, modifier) match
+        // (`DRM_FORMAT_MOD_INVALID` is implicit modifier, not a wildcard).
         state.dmabuf_formats.insert(XRGB8888);
         state.dmabuf_modifiers.insert((XRGB8888, 0));
         assert!(state.dmabuf_format_supported(XRGB8888, 0));
-        assert!(state.dmabuf_format_supported(XRGB8888, DRM_FORMAT_MOD_INVALID));
+        assert!(!state.dmabuf_format_supported(XRGB8888, DRM_FORMAT_MOD_INVALID));
         assert!(!state.dmabuf_format_supported(XRGB8888, 1));
         assert!(!state.dmabuf_format_supported(ARGB8888, 0));
+
+        state
+            .dmabuf_modifiers
+            .insert((XRGB8888, DRM_FORMAT_MOD_INVALID));
+        assert!(state.dmabuf_format_supported(XRGB8888, DRM_FORMAT_MOD_INVALID));
+    }
+
+    #[test]
+    fn update_dmabuf_is_suppressed_while_pending_or_after_rejection() {
+        let (sender, _receiver) = mpsc::channel(4);
+        let mut state = WaylandState::new(2, sender, None);
+        let generation = state.bump_dmabuf_generation(0);
+        assert!(!state.dmabuf_update_blocked(0));
+        state.pending_dmabufs.insert(
+            1,
+            PendingDmabuf {
+                console: 0,
+                generation,
+                fds: Vec::new(),
+                width: 1920,
+                height: 1080,
+                crop: None,
+                y0_top: false,
+            },
+        );
+        assert!(state.dmabuf_update_blocked(0));
+        assert!(!state.dmabuf_update_blocked(1));
+        // A newer scanout generation invalidates stale in-flight entries for pending checks.
+        state.bump_dmabuf_generation(0);
+        assert!(!state.dmabuf_update_blocked(0));
+        // A rejected scanout (unsupported format pre-filter or compositor Failed event) keeps
+        // UpdateDmabuf blocked until the next scanout generation arrives.
+        state.mark_dmabuf_failed(0);
+        assert!(state.dmabuf_update_blocked(0));
+        assert!(!state.dmabuf_update_blocked(1));
+        state.bump_dmabuf_generation(0);
+        assert!(!state.dmabuf_update_blocked(0));
     }
 }

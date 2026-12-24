@@ -172,10 +172,12 @@ qemu-system-x86_64 \
 ```
 
 Stream the VM in one command (embedded Wayland Selkies server + QEMU bridge +
-automatic capability-pruned dashboard profile):
+automatic capability-pruned dashboard profile; basic authentication is enabled
+by default, so pass `--password` or `--enable-basic-auth=false` on a trusted
+local interface):
 
 ```sh
-selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output
+selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output --password your-password
 ```
 
 Pass any Selkies server flags right alongside (or after `--`), for example:
@@ -195,7 +197,8 @@ With libvirt `<graphics type='dbus'/>` (which runs a private per-VM
 `dbus-daemon`) or standalone QEMU `-display dbus,addr=unix:path=...`:
 
 ```sh
-selkies qemu --dbus-addr "unix:path=/run/libvirt/qemu/dbus/my-vm-dbus.sock" --audio-sink output
+selkies qemu --dbus-addr "unix:path=/run/libvirt/qemu/dbus/my-vm-dbus.sock" \
+  --audio-sink output --password your-password
 ```
 
 Use `--dbus-dest NAME` if QEMU owns a bus name other than `org.qemu`, `--p2p`

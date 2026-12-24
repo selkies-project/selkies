@@ -879,6 +879,7 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
                 dy: 3.0,
                 surface_width: 0,
                 surface_height: 0,
+                paired_with_absolute: false,
             })
             .await
             .unwrap();
@@ -900,6 +901,7 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
                 dy: 4.0,
                 surface_width: 32,
                 surface_height: 16,
+                paired_with_absolute: false,
             })
             .await
             .unwrap();
@@ -919,6 +921,7 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
                 dy: -1.0,
                 surface_width: 16,
                 surface_height: 8,
+                paired_with_absolute: false,
             })
             .await
             .unwrap();
@@ -1644,4 +1647,213 @@ async fn pointer_button_cap_loss_and_primary_resize_propagate_cleanly() {
     })
     .await
     .expect("pointer button cap loss and resize test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unclipped_relative_motion_survives_clamped_boundary_without_double_delivery() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let peer = MockPeer::start(&[0, 1]);
+        let (display_sender, _display_receiver) = display_channel();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let client = Arc::new(
+            QemuClient::connect(
+                &config(&peer, 2, AudioMode::Off, false),
+                display_sender,
+                AudioOut::new(),
+                Microphone::new(MICROPHONE_CAPACITY),
+                None,
+                stop_rx.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        // Seed console 0 (absolute, 16x16) and console 1 (relative, 32x16) sizes.
+        peer.listener(0)
+            .await
+            .call_method(
+                None::<()>,
+                LISTENER_PATH,
+                Some("org.qemu.Display1.Listener"),
+                "Scanout",
+                &(16_u32, 16_u32, 64_u32, PIXMAN_X8R8G8B8, vec![0_u8; 1024]),
+            )
+            .await
+            .unwrap();
+        peer.listener(1)
+            .await
+            .call_method(
+                None::<()>,
+                LISTENER_PATH,
+                Some("org.qemu.Display1.Listener"),
+                "Scanout",
+                &(32_u32, 16_u32, 128_u32, PIXMAN_X8R8G8B8, vec![0_u8; 2048]),
+            )
+            .await
+            .unwrap();
+
+        let (input_sender, input_receiver) = mpsc::channel(32);
+        let input_client = Arc::clone(&client);
+        let input_shutdown = stop_rx.clone();
+        let input_task = tokio::spawn(async move {
+            input_client
+                .run_input(input_receiver, None, input_shutdown)
+                .await
+        });
+
+        input_sender
+            .send(InputEvent::RelativePointerAvailable(true))
+            .await
+            .unwrap();
+
+        // 1. Absolute guest (console 0): paired PointerAbsolute + PointerRelative delivers ONE
+        //    SetAbsPosition (sentinel key immediately follows with no offset second move).
+        input_sender
+            .send(InputEvent::PointerAbsolute {
+                console: 0,
+                x: 80.0,
+                y: 40.0,
+                surface_width: 160,
+                surface_height: 160,
+                enter: false,
+            })
+            .await
+            .unwrap();
+        input_sender
+            .send(InputEvent::PointerRelative {
+                console: 0,
+                dx: 12.0,
+                dy: -6.0,
+                surface_width: 160,
+                surface_height: 160,
+                paired_with_absolute: true,
+            })
+            .await
+            .unwrap();
+        input_sender
+            .send(InputEvent::Key {
+                console: 0,
+                evdev_code: 30,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        let observed = [peer.next_input().await, peer.next_input().await];
+        assert!(
+            observed.contains(&Observed::Absolute {
+                console: 0,
+                x: 8,
+                y: 4,
+            }),
+            "expected single SetAbsPosition(8, 4) in {observed:?}"
+        );
+        assert!(
+            observed.contains(&Observed::Key {
+                console: 0,
+                key: 30,
+                pressed: true,
+            }),
+            "expected sentinel Key(30, true) with no second offset SetAbsPosition in {observed:?}"
+        );
+
+        // 2. Relative guest (console 1): wl_pointer.motion clamped at the right edge (32 -> 32)
+        //    must NOT stall unclipped relative_motion (dx=+7, dy=-2), and moving inside the
+        //    surface must NOT double-deliver even if absolute and relative arrive separately.
+        input_sender
+            .send(InputEvent::PointerAbsolute {
+                console: 1,
+                x: 32.0,
+                y: 8.0,
+                surface_width: 32,
+                surface_height: 16,
+                enter: true,
+            })
+            .await
+            .unwrap();
+        input_sender
+            .send(InputEvent::PointerAbsolute {
+                console: 1,
+                x: 32.0,
+                y: 8.0,
+                surface_width: 32,
+                surface_height: 16,
+                enter: false,
+            })
+            .await
+            .unwrap();
+        input_sender
+            .send(InputEvent::PointerRelative {
+                console: 1,
+                dx: 7.0,
+                dy: -2.0,
+                surface_width: 32,
+                surface_height: 16,
+                paired_with_absolute: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Relative {
+                console: 1,
+                dx: 7,
+                dy: -2,
+            }
+        );
+
+        // Split-frame motion on relative guest: PointerAbsolute moves +10, PointerRelative moves +10
+        // in a separate event -> only ONE RelMotion(+10, 0) reaches QEMU!
+        input_sender
+            .send(InputEvent::PointerAbsolute {
+                console: 1,
+                x: 20.0,
+                y: 8.0,
+                surface_width: 32,
+                surface_height: 16,
+                enter: false,
+            })
+            .await
+            .unwrap();
+        input_sender
+            .send(InputEvent::PointerRelative {
+                console: 1,
+                dx: 10.0,
+                dy: 0.0,
+                surface_width: 32,
+                surface_height: 16,
+                paired_with_absolute: false,
+            })
+            .await
+            .unwrap();
+        input_sender
+            .send(InputEvent::Key {
+                console: 0,
+                evdev_code: 30,
+                pressed: false,
+            })
+            .await
+            .unwrap();
+        let observed = [peer.next_input().await, peer.next_input().await];
+        assert!(
+            observed.contains(&Observed::Relative {
+                console: 1,
+                dx: 10,
+                dy: 0,
+            }),
+            "expected single RelMotion(10, 0) in {observed:?}"
+        );
+        assert!(
+            observed.contains(&Observed::Key {
+                console: 0,
+                key: 30,
+                pressed: false,
+            }),
+            "expected sentinel Key(30, false) with no doubled RelMotion in {observed:?}"
+        );
+
+        let _ = stop_tx.send(true);
+        drop(input_sender);
+        input_task.await.unwrap().unwrap();
+    })
+    .await
+    .expect("unclipped relative motion test timed out");
 }
