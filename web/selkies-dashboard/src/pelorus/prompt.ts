@@ -25,3 +25,13 @@ export function useDraft(conversation: Conversation): [string, (text: string) =>
   };
   return [text, write];
 }
+
+/**
+ * Whether a key pressed in the box sends it: Enter without Shift, but not the
+ * Enter that commits an input method's text. Safari ends the composition
+ * before that key, so `isComposing` is already false there and the key code
+ * of a key the input method took, 229, tells it apart.
+ * @param event The key pressed.
+ */
+export const isSendKey = (event: KeyboardEvent): boolean =>
+  event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229;

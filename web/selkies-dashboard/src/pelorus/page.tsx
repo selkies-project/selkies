@@ -62,7 +62,7 @@ import logoUrl from "@/pelorus/logo.svg";
 import { unseal, useHeld } from "@/pelorus/keys";
 import { listingKey, useModelNames } from "@/pelorus/names";
 import { Choice, ModelPicker } from "@/pelorus/pickers";
-import { useDraft } from "@/pelorus/prompt";
+import { isSendKey, useDraft } from "@/pelorus/prompt";
 import { ModelSettings } from "@/pelorus/settings";
 
 /** What this browser keeps of the person's own choices. */
@@ -307,7 +307,7 @@ function Pane({ base, id, list, config, model, effort, client, onOpen }: { base:
           <Textarea className="max-h-64 min-h-14 flex-1 resize-none border-0 bg-transparent text-base shadow-none focus-visible:ring-0 md:text-sm dark:bg-transparent" rows={2} value={prompt} placeholder={t("pelorus.placeholder")} aria-label={t("pelorus.placeholder")}
             onChange={(event) => setPrompt(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+              if (isSendKey(event.nativeEvent)) {
                 event.preventDefault();
                 void send();
               }

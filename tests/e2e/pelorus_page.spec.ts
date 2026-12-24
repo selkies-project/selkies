@@ -13,6 +13,8 @@
 // picture: a picture opened full size says what it shows and closes by Escape,
 // and the focus is back on the small one.
 // draft: a prompt typed and not sent is there again when its tab is.
+// composition: the Enter that commits an input method's text sends nothing, also
+// as Safari reports it: after the composition's end, by its key code alone.
 import type { Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -107,4 +109,19 @@ test('draft', () => pelorusPage('draft', {}, async (page, res, sent) => {
     await page.keyboard.press('Enter');
     await sleep(500);
     res.check('and gone once it is sent', sent.length === 1 && await box.inputValue() === '', [sent.length, await box.inputValue()]);
+}));
+
+test('composition', () => pelorusPage('composition', {}, async (page, res, sent) => {
+    const box = page.getByRole('textbox');
+    await box.fill('\ud55c\uad6d\uc5b4');
+    const enter = (init: { isComposing: boolean; keyCode: number }): Promise<void> => box.evaluate((element, by) => {
+        element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...by }));
+    }, init);
+    await enter({ isComposing: true, keyCode: 229 });
+    await enter({ isComposing: false, keyCode: 229 });
+    await sleep(500);
+    res.check('the Enter that commits a composition sends nothing', sent.length === 0, sent.length);
+    await enter({ isComposing: false, keyCode: 13 });
+    await sleep(500);
+    res.check('the next one sends the prompt', sent.length === 1, sent.length);
 }));

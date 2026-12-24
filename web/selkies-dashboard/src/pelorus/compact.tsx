@@ -36,7 +36,7 @@ import { conversationFor, describeCall, type Exchange } from "@/pelorus/conversa
 import { useFollowEnd } from "@/pelorus/follow";
 import { unseal, useHeld } from "@/pelorus/keys";
 import { Inline, Markdown } from "@/pelorus/markdown";
-import { useDraft } from "@/pelorus/prompt";
+import { isSendKey, useDraft } from "@/pelorus/prompt";
 
 interface PelorusCompactProps {
   /** The API's address, the prefixed `/api/pelorus`. */
@@ -163,7 +163,7 @@ export function PelorusCompact({ base, popoutHref }: PelorusCompactProps) {
           className="max-h-none! min-h-0! w-full resize-none! border-0! bg-transparent! px-2.5! pt-2! pb-0.5! font-sans! text-[13px]! leading-[18px]! text-foreground shadow-none! outline-none placeholder:text-muted-foreground"
           onChange={(event) => setPrompt(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+            if (isSendKey(event.nativeEvent)) {
               event.preventDefault();
               void send();
             }
