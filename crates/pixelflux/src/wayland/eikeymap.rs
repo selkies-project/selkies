@@ -71,12 +71,11 @@ impl TextKeymap {
         let (lo, hi) = (keymap.min_keycode().raw(), keymap.max_keycode().raw());
         for kc in lo..=hi {
             let code = xkb::Keycode::new(kc);
-            if keymap.num_layouts_for_key(code) == 0 {
-                if (9..=255).contains(&kc)
-                    && let Some(name) = keymap.key_get_name(code)
-                {
-                    spares.push((name.to_string(), kc));
-                }
+            if keymap.num_layouts_for_key(code) == 0
+                && (9..=255).contains(&kc)
+                && let Some(name) = keymap.key_get_name(code)
+            {
+                spares.push((name.to_string(), kc));
             }
         }
         for (layout, map) in maps.iter_mut().enumerate() {
@@ -221,7 +220,11 @@ impl TextKeymap {
             let open = at + text[at..].find('{')?;
             Some(open + text[open..].find('\n')? + 1)
         });
-        let kind = if typed.is_some() { SPARE_TYPE } else { "ONE_LEVEL" };
+        let kind = if typed.is_some() {
+            SPARE_TYPE
+        } else {
+            "ONE_LEVEL"
+        };
         for (name, kc) in &self.spares {
             if let Some(sym) = self.bound.get(kc) {
                 let _ = writeln!(

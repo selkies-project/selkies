@@ -1028,7 +1028,12 @@ impl Worker {
 
     /// The key that types `sym` on `layout`: its own key while the keyboard is `neutral`, else
     /// only a spare key bound to it, which no modifier changes.
-    fn key_for(keymap: &TextKeymap, sym: u32, layout: u32, neutral: bool) -> Option<(u32, Vec<u32>)> {
+    fn key_for(
+        keymap: &TextKeymap,
+        sym: u32,
+        layout: u32,
+        neutral: bool,
+    ) -> Option<(u32, Vec<u32>)> {
         if neutral {
             keymap.key(sym, layout)
         } else {
