@@ -556,11 +556,11 @@ impl HostSlot {
             *departed = Some((old.socket, watch));
         }
         if let Some(new) = &host
-            && let Some((socket, watch)) = departed.take()
-            && let Some(hub) = new
-                .hub
+            && let Some(hub) = &new.hub
+            && departed
                 .as_ref()
-                .filter(|_| same_socket(&socket, &new.socket))
+                .is_some_and(|(socket, _)| same_socket(socket, &new.socket))
+            && let Some((_, watch)) = departed.take()
         {
             hub.watch(watch);
         }
