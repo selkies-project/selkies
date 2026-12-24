@@ -533,10 +533,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let isVideoPipelineActive = true;
 	let isAudioPipelineActive = true;
 	/**
-	 * Pipelines the user has toggled on this peer connection. The session's
-	 * start policy (the server's `*_on_start` settings) is applied once per
-	 * connection, by `applyStartPolicy` on its first server_settings payload,
-	 * and never over a choice already made here.
+	 * Pipelines the user has toggled, kept over a reconnect in place. The
+	 * session's start policy (the server's `*_on_start` settings) is applied
+	 * once per connection, by `applyStartPolicy` on its first server_settings
+	 * payload, and never over a choice already made here.
 	 */
 	let pipelinesToggledByUser = new Set();
 	/** Whether this peer connection's first server_settings payload has been applied. */
@@ -3578,12 +3578,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				if (reconnect) {
 					status = 'connecting';
 					// The server registers the new peer by the start policy; its
-					// first server_settings payload applies it here again.
-					pipelinesToggledByUser.clear();
+					// first server_settings payload applies it here again, and what
+					// the user chose instead goes to the peer then.
 					startPolicyApplied = false;
-					isVideoPipelineActive = true;
-					isAudioPipelineActive = true;
-					videoElement!.muted = false;
+					if (!pipelinesToggledByUser.has('video')) isVideoPipelineActive = true;
+					if (!pipelinesToggledByUser.has('audio')) isAudioPipelineActive = true;
+					videoElement!.muted = !isAudioPipelineActive;
 					pagePings.closed();
 					webrtc!.reset();
 				} else {
@@ -4049,6 +4049,22 @@ perms = parsed;
 			};
 
 			/**
+			 * Tells this connection's peer the video and audio choices the user made,
+			 * on an earlier connection or before this one took messages, where the
+			 * server started it otherwise: by the `*_on_start` settings for a session
+			 * owner's primary display page, with both on for any other.
+			 * @param serverSettings
+			 */
+			const sendToggledPipelines = (serverSettings: Record<string, ServerSettingEntry>): void => {
+				const governed = !isSharedMode && displayId === 'primary';
+				for (const [pipeline, active] of [['video', isVideoPipelineActive], ['audio', isAudioPipelineActive]] as const) {
+					if (!pipelinesToggledByUser.has(pipeline)) continue;
+					const policy = governed ? serverSettings?.[`${pipeline}_on_start`]?.value : true;
+					if (active !== (policy !== false)) webrtc!.sendDataChannelMessage(`${active ? 'START' : 'STOP'}_${pipeline.toUpperCase()}`);
+				}
+			};
+
+			/**
 			 * Applies the server settings payload: sanitizes the stored overrides,
 			 * mirrors the policy gates (`command_enabled`, `enable_resize`, the
 			 * clipboard directions, `enable_binary_clipboard`, which the stored
@@ -4102,6 +4118,7 @@ perms = parsed;
 				if (!startPolicyApplied) {
 					startPolicyApplied = true;
 					applyStartPolicy(obj.settings);
+					sendToggledPipelines(obj.settings);
 				}
 				const er = obj.settings && obj.settings.enable_resize;
 				if (er && typeof er.value === 'boolean') window.enable_resize = er.value;

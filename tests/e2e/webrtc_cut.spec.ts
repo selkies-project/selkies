@@ -18,7 +18,8 @@
 // the session, and the page starts a new one. A server that stalls until the
 // peer connection reads `disconnected` and then runs on takes keys again once
 // the connection is back, whether it healed in place or was replaced. The
-// microphone and the webcam that were on go out over a session started in place.
+// microphone and the webcam that were on go out over a session started in place,
+// and the video and sound the user switched off stay off over it.
 import { spawn } from 'node:child_process';
 
 import type { Browser, BrowserContext, Page } from '@playwright/test';
@@ -296,7 +297,7 @@ async function startAgain(page: Page, relay: CutRelay): Promise<Uplinks> {
 }
 
 /** A page of Chromium's with its fake microphone and camera, its signaling through a relay. */
-async function devices(label: string, run: (res: Checks, page: Page, relay: CutRelay) => Promise<void>): Promise<void> {
+async function devices(label: string, run: (res: Checks, page: Page, relay: CutRelay, host: Host) => Promise<void>): Promise<void> {
     const res = new Checks(`webrtc-cut-${label}`);
     const host = new Host(suiteOf(import.meta.filename));
     let relay: CutRelay | null = null;
@@ -309,7 +310,7 @@ async function devices(label: string, run: (res: Checks, page: Page, relay: CutR
             await page.addInitScript({ content: PC_TAP_JS });
             await page.reload({ waitUntil: 'load' });
             res.check('stream up', Boolean(await waitWrVideo(page)));
-            await run(res, page, relay);
+            await run(res, page, relay, host);
             res.check('no page errors', errors.length === 0, errors.join('; ').slice(0, 300));
         } finally {
             await browser.close();
@@ -332,6 +333,50 @@ test('uplinks', () => devices('uplinks', async (res, page, relay) => {
     await sleep(3000);
     const after = await uplinks(page);
     res.check('both go out over it too', after.audio > 20 && after.video > 20, after);
+}));
+
+/** The media packets the page's last peer connection takes in two seconds, and whether its element is muted. */
+function taken(page: Page): Promise<{ audio: number; video: number; muted: boolean }> {
+    return within(page.evaluate<{ audio: number; video: number; muted: boolean }>(`(async () => {
+  const read = async () => {
+    const out = {audio: 0, video: 0};
+    (await window.__pcs.at(-1).getStats()).forEach((r) => { if (r.type === 'inbound-rtp') out[r.kind] += r.packetsReceived || 0; });
+    return out;
+  };
+  const from = await read();
+  await new Promise((done) => setTimeout(done, 2000));
+  const to = await read();
+  return {audio: to.audio - from.audio, video: to.video - from.video, muted: document.querySelector('video').muted};
+})()`));
+}
+
+test('toggles', () => devices('toggles', async (res, page, relay, host) => {
+    const churn = await host.churn(600, 400, process.env.E2E_DISPLAY ?? '');
+    const tone = pulseSine();
+    const set = async (enabled: boolean): Promise<void> => {
+        for (const pipeline of ['audio', 'video']) await post(page, `{type: 'pipelineControl', pipeline: '${pipeline}', enabled: ${enabled}}`);
+        await sleep(1500);
+    };
+    try {
+        await sleep(2000);
+        const on = await taken(page);
+        res.check('picture and sound come in', on.audio > 20 && on.video > 20 && !on.muted, on);
+        await set(false);
+        const off = await taken(page);
+        res.check('switched off, neither does', off.audio === 0 && off.video === 0 && off.muted, off);
+        const { count } = await uplinks(page);
+        const again = await startAgain(page, relay);
+        res.check('the page starts a new session', again.count > count && again.state === 'connected', again);
+        await sleep(2000);
+        const still = await taken(page);
+        res.check('both stay off over it', still.audio === 0 && still.video === 0 && still.muted, still);
+        await set(true);
+        const back = await taken(page);
+        res.check('and come back when switched on', back.audio > 20 && back.video > 20 && !back.muted, back);
+    } finally {
+        pulseUnload(tone);
+        await churn.release();
+    }
 }));
 
 for (const engine of ['chromium', 'firefox'] as const) {

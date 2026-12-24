@@ -429,7 +429,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/webrtc_cut.spec.ts",
         tier: "e2e",
         timeout: 900,
-        selectors: &["chromium", "firefox", "uplinks"],
+        selectors: &["chromium", "firefox", "uplinks", "toggles"],
         name: None,
     },
     suite("e2e/webrtc_loss_recovery.spec.ts", "e2e", 600),
