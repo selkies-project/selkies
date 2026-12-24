@@ -7,14 +7,14 @@
 
 //! D-Bus client SASL handshake with `EXTERNAL` and `DBUS_COOKIE_SHA1` fallback.
 //!
-//! `zbus` 6 supports only `EXTERNAL` and `ANONYMOUS`. Across separate Linux container PID
-//! namespaces (for example a VM container running GLib >= 2.84 alongside a sidecar container),
-//! `SO_PEERCRED` PID/UID mismatches cause QEMU's GDBus server to reject `EXTERNAL` and offer
-//! `DBUS_COOKIE_SHA1` using a shared keyring directory (`G_DBUS_COOKIE_SHA1_KEYRING_DIR`).
+//! `zbus` 6 supports only `EXTERNAL` and `ANONYMOUS`. QEMU's GDBus server takes `EXTERNAL` from
+//! any user, as long as the peer's credentials reach it: from another PID namespace they carry
+//! process 0, which GLib calls invalid, and it leaves `DBUS_COOKIE_SHA1`. That one it takes only
+//! from its own user id, so it serves a sidecar container of the same user that shares QEMU's
+//! keyring directory (`G_DBUS_COOKIE_SHA1_KEYRING_DIR`), and no bridge under another one.
 //!
-//! Performing the SASL exchange here and handing the authenticated `UnixStream` + server `Guid`
-//! to `zbus::connection::Builder::authenticated_socket` keeps `Cargo.toml` dependency-free while
-//! supporting both same-namespace `EXTERNAL` and cross-container `DBUS_COOKIE_SHA1` seamlessly.
+//! The authenticated `UnixStream` and the server's `Guid` go to
+//! `zbus::connection::Builder::authenticated_socket`.
 
 use std::fmt::Write as _;
 use std::future::Future;
@@ -25,12 +25,13 @@ use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, Shutdown, recvmsg, sendmsg, shutdown,
 };
+use sha1::{Digest, Sha1};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Interest};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
@@ -283,7 +284,7 @@ async fn authenticate_cookie_sha1(
     }
 
     let cookie = read_keyring_cookie(context, cookie_id, keyring_override).await?;
-    let client_challenge = make_client_challenge(uid);
+    let client_challenge = make_client_challenge()?;
     let digest = sha1_hex(format!("{server_challenge}:{client_challenge}:{cookie}").as_bytes());
     let response_hex = hex_encode(format!("{client_challenge} {digest}").as_bytes());
     let data_cmd = format!("DATA {response_hex}\r\n");
@@ -362,13 +363,11 @@ fn lookup_cookie_in_file(path: &Path, cookie_id: &str) -> Result<Option<String>,
     Ok(None)
 }
 
-fn make_client_challenge(uid: u32) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let pid = std::process::id();
-    let seed = format!("{pid}:{uid}:{nanos}");
-    sha1_hex(seed.as_bytes())
+fn make_client_challenge() -> Result<String, String> {
+    let mut random = [0_u8; 16];
+    let filled = rustix::rand::getrandom(&mut random, rustix::rand::GetRandomFlags::empty())
+        .map_err(|error| format!("random D-Bus challenge: {error}"))?;
+    Ok(hex_encode(&random[..filled]))
 }
 
 fn parse_guid(raw: &str) -> Result<Guid<'static>, String> {
@@ -427,79 +426,14 @@ fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Pure-Rust RFC 3174 SHA-1 used exclusively for D-Bus `DBUS_COOKIE_SHA1` SASL authentication.
 fn sha1_hex(input: &[u8]) -> String {
-    let mut h: [u32; 5] = [
-        0x6745_2301,
-        0xefcd_ab89,
-        0x98ba_dcfe,
-        0x1032_5476,
-        0xc3d2_e1f0,
-    ];
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut msg = input.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 80];
-    for chunk in msg.as_chunks::<64>().0 {
-        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999),
-                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
-                _ => (b ^ c ^ d, 0xca62_c1d6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    }
-
-    let mut out = String::with_capacity(40);
-    for word in h {
-        let _ = write!(out, "{word:08x}");
-    }
-    out
+    hex_encode(&Sha1::digest(input))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{BufRead, Write};
-
-    #[test]
-    fn sha1_matches_rfc3174_vectors() {
-        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
-        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
-        assert_eq!(
-            sha1_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
-        );
-    }
 
     #[tokio::test]
     async fn external_rejected_falls_back_to_dbus_cookie_sha1() {
