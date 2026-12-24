@@ -21,10 +21,11 @@
 //! beside the newcomer as a page of another tab (`beside`). Each is scoped per display, so
 //! a second display never supersedes the primary. Two live auto-reconnecting pages would
 //! trade a session forever, so past `eviction_storm_limit` takeovers inside
-//! `eviction_storm_window` the newest claimant is refused with 4000 and the holder stays. A
-//! viewer never supersedes a live controller; it reaps a dead one, and a secondary display's
-//! viewer without a controller is refused, since that display exists only through its
-//! controller's layout.
+//! `eviction_storm_window` the newest claimant is refused with 4000 and the holder stays; the
+//! takeovers are counted by the claimant's role, or viewers trading a session would keep its
+//! controller out. A viewer never supersedes a live controller; it reaps a dead one, and a
+//! secondary display's viewer without a controller is refused, since that display exists only
+//! through its controller's layout.
 //!
 //! A client whose socket was cut with no close frame keeps its session for `session_hold`
 //! when its hello named a resume key: a hello naming that key takes the session over under
@@ -130,9 +131,9 @@ enum Status {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum StormKey {
-    Client(String),
+    Client(String, Option<ClientType>),
     Controller(String),
-    Slot(String, i64),
+    Slot(String, i64, Option<ClientType>),
     Token(String, Option<String>),
 }
 
@@ -789,7 +790,7 @@ impl PeerRegistry {
         };
         const STORM: &str = "Session takeover loop detected; another page holds this session.";
         if !self.options.enable_sharing {
-            let key = StormKey::Client(display.to_owned());
+            let key = StormKey::Client(display.to_owned(), client_type);
             let existing: Vec<String> = state
                 .by_age()
                 .iter()
@@ -828,7 +829,7 @@ impl PeerRegistry {
                 let key = if by_token {
                     StormKey::Token(display.to_owned(), hello.client_token.clone())
                 } else {
-                    StormKey::Slot(display.to_owned(), slot)
+                    StormKey::Slot(display.to_owned(), slot, client_type)
                 };
                 let colliding: Vec<String> = state
                     .by_age()

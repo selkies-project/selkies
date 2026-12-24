@@ -1076,6 +1076,32 @@ async fn a_page_flooding_the_server_peer_ends_no_other_s_session() {
     );
 }
 
+/// Viewers superseding one another trip the breaker for viewers, not for the controller.
+#[tokio::test]
+async fn a_viewer_s_takeovers_keep_no_controller_out() {
+    for (sharing, slot) in [(false, -1), (true, 1)] {
+        let registry = PeerRegistry::new(options(sharing));
+        let mut last = None;
+        for _ in 0..6 {
+            last = Some(
+                Sock::join(
+                    &registry,
+                    Some(ClientType::Viewer),
+                    &[&hello("viewer", slot)],
+                )
+                .await,
+            );
+        }
+        assert_eq!(last.unwrap().close_code(), Some(4000), "the viewers' storm");
+        let controller = Sock::join(&registry, None, &[&hello("controller", slot)]).await;
+        assert!(
+            !controller.closed(),
+            "sharing {sharing}: {:?}",
+            controller.close_args()
+        );
+    }
+}
+
 // The server peer's client
 
 #[tokio::test]
