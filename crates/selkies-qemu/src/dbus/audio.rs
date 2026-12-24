@@ -224,7 +224,10 @@ impl AudioOut {
 
     /// Closes the queue and wakes the output thread.
     pub fn close(&self) {
-        self.lock().closed = true;
+        let mut state = self.lock();
+        state.closed = true;
+        state.clear();
+        drop(state);
         self.shared.ready.notify_all();
     }
 
@@ -784,12 +787,18 @@ impl PcmSink for NullSink {
     }
 }
 
+/// The playback helper, held by the sink that feeds it and by the thread that stops both.
+type SharedChild = Arc<Mutex<Option<Child>>>;
+
+/// How long stopping playback waits for a sink that cannot be interrupted.
+const STOP_PATIENCE: Duration = Duration::from_secs(1);
+
 /// Lazy-starting, self-healing `pacat` playback sink.
 ///
 /// Defers spawning `pacat` until the first guest PCM chunk arrives (using its exact negotiated
 /// format) and transparently respawns with backoff if PulseAudio restarts or rejects a write.
 struct PulseSink {
-    child: Option<Child>,
+    child: SharedChild,
     input: Option<ChildStdin>,
     format: PcmFormat,
     sink: Option<String>,
@@ -801,7 +810,7 @@ struct PulseSink {
 impl PulseSink {
     fn new(sink: Option<String>, server: Option<String>) -> Self {
         Self {
-            child: None,
+            child: SharedChild::default(),
             input: None,
             format: PcmFormat::default(),
             sink,
@@ -811,15 +820,22 @@ impl PulseSink {
         }
     }
 
+    #[cfg(test)]
+    fn with_child(mut child: Child, format: PcmFormat) -> Self {
+        let mut sink = Self::new(None, None);
+        sink.input = child.stdin.take();
+        sink.child = Arc::new(Mutex::new(Some(child)));
+        sink.format = format;
+        sink
+    }
+
     fn reset(&mut self) {
         self.input = None;
-        if let Some(old) = self.child.take() {
-            stop_child(old);
-        }
+        stop_child(&self.child);
     }
 
     fn ensure_started(&mut self, format: PcmFormat) -> bool {
-        if self.child.is_some() && self.format == format {
+        if self.input.is_some() && self.format == format {
             return true;
         }
         if let Some(next_retry) = self.next_retry
@@ -830,7 +846,7 @@ impl PulseSink {
         self.reset();
         match spawn_playback(format, self.sink.as_deref(), self.server.as_deref()) {
             Ok((child, input)) => {
-                self.child = Some(child);
+                *self.child.lock().unwrap_or_else(PoisonError::into_inner) = Some(child);
                 self.input = Some(input);
                 self.format = format;
                 self.next_retry = None;
@@ -870,15 +886,14 @@ impl Drop for PulseSink {
         if let Some(mut input) = self.input.take() {
             let _ = input.flush();
         }
-        if let Some(child) = self.child.take() {
-            stop_child(child);
-        }
+        stop_child(&self.child);
     }
 }
 
 /// A running playback output thread, stopped and joined on drop.
 pub struct AudioOutputThread {
     output: AudioOut,
+    child: SharedChild,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -889,16 +904,24 @@ impl AudioOutputThread {
     ///
     /// Returns an error only if the OS cannot spawn the playback thread.
     pub fn start(config: &Config, output: AudioOut) -> Result<Self, String> {
-        let mut sink: Box<dyn PcmSink> = match config.audio_mode {
-            AudioMode::Pulse => Box::new(PulseSink::new(
-                config.audio_sink.clone(),
-                config.pulse_server.clone(),
-            )),
+        let sink: Box<dyn PcmSink> = match config.audio_mode {
+            AudioMode::Pulse => {
+                let sink = PulseSink::new(config.audio_sink.clone(), config.pulse_server.clone());
+                return Self::with_sink(Arc::clone(&sink.child), Box::new(sink), output);
+            }
             AudioMode::Stdout => Box::new(StdoutSink {
                 output: std::io::stdout(),
             }),
             AudioMode::Null | AudioMode::Off => Box::new(NullSink),
         };
+        Self::with_sink(SharedChild::default(), sink, output)
+    }
+
+    fn with_sink(
+        child: SharedChild,
+        mut sink: Box<dyn PcmSink>,
+        output: AudioOut,
+    ) -> Result<Self, String> {
         let thread_output = output.clone();
         let thread = thread::Builder::new()
             .name("qemu-audio-out".to_owned())
@@ -913,6 +936,7 @@ impl AudioOutputThread {
             .map_err(|error| format!("start audio output thread: {error}"))?;
         Ok(Self {
             output,
+            child,
             thread: Some(thread),
         })
     }
@@ -921,9 +945,20 @@ impl AudioOutputThread {
 impl Drop for AudioOutputThread {
     fn drop(&mut self) {
         self.output.close();
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        // A write to a stalled sound server returns once the helper reading it is gone.
+        let deadline = Instant::now() + STOP_PATIENCE;
+        while !thread.is_finished() {
+            stop_child(&self.child);
+            if Instant::now() >= deadline {
+                debug!(target: "audio", "audio output did not stop in time");
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        if thread.join().is_err() {
             debug!(target: "audio", "audio output thread panicked during shutdown");
         }
     }
@@ -965,9 +1000,12 @@ fn spawn_playback(
     Ok((child, input))
 }
 
-fn stop_child(mut child: Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+fn stop_child(child: &SharedChild) {
+    let child = child.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 /// Captures PulseAudio PCM into `microphone`, following QEMU's negotiated format.
@@ -1096,6 +1134,29 @@ mod tests {
         assert_eq!(
             aligner.push(vec![8, 9, 10, 11, 12]),
             Some(vec![5, 6, 7, 8, 9, 10, 11, 12])
+        );
+    }
+
+    #[test]
+    fn stopping_playback_does_not_wait_for_a_stalled_sound_server() {
+        let mut command = Command::new("sleep");
+        command.arg("30").stdin(Stdio::piped());
+        let output = AudioOut::new();
+        let sink = PulseSink::with_child(command.spawn().unwrap(), PcmFormat::default());
+        let thread =
+            AudioOutputThread::with_sink(Arc::clone(&sink.child), Box::new(sink), output.clone())
+                .unwrap();
+        // More than a pipe holds, so the sink's write blocks.
+        output.push(vec![0; 200_000]);
+        thread::sleep(Duration::from_millis(200));
+        let (stopped, wait) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(thread);
+            let _ = stopped.send(());
+        });
+        assert!(
+            wait.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "dropping the playback thread waits for the sound server"
         );
     }
 
