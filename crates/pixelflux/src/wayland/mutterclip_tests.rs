@@ -659,6 +659,31 @@ fn a_socket_is_the_host_by_either_spelling() {
     assert!(slot.hub_for(path).is_err());
 }
 
+/// A host that goes and comes back on its socket, as a restarted GNOME Shell does, gets a new hub:
+/// the watch armed on the one before still hears of its copies, since the server's watch stays
+/// armed while the socket answers.
+#[test]
+fn a_host_that_comes_back_keeps_the_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("wayland-host");
+    let _host = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let path = socket.to_str().unwrap();
+    let slot = HostSlot::default();
+    let before = Rig::new();
+    slot.set(Some(HostClipboard::new(path, Some(before.hub.clone()))));
+    slot.set(None);
+    let after = Rig {
+        hub: Arc::default(),
+        told: before.told,
+    };
+    slot.set(Some(HostClipboard::new(path, Some(after.hub.clone()))));
+    let desk = Desk::new();
+    let _session = after.session(&desk);
+    after.told();
+    desk.copy(&[(UTF8, b"after the restart")]);
+    assert_eq!(after.told(), [[UTF8]]);
+}
+
 /// A session bus of the test's own, ended with it.
 struct PrivateBus {
     daemon: std::process::Child,
