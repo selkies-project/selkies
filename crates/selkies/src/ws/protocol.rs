@@ -96,12 +96,17 @@ pub fn still_message(update: &StillUpdate) -> Bytes {
             stamp,
             width,
             height,
+        }
+        | StillUpdate::Restart {
+            stamp,
+            width,
+            height,
         } => (2, stamp, width, height),
     };
     let mut out = Vec::with_capacity(match update {
         StillUpdate::Tile { png, .. } => png.len() + 18,
         StillUpdate::Clear { rects, .. } => rects.len() * 8 + 10,
-        StillUpdate::Reset { .. } => 10,
+        StillUpdate::Reset { .. } | StillUpdate::Restart { .. } => 10,
     });
     out.extend_from_slice(&[OPCODE_STILL, kind]);
     out.extend_from_slice(&stamp.to_be_bytes());
@@ -110,7 +115,7 @@ pub fn still_message(update: &StillUpdate) -> Bytes {
     let rects = match update {
         StillUpdate::Tile { rect, .. } => std::slice::from_ref(rect),
         StillUpdate::Clear { rects, .. } => rects.as_slice(),
-        StillUpdate::Reset { .. } => &[],
+        StillUpdate::Reset { .. } | StillUpdate::Restart { .. } => &[],
     };
     for v in rects.iter().flatten() {
         out.extend_from_slice(&v.to_be_bytes());

@@ -3,7 +3,8 @@
 #include <string.h>
 /* Scans the "input" subsystem (or the one named as the argument) and reports
  * how many devices it holds, how many carry ID_INPUT_JOYSTICK, and how many
- * are Selkies virtual pads, then the devnode of each device on its own line. */
+ * are Selkies virtual pads, then the devnode of each device on its own line,
+ * and which are tablets or are not found again by their device number. */
 int main(int argc, char **argv) {
     const char *subsystem = argc > 1 ? argv[1] : "input";
     struct udev *u = udev_new();
@@ -22,6 +23,12 @@ int main(int argc, char **argv) {
         const char *sp = udev_device_get_syspath(d);
         if (sp && strncmp(sp, "/sys/devices/virtual/selkies_pad", 32) == 0) virt++;
         if (j && *j == '1') { joy++; printf("  joystick: %s\n", dn ? dn : "(no devnode)"); }
+        const char *t = udev_device_get_property_value(d, "ID_INPUT_TABLET");
+        if (t && *t == '1') printf("  tablet: %s\n", dn ? dn : "(no devnode)");
+        struct udev_device *again = dn ? udev_device_new_from_devnum(u, 'c', udev_device_get_devnum(d)) : NULL;
+        const char *same = again ? udev_device_get_devnode(again) : NULL;
+        if (dn && (!same || strcmp(same, dn) != 0)) printf("  lost: %s\n", dn);
+        if (again) udev_device_unref(again);
         printf("DEV %s %s\n", sp, dn ? dn : "-");
         udev_device_unref(d);
     }

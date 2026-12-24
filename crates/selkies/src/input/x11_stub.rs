@@ -37,6 +37,21 @@ pub enum KeymapEvent {
     Modifier,
 }
 
+/// What the server reported on the input connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkEvent {
+    Keymap(KeymapEvent),
+    Devices { enabled: bool },
+}
+
+/// How far the server has taken the uinput tablet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelPenState {
+    Unseen,
+    Opened,
+    Ready,
+}
+
 /// The connection to the X server, as the shim and the pointer logic use it.
 pub trait XLink: Send + Sync {
     /// The server's keycode range.
@@ -60,6 +75,38 @@ pub trait XLink: Send + Sync {
     fn fake_motion(&self, x: i16, y: i16, relative: bool);
     /// XTEST button press or release, queued and not flushed.
     fn fake_button(&self, button: u8, down: bool);
+    /// Whether the server has the pen and eraser devices.
+    fn has_pen(&self) -> bool {
+        false
+    }
+    /// The root window's size, asked of the server.
+    fn root_size(&self) -> Option<(u16, u16)> {
+        None
+    }
+    /// XTEST event of the pen device, or of the eraser, with its axes.
+    fn fake_pen(
+        &self,
+        _eraser: bool,
+        _event: super::x11_pen::PenEvent,
+        _axes: super::x11_pen::PenAxes,
+    ) {
+    }
+    /// Whether the server is an Xvfb.
+    fn is_xvfb(&self) -> bool {
+        true
+    }
+    /// How far the server has taken the uinput tablet.
+    fn kernel_pen(&self) -> KernelPenState {
+        KernelPenState::Unseen
+    }
+    /// The screen's size while the server reads the uinput tablet.
+    fn kernel_pen_screen(&self) -> Option<(u16, u16)> {
+        None
+    }
+    /// Have changes of the server's input devices reported.
+    fn watch_devices(&self) {}
+    /// Span the uinput tablet's X devices over the whole screen.
+    fn span_kernel_pen(&self) {}
     /// Write out every queued request.
     fn flush(&self);
     /// Round trip to the server, so the requests before it have been processed.
@@ -84,9 +131,9 @@ pub trait XLink: Send + Sync {
     fn autorepeat(&self) -> Option<(u16, u16)>;
     /// Whether the server reads kernel input devices itself (`_display_reads_kernel_input`).
     fn reads_kernel_input(&self) -> bool;
-    /// Block until the server sends a keymap event; None once the connection is gone, or at
-    /// once on a link that delivers no events.
-    fn wait_keymap_event(&self) -> Option<KeymapEvent>;
+    /// Block until the server sends an event; None once the connection is gone, or at once
+    /// on a link that delivers no events.
+    fn wait_event(&self) -> Option<LinkEvent>;
     /// Whether the connection has broken.
     fn broken(&self) -> bool;
     /// Shut the socket down, waking a thread blocked on the connection with an error, so an
@@ -181,7 +228,7 @@ impl XLink for X11Link {
         false
     }
 
-    fn wait_keymap_event(&self) -> Option<KeymapEvent> {
+    fn wait_event(&self) -> Option<LinkEvent> {
         None
     }
 

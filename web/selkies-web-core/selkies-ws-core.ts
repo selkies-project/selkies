@@ -144,7 +144,8 @@ import {
   digestedPayload
 } from './lib/clipboard-sync.ts';
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, STREAM_SIDE_CAP } from './lib/stream-density.ts';
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from './lib/stream-density.ts';
+import type { AutoStreamBox } from './lib/stream-density.ts';
 import {
   createFileUploader
 } from './lib/file-upload.ts';
@@ -2272,7 +2273,7 @@ const enterFullscreen = (gaming: boolean): void => {
   } else if (document.fullscreenElement === null) {
     // Gaming mode before the input handler exists: the browser's own keyboard
     // lock, where it has one, is all that can be asked for.
-    document.documentElement.requestFullscreen((gaming ? { keyboardLock: 'browser' } : undefined) as FullscreenOptions | undefined)
+    document.documentElement.requestFullscreen(gaming ? { keyboardLock: 'browser' } : undefined)
       .catch((): void => {});
   }
 };
@@ -3673,9 +3674,17 @@ const updateCanvasImageRendering = (): void => {
     return;
   }
   const dpr = window.devicePixelRatio || 1;
-  if (isSharedMode || window.manual_resolution || Math.abs(streamDensity() - dpr) > 1e-6) {
+  const box = canvas.getBoundingClientRect();
+  const cssWidth = box.width > 0 ? box.width : (parseFloat(canvas.style.width) || 0);
+  const cssHeight = box.height > 0 ? box.height : (parseFloat(canvas.style.height) || 0);
+  const isOneToOne = !isSharedMode && !window.manual_resolution
+    && Math.abs(streamDensity() - dpr) <= 1e-6
+    && canvas.width > 0 && canvas.height > 0
+    && cssWidth > 0 && cssHeight > 0
+    && streamFillsBox(canvas.width, canvas.height, cssWidth, cssHeight, dpr);
+  if (!isOneToOne) {
     if (canvas.style.imageRendering !== 'auto') {
-      console.log("Smoothing enabled for manual resolution, high-DPR scaling, or shared mode.");
+      console.log("Smoothing enabled for manual resolution, high-DPR scaling, alignment mismatch, or shared mode.");
       canvas.style.imageRendering = 'auto';
     }
   } else {
@@ -3720,7 +3729,9 @@ body {
   height: 100%;
   width: 100%;
   position: relative;
+  /* Clipped, not hidden, where the browser knows it: focus and the caret scroll a hidden box too. */
   overflow: hidden;
+  overflow: clip;
 }
 .video-container video,
 .video-container canvas,
@@ -4407,8 +4418,10 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
         const rect = videoContainer ? videoContainer.getBoundingClientRect() : { width: window.innerWidth, height: window.innerHeight };
         settingsToSend['manual_resolution'] = false;
         
-        const [initW, initH] = floorRequest(capStreamSize(alignResolution(rect.width * dpr), alignResolution(rect.height * dpr))
-          .map(alignResolution));
+        const [initW, initH] = floorRequest(
+          capStreamSize(Math.floor(rect.width * dpr + 1e-9), Math.floor(rect.height * dpr + 1e-9))
+            .map(alignResolution),
+        );
 
         settingsToSend['initialClientWidth'] = initW;
         settingsToSend['initialClientHeight'] = initH;
@@ -4442,18 +4455,19 @@ function sendResolutionToServer(width: number, height: number): void {
 
   let realWidth, realHeight;
   let dprUsed = 1;
+  let rawWidth, rawHeight;
 
   if (window.manual_resolution) {
-    realWidth = alignResolution(width);
-    realHeight = alignResolution(height);
+    rawWidth = Math.floor(width + 1e-9);
+    rawHeight = Math.floor(height + 1e-9);
   } else {
     dprUsed = streamDensity();
     appliedStreamDensity = dprUsed;
     if (window.webrtcInput && window.webrtcInput.setStreamDensity) {
       window.webrtcInput.setStreamDensity(dprUsed);
     }
-    realWidth = alignResolution(width * dprUsed);
-    realHeight = alignResolution(height * dprUsed);
+    rawWidth = Math.floor(width * dprUsed + 1e-9);
+    rawHeight = Math.floor(height * dprUsed + 1e-9);
     // A request at a density the last SETTINGS did not report: the layout
     // carries the reported scale to the other pages, so it is sent again.
     if (reportedStreamDensity > 0 && Math.abs(dprUsed - reportedStreamDensity) > 1e-6) {
@@ -4463,11 +4477,15 @@ function sendResolutionToServer(width: number, height: number): void {
 
   // A capped request no longer equals the CSS size times the density, so the
   // realized size counts as a divergence for it.
-  const capped = realWidth > STREAM_SIDE_CAP || realHeight > STREAM_SIDE_CAP;
+  const capped = rawWidth > STREAM_SIDE_CAP || rawHeight > STREAM_SIDE_CAP;
   if (capped) {
-    [realWidth, realHeight] = capStreamSize(realWidth, realHeight).map(alignResolution);
-  } else if (!window.manual_resolution) {
-    [realWidth, realHeight] = floorRequest([realWidth, realHeight]);
+    [realWidth, realHeight] = capStreamSize(rawWidth, rawHeight).map(alignResolution);
+  } else {
+    realWidth = alignResolution(rawWidth);
+    realHeight = alignResolution(rawHeight);
+    if (!window.manual_resolution) {
+      [realWidth, realHeight] = floorRequest([realWidth, realHeight]);
+    }
   }
   lastRequestedStreamRes = (window.manual_resolution || capped) ? null : [realWidth, realHeight, width, height];
 
@@ -4536,12 +4554,15 @@ function applyManualCanvasStyle(targetWidth: number, targetHeight: number, scale
     console.warn(`Cannot apply manual canvas style: Invalid target dimensions ${targetWidth}x${targetHeight}`);
     return;
   }
-  canvasGeomDirty = true;
-  lastDrawnJpegStripeFrameId = {};
-
   const dpr = (isSharedMode || window.manual_resolution) ? 1 : streamDensity();
   const internalBufferWidth = alignResolution(targetWidth * dpr);
   const internalBufferHeight = alignResolution(targetHeight * dpr);
+  if (internalBufferWidth <= 0 || internalBufferHeight <= 0) {
+    console.warn(`Cannot apply manual canvas style: Aligned dimensions ${internalBufferWidth}x${internalBufferHeight} are invalid for ${targetWidth}x${targetHeight}`);
+    return;
+  }
+  canvasGeomDirty = true;
+  lastDrawnJpegStripeFrameId = {};
 
   if (canvas.width !== internalBufferWidth || canvas.height !== internalBufferHeight) {
     canvas.width = internalBufferWidth;
@@ -4556,7 +4577,7 @@ function applyManualCanvasStyle(targetWidth: number, targetHeight: number, scale
   let cssWidthStr, cssHeightStr, topStr, leftStr;
 
   if (scaleToFit) {
-    const logicalAspectRatio = targetWidth / targetHeight;
+    const logicalAspectRatio = internalBufferWidth / internalBufferHeight;
     const containerAspectRatio = containerWidth / containerHeight;
     let cssWidth, cssHeight;
     if (logicalAspectRatio > containerAspectRatio) {
@@ -4583,8 +4604,8 @@ function applyManualCanvasStyle(targetWidth: number, targetHeight: number, scale
     console.log(`Applied manual style (Scaled): CSS ${cssWidth.toFixed(2)}x${cssHeight.toFixed(2)}, Buffer ${internalBufferWidth}x${internalBufferHeight}, Pos ${leftOffset.toFixed(2)},${topOffset.toFixed(2)}`);
   } else {
     const pixelsPerCss = window.devicePixelRatio || 1;
-    const cssWidth = targetWidth / pixelsPerCss;
-    const cssHeight = targetHeight / pixelsPerCss;
+    const cssWidth = internalBufferWidth / pixelsPerCss;
+    const cssHeight = internalBufferHeight / pixelsPerCss;
     cssWidthStr = `${cssWidth}px`;
     cssHeightStr = `${cssHeight}px`;
     const topOffset = (containerHeight - cssHeight) / 2;
@@ -4618,13 +4639,47 @@ function applyManualCanvasStyle(targetWidth: number, targetHeight: number, scale
 }
 
 /**
+ * Lays the canvas over `box` (`autoStreamBox`). At exact 1:1 (`box.exact`),
+ * the input overlay is placed over the whole container so a mouse thrown to
+ * the window's edge still reaches the session there, clamped to the stream;
+ * otherwise the overlay follows `box`. Sets `streamResolutionDiverged` when
+ * the container margin or the buffer-to-box fill exceeds `STREAM_FILL_TOLERANCE`.
+ * @param box Where the canvas goes.
+ * @param containerWidth In CSS pixels.
+ * @param containerHeight In CSS pixels.
+ * @param density Stream pixels per CSS pixel the request was built with.
+ */
+function placeAutoCanvas(box: AutoStreamBox, containerWidth: number, containerHeight: number, density: number): void {
+  if (!canvas) return;
+  const place = (style: CSSStyleDeclaration, left: number, top: number, width: number, height: number): void => {
+    style.position = 'absolute';
+    style.left = `${left}px`;
+    style.top = `${top}px`;
+    style.width = `${width}px`;
+    style.height = `${height}px`;
+  };
+  place(canvas.style, box.left, box.top, box.width, box.height);
+  canvas.style.objectFit = 'fill';
+  canvas.style.display = 'block';
+  const overlayInput = document.getElementById('overlayInput');
+  if (overlayInput) {
+    if (box.exact) place(overlayInput.style, 0, 0, containerWidth, containerHeight);
+    else place(overlayInput.style, box.left, box.top, box.width, box.height);
+  }
+  const margin = Math.max(containerWidth - box.width, containerHeight - box.height) * (window.devicePixelRatio || 1);
+  window.streamResolutionDiverged = margin > STREAM_FILL_TOLERANCE
+    || !streamFillsBox(canvas.width, canvas.height, box.width, box.height, density);
+}
+
+/**
  * Sizes the canvas for the stream's own resolution: the backing buffer at the
  * DPR-scaled size, raised to the operator's floor as the request is
- * (`floorRequest`), and the CSS box at the stream size, centered in the
- * container, with the overlay input following. Where the buffer's alignment
- * leaves it short of the box, or the floor past it, input maps through the box
- * (`streamResolutionDiverged`). The per-row JPEG stripe ids are reset as in
- * applyManualCanvasStyle.
+ * (`floorRequest`), and the CSS box centered in the container via
+ * `placeAutoCanvas` (with the overlay covering the whole container at exact 1:1
+ * or following the box otherwise). Where the container margin, buffer
+ * alignment, or floor leaves the stream short of or past the box, input maps
+ * through the box (`streamResolutionDiverged`). The per-row JPEG stripe ids
+ * are reset as in applyManualCanvasStyle.
  * @param streamWidth
  * @param streamHeight
  */
@@ -4638,6 +4693,7 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
   canvasGeomDirty = true;
 
   const dpr = streamDensity();
+  const deviceDpr = window.devicePixelRatio || 1;
   const [internalBufferWidth, internalBufferHeight] =
     floorRequest([alignResolution(streamWidth * dpr), alignResolution(streamHeight * dpr)]);
 
@@ -4647,58 +4703,45 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
     console.log(`Canvas internal buffer reset to: ${internalBufferWidth}x${internalBufferHeight}`);
     syncWireGeom();
   }
-  window.streamResolutionDiverged =
-    !streamFillsBox(internalBufferWidth, internalBufferHeight, streamWidth, streamHeight, dpr);
-
-  const cssWidth = `${streamWidth}px`;
-  const cssHeight = `${streamHeight}px`;
-
-  canvas.style.width = cssWidth;
-  canvas.style.height = cssHeight;
-
-  const overlayInput = document.getElementById('overlayInput');
-  if (overlayInput) {
-      overlayInput.style.width = cssWidth;
-      overlayInput.style.height = cssHeight;
-      overlayInput.style.position = 'absolute';
-  }
-
   const container = canvas.parentElement;
-  if (container) {
-    const containerWidth = container.clientWidth;
-    const containerHeight = container.clientHeight;
+  const containerRect = container?.getBoundingClientRect();
+  const containerWidth = containerRect && containerRect.width > 0 ? containerRect.width : streamWidth;
+  const containerHeight = containerRect && containerRect.height > 0 ? containerRect.height : streamHeight;
+  const box = autoStreamBox({
+    streamWidth: internalBufferWidth,
+    streamHeight: internalBufferHeight,
+    containerWidth,
+    containerHeight,
+    targetWidth: streamWidth,
+    targetHeight: streamHeight,
+    dpr: deviceDpr,
+    allowExact: !isSharedMode && !window.manual_resolution && Math.abs(dpr - deviceDpr) <= 1e-6,
+  });
 
-    const leftOffset = Math.floor((containerWidth - streamWidth) / 2);
-    const topOffset = Math.floor((containerHeight - streamHeight) / 2);
-
-    canvas.style.position = 'absolute';
-    canvas.style.top = `${topOffset}px`;
-    canvas.style.left = `${leftOffset}px`;
-    
-    if (overlayInput) {
-        overlayInput.style.top = `${topOffset}px`;
-        overlayInput.style.left = `${leftOffset}px`;
-    }
-
-    console.log(`Reset canvas CSS to ${streamWidth}px x ${streamHeight}px, Pos ${leftOffset},${topOffset}, object-fit: fill. Buffer: ${internalBufferWidth}x${internalBufferHeight}`);
-  } else {
-    canvas.style.position = 'absolute';
-    canvas.style.top = '0px';
-    canvas.style.left = '0px';
-    if (overlayInput) {
-        overlayInput.style.top = '0px';
-        overlayInput.style.left = '0px';
-    }
-    console.log(`Reset canvas CSS to ${streamWidth}px x ${streamHeight}px, Pos 0,0 (no parent metrics), object-fit: fill. Buffer: ${internalBufferWidth}x${internalBufferHeight}`);
-  }
-
-  canvas.style.objectFit = 'fill';
-  canvas.style.display = 'block';
+  placeAutoCanvas(box, containerWidth, containerHeight, dpr);
+  console.log(`Reset canvas CSS to ${box.width}px x ${box.height}px, Pos ${box.left},${box.top}, object-fit: fill. Buffer: ${internalBufferWidth}x${internalBufferHeight}`);
   updateCanvasImageRendering();
   syncSinkToCanvasStyle();
 
   if (window.webrtcInput && typeof window.webrtcInput.resize === 'function') {
       window.webrtcInput.resize();
+  }
+}
+
+/**
+ * Restyles a pinned primary display (`enable_resize=false`) to uncapped window
+ * dimensions on the initial `server_settings` payload. `initializeInput` runs on
+ * `MODE` before `server_settings` sets `window.enable_resize`, so the initial
+ * styling used the capped box; subsequent `server_settings` broadcasts must not
+ * reset the canvas buffer after `stream_resolution` has reconciled it.
+ */
+function restylePinnedPrimaryOnInitialServerSettings(isInitialServerSettings: boolean): void {
+  if (!isInitialServerSettings || isSharedMode || window.enable_resize !== false || displayId === 'display2') {
+    return;
+  }
+  const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
+  if (currentWindowRes[0] > 0 && currentWindowRes[1] > 0) {
+    resetCanvasStyle(currentWindowRes[0], currentWindowRes[1]);
   }
 }
 
@@ -5513,7 +5556,7 @@ const initializeInput = (): void => {
   inputInstance.displayId = displayId;
   inputInstance.setFingerScroll(serverFingerScroll);
   inputInstance.setPen(serverPen);
-  inputInstance.setGamepadMotion(serverGamepadMotion);
+  inputInstance.setGamepadMotion(gamepadMotionWanted());
   inputInstance.motionBacklog = (): number => (websocket ? websocket.bufferedAmount : 0);
   inputInstance.setShortcutsEnabled(keyboardShortcuts);
 
@@ -5627,24 +5670,19 @@ const initializeInput = (): void => {
 
     console.log("handleResizeUI: Auto-resize triggered (e.g., by window resize event).");
     const windowResolution = inputInstance.getWindowResolution();
-    let evenWidth = alignResolution(windowResolution[0]);
-    let evenHeight = alignResolution(windowResolution[1]);
-
     const dpr = streamDensity();
     appliedStreamDensity = dpr;
     if (inputInstance && inputInstance.setStreamDensity) inputInstance.setStreamDensity(dpr);
-    if (evenWidth * dpr > STREAM_SIDE_CAP || evenHeight * dpr > STREAM_SIDE_CAP) {
-        [evenWidth, evenHeight] = capStreamSize(evenWidth, evenHeight, STREAM_SIDE_CAP / dpr).map(alignResolution);
-    }
+    const [autoWidth, autoHeight] = capCssForStream(windowResolution[0], windowResolution[1], dpr);
 
-    if (evenWidth <= 0 || evenHeight <= 0) {
-      console.warn(`handleResizeUI: Calculated invalid dimensions (${evenWidth}x${evenHeight}). Skipping resize send.`);
+    if (alignResolution(autoWidth * dpr) <= 0 || alignResolution(autoHeight * dpr) <= 0) {
+      console.warn(`handleResizeUI: Calculated invalid dimensions (${autoWidth}x${autoHeight}). Skipping resize send.`);
       return;
     }
 
     clearAllVncStripeDecoders();
-    sendResolutionToServer(evenWidth, evenHeight);
-    resetCanvasStyle(evenWidth, evenHeight);
+    sendResolutionToServer(autoWidth, autoHeight);
+    resetCanvasStyle(autoWidth, autoHeight);
   };
 
   handleResizeUI_globalRef = handleResizeUI;
@@ -5692,17 +5730,13 @@ const initializeInput = (): void => {
   } else if (!window.manual_resolution) {
     console.log("initializeInput: Auto-resolution mode. Attaching 'resize' event listener for subsequent changes.");
     window.addEventListener('resize', originalWindowResizeHandler);
-    const videoContainer = document.querySelector('.video-container');
-    let currentAutoWidth, currentAutoHeight;
-    if (videoContainer) {
-      const rect = videoContainer.getBoundingClientRect();
-      currentAutoWidth = alignResolution(rect.width);
-      currentAutoHeight = alignResolution(rect.height);
-    } else {
-      currentAutoWidth = alignResolution(window.innerWidth);
-      currentAutoHeight = alignResolution(window.innerHeight);
-    }
-    if (currentAutoWidth <= 0 || currentAutoHeight <= 0) {
+    const dpr = streamDensity();
+    const initialWindowRes = inputInstance.getWindowResolution();
+    const canResize = window.enable_resize !== false || displayId === 'display2';
+    let [currentAutoWidth, currentAutoHeight] = canResize
+      ? capCssForStream(initialWindowRes[0], initialWindowRes[1], dpr)
+      : initialWindowRes;
+    if (alignResolution(currentAutoWidth * dpr) <= 0 || alignResolution(currentAutoHeight * dpr) <= 0) {
       console.warn(`initializeInput: Current auto-calculated dimensions are invalid (${currentAutoWidth}x${currentAutoHeight}). Defaulting canvas style to 1024x768 (logical) for initial setup. The resolution sent by onopen should prevail on the server.`);
       currentAutoWidth = 1024;
       currentAutoHeight = 768;
@@ -5819,8 +5853,14 @@ async function applyOutputDevice(): Promise<void> {
 
 window.addEventListener('message', receiveMessage, false);
 
-/** Applies the gamepad toggle to the manager's polling; a shared page always polls. */
+/** Whether the pads' motion goes to the session: where it takes it, while this page polls gamepads. */
+function gamepadMotionWanted(): boolean {
+  return serverGamepadMotion && (isSharedMode || isGamepadEnabled);
+}
+
+/** Applies the gamepad toggle to the manager's polling and to motion; a shared page always polls. */
 function applyGamepadPolling(): void {
+  if (window.webrtcInput) window.webrtcInput.setGamepadMotion(gamepadMotionWanted());
   const manager = window.webrtcInput && window.webrtcInput.gamepadManager;
   if (!manager) {
     console.warn("Client: window.webrtcInput.gamepadManager not found; cannot apply the gamepad toggle.");
@@ -5846,11 +5886,16 @@ function applyGamepadPolling(): void {
  * off as well where the page's policy refuses workers (`workersBlocked`),
  * since its decoder runs in one; the
  * microphone and webcam start their uplinks; the gamepad policy seeds a
- * toggle the browser has not persisted.
+ * toggle the browser has not persisted. A dashboard shows gamepads on until
+ * told, so any page that has them off says so.
  * @param serverSettings
  */
 function applyStartPolicy(serverSettings: Record<string, ServerSettingEntry>): void {
-  if (isSharedMode || displayId !== 'primary') return;
+  if (isSharedMode) return;
+  if (displayId !== 'primary') {
+    if (!isGamepadEnabled) postSidebarButtonUpdate();
+    return;
+  }
   const setting = (key: string): ServerSettingEntry | null => (serverSettings && serverSettings[key]) || null;
   const startsOn = (key: string, fallback: boolean): boolean => {
     const s = setting(key);
@@ -5892,10 +5937,9 @@ function applyStartPolicy(serverSettings: Record<string, ServerSettingEntry>): v
     if (isGamepadEnabled !== wanted) {
       isGamepadEnabled = wanted;
       applyGamepadPolling();
-      sidebarChanged = true;
     }
   }
-  if (sidebarChanged) postSidebarButtonUpdate();
+  if (sidebarChanged || !isGamepadEnabled) postSidebarButtonUpdate();
 }
 
 /** Posts `sidebarButtonStatusUpdate` with the state of every pipeline toggle to the dashboards. */
@@ -6022,8 +6066,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
           } else if (!isSharedMode) {
             if (window.enable_resize !== false || displayId !== 'primary') {
               const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
-              const autoWidth = alignResolution(currentWindowRes[0]);
-              const autoHeight = alignResolution(currentWindowRes[1]);
+              const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
               sendResolutionToServer(autoWidth, autoHeight);
               resetCanvasStyle(autoWidth, autoHeight);
             }
@@ -6142,8 +6185,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
       setBoolParam('manual_resolution', false);
       if (window.enable_resize !== false || displayId !== 'primary') {
         const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
-        const autoWidth = alignResolution(currentWindowRes[0]);
-        const autoHeight = alignResolution(currentWindowRes[1]);
+        const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
         resetCanvasStyle(autoWidth, autoHeight);
         if (isVideoEncoder(currentEncoderMode)) {
           console.log("Clearing VNC stripe decoders due to resolution reset to window.");
@@ -6791,6 +6833,18 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
   }
   if (settingsChanged && send) {
     sendFullSettingsUpdateToServer('handleSettingsMessage', fromServer ? null : Object.keys(settings));
+  }
+  if (settings.force_aligned_resolution !== undefined && !isSharedMode) {
+    if (window.manual_resolution && manual_width != null && manual_height != null) {
+      applyManualCanvasStyle(manual_width, manual_height, scaleLocallyManual);
+    } else if (window.enable_resize !== false || displayId === 'display2') {
+      const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
+      const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
+      if (send && initialSettingsSent) {
+        sendResolutionToServer(autoWidth, autoHeight);
+      }
+      resetCanvasStyle(autoWidth, autoHeight);
+    }
   }
 }
 
@@ -7674,7 +7728,8 @@ self.onmessage = (e) => {
  * Every call site keeps the API it had; only the thread the bytes are read on
  * changes. `bufferedAmount` is the worker's last report plus what has been
  * handed over since, so the backpressure gates that read it never see less
- * than the socket really holds.
+ * than the socket really holds. Its end is always told, once: a worker that
+ * never started, or that ends before its socket has closed, tells of none.
  */
 class WorkerWebSocket {
   /** `WebSocket.CONNECTING`, `OPEN` or `CLOSED`, as the worker last reported. */
@@ -7688,7 +7743,10 @@ class WorkerWebSocket {
   _listeners: Record<string, ((ev: object) => void)[]>;
   _buffered: number;
   _worker: Worker;
+  _workerURL: string;
   _retiring?: boolean;
+  /** Whether the socket's end was told, or is nobody's to hear. */
+  _ended = false;
 
   /**
    * @param url Session socket URL, query string included.
@@ -7707,11 +7765,12 @@ class WorkerWebSocket {
     this._listeners = {};
     this._buffered = 0;
     const blob = new Blob([SOCKET_WORKER_SRC], { type: 'text/javascript' });
-    const workerURL = URL.createObjectURL(blob);
-    this._worker = new Worker(workerURL);
-    URL.revokeObjectURL(workerURL);
+    // Kept until the worker reports: one still to be fetched would find the address gone.
+    this._workerURL = URL.createObjectURL(blob);
+    this._worker = new Worker(this._workerURL);
     let reported = false;
     this._worker.onmessage = (e: MessageEvent<SocketWorkerMessage>): void => {
+      if (!reported) URL.revokeObjectURL(this._workerURL);
       reported = true;
       const m = e.data;
       if (m.type === 'message') {
@@ -7736,19 +7795,25 @@ class WorkerWebSocket {
       }
       if (m.type === 'error') { if (this.onerror) this.onerror(m); this._emit('error', m); return; }
       if (m.type === 'close') {
-        this.readyState = WebSocket.CLOSED;
-        if (this.onclose) this.onclose(m);
-        this._emit('close', m);
+        this._end(m);
         this._retire();
         return;
       }
     };
-    this._worker.onerror = (): void => {
-      if (reported || !onBlocked) return;
+    this._worker.onerror = (e: Event): void => {
+      if (reported) return;
+      // A script that threw comes with its message; one that did not load, without.
+      const unloaded = !(e instanceof ErrorEvent);
       setTimeout((): void => {
-        if (reported || !workersBlocked()) return;
-        this._retire();
-        onBlocked();
+        if (reported) return;
+        if (onBlocked && workersBlocked()) {
+          this._ended = true;
+          this._retire();
+          onBlocked();
+        } else if (unloaded) {
+          this._end();
+          this._retire();
+        }
       }, 0);
     };
     this._worker.postMessage({ type: 'open', url, primary, protocols });
@@ -7918,13 +7983,31 @@ class WorkerWebSocket {
   }
 
   /**
-   * Ends the worker once, whichever side closed the socket.
+   * Tells the socket's end once.
+   * @param close The worker's report, or none where the worker gave none.
+   * @returns
+   */
+  _end(close: SocketClose = { code: 1006, reason: '', wasClean: false }): void {
+    if (this._ended) return;
+    this._ended = true;
+    this.readyState = WebSocket.CLOSED;
+    if (this.onclose) this.onclose(close);
+    this._emit('close', close);
+  }
+
+  /**
+   * Ends the worker once, whichever side closed the socket, and tells the
+   * socket's end for a worker that has not by then.
    * @returns
    */
   _retire(): void {
     if (this._retiring) return;
     this._retiring = true;
-    setTimeout((): void => { try { this._worker.terminate(); } catch (e) { /* already gone */ } }, 2000);
+    setTimeout((): void => {
+      try { this._worker.terminate(); } catch (e) { /* already gone */ }
+      URL.revokeObjectURL(this._workerURL);
+      this._end();
+    }, 2000);
   }
 }
 
@@ -8770,7 +8853,8 @@ class WorkerWebSocket {
         };
         settingsToSend['manual_resolution'] = false;
         [settingsToSend['initialClientWidth'], settingsToSend['initialClientHeight']] =
-          floorRequest([alignResolution(rect.width * dpr), alignResolution(rect.height * dpr)]);
+          floorRequest(capStreamSize(Math.floor(rect.width * dpr + 1e-9), Math.floor(rect.height * dpr + 1e-9))
+            .map(alignResolution));
       }
 
       settingsToSend['scaling_dpi'] = effectiveScalingDpi();
@@ -9558,6 +9642,7 @@ class WorkerWebSocket {
               // The start policy reads the server values (same reasoning as
               // command_enabled) and runs before the held initial audio
               // request is resolved, so nothing is started only to be stopped.
+              const isInitialServerSettings = !serverSettingsReceived;
               if (!serverSettingsReceived) {
                 serverSettingsReceived = true;
                 applyStartPolicy(obj.settings);
@@ -9653,6 +9738,7 @@ class WorkerWebSocket {
               } else {
                   console.log("Server settings payload confirms auto mode. Switching to auto resize handlers.");
                   enableAutoResize();
+                  restylePinnedPrimaryOnInitialServerSettings(isInitialServerSettings);
                   // The connect's request went out before the floor was known.
                   if (floorMoved) handleResizeUI_globalRef?.();
               }
@@ -9758,16 +9844,48 @@ class WorkerWebSocket {
                    resetCanvasStyle(lastRequestedStreamRes![2], lastRequestedStreamRes![3]);
                  } else {
                    console.log(`Server realized stream resolution ${appliedWidth}x${appliedHeight} (canvas buffer ${canvas.width}x${canvas.height}); reconciling.`);
-                   // CSS times the density no longer equals server pixels: input routes through the canvas box.
-                   window.streamResolutionDiverged = true;
                    if (window.manual_resolution) {
+                     window.streamResolutionDiverged = true;
                      manual_width = bufferWidth;
                      manual_height = bufferHeight;
                      applyManualCanvasStyle(manual_width, manual_height, scaleLocallyManual);
                    } else {
-                     // +0.5 keeps the divide/multiply round trip on a fractional density
-                     // from flooring one even step below the realized size.
-                     applyManualCanvasStyle((bufferWidth + 0.5) / dprUsed, (bufferHeight + 0.5) / dprUsed, true);
+                     const deviceDpr = window.devicePixelRatio || 1;
+                     const container = canvas.parentElement;
+                     const containerRect = container?.getBoundingClientRect();
+                     const fallbackW = (bufferWidth + 0.5) / dprUsed;
+                     const fallbackH = (bufferHeight + 0.5) / dprUsed;
+                     const containerW = containerRect && containerRect.width > 0 ? containerRect.width : fallbackW;
+                     const containerH = containerRect && containerRect.height > 0 ? containerRect.height : fallbackH;
+                     const box = autoStreamBox({
+                       streamWidth: bufferWidth,
+                       streamHeight: bufferHeight,
+                       containerWidth: containerW,
+                       containerHeight: containerH,
+                       targetWidth: fallbackW,
+                       targetHeight: fallbackH,
+                       dpr: deviceDpr,
+                       allowExact: !isSharedMode && Math.abs(dprUsed - deviceDpr) <= 1e-6,
+                     });
+                     if (box.exact) {
+                       lastDrawnJpegStripeFrameId = {};
+                       canvasGeomDirty = true;
+                       canvas.width = bufferWidth;
+                       canvas.height = bufferHeight;
+                       syncWireGeom();
+                       placeAutoCanvas(box, containerW, containerH, dprUsed);
+                       updateCanvasImageRendering();
+                       syncSinkToCanvasStyle();
+                       if (window.webrtcInput && typeof window.webrtcInput.resize === 'function') {
+                         window.webrtcInput.resize();
+                       }
+                     } else {
+                       // CSS times the density no longer equals server pixels: input routes through the canvas box.
+                       window.streamResolutionDiverged = true;
+                       // +0.5 keeps the divide/multiply round trip on a fractional density
+                       // from flooring one even step below the realized size.
+                       applyManualCanvasStyle(fallbackW, fallbackH, true);
+                     }
                    }
                  }
                }
@@ -9890,7 +10008,7 @@ class WorkerWebSocket {
                 serverPen = !!payload.pen;
                 if (window.webrtcInput) window.webrtcInput.setPen(serverPen);
                 serverGamepadMotion = !!payload.gamepad_motion;
-                if (window.webrtcInput) window.webrtcInput.setGamepadMotion(serverGamepadMotion);
+                if (window.webrtcInput) window.webrtcInput.setGamepadMotion(gamepadMotionWanted());
                 if (window.webrtcInput && window.webrtcInput.setDisplayLayouts) {
                     window.webrtcInput.setDisplayLayouts(latestDisplayLayouts, displayId);
                 }

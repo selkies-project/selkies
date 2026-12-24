@@ -102,10 +102,10 @@ so keep anything shaped like `<name>` or containing braces inside backticks.
   hints on signatures, and ruff's rules (`ruff.toml`).
 
 Vendored code keeps upstream documentation style and is excluded from the reference: the crates under
-`crates/selkies-rtc/vendor` and the shadcn/ui primitives under `web/selkies-dashboard/src/components/ui`; only
-Selkies-added comments there follow these rules. The vendored crates are vendored so that they can be changed here
-rather than worked around, so editing them is the expected way to fix what they do -- a change belongs upstream as
-well where upstream would take it. The translation tables and the build helpers (`copy-*.ts`, `gendb.ts`, the vite
+`crates/selkies-rtc/vendor` and `crates/pixelflux/vendor`, and the shadcn/ui primitives under
+`web/selkies-dashboard/src/components/ui`; only Selkies-added comments there follow these rules. The vendored crates
+are vendored so that they can be changed here rather than worked around, so editing them is the expected way to fix
+what they do -- a change belongs upstream as well where upstream would take it. The translation tables and the build helpers (`copy-*.ts`, `gendb.ts`, the vite
 and eslint configs) are excluded too.
 
 A file that takes a substantial part of its code verbatim from a BSD-, Apache- or MIT-licensed project opens with

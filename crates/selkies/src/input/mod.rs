@@ -107,6 +107,7 @@ pub use x11_stub as x11_link;
 pub mod windows_link;
 #[cfg(target_os = "windows")]
 pub use windows_link as x11_link;
+pub mod x11_pen;
 pub mod x11_worker;
 
 #[cfg(target_os = "linux")]
@@ -192,6 +193,9 @@ pub trait InputHost: Send + Sync {
     /// The session behind the displays changed after they connected (a rootful Xwayland came
     /// up): the pages are told again what a second display can do.
     fn session_screens_changed(&self);
+    /// What the backend takes of a page's input changed (`Dispatcher::pen_available`): the pages
+    /// are sent the display config again.
+    async fn input_capabilities_changed(&self);
 }
 
 /// Where a trackpad page's pointer echoes go.

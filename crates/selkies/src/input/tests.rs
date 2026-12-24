@@ -20,8 +20,8 @@ use super::dispatch::{FINGER_SCROLL_MAX_PX, POINTER_ECHO_MIN, POINTER_ECHO_POLL,
 use super::handler::{InputConfig, KeyItem, detect_app_compositor_in, xdotool_type_args};
 use super::pointer::Rect;
 use super::wayland_keymap::testing::{FakeSeat, keymap_text};
-use super::x11_keyboard::testing::FakeLink;
-use super::x11_link::XLink;
+use super::x11_keyboard::testing::{FakeKernelPen, FakeLink};
+use super::x11_link::{LinkEvent, XLink};
 use super::x11_worker::XWorker;
 use super::*;
 use crate::clipboard::{Pasted, Session};
@@ -134,6 +134,9 @@ impl InputHost for Rec {
     }
     fn app_compositor_adopted(&self, display: &str) {
         self.call(format!("adopted {display}"));
+    }
+    async fn input_capabilities_changed(&self) {
+        self.call("input capabilities".into());
     }
     fn session_screens_changed(&self) {
         self.call("screens".into());
@@ -1679,7 +1682,7 @@ async fn pointer_echo_x11() {
 }
 
 /// A pen's sample: on the Wayland seat's tablet, its values held to their ranges, out of range
-/// when its connection leaves; on X11 the mouse a pen was before.
+/// when its connection leaves; on an X server without a tablet the mouse a pen was before.
 #[tokio::test]
 async fn pen() {
     let seat = Arc::new(FakeSeat::new(""));
@@ -1811,12 +1814,251 @@ async fn pen() {
 
     let link = Arc::new(FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]));
     let (h, _) = x11(link.clone());
-    assert!(!h.pen_available(), "X11 has no tablet to give a pen");
+    assert!(
+        !h.pen_available(),
+        "a stock X server has no tablet to give a pen"
+    );
     send(&h, &["pn,10,20,0.5,0,0,0,1,0", "pn,12,20,0.5,0,0,0,0,0"], A).await;
     assert_eq!(
         link.recorded.lock().unwrap().buttons,
         [(1, true), (1, false)],
         "the pen's contact is the left button there"
+    );
+}
+
+/// A pen on the X server's tablet: its axes over the whole screen, the tip and the barrel its
+/// buttons, the eraser a device of its own, and one pen at a time.
+#[tokio::test]
+async fn pen_on_x11() {
+    use super::x11_pen::PenEvent::{Button, Motion, ProximityIn, ProximityOut};
+    let mut link = FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]);
+    link.tablet = Some((2560, 720));
+    let link = Arc::new(link);
+    let (h, _) = x11(link.clone());
+    assert!(h.pen_available(), "the server's tablet takes a pen");
+    let pens = async |h: &Arc<Dispatcher>| {
+        h.x().unwrap().drain().await;
+        std::mem::take(&mut link.recorded.lock().unwrap().pens)
+    };
+    let events = |recorded: &[(bool, _, _)]| -> Vec<_> {
+        recorded
+            .iter()
+            .map(|(eraser, e, _)| (*eraser, *e))
+            .collect()
+    };
+
+    send(&h, &["pn,1280,360,0,0,0,0,0,0"], A).await;
+    let hover = [131_072, 131_072, 0, 0, 0, 450];
+    assert_eq!(
+        pens(&h).await,
+        [(false, ProximityIn, hover), (false, Motion, hover)],
+        "a hover comes into range and moves the pointer"
+    );
+    send(
+        &h,
+        &["pn,0,719,0.6,30,-20,45,1,1", "pn,2559,0,0.6,30,-20,135,1,1"],
+        A,
+    )
+    .await;
+    let (down, held) = (
+        [0, 261_780, 39_321, 30, -20, 675],
+        [262_042, 0, 39_321, 30, -20, -675],
+    );
+    assert_eq!(
+        pens(&h).await,
+        [
+            (false, Motion, down),
+            (false, Button(1, true), down),
+            (false, Button(3, true), down),
+            (false, Motion, held),
+        ],
+        "the contact is button 1 and the barrel the right button, with the axes"
+    );
+    send(&h, &["pn,5,5,0.5,0,0,0,1,0"], Some(2)).await;
+    assert!(
+        pens(&h).await.is_empty(),
+        "another browser's pen waits for the one that touches"
+    );
+    send(&h, &["pn,10,10,0.5,0,0,0,3,0"], A).await;
+    assert_eq!(
+        events(&pens(&h).await),
+        [
+            (false, Button(1, false)),
+            (false, Button(3, false)),
+            (false, ProximityOut),
+            (true, ProximityIn),
+            (true, Motion),
+            (true, Button(1, true)),
+        ],
+        "a pen turned over leaves as the pen and comes back as the eraser"
+    );
+    h.release_conn(2);
+    assert!(
+        pens(&h).await.is_empty(),
+        "another connection's leaving leaves the pen"
+    );
+    h.release_conn(A.unwrap());
+    assert_eq!(
+        events(&pens(&h).await),
+        [(true, Button(1, false)), (true, ProximityOut)],
+        "a pen's connection leaving takes it out of range"
+    );
+    send(&h, &["pn,5,5,0,0,0,0,0,0"], Some(2)).await;
+    send(&h, &["pn,6,6,0,0,0,0,0,0"], A).await;
+    assert_eq!(
+        events(&pens(&h).await),
+        [
+            (false, ProximityIn),
+            (false, Motion),
+            (false, ProximityOut),
+            (false, ProximityIn),
+            (false, Motion),
+        ],
+        "a pen that only hovers gives way to another"
+    );
+    h.release_mouse_buttons().await;
+    assert_eq!(
+        events(&pens(&h).await),
+        [(false, ProximityOut)],
+        "releasing held input takes the pen out of range"
+    );
+
+    send(&h, &["m,100,100,0,0", "pn,300,300,0,0,0,0,0,0"], A).await;
+    link.recorded.lock().unwrap().motions.clear();
+    send(&h, &["m,100,100,0,0"], A).await;
+    h.x().unwrap().drain().await;
+    let recorded = link.recorded.lock().unwrap();
+    assert_eq!(
+        (recorded.motions.as_slice(), recorded.buttons.as_slice()),
+        ([(100, 100, false)].as_slice(), [].as_slice()),
+        "the mouse returns to its position after a pen, which presses no button of the mouse's"
+    );
+}
+
+/// A pen on a server that reads the kernel's devices: a uinput tablet once the server has it, its
+/// tools shown first, every browser's pen one tool of it, and none made for an Xvfb.
+#[tokio::test]
+async fn pen_on_a_kernel_tablet() {
+    use std::sync::atomic::Ordering;
+
+    let mut link = FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]);
+    link.hotplugs = Some((2560, 720));
+    *link.pointer.lock().unwrap() = (2559, 0, 0);
+    let link = Arc::new(link);
+    let (h, _) = x11(link.clone());
+    assert!(!h.pen_available(), "no tablet yet");
+    let recorded = link.recorded.clone();
+    let x = h.x().unwrap();
+    assert!(x.may_adopt_kernel_pen().await);
+    assert!(x.adopt_kernel_pen(FakeKernelPen(recorded)).await);
+    assert!(h.pen_available(), "the server took the uinput tablet");
+    let pens = async || {
+        x.drain().await;
+        std::mem::take(&mut link.recorded.lock().unwrap().kernel_pens)
+    };
+    let shown: Vec<_> = pens().await;
+    assert_eq!(
+        shown
+            .iter()
+            .map(|(s, x, y)| (s.eraser, s.out, *x, *y))
+            .collect::<Vec<_>>(),
+        [(true, false, 65535, 0), (true, true, 65535, 0),],
+        "its tools came into range where the pointer is"
+    );
+    send(&h, &["pn,0,719,0.6,30,-20,45,1,1"], A).await;
+    send(&h, &["pn,5,5,0.5,0,0,0,1,0"], Some(2)).await;
+    let drawn = pens().await;
+    assert_eq!(drawn.len(), 1, "one pen at a time: {drawn:?}");
+    let (s, x_axis, y_axis) = drawn[0];
+    assert_eq!((x_axis, y_axis), (0, 65535), "over the whole screen");
+    assert_eq!(
+        (s.pen, s.contact, s.pressure, s.tilt, s.barrel),
+        (0, true, 0.6, (30.0, -20.0), 2),
+        "the one tool, its first barrel button the X driver's right button"
+    );
+    assert_eq!(
+        link.recorded.lock().unwrap().kernel_spans,
+        1,
+        "the tablet spans the screen as the pen comes into range"
+    );
+
+    link.switched_off.store(true, Ordering::Relaxed);
+    x.call(|s| {
+        let link = s.link().clone();
+        s.pen.devices_changed(&*link)
+    })
+    .await;
+    assert!(
+        pens().await.iter().map(|(s, ..)| s.out).eq([true]),
+        "a server that switched the tablet off loses the pen at once"
+    );
+    send(&h, &["pn,7,8,0.6,0,0,0,1,1", "pn,7,9,0,0,0,0,0,0"], A).await;
+    assert!(pens().await.is_empty(), "nothing more of the stroke");
+    {
+        let mut r = link.recorded.lock().unwrap();
+        assert!(
+            !r.buttons.iter().any(|b| b.1),
+            "nor a press: {:?}",
+            r.buttons
+        );
+        assert_eq!(
+            r.motions,
+            [(7, 8, false), (7, 9, false)],
+            "it moves as the mouse"
+        );
+        r.buttons.clear();
+    }
+    send(&h, &["pn,7,9,0.6,0,0,0,1,0", "pn,7,9,0,0,0,0,0,0"], A).await;
+    assert!(
+        pens().await.is_empty(),
+        "the tablet is another server's to read"
+    );
+    assert_eq!(
+        link.recorded.lock().unwrap().buttons,
+        [(1, true), (1, false)],
+        "the next stroke is the mouse's"
+    );
+    link.switched_off.store(false, Ordering::Relaxed);
+    send(&h, &["pn,7,9,0.6,0,0,0,1,0"], A).await;
+    assert_eq!(pens().await.len(), 1, "and the tablet's once it is back on");
+
+    h.release_conn(A.unwrap());
+    let left = pens().await;
+    assert!(
+        left.len() == 1 && left[0].0.out,
+        "and leaves with its page: {left:?}"
+    );
+    assert!(
+        link.recorded.lock().unwrap().pens.is_empty(),
+        "nothing over XTEST"
+    );
+
+    let (server, events) = std::sync::mpsc::channel();
+    let link = FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]);
+    *link.events.lock().unwrap() = Some(events);
+    let (h, _) = x11(Arc::new(link));
+    let x = h.x().unwrap();
+    let on = x.device_switched_on();
+    tokio::pin!(on);
+    server.send(LinkEvent::Devices { enabled: false }).unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(200), on.as_mut()).await;
+    assert!(
+        early.is_err(),
+        "a device that went is no reason to offer a tablet again"
+    );
+    server.send(LinkEvent::Devices { enabled: true }).unwrap();
+    assert!(on.await, "one switched on is");
+    drop(server);
+    assert!(
+        !x.device_switched_on().await,
+        "the wait ends with the connection"
+    );
+
+    let link = Arc::new(FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]));
+    let (h, _) = x11(link);
+    assert!(
+        !h.x().unwrap().may_adopt_kernel_pen().await,
+        "an Xvfb is offered no tablet"
     );
 }
 

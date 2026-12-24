@@ -14,3 +14,8 @@
 pub fn uinput_gamepads_enabled(_mode: &str) -> bool {
     false
 }
+
+/// Whether this session preloads the Input Interposer: not on this platform.
+pub fn interposer_configured() -> bool {
+    false
+}

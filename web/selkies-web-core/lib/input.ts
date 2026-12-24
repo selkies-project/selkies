@@ -1934,6 +1934,8 @@ export class Input {
     displayId!: string;
     _echo!: { display: string; x: number; y: number; scale: number; seq: number; maxX: number; maxY: number; } | null;
     _serverCaret!: { x: number; y: number; w: number; h: number; } | null;
+    _anchor!: { x: number; y: number; line: number; } | null;
+    _paddedFor!: [number, number];
     _echoDeltas!: EchoDelta[];
     _echoComposited!: boolean;
     fingerScroll!: boolean;
@@ -1942,6 +1944,7 @@ export class Input {
     /** Whether the device has reported motion, which makes the touch gamepad's pad a pad with motion. */
     _motionSeen!: boolean;
     _motionListener!: ((event: DeviceMotionEvent) => void) | null;
+    _motionAsk!: (() => void) | null;
     _fingerScrollTimer!: ReturnType<typeof setTimeout> | null;
     _fingerScrollAt!: number;
     _echoTimer!: ReturnType<typeof setTimeout> | null;
@@ -2041,8 +2044,10 @@ export class Input {
     _joinedDrag!: { id: number; clientX: number; clientY: number } | null;
     _isTwoFingerGesture!: boolean;
     _twoFinger!: TwoFingerGesture | null;
+    _gestureFingers!: number;
+    _gestureLost!: boolean;
+    _gestureTouches!: number;
     _TAP_THRESHOLD_DISTANCE_SQ!: number;
-    _TAP_MAX_DURATION!: number;
     _touchScrollMode!: boolean;
     _trackpadMode!: boolean;
     /** Whether the server streams a Windows desktop, where the cursor is drawn from shape updates and never composited into the frames. */
@@ -2053,6 +2058,8 @@ export class Input {
     _trackpadHandoffAt!: number;
     trackpadSpeed!: number;
     inputAttached!: boolean;
+    /** The overlay's own inline `touch-action`, value and priority, while `_holdTouchAction` holds it at `none`; else null. */
+    _touchActionBefore!: { value: string; priority: string } | null;
     _longPressTimer!: ReturnType<typeof setTimeout> | null;
     _longPressTouchIdentifier!: number | null;
     _longPressSince!: number;
@@ -2111,6 +2118,10 @@ export class Input {
         this._echoDeltas = [];
         /** The remote text caret on this page's display, in server pixels (`onCaret`). */
         this._serverCaret = null;
+        /** Where on the overlay its caret lies, as shares of its size, and the caret's line (`_padToAnchor`). */
+        this._anchor = null;
+        /** The overlay's size that its padding was made for. */
+        this._paddedFor = [0, 0];
         /** Whether this page has the server composite the cursor, where no echo came. */
         this._echoComposited = false;
         /** Whether the session takes a touchpad's scroll as a finger's (`setFingerScroll`). */
@@ -2119,6 +2130,7 @@ export class Input {
         this.gamepadMotion = false;
         this._motionSeen = false;
         this._motionListener = null;
+        this._motionAsk = null;
         this._fingerScrollTimer = null;
         /** When the stroke under way sent its last travel (`_fingerEndMs`). */
         this._fingerScrollAt = 0;
@@ -2281,9 +2293,18 @@ export class Input {
         this._isTwoFingerGesture = false;
         /** The scroll or pinch in progress (`_twoFingerStart`): two fingers in either touch mode, or one under `setTouchScrollMode`; else null. */
         this._twoFinger = null;
+        /**
+         * The most fingers down at once in the direct touch under way, from its first finger down to its last up.
+         * From the second finger on, no finger of it presses the left button or long-presses: browsers end a
+         * multi-finger touch with one touchend per finger, so the finger still down after the first lift is
+         * the gesture's, not a new touch.
+         */
+        this._gestureFingers = 0;
+        /** Whether the browser canceled the finger the direct touch under way belonged to: it sends nothing more until every finger is up. */
+        this._gestureLost = false;
+        /** How many touches have landed in the direct touch under way. */
+        this._gestureTouches = 0;
         this._TAP_THRESHOLD_DISTANCE_SQ = 10*10;
-        /** How long a finger that shared the screen with another may stay down and still tap, in milliseconds. */
-        this._TAP_MAX_DURATION = 250;
         /** Whether a one-finger drag in direct touch scrolls rather than drags (`setTouchScrollMode`). */
         this._touchScrollMode = false;
         this._trackpadMode = false;
@@ -2297,6 +2318,7 @@ export class Input {
         /** The dashboards' trackpad speed, scaling the accelerated travel (`setTrackpadSpeed`). */
         this.trackpadSpeed = 1;
         this.inputAttached = false;
+        this._touchActionBefore = null;
     }
 
     /** Sets whether this is a viewer-only session. */
@@ -2743,16 +2765,40 @@ export class Input {
         const el = this.element;
         if (this.isComposing || !el || !el.style || typeof el.getBoundingClientRect !== 'function') return;
         const rect = el.getBoundingClientRect();
-        const width = el.offsetWidth || rect.width;
-        const height = el.offsetHeight || rect.height;
-        if (!(rect.width > 0 && rect.height > 0 && width > 0 && height > 0)) return;
-        const x = Math.min(Math.max((clientX - rect.left) * width / rect.width, 0), width - 1);
-        const y = (clientY - rect.top) * height / rect.height;
-        const top = Math.min(Math.max(y - line / 2, 0), Math.max(height - line, 0));
+        if (!(rect.width > 0 && rect.height > 0)) return;
+        this._anchor = { x: (clientX - rect.left) / rect.width, y: (clientY - rect.top) / rect.height, line };
+        this._padToAnchor();
+    }
+
+    /**
+     * Pads the overlay so its caret lies at `_anchor`, a share of its width
+     * and height, which a resize keeps, during a composition too: padding
+     * from a taller overlay would hold it at the old height, past the window,
+     * and WebKit scrolls the focused field into view, the stream with it.
+     */
+    _padToAnchor(): void {
+        const el = this.element;
+        if (!this._anchor || !el || !el.style) return;
+        const { line } = this._anchor;
         el.style.setProperty('box-sizing', 'border-box');
+        // Measured without the padding, which the box is never smaller than.
+        el.style.setProperty('padding', '0');
+        const width = el.offsetWidth;
+        const height = el.offsetHeight;
+        const x = Math.min(Math.max(this._anchor.x * width, 0), Math.max(width - 1, 0));
+        const top = Math.min(Math.max(this._anchor.y * height - line / 2, 0), Math.max(height - line, 0));
         el.style.setProperty('font-size', `${line * 2 / 3}px`);
         el.style.setProperty('line-height', `${line}px`);
         el.style.setProperty('padding', `${top}px 0 ${Math.max(height - top - line, 0)}px ${x}px`);
+        this._paddedFor = [width, height];
+    }
+
+    /** Pads the overlay anew where its size is no longer the one it was padded for. */
+    _followOverlaySize(): void {
+        const el = this.element;
+        if (!this._anchor || (el.offsetWidth === this._paddedFor[0] && el.offsetHeight === this._paddedFor[1])) return;
+        this._padToAnchor();
+        this._placeServerCaret();
     }
 
     /**
@@ -2976,6 +3022,9 @@ export class Input {
         this._joinedDrag = null;
         this._isTwoFingerGesture = false;
         this._twoFinger = null;
+        this._gestureFingers = 0;
+        this._gestureLost = false;
+        this._gestureTouches = 0;
         if (this._longPressTimer) {
             clearTimeout(this._longPressTimer);
             this._longPressTimer = null;
@@ -5075,7 +5124,11 @@ export class Input {
      */
     _watchCursorScale(): void {
         if (typeof ResizeObserver !== 'undefined') {
-            this._cursorResizeObserver = new ResizeObserver((): void => this._refreshCursorScale());
+            this._cursorResizeObserver = new ResizeObserver((): void => {
+                this._refreshCursorScale();
+                // A frame later: the padding resizes what is observed here.
+                requestAnimationFrame(() => this._followOverlaySize());
+            });
             this._cursorResizeObserver.observe(this.element);
         }
         if (typeof MutationObserver !== 'undefined') {
@@ -5604,6 +5657,11 @@ export class Input {
 
         if (type === 'touchstart') {
             this._forgetLiftedTouches(this._activeTouches, event);
+            if (this._activeTouches.size === 0) {
+                this._gestureFingers = 0;
+                this._gestureLost = false;
+                this._gestureTouches = 0;
+            }
             if (!this.use_browser_cursors) {
                 this.cursorDiv.style.display = 'block';
             }
@@ -5616,12 +5674,14 @@ export class Input {
                         startTime: now, identifier: touch.identifier,
                         longPressCompleted: false
                     });
+                    this._gestureTouches++;
                     if (i === 0) {
                         this._calculateTouchCoordinates(touch);
                     }
                 }
             }
             const touchCount = this._activeTouches.size;
+            this._gestureFingers = Math.max(this._gestureFingers, touchCount);
             if (touchCount > 1) {
                 for (const shared of this._activeTouches.values()) shared.shared = true;
             }
@@ -5677,7 +5737,9 @@ export class Input {
                 }
             }
         }
-        if (this._isTwoFingerGesture && this._activeTouches.size === 2) {
+        if (this._gestureLost && this._activeTouches.size > 0) {
+            preventDefault = true;
+        } else if (this._isTwoFingerGesture && this._activeTouches.size === 2) {
             preventDefault = true;
             const [a, b] = this._activeTouches.values();
             this._twoFingerMove(a.currentX, a.currentY, b.currentX, b.currentY);
@@ -5691,6 +5753,9 @@ export class Input {
                     this._calculateTouchCoordinates({ clientX: touchData.currentX, clientY: touchData.currentY }); this._sendMouseState();
                 }
                 activeTouchMoved = true; preventDefault = true;
+            } else if (this._activeTouchIdentifier === null && this._gestureFingers > 1 && !this._touchScrollMode) {
+                // The finger a pinch, a scroll or a multi-finger tap leaves behind is that gesture's to the end
+                preventDefault = true;
             } else if (this._activeTouchIdentifier === null && !touchData.longPressCompleted) {
                 const dx = touchData.currentX - touchData.startX;
                 const dy = touchData.currentY - touchData.startY;
@@ -5717,12 +5782,20 @@ export class Input {
              preventDefault = true;
         } else if (type === 'touchend' || type === 'touchcancel') {
             const endedTouches = event.changedTouches;
+            const canceled = type === 'touchcancel';
             let swipeDetected = false;
             for (let i = 0; i < endedTouches.length; i++) {
                 const endedTouch = endedTouches[i];
                 const identifier = endedTouch.identifier;
                 const startData = this._activeTouches.get(identifier);
                 if (!startData) continue;
+                if (canceled && this._palmCanceled(identifier)) {
+                    preventDefault = true; continue;
+                }
+                if (canceled && (this._gestureFingers === 1 || identifier === this._activeTouchIdentifier ||
+                                  identifier === this._longPressTouchIdentifier)) {
+                    this._gestureLost = true;
+                }
                 if (this._longPressTimer && identifier === this._longPressTouchIdentifier) {
                     clearTimeout(this._longPressTimer); this._longPressTimer = null;
                 }
@@ -5731,7 +5804,10 @@ export class Input {
                     if (identifier === this._longPressTouchIdentifier) this._longPressTouchIdentifier = null;
                     preventDefault = true; continue;
                 }
-                startData.currentX = endedTouch.clientX; startData.currentY = endedTouch.clientY;
+                // A canceled touch did not lift where the browser last reports it: an edge swipe it took
+                // ends at the edge. What the page saw last is where the finger was.
+                if (!canceled) { startData.currentX = endedTouch.clientX; startData.currentY = endedTouch.clientY; }
+                const lastSeen = { clientX: startData.currentX, clientY: startData.currentY };
                 if (identifier === this._joinedDrag?.id) this._endTouchDrag();
                 const duration = now - startData.startTime;
                 const deltaX = startData.currentX - startData.startX;
@@ -5739,12 +5815,12 @@ export class Input {
                 const deltaDistSq = deltaX * deltaX + deltaY * deltaY;
                 if (this._isTwoFingerGesture) {
                     // Two-finger scrolling is handled above.
-                } else if (!swipeDetected && this._activeTouchIdentifier === null && this._activeTouches.size === 1 && this._activeTouches.has(identifier)) {
+                } else if (!swipeDetected && !canceled && this._gestureFingers === 1 && !this._gestureLost &&
+                           this._activeTouchIdentifier === null && this._activeTouches.size === 1 && this._activeTouches.has(identifier)) {
                     // A lone finger lifted where it touched, short of the long press, is a tap however
-                    // long it rested, as on a phone's or a tablet's own controls. One a pinch or a
-                    // scroll left behind rested through the gesture, and taps only within a quick tap
-                    const tapMs = startData.shared ? this._TAP_MAX_DURATION : LONG_PRESS_MS;
-                    if (duration < tapMs && deltaDistSq < TAP_THRESHOLD_DISTANCE_SQ_LOGICAL) {
+                    // long it rested, as on a phone's or a tablet's own controls. A finger that ever
+                    // shared the gesture with another never taps (`_gestureFingers`), nor a canceled one
+                    if (duration < LONG_PRESS_MS && deltaDistSq < TAP_THRESHOLD_DISTANCE_SQ_LOGICAL) {
                         this._calculateTouchCoordinates(endedTouch); this.buttonMask |= 1; this._sendMouseState(); preventDefault = true;
                         setTimeout((): void => { this.buttonMask &= ~1; this._sendMouseState(); }, 10);
                     } else if (identifier === this._longPressTouchIdentifier && now - this._longPressSince >= LONG_PRESS_MS &&
@@ -5755,7 +5831,7 @@ export class Input {
                     if (this._twoFinger) {
                         this._twoFinger = null;
                     } else {
-                        this._calculateTouchCoordinates(endedTouch); this.buttonMask &= ~1; this._sendMouseState();
+                        this._calculateTouchCoordinates(lastSeen); this.buttonMask &= ~1; this._sendMouseState();
                     }
                     this._activeTouchIdentifier = null; preventDefault = true;
                 }
@@ -5784,7 +5860,7 @@ export class Input {
                 if (remainingTouchCount === 1 && this._joinedDrag !== null) {
                     this._activeTouchIdentifier = this._joinedDrag.id;
                     this._joinedDrag = null;
-                } else if (remainingTouchCount === 1) {
+                } else if (remainingTouchCount === 1 && this._gestureFingers === 1 && !this._gestureLost) {
                     const [newSingleTouchID] = this._activeTouches.keys();
                     if (this._longPressTouchIdentifier !== newSingleTouchID) {
                         if (this._longPressTimer) clearTimeout(this._longPressTimer);
@@ -5793,10 +5869,10 @@ export class Input {
                         if (newTouchData && !newTouchData.longPressCompleted) {
                             const pseudoTouch = { clientX: newTouchData.currentX, clientY: newTouchData.currentY, identifier: newSingleTouchID };
                             this._calculateTouchCoordinates(pseudoTouch);
-                            this._armLongPress(newSingleTouchID, now);
+                            this._armLongPress(newSingleTouchID, newTouchData.startTime);
                         }
                     }
-                } else if (remainingTouchCount !== 1) {
+                } else {
                      if (this._longPressTimer) clearTimeout(this._longPressTimer);
                      this._longPressTimer = null; this._longPressTouchIdentifier = null;
                 }
@@ -5808,8 +5884,39 @@ export class Input {
     }
 
     /**
+     * Treats the touch `identifier`, which the browser canceled, as one that never landed, where
+     * it is one of the only two touches of the gesture, canceled before the two did anything and
+     * while no drag is held: a palm the system rejects arrives as a touch and its cancel, and the
+     * finger beside it taps or long-presses as if alone, timed from its own landing, with the
+     * pointer back on it. A gesture that had other fingers keeps its rule that none of them clicks,
+     * and a held drag is released as any other canceled one is.
+     * @param identifier The touch the browser canceled.
+     * @returns Whether it was taken for a palm; any other cancel is the caller's.
+     */
+    _palmCanceled(identifier: number): boolean {
+        if (this._gestureTouches !== 2 || this._activeTouches.size !== 2 || this._joinedDrag !== null) return false;
+        if (this._twoFinger && this._twoFinger.kind !== null) return false;
+        for (const t of this._activeTouches.values()) {
+            const dx = t.currentX - t.startX;
+            const dy = t.currentY - t.startY;
+            if (dx * dx + dy * dy >= this._TAP_THRESHOLD_DISTANCE_SQ) return false;
+        }
+        this._activeTouches.delete(identifier);
+        const [[id, rest]] = this._activeTouches;
+        rest.shared = false;
+        this._gestureFingers = 1;
+        this._isTwoFingerGesture = false;
+        this._twoFinger = null;
+        if (!this.use_browser_cursors) this.cursorDiv.style.visibility = 'visible';
+        this._calculateTouchCoordinates({ clientX: rest.currentX, clientY: rest.currentY });
+        if (!rest.longPressCompleted) this._armLongPress(id, rest.startTime);
+        return true;
+    }
+
+    /**
      * Arms the long press of the lone touch `identifier`, resting since `since` (an event
-     * timestamp), to right-click at the pointer's current position.
+     * timestamp), to right-click at the pointer's current position `LONG_PRESS_MS` after `since`:
+     * a finger left alone by a palm the browser canceled has been resting since it landed.
      *
      * The timer only knows the page's clock. A main thread busy past it runs the timer late, and
      * the browser hands the page a lift made meanwhile only once the thread is free again, after
@@ -5835,7 +5942,8 @@ export class Input {
                 }
                 const touchData = this._activeTouches.get(identifier);
                 if (!touchData || touchData.longPressCompleted || this._longPressTouchIdentifier !== identifier ||
-                    this._activeTouches.size !== 1 || this._isTwoFingerGesture || this._activeTouchIdentifier !== null) return;
+                    this._activeTouches.size !== 1 || this._isTwoFingerGesture || this._activeTouchIdentifier !== null ||
+                    this._gestureFingers > 1 || this._gestureLost) return;
                 const dx = touchData.currentX - touchData.startX;
                 const dy = touchData.currentY - touchData.startY;
                 if (dx * dx + dy * dy >= LONG_PRESS_MAX_MOVEMENT_SQ) return;
@@ -5846,7 +5954,7 @@ export class Input {
             }, ms);
         };
         if (this._longPressTimer) clearTimeout(this._longPressTimer);
-        wait(LONG_PRESS_MS - LONG_PRESS_SETTLE_MS, false);
+        wait(Math.max(0, LONG_PRESS_MS - LONG_PRESS_SETTLE_MS - Math.max(0, performance.now() - since)), false);
     }
 
     /** Clicks the right button at the pointer, the long press of a touch. */
@@ -6432,8 +6540,8 @@ export class Input {
 
     /**
      * Sets whether the session takes a pen as a pen: the display config's
-     * `pen`, a Wayland session's, whose seat has a tablet. There a pen's
-     * events go out as `pn` with its pressure, tilt, twist and eraser
+     * `pen`, where the Wayland seat or the X server has a tablet. There a
+     * pen's events go out as `pn` with its pressure, tilt, twist and eraser
      * (`_penFields`); elsewhere, and under pointer lock, a pen stays the mouse.
      * @param enabled
      */
@@ -6443,12 +6551,14 @@ export class Input {
 
     /**
      * Sets whether the session's gamepad slots take a pad's motion: the
-     * display config's `gamepad_motion`. There the device's motion drives the
+     * display config's `gamepad_motion`, while the page's gamepads are on.
+     * There the device's motion drives the
      * slot of the on-screen touch gamepad's pad, which is announced with
      * motion (`js,c`'s `m`) once the device has reported any
      * (`_gamepadMotionSample`), so a device without sensors, or a permission
      * refused, announces none. iOS reports motion only once asked on a
-     * gesture, so the first touch after this asks.
+     * gesture, with a prompt, so the first touch with that gamepad on the
+     * screen asks: nothing else uses it.
      * @param enabled
      */
     setGamepadMotion(enabled: boolean): void {
@@ -6458,6 +6568,8 @@ export class Input {
         if (!want) {
             if (this._motionListener) window.removeEventListener('devicemotion', this._motionListener);
             this._motionListener = null;
+            if (this._motionAsk) window.removeEventListener('touchend', this._motionAsk, true);
+            this._motionAsk = null;
             return;
         }
         this._motionListener = this._gamepadMotionSample.bind(this);
@@ -6465,10 +6577,13 @@ export class Input {
         const ask: unknown = Reflect.get(DeviceMotionEvent, 'requestPermission');
         if (typeof ask === 'function') {
             const gesture = (): void => {
+                if (this._touchGamepadPosition() === null) return;
                 window.removeEventListener('touchend', gesture, true);
+                this._motionAsk = null;
                 const asked: unknown = Reflect.apply(ask, DeviceMotionEvent, []);
                 if (asked instanceof Promise) asked.catch((e: unknown) => console.warn('Device motion permission:', e));
             };
+            this._motionAsk = gesture;
             window.addEventListener('touchend', gesture, true);
         }
     }
@@ -7084,6 +7199,7 @@ export class Input {
         if (!this.isSharedMode) {
             this.attach_context();
         } else {
+            this._holdTouchAction();
             const preventDefaultHandler = (e: Event): void => e.preventDefault();
             this.listeners.push(addListener(this.element, 'touchstart', preventDefaultHandler, this));
             this.listeners.push(addListener(this.element, 'touchend', preventDefaultHandler, this));
@@ -7095,11 +7211,20 @@ export class Input {
         this.resyncGamepads();
     }
 
-    /** Attaches the keyboard, pointer, touch, wheel, and composition listeners and shows the cursor. */
+    /**
+     * Attaches the keyboard, pointer, touch, wheel, and composition listeners and shows the cursor.
+     *
+     * The touch listeners go on whatever the window advertises: desktop Chromium and Firefox leave
+     * `ontouchstart` off the window and still deliver a touchscreen's touches, which the browser turns
+     * into its own zoom and text selection where no listener cancels them. `touch-action: none` tells the
+     * browser so before the first touch: a busy main thread runs the listener too late to cancel a pinch
+     * the browser has already begun (`_holdTouchAction`).
+     */
     attach_context(): void {
         if (this.inputAttached) return;
         this._windowMath();
         this.element.style.setProperty('cursor', 'none', 'important');
+        this._holdTouchAction();
         if (this._cursorImageBitmap || this._cursorBase64Data) {
             if (this.use_browser_cursors) {
                 this._updateBrowserCursor();
@@ -7145,12 +7270,10 @@ export class Input {
         this.listeners_context.push(addListener(this.element, 'pointercancel', this._handlePointerUp, this));
         this.listeners_context.push(addListener(this.element, 'pointerleave', this._handlePointerLeave, this));
 
-        if ('ontouchstart' in window) {
-            this.listeners_context.push(addListener(this.element, 'touchstart', this._handleTouchEvent, this, false));
-            this.listeners_context.push(addListener(this.element, 'touchend', this._handleTouchEvent, this, false));
-            this.listeners_context.push(addListener(this.element, 'touchmove', this._handleTouchEvent, this, false));
-            this.listeners_context.push(addListener(this.element, 'touchcancel', this._handleTouchEvent, this, false));
-        }
+        this.listeners_context.push(addListener(this.element, 'touchstart', this._handleTouchEvent, this, false));
+        this.listeners_context.push(addListener(this.element, 'touchend', this._handleTouchEvent, this, false));
+        this.listeners_context.push(addListener(this.element, 'touchmove', this._handleTouchEvent, this, false));
+        this.listeners_context.push(addListener(this.element, 'touchcancel', this._handleTouchEvent, this, false));
         this.listeners_context.push(addListener(this.element, 'mousedown', this._mouseButtonMovement, this));
         if ('onpointerrawupdate' in window) {
             this.listeners_context.push(addListener(window, 'pointerrawupdate', this._handleRawPointerUpdate, this));
@@ -7222,6 +7345,28 @@ export class Input {
     }
 
     /**
+     * Holds the overlay at `touch-action: none`, for every page that cancels the touches on it: a busy
+     * main thread runs a listener too late to cancel a pinch or a pan the browser has already begun.
+     * The overlay's own inline value and priority are kept for `_releaseTouchAction`, since the page
+     * that hands the overlay over may have set one. Holding it twice keeps the first.
+     */
+    _holdTouchAction(): void {
+        if (this._touchActionBefore) return;
+        const style = this.element.style;
+        this._touchActionBefore = { value: style.getPropertyValue('touch-action'), priority: style.getPropertyPriority('touch-action') };
+        style.setProperty('touch-action', 'none');
+    }
+
+    /** Puts back the overlay's own inline `touch-action`, where `_holdTouchAction` holds it. */
+    _releaseTouchAction(): void {
+        const before = this._touchActionBefore;
+        if (!before) return;
+        if (before.value) this.element.style.setProperty('touch-action', before.value, before.priority);
+        else this.element.style.removeProperty('touch-action');
+        this._touchActionBefore = null;
+    }
+
+    /**
      * Removes the input context listeners, releases every key and button, and
      * exits pointer lock. A composition under way is dropped without a key:
      * its end will not be heard, and the keys after a new attach would be
@@ -7232,6 +7377,7 @@ export class Input {
         removeListeners(this.listeners_context);
         this.listeners_context = [];
         this.element.style.cursor = 'auto';
+        this._releaseTouchAction();
         this.cursorDiv.style.display = 'none';
         this._showCompositionBox("");
         this.isComposing = false;
@@ -7440,7 +7586,7 @@ export class Input {
         this._fullscreenKeyboardLock = false;
         const markRead = (): void => { this._fullscreenKeyboardLock = true; };
         return {
-            get keyboardLock(): string {
+            get keyboardLock(): 'browser' {
                 markRead();
                 return 'browser';
             },

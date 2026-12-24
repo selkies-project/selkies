@@ -184,39 +184,11 @@ impl WebRtcService {
                 .await;
             match realized {
                 Some((realized_w, realized_h)) => {
-                    if (realized_w, realized_h) != (target_w, target_h) {
-                        info!(target: "webrtc", "resize_display realized {realized_w}x{realized_h} for request {target_w}x{target_h}");
-                    }
-                    let (stream_w, stream_h) = if !cfg!(target_os = "windows")
-                        && (realized_w, realized_h) != (target_w, target_h)
-                        && realized_w >= target_w
-                        && realized_h >= target_h
-                    {
-                        // A mode rounded past the request (RandR's 8-pixel cells) streams the requested
-                        // size from its origin, so the page draws it 1:1 rather than scaled by the
-                        // rounding.
-                        pipeline
-                            .update_capture_region(0, 0, target_w, target_h)
-                            .await;
-                        (target_w, target_h)
-                    } else {
-                        pipeline.follow_root().await;
-                        (realized_w, realized_h)
-                    };
-                    let (_, _, region) = pipeline.geometry();
-                    pipeline.set_geometry(stream_w, stream_h, region);
-                    #[cfg(target_os = "windows")]
-                    // WGC must reopen on the newly primary output; its region call is a no-op.
-                    pipeline.restart_screen().await;
-                    {
-                        let mut st = self.st.lock();
-                        st.last_resize_success = true;
-                        st.last_resize_request = Some((target_w, target_h));
-                        if let Some(d) = st.displays.get_mut("primary") {
-                            d.width = stream_w;
-                            d.height = stream_h;
-                        }
-                    }
+                    let (stream_w, stream_h) = self
+                        .apply_realized_primary(
+                            &pipeline, target_w, target_h, realized_w, realized_h,
+                        )
+                        .await;
                     self.engine
                         .send_remote_resolution(&format!("{stream_w}x{stream_h}"), "primary");
                 }
@@ -227,6 +199,47 @@ impl WebRtcService {
             }
             pipeline.revive_screen().await;
         }
+    }
+
+    /// Point the primary's X11 capture at what `resize_display` realized for `(target_w, target_h)`:
+    /// a mode rounded past the request (RandR's 8-pixel cells) streams the requested size from its
+    /// origin so the page draws it 1:1, while an exact or clamped mode follows the root.
+    async fn apply_realized_primary(
+        &self,
+        pipeline: &Arc<dyn MediaPipeline>,
+        target_w: i32,
+        target_h: i32,
+        realized_w: i32,
+        realized_h: i32,
+    ) -> (i32, i32) {
+        if (realized_w, realized_h) != (target_w, target_h) {
+            info!(target: "webrtc", "resize_display realized {realized_w}x{realized_h} for request {target_w}x{target_h}");
+        }
+        let (stream_w, stream_h) = if !cfg!(target_os = "windows")
+            && (realized_w, realized_h) != (target_w, target_h)
+            && realized_w >= target_w
+            && realized_h >= target_h
+        {
+            pipeline
+                .update_capture_region(0, 0, target_w, target_h)
+                .await;
+            (target_w, target_h)
+        } else {
+            pipeline.follow_root().await;
+            (realized_w, realized_h)
+        };
+        let (_, _, region) = pipeline.geometry();
+        pipeline.set_geometry(stream_w, stream_h, region);
+        #[cfg(target_os = "windows")]
+        pipeline.restart_screen().await;
+        let mut st = self.st.lock();
+        st.last_resize_success = true;
+        st.last_resize_request = Some((target_w, target_h));
+        if let Some(d) = st.displays.get_mut("primary") {
+            d.width = stream_w;
+            d.height = stream_h;
+        }
+        (stream_w, stream_h)
     }
 
     /// Grow first, shrink after: before the X11 root changes to `root_w`x`root_h`, move each live
@@ -361,17 +374,22 @@ impl WebRtcService {
         };
         let count = self.st.lock().displays.len();
         self.deps.display.ensure_window_manager(count).await;
+        let realized = if wayland {
+            primary_pipeline
+                .realized_geometry(wayland_output_id(Some("primary")))
+                .await
+                .map(|(w, h, _)| (w, h))
+        } else {
+            None
+        };
         let dims = self.st.lock().primary_dims;
         let dims = match dims {
             Some(dims) => dims,
             None => {
                 let (mut w, mut h, _) = primary_pipeline.geometry();
-                if wayland
-                    && let Some(realized) = primary_pipeline
-                        .realized_geometry(wayland_output_id(Some("primary")))
-                        .await
-                {
-                    (w, h, _) = realized;
+                // Past the size asked for, what stands is the screen its capture has yet to take.
+                if let Some(realized) = realized.filter(|r| r.0 <= w && r.1 <= h || w <= 0) {
+                    (w, h) = realized;
                 }
                 if w <= 0 || h <= 0 {
                     if wayland {
@@ -398,10 +416,20 @@ impl WebRtcService {
         if position == "duplicate" && !duplicate {
             warn!(target: "webrtc", "Duplicate display layout is only supported on Windows; extending to the right instead.");
         }
+        // A Wayland primary takes its size, and its screen gives up the room past it, only once its
+        // capture runs. Until then the secondary is laid out beside the screen as it stands, not
+        // refused for overlapping it; `start_primary_media` lays it out again.
+        let (geom_w, geom_h, region) = primary_pipeline.geometry();
+        let capturing = primary_pipeline.is_screen_capturing();
+        let narrows = capturing && (geom_w > dims.0 || geom_h > dims.1);
+        let standing = realized.filter(|r| !narrows && (r.0 > dims.0 || r.1 > dims.1));
+        if standing.is_some() && !capturing {
+            primary_pipeline.set_geometry(dims.0, dims.1, region);
+        }
         let (mut layouts, total_w, total_h) = if duplicate {
             duplicate_layout(dims)
         } else {
-            compute_dual_layout(dims, (sec_w, sec_h), &position)
+            compute_dual_layout(standing.unwrap_or(dims), (sec_w, sec_h), &position)
         };
         if let Some(rect) = layouts.remove("secondary") {
             layouts.insert(did.clone(), rect);
@@ -412,7 +440,9 @@ impl WebRtcService {
             // primary that narrows or shortens where it stands takes its rectangle, and has its
             // screen fitted, before the secondary is placed in the room it frees. A screen the
             // rectangle outgrows in the other dimension is grown ahead of the capture, which it
-            // must hold.
+            // must hold. A primary that starts fits its screen once its sound runs too, seconds
+            // later where the sound server is slow: its screen is fitted here where its capture
+            // carries the rectangle already.
             let previous = self.st.lock().layouts.get("primary").copied();
             if let Some(p) = layouts.get("primary").copied() {
                 let (w, h, _) = primary_pipeline.geometry();
@@ -425,6 +455,8 @@ impl WebRtcService {
                         .update_capture_region(p.x, p.y, p.w, p.h)
                         .await;
                     self.settle_wayland_primary().await;
+                } else if standing.is_none() && realized == Some((p.w, p.h)) {
+                    self.size_wayland_screen(p.w, p.h, false).await;
                 }
             }
             if let Some(refusal) = self.apply_wayland_extension(&did, &mut layouts).await {
@@ -478,7 +510,7 @@ impl WebRtcService {
         };
         if wayland {
             let (w, h, _) = primary_pipeline.geometry();
-            if (w, h) != (p.w, p.h) {
+            if (w, h) != (p.w, p.h) && standing.is_none() {
                 primary_pipeline
                     .update_capture_region(p.x, p.y, p.w, p.h)
                     .await;
@@ -544,14 +576,25 @@ impl WebRtcService {
             .display
             .resize_display(&format!("{p_w}x{p_h}"), pipeline.framerate())
             .await;
-        let (p_w, p_h) = realized.unwrap_or((p_w, p_h));
-        pipeline.set_geometry(p_w, p_h, None);
-        if pipeline.is_running() {
-            pipeline.restart_screen().await;
-        }
+        let (stream_w, stream_h) = match realized {
+            Some((realized_w, realized_h)) => {
+                self.apply_realized_primary(pipeline, p_w, p_h, realized_w, realized_h)
+                    .await
+            }
+            None => {
+                error!(target: "webrtc", "resize_display('{p_w}x{p_h}') reported failure");
+                self.st.lock().last_resize_success = false;
+                pipeline.follow_root().await;
+                pipeline.set_geometry(p_w, p_h, None);
+                if pipeline.is_running() {
+                    pipeline.restart_screen().await;
+                }
+                (p_w, p_h)
+            }
+        };
         pipeline.revive_screen().await;
         let mut layouts = Layouts::new();
-        layouts.insert("primary".to_string(), Layout::new(0, 0, p_w, p_h));
+        layouts.insert("primary".to_string(), Layout::new(0, 0, stream_w, stream_h));
         self.push_layout_geometry(&layouts);
     }
 

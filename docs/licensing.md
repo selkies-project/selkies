@@ -179,6 +179,7 @@ asks.
 
 | Crate | Version | Where | License | Category | Notes |
 | --- | --- | --- | --- | --- | --- |
+| `openh264-sys2` | 0.9.10 | `crates/pixelflux/vendor/openh264-sys2` | BSD-2-Clause | permissive | the workspace patches the published crate with it, its own tests left out; `openh264-sys2-selkies.patch` beside it is the diff, whose changes are BSD-2-Clause as OpenH264 is |
 | `rtc-dtls` | 0.21.2 | `crates/selkies-rtc/vendor/rtc-dtls` | Apache-2.0 OR MIT | permissive | the workspace patches the published crate with it; `rtc-dtls-selkies.patch` beside it is the diff, whose changes are MPL-2.0 |
 | `rtc-ice` | 0.21.2 | `crates/selkies-rtc/vendor/rtc-ice` | Apache-2.0 OR MIT | permissive | the workspace patches the published crate with it; `rtc-ice-selkies.patch` beside it is the diff, whose changes are MPL-2.0 |
 | `rtc-sctp` | 0.21.2 | `crates/selkies-rtc/vendor/rtc-sctp` | Apache-2.0 OR MIT | permissive | the workspace patches the published crate with it; `rtc-sctp-selkies.patch` beside it is the diff, whose changes are MPL-2.0 |

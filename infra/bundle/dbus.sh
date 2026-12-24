@@ -31,8 +31,7 @@ export PATH="/opt/python/cp312-cp312/bin:${PATH}"
 
 # fetch <url> <sha256> <dir>: the archive checked and unpacked into <dir>
 fetch() {
-    sh "${REPO}/scripts/ci/fetch.sh" "$1" "${WORK}/archive.tar.xz"
-    echo "$2  ${WORK}/archive.tar.xz" | sha256sum -c -
+    sh "${REPO}/scripts/ci/fetch.sh" "$1" "${WORK}/archive.tar.xz" "$2"
     mkdir -p "$3"
     tar -xf "${WORK}/archive.tar.xz" -C "$3" --strip-components=1
 }

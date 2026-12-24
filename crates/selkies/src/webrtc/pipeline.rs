@@ -132,6 +132,8 @@ pub trait MediaPipeline: Send + Sync {
     async fn set_stereo_companion(&self, wanted: bool);
     /// Ask the encoder for a key frame.
     fn request_idr(&self);
+    /// Have the still screen sent again (`ScreenCapture::request_still`).
+    fn request_still(&self);
     /// Whether a requested key frame has yet to be captured.
     fn idr_pending(&self) -> bool;
     fn invalidate_reference(&self, frame_id: u16, withheld: bool);
@@ -155,6 +157,8 @@ pub trait PipelineHost: Send + Sync + 'static {
     fn video_frame(&self, display_id: &str, frame: Arc<EncodedFrame>);
     /// A display's still screen updates, ahead of the frame they are stamped with.
     fn still(&self, display_id: &str, updates: &[StillUpdate]);
+    /// Still updates were lost on their way to `still`.
+    fn still_missed(&self, display_id: &str);
     /// An audio frame, the stereo companion's where `stereo`.
     fn audio_sample(&self, stereo: bool, sample: AudioSample);
     /// A display's capture streams `encoder` in place of the one asked for.
@@ -357,6 +361,9 @@ impl PixelPipeline {
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         debug!(target: "webrtc", "Display '{display}': the frame feed lagged {n} frames");
+                        if let Some(host) = host.upgrade() {
+                            host.still_missed(&display);
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => return,
                 }
@@ -747,10 +754,15 @@ impl MediaPipeline for Handle {
         // poll trails about 30 frames, leaving new bands out of frame.
         let capture = p.capture.clone();
         match tokio::task::spawn_blocking(move || capture.update_capture_region(0, 0, 0, 0)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => warn!(target: "webrtc", "Capture re-follow after resize failed: {e}"),
-            Err(e) => warn!(target: "webrtc", "Capture re-follow after resize failed: {e}"),
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => {
+                warn!(target: "webrtc", "Capture re-follow after resize failed ({e}); restarting capture.");
+            }
+            Err(e) => {
+                warn!(target: "webrtc", "Capture re-follow after resize failed ({e}); restarting capture.");
+            }
         }
+        self.restart_screen().await;
     }
 
     fn geometry(&self) -> (i32, i32, Option<(i32, i32)>) {
@@ -981,6 +993,10 @@ impl MediaPipeline for Handle {
         l.idr_pending = true;
         drop(l);
         p.capture.request_idr_frame();
+    }
+
+    fn request_still(&self) {
+        self.0.capture.request_still();
     }
 
     fn idr_pending(&self) -> bool {

@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Seungmin Kim <8457324+ehfd@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:29:15 +0900
+Subject: [PATCH 4/5] rc_process: apply the ROI map under CBR and VBR
+
+svt_aom_setup_segmentation(), which turns a ROI_MAP_EVENT into the frame's
+segmentation, ran only on the CRF/CQP path. Under CBR and VBR every segment
+offset was ignored and the stream came out byte-identical whatever the map.
+Set it up on the other rate-control paths too, once base_q_idx is known,
+whenever the picture carries a map.
+
+The RTC CBR rate control still does not budget for the segment deltas
+(#3372).
+
+(cherry picked from commit 8f6801eb9873344bf69577b488daba4be7c52ff0)
+---
+ Source/Lib/Codec/rc_process.c | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/Source/Lib/Codec/rc_process.c b/Source/Lib/Codec/rc_process.c
+index f65b8f0..7b2d743 100644
+--- a/Source/Lib/Codec/rc_process.c
++++ b/Source/Lib/Codec/rc_process.c
+@@ -857,13 +857,19 @@ EbErrorType svt_aom_rate_control_kernel_iter(void* context) {
+             if (scs->enc_ctx->rc_cfg.mode == AOM_Q) {
+                 svt_av1_rc_calc_qindex_crf_cqp(pcs, scs);
+                 svt_aom_setup_segmentation(pcs, scs);
+-            } else if (use_rtc_cbr_path(scs)) {
+-                svt_av1_rc_calc_qindex_rtc_cbr(pcs);
+             } else {
+-                if (!is_superres_recode_task) {
+-                    svt_av1_rc_process_rate_allocation(pcs, scs);
++                if (use_rtc_cbr_path(scs)) {
++                    svt_av1_rc_calc_qindex_rtc_cbr(pcs);
++                } else {
++                    if (!is_superres_recode_task) {
++                        svt_av1_rc_process_rate_allocation(pcs, scs);
++                    }
++                    svt_av1_rc_calc_qindex_rate_control(pcs, scs);
++                }
++                // A ROI map applies under every rate control mode, once base_q_idx is known.
++                if (ppcs->roi_map_evt) {
++                    svt_aom_setup_segmentation(pcs, scs);
+                 }
+-                svt_av1_rc_calc_qindex_rate_control(pcs, scs);
+             }
+             ppcs->picture_qp = clamp_qp(scs, (ppcs->frm_hdr.quantization_params.base_q_idx + 2) >> 2);
+         }
+-- 
+2.53.0
+

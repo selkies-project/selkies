@@ -210,12 +210,12 @@ impl ChannelTx {
     }
 
     /// Mark the page as laying still tiles over its video (`_still,1`) and start their writer,
-    /// until the channel closes; once. To a page that joins parts it sends them within a
+    /// until the channel closes; once, which it returns. To a page that joins parts it sends them within a
     /// `StillWindow`; to another it sends a tile once the peer acknowledged everything the
     /// channel sent before it, so a frame shares the path with one at most.
-    pub fn start_still(&self) {
+    pub fn start_still(&self) -> bool {
         if self.still.0.swap(true, Ordering::Relaxed) {
-            return;
+            return false;
         }
         let channel = self.clone();
         tokio::spawn(async move {
@@ -244,6 +244,7 @@ impl ChannelTx {
                 channel.send_binary(tile);
             }
         });
+        true
     }
 
     /// Read what the peer acknowledged of the still tiles' parts and send the next one the
@@ -296,24 +297,19 @@ impl ChannelTx {
     }
 
     /// One still update toward a page laying them over its video, as `message`: a tile to the
-    /// writer `start_still` began, a clear or a reset at once, a reset dropping the tiles queued.
+    /// writer `start_still` began, a clear or a reset at once (`StillTiles::take`).
     pub fn send_still(&self, update: &StillUpdate, message: Bytes) {
         if !self.still.0.load(Ordering::Relaxed) {
             return;
         }
-        match update {
-            StillUpdate::Tile {
-                stamp, rect, more, ..
-            } => self.still.1.push(message, *stamp, *rect, *more),
-            StillUpdate::Reset { .. } => {
-                self.still.1.reset();
-                self.send_binary(message);
-            }
-            StillUpdate::Clear { stamp, rects, .. } => {
-                self.still.1.clear(*stamp, rects);
-                self.send_binary(message);
-            }
+        if self.still.1.take(update, &message) {
+            self.send_binary(message);
         }
+    }
+
+    /// The page missed still updates: it is reset before it is sent the screen again.
+    pub fn miss_still(&self) {
+        self.still.1.miss();
     }
 
     fn send_binary(&self, bytes: Bytes) {

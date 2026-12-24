@@ -12,7 +12,7 @@
 //!
 //! `CODEC` (h264, h265, vp8, vp9, av1, jpeg), `CPU` (1 forces software),
 //! `FULLCOLOR` (1 for 4:4:4), `DEPTH` (bits per sample),
-//! `TURBO` (1), `CBR` (1), `KBPS`, `MIN_QP` (the constant-rate quantizer floor), `CRF`, `PAINT_CRF`, `PAINT` (use_paint_over_quality, 1),
+//! `TURBO` (1), `CBR` (1), `KBPS`, `LINK` (the rate the path is measured to carry, 0 unknown), `MIN_QP` (the constant-rate quantizer floor), `CRF`, `PAINT_CRF`, `PAINT` (use_paint_over_quality, 1),
 //! `KEYFRAME_S` (the scheduled key-frame interval), `W`, `H`, `FPS`, `MOTION` and `STILL` (frames), `STEP` (rows the scroll moves a frame, 4), `CARET`
 //! (frames per caret toggle, 0 none), `VIDEO` (`WxH`, a box at the bottom right repainted with a
 //! moving picture every frame for the whole run, the PSNR then measured outside it),
@@ -248,6 +248,7 @@ fn cleanup_bench() {
         video_streaming_mode: env("TURBO", 1) == 1,
         video_cbr_mode: env("CBR", 1) == 1,
         video_bitrate_kbps: env("KBPS", 8000),
+        video_link_kbps: env("LINK", 0),
         video_crf: env("CRF", 25),
         video_paintover_crf: env("PAINT_CRF", 18),
         video_paintover_burst_frames: env("BURST", 5),

@@ -110,7 +110,38 @@ export const STREAM_SIDE_CAP = 4080;
 export function capStreamSize(width: number, height: number, cap: number = STREAM_SIDE_CAP): [number, number] {
   const scale = Math.min(1, cap / width, cap / height);
   if (!(scale < 1)) return [width, height];
-  return [Math.floor(width * scale), Math.floor(height * scale)];
+  // The 1e-9 epsilon keeps `width * (cap / width)` from landing 1 ULP below
+  // `cap` (e.g. 4079.9999999999995 -> 4079) and dropping an alignment step.
+  return [
+    Math.min(cap, Math.floor(width * scale + 1e-9)),
+    Math.min(cap, Math.floor(height * scale + 1e-9)),
+  ];
+}
+
+/**
+ * Scales CSS dimensions down together when `density` times either side exceeds
+ * `cap`, capping in stream pixels first so fractional densities do not lose
+ * stream pixels to an early CSS floor, then dividing back to CSS pixels.
+ * @param width Uncapped CSS width.
+ * @param height Uncapped CSS height.
+ * @param density Stream pixels per CSS pixel (`streamDensity()`).
+ * @param cap Maximum stream side in pixels.
+ * @returns The CSS width and height whose scaled size fits within `cap`.
+ */
+export function capCssForStream(
+  width: number,
+  height: number,
+  density: number,
+  cap: number = STREAM_SIDE_CAP,
+): [number, number] {
+  if (!(density > 0) || !(width > 0 && height > 0)) return [width, height];
+  const rawW = width * density;
+  const rawH = height * density;
+  if (rawW <= cap && rawH <= cap) return [width, height];
+  const [cappedW, cappedH] = capStreamSize(rawW, rawH, cap);
+  // The epsilon keeps a `(px / density) * density` round-trip from landing
+  // 1 ULP below `cappedW` / `cappedH` and dropping an alignment step.
+  return [(cappedW + 1e-9) / density, (cappedH + 1e-9) / density];
 }
 
 /**
@@ -141,6 +172,9 @@ export function floorStreamSize(width: number, height: number, floor: number, al
   return [up(width), up(height)];
 }
 
+/** Tolerance in device pixels for 1:1 stream-to-box fill and offset checks. */
+export const STREAM_FILL_TOLERANCE = 0.5;
+
 /**
  * Whether a stream drawn over a CSS box shows one stream pixel per CSS pixel
  * times the density, so that multiplying a position in the box by the density
@@ -158,7 +192,74 @@ export function floorStreamSize(width: number, height: number, floor: number, al
  * @param density Stream pixels per CSS pixel the request was built with.
  */
 export function streamFillsBox(width: number, height: number, cssWidth: number, cssHeight: number, density: number): boolean {
-  return Math.abs(width - cssWidth * density) <= 0.5 && Math.abs(height - cssHeight * density) <= 0.5;
+  return Math.abs(width - cssWidth * density) <= STREAM_FILL_TOLERANCE && Math.abs(height - cssHeight * density) <= STREAM_FILL_TOLERANCE;
+}
+
+/** Alignment margin in device pixels: 16 px encoder macroblock alignment. */
+export const AUTO_ALIGNMENT_MARGIN = 16;
+
+/** Input for `autoStreamBox`. */
+export interface AutoStreamBoxInput {
+  /** Realized stream width in device/stream pixels (0 if not yet known). */
+  streamWidth: number;
+  /** Realized stream height in device/stream pixels (0 if not yet known). */
+  streamHeight: number;
+  /** Container width in CSS pixels. */
+  containerWidth: number;
+  /** Container height in CSS pixels. */
+  containerHeight: number;
+  /** Fallback target width in CSS pixels when outside the alignment margin. */
+  targetWidth: number;
+  /** Fallback target height in CSS pixels when outside the alignment margin. */
+  targetHeight: number;
+  /** Display devicePixelRatio (defaults to 1 if non-positive/non-finite). */
+  dpr: number;
+  /** Whether 1:1 exact sizing is allowed (false for shared mode, manual mode, or CSS scaling). */
+  allowExact?: boolean;
+}
+
+/** Computed CSS box geometry from `autoStreamBox`. */
+export interface AutoStreamBox {
+  width: number;
+  height: number;
+  left: number;
+  top: number;
+  exact: boolean;
+}
+
+/**
+ * Computes the CSS box geometry for an auto-resolution stream.
+ *
+ * When `allowExact` is true and the realized stream fits within the alignment
+ * margin (`-0.5..16` device px under the container), returns exact 1:1 physical
+ * pixel CSS dimensions (`streamWidth / dpr` x `streamHeight / dpr`) centered
+ * on whole device pixels, an odd one going to the right and bottom, rather than stretching across the alignment gap.
+ * Otherwise falls back to the rounded target box centered within the
+ * container (clamped to `0` when the target fills or exceeds it) so oversized
+ * streams scale down rather than clipping edges.
+ */
+export function autoStreamBox(input: AutoStreamBoxInput): AutoStreamBox {
+  const {
+    streamWidth,
+    streamHeight,
+    containerWidth,
+    containerHeight,
+    targetWidth,
+    targetHeight,
+    allowExact = true,
+  } = input;
+  const dpr = Number.isFinite(input.dpr) && input.dpr > 0 ? input.dpr : 1;
+  const dw = containerWidth * dpr - streamWidth;
+  const dh = containerHeight * dpr - streamHeight;
+  const exact = allowExact
+    && streamWidth > 0 && streamHeight > 0
+    && dw >= -STREAM_FILL_TOLERANCE && dw <= AUTO_ALIGNMENT_MARGIN
+    && dh >= -STREAM_FILL_TOLERANCE && dh <= AUTO_ALIGNMENT_MARGIN;
+  const width = exact ? streamWidth / dpr : Math.round(targetWidth);
+  const height = exact ? streamHeight / dpr : Math.round(targetHeight);
+  const left = Math.max(0, Math.floor(((containerWidth - width) / 2) * dpr + 1e-6) / dpr) || 0;
+  const top = Math.max(0, Math.floor(((containerHeight - height) / 2) * dpr + 1e-6) / dpr) || 0;
+  return { width, height, left, top, exact };
 }
 
 /** The stream box `publishedScale` measures. */

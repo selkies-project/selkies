@@ -335,6 +335,12 @@ const ROLES: &[Role] = &[
 
 const VENDORED: &[(&str, &str)] = &[
     (
+        "openh264-sys2",
+        "the workspace patches the published crate with it, its own tests left out; \
+         `openh264-sys2-selkies.patch` beside it is the diff, whose changes are BSD-2-Clause as \
+         OpenH264 is",
+    ),
+    (
         "rtc-dtls",
         "the workspace patches the published crate with it; `rtc-dtls-selkies.patch` beside it is \
          the diff, whose changes are MPL-2.0",

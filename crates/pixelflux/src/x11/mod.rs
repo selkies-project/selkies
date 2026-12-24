@@ -116,11 +116,16 @@ pub struct Controls {
     /// (`X11Pipeline::host_planes`, as `PlaneLayout::code`), which a capture reading the shared
     /// framebuffer then converts straight from the screen in place of copying it.
     pub host_planes: AtomicU8,
+    /// Whether the pipeline's device reads the pixels by DMA (`X11Pipeline::reads_by_dma`), which
+    /// a capture reading the shared framebuffer then copies past the caches.
+    pub reads_by_dma: AtomicBool,
     pub region_dirty: AtomicBool,
     pub region: Mutex<(i32, i32, i32, i32)>,
     /// The still refresh waits for a frame's pixels (`StillRefresh::wants_pixels`): the capture
     /// copies them rather than converting the shared framebuffer to planes.
     pub still_pixels: AtomicBool,
+    /// Every tile of a still screen is wanted again (`ScreenCapture::request_still`).
+    pub still_wanted: AtomicBool,
     /// Where the still refresh's updates go (`CaptureSettings::still_lossless`), which the encode
     /// thread takes as it starts; the XShm path's shared framebuffer alone sends any.
     pub still_sink: Mutex<Option<crate::still::StillSink>>,
@@ -148,9 +153,11 @@ impl Controls {
             capture_cursor: AtomicBool::new(s.capture_cursor),
             codec: AtomicU32::new(u32::MAX),
             host_planes: AtomicU8::new(0),
+            reads_by_dma: AtomicBool::new(false),
             region_dirty: AtomicBool::new(false),
             region: Mutex::new((s.capture_x, s.capture_y, s.width, s.height)),
             still_pixels: AtomicBool::new(false),
+            still_wanted: AtomicBool::new(false),
             still_sink: Mutex::new(None),
             report: crate::report::StreamReport::new("x11"),
         }
@@ -866,6 +873,9 @@ struct PoolInner {
     held: Option<usize>,
     /// Whether `drain_for_resize` asks the encode thread to stop reading `held` and return it.
     release: bool,
+    /// Whether the capture waits for the encode thread to take the frame in `slot`
+    /// (`wait_taken`).
+    awaited: bool,
 }
 
 /// Demand-driven capture -> encode handoff: a bounded single-slot channel over a fixed set of
@@ -884,6 +894,11 @@ struct PoolInner {
 /// well, so the encode thread keeps that surface (`held`) until an encode no longer reads it: of
 /// the `POOL_N` surfaces one is then held, one encoded, and the third left for the capture to
 /// convert the next frame into while the encode runs, the capture still one frame ahead.
+///
+/// A session that keeps no surface leaves that third one free, and a capture that is done long
+/// before the encode then reads a frame it holds back until the slot drains, a second one ahead.
+/// Such a capture waits for the slot to drain before it reads (`wait_taken`): the frame is then
+/// read as the encode of the one before it starts, and still waits for it to end.
 ///
 /// `generation` is bumped by the capture thread each time the backing shm surfaces are destroyed and
 /// recreated. Published frames carry it so the encode thread rebuilds its pipeline — dropping encoder
@@ -905,6 +920,7 @@ impl FramePool {
                 slot: None,
                 held: None,
                 release: false,
+                awaited: false,
             }),
             cv: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -922,6 +938,16 @@ impl FramePool {
     /// Read the current surface generation, stamped onto each published frame.
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
+    }
+
+    /// Capture: wait until the encode thread has taken the last frame published, or stop.
+    fn wait_taken(&self, stop: &AtomicBool) {
+        let mut g = self.inner.lock().unwrap();
+        while g.slot.is_some() && !stop.load(Ordering::Relaxed) {
+            g.awaited = true;
+            (g, _) = self.cv.wait_timeout(g, Duration::from_millis(20)).unwrap();
+        }
+        g.awaited = false;
     }
 
     /// Capture: claim a free surface to write the next frame into, or `None` on stop.
@@ -975,6 +1001,11 @@ impl FramePool {
         let mut g = self.inner.lock().unwrap();
         loop {
             if let Some(f) = g.slot.take() {
+                let awaited = g.awaited;
+                drop(g);
+                if awaited {
+                    self.cv.notify_all();
+                }
                 return Some(f);
             }
             if std::mem::take(&mut g.release) {
@@ -1183,6 +1214,9 @@ fn encode_loop<F>(
                 controls
                     .host_planes
                     .store(PlaneLayout::code(pl.host_planes()), Ordering::Relaxed);
+                controls
+                    .reads_by_dma
+                    .store(pl.reads_by_dma(), Ordering::Relaxed);
             }
         }
         let pl = pipeline.as_mut().unwrap();
@@ -1243,7 +1277,8 @@ fn encode_loop<F>(
                 rgba: false,
             });
             let at = Instant::now();
-            let updates = still.frame(fw, fh, Some(&frame.changed), pixels, requested, at);
+            let again = controls.still_wanted.swap(false, Ordering::Relaxed) || requested;
+            let updates = still.frame(fw, fh, Some(&frame.changed), pixels, again, at);
             controls
                 .still_pixels
                 .store(live && still.wants_pixels(at), Ordering::Relaxed);
@@ -1753,6 +1788,11 @@ where
                 }
             }
 
+            // The streamed copy takes a fraction of the encode it runs beside, so a frame read
+            // once the last one is taken is ready before that one is encoded.
+            if shared.is_some() && controls.reads_by_dma.load(Ordering::Relaxed) {
+                pool.wait_taken(&controls.stop);
+            }
             let idx = match pool.acquire(&controls.stop) {
                 Some(i) => i,
                 None => break,
@@ -1842,6 +1882,7 @@ where
                         }
                     }
                     (Some(grab), None) => {
+                        grab.streamed = controls.reads_by_dma.load(Ordering::Relaxed);
                         if grab.read(idx, surface.as_mut_slice(), stride, region) {
                             Ok(())
                         } else {
@@ -2324,6 +2365,34 @@ mod pool_tests {
         let b = p.acquire(&stop).unwrap();
         stop.store(true, Ordering::Relaxed);
         assert!(!p.publish(dummy(b), &stop));
+    }
+
+    /// `wait_taken` returns at once where nothing waits in the slot, holds the capture while a
+    /// frame does, until the encode thread takes it, and gives up on a stop.
+    #[test]
+    fn wait_taken_holds_the_capture_until_its_last_frame_is_taken() {
+        let p = Arc::new(FramePool::new(3));
+        let stop = AtomicBool::new(false);
+        p.wait_taken(&stop);
+        let a = p.acquire(&stop).unwrap();
+        assert!(p.publish(dummy(a), &stop));
+        let taken = Arc::new(AtomicBool::new(false));
+        let (p2, taken2) = (p.clone(), taken.clone());
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            taken2.store(true, Ordering::SeqCst);
+            assert_eq!(p2.take(|| {}).map(|f| f.idx), Some(a));
+        });
+        p.wait_taken(&stop);
+        assert!(
+            taken.load(Ordering::SeqCst),
+            "the frame was still in the slot"
+        );
+        t.join().unwrap();
+        let b = p.acquire(&stop).unwrap();
+        assert!(p.publish(dummy(b), &stop));
+        stop.store(true, Ordering::Relaxed);
+        p.wait_taken(&stop);
     }
 
     /// `drain_for_resize` blocks until every held surface has been recycled (`free == n`), then

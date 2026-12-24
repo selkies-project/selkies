@@ -57,6 +57,21 @@ pub enum KeymapEvent {
     Modifier,
 }
 
+/// What the server reported on the input connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkEvent {
+    Keymap(KeymapEvent),
+    Devices { enabled: bool },
+}
+
+/// How far the server has taken the uinput tablet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelPenState {
+    Unseen,
+    Opened,
+    Ready,
+}
+
 /// The connection to the input worker's display and injection machinery.
 pub trait XLink: Send + Sync {
     fn keycode_range(&self) -> (u8, u8);
@@ -69,6 +84,30 @@ pub trait XLink: Send + Sync {
     fn fake_key(&self, keycode: u8, down: bool);
     fn fake_motion(&self, x: i16, y: i16, relative: bool);
     fn fake_button(&self, button: u8, down: bool);
+    fn has_pen(&self) -> bool {
+        false
+    }
+    fn root_size(&self) -> Option<(u16, u16)> {
+        None
+    }
+    fn fake_pen(
+        &self,
+        _eraser: bool,
+        _event: super::x11_pen::PenEvent,
+        _axes: super::x11_pen::PenAxes,
+    ) {
+    }
+    fn is_xvfb(&self) -> bool {
+        true
+    }
+    fn kernel_pen(&self) -> KernelPenState {
+        KernelPenState::Unseen
+    }
+    fn kernel_pen_screen(&self) -> Option<(u16, u16)> {
+        None
+    }
+    fn watch_devices(&self) {}
+    fn span_kernel_pen(&self) {}
     fn flush(&self);
     fn sync(&self) -> Result<(), String>;
     fn has_xkb(&self) -> bool;
@@ -80,7 +119,7 @@ pub trait XLink: Send + Sync {
     fn screen_dpi(&self) -> Option<f64>;
     fn autorepeat(&self) -> Option<(u16, u16)>;
     fn reads_kernel_input(&self) -> bool;
-    fn wait_keymap_event(&self) -> Option<KeymapEvent>;
+    fn wait_event(&self) -> Option<LinkEvent>;
     fn broken(&self) -> bool;
     fn close(&self) {}
 }
@@ -1109,7 +1148,7 @@ impl XLink for X11Link {
         false
     }
 
-    fn wait_keymap_event(&self) -> Option<KeymapEvent> {
+    fn wait_event(&self) -> Option<LinkEvent> {
         None
     }
 

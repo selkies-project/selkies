@@ -705,7 +705,7 @@ impl Dispatcher {
         self.gamepads.release_slots(conn, slots);
     }
 
-    /// Take pens on the seat's tablet out of range: `conn`'s, whose tools go with it, or every
+    /// Take pens on the tablet out of range: `conn`'s, whose tools go with it, or every
     /// pen in range when None.
     pub(crate) fn release_pen(&self, conn: Option<ConnId>) {
         let pens: Vec<(ConnId, bool)> = {
@@ -728,11 +728,8 @@ impl Dispatcher {
                     .collect(),
             }
         };
-        let Some(seat) = self.seat.as_ref() else {
-            return;
-        };
         for (pen, gone) in pens {
-            let _ = seat.inject_pen(PenSample {
+            self.inject_pen(PenSample {
                 out: true,
                 pen,
                 gone,
@@ -741,8 +738,21 @@ impl Dispatcher {
         }
     }
 
-    /// A pen's sample on the Wayland seat's tablet (`pen_available`); elsewhere the mouse it
-    /// reached the session as before, its contact the left button.
+    /// Give the Wayland seat's tablet, or the X server's, a pen's sample.
+    fn inject_pen(&self, sample: PenSample) {
+        if let Some(seat) = &self.seat {
+            if let Err(e) = seat.inject_pen(sample) {
+                debug!(target: "input", "pen injection failed: {e}");
+            }
+        } else if let Some(x) = self.x().filter(|x| x.has_pen()) {
+            x.send(move |s| s.pen_sample(&sample));
+            // The pen moved the pointer, so the next position of the mouse warps it.
+            self.state.lock().pointer.stale = true;
+        }
+    }
+
+    /// A pen's sample on the session's tablet (`pen_available`); elsewhere the mouse it reached
+    /// the session as before, its contact the left button.
     pub(crate) async fn send_pen(
         self: &Arc<Self>,
         x: i32,
@@ -750,10 +760,6 @@ impl Dispatcher {
         mut sample: PenSample,
         display_id: &str,
     ) {
-        // The installed host digitizer (Windows) takes the sample where one
-        // is present; no sink is installed on other backends, so this is
-        // inert there. Barrel button one rides as the secondary mask bit,
-        // which is what the digitizer's report reads it as.
         let digitizer = super::pen::PenSample {
             x,
             y,
@@ -772,22 +778,20 @@ impl Dispatcher {
         if super::pen::emit(digitizer) {
             return;
         }
-        let Some(seat) = self.seat.clone().filter(|_| self.pen_available()) else {
+        if !self.pen_available() {
             if !sample.out {
                 let mask = u32::from(sample.contact) * MOUSE_MASK_BIT_PRIMARY;
                 self.send_mouse(x, y, mask, 0, false, display_id).await;
             }
             return;
-        };
+        }
         let Some((x, y)) =
             super::pointer::layout_point(x, y, display_id, &self.host.display_layouts())
         else {
             return;
         };
         (sample.x, sample.y) = (f64::from(x), f64::from(y));
-        if let Err(e) = seat.inject_pen(sample) {
-            debug!(target: "input", "pen injection failed: {e}");
-        }
+        self.inject_pen(sample);
     }
 
     /// Apply one client pointer message on whichever backend this session uses: move the pointer

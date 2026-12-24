@@ -72,6 +72,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include <linux/ioctl.h>
 #include <sys/epoll.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
@@ -916,11 +917,13 @@ static int udyn_path_live(const char *path) {
 
 /* Forged character device: SDL dedupes devices by st_rdev, and a socket would
  * report 0 or a generic id, so each node gets input major 13 with its own index
- * as minor. Field names are identical in struct stat and stat64, so one macro
+ * as minor, an event node's from evdev's first as the kernel numbers them and
+ * fake-udev reports. Field names are identical in struct stat and stat64, so one macro
  * fills either. */
 #define FILL_FAKE_STAT_FIELDS(buf, path) do {                              \
     (buf)->st_mode = S_IFCHR | 0666;                                       \
     int _dev_num = dev_index_after((path), "/dev/input/event");            \
+    if (_dev_num >= 0) _dev_num += 64; /* evdev's first minor */           \
     if (_dev_num < 0) _dev_num = dev_index_after((path), "/dev/input/js"); \
     (buf)->st_rdev = makedev(13, _dev_num < 0 ? 9999 : _dev_num);          \
     (buf)->st_uid = 0;                                                     \
@@ -1834,6 +1837,7 @@ typedef struct {
     size_t src_size;
     unsigned char partial[SJI_MAX_EVENT_RECORD];
     size_t partial_len;
+    clockid_t clock; /* What EVIOCSCLOCKID chose for the events' timestamps */
 } udyn_consumer_t;
 
 static udyn_creator_t udyn_creators[UDYN_MAX];
@@ -1983,8 +1987,21 @@ static int udyn_write_desc(int num, const udyn_desc_t *d) {
     return 0;
 }
 
-/* UI_DEV_CREATE: bind the first free dynamic node's socket, write its
- * descriptor, and start the accept thread. Holds udyn_mutex. */
+/* Holds the socket directory's lock while a dynamic node is claimed, so two
+ * creators, Selkies' server among them, never write the descriptor of one
+ * number. Closing the descriptor, or dying, gives it up; -1 where the directory
+ * cannot be opened. A claim takes a moment, so a lock still held after a second
+ * is a stopped process's, and the claim goes on without it. */
+static int udyn_lock_dir(const char *dir) {
+    int fd = real_open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    for (int i = 0; fd >= 0 && i < 100 && flock(fd, LOCK_EX | LOCK_NB) != 0; i++)
+        usleep(10 * 1000);
+    return fd;
+}
+
+/* UI_DEV_CREATE: claim the first free dynamic node and start the accept thread.
+ * The descriptor is written before the socket is bound, so whoever sees the
+ * socket finds the identity behind it. Holds udyn_mutex. */
 static int udyn_create_device_locked(udyn_creator_t *c) {
     if (c->created) return 0;
     char dir[sizeof(interposers[0].socket_path)];
@@ -1995,46 +2012,41 @@ static int udyn_create_device_locked(udyn_creator_t *c) {
         return -1;
     }
     int listen_fd = -1, chosen = -1;
-    for (int i = 0; i < UDYN_MAX; i++) {
-        int num = UDYN_EVENT_BASE + i;
-        char sock[PATH_MAX];
+    char sock[PATH_MAX], desc[PATH_MAX];
+    int lock = udyn_lock_dir(dir);
+    for (int num = UDYN_EVENT_BASE; num < UDYN_EVENT_BASE + UDYN_MAX; num++) {
+        /* A socket some creator accepts on means the number is taken; a stale
+         * one from a dead creator is replaced, descriptor included. */
+        if (udyn_node_accepting(num)) continue;
         udyn_sock_path(num, sock, sizeof(sock));
+        udyn_desc_path(num, desc, sizeof(desc));
+        unlink(sock);
+        if (udyn_write_desc(num, &c->desc) != 0) continue;
         int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd < 0) return -1;
         struct sockaddr_un addr;
         memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
         strncpy(addr.sun_path, sock, sizeof(addr.sun_path) - 1);
-        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-            /* A socket some creator accepts on means the number is taken; a
-             * stale one from a dead creator is replaced, descriptor included. */
-            if (errno == EADDRINUSE && !udyn_node_accepting(num)) {
-                char desc[PATH_MAX];
-                udyn_desc_path(num, desc, sizeof(desc));
-                unlink(sock);
-                unlink(desc);
-                if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { real_close(fd); continue; }
-            } else { real_close(fd); continue; }
+        if (fd >= 0 && bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            if (listen(fd, 8) == 0) { listen_fd = fd; chosen = num; break; }
+            unlink(sock);
         }
-        if (listen(fd, 8) < 0) { real_close(fd); unlink(sock); continue; }
-        listen_fd = fd; chosen = num; break;
+        if (fd >= 0) real_close(fd);
+        unlink(desc);
     }
+    if (lock >= 0) real_close(lock);
     if (listen_fd < 0) { errno = ENOSPC; return -1; }
 
-    char sock[PATH_MAX];
-    udyn_sock_path(chosen, sock, sizeof(sock));
-    if (udyn_write_desc(chosen, &c->desc) != 0) { real_close(listen_fd); unlink(sock); errno = EIO; return -1; }
     if (pipe2(c->stop_pipe, O_CLOEXEC) != 0) {
-        char desc[PATH_MAX]; udyn_desc_path(chosen, desc, sizeof(desc));
-        real_close(listen_fd); unlink(sock); unlink(desc); errno = EIO; return -1;
+        unlink(desc); unlink(sock); real_close(listen_fd); errno = EIO; return -1;
     }
     c->listen_fd = listen_fd; c->event_num = chosen; c->created = 1;
     if (pthread_create(&c->thread, NULL, udyn_server_thread, c) != 0) {
-        char desc[PATH_MAX]; udyn_desc_path(chosen, desc, sizeof(desc));
         real_close(c->stop_pipe[0]); real_close(c->stop_pipe[1]);
         c->stop_pipe[0] = c->stop_pipe[1] = -1;
+        unlink(desc); unlink(sock);
         real_close(listen_fd); c->listen_fd = -1; c->created = 0;
-        unlink(sock); unlink(desc); errno = EIO; return -1;
+        errno = EIO; return -1;
     }
     c->thread_started = 1;
     sji_log_info("Virtual uinput device created as /dev/input/event%d ('%s').", chosen, c->desc.name);
@@ -2073,11 +2085,13 @@ static void udyn_destroy_created(udyn_creator_t *c) {
     for (int i = 0; i < nclients; i++) real_close(clients[i]);
     if (sp0 >= 0) real_close(sp0);
     if (sp1 >= 0) real_close(sp1);
-    if (listen_fd >= 0) real_close(listen_fd);
+    /* The number is another creator's once its socket refuses or is gone, so
+     * nothing of it is touched after that. */
     char sock[PATH_MAX], desc[PATH_MAX];
     udyn_sock_path(num, sock, sizeof(sock));
     udyn_desc_path(num, desc, sizeof(desc));
-    unlink(sock); unlink(desc);
+    unlink(desc); unlink(sock);
+    if (listen_fd >= 0) real_close(listen_fd);
     pthread_mutex_lock(&udyn_mutex);
 }
 
@@ -2166,8 +2180,22 @@ static ssize_t udyn_creator_write(udyn_creator_t *c, const void *buf, size_t cou
         return (ssize_t)count;
     }
     if (!c->created) { errno = EINVAL; return -1; }
-    for (int i = c->nclients - 1; i >= 0; i--) {
-        if (!udyn_send_whole(c->clients[i], buf, count)) udyn_drop_client_locked(c, i);
+    /* Whole records, stamped now whatever the application wrote there, as the
+     * kernel's uinput does. */
+    struct input_event ev[UDYN_READ_BATCH];
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    for (size_t left = count / sizeof(ev[0]), n; left; left -= n) {
+        n = left < UDYN_READ_BATCH ? left : UDYN_READ_BATCH;
+        memcpy(ev, buf, n * sizeof(ev[0]));
+        buf = (const char *)buf + n * sizeof(ev[0]);
+        for (size_t i = 0; i < n; i++) {
+            ev[i].input_event_sec = now.tv_sec;
+            ev[i].input_event_usec = now.tv_nsec / 1000;
+        }
+        for (int i = c->nclients - 1; i >= 0; i--) {
+            if (!udyn_send_whole(c->clients[i], ev, n * sizeof(ev[0]))) udyn_drop_client_locked(c, i);
+        }
     }
     return (ssize_t)count;
 }
@@ -2302,8 +2330,32 @@ static int udyn_consumer_ioctl(udyn_consumer_t *co, ioctl_request_t request, voi
         return (int)len;
     }
     if (nr == _IOC_NR(EVIOCGRAB) || nr == _IOC_NR(EVIOCREVOKE)) return 0;
+    if (nr == _IOC_NR(EVIOCSCLOCKID)) {
+        int clock = arg ? *(int *)arg : -1;
+        if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC && clock != CLOCK_BOOTTIME) {
+            errno = EINVAL;
+            return -1;
+        }
+        co->clock = clock;
+        return 0;
+    }
     errno = ENOTTY;
     return -1;
+}
+
+/* Moves the timestamps of `n` records from the real time a creator stamps to
+ * the clock the reader chose. */
+static void udyn_retime_events(struct input_event *ev, size_t n, clockid_t clock) {
+    if (clock == CLOCK_REALTIME) return;
+    struct timespec real, own;
+    clock_gettime(CLOCK_REALTIME, &real);
+    clock_gettime(clock, &own);
+    long long off = (own.tv_sec - real.tv_sec) * 1000000LL + (own.tv_nsec - real.tv_nsec) / 1000;
+    for (size_t i = 0; i < n; i++) {
+        long long at = ev[i].input_event_sec * 1000000LL + ev[i].input_event_usec + off;
+        ev[i].input_event_sec = at / 1000000;
+        ev[i].input_event_usec = at % 1000000;
+    }
 }
 
 /* Copies `n` records of `src_size` bytes from `src` into `dst` as this
@@ -2357,7 +2409,9 @@ static ssize_t udyn_consumer_read(udyn_consumer_t *co, void *buf, size_t count) 
         if (whole > 0) {
             size_t leftover = have - whole;
             if (leftover) { memcpy(co->partial, raw + whole, leftover); co->partial_len = leftover; }
-            return (ssize_t)(udyn_translate_events(raw, whole / ssz, ssz, buf) * esz);
+            size_t n = udyn_translate_events(raw, whole / ssz, ssz, buf);
+            udyn_retime_events(buf, n, co->clock);
+            return (ssize_t)(n * esz);
         }
         ssize_t r = recv(co->fd, raw + have, want - have, 0);
         if (r > 0) { have += (size_t)r; continue; }

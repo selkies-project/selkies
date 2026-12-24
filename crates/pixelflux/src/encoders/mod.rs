@@ -1377,6 +1377,12 @@ impl FrameEncoder {
         }
     }
 
+    /// Whether the device reads the packed frames [`Self::encode_host`] is given by DMA from
+    /// where they lie: NVENC, which page-locks them; every other session reads them on the CPU.
+    pub fn reads_by_dma(&self) -> bool {
+        matches!(self, FrameEncoder::Nvenc(_))
+    }
+
     /// The picture a capture may convert for this session itself, which
     /// [`Self::encode_planes`] then takes: the 8-bit 4:2:0 planes libvpx, the software HEVC
     /// session, and SVT-AV1 copy in; `None` for every other session, which converts packed
@@ -1591,12 +1597,22 @@ impl FrameEncoder {
 
     /// The bytes of the last frame held at a quantizer (0 before one), where the session holds a
     /// band of a frame at it (`hold_quantizer`): NVENC's H.264, HEVC and AV1 sessions, through a
-    /// QP delta map, and libvpx's VP8, through a region-of-interest map.
+    /// QP delta map, and libvpx's VP8 and SVT-AV1 at a constant rate, through a region map.
     pub fn band_size(&self) -> Option<usize> {
         match self {
             FrameEncoder::Nvenc(enc) => enc.band_size(),
             FrameEncoder::Vpx(enc) => enc.band_size(),
+            FrameEncoder::Av1(enc) => enc.band_size(),
             _ => None,
+        }
+    }
+
+    /// The quality steps coarser than the refresh the first pass of a sweep in bands (`band_size`)
+    /// is held at where the session sweeps the picture twice, as SVT-AV1 does, or 0 where once.
+    pub fn coarse_pass(&self) -> u32 {
+        match self {
+            FrameEncoder::Av1(_) => svtav1::COARSE_PASS,
+            _ => 0,
         }
     }
 
@@ -1635,6 +1651,15 @@ impl FrameEncoder {
             FrameEncoder::Hevc(enc) => enc.constant_blocks(constant),
             FrameEncoder::Av1(enc) => enc.constant_blocks(constant),
             _ => {}
+        }
+    }
+
+    /// Hold the blocks that `changed` in the next frame, in raster order, at the quality index
+    /// `crf` beside the band `hold_quantizer` holds in it, where the session sweeps twice
+    /// (`coarse_pass`).
+    pub fn hold_change(&mut self, crf: u32, changed: &[bool]) {
+        if let FrameEncoder::Av1(enc) = self {
+            enc.hold_change(crf, changed);
         }
     }
 
@@ -1756,14 +1781,19 @@ impl FrameEncoder {
     }
 
     /// Whether a constant-rate cleanup ends on a key frame after a large change and a longer
-    /// stillness (`pipeline::decide_hw_fullframe`). SVT-AV1 holds only a key frame, so that is its
-    /// cleanup. libvpx's VP8 holds the refresh before it, predicted frames that restore the
-    /// picture whole (in bands where the rate leaves room, `VpxEncoder::band_size`), and its key
-    /// frame only sent the picture again: 1080p text at 0.25 Mbit/s
-    /// went quiet on 1.3 MB without it against 2.7, at the same 42 dB, since the key frame came
-    /// out capped coarser than the picture (216 kB at 21.6 dB) and a second refresh restored it.
+    /// stillness (`pipeline::decide_hw_fullframe`). An SVT-AV1 that holds no band holds only a key
+    /// frame, so that is its cleanup; one that does sweeps the picture whole. libvpx's VP8 holds
+    /// the refresh before it, predicted frames that restore the picture whole (in bands where the
+    /// rate leaves room, `VpxEncoder::band_size`), and its key frame only sent the picture again:
+    /// 1080p text at 0.25 Mbit/s went quiet on 1.3 MB without it against 2.7, at the same 42 dB,
+    /// since the key frame came out capped coarser than the picture (216 kB at 21.6 dB) and a
+    /// second refresh restored it.
     pub fn cleans_up_with_key(&self) -> bool {
-        !matches!(self, FrameEncoder::Vpx(enc) if enc.codec() == Codec::Vp8)
+        match self {
+            FrameEncoder::Vpx(enc) => enc.codec() != Codec::Vp8,
+            FrameEncoder::Av1(enc) => enc.band_size().is_none(),
+            _ => true,
+        }
     }
 
     /// Encode the next frame at the quantizer the quality index `crf` selects whatever the rate
@@ -1780,7 +1810,7 @@ impl FrameEncoder {
             FrameEncoder::Vaapi(enc) => enc.hold_quantizer(crf),
             FrameEncoder::Vpx(enc) => enc.hold_quantizer(crf, band),
             FrameEncoder::Hevc(enc) => enc.hold_quantizer(crf),
-            FrameEncoder::Av1(enc) => enc.hold_quantizer(crf),
+            FrameEncoder::Av1(enc) => enc.hold_quantizer(crf, band),
             #[cfg(target_arch = "aarch64")]
             FrameEncoder::Tegra(_) => {}
             #[cfg(target_os = "linux")]

@@ -166,6 +166,8 @@ pub struct DisplayState {
     /// The size the last layout pass laid out, as the compositor realized it: a realized read
     /// leaves a request that came after the pass to the pass that lays it out.
     pub laid_out: Option<(i32, i32)>,
+    /// The page's last size request and what it made of the display's size (`standing`).
+    pub request: Option<SizeRequest>,
     /// The display's encoder, one under the one-reference cap (`capture_settings`), keeps its own
     /// reference depth because two pages or more streamed the display, or its owner's paced
     /// path was left frames (`deepen_references`).
@@ -205,6 +207,26 @@ pub struct DisplayState {
     pub stop_signaled: bool,
 }
 
+/// A size the page asked for, what the server asked for in its name, and what the display holds
+/// for it.
+///
+/// A compositor may realize another size than the one asked for (Mutter cuts a scaled virtual
+/// monitor to a size its scale divides), and a realized-geometry read writes that into the
+/// display's size. A size derived later -- by a `SETTINGS` that carries none, a new density, or
+/// alignment turned off -- starts from the page's request, never from what was realized: fed
+/// back as a request, a compositor's cut is cut again (alignment to 16 after a cut to a
+/// multiple of 5), and the size a display ends at would hang on the order of the page's
+/// messages rather than on its settings and its window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SizeRequest {
+    /// The page's own size, before evening and alignment.
+    pub asked: (i32, i32),
+    /// The size asked for in its name: `asked` evened and aligned as the display was.
+    pub size: (i32, i32),
+    /// The display's size while the request stands: `size`, then what the compositor realized.
+    pub holds: (i32, i32),
+}
+
 /// The fields whose change reaches a running capture, compared across one `SETTINGS`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VideoParams {
@@ -214,6 +236,38 @@ pub struct VideoParams {
 }
 
 impl DisplayState {
+    /// The page's request, while the display's size is still the one it gave: a size set any
+    /// other way (a layout pass, a clamp) ends it, and the display's size is then the request.
+    pub fn standing(&self) -> Option<SizeRequest> {
+        self.request
+            .filter(|r| r.holds == (self.width, self.height))
+    }
+
+    /// The size last asked for in the page's name, or the display's own where no request stands.
+    pub fn requested_size(&self) -> (i32, i32) {
+        self.standing()
+            .map_or((self.width, self.height), |r| r.size)
+    }
+
+    /// Size the display for the page's `asked`, as `size`.
+    pub fn ask(&mut self, asked: (i32, i32), size: (i32, i32)) {
+        (self.width, self.height) = size;
+        self.request = Some(SizeRequest {
+            asked,
+            size,
+            holds: size,
+        });
+    }
+
+    /// Take `asked` as the page's request for the size the display already asked for, `size`:
+    /// beside what was realized of it where a request stands.
+    pub fn reask(&mut self, asked: (i32, i32), size: (i32, i32)) {
+        match self.request.as_mut() {
+            Some(r) if r.holds == (self.width, self.height) => r.asked = asked,
+            _ => self.ask(asked, size),
+        }
+    }
+
     /// A fresh entry seeded from the session.
     pub fn new(
         seeds: &Seeds,
@@ -227,6 +281,7 @@ impl DisplayState {
             width: 0,
             height: 0,
             laid_out: None,
+            request: None,
             deepened: false,
             deepened_for_path: None,
             paced_depth_hold_s: crate::ws::server::PACED_DEPTH_HOLD_S,

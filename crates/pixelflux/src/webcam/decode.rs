@@ -376,9 +376,8 @@ impl H264Backend {
         };
         // A profile above baseline has the decoder hold each picture back until the next
         // one arrives, against reordering the stream never does: the held picture is this
-        // access unit's, and flushing hands it over now. OpenH264 2.6 keeps a flushed
-        // picture's buffer when decoding single-threaded, so such a stream stalls once the
-        // pool runs dry; a Baseline stream is never held.
+        // access unit's, and flushing hands it over now, its buffer back in the pool
+        // (`vendor/openh264-sys2`). A Baseline stream is never held.
         if info.iBufferStatus != 1
             && let Some(flush) = self.api().and_then(|a| a.FlushFrame)
         {
@@ -1177,11 +1176,11 @@ mod tests {
         assert!(decoded >= 5, "decoded {} of 6 frames", decoded);
     }
 
-    /// A Constrained Baseline H.264 stream of `frames` access units at `mbs` macroblocks square,
-    /// its fields in the order of the specification's syntax tables: an SPS with picture order
-    /// count type 0 and two reference frames, a CAVLC PPS, an IDR of I_PCM macroblocks holding
-    /// `sample`, then P pictures of skipped macroblocks.
-    fn h264_skipping_stream(mbs: u32, frames: u32, sample: u8) -> Vec<Vec<u8>> {
+    /// An H.264 stream of `frames` access units at `mbs` macroblocks square, Constrained Baseline
+    /// (`profile` 66) or Main (77), its fields in the order of the specification's syntax
+    /// tables: an SPS with picture order count type 0 and two reference frames, a CAVLC PPS, an
+    /// IDR of I_PCM macroblocks holding `sample`, then P pictures of skipped macroblocks.
+    fn h264_skipping_stream(profile: u32, mbs: u32, frames: u32, sample: u8) -> Vec<Vec<u8>> {
         struct Bits(Vec<u8>, usize);
         impl Bits {
             fn u(&mut self, value: u32, count: usize) {
@@ -1223,8 +1222,8 @@ mod tests {
             }
         }
         let mut sps = Bits(Vec::new(), 0);
-        sps.u(66, 8);
-        sps.u(0xc0, 8);
+        sps.u(profile, 8);
+        sps.u(if profile == 66 { 0xc0 } else { 0x40 }, 8);
         sps.u(40, 8);
         for value in [0, 0, 0, 0, 2] {
             sps.ue(value);
@@ -1281,10 +1280,24 @@ mod tests {
     /// every picture after it decoding, a key frame's included.
     #[test]
     fn h264_scalable_extension_units_never_retarget_the_decoder() {
-        let mut units = h264_skipping_stream(2, 12, 0x60);
+        let mut units = h264_skipping_stream(66, 2, 12, 0x60);
         units[4].splice(0..0, [0, 0, 0, 1, 0x4e, 0x80, 0x90, 0x07, 0x20]);
         let mut dec = VideoDecoder::new(Codec::H264).unwrap();
         for (n, unit) in units.iter().chain(&units).enumerate() {
+            match dec.decode(unit) {
+                Ok(true) => {}
+                other => panic!("access unit {n}: {other:?}"),
+            }
+        }
+    }
+
+    /// A stream above Baseline whose picture order counts step by two, as Firefox's encoder writes
+    /// Main and High: the decoder holds each picture for one between, so every one is flushed
+    /// out, and goes on past its pool of buffers.
+    #[test]
+    fn a_main_profile_h264_stream_gives_every_access_units_picture() {
+        let mut dec = VideoDecoder::new(Codec::H264).unwrap();
+        for (n, unit) in h264_skipping_stream(77, 2, 40, 0x60).iter().enumerate() {
             match dec.decode(unit) {
                 Ok(true) => {}
                 other => panic!("access unit {n}: {other:?}"),

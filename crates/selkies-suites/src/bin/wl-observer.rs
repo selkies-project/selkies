@@ -23,6 +23,8 @@
 //! - `WLOBS_FILL` an ARGB8888 color (hex) the surface is painted; unset leaves it transparent.
 //! - `WLOBS_BLOCK` rectangles painted over the fill, `x,y,w,h,argb` each, `;` between them, so
 //!   the picture carries further known colors.
+//! - `WLOBS_SCALE` how many pixels of its buffer make one of the surface, a whole number (1): 2
+//!   paints a HiDPI output pixel for pixel, the blocks' rectangles then in the buffer's pixels.
 //! - `WLOBS_FILL2` and `WLOBS_BLINK_MS` a second fill the surface alternates with on that period,
 //!   so a damage-driven capture keeps receiving frames from an otherwise still screen.
 //! - `WLOBS_TABLET=0` binds no tablet, as a client a pen reaches only as the pointer.
@@ -621,12 +623,16 @@ fn run(socket: &str) -> Result<(), String> {
         .ok()
         .and_then(|spec| wayland::Block::parse_all(&spec))
         .unwrap_or_default();
+    let scale = env_number("WLOBS_SCALE", 1.0).max(1.0) as i32;
+    if scale > 1 {
+        surface.set_buffer_scale(scale);
+    }
     let painted = |color: u32| {
         wayland::painted_buffer(
             &shm,
             &qh,
-            width,
-            height,
+            width * scale,
+            height * scale,
             color,
             if color == 0 { &[] } else { &blocks },
         )
@@ -702,7 +708,7 @@ fn run(socket: &str) -> Result<(), String> {
             }
             shown ^= 1;
             surface.attach(Some(&buffers[shown]), 0, 0);
-            surface.damage_buffer(0, 0, width, height);
+            surface.damage_buffer(0, 0, width * scale, height * scale);
             surface.commit();
             next += blink;
         }

@@ -27,6 +27,9 @@
 //! (`publish_wanted`); and an X server that reads kernel devices itself, as a desktop host's
 //! Xorg does through udev hotplug (`display_reads_kernel_input`), gets the interposer pool,
 //! else every event would arrive twice.
+//!
+//! The pool also gives a pen's tablet to an X server that preloads the interposer and may open no
+//! kernel device ([`InterposedPen`]).
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
@@ -35,6 +38,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use log::{debug, info, warn};
+use nix::fcntl::{Flock, FlockArg};
 use parking_lot::Mutex;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
@@ -174,6 +178,63 @@ pub fn published_device_specs() -> Vec<DeviceSpec> {
             },
         },
     ]
+}
+
+/// The tablet of a browser's pen for an X server that preloads the interposer, as the GLX image's
+/// Xorg does: `pixelflux::uinput::Pen` without the kernel. Dropping it withdraws the device.
+pub struct InterposedPen {
+    device: Arc<VirtualInputDevice>,
+    tip: pixelflux::uinput::PenTip,
+}
+
+impl InterposedPen {
+    pub async fn open(sock_dir: &Path) -> Option<Self> {
+        use pixelflux::uinput::{INPUT_PROP_DIRECT, MSC_SERIAL, TABLET_AXES};
+        let absinfo = TABLET_AXES.map(|(code, minimum, maximum, resolution)| {
+            let info = AbsInfo {
+                minimum,
+                maximum,
+                fuzz: 0,
+                flat: 0,
+                resolution,
+            };
+            (code, info)
+        });
+        let spec = DeviceSpec {
+            key: "pen",
+            name: pixelflux::uinput::TABLET_NAME,
+            product: pixelflux::uinput::TABLET_PRODUCT,
+            caps: Capabilities {
+                evbits: vec![EV_KEY, EV_ABS, pixelflux::uinput::EV_MSC],
+                keybits: pixelflux::uinput::TABLET_KEYS.to_vec(),
+                absbits: TABLET_AXES.map(|axis| axis.0).to_vec(),
+                mscbits: vec![MSC_SERIAL],
+                props: vec![INPUT_PROP_DIRECT],
+                absinfo: absinfo.to_vec(),
+                ..Capabilities::default()
+            },
+        };
+        let device = VirtualInputDevice::from_spec(&spec, sock_dir);
+        device.open(false).await.then(|| Self {
+            device,
+            tip: Default::default(),
+        })
+    }
+}
+
+impl crate::input::x11_pen::KernelPen for InterposedPen {
+    fn sample(&mut self, s: &pixelflux::PenSample, x: i32, y: i32) -> Result<(), String> {
+        for report in self.tip.reports(s, x, y) {
+            self.device.emit_report(&report);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for InterposedPen {
+    fn drop(&mut self) {
+        self.device.withdraw();
+    }
 }
 
 /// Whether the session publishes its keyboard and pointer: only when asked
@@ -351,6 +412,21 @@ impl VirtualInputDevice {
         std::os::unix::net::UnixStream::connect(path).is_err()
     }
 
+    /// Hold the socket directory's lock while a node is claimed, as the interposer does, so two
+    /// creators never write the descriptor of one number. A claim takes a moment: a lock still
+    /// held after a second is a stopped process's, and the claim goes on without it.
+    async fn lock_dir(dir: &Path) -> Option<Flock<std::fs::File>> {
+        let mut dir = std::fs::File::open(dir).ok()?;
+        for _ in 0..100 {
+            match Flock::lock(dir, FlockArg::LockExclusiveNonblock) {
+                Ok(held) => return Some(held),
+                Err((back, _)) => dir = back,
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        None
+    }
+
     /// Claim a dynamic node: descriptor first, so a reader that sees the socket always finds
     /// the identity behind it.
     #[expect(
@@ -370,6 +446,7 @@ impl VirtualInputDevice {
             warn!(target: "gamepad", "{}: cannot create {}: {e}", self.name, self.sock_dir.display());
             return false;
         }
+        let _claim = Self::lock_dir(&self.sock_dir).await;
         for num in UDYN_EVENT_BASE..UDYN_EVENT_BASE + UDYN_MAX {
             let sock = self.sock_dir.join(format!("selkies_event{num}.sock"));
             if sock.exists()
@@ -488,32 +565,36 @@ impl VirtualInputDevice {
         });
     }
 
-    /// Retire the device and remove everything it published.
-    pub async fn close(&self) {
-        let (tasks, event_num) = {
-            let mut inner = self.inner.lock();
-            if let Some(fd) = inner.kernel.take() {
-                let _ = ioctl_int(fd.as_raw_fd(), UI_DEV_DESTROY, 0);
-            }
-            inner.cancel.cancel();
-            inner.readers.clear();
-            inner.node = None;
-            (std::mem::take(&mut inner.tasks), inner.event_num.take())
-        };
-        for task in tasks {
-            let _ = task.await;
-        }
+    /// Remove everything the device published and end its connections.
+    fn withdraw(&self) {
+        // The number is another creator's once its socket refuses or is gone, so the descriptor
+        // goes first and the listener last.
+        let event_num = self.inner.lock().event_num.take();
         if let Some(num) = event_num {
-            for suffix in [".sock", ".desc"] {
+            for suffix in [".desc", ".sock"] {
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "the node's socket and descriptor in the gamepad socket directory, numbered by the server"
                 )]
-                let _ = tokio::fs::remove_file(
-                    self.sock_dir.join(format!("selkies_event{num}{suffix}")),
-                )
-                .await;
+                let _ =
+                    std::fs::remove_file(self.sock_dir.join(format!("selkies_event{num}{suffix}")));
             }
+        }
+        let mut inner = self.inner.lock();
+        if let Some(fd) = inner.kernel.take() {
+            let _ = ioctl_int(fd.as_raw_fd(), UI_DEV_DESTROY, 0);
+        }
+        inner.cancel.cancel();
+        inner.readers.clear();
+        inner.node = None;
+    }
+
+    /// Retire the device ([`Self::withdraw`]) and wait for its connections to end.
+    pub async fn close(&self) {
+        self.withdraw();
+        let tasks = std::mem::take(&mut self.inner.lock().tasks);
+        for task in tasks {
+            let _ = task.await;
         }
     }
 }
