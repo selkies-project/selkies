@@ -103,6 +103,9 @@ pub struct InputConfig {
     /// The compositor apps run under when it differs from the capture compositor; empty
     /// auto-detects.
     pub app_wayland_display: String,
+    /// Whether the seat types with its layout's own keys alone
+    /// ([`WaylandKeymapOwner::physical`]).
+    pub physical_keys: bool,
     /// The socket the compositor was asked to listen on (`Settings::wayland_socket`).
     pub wayland_socket: Option<String>,
     pub command_enabled: bool,
@@ -131,6 +134,7 @@ impl Default for InputConfig {
             cursor_debug: false,
             uinput_mouse_socket: String::new(),
             app_wayland_display: String::new(),
+            physical_keys: false,
             wayland_socket: None,
             command_enabled: false,
             enable_collab: true,
@@ -159,6 +163,7 @@ impl InputConfig {
             cursor_debug: false,
             uinput_mouse_socket: s.uinput_mouse_socket().to_string(),
             app_wayland_display: s.app_wayland_display().to_string(),
+            physical_keys: s.physical_keys().on,
             wayland_socket: s.wayland_socket(),
             command_enabled: s.command_enabled().on,
             enable_collab: s.enable_collab().on,
@@ -1466,9 +1471,15 @@ impl Dispatcher {
         };
         let built = tokio::task::spawn_blocking({
             let seat = seat.clone();
+            let physical = self.cfg.physical_keys;
             move || {
                 let text = seat.get_xkb_keymap_string().map_err(|e| e.to_string())?;
-                WaylandKeymapOwner::with_overlay(seat, &text, &carried)
+                let owner = WaylandKeymapOwner::with_overlay(seat, &text, &carried);
+                if physical {
+                    owner.map(WaylandKeymapOwner::physical)
+                } else {
+                    owner
+                }
             }
         })
         .await;

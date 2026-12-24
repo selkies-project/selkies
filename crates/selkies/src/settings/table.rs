@@ -2022,6 +2022,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: true,
     },
     SettingDef {
+        name: "physical_keys",
+        kind: Kind::Bool,
+        default: "False",
+        help: "On a Wayland session, type with the keys the keyboard layout has and never bind a character to a spare one, for a program that passes on the key it gets and not the character: the display of a virtual machine, which selkies qemu sets this for. A character without a key of its own is typed with a dead key (ê), or on the key it has on a US keyboard, and is left out where neither spells it.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "computer_use_bind",
         kind: Kind::Str,
         default: "",
@@ -3213,6 +3227,10 @@ impl Settings {
 
     pub fn media_keys(&self) -> BoolSetting {
         self.bool_setting("media_keys")
+    }
+
+    pub fn physical_keys(&self) -> BoolSetting {
+        self.bool_setting("physical_keys")
     }
 
     pub fn atspi_caret(&self) -> BoolSetting {
