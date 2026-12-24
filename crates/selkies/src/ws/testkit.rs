@@ -297,6 +297,8 @@ pub struct FakeDisplay {
     pub hold_layout: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Host display outputs the backend reports, when a test needs a count greater than two.
     pub host_display_count: Mutex<Option<usize>>,
+    /// Whether the desktop refuses a density.
+    pub refuses_dpi: Mutex<bool>,
 }
 
 #[async_trait]
@@ -359,7 +361,7 @@ impl Display for FakeDisplay {
 
     async fn set_dpi(&self, dpi: i32) -> bool {
         self.calls.lock().push(format!("dpi {dpi}"));
-        true
+        !*self.refuses_dpi.lock()
     }
 
     async fn set_cursor_size(&self, _size: i32) -> bool {

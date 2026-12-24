@@ -99,4 +99,9 @@ impl WaylandKeymapOwner {
 
     /// No keymap was built, so nothing is held to carry into a rebuild.
     pub fn adopt_held(&mut self, _previous: &WaylandKeymapOwner) {}
+
+    /// No keymap was built, so there is no layout to restrict the seat to.
+    pub fn physical(self) -> Self {
+        self
+    }
 }

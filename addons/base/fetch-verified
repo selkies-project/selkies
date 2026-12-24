@@ -63,8 +63,11 @@ trap 'exit 1' HUP INT TERM
 # this user alone.
 printf 'user-agent = "fetch-verified"\n' > "${WORK}/plain.conf"
 {
-    printf 'user-agent = "fetch-verified"\n'
+    cat "${WORK}/plain.conf"
     printf 'header = "Accept: application/vnd.github+json"\n'
+} > "${WORK}/anonymous.conf"
+{
+    cat "${WORK}/anonymous.conf"
     TOKEN=""
     if [ -r /run/secrets/github_token ]; then
         TOKEN="$(tr -d ' \t\r\n' < /run/secrets/github_token)"
@@ -82,7 +85,9 @@ printf 'user-agent = "fetch-verified"\n' > "${WORK}/plain.conf"
 # error, a 403 or 429 (GitHub's secondary rate limit, which may name its delay
 # in Retry-After) and a failed connection are tried again after a widening wait
 # where none is named, long enough in all (five minutes) to outlast a GitHub
-# outage of minutes; any other status fails at once.
+# outage of minutes; any other status fails at once. A token that has used up
+# its requests, as one that many jobs share does, is refused for up to an hour,
+# so every other try after a refusal goes without it.
 get() {
     get_url="$1"
     get_out="$2"
@@ -119,6 +124,10 @@ get() {
             esac
             printf 'fetch-verified: %s: HTTP %s, waiting %ss\n' "${get_url}" "${get_code}" "${get_delay}" >&2
             sleep "${get_delay}"
+            case "${get_code}:${get_conf}" in
+                403:*/api.conf | 429:*/api.conf) get_conf="${WORK}/anonymous.conf" ;;
+                *:*/anonymous.conf) get_conf="${WORK}/api.conf" ;;
+            esac
         else
             get_error="$(tr '\n' ' ' < "${WORK}/error")"
             [ "${get_attempt}" -lt "${TRIES}" ] || die "${get_url}: ${get_error:-curl failed with ${get_rc}}"

@@ -379,12 +379,14 @@ fi
 # Persist the environment for the s6 services (they are siblings, not children,
 # of selkies and coturn would otherwise not see these computed values). The
 # variables a shell maintains for itself are left out: exported into another
-# shell they describe that shell wrongly.
-env | sort | while IFS= read -r kv; do
-  case "${kv%%=*}" in
-    PWD|OLDPWD|SHLVL|_|PS1|BASH_*) continue ;;
+# shell they describe that shell wrongly. So are names no shell can export,
+# which end the script that sources one; a value may run over several lines.
+env -0 | sort -z | while IFS= read -r -d '' kv; do
+  name="${kv%%=*}"
+  case "${name}" in
+    PWD|OLDPWD|SHLVL|_|PS1|BASH_*|[0-9]*|*[!A-Za-z0-9_]*) continue ;;
   esac
-  printf 'export %s=%q\n' "${kv%%=*}" "${kv#*=}"
+  printf 'export %s=%q\n' "${name}" "${kv#*=}"
 done > "${ENV_FILE}"
 
 # Derive the service set from the environment toggles, holding services down

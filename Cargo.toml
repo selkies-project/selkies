@@ -20,6 +20,7 @@ members = [
     "crates/pelorus",
     "crates/selkies-turn-rest",
     "crates/selkies-suites",
+    "crates/selkies-qemu",
     "crates/selkies-image-site",
     "crates/xtask",
 ]

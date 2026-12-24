@@ -27,7 +27,10 @@
 //! which hyper re-arms while it waits for each request's head: a peer that connects and sends
 //! nothing, stops inside its headers, or leaves a kept-alive connection idle after a response
 //! is closed after [`super::IDLE_CONNECTION_TIMEOUT`], while a request in progress is never
-//! idle. Each request carries a [`ConnInfo`] extension with the connection's addresses and
+//! idle. A request whose body stops arriving waits as long as its client is there, however slow
+//! it is, and TCP keepalive says whether it is ([`KEEPALIVE_IDLE_S`]): one whose client left
+//! without a word, a phone off the network, would wait for good, and with it what it was
+//! writing. Each request carries a [`ConnInfo`] extension with the connection's addresses and
 //! whether it is TLS, which the entry page reads for [`ipv6_loopback_redirect`]. One
 //! [`Listener`] may hold several sides, each its own addresses and scheme over the one router
 //! ([`start_each`]); the contract line `Selkies server running on <endpoint>` is logged once
@@ -727,6 +730,25 @@ pub fn serve_sockets(
     Ok(listener)
 }
 
+/// How long an accepted connection may carry nothing before the kernel asks its client's
+/// whether it is there, how often it asks again, and how many times unanswered it takes the
+/// client for gone: two minutes in all. The client's kernel answers, whatever its page is doing.
+#[cfg(target_os = "linux")]
+const KEEPALIVE_IDLE_S: u32 = 60;
+#[cfg(target_os = "linux")]
+const KEEPALIVE_INTERVAL_S: u32 = 15;
+#[cfg(target_os = "linux")]
+const KEEPALIVE_COUNT: u32 = 4;
+
+/// Have the kernel end `stream` once its client is gone.
+#[cfg(target_os = "linux")]
+fn keep_alive(stream: &tokio::net::TcpStream) -> nix::Result<()> {
+    socket::setsockopt(stream, sockopt::TcpKeepIdle, &KEEPALIVE_IDLE_S)?;
+    socket::setsockopt(stream, sockopt::TcpKeepInterval, &KEEPALIVE_INTERVAL_S)?;
+    socket::setsockopt(stream, sockopt::TcpKeepCount, &KEEPALIVE_COUNT)?;
+    socket::setsockopt(stream, sockopt::KeepAlive, &true)
+}
+
 async fn accept_tcp(
     listener: tokio::net::TcpListener,
     router: Router,
@@ -745,6 +767,8 @@ async fn accept_tcp(
             continue;
         };
         let _ = stream.set_nodelay(true);
+        #[cfg(target_os = "linux")]
+        let _ = keep_alive(&stream);
         let info = ConnInfo {
             local,
             remote: Some(remote),
@@ -908,6 +932,47 @@ mod tests {
         let scale = info[6] >> 4;
         assert!(scale <= 9, "a step of {} bytes", 1u32 << scale);
         drop(near);
+    }
+
+    #[tokio::test]
+    async fn a_request_is_served_on_a_connection_the_kernel_watches() {
+        let asked = Router::new().route(
+            "/",
+            axum::routing::get(|request: Request| async move {
+                let fd = request.extensions().get::<ConnInfo>().unwrap().fd.unwrap();
+                // SAFETY: the descriptor is this request's connection's, open while it is served.
+                let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+                format!(
+                    "{} {} {} {}",
+                    socket::getsockopt(&fd, sockopt::KeepAlive).unwrap(),
+                    socket::getsockopt(&fd, sockopt::TcpKeepIdle).unwrap(),
+                    socket::getsockopt(&fd, sockopt::TcpKeepInterval).unwrap(),
+                    socket::getsockopt(&fd, sockopt::TcpKeepCount).unwrap(),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let accepting = tokio::spawn(accept_tcp(
+            listener,
+            asked,
+            Duration::from_secs(5),
+            None,
+            cancel.clone(),
+        ));
+        let mut page = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        tokio::io::AsyncWriteExt::write_all(&mut page, request)
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut page, &mut answer)
+            .await
+            .unwrap();
+        assert!(answer.ends_with("true 60 15 4"), "{answer}");
+        cancel.cancel();
+        accepting.await.unwrap();
     }
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {

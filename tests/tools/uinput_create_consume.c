@@ -26,6 +26,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __GLIBC__
+extern ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen);
+#endif
+
 static const struct { unsigned short type, code; int value; } CYCLE[] = {
     { EV_KEY, BTN_A, 1 }, { EV_SYN, SYN_REPORT, 0 },
     { EV_KEY, BTN_A, 0 }, { EV_SYN, SYN_REPORT, 0 },
@@ -193,6 +197,15 @@ static int run_consumer(int rd, int wr) {
     long age = now.tv_sec - (long)win[NCYC - 1].input_event_sec;
     clock_ok = clock_ok && age >= 0 && age <= 10;
     dprintf(2, "stream match=%d age=%lds(%d)\n", matched, age, clock_ok);
+#ifdef __GLIBC__
+    /* The read() of a program built with _FORTIFY_SOURCE is served as the plain one is. */
+    struct input_event fortified;
+    memset(&fortified, 0, sizeof fortified);
+    ssize_t fn = __read_chk(fd, &fortified, sizeof fortified, sizeof fortified);
+    age = now.tv_sec - (long)fortified.input_event_sec;
+    dprintf(2, "fortified read=%zd age=%lds\n", fn, age);
+    clock_ok = clock_ok && fn == (ssize_t)sizeof fortified && age >= -10 && age <= 10;
+#endif
     close(fd);
     return (matched && clock_ok && name_ok && id_ok && key_ok && abs_ok && list_ok && node_ok) ? 0 : 1;
 }
@@ -288,12 +301,89 @@ static int run_watch(const char *self) {
     return opened ? 0 : 1;
 }
 
+/* `churn`: a device withdrawn as readers connect to it. Every teardown has to end, whatever the
+   accept thread was in the middle of. */
+static int run_churn(void) {
+    pid_t readers[4];
+    for (int i = 0; i < 4; i++) {
+        readers[i] = fork();
+        if (readers[i] != 0) continue;
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        for (;;) {
+            int fd = open("/dev/input/event3000", O_RDONLY | O_NONBLOCK);
+            if (fd >= 0) close(fd);
+        }
+    }
+    alarm(20);
+    for (int i = 0; i < 1000; i++) {
+        int fd = open("/dev/uinput", O_RDWR);
+        ioctl(fd, UI_SET_EVBIT, EV_KEY);
+        if (ioctl(fd, UI_DEV_CREATE, 0) != 0) dprintf(2, "UI_DEV_CREATE: %s\n", strerror(errno));
+        usleep((useconds_t)(i % 7) * 20);
+        close(fd);
+    }
+    for (int i = 0; i < 4; i++) kill(readers[i], SIGKILL);
+    printf("PASS (churn)\n");
+    return 0;
+}
+
+/* `plug`: devices plugged and unplugged one after another, each opened by a watcher of
+   /dev/input as its node appears, as SDL does without udev. None may be missed. */
+static int run_plug(void) {
+    int in = inotify_init1(IN_NONBLOCK);
+    if (in < 0 || inotify_add_watch(in, "/dev/input", IN_CREATE | IN_MOVED_TO | IN_DELETE) < 0) {
+        dprintf(2, "inotify: %s\n", strerror(errno));
+        return 1;
+    }
+    pid_t kid = fork();
+    if (kid == 0) {
+        close(in);
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        for (int i = 0; i < 300; i++) {
+            int fd = open("/dev/uinput", O_RDWR);
+            ioctl(fd, UI_SET_EVBIT, EV_KEY);
+            ioctl(fd, UI_DEV_CREATE, 0);
+            usleep(30000);
+            close(fd);
+            usleep(3000);
+        }
+        _exit(0);
+    }
+    int plugged = 0, missed = 0, there = 0, opened = 0;
+    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+    alarm(40);
+    while (kill(kid, 0) == 0) {
+        struct pollfd pfd = { .fd = in, .events = POLLIN };
+        if (poll(&pfd, 1, 200) == 0 && waitpid(kid, NULL, WNOHANG) == kid) break;
+        ssize_t n = read(in, buf, sizeof buf);
+        for (ssize_t off = 0; n > 0 && off + (ssize_t)sizeof(struct inotify_event) <= n;) {
+            struct inotify_event *ev = (struct inotify_event *)(buf + off);
+            off += (ssize_t)sizeof(struct inotify_event) + ev->len;
+            if (off > n || !ev->len || strncmp(ev->name, "event", 5) != 0) continue;
+            if (ev->mask & IN_DELETE) {
+                if (there) { plugged++; missed += !opened; }
+                there = opened = 0;
+                continue;
+            }
+            char path[300];
+            snprintf(path, sizeof path, "/dev/input/%s", ev->name);
+            int fd = open(path, O_RDONLY | O_NONBLOCK);
+            there = 1;
+            if (fd >= 0) { opened = 1; close(fd); }
+        }
+    }
+    printf("%s (plug: %d of %d missed)\n", plugged == 300 && missed == 0 ? "PASS" : "FAIL", missed, plugged);
+    return 0;
+}
+
 /* `peer <binary>` runs the consumer as that binary (`consume <rd> <wr>`), so a
    creator of one word size can be read by a consumer of the other, as the
    32-bit Steam client's virtual gamepads are read by 64-bit games. */
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "hold") == 0) return run_hold(argc > 2 && strcmp(argv[2], "tablet") == 0);
     if (argc > 1 && strcmp(argv[1], "watch") == 0) return run_watch(argv[0]);
+    if (argc > 1 && strcmp(argv[1], "churn") == 0) return run_churn();
+    if (argc > 1 && strcmp(argv[1], "plug") == 0) return run_plug();
     if (argc > 3 && strcmp(argv[1], "consume") == 0) return run_consumer(atoi(argv[2]), atoi(argv[3]));
     const char *peer = (argc > 2 && strcmp(argv[1], "peer") == 0) ? argv[2] : NULL;
     const char *dir = getenv("SELKIES_JS_SOCKET_PATH");

@@ -59,6 +59,7 @@ An API request can present its session token in three ways, tried in this order:
 
 The web client uses all three for you:
 
+- The WebSocket a larger upload may be sent over carries a query token as `?token=` and otherwise the cookie; where neither reaches the server, the upload is posted.
 - Every script-driven call (the upload `POST`, the TURN fetch, the transport probes) sends the Bearer header.
 - The data socket of a page holding its token in the fragment offers it as the subprotocol above, on a URL without a query; a query token rides the socket's URL as `?token=`.
 - On a page opened with `?token=`, the file manager the dashboards open in an iframe is loaded as `/api/files/?token=…`, and the listing carries the token on its own links, so it keeps working where a cookie cannot follow (for example when Selkies is itself embedded cross-site). A page holding its token in the fragment leaves the file manager to the cookie.

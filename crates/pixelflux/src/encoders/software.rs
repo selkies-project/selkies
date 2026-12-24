@@ -1415,6 +1415,8 @@ pub struct StripeState {
     /// Whether the last cleanup was a key frame (`pipeline::lost_frame` repeats its kind).
     pub cleanup_keyed: bool,
     pub motion: f32,
+    /// Whether a shallower reference depth waits for the picture to move.
+    pub depth_waits: bool,
     pub burst_held: bool,
     pub clean_quality: bool,
     pub rc_bytes: usize,
@@ -1448,11 +1450,15 @@ pub struct StripeState {
     pub sweep_held: bool,
     pub cleanup_debt: f64,
     pub cleanup_paced: bool,
-    /// The highest rate a cleanup through the rate control ran at since its region was last
-    /// due one, 0 for any other cleanup, and whether it runs again for a rate that rose well past
-    /// that (`StripeState::rate_rose`).
+    /// The highest rate the last cleanup through the rate control ran at, the key frame that may
+    /// end it included, 0 where none ran since the region moved, and whether it runs again for a
+    /// rate that rose well past that (`StripeState::rate_rose`).
     pub cleanup_kbps: i32,
     pub rate_rerun: bool,
+    /// The capture rate the frames that cleanup has left are counted at, 1 at least, or 0 where
+    /// what is left is the burst behind a key frame, a number of frames at any rate
+    /// (`StripeState::capture_rate_rose`).
+    pub cleanup_fps: f64,
     #[cfg(feature = "gpl")]
     pub h264_encoder: Option<H264EncoderWrapper>,
     #[cfg(not(feature = "gpl"))]
@@ -2229,6 +2235,9 @@ pub fn encode_cpu_from(
             observed,
         );
         let armed = paint_over_armed(stripe_state);
+        if converges {
+            stripe_state.capture_rate_rose(target_fps);
+        }
         let cleanup = crate::pipeline::cleanup_due(
             stripe_state,
             trigger_frames,
@@ -2358,12 +2367,14 @@ pub fn encode_cpu_from(
             // gains, x264 at 0.5 Mbit/s at 8 fps 1.7 dB a second still at 10 s, and OpenH264 at
             // 1080p first waits out seconds of frame skip after the frame that changed the page.
             stripe_state.h264_burst_frames_remaining = crate::pipeline::refine_frames(settings);
+            stripe_state.cleanup_fps = target_fps.max(1.0);
             stripe_state.cleanup_kbps = video_bitrate;
             stripe_state.burst_held = false;
             stripe_state.idle_frames = 0;
             stripe_state.fine_frames = 0;
         } else if video && (force_idr || cleanup != Cleanup::None) && video_burst > 0 {
             stripe_state.h264_burst_frames_remaining = video_burst;
+            stripe_state.cleanup_fps = 0.0;
             stripe_state.burst_held =
                 holds && (cleanup != Cleanup::None || (armed && !settings.video_cbr_mode));
         } else if video && stripe_state.h264_burst_frames_remaining > 0 {
@@ -2487,11 +2498,23 @@ pub fn encode_cpu_from(
                 cfg_if::cfg_if! {
                     if #[cfg(feature = "gpl")] {
                 let needs_reinit = if let Some(ref enc) = stripe_state.h264_encoder {
+                    // The reopen's key frame blurs a picture that holds still until its cleanup
+                    // is through again, so a depth given back for its cost to code and decode
+                    // waits for a key frame or a region in motion. One taken back meanwhile asks
+                    // for the key frame of a reopen all the same: it answers a run of frames left
+                    // out.
+                    let depth = settings.video_reference_frames;
+                    let shallower = depth > 0 && (enc.reference_frames == 0 || depth < enc.reference_frames);
+                    let waits = shallower
+                        && !force_idr
+                        && !(is_dirty && stripe_state.motion > crate::pipeline::LOW_MOTION_SHARE);
+                    let taken_back = std::mem::replace(&mut stripe_state.depth_waits, waits) && !waits;
                     enc.width != width_usize as i32
                         || enc.height != actual_height as i32
                         || enc.is_i444 != video_fullcolor
                         || enc.bit_depth != bit_depth
-                        || enc.reference_frames != settings.video_reference_frames
+                        || (enc.reference_frames != depth && !waits)
+                        || taken_back
                 } else {
                     true
                 };
@@ -3222,6 +3245,55 @@ mod tests {
             "the cleanup refined past the skipped frames: {sent} frames"
         );
         assert!(psnr > 30.0, "{psnr:.1} dB");
+    }
+
+    /// The burst behind a key frame keeps its number of frames as a shed capture rate climbs back
+    /// past the one the cleanup before it was counted at. OpenH264 has not refined the picture by
+    /// then, so its key frame starts another cleanup in place of a burst.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn a_burst_behind_a_cleanup_at_a_shed_capture_rate_keeps_its_frames() {
+        use crate::CaptureSettings;
+        let (w, h) = (128, 128);
+        let px: Vec<u8> = (0..(w * h * 4) as usize)
+            .map(|i| ((i * 2654435761usize) >> 9) as u8)
+            .collect();
+        let mut stripes = Vec::new();
+        let mut frame = 0u16;
+        // The frames the stripe has left to send after `frames` more.
+        let mut left = |target_fps, keyed, frames: u16| {
+            let settings = CaptureSettings {
+                width: w,
+                height: h,
+                codec: Codec::H264,
+                target_fps,
+                video_cbr_mode: true,
+                video_bitrate_kbps: 100,
+                video_paintover_burst_frames: 3,
+                video_streaming_mode: false,
+                ..Default::default()
+            };
+            for _ in 0..frames {
+                frame += 1;
+                super::encode_cpu(
+                    &mut stripes,
+                    &px,
+                    w,
+                    h,
+                    &[],
+                    &settings,
+                    frame,
+                    false,
+                    true,
+                    keyed,
+                );
+            }
+            stripes[0].h264_burst_frames_remaining
+        };
+        assert!(left(6.0, false, 10) > 100, "the cleanup runs");
+        assert_eq!(left(6.0, false, 190), 0, "and is over");
+        assert_eq!(left(6.0, true, 1), 3, "a key frame's burst");
+        assert_eq!(left(60.0, false, 1), 2, "one of it coded at the rate back");
     }
 
     /// A scheduled key frame waits for the software H.264 session to change: a still screen
@@ -5542,6 +5614,25 @@ mod qp_bound_sweep {
             FRAME_DELTA,
             "and codes on"
         );
+        // Given back, the depth waits for the picture to move; taken again before it did, it
+        // codes the key frame a reopen would have.
+        settings.video_reference_frames = 1;
+        assert_eq!(h264_frame_type(&encode(&settings, 3)), FRAME_DELTA);
+        assert_eq!(h264_frame_type(&encode(&settings, 3)), FRAME_DELTA);
+        settings.video_reference_frames = 0;
+        assert_eq!(h264_frame_type(&encode(&settings, 3)), FRAME_KEY);
+        settings.video_reference_frames = 1;
+        let moving: Vec<_> = (4..90).map(|i| encode(&settings, i)).collect();
+        let keys: Vec<_> = moving
+            .iter()
+            .filter(|f| h264_frame_type(f) == FRAME_KEY)
+            .collect();
+        assert_eq!(
+            keys.len(),
+            1,
+            "a picture that moves takes it on one key frame"
+        );
+        assert_eq!(h264_max_num_ref_frames(keys[0]), Some(1));
     }
 
     /// x264 counts `frame_num` in sixteen values and the stream in 4096 (`WideFrameNum`): a loss

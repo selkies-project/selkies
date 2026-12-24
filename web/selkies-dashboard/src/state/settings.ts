@@ -822,6 +822,7 @@ export function useStreamSettings() {
         cpu: softwareChoiceAvailable(encoder, conditionalCtx.encoderBackends) && renderable.useCpu,
         cpuThreading: cpuEncodeThreadingApplies(encoder, conditionalCtx.encoderBackends, useCpu, videoFullColor, video10Bit) && renderable.cpuEncodeThreading,
         audioBitrate: renderable.audioBitrate,
+        audioInputDevice: renderable.audioInputDevice,
         hidpi: !isSecondaryDisplay && renderable.hidpi,
         forceAligned: !isSecondaryDisplay && renderable.forceAlignedResolution,
         uiScaling: !isSecondaryDisplay && renderable.uiScaling,

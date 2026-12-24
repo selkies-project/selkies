@@ -1377,6 +1377,48 @@ async fn late_address_nat1to1_and_port_range() {
     mux.close().await;
 }
 
+/// Two host addresses behind one public address on one mux port, as a VPN's interface beside the
+/// one a 1:1 NAT forwards to: what the server sends leaves from the address the peer's checks
+/// reach, wherever that one stands among the gathered.
+#[tokio::test]
+async fn media_leaves_from_the_address_the_peer_s_checks_reach() {
+    let _no_fork = FORK.read().await;
+    let other: IpAddr = "127.0.0.2".parse().unwrap();
+    for (addresses, order) in [
+        ([LOOPBACK, other], "the reached address gathered first"),
+        ([other, LOOPBACK], "the reached address gathered last"),
+    ] {
+        for lite in [false, true] {
+            let port = free_udp_port();
+            let mux = Arc::new(UdpMux::new(port));
+            mux.open(&addresses).await.unwrap();
+            let mut server = Harness::new(IceConfig {
+                lite,
+                public_ips: vec![LOOPBACK],
+                addresses: Some(addresses.to_vec()),
+                ..mux_config(&mux, !lite)
+            })
+            .await;
+            let mut client = Harness::new(loopback_config(lite, false)).await;
+            pair_up(&mut server, &mut client);
+            server.start();
+            client.start();
+            assert!(
+                both_complete(&mut server, &mut client, Duration::from_secs(10)).await,
+                "{order}, lite {lite}: ICE completes"
+            );
+            server.conn.send(b"media").unwrap();
+            assert_eq!(
+                client.recv(Duration::from_secs(3)).await.as_deref(),
+                Some(&b"media"[..]),
+                "{order}, lite {lite}: the peer hears the address it checked"
+            );
+            drop(server);
+            mux.close().await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_peer_s_entry_is_the_public_address_its_host_candidates_advertise() {
     let mut config = IceConfig {

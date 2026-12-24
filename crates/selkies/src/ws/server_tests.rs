@@ -14,12 +14,15 @@ use bytes::Bytes;
 use serde_json::{Value as Json, json};
 
 use crate::core::PRIMARY_DISPLAY;
+use crate::ws::client::Frame;
 use crate::ws::client::testing::FakeSocket;
 use crate::ws::clock_tests::{advance, reset_clock};
 use crate::ws::host::{CaptureHandle, KeyFrameCause, TokenEntry};
 use crate::ws::protocol::{gzip_frame, still_message};
 use crate::ws::relay::RelayHost;
+use crate::ws::steer::CongestionSteer;
 use crate::ws::testkit::*;
+use crate::ws::trains::{PathTrains, TrainTick};
 
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -504,6 +507,87 @@ async fn padding_is_pinged_only_with_no_frame_awaiting_its_ack() {
         "nothing awaits an ack any more"
     );
     relay.set_padding(0.0, 0.0);
+}
+
+/// A train goes out between two pings, whose pongs tell the link how far the path spread it, and
+/// the run's next follows them.
+#[tokio::test]
+async fn a_train_is_read_by_the_pongs_around_it() {
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    settle().await;
+    rig.primary_capture().deliver(1, 1, true);
+    settle().await;
+    owner.say("CLIENT_FRAME_ACK 1 0").await;
+    let link = rig.service.link(PRIMARY_DISPLAY).unwrap();
+    let relay = {
+        let reg = rig.service.reg.lock();
+        reg.relays
+            .get(PRIMARY_DISPLAY)
+            .and_then(|group| group.get(&owner.id()).cloned())
+            .expect("the owner's relay")
+    };
+    let mut steer = CongestionSteer::default();
+    let tick = TrainTick {
+        target_kbps: 800.0,
+        ceiling_kbps: 8000.0,
+        content_bps: Some(0.0),
+        queue_s: 0.0,
+        padded: false,
+        back_s: 0.0,
+        least: 1200,
+        most: 11_584,
+        now: 1.0,
+    };
+    let run = PathTrains::default().tick(&mut steer, tick).0;
+    link.lock().link_trains.run = run;
+    let counted = |link: &crate::ws::link::DisplayLink| (link.sent_bytes, link.pad_bytes);
+    let before = counted(&link.lock());
+    let had = owner.page.sent.lock().len();
+    relay.send_train(run.unwrap().bytes);
+    settle().await;
+    let sent: Vec<_> = owner.page.sent.lock()[had..].to_vec();
+    let [
+        Frame::Ping(ahead),
+        Frame::Binary(train),
+        Frame::Ping(behind),
+    ] = &sent[..]
+    else {
+        panic!("a ping, the train, a ping: {sent:?}");
+    };
+    assert!(train.len() == 2000 && train[0] == 0x07);
+    let counter = u64::from_be_bytes(ahead[..].try_into().unwrap());
+    assert!(
+        !owner.client().uplink.lock().ping_outstanding(counter),
+        "its pings are no lag of the frames'"
+    );
+    owner.client().note_pong(ahead);
+    owner.client().note_pong(behind);
+    settle().await;
+    let sent: Vec<_> = owner.page.sent.lock()[had + 3..].to_vec();
+    let [
+        Frame::Ping(ahead),
+        Frame::Binary(train),
+        Frame::Ping(behind),
+    ] = &sent[..]
+    else {
+        panic!("the next train between two pings: {sent:?}");
+    };
+    assert_eq!(train.len(), 4000);
+    owner.client().note_pong(ahead);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    owner.client().note_pong(behind);
+    settle().await;
+    assert!(
+        link.lock().link_trains.ended.is_some(),
+        "spread, the run ends"
+    );
+    assert_eq!(
+        counted(&link.lock()),
+        before,
+        "the next frame's ack claims none of it"
+    );
+    assert_eq!(owner.page.sent.lock().len(), had + 6);
 }
 
 #[tokio::test]
@@ -1295,6 +1379,31 @@ async fn another_tab_joins_beside_the_owner() {
         json!(18)
     );
     assert!(rig.primary_capture().has("tunables"), "a crf applies live");
+}
+
+/// A page beside the owner that comes back while its old connection lingers takes that one's
+/// place; pages of other tabs, the owner's among them, stay.
+#[tokio::test]
+async fn a_tab_joining_beside_again_replaces_the_page_it_left() {
+    let rig = Rig::new();
+    let owner = rig.owner("a").await;
+    let mut pages = Vec::new();
+    for tab in ["b", "c", "b"] {
+        let mut page = rig.controller().await;
+        page.say(&format!(
+            r#"SETTINGS,{{"tabId":"{tab}","initialClientWidth":640,"initialClientHeight":480}}"#
+        ))
+        .await;
+        settle().await;
+        pages.push(page);
+    }
+    let killed = |texts: Vec<String>| texts.iter().any(|t| t.starts_with("KILL "));
+    assert!(killed(pages[0].texts().await), "the page it left is closed");
+    assert!(!killed(pages[1].texts().await), "another tab's stays");
+    assert!(!killed(pages[2].texts().await));
+    assert!(!killed(owner.texts().await), "and so does the owner's");
+    let reg = rig.service.reg.lock();
+    assert!(reg.owns(owner.id(), PRIMARY_DISPLAY) && reg.is_beside(pages[2].id()));
 }
 
 /// A page joining beside the owner is sent one key frame: its relay asks for one at the first
@@ -3617,6 +3726,26 @@ async fn a_pong_behind_the_first_settings_is_read_while_they_start_the_capture()
     assert_eq!(coded, 2000);
 }
 
+/// A handshake that waits before the opening ping, for the table that says who the peer is, has
+/// nothing of the peer's read into memory.
+#[tokio::test]
+async fn nothing_is_read_before_the_opening_ping_went() {
+    use tokio_websockets::Message;
+    let page = crate::ws::client::testing::Page::new(1, "controller");
+    let (tx, mut socket) = futures::channel::mpsc::unbounded::<Result<Message, ()>>();
+    tx.unbounded_send(Ok(Message::text("kd,97"))).unwrap();
+    let mut early = std::collections::VecDeque::new();
+    let waits = tokio::time::sleep(Duration::from_millis(50));
+    crate::ws::handler::read_beside(&page.client, &mut socket, &mut early, waits).await;
+    assert!(early.is_empty(), "read while the peer is unknown");
+    let greets = async {
+        page.client.ping_opening(|_| {});
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    crate::ws::handler::read_beside(&page.client, &mut socket, &mut early, greets).await;
+    assert_eq!(early.len(), 1, "read once the ping went");
+}
+
 /// The opening ping's pong is timed as it arrives, not once the handshake lets the read loop
 /// run, and what the page sent ahead of it is kept in order.
 #[tokio::test]
@@ -3848,6 +3977,34 @@ fn sized(rig: &Rig) -> Vec<String> {
         .into_iter()
         .filter(|c| c.starts_with("screen") || c.starts_with("realize"))
         .collect()
+}
+
+/// A density the desktop refused is asked of it again by the next settings that carry it, and one
+/// it took is not.
+#[tokio::test]
+async fn a_density_the_desktop_refused_is_tried_again() {
+    let rig = Rig::new();
+    let mut page = rig.controller().await;
+    page.say(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a"}"#)
+        .await;
+    let tried = || {
+        std::mem::take(&mut *rig.display.calls.lock())
+            .into_iter()
+            .filter(|c| c.starts_with("dpi"))
+            .collect::<Vec<_>>()
+    };
+    tried();
+    let settings = r#"SETTINGS,{"scaling_dpi":192}"#;
+    *rig.display.refuses_dpi.lock() = true;
+    page.say(settings).await;
+    assert_eq!(tried(), ["dpi 192"]);
+    rig.service.handle_scaling(192.0, PRIMARY_DISPLAY).await;
+    assert_eq!(tried(), ["dpi 192"]);
+    *rig.display.refuses_dpi.lock() = false;
+    page.say(settings).await;
+    assert_eq!(tried(), ["dpi 192"], "refused by both ways to ask for it");
+    page.say(settings).await;
+    assert!(tried().is_empty(), "taken, it is no change any more");
 }
 
 /// A nested session's screen is its own compositor's, so the in-place resize carries it along;

@@ -7,9 +7,8 @@
 //! The X11 keyboard injector over XTEST.
 //!
 //! Keysyms the layout lacks (Unicode, exotic symbols) bind on demand to spare keycodes, so they
-//! inject in-process through XTEST instead of forking xdotool. The bindings are round-robin
-//! recycled; the reverse of TigerVNC's `XkbAddKeyKeysym`, done through core
-//! `ChangeKeyboardMapping`.
+//! inject in-process through XTEST instead of forking xdotool. The bindings are recycled
+//! round-robin through core `ChangeKeyboardMapping`.
 //!
 //! On a multi-group layout (`setxkbmap us,ru`) a keysym of a later group sits on the same
 //! keycode as its group-1 glyph, and the server translates an injected keycode under its

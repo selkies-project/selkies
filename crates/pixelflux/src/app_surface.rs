@@ -403,7 +403,7 @@ impl Gpu {
     /// still names the same buffer, else a new import, the oldest kept one given up for it.
     fn import(&mut self, desc: &DmabufDesc) -> Result<GlesTexture, String> {
         let plane = desc.planes().first().ok_or("the dmabuf carries no plane")?;
-        let identity = DmaBufIdentity::probe(plane.fd, desc.modifier, desc.width, desc.height);
+        let identity = DmaBufIdentity::probe(plane.fd, desc);
         if let Some(kept) = self
             .imports
             .iter()

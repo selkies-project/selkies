@@ -59,14 +59,16 @@
 //!   stall reads faster than the path. With no queue standing, the pace rises as a brake
 //!   recovers, but only while it held video back, and one back at its ceiling forgets the path's
 //!   rate: a path with room is paced as any other.
-//! - Overflow drops the whole GOP and requests a throttled keyframe rather than thinning
-//!   arbitrary packet tails; a timeout resurrects video if no keyframe arrives, so a stuck
-//!   encoder cannot kill the class permanently. Where the video sender can resync its peer
-//!   without one (the encoder names each frame's reference and the peer reads the
-//!   dependency descriptor), the drop is handed to it instead: `send` returns
-//!   `Verdict::Overflow` with the oldest tag dropped, the sender answers through
-//!   `resolve_overflow`, and video flows on, the shared stream carrying no keyframe for
-//!   one peer.
+//! - Overflow drops the whole GOP and requests a throttled keyframe rather than thinning arbitrary
+//!   packet tails. Where overflows followed one another for `KEY_CUT_S`, a keyframe still leaving
+//!   is sent whole: what is queued behind it goes, and the next is asked for once it has left. Cut
+//!   short by the frames after it, each keyframe would answer the reset the last one ended in, and
+//!   none arrive where a keyframe takes longer to leave than the budget takes to fill. A timeout
+//!   resurrects video if no keyframe arrives, so a stuck encoder cannot kill the class permanently.
+//!   Where the video sender can resync its peer without one (the encoder names each frame's
+//!   reference and the peer reads the dependency descriptor), the drop is handed to it instead:
+//!   `send` returns `Verdict::Overflow` with the oldest tag dropped, the sender answers through
+//!   `resolve_overflow`, and video flows on, the shared stream carrying no keyframe for one peer.
 //! - Rate control is AIMD on wire evidence: an internal overflow only proves injection
 //!   outran the drain, and with UDP sends the drain is the pace setting, not the wire, so
 //!   once one brake drops the pace below the encoder rate every further overflow is
@@ -74,7 +76,8 @@
 //!   estimate measured on a feedback window the wire cut in several places, at most one
 //!   brake per `BRAKE_HOLD_S`; recovery is +25%/s toward `PACE_FACTOR` x the steered target
 //!   (the target itself under a hold), or the configured target without one, and only a brake
-//!   resets its clock.
+//!   resets its clock. A raised setting (`raise_steered_bps`) and a path that trains of padding
+//!   read as widened (`path_widened`) take the brake back whole.
 
 use std::collections::VecDeque;
 
@@ -168,6 +171,11 @@ pub const BRAKE_HOLD_S: f64 = 1.0;
 pub const GOODPUT_MAX_AGE_S: f64 = 2.0;
 /// If no keyframe resurrects a dead GOP within this of the last request, resurrect anyway.
 pub const RESURRECT_TIMEOUT_S: f64 = 1.0;
+/// How long the video queue's overflows follow one another, no more than `OVERFLOW_RUN_S` apart,
+/// before one leaves a keyframe on its way whole. A step to a narrower link is through in less,
+/// and its keyframes are better cut: the next one is newer.
+pub const KEY_CUT_S: f64 = 2.0;
+pub const OVERFLOW_RUN_S: f64 = 1.5;
 /// Data-channel backpressure: senders block once the backlog passes the high water mark
 /// and are released again below the low water mark.
 pub const DC_HIGH_WATER_BYTES: usize = 2_000_000;
@@ -317,6 +325,8 @@ pub struct Pacer {
     frame_ends: VecDeque<u16>,
     /// The subset that ends a keyframe still queued, rather than already on the wire.
     key_ends: VecDeque<u16>,
+    /// When the video queue's overflows began to follow one another, and the last of them.
+    overflows: Option<(f64, f64)>,
     data_queue: VecDeque<Queued>,
     video_queue: VecDeque<Queued>,
     /// What data sent ahead of waiting video, in bytes, less what video made up since.
@@ -380,6 +390,7 @@ impl Pacer {
             brake_hold_until: 0.0,
             frame_ends: VecDeque::with_capacity(FRAME_ENDS_MAX),
             key_ends: VecDeque::with_capacity(FRAME_ENDS_MAX),
+            overflows: None,
             data_queue: VecDeque::new(),
             video_queue: VecDeque::new(),
             data_ahead: 0,
@@ -460,11 +471,24 @@ impl Pacer {
     /// old target would hold the new one's frames in the queue until they overflow it, and says
     /// nothing of a path that was asked for less.
     pub fn raise_steered_bps(&mut self, bps: u64, now: f64) {
+        self.forget_brake(now);
+        self.steered_bps = Some(bps.max(MIN_PACE_BPS));
+        self.refresh_windows(now);
+    }
+
+    /// Trains of padding read the path as wider than a cut had left it: a brake from before says
+    /// nothing of it now. Kept, it would recover by a quarter a second behind a target that
+    /// doubles in one, whose frames would overflow the queue again and again.
+    pub fn path_widened(&mut self, now: f64) {
+        self.forget_brake(now);
+        self.refresh_windows(now);
+    }
+
+    /// Give the active target its whole pace again, until the next brake.
+    fn forget_brake(&mut self, now: f64) {
         self.ever_overflowed = false;
         self.brake_hold_until = self.brake_hold_until.min(now);
         self.last_pace_update_at = now;
-        self.steered_bps = Some(bps.max(MIN_PACE_BPS));
-        self.refresh_windows(now);
     }
 
     /// While a backlog stands on the path (`PATH_HOLD_BACKLOG_S`), or a shallower queue whose wire
@@ -987,9 +1011,11 @@ impl Pacer {
         n as f64 <= self.credit
     }
 
-    /// Spend the credit of a padding packet of `n` bytes `padding_room` admitted.
+    /// Spend the credit of a padding packet of `n` bytes, what there is of it: a train
+    /// (`RtpSender::send_train`) sends more than `padding_room` admitted, and what it owed would
+    /// hold the audio and the frames behind it.
     pub fn take_padding(&mut self, n: usize) {
-        self.credit -= n as f64;
+        self.credit = (self.credit - n as f64).max(self.credit.min(0.0));
         self.stats.padding_bytes += n as u64;
     }
 
@@ -1017,6 +1043,13 @@ impl Pacer {
             return Verdict::SendNow;
         }
         self.maybe_recover_pace(now);
+        if class == Class::Video && self.gop_dead && self.key_leaving() {
+            // The frames behind it are gone, and the next keyframe is one made once it has left.
+            self.gop_dead_at = now;
+            self.stats.video_dropped += 1;
+            self.drop_tag(tag);
+            return Verdict::Dropped;
+        }
         if class == Class::Video && self.gop_dead {
             // Safety net: if no keyframe resurrected the class within the timeout, let video
             // flow again anyway; the decoder recovers at the next keyframe.
@@ -1051,7 +1084,7 @@ impl Pacer {
                 let reason = format!("video backlog stale (>{:.0}ms)", deadline * 1000.0);
                 self.stats.stale_resets += 1;
                 self.stats.video_dropped += 1;
-                return self.reset_gop(reason, tag);
+                return self.reset_gop(reason, tag, 0);
             }
         }
         // Fast path when nothing is buffered: anything credit covers goes straight out.
@@ -1071,7 +1104,17 @@ impl Pacer {
         // all. The cap is video-only: audio and data never push an IDR out.
         if class == Class::Video && self.video_bytes + n > self.video_cap_bytes() {
             self.stats.video_dropped += 1;
-            return self.reset_gop("video queue overflow".to_string(), tag);
+            let since = match self.overflows {
+                Some((since, last)) if now - last <= OVERFLOW_RUN_S => since,
+                _ => now,
+            };
+            self.overflows = Some((since, now));
+            let kept = if now - since >= KEY_CUT_S {
+                self.through_key()
+            } else {
+                0
+            };
+            return self.reset_gop("video queue overflow".to_string(), tag, kept);
         }
         let queue = match class {
             Class::Video => &mut self.video_queue,
@@ -1149,24 +1192,43 @@ impl Pacer {
 
     /// Drop the whole video queue; the oldest tag dropped and how many packets went.
     fn purge_video(&mut self) -> (Option<u16>, usize) {
-        let n = self.video_queue.len();
+        self.purge_video_from(0)
+    }
+
+    /// Drop the video queued from the packet at `kept` on.
+    fn purge_video_from(&mut self, kept: usize) -> (Option<u16>, usize) {
+        let queue = self.video_queue.split_off(kept);
+        let n = queue.len();
         self.stats.video_dropped += n as u64;
-        let queue = std::mem::take(&mut self.video_queue);
         let first = queue.iter().find_map(|q| q.tag);
         for q in queue {
+            self.bytes_queued -= q.data.len();
+            self.video_bytes -= q.data.len();
             self.drop_tag(q.tag);
         }
-        self.bytes_queued -= self.video_bytes;
-        self.video_bytes = 0;
         (first, n)
     }
 
-    /// Abandon the GOP: purge the queued video, which nothing behind the requested keyframe
-    /// can use, and refuse the packet at hand. Where the GOP is not yet abandoned the
-    /// decision is handed back as `Verdict::Overflow`, for the video sender to take the cut
-    /// (`resolve_overflow`).
-    fn reset_gop(&mut self, reason: String, tag: Option<u16>) -> Verdict {
-        let (purged_first, purged) = self.purge_video();
+    /// The packets queued through the end of the last whole keyframe among them; one still being
+    /// queued, its end named already, is none.
+    fn through_key(&self) -> usize {
+        self.video_queue
+            .iter()
+            .rposition(|q| q.tag.is_some_and(|tag| self.key_ends.contains(&tag)))
+            .map_or(0, |at| at + 1)
+    }
+
+    /// Whether a whole keyframe is still leaving.
+    pub(crate) fn key_leaving(&self) -> bool {
+        self.through_key() > 0
+    }
+
+    /// Abandon the GOP: purge the queued video, which nothing behind the requested keyframe can
+    /// use, from the packet at `kept` on, and refuse the packet at hand. Where the GOP is not yet
+    /// abandoned the decision is handed back as `Verdict::Overflow`, for the video sender to take
+    /// the cut (`resolve_overflow`).
+    fn reset_gop(&mut self, reason: String, tag: Option<u16>, kept: usize) -> Verdict {
+        let (purged_first, purged) = self.purge_video_from(kept);
         let first = purged_first.or(tag);
         self.drop_tag(tag);
         if self.gop_dead {
@@ -1200,11 +1262,15 @@ impl Pacer {
         self.gop_dead_at = now;
         self.on_overflow(now);
         self.stats.gop_resets += 1;
+        let leaving = self.key_leaving();
+        if !leaving {
+            self.request_keyframe_once(now);
+        }
         log::info!(
             target: "webrtc",
-            "pacer: {reason} => GOP reset, {purged} queued packets purged, keyframe requested"
+            "pacer: {reason} => GOP reset, {purged} queued packets purged, {}",
+            if leaving { "behind a keyframe still leaving" } else { "keyframe requested" }
         );
-        self.request_keyframe_once(now);
     }
 
     /// The class whose head leaves next: data, unless it is `DATA_AHEAD_BYTES` ahead of video
@@ -1288,7 +1354,7 @@ impl Pacer {
     pub fn wire_failed(&mut self, tag: Option<u16>, now: f64) {
         log::warn!(target: "webrtc", "pacer: send failed; dropping queue");
         self.receiver_recovery = false;
-        let verdict = self.reset_gop("send failed".to_string(), tag);
+        let verdict = self.reset_gop("send failed".to_string(), tag, 0);
         if matches!(verdict, Verdict::Overflow { .. }) {
             self.resolve_overflow(false, now);
         }
@@ -1383,7 +1449,7 @@ impl Pacer {
 
     #[cfg(test)]
     pub(crate) fn reset_for_test(&mut self, now: f64) {
-        let verdict = self.reset_gop("test".to_string(), None);
+        let verdict = self.reset_gop("test".to_string(), None, 0);
         if matches!(verdict, Verdict::Overflow { .. }) {
             self.resolve_overflow(false, now);
         }
@@ -1435,6 +1501,14 @@ mod tests {
         );
         p.set_credit(0.0, now);
         assert!(!p.padding_room(1200, now), "without credit it admits none");
+        p.set_credit(1200.0, now);
+        for _ in 0..30 {
+            p.take_padding(1200);
+        }
+        assert_eq!(
+            p.credit, 0.0,
+            "a train owes nothing for what it sends past its credit"
+        );
         p.send(packet(), Class::Video, Some(1), now);
         p.set_credit(credit, now);
         assert!(
@@ -1561,6 +1635,54 @@ mod tests {
             braked,
             "and the hold ending gives back nothing the brake took"
         );
+    }
+
+    #[test]
+    fn a_keyframe_leaves_whole_though_what_follows_it_overflows() {
+        // A 100 kbit/s target whose encoder makes 17 KB keyframes and 14 KB deltas 30 times a
+        // second: a keyframe takes over half a second to leave, and the frames behind it fill
+        // the budget sooner, as does the keyframe the peer asks for every third of a second.
+        // After `KEY_CUT_S` of that the one leaving goes out whole, and the next is asked for once
+        // it has.
+        let mut now = 10.0;
+        let mut p = Pacer::new(100_000, now);
+        p.set_steered_bps(Some(100_000), now);
+        let (mut tag, mut whole, mut key) = (0u16, 0, true);
+        let mut ends = Vec::new();
+        for frame in 1..=300 {
+            key |= frame % 10 == 0;
+            let packets: u16 = if key { 15 } else { 12 };
+            if key {
+                let end = tag.wrapping_add(packets);
+                p.note_keyframe(usize::from(packets) * 1200, true, now);
+                p.frame_end_with_keyframe(end, true);
+                ends.push(end);
+            }
+            key = false;
+            for _ in 0..packets {
+                tag = tag.wrapping_add(1);
+                if matches!(
+                    p.send(packet(), Class::Video, Some(tag), now),
+                    Verdict::Overflow { .. }
+                ) {
+                    p.resolve_overflow(false, now);
+                }
+            }
+            for _ in 0..33 {
+                now += 0.001;
+                p.drain(now, &mut Vec::new());
+            }
+            for event in p.take_events() {
+                match event {
+                    PacerEvent::KeyframeRequest => key = true,
+                    PacerEvent::FrameLeft { tag, .. } => {
+                        whole += usize::from(ends.contains(&tag));
+                    }
+                    PacerEvent::Dropped(_) => {}
+                }
+            }
+        }
+        assert!(whole >= 10, "{whole} of {} left whole", ends.len());
     }
 
     #[test]
@@ -1772,6 +1894,44 @@ mod tests {
         assert_eq!(p.pace_bps(), braked, "a steered target keeps the brake");
         p.raise_steered_bps(4_000_000, 10.1);
         assert_eq!(p.pace_bps(), 10_000_000);
+    }
+
+    /// Frames sent at a target that climbs as on a path trains of padding read as widened, a
+    /// factor of four and then two a second, to a pacer braked while the path was narrow: with the
+    /// brake kept, they wait behind a pace that recovers by a quarter a second and overflow the
+    /// queue, a key frame each time.
+    #[test]
+    fn a_widened_path_takes_back_the_brake_its_target_would_outrun() {
+        let climb = |widened: bool| {
+            let mut now = 10.0;
+            let mut p = Pacer::new(8_000_000, 0.0);
+            p.set_steered_bps(Some(600_000), 0.0);
+            p.force_braked(800_000, now);
+            if widened {
+                p.path_widened(now);
+                assert_eq!(p.pace_bps(), 1_500_000, "the target's own pace");
+            }
+            let mut out = Vec::new();
+            for target in [2_400_000, 4_800_000, 8_000_000] {
+                p.set_steered_bps(Some(target), now);
+                for _ in 0..60 {
+                    for _ in 0..target / 60 / 8 / 1200 {
+                        p.send(packet(), Class::Video, None, now);
+                    }
+                    if p.gop_dead {
+                        p.note_keyframe(20_000, false, now);
+                    }
+                    for _ in 0..16 {
+                        now += 1.0 / 960.0;
+                        p.drain(now, &mut out);
+                    }
+                }
+            }
+            p.stats().gop_resets
+        };
+        assert_eq!(climb(true), 0);
+        let kept = climb(false);
+        assert!(kept > 1, "{kept} resets behind the brake");
     }
 
     #[test]

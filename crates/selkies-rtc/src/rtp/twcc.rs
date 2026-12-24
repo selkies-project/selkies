@@ -162,6 +162,20 @@ fn median(values: &[f64]) -> Option<f64> {
     })
 }
 
+/// A train of padding sent at once, its packets' arrivals gathered as feedback reports them.
+#[derive(Clone, Debug, Default)]
+struct Train {
+    first: u16,
+    packets: u16,
+    sent_at: f64,
+    seen: u16,
+    first_at: f64,
+    last_at: f64,
+    bytes: usize,
+    /// Whether it was read (`train_read`): its packets stay its own after that.
+    read: bool,
+}
+
 /// What one feedback packet measured.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Estimate {
@@ -294,6 +308,9 @@ pub struct TwccSender {
     queued_delivery: Option<(usize, f64)>,
     /// The queue the newest feedback's least-delayed packet found, in s.
     feedback_queue_s: f64,
+    /// The last train of padding (`train_sent`), and what it read.
+    train: Option<Train>,
+    train_read: Option<(usize, f64)>,
 }
 
 impl TwccSender {
@@ -322,6 +339,8 @@ impl TwccSender {
             raised_from: None,
             queued_delivery: None,
             feedback_queue_s: 0.0,
+            train: None,
+            train_read: None,
         }
     }
 
@@ -391,6 +410,67 @@ impl TwccSender {
         let seq = self.next(size, now);
         self.window.padding_sent += size;
         seq
+    }
+
+    /// The `packets` sent last, back to back from `first` on, are a train of padding whose
+    /// arrivals read the slowest hop (`take_train`), and no part of what the window sent,
+    /// delivered or lost: the stream was not asked for them, and answers for none of it.
+    pub fn train_sent(&mut self, first: u16, packets: u16, now: f64) {
+        for i in 0..packets {
+            if let Some(sent) = self.history.get(&first.wrapping_add(i)) {
+                self.window.bytes_sent = self.window.bytes_sent.saturating_sub(sent.size);
+                self.window.padding_sent = self.window.padding_sent.saturating_sub(sent.size);
+            }
+        }
+        self.train = (packets >= 2).then(|| Train {
+            first,
+            packets,
+            sent_at: now,
+            ..Train::default()
+        });
+    }
+
+    /// The bytes of the last train in since it was last asked, and the seconds from its first
+    /// arrival to its last; endless for one that lost a packet, which a queue it filled drops.
+    pub fn take_train(&mut self) -> Option<(usize, f64)> {
+        self.train_read.take()
+    }
+
+    fn train_of(&mut self, seq: u16, now: f64) -> Option<&mut Train> {
+        self.train
+            .as_mut()
+            .filter(|t| seq.wrapping_sub(t.first) < t.packets && now - t.sent_at < TWCC_HISTORY_S)
+    }
+
+    /// Fold an arrival into the train it is of; whether it was a train's.
+    fn train_arrived(&mut self, seq: u16, at_us: f64, size: usize, now: f64) -> bool {
+        let Some(train) = self.train_of(seq, now) else {
+            return false;
+        };
+        if train.seen == 0 || at_us < train.first_at {
+            train.first_at = at_us;
+        }
+        train.last_at = train.last_at.max(at_us);
+        train.bytes += size;
+        train.seen += 1;
+        if train.seen == train.packets && !train.read {
+            train.read = true;
+            let span_us = (train.last_at - train.first_at).max(TWCC_TICK_US);
+            self.train_read = Some((train.bytes, span_us / 1e6));
+        }
+        true
+    }
+
+    /// End the train a lost packet is of; whether it was a train's.
+    fn train_lost(&mut self, seq: u16, now: f64) -> bool {
+        let Some(train) = self.train_of(seq, now) else {
+            return false;
+        };
+        if !train.read {
+            train.read = true;
+            self.train_read = Some((train.bytes, f64::INFINITY));
+        }
+        true
     }
 
     pub fn arrived(&self, seq: u16) -> bool {
@@ -585,6 +665,9 @@ impl TwccSender {
             if sent.size == 0 || !release_proves_loss || self.missing.contains_key(&seq) {
                 continue;
             }
+            if self.train_lost(seq, now) {
+                continue;
+            }
             self.missing.insert(seq, self.window_id);
             lost += 1;
             if previous.is_none_or(|p| p.wrapping_sub(seq) != 1) {
@@ -632,6 +715,10 @@ impl TwccSender {
             let sent = self.history.remove(&seq);
             self.unmark_missing(seq);
             if let Some(sent) = sent.filter(|s| s.size > 0) {
+                if self.train_arrived(seq, at, sent.size, now) {
+                    self.received_at = now;
+                    continue;
+                }
                 received += 1;
                 bytes_acked += sent.size;
                 let key = (at, seq);
@@ -1539,6 +1626,53 @@ mod tests {
             (120_000, 40_000),
             "the window counts the padding it sent apart from all it sent"
         );
+    }
+
+    /// A train of padding reads the hop it crossed, and is no part of what the window sent,
+    /// delivered, found queued or lost.
+    #[test]
+    fn a_train_is_no_part_of_the_window() {
+        let mut tr = TwccSender::new(0.0);
+        let first = tr.next(1000, 0.0);
+        tr.next(1000, 0.1);
+        let train: Vec<u16> = (0..3).map(|_| tr.next_padding(1000, 0.15)).collect();
+        tr.train_sent(train[0], 3, 0.15);
+        let half = [Some(1000.0), Some(1100.0), Some(1200.0), None, None];
+        tr.process_feedback(&pack_twcc_fci(first, &half[..3], 0), 0.2, 12_500.0);
+        assert_eq!(tr.take_train(), None, "its first packet alone");
+        let rest = [Some(1201.0), Some(1240.0)];
+        tr.process_feedback(&pack_twcc_fci(train[1], &rest, 1), 0.3, 12_500.0);
+        assert_eq!(tr.take_train(), Some((3000, 0.04)));
+        assert_eq!(
+            tr.feedback_queue_s(),
+            0.0,
+            "its own queue is not the stream's"
+        );
+        let window = tr.take_window(1.0).unwrap();
+        assert_eq!((window.received, window.goodput_bps), (2, 80_000));
+        assert_eq!((window.sent_bps, window.padding_bps), (16_000, 0));
+
+        // One that overflows a buffer: read as such once, and counted as no loss, however many
+        // feedbacks tell of it.
+        let train: Vec<u16> = (0..6).map(|_| tr.next_padding(1000, 1.1)).collect();
+        tr.train_sent(train[0], 6, 1.1);
+        for seq in &train {
+            tr.released(*seq, 1.1);
+        }
+        let after = tr.next(1000, 1.2);
+        tr.released(after, 1.2);
+        let told = [Some(2000.0), Some(2001.0), None, None, Some(2002.0)];
+        tr.process_feedback(&pack_twcc_fci(train[0], &told, 2), 1.3, 12_500.0);
+        assert_eq!(tr.take_train(), Some((0, f64::INFINITY)));
+        let steer = tr.process_feedback(
+            &pack_twcc_fci(train[5], &[None, Some(2100.0)], 3),
+            1.4,
+            12_500.0,
+        );
+        assert_eq!(steer.unwrap().link_bps, None, "no loss to brake for");
+        assert_eq!(tr.take_train(), None, "once");
+        let window = tr.take_window(2.0).unwrap();
+        assert_eq!((window.received, window.lost), (1, 0));
     }
 
     fn deliver(tr: &mut TwccSender, base_seq: u16, received: u16, lost: u16) {

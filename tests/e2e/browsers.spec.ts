@@ -11,9 +11,10 @@
 // playback on every engine, through libopus in WASM where the engine has no
 // WebCodecs audio, and play on the output device the page picks; a <video>
 // sink the browser will not start without a user gesture starts on the next
-// press. Over WebRTC, a manual resolution shown 1:1 is drawn nearest-sampled
-// in Chromium only, since Firefox's compositor draws that slower than a
-// smoothed video.
+// press, and sound paused in the system's media controls stays paused until
+// play there or the next press. Over WebRTC, a manual resolution shown 1:1 is
+// drawn nearest-sampled in Chromium only, since Firefox's compositor draws
+// that slower than a smoothed video.
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { chromium, test } from '@playwright/test';
 
@@ -38,9 +39,30 @@ const NATIVE_FIELD_JS = `(() => {
 const NATIVE_FIELD_AT = [120, 35] as const;
 const KEY_X = 0x78;
 
+// What WebKit has and Chromium lacks for a page in the system's media controls: an audio session, and a playback context
+// that a call interrupts. `call` takes the page's through one: `interrupted`, when nothing starts it, then `suspended`.
+const SYSTEM_CONTROLS_JS = `(() => {
+  const session = { type: 'auto' };
+  Object.defineProperty(navigator, 'audioSession', { value: session });
+  const Context = window.AudioContext;
+  window.AudioContext = class extends Context {
+    #inCall = false;
+    constructor(...args) { super(...args); window.__playback ??= this; }
+    get state() { return this.#inCall ? 'interrupted' : super.state; }
+    resume() { return this.#inCall ? Promise.resolve() : super.resume(); }
+    microphone(on) { session.type = on ? 'play-and-record' : 'playback'; }
+    call(on) {
+      this.#inCall = on;
+      if (on) void super.suspend();
+      else this.dispatchEvent(new Event('statechange'));
+    }
+  };
+})()`;
+
 declare global {
     interface Window {
         __clipMsgs?: { text?: string }[];
+        __playback?: AudioContext & { microphone(on: boolean): void; call(on: boolean): void };
         __wsFrames?: number;
         currentAudioBufferSize?: number;
         currentAudioLevel?: number;
@@ -553,12 +575,99 @@ async function outputBlock(host: Host, engine: Engine): Promise<Checks> {
     return res;
 }
 
+/** What a page's playback was read to do: the states its context took, in order, and the levels heard. */
+interface Heard {
+    states: string[];
+    levels: number[];
+}
+
+/** The page's playback, read ten times a second for `ms`. */
+async function listen(page: Page, ms = 3000): Promise<Heard> {
+    const heard: Heard = { states: [], levels: [] };
+    for (const until = Date.now() + ms; Date.now() < until; await sleep(100)) {
+        const [state, level] = await within(page.evaluate((): [string, number] => [window.__playback?.state ?? 'none', window.currentAudioLevel ?? 0]));
+        if (heard.states.at(-1) !== state) heard.states.push(state);
+        heard.levels.push(level);
+    }
+    return heard;
+}
+
+/**
+ * Sound paused from outside the page stays paused while the desktop goes on
+ * sending it, until play from outside or a press in the page. Safari suspends
+ * the page's AudioContext for Pause in the system's media controls and resumes
+ * it for Play, which the page reads off the context's state alone. No browser
+ * here has the controls, so the test does the same to the context, in a
+ * Chromium given WebKit's audio session. With the microphone on, whichever came
+ * first, and after a call, the next sound plays.
+ */
+async function pauseBlock(host: Host, engine: Engine): Promise<Checks> {
+    const res = new Checks(`pause-${engine}`);
+    const { url } = await host.start({ label: `pause-${engine}` });
+    const tone = pulseSine();
+    try {
+        const [browser, ctx] = await engineLaunch(engine);
+        try {
+            await ctx.addInitScript({ content: SYSTEM_CONTROLS_JS });
+            const page = await firstPage(engine, ctx);
+            const plays = (heard: Heard): boolean => heard.states.at(-1) === 'running' && (heard.levels.at(-1) ?? 0) > 0;
+            const pause = (): Promise<unknown> => within(page.evaluate(() => window.__playback?.suspend()));
+            await page.goto(url, { waitUntil: 'load' });
+            res.check(`[${engine}] video up`, Boolean(await waitWsVideo(page, 45)), '');
+            await page.mouse.click(640, 360);
+            let heard = await listen(page);
+            for (const until = Date.now() + 15_000; !plays(heard) && Date.now() < until;) heard = await listen(page, 500);
+            res.check(`[${engine}] the desktop's tone plays`, plays(heard), heard);
+
+            await pause();
+            await sleep(500);
+            heard = await listen(page);
+            res.check(`[${engine}] paused from outside, it stays silent as sound arrives`, heard.states.join() === 'suspended' && (heard.levels.at(-1) ?? 1) === 0, heard);
+            await within(page.evaluate(() => window.__playback?.resume()));
+            heard = await listen(page);
+            res.check(`[${engine}] play from outside starts it again`, plays(heard), heard);
+
+            await pause();
+            await sleep(1000);
+            await page.mouse.click(640, 360);
+            heard = await listen(page);
+            res.check(`[${engine}] and so does a press in the page`, plays(heard), heard);
+
+            await within(page.evaluate(() => { window.__playback?.microphone(true); }));
+            await pause();
+            heard = await listen(page);
+            res.check(`[${engine}] with the microphone on, the next sound does`, plays(heard), heard);
+            await within(page.evaluate(() => { window.__playback?.microphone(false); }));
+
+            await pause();
+            await sleep(1000);
+            await within(page.evaluate(() => { window.__playback?.microphone(true); }));
+            heard = await listen(page);
+            res.check(`[${engine}] as it does once the microphone goes on after the pause`, plays(heard), heard);
+            await within(page.evaluate(() => { window.__playback?.microphone(false); }));
+
+            await within(page.evaluate(() => { window.__playback?.call(true); }));
+            await sleep(1000);
+            await within(page.evaluate(() => { window.__playback?.call(false); }));
+            heard = await listen(page);
+            res.check(`[${engine}] and the next sound after the call plays`, plays(heard), heard);
+        } finally {
+            await closeAll(browser, ctx);
+        }
+    } finally {
+        pulseUnload(tone);
+        await host.stop();
+    }
+    return res;
+}
+
 const RUNS: Record<string, (host: Host) => Promise<Checks[]>> = {
     'chromium-ws': async (h) => [await engineBlock(h, 'chromium')],
     'firefox-ws': async (h) => [await engineBlock(h, 'firefox')],
     'webkit-ws': async (h) => [await engineBlock(h, 'webkit')],
     sink: async (h) => [await sinkBlock(h, 'webkit'), await sinkBlock(h, 'chromium')],
     gesture: async (h) => [await gestureBlock(h, 'chromium')],
+    pause: async (h) => [await pauseBlock(h, 'chromium')],
     output: async (h) => [await outputBlock(h, 'chromium'), await outputBlock(h, 'firefox')],
     wasm: async (h) => [await wasmBlock(h, 'chromium'), await wasmBlock(h, 'firefox'), await wasmBlock(h, 'webkit'), await wasmBlock(h, 'chromium', 6)],
     striped: async (h) => [await stripedBlock(h, 'chromium'), await stripedBlock(h, 'firefox'), await stripedBlock(h, 'webkit')],

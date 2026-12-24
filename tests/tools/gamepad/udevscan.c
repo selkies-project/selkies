@@ -4,11 +4,9 @@
 /* Scans the "input" subsystem (or the one named as the argument) and reports
  * how many devices it holds, how many carry ID_INPUT_JOYSTICK, and how many
  * are Selkies virtual pads, then the devnode of each device on its own line,
- * and which are tablets or are not found again by their device number. */
-int main(int argc, char **argv) {
-    const char *subsystem = argc > 1 ? argv[1] : "input";
-    struct udev *u = udev_new();
-    if (!u) { printf("udev_new failed\nRESULT joydevs=-1\n"); return 1; }
+ * and which are tablets or are not found again by their device number. A
+ * second argument scans again in the same process for every line of input. */
+static void scan(struct udev *u, const char *subsystem) {
     struct udev_enumerate *e = udev_enumerate_new(u);
     udev_enumerate_add_match_subsystem(e, subsystem);
     udev_enumerate_scan_devices(e);
@@ -33,7 +31,18 @@ int main(int argc, char **argv) {
         udev_device_unref(d);
     }
     udev_enumerate_unref(e);
-    udev_unref(u);
     printf("RESULT input_devs=%d joydevs=%d virtual=%d\n", n, joy, virt);
+    fflush(stdout);
+}
+
+int main(int argc, char **argv) {
+    const char *subsystem = argc > 1 ? argv[1] : "input";
+    struct udev *u = udev_new();
+    if (!u) { printf("udev_new failed\nRESULT joydevs=-1\n"); return 1; }
+    scan(u, subsystem);
+    if (argc > 2)
+        for (int c; (c = getchar()) != EOF;)
+            if (c == '\n') scan(u, subsystem);
+    udev_unref(u);
     return 0;
 }

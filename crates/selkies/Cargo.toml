@@ -82,6 +82,8 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 cc = "1"
 
 [dev-dependencies]
+# A paused clock for what waits minutes on a page that is gone
+tokio = { version = "1", features = ["test-util"] }
 # The tests compile build/web_bundle.rs, which tags files by their xxh3 hash
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Criterion's API, timed by CodSpeed's instrument under `cargo codspeed` (.github/workflows/codspeed.yaml,
@@ -100,6 +102,7 @@ harness = false
 selkies-wm = { path = "../selkies-wm" }
 pelorus = { path = "../pelorus" }
 selkies-draw = { path = "../selkies-draw" }
+selkies-qemu = { path = "../selkies-qemu" }
 pcmflux.workspace = true
 nix = { version = "0.32", features = ["fs", "socket", "net", "hostname", "signal", "process", "user", "poll", "ioctl"] }
 x11rb = { version = "0.14", features = ["xtest", "xfixes", "randr", "xkb", "xinput", "render", "res"] }

@@ -144,7 +144,7 @@ import {
   digestedPayload
 } from './lib/clipboard-sync.ts';
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from './lib/stream-density.ts';
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, pinnedStreamBox, clearPinnedStreamFit, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from './lib/stream-density.ts';
 import type { AutoStreamBox } from './lib/stream-density.ts';
 import {
   createFileUploader
@@ -162,7 +162,7 @@ import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, selectedDisplayId, rememberSelectedDisplay, isDisplayId, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, selectedDisplayId, rememberSelectedDisplay, isDisplayId, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import {
   wireCodecName, wireFrameIsKey, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor,
@@ -200,6 +200,7 @@ import type { PrintDocument } from './lib/webrtc.ts';
 import { isCursorData, isDisplayConfig } from './lib/webrtc.ts';
 import { createResumedFrame } from './lib/resumed-frame.ts';
 import { createStillOverlay } from './lib/still-overlay.ts';
+import { onPageLeave } from './lib/page-leave.ts';
 import { createPagePings } from './lib/page-ping.ts';
 import { asError, elementByTag, errorName, fields, isRecord, messageOf, numberOr, stringOr } from './lib/narrow.ts';
 
@@ -479,6 +480,26 @@ let clientRole: string | null = null;
 let clientSlot: number | number[] | null | undefined = null;
 let isTokenAuthMode = false;
 let audioContext: AudioContext | null;
+/** Whether the playback context was suspended as it ran, and has not run since. */
+let playbackSuspended = false;
+/**
+ * Whether the playback context was paused from outside the page, so that sound
+ * arriving leaves it paused until the system's own play or the next press in
+ * the page (`playOnGesture`).
+ *
+ * WebKit shows a page that plays sound in the system's media controls and
+ * answers a pause there by suspending the running context, which the page
+ * learns from the state alone. Sound arriving still resumes a context that is
+ * suspended for another reason: by a call, before which the state was
+ * `interrupted`; and in an engine without an audio session, where no such
+ * control reaches the page and Chromium suspends the context itself as it
+ * changes the output device. It resumes a paused one too while the microphone
+ * is on, even if that went on after the pause, as the sound may be a call's.
+ * @returns Whether it was, and is to stay so.
+ */
+function playbackPaused(): boolean {
+  return playbackSuspended && navigator.audioSession?.type === 'playback';
+}
 let audioWorkletNode: AudioWorkletNode | null;
 let audioGainNode: GainNode;
 let currentVolume = 1.0;
@@ -976,10 +997,12 @@ let screenWatch: ScreenWatch | null = null;
  */
 function followScreenScaling(screenId: string, previous: string): void {
   if (isSharedMode || clientRole === 'viewer') return;
+  const dpr = window.devicePixelRatio || 1;
+  if (dpr !== lastFollowedDpr) clearPinnedStreamFit(canvas?.parentElement);
   const dpi = operatorScalingDpi(lastServerSettings)
     ?? (getStringParam('scaling_dpi', null) !== null ? getIntParam('scaling_dpi', 96) : autoDeriveDpi());
   const css = lastServerSettings ? resolvedCssScaling(lastServerSettings) : getBoolParam('useCssScaling', false);
-  lastFollowedDpr = window.devicePixelRatio || 1;
+  lastFollowedDpr = dpr;
   console.log(`Screen changed from ${previous} to ${screenId}: scaling_dpi ${dpi}, HiDPI ${css ? 'off' : 'on'}.`);
   const dpiChanged = dpi !== scalingDPI;
   scalingDPI = dpi;
@@ -1343,16 +1366,21 @@ const decoderConfigFor = (config: VideoDecoderConfig): VideoDecoderConfig =>
  * engine with no software decoder for the codec (Chromium without FFmpeg's
  * video decoders, as on 32-bit ARM Android) refuses the preference, not the
  * stream, so the preference is dropped rather than the codec. Null where the
- * engine refuses the stream.
+ * engine refuses the stream; one that gives no answer within
+ * `DECODER_PROBE_TIMEOUT_MS` refuses nothing, and the decoder is tried.
  * @param config A config from `decoderConfigFor`.
  * @returns
  */
 async function supportedDecoderConfig(config: VideoDecoderConfig): Promise<VideoDecoderConfig | null> {
-  if ((await VideoDecoder.isConfigSupported(config)).supported) return config;
+  const refused = (asked: VideoDecoderConfig): Promise<boolean> => Promise.race([
+    VideoDecoder.isConfigSupported(asked).then((support: VideoDecoderSupport): boolean => !support.supported),
+    new Promise<boolean>((resolve) => setTimeout((): void => resolve(false), DECODER_PROBE_TIMEOUT_MS)),
+  ]);
+  if (!(await refused(config))) return config;
   if (config.hardwareAcceleration !== 'prefer-software') return null;
   const plain = { ...config };
   delete plain.hardwareAcceleration;
-  if (!(await VideoDecoder.isConfigSupported(plain)).supported) return null;
+  if (await refused(plain)) return null;
   if (preferSoftwareDecode) {
     console.warn(`[decode] This browser has no software decoder for ${config.codec}; leaving the choice of decoder to it.`);
     rememberSoftwareDecode(false);
@@ -4155,6 +4183,10 @@ function settleServerEncoder(encoder: string, entry?: ServerSettingEntry | null)
         codecRefusalPending = null;
     }
     if (!canDecodeEncoder(encoder)) { answerRefusedCodec(encoder, codecOfEncoder(encoder)); return; }
+    // An announcement ahead of the probe's answer passed on none: asked again once it is in.
+    void decoderSupportReady.then((): void => {
+        if (encoder === currentEncoderMode && !canDecodeEncoder(encoder)) answerRefusedCodec(encoder, codecOfEncoder(encoder));
+    });
     if (codecRefusalUnanswerable
         && (encoder !== codecRefusalHeld!.encoder || video_fullcolor !== codecRefusalHeld!.fullcolor)) {
         endCodecRefusal();
@@ -4728,6 +4760,30 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
   }
 }
 
+/** Resets the backing store and stripe tracking when the server changes the stream size. */
+function setRealizedBuffer(width: number, height: number): void {
+  if (!canvas) return;
+  lastDrawnJpegStripeFrameId = {};
+  canvasGeomDirty = true;
+  canvas.width = width;
+  canvas.height = height;
+  syncWireGeom();
+}
+
+/** Fits the realized buffer and its input overlay without clearing a static picture. */
+function fitPinnedCanvas(): void {
+  if (!canvas?.parentElement?.parentElement || !canvas.width || !canvas.height) return;
+  const container = canvas.parentElement;
+  const density = streamDensity();
+  const box = pinnedStreamBox(container, canvas.width, canvas.height,
+    Math.abs(density - (window.devicePixelRatio || 1)) <= 1e-6);
+  placeAutoCanvas(box, container.clientWidth, container.clientHeight, density);
+  window.streamResolutionDiverged = true;
+  updateCanvasImageRendering();
+  syncSinkToCanvasStyle();
+  window.webrtcInput?.resize();
+}
+
 /**
  * Restyles a pinned primary display (`enable_resize=false`) to uncapped window
  * dimensions on the initial `server_settings` payload. `initializeInput` runs on
@@ -4736,7 +4792,7 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
  * reset the canvas buffer after `stream_resolution` has reconciled it.
  */
 function restylePinnedPrimaryOnInitialServerSettings(isInitialServerSettings: boolean): void {
-  if (!isInitialServerSettings || isSharedMode || window.enable_resize !== false || displayId === 'display2') {
+  if (!isInitialServerSettings || isSharedMode || window.enable_resize !== false || displayId !== 'primary') {
     return;
   }
   const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
@@ -5418,9 +5474,12 @@ function debounce<A extends unknown[]>(func: (...args: A) => void, delay: number
   };
 }
 
-/** Hides the status bar and start button: a frame arrived, or the page is up with no stream to wait for. */
-function hideStreamOverlay(): void {
-  if (statusDisplayElement) statusDisplayElement.classList.add('hidden');
+/**
+ * Hides the status bar and start button: a frame arrived, or the page is up with no stream to wait for.
+ * @param keepNotice Whether the bar stays, for the notice it shows.
+ */
+function hideStreamOverlay(keepNotice = false): void {
+  if (statusDisplayElement && !keepNotice) statusDisplayElement.classList.add('hidden');
   if (playButtonElement) playButtonElement.classList.add('hidden');
 }
 
@@ -5502,12 +5561,16 @@ function resumeCarriedPipelines(): void {
   if (carried.webcam) startWebcamCapture();
 }
 
-/** Marks the stream as started and hides the status bar and start button. */
+/**
+ * Marks the stream as started and hides the status bar and start button. A
+ * stream this browser cannot decode starts too, by the frames it receives: its
+ * notice stands until `endCodecRefusal`.
+ */
 const startStream = (): void => {
   if (streamStarted || (reconnectingInPlace && !modeSinceOpen)) return;
   streamStarted = true;
   endReconnectInPlace();
-  hideStreamOverlay();
+  hideStreamOverlay(codecRefusalUnanswerable);
   console.log("Stream started (UI elements hidden).");
 };
 
@@ -5640,13 +5703,11 @@ const initializeInput = (): void => {
   }
 
   /**
-   * Automatic resize: sends the aligned, capped viewport size and restyles
-   * the canvas. Skipped in shared and manual mode, and on the primary when
-   * `enable_resize=false` pins its resolution server-side (a secondary's
-   * resize is its layout bring-up and stays allowed, matching the server).
-   * The page's decoder is closed first, to be rebuilt by the key frame at
-   * the new geometry, and the divergence flag is reset for stream_resolution
-   * to re-flag.
+   * Sends the aligned, capped viewport size and restyles the canvas in auto
+   * mode. A pinned primary fits its existing buffer locally. Secondary
+   * displays still request their layout. A new request closes the decoder
+   * until a key frame arrives and resets the divergence flag for the next
+   * `stream_resolution`.
    */
   const handleResizeUI = (): void => {
     if (!initializationComplete) {
@@ -5665,6 +5726,7 @@ const initializeInput = (): void => {
     }
     if (window.enable_resize === false && displayId === 'primary') {
       console.log("handleResizeUI: Auto-resize skipped, dynamic resizing is disabled.");
+      fitPinnedCanvas();
       return;
     }
 
@@ -5732,7 +5794,7 @@ const initializeInput = (): void => {
     window.addEventListener('resize', originalWindowResizeHandler);
     const dpr = streamDensity();
     const initialWindowRes = inputInstance.getWindowResolution();
-    const canResize = window.enable_resize !== false || displayId === 'display2';
+    const canResize = window.enable_resize !== false || displayId !== 'primary';
     let [currentAutoWidth, currentAutoHeight] = canResize
       ? capCssForStream(initialWindowRes[0], initialWindowRes[1], dpr)
       : initialWindowRes;
@@ -6837,7 +6899,7 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
   if (settings.force_aligned_resolution !== undefined && !isSharedMode) {
     if (window.manual_resolution && manual_width != null && manual_height != null) {
       applyManualCanvasStyle(manual_width, manual_height, scaleLocallyManual);
-    } else if (window.enable_resize !== false || displayId === 'display2') {
+    } else if (window.enable_resize !== false || displayId !== 'primary') {
       const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
       const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
       if (send && initialSettingsSent) {
@@ -6963,6 +7025,7 @@ function initWebsockets(): void {
     getSendInFlight: (): Promise<void> | null => localClipboardSender!.getSendInFlight(),
     getDeferredWriteLanding: (): Promise<boolean> | null => deferredClipboardWriter.getLanding(),
     hasPendingServerWrite: (): boolean => deferredClipboardWriter.hasPending(),
+    writer: deferredClipboardWriter,
     readLocalClipboard: readLocalClipboardAndSend,
   });
   clipboardGestures.wire();
@@ -7782,7 +7845,7 @@ class WorkerWebSocket {
       if (m.type === 'buffered') { this._buffered = m.amount; return; }
       if (m.type === 'pagePong') { pagePings.answered(m.key); return; }
       if (m.type === 'audioTick') {
-        if (audioContext && audioContext.state !== 'running') {
+        if (audioContext && audioContext.state !== 'running' && !playbackPaused()) {
           audioContext.resume().catch((): void => {});
         }
         return;
@@ -8062,13 +8125,19 @@ class WorkerWebSocket {
       if (!(navigator.audioSession && navigator.audioSession.type === 'play-and-record')) setAudioSessionType('playback');
       audioContext = new(window.AudioContext || window.webkitAudioContext)(contextOptions);
       console.log('Playback AudioContext initialized. Actual sampleRate:', audioContext.sampleRate, 'Initial state:', audioContext.state);
-      audioContext.onstatechange = (): void => {
-        if (!audioContext) return; 
-        
-        console.log(`Playback AudioContext state changed to: ${audioContext.state}`);
-        if (audioContext.state === 'running') {
+      const context = audioContext;
+      let was = context.state;
+      playbackSuspended = false;
+      context.onstatechange = (): void => {
+        if (context !== audioContext) return;
+        console.log(`Playback AudioContext state changed to: ${context.state}`);
+        if (context.state === 'running') {
+          playbackSuspended = false;
           void applyOutputDevice();
+        } else if (context.state === 'suspended' && was === 'running') {
+          playbackSuspended = true;
         }
+        was = context.state;
       };
     }
     try {
@@ -9027,7 +9096,7 @@ class WorkerWebSocket {
 
         if ((isAudioPipelineActive || isSharedMode) && !workersBlocked()) {
           if (audioDecoderWorker) {
-            if (audioContext && audioContext.state !== 'running') {
+            if (audioContext && audioContext.state !== 'running' && !playbackPaused()) {
               audioContext.resume().catch((e: unknown): void => console.error("Error resuming audio context", e));
             }
             const quiet = (new Uint8Array(arrayBuffer, 1, 1)[0] & AUDIO_QUIET) !== 0;
@@ -9364,6 +9433,7 @@ class WorkerWebSocket {
         if (clientRole === 'viewer') {
             console.log("Token-based client is a 'viewer'. Applying shared mode compatibility settings.");
             isSharedMode = true;
+            clearPinnedStreamFit(canvas?.parentElement);
             if (window.webrtcInput) {
                 window.webrtcInput.setSharedMode(true);
             }
@@ -9663,6 +9733,9 @@ class WorkerWebSocket {
               // Deployment policy the resize paths read; absent keeps resizing enabled.
               const er = obj.settings && obj.settings.enable_resize;
               if (er && typeof er.value === 'boolean') window.enable_resize = er.value;
+              if (window.enable_resize !== false || obj.settings.manual_resolution?.value === true) {
+                clearPinnedStreamFit(canvas?.parentElement);
+              }
               const floor = numberOr(obj.settings.resize_min_short_side?.value) ?? 0;
               const floorMoved = floor !== resizeMinShortSide;
               resizeMinShortSide = floor;
@@ -9839,7 +9912,10 @@ class WorkerWebSocket {
                if (canvas && bufferWidth > 0 && bufferHeight > 0 &&
                    (canvas.width !== bufferWidth || canvas.height !== bufferHeight)) {
                  clearAllVncStripeDecoders();
-                 if (requested) {
+                 if (!window.manual_resolution && window.enable_resize === false && displayId === 'primary') {
+                   setRealizedBuffer(bufferWidth, bufferHeight);
+                   fitPinnedCanvas();
+                 } else if (requested) {
                    // This page's own request, which the buffer has not caught up with.
                    resetCanvasStyle(lastRequestedStreamRes![2], lastRequestedStreamRes![3]);
                  } else {
@@ -9868,11 +9944,7 @@ class WorkerWebSocket {
                        allowExact: !isSharedMode && Math.abs(dprUsed - deviceDpr) <= 1e-6,
                      });
                      if (box.exact) {
-                       lastDrawnJpegStripeFrameId = {};
-                       canvasGeomDirty = true;
-                       canvas.width = bufferWidth;
-                       canvas.height = bufferHeight;
-                       syncWireGeom();
+                       setRealizedBuffer(bufferWidth, bufferHeight);
                        placeAutoCanvas(box, containerW, containerH, dprUsed);
                        updateCanvasImageRendering();
                        syncSinkToCanvasStyle();
@@ -11420,7 +11492,7 @@ function stopWebcamCapture(): void {
   }
 }
 
-/** Tears everything down on unload: timers, capture, socket, audio, decoders, and buffers, then resets the UI state. */
+/** Tears everything down as the page goes away: timers, capture, socket, audio, decoders, and buffers, then resets the UI state. */
 function cleanup(): void {
   if (metricsIntervalId) {
     clearInterval(metricsIntervalId);
@@ -11439,6 +11511,7 @@ function cleanup(): void {
   screenWatch?.stop();
   screenWatch = null;
   if (!isSharedMode) { stopMicrophoneCapture(); stopWebcamCapture(); }
+  fileUploader.leave();
 
   if (websocket) {
     websocket.onopen = null;
@@ -11721,6 +11794,6 @@ function pinJpegEncoder(): void {
     storeFallbackEncoder('jpeg', 'no WebCodecs VideoDecoder');
 }
 
-window.addEventListener('beforeunload', cleanup);
+onPageLeave(cleanup);
 window.webrtcInput = null;
 }

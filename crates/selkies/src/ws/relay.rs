@@ -88,7 +88,8 @@
 //! awaits its ack, whose pong acks the bytes sent through it for the steer and for the path's
 //! sounding (`ws::sounding`), which reads a queue building on a still screen from the pongs
 //! alone. Forty milliseconds keep the pings the uplink clock holds (`PENDING_MAX`) over a
-//! second of queue.
+//! second of queue. A train (`send_train`) is one such chunk between two pings, whose pongs come
+//! back as far apart as the path spread it (`ws::trains`).
 //!
 //! Reference-chain safety is tracked per stripe row (the header's `stripe_y`): one capture
 //! frame can mix IDR and delta stripes, so after any drop a row's delta chunks stay gated
@@ -138,6 +139,8 @@ pub const VIDEO_RELAY_SETTLE_SECONDS: f64 = 3.0;
 /// behind it, and the chunk's bounds in bytes.
 pub const PAD_STEP_S: f64 = 0.02;
 pub const PAD_PING_S: f64 = 0.04;
+/// The least two pongs come back apart, for the train between them.
+pub const TRAIN_TICK_S: f64 = 0.001;
 pub const PAD_CHUNK_MIN: usize = 1200;
 pub const PAD_CHUNK_MAX: usize = 256 * 1024;
 
@@ -316,6 +319,17 @@ pub trait RelayHost: Send + Sync {
         display_id: &str,
         size: usize,
     ) -> Option<(Arc<Mutex<DisplayLink>>, u64)>;
+
+    /// A train of padding of `size` bytes is being written: the link it reads for, on the terms
+    /// of `note_padding` but counted in nothing the display sent. The next frame's ack would
+    /// claim its bytes, and beside the ack of the frame before read a rate the path never
+    /// carried.
+    fn train_link(
+        &self,
+        client: ClientId,
+        display_id: &str,
+        size: usize,
+    ) -> Option<Arc<Mutex<DisplayLink>>>;
 }
 
 struct Inner {
@@ -375,6 +389,8 @@ struct Inner {
     pad_until: f64,
     pad_next: f64,
     pad_pinged: f64,
+    /// The bytes of a train of padding to write once no frame waits (`send_train`).
+    train: Option<usize>,
 }
 
 impl Inner {
@@ -547,6 +563,7 @@ impl VideoRelay {
                 pad_until: 0.0,
                 pad_next: 0.0,
                 pad_pinged: 0.0,
+                train: None,
             }),
             wake: Notify::new(),
         })
@@ -1152,6 +1169,52 @@ impl VideoRelay {
         }
     }
 
+    /// Write a train of padding of `bytes` once no frame waits, whose crossing the display's
+    /// trains read (`ws::trains`).
+    pub fn send_train(&self, bytes: usize) {
+        self.inner.lock().train = Some(bytes.clamp(PAD_CHUNK_MIN, PAD_CHUNK_MAX));
+        self.wake.notify_one();
+    }
+
+    /// Write a train between two pings, whose pongs come back as far apart as the slowest hop
+    /// takes to deliver the train, and ask for the run's next. False where the socket died.
+    async fn write_train(self: &Arc<Self>, size: usize, waiting: &Waiting) -> bool {
+        let Some(link) = self.host.train_link(self.client.id, &self.display_id, size) else {
+            return true;
+        };
+        let ahead: Arc<Mutex<Option<(f64, f64)>>> = Arc::default();
+        let first = ahead.clone();
+        self.client.ping_apart_answered(Box::new(move |rtt_s| {
+            *first.lock() = Some((now(), rtt_s));
+        }));
+        let what = format!("Padding for '{}'", self.display_id);
+        if self
+            .client
+            .send_bulk(Frame::Binary(PADDING.slice(..size)), &what, false, waiting)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        let relay = Arc::downgrade(self);
+        self.client.ping_apart_answered(Box::new(move |_| {
+            if let (Some((at, rtt_s)), Some(relay)) = (ahead.lock().take(), relay.upgrade())
+                && relay.host.owns_display(relay.client.id, &relay.display_id)
+            {
+                let span_s = (now() - at).max(TRAIN_TICK_S);
+                let opening_s = relay.client.opening_rtt_ms().map(|ms| ms / 1000.0);
+                let next = link
+                    .lock()
+                    .link_trains
+                    .answered(size, span_s, rtt_s, opening_s);
+                if let Some(bytes) = next {
+                    relay.send_train(bytes);
+                }
+            }
+        }));
+        true
+    }
+
     /// Write one padding chunk of `size` bytes to the display's owner, counted in what the
     /// display sent, with a ping behind it each `PAD_PING_S` whose pong acks the bytes sent
     /// through it for the steer. Pinged only with no frame awaiting its ack: the browser answers
@@ -1212,7 +1275,7 @@ impl VideoRelay {
             // Read before this relay's lock is taken: neither lock is taken under the other,
             // here or where the writer asks `waiting`.
             let paced = self.client.paced();
-            let (item, pad, wait) = {
+            let (item, train, pad, wait) = {
                 let mut inner = self.inner.lock();
                 if inner.stopped {
                     break;
@@ -1226,12 +1289,13 @@ impl VideoRelay {
                         while inner.marks.len() > LOST_FRAME_MEMORY {
                             inner.marks.pop_front();
                         }
-                        (Some(item), None, None)
+                        (Some(item), None, None, None)
                     }
                     None => {
                         let at = now();
                         // No padding goes into a path the writer paces: it would stand there
                         // ahead of the next frame, and such a path is sounded already.
+                        let train = inner.train.take().filter(|_| !paced);
                         let pad = if paced { None } else { inner.padding_due(at) };
                         let padding = inner.pad_bps > 0.0 && at < inner.pad_until;
                         let wait = padding.then(|| {
@@ -1241,10 +1305,16 @@ impl VideoRelay {
                                 (inner.pad_next - at).max(0.0)
                             }
                         });
-                        (None, pad, wait)
+                        (None, train, pad, wait)
                     }
                 }
             };
+            if let Some(size) = train
+                && !self.write_train(size, &waiting).await
+            {
+                self.host.socket_died(self.client.id);
+                break;
+            }
             if let Some(size) = pad {
                 if !self.write_padding(size, &waiting).await {
                     self.host.socket_died(self.client.id);
@@ -1253,6 +1323,9 @@ impl VideoRelay {
                 continue;
             }
             let Some(item) = item else {
+                if train.is_some() {
+                    continue;
+                }
                 match wait {
                     Some(wait) => {
                         let _ = tokio::time::timeout(
@@ -1591,6 +1664,15 @@ mod tests {
             _display_id: &str,
             _size: usize,
         ) -> Option<(Arc<Mutex<DisplayLink>>, u64)> {
+            None
+        }
+
+        fn train_link(
+            &self,
+            _client: ClientId,
+            _display_id: &str,
+            _size: usize,
+        ) -> Option<Arc<Mutex<DisplayLink>>> {
             None
         }
     }

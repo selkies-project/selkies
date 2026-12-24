@@ -735,8 +735,8 @@ impl WebRtcService {
     ) {
         if !(0.05..=100.0).contains(&scale_x)
             || !(0.05..=100.0).contains(&scale_y)
-            || origin_x.abs() > 100_000.0
-            || origin_y.abs() > 100_000.0
+            || !(-100_000.0..=100_000.0).contains(&origin_x)
+            || !(-100_000.0..=100_000.0).contains(&origin_y)
         {
             return;
         }

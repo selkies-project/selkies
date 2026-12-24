@@ -60,6 +60,7 @@ use selkies_rtc::transport::{
 use tokio::sync::{mpsc, oneshot};
 
 use crate::webrtc::relay::RelayTrack;
+use crate::ws::trains::{TrainEnd, TrainRun, TrainStep};
 
 /// The connection state a peer reports, as `RTCPeerConnection.connectionState` names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +156,9 @@ pub struct PeerTick {
     /// The prior payloads the audio sender's RED packets carry and the configured depth, None
     /// where it sends no RED.
     pub red_depth: Option<(usize, usize)>,
+    /// How the last run of trains of padding (`Peer::ask_path`) ended, where it did since the
+    /// last tick.
+    pub train: Option<TrainEnd>,
 }
 
 /// What an answer settled, for the service to act on.
@@ -182,9 +186,11 @@ enum Command {
     EncoderBps(u64),
     SteeredBps(Option<u64>),
     RaiseSteeredBps(u64),
+    PathWidened,
     FrameFloor(usize),
     RepairBudget(Option<f64>, Option<f64>),
     Padding(f64, f64),
+    Trains(TrainRun),
     RequestUplinkKeyframe,
     Tick(oneshot::Sender<PeerTick>),
     /// The path queue the newest feedback found, in s, and what the path delivered while it stood.
@@ -414,6 +420,8 @@ fn parse_uplink(
 
 /// The step a peer's padding is written in.
 const PAD_STEP_S: f64 = 0.005;
+/// How long a train of padding waits for the pacer to be idle.
+const TRAIN_WAIT_S: f64 = 0.5;
 
 /// A queue standing on the path deeper than this teaches the page's audio jitter buffer to
 /// hold that delay long after the queue drains: behind a 1.33 s queue Chrome's NetEQ held
@@ -502,6 +510,12 @@ struct Media {
     pad_bps: f64,
     pad_until: f64,
     pad_at: Option<Instant>,
+    /// The bytes of a train of padding to send once the pacer is idle, and until when it waits
+    /// for that (`send_train`).
+    train: Option<(usize, f64)>,
+    /// The run that train is of, and how the last one ended, for the next tick.
+    trains: Option<TrainRun>,
+    trains_end: Option<TrainEnd>,
     /// The pacer's count of dropped video packets at the last tick that carried feedback.
     dropped_ticked: u64,
     /// When the pacer\'s counters were last logged.
@@ -612,6 +626,9 @@ impl Peer {
             pad_bps: 0.0,
             pad_until: 0.0,
             pad_at: None,
+            train: None,
+            trains: None,
+            trains_end: None,
             dropped_ticked: 0,
             pacer_logged_at: 0.0,
             remote_set: false,
@@ -731,6 +748,12 @@ impl Peer {
         let _ = self.commands.send(Command::RaiseSteeredBps(bps));
     }
 
+    /// Take the pacer's brake back (`Pacer::path_widened`): the steer took what the trains sent
+    /// here read (`ask_path`) for a path that widened.
+    pub fn path_widened(&self) {
+        let _ = self.commands.send(Command::PathWidened);
+    }
+
     /// The largest cleanup frame the pacer takes whole.
     pub fn set_frame_floor(&self, bytes: usize) {
         let _ = self.commands.send(Command::FrameFloor(bytes));
@@ -745,6 +768,12 @@ impl Peer {
     /// Pad the video stream at `bps` until `until` (`clock::monotonic`), or stop where `bps` is 0.
     pub fn set_padding(&self, bps: f64, until: f64) {
         let _ = self.commands.send(Command::Padding(bps, until));
+    }
+
+    /// Ask the path by a run of trains of padding (`ws::trains`), whose end the tick after it
+    /// reads (`PeerTick::train`).
+    pub fn ask_path(&self, run: TrainRun) {
+        let _ = self.commands.send(Command::Trains(run));
     }
 
     /// Ask the page's camera for a key frame.
@@ -1038,6 +1067,12 @@ impl Media {
                 }
                 self.paced.twcc_state().restart_window(now);
             }
+            Command::PathWidened => {
+                let now = clock::monotonic();
+                if let Some(pacer) = self.paced.pacer() {
+                    pacer.path_widened(now);
+                }
+            }
             Command::FrameFloor(bytes) => {
                 if let Some(pacer) = self.paced.pacer() {
                     pacer.set_frame_floor(bytes);
@@ -1049,11 +1084,13 @@ impl Media {
             Command::Padding(bps, until) => {
                 self.pad_bps = bps;
                 self.pad_until = until;
-                if bps <= 0.0 {
-                    self.pad_at = None;
-                } else if self.pad_at.is_none() {
+                if bps > 0.0 && self.pad_at.is_none() {
                     self.pad_at = Some(Instant::now());
                 }
+            }
+            Command::Trains(run) => {
+                self.trains = Some(run);
+                self.send_train(run.bytes);
             }
             Command::RequestUplinkKeyframe => {
                 if let Some(webcam) = self.webcam.as_mut() {
@@ -1111,6 +1148,7 @@ impl Media {
                     rtt: self.video.rtt(),
                     audio_octets,
                     red_depth,
+                    train: self.trains_end.take(),
                 });
             }
             Command::QueueProbe(reply) => {
@@ -1376,6 +1414,7 @@ impl Media {
                         }
                     }
                 }
+                self.train_arrived();
             }
             Incoming::Rtp { data, arrived } => {
                 self.on_uplink_rtp(data.freeze(), arrived, now);
@@ -1463,14 +1502,47 @@ impl Media {
         self.report_at = Instant::now() + Duration::from_secs_f64(next);
     }
 
+    /// Send a train of padding of `bytes` once the pacer is idle.
+    fn send_train(&mut self, bytes: usize) {
+        self.train = Some((bytes, clock::monotonic() + TRAIN_WAIT_S));
+        self.pad_at.get_or_insert_with(Instant::now);
+    }
+
+    /// Take the run's train in, where feedback has it whole, and send the next.
+    fn train_arrived(&mut self) {
+        let (Some(run), Some((bytes, span_s))) =
+            (self.trains.as_mut(), self.paced.twcc_state().take_train())
+        else {
+            return;
+        };
+        match run.arrived(bytes, span_s) {
+            TrainStep::Send => {
+                let next = run.bytes;
+                self.send_train(next);
+            }
+            TrainStep::End(end) => {
+                self.trains = None;
+                self.trains_end = Some(end);
+            }
+        }
+    }
+
     /// Write one step of the padding asked, and schedule the next while it is asked.
     fn pad(&mut self) {
         let now = clock::monotonic();
-        if self.pad_bps <= 0.0 || now >= self.pad_until {
+        if let Some((bytes, until)) = self.train
+            && (!self.dtls_connected
+                || self.video.send_train(bytes, &mut self.paced, now)
+                || now >= until)
+        {
+            self.train = None;
+        }
+        let padding = self.pad_bps > 0.0 && now < self.pad_until;
+        if !padding && self.train.is_none() {
             self.pad_at = None;
             return;
         }
-        if self.dtls_connected {
+        if padding && self.dtls_connected {
             let step = (self.pad_bps * PAD_STEP_S / 8.0) as usize;
             self.video.send_padding(step, &mut self.paced, now);
         }

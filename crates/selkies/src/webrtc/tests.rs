@@ -2047,6 +2047,28 @@ async fn media_pipeline_starts_only_what_was_asked() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_box_whose_origin_is_no_number_is_ignored() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.begin().await.unwrap();
+    rig.service
+        .st
+        .lock()
+        .layouts
+        .insert("primary".into(), Default::default());
+    let kept = || {
+        let st = rig.service.st.lock();
+        st.displays["primary"].client_stream_box
+    };
+    for (x, y) in [(f64::NAN, 0.0), (0.0, f64::NAN), (f64::INFINITY, 0.0)] {
+        rig.service.set_client_stream_box("primary", x, y, 1.0, 1.0);
+        assert!(kept().is_none(), "{x} {y}");
+    }
+    rig.service
+        .set_client_stream_box("primary", 10.0, 20.0, 1.0, 1.0);
+    assert_eq!(kept(), Some((10.0, 20.0, 1.0, 1.0)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn media_service_settles_captures_on_consumers() {
     let rig = Rig::new((1920, 1080), quick());
     rig.service.begin().await.unwrap();
@@ -2554,6 +2576,30 @@ fn typed(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ChannelOut>) -> Vec<Json>
     out
 }
 
+/// A chunk its channel did not take ends that payload for the client, not the ones after it.
+#[tokio::test]
+async fn clip_a_payload_after_a_stalled_one_is_sent() {
+    let rig = clip_rig();
+    let host = RtcClipboardHost::new(rig.engine.clone());
+    let (conn, _stalled) = clip_peer(&rig, "p", ClientType::Controller).await;
+    let channel = |open: bool| {
+        let (channel, rx) = ChannelTx::recording();
+        if !open {
+            channel.mark_closed();
+        }
+        rig.engine.peers.lock().get_mut("p").unwrap().channel = Some(channel);
+        rx
+    };
+    let _closed = channel(false);
+    host.bulk_window(conn, 1).await;
+    let mut rx = channel(true);
+    for rest in ["clipboard_data,AAAA", "clipboard_finish"] {
+        assert!(!host.send_text(conn, rest.into()).await, "{rest}");
+    }
+    assert!(host.send_text(conn, "clipboard,aGk=".into()).await);
+    assert_eq!(typed(&mut rx).len(), 1);
+}
+
 fn types(messages: &[Json]) -> Vec<String> {
     messages
         .iter()
@@ -2893,6 +2939,41 @@ async fn owner_only_a_page_streaming_beside_the_owner_is_beside_it() {
         !beside("b"),
         "a page left alone, the owner's tab still known, is the one its stream is for"
     );
+    rig.service.shutdown().await;
+}
+
+/// A page names its tab as it likes: a name that is not ASCII takes and gives a display too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_tabs_of_any_name_take_the_display() {
+    // The names are logged, so the log has to take them; lowered, it would drop what the tests
+    // beside this one read from it.
+    log::set_max_level(log::max_level().max(log::LevelFilter::Info));
+    let (first, second) = ("\u{30bf}\u{30d6}\u{4e00}", "\u{30bf}\u{30d6}\u{4e8c}");
+    let rig = Rig::new(
+        (1920, 1080),
+        Timings {
+            hidden_owner_handoff_s: 0.0,
+            ..quick()
+        },
+    );
+    rig.service.begin().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    rig.peer("a", ClientType::Controller, "primary").await;
+    rig.peer("b", ClientType::Controller, "primary").await;
+    {
+        let mut st = rig.service.st.lock();
+        st.peer_tabs.insert("a".into(), Some(first.into()));
+        st.peer_tabs.insert("b".into(), Some(second.into()));
+        st.owner_tabs.insert("primary".into(), first.into());
+    }
+    rig.service
+        .on_peer_data_message("PAGE_SHOWN".into(), "primary", "b")
+        .await;
+    rig.service
+        .on_peer_data_message("PAGE_HIDDEN".into(), "primary", "a")
+        .await;
+    let owner = rig.service.st.lock().owner_tabs.get("primary").cloned();
+    assert_eq!(owner.as_deref(), Some(second));
     rig.service.shutdown().await;
 }
 

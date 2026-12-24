@@ -239,9 +239,14 @@ pub async fn handle_recording_start(
     }
     #[cfg(target_os = "windows")]
     let _recording_guard = state.recording_lifecycle.lock().await;
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let mut audio = state.recording_audio.lock().await;
     if pixelflux::recording_status().is_some_and(|s| s.active) {
         return refused("a recording is already active");
     }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let recording_audio = start_recording_audio(&state, &mut audio).await;
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let recording_audio = start_recording_audio(&state).await;
     let path = target.as_path().to_string_lossy().into_owned();
     let started = {
@@ -264,6 +269,9 @@ pub async fn handle_recording_start(
     let status = match started {
         Ok(Ok(status)) => status,
         Ok(Err(reason)) => {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            stop_recording_audio(&mut audio).await;
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             stop_recording_audio(&state).await;
             if reason.starts_with("no wayland output") || reason.starts_with("no Windows display") {
                 log::warn!(target: "server", "Recording of display {display:?} refused: {reason}");
@@ -272,6 +280,9 @@ pub async fn handle_recording_start(
             return refused(&reason);
         }
         Err(e) => {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            stop_recording_audio(&mut audio).await;
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             stop_recording_audio(&state).await;
             return refused(&e.to_string());
         }
@@ -285,7 +296,8 @@ pub async fn handle_recording_start(
     axum::Json(status_json(&status)).into_response()
 }
 
-/// `DELETE /api/recording`: stop the recording and report what it wrote.
+/// `DELETE /api/recording`: stop the recording and report what it wrote. Its audio capture ends
+/// with it whatever the stop answers, one refused because nothing was recorded among them.
 pub async fn handle_recording_stop(
     State(state): State<Arc<FilesState>>,
     _grant: Grant,
@@ -293,19 +305,18 @@ pub async fn handle_recording_stop(
     #[cfg(target_os = "windows")]
     let _recording_guard = state.recording_lifecycle.lock().await;
     report_audio_failure(&state).await;
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let mut audio = state.recording_audio.lock().await;
     let stopped = tokio::task::spawn_blocking(pixelflux::stop_recording).await;
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    stop_recording_audio(&mut audio).await;
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    drop(audio);
     let status = match stopped {
         Ok(Ok(status)) => status,
-        Ok(Err(e)) => {
-            stop_recording_audio(&state).await;
-            return refused(&e.to_string());
-        }
-        Err(e) => {
-            stop_recording_audio(&state).await;
-            return refused(&e.to_string());
-        }
+        Ok(Err(e)) => return refused(&e.to_string()),
+        Err(e) => return refused(&e.to_string()),
     };
-    stop_recording_audio(&state).await;
     let files: Vec<Json> = status
         .files
         .iter()
@@ -373,9 +384,13 @@ fn recording_audio_settings(
 
 /// The Ogg Opus socket a recording's audio track is read from, served by a pcmflux capture of
 /// the session's sink with no sink callback, so no frame passes through this process; empty
-/// for a video-only recording: audio off, or a capture that does not start.
+/// for a video-only recording: audio off, or a capture that does not start. The capture is left
+/// in `audio`, the locked [`FilesState::recording_audio`].
 #[cfg(target_os = "linux")]
-async fn start_recording_audio(state: &Arc<FilesState>) -> RecordingAudio {
+async fn start_recording_audio(
+    state: &Arc<FilesState>,
+    audio: &mut Option<pcmflux::AudioCapture>,
+) -> RecordingAudio {
     let config = &state.config;
     if !config.audio_enabled {
         return RecordingAudio::default();
@@ -418,15 +433,14 @@ async fn start_recording_audio(state: &Arc<FilesState>) -> RecordingAudio {
         let _ = tokio::task::spawn_blocking(move || capture.stop()).await;
         return RecordingAudio::default();
     }
-    *state.recording_audio.lock().await = Some(capture);
+    *audio = Some(capture);
     RecordingAudio { socket }
 }
 
 /// Stop the recording's audio capture, if one runs.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-async fn stop_recording_audio(state: &Arc<FilesState>) {
-    let capture = state.recording_audio.lock().await.take();
-    if let Some(capture) = capture {
+async fn stop_recording_audio(audio: &mut Option<pcmflux::AudioCapture>) {
+    if let Some(capture) = audio.take() {
         let _ = tokio::task::spawn_blocking(move || capture.stop()).await;
     }
 }
@@ -435,7 +449,10 @@ async fn stop_recording_audio(state: &Arc<FilesState>) {
 /// Early packets before the recorder installs its queue are dropped rather than carried into a
 /// recording that has not started. A device failure leaves the recording video-only.
 #[cfg(target_os = "windows")]
-async fn start_recording_audio(state: &Arc<FilesState>) -> RecordingAudio {
+async fn start_recording_audio(
+    state: &Arc<FilesState>,
+    audio: &mut Option<pcmflux::AudioCapture>,
+) -> RecordingAudio {
     if !state.config.audio_enabled {
         return RecordingAudio::default();
     }
@@ -485,7 +502,7 @@ async fn start_recording_audio(state: &Arc<FilesState>) -> RecordingAudio {
         let _ = tokio::task::spawn_blocking(move || capture.stop()).await;
         return RecordingAudio::default();
     }
-    *state.recording_audio.lock().await = Some(capture);
+    *audio = Some(capture);
     RecordingAudio { info: Some(head) }
 }
 

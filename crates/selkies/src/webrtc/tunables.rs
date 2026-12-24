@@ -29,6 +29,13 @@ use crate::ws::state::{DisplayState, display_settings, json_f64};
 use crate::ws::steer::{
     CongestionSteer, LinkAllowance, LinkProbeTick, SteerTick, peak_ceiling_kbps,
 };
+use crate::ws::trains::{TrainRun, TrainTick};
+
+/// The least and the most bytes of a train of padding (`ws::trains`): two packets, and what a
+/// bottleneck's buffer of 64 kB takes with a third of it left for the packets beside them. The
+/// pacer lets a frame's leading burst out at up to 63 kB.
+const TRAIN_LEAST: usize = 2 * 1200;
+const TRAIN_MOST: usize = 40_000;
 
 /// Seconds of the cleanup's rate a still screen's cleanup frame comes to at most (pixelflux's
 /// `cleanup_cap`).
@@ -1113,6 +1120,10 @@ impl WebRtcService {
                 let ceiling = self.rate_ceiling(&display, self.steers(&display, cc_on), lo, hi);
                 handle.set_encoder_bps((ceiling * 1000.0) as u64);
             }
+            if tick.train.is_some() {
+                let mut st = self.st.lock();
+                st.path_trains.entry(display.clone()).or_default().ended = tick.train;
+            }
             let audio_bps = {
                 let now = clock::monotonic();
                 let mut st = self.st.lock();
@@ -1360,8 +1371,8 @@ impl WebRtcService {
                 }
                 st.peak_settled.contains(&did)
             };
-            let pad = if settled {
-                0.0
+            let (pad, train, widened) = if settled {
+                (0.0, None, false)
             } else {
                 self.probe_rate(&did, target, ceiling, content, queue_s.unwrap_or(0.0), now)
             };
@@ -1371,6 +1382,14 @@ impl WebRtcService {
                 pad,
                 now + 2.0 * CONGESTION_TICK.as_secs_f64(),
             );
+            if let Some((_, peer)) = padded.get(&did).and_then(|peers| peers.first()) {
+                if widened {
+                    peer.path_widened();
+                }
+                if let Some(run) = train {
+                    peer.ask_path(run);
+                }
+            }
             let held = if capped && !settled {
                 None
             } else {
@@ -1443,8 +1462,8 @@ impl WebRtcService {
                     .is_some_and(|pace| (pace as f64) < target * 1000.0);
             }
             let content = (!paced_under).then_some(0.0);
-            let pad = if self.st.lock().peak_settled.contains(&did) {
-                0.0
+            let (pad, train, widened) = if self.st.lock().peak_settled.contains(&did) {
+                (0.0, None, false)
             } else {
                 self.probe_rate(&did, target, ceiling, content, 0.0, now)
             };
@@ -1454,6 +1473,14 @@ impl WebRtcService {
                 pad,
                 now + 2.0 * CONGESTION_TICK.as_secs_f64(),
             );
+            if let Some((_, peer)) = padded.get(&did).and_then(|peers| peers.first()) {
+                if widened {
+                    peer.path_widened();
+                }
+                if let Some(run) = train {
+                    peer.ask_path(run);
+                }
+            }
         }
     }
 
@@ -1493,7 +1520,9 @@ impl WebRtcService {
 
     /// The padding a display's `PathProbe` asks for after a tick that set `target` under `ceiling`
     /// (kbps), the stream itself having sent `content_bps` over a queue of `queue_s`; none while
-    /// its steer holds the padding back (`probe_held`).
+    /// its steer holds the padding back (`probe_held`). With it, the run of trains that
+    /// asks a path it does not pad whether it widened (`ws::trains`), and whether the last one read
+    /// soundly that it did.
     fn probe_rate(
         &self,
         display: &str,
@@ -1502,8 +1531,9 @@ impl WebRtcService {
         content_bps: Option<f64>,
         queue_s: f64,
         now: f64,
-    ) -> f64 {
-        let mut st = self.st.lock();
+    ) -> (f64, Option<TrainRun>, bool) {
+        let mut guard = self.st.lock();
+        let st = &mut *guard;
         let (held, holding) = st.congestion.get(display).map_or((false, false), |s| {
             (probe_held(s, target, now), now < s.hold_until)
         });
@@ -1517,7 +1547,27 @@ impl WebRtcService {
         {
             debug!(target: "webrtc", "Congestion control[{display}]: no padding at {target:.0} kbps, the capacity's");
         }
-        probe.rate_bps(target, ceiling, content_bps, Some(queue_s), held, now)
+        let pad = probe.rate_bps(target, ceiling, content_bps, Some(queue_s), held, now);
+        let asked = st.congestion.get_mut(display).map(|steer| {
+            let trains = st.path_trains.entry(display.to_string()).or_default();
+            let (run, read) = trains.tick(
+                steer,
+                TrainTick {
+                    target_kbps: target,
+                    ceiling_kbps: ceiling,
+                    content_bps,
+                    queue_s,
+                    padded: pad > 0.0,
+                    back_s: 0.0,
+                    least: TRAIN_LEAST,
+                    most: TRAIN_MOST,
+                    now,
+                },
+            );
+            (run, read == Some(true))
+        });
+        let (train, widened) = asked.unwrap_or_default();
+        (pad, train, widened)
     }
 
     /// Lower or restore a display's capture rate from what its bridge dropped for the budget this
@@ -1609,6 +1659,7 @@ impl WebRtcService {
             st.congestion.remove(display);
             st.link_allowances.remove(display);
             st.path_probes.remove(display);
+            st.path_trains.remove(display);
             st.peak_settled.remove(display);
         }
         self.pad_display(display, &[], 0.0, 0.0);

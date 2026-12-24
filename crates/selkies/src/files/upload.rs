@@ -38,13 +38,18 @@
 //! ([`carry_destination_mode`]) and are refused for view-only credentials. A chunked transfer
 //! is tracked by its destination, so a slice for a path whose staging file another slice is
 //! still writing is refused rather than interleaved.
+//!
+//! A page's own larger uploads take [`crate::files::upload_socket`] once one posted here wanted a
+//! window past what the kernel sizes and no proxy says it is in front: its answer says so for the
+//! next (`X-Upload-Credit`), unless the kernel does not count the segments out of order (before
+//! Linux 5.4), by which a path that loses packets is told while a file is under way.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde_json::json;
@@ -64,7 +69,9 @@ use std::os::fd::{AsFd, OwnedFd, RawFd};
 type RawFd = ();
 
 use super::confine::DirFd;
-use super::pacing::{SmallUploads, TRANSFER_MIN_GAUGED_BYTES, UplinkGauge, monotonic, pace_gauged};
+use super::pacing::{
+    SmallUploads, TRANSFER_MIN_GAUGED_BYTES, UplinkGauge, monotonic, pace_gauged, segments,
+};
 use super::{ChunkState, FilesState, RequestAuth, json_error, strerror};
 use crate::http::auth::Grant;
 #[cfg(target_os = "linux")]
@@ -154,19 +161,6 @@ fn remove_quietly(dir: &DirFd, leaf: &str) {
     let _ = std::fs::remove_file(dir.join(leaf));
 }
 
-/// Finalize on the blocking-pool thread, translating a task failure into an ordinary upload
-/// failure instead of accidentally accepting the destination.
-#[cfg(target_os = "windows")]
-async fn finalize_staged_upload(
-    parent: Arc<DirFd>,
-    staging: String,
-    destination: String,
-) -> std::io::Result<()> {
-    tokio::task::spawn_blocking(move || finalize_upload(&parent, &staging, &destination))
-        .await
-        .unwrap_or_else(|error| Err(std::io::Error::other(error.to_string())))
-}
-
 /// Clean a Windows chunked staging file through its retained parent, off the Tokio worker.
 #[cfg(target_os = "windows")]
 fn discard_staging(parent: Arc<DirFd>, part: String) {
@@ -205,16 +199,16 @@ fn staged_size(dir: &DirFd, part: &str) -> Option<u64> {
 /// the staging file, and a chunked entry only while that entry is still busy on this file; the
 /// paths that settle leave nothing for it (a staging file finalized under its new name, an entry
 /// released, discarded or done), so it does nothing after them.
-struct Unsettled<'a> {
-    state: &'a FilesState,
-    parent: Arc<DirFd>,
-    leaf: String,
-    chunked: Option<PathBuf>,
-    armed: bool,
+pub(super) struct Unsettled<'a> {
+    pub state: &'a FilesState,
+    pub parent: Arc<DirFd>,
+    pub leaf: String,
+    pub chunked: Option<PathBuf>,
+    pub armed: bool,
 }
 
 impl Unsettled<'_> {
-    fn disarm(&mut self) {
+    pub(super) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -241,12 +235,17 @@ impl Drop for Unsettled<'_> {
     }
 }
 
-/// Refuse the transfer, recording the attempt and why it was refused.
-fn failed(state: &FilesState, rel: &str, message: &str, status: StatusCode) -> Response {
+/// Record an upload that failed or was refused, and why.
+pub(super) fn record_failure(state: &FilesState, rel: &str, message: &str) {
     state.audit(
         "file.upload.error",
         json!({"filename": rel, "error": message}),
     );
+}
+
+/// Refuse the transfer, recording the attempt and why it was refused.
+fn failed(state: &FilesState, rel: &str, message: &str, status: StatusCode) -> Response {
+    record_failure(state, rel, message);
     json_error(status, message)
 }
 
@@ -278,6 +277,115 @@ pub async fn refuse_viewer(
     )
 }
 
+/// Where an upload goes: its destination under a root, and that split into the directories down
+/// to it, its leaf, and the name it is recorded by.
+pub(super) struct Target {
+    pub dest: PathBuf,
+    dirs: Vec<String>,
+    pub leaf: String,
+    pub name: String,
+}
+
+impl Target {
+    /// The target `rel` names under `root`, or the refusal.
+    pub fn of(
+        root: &FileRoot,
+        enabled: bool,
+        rel: &str,
+    ) -> Result<Target, (StatusCode, &'static str)> {
+        const INVALID: (StatusCode, &str) = (StatusCode::BAD_REQUEST, "invalid upload path");
+        if !enabled {
+            return Err((StatusCode::FORBIDDEN, "uploads disabled"));
+        }
+        let mut dirs = super::file_parts(rel).ok_or(INVALID)?;
+        let mut dest = root.base().to_path_buf();
+        dest.extend(&dirs);
+        let name = dirs.join("/");
+        let leaf = dirs.pop().ok_or(INVALID)?;
+        if !root.within(&dest) || root.at_file_root(&dest) {
+            return Err(INVALID);
+        }
+        #[cfg(target_os = "windows")]
+        if super::windows::validate_leaf(std::ffi::OsStr::new(&leaf)).is_err() {
+            return Err((StatusCode::BAD_REQUEST, "invalid file name"));
+        }
+        Ok(Target {
+            dest,
+            dirs,
+            leaf,
+            name,
+        })
+    }
+
+    /// Open the directory the target is in, making what is missing of it.
+    pub async fn open(&self, root: &FileRoot) -> Result<Arc<DirFd>, (StatusCode, String)> {
+        let (root, dirs) = (root.clone(), self.dirs.clone());
+        match tokio::task::spawn_blocking(move || root.open_dir_fd(&dirs, true)).await {
+            Ok(Ok(fd)) => Ok(Arc::new(fd)),
+            Ok(Err(WalkError::Escape(_))) => {
+                Err((StatusCode::BAD_REQUEST, "path escape rejected".to_string()))
+            }
+            Ok(Err(WalkError::Io(e))) => Err((
+                if cfg!(target_os = "windows") && e.kind() == std::io::ErrorKind::InvalidInput {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
+                format!("mkdir failed: {}", strerror(&e)),
+            )),
+            Err(_) => Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "mkdir failed".to_string(),
+            )),
+        }
+    }
+}
+
+/// Rename a whole upload's staging file onto its destination, or remove it and say why not.
+pub(super) async fn settle(
+    dir_fd: &Arc<DirFd>,
+    staging: &str,
+    leaf: &str,
+) -> Result<(), (StatusCode, String)> {
+    let (fd, staging_name, leaf_name) = (dir_fd.clone(), staging.to_string(), leaf.to_string());
+    let cleanup = fd.clone();
+    let cleanup_name = staging_name.clone();
+    let settled = tokio::task::spawn_blocking(move || {
+        finalize_upload(&fd, &staging_name, &leaf_name).inspect_err(|_| {
+            remove_quietly(&fd, &staging_name);
+        })
+    })
+    .await;
+    match settled {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            let status =
+                if cfg!(target_os = "windows") && e.kind() == std::io::ErrorKind::InvalidInput {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+            Err((status, format!("finalize failed: {}", strerror(&e))))
+        }
+        Err(e) => {
+            let _ =
+                tokio::task::spawn_blocking(move || remove_quietly(&cleanup, &cleanup_name)).await;
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("finalize failed: {e}"),
+            ))
+        }
+    }
+}
+
+/// Record a finished upload.
+pub(super) fn finished(state: &FilesState, name: &str, bytes: u64) {
+    state.audit(
+        "file.upload.end",
+        json!({"filename": name, "size_bytes": bytes}),
+    );
+}
+
 /// The handler (module docs).
 pub async fn handle_upload(
     State(state): State<Arc<FilesState>>,
@@ -287,6 +395,32 @@ pub async fn handle_upload(
     let enabled = state.config.uploads && !state.config.file_manager_path.is_empty();
     let root = state.root.clone();
     upload_into(&state, &root, enabled, request).await
+}
+
+/// Whether a proxy says it passed the request on.
+fn proxied(headers: &HeaderMap) -> bool {
+    ["forwarded", "via", "x-forwarded-for", "x-real-ip"]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+}
+
+/// Whether an upload over a connection like `socket`, opened with `headers`, may go on credit: no
+/// proxy is in front, and the kernel tells the path that loses packets, where credit is let go
+/// ([`Losses`](super::credit::Losses)).
+fn takes_credit(headers: &HeaderMap, socket: Option<RawFd>) -> bool {
+    !proxied(headers) && socket.is_some_and(|fd| segments(fd).is_some())
+}
+
+/// The answer to an upload that is through: where the receive window was `short` of what its
+/// path carries, it tells the page to send the next one on credit.
+fn answered(body: serde_json::Value, short: bool) -> Response {
+    let mut response = axum::Json(body).into_response();
+    if short {
+        response
+            .headers_mut()
+            .insert("x-upload-credit", HeaderValue::from_static("1"));
+    }
+    response
 }
 
 /// An upload of either shape (module docs) under `root`, which `X-Upload-Path` is relative to;
@@ -307,9 +441,8 @@ pub async fn upload_into(
     let socket: Option<RawFd> = None;
     let headers = request.headers().clone();
     // A proxy's connection is not its clients' path, nor one client's alone.
-    let proxied = ["forwarded", "via", "x-forwarded-for", "x-real-ip"]
-        .iter()
-        .any(|name| headers.contains_key(*name));
+    let proxied = proxied(&headers);
+    let takes_credit = takes_credit(&headers, socket);
     let small = request
         .extensions()
         .get::<Arc<SmallUploads>>()
@@ -324,28 +457,10 @@ pub async fn upload_into(
                 .into_owned()
         })
         .unwrap_or_default();
-    if !enabled {
-        return failed(state, &rel, "uploads disabled", StatusCode::FORBIDDEN);
-    }
-    #[cfg(target_os = "windows")]
-    expire_stale_chunked_uploads(state);
-    let parts = match super::file_parts(&rel) {
-        Some(parts) if !parts.is_empty() => parts,
-        _ => return failed(state, &rel, "invalid upload path", StatusCode::BAD_REQUEST),
+    let target = match Target::of(root, enabled, &rel) {
+        Ok(target) => target,
+        Err((status, message)) => return failed(state, &rel, message, status),
     };
-    let mut dest = root.base().to_path_buf();
-    for part in &parts {
-        dest.push(part);
-    }
-    if !root.within(&dest) || root.at_file_root(&dest) {
-        return failed(state, &rel, "invalid upload path", StatusCode::BAD_REQUEST);
-    }
-    let leaf = parts.last().cloned().unwrap_or_default();
-    #[cfg(target_os = "windows")]
-    if super::windows::validate_leaf(std::ffi::OsStr::new(&leaf)).is_err() {
-        return failed(state, &rel, "invalid file name", StatusCode::BAD_REQUEST);
-    }
-    let name = parts.join("/");
 
     let upload_id = headers
         .get("x-upload-id")
@@ -396,58 +511,37 @@ pub async fn upload_into(
         }
     }
 
-    let root = root.clone();
-    let dirs: Vec<String> = parts[..parts.len() - 1].to_vec();
-    let parent_from_root = {
-        let root = root.clone();
-        let dirs = dirs.clone();
-        let failure_state = state.clone();
-        let failure_rel = rel.clone();
-        async move {
-            match tokio::task::spawn_blocking(move || root.open_dir_fd(&dirs, true)).await {
-                Ok(Ok(fd)) => Ok(Arc::new(fd)),
-                Ok(Err(WalkError::Escape(_))) => Err(failed(
-                    &failure_state,
-                    &failure_rel,
-                    "path escape rejected",
-                    StatusCode::BAD_REQUEST,
-                )),
-                Ok(Err(WalkError::Io(e))) => Err(failed(
-                    &failure_state,
-                    &failure_rel,
-                    &format!("mkdir failed: {}", strerror(&e)),
-                    if cfg!(target_os = "windows") && e.kind() == std::io::ErrorKind::InvalidInput {
-                        StatusCode::BAD_REQUEST
-                    } else {
-                        StatusCode::INTERNAL_SERVER_ERROR
-                    },
-                )),
-                Err(_) => Err(failed(
-                    &failure_state,
-                    &failure_rel,
-                    "mkdir failed",
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )),
-            }
-        }
-    };
+    #[cfg(target_os = "windows")]
+    expire_stale_chunked_uploads(state);
     // A valid Windows continuation never needs its destination walked again: the first chunk's
     // native parent remains authoritative even after the directory is renamed or replaced.
     #[cfg(target_os = "windows")]
     let retained_parent = if offset == 0 {
         None
     } else {
-        state.chunked.lock().get(&dest).map(|s| s.parent.clone())
+        state
+            .chunked
+            .lock()
+            .get(&target.dest)
+            .map(|s| s.parent.clone())
     };
     #[cfg(not(target_os = "windows"))]
     let retained_parent: Option<Arc<DirFd>> = None;
     let parent_fd = match retained_parent {
         Some(parent) => parent,
-        None => match parent_from_root.await {
-            Ok(parent) => parent,
-            Err(response) => return response,
+        None => match target.open(root).await {
+            Ok(fd) => fd,
+            Err((status, message)) => return failed(state, &rel, &message, status),
         },
     };
+    let Target {
+        dest,
+        dirs,
+        leaf,
+        name,
+    } = target;
+    #[cfg(target_os = "windows")]
+    let _ = dirs;
     let declared = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -463,12 +557,12 @@ pub async fn upload_into(
             chunked: None,
             armed: true,
         };
-        let written = match stream_upload_body(
+        let (written, short) = match stream_upload_body(
             state, &auth, socket, small, declared, body, &staging, &parent_fd, false,
         )
         .await
         {
-            Ok(written) => written,
+            Ok(received) => received,
             Err(e) => {
                 let (fd, leaf) = (parent_fd.clone(), staging.clone());
                 let _ = tokio::task::spawn_blocking(move || remove_quietly(&fd, &leaf)).await;
@@ -476,49 +570,17 @@ pub async fn upload_into(
                 return failed(state, &rel, &e, StatusCode::BAD_REQUEST);
             }
         };
-        #[cfg(target_os = "windows")]
-        if let Err(error) =
-            finalize_staged_upload(parent_fd.clone(), staging.clone(), leaf.clone()).await
-        {
-            let (fd, leaf) = (parent_fd.clone(), staging.clone());
-            let _ = tokio::task::spawn_blocking(move || remove_quietly(&fd, &leaf)).await;
+        if let Err((status, message)) = settle(&parent_fd, &staging, &leaf).await {
             unsettled.disarm();
-            return failed(
-                state,
-                &rel,
-                &format!("finalize failed: {}", strerror(&error)),
-                if error.kind() == std::io::ErrorKind::InvalidInput {
-                    StatusCode::BAD_REQUEST
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                },
-            );
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let (fd, staging_leaf, dest_leaf) = (parent_fd.clone(), staging.clone(), leaf.clone());
-            if let Ok(Err(e)) =
-                tokio::task::spawn_blocking(move || finalize_upload(&fd, &staging_leaf, &dest_leaf))
-                    .await
-            {
-                let (fd, leaf) = (parent_fd.clone(), staging.clone());
-                let _ = tokio::task::spawn_blocking(move || remove_quietly(&fd, &leaf)).await;
-                unsettled.disarm();
-                return failed(
-                    state,
-                    &rel,
-                    &format!("finalize failed: {}", strerror(&e)),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                );
-            }
+            return failed(state, &rel, &message, status);
         }
         unsettled.disarm();
         log::info!(target: "server", "HTTP upload finished: {} ({written} bytes)", dest.display());
-        state.audit(
-            "file.upload.end",
-            json!({"filename": name, "size_bytes": written}),
+        finished(state, &name, written);
+        return answered(
+            json!({"status": "success", "bytes": written}),
+            short && takes_credit,
         );
-        return axum::Json(json!({"status": "success", "bytes": written})).into_response();
     };
 
     expire_stale_chunked_uploads(state);
@@ -556,7 +618,7 @@ pub async fn upload_into(
                     offset: 0,
                     ts: monotonic(),
                     #[cfg(not(target_os = "windows"))]
-                    dirs: parts[..parts.len() - 1].to_vec(),
+                    dirs,
                     part: part.clone(),
                     #[cfg(target_os = "windows")]
                     parent: parent_fd.clone(),
@@ -612,7 +674,7 @@ pub async fn upload_into(
         chunked: Some(dest.clone()),
         armed: true,
     };
-    let written = match stream_upload_body(
+    let (written, short) = match stream_upload_body(
         state,
         &auth,
         socket,
@@ -625,7 +687,7 @@ pub async fn upload_into(
     )
     .await
     {
-        Ok(written) => written,
+        Ok(received) => received,
         Err(e) => {
             discard_chunked_upload(state, &dest, &active_parent_fd, &part_leaf);
             unsettled.disarm();
@@ -646,8 +708,10 @@ pub async fn upload_into(
         entry.offset
     };
     if !final_slice {
-        return axum::Json(json!({"status": "success", "bytes": received, "complete": false}))
-            .into_response();
+        return answered(
+            json!({"status": "success", "bytes": received, "complete": false}),
+            short && takes_credit,
+        );
     }
     if total.is_some_and(|t| t != received) {
         discard_chunked_upload(state, &dest, &active_parent_fd, &part_leaf);
@@ -662,49 +726,19 @@ pub async fn upload_into(
             StatusCode::BAD_REQUEST,
         );
     }
-    #[cfg(target_os = "windows")]
-    if let Err(error) =
-        finalize_staged_upload(active_parent_fd.clone(), part_leaf.clone(), leaf.clone()).await
-    {
+    if let Err((status, message)) = settle(&active_parent_fd, &part_leaf, &leaf).await {
         discard_chunked_upload(state, &dest, &active_parent_fd, &part_leaf);
         unsettled.disarm();
-        return failed(
-            state,
-            &rel,
-            &format!("finalize failed: {}", strerror(&error)),
-            if error.kind() == std::io::ErrorKind::InvalidInput {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            },
-        );
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let (fd, staging_leaf, dest_leaf) =
-            (active_parent_fd.clone(), part_leaf.clone(), leaf.clone());
-        if let Ok(Err(e)) =
-            tokio::task::spawn_blocking(move || finalize_upload(&fd, &staging_leaf, &dest_leaf))
-                .await
-        {
-            discard_chunked_upload(state, &dest, &active_parent_fd, &part_leaf);
-            unsettled.disarm();
-            return failed(
-                state,
-                &rel,
-                &format!("finalize failed: {}", strerror(&e)),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            );
-        }
+        return failed(state, &rel, &message, status);
     }
     state.chunked.lock().remove(&dest);
     unsettled.disarm();
     log::info!(target: "server", "HTTP chunked upload finished: {} ({received} bytes)", dest.display());
-    state.audit(
-        "file.upload.end",
-        json!({"filename": name, "size_bytes": received}),
-    );
-    axum::Json(json!({"status": "success", "bytes": received, "complete": true})).into_response()
+    finished(state, &name, received);
+    answered(
+        json!({"status": "success", "bytes": received, "complete": true}),
+        short && takes_credit,
+    )
 }
 
 /// Drop a chunked transfer's tracking entry and its staging file. Windows uses the parent
@@ -782,7 +816,21 @@ fn open_staged_file(dir: &Arc<DirFd>, leaf: &str, append: bool) -> std::io::Resu
     options.open(dir.join(leaf))
 }
 
-/// Stream a request body into the file `leaf` names in the upload's directory.
+/// Open the staging file `leaf` in `dir_fd`: a new one, or to `append` to the one there.
+pub(super) async fn open_staging(
+    dir_fd: &Arc<DirFd>,
+    leaf: &str,
+    append: bool,
+) -> Result<tokio::fs::File, String> {
+    let (dir, leaf_name) = (dir_fd.clone(), leaf.to_string());
+    let staged = tokio::task::spawn_blocking(move || open_staged_file(&dir, &leaf_name, append))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    Ok(tokio::fs::File::from_std(staged))
+}
+
+/// Stream a request body into the file `leaf` names in the open directory `dir_fd`.
 ///
 /// Creates the file when `append` is false, refusing one that already exists, and appends when
 /// true; the leaf is opened through the directory the confinement walked, so no component
@@ -801,7 +849,8 @@ fn open_staged_file(dir: &Arc<DirFd>, leaf: &str, append: bool) -> std::io::Resu
 /// is gone. The chunks arrive as the HTTP stack delivers them, often hundreds of KiB at once,
 /// so a gauged chunk is paced in pieces with a verdict for each ([`pace_gauged`]).
 ///
-/// Returns the byte count written, or the failure's message; the caller owns removal of the
+/// Returns the byte count written and whether the window fell short of the path, or the
+/// failure's message; the caller owns removal of the
 /// target file.
 #[allow(clippy::too_many_arguments)]
 async fn stream_upload_body(
@@ -814,17 +863,12 @@ async fn stream_upload_body(
     leaf: &str,
     dir_fd: &Arc<DirFd>,
     append: bool,
-) -> Result<u64, String> {
+) -> Result<(u64, bool), String> {
     let cap = state
         .transfer_cap
         .active()
         .then(|| state.transfer_cap.clone());
-    let (dir, leaf_name) = (dir_fd.clone(), leaf.to_string());
-    let staged = tokio::task::spawn_blocking(move || open_staged_file(&dir, &leaf_name, append))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    let mut file = tokio::fs::File::from_std(staged);
+    let mut file = open_staging(dir_fd, leaf, append).await?;
     // Past everything that can fail before the body: an upload that takes the connection's
     // held window reaches the end below, where it is given back or kept.
     let large = declared.is_some_and(|d| d >= TRANSFER_MIN_GAUGED_BYTES);
@@ -874,12 +918,13 @@ async fn stream_upload_body(
         }
         small.keep(path);
     }
+    let short = gauge.as_ref().is_some_and(UplinkGauge::window_short);
     if let Some(gauge) = &mut gauge {
         gauge.release_window();
     }
     streamed?;
     file.flush().await.map_err(|e| e.to_string())?;
-    Ok(written)
+    Ok((written, short))
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -917,7 +962,28 @@ mod tests {
         socket_option(fd, libc::SOL_SOCKET, SO_BUF_LOCK).expect("a socket") & SOCK_RCVBUF_LOCK != 0
     }
 
-    #[cfg(target_os = "linux")]
+    #[test]
+    fn credit_is_offered_to_a_page_of_its_own_connection_alone() {
+        use std::os::fd::AsRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (far, _) = listener.accept().unwrap();
+        let (local, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut headers = HeaderMap::new();
+        let counts = segments(far.as_raw_fd()).is_some();
+        assert_eq!(takes_credit(&headers, Some(far.as_raw_fd())), counts);
+        assert!(!takes_credit(&headers, Some(local.as_raw_fd())));
+        assert!(!takes_credit(&headers, None));
+        headers.insert("x-forwarded-for", HeaderValue::from_static("192.0.2.7"));
+        assert!(!takes_credit(&headers, Some(far.as_raw_fd())));
+        let offers = |short| {
+            answered(json!({}), short)
+                .headers()
+                .contains_key("x-upload-credit")
+        };
+        assert!(offers(true) && !offers(false));
+    }
+
     #[tokio::test]
     async fn a_failed_upload_gives_its_socket_window_back() {
         use std::os::fd::AsRawFd;

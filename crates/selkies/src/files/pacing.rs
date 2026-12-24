@@ -171,6 +171,62 @@ pub(crate) const SOCK_RCVBUF_LOCK: libc::c_int = 2;
 /// microseconds (`tcpi_min_rtt`, Linux 4.6), all ones before any.
 #[cfg(target_os = "linux")]
 const TCPI_MIN_RTT: usize = 148;
+/// The segments that brought data (`tcpi_data_segs_in`, Linux 4.6), those of them that came out of
+/// order (`tcpi_rcv_ooopack`, Linux 5.4), and the window last advertised (Linux 6.2).
+#[cfg(target_os = "linux")]
+const TCPI_DATA_SEGS_IN: usize = 152;
+#[cfg(target_os = "linux")]
+const TCPI_RCV_OOOPACK: usize = 224;
+#[cfg(target_os = "linux")]
+const TCPI_RCV_WND: usize = 232;
+
+/// The `u32` fields of `struct tcp_info` at the offsets `at` for the socket `fd`, or `None` where
+/// it is no TCP socket or its kernel's struct ends before one of them.
+#[cfg(target_os = "linux")]
+fn tcp_info<const N: usize>(fd: RawFd, at: [usize; N]) -> Option<[u32; N]> {
+    let mut info = [0u8; TCPI_RCV_WND + 4];
+    let mut len = libc::socklen_t::try_from(info.len()).ok()?;
+    // SAFETY: getsockopt writes at most `len` bytes into the buffer it is given.
+    let done = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            info.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    let told = info.get(..usize::try_from(len).ok()?)?;
+    let mut fields = [0; N];
+    for (field, at) in fields.iter_mut().zip(at) {
+        *field = u32::from_ne_bytes(told.get(at..at + 4)?.try_into().ok()?);
+    }
+    (done == 0).then_some(fields)
+}
+
+/// How many segments with data have arrived on the TCP socket `fd`, and how many of them out of
+/// order, or `None` where its kernel does not count those (before Linux 5.4).
+#[cfg(target_os = "linux")]
+pub fn segments(fd: RawFd) -> Option<Segments> {
+    let [arrived, disordered] = tcp_info(fd, [TCPI_DATA_SEGS_IN, TCPI_RCV_OOOPACK])?;
+    Some(Segments {
+        arrived,
+        disordered,
+    })
+}
+
+/// No kernel counts a socket's segments off Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn segments(_fd: RawFd) -> Option<Segments> {
+    None
+}
+
+/// A connection's segments with data so far ([`segments`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Segments {
+    pub arrived: u32,
+    pub disordered: u32,
+}
 
 #[cfg(target_os = "linux")]
 impl Window {
@@ -194,22 +250,7 @@ impl Window {
     /// The least round trip the socket's own connection has measured, in seconds: its
     /// handshake's at the least, from before the upload's first byte.
     fn least_round_trip(&self) -> Option<f64> {
-        let mut info = [0u8; TCPI_MIN_RTT + 4];
-        let mut len = libc::socklen_t::try_from(info.len()).ok()?;
-        // SAFETY: getsockopt writes at most `len` bytes into the buffer it is given.
-        let done = unsafe {
-            libc::getsockopt(
-                self.fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_INFO,
-                info.as_mut_ptr().cast(),
-                &raw mut len,
-            )
-        };
-        if done != 0 || usize::try_from(len).ok()? < info.len() {
-            return None;
-        }
-        let us = u32::from_ne_bytes(info[TCPI_MIN_RTT..].try_into().ok()?);
+        let us = tcp_info(self.fd, [TCPI_MIN_RTT])?[0];
         (us != u32::MAX).then(|| f64::from(us) / 1e6)
     }
 
@@ -217,20 +258,7 @@ impl Window {
     /// the kernel does not tell it. It stays over the window held until what was advertised
     /// before the hold has been used up.
     fn offered(&self) -> Option<u32> {
-        let mut info = [0u8; 236];
-        let mut len: libc::socklen_t = 236;
-        // SAFETY: getsockopt writes at most `len` bytes into the buffer it is given.
-        let done = unsafe {
-            libc::getsockopt(
-                self.fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_INFO,
-                info.as_mut_ptr().cast(),
-                &raw mut len,
-            )
-        };
-        (done == 0 && len >= 236)
-            .then(|| u32::from_ne_bytes([info[232], info[233], info[234], info[235]]))
+        Some(tcp_info(self.fd, [TCPI_RCV_WND])?[0])
     }
 
     /// Advertise no more than `window` bytes from here on, moved where that differs from
@@ -314,6 +342,7 @@ struct Window {
     mss: u32,
     held: bool,
     set: u32,
+    most: Option<i32>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -927,6 +956,16 @@ impl UplinkGauge {
             window.set,
             monotonic(),
         )
+    }
+
+    /// Whether the allowance, where it stands, warrants a window the kernel lets no process
+    /// size a buffer for, so that the upload is held under what its path carries.
+    pub fn window_short(&self) -> bool {
+        self.window.as_ref().is_some_and(|window| {
+            window
+                .most
+                .is_some_and(|most| i64::from(window.set) > i64::from(most))
+        })
     }
 
     /// Give the upload's socket its window back as it was found, the upload over or no
@@ -1897,6 +1936,28 @@ mod tests {
         fresh.inner.lock().ts -= 1.0;
         fresh.pace_verdict(8192, Some(false), None).await;
         assert_eq!(fresh.rate_bps(), 2.0 * start);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connection_tells_its_segments_where_the_kernel_counts_them() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let mut near = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("near");
+        let (mut far, _) = listener.accept().expect("far");
+        let fd = far.as_raw_fd();
+        let (local, _peer) = std::os::unix::net::UnixStream::pair().expect("a pair");
+        assert_eq!(segments(local.as_raw_fd()), None, "no TCP socket");
+        // A struct that ends before the field tells nothing of it.
+        assert_eq!(tcp_info(fd, [TCPI_RCV_WND + 4]), None);
+        if let Some(before) = segments(fd) {
+            assert_eq!(before, Segments::default());
+            near.write_all(b"data").expect("written");
+            far.read_exact(&mut [0; 4]).expect("read");
+            let after = segments(fd).expect("as before");
+            assert_eq!((after.arrived, after.disordered), (1, 0));
+        }
     }
 
     #[test]

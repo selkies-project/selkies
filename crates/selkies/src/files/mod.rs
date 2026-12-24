@@ -32,6 +32,7 @@ pub mod allowance;
 pub mod apps;
 pub mod archive;
 pub mod confine;
+pub mod credit;
 #[cfg(target_os = "linux")]
 pub mod dialogs;
 pub mod gauge;
@@ -119,6 +120,7 @@ pub mod recording;
 pub(crate) mod spool_win;
 pub mod transfer;
 pub mod upload;
+pub mod upload_socket;
 pub mod wait;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows;
@@ -225,6 +227,9 @@ pub trait CaptureSinkProvisioner: Send + Sync {
 /// ([`crate::display::wayland::wayland_output_id`]).
 pub type OutputIdFn = fn(&str) -> u32;
 
+/// Whether a session token makes its bearer a controller.
+pub type ControlsFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// What the routes reach outside this module; the integrator fills it in.
 #[derive(Clone, Default)]
 pub struct Hooks {
@@ -238,6 +243,9 @@ pub struct Hooks {
     /// The Wayland output id of a display name; required on Wayland for a screenshot of a
     /// display other than the primary.
     pub wayland_output_id: Option<OutputIdFn>,
+    /// Whether a session token makes its bearer a controller now, for a route that outlives
+    /// the gate's answer; `None` knows no token.
+    pub controls: Option<ControlsFn>,
 }
 
 /// What the auth middleware read of a request beside its principal, left in its extensions for
@@ -312,7 +320,9 @@ pub struct FilesState {
     pub(crate) chunked: Mutex<HashMap<PathBuf, ChunkState>>,
     /// Folder packs run at most two at a time: each stages a full copy of the folder on disk.
     pub(crate) archive_pool: Arc<tokio::sync::Semaphore>,
-    /// The recording's server-owned audio capture, where pcmflux runs.
+    /// The audio capture of the recording in progress. A start and a stop each hold the lock
+    /// from the recorder's state they read to the end of their work, so a stop never ends the
+    /// audio of a recording that is starting.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) recording_audio: tokio::sync::Mutex<Option<pcmflux::AudioCapture>>,
     /// Serialize the recorder, its audio source, and every REST start/stop on Windows.
@@ -466,11 +476,12 @@ impl FilesState {
     }
 }
 
-/// The routes under `/api`: `POST /upload`, `GET /file-manager/browse`,
-/// `POST /file-manager/mkdir`, `GET /file-manager/zip`, `GET /files/` and `GET /files/{path}`,
-/// `GET /print/{name}`, `GET /apps/metadata.yml`, `GET /apps/img/{name}`,
-/// `GET|POST|DELETE /recording`, `GET /screenshot`, and `GET /wait`. A viewer reads the catalog,
-/// the recorder's state, the screen and its change state, and nothing else.
+/// The routes under `/api`: `POST /upload`, `GET /upload` (its WebSocket),
+/// `GET /file-manager/browse`, `POST /file-manager/mkdir`, `GET /file-manager/zip`,
+/// `GET /files/` and `GET /files/{path}`, `GET /print/{name}`, `GET /apps/metadata.yml`,
+/// `GET /apps/img/{name}`, `GET|POST|DELETE /recording`, `GET /screenshot`, and `GET /wait`.
+/// A viewer reads the catalog, the recorder's state, the screenshot, and the screen's change
+/// state, and nothing else.
 pub fn routes() -> Routes<Arc<FilesState>> {
     let controller = |refusal: &'static str| Access::Controller(Refusal::Text(refusal));
     let controller_json = |refusal: &'static str| Access::Controller(Refusal::Json(refusal));
@@ -483,6 +494,11 @@ pub fn routes() -> Routes<Arc<FilesState>> {
             upload::handle_upload,
         )
         .refusing(upload::refuse_viewer)
+        .get(
+            "/upload",
+            controller_json("View-only credentials cannot upload files"),
+            upload_socket::handle_upload_socket,
+        )
         .get(
             "/file-manager/browse",
             controller_json("View-only credentials cannot list files"),
@@ -600,13 +616,11 @@ pub(crate) mod testing {
     use tower::ServiceExt;
 
     /// Keeps every audit event the routes emit.
-    #[cfg(target_os = "linux")]
     #[derive(Default)]
     pub struct Recorder {
         pub events: Mutex<Vec<(String, Json)>>,
     }
 
-    #[cfg(target_os = "linux")]
     impl AuditSink for Recorder {
         fn emit(&self, event: &str, fields: Map<String, Json>) {
             self.events
@@ -626,7 +640,6 @@ pub(crate) mod testing {
     }
 
     /// A state rooted at `root` with uploads and downloads on, no cap, and `recorder` auditing.
-    #[cfg(target_os = "linux")]
     pub fn state(root: &std::path::Path, recorder: Arc<Recorder>) -> Arc<FilesState> {
         let config = FilesConfig {
             file_manager_path: root.to_string_lossy().into_owned(),

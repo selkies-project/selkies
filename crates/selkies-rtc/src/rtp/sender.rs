@@ -87,7 +87,9 @@
 //! `PADDING_SOURCE_BYTES` or more, the newest `PADDING_SOURCES`, kept past the retransmission
 //! horizon since a still screen sends none for long. Each is numbered for transport-cc only
 //! once the pacer admits it from its credit with nothing queued, so none is read as lost and
-//! none waits ahead of a frame; the peer discards them as duplicates.
+//! none waits ahead of a frame; the peer discards them as duplicates. A train of them
+//! (`send_train`) leaves at once, whatever the credit past its first packet, for transport-cc to
+//! read how far apart the path let them arrive.
 //!
 //! The sender does no I/O and keeps no clock: every call takes `now`, packets leave through
 //! `SenderTransport`, and what the engine must learn arrives through `SenderHooks`.
@@ -837,17 +839,46 @@ impl RtpSender {
         transport: &mut dyn SenderTransport,
         now: f64,
     ) -> usize {
-        let Some(pt) = self.rtx_payload_type else {
-            return 0;
+        self.pad(budget, false, transport, now)
+            .map_or(0, |(sent, ..)| sent)
+    }
+
+    /// Send a train of padding of `bytes` at once, two packets at least, whose arrivals read the
+    /// path's slowest hop (`TwccSender::take_train`), once the pacer admits its first packet: the
+    /// rest leave with it whatever its credit, since a train cut short or paced reads the pacer.
+    /// Whether it went.
+    pub fn send_train(
+        &mut self,
+        bytes: usize,
+        transport: &mut dyn SenderTransport,
+        now: f64,
+    ) -> bool {
+        let Some((_, first, packets)) = self.pad(bytes, true, transport, now) else {
+            return false;
         };
+        transport.twcc().train_sent(first, packets, now);
+        true
+    }
+
+    /// Resend the padding's sources until `budget` bytes are out or the pacer admits no more, or
+    /// as a `train`: the bytes sent, the first one's transport-wide number, and how many.
+    fn pad(
+        &mut self,
+        budget: usize,
+        train: bool,
+        transport: &mut dyn SenderTransport,
+        now: f64,
+    ) -> Option<(usize, u16, u16)> {
+        let pt = self.rtx_payload_type?;
         if self.kind != Kind::Video || !self.enabled || self.padding_sources.is_empty() {
-            return 0;
+            return None;
         }
-        let mut sent = 0;
-        while sent < budget {
+        let (mut sent, mut first, mut packets) = (0, None, 0);
+        while sent < budget || (train && packets < 2) {
             let original = &self.padding_sources[self.padding_next % self.padding_sources.len()];
             let size = original.payload.len() + 2;
-            if !transport.padding_room(size + PADDING_HEADER_BYTES, now) {
+            if !(train && packets > 0) && !transport.padding_room(size + PADDING_HEADER_BYTES, now)
+            {
                 break;
             }
             self.padding_next = self.padding_next.wrapping_add(1);
@@ -865,8 +896,10 @@ impl RtpSender {
             sent += datagram.len();
             transport.send_padding(datagram, seq, now);
             self.header_buf = header;
+            first.get_or_insert(seq);
+            packets += 1;
         }
-        sent
+        first.map(|first| (sent, first, packets))
     }
 
     pub fn kind(&self) -> Kind {
@@ -1282,11 +1315,14 @@ impl RtpSender {
         transport: &mut dyn SenderTransport,
         now: f64,
     ) -> bool {
-        // Whatever key frame was on its way, the reset may have dropped: the next request asks again.
-        self.key_requested = None;
-        self.response_history_pending = false;
-        self.key_wire = None;
-        self.key_sent_at = None;
+        // Whatever key frame was on its way, the reset may have dropped: the next request asks
+        // again, unless it is still leaving.
+        if !transport.pacer().is_some_and(|pacer| pacer.key_leaving()) {
+            self.key_requested = None;
+            self.response_history_pending = false;
+            self.key_wire = None;
+            self.key_sent_at = None;
+        }
         let Some(first_tag) = first_tag else {
             return false;
         };
@@ -1689,10 +1725,12 @@ impl RtpSender {
             twcc_seq,
             now,
         );
-        let preserve_history = matches!(&verdict, Verdict::Dropped)
-            && transport
-                .pacer()
-                .is_some_and(|pacer| pacer.receiver_recovery());
+        // The history of a key frame still leaving answers what the wire loses of it.
+        let preserve_history = matches!(&verdict, Verdict::Dropped | Verdict::Overflow { .. })
+            && transport.pacer().is_some_and(|pacer| {
+                pacer.key_leaving()
+                    || (matches!(&verdict, Verdict::Dropped) && pacer.receiver_recovery())
+            });
         let sent = match verdict {
             Verdict::SendNow => {
                 if transport.pacer().is_none()
