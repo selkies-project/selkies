@@ -21,8 +21,8 @@
 //! reload and a switch of transport. The tab that had it comes first, and need not wait for the
 //! end of the connection it left: one that died on the page's side alone, as when the client
 //! changes networks, stands here until it is found dead. An input leaves the session when its
-//! device does, or when the page turns MIDI off, which it also does on the word that there is
-//! nowhere to publish one ([`UNAVAILABLE`]).
+//! device does, when the page turns MIDI off, and when there turns out to be nowhere to publish
+//! it, on which word ([`UNAVAILABLE`]) the page that has it by then turns MIDI off.
 //!
 //! A network hands messages over unevenly, so each is played by its time stamp rather than by its
 //! arrival ([`Clock`]).
@@ -144,6 +144,8 @@ impl Output for MidiInput {
 
 /// What is called, on a thread of the input's own, where an input cannot be published.
 type Failed = Box<dyn FnOnce() + Send>;
+/// Sends a page a system action.
+type Answer = Box<dyn FnOnce(&str) + Send>;
 /// Publishes an input under a name.
 type Opener = Box<dyn Fn(&str, Failed) -> io::Result<Box<dyn Output>> + Send + Sync>;
 
@@ -172,13 +174,19 @@ struct Source {
     output: Box<dyn Output>,
     /// The connection playing it and the page's number for it; none while it waits for a page.
     player: Option<(ConnId, u32)>,
+    /// Sends that page a system action. It keeps the page's transport, so it goes with the page.
+    answer: Option<Answer>,
     /// The tab of the page that has it or had it last; empty where that has no id.
     tab: String,
+    /// Its own among all the table ever had, which neither its page nor its name is.
+    id: u64,
 }
 
 #[derive(Default)]
 struct Table {
     sources: Vec<Source>,
+    /// How many inputs were opened so far.
+    opened: u64,
     clocks: HashMap<ConnId, Clock>,
 }
 
@@ -220,16 +228,7 @@ impl MidiInputs {
             "c" => {
                 let name = device_name(field("name")?)?;
                 let tab: String = fields.next().unwrap_or("").chars().take(TAB_MAX).collect();
-                let table = self.table.clone();
-                let failed = move || {
-                    // It can take seconds to show, in which the page may have gone.
-                    let its = |s: &Source| s.player == Some(player);
-                    let there = table.lock().sources.iter().any(its);
-                    if there {
-                        answer(UNAVAILABLE);
-                    }
-                };
-                self.connect(player, tab, &name, Box::new(failed))
+                self.connect(player, tab, &name, Box::new(answer))
             }
             "d" => {
                 self.table
@@ -257,9 +256,11 @@ impl MidiInputs {
         player: (ConnId, u32),
         tab: String,
         device: &str,
-        failed: Failed,
+        answer: Answer,
     ) -> Result<(), String> {
-        let sources = &mut self.table.lock().sources;
+        let Table {
+            sources, opened, ..
+        } = &mut *self.table.lock();
         if let Some(at) = sources.iter().position(|s| s.player == Some(player)) {
             if sources[at].device == device {
                 return Ok(());
@@ -278,6 +279,7 @@ impl MidiInputs {
             if source.player.replace(player).is_some() {
                 source.output.release();
             }
+            source.answer = Some(answer);
             source.tab = tab;
             debug!(target: "midi", "MIDI input '{}' has a page again.", source.name);
             return Ok(());
@@ -295,22 +297,44 @@ impl MidiInputs {
             number += 1;
             name = numbered(device, number);
         }
+        *opened += 1;
+        let id = *opened;
+        let table = self.table.clone();
+        let failed = Box::new(move || Self::withdraw(&table, id));
         let output = (self.open)(&name, failed).map_err(|e| format!("no room for it: {e}"))?;
         sources.push(Source {
             device: device.to_string(),
             name,
             output,
             player: Some(player),
+            answer: Some(answer),
             tab,
+            id,
         });
         Ok(())
+    }
+
+    /// Take the input `id` out of `table`, as there is nowhere to publish it, and tell the page
+    /// that has it. That can take seconds to show, in which the page may have reloaded or gone, or
+    /// have closed this input and opened another by the same number.
+    fn withdraw(table: &Mutex<Table>, id: u64) {
+        let answer = {
+            let sources = &mut table.lock().sources;
+            let at = sources.iter().position(|s| s.id == id);
+            at.and_then(|at| sources.remove(at).answer)
+        };
+        if let Some(answer) = answer {
+            answer(UNAVAILABLE);
+        }
     }
 
     /// Have `player`'s input play `message`, stamped `stamp` by its page and here at `now`. It is
     /// nobody's where the page's input was refused, or is another page's by now; the page goes on
     /// sending in either case, so nothing is said of each message.
     fn play(&self, player: (ConnId, u32), stamp: i64, message: Message, now: i64) {
-        let Table { sources, clocks } = &mut *self.table.lock();
+        let Table {
+            sources, clocks, ..
+        } = &mut *self.table.lock();
         let Some(source) = sources.iter_mut().find(|s| s.player == Some(player)) else {
             return;
         };
@@ -322,12 +346,15 @@ impl MidiInputs {
 
     /// Let go of what `conn`'s inputs hold and leave them to the next page with their devices.
     pub fn release_conn(&self, conn: ConnId) {
-        let Table { sources, clocks } = &mut *self.table.lock();
+        let Table {
+            sources, clocks, ..
+        } = &mut *self.table.lock();
         clocks.remove(&conn);
         for source in sources {
             if source.player.is_some_and(|(of, _)| of == conn) {
                 source.output.release();
                 source.player = None;
+                source.answer = None;
             }
         }
     }
@@ -587,6 +614,9 @@ mod tests {
         calls.take();
         inputs.release_conn(1);
         assert_eq!(calls.take(), ["release Keys", "release Pads"]);
+        let kept = |s: &Source| s.player.is_none() && s.answer.is_some();
+        let kept = inputs.table.lock().sources.iter().any(kept);
+        assert!(!kept, "nothing keeps the transport of the page that left");
         connect(&inputs, 3, 0, "Pads").unwrap();
         connect(&inputs, 3, 1, "Keys").unwrap();
         assert!(calls.take().is_empty(), "both were there");
@@ -658,6 +688,45 @@ mod tests {
             answers.try_recv().is_err(),
             "a page gone, and one that turned MIDI off"
         );
+    }
+
+    /// It can take seconds to show, in which the page may have reloaded, or closed the input and
+    /// opened another by the same number.
+    #[test]
+    fn who_has_an_input_by_then_is_told_there_is_nowhere_for_it() {
+        let (inputs, calls) = table();
+        let (answer, answers) = std::sync::mpsc::channel();
+        let name = base64::engine::general_purpose::STANDARD.encode(NOWHERE);
+        let nowhere = |conn: ConnId| {
+            let answer = answer.clone();
+            let answer = move |action: &str| answer.send((conn, action.to_string())).unwrap();
+            inputs
+                .handle(conn, &format!("midi,c,0,{name},tab"), answer)
+                .unwrap();
+        };
+        nowhere(1);
+        nowhere(2);
+        calls.fail();
+        assert_eq!(answers.try_recv(), Ok((2, UNAVAILABLE.to_string())));
+        assert!(answers.try_recv().is_err(), "the tab's page alone");
+
+        calls.take();
+        nowhere(3);
+        assert_eq!(
+            calls.take(),
+            [format!("open {NOWHERE}")],
+            "tried again, not taken over"
+        );
+        handle(&inputs, 3, "midi,d,0").unwrap();
+        connect(&inputs, 3, 0, "Keys").unwrap();
+        calls.fail();
+        assert!(
+            answers.try_recv().is_err(),
+            "nothing is amiss with this one"
+        );
+        calls.take();
+        handle(&inputs, 3, "midi,m,0,0,903c64").unwrap();
+        assert_eq!(calls.take(), ["[90, 3c, 64] Keys"]);
     }
 
     #[test]
