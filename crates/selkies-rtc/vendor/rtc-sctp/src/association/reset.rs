@@ -4,6 +4,13 @@
 
 use super::*;
 
+/// How many taken requests may wait, for the cumulative TSN or for their streams to drain.
+pub(super) const MAX_WAITING_RESETS: usize = 64;
+
+/// How many stream identifiers the waiting requests may name in all. One request can name
+/// about 16,000, so one always fits when none waits.
+pub(super) const MAX_WAITING_RESET_STREAMS: usize = 1 << 16;
+
 #[derive(Debug, Clone)]
 pub(super) struct IncomingReset {
     pub(super) original: ParamOutgoingResetRequest,
@@ -19,6 +26,8 @@ pub(super) struct CompletedReset {
 
 pub(super) enum ReceiveResetAction {
     Apply,
+    /// Neither taken nor answered: the peer sends it again.
+    Hold,
     Reply(ReconfigResult),
 }
 
@@ -72,6 +81,25 @@ impl Association {
         }
         if sequence != self.peer_last_rsn.wrapping_add(1) {
             return ReceiveResetAction::Reply(ReconfigResult::ErrorBadSequenceNumber);
+        }
+        let waiting_streams: usize = self
+            .reconfig_requests
+            .values()
+            .map(|reset| reset.original.stream_identifiers.len())
+            .sum();
+        if self.reconfig_requests.len() >= MAX_WAITING_RESETS
+            || waiting_streams + request.stream_identifiers.len() > MAX_WAITING_RESET_STREAMS
+        {
+            // RFC 6525 has no answer for this. Not taken, nor answered: the sender retransmits
+            // it when its RE-CONFIG timer expires, by when the waiting ones may be done. A peer
+            // sends one at a time (section 5.1.4), so only a hostile one meets this bound.
+            debug!(
+                "[{}] not taking reset request {}: {} are waiting already",
+                self.side,
+                sequence,
+                self.reconfig_requests.len()
+            );
+            return ReceiveResetAction::Hold;
         }
         self.peer_last_rsn = sequence;
         self.reconfig_requests.insert(

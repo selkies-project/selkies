@@ -23,7 +23,7 @@ use crate::chunk::{
     chunk_shutdown::ChunkShutdown,
     chunk_shutdown_ack::ChunkShutdownAck,
     chunk_shutdown_complete::ChunkShutdownComplete,
-    chunk_type::{CT_FORWARD_TSN, CT_RECONFIG},
+    chunk_type::CT_RECONFIG,
 };
 use crate::config::{
     COMMON_HEADER_SIZE, DATA_CHUNK_HEADER_SIZE, RandomFill, ServerConfig, TransportConfig,
@@ -32,12 +32,10 @@ use crate::config::{
 use crate::packet::{CommonHeader, Packet};
 use crate::param::{
     Param,
-    param_forward_tsn_supported::ParamForwardTsnSupported,
     param_heartbeat_info::ParamHeartbeatInfo,
     param_outgoing_reset_request::ParamOutgoingResetRequest,
     param_reconfig_response::{ParamReconfigResponse, ReconfigResult},
     param_state_cookie::ParamStateCookie,
-    param_supported_extensions::ParamSupportedExtensions,
 };
 use crate::queue::{
     payload_queue::{MAX_TSN_AHEAD, PayloadQueue},
@@ -250,6 +248,16 @@ pub struct Association {
 
     // Chunks stored for retransmission
     stored_init: Option<ChunkInit>,
+    /// An INIT received in COOKIE-ECHOED with a new Initiate Tag. Its parameters are taken only
+    /// when the COOKIE ECHO of the INIT ACK it was answered with arrives (RFC 9260 section 5.2.4).
+    pending_init: Option<ChunkInit>,
+    /// What all streams' reassembly queues hold, by `chunk_charge`: their sum, kept as they
+    /// change, so that admitting a DATA chunk need not add up every stream.
+    pub(crate) reassembly_charge: usize,
+    /// Streams whose reassembly queue may hold unordered fragments. A FORWARD TSN does not name
+    /// the streams it skips unordered chunks on (RFC 3758 section 3.6), and only these can have
+    /// any. Held fragments are bounded by the receive buffer, so this is too.
+    unordered_fragment_streams: FxHashSet<StreamId>,
     stored_cookie_echo: Option<ChunkCookieEcho>,
     next_stream_generation: u64,
     next_message_id: u64,
@@ -355,6 +363,9 @@ impl Default for Association {
 
             // Chunks stored for retransmission
             stored_init: None,
+            pending_init: None,
+            reassembly_charge: 0,
+            unordered_fragment_streams: FxHashSet::default(),
             stored_cookie_echo: None,
             next_stream_generation: 0,
             next_message_id: 0,
@@ -883,6 +894,10 @@ impl Association {
     fn unregister_stream(&mut self, stream_identifier: StreamId, reason: AssociationError) {
         if let Some(mut s) = self.streams.remove(&stream_identifier) {
             debug!("[{}] unregister_stream {}", self.side, stream_identifier);
+            self.reassembly_charge = self
+                .reassembly_charge
+                .saturating_sub(s.reassembly_queue.get_charge());
+            self.unordered_fragment_streams.remove(&stream_identifier);
             self.events.push_back(Event::AssociationLost {
                 reason,
                 id: stream_identifier,
@@ -1074,7 +1089,16 @@ impl Association {
         } else if chunk_any.downcast_ref::<ChunkCookieAck>().is_some() {
             self.handle_cookie_ack()?
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkPayloadData>() {
-            self.handle_data(c)?
+            // Before COOKIE-ECHOED the peer's initial TSN is not known, so nothing can be placed.
+            if matches!(
+                self.state(),
+                AssociationState::Closed | AssociationState::CookieWait
+            ) {
+                debug!("[{}] discard DATA before the handshake", self.side);
+                vec![]
+            } else {
+                self.handle_data(c)?
+            }
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkSelectiveAck>() {
             self.handle_sack(c, now)?
         } else if let Some(c) = chunk_any.downcast_ref::<ChunkReconfig>() {
@@ -1100,6 +1124,50 @@ impl Association {
         Ok(())
     }
 
+    /// Takes the peer's half of the association parameters from its INIT or INIT ACK.
+    fn set_peer_init(&mut self, i: &ChunkInit) {
+        // A new initial TSN from the peer: nothing received under the old TSN, SSN or reset
+        // sequence numbers may stay, or it would be held against a cumulative TSN it never meets.
+        self.reset_receive_state();
+        self.limit_streams(i);
+        self.peer_verification_tag = i.initiate_tag;
+
+        // 13.2 This is the last TSN received in sequence.  This value
+        // is set initially by taking the peer's initial TSN,
+        // received in the INIT or INIT ACK chunk, and
+        // subtracting one from it.
+        self.peer_last_tsn = i.initial_tsn.wrapping_sub(1);
+        self.peer_last_rsn = i.initial_tsn.wrapping_sub(1);
+        self.peer_supports_reconfig = i.lists_extension(CT_RECONFIG);
+
+        // RFC 4960 §7.2.1 (Slow-Start) permits initialising ssthresh to the advertised
+        // receiver window. Left at its initial 0, cwnd never starts below it, slow-start
+        // never runs, and cwnd only grows linearly under congestion avoidance (§7.2.2).
+        self.rwnd = i.advertised_receiver_window_credit;
+        debug!("[{}] initial rwnd={}", self.side, self.rwnd);
+        self.ssthresh = self.rwnd;
+
+        self.use_forward_tsn |= i.supports_forward_tsn();
+        if self.use_forward_tsn {
+            debug!("[{}] use ForwardTSN", self.side);
+        } else {
+            warn!("[{}] not using ForwardTSN", self.side);
+        }
+    }
+
+    /// Empties what was received under the peer's current initial TSN.
+    fn reset_receive_state(&mut self) {
+        self.payload_queue = PayloadQueue::default();
+        for s in self.streams.values_mut() {
+            s.reassembly_queue =
+                crate::queue::reassembly_queue::ReassemblyQueue::new(s.stream_identifier);
+        }
+        self.reassembly_charge = 0;
+        self.unordered_fragment_streams.clear();
+        self.reconfig_requests.clear();
+        self.completed_resets.clear();
+    }
+
     fn handle_init(&mut self, p: &Packet, i: &ChunkInit) -> Result<Vec<Packet>> {
         let state = self.state();
         debug!("[{}] chunkInit received in state '{}'", self.side, state);
@@ -1120,48 +1188,22 @@ impl Association {
             return Err(Error::ErrHandleInitState);
         }
 
-        // Should we be setting any of these permanently until we've ACKed further?
-        self.limit_streams(i);
-        self.peer_verification_tag = i.initiate_tag;
-        self.source_port = p.common_header.destination_port;
-        self.destination_port = p.common_header.source_port;
-
-        // 13.2 This is the last TSN received in sequence.  This value
-        // is set initially by taking the peer's initial TSN,
-        // received in the INIT or INIT ACK chunk, and
-        // subtracting one from it.
-        self.peer_last_tsn = if i.initial_tsn == 0 {
-            u32::MAX
-        } else {
-            i.initial_tsn - 1
-        };
-        self.peer_last_rsn = i.initial_tsn.wrapping_sub(1);
-        self.peer_supports_reconfig = false;
-
-        // Adopt the peer's advertised receive window and seed ssthresh from it,
-        // mirroring handle_init_ack (and Pion's shared init path). RFC 4960
-        // §7.2.1 (Slow-Start) permits initialising ssthresh to the advertised
-        // receiver window; without this the answerer keeps ssthresh at its
-        // initial 0, so cwnd never starts below it, slow-start never runs, and
-        // cwnd only grows linearly under congestion avoidance (§7.2.2).
-        self.rwnd = i.advertised_receiver_window_credit;
-        debug!("[{}] initial rwnd={}", self.side, self.rwnd);
-        self.ssthresh = self.rwnd;
-
-        for param in &i.params {
-            if let Some(v) = param.as_any().downcast_ref::<ParamSupportedExtensions>() {
-                for t in &v.chunk_types {
-                    if *t == CT_FORWARD_TSN {
-                        debug!("[{}] use ForwardTSN (on init)", self.side);
-                        self.use_forward_tsn = true;
-                    } else if *t == CT_RECONFIG {
-                        self.peer_supports_reconfig = true;
-                    }
-                }
+        if state == AssociationState::CookieEchoed {
+            // RFC 9260 section 5.2.1: answer with the parameters of the original INIT, and change
+            // nothing. A new peer's parameters are taken only when its COOKIE ECHO returns the
+            // cookie (section 5.2.4): the INIT itself proves nothing.
+            if i.initiate_tag != self.peer_verification_tag
+                && self
+                    .pending_init
+                    .as_ref()
+                    .is_none_or(|pending| pending.initiate_tag != i.initiate_tag)
+            {
+                self.pending_init = Some(i.clone());
             }
-        }
-        if !self.use_forward_tsn {
-            warn!("[{}] not using ForwardTSN (on init)", self.side);
+        } else {
+            self.set_peer_init(i);
+            self.source_port = p.common_header.destination_port;
+            self.destination_port = p.common_header.source_port;
         }
 
         let mut outbound = Packet {
@@ -1225,15 +1267,6 @@ impl Association {
             return Ok(vec![]);
         }
 
-        self.limit_streams(i);
-        self.peer_verification_tag = i.initiate_tag;
-        self.peer_last_tsn = if i.initial_tsn == 0 {
-            u32::MAX
-        } else {
-            i.initial_tsn - 1
-        };
-        self.peer_last_rsn = i.initial_tsn.wrapping_sub(1);
-        self.peer_supports_reconfig = false;
         if self.source_port != p.common_header.destination_port
             || self.destination_port != p.common_header.source_port
         {
@@ -1241,14 +1274,8 @@ impl Association {
             return Ok(vec![]);
         }
 
-        self.rwnd = i.advertised_receiver_window_credit;
-        debug!("[{}] initial rwnd={}", self.side, self.rwnd);
-
-        // RFC 4690 Sec 7.2.1
-        //  o  The initial value of ssthresh MAY be arbitrarily high (for
-        //     example, implementations MAY use the size of the receiver
-        //     advertised window).
-        self.ssthresh = self.rwnd;
+        // After the port check, so that an INIT ACK this association ignores changes nothing.
+        self.set_peer_init(i);
         trace!(
             "[{}] updated cwnd={} ssthresh={} inflight={} (INI)",
             self.side,
@@ -1260,30 +1287,11 @@ impl Association {
         self.timers.stop(Timer::T1Init);
         self.stored_init = None;
 
-        let mut cookie_param = None;
-        for param in &i.params {
-            if let Some(v) = param.as_any().downcast_ref::<ParamStateCookie>() {
-                cookie_param = Some(v);
-            } else if let Some(v) = param.as_any().downcast_ref::<ParamSupportedExtensions>() {
-                for t in &v.chunk_types {
-                    if *t == CT_FORWARD_TSN {
-                        debug!("[{}] use ForwardTSN (on initAck)", self.side);
-                        self.use_forward_tsn = true;
-                    } else if *t == CT_RECONFIG {
-                        self.peer_supports_reconfig = true;
-                    }
-                }
-            } else if param
-                .as_any()
-                .downcast_ref::<ParamForwardTsnSupported>()
-                .is_some()
-            {
-                self.use_forward_tsn = true;
-            }
-        }
-        if !self.use_forward_tsn {
-            warn!("[{}] not using ForwardTSN (on initAck)", self.side);
-        }
+        let cookie_param = i
+            .params
+            .iter()
+            .filter_map(|param| param.as_any().downcast_ref::<ParamStateCookie>())
+            .next_back();
 
         if let Some(v) = cookie_param {
             self.stored_cookie_echo = Some(ChunkCookieEcho {
@@ -1353,6 +1361,11 @@ impl Association {
 
                     self.timers.stop(Timer::T1Cookie);
                     self.stored_cookie_echo = None;
+
+                    // The peer that sent a new INIT in COOKIE-ECHOED completes with it.
+                    if let Some(init) = self.pending_init.take() {
+                        self.set_peer_init(&init);
+                    }
 
                     self.events.push_back(Event::Connected);
                     self.set_state(AssociationState::Established);
@@ -1552,7 +1565,16 @@ impl Association {
 
         if stream_handle_data && let Some(s) = self.streams.get_mut(&d.stream_identifier) {
             self.events.push_back(Event::DatagramReceived);
-            if s.handle_data(d) && s.reassembly_queue.is_readable() {
+            let before = s.reassembly_queue.get_charge();
+            let complete = s.handle_data(d);
+            self.reassembly_charge = self
+                .reassembly_charge
+                .saturating_sub(before)
+                .saturating_add(s.reassembly_queue.get_charge());
+            if d.unordered && !s.reassembly_queue.unordered_chunks.is_empty() {
+                self.unordered_fragment_streams.insert(s.stream_identifier);
+            }
+            if complete && s.reassembly_queue.is_readable() {
                 self.events.push_back(Event::Stream(StreamEvent::Readable {
                     id: s.stream_identifier,
                 }));
@@ -1770,6 +1792,7 @@ impl Association {
         //   its cumulative TSN point to the value carried in the FORWARD TSN
         //   chunk,
 
+        let before = self.peer_last_tsn;
         // Advance peer_last_tsn at once. The peer says how far, so counting up to it could take
         // 2^31 steps.
         self.payload_queue.pop_up_to(c.new_cumulative_tsn);
@@ -1794,7 +1817,12 @@ impl Association {
         // from the reassemblyQueue.
         for (identifier, sequence) in largest_sequences {
             if let Some(s) = self.streams.get_mut(&identifier) {
+                let before = s.reassembly_queue.get_charge();
                 s.handle_forward_tsn_for_ordered(sequence);
+                self.reassembly_charge = self
+                    .reassembly_charge
+                    .saturating_sub(before)
+                    .saturating_add(s.reassembly_queue.get_charge());
                 if s.reassembly_queue.is_readable() {
                     self.events.push_back(Event::Stream(StreamEvent::Readable {
                         id: s.stream_identifier,
@@ -1804,11 +1832,24 @@ impl Association {
         }
 
         // TSN may be forwarded for unordered chunks. ForwardTSN chunk does not
-        // report which stream identifier it skipped for unordered chunks.
-        // Therefore, we need to broadcast this event to all existing streams for
-        // unordered chunks.
-        for s in self.streams.values_mut() {
+        // report which stream identifier it skipped for unordered chunks, so every
+        // stream that may hold unordered fragments is visited.
+        let mut visited: Vec<StreamId> = self.unordered_fragment_streams.iter().copied().collect();
+        visited.sort_unstable();
+        for identifier in visited {
+            let Some(s) = self.streams.get_mut(&identifier) else {
+                self.unordered_fragment_streams.remove(&identifier);
+                continue;
+            };
+            let before = s.reassembly_queue.get_charge();
             s.handle_forward_tsn_for_unordered(c.new_cumulative_tsn);
+            self.reassembly_charge = self
+                .reassembly_charge
+                .saturating_sub(before)
+                .saturating_add(s.reassembly_queue.get_charge());
+            if s.reassembly_queue.unordered_chunks.is_empty() {
+                self.unordered_fragment_streams.remove(&identifier);
+            }
             if s.reassembly_queue.is_readable() {
                 self.events.push_back(Event::Stream(StreamEvent::Readable {
                     id: s.stream_identifier,
@@ -1816,7 +1857,11 @@ impl Association {
             }
         }
 
-        self.handle_peer_last_tsn_and_acknowledgement(false)
+        // A reset waiting for the cumulative TSN may be reached by its being forwarded.
+        let mut reply = vec![];
+        self.reset_streams_reached(before, &mut reply)?;
+        reply.extend(self.handle_peer_last_tsn_and_acknowledgement(false)?);
+        Ok(reply)
     }
 
     fn handle_shutdown(&mut self, _: &ChunkShutdown) -> Result<Vec<Packet>> {
@@ -1881,6 +1926,7 @@ impl Association {
         // Meaning, if peer_last_tsn+1 points to a chunk that is received,
         // advance peer_last_tsn until peer_last_tsn+1 points to unreceived chunk.
         //debug!("[{}] peer_last_tsn = {}", self.side, self.peer_last_tsn);
+        let before = self.peer_last_tsn;
         while self
             .payload_queue
             .pop(self.peer_last_tsn.wrapping_add(1))
@@ -1888,12 +1934,8 @@ impl Association {
         {
             self.peer_last_tsn = self.peer_last_tsn.wrapping_add(1);
             //debug!("[{}] peer_last_tsn = {}", self.side, self.peer_last_tsn);
-
-            let sequences: Vec<u32> = self.reconfig_requests.keys().copied().collect();
-            for sequence in sequences {
-                self.reset_streams_if_any(sequence, false, &mut reply)?;
-            }
         }
+        self.reset_streams_reached(before, &mut reply)?;
 
         let has_packet_loss = !self.payload_queue.is_empty();
         if has_packet_loss {
@@ -1944,8 +1986,10 @@ impl Association {
                 reset::ReceiveResetAction::Reply(result) => {
                     reply.push(self.reconfig_response_packet(sequence, result));
                 }
+                reset::ReceiveResetAction::Hold => {}
                 reset::ReceiveResetAction::Apply => {
                     self.reset_streams_if_any(sequence, true, reply)?;
+                        // One not taken because too many wait is retransmitted by the peer.
                 }
             }
             self.immediate_ack_triggered = true;
@@ -2332,6 +2376,31 @@ impl Association {
             && !self.pending_queue.is_resetting(id)
     }
 
+    /// Performs the incoming reset requests whose Sender's Last Assigned TSN the cumulative TSN
+    /// reached since it was `before` (RFC 6525 section 5.2.2, E2), in sequence order. Only these:
+    /// one waiting for its streams to drain is retried when they do.
+    fn reset_streams_reached(&mut self, before: u32, reply: &mut Vec<Packet>) -> Result<()> {
+        if before == self.peer_last_tsn || self.reconfig_requests.is_empty() {
+            return Ok(());
+        }
+        let mut reached: Vec<u32> = self
+            .reconfig_requests
+            .iter()
+            .filter(|(_, reset)| {
+                let last = reset.original.sender_last_tsn;
+                sna32gt(last, before) && sna32lte(last, self.peer_last_tsn)
+            })
+            .map(|(&sequence, _)| sequence)
+            .collect();
+        // Oldest first: the newest is `peer_last_rsn`.
+        let newest = self.peer_last_rsn;
+        reached.sort_by_key(|sequence| std::cmp::Reverse(newest.wrapping_sub(*sequence)));
+        for sequence in reached {
+            self.reset_streams_if_any(sequence, false, reply)?;
+        }
+        Ok(())
+    }
+
     /// `answer` is set when replying to a received request. Re-evaluation after
     /// DATA or an application read reports only completion (RFC 6525 E2, E5).
     fn reset_streams_if_any(
@@ -2499,10 +2568,15 @@ impl Association {
     /// The receive buffer in use: every stream's held chunks, by
     /// [`chunk_charge`](crate::queue::reassembly_queue::chunk_charge).
     fn bytes_in_reassembly_queues(&self) -> usize {
-        self.streams
-            .values()
-            .map(|s| s.get_num_bytes_in_reassembly_queue())
-            .sum()
+        debug_assert_eq!(
+            self.reassembly_charge,
+            self.streams
+                .values()
+                .map(|s| s.get_num_bytes_in_reassembly_queue())
+                .sum::<usize>(),
+            "reassembly charge out of step"
+        );
+        self.reassembly_charge
     }
 
     pub(crate) fn get_my_receiver_window_credit(&self) -> u32 {
