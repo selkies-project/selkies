@@ -869,9 +869,15 @@ impl Connection {
                 };
                 self.client.note_stamp(sent_ms, said) * 1000.0
             });
+            let earlier =
+                stamp.is_some_and(|(_, received)| self.client.names_an_earlier_frame(received));
             let land = {
                 let mut state = link.lock();
-                state.note_ack_held_back(frame_id, held_ms, back_ms, now());
+                if earlier {
+                    state.note_earlier_ack(frame_id);
+                } else {
+                    state.note_ack_held_back(frame_id, held_ms, back_ms, now());
+                }
                 state.sounding.land_due
             };
             if land {

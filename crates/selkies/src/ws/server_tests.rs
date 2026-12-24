@@ -409,6 +409,41 @@ async fn a_page_that_answers_pings_replaces_the_openings_round_trip() {
     assert!(client.opening_rtt_ms().is_some());
 }
 
+/// An encoder that restarts numbers its frames from the start again, and the page's acks of the
+/// frames before it are still on their way: none of them answers the new frame of its id.
+#[tokio::test]
+async fn an_ack_from_before_a_restart_is_no_round_trip_of_the_new_frames() {
+    let rig = Rig::new();
+    let mut owner = rig.written("a").await;
+    let capture = rig.primary_capture();
+    capture.deliver(1, 1, true);
+    settle().await;
+    let counted = |page: &RigPage| page.binaries().iter().map(Bytes::len).sum::<usize>();
+    let before = counted(&owner);
+    let viewer = rig.viewer().await;
+    settle().await;
+    rig.service
+        .reset_frame_ids_and_notify(PRIMARY_DISPLAY)
+        .await;
+    assert!(
+        viewer.client().names_an_earlier_frame(0),
+        "a viewer may own the display by its next ack"
+    );
+    capture.deliver(1, 1, true);
+    settle().await;
+    let link = rig.service.link(PRIMARY_DISPLAY).unwrap();
+    owner
+        .say(&format!("CLIENT_FRAME_ACK 1 0 1763700000123.4 {before}"))
+        .await;
+    assert_eq!(link.lock().rtt_floor_ms, None, "the frame 1 before");
+    let after = counted(&owner);
+    assert!(after > before, "the new frame 1 went out");
+    owner
+        .say(&format!("CLIENT_FRAME_ACK 1 0 1763700000173.4 {after}"))
+        .await;
+    assert!(link.lock().rtt_floor_ms.is_some(), "the new frame 1");
+}
+
 #[tokio::test]
 async fn still_updates_reach_the_pages_that_lay_them_over_their_video_ahead_of_their_frame() {
     use pixelflux::sink::StillUpdate;

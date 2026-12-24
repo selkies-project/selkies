@@ -350,6 +350,13 @@ impl DisplayLink {
         self.note_ack_held_back(frame_id, held_ms, 0.0, now)
     }
 
+    /// Fold in an ack of a frame of an earlier numbering: the client is alive, and no send
+    /// is answered.
+    pub fn note_earlier_ack(&mut self, frame_id: u16) {
+        self.acknowledged_frame_id = i64::from(frame_id);
+        self.unacked_since = None;
+    }
+
     /// `note_ack` for an ack its way back held `back_ms` past the least it took, by the
     /// page's own stamps (`ws::flight`): an upload filling its uplink. That comes off the
     /// round trip as the page's own hold does: it is none of the stream's queue, which is
