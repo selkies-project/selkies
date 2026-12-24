@@ -702,8 +702,8 @@ unsafe fn restore_mask_alpha(
 }
 
 /// Read a color cursor bitmap's bits straight, for cursors `DrawIconEx` renders nothing
-/// for (hardware cursors on indirect displays): the bitmap's own premultiplied BGRA words,
-/// the shape voxl's Windows cursor thread sends.
+/// for (hardware cursors on indirect displays): the bitmap's own BGRA words, whose colors are
+/// not multiplied by their alpha.
 ///
 /// # Safety
 ///
@@ -746,10 +746,17 @@ unsafe fn color_bitmap_pixels(bitmap: HBITMAP, width: u32, height: u32) -> Optio
     }
 }
 
+/// One ARGB pixel with its colors multiplied by its alpha.
+fn premultiplied(pixel: u32) -> u32 {
+    let [alpha, colors @ ..] = pixel.to_be_bytes();
+    let [red, green, blue] = colors.map(|c| ((u32::from(c) * u32::from(alpha) + 127) / 255) as u8);
+    u32::from_be_bytes([alpha, red, green, blue])
+}
+
 /// Rasterize one borrowed cursor handle into premultiplied ARGB pixels.
 ///
 /// `DrawIconEx` handles the current cursor's color, its alpha channel where one exists, and its
-/// animated first frame. The monochrome mask supplies alpha only for legacy cursors where the
+/// animated first frame. What it blends onto the empty bitmap is premultiplied as it lands. The monochrome mask supplies alpha only for legacy cursors where the
 /// renderer produced none. A transparent result is an error rather than an invisible cursor.
 ///
 /// # Safety
@@ -838,18 +845,12 @@ unsafe fn render_cursor(cursor: HCURSOR) -> Result<XCursorImage, String> {
             && direct.iter().any(|pixel| pixel >> 24 != 0)
         {
             pixels = direct;
+            for pixel in &mut pixels {
+                *pixel = premultiplied(*pixel);
+            }
         }
         if pixels.iter().all(|pixel| pixel >> 24 == 0) {
             return Err("DrawIconEx returned no visible cursor pixels".into());
-        }
-        for pixel in &mut pixels {
-            let alpha = *pixel >> 24;
-            if alpha > 0 && alpha < 255 {
-                let blue = (*pixel & 0xff) * alpha + 127;
-                let green = ((*pixel >> 8) & 0xff) * alpha + 127;
-                let red = ((*pixel >> 16) & 0xff) * alpha + 127;
-                *pixel = (alpha << 24) | ((red / 255) << 16) | ((green / 255) << 8) | (blue / 255);
-            }
         }
         Ok(XCursorImage {
             width,
@@ -1208,6 +1209,51 @@ mod tests {
         assert_eq!(image.pixels.len(), (image.width * image.height) as usize);
         assert!(image.pixels.iter().any(|pixel| pixel >> 24 == 255));
         assert!(image.pixels.iter().any(|pixel| pixel >> 24 < 255));
+    }
+
+    #[test]
+    fn a_soft_edge_is_multiplied_by_its_alpha_once() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, DestroyIcon};
+        assert_eq!(premultiplied(0x80ff_4000), 0x8080_2000);
+        const SIDE: i32 = 32;
+        // SAFETY: the bitmaps and the icon are made, used, and destroyed here; the section's
+        // pixels are SIDE by SIDE words.
+        let image = unsafe {
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: SIDE,
+                    biHeight: -SIDE,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let color = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("a color bitmap");
+            std::slice::from_raw_parts_mut(bits.cast::<u32>(), (SIDE * SIDE) as usize)
+                .fill(0x80ff_0000);
+            let mask = CreateBitmap(SIDE, SIDE, 1, 1, None);
+            let icon = CreateIconIndirect(&ICONINFO {
+                fIcon: false.into(),
+                hbmColor: color,
+                hbmMask: mask,
+                ..Default::default()
+            })
+            .expect("a cursor");
+            let image = render_cursor(HCURSOR(icon.0));
+            let _ = DestroyIcon(icon);
+            let _ = DeleteObject(color.into());
+            let _ = DeleteObject(mask.into());
+            image
+        }
+        .expect("a rasterized cursor");
+        let [alpha, red, green, blue] = image.pixels[0].to_be_bytes();
+        assert!((0x7e..=0x82).contains(&alpha), "alpha {alpha:#x}");
+        assert!((0x7e..=0x82).contains(&red), "red {red:#x}");
+        assert_eq!((green, blue), (0, 0));
     }
 
     #[test]
