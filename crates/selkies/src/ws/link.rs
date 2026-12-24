@@ -1431,7 +1431,7 @@ impl DisplayLink {
             .as_mut()
             .filter(|_| pad.streaming && !settled)
         {
-            let (run, widened) = self.link_trains.tick(
+            let (run, read) = self.link_trains.tick(
                 steer,
                 TrainTick {
                     target_kbps: rate,
@@ -1449,7 +1449,7 @@ impl DisplayLink {
                 self.link_trains.run = run;
                 train = run.map(|run| run.bytes);
             }
-            if widened {
+            if read.is_some() {
                 self.link_probe
                     .get_or_insert_with(PathProbe::default)
                     .carried(now);

@@ -1519,8 +1519,8 @@ impl WebRtcService {
     /// The padding a display's `PathProbe` asks for after a tick that set `target` under `ceiling`
     /// (kbps), the stream itself having sent `content_bps` over a queue of `queue_s`; none while
     /// its steer holds the padding back (`probe_held`). With it, the run of trains that
-    /// asks a path it does not pad whether it widened (`ws::trains`), and whether the steer took
-    /// the last one's word that it did.
+    /// asks a path it does not pad whether it widened (`ws::trains`), and whether the last one read
+    /// soundly that it did.
     fn probe_rate(
         &self,
         display: &str,
@@ -1548,7 +1548,7 @@ impl WebRtcService {
         let pad = probe.rate_bps(target, ceiling, content_bps, Some(queue_s), held, now);
         let asked = st.congestion.get_mut(display).map(|steer| {
             let trains = st.path_trains.entry(display.to_string()).or_default();
-            let (run, free) = trains.tick(
+            let (run, read) = trains.tick(
                 steer,
                 TrainTick {
                     target_kbps: target,
@@ -1562,7 +1562,7 @@ impl WebRtcService {
                     now,
                 },
             );
-            (run, free && steer.widened())
+            (run, read == Some(true))
         });
         let (train, widened) = asked.unwrap_or_default();
         (pad, train, widened)
