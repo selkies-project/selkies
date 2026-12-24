@@ -431,6 +431,7 @@ pub static SUITES: &[Suite] = &[
             "owner shown in the gap",
             "wake lock",
             "muted",
+            "contexts let go",
         ],
         name: None,
     },

@@ -6003,6 +6003,27 @@ function releaseOutputRoute(): void {
   outputRoute = null;
 }
 
+/** How long a worklet's processor gets to hear that it ends, in ms: some render quanta of a running context. */
+const WORKLET_END_MS = 50;
+
+/**
+ * Closes an AudioContext its worklet node goes with. Closing alone does not
+ * end the node's processor, and an engine keeps a node whose processor may
+ * still run, its context with it, for the life of the page; so the processor
+ * is told to end first and is given the time to do so, a second in a hidden
+ * tab, whose timers wait that long. It plays nothing from then on, so the
+ * context that takes its place is built meanwhile.
+ * @param context
+ * @param node The context's worklet node, where it got one.
+ */
+async function closeWorkletContext(context: AudioContext, node: AudioWorkletNode | null): Promise<void> {
+  if (node && context.state === 'running') {
+    node.port.postMessage({ type: 'end' });
+    await new Promise((resolve: (value: unknown) => void): number => setTimeout(resolve, WORKLET_END_MS));
+  }
+  if (context.state !== 'closed') await context.close();
+}
+
 /**
  * Routes playback to the preferred output device. Audio plays out of the
  * AudioContext, so this takes `AudioContext.setSinkId` where the engine has
@@ -8342,7 +8363,8 @@ class WorkerWebSocket {
     }
     if (audioContext) {
       console.warn("Closing existing AudioContext during init.");
-      try { await audioContext.close(); } catch (e) { console.error(e); }
+      // Not waited for: what the stream plays until the next context stands is lost.
+      closeWorkletContext(audioContext, audioWorkletNode).catch((e: unknown): void => console.error('Error closing the last playback AudioContext:', e));
       audioContext = null;
       releaseOutputRoute();
       audioWorkletNode = null;
@@ -8476,7 +8498,9 @@ class WorkerWebSocket {
                     }
                 };
                 this.port.onmessage = (event) => {
-                    if (event.data.audioData || event.data.quiet || event.data.path !== undefined) {
+                    if (event.data.type === 'end') {
+                        this.ended = true;
+                    } else if (event.data.audioData || event.data.quiet || event.data.path !== undefined) {
                         receive(event.data);
                     } else if (event.data.type === 'pcmPort' && event.data.port) {
                         // The decoder worker's own line in: decoded packets then
@@ -8503,6 +8527,7 @@ class WorkerWebSocket {
             }
 
             process(inputs, outputs, parameters) {
+                if (this.ended) return false;
                 const output = outputs[0];
                 if (!output || !output[0]) {
                     return true;
@@ -8818,9 +8843,7 @@ class WorkerWebSocket {
       }
     } catch (error) {
       console.error('Error initializing Playback AudioWorklet:', error);
-      if (audioContext && audioContext.state !== 'closed') {
-        void audioContext.close();
-      }
+      if (audioContext) void closeWorkletContext(audioContext, audioWorkletNode);
       audioContext = null;
       releaseOutputRoute();
       audioWorkletNode = null;
@@ -10467,7 +10490,7 @@ class WorkerWebSocket {
             }, 50);
           }
           if (audioContext) {
-            audioContext.close().catch((e: unknown): void => { console.error("Error closing AudioContext on AUDIO_DISABLED:", e); });
+            closeWorkletContext(audioContext, audioWorkletNode).catch((e: unknown): void => { console.error("Error closing AudioContext on AUDIO_DISABLED:", e); });
             audioContext = null;
             releaseOutputRoute();
             audioWorkletNode = null;
@@ -11433,7 +11456,8 @@ class MicWorkletProcessor extends AudioWorkletProcessor {
     // page's thread is doing. Until it is handed over, the page relays.
     this.out = this.port;
     this.port.onmessage = (e) => {
-      if (e.data && e.data.port) this.out = e.data.port;
+      if (e.data && e.data.type === 'end') this.ended = true;
+      else if (e.data && e.data.port) this.out = e.data.port;
     };
   }
   resample(input) {
@@ -11451,6 +11475,7 @@ class MicWorkletProcessor extends AudioWorkletProcessor {
     return out;
   }
   process(inputs, outputs, parameters) {
+    if (this.ended) return false;
     const input = inputs[0];
     if (input && input[0]) {
       const inputChannelData = this.step === 1 ? input[0] : this.resample(input[0]);
@@ -11728,6 +11753,10 @@ function stopMicrophoneCapture(): void {
     micStream.getTracks().forEach((track: MediaStreamTrack): void => track.stop());
     micStream = null;
   }
+  if (micAudioContext) {
+    closeWorkletContext(micAudioContext, micWorkletNode).catch((e: unknown): void => console.error('Error closing mic AudioContext:', e));
+    micAudioContext = null;
+  }
   if (micWorkletNode) {
     micWorkletNode.port.onmessage = null;
     micWorkletNode.port.onmessageerror = null;
@@ -11746,13 +11775,6 @@ function stopMicrophoneCapture(): void {
       micSourceNode.disconnect();
     } catch (e) {}
     micSourceNode = null;
-  }
-  if (micAudioContext) {
-    if (micAudioContext.state !== 'closed') {
-      micAudioContext.close().catch((e: unknown): void => console.error('Error closing mic AudioContext:', e)).finally((): null => micAudioContext = null);
-    } else {
-      micAudioContext = null;
-    }
   }
   setAudioSessionType('playback');
   if (isMicrophoneActive) {
@@ -11891,7 +11913,7 @@ function cleanup(): void {
   }
   mediaPlayer.disconnected();
   if (audioContext) {
-    if (audioContext.state !== 'closed') audioContext.close().catch((e: unknown): void => console.error('Cleanup error:', e));
+    closeWorkletContext(audioContext, audioWorkletNode).catch((e: unknown): void => console.error('Cleanup error:', e));
     audioContext = null;
     releaseOutputRoute();
     audioWorkletNode = null;

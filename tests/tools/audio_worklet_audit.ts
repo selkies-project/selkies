@@ -24,7 +24,8 @@
  * the path is wide again the target is back where it stood before it narrowed,
  * and what is queued over it goes at once. A path only narrowed deepens no
  * further than a wide one. What it reports to the page names the highest sample
- * any channel put out since the last report.
+ * any channel put out since the last report. A processor told
+ * that it ends finishes.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -302,6 +303,15 @@ let seamStats: string;
   for (let i = 0; i < 20; i++) step();
   out.seamsStepSmall = maxStep < 0.08;
   seamStats = `dropped=${q.droppedOldest - droppedBefore} maxStep=${maxStep.toFixed(4)}`;
+}
+
+// A processor told to end finishes, so that the engine lets go of its node and context.
+{
+  const q = new Cls({ processorOptions: { channels: 2 } });
+  const outputs = [[new Float32Array(128), new Float32Array(128)]];
+  out.runsUntilToldToEnd = q.process([], outputs, {});
+  q.port.onmessage?.({ data: { type: 'end' } });
+  out.endsWhenTold = !q.process([], outputs, {});
 }
 
 for (const [name, ok] of Object.entries(out)) {

@@ -27,7 +27,8 @@
 // did not start: that attempt ends in time and the next one lands. A tab shown
 // while no socket is open gets its picture on the next one, a viewer's as a
 // session owner's. A reconnect that takes long gives the screen's wake lock back
-// and takes it again, and sound an embedder muted stays muted through it.
+// and takes it again, and sound an embedder muted stays muted through it. The AudioContexts of the
+// sessions and the microphone captures before are let go of.
 //
 // firefox runs the typing cut and the paused, hidden and late ones alone:
 // Gecko routes the worker socket through the page's thread.
@@ -480,6 +481,40 @@ test('muted', () => relayed('muted', '', GAIN_JS, async (res, page, relay) => {
     res.check('muted still', (await gain()).value === 0, await gain());
     await post(page, "{type: 'setMute', value: false}");
     res.check('until it is unmuted', await until(async () => (await gain()).value === 1, 3), await gain());
+}));
+
+/** Holds every AudioContext the page makes weakly, so the ones still alive can be counted. */
+const CONTEXTS_JS = `(() => {
+  const made = [];
+  window.AudioContext = new Proxy(window.AudioContext, { construct(target, args) {
+    const context = new target(...args);
+    made.push(new WeakRef(context));
+    return context;
+  } });
+  window.__contexts = () => ({ made: made.length, alive: made.filter((ref) => ref.deref()).length });
+})();`;
+
+test('contexts let go', () => relayed('contexts', '', CONTEXTS_JS, async (res, page, relay) => {
+    const cdp = await page.context().newCDPSession(page);
+    const contexts = async (): Promise<{ made: number; alive: number }> => {
+        await cdp.send('HeapProfiler.collectGarbage');
+        return within(page.evaluate<{ made: number; alive: number }>('window.__contexts()'));
+    };
+    await page.mouse.click(WIDTH / 2, HEIGHT / 2);
+    res.check('playback has its context', await until(async () => (await contexts()).made === 1, 10), await contexts());
+    for (let i = 0; i < 2; i++) {
+        const { made } = await contexts();
+        relay.cut({ refuseS: 4 });
+        res.check('a long cut builds playback anew', await until(async () => (await contexts()).made > made, 20), await contexts());
+        await sleep(1500);
+    }
+    for (const enabled of [true, false, true, false]) {
+        await post(page, `{type: 'pipelineControl', pipeline: 'microphone', enabled: ${enabled}}`);
+        await sleep(1500);
+    }
+    const after = await contexts();
+    res.check('the microphone made contexts of its own', after.made >= 5, after);
+    res.check("playback's context alone is left", await until(async () => (await contexts()).alive === 1, 5), await contexts());
 }));
 
 for (const engine of ['chromium', 'firefox'] as const) {
