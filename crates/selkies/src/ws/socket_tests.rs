@@ -15,12 +15,15 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::ws::testkit::*;
 
 async fn serve(rig: &Rig) -> std::net::SocketAddr {
+    serve_on(rig, TcpListener::bind("127.0.0.1:0").await.unwrap())
+}
+
+fn serve_on(rig: &Rig, listener: TcpListener) -> std::net::SocketAddr {
     let controller = crate::http::auth::principal_for_tests(crate::core::Role::Controller);
     let router = crate::ws::routes()
         .with_state(rig.service.clone())
         .into_router()
         .layer(axum::Extension(controller));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(
@@ -328,4 +331,47 @@ async fn a_page_that_stops_reading_still_has_its_input_read() {
         }
     }
     assert!(dropped, "the socket that takes nothing leaves the registry");
+}
+
+/// The answers to a page's pings wait in the socket's own queue, which no send is watched for.
+#[tokio::test]
+async fn a_page_that_pings_and_reads_nothing_is_dropped() {
+    let rig = Rig::with_timings(crate::ws::Timings {
+        reconnect_grace_s: 60.0,
+        backpressure_check_s: 3600.0,
+        liveness: crate::ws::client::Liveness {
+            stall_s: 1.0,
+            probe_s: 0.1,
+        },
+        ..Default::default()
+    });
+    // The kernel holds little of what is not read, whatever this host allows a socket.
+    let listener = tokio::net::TcpSocket::new_v4().unwrap();
+    listener.set_send_buffer_size(4096).unwrap();
+    listener.set_recv_buffer_size(65536).unwrap();
+    listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = serve_on(&rig, listener.listen(8).unwrap());
+    let narrow = tokio::net::TcpSocket::new_v4().unwrap();
+    narrow.set_recv_buffer_size(4096).unwrap();
+    narrow.set_send_buffer_size(65536).unwrap();
+    let (head, stream, rest) = request_on(narrow.connect(addr).await.unwrap(), UPGRADE).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    let mut socket = Socket {
+        stream,
+        buffer: rest,
+    };
+    while !socket.text().await.unwrap().contains("server_settings") {}
+    let mut stream = socket.stream;
+    let pings = masked(9, &[0; 125]).repeat(500);
+    let flood = tokio::spawn(async move { while stream.write_all(&pings).await.is_ok() {} });
+    let mut left = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        left = rig.service.reg.lock().clients.is_empty();
+        if left {
+            break;
+        }
+    }
+    flood.abort();
+    assert!(left, "its pings are still taken and answered");
 }

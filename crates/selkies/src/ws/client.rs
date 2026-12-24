@@ -160,7 +160,12 @@ pub enum Frame {
     Text(Utf8Bytes),
     Binary(Bytes),
     Ping(Bytes),
-    Close { code: u16, reason: String },
+    /// Nothing of its own: what the socket has queued, the answers to the page's pings, goes out.
+    Flush,
+    Close {
+        code: u16,
+        reason: String,
+    },
 }
 
 impl Frame {
@@ -174,6 +179,7 @@ impl Frame {
         match self {
             Frame::Text(t) => t.len(),
             Frame::Binary(b) | Frame::Ping(b) => b.len(),
+            Frame::Flush => 0,
             Frame::Close { reason, .. } => reason.len() + 2,
         }
     }
@@ -182,14 +188,16 @@ impl Frame {
         self.len() == 0
     }
 
-    /// The WebSocket message this frame is; a payload goes out as the `Bytes` it is.
-    pub fn into_message(self) -> Message {
-        match self {
+    /// The WebSocket message this frame is, none for a flush; a payload goes out as the `Bytes`
+    /// it is.
+    pub fn into_message(self) -> Option<Message> {
+        Some(match self {
             Frame::Text(t) => Message::text(t.0),
             Frame::Binary(b) => Message::binary(b),
             Frame::Ping(b) => Message::ping(b),
+            Frame::Flush => return None,
             Frame::Close { code, reason } => close_message(code, &reason),
-        }
+        })
     }
 }
 
@@ -964,6 +972,12 @@ impl Client {
         }
     }
 
+    /// Count the answer to a ping of the page's, which the socket queues by itself, as a reply:
+    /// a peer that pings and reads none of the answers would grow that queue without end.
+    pub fn answered_ping(&self) {
+        self.reply(Frame::Flush);
+    }
+
     /// Send one frame, waiting unbounded for the socket to take it.
     pub async fn send(&self, frame: Frame) -> Result<(), SendError> {
         let (done_tx, done_rx) = oneshot::channel();
@@ -1307,19 +1321,26 @@ impl Pieces {
     }
 }
 
-/// Write one message, or fail with the socket's end or the abort.
+/// Write one message, or without one what the socket has queued, or fail with the socket's end
+/// or the abort.
 async fn write_message<S>(
     sink: &mut S,
     abort: &mut watch::Receiver<bool>,
     client: &Client,
-    message: Message,
+    message: Option<Message>,
 ) -> Result<(), SendError>
 where
     S: Sink<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
+    let write = async {
+        match message {
+            Some(message) => sink.send(message).await,
+            None => sink.flush().await,
+        }
+    };
     tokio::select! {
-        sent = sink.send(message) => sent.map_err(|e| {
+        sent = write => sent.map_err(|e| {
             debug!(target: "ws", "Socket write to {} failed: {e}", client.remote);
             SendError::Closed
         }),
@@ -1388,7 +1409,7 @@ pub async fn run_writer<S>(
                 continue;
             }
             let (message, len, last) = cut.next();
-            if write_message(&mut sink, &mut abort, &client, message)
+            if write_message(&mut sink, &mut abort, &client, Some(message))
                 .await
                 .is_err()
             {
@@ -1708,7 +1729,7 @@ pub(crate) mod testing {
                     let head: Vec<u8> = match &out.frame {
                         Frame::Text(t) => t.as_bytes().iter().take(4).copied().collect(),
                         Frame::Binary(b) | Frame::Ping(b) => b.iter().take(4).copied().collect(),
-                        Frame::Close { .. } => vec![],
+                        Frame::Flush | Frame::Close { .. } => vec![],
                     };
                     task_writes.lock().push((now(), head, len));
                     task_link.pending.fetch_add(len as i64, Ordering::Relaxed);

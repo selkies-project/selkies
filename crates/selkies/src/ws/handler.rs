@@ -285,6 +285,8 @@ async fn run_socket(
             };
             if message.is_pong() {
                 client.note_pong(message.as_payload());
+            } else if message.is_ping() {
+                client.answered_ping();
             } else if let Some((code, _)) = message.as_close() {
                 client.set_closed(Some(code.into()));
                 break;
