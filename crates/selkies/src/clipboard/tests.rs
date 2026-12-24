@@ -322,7 +322,8 @@ struct FakeCompositor {
     app_refused: Mutex<Vec<String>>,
     app_reads: Mutex<Vec<String>>,
     dc_error: Mutex<Option<String>>,
-    /// What `clipboard_session_app` answers; no for None.
+    /// What `clipboard_session_app` answers; no for None. A host whose Mutter session carries the
+    /// clipboard offers no data-control, and serves the app calls all the same.
     session_app: Mutex<Option<Result<bool, String>>>,
     /// What `clipboard_write_app` offered, per call.
     app_writes: Mutex<Vec<(Vec<Entry>, Instant)>>,
@@ -426,6 +427,9 @@ impl CompositorClipboard for FakeCompositor {
     }
 
     fn clipboard_data_control_app(&self, _display: &str) -> Result<bool, String> {
+        if matches!(*self.session_app.lock(), Some(Ok(true))) {
+            return Ok(false);
+        }
         match self.dc_error.lock().clone() {
             Some(e) if e == NO_DC => Ok(false),
             Some(e) => Err(e),
@@ -2490,6 +2494,36 @@ async fn typing_with_nothing_to_restore_leaves_no_cached_text() {
         h.read(false).await,
         None,
         "a fetch after the paste does not read the typed text back"
+    );
+}
+
+/// Mutter's session holds the CLIPBOARD selection alone, and the chord pastes PRIMARY in a VTE
+/// terminal, so typing through that clipboard would paste whatever PRIMARY holds: the route
+/// declines before it writes or presses anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn typing_does_not_paste_through_a_clipboard_that_cannot_hold_primary() {
+    let comp = FakeCompositor::new();
+    *comp.session_app.lock() = Some(Ok(true));
+    comp.with_app(&[("text/plain", b"copied")]);
+    let h = Clipboard::new(
+        controller(),
+        FakeSession::host_wayland(true, "wayland-0"),
+        Some(comp.clone()),
+        policy("true", true),
+    );
+    let keys = FakeKeys::new(&[], None);
+    assert_eq!(
+        h.inject_text_via_clipboard("\u{e9}", &keys).await,
+        Pasted::Failed
+    );
+    assert!(
+        !keys.keys.lock().iter().any(|(k, _)| *k == INSERT),
+        "no chord: {:?}",
+        keys.keys.lock()
+    );
+    assert!(
+        comp.app_writes.lock().is_empty(),
+        "the clipboard is left as it was"
     );
 }
 
