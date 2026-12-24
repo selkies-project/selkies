@@ -7,6 +7,7 @@
 //! What a dmabuf is, beyond the fd number that names it, for the hardware sessions that keep
 //! an import of each recurring capture buffer (NVENC's CUDA registrations, VA-API's surfaces).
 
+#[cfg(target_os = "linux")]
 use super::dmabuf::DmabufDesc;
 
 /// The stable identity of a dmabuf, so a cache keyed by the raw fd number cannot hand back a

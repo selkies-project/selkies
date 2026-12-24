@@ -134,7 +134,7 @@ pub mod pipeline;
 #[cfg(target_os = "linux")]
 pub mod pipewire;
 /// The session's runtime directory, or this user's own where none is set.
-#[cfg(target_os = "linux")]
+#[cfg_attr(windows, path = "windows/runtime_dir.rs")]
 pub mod runtime_dir;
 /// X11/XShm capture loop, stripe dispatch, and per-stripe change detection.
 #[cfg(target_os = "linux")]

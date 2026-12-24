@@ -19,7 +19,7 @@ use super::convert::{DeviceFormat, Normalizer, Orientation, orient_i420};
 use super::decode::{Codec, DecodeError, Decoder, new_decoder, sniff_keyframe};
 use super::ring::{Ring, RingFormat};
 use super::sinks::{Shared, Sinks};
-use super::{convert, decode, ring, v4l2out};
+use super::{convert, decode, ring};
 
 /// Configuration for [`VirtualCamera::start`].
 #[derive(Clone, Debug, PartialEq)]
@@ -310,13 +310,9 @@ pub struct VirtualCamera {
     stats: Arc<Stats>,
 }
 
+/// The clock frames are stamped by (`clock`).
 fn monotonic_ns() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    crate::clock::now_ns() as u64
 }
 
 struct WorkerConfig {
@@ -770,7 +766,6 @@ impl VirtualCamera {
             if let Some(t) = r.thread.take() {
                 let _ = t.join();
             }
-            drop(r.shared);
         }
     }
 
@@ -838,7 +833,7 @@ impl VirtualCamera {
                 height: r.format.height,
                 fps_num: r.format.fps_num,
                 fps_den: r.format.fps_den,
-                pixel_format: v4l2out::fourcc_str(r.format.fourcc),
+                pixel_format: ring::fourcc_str(r.format.fourcc),
                 socket_path: r.shared.socket_path().to_string(),
                 device_path: r
                     .device_path
@@ -935,6 +930,7 @@ mod tests {
 
     /// A frame past what a decoder's C interface takes is refused at the push with a settings
     /// error, which Python raises as ValueError, rather than queued.
+    #[cfg(unix)]
     #[test]
     fn a_frame_past_what_a_decoder_takes_is_refused_at_the_push() {
         let scratch = tempfile::Builder::new()

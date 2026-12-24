@@ -15,20 +15,20 @@
 //! Nothing on the hot path copies more than the encoded bytes into a pooled buffer, and no
 //! worker thread ever calls back into the consumer.
 
-#[cfg(target_os = "linux")]
 mod camera;
 pub mod convert;
 pub mod decode;
 #[cfg(target_os = "linux")]
 pub mod pipewire;
-#[cfg(target_os = "linux")]
 pub mod ring;
 #[cfg(target_os = "linux")]
 pub mod server;
 #[cfg(target_os = "linux")]
 mod sinks;
+#[cfg(not(target_os = "linux"))]
+#[path = "no_sinks.rs"]
+mod sinks;
 #[cfg(target_os = "linux")]
 pub mod v4l2out;
 
-#[cfg(target_os = "linux")]
 pub use camera::{CameraRunning, CameraStats, VirtualCamera, VirtualCameraSettings};
