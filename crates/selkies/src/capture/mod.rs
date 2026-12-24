@@ -101,6 +101,10 @@ impl FrameSink for Fanout {
     }
 }
 
+/// The most tiles queued for one page, in bytes: four of the largest refreshes
+/// (`pixelflux::still`).
+const TILES_MAX: usize = 16 << 20;
+
 /// A page's still tiles waiting for room on its path, which one writer per page takes in turn, so a
 /// frame waits behind one tile at most; both transports' writers share it.
 #[derive(Default)]
@@ -110,11 +114,18 @@ pub struct StillTiles {
 }
 
 impl StillTiles {
-    /// Queue a tile, or, `None`, drop every queued one (a reset made them stale).
+    /// Queue a tile, or, `None`, drop every queued one (a reset made them stale). A page that has
+    /// not taken [`TILES_MAX`] of them is left the video in the place of those that wait.
     pub fn push(&self, tile: Option<Bytes>) {
         let mut queue = self.queue.lock();
         match tile {
-            Some(tile) => queue.push_back(tile),
+            Some(tile) => {
+                let queued: usize = queue.iter().map(Bytes::len).sum();
+                if queued + tile.len() > TILES_MAX {
+                    queue.clear();
+                }
+                queue.push_back(tile);
+            }
             None => queue.clear(),
         }
         drop(queue);
@@ -264,6 +275,20 @@ mod tests {
     use super::*;
     use pixelflux::encoders::Codec;
     use pixelflux::sink::{FrameTiming, Reference};
+
+    /// A page that takes its tiles slower than the screen draws new ones is left the video, not
+    /// queued for without end.
+    #[tokio::test]
+    async fn a_page_far_behind_the_screen_is_queued_a_bounded_amount() {
+        let tiles = StillTiles::default();
+        for n in 0..100 {
+            tiles.push(Some(Bytes::from(vec![n; 1 << 20])));
+            let queued: usize = tiles.queue.lock().iter().map(Bytes::len).sum();
+            assert!(queued <= TILES_MAX, "{queued} bytes after {n}");
+        }
+        assert_eq!(tiles.queue.lock().back().unwrap()[0], 99);
+        assert_eq!(tiles.next(|| true).await.unwrap()[0], 96);
+    }
 
     #[test]
     fn fanout_shares_the_buffer_and_tells_a_lagging_subscriber() {
