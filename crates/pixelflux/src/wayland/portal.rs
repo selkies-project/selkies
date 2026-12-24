@@ -1179,6 +1179,17 @@ impl PortalSession {
     }
 }
 
+/// The keymap text in a memfd for `SetKeymap`.
+pub(crate) fn keymap_memfd(text: &str) -> Result<OwnedFd, String> {
+    crate::wayland::wlclient::memfd_with(text.as_bytes())
+}
+
+/// The options of a `SetKeymap` call.
+fn set_keymap_options(keymap: Option<(&OwnedFd, u32)>) -> Options<'_> {
+    let _ = keymap;
+    Options::new()
+}
+
 impl Drop for PortalSession {
     fn drop(&mut self) {
         if self.armed {
@@ -1302,6 +1313,43 @@ mod tests {
             Err("Mutter lacks org.gnome.Mutter.RemoteDesktop.Session.EnableClipboard".into())
         );
         assert!(lacking(&session("SetKeymap"), MUTTER_CLIPBOARD).is_err());
+    }
+
+    /// Mutter 50.1 crashes on a keymap whose memfd already carries `F_SEAL_SEAL` (mutter#5283),
+    /// so the keymap is sealed against change alone, and holds the text with its NUL.
+    #[test]
+    fn a_keymap_is_sealed_against_change_and_left_open_to_more_seals() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let fd = keymap_memfd("xkb_keymap {};").expect("memfd");
+        let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
+        assert_eq!(
+            seals,
+            libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE
+        );
+        let mut text = String::new();
+        std::fs::File::from(fd)
+            .read_to_string(&mut text)
+            .expect("read back");
+        assert_eq!(text, "xkb_keymap {};\0");
+    }
+
+    /// A keymap is set to start on the layout the user is on, as XKB text, and never locked: a
+    /// lock outlives a Selkies that died and stops the user's own layout switching. A reset
+    /// sends no option at all, which gives the keymap back to Mutter's own policy.
+    #[test]
+    fn set_keymap_starts_on_the_active_layout_and_never_locks() {
+        let fd = keymap_memfd("xkb_keymap {};").expect("memfd");
+        let options = set_keymap_options(Some((&fd, 1)));
+        assert_eq!(options.get("keymap-type"), Some(&Variant::U32(0)));
+        assert_eq!(options.get("xkb-keymap-format"), Some(&Variant::U32(1)));
+        assert_eq!(
+            options.get("xkb-keymap-layout-index"),
+            Some(&Variant::U32(1))
+        );
+        assert_eq!(options.get("lock-keymap"), Some(&Variant::Bool(false)));
+        assert!(matches!(options.get("xkb-keymap"), Some(Variant::Fd(_))));
+        assert!(set_keymap_options(None).is_empty());
     }
 
     /// Mutter numbers its cursor modes where the portal sets bits, so each bit maps to its value.
