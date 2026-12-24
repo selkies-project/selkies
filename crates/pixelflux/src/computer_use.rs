@@ -11,7 +11,7 @@
 //! [`action`] runs one request body (screenshots, mouse/keyboard injection, scrolling, cursor
 //! position queries) against a [`CuBackend`], resolved per call: the Wayland compositor owned by
 //! this process when one is registered, otherwise the X server named by `DISPLAY` (XTEST
-//! injection on a private connection, no active capture required). [`record_start`],
+//! injection on a private connection, no active capture required), and on Windows the desktop. [`record_start`],
 //! [`record_stop`], and [`record_status`] drive the built-in MP4 recorder; a recording the
 //! caller names is a file name inside `PIXELFLUX_RECORD_DIR`, the directory the operator gives
 //! callers, and nowhere else.
@@ -24,7 +24,8 @@
 #[cfg(all(target_os = "linux", feature = "computer-use-server"))]
 pub mod server;
 /// The desktop the actions reach, and what a keysym is named there.
-#[path = "computer_use/linux.rs"]
+#[cfg_attr(target_os = "linux", path = "computer_use/linux.rs")]
+#[cfg_attr(windows, path = "windows/computer_use.rs")]
 mod system;
 
 pub use system::*;
@@ -1353,7 +1354,9 @@ mod record_path_tests {
     fn a_named_recording_stays_in_the_operators_directory() {
         assert_eq!(
             named_record_path(Some("/rec"), "take.mp4").unwrap(),
-            "/rec/take.mp4"
+            std::path::Path::new("/rec")
+                .join("take.mp4")
+                .to_string_lossy()
         );
         for name in ["/etc/passwd", "../x.mp4", "a/b.mp4", "..", ".", ""] {
             assert!(named_record_path(Some("/rec"), name).is_err(), "{name:?}");

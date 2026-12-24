@@ -89,7 +89,6 @@ pub mod log;
 mod python;
 
 /// The Anthropic Computer Use actions for AI agent desktop control.
-#[cfg(target_os = "linux")]
 pub mod computer_use;
 /// The rectangles damage is measured in.
 pub mod geometry;
@@ -167,7 +166,7 @@ pub use wayland::compositor::{
 
 #[cfg(windows)]
 pub use crate::windows::{
-    OutputDesc, ScreenCapture, StreamInfo, StreamStats, recording_status, shutdown,
+    OutputDesc, ScreenCapture, StreamInfo, StreamStats, recording_status, screenshot_png, shutdown,
     start_recording, start_recording_screens, stop_recording,
 };
 #[cfg(target_os = "linux")]

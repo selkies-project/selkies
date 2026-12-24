@@ -48,8 +48,7 @@ use image::ImageEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use rayon::prelude::*;
 
-#[cfg(target_os = "linux")]
-use crate::computer_use::GpuReadback;
+use crate::computer_use::{GpuReadback, READBACK_TIMEOUT};
 
 /// Side of the square blocks damage, clears, and tiles are counted in, in pixels.
 const BLOCK: i32 = 16;
@@ -146,10 +145,6 @@ struct Job {
     rgba: bool,
     cancel: Arc<AtomicBool>,
 }
-
-/// No capture but the Wayland one hands its pixels over in bands the GPU reads back.
-#[cfg(not(target_os = "linux"))]
-pub enum GpuReadback {}
 
 /// A refresh for the encode thread, with the bands its pixels are still to be read from, in order,
 /// where the GPU held the frame.
@@ -661,7 +656,6 @@ fn spawn_worker(max_bytes: usize) -> (mpsc::Sender<Asked>, mpsc::Receiver<Done>)
 
 /// Copy a job's pixels out of the GPU's buffers, as each of the `bands` they come in lands.
 /// False where the rest never comes, the refresh canceled if one failed.
-#[cfg(target_os = "linux")]
 fn gather(job: &mut Job, bands: &mpsc::Receiver<GpuReadback>) -> bool {
     let whole = job.stride * job.rect.size.h as usize;
     job.pixels.reserve_exact(whole);
@@ -669,7 +663,7 @@ fn gather(job: &mut Job, bands: &mpsc::Receiver<GpuReadback>) -> bool {
         let Ok(band) = bands.recv() else {
             return false;
         };
-        let deadline = Instant::now() + crate::wayland::thread::RENDER_FENCE_TIMEOUT;
+        let deadline = Instant::now() + READBACK_TIMEOUT;
         if let Err(e) = band.read(deadline, |rows| job.pixels.extend_from_slice(rows)) {
             crate::log::debug!("[Still] {e}.");
             job.cancel.store(true, Ordering::Relaxed);
@@ -677,11 +671,6 @@ fn gather(job: &mut Job, bands: &mpsc::Receiver<GpuReadback>) -> bool {
         }
     }
     true
-}
-
-#[cfg(not(target_os = "linux"))]
-fn gather(_: &mut Job, _: &mpsc::Receiver<GpuReadback>) -> bool {
-    false
 }
 
 /// A job's RGB tiles as PNGs, or none if canceled or the combined payload exceeds `max_bytes`.

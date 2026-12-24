@@ -449,6 +449,13 @@ pub fn shutdown() {
     }
 }
 
+/// A PNG of monitor `display` as the desktop shows it now.
+pub fn screenshot_png(display: u32) -> Result<Vec<u8>, Error> {
+    crate::computer_use::resolve_backend()
+        .and_then(|b| b.screenshot_png(display))
+        .map_err(Error::Capture)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

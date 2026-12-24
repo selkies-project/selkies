@@ -28,6 +28,9 @@ pub(super) fn keysym_named(name: &str) -> u32 {
     xkb::keysym_from_name(name, xkb::KEYSYM_CASE_INSENSITIVE).raw()
 }
 
+/// How long a readback's fence may take.
+pub(crate) const READBACK_TIMEOUT: Duration = crate::wayland::thread::RENDER_FENCE_TIMEOUT;
+
 /// A screenshot the GPU is still reading back into a [`ReadbackSlot`].
 pub struct GpuReadback {
     pub(crate) slot: Arc<ReadbackSlot>,
