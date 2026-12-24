@@ -48,7 +48,9 @@ use smithay::wayland::image_copy_capture::{
 };
 use smithay::input::dnd::{DnDGrab, DndFocus, GrabType, Source};
 use std::sync::Arc;
-use crate::wayland::cursor::{Cursor, CursorJob};
+use crate::wayland::cursor::{
+    Cursor, CursorJob, CursorSender, is_sprite_sized, shm_sprite,
+};
 use crate::wayland::keymap::KeymapPolicy;
 use smithay::reexports::wayland_protocols_misc::zwp_virtual_keyboard_v1::server::{
     zwp_virtual_keyboard_manager_v1::{self, ZwpVirtualKeyboardManagerV1},
@@ -1218,7 +1220,7 @@ pub struct AppState {
     /// so sprite resolution is skipped while nobody listens.
     pub cursor_callback_set: bool,
     /// Cursor delivery jobs to the `wl-cursor` worker (PNG encode + sink call off-thread).
-    pub cursor_tx: std::sync::mpsc::Sender<CursorJob>,
+    pub cursor_tx: CursorSender,
     pub clipboard_callback: Option<Arc<dyn crate::sink::ClipboardSink>>,
     /// The mimes of the current client selection staged for one read, delivered together; an
     /// empty list stages the report of a selection a client cleared.
@@ -2826,48 +2828,34 @@ impl AppState {
 
                 let shm_result = with_buffer_contents(&buffer, |ptr, len, spec| {
                     // SAFETY: smithay maps the pool for `len` bytes for the span of this closure.
-                    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    let pool = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    let bytes =
+                        shm_sprite(pool, spec.width, spec.height, spec.stride, spec.offset)?;
                     let mut hasher = DefaultHasher::new();
                     spec.width.hash(&mut hasher);
                     spec.height.hash(&mut hasher);
-                    spec.stride.hash(&mut hasher);
-                    spec.offset.hash(&mut hasher);
                     spec.format.hash(&mut hasher);
-                    let start = (spec.offset.max(0) as usize).min(len);
-                    let span =
-                        (spec.stride.max(0) as usize).saturating_mul(spec.height.max(0) as usize);
-                    let end = start.saturating_add(span).min(len);
-                    slice[start..end].hash(&mut hasher);
-                    let hash = hasher.finish();
-                    (
-                        hash,
-                        spec.width,
-                        spec.height,
-                        spec.stride,
-                        spec.format,
-                        spec.offset,
-                        slice.to_vec(),
-                    )
+                    bytes.hash(&mut hasher);
+                    Some(CursorJob::Shm {
+                        hash: hasher.finish(),
+                        width: spec.width,
+                        height: spec.height,
+                        stride: spec.width * 4,
+                        offset: 0,
+                        opaque: spec.format == wl_shm::Format::Xrgb8888,
+                        bytes,
+                        hot_x,
+                        hot_y,
+                    })
                 });
 
                 let job = match shm_result {
-                    Ok((hash, width, height, stride, format, buf_offset, raw_bytes)) => {
-                        Some(CursorJob::Shm {
-                            hash,
-                            width,
-                            height,
-                            stride,
-                            offset: buf_offset,
-                            opaque: format == wl_shm::Format::Xrgb8888,
-                            bytes: raw_bytes,
-                            hot_x,
-                            hot_y,
-                        })
-                    }
+                    Ok(job) => job,
                     Err(BufferAccessError::NotManaged) => {
                         let mut gles_job = None;
                         let dmabuf_opt = get_dmabuf(&buffer).ok().cloned();
                         if let Some(mut dmabuf) = dmabuf_opt
+                            && is_sprite_sized(dmabuf.width() as i32, dmabuf.height() as i32)
                             && let Some(renderer) = self.gles_renderer.as_mut()
                         {
                             let width = dmabuf.width() as i32;

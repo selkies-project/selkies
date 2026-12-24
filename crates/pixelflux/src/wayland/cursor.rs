@@ -10,10 +10,10 @@
 
 use crate::sink::{CursorImage, CursorSink};
 use image::{ImageBuffer, Rgba, RgbaImage};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor as IoCursor;
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use xcursor::{
     CursorTheme,
@@ -37,7 +37,7 @@ pub enum CursorJob {
         name: &'static str,
     },
     Hide,
-    /// wl_shm cursor sprite: raw pool bytes plus the sub-image descriptor.
+    /// wl_shm cursor sprite: its bytes ([`shm_sprite`]) and how they are laid out.
     Shm {
         hash: u64,
         width: i32,
@@ -60,11 +60,52 @@ pub enum CursorJob {
     },
 }
 
+impl CursorJob {
+    /// Whether it sets what the pointer shows, which a later one that does makes moot.
+    fn is_image(&self) -> bool {
+        !matches!(
+            self,
+            Self::SetCallback(_) | Self::SetSize(_) | Self::SetSizeCap(_)
+        )
+    }
+}
+
+/// The worker's job channel. An image still waiting is replaced by the one after it: a client
+/// commits its cursor as fast as it likes, and encoding one takes milliseconds.
+#[derive(Clone)]
+pub struct CursorSender {
+    jobs: Arc<Mutex<VecDeque<CursorJob>>>,
+    /// One message for each job in `jobs`; the worker ends with its last sender.
+    wake: std::sync::mpsc::Sender<()>,
+}
+
+impl CursorSender {
+    fn new() -> (Self, std::sync::mpsc::Receiver<()>) {
+        let (wake, woken) = std::sync::mpsc::channel();
+        let jobs = Arc::default();
+        (Self { jobs, wake }, woken)
+    }
+
+    /// Hand `job` to the worker; an error once it is gone.
+    pub fn send(&self, job: CursorJob) -> Result<(), std::sync::mpsc::SendError<()>> {
+        let mut jobs = self.jobs.lock().unwrap();
+        if job.is_image()
+            && let Some(waiting) = jobs.back_mut().filter(|waiting| waiting.is_image())
+        {
+            *waiting = job;
+            return Ok(());
+        }
+        jobs.push_back(job);
+        self.wake.send(())
+    }
+}
+
 /// Spawn the cursor delivery worker; returns its job channel. The worker owns its own
 /// theme handle, the PNG cache, and the sink until one replaces or withdraws it (like the
 /// compositor thread itself); `SHUTDOWN` gates every call into it.
-pub fn spawn_cursor_worker(cursor_size: i32, size_cap: i32) -> std::sync::mpsc::Sender<CursorJob> {
-    let (tx, rx) = std::sync::mpsc::channel::<CursorJob>();
+pub fn spawn_cursor_worker(cursor_size: i32, size_cap: i32) -> CursorSender {
+    let (tx, rx) = CursorSender::new();
+    let jobs = tx.jobs.clone();
     let _ = std::thread::Builder::new()
         .name("wl-cursor".into())
         .spawn(move || {
@@ -72,7 +113,10 @@ pub fn spawn_cursor_worker(cursor_size: i32, size_cap: i32) -> std::sync::mpsc::
             let mut cap = size_cap;
             let mut cache: HashMap<(u64, i32), CappedSprite> = HashMap::new();
             let mut callback: Option<Arc<dyn CursorSink>> = None;
-            while let Ok(job) = rx.recv() {
+            while rx.recv().is_ok() {
+                let Some(job) = jobs.lock().unwrap().pop_front() else {
+                    continue;
+                };
                 let (msg_type, data, hot_x, hot_y): (&'static str, Vec<u8>, i32, i32) = match job {
                     CursorJob::SetCallback(cb) => {
                         callback = cb;
@@ -234,6 +278,34 @@ fn capped_job(
 /// a cursor at all and its copy is skipped.
 const MAX_SPRITE_SIDE: i32 = 1024;
 
+/// Whether a surface of this size is read as a cursor.
+pub fn is_sprite_sized(width: i32, height: i32) -> bool {
+    (1..=MAX_SPRITE_SIDE).contains(&width) && (1..=MAX_SPRITE_SIDE).contains(&height)
+}
+
+/// The rows of a wl_shm sprite out of its pool, one after another without the stride between
+/// them, zeros where the pool ends short; `None` for a size that is no cursor's.
+pub fn shm_sprite(
+    pool: &[u8],
+    width: i32,
+    height: i32,
+    stride: i32,
+    offset: i32,
+) -> Option<Vec<u8>> {
+    if !is_sprite_sized(width, height) {
+        return None;
+    }
+    let row = width as usize * 4;
+    let (stride, offset) = (stride.max(0) as usize, offset.max(0) as usize);
+    let mut sprite = vec![0; row * height as usize];
+    for (y, out) in sprite.chunks_exact_mut(row).enumerate() {
+        let from = pool.get(offset + y * stride..).unwrap_or_default();
+        let have = from.len().min(row);
+        out[..have].copy_from_slice(&from[..have]);
+    }
+    Some(sprite)
+}
+
 /// Read a wl_shm BGRA/XRGB sprite sub-image into a premultiplied RGBA image, the form
 /// `cap_and_encode` must resize before it unpremultiplies. Stride/offset are clamped
 /// non-negative with checked arithmetic so a garbage descriptor skips pixels instead of
@@ -246,12 +318,7 @@ fn decode_shm_cursor(
     opaque: bool,
     raw_bytes: &[u8],
 ) -> Option<RgbaImage> {
-    if width <= 0
-        || height <= 0
-        || width > MAX_SPRITE_SIDE
-        || height > MAX_SPRITE_SIDE
-        || raw_bytes.is_empty()
-    {
+    if !is_sprite_sized(width, height) || raw_bytes.is_empty() {
         return None;
     }
     let mut img_buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(width as u32, height as u32);
@@ -291,12 +358,7 @@ fn decode_shm_cursor(
 /// Read a dmabuf sprite's RGBA readback (stride recovered from the mapping length) into a
 /// premultiplied RGBA image.
 fn decode_gles_cursor(width: i32, height: i32, raw_bytes: &[u8]) -> Option<RgbaImage> {
-    if width <= 0
-        || height <= 0
-        || width > MAX_SPRITE_SIDE
-        || height > MAX_SPRITE_SIDE
-        || raw_bytes.is_empty()
-    {
+    if !is_sprite_sized(width, height) || raw_bytes.is_empty() {
         return None;
     }
     let stride =

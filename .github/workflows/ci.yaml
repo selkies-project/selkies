@@ -253,6 +253,8 @@ jobs:
         run: cargo test --locked -p pixelflux --test wayland_shm_shrink -- --include-ignored
       - name: A virtual keyboard's keymap cut short while it is read is dropped
         run: cargo test --locked -p pixelflux --test wayland_keymap_shrink -- --include-ignored
+      - name: A client flooding its cursor costs the newest image alone
+        run: cargo test --locked -p pixelflux --test wayland_cursor_flood -- --include-ignored
       - name: A client nesting subsurfaces without end is ended alone
         run: cargo test --locked -p pixelflux --test wayland_subsurface_depth -- --include-ignored
       - name: A clipboard type or an X11 title with a NUL byte takes no session down

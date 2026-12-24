@@ -38,7 +38,7 @@ use smithay::backend::allocator::{Fourcc, Modifier};
 use smithay::utils::{Physical, Rectangle};
 
 use crate::pipewire::*;
-use crate::wayland::cursor::CursorJob;
+use crate::wayland::cursor::{CursorJob, CursorSender};
 use crate::wayland::host::{CursorSprite, FrameSink, HostCpuFrame, HostFrame, now_ns, trace};
 
 const FOURCC_XR24: u32 = 0x3432_5258;
@@ -303,7 +303,7 @@ struct Shared {
     api: Api,
     stream: AtomicPtr<c_void>,
     sink: FrameSink,
-    cursor_tx: std::sync::mpsc::Sender<CursorJob>,
+    cursor_tx: CursorSender,
     cfg: Mutex<StreamConfig>,
     negotiated: Mutex<Option<Negotiated>>,
     buffers: Mutex<Vec<BufferSlot>>,
@@ -1026,7 +1026,7 @@ impl PwStream {
         core: &Arc<PwCore>,
         node_id: u32,
         sink: FrameSink,
-        cursor_tx: std::sync::mpsc::Sender<CursorJob>,
+        cursor_tx: CursorSender,
         cfg: StreamConfig,
     ) -> Result<Self, String> {
         let api = core.api;

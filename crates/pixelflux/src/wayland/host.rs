@@ -100,7 +100,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 };
 
 use crate::encoders::vaapi::DmabufReader;
-use crate::wayland::cursor::CursorJob;
+use crate::wayland::cursor::CursorSender;
 use crate::wayland::eiclient::EiInjector;
 use crate::wayland::portal::{self, PortalSession, PortalStream};
 use crate::wayland::pwcapture::{PwCore, PwStream, StreamConfig};
@@ -1251,7 +1251,7 @@ impl HostSession {
         gbm_path: Option<std::path::PathBuf>,
         frame_wake: smithay::reexports::calloop::channel::Sender<usize>,
         dma_formats: Vec<(u32, Vec<u64>)>,
-        cursor_tx: std::sync::mpsc::Sender<CursorJob>,
+        cursor_tx: CursorSender,
     ) -> Result<Self, String> {
         let path = socket_path(display).ok_or("XDG_RUNTIME_DIR is unset")?;
         let stream = UnixStream::connect(&path).map_err(|e| format!("connect {path}: {e}"))?;
@@ -2948,7 +2948,7 @@ fn portal_capture_loop(
     ctl: Arc<PortalCtl>,
     from_main: Receiver<ToHost>,
     sink: FrameSink,
-    cursor_tx: std::sync::mpsc::Sender<CursorJob>,
+    cursor_tx: CursorSender,
     dma_formats: Vec<(u32, Vec<u64>)>,
     geoms: Vec<OutputGeom>,
 ) -> Result<(), String> {
