@@ -69,6 +69,10 @@ const SPARE_QUARANTINE: Duration = Duration::from_millis(50);
 /// back, so a keymap the user reads in a settings panel or an application is theirs.
 const IDLE_RESET: Duration = Duration::from_secs(60);
 
+/// How long after a keymap change failed none is asked for, the characters it would bind not
+/// typed meanwhile, so a compositor that refuses does not hold every text for its timeout.
+const KEYMAP_RETRY: Duration = Duration::from_secs(30);
+
 /// The worker's one-shot readiness report to `spawn`: ready once a device bound, else the reason
 /// the session yielded no injector.
 type Ready = Arc<(Mutex<Option<Result<(), String>>>, std::sync::Condvar)>;
@@ -145,7 +149,6 @@ impl EiInjector {
         setter: Option<Box<dyn KeymapSetter>>,
         idle: Duration,
     ) -> Result<Self, String> {
-        let _ = idle;
         let texts = setter.is_some();
         let link = setter.map(KeymapLink::spawn).transpose()?;
         let warned = Arc::new(AtomicBool::new(false));
@@ -163,6 +166,7 @@ impl EiInjector {
         let (q, a, r) = (queue.clone(), alive.clone(), ready.clone());
         let ends = Ends {
             link,
+            idle,
             warned: warned.clone(),
             finished: finished.clone(),
         };
@@ -297,7 +301,7 @@ fn note_untyped(warned: &AtomicBool, count: usize, why: &str) {
 /// The thread that makes the [`KeymapSetter`]'s calls, each answered into `replies` and
 /// signaled on a pipe the worker polls, so the worker keeps reading the socket meanwhile.
 struct KeymapLink {
-    tx: mpsc::Sender<(Option<String>, u32)>,
+    tx: mpsc::Sender<(Option<String>, u32, Option<mpsc::Sender<()>>)>,
     replies: Arc<Mutex<VecDeque<Result<(), String>>>>,
     wake: OwnedFd,
 }
@@ -305,20 +309,38 @@ struct KeymapLink {
 impl KeymapLink {
     fn spawn(setter: Box<dyn KeymapSetter>) -> Result<Self, String> {
         let (wake, signal) = wake_pipe()?;
-        let (tx, rx) = mpsc::channel::<(Option<String>, u32)>();
+        let (tx, rx) = mpsc::channel::<(Option<String>, u32, Option<mpsc::Sender<()>>)>();
         let replies = Arc::new(Mutex::new(VecDeque::new()));
         let answered = replies.clone();
         std::thread::Builder::new()
             .name("pf-host-keymap".into())
             .spawn(move || {
-                for (keymap, layout) in rx {
+                for (keymap, layout, done) in rx {
                     let result = setter.set(keymap.as_deref(), layout);
-                    answered.lock().unwrap().push_back(result);
-                    let _ = nix_write(signal.as_raw_fd());
+                    match done {
+                        Some(done) => drop(done.send(())),
+                        None => {
+                            answered.lock().unwrap().push_back(result);
+                            let _ = nix_write(signal.as_raw_fd());
+                        }
+                    }
                 }
             })
             .map_err(|e| format!("spawn keymap thread: {e}"))?;
         Ok(Self { tx, replies, wake })
+    }
+
+    /// Ask for `keymap` on `layout`, the user's own for `None`; whether the thread took it.
+    fn ask(&self, keymap: Option<String>, layout: u32) -> bool {
+        self.tx.send((keymap, layout, None)).is_ok()
+    }
+
+    /// Give the user's keymap back on `layout` and wait, `limit` at most, for the answer.
+    fn give_back(&self, layout: u32, limit: Duration) {
+        let (done, answered) = mpsc::channel();
+        if self.tx.send((None, layout, Some(done))).is_ok() {
+            let _ = answered.recv_timeout(limit);
+        }
     }
 
     /// The oldest answer not taken yet.
@@ -332,6 +354,7 @@ impl KeymapLink {
 /// What the worker shares with the injector and owns beyond the socket.
 struct Ends {
     link: Option<KeymapLink>,
+    idle: Duration,
     warned: Arc<AtomicBool>,
     finished: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -339,10 +362,13 @@ struct Ends {
 /// A keymap change of ours, from the moment it is due until the replacement keyboard is
 /// resumed; every command waits behind it.
 struct Cycle {
-    /// The keysyms the replacement keyboard is to carry.
+    /// The keysyms the replacement keyboard is to carry; none for the user's own keymap.
     want: Vec<u32>,
-    /// The keymap to ask for and from when, until asked.
-    ask: Option<(String, Instant)>,
+    /// The keymap to ask for, `None` for the user's own, and from when, until asked.
+    ask: Option<(Option<String>, Instant)>,
+    /// Whether the user switched layouts after it was asked for, so the keymap it brings is
+    /// built on a layout no longer theirs.
+    stale: bool,
     /// When the change counts as failed, once asked.
     deadline: Option<Instant>,
     /// The generation of the keyboards added since it was asked for.
@@ -453,6 +479,14 @@ struct Worker {
     /// When each spare key was last pressed.
     sent: HashMap<u32, Instant>,
     warned: Arc<AtomicBool>,
+    /// Whether the compositor holds a keymap with binds of ours.
+    standing: bool,
+    /// When the last key or text was taken.
+    last_key: Instant,
+    /// How long a keymap with binds stays after the last key.
+    idle: Duration,
+    /// Until when no keymap change is asked for, after one failed.
+    retry_at: Option<Instant>,
 }
 
 impl Worker {
@@ -466,6 +500,7 @@ impl Worker {
     ) {
         let Ends {
             link,
+            idle,
             warned,
             finished,
         } = ends;
@@ -496,6 +531,10 @@ impl Worker {
             generation: 0,
             sent: HashMap::new(),
             warned,
+            standing: false,
+            last_key: Instant::now(),
+            idle,
+            retry_at: None,
         };
         let _ = worker.context.flush();
 
@@ -536,6 +575,7 @@ impl Worker {
         if !reported {
             Self::signal(&ready, Err("EIS session closed before it was ready".into()));
         }
+        worker.give_back();
         let (lock, cvar) = &*finished;
         *lock.lock().unwrap() = true;
         cvar.notify_all();
@@ -544,10 +584,10 @@ impl Worker {
     /// How long the poll may sleep: until the next keymap change is due or counts as failed,
     /// else for good (`-1`).
     fn timeout(&self) -> i32 {
-        let next = self
-            .cycle
-            .as_ref()
-            .and_then(|c| c.ask.as_ref().map(|(_, at)| *at).or(c.deadline));
+        let next = match &self.cycle {
+            Some(c) => c.ask.as_ref().map(|(_, at)| *at).or(c.deadline),
+            None => self.standing.then_some(self.last_key + self.idle),
+        };
         next.map_or(-1, |at| {
             let left = at.saturating_duration_since(Instant::now());
             i32::try_from(left.as_millis()).unwrap_or(i32::MAX).saturating_add(1)
@@ -708,8 +748,14 @@ impl Worker {
     }
 
     fn drain(&mut self, queue: &Arc<Mutex<Vec<Cmd>>>) {
-        self.pending
-            .extend(std::mem::take(&mut *queue.lock().unwrap()));
+        let taken = std::mem::take(&mut *queue.lock().unwrap());
+        if taken
+            .iter()
+            .any(|c| matches!(c, Cmd::Key { .. } | Cmd::Text(_)))
+        {
+            self.last_key = Instant::now();
+        }
+        self.pending.extend(taken);
         while self.cycle.is_none() {
             let Some(cmd) = self.pending.pop_front() else {
                 break;
@@ -719,30 +765,76 @@ impl Worker {
         let _ = self.context.flush();
     }
 
-    /// A keyboard with keymap `text` was added: the compositor's own keymap, unless it is the
-    /// one a change of ours asked for.
+    /// A keyboard with keymap `text` was added. The one a change of ours asked for is taken
+    /// as it comes; a keymap with binds of ours the worker did not ask for, left behind by an
+    /// injector that never ended, is given back; any other is the user's own, a layout switch
+    /// among them, and the binds are made again over it.
     fn keyboard_added(&mut self, text: String) {
         if self.link.is_none() {
             return;
         }
-        let ours = self
-            .cycle
-            .as_ref()
-            .is_some_and(|c| crate::wayland::eikeymap::carries(&text, &c.want));
-        if !ours && self.text.is_none() {
-            self.text = TextKeymap::new(text);
+        let marked = crate::wayland::eikeymap::marked(&text);
+        if let Some(cycle) = self.cycle.as_ref().filter(|c| c.deadline.is_some()) {
+            if cycle.want.is_empty() && !marked {
+                self.text = TextKeymap::new(text);
+                return;
+            }
+            if !cycle.want.is_empty() && crate::wayland::eikeymap::carries(&text, &cycle.want) {
+                return;
+            }
+        }
+        if marked {
+            if self.text.is_none() && self.cycle.is_none() {
+                self.give_back_later();
+            }
+            return;
+        }
+        self.text = TextKeymap::new(text);
+        self.standing = false;
+        match self.cycle.as_mut() {
+            Some(cycle) if cycle.deadline.is_some() => cycle.stale = true,
+            Some(_) => self.cycle = None,
+            None => {}
         }
     }
 
     /// A keyboard added at `generation` was resumed: the keymap change waited for is done
-    /// where it is the one that change asked for.
+    /// where it is the one that change asked for. One the user's layout switch overtook is
+    /// followed by the user's own keymap, and the text waiting binds again over it.
     fn keyboard_resumed(&mut self, generation: u64) {
-        if self
+        let Some(cycle) = self
+            .cycle
+            .take_if(|c| c.ask.is_none() && c.generation == generation)
+        else {
+            return;
+        };
+        self.standing = !cycle.want.is_empty();
+        if cycle.stale {
+            self.give_back_later();
+        }
+    }
+
+    /// Ask for the user's own keymap next, everything after it waiting for it.
+    fn give_back_later(&mut self) {
+        self.cycle = Some(Cycle {
+            want: Vec::new(),
+            ask: Some((None, Instant::now())),
+            deadline: None,
+            generation: 0,
+            stale: false,
+        });
+    }
+
+    /// Give the user's keymap back as the worker ends, where one with binds stands or may.
+    fn give_back(&self) {
+        let asked = self
             .cycle
             .as_ref()
-            .is_some_and(|c| c.ask.is_none() && c.generation == generation)
+            .is_some_and(|c| c.deadline.is_some() && !c.want.is_empty());
+        if let Some(link) = &self.link
+            && (self.standing || asked)
         {
-            self.cycle = None;
+            link.give_back(self.layout, KEYMAP_CYCLE_LIMIT);
         }
     }
 
@@ -750,6 +842,13 @@ impl Worker {
     /// in time.
     fn tick(&mut self) {
         let now = Instant::now();
+        if self.standing
+            && self.cycle.is_none()
+            && self.pending.is_empty()
+            && now >= self.last_key + self.idle
+        {
+            self.give_back_later();
+        }
         let Some(cycle) = self.cycle.as_mut() else {
             return;
         };
@@ -759,7 +858,7 @@ impl Worker {
             self.generation += 1;
             cycle.generation = self.generation;
             cycle.deadline = Some(now + KEYMAP_CYCLE_LIMIT);
-            if link.tx.send((Some(keymap), self.layout)).is_err() {
+            if !link.ask(keymap, self.layout) {
                 self.give_up("the keymap thread has ended");
             }
             return;
@@ -786,6 +885,11 @@ impl Worker {
             return;
         };
         crate::log::debug!("[HostCapture] keymap change given up: {why}");
+        self.retry_at = Some(Instant::now() + KEYMAP_RETRY);
+        if cycle.want.is_empty() {
+            self.standing = false;
+            return;
+        }
         let base = self.text.as_ref().map(TextKeymap::base).map(str::to_string);
         self.text = base.and_then(TextKeymap::new);
         if let Some(Cmd::Text(text)) = self.pending.front_mut() {
@@ -816,7 +920,12 @@ impl Worker {
                 continue;
             }
             let layout = self.layout;
-            let Some(keymap) = self.text.as_mut().filter(|t| sym != 0 && t.capacity() > 0)
+            let now = Instant::now();
+            let Some(keymap) = self
+                .text
+                .as_mut()
+                .filter(|t| sym != 0 && t.capacity() > 0)
+                .filter(|_| self.retry_at.is_none_or(|at| now >= at))
             else {
                 untyped += 1;
                 continue;
@@ -831,7 +940,6 @@ impl Worker {
                 }
             }
             let taken = keymap.bind(&want);
-            let now = Instant::now();
             let due = taken
                 .iter()
                 .filter_map(|code| self.sent.get(code))
@@ -839,9 +947,10 @@ impl Worker {
                 .fold(now, Instant::max);
             self.cycle = Some(Cycle {
                 want,
-                ask: Some((keymap.text(), due)),
+                ask: Some((Some(keymap.text()), due)),
                 deadline: None,
                 generation: 0,
+                stale: false,
             });
             note_untyped(&self.warned, untyped, "no key of the desktop's keymap types them");
             return Some(text[at..].to_string());
