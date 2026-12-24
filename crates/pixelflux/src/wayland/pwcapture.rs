@@ -371,7 +371,8 @@ struct Shared {
     cfg: Mutex<StreamConfig>,
     negotiated: Mutex<Option<Negotiated>>,
     buffers: Mutex<Vec<BufferSlot>>,
-    /// Bumped on every renegotiation; a release naming an older generation is ignored.
+    /// The generation of the buffers, new on every format (`next_generation`); a release naming
+    /// another generation is ignored.
     generation: AtomicU64,
     state: AtomicI32,
     errored: AtomicBool,
@@ -698,11 +699,23 @@ unsafe fn unusable_memory(buf: &SpaBuffer) -> Option<u32> {
         .find(|&t| t != SPA_DATA_MEMFD && t != SPA_DATA_DMABUF)
 }
 
+/// Every generation taken so far, by any stream.
+static GENERATIONS: AtomicU64 = AtomicU64::new(0);
+
 /// Move a stream to a new generation of its buffers, on each format it negotiates, and return
 /// it. A frame carries the generation it was published under, and only a release naming the
 /// stream's current one returns a buffer (`release_target`).
+///
+/// Generations are drawn from one counter for the whole process rather than counted per
+/// stream. A stream that replaces another (after a lost PipeWire connection or a stream
+/// error) would otherwise start over at the same numbers, and a frame kept from the old
+/// stream, released later, would return the new stream's buffer in the same slot while that
+/// buffer's frame is still being read. The counter cannot come near `u64::MAX`, the
+/// generation a detached copy carries.
 fn next_generation(stream: &AtomicU64) -> u64 {
-    stream.fetch_add(1, Ordering::AcqRel) + 1
+    let generation = GENERATIONS.fetch_add(1, Ordering::Relaxed) + 1;
+    stream.store(generation, Ordering::Release);
+    generation
 }
 
 /// The buffer a release of a frame published under `generation` from `slot` hands back: the
