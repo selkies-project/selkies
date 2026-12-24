@@ -1357,8 +1357,8 @@ pub fn start_kbps(remembered: Option<&serde_json::Value>, lo_kbps: f64, ceiling_
 }
 
 /// Whether one page's connection is poor: the share of its display's frames that do not
-/// reach it, judged over windows of `WINDOW_S` with the hysteresis of Moonlight's connection
-/// warning. A window at `POOR_SHARE`, or at `TWICE_SHARE` after one that was too, makes the
+/// reach it, judged over windows of `WINDOW_S` with a hysteresis so that it does not
+/// flicker. A window at `POOR_SHARE`, or at `TWICE_SHARE` after one that was too, makes the
 /// verdict poor, and one at `OK_SHARE` or under makes it good again. A window of fewer than
 /// `MIN_FRAMES` frames (a still screen, a caret) is not judged, nor is the first, which a
 /// joining page's wait for its key frame takes up.

@@ -9,7 +9,7 @@
 //!
 //! [`ConnectionVerdict`] counts the frames a display produced for a page and the ones that
 //! will not reach it, lost on the way past repair or held back for its link, over windows of
-//! [`WINDOW_S`] with the hysteresis of Moonlight's connection warning: a window at
+//! [`WINDOW_S`], with a hysteresis so that it does not flicker: a window at
 //! [`POOR_SHARE`], or at [`TWICE_SHARE`] after one that was too, makes the verdict poor, and
 //! one at [`OK_SHARE`] or under makes it good again. A window that ends with fewer than
 //! [`MIN_FRAMES`] frames held a still screen or a caret (the capture is damage-gated) and is
