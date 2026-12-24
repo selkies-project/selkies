@@ -10,13 +10,20 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(target_os = "linux")]
 use axum::Router;
+#[cfg(target_os = "linux")]
 use axum::body::Bytes;
+#[cfg(target_os = "linux")]
 use http_body_util::{BodyExt, Full};
+#[cfg(target_os = "linux")]
 use hyper_util::client::legacy::Client;
+#[cfg(target_os = "linux")]
 use hyper_util::client::legacy::connect::HttpConnector;
+#[cfg(target_os = "linux")]
 use hyper_util::rt::TokioExecutor;
 
+#[cfg(target_os = "linux")]
 use super::listen::{self, ListenConfig, Listener};
 use crate::settings::{self, Settings};
 
@@ -46,7 +53,11 @@ pub(crate) fn rerun_alone(test: &str) -> bool {
     if std::env::var_os(CHILD).is_some() {
         return false;
     }
-    let output = std::process::Command::new("/proc/self/exe")
+    #[cfg(target_os = "linux")]
+    let exe = "/proc/self/exe";
+    #[cfg(not(target_os = "linux"))]
+    let exe = std::env::current_exe().expect("the test binary");
+    let output = std::process::Command::new(exe)
         .args(["--exact", test, "--nocapture"])
         .env(CHILD, "1")
         .output()
@@ -135,12 +146,14 @@ impl Capture {
 }
 
 /// One answer of the server under test.
+#[cfg(target_os = "linux")]
 pub(crate) struct Reply {
     pub status: u16,
     pub headers: axum::http::HeaderMap,
     pub body: String,
 }
 
+#[cfg(target_os = "linux")]
 impl Reply {
     pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name).and_then(|v| v.to_str().ok())
@@ -152,6 +165,7 @@ impl Reply {
 }
 
 /// A server on an ephemeral loopback port and the client that drives it.
+#[cfg(target_os = "linux")]
 pub(crate) struct TestServer {
     listener: Option<Listener>,
     pub port: u16,
@@ -160,6 +174,7 @@ pub(crate) struct TestServer {
     client: Client<HttpConnector, Full<Bytes>>,
 }
 
+#[cfg(target_os = "linux")]
 impl TestServer {
     /// Serve `router` on `127.0.0.1` with the default listen settings apart from the port.
     pub(crate) async fn start(router: Router) -> TestServer {
@@ -266,6 +281,7 @@ impl TestServer {
 /// A port for a check that has to name one before binding: nothing listens on it now, and it
 /// sits below the kernel's ephemeral range, so neither another test's bind to port 0 nor any
 /// outbound connection's source port can take it in the meantime.
+#[cfg(target_os = "linux")]
 pub(crate) fn free_port() -> u16 {
     loop {
         let port = rand::random_range(20_000..32_000);
@@ -285,6 +301,7 @@ pub(crate) fn tempfile_dir(prefix: &str) -> std::path::PathBuf {
 }
 
 /// `Authorization: Basic` for `user:password`.
+#[cfg(target_os = "linux")]
 pub(crate) fn basic(user: &str, password: &str) -> String {
     use base64::Engine;
     format!(

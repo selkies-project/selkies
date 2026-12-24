@@ -26,8 +26,10 @@
 //! one serves the next handshake with no window in which nothing listens.
 
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::io::Write;
 use std::net::IpAddr;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -138,16 +140,26 @@ fn absolute(path: &str) -> PathBuf {
 }
 
 /// The names a generated certificate is issued for: loopback under every spelling, since
-/// that is what a published container port is reached by, plus the host's own name. Its
+/// that is what a published container port is reached by, plus the host's own name, what the
+/// platform reports (`gethostname` on Linux, the `COMPUTERNAME` variable elsewhere). Its
 /// routable address is deliberately absent: the pair outlives the address a container is
 /// given on each run, and one naming last week's is worse than one claiming none.
 pub fn self_signed_names() -> (Vec<String>, Vec<IpAddr>) {
     let mut dns = vec!["localhost".to_string()];
+    #[cfg(target_os = "linux")]
     if let Ok(hostname) = nix::unistd::gethostname() {
         let hostname = hostname.to_string_lossy().into_owned();
         if !hostname.is_empty() && hostname != "localhost" {
             dns.push(hostname);
         }
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Some(hostname) =
+        std::env::var_os("COMPUTERNAME").map(|n| n.to_string_lossy().into_owned())
+        && !hostname.is_empty()
+        && hostname != "localhost"
+    {
+        dns.push(hostname);
     }
     (
         dns,
@@ -297,7 +309,8 @@ fn ymd(when: jiff::Timestamp) -> (i32, u8, u8) {
 }
 
 /// Write the certificate, then the key readable by its owner alone; the mode is set after the
-/// write too, since creating leaves an existing file's mode alone.
+/// write too, since creating leaves an existing file's mode alone. On Windows the
+/// directory's access rules hold.
 #[expect(
     clippy::disallowed_methods,
     reason = "the certificate and key paths the settings name"
@@ -315,17 +328,24 @@ fn write_pair(
         fs::create_dir_all(parent)?;
     }
     fs::write(cert_path, cert_pem)?;
-    let mut key_file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(key_path)?;
-    key_file.write_all(key_pem.as_bytes())?;
-    fs::set_permissions(
-        key_path,
-        std::os::unix::fs::PermissionsExt::from_mode(0o600),
-    )?;
+    #[cfg(target_os = "linux")]
+    {
+        let mut key_file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(key_path)?;
+        key_file.write_all(key_pem.as_bytes())?;
+        fs::set_permissions(
+            key_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        fs::write(key_path, key_pem)?;
+    }
     Ok(())
 }
 
@@ -414,18 +434,55 @@ pub fn build(cfg: &TlsConfig) -> Result<Option<Tls>, TlsError> {
     }))
 }
 
-/// The stat of one file of the pair: its device, inode, size, and modification and status-change
-/// times, `None` where it cannot be read.
+/// The stat of one file of the pair: platform identity or attribute data, its size, and its
+/// modification and creation or status-change times, `None` where it cannot be read.
 type FileStamp = (PathBuf, Option<(u64, u64, u64, i64, i64, i64, i64)>);
+
+/// Read the file identity and timestamps Unix exposes for change detection.
+#[cfg(not(target_os = "windows"))]
+fn metadata_stamp(metadata: &fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.size(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    )
+}
+
+/// Read the corresponding Windows identity, size, and 100-nanosecond timestamps.
+#[cfg(target_os = "windows")]
+fn metadata_stamp(metadata: &fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
+    use std::os::windows::fs::MetadataExt;
+    let timestamp = |value: u64| {
+        (
+            i64::try_from(value / 10_000_000).unwrap_or(i64::MAX),
+            i64::try_from((value % 10_000_000) * 100).unwrap_or(i64::MAX),
+        )
+    };
+    let (modified, modified_ns) = timestamp(metadata.last_write_time());
+    let (created, created_ns) = timestamp(metadata.creation_time());
+    (
+        u64::from(metadata.file_attributes()),
+        0,
+        metadata.file_size(),
+        modified,
+        modified_ns,
+        created,
+        created_ns,
+    )
+}
 
 /// What the reload watcher compares between polls: the stat of the certificate and of its key,
 /// falling back to the generated pair so the watcher is not blind to it when the configured path
 /// holds nothing, and `None` when there is no pair. Any difference is a change, not only a newer
 /// mtime: a renewed pair copied in with its times kept (`cp -p`, `rsync -t`, a restored backup)
-/// can be older than the one it replaces, and its status-change time, which nothing sets back,
-/// still moves.
+/// can be older than the one it replaces. Unix also compares its status-change time, which nothing
+/// sets back; Windows compares the attributes and timestamps its stable metadata exposes.
 pub fn pair_stamp(cfg: &TlsConfig) -> Option<Vec<FileStamp>> {
-    use std::os::unix::fs::MetadataExt;
     let (mut cert, mut key) = configured_certs(cfg);
     if cert.is_none() {
         for (candidate_cert, candidate_key) in self_signed_candidates(cfg) {
@@ -437,17 +494,7 @@ pub fn pair_stamp(cfg: &TlsConfig) -> Option<Vec<FileStamp>> {
         }
     }
     let stamp = |path: PathBuf| -> FileStamp {
-        let meta = fs::metadata(&path).ok().map(|m| {
-            (
-                m.dev(),
-                m.ino(),
-                m.size(),
-                m.mtime(),
-                m.mtime_nsec(),
-                m.ctime(),
-                m.ctime_nsec(),
-            )
-        });
+        let meta = fs::metadata(&path).ok().map(|meta| metadata_stamp(&meta));
         (path, meta)
     };
     let cert = cert?;
@@ -506,6 +553,7 @@ pub async fn watch_and_reload(tls: Arc<Tls>, cfg: TlsConfig) {
 mod tests {
     use super::*;
     use crate::http::testing::tempfile_dir;
+    #[cfg(target_os = "linux")]
     use std::os::unix::fs::PermissionsExt;
 
     /// The settings of a server pointed at `cert`/`key` with HTTPS on.
@@ -524,6 +572,7 @@ mod tests {
     }
 
     /// Whether this process writes into `directory` whatever its mode says (CAP_DAC_OVERRIDE).
+    #[cfg(target_os = "linux")]
     fn writes_through_mode(directory: &Path) -> bool {
         let probe = directory.join(".probe");
         match fs::write(&probe, b"") {
@@ -585,6 +634,7 @@ mod tests {
 
     /// One TLS handshake against `config` on an ephemeral port, verified by `verifier` and
     /// for `name`; the server's answer to `hi`, or the client's error.
+    #[cfg(target_os = "linux")]
     async fn handshake(
         config: Arc<ServerConfig>,
         roots: Option<CertificateDer<'static>>,
@@ -771,6 +821,8 @@ mod tests {
         let _ = fs::remove_dir_all(&work);
     }
 
+    /// Key modes, directory write permissions, and their fallback are POSIX-specific.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn https_comes_up_self_signed() {
         if crate::http::testing::rerun_alone("http::tls::tests::https_comes_up_self_signed") {

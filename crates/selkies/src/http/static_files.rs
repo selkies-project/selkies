@@ -44,11 +44,14 @@ use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use tower::ServiceExt;
+#[cfg(target_os = "linux")]
 use tower_http::services::fs::{Backend, TokioBackend};
 use tower_http::services::{ServeDir, ServeFile};
 
 use super::embedded::{self, EMBEDDED, EmbeddedClient};
 use super::listen::{ConnInfo, ipv6_loopback_redirect};
+#[cfg(windows)]
+use super::pinned_entry::PinnedEntry;
 use super::{AppState, WEB_CODE};
 use crate::files::confine::{FileRoot, Pinned, realpath};
 
@@ -355,9 +358,11 @@ fn pin_inside(root: &Path, name: &str) -> Option<Pinned> {
 /// file alone, so its answers (the directory's 404, the type from the request's name, `HEAD`,
 /// a `Range`, the conditionals) read the object the check resolved, through its
 /// [`Pinned::proc_path`], and never a name looked up again.
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct PinnedEntry(Arc<Pinned>);
 
+#[cfg(target_os = "linux")]
 impl Backend for PinnedEntry {
     type File = <TokioBackend as Backend>::File;
     type Metadata = <TokioBackend as Backend>::Metadata;
@@ -632,7 +637,10 @@ mod tests {
         std::fs::write(web.join("core.js"), "let core = 1;").unwrap();
         std::fs::write(web.join("macro.docm"), vec![7u8; 4096]).unwrap();
         std::fs::create_dir_all(web.join("sub")).unwrap();
+        #[cfg(target_os = "linux")]
         std::os::unix::fs::symlink("core.js", web.join("alias.js")).unwrap();
+        #[cfg(windows)]
+        std::fs::copy(web.join("core.js"), web.join("alias.js")).unwrap();
         let plain = || ServeDir::new(&web).append_index_html_on_directories(false);
         let (_, first, _) = answer(plain(), &Method::GET, "core.js", &[]).await;
         let etag = first.get("etag").unwrap().to_str().unwrap().to_string();

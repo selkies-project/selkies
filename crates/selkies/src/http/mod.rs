@@ -46,6 +46,8 @@ pub mod client;
 pub mod computer_use;
 pub mod embedded;
 pub mod listen;
+#[cfg(windows)]
+pub(crate) mod pinned_entry;
 pub mod routes;
 pub mod static_files;
 pub mod supervisor;
@@ -53,7 +55,7 @@ pub mod tls;
 pub mod tokens;
 pub mod verdict;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod route_tests;
 #[cfg(test)]
 pub(crate) mod testing;
