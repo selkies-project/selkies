@@ -66,6 +66,9 @@
 //! The typing route for compositors without a virtual keyboard (KWin) rides on the same
 //! ladders: the text is written as a secret, pasted with Shift+Insert, and the previous
 //! clipboard restored once the focused application has fetched it ([`paste`]).
+//!
+//! On Windows `x11_win.rs` is the Win32 clipboard under the X11 monitor's calls, and there is no
+//! compositor beneath it.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
@@ -75,10 +78,11 @@ pub mod outbound;
 pub mod paste;
 pub mod png;
 pub mod verbs;
+#[cfg_attr(windows, path = "x11_win.rs")]
 pub mod x11;
 pub mod xclip;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 use std::collections::HashMap;
@@ -398,6 +402,7 @@ pub trait CompositorClipboard: Send + Sync + 'static {
     fn clipboard_unwatch_app(&self, display: &str);
 }
 
+#[cfg(target_os = "linux")]
 impl CompositorClipboard for pixelflux::ScreenCapture {
     fn set_clipboard_sink(
         &self,
