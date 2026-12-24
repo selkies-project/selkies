@@ -77,7 +77,11 @@ interface KeyArg {
     code: string;
     keyCode?: number;
     alt?: boolean;
+    ctrl?: boolean;
+    meta?: boolean;
     composing?: boolean;
+    /** The event's time stamp, where it repeats another's; its place in the steps where absent. */
+    at?: number;
 }
 
 /** A step's text: a composition and a text input carry text, which a key step names as its key. */
@@ -543,16 +547,17 @@ async function compose(engineName: string, steps: ComposeStep[]): Promise<string
     input._afterDeadKey = false;
     const target = standIn<Element>({ classList: { contains: () => false }, parentElement: null });
     let canceled = false;
-    for (const [type, arg] of steps) {
-        const base = { type, target, isTrusted: true, timeStamp: 0, preventDefault() { if (type === 'keydown') canceled = true; }, stopPropagation() {} };
+    for (const [i, [type, arg]] of steps.entries()) {
+        const base = { type, target, isTrusted: true, timeStamp: i, preventDefault() { if (type === 'keydown') canceled = true; }, stopPropagation() {} };
         if (type === 'keydown') canceled = false;
         // No keypress follows a canceled keydown.
         if (type === 'keypress' && canceled) continue;
         if (type === 'keydown' || type === 'keypress' || type === 'keyup') {
             const event = standIn<KeyboardEvent>({ ...base, key: arg.key, code: arg.code, location: LOCATION[arg.code] || 0,
                             keyCode: arg.keyCode || 0, isComposing: !!arg.composing, repeat: false,
-                            altKey: !!arg.alt, ctrlKey: false, metaKey: false, shiftKey: false,
-                            getModifierState: (name: string) => name === 'Alt' && !!arg.alt });
+                            timeStamp: arg.at ?? i,
+                            altKey: !!arg.alt, ctrlKey: !!arg.ctrl, metaKey: !!arg.meta, shiftKey: false,
+                            getModifierState: (name: string) => (name === 'Alt' && !!arg.alt) || (name === 'Control' && !!arg.ctrl) || (name === 'Meta' && !!arg.meta) });
             if (type === 'keydown') input._handleKeyDown(event);
             else if (type === 'keypress') input._handleKeyPress(event);
             else input._handleKeyUp(event);
@@ -563,6 +568,7 @@ async function compose(engineName: string, steps: ComposeStep[]): Promise<string
     }
     // The chord a composition held back goes out on a timer once it ends.
     await new Promise((resolve) => { setTimeout(resolve, 10); });
+    clearTimeout(input._momentaryChordModsTimer);
     return input.sent;
 }
 
@@ -584,6 +590,69 @@ for (const [engineName, steps] of Object.entries(DEAD_KEY)) {
     check(`${engineName}: Option+E then E leaves the e-acute typed`, typed(sent) === 'é',
           `${JSON.stringify(typed(sent))} from ${sent.join(' ')}`);
     check(`${engineName}: and its dead key is no Alt+E`, !sent.includes(`kd,${XK.Alt_L}`), sent.join(' '));
+}
+
+// A Command chord over an open Hangul syllable: every engine reports it as the
+// input method's key (keyCode 229), which commits the syllable, Blink and Gecko
+// before the commit and WebKit after it where the method took the key. Where
+// the key also edits text, Blink then reports it once more as itself, from the
+// same native event (render_widget_host_view_cocoa.mm).
+const SYLLABLE: ComposeStep[] = [['compositionstart', ''], ['compositionupdate', '한'], ['keydown', { key: 'Meta', code: 'MetaLeft', meta: true, composing: true }]];
+const COMMIT: ComposeStep[] = [['textInput', '한'], ['compositionend', '한']];
+const COMMAND_UP: ComposeStep = ['keyup', { key: 'Meta', code: 'MetaLeft' }];
+const imeKey = (key: string, code: string, more: Partial<KeyArg> = {}): ComposeStep => ['keydown', { key, code, keyCode: 229, meta: true, ...more }];
+const IME_CHORDS: [name: string, engine: string, steps: ComposeStep[], wire: string][] = [
+    ['blink-mac: Cmd+A', 'blink-mac', [...SYLLABLE, imeKey('a', 'KeyA', { composing: true }), ...COMMIT, COMMAND_UP], `kd,${XK.Control_L} kd,97 ku,97 ku,${XK.Control_L}`],
+    ['gecko-mac: Cmd+A', 'gecko-mac', [...SYLLABLE, imeKey('Process', 'KeyA', { composing: true }), ...COMMIT, COMMAND_UP], `kd,${XK.Control_L} kd,97 ku,97 ku,${XK.Control_L}`],
+    ['webkit-mac: Cmd+A', 'webkit-mac', [...SYLLABLE, ...COMMIT, imeKey('a', 'KeyA'), COMMAND_UP], `kd,${XK.Control_L} kd,97 ku,97 ku,${XK.Control_L}`],
+    ['blink-mac: Cmd+Backspace, reported twice,', 'blink-mac', [...SYLLABLE, imeKey('Backspace', 'Backspace', { composing: true, at: 90 }), ...COMMIT,
+        ['keydown', { key: 'Backspace', code: 'Backspace', keyCode: 8, meta: true, at: 90 }], COMMAND_UP], `kd,${XK.Control_L} kd,${XK.BackSpace} ku,${XK.BackSpace} ku,${XK.Control_L}`],
+    ['blink-mac: Ctrl+K, reported twice,', 'blink-mac', [...SYLLABLE.slice(0, 2), ['keydown', { key: 'k', code: 'KeyK', keyCode: 229, ctrl: true, composing: true, at: 90 }], ...COMMIT,
+        ['keydown', { key: 'k', code: 'KeyK', keyCode: 75, ctrl: true, at: 90 }]], `kd,${XK.Control_L} kd,107 ku,107 ku,${XK.Control_L}`],
+];
+/** The part of a wire after the syllable's own presses. */
+const afterSyllable = (sent: string[]): string => sent.slice(sent.findLastIndex((m) => m.endsWith(`,${0x0100d55c}`)) + 1).join(' ');
+for (const [name, engineName, steps, expected] of IME_CHORDS) {
+    const got = afterSyllable(await compose(engineName, steps));
+    check(`${name} over an open syllable is the Control chord, once, after it`, got === expected, got === expected ? got : `${got} != ${expected}`);
+}
+
+// The Command key itself went down over the syllable, so the page never held it
+// and cannot tell its side; whichever it is, its keyup leaves nothing held.
+const stillHeld = (sent: string[]): string[] => sent.filter((m, i) => m.startsWith('kd,') && !sent.slice(i).includes(m.replace('kd', 'ku')));
+const command = (action: 'keydown' | 'keyup', side: string, more: Partial<KeyArg> = {}): ComposeStep => [action, { key: 'Meta', code: `Meta${side}`, ...more }];
+const cmdC: ComposeStep = ['keydown', { key: 'c', code: 'KeyC', keyCode: 67, meta: true }];
+const NEXT_SYLLABLE: ComposeStep[] = [['compositionstart', ''], ['compositionupdate', 'ㄱ'], ['keydown', { key: 'r', code: 'KeyR', keyCode: 229, composing: true }]];
+for (const engineName of ['blink-mac', 'gecko-mac', 'webkit-mac']) {
+    // WebKit commits the syllable before it reports the key, the others after.
+    const cmdA: ComposeStep[] = engineName === 'webkit-mac' ? [...COMMIT, imeKey('a', 'KeyA')]
+        : [imeKey(engineName === 'gecko-mac' ? 'Process' : 'a', 'KeyA', { composing: true }), ...COMMIT];
+    const open = (side: string): ComposeStep[] => [...SYLLABLE.slice(0, 2), command('keydown', side, { meta: true, composing: true })];
+    for (const [name, steps] of [
+        ['left Command', [...open('Left'), ...cmdA, cmdC, command('keyup', 'Left')]],
+        ['right Command', [...open('Right'), ...cmdA, cmdC, command('keyup', 'Right')]],
+        ['both Commands, the left let go first,', [...open('Left'), command('keydown', 'Right', { meta: true, composing: true }), ...cmdA, cmdC,
+            command('keyup', 'Left', { meta: true }), cmdC, command('keyup', 'Right')]],
+        ['both Commands, the right let go first,', [...open('Right'), command('keydown', 'Left', { meta: true, composing: true }), ...cmdA, cmdC,
+            command('keyup', 'Right', { meta: true }), cmdC, command('keyup', 'Left')]],
+    ] satisfies [string, ComposeStep[]][]) {
+        const sent = await compose(engineName, [...steps, ...NEXT_SYLLABLE]);
+        const chords = sent.filter((m) => m === 'kd,99').length;
+        const syllable = sent.slice(0, sent.findLastIndex((m) => m.startsWith('kd,') && m.endsWith(`,${0x01003131}`)));
+        check(`${engineName}: ${name} pressed over a syllable leaves nothing held for the next one`,
+              chords === steps.filter((step) => step === cmdC).length && stillHeld(syllable).length === 0, sent.join(' '));
+    }
+    const sent = await compose(engineName, [command('keydown', 'Left', { meta: true }), command('keydown', 'Right', { meta: true }), cmdC,
+        command('keyup', 'Right', { meta: true }), cmdC, command('keyup', 'Left')]);
+    check(`${engineName}: Control stays held while one of two Commands is down`,
+          sent.filter((m) => m === `kd,${XK.Control_L}`).length === 1 && sent.at(-1) === `ku,${XK.Control_L}`, sent.join(' '));
+}
+Input.macCmdAsCtrl = false;
+try {
+    const got = afterSyllable(await compose('blink-mac', IME_CHORDS[0][2]));
+    check('and the Super chord with the setting off', got === `kd,${XK.Super_L} kd,97 ku,97 ku,${XK.Super_L}`, got);
+} finally {
+    Input.macCmdAsCtrl = true;
 }
 
 // Windows dead keys in Gecko, whose key after one names both characters where

@@ -2046,6 +2046,8 @@ export class Input {
     /** The keydown last seen, where it left its text to the keypress events after it (`_handleKeyPress`), else null. */
     _writingKey!: { key: string; code: string } | null;
     _pendingChord!: PendingChord | null;
+    /** Code and time stamp of the keydown `_pendingChord` was last taken from. */
+    _composedChordKey: string | undefined;
     _momentaryChordMods!: Set<number>;
     _momentaryChordModsTimer!: ReturnType<typeof setTimeout> | null;
     _chordKeySent!: boolean;
@@ -3140,7 +3142,9 @@ export class Input {
      * held until the composition settles and applied after the text; no
      * prompt commit means the IME consumed it. The armed Control counts as an
      * intended Ctrl either way, as the Korean IME can deliver the Process
-     * keydown with ctrlKey unset.
+     * keydown with ctrlKey unset. Where the key also edits text (Cmd+Backspace,
+     * Ctrl+K), Blink on macOS reports it once more after the commit, as itself
+     * and with the same time stamp: the chord has it already.
      *
      * The Windows AltGr and macOS remaps describe physical keys, so an event
      * the page constructed -- a soft keyboard naming the modifier it wants
@@ -3208,14 +3212,17 @@ export class Input {
                 (event.key !== 'Dead' || optionChord) && !this._composesText(event)) {
                 const chordKeysym = KeyboardUtil.getKeysymFromCode(event.code);
                 if (chordKeysym) {
+                    const commandAsControl = this._commandMeansControl(event);
                     if ((this.isComposing || event.isComposing) && !optionChord) {
                         this._pendingChord = {
                             keysym: chordKeysym,
-                            ctrl: event.ctrlKey || armedCtrl, alt: event.altKey,
-                            meta: event.metaKey, shift: event.shiftKey,
+                            ctrl: event.ctrlKey || armedCtrl || commandAsControl, alt: event.altKey,
+                            meta: event.metaKey && !commandAsControl, shift: event.shiftKey,
                             at: performance.now(),
                         };
+                        this._composedChordKey = `${event.code} ${event.timeStamp}`;
                     } else {
+                        if (commandAsControl) this._holdCommandAsControl(event.code);
                         if (optionChord) {
                             if (this.isComposing) {
                                 // WebKit starts the dead-key composition and streams its
@@ -3244,6 +3251,11 @@ export class Input {
                     }
                 }
             }
+            _stopEvent(event);
+            return;
+        }
+
+        if (this._composedChordKey === `${event.code} ${event.timeStamp}`) {
             _stopEvent(event);
             return;
         }
@@ -3303,28 +3315,7 @@ export class Input {
             return;
         }
 
-        if (browser.isMac() && Input.macCmdAsCtrl && _isPhysicalKey(event) && code !== "MetaLeft" &&
-            code !== "MetaRight" && event.metaKey && !event.ctrlKey && !event.altKey &&
-            !this._commandIsControl()) {
-            if (this._keyDownList["MetaLeft"] || this._keyDownList["MetaRight"]) {
-                console.log(`macOS: Cmd+key detected for code '${code}'. Remapping Cmd to Ctrl.`);
-                const command = this._keyDownList["MetaLeft"] ? "MetaLeft" : "MetaRight";
-                if (this._keyDownList["MetaLeft"]) {
-                    this._sendKeyEvent(this._keyDownList["MetaLeft"], "MetaLeft", false);
-                }
-                if (this._keyDownList["MetaRight"]) {
-                    this._sendKeyEvent(this._keyDownList["MetaRight"], "MetaRight", false);
-                }
-                // Held on Command's code, whose state _releaseDesyncedModifiers reads for it.
-                this._sendKeyEvent(KeyTable.XK_Control_L, command, true);
-            } else {
-                // Command went down before the page had the keyboard (held through
-                // Cmd+Tab back to it): it stands for Control from this chord on, held
-                // on the left Command's code for its keyup, or the next event showing
-                // it up, to release.
-                this._sendKeyEvent(KeyTable.XK_Control_L, "MetaLeft", true);
-            }
-        }
+        if (this._commandMeansControl(event)) this._holdCommandAsControl(code);
 
         if ((browser.isMac() || browser.isIOS()) && _isPhysicalKey(event)) {
             if (Input.macOptionAsAlt && (code === 'AltLeft' || code === 'AltRight')) {
@@ -3493,6 +3484,7 @@ export class Input {
             // Focus moved to a native control while the stream held the key.
             const code = KeyboardUtil.getKeyCode(event);
             if (code in this._keyDownList) this._releaseLostKey(code);
+            this._releaseCommandControl(event);
             return;
         }
         if (!this._guac_markEvent(event)) return;
@@ -3522,6 +3514,7 @@ export class Input {
         if (event.key === 'Dead') this._suppressDeadCompositionArmedAt = 0;
         const keysym = this._keyDownList[code];
         this._sendKeyEvent(keysym, code, false);
+        this._releaseCommandControl(event);
         const modState = MODIFIER_STATE_BY_CODE[code];
         if (modState && modState !== 'Shift') this._doubtChordKey();
 
@@ -4020,6 +4013,53 @@ export class Input {
             if (keysyms.includes(this._keyDownList[code])) return true;
         }
         return false;
+    }
+
+    /**
+     * Whether an event is a macOS Command chord that names the Control one
+     * (`mac_cmd_as_ctrl`): Command alone, or with Shift, over another key.
+     * @param event
+     * @returns
+     */
+    _commandMeansControl(event: KeyboardEvent): boolean {
+        const code = KeyboardUtil.getKeyCode(event);
+        return browser.isMac() && Input.macCmdAsCtrl && _isPhysicalKey(event) && code !== "MetaLeft" &&
+            code !== "MetaRight" && event.metaKey && !event.ctrlKey && !event.altKey;
+    }
+
+    /**
+     * Holds Control for the Command key that is down, in place of what
+     * Command was sent as. It is held on Command's code, whose state
+     * `_releaseDesyncedModifiers` reads for it. A Command that went down before
+     * the page had the keyboard (held through Cmd+Tab back to it), or while an
+     * input method composed, is taken for the left one: the keyup after which no
+     * Command is down (`_releaseCommandControl`), or the next event showing it
+     * up, releases it.
+     * @param code The key pressed under Command.
+     */
+    _holdCommandAsControl(code: string): void {
+        if (this._commandIsControl()) return;
+        const command = !this._keyDownList["MetaLeft"] && this._keyDownList["MetaRight"] ? "MetaRight" : "MetaLeft";
+        for (const held of ["MetaLeft", "MetaRight"]) {
+            if (!this._keyDownList[held]) continue;
+            console.log(`macOS: Cmd+key detected for code '${code}'. Remapping Cmd to Ctrl.`);
+            this._sendKeyEvent(this._keyDownList[held], held, false);
+        }
+        this._sendKeyEvent(KeyTable.XK_Control_L, command, true);
+    }
+
+    /**
+     * Releases the Control a macOS Command stands for once the keyup of either
+     * Command says none is down: the page may hold it on the other one's code
+     * (`_holdCommandAsControl`).
+     * @param event A keyup.
+     */
+    _releaseCommandControl(event: KeyboardEvent): void {
+        const code = KeyboardUtil.getKeyCode(event);
+        if (!browser.isMac() || (code !== 'MetaLeft' && code !== 'MetaRight') || event.metaKey || !_isPhysicalKey(event)) return;
+        for (const held of ['MetaLeft', 'MetaRight']) {
+            if (this._keyDownList[held] === KeyTable.XK_Control_L) this._sendKeyEvent(KeyTable.XK_Control_L, held, false);
+        }
     }
 
     /** True while a macOS Command key holds the Control a chord made it stand for. */
