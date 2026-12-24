@@ -15,6 +15,10 @@
 //! (Klipper) neither records nor re-offers each typed character. The restore waits for the
 //! paste's fetch, and the app's read of it, where the app compositor's selection reports its
 //! sends, else a fixed margin.
+//!
+//! A VTE terminal pastes PRIMARY on Shift+Insert, so the route declines where the clipboard it
+//! writes cannot hold PRIMARY: the CLIPBOARD selection alone that Mutter's remote-desktop session
+//! sets ([`HostClipboard::Session`]).
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -23,7 +27,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use log::{debug, error};
 
-use super::{Clipboard, CompositorClipboard, Payload, SECRET_HINTS};
+use super::{Clipboard, CompositorClipboard, HostClipboard, Payload, SECRET_HINTS};
 
 /// How long the focused app has to fetch a pasted text before the clipboard is restored where
 /// nothing reports the fetch: Konsole under KWin took 50-80 ms for a session's first paste,
@@ -43,7 +47,8 @@ const INSERT: u32 = 0xFF63;
 /// What became of a text typed by pasting it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pasted {
-    /// Nothing was pasted: an injection was running, the write failed, or a step raised.
+    /// Nothing was pasted: an injection was running, the clipboard cannot hold PRIMARY, the
+    /// write failed, or a step raised.
     Failed,
     /// The chord was sent, and the selection, whose sends are reported, was read by no app.
     Ignored,
@@ -98,12 +103,17 @@ impl Clipboard {
         }
     }
 
-    /// Save, write, paste, restore.
+    /// Save, write, paste, restore; nothing where the clipboard cannot hold PRIMARY.
     async fn paste_cycle(
         self: &Arc<Self>,
         text: &str,
         keys: &dyn PasteKeys,
     ) -> Result<Pasted, String> {
+        if self.host_xwayland_bridge().await.is_none()
+            && self.host_clipboard.lock().0 == HostClipboard::Session
+        {
+            return Ok(Pasted::Failed);
+        }
         let previous = self.read(true).await;
         if !self.write(Payload::concealed(text), None).await {
             return Ok(Pasted::Failed);
