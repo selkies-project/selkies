@@ -1405,11 +1405,7 @@ impl Session {
         let home = env.get("HOME").map(PathBuf::from).filter(|h| h.is_dir());
         let quiet = self.quiet_desktop;
         let ours: BTreeSet<u32> = self.children.iter().map(Child::id).collect();
-        let session_marker = self.session_marker();
-        self.desktop_preserved = Self::adopted_processes(&ours)
-            .into_iter()
-            .filter(|pid| !Self::adopted_belongs_to_desktop(*pid, &session_marker, &[]))
-            .collect();
+        self.desktop_preserved = Self::adopted_processes(&ours).into_iter().collect();
         let (index, pgid) = self
             .spawn_in_group(&argv, Some(&env), home.as_deref(), None, quiet, true)
             .map_err(|e| format!("the desktop did not start: {e}"))?;
@@ -3270,6 +3266,25 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
+        let bare_service = session
+            .spawn(
+                &argv(&[
+                    "sh",
+                    "-c",
+                    r#"env -i /usr/bin/sleep 30 & echo $! > "$HOME/bare_orphan.pid""#,
+                ]),
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        session.children[bare_service].wait().unwrap();
+        let bare_orphan_pid: i32 = fs::read_to_string(home.path().join("bare_orphan.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         let entry = Entry::from([(
             "Exec".to_string(),
             r#"sh -c 'sleep 30 & echo $! > "$HOME/group.pid"; setsid sleep 30 & echo $! > "$HOME/escaped.pid"; setsid env -i /usr/bin/sleep 30 & echo $! > "$HOME/hidden.pid"; exit 0'"#
@@ -3327,6 +3342,7 @@ mod tests {
         assert!(kill(Pid::from_raw(hidden_pid), None::<Signal>).is_ok());
         assert!(kill(Pid::from_raw(shared_pid), None::<Signal>).is_ok());
         assert!(kill(Pid::from_raw(shared_orphan_pid), None::<Signal>).is_ok());
+        assert!(kill(Pid::from_raw(bare_orphan_pid), None::<Signal>).is_ok());
         session.stop_desktop();
         assert!(
             kill(Pid::from_raw(group_pid), None::<Signal>).is_err(),
@@ -3348,6 +3364,10 @@ mod tests {
             kill(Pid::from_raw(shared_orphan_pid), None::<Signal>).is_ok(),
             "a shared session service's adopted orphan stays up across a desktop restart"
         );
+        assert!(
+            kill(Pid::from_raw(bare_orphan_pid), None::<Signal>).is_ok(),
+            "an adopted orphan that predates the desktop stays up whatever its environment"
+        );
         assert!(!session.groups.contains(&group));
         assert!(session.desktop_group.is_none());
         assert!(session.desktop_id.is_none());
@@ -3356,6 +3376,10 @@ mod tests {
         assert!(
             kill(Pid::from_raw(shared_orphan_pid), None::<Signal>).is_err(),
             "the shared orphan ends with the session"
+        );
+        assert!(
+            kill(Pid::from_raw(bare_orphan_pid), None::<Signal>).is_err(),
+            "the bare orphan ends with the session"
         );
     }
 
