@@ -2201,7 +2201,7 @@ impl NvencEncoder {
             } else {
                 "libcuda.so.1"
             };
-            let lib = Library::new(lib_name)
+            let lib = super::driver_library(lib_name)
                 .map_err(|e| format!("Could not load CUDA library ({}): {}", lib_name, e))?;
 
             macro_rules! load {
@@ -2275,7 +2275,7 @@ impl NvencEncoder {
     fn load_nvenc() -> Result<NvencLibrary, String> {
         unsafe {
             let lib_name = NVENC_DLL_NAME;
-            let lib = Library::new(lib_name)
+            let lib = super::driver_library(lib_name)
                 .map_err(|e| format!("Could not load NVENC library ({}): {}", lib_name, e))?;
 
             let create_instance = *lib

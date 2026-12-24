@@ -98,6 +98,46 @@ compile_error!(
     "pixelflux needs a software H.264 encoder: enable the `gpl` feature (libx264, the default) or `openh264`."
 );
 
+/// Load the library `name` of the GPU's driver or of the system. Windows is asked for it in
+/// System32 alone, where a driver puts its own: the ordinary search starts in the program's
+/// folder and ends in the current one, where a file of that name would run in its place.
+pub(crate) fn driver_library(name: &str) -> Result<libloading::Library, libloading::Error> {
+    // SAFETY: a library of the driver or the system, which its programs load alike.
+    unsafe {
+        #[cfg(windows)]
+        {
+            use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
+            Library::load_with_flags(name, LOAD_LIBRARY_SEARCH_SYSTEM32).map(Into::into)
+        }
+        #[cfg(not(windows))]
+        libloading::Library::new(name)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod driver_library_tests {
+    use super::driver_library;
+
+    /// A library beside the program is found by the ordinary search and is not loaded; one of the
+    /// system's is.
+    #[test]
+    fn a_driver_comes_from_the_system_directory_alone() {
+        let name = "pixelflux_planted.dll";
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("version.dll");
+        let planted = std::env::current_exe().unwrap().with_file_name(name);
+        std::fs::copy(system, &planted).unwrap();
+        // SAFETY: a copy of a library of the system's.
+        let found = unsafe { libloading::Library::new(name) }.map(drop);
+        let loaded = driver_library(name).map(drop);
+        std::fs::remove_file(planted).unwrap();
+        assert!(found.is_ok(), "{found:?}");
+        assert!(loaded.is_err());
+        assert!(driver_library("version.dll").is_ok());
+    }
+}
+
 /// A software encoder the build runs for one codec: the library's name as reported to Python
 /// and the logs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
