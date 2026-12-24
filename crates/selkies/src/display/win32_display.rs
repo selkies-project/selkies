@@ -22,9 +22,8 @@ use parking_lot::Mutex;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CDS_FULLSCREEN, CDS_GLOBAL, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
-    DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, DM_DISPLAYFREQUENCY,
-    DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
-    EnumDisplaySettingsExW,
+    DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICEW, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+    DM_POSITION, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_DISPLAYCHANGE,
@@ -56,63 +55,60 @@ pub struct Output {
     pub primary: bool,
 }
 
-/// The displays Windows currently offers: the primary first, then the Virtual Display Driver
-/// outputs (in enumeration order), then any other outputs. The display id in CaptureSettings and
-/// the layout keys use this order, so a second display captures the VDD output a second browser
-/// screen adds rather than a left-hand console or physical monitor the driver enumerated first.
-pub fn outputs() -> Vec<Output> {
-    let mut out: Vec<(Output, bool)> = Vec::new();
-    for index in 0.. {
-        let mut device = DISPLAY_DEVICEW {
-            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
-            ..Default::default()
-        };
-        if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &mut device, 0) }.as_bool() {
-            break;
-        }
-        let name = String::from_utf16_lossy(&device.DeviceName);
-        let name = name.trim_end_matches('\0').to_string();
-        if name.is_empty() {
-            continue;
-        }
-        let mut mode = DEVMODEW {
-            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-            ..Default::default()
-        };
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        if !unsafe {
-            EnumDisplaySettingsExW(
-                PCWSTR::from_raw(wide.as_ptr()),
-                ENUM_CURRENT_SETTINGS,
-                &mut mode,
-                Default::default(),
-            )
-        }
-        .as_bool()
-        {
-            continue;
-        }
-        let hardware_id = String::from_utf16_lossy(&device.DeviceID);
-        let virtual_display = is_virtual_display_driver_id(hardware_id.trim_end_matches('\0'));
-        let adapter = String::from_utf16_lossy(&device.DeviceString)
-            .trim_end_matches('\0')
-            .to_string();
-        out.push((
-            Output {
-                adapter,
-                width: mode.dmPelsWidth as i32,
-                height: mode.dmPelsHeight as i32,
-                refresh: f64::from(mode.dmDisplayFrequency),
-                x: unsafe { mode.Anonymous1.Anonymous2.dmPosition.x },
-                y: unsafe { mode.Anonymous1.Anonymous2.dmPosition.y },
-                primary: device.StateFlags.contains(DISPLAY_DEVICE_PRIMARY_DEVICE),
-                name,
-            },
-            virtual_display,
-        ));
+/// The current mode of the display `name`; `None` where it shows nothing.
+fn current_settings(name: &str) -> Option<DEVMODEW> {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut mode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    unsafe {
+        EnumDisplaySettingsExW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+            Default::default(),
+        )
     }
-    out.sort_by_key(|(output, virtual_display)| (!output.primary, !*virtual_display));
-    out.into_iter().map(|(output, _)| output).collect()
+    .as_bool()
+    .then_some(mode)
+}
+
+/// The displays Windows currently offers, as the capture counts them (`pixelflux::displays`): the
+/// primary first, then the Virtual Display Driver's outputs, then any other. The display id in
+/// CaptureSettings, the layout keys, and the place input goes to are all counted in that one list,
+/// so a second browser screen shows the monitor it is laid out on and clicks land there. Where a
+/// display's settings cannot be read, it keeps its place in the list with the monitor's rectangle.
+pub fn outputs() -> Vec<Output> {
+    pixelflux::displays()
+        .into_iter()
+        .map(|display| {
+            let (x, y, width, height) = display.bounds;
+            let shown = Output {
+                name: display.name,
+                adapter: display.adapter,
+                width,
+                height,
+                refresh: 0.0,
+                x,
+                y,
+                primary: display.primary,
+            };
+            match current_settings(&shown.name) {
+                Some(mode) => Output {
+                    width: mode.dmPelsWidth as i32,
+                    height: mode.dmPelsHeight as i32,
+                    refresh: f64::from(mode.dmDisplayFrequency),
+                    // SAFETY: a display's settings carry its position, a printer's the other.
+                    x: unsafe { mode.Anonymous1.Anonymous2.dmPosition.x },
+                    // SAFETY: as above.
+                    y: unsafe { mode.Anonymous1.Anonymous2.dmPosition.y },
+                    ..shown
+                },
+                None => shown,
+            }
+        })
+        .collect()
 }
 
 /// The current realized mode of `name`, matched as a Win32 device name.
@@ -288,23 +284,10 @@ pub fn set_client_mode_transient(
         return false;
     }
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut mode = DEVMODEW {
-        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-        ..Default::default()
-    };
-    if !unsafe {
-        EnumDisplaySettingsExW(
-            PCWSTR::from_raw(wide.as_ptr()),
-            ENUM_CURRENT_SETTINGS,
-            &mut mode,
-            Default::default(),
-        )
-    }
-    .as_bool()
-    {
+    let Some(mut mode) = current_settings(name) else {
         debug!(target: "display", "Current mode for {name} could not be read before {width}x{height}");
         return false;
-    }
+    };
     mode.dmPelsWidth = width as u32;
     mode.dmPelsHeight = height as u32;
     mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
@@ -879,6 +862,24 @@ mod tests {
             (restored.width, restored.height),
             (original.width, original.height)
         );
+    }
+
+    /// Every display id names the monitor its capture shows, in the same place: a click on a second
+    /// screen lands on the monitor that screen shows.
+    #[test]
+    fn the_layout_counts_the_monitors_as_the_capture_does() {
+        let captured = pixelflux::ScreenCapture::new().list_outputs().unwrap();
+        let laid_out = outputs();
+        assert_eq!(captured.len(), laid_out.len());
+        for ((id, x, y, width, height, ..), output) in captured.into_iter().zip(&laid_out) {
+            let at = (output.x, output.y, output.width, output.height);
+            assert_eq!(at, (x, y, width, height), "monitor {id} is {}", output.name);
+            let key = match id {
+                0 => crate::core::PRIMARY_DISPLAY.to_string(),
+                _ => format!("display{}", id + 1),
+            };
+            assert_eq!(output_layout(&key), Some(Layout::new(x, y, width, height)));
+        }
     }
 
     /// Requires an interactive Windows desktop; run with `--ignored`.

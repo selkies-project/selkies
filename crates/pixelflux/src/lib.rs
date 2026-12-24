@@ -178,8 +178,8 @@ pub use wayland::compositor::{
 
 #[cfg(windows)]
 pub use crate::windows::{
-    OutputDesc, ScreenCapture, recording_status, screenshot_png, shutdown, start_recording,
-    start_recording_screens, stop_recording,
+    Display, OutputDesc, ScreenCapture, displays, recording_status, screenshot_png, shutdown,
+    start_recording, start_recording_screens, stop_recording,
 };
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;

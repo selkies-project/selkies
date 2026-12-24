@@ -53,8 +53,21 @@ impl Monitor {
     }
 }
 
-/// The displays the Virtual Display Driver shows, by name.
-fn virtual_displays() -> Vec<String> {
+/// One monitor as a consumer that sets modes and places input tells it from the others.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Display {
+    /// Its display's name (`\\\\.\\DISPLAY1`).
+    pub name: String,
+    /// What the system calls the adapter that shows it.
+    pub adapter: String,
+    /// `(x, y, width, height)` on the desktop, in its own pixels.
+    pub bounds: (i32, i32, i32, i32),
+    pub primary: bool,
+}
+
+/// The displays the system knows, whether or not one shows a part of the desktop: the name of
+/// each, what its adapter is called, and that adapter's hardware ID.
+fn devices() -> Vec<(String, String, String)> {
     let mut found = Vec::new();
     for index in 0.. {
         let mut device = DISPLAY_DEVICEW {
@@ -65,12 +78,11 @@ fn virtual_displays() -> Vec<String> {
         if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &mut device, 0) }.as_bool() {
             break;
         }
-        if text(&device.DeviceID)
-            .to_ascii_lowercase()
-            .starts_with("root\\mttvdd")
-        {
-            found.push(text(&device.DeviceName));
-        }
+        found.push((
+            text(&device.DeviceName),
+            text(&device.DeviceString),
+            text(&device.DeviceID),
+        ));
     }
     found
 }
@@ -119,7 +131,11 @@ pub(crate) fn list() -> Vec<Monitor> {
             LPARAM((&raw mut handles) as isize),
         )
     };
-    let drivers = virtual_displays();
+    let drivers: Vec<String> = devices()
+        .into_iter()
+        .filter(|(_, _, id)| id.to_ascii_lowercase().starts_with("root\\mttvdd"))
+        .map(|(name, ..)| name)
+        .collect();
     let mut monitors: Vec<Monitor> = handles
         .into_iter()
         .filter_map(|handle| {
@@ -145,6 +161,30 @@ pub(crate) fn at(id: u32) -> Option<Monitor> {
 /// The monitor on the display `device`.
 pub(super) fn on(device: &str) -> Option<Monitor> {
     list().into_iter().find(|m| m.device == device)
+}
+
+/// Every monitor by its display's name, in the order of [`list`], which a capture's `display_id`
+/// counts by: who sets a monitor's mode or puts the pointer on it goes by this list and no other,
+/// so what a page calls its second screen is one monitor for all of them.
+pub fn displays() -> Vec<Display> {
+    let devices = devices();
+    list()
+        .into_iter()
+        .map(|m| Display {
+            adapter: devices
+                .iter()
+                .find(|(name, ..)| *name == m.device)
+                .map_or_else(String::new, |(_, adapter, _)| adapter.clone()),
+            bounds: (
+                m.bounds.left,
+                m.bounds.top,
+                m.width() as i32,
+                m.height() as i32,
+            ),
+            primary: m.primary,
+            name: m.device,
+        })
+        .collect()
 }
 
 /// Every monitor for a consumer, with whether a capture of this process has it. A monitor is
@@ -304,6 +344,13 @@ mod tests {
         assert_eq!(on(&first.device).as_ref(), Some(&first));
         assert_eq!(info(first.handle).unwrap().1, first.device);
         assert_eq!(at(1000), None);
+        let named: Vec<String> = displays().into_iter().map(|d| d.name).collect();
+        let listed: Vec<String> = list().into_iter().map(|m| m.device).collect();
+        assert_eq!(
+            named, listed,
+            "one order for who captures and who sets modes"
+        );
+        assert!(displays()[0].primary);
         let (id, _, _, width, height, scale, _) = outputs()[0];
         assert_eq!((id, scale), (0, 1.0));
         assert_eq!(

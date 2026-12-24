@@ -40,7 +40,7 @@ mod wgc;
 
 pub(crate) use adapters::{open_texture_encoder, probe as probe_adapter};
 pub use capture::{ScreenCapture, screenshot_png, shutdown};
-pub use monitors::OutputDesc;
+pub use monitors::{Display, OutputDesc, displays};
 pub use recording::{recording_status, start_recording, start_recording_screens, stop_recording};
 
 /// The text of a structure's fixed field, up to its first zero.
