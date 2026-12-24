@@ -3730,6 +3730,7 @@ fn start_capture_on_display(
             );
         }
         (settings.width, settings.height) = size;
+        report::size(settings.width, settings.height);
         scale
     });
     if host_capture && let Some(host) = &state.host {

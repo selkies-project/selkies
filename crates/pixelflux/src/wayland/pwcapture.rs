@@ -330,13 +330,7 @@ pub fn prefer_host_pointer<T>(
 /// Publish a cursor meta's stream-pixel position to `HOST_POINTER` while a host session holds it,
 /// claiming the moves up to `motion`.
 fn publish_host_pointer(shared: &Shared, x: i32, y: i32, motion: u64) {
-    let (mut place, asked) = {
-        let cfg = shared.cfg.lock().unwrap();
-        (cfg.place, cfg.scale.is_some())
-    };
-    if asked {
-        place.logical = logical_size(place.size, shared.sink.monitor_scale());
-    }
+    let place = shared.cfg.lock().unwrap().place;
     let stream = shared
         .negotiated
         .lock()
@@ -1619,22 +1613,13 @@ mod tests {
         assert_eq!(reported_scale(&enum_format_pods(&cfg(false))[0]), None);
     }
 
-    /// A cursor on a monitor Mutter scaled moves in its logical pixels, and in the capture's
-    /// own where Mutter reported no scale.
+    /// A monitor Mutter scaled is smaller in logical pixels by the scale it reports, and the
+    /// capture's own size where it reported none.
     #[test]
     fn a_scaled_monitor_is_smaller_in_logical_pixels() {
         assert_eq!(logical_size((2560, 1312), None), (2560, 1312));
         assert_eq!(logical_size((2560, 1312), Some(2.0)), (1280, 656));
         assert_eq!(logical_size((2560, 1312), Some(4.0 / 3.0)), (1920, 984));
-        let place = |reported| CursorPlace {
-            origin: (0, 0),
-            size: (1600, 820),
-            logical: logical_size((1600, 820), reported),
-        };
-        let at = host_pointer_at(place(Some(1.25)), (1600, 820), 1000, 400, 0);
-        assert_eq!((at.x, at.y, at.scale), (1000.0, 400.0, 1.25));
-        let at = host_pointer_at(place(None), (1600, 820), 1000, 400, 0);
-        assert_eq!(at.scale, 1.0);
     }
 
     /// The tag as Mutter reads it: a dictionary of strings, the number as C writes it.

@@ -2677,8 +2677,7 @@ fn region_origin(
 /// A relative move of `d` stream pixels in the units the host moves its pointer by: a monitor
 /// Mutter reports at a scale moves one logical pixel per unit.
 fn host_delta(d: (f64, f64), reported: Option<f32>) -> (f64, f64) {
-    let _ = reported;
-    d
+    reported.map_or(d, |s| (d.0 / f64::from(s), d.1 / f64::from(s)))
 }
 
 /// The size the portal addresses the stream of a display captured at `want` in: the one it
@@ -2688,8 +2687,7 @@ fn portal_size(
     want: (i32, i32),
     reported: Option<f32>,
 ) -> (i32, i32) {
-    let _ = reported;
-    announced.unwrap_or(want)
+    announced.unwrap_or_else(|| crate::wayland::pwcapture::logical_size(want, reported))
 }
 
 /// A union-layout point in the logical space of the stream behind `slot`: the slot captures
@@ -3518,9 +3516,8 @@ fn portal_capture_loop(
                 size: w.size,
                 // The logical size the portal announces for the stream, as injection reads it
                 // (`HostSession::scale_at`), else the output's. A grown monitor's is the
-                // display's: the monitor takes its size from the stream after the portal
-                // announced one, and the scale Mutter reports for it is applied where the
-                // cursor is placed (`pwcapture::publish_host_pointer`).
+                // display's: the host is unscaled, and the monitor takes its size from the
+                // stream after the portal announced one.
                 logical: if grown {
                     w.size
                 } else {
