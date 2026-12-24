@@ -44,6 +44,8 @@ pub mod audit;
 pub mod auth;
 pub mod client;
 pub mod computer_use;
+#[cfg(windows)]
+mod displays;
 pub mod embedded;
 pub mod listen;
 #[cfg(windows)]
@@ -317,6 +319,9 @@ pub trait Supervisor: Send + Sync {
     async fn diagnostics(&self) -> Json {
         Json::Object(serde_json::Map::new())
     }
+    /// The host gained or lost monitors, where the displays are those: the active transport lays
+    /// out what is left and tells its pages.
+    async fn refresh_displays(&self) {}
 }
 
 /// The Prometheus registry `/api/metrics` renders: the body and its content type.

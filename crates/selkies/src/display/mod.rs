@@ -57,19 +57,39 @@
 //! processes run with (`dpi::pids_on_display`, `dpi::session_env`), never through whatever
 //! bus Selkies inherited, since another display's session may share the home and would
 //! apply the change live.
+//!
+//! On Windows the displays are the host's monitors, those a virtual display driver adds among
+//! them (`win32_display`): `dpi_win.rs`, `monitors_win.rs`, and `resize_win.rs` answer the same
+//! calls through Win32, and `manager` lists the monitors and changes the driver's (`vdd`) for
+//! `/api/displays`.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 pub mod capture;
+#[cfg(target_os = "linux")]
 pub mod control;
+#[cfg(target_os = "linux")]
 pub mod desktops;
+#[cfg_attr(windows, path = "dpi_win.rs")]
 pub mod dpi;
 pub mod geometry;
+#[cfg(windows)]
+pub mod manager;
 pub mod modes;
+#[cfg_attr(windows, path = "monitors_win.rs")]
 pub mod monitors;
+#[cfg_attr(windows, path = "resize_win.rs")]
 pub mod resize;
+#[cfg(any(windows, test))]
+pub mod vdd;
+#[cfg(windows)]
+mod vdd_driver;
 pub mod wayland;
+#[cfg(windows)]
+pub mod win32_display;
+#[cfg(target_os = "linux")]
 pub mod x11;
+#[cfg(target_os = "linux")]
 pub mod xrandr;
 
 use std::collections::BTreeMap;
@@ -87,15 +107,23 @@ pub use geometry::{
     output_layout_stage, parse_resize_dims, reconcile_realized_layout, window_moves,
 };
 pub use monitors::{
-    MultiMonitorWindowManager, WindowSnapshot, announce_monitor_change, apply_monitor_layout,
-    clear_selkies_monitors, follow_display_moves, replace_selkies_monitors, window_snapshot,
+    MultiMonitorWindowManager, announce_monitor_change, apply_monitor_layout,
+    clear_selkies_monitors, replace_selkies_monitors,
 };
+#[cfg(target_os = "linux")]
+pub use monitors::{WindowSnapshot, follow_display_moves, window_snapshot};
 pub use resize::{
     ResolutionInfo, apply_extended_layout, apply_output_layout, get_new_res, grow_framebuffer,
     has_pluggable_outputs, read_realized_root, refresh_output_mode, resize_display,
     retire_displays,
 };
 pub use wayland::{WAYLAND_SCREEN_OUTPUT_ID, WaylandOutputs, wayland_output_id};
+
+/// The host monitor a display id names, where the displays are the host's monitors: `primary` is
+/// the first, 0, and `displayN` the one numbered N-1.
+pub fn monitor_index(display_id: &str) -> u32 {
+    wayland_output_id(Some(display_id)).saturating_sub(1)
+}
 
 /// A display's rectangle, `(x, y, w, h)` in root coordinates.
 pub type Rect = (i32, i32, i32, i32);
@@ -177,6 +205,7 @@ impl fmt::Display for DisplayError {
 
 impl std::error::Error for DisplayError {}
 
+#[cfg(target_os = "linux")]
 impl From<x11rb::errors::ReplyError> for DisplayError {
     fn from(e: x11rb::errors::ReplyError) -> DisplayError {
         match e {
@@ -190,12 +219,14 @@ impl From<x11rb::errors::ReplyError> for DisplayError {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl From<x11rb::errors::ConnectionError> for DisplayError {
     fn from(e: x11rb::errors::ConnectionError) -> DisplayError {
         DisplayError::Connection(e.to_string())
     }
 }
 
+#[cfg(target_os = "linux")]
 impl From<x11rb::errors::ConnectError> for DisplayError {
     fn from(e: x11rb::errors::ConnectError) -> DisplayError {
         DisplayError::Connection(e.to_string())
