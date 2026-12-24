@@ -330,17 +330,19 @@ async function blockRestart(host: Host, res: Checks): Promise<void> {
         res.check('restart: stream up', Boolean(await waitVideo(page, 'websockets')), '');
         const divert = await waitDivert(page, true, 15, true);
         res.check('restart: jpeg decodes in the video worker', divert.on && divert.rows > 0, divert);
-        const sample = await picture.wait(page, 10);
-        res.check('restart: the picture is on the screen', picture.matches(sample), sample);
+        // Where the picture keeps changing, whose rows are the stream's newest. The tab hides within
+        // a few seconds of the start, so the next stream's first ids trail the last ones closely.
+        const spot = async (): Promise<number[] | null> => (await sampleAt(page, [1060, 440, 900, 600, 650, 200]))?.inside ?? null;
+        const moving = await spot();
+        res.check('restart: the changing picture is on the screen', moving !== null && !near(moving, [0, 0, 0]), moving);
         await hide(true);
         await sleep(1000);
         await picture.clear();
         await sleep(500);
         await hide(false);
-        // Black where the picture kept changing, whose rows are the last stream's newest.
         let left: number[] | null = null;
         for (const until = Date.now() + 5000; Date.now() < until;) {
-            left = (await sampleAt(page, [1060, 440, 900, 600, 650, 200]))?.inside ?? null;
+            left = await spot();
             if (near(left, [0, 0, 0])) break;
             await sleep(250);
         }
