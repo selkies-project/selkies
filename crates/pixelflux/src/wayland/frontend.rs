@@ -1534,12 +1534,44 @@ impl WlrLayerShellHandler for AppState {
     }
 }
 
+/// The most subsurfaces one below another a client may nest, itself included: a tree is walked by
+/// recursion on every commit and render, which a chain of thousands overflows the stack of.
+/// Toolkits nest a handful.
+const MAX_SUBSURFACE_DEPTH: usize = 100;
+
+/// Whether the tree `surface` just joined under `parent` runs past [`MAX_SUBSURFACE_DEPTH`].
+fn nests_too_deep(surface: &WlSurface, parent: &WlSurface) -> bool {
+    use smithay::wayland::compositor::{get_children, get_parent};
+    let mut depth = 2;
+    let mut above = get_parent(parent);
+    while let Some(next) = above {
+        depth += 1;
+        above = get_parent(&next);
+    }
+    let mut below = get_children(surface);
+    while depth <= MAX_SUBSURFACE_DEPTH && !below.is_empty() {
+        depth += 1;
+        below = below.iter().flat_map(get_children).collect();
+    }
+    depth > MAX_SUBSURFACE_DEPTH
+}
+
 /// Core `wl_compositor` protocol: per-surface commit handling plus the window
 /// map/configure/focus state machine.
 impl CompositorHandler for AppState {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor_state
     }
+
+    fn new_subsurface(&mut self, surface: &WlSurface, parent: &WlSurface) {
+        if nests_too_deep(surface, parent) {
+            surface.post_error(
+                smithay::reexports::wayland_server::protocol::wl_surface::Error::DefunctRoleObject,
+                format!("subsurfaces nested past {MAX_SUBSURFACE_DEPTH}"),
+            );
+        }
+    }
+
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
         if let Some(data) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
             return &data.compositor_state;

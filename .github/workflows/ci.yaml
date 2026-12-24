@@ -253,6 +253,8 @@ jobs:
         run: cargo test --locked -p pixelflux --test wayland_shm_shrink -- --include-ignored
       - name: A virtual keyboard's keymap cut short while it is read is dropped
         run: cargo test --locked -p pixelflux --test wayland_keymap_shrink -- --include-ignored
+      - name: A client nesting subsurfaces without end is ended alone
+        run: cargo test --locked -p pixelflux --test wayland_subsurface_depth -- --include-ignored
       - name: A clipboard type with a NUL byte is refused
         run: cargo test --locked -p pixelflux --test wayland_clipboard_types -- --include-ignored
       - name: An output past the capture size bound is refused with an error
