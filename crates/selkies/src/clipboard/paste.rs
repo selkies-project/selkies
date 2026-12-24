@@ -18,7 +18,7 @@
 //!
 //! A VTE terminal pastes PRIMARY on Shift+Insert, so the route declines where the clipboard it
 //! writes cannot hold PRIMARY: the CLIPBOARD selection alone that Mutter's remote-desktop session
-//! sets ([`HostClipboard::Session`]).
+//! sets, which the route asks for as it types ([`CompositorClipboard::clipboard_session_app`]).
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use log::{debug, error};
 
-use super::{Clipboard, CompositorClipboard, HostClipboard, Payload, SECRET_HINTS};
+use super::{Clipboard, CompositorClipboard, Payload, SECRET_HINTS};
 
 /// How long the focused app has to fetch a pasted text before the clipboard is restored where
 /// nothing reports the fetch: Konsole under KWin took 50-80 ms for a session's first paste,
@@ -71,6 +71,20 @@ pub trait PasteKeys: Send + Sync {
 }
 
 impl Clipboard {
+    /// Whether the app compositor's clipboard calls go to the host's Mutter session now, which
+    /// holds the CLIPBOARD selection alone. Asked as the route types rather than read from the
+    /// probe [`Self::host_xwayland_bridge`] holds for its cooldown: that probe may have run before
+    /// the host connected, while the calls go to the session as soon as it carries them.
+    async fn app_clipboard_is_a_session(&self) -> bool {
+        let Some(comp) = self.compositor.clone() else {
+            return false;
+        };
+        let display = self.session.app_display();
+        tokio::task::spawn_blocking(move || comp.clipboard_session_app(&display))
+            .await
+            .is_ok_and(|carried| carried.unwrap_or(false))
+    }
+
     /// Type `text` by replacing the clipboard with it, pasting via Shift+Insert, and
     /// restoring what was copied before.
     pub async fn inject_text_via_clipboard(
@@ -109,9 +123,7 @@ impl Clipboard {
         text: &str,
         keys: &dyn PasteKeys,
     ) -> Result<Pasted, String> {
-        if self.host_xwayland_bridge().await.is_none()
-            && self.host_clipboard.lock().0 == HostClipboard::Session
-        {
+        if self.host_xwayland_bridge().await.is_none() && self.app_clipboard_is_a_session().await {
             return Ok(Pasted::Failed);
         }
         let previous = self.read(true).await;
