@@ -4322,8 +4322,8 @@ mod qp_bound_sweep {
         use super::{X264_ME_RANGE, set_x264_me_range};
         use crate::fixtures::{Canvas, changed_blocks, paint_video};
         use crate::pipeline::X11Pipeline;
-        let (w, h) = (1280usize, 720usize);
-        let (window_w, window_h) = (640usize, 400usize);
+        let (w, h) = (1920usize, 1080usize);
+        let (window_w, window_h) = (960usize, 648usize);
         let window = Canvas::new(window_w, window_h);
         let mut desktop = vec![0; w * h * 4];
         paint_video(&mut desktop, w, (0, 0, w, h), 1);
@@ -4341,21 +4341,21 @@ mod qp_bound_sweep {
                 video_crf: 25,
                 ..Default::default()
             });
-            let (mut left, mut top) = (300usize, 160usize);
+            let (mut left, mut top) = (480usize, 216usize);
             let (mut frame, mut previous) = (desktop.clone(), vec![0; w * h * 4]);
             let mut bytes = 0;
             for (dx, dy) in [
                 (0isize, 0isize),
-                (52, 18),
-                (60, -34),
-                (-28, -56),
-                (-66, 12),
-                (-40, 58),
-                (30, 62),
-                (64, -10),
-                (24, -60),
-                (-58, -26),
-                (-62, 36),
+                (92, 28),
+                (-60, -88),
+                (-96, 20),
+                (30, 92),
+                (94, -24),
+                (-26, -94),
+                (-92, 40),
+                (64, 82),
+                (88, -50),
+                (-90, -34),
             ] {
                 left = left.checked_add_signed(dx).unwrap();
                 top = top.checked_add_signed(dy).unwrap();
@@ -4376,10 +4376,10 @@ mod qp_bound_sweep {
             }
             bytes
         };
-        let (narrow, wide) = (coded(24), coded(X264_ME_RANGE));
+        let (narrow, wide) = (coded(32), coded(X264_ME_RANGE));
         assert!(
-            wide * 6 < narrow * 5,
-            "{wide} bytes, {narrow} over 24 pixels"
+            wide * 5 < narrow * 4,
+            "{wide} bytes, {narrow} over 32 pixels"
         );
     }
 
