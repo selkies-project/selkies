@@ -450,9 +450,11 @@ impl H264EncoderWrapper {
     }
 
     /// `new`, with a constant-rate session's first frame given a budget of its own where `key`
-    /// names one, `(budget_kbit, level_idc)`: the rate is that budget a frame and the VBV buffer
-    /// that budget, full, until `restore_rate`, and the level is pinned to the one the session it
-    /// replaces declared, which the raised rate would otherwise lift.
+    /// names one, `(budget_kbit, level_idc, dpb_frames)`: the rate is that budget a frame and the
+    /// VBV buffer that budget, full, until `restore_rate`. The level and the decoded picture
+    /// buffer are those of the session it replaces: the raised rate would lift the one, and a
+    /// frame rate shed since that session opened could leave the other too short for the climb
+    /// back, which opens no session again (`reconfigure_rate`).
     #[allow(clippy::too_many_arguments)]
     fn open(
         width: i32,
@@ -468,7 +470,7 @@ impl H264EncoderWrapper {
         min_qp: i32,
         max_qp: i32,
         reference_frames: u32,
-        key: Option<(i32, i32)>,
+        key: Option<(i32, i32, u32)>,
     ) -> Option<Self> {
         unsafe {
             let mut param: codec_sys::x264::x264_param_t = std::mem::zeroed();
@@ -496,12 +498,17 @@ impl H264EncoderWrapper {
             } else {
                 0
             };
-            let dpb = x264_dpb_frames(
-                width as u32,
-                height as u32,
-                frame_rate.ceil(),
-                bitrate_bps,
-                reference_frames,
+            let dpb = key.map_or_else(
+                || {
+                    x264_dpb_frames(
+                        width as u32,
+                        height as u32,
+                        frame_rate.ceil(),
+                        bitrate_bps,
+                        reference_frames,
+                    )
+                },
+                |(_, _, frames)| frames,
             );
             param.i_dpb_size = dpb as i32;
             if cbr_mode {
@@ -510,7 +517,7 @@ impl H264EncoderWrapper {
                 param.rc.i_bitrate = bk;
                 param.rc.i_vbv_max_bitrate = bk;
                 param.rc.i_vbv_buffer_size = vbv_kbit.max(1);
-                if let Some((budget, level)) = key {
+                if let Some((budget, level, _)) = key {
                     let rate = ((f64::from(budget) * frame_rate.fps()) as i32).max(bk);
                     param.rc.i_bitrate = rate;
                     param.rc.i_vbv_max_bitrate = rate;
@@ -703,14 +710,14 @@ impl H264EncoderWrapper {
     /// `bitrate / fps`, so a CBR session takes a new frame rate, a new bitrate and a new VBV live
     /// as the bitrate that leaves a frame its budget (`told_kbps`): congestion control climbs back
     /// to the configured frame rate a step a second, and a key frame at each would go out on a
-    /// link that is short already. A frame rate past what the declared level admits
-    /// (`level_admits`) reopens the encoder, since a decoder learns a level only from a sequence
-    /// header, and so does any at a constant quality, where x264 codes a frame the coarser the
-    /// shorter it stands. The reopen carries the new bitrate/VBV too, and a fresh session emits an
-    /// IDR on its first frame; a failed reopen keeps the working session instead of nulling the
-    /// handle. A CRF session's peak, set, moved, or lifted, never reaches x264 (`follow_peak`).
-    /// The tracked mirror advances only on success so it cannot drift from the encoder's real
-    /// state.
+    /// link that is short already. A frame rate past what the declared level admits, its bitrate
+    /// counted (`level_admits`), reopens the encoder, since a decoder learns a level only from a
+    /// sequence header, and so does any at a constant quality, where x264 codes a frame the
+    /// coarser the shorter it stands. The reopen carries the new bitrate/VBV too, and a fresh
+    /// session emits an IDR on its first frame; a failed reopen keeps the working session instead
+    /// of nulling the handle. A CRF session's peak, set, moved, or lifted, never reaches x264
+    /// (`follow_peak`). The tracked mirror advances only on success so it cannot drift from the
+    /// encoder's real state.
     pub fn reconfigure_rate(&mut self, bitrate_kbps: i32, vbv_kbit: i32, fps: f64) {
         let bk = bitrate_kbps.saturating_abs();
         let new_fps = x264_frame_rate(fps);
@@ -723,7 +730,7 @@ impl H264EncoderWrapper {
         if !rate_changed && !fps_changed {
             return;
         }
-        let live = self.is_cbr && (!fps_changed || self.level_admits(new_fps));
+        let live = self.is_cbr && (!fps_changed || self.level_admits(bk, new_fps));
         let told = if live {
             self.told_kbps(bk, new_fps)
         } else {
@@ -768,8 +775,8 @@ impl H264EncoderWrapper {
     /// The bitrate x264 is told for a constant rate of `kbps` at `fps`. x264 budgets a frame, and
     /// fills its buffer after one, by the bitrate over the frame rate it was opened at, and a
     /// constant rate reads the two only as that quotient, so the bitrate it is told is higher by
-    /// as much as the frames come slower. `None` where x264 would clip it, or where a whole
-    /// kbit/s would miss it by over a percent.
+    /// as much as the frames come slower. `None` past the most x264 takes, and under 50 kbit/s,
+    /// where rounding to a whole kbit/s could miss it by over a percent.
     fn told_kbps(&self, kbps: i32, fps: FrameRate) -> Option<i32> {
         if fps == self.open_fps {
             return Some(kbps);
@@ -780,18 +787,26 @@ impl H264EncoderWrapper {
             .then_some(told.round() as i32)
     }
 
-    /// Whether the level the stream declared admits its pictures at `fps`, by x264's own table.
-    fn level_admits(&self, fps: FrameRate) -> bool {
+    /// Whether the level the stream declared admits its pictures at `fps` and `kbps`, by x264's
+    /// own table.
+    fn level_admits(&self, kbps: i32, fps: FrameRate) -> bool {
         let macroblocks = |side: i32| i64::from(side.unsigned_abs().div_ceil(16));
         let frame = macroblocks(self.width) * macroblocks(self.height);
-        let table = unsafe { codec_sys::x264::x264_levels.as_ptr() };
-        // The table ends on a level of zero.
+        // The table has the Baseline profile's bitrates, which High 10 and High 4:4:4 multiply.
+        let profile = match (self.is_i444, self.bit_depth > 8) {
+            (true, _) => 4,
+            (false, true) => 3,
+            (false, false) => 1,
+        };
         (0..)
-            .map(|i| unsafe { &*table.add(i) })
+            // SAFETY: `x264_levels` is a static array that an entry of level 0 ends, and
+            // `take_while` asks for no entry past that one.
+            .map(|i| unsafe { &*codec_sys::x264::x264_levels.as_ptr().add(i) })
             .take_while(|level| level.level_idc != 0)
             .find(|level| i32::from(level.level_idc) == self.level_idc)
             .is_some_and(|level| {
-                frame * i64::from(fps.num) <= i64::from(level.mbps) * i64::from(fps.den)
+                i64::from(kbps) <= i64::from(level.bitrate) * profile
+                    && frame * i64::from(fps.num) <= i64::from(level.mbps) * i64::from(fps.den)
             })
     }
 
@@ -933,11 +948,7 @@ impl H264EncoderWrapper {
     /// has the budget of `HELD_KEY_BUDGET_S` of the target; true where it opened, and
     /// `restore_rate` is owed after the frame.
     fn open_for_held_key(&mut self) -> bool {
-        let level = unsafe {
-            let mut param: codec_sys::x264::x264_param_t = std::mem::zeroed();
-            codec_sys::x264::x264_encoder_parameters(self.encoder, &mut param);
-            param.i_level_idc
-        };
+        let running = self.params();
         let budget = (f64::from(self.current_bitrate) * super::HELD_KEY_BUDGET_S).round() as i32;
         let fresh = Self::open(
             self.width,
@@ -953,7 +964,7 @@ impl H264EncoderWrapper {
             self.min_qp,
             self.max_qp,
             self.reference_frames,
-            Some((budget, level)),
+            Some((budget, running.i_level_idc, running.i_dpb_size as u32)),
         );
         let Some(mut fresh) = fresh else { return false };
         fresh.held_qp = self.held_qp;
@@ -4301,7 +4312,7 @@ mod qp_bound_sweep {
     }
 
     /// x264 is opened at the capture's rate as the fraction it names, its SPS declares that
-    /// rate, and a session moved to another rate reopens at it.
+    /// rate, and a session moved to another rate holds that one as its fraction too.
     #[cfg(feature = "gpl")]
     #[test]
     fn x264_takes_the_frame_rate_as_its_fraction() {
@@ -6056,6 +6067,7 @@ mod qp_bound_sweep {
     /// A frame rate past the level the stream declared reopens the session on a key frame at a
     /// higher one, which a decoder learns from no other frame; one the level admits is taken live
     /// though the session opened at a lower one. A constant-quality session reopens at either.
+    /// So does a frame rate the level admits that comes with a bitrate it does not.
     #[cfg(feature = "gpl")]
     #[test]
     fn x264_reopens_for_a_frame_rate_past_its_level() {
@@ -6089,6 +6101,58 @@ mod qp_bound_sweep {
             assert_eq!(coded[1].1, coded[0].1, "30 and 60 fps share a level");
             assert!(coded[2].1 > coded[0].1, "240 fps: {coded:?}");
         }
+        let (w, h) = (640usize, 360usize);
+        let (y, uv) = (vec![90u8; w * h], vec![128u8; w * h / 4]);
+        let mut enc =
+            H264EncoderWrapper::new(w as i32, h as i32, 25, false, 8.0, 1, true, 1000, 200, 0, 0)
+                .expect("x264 init");
+        let mut coded = Vec::new();
+        for (i, (fps, kbps)) in [(8.0, 1000), (20.0, 3000), (10.0, 8000)]
+            .into_iter()
+            .enumerate()
+        {
+            enc.reconfigure_rate(kbps, 200, fps);
+            let mut out = Vec::new();
+            enc.encode_with_headers(
+                &y,
+                &uv,
+                &uv,
+                w as i32,
+                (w / 2) as i32,
+                (w / 2) as i32,
+                i as u16,
+                i == 0,
+                true,
+                &mut out,
+            );
+            coded.push((h264_frame_type(&out), enc.params().i_level_idc));
+        }
+        let kinds: Vec<_> = coded.iter().map(|c| c.0).collect();
+        assert_eq!(kinds, [FRAME_KEY, FRAME_DELTA, FRAME_KEY], "{coded:?}");
+        assert!(coded[2].1 > coded[1].1, "8 Mbit/s: {coded:?}");
+    }
+
+    /// The session a held key frame opens at a shed frame rate keeps the decoded picture buffer
+    /// of the one it replaces: 3840x2160 fills a shorter one at 30 fps than at 120, and the climb
+    /// back within the declared level opens no session with the longer one again.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn a_held_key_frame_at_a_shed_frame_rate_keeps_the_sessions_buffer() {
+        use super::x264_dpb_frames;
+        let mut enc =
+            H264EncoderWrapper::new(3840, 2160, 25, false, 120.0, 1, true, 20000, 200, 0, 0)
+                .expect("x264 init");
+        let depth = |enc: &H264EncoderWrapper| enc.params().i_dpb_size as u32;
+        let opened = x264_dpb_frames(3840, 2160, 120, 20_000_000, 0);
+        assert!(x264_dpb_frames(3840, 2160, 30, 20_000_000, 0) < opened);
+        assert_eq!(depth(&enc), opened);
+        enc.reconfigure_rate(20000, 200, 30.0);
+        enc.hold_quantizer(20);
+        assert!(enc.open_for_held_key());
+        assert_eq!(depth(&enc), opened);
+        enc.restore_rate();
+        enc.reconfigure_rate(20000, 200, 120.0);
+        assert_eq!((depth(&enc), enc.current_fps.fps()), (opened, 120.0));
     }
 
     /// After a live frame-rate change the CBR stream still tracks the configured bitrate.
@@ -6099,9 +6163,8 @@ mod qp_bound_sweep {
     /// so per-frame size sits at the budget; a budget the noise cannot meet within the quantizer
     /// ceiling would read the encoder's shortfall instead), measures the mean encoded frame size at 60 fps, drops
     /// to 30 fps through `reconfigure_rate`, and requires the per-frame size to roughly double — so
-    /// the per-second bitrate is preserved rather than collapsing to half, as it did with the
-    /// session left budgeting for 60 fps (`x264_encoder_reconfig` never applies a frame-rate
-    /// change). Single-threaded so the rate-control measurement is deterministic; warmup frames are
+    /// the per-second bitrate holds, where a session left budgeting for 60 fps would halve it
+    /// (`x264_encoder_reconfig` never applies a frame-rate change). Single-threaded so the rate-control measurement is deterministic; warmup frames are
     /// discarded so the ABR controller does not skew the mean.
     #[cfg(feature = "gpl")]
     #[test]
