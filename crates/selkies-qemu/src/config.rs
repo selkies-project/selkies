@@ -170,7 +170,8 @@ impl Config {
             AudioMode::parse(env("QEMU_AUDIO_MODE").as_deref().unwrap_or("pulse"))?;
         let mut audio_sink = nonempty(env("QEMU_AUDIO_SINK"));
         let mut audio_source = nonempty(env("QEMU_AUDIO_SOURCE"));
-        let mut pulse_server = nonempty(env("PULSE_SERVER"));
+        let session_pulse_server = nonempty(env("PULSE_SERVER"));
+        let mut pulse_server = None;
         let mut microphone = parse_bool(env("QEMU_MICROPHONE").as_deref().unwrap_or("false"))?;
         let mut clipboard = !parse_bool(env("QEMU_NO_CLIPBOARD").as_deref().unwrap_or("false"))?;
         let mut dmabuf = !parse_bool(env("QEMU_DBUS_NO_DMABUF").as_deref().unwrap_or("false"))?;
@@ -242,6 +243,11 @@ impl Config {
                 "fixed-resolution" => fixed_resolution = Some(parse_resolution(&value(name)?)?),
                 _ => return Err(format!("unknown option --{name}\n{USAGE}")),
             }
+        }
+
+        // The session's own variable is no request for sound.
+        if audio_mode == AudioMode::Pulse {
+            pulse_server = pulse_server.or(session_pulse_server);
         }
 
         let transport_count = usize::from(dbus_addr.is_some())
@@ -526,6 +532,25 @@ mod tests {
             unreachable!()
         };
         assert_eq!(fd.transport, Transport::Fd { fd: 7 });
+    }
+
+    #[test]
+    fn a_session_with_a_sound_server_can_go_without_sound() {
+        let parse = |args: &[&str]| {
+            let session = |key: &str| (key == "PULSE_SERVER").then(|| "unix:/run/pulse".to_owned());
+            Config::parse(["--qmp", "/run/qmp.sock"].iter().chain(args), session)
+        };
+        let server = |args: &[&str]| match parse(args) {
+            Ok(Action::Run(config)) => config.pulse_server,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(server(&["--audio-mode", "off"]), None);
+        assert_eq!(server(&[]).as_deref(), Some("unix:/run/pulse"));
+        assert_eq!(
+            server(&["--pulse-server", "tcp:x"]).as_deref(),
+            Some("tcp:x")
+        );
+        assert!(parse(&["--audio-mode", "off", "--pulse-server", "tcp:x"]).is_err());
     }
 
     #[test]
