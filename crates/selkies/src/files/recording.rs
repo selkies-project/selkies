@@ -174,10 +174,11 @@ pub async fn handle_recording_start(
         log::warn!(target: "server", "Refused a recording not named as an MP4: {name:?}");
         return text(StatusCode::BAD_REQUEST, "Recording name must end in .mp4");
     }
+    let mut audio = state.recording_audio.lock().await;
     if pixelflux::recording_status().is_some_and(|s| s.active) {
         return refused("a recording is already active");
     }
-    let audio_socket = start_recording_audio(&state).await;
+    let audio_socket = start_recording_audio(&state, &mut audio).await;
     let path = target.as_path().to_string_lossy().into_owned();
     let started = {
         let (root, path, socket) = (state.root.clone(), path.clone(), audio_socket.clone());
@@ -190,7 +191,7 @@ pub async fn handle_recording_start(
     let status = match started {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => {
-            stop_recording_audio(&state).await;
+            stop_recording_audio(&mut audio).await;
             let reason = e.to_string();
             if reason.starts_with("no wayland output") {
                 log::warn!(target: "server", "Recording of display {display:?} refused: {reason}");
@@ -199,7 +200,7 @@ pub async fn handle_recording_start(
             return refused(&reason);
         }
         Err(e) => {
-            stop_recording_audio(&state).await;
+            stop_recording_audio(&mut audio).await;
             return refused(&e.to_string());
         }
     };
@@ -212,18 +213,21 @@ pub async fn handle_recording_start(
     axum::Json(status_json(&status)).into_response()
 }
 
-/// `DELETE /api/recording`: stop the recording and report what it wrote.
+/// `DELETE /api/recording`: stop the recording and report what it wrote. Its audio capture ends
+/// with it whatever the stop answers, one refused because nothing was recorded among them.
 pub async fn handle_recording_stop(
     State(state): State<Arc<FilesState>>,
     _grant: Grant,
 ) -> Response {
+    let mut audio = state.recording_audio.lock().await;
     let stopped = tokio::task::spawn_blocking(pixelflux::stop_recording).await;
+    stop_recording_audio(&mut audio).await;
+    drop(audio);
     let status = match stopped {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => return refused(&e.to_string()),
         Err(e) => return refused(&e.to_string()),
     };
-    stop_recording_audio(&state).await;
     let files: Vec<Json> = status
         .files
         .iter()
@@ -251,8 +255,12 @@ fn refused(reason: &str) -> Response {
 
 /// The Ogg Opus socket a recording's audio track is read from, served by a pcmflux capture of
 /// the session's sink with no sink callback, so no frame passes through this process; empty
-/// for a video-only recording: audio off, or a capture that does not start.
-async fn start_recording_audio(state: &Arc<FilesState>) -> String {
+/// for a video-only recording: audio off, or a capture that does not start. The capture is left
+/// in `audio`, the locked [`FilesState::recording_audio`].
+async fn start_recording_audio(
+    state: &Arc<FilesState>,
+    audio: &mut Option<pcmflux::AudioCapture>,
+) -> String {
     let config = &state.config;
     if !config.audio_enabled {
         return String::new();
@@ -307,14 +315,13 @@ async fn start_recording_audio(state: &Arc<FilesState>) -> String {
         let _ = tokio::task::spawn_blocking(move || capture.stop()).await;
         return String::new();
     }
-    *state.recording_audio.lock().await = Some(capture);
+    *audio = Some(capture);
     socket
 }
 
 /// Stop the recording's audio capture, if one runs.
-async fn stop_recording_audio(state: &Arc<FilesState>) {
-    let capture = state.recording_audio.lock().await.take();
-    if let Some(capture) = capture {
+async fn stop_recording_audio(audio: &mut Option<pcmflux::AudioCapture>) {
+    if let Some(capture) = audio.take() {
         let _ = tokio::task::spawn_blocking(move || capture.stop()).await;
     }
 }
