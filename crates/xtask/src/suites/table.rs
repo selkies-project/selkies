@@ -79,6 +79,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/socket_worker_sent_probe_audit.ts", "unit", 120),
     suite("tools/page_ping_audit.ts", "unit", 120),
     suite("tools/output_device_audit.ts", "unit", 120),
+    suite("tools/worker_stripes_audit.ts", "unit", 120),
     suite("tools/page_title_audit.ts", "unit", 120),
     suite("tools/socket_worker_ack_stamp_audit.ts", "unit", 120),
     suite("tools/audio_decoder_worker_audit.ts", "unit", 120),
@@ -995,7 +996,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/encoders.spec.ts",
         tier: "e2e",
         timeout: 900,
-        selectors: &["ws-x11", "wr-x11", "ws-wl", "wr-wl"],
+        selectors: &["ws-x11", "wr-x11", "ws-wl", "wr-wl", "jpeg return"],
         name: None,
     },
     Suite {

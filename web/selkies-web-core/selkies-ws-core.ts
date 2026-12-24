@@ -2779,6 +2779,10 @@ const chunkStamp = createChunkStamp();
 const JPEG_STRIPE_REORDER_WINDOW = ${JPEG_STRIPE_REORDER_WINDOW};
 let stripedOn = false, wirePort = null;
 let jpegLastRowId = {}, jpegRowHeights = {}, jpegPending = 0;
+// Stripes are numbered as they arrive. Those up to jpegEndedAt came before
+// striped mode last ended: their decodes still count out of jpegPending as
+// they land, and are never drawn.
+let jpegArrivals = 0, jpegEndedAt = 0;
 let stripeBack = null, stripeBackCtx = null;
 let stripeGeomW = 0, stripeGeomH = 0, stripeGeomKnown = false;
 let stripePendingId = null, stripeDirty = false, stripeBottom = false;
@@ -2787,7 +2791,7 @@ let presentedFrames = 0, wireDimsW = 0, wireDimsH = 0;
 const stripeClock = createStripeClock();
 
 function closeStripeState() {
-  jpegLastRowId = {}; jpegRowHeights = {}; jpegPending = 0;
+  jpegLastRowId = {}; jpegRowHeights = {}; jpegEndedAt = jpegArrivals;
   stripePendingId = null; stripeDirty = false; stripeBottom = false;
   if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
 }
@@ -2894,8 +2898,10 @@ function onJpegStripe(buffer, at) {
   stripeClock.note(frameId);
   const data = buffer.slice(6);
   if (data.byteLength === 0) return;
+  const arrival = ++jpegArrivals;
   const done = (image) => {
     jpegPending--;
+    if (image && arrival <= jpegEndedAt) { try { image.close(); } catch (err) {} image = null; }
     if (!image) { stripeMaybePresent(); return; }
     const last = jpegLastRowId[y];
     if (last !== undefined) {

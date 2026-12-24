@@ -18,6 +18,9 @@
 //         from the default encoder onto jpeg and back; the server restarts
 //         the capture each way and the picture survives. Over WebRTC the same
 //         select offers the full-frame encoders alone.
+// return: over WebSockets a session leaves jpeg while the screen moves, with
+//         stripes still in the worker's decoder, and comes back to it: what
+//         is painted last, with nothing after it, is on the screen.
 //
 // The picture is two known colors painted on the server: X11 windows on the
 // test display, or the Wayland observer's surface filled with one and
@@ -245,6 +248,62 @@ async function blockSwitch(host: Host, mode: string, wayland: boolean, res: Chec
         await host.stop();
     }
 }
+
+/** Holds every JPEG the video worker decodes for a fifth of a second, so the stream leaves JPEG with some in flight. */
+const SLOW_JPEG_JS = `(() => {
+  const slow = 'const decode = ImageDecoder.prototype.decode; ImageDecoder.prototype.decode = function (...a) {'
+    + ' return new Promise((r) => setTimeout(r, 200)).then(() => decode.apply(this, a)); };\\n';
+  const B = window.Blob;
+  window.Blob = function (parts, options) {
+    const worker = Array.isArray(parts) && typeof parts[0] === 'string' && parts[0].includes('function onJpegStripe');
+    return new B(worker ? [slow, ...parts] : parts, options);
+  };
+  window.Blob.prototype = B.prototype;
+})();`;
+
+/** Picks `encoder` as the dashboard does and waits for the stream to run it. */
+async function pickEncoder(page: Page, encoder: string): Promise<boolean> {
+    await within(page.evaluate((e) => { window.postMessage({ type: 'settings', settings: { encoder: e } }, window.location.origin); }, encoder));
+    const striped = encoder === 'jpeg';
+    return Object.keys(await waitStripes(page, striped)).length > 1 === striped;
+}
+
+async function blockReturn(host: Host, res: Checks): Promise<void> {
+    // No paint-over: a still screen is sent once, and nothing follows to push it out.
+    const { url } = await host.start({ label: 'return', mode: 'websockets', env: { SELKIES_ENCODER: 'jpeg', SELKIES_USE_PAINT_OVER_QUALITY: 'false' } });
+    const moving = new Picture(host, false, true);
+    const still = new Picture(host, false);
+    await moving.paint();
+    const [owner, page] = await openPage(url, 'websockets', 'chromium', SLOW_JPEG_JS);
+    try {
+        res.check('return: stream up', Boolean(await waitVideo(page, 'websockets')), '');
+        const divert = await waitDivert(page, true, 15, true);
+        res.check('return: jpeg decodes in the video worker', divert.on && divert.rows > 1, divert);
+        res.check('return: leaves jpeg', await pickEncoder(page, 'h264enc'), '');
+        res.check('return: comes back to jpeg', await pickEncoder(page, 'jpeg'), '');
+        await moving.clear();
+        await sleep(1000);
+        await still.paint();
+        const sample = await still.wait(page, 5);
+        res.check('return: the last picture painted is on the screen', still.matches(sample), sample);
+    } finally {
+        await owner.close();
+        await still.clear();
+        await moving.clear();
+        await host.stop();
+    }
+}
+
+test('jpeg return', async () => {
+    const res = new Checks('encoders-jpeg-return');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        await blockReturn(host, res);
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});
 
 for (const which of ['ws-x11', 'wr-x11', 'ws-wl', 'wr-wl']) {
     test(which, async () => {
