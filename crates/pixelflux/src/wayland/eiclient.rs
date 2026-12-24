@@ -82,6 +82,13 @@ enum Cmd {
     },
 }
 
+/// Sets the keymap of the compositor behind the EIS socket: Mutter's `SetKeymap`.
+pub(crate) trait KeymapSetter: Send + 'static {
+    /// Set `keymap` (XKB text) to start on layout `layout`, or give the compositor its own
+    /// keymap back with `None`.
+    fn set(&self, keymap: Option<&str>, layout: u32) -> Result<(), String>;
+}
+
 /// A handle to a live EIS session: input methods push commands and wake the worker.
 pub(crate) struct EiInjector {
     queue: Arc<Mutex<Vec<Cmd>>>,
@@ -93,7 +100,8 @@ impl EiInjector {
     /// Bring up an injector over an EIS socket (from the portal's `ConnectToEIS`), returning it
     /// only once the handshake has bound a keyboard or a pointer. The worker thread owns the
     /// socket for the session's life.
-    pub(crate) fn spawn(fd: OwnedFd) -> Result<Self, String> {
+    pub(crate) fn spawn(fd: OwnedFd, setter: Option<Box<dyn KeymapSetter>>) -> Result<Self, String> {
+        let _ = setter;
         let stream = std::os::unix::net::UnixStream::from(fd);
         let context = ei::Context::new(stream).map_err(|e| format!("EIS context: {e}"))?;
         let (wake_rd, wake_wr) = wake_pipe()?;
@@ -174,6 +182,16 @@ impl EiInjector {
         let v = steps * 120;
         let (x, y) = if axis == 0 { (0, v) } else { (v, 0) };
         self.push(Cmd::ScrollDiscrete { x, y });
+    }
+
+    /// Whether text any layout lacks can be typed here.
+    pub(crate) fn types_text(&self) -> bool {
+        false
+    }
+
+    /// Type `text` after the keys queued before it.
+    pub(crate) fn type_text(&self, text: &str) {
+        let _ = text;
     }
 
     pub(crate) fn key(&self, xkb_keycode: u32, keysym: Option<u32>, pressed: bool) {
@@ -712,8 +730,11 @@ fn key_state(pressed: bool) -> ei::keyboard::KeyState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wayland::keymap::compile_rmlvo;
+    use crate::wayland::keymap::{compile_keymap, compile_rmlvo};
     use reis::eis;
+    use smithay::input::keyboard::xkb;
+    use std::os::fd::AsFd;
+    use std::sync::mpsc;
     use reis::handshake::EisHandshaker;
     use reis::request::{EisRequest, EisRequestConverter};
     use std::os::unix::net::UnixStream;
@@ -900,6 +921,274 @@ mod tests {
         })
     }
 
+    /// What a fake Mutter was asked: each `SetKeymap`, its keymap (none for a reset) and
+    /// layout index, and what its keyboards typed, read as a client reads keys: through the
+    /// keymap of the keyboard each key arrived on, at its layout.
+    #[derive(Default)]
+    struct Mutter {
+        typed: String,
+        sets: Vec<(Option<String>, u32)>,
+        lost: usize,
+    }
+
+    /// A request to the fake Mutter's thread: a `SetKeymap` and where to answer it, or the
+    /// user switching to another keymap and layout.
+    enum Ctl {
+        Set(Option<String>, u32, mpsc::Sender<Result<(), String>>),
+        Switch(String, u32),
+    }
+
+    /// The fake Mutter's `SetKeymap`, as an injector calls it.
+    struct FakeSetter {
+        ctl: mpsc::Sender<Ctl>,
+        refuse: Arc<AtomicBool>,
+    }
+
+    impl KeymapSetter for FakeSetter {
+        fn set(&self, keymap: Option<&str>, layout: u32) -> Result<(), String> {
+            if self.refuse.load(Ordering::Relaxed) {
+                return Err("refused".into());
+            }
+            let (tx, rx) = mpsc::channel();
+            self.ctl
+                .send(Ctl::Set(keymap.map(str::to_string), layout, tx))
+                .map_err(|e| e.to_string())?;
+            rx.recv_timeout(Duration::from_secs(2))
+                .map_err(|e| e.to_string())?
+        }
+    }
+
+    /// Mutter's EIS side as 50.1 behaves (measured): one keyboard carrying its keymap as
+    /// `strlen` bytes with no NUL, and on every keymap change that keyboard removed and a new
+    /// one added with the keymap compiled and written back, started on the layout asked for,
+    /// resumed some milliseconds later, the call answered after. A key sent to the keyboard
+    /// in between reaches nothing.
+    struct FakeMutter {
+        seen: Arc<Mutex<Mutter>>,
+        ctl: mpsc::Sender<Ctl>,
+        refuse: Arc<AtomicBool>,
+        client: Option<OwnedFd>,
+    }
+
+    impl FakeMutter {
+        fn start(keymap: &str, layout: u32) -> Self {
+            let (server, client) = UnixStream::pair().unwrap();
+            let seen = Arc::new(Mutex::new(Mutter::default()));
+            let (ctl, rx) = mpsc::channel();
+            let (base, out) = (keymap.to_string(), seen.clone());
+            std::thread::spawn(move || fake_mutter(server, base, layout, out, rx));
+            Self {
+                seen,
+                ctl,
+                refuse: Arc::new(AtomicBool::new(false)),
+                client: Some(OwnedFd::from(client)),
+            }
+        }
+
+        fn injector(&mut self) -> EiInjector {
+            let setter = FakeSetter {
+                ctl: self.ctl.clone(),
+                refuse: self.refuse.clone(),
+            };
+            EiInjector::spawn(self.client.take().unwrap(), Some(Box::new(setter)))
+                .expect("injector binds the keyboard")
+        }
+
+        fn typed(&self) -> String {
+            self.seen.lock().unwrap().typed.clone()
+        }
+
+        fn sets(&self) -> Vec<(Option<String>, u32)> {
+            self.seen.lock().unwrap().sets.clone()
+        }
+
+        /// Wait up to two seconds for the keyboards to have typed `want`; what they typed.
+        fn wait_typed(&self, want: &str) -> String {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while self.typed() != want && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.typed()
+        }
+    }
+
+    /// The thread of [`FakeMutter`].
+    fn fake_mutter(
+        sock: UnixStream,
+        base: String,
+        mut layout: u32,
+        seen: Arc<Mutex<Mutter>>,
+        ctl: mpsc::Receiver<Ctl>,
+    ) {
+        let ctx = eis::Context::new(sock).unwrap();
+        let mut handshaker = EisHandshaker::new(&ctx, 1);
+        let resp = 'hs: loop {
+            if ctx.read().is_err() {
+                return;
+            }
+            while let Some(pr) = ctx.pending_request() {
+                if let PendingRequestResult::Request(req) = pr
+                    && let Ok(Some(resp)) = handshaker.handle_request(req)
+                {
+                    break 'hs resp;
+                }
+            }
+        };
+        let mut converter = EisRequestConverter::new(&ctx, resp, 1);
+        let handle = converter.handle().clone();
+        let seat = handle.add_seat(Some("test"), DeviceCapability::Keyboard.into());
+        let _ = handle.flush();
+        let add = |text: &str, layout: u32| {
+            let written = compile_keymap(text)
+                .expect("a keymap Mutter takes compiles")
+                .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+            let fd = crate::wayland::wlclient::memfd_with(written.as_bytes()).unwrap();
+            let device = seat.add_device(
+                Some("virtual keyboard"),
+                eis::device::DeviceType::Virtual,
+                DeviceCapability::Keyboard.into(),
+                |device| {
+                    if let Some(kbd) = device.interface::<eis::Keyboard>() {
+                        kbd.keymap(
+                            eis::keyboard::KeymapType::Xkb,
+                            written.len() as u32,
+                            fd.as_fd(),
+                        );
+                    }
+                },
+            );
+            device.resumed();
+            if let Some(kbd) = device.interface::<eis::Keyboard>() {
+                handle.with_next_serial(|serial| kbd.modifiers(serial, 0, 0, 0, layout));
+            }
+            let _ = handle.flush();
+            let mut state = xkb::State::new(&compile_keymap(&written).unwrap());
+            state.update_mask(0, 0, 0, 0, 0, layout);
+            (device, state)
+        };
+        let mut keyboard = None;
+        loop {
+            let mut fds = [libc::pollfd {
+                fd: ctx.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            if unsafe { libc::poll(fds.as_mut_ptr(), 1, 5) } > 0 {
+                if ctx.read().is_err() {
+                    return;
+                }
+                while let Some(pr) = ctx.pending_request() {
+                    if let PendingRequestResult::Request(req) = pr {
+                        let _ = converter.handle_request(req);
+                    }
+                }
+            }
+            while let Some(req) = converter.next_request() {
+                match req {
+                    EisRequest::Bind(_) if keyboard.is_none() => {
+                        keyboard = Some(add(&base, layout));
+                    }
+                    EisRequest::KeyboardKey(k) => {
+                        let mut out = seen.lock().unwrap();
+                        let Some((device, state)) = keyboard.as_mut().filter(|(d, _)| *d == k.device)
+                        else {
+                            out.lost += 1;
+                            continue;
+                        };
+                        let _ = device;
+                        let code = xkb::Keycode::new(k.key + EVDEV_OFFSET);
+                        if matches!(k.state, eis::keyboard::KeyState::Press) {
+                            let text = state.key_get_utf8(code);
+                            if !text.chars().any(char::is_control) {
+                                out.typed.push_str(&text);
+                            }
+                            state.update_key(code, xkb::KeyDirection::Down);
+                        } else {
+                            state.update_key(code, xkb::KeyDirection::Up);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match ctl.try_recv() {
+                Ok(Ctl::Set(text, index, reply)) => {
+                    seen.lock().unwrap().sets.push((text.clone(), index));
+                    if let Some((device, _)) = keyboard.take() {
+                        device.remove();
+                        let _ = handle.flush();
+                    }
+                    std::thread::sleep(Duration::from_millis(12));
+                    if text.is_some() {
+                        layout = index;
+                    }
+                    keyboard = Some(add(text.as_deref().unwrap_or(&base), layout));
+                    let _ = reply.send(Ok(()));
+                }
+                Ok(Ctl::Switch(text, index)) => {
+                    if let Some((device, _)) = keyboard.take() {
+                        device.remove();
+                        let _ = handle.flush();
+                    }
+                    layout = index;
+                    keyboard = Some(add(&text, layout));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
+        }
+    }
+
+    fn rmlvo(layouts: &str) -> String {
+        compile_rmlvo("", "pc105", layouts, "", "").expect("the xkb data files are in the sandbox")
+    }
+
+    /// Text the layout lacks is typed on spare keys the injector binds through `SetKeymap`,
+    /// with the keys around it in their order: none goes to the keyboard Mutter is about to
+    /// replace, nor is lost while it has no keyboard, and a joined emoji arrives whole, one
+    /// code point a key.
+    #[test]
+    fn text_the_layout_lacks_is_typed_on_spare_keys_mutter_was_given() {
+        let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
+        let injector = mutter.injector();
+        assert!(injector.types_text());
+        injector.key(53, None, true);
+        injector.key(53, None, false);
+        injector.type_text("aé🤷\u{200d}♂\u{fe0f}b");
+        injector.key(29, None, true);
+        injector.key(29, None, false);
+        assert_eq!(mutter.wait_typed("xaé🤷\u{200d}♂\u{fe0f}by"), "xaé🤷\u{200d}♂\u{fe0f}by");
+        let sets = mutter.sets();
+        assert_eq!(sets.len(), 1, "one keymap change for the text");
+        assert_eq!(sets[0].1, 0);
+        assert_eq!(mutter.seen.lock().unwrap().lost, 0);
+    }
+
+    /// A text with more new characters than there are spare keys is typed whole, in order,
+    /// over several keymap changes that each take the keys of the oldest binds.
+    #[test]
+    fn a_long_text_is_typed_over_several_keymap_changes() {
+        let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
+        let injector = mutter.injector();
+        let text: String = (0..40u32)
+            .filter_map(|i| char::from_u32(0x4e00 + i))
+            .collect();
+        injector.type_text(&text);
+        assert_eq!(mutter.wait_typed(&text), text);
+        assert!(mutter.sets().len() >= 3, "{} keymap changes", mutter.sets().len());
+    }
+
+    /// On the second of two layouts, text is typed with the keys of that layout, and the
+    /// keymap with binds starts on it: without the index Mutter starts it on the first and
+    /// switches the user back.
+    #[test]
+    fn text_is_typed_on_the_layout_the_user_is_on() {
+        let mut mutter = FakeMutter::start(&rmlvo("de,us"), 1);
+        let injector = mutter.injector();
+        injector.type_text("zé");
+        assert_eq!(mutter.wait_typed("zé"), "zé");
+        assert_eq!(mutter.sets().first().map(|s| s.1), Some(1));
+    }
+
     /// The injector, run against a minimal in-process EIS server, emits the protocol a
     /// compositor expects: it binds the seat, starts emulating before the first event, and
     /// sends absolute motion, buttons, keys, and discrete scroll with the values handed to it,
@@ -912,7 +1201,7 @@ mod tests {
         let server = eis_server(server_sock, vec![vec![(12, 24, 2176, 2160)]], seen.clone());
 
         let injector =
-            EiInjector::spawn(OwnedFd::from(client_sock)).expect("injector binds a device");
+            EiInjector::spawn(OwnedFd::from(client_sock), None).expect("injector binds a device");
         injector.pointer_motion_abs(400.0, 300.0, None);
         injector.pointer_motion_abs(1440.0, 672.0, Some((0.75, 0.75)));
         injector.pointer_button(0x110, true);
@@ -971,7 +1260,7 @@ mod tests {
         let server = eis_server(server_sock, regions, seen.clone());
 
         let injector =
-            EiInjector::spawn(OwnedFd::from(client_sock)).expect("injector binds a device");
+            EiInjector::spawn(OwnedFd::from(client_sock), None).expect("injector binds a device");
         injector.pointer_motion_abs(100.0, 1400.0, None);
         injector.pointer_motion_abs(100.0, 100.0, None);
         injector.pointer_motion_abs(100.0, 1400.0, Some((0.5, 0.5)));

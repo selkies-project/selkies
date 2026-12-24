@@ -3395,7 +3395,7 @@ fn open_eis(session: &PortalSession) -> Option<EiInjector> {
             return None;
         }
     };
-    match EiInjector::spawn(fd) {
+    match EiInjector::spawn(fd, None) {
         Ok(ei) => Some(ei),
         Err(e) => {
             eprintln!(
