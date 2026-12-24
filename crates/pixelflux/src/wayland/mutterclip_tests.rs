@@ -936,3 +936,40 @@ fn a_burst_of_signals_stalls_no_call_on_the_session() {
         .expect("the input call beside it returns")
         .unwrap();
 }
+
+/// A remote-desktop session that answers every call but `SetSelection`, which it never answers.
+fn silent_on_select(server: &zbus::Connection, mut calls: zbus::MessageStream) {
+    while let Some(Ok(call)) = zbus::block_on(std::future::poll_fn(|cx| {
+        Pin::new(&mut calls).poll_next(cx)
+    })) {
+        let header = call.header();
+        if header.message_type() == zbus::message::Type::MethodCall
+            && header.member().is_some_and(|m| m != "SetSelection")
+        {
+            let _ = zbus::block_on(server.reply(&header, &()));
+        }
+    }
+}
+
+/// A call Mutter never answers fails in bounded time, and the worker's next call still goes out,
+/// so one lost reply does not hold the clipboard up for the rest of the session.
+#[test]
+fn an_unanswered_call_fails_in_bounded_time() {
+    let bus = PrivateBus::start();
+    let (server, client) = (bus.connect(), bus.connect());
+    let name = server.unique_name().unwrap().to_string();
+    let calls = zbus::MessageStream::from(&server);
+    std::thread::spawn(move || silent_on_select(&server, calls));
+    let remote = zbus::block_on(Proxy::new(&client, name, SESSION_PATH, SESSION_IFACE)).unwrap();
+    let mut mutter = MutterBus::new(remote).unwrap();
+    let (done, outcome) = mpsc::channel();
+    std::thread::spawn(move || {
+        let selected = mutter.select(&[UTF8.to_string()]);
+        let _ = done.send((selected, mutter.enable(&[])));
+    });
+    let (selected, enabled) = outcome
+        .recv_timeout(IO_TIMEOUT + Duration::from_secs(5))
+        .expect("the unanswered call returns");
+    assert!(selected.is_err());
+    enabled.unwrap();
+}
