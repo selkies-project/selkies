@@ -586,6 +586,10 @@ impl InputHost for WsInputHost {
         self.service.send_system_action(action, conn);
     }
 
+    fn answer(&self, conn: ConnId, action: &str) {
+        self.service.send_system_action(action, Some(conn));
+    }
+
     fn send_cursor(&self, cursor: &CursorMessage) {
         if let Ok(payload) = serde_json::to_value(cursor) {
             self.service.send_cursor_data(payload);

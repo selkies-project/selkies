@@ -97,6 +97,10 @@ pub trait InputHost: Send + Sync {
     /// Send a system action (`command_error,...`, `command_done,...`) to one connection, addressed
     /// as the transport knows it and to nobody once it is gone, or with None to every client.
     fn send_system_action(&self, conn: Option<ConnId>, action: &str);
+    /// Send a system action that no other page may act on, to one connection alone. Over WebRTC
+    /// [`InputHost::send_system_action`] tells every page what a requester that is gone was to
+    /// hear, since it may be back under a new id.
+    fn answer(&self, conn: ConnId, action: &str);
     /// Deliver a cursor to the clients.
     fn send_cursor(&self, cursor: &CursorMessage);
     /// The displays' rectangles in the combined desktop layout.

@@ -59,6 +59,13 @@ impl RtcEngine {
             .find(|(_, p)| p.conn == conn)
             .and_then(|(_, p)| p.channel.clone())
     }
+
+    /// Send a system action to the page of `conn` alone, and to nobody once it is gone.
+    pub(crate) fn answer(&self, conn: ConnId, action: &str) {
+        if let Some(peer) = self.peer_by_conn(conn) {
+            self.send_system_action(action, Some(&peer), true);
+        }
+    }
 }
 
 /// What precedes a client's next clipboard payload, and whether it has fallen out of this one.
@@ -224,6 +231,10 @@ impl InputHost for RtcInputHost {
         engine.send_system_action(action, peer.as_deref(), false);
     }
 
+    fn answer(&self, conn: ConnId, action: &str) {
+        self.service.engine().answer(conn, action);
+    }
+
     fn send_cursor(&self, cursor: &CursorMessage) {
         if let Ok(payload) = serde_json::to_value(cursor) {
             self.service.engine().send_cursor_data(payload);
@@ -352,10 +363,7 @@ pub struct RtcGamepadHost(pub Arc<WebRtcService>);
 
 impl GamepadHost for RtcGamepadHost {
     fn send_system_action(&self, conn: ConnId, action: &str) {
-        let engine = self.0.engine();
-        if let Some(peer) = engine.peer_by_conn(conn) {
-            engine.send_system_action(action, Some(&peer), true);
-        }
+        self.0.engine().answer(conn, action);
     }
 
     fn slot_authority(&self, conn: ConnId) -> SlotAuthority {
@@ -539,10 +547,7 @@ pub struct RtcPointerSink(pub std::sync::Weak<WebRtcService>);
 impl crate::input::PointerSink for RtcPointerSink {
     fn pointer_echo(&self, conn: ConnId, action: &str) {
         if let Some(service) = self.0.upgrade() {
-            let engine = service.engine();
-            if let Some(peer) = engine.peer_by_conn(conn) {
-                engine.send_system_action(action, Some(&peer), true);
-            }
+            service.engine().answer(conn, action);
         }
     }
 }

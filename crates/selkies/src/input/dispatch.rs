@@ -471,8 +471,8 @@ impl Dispatcher {
             "midi" => {
                 if let Some(midi) = self.midi.get() {
                     let host = self.host.clone();
-                    let answer = move |action: &str| host.send_system_action(conn, action);
-                    midi.handle(conn.unwrap_or_default(), msg, answer)?;
+                    let conn = conn.unwrap_or_default();
+                    midi.handle(conn, msg, move |action: &str| host.answer(conn, action))?;
                 }
             }
             "cws" | "cbs" | "cwd" | "cbd" | "cwe" | "cbe" | "cw" | "cb" | "cr"
