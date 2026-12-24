@@ -202,7 +202,7 @@ impl DisplayListener {
         clippy::too_many_arguments,
         reason = "QEMU's Listener.Update signature is fixed"
     )]
-    fn update(
+    async fn update(
         &self,
         x: i32,
         y: i32,
@@ -220,7 +220,11 @@ impl DisplayListener {
             data,
         )
         .map_err(ListenerError::failed)?;
-        self.send(event)
+        if self.sender.push_waiting(event).await {
+            Ok(())
+        } else {
+            Err(ListenerError::failed("the display session ended"))
+        }
     }
 
     #[zbus(name = "ScanoutDMABUF")]

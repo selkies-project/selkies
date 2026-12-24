@@ -9,7 +9,9 @@
 //!
 //! A producer never waits for a slow compositor. Consecutive scanouts for one console supersede
 //! older ones, including their subsequent damage, while cursor and disable transitions retain
-//! their order. The cap applies only when no stale frame can be coalesced or shed.
+//! their order. At the cap the queue keeps each console's newest state and all its damage, so no
+//! pixel that changed goes unannounced. Inline updates carry pixels nothing else holds: they
+//! alone wait for room.
 
 use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
@@ -179,8 +181,19 @@ impl DisplayEvent {
             )
     }
 
-    fn is_frame(&self) -> bool {
-        self.console().is_some() && !matches!(self, Self::Disable { .. })
+    /// The rectangle of an update whose pixels are elsewhere.
+    fn damage(&self) -> Option<Damage> {
+        match self {
+            Self::UpdateMap { damage, .. } | Self::UpdateDmabuf { damage, .. } => Some(*damage),
+            _ => None,
+        }
+    }
+
+    fn damage_mut(&mut self) -> Option<&mut Damage> {
+        match self {
+            Self::UpdateMap { damage, .. } | Self::UpdateDmabuf { damage, .. } => Some(damage),
+            _ => None,
+        }
     }
 }
 
@@ -244,12 +257,57 @@ pub enum InputEvent {
 struct QueueState {
     events: VecDeque<DisplayEvent>,
     producers: usize,
+    receiver_gone: bool,
+}
+
+impl QueueState {
+    /// Keeps of a full queue what shows the newest state: a console's last scanout or disable
+    /// and what came after it, its damage as one rectangle, and the last cursor. Inline updates
+    /// stay, as nothing else holds their pixels.
+    fn compact(&mut self) {
+        let mut kept: VecDeque<DisplayEvent> = VecDeque::new();
+        let mut replaced = Vec::new();
+        let (mut shape, mut position) = (false, false);
+        for event in self.events.drain(..).rev() {
+            let stale = match &event {
+                DisplayEvent::CursorDefine { .. } => std::mem::replace(&mut shape, true),
+                DisplayEvent::CursorPosition { .. } => std::mem::replace(&mut position, true),
+                _ => replaced.contains(&event.console()),
+            };
+            if stale {
+                continue;
+            }
+            if let Some(damage) = event.damage()
+                && let Some(newer) = kept
+                    .iter_mut()
+                    .filter(|newer| newer.console() == event.console())
+                    .find_map(DisplayEvent::damage_mut)
+            {
+                *newer = union(*newer, damage);
+                continue;
+            }
+            if event.is_scanout() || matches!(event, DisplayEvent::Disable { .. }) {
+                replaced.push(event.console());
+            }
+            kept.push_front(event);
+        }
+        self.events = kept;
+    }
+}
+
+/// The smallest rectangle holding both.
+fn union(a: Damage, b: Damage) -> Damage {
+    let (x, y) = (a.0.min(b.0), a.1.min(b.1));
+    let right = a.0.saturating_add(a.2).max(b.0.saturating_add(b.2));
+    let bottom = a.1.saturating_add(a.3).max(b.1.saturating_add(b.3));
+    (x, y, right.saturating_sub(x), bottom.saturating_sub(y))
 }
 
 #[derive(Default)]
 struct SharedQueue {
     state: Mutex<QueueState>,
     ready: Notify,
+    room: Notify,
 }
 
 /// The non-blocking producer side of the display queue.
@@ -298,10 +356,32 @@ pub fn display_channel() -> (DisplaySender, DisplayReceiver) {
 impl DisplaySender {
     /// Enqueues a frame or cursor event without waiting.
     ///
-    /// Returns `false` only when all 64 slots hold non-droppable transitions. A rejected
-    /// `ScanoutMap` is reported to QEMU so it can select its inline fallback.
+    /// Returns `false` when the receiver is gone, or for an inline update in a full queue. A
+    /// rejected `ScanoutMap` is reported to QEMU so it can select its inline fallback.
     pub fn push(&self, event: DisplayEvent) -> bool {
+        self.try_push(event).is_ok()
+    }
+
+    /// Enqueues an event, waiting for room; `false` once the receiver is gone.
+    pub async fn push_waiting(&self, mut event: DisplayEvent) -> bool {
+        loop {
+            let room = self.shared.room.notified();
+            event = match self.try_push(event) {
+                Ok(()) => return true,
+                Err(event) => event,
+            };
+            if self.shared.lock().receiver_gone {
+                return false;
+            }
+            room.await;
+        }
+    }
+
+    fn try_push(&self, event: DisplayEvent) -> Result<(), DisplayEvent> {
         let mut state = self.shared.lock();
+        if state.receiver_gone {
+            return Err(event);
+        }
         if event.is_scanout() {
             let console = event.console().unwrap_or(0);
             let superseded = state.events.iter().rposition(|candidate| {
@@ -314,22 +394,20 @@ impl DisplaySender {
                     .all(|candidate| candidate.is_update_for(console))
             {
                 state.events.truncate(index);
-                state.events.push_back(event);
-                drop(state);
-                self.shared.ready.notify_one();
-                return true;
             }
         }
-        if state.events.len() == DISPLAY_QUEUE_CAPACITY {
-            let Some(index) = state.events.iter().position(DisplayEvent::is_frame) else {
-                return false;
-            };
-            state.events.remove(index);
+        if state.events.len() >= DISPLAY_QUEUE_CAPACITY {
+            state.compact();
+            if state.events.len() >= DISPLAY_QUEUE_CAPACITY
+                && matches!(event, DisplayEvent::UpdateInline { .. })
+            {
+                return Err(event);
+            }
         }
         state.events.push_back(event);
         drop(state);
         self.shared.ready.notify_one();
-        true
+        Ok(())
     }
 }
 
@@ -341,6 +419,7 @@ impl DisplayReceiver {
             {
                 let mut state = self.shared.lock();
                 if let Some(event) = state.events.pop_front() {
+                    self.shared.room.notify_waiters();
                     return Some(event);
                 }
                 if state.producers == 0 {
@@ -355,7 +434,15 @@ impl DisplayReceiver {
     pub fn drain_now(&mut self, limit: usize) -> Vec<DisplayEvent> {
         let mut state = self.shared.lock();
         let count = limit.min(state.events.len());
+        self.shared.room.notify_waiters();
         state.events.drain(..count).collect()
+    }
+}
+
+impl Drop for DisplayReceiver {
+    fn drop(&mut self) {
+        self.shared.lock().receiver_gone = true;
+        self.shared.room.notify_waiters();
     }
 }
 
@@ -431,6 +518,116 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_full_queue_keeps_the_scanout_and_every_damaged_pixel() {
+        let (tx, mut rx) = display_channel();
+        assert!(tx.push(scanout(0, 4096)));
+        for row in 0..200 {
+            assert!(tx.push(DisplayEvent::UpdateMap {
+                console: 0,
+                damage: (0, row, 8, 1),
+            }));
+        }
+        let events = rx.drain_now(usize::MAX);
+        assert!(events.len() <= DISPLAY_QUEUE_CAPACITY);
+        assert!(matches!(
+            events[0],
+            DisplayEvent::ScanoutMap { offset: 4096, .. }
+        ));
+        for row in 0..200 {
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    DisplayEvent::UpdateMap { damage: (0, y, 8, h), .. }
+                        if (*y..*y + *h).contains(&row)
+                )),
+                "row {row} was damaged and is in no queued update"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_queue_takes_what_the_other_console_and_the_cursor_do() {
+        let (tx, mut rx) = display_channel();
+        let update = |console| DisplayEvent::UpdateMap {
+            console,
+            damage: (0, 0, 8, 8),
+        };
+        let shape = |hot_x| DisplayEvent::CursorDefine {
+            width: 1,
+            height: 1,
+            hot_x,
+            hot_y: 0,
+            data: vec![0; 4],
+        };
+        for _ in 0..DISPLAY_QUEUE_CAPACITY {
+            assert!(tx.push(update(0)));
+        }
+        assert!(tx.push(update(1)));
+        for hot_x in 0..100 {
+            assert!(tx.push(shape(hot_x)));
+        }
+        assert!(tx.push(scanout(1, 4096)));
+        assert!(tx.push(update(1)));
+        assert!(tx.push(DisplayEvent::Disable { console: 0 }));
+        for _ in 0..DISPLAY_QUEUE_CAPACITY {
+            assert!(tx.push(update(1)));
+        }
+        let events = rx.drain_now(usize::MAX);
+        assert!(events.len() <= DISPLAY_QUEUE_CAPACITY);
+        let last = |wanted: fn(&DisplayEvent) -> bool| events.iter().rposition(wanted);
+        assert!(matches!(
+            events[last(|e| matches!(e, DisplayEvent::CursorDefine { .. })).unwrap()],
+            DisplayEvent::CursorDefine { hot_x: 99, .. }
+        ));
+        assert!(last(|e| matches!(e, DisplayEvent::Disable { console: 0 })).is_some());
+        let shown = last(|e| matches!(e, DisplayEvent::ScanoutMap { console: 1, .. })).unwrap();
+        assert!(last(|e| matches!(e, DisplayEvent::UpdateMap { console: 1, .. })).unwrap() > shown);
+    }
+
+    #[test]
+    fn a_full_queue_refuses_an_inline_update_rather_than_losing_another() {
+        let (tx, mut rx) = display_channel();
+        let update = |row| DisplayEvent::UpdateInline {
+            console: 0,
+            damage: (0, row, 1, 1),
+            stride: 4,
+            format: PIXMAN_X8R8G8B8,
+            data: vec![0; 4],
+        };
+        let accepted = (0..200).filter(|&row| tx.push(update(row))).count();
+        assert_eq!(rx.drain_now(usize::MAX).len(), accepted);
+    }
+
+    #[tokio::test]
+    async fn an_inline_update_waits_for_room_and_not_for_a_receiver_that_left() {
+        let (tx, mut rx) = display_channel();
+        let update = || DisplayEvent::UpdateInline {
+            console: 0,
+            damage: (0, 0, 1, 1),
+            stride: 4,
+            format: PIXMAN_X8R8G8B8,
+            data: vec![0; 4],
+        };
+        while tx.push(update()) {}
+        let waiting = tokio::spawn({
+            let tx = tx.clone();
+            async move {
+                (
+                    tx.push_waiting(update()).await,
+                    tx.push_waiting(update()).await,
+                )
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        assert!(rx.recv().await.is_some());
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        drop(rx);
+        assert_eq!(waiting.await.unwrap(), (true, false));
     }
 
     #[tokio::test]
