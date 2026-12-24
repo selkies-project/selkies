@@ -57,7 +57,7 @@ export interface FileUploader {
   uploadFileObject: (file: File, pathToSend: string, endpoint?: string) => Promise<void>;
   /** Opens the hidden file picker; a `requestFileUpload` event whose `detail.directory` names a directory under the file-manager root sends the picked files there rather than to the root. */
   handleRequestFileUpload: (event?: CustomEvent) => void;
-  /** Uploads the picker's files sequentially. */
+  /** Uploads the picker's files sequentially; one that fails is reported and the rest still go. */
   handleFileInputChange: (event: Event) => Promise<void>;
   /** Sets the drop effect. */
   handleDragOver: (ev: DragEvent) => void;
@@ -339,12 +339,13 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
         try {
             for (let i = 0; i < files.length; i++) {
                 const file = files[i];
-                await uploadFileObject(file, directory ? `${directory}/${file.name}` : file.name);
+                const pathToSend = directory ? `${directory}/${file.name}` : file.name;
+                try {
+                    await uploadFileObject(file, pathToSend);
+                } catch (error) {
+                    console.error(`Error uploading ${pathToSend}: ${messageOf(error) || String(error)}`);
+                }
             }
-        } catch (error) {
-            const errorMsg = `An error occurred during the file input upload process: ${messageOf(error) || String(error)}`;
-            console.error(errorMsg);
-            post({ status: 'error', fileName: 'N/A', message: errorMsg });
         } finally {
             target.value = '';
             operationInFlight = false;

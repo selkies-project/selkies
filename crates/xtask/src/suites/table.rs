@@ -865,7 +865,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/file_transfer.spec.ts",
         tier: "e2e",
         timeout: 1200,
-        selectors: &["websockets", "webrtc", "policy"],
+        selectors: &["websockets", "webrtc", "policy", "refused"],
         name: None,
     },
     Suite {
