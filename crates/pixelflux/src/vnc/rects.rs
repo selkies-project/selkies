@@ -5,7 +5,7 @@
  */
 
 //! The encodings that carry pixels without compression (RFC 6143, section 7.7): Raw, CopyRect,
-//! RRE, and Hextile, each decoded straight into the framebuffer.
+//! RRE, and Hextile, each decoded straight into the framebuffer. The compressed one is `zrle`.
 //!
 //! RRE and Hextile draw a rectangle as a background and the rectangles that lie on it, which the
 //! server may state in any size and number: each has to lie in the rectangle or tile it belongs

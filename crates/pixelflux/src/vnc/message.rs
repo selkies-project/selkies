@@ -20,6 +20,7 @@
 use std::io::Read;
 
 use super::framebuffer::{Framebuffer, Rect};
+use super::zrle::Zrle;
 use super::{rects, wire};
 
 /// The encodings and pseudo-encodings by number.
@@ -28,6 +29,7 @@ mod encoding {
     pub const COPY_RECT: i32 = 1;
     pub const RRE: i32 = 2;
     pub const HEXTILE: i32 = 5;
+    pub const ZRLE: i32 = 16;
     pub const DESKTOP_SIZE: i32 = -223;
     pub const LAST_RECT: i32 = -224;
     pub const CURSOR: i32 = -239;
@@ -70,6 +72,7 @@ pub fn set_pixel_format() -> Vec<u8> {
 pub fn set_encodings(cursor: bool) -> Vec<u8> {
     let mut encodings = vec![
         encoding::COPY_RECT,
+        encoding::ZRLE,
         encoding::HEXTILE,
         encoding::RRE,
         encoding::RAW,
@@ -187,12 +190,16 @@ pub enum After {
 /// The server's messages, read into the framebuffer they describe.
 pub struct Reader {
     pub fb: Framebuffer,
+    zrle: Zrle,
 }
 
 impl Reader {
     /// A reader for a connection that starts with `fb`.
     pub fn new(fb: Framebuffer) -> Self {
-        Self { fb }
+        Self {
+            fb,
+            zrle: Zrle::default(),
+        }
     }
 
     /// Read one message. An error leaves the stream at no known place, so the connection is over.
@@ -264,6 +271,7 @@ impl Reader {
             encoding::COPY_RECT => rects::copy(from, &mut self.fb, rect)?,
             encoding::RRE => rects::rre(from, &mut self.fb, rect)?,
             encoding::HEXTILE => rects::hextile(from, &mut self.fb, rect)?,
+            encoding::ZRLE => self.zrle.decode(from, &mut self.fb, rect)?,
             other => {
                 return Err(format!(
                     "the server sent a rectangle in encoding {other}, which was not asked for"
@@ -503,7 +511,7 @@ mod tests {
 
     #[test]
     fn rectangles_outside_the_framebuffer_are_refused_in_every_encoding() {
-        for encoding in [0, 1, 2, 5] {
+        for encoding in [0, 1, 2, 5, 16] {
             for rect in [
                 Rect::new(0, 0, 65535, 65535),
                 Rect::new(7, 0, 2, 1),
@@ -535,9 +543,9 @@ mod tests {
     fn the_clients_messages_have_the_protocols_layout() {
         assert_eq!(set_pixel_format().len(), 20);
         let encodings = set_encodings(true);
-        assert_eq!(encodings[..4], [2, 0, 0, 9]);
-        assert_eq!(encodings.len(), 4 + 9 * 4);
-        assert_eq!(set_encodings(false).len(), 4 + 8 * 4);
+        assert_eq!(encodings[..4], [2, 0, 0, 10]);
+        assert_eq!(encodings.len(), 4 + 10 * 4);
+        assert_eq!(set_encodings(false).len(), 4 + 9 * 4);
         assert_eq!(
             update_request(false, 258, 3),
             [3, 0, 0, 0, 0, 0, 1, 2, 0, 3]

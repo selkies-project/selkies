@@ -1480,6 +1480,7 @@ dependencies = [
  "codec-sys",
  "codspeed-criterion-compat",
  "des",
+ "flate2",
  "gbm",
  "image",
  "libc",

@@ -27,7 +27,7 @@
 //! | `transport` | The server's address and the connection: TCP, or `websocket` over it |
 //! | `handshake` | Protocol versions 3.3, 3.7, and 3.8, and the security types |
 //! | `message` | The messages both ways and the pseudo-encodings |
-//! | `rects` | The encodings that carry pixels |
+//! | `rects`, `zrle` | The encodings that carry pixels |
 //! | `framebuffer` | The picture they are decoded into, and what changed |
 //! | `screen` | The picture as published to the encoder, update by update |
 //! | `session` | Connecting, reading, and connecting again |
@@ -60,6 +60,7 @@ mod transport;
 mod websocket;
 mod wire;
 mod writer;
+mod zrle;
 
 #[cfg(test)]
 mod tests;
