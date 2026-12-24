@@ -139,17 +139,22 @@ impl Network {
     }
 }
 
-/// Reads an HTTP head: its request line, the rest discarded.
-fn head(reader: &mut impl BufRead) -> std::io::Result<String> {
+/// The token whose requests are used up.
+const SPENT: &str = "spent";
+
+/// Reads an HTTP head: its request line, and whether it carries [`SPENT`].
+fn head(reader: &mut impl BufRead) -> std::io::Result<(String, bool)> {
     let mut first = String::new();
+    let mut spent = false;
     reader.read_line(&mut first)?;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
             break;
         }
+        spent |= line.trim_end().ends_with(&format!(" {SPENT}"));
     }
-    Ok(first.trim_end().to_owned())
+    Ok((first.trim_end().to_owned(), spent))
 }
 
 /// One proxied connection: the CONNECT, the TLS handshake for its host, one request answered.
@@ -160,7 +165,7 @@ fn tunnel(
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
-    let connect = head(&mut reader)?;
+    let (connect, _) = head(&mut reader)?;
     let host = connect
         .split_whitespace()
         .nth(1)
@@ -173,11 +178,12 @@ fn tunnel(
         rustls::ServerConnection::new(Arc::clone(config)).map_err(std::io::Error::other)?;
     let mut tls = rustls::StreamOwned::new(connection, raw);
     let mut request = BufReader::new(&mut tls);
-    let line = head(&mut request)?;
+    let (line, spent) = head(&mut request)?;
     let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
     let url = format!("https://{host}{path}");
     let found = table.lock().expect("the table").get(&url).cloned();
     let (status, body) = match found {
+        _ if spent => ("403 Forbidden\r\nRetry-After: 0", b"rate limit".to_vec()),
         Some(body) => ("200 OK", body),
         None => ("404 Not Found", b"not found".to_vec()),
     };
@@ -219,6 +225,16 @@ fn run(
     responses: HashMap<String, Vec<u8>>,
     args: &[&str],
 ) -> (Option<String>, String) {
+    run_as(network, responses, args, "")
+}
+
+/// [`run`] with a GitHub token.
+fn run_as(
+    network: &Network,
+    responses: HashMap<String, Vec<u8>>,
+    args: &[&str],
+    token: &str,
+) -> (Option<String>, String) {
     network.serve(responses);
     let mut command = Command::new("sh");
     command
@@ -229,7 +245,7 @@ fn run(
         .env_remove("HTTPS_PROXY")
         .env_remove("no_proxy")
         .env_remove("NO_PROXY")
-        .env_remove("GITHUB_TOKEN")
+        .env("GITHUB_TOKEN", token)
         .env_remove("GH_TOKEN");
     match run_within(&mut command, Duration::from_secs(60)) {
         Ok(ran) if ran.status.success() => (None, ran.stdout),
@@ -306,6 +322,19 @@ fn a_download_is_the_one_its_source_names() {
         err.is_none() && printed.trim() == "v1.2.3" && read(&out) == body,
         shown(err.as_ref(), &printed),
     );
+    let (err, printed) = run_as(
+        &network,
+        release_responses(body, Some(&good)),
+        &["release", "o/r", "v1.2.3", "tool-1.2.3.tar.gz", out_arg],
+        SPENT,
+    );
+    checks.check(
+        "release: fetched without a token whose requests are used up",
+        err.is_none() && read(&out) == body,
+        shown(err.as_ref(), &printed),
+    );
+    let _ = std::fs::remove_file(&out);
+
     let (err, _) = run(
         &network,
         release_responses(body, Some(&good)),
