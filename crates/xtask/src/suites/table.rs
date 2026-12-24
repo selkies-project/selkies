@@ -471,7 +471,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/ack_heartbeat.spec.ts",
         tier: "e2e",
         timeout: 900,
-        selectors: &["chromium", "firefox", "webkit"],
+        selectors: &["chromium", "firefox", "webkit", "display2"],
         name: None,
     },
     Suite {

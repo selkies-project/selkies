@@ -8117,7 +8117,7 @@ class WorkerWebSocket {
    * @returns
    */
   setVideoDivert(divert: boolean, ackSource?: string): void {
-    const ack = !!divert && displayId === 'primary' && !isSharedMode;
+    const ack = !!divert && !isSharedMode;
     try { this._worker.postMessage({ type: 'videoState', divert: !!divert, ack, ackSource: ackSource || 'receive' }); } catch (e) { /* closing */ }
   }
 
