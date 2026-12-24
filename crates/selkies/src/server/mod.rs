@@ -12,14 +12,23 @@
 //! the probe of the encoders this host serves beside the compositor, the window manager, and
 //! the listener (`settings::encoder_probe`), logs the one startup line, switches to the configured mode, opens the Computer Use listener
 //! where a bind names one, and serves until SIGTERM, SIGHUP, or Ctrl-C, when the first signal
-//! wins and the teardown runs once.
+//! wins and the teardown runs once. On Windows the console closing and the session ending are such
+//! signals too.
 
 #[cfg_attr(windows, path = "devices_win.rs")]
 pub mod devices;
+#[cfg(windows)]
+#[path = "job_win.rs"]
+pub mod job;
 #[cfg_attr(windows, path = "platform_win.rs")]
 mod platform;
+#[cfg(windows)]
+#[path = "session_end_win.rs"]
+mod session_end;
 pub mod stack;
 
+#[cfg(windows)]
+pub use platform::SUPERVISED;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub use platform::configure_video_allocations;
 pub use platform::shutdown_signal;
@@ -175,6 +184,10 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
             );
         }
     }
+    #[cfg(windows)]
+    tokio::task::spawn_blocking(platform::prepare)
+        .await
+        .map_err(|e| e.to_string())?;
     if !wait_for_app_ready(run_hooks.shutdown.clone()).await {
         info!(target: "main", "Shutdown requested while waiting for app ready file");
         return Ok(());
