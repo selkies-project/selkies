@@ -10,7 +10,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use super::Stats;
+use super::camera::Stats;
 use super::pipewire::PipeWireSink;
 use super::ring::Ring;
 use super::server::Server;

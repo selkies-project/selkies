@@ -15,6 +15,9 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+pub use super::convert::{
+    V4L2_PIX_FMT_MJPEG, V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_YUV420, V4L2_PIX_FMT_YUYV, fourcc,
+};
 use memmap2::MmapMut;
 
 pub const SHM_MAGIC: u32 = 0x434B_5753;
@@ -29,16 +32,6 @@ pub const CONFIG_SIZE: usize = 64;
 
 const HDR_LATEST_SLOT: usize = 48;
 const HDR_LATEST_FRAME_SEQ: usize = 56;
-
-/// V4L2 fourcc codes the ring can advertise.
-pub const V4L2_PIX_FMT_YUV420: u32 = fourcc(b"YU12");
-pub const V4L2_PIX_FMT_NV12: u32 = fourcc(b"NV12");
-pub const V4L2_PIX_FMT_YUYV: u32 = fourcc(b"YUYV");
-pub const V4L2_PIX_FMT_MJPEG: u32 = fourcc(b"MJPG");
-
-pub const fn fourcc(c: &[u8; 4]) -> u32 {
-    (c[0] as u32) | ((c[1] as u32) << 8) | ((c[2] as u32) << 16) | ((c[3] as u32) << 24)
-}
 
 /// Geometry of the advertised device: a fixed-function camera with one format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

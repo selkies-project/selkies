@@ -9,7 +9,15 @@
 
 use yuv::{BufferStoreMut, YuvPackedImageMut, YuvPlanarImage};
 
-use super::ring::{V4L2_PIX_FMT_MJPEG, V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_YUYV};
+/// V4L2 fourcc codes the ring can advertise.
+pub const V4L2_PIX_FMT_YUV420: u32 = fourcc(b"YU12");
+pub const V4L2_PIX_FMT_NV12: u32 = fourcc(b"NV12");
+pub const V4L2_PIX_FMT_YUYV: u32 = fourcc(b"YUYV");
+pub const V4L2_PIX_FMT_MJPEG: u32 = fourcc(b"MJPG");
+
+pub const fn fourcc(c: &[u8; 4]) -> u32 {
+    (c[0] as u32) | ((c[1] as u32) << 8) | ((c[2] as u32) << 16) | ((c[3] as u32) << 24)
+}
 
 /// Borrowed I420 planes with arbitrary strides.
 #[derive(Clone, Copy)]
@@ -655,7 +663,6 @@ fn yuyv_scalar(
 
 #[cfg(test)]
 mod tests {
-    use super::super::ring::V4L2_PIX_FMT_YUV420;
     use super::*;
 
     fn solid(width: usize, height: usize, y: u8, u: u8, v: u8) -> I420Buffer {
