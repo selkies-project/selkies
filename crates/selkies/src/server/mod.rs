@@ -71,25 +71,67 @@ pub fn startup_summary() -> String {
     )
 }
 
-/// Wait for the streaming app's ready signal: returns at once unless `app_wait_ready` is
-/// set, else polls until a sidecar creates the ready file.
-async fn wait_for_app_ready() {
+/// Wait for the streaming app's ready signal: returns `true` once ready (or immediately when
+/// `app_wait_ready` is off), or `false` if external `shutdown` fired first.
+async fn wait_for_app_ready(mut shutdown: Option<tokio::sync::watch::Receiver<bool>>) -> bool {
     let (ready_file, wait) = {
         let s = settings();
         (s.app_ready_file().to_string(), s.app_wait_ready().on)
     };
     if !wait {
-        return;
+        return true;
     }
     info!(target: "main", "Waiting for streaming app ready file: {ready_file}");
     while !std::path::Path::new(&ready_file).exists() {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if let Some(rx) = shutdown.as_mut() {
+            if *rx.borrow() {
+                return false;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow() {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    true
+}
+
+/// Fix glibc's mmap threshold at 1 MiB and its trim threshold at 2 MiB for the streaming server.
+///
+/// Left dynamic, freeing a large video buffer raises both, and later buffers stay on the heap
+/// after disconnect. Per-frame buffers under 1 MiB stay on the heap, and the 2 MiB trim threshold
+/// keeps its top from being returned and faulted back in every frame.
+/// Leave explicit threshold assignments, even empty or malformed ones, to glibc.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn configure_video_allocations() {
+    let tunables = std::env::var_os("GLIBC_TUNABLES").unwrap_or_default();
+    for (name, param, bytes) in [
+        ("mmap", libc::M_MMAP_THRESHOLD, 1 << 20),
+        ("trim", libc::M_TRIM_THRESHOLD, 2 << 20),
+    ] {
+        let tunable = format!("glibc.malloc.{name}_threshold=");
+        let explicit = std::env::var_os(format!("MALLOC_{}_THRESHOLD_", name.to_uppercase()))
+            .is_some()
+            || tunables
+                .as_encoded_bytes()
+                .split(|&byte| byte == b':')
+                .any(|entry| entry.starts_with(tunable.as_bytes()));
+        // SAFETY: called during single-threaded startup, before the runtime starts any workers.
+        if !explicit && unsafe { libc::mallopt(param, bytes) } == 0 {
+            warn!(target: "main", "glibc rejected the {bytes}-byte {name} threshold");
+        }
     }
 }
 
 /// Resolve until the first of SIGTERM, SIGHUP, or Ctrl-C; later signals are absorbed while
 /// the teardown runs.
-async fn shutdown_signal() -> &'static str {
+pub async fn shutdown_signal() -> &'static str {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate()).ok();
     let mut hup = signal(SignalKind::hangup()).ok();
@@ -110,11 +152,11 @@ async fn shutdown_signal() -> &'static str {
 /// desktop, whose applications are this compositor's own clients, it starts at the configured
 /// DPI's scale too; a session compositor an image runs is scaled once the service starts
 /// ([`crate::session_screens::SessionScreens::realize_startup_dpi`]).
-fn bring_up_wayland() {
+fn bring_up_wayland() -> Option<String> {
     let ((width, height), render, auto_gpu, cursor, host, socket, scale) = {
         let s = settings();
         if !s.wayland().on {
-            return;
+            return None;
         }
         let host = s.wayland_host_display().to_string();
         let size = if host.is_empty() {
@@ -167,11 +209,16 @@ fn bring_up_wayland() {
                 }
                 crate::display::control::serve(&name);
             }
+            Some(name)
         }
         Ok(_) => {
             warn!(target: "server", "Wayland compositor socket did not come up within its startup window; WAYLAND_DISPLAY left unchanged.");
+            None
         }
-        Err(e) => warn!(target: "server", "Wayland display not initialized: {e}"),
+        Err(e) => {
+            warn!(target: "server", "Wayland display not initialized: {e}");
+            None
+        }
     }
 }
 
@@ -201,8 +248,26 @@ async fn serve_computer_use(
     }
 }
 
+/// Optional coordination hooks for an in-process caller (such as `selkies qemu`) that runs
+/// beside the embedded streaming server in the same process.
+#[derive(Default)]
+pub struct RunHooks {
+    /// Signaled once `bring_up_wayland()` completes with the Wayland socket name (or `None` if
+    /// Wayland did not come up).
+    pub wayland_ready: Option<tokio::sync::oneshot::Sender<Option<String>>>,
+    /// External shutdown watch; flipping to `true` (or closing the sender) triggers the normal
+    /// server teardown without installing a second OS signal handler.
+    pub shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
 /// Build the stream server, register its services, and run until a signal.
 pub async fn run() -> Result<(), String> {
+    run_with_hooks(RunHooks::default()).await
+}
+
+/// Build the stream server, register its services, and run with optional in-process lifecycle
+/// hooks.
+pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     use crate::clipboard::{Clipboard, CompositorClipboard, Policy};
     use crate::files::{self, FilesConfig, FilesState, Hooks};
     use crate::gamepad::GamepadSlots;
@@ -234,7 +299,10 @@ pub async fn run() -> Result<(), String> {
             );
         }
     }
-    wait_for_app_ready().await;
+    if !wait_for_app_ready(run_hooks.shutdown.clone()).await {
+        info!(target: "main", "Shutdown requested while waiting for app ready file");
+        return Ok(());
+    }
 
     let is_wayland = settings().wayland().on;
     if !is_wayland {
@@ -257,9 +325,17 @@ pub async fn run() -> Result<(), String> {
     }
 
     crate::settings::encoder_probe::start();
-    tokio::task::spawn_blocking(bring_up_wayland)
+    let wayland_socket = tokio::task::spawn_blocking(bring_up_wayland)
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(tx) = run_hooks.wayland_ready.take() {
+        let _ = tx.send(wayland_socket);
+    }
+    if run_hooks.shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+        info!(target: "main", "Shutdown requested during startup");
+        tokio::task::spawn_blocking(pixelflux::shutdown).await.ok();
+        return Ok(());
+    }
 
     tokio::task::spawn_blocking(move || crate::wm::start(is_wayland))
         .await
@@ -539,8 +615,19 @@ pub async fn run() -> Result<(), String> {
         }
     }
 
-    let name = shutdown_signal().await;
-    info!(target: "main", "Received {name}, shutting down");
+    if let Some(mut rx) = run_hooks.shutdown {
+        if !*rx.borrow() {
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    break;
+                }
+            }
+        }
+        info!(target: "main", "Shutting down streaming server");
+    } else {
+        let name = shutdown_signal().await;
+        info!(target: "main", "Received {name}, shutting down");
+    }
     if let Some(mut queue) = print_queue {
         queue.stop().await;
     }

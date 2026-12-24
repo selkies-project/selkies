@@ -279,6 +279,7 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.videoToggle = true;
   r.audioToggle = isSettingRenderable(s.audio_enabled);
   r.microphoneToggle = isSettingRenderable(s.microphone_enabled);
+  r.audioInputDevice = r.microphoneToggle || s.microphone_enabled?.value === true;
   r.webcamToggle = isSettingRenderable(s.webcam_enabled) && shown('ui_sidebar_show_webcam');
   r.webcamEncoder = isSettingRenderable(s.webcam_encoder) && r.webcamToggle;
   r.gamepadToggle = isSettingRenderable(s.gamepad_enabled);

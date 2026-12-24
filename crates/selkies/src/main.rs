@@ -87,33 +87,6 @@ fn start_framerate(settings: &Settings) -> Option<u32> {
     (rate >= 1.0).then(|| rate.round() as u32)
 }
 
-/// Fix glibc's mmap threshold at 1 MiB and its trim threshold at 2 MiB for the streaming server.
-///
-/// Left dynamic, freeing a large video buffer raises both, and later buffers stay on the heap
-/// after disconnect. Per-frame buffers under 1 MiB stay on the heap, and the 2 MiB trim threshold
-/// keeps its top from being returned and faulted back in every frame.
-/// Leave explicit threshold assignments, even empty or malformed ones, to glibc.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn configure_video_allocations() {
-    let tunables = std::env::var_os("GLIBC_TUNABLES").unwrap_or_default();
-    for (name, param, bytes) in [
-        ("mmap", libc::M_MMAP_THRESHOLD, 1 << 20),
-        ("trim", libc::M_TRIM_THRESHOLD, 2 << 20),
-    ] {
-        let tunable = format!("glibc.malloc.{name}_threshold=");
-        let explicit = std::env::var_os(format!("MALLOC_{}_THRESHOLD_", name.to_uppercase()))
-            .is_some()
-            || tunables
-                .as_encoded_bytes()
-                .split(|&byte| byte == b':')
-                .any(|entry| entry.starts_with(tunable.as_bytes()));
-        // SAFETY: called during single-threaded startup, before the runtime starts any workers.
-        if !explicit && unsafe { libc::mallopt(param, bytes) } == 0 {
-            warn!(target: "main", "glibc rejected the {bytes}-byte {name} threshold");
-        }
-    }
-}
-
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version") {
@@ -147,7 +120,7 @@ fn main() -> ExitCode {
     }
     selkies::log::configure(false);
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    configure_video_allocations();
+    selkies::server::configure_video_allocations();
     let resolved = Settings::parse(&args, &|name| std::env::var(name).ok());
     selkies::log::configure(resolved.debug().on);
     for token in &resolved.unknown_args {

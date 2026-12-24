@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: MPL-2.0
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! QEMU capability detection and Selkies server environment profile generation.
+//!
+//! Container-desktop features that cannot reach inside a virtual machine (gamepads, webcam,
+//! host file transfers, portal file dialogs, `proot-apps`, container printing, host DPI/CSS
+//! scaling, and window-manager color schemes) are disabled and hidden from the Selkies dashboard
+//! by default. Optional VM capabilities (second monitor, audio playback, microphone capture, and
+//! UTF-8 clipboard via `qemu-vdagent`) are enabled only when configured and, in live probe mode,
+//! detected on the target QEMU instance and session audio server.
+
+use std::fmt::Write as _;
+use std::process::Stdio;
+use std::time::Duration;
+
+use log::{info, warn};
+use tokio::process::Command;
+use tokio::sync::watch;
+use tokio::time::timeout;
+
+use crate::config::{AudioMode, Transport};
+use crate::dbus;
+use crate::qmp::VdagentStatus;
+
+const PULSE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Output format for `--print-selkies-env`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnvFormat {
+    /// POSIX shell `export KEY='VALUE'` assignments suitable for `eval`.
+    #[default]
+    Shell,
+    /// Plain `KEY=VALUE` lines suitable for systemd `EnvironmentFile` or Docker `--env-file`.
+    Dotenv,
+}
+
+impl EnvFormat {
+    /// Parses `shell` or `dotenv`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for any other value.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "shell" | "sh" => Ok(Self::Shell),
+            "dotenv" | "env" => Ok(Self::Dotenv),
+            _ => Err(format!("env format {raw:?} must be shell or dotenv")),
+        }
+    }
+}
+
+/// Inputs used to compute a QEMU-tailored Selkies environment profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileRequest {
+    pub transport: Option<Transport>,
+    pub wait_for_qemu: bool,
+    pub consoles: u32,
+    pub audio_mode: AudioMode,
+    pub microphone: bool,
+    pub pulse_server: Option<String>,
+    pub clipboard: bool,
+    pub fixed_resolution: Option<(u32, u32)>,
+    pub format: EnvFormat,
+}
+
+/// Effective VM capabilities translated into `SELKIES_*` server settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedCapabilities {
+    pub graphic_consoles: u32,
+    pub audio_out: bool,
+    pub audio_in: bool,
+    pub clipboard: bool,
+    pub fixed_resolution: Option<(u32, u32)>,
+}
+
+/// Resolves VM capabilities, probing a live QEMU peer when a transport is supplied and falling
+/// back to static configuration otherwise.
+///
+/// # Errors
+///
+/// Returns an error if a live QEMU transport was provided and could not be queried.
+pub async fn resolve_capabilities(
+    request: &ProfileRequest,
+    shutdown: watch::Receiver<bool>,
+) -> Result<DetectedCapabilities, String> {
+    let Some(transport) = request.transport.as_ref() else {
+        let audio_out = request.audio_mode == AudioMode::Pulse;
+        return Ok(DetectedCapabilities {
+            graphic_consoles: request.consoles,
+            audio_out,
+            audio_in: audio_out && request.microphone,
+            clipboard: request.clipboard,
+            fixed_resolution: request.fixed_resolution,
+        });
+    };
+
+    let probe = dbus::probe(transport, request.wait_for_qemu, request.consoles, shutdown).await?;
+
+    let pulse_ok = if request.audio_mode == AudioMode::Pulse && probe.has_audio {
+        let reachable = pulse_server_reachable(request.pulse_server.as_deref()).await;
+        if !reachable {
+            warn!(
+                target: "audio",
+                "QEMU exposes D-Bus audio but no PulseAudio/PipeWire-Pulse server answered pactl info; disabling audio in generated Selkies env"
+            );
+        }
+        reachable
+    } else {
+        false
+    };
+
+    let audio_out = request.audio_mode == AudioMode::Pulse && probe.has_audio && pulse_ok;
+    let audio_in = audio_out && request.microphone;
+
+    let clipboard = if !request.clipboard || !probe.has_clipboard_interface {
+        false
+    } else {
+        match probe.vdagent {
+            Some(VdagentStatus::Absent) => {
+                info!(
+                    target: "clipboard",
+                    "no qemu-vdagent chardev detected on QEMU; hiding clipboard in generated Selkies env"
+                );
+                false
+            }
+            Some(VdagentStatus::Present {
+                frontend_open: false,
+            }) => {
+                warn!(
+                    target: "clipboard",
+                    "qemu-vdagent chardev is present but guest spice-vdagent is not connected; pass --no-clipboard if this guest runs no vdagent"
+                );
+                true
+            }
+            Some(VdagentStatus::Present {
+                frontend_open: true,
+            })
+            | None => true,
+        }
+    };
+
+    info!(
+        target: "qemu",
+        "probed VM {:?}: graphic_consoles={}, audio_out={}, audio_in={}, clipboard={}",
+        probe.vm.name,
+        probe.graphic_consoles,
+        audio_out,
+        audio_in,
+        clipboard
+    );
+
+    Ok(DetectedCapabilities {
+        graphic_consoles: probe.graphic_consoles,
+        audio_out,
+        audio_in,
+        clipboard,
+        fixed_resolution: request.fixed_resolution,
+    })
+}
+
+/// Checks whether a PulseAudio or PipeWire-Pulse server responds to `pactl info` within a short
+/// bound.
+async fn pulse_server_reachable(pulse_server: Option<&str>) -> bool {
+    let mut command = Command::new("pactl");
+    command
+        .arg("info")
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(server) = pulse_server {
+        command.env("PULSE_SERVER", server);
+    }
+    matches!(
+        timeout(PULSE_PROBE_TIMEOUT, command.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+/// Produces the exact `(KEY, VALUE)` pairs for running `selkies --wayland` in front of a QEMU VM.
+pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, String)> {
+    let mut pairs: Vec<(&'static str, String)> = vec![
+        // Container-only capabilities unreachable from inside a VM.
+        ("SELKIES_GAMEPAD_ENABLED", "false|locked".to_owned()),
+        ("SELKIES_UI_SIDEBAR_SHOW_GAMEPADS", "false".to_owned()),
+        ("SELKIES_ENABLE_PLAYER2", "false".to_owned()),
+        ("SELKIES_ENABLE_PLAYER3", "false".to_owned()),
+        ("SELKIES_ENABLE_PLAYER4", "false".to_owned()),
+        ("SELKIES_WEBCAM_ENABLED", "false|locked".to_owned()),
+        ("SELKIES_UI_SIDEBAR_SHOW_WEBCAM", "false".to_owned()),
+        ("SELKIES_FILE_TRANSFERS", "none".to_owned()),
+        ("SELKIES_FILE_DIALOGS", "false".to_owned()),
+        ("SELKIES_UI_SIDEBAR_SHOW_FILES", "false".to_owned()),
+        ("SELKIES_UI_SIDEBAR_SHOW_APPS", "false".to_owned()),
+        ("SELKIES_PRINTING_ENABLED", "false".to_owned()),
+        // Host desktop scaling and WM theme settings do not apply inside a guest OS.
+        ("SELKIES_SCALING_DPI", "96".to_owned()),
+        ("SELKIES_USE_CSS_SCALING", "false|locked".to_owned()),
+        ("SELKIES_COLOR_SCHEME", "off".to_owned()),
+        // Multi-monitor toggle matches attached QEMU graphic heads.
+        (
+            "SELKIES_SECOND_SCREEN",
+            if caps.graphic_consoles >= 2 {
+                "true".to_owned()
+            } else {
+                "false|locked".to_owned()
+            },
+        ),
+    ];
+
+    if caps.audio_out {
+        pairs.push(("SELKIES_AUDIO_ENABLED", "true".to_owned()));
+        pairs.push(("SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS", "true".to_owned()));
+    } else {
+        pairs.push(("SELKIES_AUDIO_ENABLED", "false|locked".to_owned()));
+        pairs.push(("SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS", "false".to_owned()));
+    }
+    pairs.push((
+        "SELKIES_MICROPHONE_ENABLED",
+        if caps.audio_in {
+            "true".to_owned()
+        } else {
+            "false|locked".to_owned()
+        },
+    ));
+
+    if caps.clipboard {
+        pairs.push(("SELKIES_ENABLE_CLIPBOARD", "true".to_owned()));
+        pairs.push(("SELKIES_UI_SIDEBAR_SHOW_CLIPBOARD", "true".to_owned()));
+    } else {
+        pairs.push(("SELKIES_ENABLE_CLIPBOARD", "false".to_owned()));
+        pairs.push(("SELKIES_UI_SIDEBAR_SHOW_CLIPBOARD", "false".to_owned()));
+    }
+    // `selkies-qemu` currently bridges UTF-8 text selections only.
+    pairs.push(("SELKIES_ENABLE_BINARY_CLIPBOARD", "false|locked".to_owned()));
+
+    if let Some((width, height)) = caps.fixed_resolution {
+        pairs.push(("SELKIES_MANUAL_RESOLUTION", "true|locked".to_owned()));
+        pairs.push(("SELKIES_MANUAL_WIDTH", width.to_string()));
+        pairs.push(("SELKIES_MANUAL_HEIGHT", height.to_string()));
+    }
+
+    pairs
+}
+
+/// Formats the generated `SELKIES_*` environment variables in `format`.
+pub fn render_selkies_env(caps: &DetectedCapabilities, format: EnvFormat) -> String {
+    let mut output = String::new();
+    for (key, value) in selkies_env_pairs(caps) {
+        match format {
+            EnvFormat::Shell => {
+                let _ = writeln!(output, "export {key}='{value}'");
+            }
+            EnvFormat::Dotenv => {
+                let _ = writeln!(output, "{key}={value}");
+            }
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimal_vm_profile_prunes_all_nonfunctional_controls() {
+        let caps = DetectedCapabilities {
+            graphic_consoles: 1,
+            audio_out: false,
+            audio_in: false,
+            clipboard: false,
+            fixed_resolution: None,
+        };
+        let rendered = render_selkies_env(&caps, EnvFormat::Dotenv);
+        for expected in [
+            "SELKIES_GAMEPAD_ENABLED=false|locked",
+            "SELKIES_UI_SIDEBAR_SHOW_GAMEPADS=false",
+            "SELKIES_WEBCAM_ENABLED=false|locked",
+            "SELKIES_UI_SIDEBAR_SHOW_WEBCAM=false",
+            "SELKIES_FILE_TRANSFERS=none",
+            "SELKIES_UI_SIDEBAR_SHOW_FILES=false",
+            "SELKIES_UI_SIDEBAR_SHOW_APPS=false",
+            "SELKIES_PRINTING_ENABLED=false",
+            "SELKIES_SCALING_DPI=96",
+            "SELKIES_USE_CSS_SCALING=false|locked",
+            "SELKIES_COLOR_SCHEME=off",
+            "SELKIES_SECOND_SCREEN=false|locked",
+            "SELKIES_AUDIO_ENABLED=false|locked",
+            "SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS=false",
+            "SELKIES_MICROPHONE_ENABLED=false|locked",
+            "SELKIES_ENABLE_CLIPBOARD=false",
+            "SELKIES_UI_SIDEBAR_SHOW_CLIPBOARD=false",
+            "SELKIES_ENABLE_BINARY_CLIPBOARD=false|locked",
+        ] {
+            assert!(
+                rendered.lines().any(|line| line == expected),
+                "missing {expected} in:\n{rendered}"
+            );
+        }
+        assert!(!rendered.contains("SELKIES_MANUAL_RESOLUTION"));
+    }
+
+    #[test]
+    fn full_vm_profile_enables_detected_audio_clipboard_dual_head_and_fixed_res() {
+        let caps = DetectedCapabilities {
+            graphic_consoles: 2,
+            audio_out: true,
+            audio_in: true,
+            clipboard: true,
+            fixed_resolution: Some((1920, 1080)),
+        };
+        let rendered = render_selkies_env(&caps, EnvFormat::Shell);
+        for expected in [
+            "export SELKIES_SECOND_SCREEN='true'",
+            "export SELKIES_AUDIO_ENABLED='true'",
+            "export SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS='true'",
+            "export SELKIES_MICROPHONE_ENABLED='true'",
+            "export SELKIES_ENABLE_CLIPBOARD='true'",
+            "export SELKIES_UI_SIDEBAR_SHOW_CLIPBOARD='true'",
+            "export SELKIES_ENABLE_BINARY_CLIPBOARD='false|locked'",
+            "export SELKIES_MANUAL_RESOLUTION='true|locked'",
+            "export SELKIES_MANUAL_WIDTH='1920'",
+            "export SELKIES_MANUAL_HEIGHT='1080'",
+        ] {
+            assert!(
+                rendered.lines().any(|line| line == expected),
+                "missing {expected} in:\n{rendered}"
+            );
+        }
+    }
+}

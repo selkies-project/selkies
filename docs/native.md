@@ -220,6 +220,12 @@ The [All-In-One Desktop Containers](start.md#desktop-container) support unprivil
 selkies session --session=xfce --public --port=8080 --basic-auth-password=mypasswd
 ```
 
+`selkies qemu` streams a virtual machine instead: it shows the display of a QEMU started with `-display dbus,p2p=yes`, and carries its keyboard, pointer, sound, and text clipboard, with nothing of Selkies in the guest. [Its README](https://github.com/selkies-project/selkies/tree/main/crates/selkies-qemu/README.md) has the QEMU options, libvirt, and containers:
+
+```bash
+selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output --basic-auth-password=mypasswd
+```
+
 The steps below do the same by hand, for a machine whose display, sound server, or desktop is set up on its own or has to outlive Selkies.
 
 While this instruction assumes that you are installing this project systemwide, it is possible to install and run all components completely within the userspace.

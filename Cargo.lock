@@ -4112,6 +4112,7 @@ dependencies = [
  "rmp-serde",
  "rustls",
  "selkies-draw",
+ "selkies-qemu",
  "selkies-rtc",
  "selkies-wm",
  "serde",
@@ -4175,6 +4176,24 @@ name = "selkies-image-site"
 version = "0.0.0"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "selkies-qemu"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "log",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tempfile",
+ "tokio",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-server",
+ "zbus",
 ]
 
 [[package]]
@@ -6074,6 +6093,7 @@ dependencies = [
  "ordered-stream",
  "serde",
  "serde_repr",
+ "tokio",
  "uds_windows",
  "uuid",
  "windows-sys 0.101.0",
