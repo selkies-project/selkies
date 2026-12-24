@@ -10,7 +10,8 @@
  * then the pad announced again with motion (`js,c`'s `m`) and each sample as
  * `js,m` on its slot, in the screen's axes as it is rotated. A physical pad
  * gets no motion, a sample with no readings is no sample, and on iOS the
- * first touch asks for the permission.
+ * first touch asks for the permission. An input detached, as at every
+ * reconnect, leaves no motion listener and no cursor canvas behind.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -49,6 +50,8 @@ const element: StandIn<HTMLElement> = {
 let angle = 0;
 let asked = 0;
 const posted: unknown[] = [];
+/** The cursor canvases in the page's body. */
+const canvases = new Set<unknown>();
 Object.assign(globalThis, {
     window: {
         devicePixelRatio: 1,
@@ -59,8 +62,8 @@ Object.assign(globalThis, {
         location: { origin: 'http://localhost' },
     },
     document: {
-        createElement: () => ({ style: {}, getContext: () => ({}) }) satisfies StandIn<HTMLCanvasElement>,
-        body: { appendChild() {} },
+        createElement: () => ({ style: {}, getContext: () => ({}), remove() { canvases.delete(this); } }) satisfies StandIn<HTMLCanvasElement>,
+        body: { appendChild: (node) => { canvases.add(node); return node; } },
         getElementById: () => null,
         pointerLockElement: null,
         activeElement: null,
@@ -181,6 +184,20 @@ const announces = (sent: string[]): string[] => sent.filter((m) => m.startsWith(
     off.setGamepadMotion(false);
     fire('touchend', {});
     check('a touch after gamepads went off asks nothing', asked === 0 && on('touchend').size === 0, asked);
+}
+
+// --- a reconnect ------------------------------------------------------------
+{
+    canvases.clear();
+    for (let i = 0; i < 3; i++) {
+        const { input } = page(TOUCH_GAMEPAD_ID);
+        input.setGamepadMotion(true);
+        input.detach_context = () => {};
+        input.detach();
+    }
+    check('three inputs detached leave nothing behind',
+          canvases.size === 0 && on('devicemotion').size === 0 && on('touchend').size === 0,
+          `canvases=${canvases.size} devicemotion=${on('devicemotion').size} touchend=${on('touchend').size}`);
 }
 
 process.exit(failed === 0 ? 0 : 1);

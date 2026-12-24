@@ -7299,6 +7299,7 @@ export class Input {
             try { Input._attachedInstance.detach(); } catch (e) { /* already torn down */ }
         }
         Input._attachedInstance = this;
+        if (!this.cursorDiv.isConnected) document.body.appendChild(this.cursorDiv);
         this._watchCursorScale();
         this._applyKeysOnly();
         this._focusCompositionHost();
@@ -7446,7 +7447,10 @@ export class Input {
         }
     }
 
-    /** Removes every listener and the gamepad manager, then the input context. */
+    /**
+     * Removes every listener, the device's motion among them, and the gamepad
+     * manager, then the input context, and takes the cursor canvas out of the page.
+     */
     detach(): void {
         if (Input._attachedInstance === this) {
             Input._attachedInstance = null;
@@ -7461,8 +7465,10 @@ export class Input {
             this.gamepadManager = null;
         }
         this._gamepadAnnounced = {};
+        this.setGamepadMotion(false);
         this._watchScreenGeometry(false);
         this.detach_context();
+        this.cursorDiv.remove();
     }
 
     /**
