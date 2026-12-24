@@ -1263,6 +1263,8 @@ pub struct HostSession {
     portal: Option<Arc<PortalCtl>>,
     /// The grown display's own portal session, on the virtual monitor it exists by.
     grown: Option<Arc<PortalCtl>>,
+    /// Whether that monitor takes its scale from its stream (`portal::mutter_session_offered`).
+    scales_monitor: bool,
     /// Output geometry by rank, pairing portal streams with outputs.
     geoms: Vec<OutputGeom>,
     ctrl_tx: Sender<CtrlMsg>,
@@ -1316,11 +1318,12 @@ impl HostSession {
         let native_capture =
             state.has_screencopy || (state.has_ext_capture && state.has_ext_source);
         let direct_only = state.outputs.is_empty();
+        let mut scales_monitor = false;
         if direct_only {
             if native_capture {
                 return Err("host compositor has no wl_output".into());
             }
-            crate::wayland::mutterclient::available()
+            scales_monitor = crate::wayland::mutterclient::available()
                 .then_some(())
                 .ok_or_else(|| "org.gnome.Mutter.DisplayConfig does not answer".to_string())
                 .and_then(|()| portal::mutter_session_offered())
@@ -1590,6 +1593,7 @@ impl HostSession {
             pen,
             portal,
             grown: grown_ctl,
+            scales_monitor,
             geoms,
             ctrl_tx,
             ctrl_wake,
@@ -1934,13 +1938,10 @@ impl HostSession {
         self.drop_buffered_frames(idx);
     }
 
-    /// False once the host connection is gone (the primary connection or the first
-    /// output's capture ended): the owner drops the session and reports its captures as
-    /// stopped, so they are rebuilt against a new connection instead of feeding a dead one.
-    /// Whether the grown display is a virtual monitor of Mutter's own session, which takes its
-    /// scale from the stream that consumes it (`pwcapture::scale_tag`).
-    pub fn drives_mutter(&self) -> bool {
-        self.grown.as_ref().is_some_and(|ctl| ctl.direct)
+    /// Whether the grown display is a virtual monitor of a Mutter that takes its scale from the
+    /// stream that consumes it (`pwcapture::scale_tag`).
+    pub fn scales_monitor(&self) -> bool {
+        self.scales_monitor
     }
 
     /// Whether the frames come from a portal's stream, whose compositor drives it on buffers of
@@ -1949,6 +1950,9 @@ impl HostSession {
         self.portal.is_some()
     }
 
+    /// False once the host connection is gone (the primary connection or the first
+    /// output's capture ended): the owner drops the session and reports its captures as
+    /// stopped, so they are rebuilt against a new connection instead of feeding a dead one.
     pub fn alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed) && !self.portal.as_ref().is_some_and(|c| c.dead())
     }
