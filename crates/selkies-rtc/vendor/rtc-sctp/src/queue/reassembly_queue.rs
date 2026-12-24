@@ -6,6 +6,20 @@ use shared::error::{Error, Result};
 use bytes::{Bytes, BytesMut};
 use std::collections::VecDeque;
 
+/// The least a chunk held for reassembly counts for against the receive buffer.
+///
+/// A held chunk costs its bookkeeping as well as its user data, about 200 bytes of it on a
+/// 64-bit target. Counted by user data alone, a peer sending one byte per chunk could have
+/// the receiver hold some two hundred times its receive buffer. With this floor the number of
+/// chunks held is bounded by the buffer as well as their bytes.
+pub(crate) const MIN_CHUNK_CHARGE: usize = 256;
+
+/// What a held chunk counts for against the receive buffer: its user data, but at least
+/// [`MIN_CHUNK_CHARGE`].
+pub(crate) fn chunk_charge(c: &ChunkPayloadData) -> usize {
+    c.user_data.len().max(MIN_CHUNK_CHARGE)
+}
+
 /// A chunk of data from the stream
 #[derive(Debug, PartialEq)]
 pub struct Chunk {
@@ -204,7 +218,8 @@ pub(crate) struct ReassemblyQueue {
     pub(crate) ordered: VecDeque<Chunks>,
     pub(crate) unordered: VecDeque<Chunks>,
     pub(crate) unordered_chunks: Vec<ChunkPayloadData>,
-    pub(crate) n_bytes: usize,
+    /// What the held chunks count for against the receive buffer, by [`chunk_charge`].
+    charge: usize,
     /// Monotonic counter stamped onto each reassembled message so `read` can tell which of a
     /// ready ordered and a ready unordered message arrived first.
     next_arrival: u64,
@@ -223,7 +238,7 @@ impl ReassemblyQueue {
             ordered: VecDeque::new(),
             unordered: VecDeque::new(),
             unordered_chunks: vec![],
-            n_bytes: 0,
+            charge: 0,
             next_arrival: 0,
         }
     }
@@ -235,12 +250,12 @@ impl ReassemblyQueue {
 
         if chunk.unordered {
             // First, insert into unordered_chunks array
-            //atomic.AddUint64(&r.n_bytes, uint64(len(chunk.userData)))
-            self.n_bytes += chunk.user_data.len();
+            let charge = chunk_charge(&chunk);
             let idx = self
                 .unordered_chunks
                 .partition_point(|c| sna32lt(c.tsn, chunk.tsn));
             self.unordered_chunks.insert(idx, chunk);
+            self.charge += charge;
 
             // Scan unordered_chunks that are contiguous (in TSN)
             // If found, append the complete set to the unordered array
@@ -256,7 +271,7 @@ impl ReassemblyQueue {
                 return false;
             }
 
-            self.n_bytes += chunk.user_data.len();
+            let charge = chunk_charge(&chunk);
 
             // `ordered` is kept sorted by SSN, so binary-search for the chunk
             // set instead of scanning linearly (O(N) per arriving chunk when
@@ -266,7 +281,13 @@ impl ReassemblyQueue {
             if let Some(s) = self.ordered.get_mut(idx)
                 && s.ssn == ssn
             {
-                return s.push(chunk);
+                // A repeat of a fragment already held is not inserted, so not counted.
+                let before = s.chunks.len();
+                let complete = s.push(chunk);
+                if s.chunks.len() > before {
+                    self.charge += charge;
+                }
+                return complete;
             }
 
             // If not found, create a new chunkSet and insert it in SSN order
@@ -275,6 +296,7 @@ impl ReassemblyQueue {
             self.next_arrival += 1;
             let ok = cset.push(chunk);
             self.ordered.insert(idx, cset);
+            self.charge += charge;
 
             ok
         }
@@ -404,7 +426,7 @@ impl ReassemblyQueue {
             }
         };
 
-        self.subtract_num_bytes(chunks.len());
+        self.release(chunks.chunks.iter().map(chunk_charge).sum());
 
         Some(chunks)
     }
@@ -412,17 +434,11 @@ impl ReassemblyQueue {
     /// Use last_ssn to locate a chunkSet then remove it if the set has
     /// not been complete
     pub(crate) fn forward_tsn_for_ordered(&mut self, last_ssn: u16) {
-        let num_bytes = self
-            .ordered
-            .iter()
-            .filter(|s| sna16lte(s.ssn, last_ssn) && !s.is_complete())
-            .fold(0, |n, s| {
-                n + s.chunks.iter().fold(0, |acc, c| acc + c.user_data.len())
-            });
-        self.subtract_num_bytes(num_bytes);
-
-        self.ordered
-            .retain(|s| !sna16lte(s.ssn, last_ssn) || s.is_complete());
+        let (gone, kept): (VecDeque<Chunks>, VecDeque<Chunks>) = std::mem::take(&mut self.ordered)
+            .into_iter()
+            .partition(|s| sna16lte(s.ssn, last_ssn) && !s.is_complete());
+        self.ordered = kept;
+        self.release(gone.iter().flat_map(|s| &s.chunks).map(chunk_charge).sum());
 
         // Finally, forward next_ssn
         if sna16lte(self.next_ssn, last_ssn) {
@@ -444,22 +460,58 @@ impl ReassemblyQueue {
             last_idx = i as isize;
         }
         if last_idx >= 0 {
-            for i in 0..(last_idx + 1) as usize {
-                self.subtract_num_bytes(self.unordered_chunks[i].user_data.len());
+            let end = (last_idx + 1) as usize;
+            let charge = self
+                .unordered_chunks
+                .drain(..end)
+                .map(|c| chunk_charge(&c))
+                .sum();
+            self.release(charge);
+        }
+    }
+
+    /// What the held chunks count for against the receive buffer; see [`chunk_charge`].
+    pub(crate) fn get_charge(&self) -> usize {
+        self.charge
+    }
+
+    /// The charge of the message `chunk` would continue: nothing if it begins one. For an
+    /// ordered chunk, the fragments held under its SSN; for an unordered one, the run of
+    /// fragments ending at the TSN before it, back to the one that begins it.
+    pub(crate) fn charge_of_message_continued_by(&self, chunk: &ChunkPayloadData) -> usize {
+        if chunk.beginning_fragment {
+            return 0;
+        }
+        if chunk.unordered {
+            let end = self
+                .unordered_chunks
+                .partition_point(|c| sna32lt(c.tsn, chunk.tsn));
+            let mut charge = 0;
+            let mut next = chunk.tsn;
+            for c in self.unordered_chunks[..end].iter().rev() {
+                if c.tsn != next.wrapping_sub(1) {
+                    break;
+                }
+                charge += chunk_charge(c);
+                if c.beginning_fragment {
+                    break;
+                }
+                next = c.tsn;
             }
-            self.unordered_chunks.drain(..(last_idx + 1) as usize);
-        }
-    }
-
-    pub(crate) fn subtract_num_bytes(&mut self, n_bytes: usize) {
-        if self.n_bytes >= n_bytes {
-            self.n_bytes -= n_bytes;
+            charge
         } else {
-            self.n_bytes = 0;
+            let ssn = chunk.stream_sequence_number;
+            let idx = self.ordered.partition_point(|s| sna16lt(s.ssn, ssn));
+            self.ordered
+                .get(idx)
+                .filter(|s| s.ssn == ssn)
+                .map_or(0, |s| s.chunks.iter().map(chunk_charge).sum())
         }
     }
 
-    pub(crate) fn get_num_bytes(&self) -> usize {
-        self.n_bytes
+    /// Takes the charge of chunks leaving the queue off its total.
+    fn release(&mut self, charge: usize) {
+        debug_assert!(self.charge >= charge, "released more than was held");
+        self.charge = self.charge.saturating_sub(charge);
     }
 }

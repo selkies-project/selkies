@@ -572,6 +572,25 @@ fn unfinished_messages_over_many_streams_are_bounded_together() {
     assert!(rig.events().contains(&SctpEvent::Closed));
 }
 
+/// Each chunk held costs its bookkeeping beside its byte, so chunks are bounded too, long before
+/// their bytes fill the window.
+#[test]
+fn a_message_of_one_byte_chunks_that_never_ends_is_aborted() {
+    let mut rig = Rig::new();
+    rig.establish();
+    let mut tsn = 1000;
+    while rig.sctp.state() == TransportState::Connected && tsn < 41_000 {
+        let mut chunks = Vec::new();
+        for _ in 0..50 {
+            let first = if tsn == 1000 { 0x02 } else { 0 };
+            chunks.extend(whole(tsn, 0, 0, 51, b"x", first));
+            tsn += 1;
+        }
+        rig.deliver(packet(rig.tag, &chunks));
+    }
+    assert_eq!(rig.sctp.state(), TransportState::Closed, "{tsn}");
+}
+
 #[test]
 fn and_below_the_bound_they_are_kept() {
     let mut rig = Rig::bounded(64 * 1024);

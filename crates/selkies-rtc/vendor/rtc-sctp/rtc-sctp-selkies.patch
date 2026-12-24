@@ -1,8 +1,16 @@
 diff --git a/src/association/association_test.rs b/src/association/association_test.rs
-index f25a0fa..3f3d661 100644
+index f25a0fa..4592c18 100644
 --- a/src/association/association_test.rs
 +++ b/src/association/association_test.rs
-@@ -18,6 +18,19 @@ fn create_association(config: TransportConfig) -> Association {
+@@ -2,6 +2,7 @@ use super::stream::ReliabilityType;
+ use super::*;
+ 
+ use crate::param::param_forward_tsn_supported::ParamForwardTsnSupported;
++use crate::queue::reassembly_queue::MIN_CHUNK_CHARGE;
+ 
+ const ACCEPT_CH_SIZE: usize = 16;
+ 
+@@ -18,6 +19,19 @@ fn create_association(config: TransportConfig) -> Association {
      )
  }
  
@@ -22,7 +30,7 @@ index f25a0fa..3f3d661 100644
  // `create_forward_tsn` no longer rescans the in-flight window; it emits the
  // `fwd_tsn_stream_map` that the RFC 3758 C2 loops fill via
  // `note_abandoned_for_forward_tsn` as each chunk is abandoned. These unit tests
-@@ -422,7 +435,9 @@ fn test_assoc_handle_init_ack_forward_tsn_supported_param() -> Result<()> {
+@@ -422,7 +436,9 @@ fn test_assoc_handle_init_ack_forward_tsn_supported_param() -> Result<()> {
      };
      // State cookie (mandatory in INIT ACK) plus the ForwardTsnSupported
      // parameter, with no Supported Extensions list.
@@ -33,7 +41,7 @@ index f25a0fa..3f3d661 100644
      init_ack.params.push(Box::new(ParamForwardTsnSupported));
  
      a.handle_init_ack(&pkt, &init_ack, Instant::now())?;
-@@ -1014,10 +1029,10 @@ fn test_timed_abandonment_preserves_t3_restart_for_outstanding_data() -> Result<
+@@ -1014,10 +1030,10 @@ fn test_timed_abandonment_preserves_t3_restart_for_outstanding_data() -> Result<
              ..Default::default()
          };
          a.handle_sack(&sack, at)?;
@@ -46,7 +54,25 @@ index f25a0fa..3f3d661 100644
              a.poll_timeout(),
              "duplicate SACK must not restart T3"
          );
-@@ -1656,6 +1671,9 @@ mod timer_deadline_test;
+@@ -1281,7 +1297,7 @@ fn test_timed_abandonment_discards_gap_acked_fragments() -> Result<()> {
+             let queue = &receiver.streams.get(&1).unwrap().reassembly_queue;
+             assert_eq!(
+                 size,
+-                queue.get_num_bytes(),
++                queue.get_charge(),
+                 "abandoned fragments still occupy rwnd: unordered={unordered}, size={size}, lost_fragment={lost_fragment}"
+             );
+             let chunks = receiver
+@@ -1644,7 +1660,7 @@ fn test_timed_zero_fragment_loss_restores_receive_window() -> Result<()> {
+             .get(&1)
+             .unwrap()
+             .reassembly_queue
+-            .get_num_bytes(),
++            .get_charge(),
+         "abandoned Timed(0) message must not strand ACKed tail fragments in rwnd"
+     );
+     Ok(())
+@@ -1656,6 +1672,9 @@ mod timer_deadline_test;
  #[path = "retransmission_review_test.rs"]
  mod retransmission_review_test;
  
@@ -56,7 +82,208 @@ index f25a0fa..3f3d661 100644
  #[test]
  fn test_reconfig_backoff_must_double_once() -> Result<()> {
      let mut a = timed_test_association();
-@@ -1818,6 +1836,9 @@ mod stream_scheduler_test;
+@@ -1730,30 +1749,189 @@ fn test_full_buffer_reassembles_message_larger_than_buffer() -> Result<()> {
+     Ok(())
+ }
+ 
+-/// The in-sequence chunks a full buffer takes are headroom for one message: once a message has
+-/// grown past `max_message_size` beyond the buffer without ending, further chunks are refused.
++/// A message that grows past `max_message_size` without ending can never be read, so the next
++/// chunk of it ends the association rather than leaving it to hold the message for good. The
++/// association is drained once, even after a shutdown: the endpoint removes it on each `Drained`.
+ #[test]
+ fn test_full_buffer_in_sequence_headroom_is_one_message() -> Result<()> {
+     let mut a = full_buffer_association();
++    a.set_state(AssociationState::Established);
++    a.shutdown()?;
+     let first = a.peer_last_tsn.wrapping_add(1);
+     let limit = (FULL_BUFFER_RECV_BUFFER + FULL_BUFFER_MAX_MESSAGE) as usize;
+ 
+-    for i in 0..4 * limit / FULL_BUFFER_CHUNK {
+-        // Retransmissions of whatever was refused arrive as the same in-sequence TSN.
+-        let tsn = a.peer_last_tsn.wrapping_add(1);
+-        a.handle_data(&ordered_fragment(tsn, tsn == first, false))?;
++    for i in 0..limit / FULL_BUFFER_CHUNK {
++        let tsn = first.wrapping_add(i as u32);
++        a.handle_data(&ordered_fragment(tsn, i == 0, false))?;
++    }
++    assert_eq!(limit, a.bytes_in_reassembly_queues());
++    assert_eq!(0, a.get_my_receiver_window_credit());
++
++    let next = ordered_fragment(a.peer_last_tsn.wrapping_add(1), false, false);
++    assert!(a.handle_data(&next)?.is_empty());
++    assert_aborted_out_of_resource(&a);
++    Ok(())
++}
++
++/// A message that never ends is bounded by the receive buffer in chunks as well as in bytes, and
++/// ends the association. A peer that starts a new SSN with every fragment, so that no one message
++/// grows, is held to one more message past the headroom.
++#[test]
++fn test_endless_message_of_one_byte_chunks_is_bounded() -> Result<()> {
++    let limit = (FULL_BUFFER_RECV_BUFFER + FULL_BUFFER_MAX_MESSAGE) as usize;
++    let ceiling = FULL_BUFFER_RECV_BUFFER as usize
++        + 2 * (FULL_BUFFER_MAX_MESSAGE as usize + MIN_CHUNK_CHARGE);
++    for (unordered, ssn_per_chunk) in [(false, false), (true, false), (false, true)] {
++        let case = format!("unordered={unordered} ssn_per_chunk={ssn_per_chunk}");
++        let mut a = full_buffer_association();
++        let first = a.peer_last_tsn.wrapping_add(1);
++
++        let mut aborted = false;
++        for i in 0..4 * limit {
++            let tsn = first.wrapping_add(i as u32);
++            let chunk = ChunkPayloadData {
++                user_data: Bytes::from_static(b"x"),
++                unordered,
++                stream_sequence_number: if ssn_per_chunk { i as u16 } else { 0 },
++                ..ordered_fragment(tsn, i == 0, false)
++            };
++            a.handle_data(&chunk)?;
++            if !a.endpoint_events.is_empty() {
++                aborted = true;
++                break;
++            }
++            assert!(
++                a.bytes_in_reassembly_queues() <= ceiling,
++                "{case}: chunk {i}: {} held, ceiling {ceiling}",
++                a.bytes_in_reassembly_queues()
++            );
++        }
++
+         assert!(
+-            a.bytes_in_reassembly_queues() <= limit,
+-            "after chunk {i}: {} bytes queued, limit {limit}",
+-            a.bytes_in_reassembly_queues()
++            aborted,
++            "{case}: the endless message should end the association"
+         );
++        assert_aborted_out_of_resource(&a);
+     }
++    Ok(())
++}
+ 
+-    assert_eq!(limit, a.bytes_in_reassembly_queues());
+-    assert_eq!(0, a.get_my_receiver_window_credit());
++/// Gap fills may spend the headroom on small messages that wait behind a lost fragment. The lost
++/// fragment, once it arrives, continues a message within `max_message_size`: it is taken, and
++/// the association goes on.
++#[test]
++fn test_full_buffer_takes_the_fragment_that_continues_a_message_past_the_headroom() -> Result<()> {
++    let mut a = full_buffer_association();
++    let first = a.peer_last_tsn.wrapping_add(1);
++    let limit = (FULL_BUFFER_RECV_BUFFER + FULL_BUFFER_MAX_MESSAGE) as usize;
++    let tiny = |tsn: u32, ssn: u16| ChunkPayloadData {
++        stream_sequence_number: ssn,
++        user_data: Bytes::from_static(b"x"),
++        ..ordered_fragment(tsn, true, true)
++    };
++
++    // SSN 0 spans `first` to `first + 3`, and `first + 1` is lost.
++    a.handle_data(&ordered_fragment(first, true, false))?;
++    a.handle_data(&ordered_fragment(first.wrapping_add(2), false, false))?;
++    a.handle_data(&ordered_fragment(first.wrapping_add(3), false, true))?;
++    // Small messages behind it, arriving out of order so that all but the last fill a gap.
++    let n = 2 * limit / MIN_CHUNK_CHARGE;
++    a.handle_data(&tiny(first.wrapping_add(4 + n as u32), 1 + n as u16))?;
++    for i in 0..n {
++        a.handle_data(&tiny(first.wrapping_add(4 + i as u32), 1 + i as u16))?;
++    }
++    assert!(
++        a.bytes_in_reassembly_queues() + MIN_CHUNK_CHARGE > limit,
++        "the gap fills should spend the headroom"
++    );
++    assert!(!a.has_readable_data());
++
++    let mut lost = ordered_fragment(first.wrapping_add(1), false, false);
++    lost.user_data = Bytes::from(vec![0u8; FULL_BUFFER_CHUNK]);
++    a.handle_data(&lost)?;
++
++    assert_ne!(AssociationState::Closed, a.state());
++    assert!(
++        a.has_readable_data(),
++        "SSN 0 should be complete and readable"
++    );
++    Ok(())
++}
++
++/// What a FORWARD TSN skips is no longer charged, ordered or unordered.
++#[test]
++fn test_forward_tsn_releases_the_charge() -> Result<()> {
++    for unordered in [false, true] {
++        let mut a = full_buffer_association();
++        a.use_forward_tsn = true;
++        let first = a.peer_last_tsn.wrapping_add(1);
++        for i in 0..3u32 {
++            a.handle_data(&ChunkPayloadData {
++                unordered,
++                user_data: Bytes::from_static(b"x"),
++                ..ordered_fragment(first.wrapping_add(i), i == 0, false)
++            })?;
++        }
++        assert_eq!(3 * MIN_CHUNK_CHARGE, a.bytes_in_reassembly_queues());
++
++        // The message's last fragment, at `first + 3`, was abandoned.
++        a.handle_forward_tsn(&ChunkForwardTsn {
++            new_cumulative_tsn: first.wrapping_add(3),
++            streams: vec![ChunkForwardTsnStream {
++                identifier: 0,
++                sequence: 0,
++            }],
++        })?;
++        assert_eq!(0, a.bytes_in_reassembly_queues(), "unordered={unordered}");
++    }
++    Ok(())
++}
++
++/// A message read beyond a gap releases its charge, and its bytes with it: the payload queue,
++/// which keeps the TSN until the gap fills, does not keep the bytes.
++#[test]
++fn test_message_read_beyond_a_gap_is_not_held() -> Result<()> {
++    let mut a = full_buffer_association();
++    let first = a.peer_last_tsn.wrapping_add(1);
++    let payload = Bytes::from(vec![0u8; 16384]);
++    // `first` never arrives; unordered messages behind it are readable all the same.
++    for i in 1..=4u32 {
++        let tsn = first.wrapping_add(i);
++        a.handle_data(&ChunkPayloadData {
++            unordered: true,
++            user_data: payload.clone(),
++            ..ordered_fragment(tsn, true, true)
++        })?;
++        assert!(a.stream(0)?.read_sctp()?.is_some());
++        assert!(
++            !a.payload_queue
++                .can_push(&ordered_fragment(tsn, true, true), a.peer_last_tsn)
++        );
++    }
++    assert_eq!(0, a.bytes_in_reassembly_queues());
++    assert!(payload.is_unique(), "a read message's bytes are released");
+     Ok(())
+ }
+ 
++fn assert_aborted_out_of_resource(a: &Association) {
++    assert_eq!(AssociationState::Closed, a.state());
++    let abort = a
++        .control_queue
++        .back()
++        .and_then(|p| p.chunks.first())
++        .and_then(|c| c.as_any().downcast_ref::<ChunkAbort>())
++        .expect("an ABORT should be queued");
++    assert_eq!(OUT_OF_RESOURCE, abort.error_causes[0].code);
++    assert_eq!(
++        1,
++        a.endpoint_events
++            .iter()
++            .filter(|e| **e == EndpointEventInner::Drained)
++            .count(),
++        "the association should be drained once, so that what it held is dropped"
++    );
++}
++
+ /// Chunks filling a gap below the highest TSN received are subject to the same headroom.
+ #[test]
+ fn test_full_buffer_gap_fill_headroom_is_one_message() -> Result<()> {
+@@ -1818,6 +1996,9 @@ mod stream_scheduler_test;
  #[path = "transmit_reset_test.rs"]
  mod transmit_reset_test;
  
@@ -66,7 +293,7 @@ index f25a0fa..3f3d661 100644
  /// DATA that is `ahead` of what was received in sequence.
  fn data_ahead(a: &Association, ahead: u32, stream_identifier: StreamId) -> ChunkPayloadData {
      ChunkPayloadData {
-@@ -1926,7 +1947,7 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
+@@ -1926,7 +2107,7 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
      for initial in [0, 1000, u32::MAX - 10, u32::MAX] {
          let mut a = create_association(TransportConfig::default());
          a.peer_last_tsn = initial;
@@ -75,7 +302,7 @@ index f25a0fa..3f3d661 100644
              let d = data_ahead(&a, ahead, 1);
              a.handle_data(&d)?;
              assert!(a.payload_queue.is_empty(), "{initial} + {ahead}");
-@@ -1936,6 +1957,17 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
+@@ -1936,6 +2117,17 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
          assert!(a.payload_queue.pop_duplicates().is_empty());
          assert!(a.immediate_ack_triggered);
  
@@ -224,10 +451,20 @@ index a585e30..7b1cf7a 100644
          assert_eq!(1, a.pending_queue.len());
          assert_eq!(queued.len(), a.pending_queue.get_num_bytes());
 diff --git a/src/association/mod.rs b/src/association/mod.rs
-index eec78c0..26b71a3 100644
+index eec78c0..945c138 100644
 --- a/src/association/mod.rs
 +++ b/src/association/mod.rs
-@@ -24,7 +24,10 @@ use crate::chunk::{
+@@ -4,7 +4,8 @@ use crate::association::{
+ };
+ use crate::chunk::chunk_header::CHUNK_HEADER_SIZE;
+ use crate::chunk::{
+-    Chunk, ErrorCause, ErrorCauseUnrecognizedChunkType, USER_INITIATED_ABORT,
++    Chunk, ErrorCause, ErrorCauseCode, ErrorCauseUnrecognizedChunkType, OUT_OF_RESOURCE,
++    USER_INITIATED_ABORT,
+     chunk_abort::ChunkAbort,
+     chunk_cookie_ack::ChunkCookieAck,
+     chunk_cookie_echo::ChunkCookieEcho,
+@@ -24,7 +25,10 @@ use crate::chunk::{
      chunk_shutdown_complete::ChunkShutdownComplete,
      chunk_type::{CT_FORWARD_TSN, CT_RECONFIG},
  };
@@ -239,7 +476,15 @@ index eec78c0..26b71a3 100644
  use crate::packet::{CommonHeader, Packet};
  use crate::param::{
      Param,
-@@ -50,7 +53,6 @@ use timer::{ACK_INTERVAL, RtoManager, Timer, TimerTable};
+@@ -38,6 +42,7 @@ use crate::param::{
+ use crate::queue::{
+     payload_queue::{MAX_TSN_AHEAD, PayloadQueue},
+     pending_queue::{PendingQueue, ResetMarker},
++    reassembly_queue::{MIN_CHUNK_CHARGE, chunk_charge},
+ };
+ use crate::shared::{AssociationEventInner, AssociationId, EndpointEvent, EndpointEventInner};
+ use crate::util::{constant_time_eq, sna16lt, sna32gt, sna32gte, sna32lt, sna32lte};
+@@ -50,7 +55,6 @@ use timer::{ACK_INTERVAL, RtoManager, Timer, TimerTable};
  use crate::association::stream::RecvSendState;
  use bytes::{Bytes, BytesMut};
  use log::{debug, error, trace, warn};
@@ -247,7 +492,7 @@ index eec78c0..26b71a3 100644
  use rustc_hash::{FxHashMap, FxHashSet};
  use std::collections::{HashMap, VecDeque};
  use std::net::SocketAddr;
-@@ -200,6 +202,8 @@ pub struct Association {
+@@ -200,6 +204,8 @@ pub struct Association {
      my_max_num_inbound_streams: u16,
      my_max_num_outbound_streams: u16,
      my_cookie: Option<ParamStateCookie>,
@@ -256,7 +501,7 @@ index eec78c0..26b71a3 100644
  
      pub(crate) payload_queue: PayloadQueue,
      inflight_queue: PayloadQueue,
-@@ -231,6 +235,7 @@ pub struct Association {
+@@ -231,6 +237,7 @@ pub struct Association {
  
      // Congestion control parameters
      max_receive_buffer_size: u32,
@@ -264,7 +509,16 @@ index eec78c0..26b71a3 100644
      // my congestion window size
      pub(crate) cwnd: u32,
      // calculated peer's receiver windows size
-@@ -310,6 +315,7 @@ impl Default for Association {
+@@ -253,6 +260,8 @@ pub struct Association {
+ 
+     events: VecDeque<Event>,
+     endpoint_events: VecDeque<EndpointEventInner>,
++    /// `Drained` has been emitted. Its owner removes the association on it, once.
++    drained: bool,
+     error: Option<AssociationError>,
+ 
+     // per inbound packet context
+@@ -310,6 +319,7 @@ impl Default for Association {
              my_max_num_inbound_streams: u16::MAX,
              my_max_num_outbound_streams: u16::MAX,
              my_cookie: None,
@@ -272,7 +526,7 @@ index eec78c0..26b71a3 100644
  
              payload_queue: PayloadQueue::default(),
              inflight_queue: PayloadQueue::default(),
-@@ -332,6 +338,7 @@ impl Default for Association {
+@@ -332,6 +342,7 @@ impl Default for Association {
  
              // Congestion control parameters
              max_receive_buffer_size: 0,
@@ -280,7 +534,15 @@ index eec78c0..26b71a3 100644
              // my congestion window size
              cwnd: 0,
              // calculated peer's receiver windows size
-@@ -397,9 +404,13 @@ impl Association {
+@@ -352,6 +363,7 @@ impl Default for Association {
+ 
+             events: VecDeque::default(),
+             endpoint_events: VecDeque::default(),
++            drained: false,
+             error: None,
+ 
+             // per inbound packet context
+@@ -397,9 +409,13 @@ impl Association {
          // min > max) and overflowed near `u32::MAX`, both reachable through
          // `EndpointConfig::max_payload_size` and MTU-derived payload budgets.
          let cwnd = mtu.saturating_mul(2).max(4380).min(mtu.saturating_mul(4));
@@ -297,7 +559,7 @@ index eec78c0..26b71a3 100644
          if tsn == 0 {
              tsn += 1;
          }
-@@ -408,6 +419,7 @@ impl Association {
+@@ -408,6 +424,7 @@ impl Association {
              side,
              handshake_completed: false,
              max_receive_buffer_size: config.max_receive_buffer_size(),
@@ -305,7 +567,7 @@ index eec78c0..26b71a3 100644
              max_message_size: config.max_message_size(),
              my_max_num_outbound_streams: config.max_num_outbound_streams(),
              my_max_num_inbound_streams: config.max_num_inbound_streams(),
-@@ -424,6 +436,7 @@ impl Association {
+@@ -424,6 +441,7 @@ impl Association {
              transport_protocol: protocol,
  
              my_verification_tag: local_aid,
@@ -313,7 +575,42 @@ index eec78c0..26b71a3 100644
              my_next_tsn: tsn,
              my_next_rsn: tsn,
              min_tsn2measure_rtt: tsn,
-@@ -975,7 +988,15 @@ impl Association {
+@@ -715,7 +733,7 @@ impl Association {
+             self.set_state(AssociationState::ShutdownSent);
+         }
+ 
+-        self.endpoint_events.push_back(EndpointEventInner::Drained);
++        self.drain();
+ 
+         Ok(())
+     }
+@@ -731,18 +749,23 @@ impl Association {
+     /// `poll_transmit` before this call is discarded, so drain it first if it should still go out.
+     /// A no-op on a closed association.
+     pub fn abort(&mut self) -> Result<()> {
++        self.abort_with(USER_INITIATED_ABORT, AssociationError::LocallyClosed)
++    }
++
++    /// Queues an ABORT chunk carrying `cause` and closes the association for `reason`.
++    fn abort_with(&mut self, cause: ErrorCauseCode, reason: AssociationError) -> Result<()> {
+         if self.state() == AssociationState::Closed {
+             return Ok(());
+         }
+         let abort = ChunkAbort {
+             error_causes: vec![ErrorCause {
+-                code: USER_INITIATED_ABORT,
++                code: cause,
+                 ..Default::default()
+             }],
+         };
+         let packet = self.create_packet(vec![Box::new(abort)]);
+         self.control_queue.push_back(packet);
+-        self.close(AssociationError::LocallyClosed)
++        self.close(reason)
+     }
+ 
+     /// Close ends the SCTP Association and cleans up any state
+@@ -975,7 +998,15 @@ impl Association {
          self.handle_chunk_start();
  
          for c in &p.chunks {
@@ -330,7 +627,7 @@ index eec78c0..26b71a3 100644
          }
  
          self.handle_chunk_end(now);
-@@ -1022,17 +1043,19 @@ impl Association {
+@@ -1022,17 +1053,19 @@ impl Association {
              }
              return Err(Error::ErrAbortChunk(err_str));
          } else if let Some(c) = chunk_any.downcast_ref::<ChunkError>() {
@@ -357,7 +654,7 @@ index eec78c0..26b71a3 100644
              vec![]
          } else if let Some(c) = chunk_any.downcast_ref::<ChunkHeartbeat>() {
              self.handle_heartbeat(c)?
-@@ -1151,7 +1174,7 @@ impl Association {
+@@ -1151,7 +1184,7 @@ impl Association {
          };
  
          if self.my_cookie.is_none() {
@@ -366,7 +663,17 @@ index eec78c0..26b71a3 100644
          }
  
          if let Some(my_cookie) = &self.my_cookie {
-@@ -1387,7 +1410,7 @@ impl Association {
+@@ -1384,10 +1417,17 @@ impl Association {
+         }
+ 
+         let can_push = self.payload_queue.can_push(d, self.peer_last_tsn);
++        // The payload queue only tracks which TSNs arrived: the reassembly queue holds, and is
++        // charged for, the bytes. A copy with them would keep them past a read that releases
++        // the charge, for as long as a gap below it stays open.
++        let received = || ChunkPayloadData {
++            user_data: Bytes::new(),
++            ..d.clone()
++        };
          let mut stream_handle_data = false;
          if can_push && !self.is_acceptable_data(d) {
              debug!(
@@ -375,7 +682,86 @@ index eec78c0..26b71a3 100644
                  self.side,
                  d.tsn,
                  d.stream_identifier,
-@@ -1484,6 +1507,19 @@ impl Association {
+@@ -1395,16 +1435,12 @@ impl Association {
+             );
+             // Acknowledged all the same (RFC 9260 section 6.5), or its sender would repeat it, and
+             // whatever follows it would be held back.
+-            let acknowledged = ChunkPayloadData {
+-                user_data: Bytes::new(),
+-                ..d.clone()
+-            };
+-            self.payload_queue.push(acknowledged, self.peer_last_tsn);
++            self.payload_queue.push(received(), self.peer_last_tsn);
+         } else if can_push {
+             if self.get_or_create_stream(d.stream_identifier).is_some() {
+                 if self.get_my_receiver_window_credit() > 0 {
+                     // Pass the new chunk to stream level as soon as it arrives
+-                    self.payload_queue.push(d.clone(), self.peer_last_tsn);
++                    self.payload_queue.push(received(), self.peer_last_tsn);
+                     stream_handle_data = true;
+                 } else {
+                     // Receive buffer is full. Two kinds of chunk are still worth taking,
+@@ -1439,8 +1475,10 @@ impl Association {
+                     // is what lets a message larger than the buffer be reassembled at all. But
+                     // the headroom this needs is one message, so neither kind is taken past
+                     // one `max_message_size` beyond the buffer.
+-                    let within_headroom = self.bytes_in_reassembly_queues() + d.user_data.len()
+-                        <= self.max_receive_buffer_size as usize + self.max_message_size as usize;
++                    let held_now = self.bytes_in_reassembly_queues();
++                    let buffer = self.max_receive_buffer_size as usize;
++                    let within_headroom = held_now + chunk_charge(d)
++                        <= buffer.saturating_add(self.max_message_size as usize);
+ 
+                     if (fills_gap || unblocks_reassembly) && within_headroom {
+                         debug!(
+@@ -1454,8 +1492,45 @@ impl Association {
+                             d.tsn,
+                             d.stream_sequence_number
+                         );
+-                        self.payload_queue.push(d.clone(), self.peer_last_tsn);
++                        self.payload_queue.push(received(), self.peer_last_tsn);
+                         stream_handle_data = true;
++                    } else if unblocks_reassembly && held_now > 0 {
++                        // The headroom is spent, by gap fills or by the message this chunk
++                        // continues. Refusing it would leave the window shut for good, so it is
++                        // still taken while that message is within `max_message_size`. Each
++                        // chunk taken here continues the one message at the cumulative TSN
++                        // (DATA does not interleave messages), but a peer may say otherwise, so
++                        // past one more message of headroom nothing is taken.
++                        let message_limit = self.max_message_size as usize + MIN_CHUNK_CHARGE;
++                        let message = self
++                            .streams
++                            .get(&d.stream_identifier)
++                            .map_or(0, |s| s.reassembly_queue.charge_of_message_continued_by(d));
++                        let within_ceiling = held_now + chunk_charge(d)
++                            <= buffer.saturating_add(message_limit.saturating_mul(2));
++                        if message <= message_limit && within_ceiling {
++                            debug!(
++                                "[{}] receive buffer full, but accepted tsn={} ssn={} \
++                                 past the headroom, as it continues a message",
++                                self.side, d.tsn, d.stream_sequence_number
++                            );
++                            self.payload_queue.push(received(), self.peer_last_tsn);
++                            stream_handle_data = true;
++                        } else {
++                            // A message longer than `max_message_size`, or a peer that ignores
++                            // the window: nothing will drain, and the chunk that could make
++                            // something readable is refused. End the association with an Out
++                            // of Resource cause (RFC 9260 section 3.3.10.4), and let it be
++                            // dropped with all it holds.
++                            warn!(
++                                "[{}] incomplete message exceeds the receive buffer, aborting: \
++                                 tsn={} si={} ssn={} message={message} held={held_now}",
++                                self.side, d.tsn, d.stream_identifier, d.stream_sequence_number
++                            );
++                            self.abort_with(OUT_OF_RESOURCE, AssociationError::TransportError)?;
++                            self.drain();
++                            return Ok(vec![]);
++                        }
+                     } else {
+                         debug!(
+                             "[{}] receive buffer full. dropping DATA with tsn={} ssn={}",
+@@ -1484,6 +1559,19 @@ impl Association {
              }
          }
  
@@ -395,7 +781,7 @@ index eec78c0..26b71a3 100644
          self.handle_peer_last_tsn_and_acknowledgement(immediate_sack)
      }
  
-@@ -1494,6 +1530,11 @@ impl Association {
+@@ -1494,6 +1582,11 @@ impl Association {
              // There has to be some user data (RFC 9260 section 3.3.1). As the receiver window is
              // counted in bytes of it, any amount of DATA without would fit.
              && !d.user_data.is_empty()
@@ -407,7 +793,7 @@ index eec78c0..26b71a3 100644
      }
  
      fn handle_sack(&mut self, d: &ChunkSelectiveAck, now: Instant) -> Result<Vec<Packet>> {
-@@ -1531,6 +1572,16 @@ impl Association {
+@@ -1531,6 +1624,16 @@ impl Association {
              return Ok(vec![]);
          }
  
@@ -424,7 +810,7 @@ index eec78c0..26b71a3 100644
          // Process selective ack
          let (bytes_acked_per_stream, total_bytes_acked, htna) =
              self.process_selective_ack(d, now)?;
-@@ -1930,10 +1981,46 @@ impl Association {
+@@ -1930,10 +2033,46 @@ impl Association {
  
          let mut htna = d.cumulative_tsn_ack;
  
@@ -474,7 +860,7 @@ index eec78c0..26b71a3 100644
  
                  let newly_acknowledged = self.inflight_queue.acknowledge(tsn);
                  let n_bytes_acked = if newly_acknowledged {
-@@ -1975,8 +2062,6 @@ impl Association {
+@@ -1975,8 +2114,6 @@ impl Association {
                              htna = tsn;
                          }
                      }
@@ -483,7 +869,7 @@ index eec78c0..26b71a3 100644
                  }
              }
          }
-@@ -2191,12 +2276,7 @@ impl Association {
+@@ -2191,12 +2328,7 @@ impl Association {
      /// outgoing one, unless `stop()` or an earlier boundary already did.
      fn needs_reciprocal_reset(&self, id: StreamId) -> bool {
          self.peer_supports_reconfig
@@ -497,7 +883,16 @@ index eec78c0..26b71a3 100644
              && !self.pending_queue.is_resetting(id)
      }
  
-@@ -2936,8 +3016,8 @@ impl Association {
+@@ -2364,6 +2496,8 @@ impl Association {
+             .any(|s| s.reassembly_queue.is_readable())
+     }
+ 
++    /// The receive buffer in use: every stream's held chunks, by
++    /// [`chunk_charge`](crate::queue::reassembly_queue::chunk_charge).
+     fn bytes_in_reassembly_queues(&self) -> usize {
+         self.streams
+             .values()
+@@ -2936,8 +3070,8 @@ impl Association {
                  .get(&c.stream_identifier)
                  .copied()
                  .ok_or_else(|| Error::OtherSctpErr("missing transmit stream".into()))?;
@@ -508,7 +903,7 @@ index eec78c0..26b71a3 100644
          } else {
              None
          };
-@@ -2946,8 +3026,8 @@ impl Association {
+@@ -2946,8 +3080,8 @@ impl Association {
              self.transmit_streams.insert(si, tx);
          }
          for mut c in tail {
@@ -519,7 +914,25 @@ index eec78c0..26b71a3 100644
                  c.tsn = self.generate_next_tsn();
                  inflight.push(c.tsn);
                  self.inflight_queue.push_no_check(c);
-@@ -3153,6 +3233,22 @@ impl Association {
+@@ -2985,7 +3119,16 @@ impl Association {
+             error!("[{}] failed to close association: {err}", self.side);
+         }
+         self.control_queue.clear();
+-        self.endpoint_events.push_back(EndpointEventInner::Drained);
++        self.drain();
++    }
++
++    /// Tells the owner to remove the association. Only the first call does: a second `Drained`
++    /// would have the endpoint remove a handle it no longer holds.
++    fn drain(&mut self) {
++        if !self.drained {
++            self.drained = true;
++            self.endpoint_events.push_back(EndpointEventInner::Drained);
++        }
+     }
+ 
+     fn on_messages_abandoned(&mut self, now: Instant) {
+@@ -3153,6 +3296,22 @@ impl Association {
              }
          }
  
@@ -542,7 +955,7 @@ index eec78c0..26b71a3 100644
          (chunks, sis_to_reset)
      }
  
-@@ -3353,14 +3449,14 @@ impl Association {
+@@ -3353,14 +3512,14 @@ impl Association {
          let si = first.stream_identifier;
          let slot = self.transmit_streams.get_mut(&si);
          let mut tx = slot.as_deref().copied().unwrap_or_default();
@@ -559,7 +972,7 @@ index eec78c0..26b71a3 100644
              c.tsn = self.generate_next_tsn();
  
              // RTT baseline only; maxPacketLifeTime measures from `created_at`.
-@@ -3438,6 +3534,21 @@ impl Association {
+@@ -3438,6 +3597,21 @@ impl Association {
          self.awake_write_loop();
      }
  
@@ -908,7 +1321,7 @@ index 0000000..40e76b4
 +    Ok(())
 +}
 diff --git a/src/association/stream.rs b/src/association/stream.rs
-index 3b03adc..22beecd 100644
+index 3b03adc..34fd9d0 100644
 --- a/src/association/stream.rs
 +++ b/src/association/stream.rs
 @@ -281,7 +281,9 @@ impl Stream<'_> {
@@ -988,6 +1401,18 @@ index 3b03adc..22beecd 100644
          // Remove all chunks older than or equal to the new TSN from
          // the reassembly_queue.
          self.reassembly_queue
+@@ -635,8 +642,9 @@ impl StreamState {
+         old_amount > self.buffered_amount_low && new_amount <= self.buffered_amount_low
+     }
+ 
++    /// The bytes the reassembly queue counts against the receive buffer: each held chunk's
++    /// user data, but at least `MIN_CHUNK_CHARGE` for each.
+     pub(crate) fn get_num_bytes_in_reassembly_queue(&self) -> usize {
+-        // No lock is required as it reads the size with atomic load function.
+-        self.reassembly_queue.get_num_bytes()
++        self.reassembly_queue.get_charge()
+     }
+ }
 diff --git a/src/association/timer.rs b/src/association/timer.rs
 index 1d36678..1f5fa8d 100644
 --- a/src/association/timer.rs
@@ -1755,6 +2180,118 @@ index 656c57e..986b215 100644
      TransportConfig, max_payload_size_for_mtu,
  };
  
+diff --git a/src/packet.rs b/src/packet.rs
+index fa865cf..802c584 100644
+--- a/src/packet.rs
++++ b/src/packet.rs
+@@ -144,7 +144,10 @@ impl PartialDecode {
+                 CT_COOKIE_ECHO => Box::new(ChunkCookieEcho::unmarshal(&chunk_buf)?),
+                 CT_COOKIE_ACK => Box::new(ChunkCookieAck::unmarshal(&chunk_buf)?),
+                 CT_HEARTBEAT => Box::new(ChunkHeartbeat::unmarshal(&chunk_buf)?),
+-                CT_PAYLOAD_DATA => Box::new(ChunkPayloadData::unmarshal(&chunk_buf)?),
++                CT_PAYLOAD_DATA => Box::new(unmarshal_data(
++                    &chunk_buf,
++                    PACKET_HEADER_SIZE + self.remaining.len(),
++                )?),
+                 CT_SACK => Box::new(ChunkSelectiveAck::unmarshal(&chunk_buf)?),
+                 CT_RECONFIG => Box::new(ChunkReconfig::unmarshal(&chunk_buf)?),
+                 CT_FORWARD_TSN => Box::new(ChunkForwardTsn::unmarshal(&chunk_buf)?),
+@@ -241,7 +244,7 @@ impl Packet {
+                 CT_COOKIE_ECHO => Box::new(ChunkCookieEcho::unmarshal(&chunk_buf)?),
+                 CT_COOKIE_ACK => Box::new(ChunkCookieAck::unmarshal(&chunk_buf)?),
+                 CT_HEARTBEAT => Box::new(ChunkHeartbeat::unmarshal(&chunk_buf)?),
+-                CT_PAYLOAD_DATA => Box::new(ChunkPayloadData::unmarshal(&chunk_buf)?),
++                CT_PAYLOAD_DATA => Box::new(unmarshal_data(&chunk_buf, raw.len())?),
+                 CT_SACK => Box::new(ChunkSelectiveAck::unmarshal(&chunk_buf)?),
+                 CT_RECONFIG => Box::new(ChunkReconfig::unmarshal(&chunk_buf)?),
+                 CT_FORWARD_TSN => Box::new(ChunkForwardTsn::unmarshal(&chunk_buf)?),
+@@ -400,6 +403,26 @@ impl Packet {
+     }
+ }
+ 
++/// DATA user data stays a view into its packet only while the packet is at most this many times
++/// as long, so a held chunk keeps at most this multiple of its bytes alive.
++///
++/// The packet is the `Bytes` handed to `Endpoint::handle`: a caller that hands over a slice of a
++/// larger buffer pins that buffer whatever this rule does.
++const MAX_PACKET_PER_VIEWED_DATA: usize = 4;
++
++/// User data shorter than this is always copied: as a view it would keep up to four times its
++/// size alive behind a charge of `MIN_CHUNK_CHARGE`.
++const COPY_DATA_BELOW: usize = 1024;
++
++fn unmarshal_data(chunk_buf: &Bytes, packet_len: usize) -> Result<ChunkPayloadData> {
++    let mut d = ChunkPayloadData::unmarshal(chunk_buf)?;
++    let len = d.user_data.len();
++    if len < COPY_DATA_BELOW || len.saturating_mul(MAX_PACKET_PER_VIEWED_DATA) < packet_len {
++        d.user_data = Bytes::copy_from_slice(&d.user_data);
++    }
++    Ok(d)
++}
++
+ #[cfg(test)]
+ mod test {
+     use super::*;
+@@ -686,4 +709,59 @@ mod test {
+         assert_eq!(&data.user_data[..], &[0xaa, 0xbb, 0xcc, 0xdd]);
+         Ok(())
+     }
++
++    #[test]
++    fn test_small_data_is_copied_out_of_its_packet() -> Result<()> {
++        // User data lengths in one packet, and the one, if any, that stays a view.
++        for (lengths, viewed) in [
++            (vec![1024, 60_000], Some(1)),
++            (vec![256, 600], None),
++            (vec![1024], Some(0)),
++        ] {
++            let raw = Packet {
++                common_header: CommonHeader {
++                    source_port: 5000,
++                    destination_port: 5000,
++                    verification_tag: 0,
++                },
++                chunks: lengths
++                    .iter()
++                    .enumerate()
++                    .map(|(i, &len)| -> Box<dyn Chunk> {
++                        Box::new(ChunkPayloadData {
++                            tsn: i as u32,
++                            beginning_fragment: true,
++                            ending_fragment: true,
++                            user_data: Bytes::from(vec![0u8; len]),
++                            ..Default::default()
++                        })
++                    })
++                    .collect(),
++            }
++            .marshal()?;
++
++            let decoded = PartialDecode::unmarshal(&raw)?.finish()?;
++            let mut user_data: Vec<Bytes> = decoded
++                .chunks
++                .iter()
++                .map(|c| {
++                    c.as_any()
++                        .downcast_ref::<ChunkPayloadData>()
++                        .expect("DATA")
++                        .user_data
++                        .clone()
++                })
++                .collect();
++            drop(decoded);
++            let view = viewed.map(|i| user_data.remove(i));
++            assert_eq!(
++                view.is_some(),
++                !raw.is_unique(),
++                "{lengths:?}: only chunks of 1 KiB and a quarter of the packet stay views"
++            );
++            drop(view);
++            assert!(raw.is_unique(), "{lengths:?}");
++        }
++        Ok(())
++    }
+ }
 diff --git a/src/param/param_state_cookie.rs b/src/param/param_state_cookie.rs
 index f9fd6d7..9e0154c 100644
 --- a/src/param/param_state_cookie.rs
@@ -1839,6 +2376,506 @@ index a6922eb..4d1ea2b 100644
              self.record_duplicate(p.tsn);
              return false;
          }
+diff --git a/src/queue/queue_test.rs b/src/queue/queue_test.rs
+index 718f225..eb56bce 100644
+--- a/src/queue/queue_test.rs
++++ b/src/queue/queue_test.rs
+@@ -436,6 +436,19 @@ fn test_pending_queue_selection_persistence() -> Result<()> {
+ ///////////////////////////////////////////////////////////////////
+ use super::reassembly_queue::*;
+ 
++/// The user data `rq` holds, after checking its charge against the chunks it holds.
++fn held_bytes(rq: &ReassemblyQueue) -> usize {
++    let chunks = || {
++        rq.ordered
++            .iter()
++            .chain(rq.unordered.iter())
++            .flat_map(|s| &s.chunks)
++            .chain(rq.unordered_chunks.iter())
++    };
++    assert_eq!(chunks().map(chunk_charge).sum::<usize>(), rq.get_charge());
++    chunks().map(|c| c.user_data.len()).sum()
++}
++
+ #[test]
+ fn test_reassembly_queue_ordered_fragments() -> Result<()> {
+     let mut rq = ReassemblyQueue::new(0);
+@@ -453,7 +466,7 @@ fn test_reassembly_queue_ordered_fragments() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(!complete, "chunk set should not be complete yet");
+-    assert_eq!(3, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(3, held_bytes(&rq), "num bytes mismatch");
+ 
+     let chunk = ChunkPayloadData {
+         payload_type: org_ppi,
+@@ -466,14 +479,14 @@ fn test_reassembly_queue_ordered_fragments() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(complete, "chunk set should be complete");
+-    assert_eq!(7, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(7, held_bytes(&rq), "num bytes mismatch");
+ 
+     let mut buf = vec![0u8; 16];
+ 
+     if let Some(chunks) = rq.read() {
+         let n = chunks.read(&mut buf)?;
+         assert_eq!(7, n, "should received 7 bytes");
+-        assert_eq!(0, rq.get_num_bytes(), "num bytes mismatch");
++        assert_eq!(0, held_bytes(&rq), "num bytes mismatch");
+         assert_eq!(chunks.ppi, org_ppi, "should have valid ppi");
+         assert_eq!(&buf[..n], b"ABCDEFG", "data should match");
+     } else {
+@@ -551,7 +564,7 @@ fn test_reassembly_queue_unordered_fragments() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(!complete, "chunk set should not be complete yet");
+-    assert_eq!(3, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(3, held_bytes(&rq), "num bytes mismatch");
+ 
+     let chunk = ChunkPayloadData {
+         payload_type: org_ppi,
+@@ -564,7 +577,7 @@ fn test_reassembly_queue_unordered_fragments() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(!complete, "chunk set should not be complete yet");
+-    assert_eq!(7, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(7, held_bytes(&rq), "num bytes mismatch");
+ 
+     let chunk = ChunkPayloadData {
+         payload_type: org_ppi,
+@@ -578,14 +591,14 @@ fn test_reassembly_queue_unordered_fragments() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(complete, "chunk set should be complete");
+-    assert_eq!(8, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(8, held_bytes(&rq), "num bytes mismatch");
+ 
+     let mut buf = vec![0u8; 16];
+ 
+     if let Some(chunks) = rq.read() {
+         let n = chunks.read(&mut buf)?;
+         assert_eq!(8, n, "should received 8 bytes");
+-        assert_eq!(0, rq.get_num_bytes(), "num bytes mismatch");
++        assert_eq!(0, held_bytes(&rq), "num bytes mismatch");
+         assert_eq!(chunks.ppi, org_ppi, "should have valid ppi");
+         assert_eq!(&buf[..n], b"ABCDEFGH", "data should match");
+     } else {
+@@ -612,7 +625,7 @@ fn test_reassembly_queue_ordered_and_unordered_fragments() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(complete, "chunk set should be complete");
+-    assert_eq!(3, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(3, held_bytes(&rq), "num bytes mismatch");
+ 
+     let chunk = ChunkPayloadData {
+         payload_type: org_ppi,
+@@ -627,7 +640,7 @@ fn test_reassembly_queue_ordered_and_unordered_fragments() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(complete, "chunk set should be complete");
+-    assert_eq!(6, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(6, held_bytes(&rq), "num bytes mismatch");
+ 
+     //
+     // Now we have two complete chunks ready to read in the reassemblyQueue.
+@@ -639,7 +652,7 @@ fn test_reassembly_queue_ordered_and_unordered_fragments() -> Result<()> {
+     if let Some(chunks) = rq.read() {
+         let n = chunks.read(&mut buf)?;
+         assert_eq!(3, n, "should received 3 bytes");
+-        assert_eq!(3, rq.get_num_bytes(), "num bytes mismatch");
++        assert_eq!(3, held_bytes(&rq), "num bytes mismatch");
+         assert_eq!(chunks.ppi, org_ppi, "should have valid ppi");
+         assert_eq!(&buf[..n], b"DEF", "data should match");
+     } else {
+@@ -650,7 +663,7 @@ fn test_reassembly_queue_ordered_and_unordered_fragments() -> Result<()> {
+     if let Some(chunks) = rq.read() {
+         let n = chunks.read(&mut buf)?;
+         assert_eq!(3, n, "should received 3 bytes");
+-        assert_eq!(0, rq.get_num_bytes(), "num bytes mismatch");
++        assert_eq!(0, held_bytes(&rq), "num bytes mismatch");
+         assert_eq!(chunks.ppi, org_ppi, "should have valid ppi");
+         assert_eq!(&buf[..n], b"ABC", "data should match");
+     } else {
+@@ -692,7 +705,7 @@ fn test_reassembly_queue_read_prefers_earlier_completion() -> Result<()> {
+     let chunks = rq.read().expect("second read");
+     assert_eq!(3, chunks.read(&mut buf)?);
+     assert_eq!(&buf[..3], b"DEF");
+-    assert_eq!(0, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(0, held_bytes(&rq), "num bytes mismatch");
+ 
+     // Unordered completes first -> read it first, ordered second.
+     let mut rq = ReassemblyQueue::new(0);
+@@ -705,7 +718,7 @@ fn test_reassembly_queue_read_prefers_earlier_completion() -> Result<()> {
+     let chunks = rq.read().expect("second read");
+     assert_eq!(3, chunks.read(&mut buf)?);
+     assert_eq!(&buf[..3], b"ABC");
+-    assert_eq!(0, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(0, held_bytes(&rq), "num bytes mismatch");
+ 
+     Ok(())
+ }
+@@ -728,7 +741,7 @@ fn test_reassembly_queue_unordered_complete_skips_incomplete() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(!complete, "chunk set should not be complete yet");
+-    assert_eq!(2, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(2, held_bytes(&rq), "num bytes mismatch");
+ 
+     let chunk = ChunkPayloadData {
+         payload_type: org_ppi,
+@@ -742,7 +755,7 @@ fn test_reassembly_queue_unordered_complete_skips_incomplete() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(!complete, "chunk set should not be complete yet");
+-    assert_eq!(10, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(10, held_bytes(&rq), "num bytes mismatch");
+ 
+     let chunk = ChunkPayloadData {
+         payload_type: org_ppi,
+@@ -757,7 +770,7 @@ fn test_reassembly_queue_unordered_complete_skips_incomplete() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(complete, "chunk set should be complete");
+-    assert_eq!(14, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(14, held_bytes(&rq), "num bytes mismatch");
+ 
+     //
+     // Now we have two complete chunks ready to read in the reassemblyQueue.
+@@ -769,7 +782,7 @@ fn test_reassembly_queue_unordered_complete_skips_incomplete() -> Result<()> {
+     if let Some(chunks) = rq.read() {
+         let n = chunks.read(&mut buf)?;
+         assert_eq!(4, n, "should receive 4 bytes");
+-        assert_eq!(10, rq.get_num_bytes(), "num bytes mismatch");
++        assert_eq!(10, held_bytes(&rq), "num bytes mismatch");
+         assert_eq!(chunks.ppi, org_ppi, "should have valid ppi");
+         assert_eq!(&buf[..n], b"GOOD", "data should match");
+     } else {
+@@ -798,7 +811,7 @@ fn test_reassembly_queue_ignores_chunk_with_wrong_si() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(!complete, "chunk should be ignored");
+-    assert_eq!(0, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(0, held_bytes(&rq), "num bytes mismatch");
+     Ok(())
+ }
+ 
+@@ -821,7 +834,7 @@ fn test_reassembly_queue_ignores_chunk_with_stale_ssn() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(!complete, "chunk should not be ignored");
+-    assert_eq!(0, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(0, held_bytes(&rq), "num bytes mismatch");
+ 
+     Ok(())
+ }
+@@ -843,11 +856,11 @@ fn test_reassembly_queue_should_fail_to_read_incomplete_chunk() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(!complete, "the set should not be complete");
+-    assert_eq!(2, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(2, held_bytes(&rq), "num bytes mismatch");
+ 
+     let result = rq.read();
+     assert!(result.is_none(), "read() should not succeed");
+-    assert_eq!(2, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(2, held_bytes(&rq), "num bytes mismatch");
+ 
+     Ok(())
+ }
+@@ -870,11 +883,11 @@ fn test_reassembly_queue_should_fail_to_read_if_the_nex_ssn_is_not_ready() -> Re
+ 
+     let complete = rq.push(chunk);
+     assert!(complete, "the set should be complete");
+-    assert_eq!(2, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(2, held_bytes(&rq), "num bytes mismatch");
+ 
+     let result = rq.read();
+     assert!(result.is_none(), "read() should not succeed");
+-    assert_eq!(2, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(2, held_bytes(&rq), "num bytes mismatch");
+ 
+     Ok(())
+ }
+@@ -897,7 +910,7 @@ fn test_reassembly_queue_detect_buffer_too_short() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(complete, "the set should be complete");
+-    assert_eq!(10, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(10, held_bytes(&rq), "num bytes mismatch");
+ 
+     let mut buf = vec![0u8; 8]; // <- passing buffer too short
+     if let Some(chunks) = rq.read() {
+@@ -906,7 +919,7 @@ fn test_reassembly_queue_detect_buffer_too_short() -> Result<()> {
+         if let Err(err) = result {
+             assert_eq!(Error::ErrShortBuffer, err, "read() should not succeed");
+         }
+-        assert_eq!(0, rq.get_num_bytes(), "num bytes mismatch");
++        assert_eq!(0, held_bytes(&rq), "num bytes mismatch");
+     } else {
+         assert!(false);
+     }
+@@ -935,7 +948,7 @@ fn test_reassembly_queue_forward_tsn_for_ordered_framents() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(complete, "chunk set should be complete");
+-    assert_eq!(3, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(3, held_bytes(&rq), "num bytes mismatch");
+ 
+     let chunk = ChunkPayloadData {
+         payload_type: org_ppi,
+@@ -948,7 +961,7 @@ fn test_reassembly_queue_forward_tsn_for_ordered_framents() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(!complete, "chunk set should not be complete yet");
+-    assert_eq!(6, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(6, held_bytes(&rq), "num bytes mismatch");
+ 
+     let chunk = ChunkPayloadData {
+         payload_type: org_ppi,
+@@ -960,12 +973,12 @@ fn test_reassembly_queue_forward_tsn_for_ordered_framents() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(!complete, "chunk set should not be complete yet");
+-    assert_eq!(9, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(9, held_bytes(&rq), "num bytes mismatch");
+ 
+     rq.forward_tsn_for_ordered(ssn_dropped);
+ 
+     assert_eq!(1, rq.ordered.len(), "there should be one chunk left");
+-    assert_eq!(3, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(3, held_bytes(&rq), "num bytes mismatch");
+ 
+     Ok(())
+ }
+@@ -991,7 +1004,7 @@ fn test_reassembly_queue_forward_tsn_for_unordered_framents() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(!complete, "chunk set should not be complete yet");
+-    assert_eq!(3, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(3, held_bytes(&rq), "num bytes mismatch");
+ 
+     let chunk = ChunkPayloadData {
+         payload_type: org_ppi,
+@@ -1004,7 +1017,7 @@ fn test_reassembly_queue_forward_tsn_for_unordered_framents() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(!complete, "chunk set should not be complete yet");
+-    assert_eq!(6, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(6, held_bytes(&rq), "num bytes mismatch");
+ 
+     let chunk = ChunkPayloadData {
+         payload_type: org_ppi,
+@@ -1018,7 +1031,7 @@ fn test_reassembly_queue_forward_tsn_for_unordered_framents() -> Result<()> {
+ 
+     let complete = rq.push(chunk);
+     assert!(!complete, "chunk set should not be complete yet");
+-    assert_eq!(9, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(9, held_bytes(&rq), "num bytes mismatch");
+ 
+     // At this point, there are 3 chunks in the rq.unorderedChunks.
+     // This call should remove chunks with tsn equals to 13 or older.
+@@ -1030,7 +1043,7 @@ fn test_reassembly_queue_forward_tsn_for_unordered_framents() -> Result<()> {
+         rq.unordered_chunks.len(),
+         "there should be one chunk kept"
+     );
+-    assert_eq!(3, rq.get_num_bytes(), "num bytes mismatch");
++    assert_eq!(3, held_bytes(&rq), "num bytes mismatch");
+ 
+     Ok(())
+ }
+diff --git a/src/queue/reassembly_queue.rs b/src/queue/reassembly_queue.rs
+index 207cfbe..f509f4f 100644
+--- a/src/queue/reassembly_queue.rs
++++ b/src/queue/reassembly_queue.rs
+@@ -6,6 +6,20 @@ use shared::error::{Error, Result};
+ use bytes::{Bytes, BytesMut};
+ use std::collections::VecDeque;
+ 
++/// The least a chunk held for reassembly counts for against the receive buffer.
++///
++/// A held chunk costs its bookkeeping as well as its user data, about 200 bytes of it on a
++/// 64-bit target. Counted by user data alone, a peer sending one byte per chunk could have
++/// the receiver hold some two hundred times its receive buffer. With this floor the number of
++/// chunks held is bounded by the buffer as well as their bytes.
++pub(crate) const MIN_CHUNK_CHARGE: usize = 256;
++
++/// What a held chunk counts for against the receive buffer: its user data, but at least
++/// [`MIN_CHUNK_CHARGE`].
++pub(crate) fn chunk_charge(c: &ChunkPayloadData) -> usize {
++    c.user_data.len().max(MIN_CHUNK_CHARGE)
++}
++
+ /// A chunk of data from the stream
+ #[derive(Debug, PartialEq)]
+ pub struct Chunk {
+@@ -204,7 +218,8 @@ pub(crate) struct ReassemblyQueue {
+     pub(crate) ordered: VecDeque<Chunks>,
+     pub(crate) unordered: VecDeque<Chunks>,
+     pub(crate) unordered_chunks: Vec<ChunkPayloadData>,
+-    pub(crate) n_bytes: usize,
++    /// What the held chunks count for against the receive buffer, by [`chunk_charge`].
++    charge: usize,
+     /// Monotonic counter stamped onto each reassembled message so `read` can tell which of a
+     /// ready ordered and a ready unordered message arrived first.
+     next_arrival: u64,
+@@ -223,7 +238,7 @@ impl ReassemblyQueue {
+             ordered: VecDeque::new(),
+             unordered: VecDeque::new(),
+             unordered_chunks: vec![],
+-            n_bytes: 0,
++            charge: 0,
+             next_arrival: 0,
+         }
+     }
+@@ -235,12 +250,12 @@ impl ReassemblyQueue {
+ 
+         if chunk.unordered {
+             // First, insert into unordered_chunks array
+-            //atomic.AddUint64(&r.n_bytes, uint64(len(chunk.userData)))
+-            self.n_bytes += chunk.user_data.len();
++            let charge = chunk_charge(&chunk);
+             let idx = self
+                 .unordered_chunks
+                 .partition_point(|c| sna32lt(c.tsn, chunk.tsn));
+             self.unordered_chunks.insert(idx, chunk);
++            self.charge += charge;
+ 
+             // Scan unordered_chunks that are contiguous (in TSN)
+             // If found, append the complete set to the unordered array
+@@ -256,7 +271,7 @@ impl ReassemblyQueue {
+                 return false;
+             }
+ 
+-            self.n_bytes += chunk.user_data.len();
++            let charge = chunk_charge(&chunk);
+ 
+             // `ordered` is kept sorted by SSN, so binary-search for the chunk
+             // set instead of scanning linearly (O(N) per arriving chunk when
+@@ -266,7 +281,13 @@ impl ReassemblyQueue {
+             if let Some(s) = self.ordered.get_mut(idx)
+                 && s.ssn == ssn
+             {
+-                return s.push(chunk);
++                // A repeat of a fragment already held is not inserted, so not counted.
++                let before = s.chunks.len();
++                let complete = s.push(chunk);
++                if s.chunks.len() > before {
++                    self.charge += charge;
++                }
++                return complete;
+             }
+ 
+             // If not found, create a new chunkSet and insert it in SSN order
+@@ -275,6 +296,7 @@ impl ReassemblyQueue {
+             self.next_arrival += 1;
+             let ok = cset.push(chunk);
+             self.ordered.insert(idx, cset);
++            self.charge += charge;
+ 
+             ok
+         }
+@@ -404,7 +426,7 @@ impl ReassemblyQueue {
+             }
+         };
+ 
+-        self.subtract_num_bytes(chunks.len());
++        self.release(chunks.chunks.iter().map(chunk_charge).sum());
+ 
+         Some(chunks)
+     }
+@@ -412,17 +434,11 @@ impl ReassemblyQueue {
+     /// Use last_ssn to locate a chunkSet then remove it if the set has
+     /// not been complete
+     pub(crate) fn forward_tsn_for_ordered(&mut self, last_ssn: u16) {
+-        let num_bytes = self
+-            .ordered
+-            .iter()
+-            .filter(|s| sna16lte(s.ssn, last_ssn) && !s.is_complete())
+-            .fold(0, |n, s| {
+-                n + s.chunks.iter().fold(0, |acc, c| acc + c.user_data.len())
+-            });
+-        self.subtract_num_bytes(num_bytes);
+-
+-        self.ordered
+-            .retain(|s| !sna16lte(s.ssn, last_ssn) || s.is_complete());
++        let (gone, kept): (VecDeque<Chunks>, VecDeque<Chunks>) = std::mem::take(&mut self.ordered)
++            .into_iter()
++            .partition(|s| sna16lte(s.ssn, last_ssn) && !s.is_complete());
++        self.ordered = kept;
++        self.release(gone.iter().flat_map(|s| &s.chunks).map(chunk_charge).sum());
+ 
+         // Finally, forward next_ssn
+         if sna16lte(self.next_ssn, last_ssn) {
+@@ -444,22 +460,58 @@ impl ReassemblyQueue {
+             last_idx = i as isize;
+         }
+         if last_idx >= 0 {
+-            for i in 0..(last_idx + 1) as usize {
+-                self.subtract_num_bytes(self.unordered_chunks[i].user_data.len());
+-            }
+-            self.unordered_chunks.drain(..(last_idx + 1) as usize);
++            let end = (last_idx + 1) as usize;
++            let charge = self
++                .unordered_chunks
++                .drain(..end)
++                .map(|c| chunk_charge(&c))
++                .sum();
++            self.release(charge);
+         }
+     }
+ 
+-    pub(crate) fn subtract_num_bytes(&mut self, n_bytes: usize) {
+-        if self.n_bytes >= n_bytes {
+-            self.n_bytes -= n_bytes;
++    /// What the held chunks count for against the receive buffer; see [`chunk_charge`].
++    pub(crate) fn get_charge(&self) -> usize {
++        self.charge
++    }
++
++    /// The charge of the message `chunk` would continue: nothing if it begins one. For an
++    /// ordered chunk, the fragments held under its SSN; for an unordered one, the run of
++    /// fragments ending at the TSN before it, back to the one that begins it.
++    pub(crate) fn charge_of_message_continued_by(&self, chunk: &ChunkPayloadData) -> usize {
++        if chunk.beginning_fragment {
++            return 0;
++        }
++        if chunk.unordered {
++            let end = self
++                .unordered_chunks
++                .partition_point(|c| sna32lt(c.tsn, chunk.tsn));
++            let mut charge = 0;
++            let mut next = chunk.tsn;
++            for c in self.unordered_chunks[..end].iter().rev() {
++                if c.tsn != next.wrapping_sub(1) {
++                    break;
++                }
++                charge += chunk_charge(c);
++                if c.beginning_fragment {
++                    break;
++                }
++                next = c.tsn;
++            }
++            charge
+         } else {
+-            self.n_bytes = 0;
++            let ssn = chunk.stream_sequence_number;
++            let idx = self.ordered.partition_point(|s| sna16lt(s.ssn, ssn));
++            self.ordered
++                .get(idx)
++                .filter(|s| s.ssn == ssn)
++                .map_or(0, |s| s.chunks.iter().map(chunk_charge).sum())
+         }
+     }
+ 
+-    pub(crate) fn get_num_bytes(&self) -> usize {
+-        self.n_bytes
++    /// Takes the charge of chunks leaving the queue off its total.
++    fn release(&mut self, charge: usize) {
++        debug_assert!(self.charge >= charge, "released more than was held");
++        self.charge = self.charge.saturating_sub(charge);
+     }
+ }
 diff --git a/src/util.rs b/src/util.rs
 index 3c94535..c367811 100644
 --- a/src/util.rs

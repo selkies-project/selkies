@@ -642,8 +642,9 @@ impl StreamState {
         old_amount > self.buffered_amount_low && new_amount <= self.buffered_amount_low
     }
 
+    /// The bytes the reassembly queue counts against the receive buffer: each held chunk's
+    /// user data, but at least `MIN_CHUNK_CHARGE` for each.
     pub(crate) fn get_num_bytes_in_reassembly_queue(&self) -> usize {
-        // No lock is required as it reads the size with atomic load function.
-        self.reassembly_queue.get_num_bytes()
+        self.reassembly_queue.get_charge()
     }
 }
