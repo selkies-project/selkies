@@ -383,7 +383,21 @@ pub fn set_mode(
     is_dynamic_output(name) && set_mode_inner(name, width, height, refresh, x, y, false)
 }
 
-/// Apply an advertised mode, preferring the requested refresh where the driver has it.
+/// Which of the `rates` a size is offered at suits a stream of `wanted` frames a second: the lowest
+/// that shows each of them, or the highest where none does, and the first where no rate is asked
+/// for. Windows tells whole numbers, 59 for 59.94, so the wanted rate is one as well.
+fn best_rate(rates: &[u32], wanted: Option<f64>) -> Option<usize> {
+    let Some(wanted) = wanted.filter(|hz| *hz > 0.0) else {
+        return (!rates.is_empty()).then_some(0);
+    };
+    (0..rates.len()).min_by_key(|&at| {
+        let rate = rates[at];
+        let short = f64::from(rate) < wanted.floor();
+        (short, if short { u32::MAX - rate } else { rate })
+    })
+}
+
+/// Apply an advertised mode, at the rate [`best_rate`] picks.
 fn set_mode_inner(
     name: &str,
     width: i32,
@@ -401,7 +415,7 @@ fn set_mode_inner(
         dmSize: std::mem::size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
-    let mut found = None;
+    let mut offered = Vec::new();
     for index in 0..4096u32 {
         if !unsafe {
             EnumDisplaySettingsExW(
@@ -416,14 +430,11 @@ fn set_mode_inner(
             break;
         }
         if mode.dmPelsWidth == width as u32 && mode.dmPelsHeight == height as u32 {
-            if refresh.is_some_and(|hz| hz > 0.0 && mode.dmDisplayFrequency == hz as u32) {
-                found = Some(mode);
-                break;
-            }
-            found.get_or_insert(mode);
+            offered.push(mode);
         }
     }
-    let Some(mut mode) = found else {
+    let rates: Vec<u32> = offered.iter().map(|mode| mode.dmDisplayFrequency).collect();
+    let Some(mut mode) = best_rate(&rates, refresh).map(|at| offered[at]) else {
         return false;
     };
     mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
@@ -745,6 +756,18 @@ mod tests {
         assert!(same_device_name("\\\\.\\DISPLAY1", "\\\\.\\display1"));
         assert!(!same_device_name("\\\\.\\DISPLAY12\0", "\\\\.\\DISPLAY1"));
         assert!(!same_device_name("", "\\\\.\\DISPLAY12"));
+    }
+
+    #[test]
+    fn a_monitor_runs_at_the_lowest_rate_that_shows_every_frame() {
+        let rate = |rates: &[u32], wanted| best_rate(rates, wanted).map(|at| rates[at]);
+        assert_eq!(rate(&[60, 90, 120], Some(75.0)), Some(90));
+        assert_eq!(rate(&[30, 60, 120, 144], Some(60.0)), Some(60));
+        assert_eq!(rate(&[144, 120, 60, 30], Some(61.0)), Some(120));
+        assert_eq!(rate(&[59, 120], Some(59.94)), Some(59));
+        assert_eq!(rate(&[30, 60, 50], Some(144.0)), Some(60), "none is enough");
+        assert_eq!(rate(&[30, 60], None), Some(30));
+        assert_eq!(rate(&[], Some(60.0)), None);
     }
 
     /// The Virtual Display Driver's hardware id, and no physical or other virtual adapter's,
