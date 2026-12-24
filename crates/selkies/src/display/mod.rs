@@ -83,6 +83,8 @@ pub mod resize;
 #[cfg(any(windows, test))]
 pub mod vdd;
 #[cfg(windows)]
+mod vdd_device;
+#[cfg(windows)]
 mod vdd_driver;
 pub mod wayland;
 #[cfg(windows)]
