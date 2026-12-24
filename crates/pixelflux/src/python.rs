@@ -1601,6 +1601,14 @@ impl PyScreenCapture {
             .map_err(PyErr::from)
     }
 
+    /// Whether the app compositor is the captured host and its Mutter session carries its
+    /// clipboard, which then serves the other `clipboard_*_app` calls for it.
+    fn clipboard_session_app(&self, py: Python<'_>, display: String) -> PyResult<bool> {
+        let c = self.0.clone();
+        py.detach(move || c.clipboard_session_app(&display))
+            .map_err(PyErr::from)
+    }
+
     /// Mimes the app compositor's current selection offers (empty = nothing copied).
     fn clipboard_types_app(&self, py: Python<'_>, display: String) -> PyResult<Vec<String>> {
         let c = self.0.clone();

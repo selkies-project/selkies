@@ -19,7 +19,10 @@
 //!   (every copy delivered with its flavors, no polling) and `set_clipboard`; under a nested
 //!   session compositor the apps' copies land on that compositor's selection instead, watched
 //!   and read through pixelflux's data-control client ([`CompositorClipboard`]), polled on a
-//!   two-second cadence while no watch can be armed. A rootful Xwayland on the capture
+//!   two-second cadence while no watch can be armed. Under host capture of a Mutter that offers
+//!   no data-control, the host's own Xwayland bridges its selection, else the remote-desktop
+//!   session that drives a Mutter with no monitor carries it, through the same calls
+//!   ([`CompositorClipboard::clipboard_session_app`]). A rootful Xwayland on the capture
 //!   compositor bridges no selection of its own, so its X11 desktop's copies are watched with
 //!   the XFixes monitor on that display as well. The path is subprocess-free: nothing here
 //!   forks `wl-copy`, `wtype`, or their like.
@@ -366,9 +369,14 @@ pub trait CompositorClipboard: Send + Sync + 'static {
     ) -> Result<(), String>;
     /// Offer `entries` on the capture compositor's selection.
     fn set_clipboard(&self, entries: Vec<Entry>) -> Result<(), String>;
-    /// Whether the app compositor offers data-control, which every other `clipboard_*_app`
-    /// call needs; an error only when it could not be asked.
+    /// Whether the app compositor offers data-control, which the other `clipboard_*_app` calls
+    /// need unless [`Self::clipboard_session_app`] says yes; an error only when it could not be
+    /// asked.
     fn clipboard_data_control_app(&self, display: &str) -> Result<bool, String>;
+    /// Whether the app compositor is the captured host and the Mutter session that drives it
+    /// carries its clipboard, which then serves the other `clipboard_*_app` calls; an error
+    /// while no host is connected yet.
+    fn clipboard_session_app(&self, display: &str) -> Result<bool, String>;
     /// Mimes the app compositor's current selection offers, none for nothing copied.
     fn clipboard_types_app(&self, display: &str) -> Result<Vec<String>, String>;
     /// The app compositor selection's payload for `mime`, None when it offers no such target.
@@ -405,6 +413,10 @@ impl CompositorClipboard for pixelflux::ScreenCapture {
     fn clipboard_data_control_app(&self, display: &str) -> Result<bool, String> {
         pixelflux::ScreenCapture::clipboard_data_control_app(self, display)
             .map_err(|e| e.to_string())
+    }
+
+    fn clipboard_session_app(&self, display: &str) -> Result<bool, String> {
+        pixelflux::ScreenCapture::clipboard_session_app(self, display).map_err(|e| e.to_string())
     }
 
     fn clipboard_types_app(&self, display: &str) -> Result<Vec<String>, String> {
@@ -492,6 +504,10 @@ enum HostClipboard {
     NoDataControl,
     /// The host's own Xwayland on this display bridges its selection; settled.
     Xwayland(String),
+    /// The Mutter session that drives the host carries its selection, through the app
+    /// compositor's calls. Asked again on the cooldown, as an Xwayland that comes up later
+    /// takes over, and a host that reconnects may carry none.
+    Session,
 }
 
 /// The clipboard handler both transports share: the verbs, the read and write ladders, the
@@ -593,9 +609,11 @@ impl Clipboard {
     /// under host capture of a compositor that offers no data-control (mutter), whose own
     /// Xwayland mirrors its selection both ways. A host that offers data-control keeps that
     /// path for good, since a host's bridge may carry a Wayland copy to X11 only while an X11
-    /// window is active (KWin's). The probes run on a blocking thread, a Wayland round trip and
-    /// a `/proc` scan, and both answers hold once given; until then they run again at most
-    /// every `X11_MONITOR_RETRY`, catching an Xwayland the host starts later.
+    /// window is active (KWin's). Without an Xwayland, the Mutter session that drives a host
+    /// with no monitor may carry the selection ([`HostClipboard::Session`]), below the bridge.
+    /// The probes run on a blocking thread, a Wayland round trip and a `/proc` scan, and the
+    /// first two answers hold once given; until then they run again at most every
+    /// `X11_MONITOR_RETRY`, catching an Xwayland the host starts later.
     async fn host_xwayland_bridge(&self) -> Option<String> {
         if !self.is_wayland()
             || !self.session.is_host_capture()
@@ -616,15 +634,23 @@ impl Clipboard {
         let compositor = self.compositor.clone();
         let next = tokio::task::spawn_blocking(move || {
             if known == HostClipboard::Unknown {
-                match compositor.map(|c| c.clipboard_data_control_app(&session.app_display())) {
+                match compositor
+                    .as_ref()
+                    .map(|c| c.clipboard_data_control_app(&session.app_display()))
+                {
                     Some(Ok(true)) => return HostClipboard::DataControl,
                     Some(Ok(false)) => {}
                     _ => return HostClipboard::Unknown,
                 }
             }
-            session
-                .host_xwayland_display()
-                .map_or(HostClipboard::NoDataControl, HostClipboard::Xwayland)
+            if let Some(display) = session.host_xwayland_display() {
+                return HostClipboard::Xwayland(display);
+            }
+            match compositor.map(|c| c.clipboard_session_app(&session.app_display())) {
+                Some(Ok(true)) => HostClipboard::Session,
+                Some(Ok(false)) => HostClipboard::NoDataControl,
+                _ => HostClipboard::Unknown,
+            }
         })
         .await
         .unwrap_or_default();

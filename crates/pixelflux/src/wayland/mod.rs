@@ -31,6 +31,8 @@ pub mod kdeproto;
 pub mod keymap;
 /// Mutter host arranger placing a GNOME host's monitors through DisplayConfig.
 pub mod mutterclient;
+/// The clipboard of a directly driven Mutter, carried by its own remote-desktop session.
+pub mod mutterclip;
 /// Output-management client scaling a nested app compositor's screens.
 pub mod outclient;
 /// xdg-desktop-portal RemoteDesktop/ScreenCast session: streams and input for hosts without

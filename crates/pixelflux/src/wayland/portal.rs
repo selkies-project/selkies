@@ -37,6 +37,9 @@
 //! virtual monitor is recorded as a platform monitor (`is-platform`), as the shell needs to treat
 //! it as its screen. Its scale travels with its size, as a tag on the stream
 //! (`pwcapture::scale_tag`). Mutter takes the pointer's absolute position in the stream's pixels.
+//! The remote-desktop session carries the clipboard too, where it offers the methods for one
+//! ([`MutterOffers::carries_clipboard`], `mutterclip`), since such a Mutter offers its clients no
+//! data-control protocol.
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
@@ -109,16 +112,38 @@ const MUTTER_METHODS: &[(&str, &[&str])] = &[
 /// take their scale from the stream (`pwcapture::scale_tag`), which no interface names.
 const MUTTER_SCALES: &[(&str, &[&str])] = &[(MUTTER_RD_SESSION, &["SetKeymap"])];
 
+/// The methods `mutterclip` calls on the remote-desktop session to carry its clipboard.
+const MUTTER_CLIPBOARD: &[(&str, &[&str])] = &[(
+    MUTTER_RD_SESSION,
+    &[
+        "EnableClipboard",
+        "SetSelection",
+        "SelectionRead",
+        "SelectionWrite",
+        "SelectionWriteDone",
+    ],
+)];
+
+/// What a Mutter whose own session is offered ([`mutter_session_offered`]) does beyond the
+/// methods every direct session calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MutterOffers {
+    /// Its virtual monitors take their scale from the stream that consumes them.
+    pub scales_monitor: bool,
+    /// Its remote-desktop session carries the clipboard.
+    pub carries_clipboard: bool,
+}
+
 /// Whether Mutter's own services on the session bus offer every method a direct session calls;
-/// the error names what is missing, or the step that refused. The answer says whether that Mutter
-/// takes a virtual monitor's scale from its stream.
+/// the error names what is missing, or the step that refused. The answer says what more that
+/// Mutter does, each read from the methods its session offers.
 ///
 /// The session interfaces exist only on a session, so a remote-desktop session and a
 /// screen-cast session linked to it are created to be read, on a connection of their own:
 /// neither adds a device or a monitor before `Start`, and Mutter, which refuses `Stop` to a
 /// session not started, removes both when that connection closes. Mutter refuses `CreateSession` while the shell inhibits
 /// remote access, as an ordinary desktop does, and that refusal is this answer.
-pub fn mutter_session_offered() -> Result<bool, String> {
+pub fn mutter_session_offered() -> Result<MutterOffers, String> {
     zbus::block_on(async {
         let conn = Connection::session()
             .await
@@ -163,7 +188,10 @@ pub fn mutter_session_offered() -> Result<bool, String> {
         .await;
         let sessions = sessions?;
         lacking(&sessions, &MUTTER_METHODS[2..])?;
-        Ok(lacking(&sessions, MUTTER_SCALES).is_ok())
+        Ok(MutterOffers {
+            scales_monitor: lacking(&sessions, MUTTER_SCALES).is_ok(),
+            carries_clipboard: lacking(&sessions, MUTTER_CLIPBOARD).is_ok(),
+        })
     })
 }
 
@@ -1111,6 +1139,12 @@ impl PortalSession {
 }
 
 impl PortalSession {
+    /// Mutter's own remote-desktop session behind a direct one, which carries the clipboard
+    /// (`mutterclip`). None for a portal session, and for a direct one that drives no input.
+    pub(crate) fn mutter_remote(&self) -> Option<Proxy<'static>> {
+        self.direct.as_ref()?.remote.clone()
+    }
+
     /// Whether Mutter has ended a direct session, as its "stop" button in GNOME's top bar does:
     /// the stream then only pauses, so nothing else says so. Never true of a portal session.
     pub fn ended(&self) -> bool {
@@ -1250,6 +1284,20 @@ mod tests {
         };
         assert!(lacking(&session("SetKeymap"), MUTTER_SCALES).is_ok());
         assert!(lacking(&session("NotifyKeyboardKeycode"), MUTTER_SCALES).is_err());
+        let methods = |names: &[&str]| {
+            let methods: String = names
+                .iter()
+                .map(|m| format!(r#"<method name="{m}"/>"#))
+                .collect();
+            format!(r#"<interface name="{MUTTER_RD_SESSION}">{methods}</interface>"#)
+        };
+        let clipboard = MUTTER_CLIPBOARD[0].1;
+        assert!(lacking(&methods(clipboard), MUTTER_CLIPBOARD).is_ok());
+        assert_eq!(
+            lacking(&methods(&clipboard[1..]), MUTTER_CLIPBOARD),
+            Err("Mutter lacks org.gnome.Mutter.RemoteDesktop.Session.EnableClipboard".into())
+        );
+        assert!(lacking(&session("SetKeymap"), MUTTER_CLIPBOARD).is_err());
     }
 
     /// Mutter numbers its cursor modes where the portal sets bits, so each bit maps to its value.

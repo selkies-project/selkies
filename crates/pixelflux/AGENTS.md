@@ -416,7 +416,8 @@ xdg-desktop-portal RemoteDesktop/ScreenCast session whose PipeWire streams are i
 (`wayland/portal.rs` over the pure-Rust zbus client, `wayland/pwcapture.rs` over the run-time
 libpipewire binding shared with the webcam sink in `pipewire.rs`), and on a Mutter host with no
 monitor, where introspection shows every method it calls, through Mutter's own remote-desktop and
-screen-cast session on a virtual monitor (`PortalSession::open_mutter`), which carries the input too; keyboard and pointer over libei
+screen-cast session on a virtual monitor (`PortalSession::open_mutter`), which carries the input too, and the clipboard
+where the session offers the methods for one (`wayland/mutterclip.rs`), since such a Mutter offers no data-control; keyboard and pointer over libei
 (`wayland/eiclient.rs`, the pure-Rust `reis` client) where the backend answers `ConnectToEIS`, since
 it carries keyboard, pointer, and touch on one socket, else the virtual-keyboard and virtual-pointer
 protocols where the host offers them, else kernel uinput devices where `/dev/uinput` is writable, and

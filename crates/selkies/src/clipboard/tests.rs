@@ -322,6 +322,8 @@ struct FakeCompositor {
     app_refused: Mutex<Vec<String>>,
     app_reads: Mutex<Vec<String>>,
     dc_error: Mutex<Option<String>>,
+    /// What `clipboard_session_app` answers; no for None.
+    session_app: Mutex<Option<Result<bool, String>>>,
     /// What `clipboard_write_app` offered, per call.
     app_writes: Mutex<Vec<(Vec<Entry>, Instant)>>,
     app_write_ok: Mutex<bool>,
@@ -429,6 +431,10 @@ impl CompositorClipboard for FakeCompositor {
             Some(e) => Err(e),
             None => Ok(true),
         }
+    }
+
+    fn clipboard_session_app(&self, _display: &str) -> Result<bool, String> {
+        self.session_app.lock().clone().unwrap_or(Ok(false))
     }
 
     fn clipboard_types_app(&self, _display: &str) -> Result<Vec<String>, String> {
@@ -3102,6 +3108,62 @@ async fn host_capture_takes_the_xwayland_bridge_only_without_data_control() {
         h.host_xwayland_bridge().await,
         None,
         "a nested compositor without data-control stays off the bridge"
+    );
+}
+
+/// A host with no data-control and no Xwayland whose driving Mutter session carries the
+/// clipboard is served through it, below the bridge, and that answer is asked again on the
+/// cooldown: a later Xwayland takes over, and a host that carries none, or is not connected yet,
+/// is not left on it.
+#[tokio::test]
+async fn host_capture_takes_mutters_session_below_the_xwayland_bridge_and_asks_again() {
+    let host = FakeSession::host_wayland(true, "wayland-0");
+    let comp = FakeCompositor::new();
+    *comp.dc_error.lock() = Some(NO_DC.into());
+    *comp.session_app.lock() = Some(Ok(true));
+    let h = Clipboard::new(
+        controller(),
+        host.clone(),
+        Some(comp.clone()),
+        policy("true", false),
+    );
+    let probe = || async {
+        h.host_clipboard.lock().1 = None;
+        h.host_xwayland_bridge().await
+    };
+    assert_eq!(probe().await, None);
+    assert_eq!(h.host_clipboard.lock().0, HostClipboard::Session);
+
+    *host.x11_session_display.lock() = Some(":0".into());
+    assert_eq!(
+        probe().await.as_deref(),
+        Some(":0"),
+        "an Xwayland the host starts later takes over"
+    );
+    *host.x11_session_display.lock() = None;
+
+    let h = Clipboard::new(
+        controller(),
+        host.clone(),
+        Some(comp.clone()),
+        policy("true", false),
+    );
+    let probe = || async {
+        h.host_clipboard.lock().1 = None;
+        h.host_xwayland_bridge().await
+    };
+    *comp.session_app.lock() = Some(Err("no host compositor is connected".into()));
+    assert_eq!(probe().await, None);
+    assert_eq!(h.host_clipboard.lock().0, HostClipboard::Unknown);
+    *comp.session_app.lock() = Some(Ok(true));
+    assert_eq!(probe().await, None);
+    assert_eq!(h.host_clipboard.lock().0, HostClipboard::Session);
+    *comp.session_app.lock() = Some(Ok(false));
+    assert_eq!(probe().await, None);
+    assert_eq!(
+        h.host_clipboard.lock().0,
+        HostClipboard::NoDataControl,
+        "a session that carries the clipboard is not settled for good"
     );
 }
 

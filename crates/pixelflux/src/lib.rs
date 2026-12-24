@@ -3153,6 +3153,7 @@ fn reap_dead_host(state: &mut AppState) {
         .pending_screenshots
         .fail_all("Host compositor connection lost");
     state.host = None;
+    state.host_clipboard.set(None);
     *crate::wayland::pwcapture::HOST_POINTER.lock().unwrap() = None;
     state.host_mode_refusals.clear();
     state.host_size_late.clear();
@@ -3692,6 +3693,7 @@ fn start_capture_on_display(
                     settings.wayland_host_display,
                     h.output_count()
                 );
+                state.host_clipboard.set(Some(h.clipboard()));
                 state.host = Some(h);
                 // The host's pointer stands in for the compositor's from here on, None until
                 // its first cursor meta.
@@ -7331,6 +7333,7 @@ struct WaylandThreadConfig {
     auto_gpu_selected: bool,
     cursor_size: i32,
     pointer_share: Arc<crate::wayland::frontend::PointerShare>,
+    host_clipboard: Arc<crate::wayland::mutterclip::HostSlot>,
     /// The socket to listen on, the first free from `wayland-1` where `None` or taken.
     socket_name: Option<String>,
 }
@@ -7547,6 +7550,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
         auto_gpu_selected,
         cursor_size,
         pointer_share,
+        host_clipboard,
         socket_name,
     } = cfg;
     let width: i32 = if initial_width > 0 {
@@ -7792,6 +7796,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
         last_input_at: None,
         pointer_motion_at: None,
         pointer_share,
+        host_clipboard,
         motion_applied: 0,
         input_interval: None,
         frame_idle_long: false,
@@ -9451,6 +9456,8 @@ pub struct Compositor {
     tx: smithay::reexports::calloop::channel::Sender<ThreadCommand>,
     /// The compositor's pointer, as its thread last published it (`pointer_location`).
     pointer: Arc<crate::wayland::frontend::PointerShare>,
+    /// The captured host's clipboard, where its Mutter session carries one (`mutterclip`).
+    host_clipboard: Arc<crate::wayland::mutterclip::HostSlot>,
     /// The number the last motion sent was given.
     motions: AtomicU64,
     /// Wakes the calloop after each command send: the command channel itself is drained in
@@ -9527,6 +9534,8 @@ impl Compositor {
         let cu_wake_tx = wake_tx.clone();
         let pointer = Arc::new(crate::wayland::frontend::PointerShare::default());
         let pointer_share = pointer.clone();
+        let host_clipboard = Arc::new(crate::wayland::mutterclip::HostSlot::default());
+        let host_slot = host_clipboard.clone();
         thread::spawn(move || {
             crate::boost_thread_priority(-15);
             run_wayland_thread(WaylandThreadConfig {
@@ -9540,6 +9549,7 @@ impl Compositor {
                 auto_gpu_selected,
                 cursor_size,
                 pointer_share,
+                host_clipboard: host_slot,
                 socket_name,
             });
         });
@@ -9547,6 +9557,7 @@ impl Compositor {
             tx,
             wake_tx,
             pointer,
+            host_clipboard,
             motions: AtomicU64::new(0),
         }
     }
@@ -11403,21 +11414,44 @@ impl ScreenCapture {
         .map_err(Error::Capture)
     }
 
-    /// Whether the app compositor advertises a data-control manager, which every other
-    /// `clipboard_*_app` call needs; an error only when it could not be asked.
+    /// Whether the app compositor advertises a data-control manager, which the other
+    /// `clipboard_*_app` calls need where [`Self::clipboard_session_app`] says no; an error only
+    /// when it could not be asked.
     pub fn clipboard_data_control_app(&self, display: &str) -> Result<bool, Error> {
         crate::wayland::dcclient::offers_data_control(&app_socket_path(display)?)
             .map_err(Error::Capture)
     }
 
+    /// Whether the app compositor `display` is the captured host and that host's Mutter session
+    /// carries its clipboard (`mutterclip`), which then serves the other `clipboard_*_app` calls
+    /// for it in place of data-control. That clipboard is the CLIPBOARD selection alone: Mutter's
+    /// session sets no other. An error while no host compositor is connected, which a caller may
+    /// ask again about.
+    pub fn clipboard_session_app(&self, display: &str) -> Result<bool, Error> {
+        let path = app_socket_path(display)?;
+        let compositor = running_compositor()
+            .ok_or_else(|| Error::Compositor("wayland backend not running".into()))?;
+        compositor
+            .host_clipboard
+            .hub_for(&path)
+            .map(|hub| hub.is_some())
+            .map_err(Error::Capture)
+    }
+
     /// Mimes the app compositor's current selection offers (empty = nothing copied).
     pub fn clipboard_types_app(&self, display: &str) -> Result<Vec<String>, Error> {
+        if let Some(hub) = session_hub(display) {
+            return hub.types().map_err(Error::Capture);
+        }
         (crate::wayland::dcclient::list_types(&app_socket_path(display)?)).map_err(Error::Capture)
     }
 
     /// The app compositor selection's payload for `mime`, or None when nothing is
     /// copied or the selection does not offer that mime.
     pub fn clipboard_read_app(&self, display: &str, mime: &str) -> Result<Option<Vec<u8>>, Error> {
+        if let Some(hub) = session_hub(display) {
+            return hub.read(mime).map_err(Error::Capture);
+        }
         let data = (crate::wayland::dcclient::read(&app_socket_path(display)?, mime))
             .map_err(Error::Capture)?;
         Ok(data)
@@ -11430,13 +11464,17 @@ impl ScreenCapture {
         display: &str,
         entries: Vec<(String, Vec<u8>)>,
     ) -> Result<(), Error> {
+        if let Some(hub) = session_hub(display) {
+            return hub.write(entries).map_err(Error::Capture);
+        }
         (crate::wayland::dcclient::write(&app_socket_path(display)?, entries))
             .map_err(Error::Capture)
     }
 
     /// The mimes the selection `clipboard_write_app` last took has served to pasters,
     /// in order, once it has served more than `after` of them or `timeout_s` has
-    /// passed (at most a minute).
+    /// passed (at most a minute). A selection Mutter's session took
+    /// ([`Self::clipboard_session_app`]) reports none.
     pub fn clipboard_served_app(&self, after: usize, timeout_s: f64) -> Vec<String> {
         let timeout = Duration::from_secs_f64(if timeout_s.is_finite() {
             timeout_s.clamp(0.0, 60.0)
@@ -11448,11 +11486,17 @@ impl ScreenCapture {
 
     /// Drop the app compositor's selection.
     pub fn clipboard_clear_app(&self, display: &str) -> Result<(), Error> {
+        if let Some(hub) = session_hub(display) {
+            return hub.clear().map_err(Error::Capture);
+        }
         (crate::wayland::dcclient::clear(&app_socket_path(display)?)).map_err(Error::Capture)
     }
 
     /// Stop the selection watch for `display` (no-op without one).
     pub fn clipboard_unwatch_app(&self, display: &str) {
+        if let Some(hub) = session_hub(display) {
+            return hub.unwatch();
+        }
         if let Ok(path) = app_socket_path(display) {
             crate::wayland::dcclient::unwatch(&path);
         }
@@ -11934,6 +11978,10 @@ impl ScreenCapture {
         display: &str,
         watch: Arc<dyn crate::sink::SelectionWatch>,
     ) -> Result<(), Error> {
+        if let Some(hub) = session_hub(display) {
+            hub.watch(watch);
+            return Ok(());
+        }
         crate::wayland::dcclient::watch(&app_socket_path(display)?, watch).map_err(Error::Capture)
     }
 }
@@ -11987,6 +12035,17 @@ fn app_socket_path(display: &str) -> Result<String, String> {
         .ok_or_else(|| "XDG_RUNTIME_DIR is unset".to_string())
 }
 
+/// The hub that carries the clipboard of the app compositor `display`, where that is the
+/// captured host and its Mutter session carries one ([`ScreenCapture::clipboard_session_app`]).
+fn session_hub(display: &str) -> Option<Arc<crate::wayland::mutterclip::Hub>> {
+    let path = app_socket_path(display).ok()?;
+    running_compositor()?
+        .host_clipboard
+        .hub_for(&path)
+        .ok()
+        .flatten()
+}
+
 /// Stop every live capture ahead of the process's exit, and raise the consumer-gone gate first
 /// so no detached thread calls a sink again.
 ///
@@ -12004,6 +12063,9 @@ pub fn shutdown() {
     *PENDING_CURSOR_CALLBACK.lock().unwrap() = None;
     crate::x11::cursor::shutdown();
     crate::wayland::dcclient::unwatch_all();
+    if let Some(compositor) = running_compositor() {
+        compositor.host_clipboard.unwatch();
+    }
     let x11: Vec<Arc<crate::x11::Controls>> = live_x11().lock().unwrap().iter().cloned().collect();
     for c in &x11 {
         c.stop.store(true, Ordering::Relaxed);

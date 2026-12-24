@@ -1,0 +1,920 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! The clipboard of a directly driven Mutter, carried by the remote-desktop session that already
+//! drives its input (`PortalSession::open_mutter`): such a Mutter offers its clients no
+//! data-control protocol, so `dcclient` finds nothing on its socket.
+//!
+//! A [`Hub`] belongs to the host session whose Mutter offers the clipboard methods
+//! (`portal::MutterOffers::carries_clipboard`), and outlives the remote-desktop sessions, which
+//! open and close with the pages: what this side offers, what the desktop holds, the watch, and a
+//! write made while no session is open stay with the hub. Each session gets a worker thread
+//! ([`carry`]) that makes every call in order and keeps draining the session's signals while it
+//! waits for a reply: a zbus connection whose signal queue is full reads nothing more, so the
+//! reply and the input calls on the same connection would wait too. Callers wait for the worker
+//! with a bound; the bytes of a transfer never pass it. A read is drained by its caller and each
+//! paste is served by a thread of its own, so a program that hangs on its end of a pipe holds up
+//! nothing else.
+//!
+//! A session enables its clipboard (`EnableClipboard`) once anything has watched, read, or
+//! written it, never for a clear, so a server whose policy moves no clipboard never turns it on.
+//! It is never disabled: after `DisableClipboard` Mutter keeps the session's clipboard marked
+//! enabled and refuses to enable it again.
+//!
+//! This side's own selections are not reported to the watch, and are read back from here: Mutter
+//! refuses a session the read of its own selection. Mutter keeps a copy of every selection and
+//! puts it in place when the owner goes, this side's own included; that copy reaches the watch as
+//! the change of owner it is.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::os::fd::OwnedFd;
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use zbus::export::futures_core::Stream;
+use zbus::proxy::SignalStream;
+use zbus::{Message, OwnedVariant, Proxy, Variant};
+
+use crate::sink::SelectionWatch;
+use crate::wayland::portal::PortalSession;
+use crate::wayland::wlclient::{IO_TIMEOUT, READ_CAP_MAX, read_fd_within, write_fd_all};
+
+/// One flavor of a selection: its mime and its bytes.
+type Entry = (String, Vec<u8>);
+
+/// How long one read of the desktop's selection may take. Mutter ends a transfer after 15 s by
+/// closing the pipe (`meta-selection.c`, 46 and 50), which reads like the end of the data, so a
+/// read that is still running then has to fail before that.
+const READ_TOTAL: Duration = Duration::from_secs(10);
+/// Pastes served at once, each on a thread of its own; one more is answered with nothing at once.
+/// A program asking in a loop and never reading holds no more threads and buffers than these.
+const PASTES_MAX: usize = 8;
+/// Signals held while a call waits for its reply, past which transfer requests are dropped: a
+/// burst of them comes from a program fetching in a loop, and Mutter gives up by itself on a
+/// transfer nobody answers. Changes of owner are all kept, since the order of them is what
+/// [`Owner`] reads; Mutter makes them one at a time on the loop that answers the call, so no more
+/// of them come ahead of the reply than it made before it.
+const SIGNALS_MAX: usize = 256;
+/// Types taken from one selection: a program announcing more is not one a page could use.
+const MIMES_MAX: usize = 256;
+
+/// What this side offers, and the number of the write that offered it.
+#[derive(Clone)]
+struct Offer {
+    no: u64,
+    entries: Arc<[Entry]>,
+}
+
+impl Offer {
+    fn mimes(&self) -> Vec<String> {
+        self.entries.iter().map(|(m, _)| m.clone()).collect()
+    }
+
+    fn get(&self, mime: &str) -> Option<&[u8]> {
+        self.entries
+            .iter()
+            .find(|(m, _)| m == mime)
+            .map(|(_, d)| d.as_slice())
+    }
+}
+
+/// What Mutter has yet to be told: the selection of [`State::ours`], or that there is none.
+#[derive(Clone, Copy)]
+enum Todo {
+    Offer,
+    Clear,
+}
+
+/// A read of the desktop's selection waiting for the worker, and where its pipe goes.
+type ReadRequest = (String, mpsc::SyncSender<Result<OwnedFd, String>>);
+
+#[derive(Default)]
+struct State {
+    /// Something watched, read, or wrote the clipboard, so a session enables it.
+    wanted: bool,
+    /// The session that carries the clipboard, while one is open.
+    link: Option<Arc<Link>>,
+    /// Why the session open now carries no clipboard, where Mutter refused it.
+    refused: Option<String>,
+    watch: Option<Arc<dyn SelectionWatch>>,
+    /// This side's selection, until another takes its place.
+    ours: Option<Offer>,
+    /// The types the desktop's own selection offers.
+    held: Vec<String>,
+    /// Numbers the writes and clears; `settled` is the last one Mutter answered.
+    no: u64,
+    settled: u64,
+    todo: Option<(u64, Todo)>,
+    /// The last change the worker took up: it is made, however late Mutter answers.
+    begun: u64,
+    /// A change was withdrawn, so what the desktop did meanwhile has yet to be taken in.
+    recheck: bool,
+    failed: Option<(u64, String)>,
+    read: Option<ReadRequest>,
+}
+
+impl State {
+    fn carried_by(&self, link: &Arc<Link>) -> bool {
+        self.link.as_ref().is_some_and(|l| Arc::ptr_eq(l, link))
+    }
+}
+
+/// A host's clipboard across the remote-desktop sessions that carry it in turn.
+#[derive(Default)]
+pub(crate) struct Hub {
+    state: Mutex<State>,
+    changed: Condvar,
+    /// Mutter serves a session one read at a time.
+    reading: Mutex<()>,
+}
+
+/// A session's worker as the hub wakes and stops it.
+#[derive(Default)]
+struct Link {
+    stopped: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl Link {
+    fn wake(&self) {
+        let waker = self.waker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+}
+
+/// A session's hold on the clipboard; dropping it ends the worker, and leaves a change still
+/// waiting for Mutter to the next session.
+pub(crate) struct ClipboardLink {
+    hub: Arc<Hub>,
+    link: Arc<Link>,
+}
+
+impl Drop for ClipboardLink {
+    fn drop(&mut self) {
+        self.link.stopped.store(true, Ordering::Release);
+        self.hub.detach(&self.link);
+        self.link.wake();
+    }
+}
+
+impl Hub {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Have `session` carry the clipboard, where it is Mutter's own remote-desktop session. The
+    /// worker does all that waits on Mutter, so this returns at once.
+    pub(crate) fn attach(self: &Arc<Self>, session: &PortalSession) -> Option<ClipboardLink> {
+        let remote = session.mutter_remote()?;
+        let (hub, link) = (self.clone(), Arc::new(Link::default()));
+        hub.link(&link);
+        let held = ClipboardLink {
+            hub: hub.clone(),
+            link: link.clone(),
+        };
+        std::thread::Builder::new()
+            .name("pf-mutter-clip".into())
+            .spawn(move || match MutterBus::new(remote) {
+                Ok(bus) => carry(&hub, &link, bus),
+                Err(e) => hub.refuse(&link, e),
+            })
+            .ok()?;
+        Some(held)
+    }
+
+    /// Sessions enable the clipboard from now on, the one open now included.
+    fn want(&self) -> MutexGuard<'_, State> {
+        let mut s = self.lock();
+        if !s.wanted {
+            s.wanted = true;
+            self.changed.notify_all();
+        }
+        s
+    }
+
+    /// The types the clipboard offers, none for nothing copied or no session.
+    pub(crate) fn types(&self) -> Result<Vec<String>, String> {
+        let s = self.want();
+        if let Some(e) = &s.refused {
+            return Err(e.clone());
+        }
+        Ok(s.ours.as_ref().map_or_else(|| s.held.clone(), Offer::mimes))
+    }
+
+    /// The clipboard's content as `mime`, or None where it does not offer that type.
+    pub(crate) fn read(&self, mime: &str) -> Result<Option<Vec<u8>>, String> {
+        let _one = self.reading.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut s = self.want();
+            if let Some(ours) = &s.ours {
+                return Ok(ours.get(mime).map(<[u8]>::to_vec));
+            }
+            if s.link.is_none() || !s.held.iter().any(|m| m == mime) {
+                return Ok(None);
+            }
+            s.read = Some((mime.to_string(), tx));
+            if let Some(link) = &s.link {
+                link.wake();
+            }
+        }
+        let fd = rx
+            .recv_timeout(IO_TIMEOUT)
+            .map_err(|_| "Mutter did not answer the clipboard read")??;
+        read_fd_within(&fd, IO_TIMEOUT, READ_TOTAL, READ_CAP_MAX).map(Some)
+    }
+
+    /// Take the selection with `entries`, or hold them for the next session where none is open.
+    /// Mutter has the selection when this returns, so a paste may follow at once.
+    pub(crate) fn write(&self, entries: Vec<Entry>) -> Result<(), String> {
+        if entries.is_empty() {
+            return self.clear();
+        }
+        let mut s = self.want();
+        s.no += 1;
+        let before = s.ours.take();
+        s.ours = Some(Offer {
+            no: s.no,
+            entries: entries.into(),
+        });
+        self.settle(s, Todo::Offer, before)
+    }
+
+    /// Drop this side's selection. A clipboard nothing has used yet is left alone.
+    pub(crate) fn clear(&self) -> Result<(), String> {
+        let mut s = self.lock();
+        if !s.wanted {
+            return Ok(());
+        }
+        s.no += 1;
+        let before = s.ours.take();
+        self.settle(s, Todo::Clear, before)
+    }
+
+    /// Hand the worker the change numbered last and wait for Mutter to have it. With no session,
+    /// or with one that ends meanwhile, the change stays for the next. One the worker did not get to
+    /// in time is withdrawn, which leaves the clipboard as it was, `before` included: its caller is
+    /// told it failed, so it must not happen later.
+    fn settle(
+        &self,
+        mut s: MutexGuard<'_, State>,
+        todo: Todo,
+        before: Option<Offer>,
+    ) -> Result<(), String> {
+        if let Some(e) = &s.refused {
+            return Err(e.clone());
+        }
+        let no = s.no;
+        s.held.clear();
+        s.todo = Some((no, todo));
+        if let Some(link) = &s.link {
+            link.wake();
+        }
+        let (mut s, _) = self
+            .changed
+            .wait_timeout_while(s, IO_TIMEOUT, |s| s.settled < no && s.link.is_some())
+            .unwrap_or_else(|e| e.into_inner());
+        if s.settled < no && s.begun < no && s.no == no && s.link.is_some() {
+            s.todo = None;
+            s.ours = before;
+            s.recheck = true;
+            if let Some(link) = &s.link {
+                link.wake();
+            }
+        }
+        match (&s.refused, &s.failed) {
+            (Some(e), _) => Err(e.clone()),
+            (None, Some((failed, e))) if *failed == no => Err(e.clone()),
+            _ if s.settled < no && s.link.is_some() => {
+                Err("Mutter did not answer the clipboard change".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Report every change the desktop makes to `watch`, in place of the watch before it. A copy
+    /// made before the watch was is nobody's news, so it is only told to look.
+    pub(crate) fn watch(&self, watch: Arc<dyn SelectionWatch>) {
+        let look = {
+            let mut s = self.want();
+            s.watch = Some(watch.clone());
+            !s.held.is_empty()
+        };
+        if look {
+            watch.mimes(Vec::new());
+        }
+    }
+
+    /// Stop the watch.
+    pub(crate) fn unwatch(&self) {
+        self.lock().watch = None;
+    }
+
+    fn link(&self, link: &Arc<Link>) {
+        let mut s = self.lock();
+        s.link = Some(link.clone());
+        s.refused = None;
+        s.held.clear();
+        s.read = None;
+    }
+
+    fn detach(&self, link: &Arc<Link>) {
+        let mut s = self.lock();
+        if s.carried_by(link) {
+            s.link = None;
+            s.held.clear();
+            s.read = None;
+        }
+        self.changed.notify_all();
+    }
+
+    /// Mutter gave this session no clipboard: calls fail with `why` until another session opens.
+    fn refuse(&self, link: &Arc<Link>, why: String) {
+        let mut s = self.lock();
+        if s.carried_by(link) && !link.stopped() {
+            eprintln!("[HostCapture] Mutter's session carries no clipboard: {why}");
+            s.refused = Some(why);
+            s.link = None;
+        }
+        self.changed.notify_all();
+    }
+
+    /// Wait until the clipboard is wanted; false once the session ended first.
+    fn wait_wanted(&self, link: &Link) -> bool {
+        let s = self
+            .changed
+            .wait_while(self.lock(), |s| !s.wanted && !link.stopped())
+            .unwrap_or_else(|e| e.into_inner());
+        s.wanted && !link.stopped()
+    }
+
+    fn has_work(&self, link: &Arc<Link>) -> bool {
+        let s = self.lock();
+        s.carried_by(link) && (s.todo.is_some() || s.read.is_some() || s.recheck)
+    }
+
+    fn todo(&self, link: &Arc<Link>) -> Option<(u64, Todo, Option<Offer>)> {
+        let mut s = self.lock();
+        let (no, todo) = s.todo.filter(|_| s.carried_by(link))?;
+        s.begun = no;
+        Some((no, todo, s.ours.clone()))
+    }
+
+    /// Mutter answered change `no`. One a newer change overtook only lets its own caller go.
+    fn settled(&self, link: &Arc<Link>, no: u64, outcome: Result<(), String>) {
+        let mut s = self.lock();
+        if !s.carried_by(link) {
+            return;
+        }
+        s.settled = no;
+        s.todo = s.todo.filter(|(n, _)| *n != no);
+        if let Err(e) = outcome {
+            if s.ours.as_ref().is_some_and(|o| o.no == no) {
+                s.ours = None;
+            }
+            s.failed = Some((no, e));
+        }
+        self.changed.notify_all();
+    }
+
+    /// The desktop's selection is now one of its own, offering `mimes`; the watch hears of it as
+    /// a copy, or is told to look. Nothing where this side has a newer change under way.
+    fn desktop_holds(&self, link: &Arc<Link>, mimes: Vec<String>, report: Report) -> bool {
+        let (watch, told) = {
+            let mut s = self.lock();
+            if !s.carried_by(link) || s.todo.is_some() {
+                return false;
+            }
+            s.ours = None;
+            let told = match report {
+                Report::Copy => mimes.clone(),
+                Report::Look => Vec::new(),
+            };
+            s.held = mimes;
+            (s.watch.clone(), told)
+        };
+        if let Some(watch) = watch
+            && !crate::SHUTDOWN.load(Ordering::Relaxed)
+        {
+            watch.mimes(told);
+        }
+        true
+    }
+}
+
+/// A connected host's socket and the clipboard its Mutter session carries, if it carries one.
+pub(crate) struct HostClipboard {
+    socket: String,
+    hub: Option<Arc<Hub>>,
+}
+
+impl HostClipboard {
+    pub(crate) fn new(socket: &str, hub: Option<Arc<Hub>>) -> Self {
+        HostClipboard {
+            socket: socket.to_string(),
+            hub,
+        }
+    }
+}
+
+/// The clipboard of the host the compositor captures, for the `clipboard_*_app` calls of other
+/// threads: the compositor thread, which owns the host session, fills it when the host connects
+/// and empties it when the host goes.
+#[derive(Default)]
+pub(crate) struct HostSlot {
+    host: Mutex<Option<HostClipboard>>,
+}
+
+impl HostSlot {
+    pub(crate) fn set(&self, host: Option<HostClipboard>) {
+        *self.host.lock().unwrap_or_else(|e| e.into_inner()) = host;
+    }
+
+    /// The hub that carries the clipboard of the app compositor on `socket`: None where that is
+    /// not the connected host, or where the host's session carries no clipboard; an error while
+    /// no host is connected.
+    pub(crate) fn hub_for(&self, socket: &str) -> Result<Option<Arc<Hub>>, String> {
+        let slot = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        let host = slot.as_ref().ok_or("no host compositor is connected")?;
+        Ok(host
+            .hub
+            .clone()
+            .filter(|_| same_socket(&host.socket, socket)))
+    }
+
+    /// Stop the host hub's watch, as the process ends.
+    pub(crate) fn unwatch(&self) {
+        let slot = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hub) = slot.as_ref().and_then(|h| h.hub.as_ref()) {
+            hub.unwatch();
+        }
+    }
+}
+
+/// Whether two socket paths name one socket: the host is named by an absolute path or by a name
+/// under `XDG_RUNTIME_DIR`, and the caller may spell it the other way, so the files are compared,
+/// and the spellings only where either cannot be resolved.
+fn same_socket(a: &str, b: &str) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// What the watch is to be told of a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Report {
+    /// The owner changed: its types, none for nothing held.
+    Copy,
+    /// The clipboard may hold something else, though nobody is known to have copied.
+    Look,
+}
+
+/// The clipboard's owner as Mutter's `SelectionOwnerChanged` signals tell it, folded one by one
+/// so that a burst of them is reported once, as what it came to.
+#[derive(Default)]
+struct Owner {
+    /// This session owns the selection.
+    own: bool,
+    /// The types the selection offers.
+    mimes: Vec<String>,
+    report: Option<Report>,
+}
+
+impl Owner {
+    /// Fold in one change of owner, to one offering `mimes`; `own` where it is this session.
+    fn changed(&mut self, mimes: Vec<String>, own: bool) {
+        self.own = own;
+        self.mimes = mimes;
+        self.report = (!own).then_some(Report::Copy);
+    }
+}
+
+/// What a session's signals and the hub have for the worker.
+enum Event {
+    Owner {
+        mimes: Vec<String>,
+        own: bool,
+    },
+    Transfer {
+        mime: String,
+        serial: u32,
+    },
+    /// The hub has a change or a read for Mutter.
+    Work,
+    Ended,
+}
+
+/// The clipboard methods of Mutter's session, and its signals in the order it sent them. Each
+/// call returns with the signals sent before its reply queued.
+trait Bus {
+    /// `EnableClipboard`, taking the selection with `mimes` at once where there are any.
+    fn enable(&mut self, mimes: &[String]) -> Result<(), String>;
+    /// `SetSelection`; no mimes drop this session's selection.
+    fn select(&mut self, mimes: &[String]) -> Result<(), String>;
+    /// `SelectionRead`: the pipe the selection's content comes through.
+    fn read(&mut self, mime: &str) -> Result<OwnedFd, String>;
+    /// `SelectionWrite`: the pipe the content asked for under `serial` goes into.
+    fn transfer(&mut self, serial: u32) -> Result<OwnedFd, String>;
+    /// `SelectionWriteDone` for `serial`, to be called from any thread.
+    fn finisher(&self, serial: u32) -> Box<dyn FnOnce(bool) + Send>;
+    /// The next event. Without `wait`, None where nothing is there yet.
+    fn next(&mut self, hub: &Hub, link: &Arc<Link>, wait: bool) -> Option<Event>;
+    /// The next signal already there.
+    fn ready(&mut self) -> Option<Event>;
+}
+
+/// The worker of one session: enables its clipboard once it is wanted, then carries changes,
+/// reads, and pastes until the session ends.
+fn carry(hub: &Arc<Hub>, link: &Arc<Link>, bus: impl Bus) {
+    if hub.wait_wanted(link) {
+        let mut worker = Worker {
+            hub,
+            link,
+            bus,
+            owner: Owner::default(),
+            offered: None,
+            pastes: Arc::default(),
+            ended: false,
+        };
+        match worker.begin() {
+            Ok(()) => {
+                println!("[HostCapture] Mutter's session carries the clipboard.");
+                while worker.step() {}
+            }
+            Err(e) if !worker.ended => hub.refuse(link, e),
+            Err(_) => {}
+        }
+    }
+    hub.detach(link);
+}
+
+struct Worker<'a, B: Bus> {
+    hub: &'a Arc<Hub>,
+    link: &'a Arc<Link>,
+    bus: B,
+    owner: Owner,
+    /// The selection Mutter was last given.
+    offered: Option<Offer>,
+    /// How many pastes are being served.
+    pastes: Arc<AtomicUsize>,
+    ended: bool,
+}
+
+impl<B: Bus> Worker<'_, B> {
+    /// Enable the clipboard, taking the selection at once with a write still waiting for Mutter.
+    /// Otherwise what this side offered went with the session before, and what the desktop holds
+    /// now was there before this session: no copy to report, only something to look at.
+    fn begin(&mut self) -> Result<(), String> {
+        if let Some((no, Todo::Offer, Some(offer))) = self.hub.todo(self.link) {
+            let enabled = self.offer(&offer, true);
+            self.drain();
+            if !self.ended {
+                self.hub.settled(self.link, no, enabled.clone());
+            }
+            return enabled;
+        }
+        let enabled = self.bus.enable(&[]);
+        self.drain();
+        enabled?;
+        if !self.owner.own {
+            self.owner.report = Some(Report::Look);
+        }
+        Ok(())
+    }
+
+    /// One event, or, once no more are there, the report of those before. False once the session
+    /// has ended.
+    fn step(&mut self) -> bool {
+        match self
+            .bus
+            .next(self.hub, self.link, self.owner.report.is_none())
+        {
+            Some(Event::Work) => self.work(),
+            Some(event) => self.event(event),
+            None => {
+                if let Some(report) = self.owner.report.take()
+                    && self
+                        .hub
+                        .desktop_holds(self.link, self.owner.mimes.clone(), report)
+                {
+                    self.offered = None;
+                }
+            }
+        }
+        !self.ended
+    }
+
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::Owner { mimes, own } => self.owner.changed(mimes, own),
+            Event::Transfer { mime, serial } => self.paste(mime, serial),
+            Event::Work => {}
+            Event::Ended => self.ended = true,
+        }
+    }
+
+    /// Take in the signals a call left queued.
+    fn drain(&mut self) {
+        while let Some(event) = self.bus.ready() {
+            self.event(event);
+        }
+    }
+
+    /// The hub's change, or else its read. A change the session ended under stays with the hub.
+    fn work(&mut self) {
+        if let Some((no, todo, ours)) = self.hub.todo(self.link) {
+            let outcome = match (todo, ours) {
+                (Todo::Offer, Some(offer)) => self.offer(&offer, false),
+                _ => self.clear(),
+            };
+            self.drain();
+            if !self.ended {
+                self.hub.settled(self.link, no, outcome);
+            }
+            return;
+        }
+        if std::mem::take(&mut self.hub.lock().recheck) && !self.owner.own {
+            self.owner.report.get_or_insert(Report::Look);
+            return;
+        }
+        let read = self.hub.lock().read.take();
+        if let Some((mime, reply)) = read {
+            let _ = reply.try_send(self.bus.read(&mime));
+        }
+    }
+
+    /// Take the selection with `offer`, as part of enabling the clipboard where `enable`: Mutter
+    /// announces that change of owner to every session but the one it enables.
+    fn offer(&mut self, offer: &Offer, enable: bool) -> Result<(), String> {
+        let mimes = offer.mimes();
+        self.offered = Some(offer.clone());
+        if enable {
+            self.bus.enable(&mimes)?;
+            self.owner.changed(mimes, true);
+            return Ok(());
+        }
+        self.bus.select(&mimes)
+    }
+
+    /// Drop this session's selection.
+    fn clear(&mut self) -> Result<(), String> {
+        self.offered = None;
+        self.bus.select(&[])
+    }
+
+    /// Serve `mime` of this side's selection on a thread of its own. A type it does not have, and
+    /// one paste too many at once, get an end of data right away. A transfer Mutter refuses is
+    /// one a newer selection canceled, and nobody waits for it.
+    fn paste(&mut self, mime: String, serial: u32) {
+        let Ok(fd) = self.bus.transfer(serial) else {
+            return;
+        };
+        let done = self.bus.finisher(serial);
+        let offer = self
+            .offered
+            .clone()
+            .filter(|o| o.get(&mime).is_some())
+            .filter(|_| self.pastes.load(Ordering::Acquire) < PASTES_MAX);
+        let Some(offer) = offer else {
+            drop(fd);
+            done(false);
+            return;
+        };
+        let serving = Serving::begin(&self.pastes);
+        let _ = std::thread::Builder::new()
+            .name("pf-mutter-paste".into())
+            .spawn(move || serve(&offer, &mime, fd, done, serving));
+    }
+}
+
+/// Write `mime` of `offer` into a paster's pipe and tell Mutter how it went, once the pipe is
+/// closed and the paster has seen the end of the data.
+fn serve(
+    offer: &Offer,
+    mime: &str,
+    fd: OwnedFd,
+    done: Box<dyn FnOnce(bool) + Send>,
+    _serving: Serving,
+) {
+    let data = offer.get(mime).unwrap_or_default();
+    let sent = write_fd_all(&fd, data, IO_TIMEOUT).is_ok();
+    drop(fd);
+    done(sent);
+}
+
+/// One paste being served, counted until dropped.
+struct Serving(Arc<AtomicUsize>);
+
+impl Serving {
+    fn begin(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Serving(count.clone())
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// [`Bus`] over the session's own D-Bus connection.
+struct MutterBus {
+    remote: Proxy<'static>,
+    signals: Signals,
+}
+
+/// The session's signals: one stream of them all, since two would lose the order between a change
+/// of owner and the transfers that follow it.
+struct Signals {
+    stream: SignalStream<'static>,
+    queue: VecDeque<Event>,
+    ended: bool,
+}
+
+impl Signals {
+    /// Queue every signal that is there, and have `cx` woken for the next.
+    fn gather(&mut self, cx: &mut Context<'_>) {
+        while !self.ended {
+            let event = match Pin::new(&mut self.stream).poll_next(cx) {
+                Poll::Pending => return,
+                Poll::Ready(Some(message)) => signal(&message),
+                Poll::Ready(None) => Some(Event::Ended),
+            };
+            let Some(event) = event else { continue };
+            self.ended = matches!(event, Event::Ended);
+            if !matches!(event, Event::Transfer { .. }) || self.queue.len() < SIGNALS_MAX {
+                self.queue.push_back(event);
+            }
+        }
+    }
+}
+
+/// The event a signal of Mutter's session stands for, if it concerns the clipboard.
+fn signal(message: &Message) -> Option<Event> {
+    let header = message.header();
+    match header.member()?.as_str() {
+        "SelectionOwnerChanged" => {
+            let (options,): (HashMap<String, OwnedVariant>,) = message.body().deserialize().ok()?;
+            Some(owner_event(&options))
+        }
+        "SelectionTransfer" => {
+            let (mime, serial) = message.body().deserialize().ok()?;
+            Some(Event::Transfer { mime, serial })
+        }
+        "Closed" => Some(Event::Ended),
+        _ => None,
+    }
+}
+
+/// The owner a `SelectionOwnerChanged` signal names; without types nothing is copied.
+fn owner_event(options: &HashMap<String, OwnedVariant>) -> Event {
+    let mut mimes = Vec::new();
+    if let Some(v) = options.get("mime-types") {
+        strings(v, &mut mimes);
+    }
+    Event::Owner {
+        mimes,
+        own: matches!(
+            options.get("session-is-owner").map(|v| &**v),
+            Some(Variant::Bool(true))
+        ),
+    }
+}
+
+/// The strings in `v`: Mutter documents an array of them and sends a structure holding one.
+fn strings(v: &Variant<'_>, out: &mut Vec<String>) {
+    match v {
+        Variant::Str(s) if out.len() < MIMES_MAX => out.push(s.to_string()),
+        Variant::Array(a) => a.iter().for_each(|v| strings(v, out)),
+        Variant::Structure(s) => s.fields().iter().for_each(|v| strings(v, out)),
+        Variant::Variant(v) => strings(v, out),
+        _ => {}
+    }
+}
+
+impl MutterBus {
+    fn new(remote: Proxy<'static>) -> Result<Self, String> {
+        let stream = zbus::block_on(remote.receive_all_signals()).map_err(|e| e.to_string())?;
+        Ok(MutterBus {
+            remote,
+            signals: Signals {
+                stream,
+                queue: VecDeque::new(),
+                ended: false,
+            },
+        })
+    }
+
+    /// Call `method`, gathering signals until the reply is in and once more after it.
+    fn call<B>(&mut self, method: &'static str, body: &B) -> Result<Message, String>
+    where
+        B: serde::Serialize + zbus::DynamicType,
+    {
+        let Self { remote, signals } = self;
+        zbus::block_on(async {
+            let mut reply = pin!(remote.call_method(method, body));
+            std::future::poll_fn(|cx| {
+                signals.gather(cx);
+                let reply = reply.as_mut().poll(cx);
+                if reply.is_ready() {
+                    signals.gather(cx);
+                }
+                reply
+            })
+            .await
+        })
+        .map_err(|e| format!("Mutter {method}: {e}"))
+    }
+
+    fn call_with_mimes(&mut self, method: &'static str, mimes: &[String]) -> Result<(), String> {
+        let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
+        if !mimes.is_empty() {
+            options.insert("mime-types", Variant::from(mimes.to_vec()));
+        }
+        self.call(method, &(options,)).map(drop)
+    }
+
+    fn call_for_pipe<B>(&mut self, method: &'static str, body: &B) -> Result<OwnedFd, String>
+    where
+        B: serde::Serialize + zbus::DynamicType,
+    {
+        let fd: zbus::OwnedFd = self
+            .call(method, body)?
+            .body()
+            .deserialize()
+            .map_err(|e| format!("Mutter {method}: {e}"))?;
+        Ok(fd.into())
+    }
+}
+
+impl Bus for MutterBus {
+    fn enable(&mut self, mimes: &[String]) -> Result<(), String> {
+        self.call_with_mimes("EnableClipboard", mimes)
+    }
+
+    fn select(&mut self, mimes: &[String]) -> Result<(), String> {
+        self.call_with_mimes("SetSelection", mimes)
+    }
+
+    fn read(&mut self, mime: &str) -> Result<OwnedFd, String> {
+        self.call_for_pipe("SelectionRead", &(mime,))
+    }
+
+    fn transfer(&mut self, serial: u32) -> Result<OwnedFd, String> {
+        self.call_for_pipe("SelectionWrite", &(serial,))
+    }
+
+    fn finisher(&self, serial: u32) -> Box<dyn FnOnce(bool) + Send> {
+        let remote = self.remote.clone();
+        Box::new(move |sent| {
+            let _ = zbus::block_on(remote.call_noreply("SelectionWriteDone", &(serial, sent)));
+        })
+    }
+
+    /// The waker is stored before the checks, so a change the hub makes right after them still
+    /// wakes this wait.
+    fn next(&mut self, hub: &Hub, link: &Arc<Link>, wait: bool) -> Option<Event> {
+        if let Some(event) = self.signals.queue.pop_front() {
+            return Some(event);
+        }
+        let signals = &mut self.signals;
+        zbus::block_on(std::future::poll_fn(|cx| {
+            *link.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
+            if link.stopped() || signals.ended {
+                return Poll::Ready(Some(Event::Ended));
+            }
+            if hub.has_work(link) {
+                return Poll::Ready(Some(Event::Work));
+            }
+            signals.gather(cx);
+            match signals.queue.pop_front() {
+                None if wait => Poll::Pending,
+                event => Poll::Ready(event),
+            }
+        }))
+    }
+
+    fn ready(&mut self) -> Option<Event> {
+        self.signals.gather(&mut Context::from_waker(Waker::noop()));
+        self.signals.queue.pop_front()
+    }
+}
+
+#[cfg(test)]
+#[path = "mutterclip_tests.rs"]
+mod tests;
