@@ -51,6 +51,13 @@ pub const ADVERTISED_RWND: u32 = 4 * 1024 * 1024;
 /// (the fourth of the six fixes, `vendor/rtc-sctp`).
 pub const MAX_REASSEMBLY_BYTES: u32 = 16 * 1024 * 1024;
 
+/// What a peer may leave unacknowledged before its association is aborted: the browsers' own
+/// ceiling on what a channel buffers.
+pub const MAX_SEND_BUFFER: usize = 16 * 1024 * 1024;
+
+/// What each chunk that waits counts toward `MAX_SEND_BUFFER` beside its payload.
+pub const CHUNK_OVERHEAD: usize = 256;
+
 /// The channels a peer may hold open, as many as a browser opens.
 pub const MAX_CHANNELS: usize = 1024;
 
@@ -524,7 +531,8 @@ impl Sctp {
 
     /// What a bulk transfer on a channel may leave unacknowledged: twice the path's
     /// bandwidth-delay product as its acknowledgements and the association's round trip measure
-    /// it, and at least `floor` (`path`). Each call takes a reading.
+    /// it, at least `floor` (`path`), and within half of `MAX_SEND_BUFFER`. Each call takes a
+    /// reading.
     pub fn bulk_bound(&mut self, id: u16, floor: usize, now: Instant) -> usize {
         let Some(assoc) = self.assoc.as_mut() else {
             return floor;
@@ -540,7 +548,7 @@ impl Sctp {
         };
         let acknowledged = channel.written.saturating_sub(unacknowledged);
         channel.path.note(now, acknowledged, srtt);
-        channel.path.bound(now, floor)
+        channel.path.bound(now, floor).min(MAX_SEND_BUFFER / 2)
     }
 
     /// Set the buffered amount at which `BufferedAmountLow` fires for a channel: when the
@@ -672,7 +680,7 @@ impl Sctp {
 
     /// Deliver every complete message a stream holds.
     fn read_stream(&mut self, id: u16, now: Instant) {
-        loop {
+        while self.state != TransportState::Closed {
             let Some(assoc) = self.assoc.as_mut() else {
                 return;
             };
@@ -825,6 +833,12 @@ impl Sctp {
         let Some(assoc) = self.assoc.as_mut() else {
             return Err(SendError::Transport("no association".into()));
         };
+        let (bytes, chunks) = assoc.outstanding();
+        if bytes + data.len() + chunks * CHUNK_OVERHEAD > MAX_SEND_BUFFER {
+            warn!(target: "webrtc", "SCTP: ending an association that left {bytes} bytes in {chunks} chunks unacknowledged");
+            self.stop(now);
+            return Err(SendError::Transport("the peer acknowledges nothing".into()));
+        }
         let mut stream = assoc
             .stream(id)
             .map_err(|err| SendError::Transport(err.to_string()))?;

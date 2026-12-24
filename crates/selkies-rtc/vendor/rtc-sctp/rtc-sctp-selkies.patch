@@ -96,7 +96,7 @@ index a585e30..7b1cf7a 100644
          assert_eq!(1, a.pending_queue.len());
          assert_eq!(queued.len(), a.pending_queue.get_num_bytes());
 diff --git a/src/association/mod.rs b/src/association/mod.rs
-index eec78c0..e10d542 100644
+index eec78c0..6068cc7 100644
 --- a/src/association/mod.rs
 +++ b/src/association/mod.rs
 @@ -24,7 +24,10 @@ use crate::chunk::{
@@ -396,7 +396,7 @@ index eec78c0..e10d542 100644
              c.tsn = self.generate_next_tsn();
  
              // RTT baseline only; maxPacketLifeTime measures from `created_at`.
-@@ -3438,6 +3534,13 @@ impl Association {
+@@ -3438,6 +3534,21 @@ impl Association {
          self.awake_write_loop();
      }
  
@@ -405,6 +405,14 @@ index eec78c0..e10d542 100644
 +    /// count, which holds bytes until they are acknowledged.
 +    pub fn pending_bytes(&self) -> usize {
 +        self.pending_queue.get_num_bytes()
++    }
++
++    /// The payload bytes and the DATA chunks queued or in flight, over every stream.
++    pub fn outstanding(&self) -> (usize, usize) {
++        (
++            self.pending_queue.get_num_bytes() + self.inflight_queue.get_num_bytes(),
++            self.pending_queue.len() + self.inflight_queue.len(),
++        )
 +    }
 +
      /// buffered_amount returns total amount (in bytes) of currently buffered user data.

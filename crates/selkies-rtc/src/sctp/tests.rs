@@ -619,6 +619,34 @@ fn the_channels_a_peer_opens_are_bounded() {
     }
 }
 
+/// A peer that acknowledges nothing ends its association once the send bound is reached, by
+/// bytes and by small messages alike.
+#[test]
+fn a_peer_that_takes_nothing_is_not_queued_for_without_end() {
+    for size in [65_536, 1] {
+        let mut rig = Rig::new();
+        rig.establish();
+        rig.outstanding(1);
+        let bytes = Bytes::from(vec![0; size]);
+        let mut taken = 0;
+        while taken * (size + super::CHUNK_OVERHEAD) <= 2 * super::MAX_SEND_BUFFER
+            && rig
+                .sctp
+                .send(0, Message::Binary(bytes.clone()), rig.now)
+                .is_ok()
+        {
+            taken += 1;
+        }
+        assert_eq!(rig.sctp.state(), TransportState::Closed, "{size}: {taken}");
+        assert!(
+            taken * (size + super::CHUNK_OVERHEAD) >= super::MAX_SEND_BUFFER * 3 / 4,
+            "{size}: {taken}"
+        );
+        assert!(rig.events().contains(&SctpEvent::Closed));
+        assert!(rig.drain().iter().any(|c| c.kind == 6), "an ABORT went out");
+    }
+}
+
 #[test]
 fn data_on_streams_the_peer_never_opened_is_acknowledged_not_buffered() {
     let mut rig = Rig::bounded(64 * 1024);

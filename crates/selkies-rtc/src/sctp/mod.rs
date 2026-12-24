@@ -55,9 +55,9 @@ pub mod driver;
 pub mod path;
 
 pub use association::{
-    ADVERTISED_RWND, DEFAULT_REMOTE_MAX_MESSAGE_SIZE, LOCAL_MAX_MESSAGE_SIZE, MAX_CHANNEL_NAMES,
-    MAX_CHANNELS, MAX_REASSEMBLY_BYTES, OpenError, SCTP_PORT, Sctp, SctpCapabilities, SctpEvent,
-    SendError, TransportState,
+    ADVERTISED_RWND, CHUNK_OVERHEAD, DEFAULT_REMOTE_MAX_MESSAGE_SIZE, LOCAL_MAX_MESSAGE_SIZE,
+    MAX_CHANNEL_NAMES, MAX_CHANNELS, MAX_REASSEMBLY_BYTES, MAX_SEND_BUFFER, OpenError, SCTP_PORT,
+    Sctp, SctpCapabilities, SctpEvent, SendError, TransportState,
 };
 pub use channel::{ChannelState, DataChannelParameters, Message};
 pub use driver::{

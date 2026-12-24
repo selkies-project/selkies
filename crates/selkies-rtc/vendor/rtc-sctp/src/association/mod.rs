@@ -3541,6 +3541,14 @@ impl Association {
         self.pending_queue.get_num_bytes()
     }
 
+    /// The payload bytes and the DATA chunks queued or in flight, over every stream.
+    pub fn outstanding(&self) -> (usize, usize) {
+        (
+            self.pending_queue.get_num_bytes() + self.inflight_queue.get_num_bytes(),
+            self.pending_queue.len() + self.inflight_queue.len(),
+        )
+    }
+
     /// buffered_amount returns total amount (in bytes) of currently buffered user data.
     /// This is used only by testing.
     pub(crate) fn buffered_amount(&self) -> usize {
