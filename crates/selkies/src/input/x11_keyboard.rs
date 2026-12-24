@@ -999,6 +999,8 @@ pub(crate) mod testing {
         pub flushes: usize,
         pub motions: Vec<(i16, i16, bool)>,
         pub buttons: Vec<(u8, bool)>,
+        /// Every turn of a wheel by less than a notch, as `(horizontal, 120ths)`.
+        pub wheels: Vec<(bool, i32)>,
         /// Every pen event as `(eraser, event, axes)`.
         pub pens: Vec<(bool, PenEvent, PenAxes)>,
         /// Every sample on the kernel's tablet with its position there.
@@ -1031,6 +1033,8 @@ pub(crate) mod testing {
         pub pointer: Mutex<(i16, i16, u16)>,
         /// The screen a pen's tablet spans; None for a server without one.
         pub tablet: Option<(u16, u16)>,
+        /// Whether its wheel turns by less than a notch.
+        pub fine_wheel: bool,
         /// The screen of a server that reads the kernel's devices; None for an Xvfb.
         pub hotplugs: Option<(u16, u16)>,
         /// Whether that server has its devices switched off.
@@ -1053,6 +1057,7 @@ pub(crate) mod testing {
                 start: Mutex::new(Instant::now()),
                 pointer: Mutex::new((0, 0, 0)),
                 tablet: None,
+                fine_wheel: false,
                 hotplugs: None,
                 switched_off: AtomicBool::new(false),
                 events: Mutex::new(None),
@@ -1159,6 +1164,15 @@ pub(crate) mod testing {
 
         fn fake_button(&self, button: u8, down: bool) {
             self.recorded.lock().unwrap().buttons.push((button, down));
+        }
+
+        fn turns_wheel_in_fractions(&self) -> bool {
+            self.fine_wheel
+        }
+
+        fn turn_wheel(&self, horizontal: bool, delta: i32) {
+            let mut r = self.recorded.lock().unwrap();
+            r.wheels.push((horizontal, delta));
         }
 
         fn flush(&self) {

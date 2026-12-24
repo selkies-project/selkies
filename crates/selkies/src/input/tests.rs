@@ -2130,6 +2130,33 @@ async fn finger_scroll() {
     );
 }
 
+/// A touchpad's scroll on a wheel that takes less than a notch: 100 pixels a notch on a desktop at
+/// 96 DPI and the less of it the denser the desktop, both axes, and nothing of it lost.
+#[tokio::test]
+async fn a_finger_turns_a_fine_wheel_by_fractions() {
+    let link = Arc::new(FakeLink {
+        fine_wheel: true,
+        ..FakeLink::new(HashMap::new(), Vec::new())
+    });
+    let (h, _) = x11(link.clone());
+    assert!(h.finger_scroll_available(), "the page is told to send it");
+    let wheels = async |messages: &[&str]| {
+        send(&h, messages, A).await;
+        h.x().unwrap().call(|_| ()).await;
+        std::mem::take(&mut link.recorded.lock().unwrap().wheels)
+    };
+    assert_eq!(
+        wheels(&["sf,50,100", "sfe"]).await,
+        [(true, 60), (false, -120)],
+        "right is right, and down is a wheel turned toward the user"
+    );
+    let small = wheels(&["sf,0,-0.625"; 80]).await;
+    assert!(small.iter().all(|(horizontal, _)| !horizontal));
+    assert_eq!(small.iter().map(|(_, delta)| delta).sum::<i32>(), 60);
+    h.set_system_dpi(192.0);
+    assert_eq!(wheels(&["sf,0,100"]).await, [(false, -60)]);
+}
+
 /// A click sent right behind a key waits for the keyboard worker, as a scroll does, so a
 /// Ctrl-click's press lands with its Control down and before Control's release.
 #[tokio::test]

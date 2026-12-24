@@ -109,6 +109,12 @@ impl<T: XLink + ?Sized> XLink for Arc<T> {
     fn fake_button(&self, button: u8, down: bool) {
         (**self).fake_button(button, down)
     }
+    fn turns_wheel_in_fractions(&self) -> bool {
+        (**self).turns_wheel_in_fractions()
+    }
+    fn turn_wheel(&self, horizontal: bool, delta: i32) {
+        (**self).turn_wheel(horizontal, delta)
+    }
     fn has_pen(&self) -> bool {
         (**self).has_pen()
     }
@@ -254,6 +260,11 @@ impl XWorker {
     /// Whether the connection has broken, read without a job, so a hung thread cannot hide it.
     pub fn broken(&self) -> bool {
         self.link.broken()
+    }
+
+    /// Whether the server's wheel turns by less than a notch.
+    pub fn turns_wheel_in_fractions(&self) -> bool {
+        self.link.turns_wheel_in_fractions()
     }
 
     /// Whether the server has a tablet to give a pen.

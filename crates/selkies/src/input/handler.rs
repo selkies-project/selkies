@@ -43,7 +43,7 @@ use super::keysyms::{
 };
 #[cfg(target_os = "linux")]
 use super::pointer::caret_message;
-use super::pointer::{PointerEcho, PointerTracker};
+use super::pointer::{PointerEcho, PointerTracker, WheelTravel};
 use super::seat::{CAPS_LOCKED, WaylandSeat};
 use super::wayland_keymap::WaylandKeymapOwner;
 use super::x11_link::{X11Link, XLink};
@@ -307,6 +307,8 @@ pub(crate) struct State {
     pub app_wl_negcache_ttl: Duration,
     pub app_wl_is_separate: bool,
     pub system_dpi: f64,
+    /// A touchpad's scroll short of a step of the wheel (`XLink::turns_wheel_in_fractions`).
+    pub wheel_travel: WheelTravel,
     pub cursor_size_cap: u32,
     pub cursor_encoder: CursorEncoder,
     pub ping_start: Option<Instant>,
@@ -367,6 +369,7 @@ impl State {
             app_wl_negcache_ttl: APP_WL_NEGCACHE_INITIAL,
             app_wl_is_separate: false,
             system_dpi: 96.0,
+            wheel_travel: WheelTravel::default(),
             cursor_size_cap: max_cursor,
             cursor_encoder: CursorEncoder::default(),
             ping_start: None,
@@ -1198,11 +1201,15 @@ impl Dispatcher {
         }
     }
 
-    /// Whether this session takes a touchpad's scroll as a finger's: Wayland, with its seat.
-    /// The display config tells the page (`finger_scroll`); X11 scrolls by the page's wheel
-    /// notches.
+    /// Whether this session takes a touchpad's scroll as it moves: Wayland with its seat, as a
+    /// finger's, and Windows, as fractions of a wheel's notch. The display config tells the page
+    /// (`finger_scroll`); X11 scrolls by the page's wheel notches.
     pub fn finger_scroll_available(&self) -> bool {
-        self.cfg.is_wayland && self.seat.is_some()
+        if self.cfg.is_wayland {
+            self.seat.is_some()
+        } else {
+            self.x().is_some_and(|x| x.turns_wheel_in_fractions())
+        }
     }
 
     /// Whether a gamepad slot takes a pad's motion (`js,m`), which none does while
@@ -1223,9 +1230,33 @@ impl Dispatcher {
         }
     }
 
+    /// A touchpad's scroll, or its end with None, where [`Self::finger_scroll_available`].
+    pub(crate) fn finger_scroll(&self, delta: Option<(f64, f64)>) {
+        if self.cfg.is_wayland {
+            return self.wl_finger_scroll(delta);
+        }
+        let Some((dx, dy)) = delta else { return };
+        let (right, down) = {
+            let mut st = self.state.lock();
+            let scale = st.system_dpi / 96.0;
+            st.wheel_travel.add(dx, dy, scale)
+        };
+        if let Some(x) = self.x().filter(|_| (right, down) != (0, 0)) {
+            x.send(move |s| {
+                let link = s.link();
+                for (horizontal, delta) in [(true, right), (false, -down)] {
+                    if delta != 0 {
+                        link.turn_wheel(horizontal, delta);
+                    }
+                }
+                link.flush();
+            });
+        }
+    }
+
     /// A touchpad's scroll on the Wayland seat, or its end with None, behind any key still
     /// waiting in the keyboard worker (`behind_keys`).
-    pub(crate) fn wl_finger_scroll(&self, delta: Option<(f64, f64)>) {
+    fn wl_finger_scroll(&self, delta: Option<(f64, f64)>) {
         if self.behind_keys() {
             self.enqueue(KeyItem::FingerScroll(delta));
         } else {

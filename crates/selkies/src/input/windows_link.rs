@@ -39,9 +39,10 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
+use super::pointer::WHEEL_NOTCH;
 use super::windows_keys::{self, Physical};
 use super::windows_queue::{Desktop, Event, Follow, Lost, Queue};
 
@@ -93,6 +94,12 @@ pub trait XLink: Send + Sync {
     fn fake_key(&self, keycode: u8, down: bool);
     fn fake_motion(&self, x: i16, y: i16, relative: bool);
     fn fake_button(&self, button: u8, down: bool);
+    /// Whether [`Self::turn_wheel`] turns it: a wheel that takes less than a notch.
+    fn turns_wheel_in_fractions(&self) -> bool {
+        false
+    }
+    /// Turn a wheel by `delta` 120ths of a notch, positive up or to the right.
+    fn turn_wheel(&self, _horizontal: bool, _delta: i32) {}
     fn has_pen(&self) -> bool {
         false
     }
@@ -754,7 +761,7 @@ impl XLink for X11Link {
 
     /// Press or release an X button; the wheel's are 4 to 7, one notch at each press.
     fn fake_button(&self, button: u8, down: bool) {
-        let notch = WHEEL_DELTA as i32;
+        let notch = WHEEL_NOTCH;
         let (horizontal, delta) = match button {
             1..=3 | 8 | 9 => return self.enqueue(Event::Button { button, down }),
             4 => (false, notch),
@@ -766,6 +773,14 @@ impl XLink for X11Link {
         if down {
             self.enqueue(Event::Wheel { horizontal, delta });
         }
+    }
+
+    fn turns_wheel_in_fractions(&self) -> bool {
+        true
+    }
+
+    fn turn_wheel(&self, horizontal: bool, delta: i32) {
+        self.enqueue(Event::Wheel { horizontal, delta });
     }
 
     fn flush(&self) {
@@ -1132,6 +1147,29 @@ mod tests {
             let mouse = unsafe { native(queued[0]).Anonymous.mi };
             assert_eq!(mouse.mouseData as i32, expected);
         }
+    }
+
+    #[test]
+    fn a_wheel_turns_by_less_than_a_notch() {
+        let link = X11Link::connect(None).expect("Windows input connection");
+        assert!(link.turns_wheel_in_fractions());
+        link.turn_wheel(false, -7);
+        link.turn_wheel(true, 30);
+        let turned: Vec<(u32, u32)> = queued(&link)
+            .into_iter()
+            .map(|event| {
+                // SAFETY: a wheel event is of the mouse.
+                let mouse = unsafe { native(event).Anonymous.mi };
+                (mouse.dwFlags.0, mouse.mouseData)
+            })
+            .collect();
+        assert_eq!(
+            turned,
+            [
+                (MOUSEEVENTF_WHEEL.0, (-7i32) as u32),
+                (MOUSEEVENTF_HWHEEL.0, 30)
+            ]
+        );
     }
 
     #[test]

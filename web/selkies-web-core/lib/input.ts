@@ -6521,11 +6521,12 @@ export class Input {
     }
 
     /**
-     * Sets whether the session takes a touchpad's scroll as a finger's: the
-     * display config's `finger_scroll`, a Wayland session's. There a wheel
-     * classified as a touchpad sends its travel instead of notches
-     * (`_isFingerScroll`); a wheel's notches, line and page deltas, and X11
-     * stay as they are.
+     * Sets whether the session takes a touchpad's scroll as it moves: the
+     * display config's `finger_scroll`, a Wayland session's, which scrolls as
+     * a finger does, and a Windows one's, whose wheel turns by fractions of a
+     * notch. There a wheel classified as a touchpad sends its travel instead
+     * of notches (`_isFingerScroll`); a wheel's notches, line and page deltas,
+     * and X11 stay as they are.
      * @param enabled
      */
     setFingerScroll(enabled: boolean): void {

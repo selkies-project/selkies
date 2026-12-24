@@ -420,7 +420,7 @@ impl Dispatcher {
                     return Ok(());
                 }
                 if toks[0] == "sfe" {
-                    self.wl_finger_scroll(None);
+                    self.finger_scroll(None);
                     return Ok(());
                 }
                 let (Some(dx), Some(dy)) = (
@@ -432,7 +432,7 @@ impl Dispatcher {
                 if !(dx.is_finite() && dy.is_finite()) {
                     return Ok(());
                 }
-                self.wl_finger_scroll(Some((
+                self.finger_scroll(Some((
                     dx.clamp(-FINGER_SCROLL_MAX_PX, FINGER_SCROLL_MAX_PX),
                     dy.clamp(-FINGER_SCROLL_MAX_PX, FINGER_SCROLL_MAX_PX),
                 )));
