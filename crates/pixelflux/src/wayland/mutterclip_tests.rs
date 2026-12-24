@@ -45,6 +45,8 @@ struct DeskState {
     copied_on_read: Option<Vec<Entry>>,
     /// Mutter refuses `SetSelection` and leaves the selection as it was.
     refuses_select: bool,
+    /// A change of this side's lands on the hub right after the worker found nothing more to do.
+    clear_lands_when_quiet: bool,
 }
 
 /// Mutter's selection, its clipboard manager, and one session on them.
@@ -69,6 +71,7 @@ impl Desk {
             gone: false,
             copied_on_read: None,
             refuses_select: false,
+            clear_lands_when_quiet: false,
         })))
     }
 
@@ -299,6 +302,11 @@ impl Bus for Desk {
                     return Some(Event::Work);
                 }
                 if !wait {
+                    if std::mem::take(&mut self.lock().clear_lands_when_quiet) {
+                        let mut s = hub.lock();
+                        s.no += 1;
+                        s.todo = Some((s.no, Todo::Clear));
+                    }
                     return None;
                 }
                 self.lock().idle = true;
@@ -624,6 +632,29 @@ fn a_secret_that_went_as_the_session_closed_stays_gone_in_the_next() {
     next.own(Owned::Program(owned(&[(UTF8, b"hunter2")])));
     let _second = rig.session(&next);
     rig.told();
+    let types = rig.hub.types().unwrap();
+    let read = rig.hub.read(UTF8).unwrap();
+    assert!(
+        types.is_empty() && read.is_none(),
+        "Mutter's copy of the password is shown: {types:?}, {read:?}"
+    );
+}
+
+/// A change of owner the worker took up while a change of this side's waited is reported once
+/// that change is made, rather than dropped: the types the watch last heard of would stand over
+/// what may be Mutter's copy of a password.
+#[test]
+fn a_change_of_owner_beside_a_clear_is_still_reported() {
+    let (rig, desk) = (Rig::new(), Desk::new());
+    let _session = rig.session(&desk);
+    desk.copy(&[(UTF8, b"plain")]);
+    rig.told();
+    desk.lock().stalled = true;
+    desk.copy(SECRET);
+    desk.own(Owned::Nobody);
+    desk.lock().clear_lands_when_quiet = true;
+    desk.lock().stalled = false;
+    rig.settle();
     let types = rig.hub.types().unwrap();
     let read = rig.hub.read(UTF8).unwrap();
     assert!(
