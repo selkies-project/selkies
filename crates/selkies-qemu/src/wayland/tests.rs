@@ -58,6 +58,8 @@ struct Stand {
     outputs: Vec<wl_output::WlOutput>,
     /// The last viewport source: `(x, y, width, height)`.
     source: Option<(f64, f64, f64, f64)>,
+    /// The last damage of a surface, in its buffer's pixels.
+    damage: Option<(i32, i32, i32, i32)>,
     buffer_width: i32,
     buffer_scale: i32,
     /// Buffers of `create` requests not answered yet, with the time each arrived.
@@ -267,6 +269,51 @@ async fn the_right_half_of_a_shared_framebuffer_is_shown_from_whole_rows() {
         s.frames > 0 && s.source == Some((64.0, 0.0, 64.0, 64.0))
     })
     .await;
+}
+
+/// `page`, of which the console shows the right half.
+fn right_half() -> DisplayEvent {
+    let mut half = page(0);
+    if let DisplayEvent::ScanoutDmabuf {
+        x, backing_width, ..
+    } = &mut half
+    {
+        (*x, *backing_width) = (64, 128);
+    }
+    half
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flush_of_a_shared_buffer_redraws_the_screen_on_its_right() {
+    let rig = Rig::start(1);
+    rig.display.push(right_half());
+    rig.until("the first picture", |s| s.frames == 1).await;
+    // The guest drew on this screen alone, and names the place in the buffer.
+    rig.display.push(DisplayEvent::UpdateDmabuf {
+        console: 0,
+        damage: (96, 8, 16, 16),
+    });
+    rig.until("the change", |s| s.frames == 2).await;
+    let damage = rig.on_host(|s, _| s.damage).await;
+    assert_eq!(damage, Some((64, 0, 64, 64)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_buffer_stored_bottom_up_is_redrawn_whole() {
+    let rig = Rig::start(1);
+    let mut inverted = page(0);
+    if let DisplayEvent::ScanoutDmabuf { y0_top, .. } = &mut inverted {
+        *y0_top = true;
+    }
+    rig.display.push(inverted);
+    rig.until("the first picture", |s| s.frames == 1).await;
+    rig.display.push(DisplayEvent::UpdateDmabuf {
+        console: 0,
+        damage: (0, 0, 64, 8),
+    });
+    rig.until("the change", |s| s.frames == 2).await;
+    let damage = rig.on_host(|s, _| s.damage).await;
+    assert_eq!(damage, Some((0, 0, 64, 64)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -524,6 +571,12 @@ impl Dispatch<wl_surface::WlSurface, std::sync::atomic::AtomicBool> for Stand {
             wl_surface::Request::Attach { buffer, .. } => {
                 attached.store(buffer.is_some(), Relaxed);
             }
+            wl_surface::Request::DamageBuffer {
+                x,
+                y,
+                width,
+                height,
+            } => state.damage = Some((x, y, width, height)),
             wl_surface::Request::SetBufferScale { scale } => state.buffer_scale = scale,
             wl_surface::Request::Commit if attached.swap(false, Relaxed) => state.frames += 1,
             _ => {}

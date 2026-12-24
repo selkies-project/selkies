@@ -411,6 +411,24 @@ impl WaylandState {
         })
     }
 
+    /// The damage of an `UpdateDMABUF`. QEMU passes on the rectangle the guest flushed, for a
+    /// virgl resource in the whole buffer's coordinates, to every console that shows a part of
+    /// it, and for a blob in the console's own; a buffer stored bottom up counts its rows from
+    /// the other end. Only where the console shows all of a buffer stored top down do they
+    /// agree: any other is damaged whole.
+    fn dmabuf_damage(&self, console: u32, damage: Damage) -> Damage {
+        match self
+            .surface(console)
+            .and_then(|display| display.active.as_ref())
+        {
+            Some(active) if active.crop().is_some() || active.is_y_inverted() => {
+                let (width, height) = active.dimensions();
+                (0, 0, width as i32, height as i32)
+            }
+            _ => damage,
+        }
+    }
+
     fn dmabuf_format_supported(&self, fourcc: u32, modifier: u64) -> bool {
         if !self.dmabuf_modifiers.is_empty() {
             return self.dmabuf_modifiers.contains(&(fourcc, modifier));
@@ -519,6 +537,7 @@ impl WaylandState {
             }
             DisplayEvent::UpdateDmabuf { console, damage } => {
                 if !self.dmabuf_update_blocked(console) {
+                    let damage = self.dmabuf_damage(console, damage);
                     self.damage_active(console, damage, true, queue);
                 }
             }
