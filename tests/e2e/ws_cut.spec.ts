@@ -27,7 +27,7 @@
 // did not start: that attempt ends in time and the next one lands. A tab shown
 // while no socket is open gets its picture on the next one, a viewer's as a
 // session owner's. A reconnect that takes long gives the screen's wake lock back
-// and takes it again.
+// and takes it again, and sound an embedder muted stays muted through it.
 //
 // firefox runs the typing cut and the paused, hidden and late ones alone:
 // Gecko routes the worker socket through the page's thread.
@@ -458,6 +458,28 @@ test('wake lock', () => relayed('wake-lock', '', AWAKE_JS, async (res, page, rel
     const from = await chunks(page);
     res.check('the picture comes back', await until(async () => (await chunks(page)) > from + 20, 20), await chunks(page));
     res.check('and the screen is kept awake again', await until(async () => (await awake()) === 1, 3), await awake());
+}));
+
+/** Keeps the last gain node a page makes: the playback's volume. */
+const GAIN_JS = `(() => {
+  const make = BaseAudioContext.prototype.createGain;
+  BaseAudioContext.prototype.createGain = function () { window.__gains = (window.__gains || 0) + 1; return window.__gain = make.call(this); };
+})();`;
+
+test('muted', () => relayed('muted', '', GAIN_JS, async (res, page, relay) => {
+    const gain = (): Promise<{ made: number; value: number | null }> => within(page.evaluate<{ made: number; value: number | null }>(
+        '({ made: window.__gains || 0, value: window.__gain ? window.__gain.gain.value : null })'));
+    await page.mouse.click(WIDTH / 2, HEIGHT / 2);
+    res.check('playback runs at full volume', await until(async () => (await gain()).value === 1, 10), await gain());
+    await post(page, "{type: 'setMute', value: true}");
+    res.check('muted, it is silent', await until(async () => (await gain()).value === 0, 3), await gain());
+    const { made } = await gain();
+    relay.cut({ refuseS: 4 });
+    res.check('the reconnect builds playback anew', await until(async () => (await gain()).made > made, 20), await gain());
+    await sleep(500);
+    res.check('muted still', (await gain()).value === 0, await gain());
+    await post(page, "{type: 'setMute', value: false}");
+    res.check('until it is unmuted', await until(async () => (await gain()).value === 1, 3), await gain());
 }));
 
 for (const engine of ['chromium', 'firefox'] as const) {

@@ -430,6 +430,7 @@ pub static SUITES: &[Suite] = &[
             "viewer shown in the gap",
             "owner shown in the gap",
             "wake lock",
+            "muted",
         ],
         name: None,
     },

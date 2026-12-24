@@ -558,6 +558,8 @@ let currentVolume = 1.0;
 /** The highest sample played, after the volume, since `onPageLeave` last took it, and what waits for the worklet's next report of it. */
 let peakPlayed = 0;
 let peakReported: (() => void) | null = null;
+/** Whether an embedder muted playback (`setMute`); a volume it sets ends that. */
+let playbackMuted = false;
 let audioWorkletProcessorPort: MessagePort | null;
 window.currentAudioBufferSize = 0;
 /**
@@ -6204,16 +6206,14 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
     case 'setVolume':
       if (typeof message.value === 'number' && audioGainNode) {
         currentVolume = Math.max(0, Math.min(1, message.value));
+        playbackMuted = false;
         audioGainNode.gain.setValueAtTime(currentVolume, audioContext!.currentTime);
       }
       break;
     case 'setMute':
       if (typeof message.value === 'boolean' && audioGainNode) {
-        if (message.value === true) {
-          audioGainNode.gain.setValueAtTime(0, audioContext!.currentTime);
-        } else {
-          audioGainNode.gain.setValueAtTime(currentVolume, audioContext!.currentTime);
-        }
+        playbackMuted = message.value;
+        audioGainNode.gain.setValueAtTime(playbackMuted ? 0 : currentVolume, audioContext!.currentTime);
       }
       break;
     case 'sidebarVisibilityChanged':
@@ -8727,7 +8727,7 @@ class WorkerWebSocket {
         }
       };
       audioGainNode = audioContext.createGain();
-      audioGainNode.gain.value = currentVolume;
+      audioGainNode.gain.value = playbackMuted ? 0 : currentVolume;
       audioWorkletNode.connect(audioGainNode);
       audioGainNode.connect(audioContext.destination);
       console.log('Playback AudioWorkletProcessor initialized and connected through a GainNode for volume control.');
