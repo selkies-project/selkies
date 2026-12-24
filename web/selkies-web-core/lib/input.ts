@@ -2569,6 +2569,19 @@ export class Input {
     }
 
     /**
+     * Decodes the cursor for the canvas, for the shape the server sent last:
+     * one that a later update replaced or hid while it decoded is dropped.
+     * @param b64 The cursor's PNG, as `_cursorBase64Data` holds it.
+     * @returns Whether the canvas has that shape to draw.
+     */
+    async _loadCursorBitmap(b64: string): Promise<boolean> {
+        const bitmap = await this._cursorBitmapFromBase64(b64);
+        if (this._cursorBase64Data !== b64) return false;
+        this._cursorImageBitmap = bitmap;
+        return true;
+    }
+
+    /**
      * Applies a cursor update from the server; an empty or null-handle update
      * hides the cursor. A new PNG invalidates the cached canvas bitmap even
      * while CSS renders it, so changing modes retains the current shape and
@@ -2599,13 +2612,11 @@ export class Input {
             return;
         }
         if (this._trackpadMode) {
-            this._cursorImageBitmap = await this._cursorBitmapFromBase64(this._cursorBase64Data);
-            this._drawAndScaleCursor();
+            if (await this._loadCursorBitmap(cursorData.curdata)) this._drawAndScaleCursor();
         } else if (this.use_browser_cursors) {
             this.cursorDiv.style.display = 'none';
             this._updateBrowserCursor();
-        } else {
-            this._cursorImageBitmap = await this._cursorBitmapFromBase64(this._cursorBase64Data);
+        } else if (await this._loadCursorBitmap(cursorData.curdata)) {
             this.element.style.setProperty('cursor', 'none', 'important');
             this.cursorDiv.style.display = 'block';
             this._drawAndScaleCursor();
@@ -5381,11 +5392,8 @@ export class Input {
                 if (this._trackpadMode && !this._echo) this._compositeCursor();
             }, POINTER_ECHO_WAIT_MS);
             if (!this._cursorImageBitmap && this._cursorBase64Data) {
-                this._cursorBitmapFromBase64(this._cursorBase64Data).then((bitmap: ImageBitmap): void => {
-                    if (!this._cursorImageBitmap && this._trackpadMode) {
-                        this._cursorImageBitmap = bitmap;
-                        this._drawAndScaleCursor();
-                    }
+                this._loadCursorBitmap(this._cursorBase64Data).then((loaded: boolean): void => {
+                    if (loaded && this._trackpadMode) this._drawAndScaleCursor();
                 }, (): void => {});
             }
         });
@@ -5627,9 +5635,8 @@ export class Input {
             this._updateBrowserCursor();
         } else {
             this.element.style.setProperty('cursor', 'none', 'important');
-            if (this._cursorBase64Data && !this._cursorImageBitmap) {
-                this._cursorImageBitmap = await this._cursorBitmapFromBase64(this._cursorBase64Data);
-            }
+            if (this._cursorBase64Data && !this._cursorImageBitmap &&
+                !await this._loadCursorBitmap(this._cursorBase64Data)) return;
             if (this._cursorImageBitmap) {
                 this.cursorDiv.style.display = 'block';
                 this._drawAndScaleCursor();
