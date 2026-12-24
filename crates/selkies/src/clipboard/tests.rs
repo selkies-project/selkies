@@ -64,7 +64,7 @@ impl Log for Recorder {
 static RECORDER: Recorder = Recorder {
     lines: Mutex::new(Vec::new()),
 };
-/// Tests that read the log, or run a monitor loop, take turns.
+/// Tests that read the log, write a line one of them counts, or run a monitor loop, take turns.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn record_logs() {
@@ -831,6 +831,7 @@ async fn dispatch_writes_a_flavor_set_as_the_markup_with_every_flavor_offered() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn multipart_transfers_are_bounded_and_one_at_a_time() {
+    let _serial = SERIAL.lock().await;
     let comp = FakeCompositor::new();
     let h = wayland_handler(controller(), comp.clone(), true);
     h.on_message(
@@ -2506,6 +2507,7 @@ async fn a_watch_is_armed_again_when_its_compositor_returns_on_the_same_socket()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reset_abandons_the_transfer_in_progress() {
+    let _serial = SERIAL.lock().await;
     let comp = FakeCompositor::new();
     let h = wayland_handler(controller(), comp.clone(), true);
     h.on_message(1, "cws,t1,2").await;
@@ -2518,6 +2520,7 @@ async fn a_reset_abandons_the_transfer_in_progress() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_in_one_message_ends_the_transfer_in_progress() {
+    let _serial = SERIAL.lock().await;
     let comp = FakeCompositor::new();
     let h = wayland_handler(controller(), comp.clone(), true);
     h.on_message(1, "cws,t1,5").await;
