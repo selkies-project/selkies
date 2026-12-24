@@ -56,8 +56,8 @@ Before anyone has signed in there is no server to connect to, and the lock scree
 | --- | --- |
 | Screen | Any monitor of the host, one stream each |
 | Encoders | NVENC where the graphics driver has it, the software encoders of the build elsewhere |
-| Desktop audio | What the default playback device, or the one `--audio-device-name` names by its endpoint ID, plays |
-| Microphone | Played into that playback device |
+| Desktop audio | What every playback device plays, or the one alone that `--audio-device-name` names by its endpoint ID |
+| Microphone | Played into a virtual cable, which applications record |
 | Keyboard and pointer | `SendInput`, with Unicode input for characters the layout lacks |
 | Clipboard | Text and images both ways |
 | Gamepads | One Xbox 360 controller per slot through ViGEmBus, with rumble |

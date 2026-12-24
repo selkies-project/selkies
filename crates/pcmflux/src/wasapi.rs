@@ -13,8 +13,13 @@
 //! pause as silence, so timestamps go on and a recording spans it.
 //!
 //! An endpoint is named by its endpoint ID. Without a name the default one is taken, and the
-//! session moves when Windows makes another the default.
+//! session moves when Windows makes another the default. A capture without a name records whatever
+//! the system plays except this process instead, where Windows offers that ([`own_sound_left_out`]):
+//! a microphone played here is then in no recording, whichever endpoint it goes to.
 
+mod echo;
+
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -213,6 +218,72 @@ fn endpoint_id(device: &IMMDevice) -> String {
     }
 }
 
+/// The device enumerator.
+fn enumerator() -> Result<IMMDeviceEnumerator, String> {
+    // SAFETY: COM is initialized on the threads that call this.
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+        .map_err(|e| format!("no audio device enumerator: {e}"))
+}
+
+/// Whether a capture of `channels` without a `device` leaves out what this process plays. The answer
+/// is one opened stream, asked for once: Windows before build 20348 opens none, and then the default
+/// endpoint is recorded. Surround is always the endpoint's own, whose speakers it has.
+fn own_sound_left_out(device: Option<&str>, channels: i32) -> bool {
+    static OFFERED: OnceLock<bool> = OnceLock::new();
+    device.is_none()
+        && channels <= 2
+        && *OFFERED.get_or_init(|| {
+            let format = wave_format(Sample::F32, 48_000, 2);
+            let opened = echo::client()
+                .map_err(|e| e.to_string())
+                .and_then(|client| {
+                    let enumerator = enumerator()?;
+                    Stream::on(
+                        client,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                        &format,
+                        CAPTURE_BUFFER_MS,
+                        enumerator,
+                        None,
+                    )
+                    .map_err(|e| e.reason)
+                });
+            if let Err(reason) = &opened {
+                elog!(
+                    "[pcmflux] The default endpoint is recorded, this process included: {reason}"
+                );
+            }
+            opened.is_ok()
+        })
+}
+
+/// The render endpoint a client's microphone is to be played into, for
+/// [`AudioPlaybackSettings::device_name`], while a capture of `channels` records `captured`, the
+/// default endpoint without a name: `None` where the only one left is the one that is recorded,
+/// which would send every client its own voice back. A virtual cable is found by itself; it is
+/// looked for when this is called, so a playback already open stays where it is.
+///
+/// # Errors
+/// [`Error::Start`](crate::Error::Start) where the system has no endpoint.
+pub fn microphone_endpoint(
+    captured: Option<&str>,
+    channels: i32,
+) -> Result<Option<String>, crate::Error> {
+    let none = |reason: String| crate::Error::Start(reason);
+    let _com = Com::new().map_err(none)?;
+    let enumerator = enumerator().map_err(none)?;
+    let default = endpoint(&enumerator, None)
+        .map(|device| endpoint_id(&device))
+        .map_err(|e| none(e.reason))?;
+    let recorded = match captured {
+        Some(name) => name,
+        None if own_sound_left_out(None, channels) => "",
+        None => &default,
+    };
+    let cables = echo::cables(&enumerator);
+    Ok(echo::choose(&cables, recorded, &default).map(str::to_string))
+}
+
 /// A stream on a render endpoint, stopped when dropped.
 struct Stream {
     /// Before the event it signals, so that it is gone when that closes.
@@ -225,25 +296,34 @@ struct Stream {
 }
 
 impl Stream {
-    /// A shared-mode stream in `format`, which the engine converts to its own mix format, opened
-    /// and not yet started.
+    /// A shared-mode stream of the endpoint `name` names, or the default one.
     fn open(
         name: Option<&str>,
         flags: u32,
         format: &WAVEFORMATEXTENSIBLE,
         latency_ms: i32,
     ) -> Result<Self, OpenError> {
-        // SAFETY: calls on interfaces this function has just obtained, with arguments that
-        // outlive them.
+        let enumerator = enumerator()?;
+        let device = endpoint(&enumerator, name)?;
+        let follows = name.is_none().then(|| endpoint_id(&device));
+        // SAFETY: a call on a live interface.
+        let client = unsafe { device.Activate(CLSCTX_ALL, None) }
+            .map_err(|e| format!("audio client unavailable: {e}"))?;
+        Self::on(client, flags, format, latency_ms, enumerator, follows)
+    }
+
+    /// A stream of `client` in `format`, which the engine converts to its own mix format, opened
+    /// and not yet started.
+    fn on(
+        client: IAudioClient,
+        flags: u32,
+        format: &WAVEFORMATEXTENSIBLE,
+        latency_ms: i32,
+        enumerator: IMMDeviceEnumerator,
+        follows: Option<String>,
+    ) -> Result<Self, OpenError> {
+        // SAFETY: calls on a live interface, with arguments that outlive them.
         unsafe {
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                    .map_err(|e| format!("no audio device enumerator: {e}"))?;
-            let device = endpoint(&enumerator, name)?;
-            let follows = name.is_none().then(|| endpoint_id(&device));
-            let client: IAudioClient = device
-                .Activate(CLSCTX_ALL, None)
-                .map_err(|e| format!("audio client unavailable: {e}"))?;
             client
                 .Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
@@ -371,16 +451,21 @@ struct CaptureSession {
 }
 
 impl CaptureSession {
-    /// A started recording of the endpoint the settings name.
+    /// A started recording of the endpoint the settings name, or of all that others play.
     fn open(settings: &AudioCaptureSettings) -> Result<Self, OpenError> {
         let com = Com::new()?;
         let format = wave_format(Sample::F32, settings.sample_rate, settings.channels);
-        let stream = Stream::open(
-            settings.device_name.as_deref(),
+        let name = settings.device_name.as_deref();
+        let (flags, latency) = (
             AUDCLNT_STREAMFLAGS_LOOPBACK,
-            &format,
             settings.latency_ms.max(CAPTURE_BUFFER_MS),
-        )?;
+        );
+        let stream = if own_sound_left_out(name, settings.channels) {
+            let client = echo::client().map_err(|e| format!("audio client unavailable: {e}"))?;
+            Stream::on(client, flags, &format, latency, enumerator()?, None)
+        } else {
+            Stream::open(name, flags, &format, latency)
+        }?;
         // SAFETY: a call on a live interface.
         let capture = unsafe { stream.client.GetService() }
             .map_err(|e| format!("audio capture unavailable: {e}"))?;
@@ -507,10 +592,13 @@ pub(crate) fn capture_sessions(
                     attempts.opened(inner);
                     elog!(
                         "[pcmflux] Recording what plays: {}, {} Hz, {} channels, {} kbps",
-                        settings
-                            .device_name
-                            .as_deref()
-                            .unwrap_or("the default endpoint"),
+                        settings.device_name.as_deref().unwrap_or(
+                            if own_sound_left_out(None, settings.channels) {
+                                "all but this process"
+                            } else {
+                                "the default endpoint"
+                            }
+                        ),
                         settings.sample_rate,
                         settings.channels,
                         settings.opus_bitrate / 1000

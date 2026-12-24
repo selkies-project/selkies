@@ -9,36 +9,31 @@
 //!
 //! There is no sound-server control plane to provision a virtual microphone with, and WASAPI
 //! owns its devices directly: the uplink opens a `pcmflux::AudioPlayback` on the first packet
-//! into the render endpoint the settings name (`audio_device_name`), or the system default
-//! where they name none, and hands every packet to it — `write` for the WebSockets uplink's
-//! bare Opus, `write_red` for the RED framing of the WebRTC uplink. A deployment that wants
-//! host applications to record the forwarded voice points the setting at a virtual cable
-//! endpoint; against the default endpoint the voice is simply heard on the host. The playback
+//! and hands every packet to it, `write` for the WebSockets uplink's bare Opus, `write_red` for
+//! the RED framing of the WebRTC uplink. Where it plays is `pcmflux::microphone_endpoint`'s to
+//! say: a virtual cable, whose other end host applications record, else the default endpoint,
+//! where the voice is simply heard on the host, and never the endpoint that is recorded for the
+//! clients, which would send everyone the voice back. Without another one the uplink refuses the
+//! microphone and says so once. The playback
 //! decodes on the caller's thread and queues PCM for its own thread, never blocking the
 //! transport; a write that fails tears the playback down so the next packet reopens a fresh
 //! one. What the uplink does not decide is who may speak: the transport gates a viewer's
 //! packets and tells the page `MICROPHONE_DISABLED`; the uplink only says, through
-//! [`MicWrite::Refused`], when the settings lock the microphone off.
+//! [`MicWrite::Refused`], when the settings lock the microphone off or it has nowhere to go.
 
 use std::sync::Arc;
 
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use pcmflux::{AudioPlayback, AudioPlaybackSettings};
 
 use super::AudioEngine;
 use crate::settings::settings;
 
-/// The playback the microphone packets go into: the render endpoint the settings name (the
-/// system default where they name none) at the 24 kHz mono the client's encoder produces,
-/// buffered 40 ms.
+/// The playback the microphone packets go into: the default render endpoint, for an uplink to name
+/// another, at the 24 kHz mono the client's encoder produces, buffered 40 ms.
 pub fn microphone_playback_settings() -> AudioPlaybackSettings {
-    playback_settings(settings().audio_device_name())
-}
-
-/// `microphone_playback_settings` for one engine's configured device.
-fn playback_settings(device_name: &str) -> AudioPlaybackSettings {
     AudioPlaybackSettings {
-        device_name: (!device_name.is_empty()).then(|| device_name.to_string()),
+        device_name: None,
         sample_rate: 24000,
         channels: 1,
         latency_ms: 40,
@@ -46,12 +41,34 @@ fn playback_settings(device_name: &str) -> AudioPlaybackSettings {
     }
 }
 
+/// Why a playback did not start.
+enum NoPlayback {
+    /// The only endpoint is the one that is recorded.
+    Echo,
+    /// It failed, and may not the next time.
+    Failed(String),
+}
+
+/// Start `playback` beside a capture of `channels` that records `captured`.
+fn start(playback: &AudioPlayback, captured: &str, channels: i32) -> Result<(), NoPlayback> {
+    let captured = (!captured.is_empty()).then_some(captured);
+    let endpoint = pcmflux::microphone_endpoint(captured, channels)
+        .map_err(|e| NoPlayback::Failed(e.to_string()))?
+        .ok_or(NoPlayback::Echo)?;
+    playback
+        .start(&AudioPlaybackSettings {
+            device_name: Some(endpoint),
+            ..microphone_playback_settings()
+        })
+        .map_err(|e| NoPlayback::Failed(e.to_string()))
+}
+
 /// What became of one microphone packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MicWrite {
     /// Queued for playback.
     Written,
-    /// The microphone is off for this session: the settings lock it off.
+    /// The microphone is off for this session: the settings lock it off, or it has nowhere to go.
     Refused,
     /// Dropped for now: an empty packet, a playback that failed to start (retried on the
     /// next packet), or one that failed mid-stream and reopens on the next packet.
@@ -63,6 +80,8 @@ pub struct MicrophoneUplink {
     engine: Arc<AudioEngine>,
     peer: String,
     playback: Option<Arc<AudioPlayback>>,
+    /// The only endpoint is the one that is recorded.
+    echoes: bool,
 }
 
 impl MicrophoneUplink {
@@ -73,6 +92,7 @@ impl MicrophoneUplink {
             engine,
             peer: peer.to_string(),
             playback: None,
+            echoes: false,
         }
     }
 
@@ -97,10 +117,11 @@ impl MicrophoneUplink {
         true
     }
 
-    /// Whether packets are refused: only a locked-off microphone refuses data, since an
-    /// unlocked default-off is the client toggle and data means it is on.
+    /// Whether packets are refused: a locked-off microphone refuses data, where an unlocked
+    /// default-off is the client toggle and data means it is on, and so does one that would only
+    /// come back to the clients.
     pub fn refused(&self) -> bool {
-        !Self::enabled_by_settings()
+        self.echoes || !Self::enabled_by_settings()
     }
 
     /// Play one bare Opus packet.
@@ -130,17 +151,25 @@ impl MicrophoneUplink {
             // Published only after a successful start, so a failed one is retried on the next
             // packet.
             let playback = Arc::new(AudioPlayback::new());
-            let (starting, settings) = (
+            let (starting, captured, channels) = (
                 playback.clone(),
-                playback_settings(self.engine.audio_device_name()),
+                self.engine.audio_device_name().to_string(),
+                super::capture_channels(),
             );
-            match tokio::task::spawn_blocking(move || starting.start(&settings)).await {
-                Ok(Ok(())) => self.playback = Some(playback),
-                Ok(Err(e)) => {
-                    error!(target: "audio", "Rust mic playback error: {e}");
-                    return MicWrite::Skipped;
+            let started =
+                tokio::task::spawn_blocking(move || start(&starting, &captured, channels)).await;
+            match started.unwrap_or_else(|e| Err(NoPlayback::Failed(e.to_string()))) {
+                Ok(()) => self.playback = Some(playback),
+                Err(NoPlayback::Echo) => {
+                    warn!(target: "audio",
+                        "The microphone of {} is off: this host has no playback device but the one that is recorded, \
+                         so everyone who listens would hear the voice come back. Install a virtual cable, such as \
+                         VB-CABLE, or make another device the default.",
+                        self.peer);
+                    self.echoes = true;
+                    return MicWrite::Refused;
                 }
-                Err(e) => {
+                Err(NoPlayback::Failed(e)) => {
                     error!(target: "audio", "Rust mic playback error: {e}");
                     return MicWrite::Skipped;
                 }

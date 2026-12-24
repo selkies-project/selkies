@@ -93,6 +93,8 @@ mod python;
 mod red;
 #[cfg(all(feature = "pulse", windows))]
 mod wasapi;
+#[cfg(all(feature = "pulse", windows))]
+pub use wasapi::microphone_endpoint;
 
 #[cfg(all(feature = "pulse", unix))]
 use pulse as sessions;

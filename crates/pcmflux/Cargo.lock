@@ -170,6 +170,7 @@ dependencies = [
  "pyo3",
  "tempfile",
  "windows",
+ "windows-core",
 ]
 
 [[package]]
