@@ -1,5 +1,5 @@
 diff --git a/src/association/association_test.rs b/src/association/association_test.rs
-index f25a0fa..5719d2a 100644
+index f25a0fa..0d8cabb 100644
 --- a/src/association/association_test.rs
 +++ b/src/association/association_test.rs
 @@ -18,6 +18,19 @@ fn create_association(config: TransportConfig) -> Association {
@@ -46,7 +46,17 @@ index f25a0fa..5719d2a 100644
              a.poll_timeout(),
              "duplicate SACK must not restart T3"
          );
-@@ -1926,7 +1941,7 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
+@@ -1818,6 +1833,9 @@ mod stream_scheduler_test;
+ #[path = "transmit_reset_test.rs"]
+ mod transmit_reset_test;
+ 
++#[path = "stopped_receive_test.rs"]
++mod stopped_receive_test;
++
+ /// DATA that is `ahead` of what was received in sequence.
+ fn data_ahead(a: &Association, ahead: u32, stream_identifier: StreamId) -> ChunkPayloadData {
+     ChunkPayloadData {
+@@ -1926,7 +1944,7 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
      for initial in [0, 1000, u32::MAX - 10, u32::MAX] {
          let mut a = create_association(TransportConfig::default());
          a.peer_last_tsn = initial;
@@ -55,7 +65,7 @@ index f25a0fa..5719d2a 100644
              let d = data_ahead(&a, ahead, 1);
              a.handle_data(&d)?;
              assert!(a.payload_queue.is_empty(), "{initial} + {ahead}");
-@@ -1936,6 +1951,17 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
+@@ -1936,6 +1954,17 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
          assert!(a.payload_queue.pop_duplicates().is_empty());
          assert!(a.immediate_ack_triggered);
  
@@ -96,7 +106,7 @@ index a585e30..7b1cf7a 100644
          assert_eq!(1, a.pending_queue.len());
          assert_eq!(queued.len(), a.pending_queue.get_num_bytes());
 diff --git a/src/association/mod.rs b/src/association/mod.rs
-index eec78c0..e10d542 100644
+index eec78c0..c499a1d 100644
 --- a/src/association/mod.rs
 +++ b/src/association/mod.rs
 @@ -24,7 +24,10 @@ use crate::chunk::{
@@ -238,6 +248,15 @@ index eec78c0..e10d542 100644
          }
  
          if let Some(my_cookie) = &self.my_cookie {
+@@ -1387,7 +1410,7 @@ impl Association {
+         let mut stream_handle_data = false;
+         if can_push && !self.is_acceptable_data(d) {
+             debug!(
+-                "[{}] discard invalid DATA: tsn={} si={} len={}",
++                "[{}] discard undeliverable DATA: tsn={} si={} len={}",
+                 self.side,
+                 d.tsn,
+                 d.stream_identifier,
 @@ -1484,6 +1507,19 @@ impl Association {
              }
          }
@@ -258,7 +277,19 @@ index eec78c0..e10d542 100644
          self.handle_peer_last_tsn_and_acknowledgement(immediate_sack)
      }
  
-@@ -1531,6 +1567,16 @@ impl Association {
+@@ -1494,6 +1530,11 @@ impl Association {
+             // There has to be some user data (RFC 9260 section 3.3.1). As the receiver window is
+             // counted in bytes of it, any amount of DATA without would fit.
+             && !d.user_data.is_empty()
++            // After stop() nothing reads the stream until the peer's reset retires it.
++            && self
++                .streams
++                .get(&d.stream_identifier)
++                .is_none_or(StreamState::is_read_open)
+     }
+ 
+     fn handle_sack(&mut self, d: &ChunkSelectiveAck, now: Instant) -> Result<Vec<Packet>> {
+@@ -1531,6 +1572,16 @@ impl Association {
              return Ok(vec![]);
          }
  
@@ -275,7 +306,7 @@ index eec78c0..e10d542 100644
          // Process selective ack
          let (bytes_acked_per_stream, total_bytes_acked, htna) =
              self.process_selective_ack(d, now)?;
-@@ -1930,10 +1976,46 @@ impl Association {
+@@ -1930,10 +1981,46 @@ impl Association {
  
          let mut htna = d.cumulative_tsn_ack;
  
@@ -325,7 +356,7 @@ index eec78c0..e10d542 100644
  
                  let newly_acknowledged = self.inflight_queue.acknowledge(tsn);
                  let n_bytes_acked = if newly_acknowledged {
-@@ -1975,8 +2057,6 @@ impl Association {
+@@ -1975,8 +2062,6 @@ impl Association {
                              htna = tsn;
                          }
                      }
@@ -334,6 +365,20 @@ index eec78c0..e10d542 100644
                  }
              }
          }
+@@ -2191,12 +2276,7 @@ impl Association {
+     /// outgoing one, unless `stop()` or an earlier boundary already did.
+     fn needs_reciprocal_reset(&self, id: StreamId) -> bool {
+         self.peer_supports_reconfig
+-            && self.streams.get(&id).is_some_and(|s| {
+-                matches!(
+-                    s.state,
+-                    RecvSendState::Readable | RecvSendState::ReadWritable
+-                )
+-            })
++            && self.streams.get(&id).is_some_and(StreamState::is_read_open)
+             && !self.pending_queue.is_resetting(id)
+     }
+ 
 @@ -2936,8 +3016,8 @@ impl Association {
                  .get(&c.stream_identifier)
                  .copied()
@@ -445,6 +490,355 @@ index df2b65a..c15b713 100644
      a.rto_mgr.set_new_rtt(160);
      assert_eq!(Duration::from_millis(90), a.rtt());
  }
+diff --git a/src/association/stopped_receive_test.rs b/src/association/stopped_receive_test.rs
+new file mode 100644
+index 0000000..40e76b4
+--- /dev/null
++++ b/src/association/stopped_receive_test.rs
+@@ -0,0 +1,285 @@
++use super::transmit_reset_test::{
++    receive_reset_response, reconfig_results, reset_config, reset_requests,
++};
++use super::*;
++
++fn data(
++    tsn: u32,
++    si: u16,
++    ssn: u16,
++    begin: bool,
++    end: bool,
++    payload: &'static [u8],
++) -> ChunkPayloadData {
++    ChunkPayloadData {
++        tsn,
++        stream_identifier: si,
++        stream_sequence_number: ssn,
++        beginning_fragment: begin,
++        ending_fragment: end,
++        payload_type: PayloadProtocolIdentifier::Binary,
++        user_data: Bytes::from_static(payload),
++        ..Default::default()
++    }
++}
++
++fn readable_ids(a: &mut Association) -> Vec<u16> {
++    let mut ids = vec![];
++    while let Some(event) = a.poll() {
++        if let Event::Stream(StreamEvent::Readable { id }) = event {
++            ids.push(id);
++        }
++    }
++    ids
++}
++
++#[test]
++fn test_stop_releases_unread_messages_and_their_window() -> Result<()> {
++    for close in [false, true] {
++        let mut a = timed_test_association();
++        let now = Instant::now();
++        a.open_stream(1, PayloadProtocolIdentifier::Binary)?;
++        let first = a.peer_last_tsn.wrapping_add(1);
++        let full = a.get_my_receiver_window_credit();
++        a.handle_data(&data(first, 1, 0, true, true, b"complete"))?;
++        a.handle_data(&data(
++            first.wrapping_add(1),
++            1,
++            1,
++            true,
++            false,
++            b"first fragment",
++        ))?;
++        assert!(a.get_my_receiver_window_credit() < full);
++        if close {
++            a.stream(1)?.close(now)?;
++        } else {
++            a.stream(1)?.stop(now)?;
++        }
++        assert_eq!(full, a.get_my_receiver_window_credit());
++        assert!(matches!(
++            a.stream(1)?.read_sctp(),
++            Err(Error::ErrStreamClosed)
++        ));
++        readable_ids(&mut a);
++        // The rest of the message is acknowledged but never delivered.
++        a.handle_data(&data(
++            first.wrapping_add(2),
++            1,
++            1,
++            false,
++            true,
++            b"last fragment",
++        ))?;
++        assert_eq!(first.wrapping_add(2), a.peer_last_tsn);
++        assert_eq!(full, a.get_my_receiver_window_credit());
++        assert!(readable_ids(&mut a).is_empty());
++    }
++    Ok(())
++}
++
++#[test]
++fn test_data_for_a_stopped_stream_is_acknowledged_without_readable_events() -> Result<()> {
++    let mut a = timed_test_association();
++    let now = Instant::now();
++    a.open_stream(1, PayloadProtocolIdentifier::Binary)?;
++    a.open_stream(2, PayloadProtocolIdentifier::Binary)?;
++    a.stream(1)?.close(now)?;
++    let first = a.peer_last_tsn.wrapping_add(1);
++    let full = a.get_my_receiver_window_credit();
++    a.handle_data(&data(first, 2, 0, true, true, b"open 0"))?;
++    a.handle_data(&data(first.wrapping_add(1), 1, 0, true, true, b"closed 0"))?;
++    // A gap: the closed stream's DATA is still tracked for the SACK.
++    a.handle_data(&data(first.wrapping_add(4), 1, 2, true, true, b"closed 2"))?;
++    assert_eq!(first.wrapping_add(1), a.peer_last_tsn);
++    assert!(
++        !a.payload_queue
++            .get_gap_ack_blocks(a.peer_last_tsn)
++            .is_empty()
++    );
++    a.handle_data(&data(first.wrapping_add(3), 1, 1, true, true, b"closed 1"))?;
++    a.handle_data(&data(first.wrapping_add(2), 2, 1, true, true, b"open 1"))?;
++    assert_eq!(first.wrapping_add(4), a.peer_last_tsn);
++    assert!(
++        a.payload_queue
++            .get_gap_ack_blocks(a.peer_last_tsn)
++            .is_empty()
++    );
++    assert_eq!(vec![2, 2], readable_ids(&mut a));
++    for expected in [&b"open 0"[..], b"open 1"] {
++        let message = a.stream(2)?.read_sctp()?.unwrap();
++        let mut buf = vec![0; 64];
++        let n = message.read(&mut buf)?;
++        assert_eq!(expected, &buf[..n]);
++    }
++    assert!(a.stream(2)?.read_sctp()?.is_none());
++    assert_eq!(full, a.get_my_receiver_window_credit());
++    Ok(())
++}
++
++#[test]
++fn test_peer_reset_completes_for_a_stopped_stream_with_unread_data() -> Result<()> {
++    for close in [false, true] {
++        let mut a = timed_test_association();
++        let now = Instant::now();
++        a.open_stream(1, PayloadProtocolIdentifier::Binary)?;
++        let first = a.peer_last_tsn.wrapping_add(1);
++        a.handle_data(&data(first, 1, 0, true, true, b"never read"))?;
++        if close {
++            a.stream(1)?.close(now)?;
++        } else {
++            a.stream(1)?.stop(now)?;
++        }
++        let ours = reset_requests(&a.gather_outbound(now).0).remove(0);
++        receive_reset_response(&mut a, now, &ours, ReconfigResult::SuccessPerformed)?;
++        while a.poll().is_some() {}
++        let reciprocal = ParamOutgoingResetRequest {
++            reconfig_request_sequence_number: a.expected_reset_sequence(),
++            reconfig_response_sequence_number: ours.reconfig_request_sequence_number,
++            sender_last_tsn: a.peer_last_tsn,
++            stream_identifiers: vec![1],
++        };
++        // Unread data of a stopped stream cannot keep the reset In progress.
++        let reply = a.handle_reconfig(now, &reset_config(&reciprocal))?;
++        assert_eq!(
++            vec![ReconfigResult::SuccessPerformed],
++            reconfig_results(&reply)
++        );
++        assert!(!a.streams.contains_key(&1));
++        assert!(matches!(
++            a.poll(),
++            Some(Event::AssociationLost {
++                id: 1,
++                reason: AssociationError::Reset
++            })
++        ));
++        assert!(a.poll().is_none(), "the stream is retired once");
++        // stop() already reset this direction.
++        assert!(reset_requests(&a.gather_outbound(now).0).is_empty());
++        // The peer may now use the SID again.
++        a.handle_data(&data(
++            first.wrapping_add(1),
++            1,
++            0,
++            true,
++            true,
++            b"next channel",
++        ))?;
++        assert!(a.stream(1)?.read_sctp()?.is_some());
++    }
++    Ok(())
++}
++
++#[test]
++fn test_a_stopped_stream_cannot_exhaust_the_receive_window() -> Result<()> {
++    for data_before_stop in [true, false] {
++        let mut a = timed_test_association();
++        let now = Instant::now();
++        a.max_receive_buffer_size = 10;
++        a.open_stream(1, PayloadProtocolIdentifier::Binary)?;
++        a.open_stream(2, PayloadProtocolIdentifier::Binary)?;
++        let first = a.peer_last_tsn.wrapping_add(1);
++        let fill = data(first, 1, 0, true, true, b"ten bytes!");
++        if data_before_stop {
++            a.handle_data(&fill)?;
++            a.stream(1)?.stop(now)?;
++        } else {
++            a.stream(1)?.stop(now)?;
++            a.handle_data(&fill)?;
++        }
++        // Another stream's fragmented message still fits once the stopped
++        // stream holds nothing.
++        a.handle_data(&data(first.wrapping_add(1), 2, 0, true, false, b"abcd"))?;
++        a.handle_data(&data(first.wrapping_add(2), 2, 0, false, false, b"efgh"))?;
++        a.handle_data(&data(first.wrapping_add(3), 2, 0, false, true, b"ijkl"))?;
++        assert_eq!(first.wrapping_add(3), a.peer_last_tsn);
++        let message = a.stream(2)?.read_sctp()?.unwrap();
++        let mut buf = vec![0; 16];
++        let n = message.read(&mut buf)?;
++        assert_eq!(b"abcdefghijkl", &buf[..n]);
++    }
++    Ok(())
++}
++
++#[test]
++fn test_deferred_reset_of_a_stopped_stream_completes_with_its_data() -> Result<()> {
++    let mut a = timed_test_association();
++    let now = Instant::now();
++    a.open_stream(1, PayloadProtocolIdentifier::Binary)?;
++    a.stream(1)?.stop(now)?;
++    let ours = reset_requests(&a.gather_outbound(now).0).remove(0);
++    receive_reset_response(&mut a, now, &ours, ReconfigResult::SuccessPerformed)?;
++    let first = a.peer_last_tsn.wrapping_add(1);
++    // E2: the peer's reset waits for two DATA, which arrive out of order.
++    let reset = ParamOutgoingResetRequest {
++        reconfig_request_sequence_number: a.expected_reset_sequence(),
++        reconfig_response_sequence_number: ours.reconfig_request_sequence_number,
++        sender_last_tsn: first.wrapping_add(1),
++        stream_identifiers: vec![1],
++    };
++    let reply = a.handle_reconfig(now, &reset_config(&reset))?;
++    assert_eq!(vec![ReconfigResult::InProgress], reconfig_results(&reply));
++    let reply = a.handle_data(&data(first.wrapping_add(1), 1, 1, true, true, b"old 1"))?;
++    assert!(reconfig_results(&reply).is_empty());
++    let reply = a.handle_data(&data(first, 1, 0, true, true, b"old 0"))?;
++    assert_eq!(
++        vec![ReconfigResult::SuccessPerformed],
++        reconfig_results(&reply)
++    );
++    assert!(!a.streams.contains_key(&1));
++    a.handle_data(&data(first.wrapping_add(2), 1, 0, true, true, b"new 0"))?;
++    let message = a.stream(1)?.read_sctp()?.unwrap();
++    let mut buf = vec![0; 16];
++    let n = message.read(&mut buf)?;
++    assert_eq!(b"new 0", &buf[..n]);
++    Ok(())
++}
++
++#[test]
++fn test_closing_completes_a_peer_reset_waiting_for_unread_data() -> Result<()> {
++    for close in [false, true] {
++        let mut a = timed_test_association();
++        let now = Instant::now();
++        a.open_stream(1, PayloadProtocolIdentifier::Binary)?;
++        let first = a.peer_last_tsn.wrapping_add(1);
++        a.handle_data(&data(first, 1, 0, true, true, b"unread"))?;
++        let reset = ParamOutgoingResetRequest {
++            reconfig_request_sequence_number: a.expected_reset_sequence(),
++            reconfig_response_sequence_number: a.my_next_rsn.wrapping_sub(1),
++            sender_last_tsn: first,
++            stream_identifiers: vec![1],
++        };
++        // The peer closes first: its reset waits for the unread message.
++        let reply = a.handle_reconfig(now, &reset_config(&reset))?;
++        assert_eq!(vec![ReconfigResult::InProgress], reconfig_results(&reply));
++        while a.poll().is_some() {}
++        if close {
++            a.stream(1)?.close(now)?;
++        } else {
++            a.stream(1)?.stop(now)?;
++        }
++        assert!(!a.streams.contains_key(&1));
++        assert!(matches!(
++            a.poll(),
++            Some(Event::AssociationLost {
++                id: 1,
++                reason: AssociationError::Reset
++            })
++        ));
++        assert!(a.poll().is_none());
++        let packets = a.gather_outbound(now).0;
++        let parsed: Vec<Packet> = packets
++            .iter()
++            .map(|raw| Packet::unmarshal(raw).unwrap())
++            .collect();
++        assert_eq!(
++            vec![ReconfigResult::SuccessPerformed],
++            reconfig_results(&parsed)
++        );
++        // The local close resets this direction once.
++        let requests = reset_requests(&packets);
++        assert_eq!(1, requests.len());
++        assert_eq!(vec![1], requests[0].stream_identifiers);
++    }
++    Ok(())
++}
+diff --git a/src/association/stream.rs b/src/association/stream.rs
+index 3b03adc..694446d 100644
+--- a/src/association/stream.rs
++++ b/src/association/stream.rs
+@@ -281,7 +281,9 @@ impl Stream<'_> {
+     }
+ 
+     /// stop closes the read-direction of the stream.
+-    /// Future calls to read are not permitted after calling stop.
++    /// Future calls to read are not permitted after calling stop. Messages not
++    /// read yet are dropped, and DATA that arrives later is acknowledged
++    /// without being delivered.
+     ///
+     /// `now` is the instant the caller is acting at: resetting the stream queues an outgoing
+     /// chunk, so it is on the same write path as [`write_sctp`](Self::write_sctp).
+@@ -290,12 +292,7 @@ impl Stream<'_> {
+             .association
+             .streams
+             .get(&self.stream_identifier)
+-            .is_some_and(|s| {
+-                matches!(
+-                    s.state,
+-                    RecvSendState::Readable | RecvSendState::ReadWritable
+-                )
+-            });
++            .is_some_and(StreamState::is_read_open);
+         if reset {
+             // Reset the outgoing stream
+             // https://tools.ietf.org/html/rfc6525
+@@ -304,7 +301,13 @@ impl Stream<'_> {
+         }
+         if let Some(s) = self.association.streams.get_mut(&self.stream_identifier) {
+             s.state = ((s.state as u8) & 0x2).into();
++            // Nothing can read these messages any more. Keeping them would
++            // hold receive window and an incoming reset waiting for a drain.
++            s.reassembly_queue = ReassemblyQueue::new(self.stream_identifier);
+         }
++        // A peer reset already deferred for those messages can complete now.
++        self.association
++            .retry_deferred_resets(self.stream_identifier);
+ 
+         Ok(())
+     }
+@@ -507,6 +510,14 @@ impl StreamState {
+         }
+     }
+ 
++    /// Whether the application may still read, i.e. `stop()` has not closed the read half.
++    pub(crate) fn is_read_open(&self) -> bool {
++        matches!(
++            self.state,
++            RecvSendState::Readable | RecvSendState::ReadWritable
++        )
++    }
++
+     pub(crate) fn handle_data(&mut self, pd: &ChunkPayloadData) -> bool {
+         self.reassembly_queue.push(pd.clone())
+     }
 diff --git a/src/association/timer.rs b/src/association/timer.rs
 index 1d36678..1f5fa8d 100644
 --- a/src/association/timer.rs
@@ -631,9 +1025,35 @@ index 5738dd3..022b19a 100644
      }
  }
 diff --git a/src/association/transmit_reset_test.rs b/src/association/transmit_reset_test.rs
-index 39efcc3..cb2c287 100644
+index 39efcc3..31cb599 100644
 --- a/src/association/transmit_reset_test.rs
 +++ b/src/association/transmit_reset_test.rs
+@@ -1,6 +1,6 @@
+ use super::*;
+ 
+-fn reset_requests(packets: &[Bytes]) -> Vec<ParamOutgoingResetRequest> {
++pub(super) fn reset_requests(packets: &[Bytes]) -> Vec<ParamOutgoingResetRequest> {
+     packets
+         .iter()
+         .flat_map(|raw| Packet::unmarshal(raw).unwrap().chunks)
+@@ -14,7 +14,7 @@ fn reset_requests(packets: &[Bytes]) -> Vec<ParamOutgoingResetRequest> {
+         .collect()
+ }
+ 
+-fn receive_reset_response(
++pub(super) fn receive_reset_response(
+     a: &mut Association,
+     now: Instant,
+     request: &ParamOutgoingResetRequest,
+@@ -33,7 +33,7 @@ fn receive_reset_response(
+     Ok(())
+ }
+ 
+-fn reset_config(request: &ParamOutgoingResetRequest) -> ChunkReconfig {
++pub(super) fn reset_config(request: &ParamOutgoingResetRequest) -> ChunkReconfig {
+     ChunkReconfig {
+         param_a: Some(Box::new(request.clone())),
+         ..Default::default()
 @@ -109,7 +109,7 @@ fn test_reset_result_renumbers_only_released_messages() -> Result<()> {
                      let now = Instant::now();
                      let ppi = PayloadProtocolIdentifier::Binary;
@@ -643,6 +1063,15 @@ index 39efcc3..cb2c287 100644
                      a.stream(1)?
                          .write_sctp(now, &Bytes::from_static(b"old"), ppi)?;
                      let old_tsn = transmitted_data(&a.gather_outbound(now).0)[0].tsn;
+@@ -658,7 +658,7 @@ fn test_incoming_reset_without_peer_advertisement_gets_response_only() -> Result
+     Ok(())
+ }
+ 
+-fn reconfig_results(packets: &[Packet]) -> Vec<ReconfigResult> {
++pub(super) fn reconfig_results(packets: &[Packet]) -> Vec<ReconfigResult> {
+     packets
+         .iter()
+         .flat_map(|p| &p.chunks)
 @@ -729,7 +729,7 @@ fn test_pending_reset_can_contain_two_stream_generations() -> Result<()> {
                              }
                          }

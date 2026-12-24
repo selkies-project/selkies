@@ -1,6 +1,6 @@
 use super::*;
 
-fn reset_requests(packets: &[Bytes]) -> Vec<ParamOutgoingResetRequest> {
+pub(super) fn reset_requests(packets: &[Bytes]) -> Vec<ParamOutgoingResetRequest> {
     packets
         .iter()
         .flat_map(|raw| Packet::unmarshal(raw).unwrap().chunks)
@@ -14,7 +14,7 @@ fn reset_requests(packets: &[Bytes]) -> Vec<ParamOutgoingResetRequest> {
         .collect()
 }
 
-fn receive_reset_response(
+pub(super) fn receive_reset_response(
     a: &mut Association,
     now: Instant,
     request: &ParamOutgoingResetRequest,
@@ -33,7 +33,7 @@ fn receive_reset_response(
     Ok(())
 }
 
-fn reset_config(request: &ParamOutgoingResetRequest) -> ChunkReconfig {
+pub(super) fn reset_config(request: &ParamOutgoingResetRequest) -> ChunkReconfig {
     ChunkReconfig {
         param_a: Some(Box::new(request.clone())),
         ..Default::default()
@@ -658,7 +658,7 @@ fn test_incoming_reset_without_peer_advertisement_gets_response_only() -> Result
     Ok(())
 }
 
-fn reconfig_results(packets: &[Packet]) -> Vec<ReconfigResult> {
+pub(super) fn reconfig_results(packets: &[Packet]) -> Vec<ReconfigResult> {
     packets
         .iter()
         .flat_map(|p| &p.chunks)
