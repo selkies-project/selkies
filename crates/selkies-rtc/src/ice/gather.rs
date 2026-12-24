@@ -6,21 +6,21 @@
 
 //! The host addresses a gatherer offers and the sockets it binds for them.
 //!
-//! `host_addresses` filters the interfaces: loopback is left out, and an IPv6 address carries a
-//! zone exactly when its scope id is non-zero, so the scope is what marks the link-local addresses
-//! to leave out. So is every address of an interface the integrator names, by name or by a prefix
-//! of names: a container or VM bridge (`docker0`) is reached from the host's other networks only
-//! through the NAT its runtime installs, which rewrites the source address and port of a check
-//! sent from the bridge address anywhere but onto the bridge, so a peer paired with that address
-//! meets the server at an address and port it was never offered. A name is what marks such a
-//! bridge: its address is private like any LAN's, and the NAT rule lives in the kernel's tables,
-//! out of an unprivileged server's sight. `bind_udp` is the port-window rule: with a configured
-//! range the bind is the reservation, the ports are tried in random order and the kernel rejects
-//! occupied ones, so concurrent sessions sharing one range spread without coordination; only an
-//! occupied port is cured by trying another, since anything else (address gone, permissions)
-//! would fail across the whole window identically. Every ICE socket gets the receive and send
-//! buffers libwebrtc gives its own (`UDP_SOCKET_BUFFER_SIZE`), clamped by the kernel where its
-//! per-socket ceiling is lower.
+//! `host_addresses` filters the interfaces: loopback is left out, and so are the link-local IPv6
+//! addresses, which mean nothing without a zone. The address tells them, not its scope id, which on
+//! Windows every IPv6 address is listed with. Left out too is every address of an interface the
+//! integrator names, by name or by a prefix of names: a container or VM bridge (`docker0`) is
+//! reached from the host's other networks only through the NAT its runtime installs, which rewrites
+//! the source address and port of a check sent from the bridge address anywhere but onto the
+//! bridge, so a peer paired with that address meets the server at an address and port it was never
+//! offered. A name is what marks such a bridge: its address is private like any LAN's, and the NAT
+//! rule lives in the kernel's tables, out of an unprivileged server's sight. `bind_udp` is the
+//! port-window rule: with a configured range the bind is the reservation, the ports are tried in
+//! random order and the kernel rejects occupied ones, so concurrent sessions sharing one range
+//! spread without coordination; only an occupied port is cured by trying another, since anything
+//! else (address gone, permissions) would fail across the whole window identically. Every ICE
+//! socket gets the receive and send buffers libwebrtc gives its own (`UDP_SOCKET_BUFFER_SIZE`),
+//! clamped by the kernel where its per-socket ceiling is lower.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -32,19 +32,30 @@ use socket2::{Domain, Socket, Type};
 pub const UDP_SOCKET_BUFFER_SIZE: usize = 262_144;
 
 /// The local addresses host candidates are gathered on, but those of the interfaces `ignored`
-/// names: each entry an interface name, or a prefix of names ending in `*`.
+/// names: each entry an interface name, or a prefix of names ending in `*`. On Windows the
+/// interfaces are listed without their names, so there `ignored` leaves none out.
+///
+/// Windows lists an address whose duplicate-address detection still runs, and refuses a bind of it
+/// until that ends. Each is bound once at an ephemeral port, which sends nothing and closes at
+/// once, and one that cannot be is left out here, before a mux fails to open its port.
 pub fn host_addresses(use_ipv4: bool, use_ipv6: bool, ignored: &[String]) -> Vec<IpAddr> {
     let Ok(interfaces) = rtc_shared::ifaces::ifaces() else {
         return Vec::new();
     };
-    gatherable(
+    let addresses = gatherable(
         interfaces
             .iter()
             .filter_map(|interface| Some((interface.name.as_str(), interface.addr?))),
         use_ipv4,
         use_ipv6,
         ignored,
-    )
+    );
+    #[cfg(target_os = "windows")]
+    let addresses = addresses
+        .into_iter()
+        .filter(|address| std::net::UdpSocket::bind((*address, 0)).is_ok())
+        .collect();
+    addresses
 }
 
 /// The addresses among `interfaces`, each an interface name and one of its addresses, that
@@ -66,7 +77,9 @@ fn gatherable<'a>(
                     addresses.push(IpAddr::V4(*v4.ip()));
                 }
             }
-            SocketAddr::V6(v6) if use_ipv6 && !v6.ip().is_loopback() && v6.scope_id() == 0 => {
+            SocketAddr::V6(v6)
+                if use_ipv6 && !v6.ip().is_loopback() && !v6.ip().is_unicast_link_local() =>
+            {
                 addresses.push(IpAddr::V6(*v6.ip()));
             }
             _ => {}
@@ -146,14 +159,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loopback_is_left_out_and_zones_mark_link_local() {
+    fn loopback_and_link_local_are_left_out() {
         let all = host_addresses(true, true, &[]);
         assert!(all.iter().all(|a| !a.is_loopback()));
         assert!(all.iter().all(|a| match a {
-            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+            IpAddr::V6(v6) => !v6.is_unicast_link_local(),
             IpAddr::V4(_) => true,
         }));
         assert!(host_addresses(false, false, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_scope_id_leaves_no_routable_address_out() {
+        let listed = [
+            "[::1%1]:0",
+            "[fe80::1%7]:0",
+            "[fe80::2]:0",
+            "[2001:db8::81%7]:0",
+        ]
+        .map(|addr| ("", addr.parse().unwrap()));
+        assert_eq!(
+            gatherable(listed, true, true, &[]),
+            ["2001:db8::81".parse::<IpAddr>().unwrap()]
+        );
     }
 
     #[test]

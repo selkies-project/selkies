@@ -22,8 +22,9 @@
 //! The configuration file overrides every other source and its default location is the
 //! world-writable `/tmp`, so it is trusted only when it is no symlink, is owned by root or this
 //! user, and is not group- or world-writable (`is_trusted_config_file`), re-checked on every
-//! reload. Its monitor polls the file's identity rather than watching the directory with
-//! inotify, so a change lands within `FILE_POLL` instead of at once.
+//! reload; a system with no such owner and mode refuses it always. Its monitor polls the file's
+//! identity rather than watching the directory with inotify, so a change lands within `FILE_POLL`
+//! instead of at once.
 //!
 //! This crate has no HTTP client: the REST and Cloudflare requests are built here as values, and
 //! the integrator wires `HttpFetch` to the server's own client, with the 10 second total and 5
@@ -31,6 +32,7 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -573,7 +575,8 @@ pub fn server_urls(servers: &[IceServer]) -> String {
 }
 
 /// Whether the configuration file at `path` is safe to trust: no symlink, owned by root or this
-/// user, not group- or world-writable.
+/// user, not group- or world-writable. Where the system has no such ownership and mode to read,
+/// nothing says who may write the file, and it is refused.
 pub fn is_trusted_config_file(path: &Path) -> bool {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -586,27 +589,39 @@ pub fn is_trusted_config_file(path: &Path) -> bool {
         warn!(target: "webrtc", "Refusing to follow symlinked RTC config file '{}'.", path.display());
         return false;
     }
-    // SAFETY: getuid takes no arguments and cannot fail.
-    let uid = unsafe { libc::getuid() };
-    if metadata.uid() != 0 && metadata.uid() != uid {
+    #[cfg(unix)]
+    {
+        // SAFETY: getuid takes no arguments and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        if metadata.uid() != 0 && metadata.uid() != uid {
+            warn!(
+                target: "webrtc",
+                "RTC config file '{}' is owned by neither root nor the user Selkies runs as; refusing to trust it.",
+                path.display()
+            );
+            return false;
+        }
+        let mode = metadata.permissions().mode();
+        if mode & 0o022 != 0 {
+            warn!(
+                target: "webrtc",
+                "RTC config file '{}' is group- or world-writable (mode {:o}); refusing to trust it.",
+                path.display(),
+                mode & 0o7777
+            );
+            return false;
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
         warn!(
             target: "webrtc",
-            "RTC config file '{}' is owned by neither root nor the user Selkies runs as; refusing to trust it.",
+            "RTC config file '{}' is refused: who may write it cannot be checked on this system.",
             path.display()
         );
-        return false;
+        false
     }
-    let mode = metadata.permissions().mode();
-    if mode & 0o022 != 0 {
-        warn!(
-            target: "webrtc",
-            "RTC config file '{}' is group- or world-writable (mode {:o}); refusing to trust it.",
-            path.display(),
-            mode & 0o7777
-        );
-        return false;
-    }
-    true
 }
 
 /// A request for the integrator's HTTP client to run.
@@ -1096,9 +1111,16 @@ impl RtcConfigMonitor {
 }
 
 /// What changes when the file does: inode, size, and modification time.
+#[cfg(unix)]
 fn file_identity(path: &Path) -> Option<(u64, u64, i64, i64)> {
     let m = std::fs::symlink_metadata(path).ok()?;
     Some((m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
+}
+
+/// No identity, so nothing to reload: [`is_trusted_config_file`] takes no file here.
+#[cfg(not(unix))]
+fn file_identity(_path: &Path) -> Option<(u64, u64, i64, i64)> {
+    None
 }
 
 #[cfg(test)]
@@ -1339,6 +1361,7 @@ mod tests {
         assert_eq!(cloudflare.body.as_deref(), Some(&br#"{"ttl":60}"#[..]));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_resolver_takes_the_first_source_that_yields() {
         let dir = temp_dir("resolver");
@@ -1403,6 +1426,17 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(not(unix))]
+    #[test]
+    fn a_file_is_refused_where_who_may_write_it_cannot_be_read() {
+        let dir = temp_dir("refused");
+        let file = dir.join("rtc.json");
+        std::fs::write(&file, b"{}").unwrap();
+        assert!(!is_trusted_config_file(&file));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn only_a_private_regular_file_is_trusted() {
         let dir = temp_dir("trust");
@@ -1476,6 +1510,7 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_file_monitor_reloads_writes_and_renames_and_refuses_an_untrusted_file() {
         let dir = temp_dir("monitor");
