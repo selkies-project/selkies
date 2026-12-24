@@ -224,7 +224,7 @@ index a585e30..7b1cf7a 100644
          assert_eq!(1, a.pending_queue.len());
          assert_eq!(queued.len(), a.pending_queue.get_num_bytes());
 diff --git a/src/association/mod.rs b/src/association/mod.rs
-index eec78c0..c499a1d 100644
+index eec78c0..2bfefde 100644
 --- a/src/association/mod.rs
 +++ b/src/association/mod.rs
 @@ -24,7 +24,10 @@ use crate::chunk::{
@@ -247,7 +247,16 @@ index eec78c0..c499a1d 100644
  use rustc_hash::{FxHashMap, FxHashSet};
  use std::collections::{HashMap, VecDeque};
  use std::net::SocketAddr;
-@@ -200,6 +202,8 @@ pub struct Association {
+@@ -189,6 +191,8 @@ pub struct Association {
+     outgoing_reset: Option<reset::OutgoingReset>,
+     reconfig_requests: HashMap<u32, reset::IncomingReset>,
+     completed_resets: VecDeque<reset::CompletedReset>,
++    /// Requests that arrived ahead of the next expected one, by sequence number.
++    early_resets: HashMap<u32, ParamOutgoingResetRequest>,
+ 
+     // Non-RFC internal data
+     remote_addr: SocketAddr,
+@@ -200,6 +204,8 @@ pub struct Association {
      my_max_num_inbound_streams: u16,
      my_max_num_outbound_streams: u16,
      my_cookie: Option<ParamStateCookie>,
@@ -256,7 +265,7 @@ index eec78c0..c499a1d 100644
  
      pub(crate) payload_queue: PayloadQueue,
      inflight_queue: PayloadQueue,
-@@ -231,6 +235,7 @@ pub struct Association {
+@@ -231,6 +237,7 @@ pub struct Association {
  
      // Congestion control parameters
      max_receive_buffer_size: u32,
@@ -264,7 +273,15 @@ index eec78c0..c499a1d 100644
      // my congestion window size
      pub(crate) cwnd: u32,
      // calculated peer's receiver windows size
-@@ -310,6 +315,7 @@ impl Default for Association {
+@@ -299,6 +306,7 @@ impl Default for Association {
+             outgoing_reset: None,
+             reconfig_requests: HashMap::default(),
+             completed_resets: VecDeque::new(),
++            early_resets: HashMap::default(),
+ 
+             // Non-RFC internal data
+             remote_addr: SocketAddr::from_str("0.0.0.0:0").unwrap(),
+@@ -310,6 +318,7 @@ impl Default for Association {
              my_max_num_inbound_streams: u16::MAX,
              my_max_num_outbound_streams: u16::MAX,
              my_cookie: None,
@@ -272,7 +289,7 @@ index eec78c0..c499a1d 100644
  
              payload_queue: PayloadQueue::default(),
              inflight_queue: PayloadQueue::default(),
-@@ -332,6 +338,7 @@ impl Default for Association {
+@@ -332,6 +341,7 @@ impl Default for Association {
  
              // Congestion control parameters
              max_receive_buffer_size: 0,
@@ -280,7 +297,7 @@ index eec78c0..c499a1d 100644
              // my congestion window size
              cwnd: 0,
              // calculated peer's receiver windows size
-@@ -397,9 +404,13 @@ impl Association {
+@@ -397,9 +407,13 @@ impl Association {
          // min > max) and overflowed near `u32::MAX`, both reachable through
          // `EndpointConfig::max_payload_size` and MTU-derived payload budgets.
          let cwnd = mtu.saturating_mul(2).max(4380).min(mtu.saturating_mul(4));
@@ -297,7 +314,7 @@ index eec78c0..c499a1d 100644
          if tsn == 0 {
              tsn += 1;
          }
-@@ -408,6 +419,7 @@ impl Association {
+@@ -408,6 +422,7 @@ impl Association {
              side,
              handshake_completed: false,
              max_receive_buffer_size: config.max_receive_buffer_size(),
@@ -305,7 +322,7 @@ index eec78c0..c499a1d 100644
              max_message_size: config.max_message_size(),
              my_max_num_outbound_streams: config.max_num_outbound_streams(),
              my_max_num_inbound_streams: config.max_num_inbound_streams(),
-@@ -424,6 +436,7 @@ impl Association {
+@@ -424,6 +439,7 @@ impl Association {
              transport_protocol: protocol,
  
              my_verification_tag: local_aid,
@@ -313,7 +330,7 @@ index eec78c0..c499a1d 100644
              my_next_tsn: tsn,
              my_next_rsn: tsn,
              min_tsn2measure_rtt: tsn,
-@@ -975,7 +988,15 @@ impl Association {
+@@ -975,7 +991,15 @@ impl Association {
          self.handle_chunk_start();
  
          for c in &p.chunks {
@@ -330,7 +347,7 @@ index eec78c0..c499a1d 100644
          }
  
          self.handle_chunk_end(now);
-@@ -1022,17 +1043,19 @@ impl Association {
+@@ -1022,17 +1046,19 @@ impl Association {
              }
              return Err(Error::ErrAbortChunk(err_str));
          } else if let Some(c) = chunk_any.downcast_ref::<ChunkError>() {
@@ -357,7 +374,15 @@ index eec78c0..c499a1d 100644
              vec![]
          } else if let Some(c) = chunk_any.downcast_ref::<ChunkHeartbeat>() {
              self.handle_heartbeat(c)?
-@@ -1151,7 +1174,7 @@ impl Association {
+@@ -1103,6 +1129,7 @@ impl Association {
+             i.initial_tsn - 1
+         };
+         self.peer_last_rsn = i.initial_tsn.wrapping_sub(1);
++        self.early_resets.clear();
+         self.peer_supports_reconfig = false;
+ 
+         // Adopt the peer's advertised receive window and seed ssthresh from it,
+@@ -1151,7 +1178,7 @@ impl Association {
          };
  
          if self.my_cookie.is_none() {
@@ -366,7 +391,15 @@ index eec78c0..c499a1d 100644
          }
  
          if let Some(my_cookie) = &self.my_cookie {
-@@ -1387,7 +1410,7 @@ impl Association {
+@@ -1200,6 +1227,7 @@ impl Association {
+             i.initial_tsn - 1
+         };
+         self.peer_last_rsn = i.initial_tsn.wrapping_sub(1);
++        self.early_resets.clear();
+         self.peer_supports_reconfig = false;
+         if self.source_port != p.common_header.destination_port
+             || self.destination_port != p.common_header.source_port
+@@ -1387,7 +1415,7 @@ impl Association {
          let mut stream_handle_data = false;
          if can_push && !self.is_acceptable_data(d) {
              debug!(
@@ -375,7 +408,7 @@ index eec78c0..c499a1d 100644
                  self.side,
                  d.tsn,
                  d.stream_identifier,
-@@ -1484,6 +1507,19 @@ impl Association {
+@@ -1484,6 +1512,19 @@ impl Association {
              }
          }
  
@@ -395,7 +428,7 @@ index eec78c0..c499a1d 100644
          self.handle_peer_last_tsn_and_acknowledgement(immediate_sack)
      }
  
-@@ -1494,6 +1530,11 @@ impl Association {
+@@ -1494,6 +1535,11 @@ impl Association {
              // There has to be some user data (RFC 9260 section 3.3.1). As the receiver window is
              // counted in bytes of it, any amount of DATA without would fit.
              && !d.user_data.is_empty()
@@ -407,7 +440,7 @@ index eec78c0..c499a1d 100644
      }
  
      fn handle_sack(&mut self, d: &ChunkSelectiveAck, now: Instant) -> Result<Vec<Packet>> {
-@@ -1531,6 +1572,16 @@ impl Association {
+@@ -1531,6 +1577,16 @@ impl Association {
              return Ok(vec![]);
          }
  
@@ -424,7 +457,26 @@ index eec78c0..c499a1d 100644
          // Process selective ack
          let (bytes_acked_per_stream, total_bytes_acked, htna) =
              self.process_selective_ack(d, now)?;
-@@ -1930,10 +1981,46 @@ impl Association {
+@@ -1841,8 +1897,18 @@ impl Association {
+                 reset::ReceiveResetAction::Reply(result) => {
+                     reply.push(self.reconfig_response_packet(sequence, result));
+                 }
++                reset::ReceiveResetAction::Hold => {}
+                 reset::ReceiveResetAction::Apply => {
+                     self.reset_streams_if_any(sequence, true, reply)?;
++                    // Requests held because they arrived before this one can
++                    // now be processed, in order.
++                    while let Some(next) = self.take_next_early_reset() {
++                        let sequence = next.reconfig_request_sequence_number;
++                        if let reset::ReceiveResetAction::Apply = self.accept_incoming_reset(&next)
++                        {
++                            self.reset_streams_if_any(sequence, true, reply)?;
++                        }
++                    }
+                 }
+             }
+             self.immediate_ack_triggered = true;
+@@ -1930,10 +1996,46 @@ impl Association {
  
          let mut htna = d.cumulative_tsn_ack;
  
@@ -474,7 +526,7 @@ index eec78c0..c499a1d 100644
  
                  let newly_acknowledged = self.inflight_queue.acknowledge(tsn);
                  let n_bytes_acked = if newly_acknowledged {
-@@ -1975,8 +2062,6 @@ impl Association {
+@@ -1975,8 +2077,6 @@ impl Association {
                              htna = tsn;
                          }
                      }
@@ -483,7 +535,7 @@ index eec78c0..c499a1d 100644
                  }
              }
          }
-@@ -2191,12 +2276,7 @@ impl Association {
+@@ -2191,12 +2291,7 @@ impl Association {
      /// outgoing one, unless `stop()` or an earlier boundary already did.
      fn needs_reciprocal_reset(&self, id: StreamId) -> bool {
          self.peer_supports_reconfig
@@ -497,7 +549,7 @@ index eec78c0..c499a1d 100644
              && !self.pending_queue.is_resetting(id)
      }
  
-@@ -2936,8 +3016,8 @@ impl Association {
+@@ -2936,8 +3031,8 @@ impl Association {
                  .get(&c.stream_identifier)
                  .copied()
                  .ok_or_else(|| Error::OtherSctpErr("missing transmit stream".into()))?;
@@ -508,7 +560,7 @@ index eec78c0..c499a1d 100644
          } else {
              None
          };
-@@ -2946,8 +3026,8 @@ impl Association {
+@@ -2946,8 +3041,8 @@ impl Association {
              self.transmit_streams.insert(si, tx);
          }
          for mut c in tail {
@@ -519,7 +571,7 @@ index eec78c0..c499a1d 100644
                  c.tsn = self.generate_next_tsn();
                  inflight.push(c.tsn);
                  self.inflight_queue.push_no_check(c);
-@@ -3153,6 +3233,22 @@ impl Association {
+@@ -3153,6 +3248,22 @@ impl Association {
              }
          }
  
@@ -542,7 +594,7 @@ index eec78c0..c499a1d 100644
          (chunks, sis_to_reset)
      }
  
-@@ -3353,14 +3449,14 @@ impl Association {
+@@ -3353,14 +3464,14 @@ impl Association {
          let si = first.stream_identifier;
          let slot = self.transmit_streams.get_mut(&si);
          let mut tx = slot.as_deref().copied().unwrap_or_default();
@@ -559,7 +611,7 @@ index eec78c0..c499a1d 100644
              c.tsn = self.generate_next_tsn();
  
              // RTT baseline only; maxPacketLifeTime measures from `created_at`.
-@@ -3438,6 +3534,13 @@ impl Association {
+@@ -3438,6 +3549,13 @@ impl Association {
          self.awake_write_loop();
      }
  
@@ -573,6 +625,78 @@ index eec78c0..c499a1d 100644
      /// buffered_amount returns total amount (in bytes) of currently buffered user data.
      /// This is used only by testing.
      pub(crate) fn buffered_amount(&self) -> usize {
+diff --git a/src/association/reset.rs b/src/association/reset.rs
+index 01a52dd..9d954bd 100644
+--- a/src/association/reset.rs
++++ b/src/association/reset.rs
+@@ -1,9 +1,20 @@
+ //! Reset requests retain their wire identity until the result is known.
+ //! Receipt (RFC 6525 E1) does not commit a new SSN space (H4), and duplicate
+ //! queries must not reset a reused SID or repeat a partially completed request.
++//!
++//! A request numbered past the next expected one is held, not refused, so that a
++//! peer with more than one request in flight (against RFC 6525 section 5.1.1, as
++//! pion and rtc 0.21.1 do) loses nothing when an earlier request is lost or
++//! overtaken. Such a peer drops a request on any response, so answering "Bad
++//! Sequence Number" would lose it for good, and every later request with it.
++//! Held requests are processed, in order, once the missing one arrives.
+ 
+ use super::*;
+ 
++/// How far past the next expected Re-configuration Request Sequence Number a
++/// request is held rather than refused.
++pub(super) const MAX_EARLY_RESETS: u32 = 16;
++
+ #[derive(Debug, Clone)]
+ pub(super) struct IncomingReset {
+     pub(super) original: ParamOutgoingResetRequest,
+@@ -20,6 +31,9 @@ pub(super) struct CompletedReset {
+ pub(super) enum ReceiveResetAction {
+     Apply,
+     Reply(ReconfigResult),
++    /// Ahead of the next expected request: kept, unanswered, until the requests
++    /// before it are processed.
++    Hold,
+ }
+ 
+ #[derive(Debug, Copy, Clone)]
+@@ -70,8 +84,21 @@ impl Association {
+                 ReconfigResult::ErrorBadSequenceNumber
+             });
+         }
+-        if sequence != self.peer_last_rsn.wrapping_add(1) {
+-            return ReceiveResetAction::Reply(ReconfigResult::ErrorBadSequenceNumber);
++        let ahead = sequence.wrapping_sub(self.peer_last_rsn.wrapping_add(1));
++        if ahead != 0 {
++            if ahead > MAX_EARLY_RESETS {
++                return ReceiveResetAction::Reply(ReconfigResult::ErrorBadSequenceNumber);
++            }
++            return match self.early_resets.get(&sequence) {
++                Some(held) if held != request => {
++                    ReceiveResetAction::Reply(ReconfigResult::ErrorBadSequenceNumber)
++                }
++                Some(_) => ReceiveResetAction::Hold,
++                None => {
++                    self.early_resets.insert(sequence, request.clone());
++                    ReceiveResetAction::Hold
++                }
++            };
+         }
+         self.peer_last_rsn = sequence;
+         self.reconfig_requests.insert(
+@@ -84,6 +111,12 @@ impl Association {
+         ReceiveResetAction::Apply
+     }
+ 
++    /// The held request that is now the next expected one, if any.
++    pub(super) fn take_next_early_reset(&mut self) -> Option<ParamOutgoingResetRequest> {
++        self.early_resets
++            .remove(&self.peer_last_rsn.wrapping_add(1))
++    }
++
+     pub(super) fn complete_incoming_reset(&mut self, sequence: u32) {
+         let Some(reset) = self.reconfig_requests.remove(&sequence) else {
+             return;
 diff --git a/src/association/retransmission_review_test.rs b/src/association/retransmission_review_test.rs
 index df2b65a..c15b713 100644
 --- a/src/association/retransmission_review_test.rs
@@ -1166,7 +1290,7 @@ index 5738dd3..022b19a 100644
      }
  }
 diff --git a/src/association/transmit_reset_test.rs b/src/association/transmit_reset_test.rs
-index 39efcc3..31cb599 100644
+index 39efcc3..2299180 100644
 --- a/src/association/transmit_reset_test.rs
 +++ b/src/association/transmit_reset_test.rs
 @@ -1,6 +1,6 @@
@@ -1222,7 +1346,94 @@ index 39efcc3..31cb599 100644
                      let mut receiver = timed_test_association();
                      receiver.peer_last_tsn = sent[0].tsn - 1;
                      for chunk in &sent {
-@@ -1302,3 +1302,39 @@ fn test_acknowledged_data_keeps_unanswered_reset_from_closing_association() -> R
+@@ -1102,6 +1102,86 @@ fn test_duplicate_reset_with_changed_payload_never_reexecutes() -> Result<()> {
+     Ok(())
+ }
+ 
++/// A peer with two requests in flight (pion, rtc 0.21.1) drops a request on any
++/// response, so refusing the second because the first was lost lost it for good,
++/// and every request after it (rtc#349). It is held until the first arrives.
++#[test]
++fn test_request_ahead_of_a_lost_one_is_held_until_the_gap_fills() -> Result<()> {
++    for first in [10u32, u32::MAX] {
++        let mut a = timed_test_association();
++        let now = Instant::now();
++        let ppi = PayloadProtocolIdentifier::Binary;
++        let request = |sequence: u32, streams: Vec<u16>| ParamOutgoingResetRequest {
++            reconfig_request_sequence_number: sequence,
++            sender_last_tsn: 0,
++            stream_identifiers: streams,
++            ..Default::default()
++        };
++        a.peer_last_tsn = 0;
++        a.peer_last_rsn = first.wrapping_sub(1);
++        a.open_stream(1, ppi)?;
++        a.open_stream(2, ppi)?;
++        let lost = request(first, vec![1]);
++        let second = request(first.wrapping_add(1), vec![2]);
++
++        // The first request is lost: the second arrives alone, and again when
++        // the peer retransmits it. Neither is answered, and nothing is reset.
++        for _ in 0..2 {
++            let reply = a.handle_reconfig(now, &reset_config(&second))?;
++            assert!(reconfig_results(&reply).is_empty(), "{first}: {reply:?}");
++            assert!(a.stream(2).is_ok());
++        }
++        // A different request under the same number is still refused.
++        assert_eq!(
++            vec![ReconfigResult::ErrorBadSequenceNumber],
++            reconfig_results(
++                &a.handle_reconfig(now, &reset_config(&request(first.wrapping_add(1), vec![1])))?
++            )
++        );
++
++        // The retransmitted first request completes both, in order.
++        let reply = a.handle_reconfig(now, &reset_config(&lost))?;
++        assert_eq!(
++            vec![
++                ReconfigResult::SuccessPerformed,
++                ReconfigResult::SuccessPerformed
++            ],
++            reconfig_results(&reply)
++        );
++        assert!(a.stream(1).is_err() && a.stream(2).is_err());
++        assert_eq!(first.wrapping_add(1), a.peer_last_rsn);
++        assert!(a.early_resets.is_empty());
++
++        // Both are replays now, and the next request is accepted.
++        a.open_stream(2, ppi)?;
++        assert_eq!(
++            vec![ReconfigResult::SuccessPerformed],
++            reconfig_results(&a.handle_reconfig(now, &reset_config(&second))?)
++        );
++        assert!(
++            a.stream(2).is_ok(),
++            "a replay must not reset the reused SID"
++        );
++        assert_eq!(
++            vec![ReconfigResult::SuccessPerformed],
++            reconfig_results(
++                &a.handle_reconfig(now, &reset_config(&request(first.wrapping_add(2), vec![2])))?
++            )
++        );
++
++        // Too far ahead is still refused, and holds nothing.
++        let far = first
++            .wrapping_add(3)
++            .wrapping_add(reset::MAX_EARLY_RESETS + 1);
++        assert_eq!(
++            vec![ReconfigResult::ErrorBadSequenceNumber],
++            reconfig_results(&a.handle_reconfig(now, &reset_config(&request(far, vec![1])))?)
++        );
++        assert!(a.early_resets.is_empty());
++    }
++    Ok(())
++}
++
+ fn responses(packets: &[Bytes]) -> Vec<ReconfigResult> {
+     let packets: Vec<Packet> = packets
+         .iter()
+@@ -1302,3 +1382,39 @@ fn test_acknowledged_data_keeps_unanswered_reset_from_closing_association() -> R
      assert!(a.is_closed());
      Ok(())
  }
