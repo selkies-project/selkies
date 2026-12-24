@@ -445,13 +445,14 @@ pub fn public_ips(listed: &str) -> Vec<std::net::IpAddr> {
 }
 
 /// The interfaces a `webrtc_ignore_interfaces` value names, separated by commas, whitespace, or
-/// both; `none` names none.
+/// both; `none` names none. On Windows a comma alone parts them, since the names have spaces.
 pub fn ignored_interfaces(listed: &str) -> Vec<String> {
     if listed.trim().eq_ignore_ascii_case("none") {
         return Vec::new();
     }
     listed
-        .split(|c: char| c == ',' || c.is_whitespace())
+        .split(|c: char| c == ',' || (c.is_whitespace() && cfg!(not(windows))))
+        .map(str::trim)
         .filter(|entry| !entry.is_empty())
         .map(str::to_owned)
         .collect()
@@ -843,6 +844,22 @@ mod tests {
         assert!(listed("").is_empty());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn an_ignored_interface_keeps_the_spaces_of_its_name() {
+        assert_eq!(
+            ignored_interfaces("vEthernet (WSL*, vEthernet (nat),Ethernet 2"),
+            ["vEthernet (WSL*", "vEthernet (nat)", "Ethernet 2"]
+        );
+        let default = crate::settings::Settings::parse(&[], &|_| None);
+        assert_eq!(
+            ignored_interfaces(default.webrtc_ignore_interfaces()).len(),
+            3
+        );
+        assert!(ignored_interfaces(" None ").is_empty());
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn ignored_interfaces_are_separated_like_addresses_and_none_names_none() {
         assert_eq!(
@@ -855,6 +872,7 @@ mod tests {
 
     /// The default leaves Docker's bridges out: `docker0`, and the `br-` bridge of every network
     /// created beside it.
+    #[cfg(not(windows))]
     #[test]
     fn the_default_ignores_the_docker_bridges() {
         let default = crate::settings::Settings::parse(&[], &|_| None);

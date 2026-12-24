@@ -210,12 +210,40 @@ fn bind_one(addr: &SocketAddr) -> Result<OwnedFd, Errno> {
     Ok(fd)
 }
 
-/// One listening socket on `addr`, non-blocking, IPv6-only where IPv6, as Windows makes one.
-#[cfg(not(target_os = "linux"))]
+/// One listening socket on `addr`, non-blocking, IPv6-only where IPv6, and exclusive: Windows lets
+/// another program of the same user bind over a port in use with `SO_REUSEADDR`, and take its
+/// connections, unless the first one asked for the port alone. Until the connections of a server that
+/// has just ended are over, such a port is in use.
+#[cfg(windows)]
 fn bind_one(addr: &SocketAddr) -> Result<std::net::TcpListener, Errno> {
-    let listener = std::net::TcpListener::bind(addr)?;
-    listener.set_nonblocking(true)?;
-    Ok(listener)
+    use socket2::{Domain, Protocol, Socket, Type};
+    use windows::Win32::Networking::WinSock::{
+        SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET, setsockopt,
+    };
+    let socket = Socket::new(
+        Domain::for_address(*addr),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    // SAFETY: the socket is open, and the option is the 32-bit number it takes.
+    let set = unsafe {
+        setsockopt(
+            SOCKET(socket.as_raw_socket() as usize),
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            Some(&1u32.to_ne_bytes()),
+        )
+    };
+    if set != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if addr.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.bind(&(*addr).into())?;
+    socket.listen(128)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
 }
 
 /// Bind a listening socket on every address of `candidates` (what `addr` resolved to).
@@ -875,6 +903,31 @@ async fn serve_http<I>(
         _ = cancel.cancelled() => {
             connection.as_mut().graceful_shutdown();
             let _ = tokio::time::timeout(Duration::from_secs(5), connection).await;
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn nobody_binds_over_the_port_of_the_server() {
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = bind_one(&address.parse().unwrap()).unwrap();
+            let taken = listener.local_addr().unwrap();
+            let other = socket2::Socket::new(
+                socket2::Domain::for_address(taken),
+                socket2::Type::STREAM,
+                None,
+            )
+            .unwrap();
+            other.set_reuse_address(true).unwrap();
+            other.bind(&taken.into()).expect_err("bound over");
+            assert_eq!(
+                bind_one(&taken).unwrap_err().kind(),
+                std::io::ErrorKind::AddrInUse
+            );
         }
     }
 }

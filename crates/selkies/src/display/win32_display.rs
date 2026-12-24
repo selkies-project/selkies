@@ -14,7 +14,7 @@
 //! system call already, and the server reaches these entry points through `spawn_blocking`.
 
 use std::os::windows::fs::OpenOptionsExt;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use log::{debug, info, warn};
 use parking_lot::Mutex;
@@ -32,9 +32,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use super::{Layout, Layouts};
-
-/// The DPI the last `set_dpi` asked for; `None` before the first.
-static APPLIED_DPI: AtomicI32 = AtomicI32::new(0);
 
 /// This server's hold on the saved layout ([`hold_layout`]).
 static LAYOUT_HOLD: Mutex<Option<std::fs::File>> = Mutex::new(None);
@@ -749,17 +746,6 @@ pub fn restore_left_layout() {
         VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
         restore_virtual_primary();
     }
-}
-
-/// Record a density a caller applied.
-pub fn note_dpi(dpi: i32) {
-    APPLIED_DPI.store(dpi, Ordering::Release);
-}
-
-/// The density the last `set_dpi` asked for, or `None` before the first.
-pub fn applied_dpi() -> Option<i32> {
-    let value = APPLIED_DPI.load(Ordering::Acquire);
-    (value > 0).then_some(value)
 }
 
 #[cfg(test)]

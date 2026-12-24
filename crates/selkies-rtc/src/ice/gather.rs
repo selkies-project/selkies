@@ -32,20 +32,16 @@ use socket2::{Domain, Socket, Type};
 pub const UDP_SOCKET_BUFFER_SIZE: usize = 262_144;
 
 /// The local addresses host candidates are gathered on, but those of the interfaces `ignored`
-/// names: each entry an interface name, or a prefix of names ending in `*`. On Windows the
-/// interfaces are listed without their names, so there `ignored` leaves none out.
+/// names: each entry an interface name, or a prefix of names ending in `*`. On Windows the name is
+/// the one the network connections show (`vEthernet (WSL)`).
 ///
 /// Windows lists an address whose duplicate-address detection still runs, and refuses a bind of it
 /// until that ends. Each is bound once at an ephemeral port, which sends nothing and closes at
 /// once, and one that cannot be is left out here, before a mux fails to open its port.
 pub fn host_addresses(use_ipv4: bool, use_ipv6: bool, ignored: &[String]) -> Vec<IpAddr> {
-    let Ok(interfaces) = rtc_shared::ifaces::ifaces() else {
-        return Vec::new();
-    };
+    let interfaces = interfaces();
     let addresses = gatherable(
-        interfaces
-            .iter()
-            .filter_map(|interface| Some((interface.name.as_str(), interface.addr?))),
+        interfaces.iter().map(|(name, addr)| (name.as_str(), *addr)),
         use_ipv4,
         use_ipv6,
         ignored,
@@ -56,6 +52,97 @@ pub fn host_addresses(use_ipv4: bool, use_ipv6: bool, ignored: &[String]) -> Vec
         .filter(|address| std::net::UdpSocket::bind((*address, 0)).is_ok())
         .collect();
     addresses
+}
+
+/// Every interface's name with one of its addresses.
+#[cfg(not(target_os = "windows"))]
+pub(super) fn interfaces() -> Vec<(String, SocketAddr)> {
+    let listed = rtc_shared::ifaces::ifaces().unwrap_or_default();
+    listed
+        .into_iter()
+        .filter_map(|interface| Some((interface.name, interface.addr?)))
+        .collect()
+}
+
+/// Every interface that is up, by the name its user knows, with one of its addresses. `rtc-shared`
+/// lists the addresses here without the names.
+#[cfg(target_os = "windows")]
+pub(super) fn interfaces() -> Vec<(String, SocketAddr)> {
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::AF_UNSPEC;
+
+    let mut found = Vec::new();
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    // What Microsoft advises to start with; the call says how much it wants where that is short.
+    let mut length = 15_000u32;
+    for _ in 0..4 {
+        // Aligned as the structures in it are.
+        let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
+        let first = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // SAFETY: the buffer is as long as said.
+        let status = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_UNSPEC.0),
+                flags,
+                None,
+                Some(first),
+                &mut length,
+            )
+        };
+        if status == ERROR_BUFFER_OVERFLOW.0 {
+            continue;
+        }
+        if status != ERROR_SUCCESS.0 {
+            break;
+        }
+        // SAFETY: the call filled the buffer with two lists, of adapters and of each one's
+        // addresses, that end in null and point into the buffer.
+        unsafe {
+            let mut next = first.cast_const();
+            while let Some(adapter) = next.as_ref() {
+                next = adapter.Next;
+                if adapter.OperStatus != IfOperStatusUp {
+                    continue;
+                }
+                let name = adapter.FriendlyName.to_string().unwrap_or_default();
+                let mut address = adapter.FirstUnicastAddress.cast_const();
+                while let Some(unicast) = address.as_ref() {
+                    address = unicast.Next;
+                    let sockaddr = unicast.Address.lpSockaddr.cast();
+                    let length = unicast.Address.iSockaddrLength;
+                    if let Some(addr) = socket_address(sockaddr, length) {
+                        found.push((name.clone(), addr));
+                    }
+                }
+            }
+        }
+        break;
+    }
+    found
+}
+
+/// The address `length` bytes at `sockaddr` spell, `None` for a family that is no IP.
+///
+/// # Safety
+/// `sockaddr` points to `length` readable bytes, aligned for a socket address.
+#[cfg(target_os = "windows")]
+unsafe fn socket_address(sockaddr: *const u8, length: i32) -> Option<SocketAddr> {
+    let length = usize::try_from(length).ok()?;
+    let mut storage = socket2::SockAddrStorage::zeroed();
+    if length > size_of_val(&storage) {
+        return None;
+    }
+    // SAFETY: the storage is longer than what is copied, and any bytes are one.
+    let address = unsafe {
+        std::ptr::copy_nonoverlapping(sockaddr, (&raw mut storage).cast(), length);
+        socket2::SockAddr::new(storage, length as i32)
+    };
+    address.as_socket()
 }
 
 /// The addresses among `interfaces`, each an interface name and one of its addresses, that
@@ -167,6 +254,16 @@ mod tests {
             IpAddr::V4(_) => true,
         }));
         assert!(host_addresses(false, false, &[]).is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_interface_is_listed_by_the_name_its_user_knows() {
+        let listed = interfaces();
+        assert!(!listed.is_empty());
+        assert!(listed.iter().all(|(name, _)| !name.is_empty()));
+        let everything = ["*".to_string()];
+        assert!(host_addresses(true, true, &everything).is_empty());
     }
 
     #[test]

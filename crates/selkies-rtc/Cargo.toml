@@ -52,6 +52,12 @@ memchr = "2"
 
 [target.'cfg(windows)'.dependencies]
 selkies-winsec = { path = "../selkies-winsec" }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
 
 [dev-dependencies]
 # Criterion's API, timed by CodSpeed's instrument under `cargo codspeed` (.github/workflows/codspeed.yaml,

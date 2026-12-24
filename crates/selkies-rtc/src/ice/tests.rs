@@ -2118,17 +2118,15 @@ async fn the_topology_binds_every_host_address_once_and_hands_it_to_every_peer()
 async fn an_ignored_interface_gets_no_mux_socket_and_no_host_candidate() {
     let _no_fork = FORK.read().await;
     let every = host_addresses(true, true, &[]);
-    let interfaces = rtc_shared::ifaces::ifaces().unwrap();
-    let name = interfaces
+    let interfaces = super::gather::interfaces();
+    let (name, _) = interfaces
         .iter()
-        .find(|i| i.addr.is_some_and(|a| every.first() == Some(&a.ip())))
-        .expect("the sandbox has a non-loopback interface")
-        .name
-        .clone();
+        .find(|(_, addr)| every.first() == Some(&addr.ip()))
+        .expect("the sandbox has a non-loopback interface");
     let left_out: Vec<IpAddr> = interfaces
         .iter()
-        .filter(|i| i.name == name)
-        .filter_map(|i| i.addr.map(|a| a.ip()))
+        .filter(|(listed, _)| listed == name)
+        .map(|(_, addr)| addr.ip())
         .collect();
     let topology = IceTopology {
         udp_mux_port: free_udp_port(),

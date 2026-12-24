@@ -79,6 +79,8 @@ A viewer sees a display other than the primary only while a controller streams t
 
 A page's size changes the mode of a virtual monitor alone, to the largest mode the driver offers that fits the page. A physical monitor keeps its mode and its place, and the page shows the whole picture with bars where the shapes differ.
 
+The scale of a monitor is the one Windows' display settings give it. No program can change it for a running desktop, so the dashboard offers no interface scaling and `--scaling-dpi` has no effect.
+
 **Manage displays** lists the monitors with the adapter and the size of each. Where a Virtual Display Driver is installed it also changes how many virtual monitors there are and the modes they offer, which rewrites the driver's settings and restarts it. The settings before the change are kept beside them. Only a controller can open it.
 
 While a client is connected, a virtual monitor is the primary display. The layout before that is saved first and restored once the last client leaves.

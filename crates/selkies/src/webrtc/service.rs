@@ -1479,8 +1479,8 @@ impl WebRtcService {
             return;
         }
         let dpi = (dpi_value.round() as i64).clamp(96, 288) as i32;
-        if settings().was_provided("scaling_dpi") {
-            info!(target: "webrtc", "Ignoring client DPI sync: scaling_dpi is operator-overridden.");
+        if let Some(reason) = crate::display::dpi_fixed() {
+            info!(target: "webrtc", "Ignoring client DPI sync: {reason}.");
             return;
         }
         let wayland = self.wayland();

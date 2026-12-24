@@ -69,6 +69,18 @@ pub fn cursor_size_for_dpi(dpi: f64, base_size: i32) -> i32 {
 /// What a secondary display's DPI sync is refused with on X11.
 pub const DPI_FOLLOWS_PRIMARY: &str = "the desktop DPI follows the primary display";
 
+/// Why no page's DPI sync reaches the desktop, where none does: the operator set the density, or the
+/// desktop is Windows', whose user sets it for each monitor and which gives a program no way to.
+pub fn dpi_fixed() -> Option<&'static str> {
+    if cfg!(windows) {
+        Some("Windows' own settings scale each monitor")
+    } else if crate::settings::settings().was_provided("scaling_dpi") {
+        Some("scaling_dpi is operator-overridden")
+    } else {
+        None
+    }
+}
+
 /// Whether a DPI sync from `display_id` reaches the desktop.
 ///
 /// On X11 one desktop carries one DPI and the primary display's page owns it; a

@@ -574,8 +574,8 @@ fn default_text(def: &SettingDef, _env: &dyn Fn(&str) -> Option<String>) -> Stri
 }
 
 /// The built-in default of `def` as text. Where the table's is a path of Unix it is one in the state
-/// directory here, as the environment `env` reads places it, or none where that names no place;
-/// and no certificate is configured, so one is made.
+/// directory here, as the environment `env` reads places it, or none where that names no place; no
+/// certificate is configured, so one is made; and the interfaces have the names of Windows.
 #[cfg(windows)]
 fn default_text(def: &SettingDef, env: &dyn Fn(&str) -> Option<String>) -> String {
     let name = match def.name {
@@ -583,6 +583,10 @@ fn default_text(def: &SettingDef, env: &dyn Fn(&str) -> Option<String>) -> Strin
         "rtc_config_json" => "rtc.json",
         "app_ready_file" => "appready",
         "webrtc_statistics_dir" => "statistics",
+        // The switches whose networks Windows translates: Hyper-V's, WSL's, and that of containers.
+        "webrtc_ignore_interfaces" => {
+            return "vEthernet (Default Switch), vEthernet (WSL*, vEthernet (nat)".to_string();
+        }
         _ => return def.default.to_string(),
     };
     selkies_winsec::files::state_dir_in(|name| env(name).map(Into::into))
@@ -1458,7 +1462,9 @@ impl Settings {
             }
             let overridden = self.overridden.contains(def.name);
             entry.insert("overridden".into(), json!(overridden));
-            if OPERATOR_LOCKED_WHEN_OVERRIDDEN.contains(&def.name) && overridden {
+            // On Windows the density is the desktop's own, set or not (`display::dpi_fixed`).
+            if OPERATOR_LOCKED_WHEN_OVERRIDDEN.contains(&def.name) && (overridden || cfg!(windows))
+            {
                 entry.insert("locked".into(), json!(true));
             }
             match def.kind {

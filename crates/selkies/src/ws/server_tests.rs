@@ -4212,7 +4212,8 @@ fn sized(rig: &Rig) -> Vec<String> {
 }
 
 /// A density the desktop refused is asked of it again by the next settings that carry it, and one
-/// it took is not.
+/// it took is not. On Windows none is asked for (`display::dpi_fixed`).
+#[cfg(not(windows))]
 #[tokio::test]
 async fn a_density_the_desktop_refused_is_tried_again() {
     let rig = Rig::new();

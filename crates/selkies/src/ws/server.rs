@@ -1518,8 +1518,8 @@ impl WsService {
             return;
         }
         let dpi = (dpi.round() as i64).clamp(96, 288) as i32;
-        if settings().was_provided("scaling_dpi") {
-            info!(target: "ws", "Ignoring client DPI sync: scaling_dpi is operator-overridden.");
+        if let Some(reason) = crate::display::dpi_fixed() {
+            info!(target: "ws", "Ignoring client DPI sync: {reason}.");
             return;
         }
         let wayland = Self::is_wayland();
@@ -2684,15 +2684,15 @@ impl WsService {
                 scale_changed = true;
             }
             store_stream_settings(d, &s, &seeds_view);
-            let dpi_override = settings().was_provided("scaling_dpi");
+            let dpi_override = crate::display::dpi_fixed();
             let wanted = match s.scaling_dpi {
                 Some(v) => sanitize("scaling_dpi", Some(&json!(v)))
                     .and_then(|v| v.as_str().map(str::to_string)),
                 None => old_dpi.clone(),
             };
-            let new_dpi = if dpi_override {
+            let new_dpi = if let Some(reason) = dpi_override {
                 if wanted.is_some() && wanted != old_dpi {
-                    info!(target: "ws", "Ignoring client DPI sync: scaling_dpi is operator-overridden.");
+                    info!(target: "ws", "Ignoring client DPI sync: {reason}.");
                 }
                 old_dpi.clone()
             } else if !Self::is_wayland() && did != PRIMARY_DISPLAY && wanted != old_dpi {
