@@ -56,7 +56,7 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gbm::{Device as GbmDevice, Format as GbmFormat};
@@ -2114,7 +2114,7 @@ impl HostSession {
         let sym = keyboard.base_keysym(xkb_keycode);
         drop(keyboard);
         if let Some(live) = self.portal_ei() {
-            live.ei.as_ref().unwrap().key(xkb_keycode, sym, pressed);
+            live.ei().unwrap().key(xkb_keycode, sym, pressed);
             return;
         }
         if let Some(vk) = &self.vk {
@@ -2137,9 +2137,11 @@ impl HostSession {
         });
     }
 
-    /// Run `f` with the portal session while one is live.
+    /// Run `f` with the portal session while one is live, once it is known to have no EIS.
     fn with_portal(&self, f: impl FnOnce(&PortalSession)) {
-        if let Some(live) = self.portal.as_ref().and_then(|c| c.live()) {
+        if let Some(live) = self.portal.as_ref().and_then(|c| c.live())
+            && live.ei.get().is_some()
+        {
             f(&live.session);
         }
     }
@@ -2150,7 +2152,7 @@ impl HostSession {
         self.portal
             .as_ref()
             .and_then(|c| c.live())
-            .filter(|l| l.ei.as_ref().is_some_and(|e| e.alive()))
+            .filter(|l| l.ei().is_some_and(|e| e.alive()))
     }
 
     /// Union-layout bounding box of every active, output-backed display (the
@@ -2266,7 +2268,7 @@ impl HostSession {
     pub fn pointer_motion_abs(&self, x: f64, y: f64) {
         *self.pointer_at.lock().unwrap() = (x, y);
         if let Some(live) = self.portal_ei() {
-            let ei = live.ei.as_ref().unwrap();
+            let ei = live.ei().unwrap();
             let target = self.portal_target(x, y);
             let output_fraction = target.as_ref().and_then(|point| point.output_fraction);
             if let Some(PortalPoint {
@@ -2367,7 +2369,7 @@ impl HostSession {
             nearest_slot(&slots, px, py).and_then(|rank| self.reported_scale(&slots, rank));
         let (dx, dy) = host_delta((dx, dy), reported);
         if let Some(live) = self.portal_ei() {
-            live.ei.as_ref().unwrap().pointer_motion(dx, dy);
+            live.ei().unwrap().pointer_motion(dx, dy);
             return;
         }
         let Some(vp) = &self.vptr else {
@@ -2394,10 +2396,7 @@ impl HostSession {
 
     pub fn pointer_button(&self, btn: u32, pressed: bool) {
         if let Some(live) = self.portal_ei() {
-            live.ei
-                .as_ref()
-                .unwrap()
-                .pointer_button(btn as i32, pressed);
+            live.ei().unwrap().pointer_button(btn as i32, pressed);
             return;
         }
         let Some(vp) = &self.vptr else {
@@ -2446,7 +2445,7 @@ impl HostSession {
                 }
             };
         if let Some(live) = self.portal_ei() {
-            let ei = live.ei.as_ref().unwrap();
+            let ei = live.ei().unwrap();
             for (axis, value) in [(0u32, dy), (1u32, dx)] {
                 if value != 0.0 {
                     scroll(axis, value, &|x, y, f| ei.pointer_axis(x, y, f), &|a, n| {
@@ -2530,7 +2529,7 @@ impl HostSession {
         let scale = self.scale_at(px, py);
         let (dx, dy) = (dx / scale, dy / scale);
         if let Some(live) = self.portal_ei() {
-            live.ei.as_ref().unwrap().pointer_axis(dx, dy, false);
+            live.ei().unwrap().pointer_axis(dx, dy, false);
             return;
         }
         let Some(vp) = &self.vptr else {
@@ -2573,7 +2572,7 @@ impl HostSession {
     /// The finger lifted: the stop each smooth rung takes; uinput drops what it carried.
     pub fn pointer_scroll_end(&self) {
         if let Some(live) = self.portal_ei() {
-            live.ei.as_ref().unwrap().pointer_axis(0.0, 0.0, true);
+            live.ei().unwrap().pointer_axis(0.0, 0.0, true);
             return;
         }
         let Some(vp) = &self.vptr else {
@@ -2855,7 +2854,27 @@ pub(crate) struct PortalLive {
     pub(crate) epoch: u64,
     /// The libei injector when the portal handed out an EIS socket; input then rides it
     /// instead of the portal's `Notify*` methods, which the session refuses once EIS is on.
-    ei: Option<EiInjector>,
+    /// Unset until it was asked for ([`PortalLive::connect_eis`]).
+    ei: OnceLock<Option<EiInjector>>,
+}
+
+impl PortalLive {
+    fn ei(&self) -> Option<&EiInjector> {
+        self.ei.get()?.as_ref()
+    }
+
+    /// Bring the injector up, once, where the backend offers EIS. Mutter's own session waits for
+    /// its first frame: the virtual monitor exists only from the stream's start, and a Mutter
+    /// before 50 dies of a client that binds the absolute pointer sooner, reading the position
+    /// of a monitor that is not there. Input is dropped until then, as before the session opened:
+    /// a key pressed through `Notify*` could not be released through EIS.
+    fn connect_eis(&self) {
+        self.ei.get_or_init(|| {
+            (self.session.devices != 0 && self.session.eis_capable())
+                .then(|| open_eis(&self.session))
+                .flatten()
+        });
+    }
 }
 
 #[derive(Default)]
@@ -3280,9 +3299,17 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
                 // Prefer libei where the backend offers it: the injector is kept only once its
                 // handshake binds a device, and a successful ConnectToEIS makes the session
                 // refuse the Notify* methods, so the choice stands for the session's life.
-                let ei = (session.devices != 0 && session.eis_capable())
-                    .then(|| open_eis(&session))
-                    .flatten();
+                let live = PortalLive {
+                    _clipboard: ctl.clipboard.as_ref().and_then(|hub| hub.attach(&session)),
+                    session,
+                    core,
+                    epoch: inner.epoch,
+                    ei: OnceLock::new(),
+                };
+                if !ctl.direct {
+                    live.connect_eis();
+                }
+                let session = &live.session;
                 println!(
                     "[HostCapture] portal session open: {} stream(s), devices {}{}, cursor {}, input via {}.",
                     session.streams.len(),
@@ -3301,26 +3328,25 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
                         portal::CURSOR_EMBEDDED => "embedded",
                         _ => "hidden",
                     },
-                    if ei.is_some() {
+                    if live.ei().is_some() {
                         "libei"
+                    } else if ctl.direct && session.eis_capable() {
+                        "libei from the first frame on"
                     } else {
                         "portal notify"
                     }
                 );
                 // Mutter divides the spec's logical point by the monitor's scale, and the frontend
                 // refuses one past the logical size, so only the backend can convert it.
-                if ei.is_none() && session.mutter && session.devices & portal::DEVICE_POINTER != 0 {
+                if live.ei.get().is_some_and(Option::is_none)
+                    && session.mutter
+                    && session.devices & portal::DEVICE_POINTER != 0
+                {
                     eprintln!(
                         "[HostCapture] Mutter takes the portal's absolute pointer motion in the stream's pixels: on a scaled monitor the pointer lands at 1/scale of where it points unless the portal backend converts it, which xdg-desktop-portal-gnome does not."
                     );
                 }
-                inner.live = Some(Arc::new(PortalLive {
-                    _clipboard: ctl.clipboard.as_ref().and_then(|hub| hub.attach(&session)),
-                    session,
-                    core,
-                    epoch: inner.epoch,
-                    ei,
-                }));
+                inner.live = Some(Arc::new(live));
             }
             Err(e) => {
                 let token_lost = inner.reopen
@@ -3566,6 +3592,7 @@ fn portal_capture_loop(
                 s.reconfigure(cfg);
                 s.set_active(true);
                 if s.frames() > 0 {
+                    live.connect_eis();
                     recovering = false;
                     ctl.stream_recovered(live.epoch);
                 }
