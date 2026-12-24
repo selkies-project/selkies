@@ -2742,6 +2742,30 @@ async fn text_a_host_types_through_its_keymap_goes_there_before_the_other_ways()
     h.disconnect().await;
 }
 
+/// With physical keys on, the host's keymap is left as the user set it: text goes the other
+/// ways, never to the host's keymap.
+#[tokio::test]
+async fn with_physical_keys_text_never_changes_the_hosts_keymap() {
+    let ch = keymap_text("ch");
+    assert!(!ch.is_empty(), "the xkb data files are in the sandbox");
+    let seat = Arc::new(FakeSeat::new(&ch));
+    *seat.typer_unavailable.lock().unwrap() = true;
+    *seat.fake_input.lock().unwrap() = Some(Vec::new());
+    *seat.host_text.lock().unwrap() = Some(Vec::new());
+    let cfg = InputConfig {
+        is_wayland: true,
+        physical_keys: true,
+        ..Default::default()
+    };
+    let (h, _) = dispatcher(cfg, Some(seat.clone() as Arc<dyn WaylandSeat>));
+    set_topology(&h, true);
+    h.start_tasks();
+    send(&h, &["co,end,äé"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(*seat.host_text.lock().unwrap(), Some(Vec::new()));
+    h.disconnect().await;
+}
+
 /// Without the virtual keyboard, text the seat cannot place rides KWin's fake-input keysyms
 /// where the compositor offers them, spelled from its keymap where it can be, with the held
 /// Shift released around them, and the clipboard paste only for what that keymap cannot spell,
