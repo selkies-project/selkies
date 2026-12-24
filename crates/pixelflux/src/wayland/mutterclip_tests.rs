@@ -37,6 +37,10 @@ struct DeskState {
     stalled: bool,
     /// Write ends held open by such a program.
     held_open: Vec<OwnedFd>,
+    /// The worker waits for an event with nothing left to do.
+    idle: bool,
+    /// The worker has returned.
+    gone: bool,
 }
 
 /// Mutter's selection, its clipboard manager, and one session on them.
@@ -57,6 +61,8 @@ impl Desk {
             hung: false,
             stalled: false,
             held_open: Vec::new(),
+            idle: false,
+            gone: false,
         })))
     }
 
@@ -158,6 +164,19 @@ impl Desk {
     fn calls(&self) -> Vec<String> {
         self.lock().calls.clone()
     }
+
+    /// Wait until the session has been called with `call`.
+    fn wait_for_call(&self, call: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.calls().iter().any(|c| c == call) {
+            assert!(
+                Instant::now() < deadline,
+                "never called {call}: {:?}",
+                self.calls()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 fn ask(d: &mut DeskState, mime: &str) -> mpsc::Receiver<OwnedFd> {
@@ -249,21 +268,27 @@ impl Bus for Desk {
 
     fn next(&mut self, hub: &Hub, link: &Arc<Link>, wait: bool) -> Option<Event> {
         loop {
-            if self.lock().stalled {
-                std::thread::sleep(Duration::from_millis(1));
-                continue;
+            {
+                let mut d = self.lock();
+                if !d.stalled
+                    && let Some(event) = d.events.pop_front()
+                {
+                    d.idle = false;
+                    return Some(event);
+                }
             }
-            if let Some(event) = self.ready() {
-                return Some(event);
-            }
-            if link.stopped() {
-                return Some(Event::Ended);
-            }
-            if hub.has_work(link) {
-                return Some(Event::Work);
-            }
-            if !wait {
-                return None;
+            if !self.lock().stalled {
+                if link.stopped() {
+                    return Some(Event::Ended);
+                }
+                if hub.has_work(link) {
+                    self.lock().idle = false;
+                    return Some(Event::Work);
+                }
+                if !wait {
+                    return None;
+                }
+                self.lock().idle = true;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -281,29 +306,43 @@ fn owned(entries: &[(&str, &[u8])]) -> Vec<Entry> {
         .collect()
 }
 
-/// A hub whose watch records what it is told.
+/// A hub whose watch records what it is told, and the sessions it has carried.
 struct Rig {
     hub: Arc<Hub>,
     told: Arc<Mutex<Vec<Vec<String>>>>,
+    desks: Mutex<Vec<(Desk, Arc<Link>)>>,
 }
 
 impl Rig {
     fn new() -> Self {
-        let rig = Rig {
-            hub: Arc::default(),
-            told: Arc::default(),
-        };
+        let rig = Rig::with_hub(Arc::default());
         let told = rig.told.clone();
         rig.hub
             .watch(Arc::new(move |m: Vec<String>| told.lock().unwrap().push(m)));
         rig
     }
 
+    /// A rig on `hub`, with no watch of its own.
+    fn with_hub(hub: Arc<Hub>) -> Self {
+        Rig {
+            hub,
+            told: Arc::default(),
+            desks: Mutex::default(),
+        }
+    }
+
     fn session(&self, desk: &Desk) -> ClipboardLink {
         let link = Arc::new(Link::default());
         self.hub.link(&link);
         let (hub, worker, bus) = (self.hub.clone(), link.clone(), desk.clone());
-        std::thread::spawn(move || carry(&hub, &worker, bus));
+        std::thread::spawn(move || {
+            carry(&hub, &worker, bus.clone());
+            bus.lock().gone = true;
+        });
+        self.desks
+            .lock()
+            .unwrap()
+            .push((desk.clone(), link.clone()));
         self.settle();
         ClipboardLink {
             hub: self.hub.clone(),
@@ -311,9 +350,28 @@ impl Rig {
         }
     }
 
-    /// Let the worker go through everything there is.
+    /// Wait until every session's worker has gone through everything there is: it waits for an
+    /// event with none queued and nothing for it in the hub, or has returned. A check that
+    /// something did not happen reads the state then. While nothing wants the clipboard a worker
+    /// only waits for that, which shows nowhere, so a check that it did nothing then watches over
+    /// a window instead.
     fn settle(&self) {
-        std::thread::sleep(Duration::from_millis(150));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.quiet() {
+            assert!(Instant::now() < deadline, "a worker never went quiet");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn quiet(&self) -> bool {
+        let wanted = self.hub.lock().wanted;
+        self.desks.lock().unwrap().iter().all(|(desk, link)| {
+            let (gone, waiting) = {
+                let d = desk.lock();
+                (d.gone, d.idle && !d.stalled && d.events.is_empty())
+            };
+            gone || !wanted || (waiting && !self.hub.has_work(link))
+        })
     }
 
     fn told(&self) -> Vec<Vec<String>> {
@@ -517,16 +575,15 @@ fn a_write_that_timed_out_is_withdrawn() {
 /// clipboard stays off; the first of those turns it on.
 #[test]
 fn a_clipboard_nothing_used_is_never_enabled() {
-    let (hub, desk) = (Arc::new(Hub::default()), Desk::new());
-    let rig = Rig {
-        hub,
-        told: Arc::default(),
-    };
+    let (rig, desk) = (Rig::with_hub(Arc::default()), Desk::new());
     let _session = rig.session(&desk);
     rig.hub.clear().unwrap();
     desk.copy(&[(UTF8, b"theirs")]);
-    rig.settle();
-    assert!(desk.calls().is_empty(), "{:?}", desk.calls());
+    let window = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < window {
+        assert!(desk.calls().is_empty(), "{:?}", desk.calls());
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert_eq!(rig.hub.types().unwrap(), Vec::<String>::new());
     let deadline = Instant::now() + Duration::from_secs(5);
     while desk.calls() != ["enable "] {
@@ -573,7 +630,7 @@ fn a_hung_owner_fails_its_reader_alone() {
     let hub = rig.hub.clone();
     let start = Instant::now();
     let reader = std::thread::spawn(move || hub.read(UTF8));
-    rig.settle();
+    desk.wait_for_call(&format!("read {UTF8}"));
     rig.hub.write(owned(COPY)).unwrap();
     assert!(start.elapsed() < Duration::from_secs(1));
     assert!(reader.join().unwrap().is_err());
@@ -690,8 +747,8 @@ fn a_host_that_comes_back_keeps_the_watch() {
     slot.set(Some(HostClipboard::new(path, Some(before.hub.clone()))));
     slot.set(None);
     let after = Rig {
-        hub: Arc::default(),
         told: before.told,
+        ..Rig::with_hub(Arc::default())
     };
     slot.set(Some(HostClipboard::new(path, Some(after.hub.clone()))));
     let desk = Desk::new();
@@ -746,7 +803,11 @@ const BURST: usize = 100;
 /// `SetSelection`, as a program copying in a loop has Mutter do, and answers every other call.
 /// `calls` is made before anything calls the session: a connection hands a message only to the
 /// streams that exist as it arrives.
-fn burst_before_replies(server: &zbus::Connection, mut calls: zbus::MessageStream) {
+fn burst_before_replies(
+    server: &zbus::Connection,
+    mut calls: zbus::MessageStream,
+    asked: mpsc::Sender<()>,
+) {
     let options = HashMap::from([("mime-types", Variant::from(vec![UTF8]))]);
     while let Some(Ok(call)) = zbus::block_on(std::future::poll_fn(|cx| {
         Pin::new(&mut calls).poll_next(cx)
@@ -756,6 +817,7 @@ fn burst_before_replies(server: &zbus::Connection, mut calls: zbus::MessageStrea
             continue;
         }
         if header.member().is_some_and(|m| m == "SetSelection") {
+            let _ = asked.send(());
             for _ in 0..BURST {
                 let _ = zbus::block_on(server.emit_signal(
                     None::<&str>,
@@ -779,7 +841,8 @@ fn a_burst_of_signals_stalls_no_call_on_the_session() {
     let (server, client) = (bus.connect(), bus.connect());
     let name = server.unique_name().unwrap().to_string();
     let calls = zbus::MessageStream::from(&server);
-    std::thread::spawn(move || burst_before_replies(&server, calls));
+    let (asked, selecting) = mpsc::channel();
+    std::thread::spawn(move || burst_before_replies(&server, calls, asked));
     let remote = zbus::block_on(Proxy::new(&client, name, SESSION_PATH, SESSION_IFACE)).unwrap();
     let input = remote.clone();
     let mut mutter = MutterBus::new(remote).unwrap();
@@ -792,7 +855,9 @@ fn a_burst_of_signals_stalls_no_call_on_the_session() {
         }
         let _ = selected.send((outcome, owners));
     });
-    std::thread::sleep(Duration::from_millis(100));
+    selecting
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the session is asked to take the selection");
     let (typed, typing) = mpsc::channel();
     std::thread::spawn(move || {
         let outcome = zbus::block_on(input.call_method("NotifyKeyboardKeysym", &(0x61u32, true)));
