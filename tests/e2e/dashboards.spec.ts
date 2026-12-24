@@ -2883,6 +2883,25 @@ async function dragCanceledBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** The stats of a page whose frame rate matches the display's read the fps against that rate. */
+async function statsMatchDisplayBlock(host: Host): Promise<Checks> {
+    const res = new Checks('stats-match-display');
+    await floatingStats(host, 'stats-match-display', { framerate: 'display' }, async (page, panel) => {
+        // The page's own measurement of the display would replace the one posted here.
+        await page.waitForFunction('window.displayRefreshRate !== null', null, { timeout: 15_000 });
+        await ev(page, "window.postMessage({ type: 'displayRefresh', rate: 144 }, location.origin)");
+        await sleep(2500);
+        const gauge = panel.locator('svg[aria-label^="FPS:"]').first();
+        const shown = await gauge.evaluate((svg) => {
+            const end = (svg.querySelectorAll('path')[1]?.getAttribute('d') ?? '').split(' ').slice(-2).map(Number);
+            return { fps: Number.parseInt((svg.getAttribute('aria-label') ?? '').slice(5), 10), fill: (Math.atan2(end[1] - 20, end[0] - 20) + Math.PI) / Math.PI };
+        });
+        const whole = shown.fps / shown.fill;
+        res.check("the fps gauge's whole is the display's 144", Math.abs(whole - 144) < 12, [shown, Math.round(whole)]);
+    });
+    return res;
+}
+
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
 const ENGINES: readonly Engine[] = ['chromium', 'firefox', 'webkit'];
 type Run = (host: Host) => Promise<Checks[]>;
@@ -2930,6 +2949,7 @@ const RUNS: Record<string, Run> = {
     'handle-keys': async (h) => [await handleKeysBlock(h)],
     'second-screen-keys': async (h) => [await secondScreenKeysBlock(h)],
     'drag-canceled': async (h) => [await dragCanceledBlock(h)],
+    'stats-match-display': async (h) => [await statsMatchDisplayBlock(h)],
     'app-name': async (h) => {
         const out: Checks[] = [];
         for (const mode of ['websockets', 'webrtc']) for (const appName of [APP_NAME, undefined, '']) out.push(await appNameBlock(h, mode, appName));

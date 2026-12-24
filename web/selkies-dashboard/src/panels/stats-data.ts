@@ -320,13 +320,14 @@ export function useDiagnosticsBundle(): DiagnosticsDialogState {
 }
 
 /**
- * The frame rate the stats read their fps against: the configured one, else
- * 60 where the setting names none.
+ * The frame rate the stats read their fps against: the configured one, the
+ * display's own where that is asked for, else 60 where the setting names none.
  * @returns The frame rate in frames per second.
  */
 export function useStatsFramerate(): number {
-  const { framerate } = useSettings();
-  return framerate > 0 ? framerate : 60;
+  const { framerate, framerateFollows, displayFramerate } = useSettings();
+  const asked = framerateFollows && displayFramerate ? displayFramerate : framerate;
+  return asked > 0 ? asked : 60;
 }
 
 /** A row's state; its mark carries it as a shape as well as a color. */

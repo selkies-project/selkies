@@ -410,6 +410,7 @@ pub static SUITES: &[Suite] = &[
             "handle-keys",
             "second-screen-keys",
             "drag-canceled",
+            "stats-match-display",
         ],
         name: None,
     },
