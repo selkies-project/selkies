@@ -1369,8 +1369,8 @@ impl WebRtcService {
                 }
                 st.peak_settled.contains(&did)
             };
-            let (pad, train) = if settled {
-                (0.0, None)
+            let (pad, train, widened) = if settled {
+                (0.0, None, false)
             } else {
                 self.probe_rate(&did, target, ceiling, content, queue_s.unwrap_or(0.0), now)
             };
@@ -1380,10 +1380,13 @@ impl WebRtcService {
                 pad,
                 now + 2.0 * CONGESTION_TICK.as_secs_f64(),
             );
-            if let (Some(run), Some((_, peer))) =
-                (train, padded.get(&did).and_then(|peers| peers.first()))
-            {
-                peer.ask_path(run);
+            if let Some((_, peer)) = padded.get(&did).and_then(|peers| peers.first()) {
+                if widened {
+                    peer.path_widened();
+                }
+                if let Some(run) = train {
+                    peer.ask_path(run);
+                }
             }
             let held = if capped && !settled {
                 None
@@ -1457,8 +1460,8 @@ impl WebRtcService {
                     .is_some_and(|pace| (pace as f64) < target * 1000.0);
             }
             let content = (!paced_under).then_some(0.0);
-            let (pad, train) = if self.st.lock().peak_settled.contains(&did) {
-                (0.0, None)
+            let (pad, train, widened) = if self.st.lock().peak_settled.contains(&did) {
+                (0.0, None, false)
             } else {
                 self.probe_rate(&did, target, ceiling, content, 0.0, now)
             };
@@ -1468,10 +1471,13 @@ impl WebRtcService {
                 pad,
                 now + 2.0 * CONGESTION_TICK.as_secs_f64(),
             );
-            if let (Some(run), Some((_, peer))) =
-                (train, padded.get(&did).and_then(|peers| peers.first()))
-            {
-                peer.ask_path(run);
+            if let Some((_, peer)) = padded.get(&did).and_then(|peers| peers.first()) {
+                if widened {
+                    peer.path_widened();
+                }
+                if let Some(run) = train {
+                    peer.ask_path(run);
+                }
             }
         }
     }
@@ -1513,7 +1519,8 @@ impl WebRtcService {
     /// The padding a display's `PathProbe` asks for after a tick that set `target` under `ceiling`
     /// (kbps), the stream itself having sent `content_bps` over a queue of `queue_s`; none while
     /// its steer holds the padding back (`probe_held`). With it, the run of trains that
-    /// asks a path it does not pad whether it widened (`ws::trains`).
+    /// asks a path it does not pad whether it widened (`ws::trains`), and whether the last one read
+    /// soundly that it did.
     fn probe_rate(
         &self,
         display: &str,
@@ -1522,7 +1529,7 @@ impl WebRtcService {
         content_bps: Option<f64>,
         queue_s: f64,
         now: f64,
-    ) -> (f64, Option<TrainRun>) {
+    ) -> (f64, Option<TrainRun>, bool) {
         let mut guard = self.st.lock();
         let st = &mut *guard;
         let (held, holding) = st.congestion.get(display).map_or((false, false), |s| {
@@ -1539,9 +1546,9 @@ impl WebRtcService {
             debug!(target: "webrtc", "Congestion control[{display}]: no padding at {target:.0} kbps, the capacity's");
         }
         let pad = probe.rate_bps(target, ceiling, content_bps, Some(queue_s), held, now);
-        let train = st.congestion.get_mut(display).and_then(|steer| {
+        let asked = st.congestion.get_mut(display).map(|steer| {
             let trains = st.path_trains.entry(display.to_string()).or_default();
-            let (run, _) = trains.tick(
+            let (run, read) = trains.tick(
                 steer,
                 TrainTick {
                     target_kbps: target,
@@ -1555,9 +1562,10 @@ impl WebRtcService {
                     now,
                 },
             );
-            run
+            (run, read == Some(true))
         });
-        (pad, train)
+        let (train, widened) = asked.unwrap_or_default();
+        (pad, train, widened)
     }
 
     /// Lower or restore a display's capture rate from what its bridge dropped for the budget this

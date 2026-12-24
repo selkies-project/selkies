@@ -101,8 +101,11 @@ pub struct InputConfig {
     /// The uinput mouse helper socket; empty for XTEST.
     pub uinput_mouse_socket: String,
     /// The compositor apps run under when it differs from the capture compositor; empty
-    /// auto-detects.
+    /// auto-detects, and `none` keeps the capture compositor.
     pub app_wayland_display: String,
+    /// Whether the seat types with its layout's own keys alone
+    /// ([`WaylandKeymapOwner::physical`]).
+    pub physical_keys: bool,
     /// The socket the compositor was asked to listen on (`Settings::wayland_socket`).
     pub wayland_socket: Option<String>,
     pub command_enabled: bool,
@@ -131,6 +134,7 @@ impl Default for InputConfig {
             cursor_debug: false,
             uinput_mouse_socket: String::new(),
             app_wayland_display: String::new(),
+            physical_keys: false,
             wayland_socket: None,
             command_enabled: false,
             enable_collab: true,
@@ -159,6 +163,7 @@ impl InputConfig {
             cursor_debug: false,
             uinput_mouse_socket: s.uinput_mouse_socket().to_string(),
             app_wayland_display: s.app_wayland_display().to_string(),
+            physical_keys: s.physical_keys().on,
             wayland_socket: s.wayland_socket(),
             command_enabled: s.command_enabled().on,
             enable_collab: s.enable_collab().on,
@@ -1466,9 +1471,15 @@ impl Dispatcher {
         };
         let built = tokio::task::spawn_blocking({
             let seat = seat.clone();
+            let physical = self.cfg.physical_keys;
             move || {
                 let text = seat.get_xkb_keymap_string().map_err(|e| e.to_string())?;
-                WaylandKeymapOwner::with_overlay(seat, &text, &carried)
+                let owner = WaylandKeymapOwner::with_overlay(seat, &text, &carried);
+                if physical {
+                    owner.map(WaylandKeymapOwner::physical)
+                } else {
+                    owner
+                }
             }
         })
         .await;
@@ -1872,6 +1883,9 @@ impl Dispatcher {
         };
         let capture = self.wayland_display_name();
         let override_ = self.cfg.app_wayland_display.trim();
+        if override_ == "none" {
+            return capture;
+        }
         if !override_.is_empty() {
             return self.adopt_app_wl_display(override_, &capture, "configured");
         }

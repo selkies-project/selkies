@@ -15,9 +15,7 @@
 
 use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 use tokio::sync::Notify;
 
@@ -42,89 +40,6 @@ pub const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
 pub const CLIPBOARD_MIME_UTF8: &str = "text/plain;charset=utf-8";
 /// QEMU selection id for the regular clipboard (`QEMU_CLIPBOARD_SELECTION_CLIPBOARD`).
 pub const CLIPBOARD_SELECTION_CLIPBOARD: u32 = 0;
-/// Maximum time a paste shortcut (`Ctrl+V` / `Cmd+V` / `Shift+Insert`) waits for an in-flight
-/// host clipboard `Grab` to flush into QEMU before being released anyway.
-pub(crate) const CLIPBOARD_PASTE_GATE_MAX: Duration = Duration::from_millis(80);
-
-/// Tracks in-flight host-to-QEMU clipboard reads and queued `Grab` calls so a paste shortcut
-/// arriving immediately after WebSocket clipboard sync waits for `Grab` to reach QEMU instead of
-/// pasting stale content.
-#[derive(Debug, Default)]
-pub(crate) struct ClipboardSyncGate {
-    in_flight: AtomicUsize,
-    notify: Notify,
-}
-
-impl ClipboardSyncGate {
-    /// Creates an idle gate.
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    /// Marks a Wayland clipboard pipe read in flight until the returned guard is dropped.
-    pub(crate) fn begin_read(self: &Arc<Self>) -> ClipboardReadGuard {
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
-        ClipboardReadGuard {
-            gate: Arc::clone(self),
-        }
-    }
-
-    /// Marks a host `SetText` event queued for QEMU `Grab` delivery. Call this before dropping
-    /// the [`ClipboardReadGuard`] so there is no gap between pipe completion and QEMU dispatch.
-    pub(crate) fn note_grab_queued(&self) {
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
-    }
-
-    /// Marks a queued host `SetText` event flushed to QEMU (or dropped on channel failure) and
-    /// wakes any waiting paste gate once no clipboard sync remains in flight.
-    pub(crate) fn note_grab_flushed(&self) {
-        let mut cur = self.in_flight.load(Ordering::Acquire);
-        loop {
-            let next = cur.saturating_sub(1);
-            match self.in_flight.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    if next == 0 {
-                        self.notify.notify_waiters();
-                    }
-                    break;
-                }
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    /// Whether a host clipboard read or QEMU `Grab` flush is currently in flight.
-    pub(crate) fn is_busy(&self) -> bool {
-        self.in_flight.load(Ordering::Acquire) > 0
-    }
-
-    /// Returns a future that resolves when the gate notifies waiters.
-    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
-        self.notify.notified()
-    }
-}
-
-/// RAII guard for an active Wayland clipboard pipe read registered on [`ClipboardSyncGate`].
-pub(crate) struct ClipboardReadGuard {
-    gate: Arc<ClipboardSyncGate>,
-}
-
-impl ClipboardReadGuard {
-    pub(crate) fn gate(&self) -> &Arc<ClipboardSyncGate> {
-        &self.gate
-    }
-}
-
-impl Drop for ClipboardReadGuard {
-    fn drop(&mut self) {
-        self.gate.note_grab_flushed();
-    }
-}
 
 const DISPLAY_QUEUE_CAPACITY: usize = 64;
 
@@ -221,15 +136,15 @@ pub enum DisplayEvent {
         damage: Damage,
     },
     CursorDefine {
+        console: u32,
         width: i32,
         height: i32,
         hot_x: i32,
         hot_y: i32,
         data: Vec<u8>,
     },
-    CursorPosition {
-        x: i32,
-        y: i32,
+    CursorVisible {
+        console: u32,
         visible: bool,
     },
     Disable {
@@ -246,8 +161,9 @@ impl DisplayEvent {
             | Self::UpdateInline { console, .. }
             | Self::ScanoutDmabuf { console, .. }
             | Self::UpdateDmabuf { console, .. }
+            | Self::CursorDefine { console, .. }
+            | Self::CursorVisible { console, .. }
             | Self::Disable { console } => Some(*console),
-            Self::CursorDefine { .. } | Self::CursorPosition { .. } => None,
         }
     }
 
@@ -337,6 +253,9 @@ pub enum InputEvent {
     },
     ReleasePointerButtons,
     ReleaseAll,
+    /// The host's clipboard changed. It travels among the keys, so that one pressed after a copy
+    /// reaches the guest after it.
+    Clipboard(ClipboardEvent),
 }
 
 #[derive(Default)]
@@ -348,16 +267,16 @@ struct QueueState {
 
 impl QueueState {
     /// Keeps of a full queue what shows the newest state: a console's last scanout or disable
-    /// and what came after it, its damage as one rectangle, and the last cursor. Inline updates
+    /// and what came after it, its damage as one rectangle, and its last cursor. Inline updates
     /// stay, as nothing else holds their pixels.
     fn compact(&mut self) {
         let mut kept: VecDeque<DisplayEvent> = VecDeque::new();
         let mut replaced = Vec::new();
-        let (mut shape, mut position) = (false, false);
+        let (mut shapes, mut visible) = (Vec::new(), Vec::new());
         for event in self.events.drain(..).rev() {
             let stale = match &event {
-                DisplayEvent::CursorDefine { .. } => std::mem::replace(&mut shape, true),
-                DisplayEvent::CursorPosition { .. } => std::mem::replace(&mut position, true),
+                DisplayEvent::CursorDefine { console, .. } => seen(&mut shapes, *console),
+                DisplayEvent::CursorVisible { console, .. } => seen(&mut visible, *console),
                 _ => replaced.contains(&event.console()),
             };
             if stale {
@@ -379,6 +298,15 @@ impl QueueState {
         }
         self.events = kept;
     }
+}
+
+/// Whether `console` was in `consoles`, where it is afterwards.
+fn seen(consoles: &mut Vec<u32>, console: u32) -> bool {
+    let before = consoles.contains(&console);
+    if !before {
+        consoles.push(console);
+    }
+    before
 }
 
 /// The smallest rectangle holding both.
@@ -569,9 +497,8 @@ mod tests {
             damage: (0, 0, 8, 8),
         }));
         assert!(tx.push(scanout(0, 12_288)));
-        assert!(tx.push(DisplayEvent::CursorPosition {
-            x: 2,
-            y: 3,
+        assert!(tx.push(DisplayEvent::CursorVisible {
+            console: 0,
             visible: true,
         }));
         let events = rx.drain_now(8);
@@ -588,9 +515,8 @@ mod tests {
         assert!(tx.push(scanout(0, 0)));
         assert!(tx.push(scanout(1, 0)));
         assert!(tx.push(scanout(0, 8192)));
-        assert!(tx.push(DisplayEvent::CursorPosition {
-            x: 0,
-            y: 0,
+        assert!(tx.push(DisplayEvent::CursorVisible {
+            console: 0,
             visible: false,
         }));
         assert!(tx.push(scanout(0, 16_384)));
@@ -642,6 +568,7 @@ mod tests {
             damage: (0, 0, 8, 8),
         };
         let shape = |hot_x| DisplayEvent::CursorDefine {
+            console: 0,
             width: 1,
             height: 1,
             hot_x,

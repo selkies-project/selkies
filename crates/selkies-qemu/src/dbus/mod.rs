@@ -35,7 +35,7 @@ use zbus::message::{Flags, Message, Type as MessageType};
 use zbus::{Connection, DynamicType, MessageStream, OwnedVariant};
 
 use crate::config::{Config, Transport};
-use crate::event::{ClipboardEvent, ClipboardSyncGate, DisplaySender, InputEvent, TouchKind};
+use crate::event::{ClipboardEvent, DisplaySender, InputEvent, TouchKind};
 use crate::keymap::{
     QEMU_BUTTON_WHEEL_DOWN, QEMU_BUTTON_WHEEL_LEFT, QEMU_BUTTON_WHEEL_RIGHT, QEMU_BUTTON_WHEEL_UP,
     evdev_to_qemu, linux_button_to_qemu,
@@ -64,6 +64,10 @@ const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const VM_INTERFACE: &str = "org.qemu.Display1.VM";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
+/// The Caps Lock light in `Keyboard.Modifiers`.
+const CAPS_LOCK_LED: u32 = 1 << 2;
+/// Caps Lock's evdev code, which is its QEMU key number too.
+const KEY_CAPSLOCK: u32 = 58;
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The object path of a QEMU console head.
@@ -282,6 +286,18 @@ impl QemuClient {
                 .as_ref()
                 .is_some_and(|list| list.iter().any(|iface| iface == MULTITOUCH_INTERFACE));
             state.set_keyboard(slot, keyboard);
+            if keyboard {
+                let leds = property::<u32>(
+                    &control,
+                    destination.as_deref(),
+                    &path,
+                    KEYBOARD_INTERFACE,
+                    "Modifiers",
+                )
+                .await
+                .unwrap_or(0);
+                state.set_caps_lock(slot, leds & CAPS_LOCK_LED != 0);
+            }
             state.set_multitouch(slot, multitouch);
 
             let callback = register_display_listener(
@@ -361,20 +377,22 @@ impl QemuClient {
         };
 
         if destination.is_some() {
-            let rule = format!(
-                "type='signal',interface='{PROPERTIES_INTERFACE}',member='PropertiesChanged',arg0='{MOUSE_INTERFACE}'"
-            );
-            if let Err(error) = control
-                .call_method(
-                    Some(DBUS_INTERFACE),
-                    DBUS_PATH,
-                    Some(DBUS_INTERFACE),
-                    "AddMatch",
-                    &(rule,),
-                )
-                .await
-            {
-                debug!(target: "qemu", "AddMatch for Mouse.PropertiesChanged failed: {error}");
+            for interface in [MOUSE_INTERFACE, KEYBOARD_INTERFACE] {
+                let rule = format!(
+                    "type='signal',interface='{PROPERTIES_INTERFACE}',member='PropertiesChanged',arg0='{interface}'"
+                );
+                if let Err(error) = control
+                    .call_method(
+                        Some(DBUS_INTERFACE),
+                        DBUS_PATH,
+                        Some(DBUS_INTERFACE),
+                        "AddMatch",
+                        &(rule,),
+                    )
+                    .await
+                {
+                    debug!(target: "qemu", "AddMatch for {interface} properties failed: {error}");
+                }
             }
         }
 
@@ -408,32 +426,21 @@ impl QemuClient {
         self.clipboard.is_some()
     }
 
-    /// Runs the input, property-watch, and clipboard-forwarding task until shutdown, channel
-    /// closure, or control-peer disconnect.
+    /// Runs the task that passes on input and the host's clipboard and watches properties, until
+    /// shutdown, channel closure, or control-peer disconnect.
     ///
     /// Held keys and buttons are released on every exit path. Pointer bursts are coalesced without
     /// reordering discrete events, and no lock is held across a D-Bus call.
     pub async fn run_input(
         &self,
-        input: mpsc::Receiver<InputEvent>,
-        clipboard_from_wayland: Option<mpsc::Receiver<ClipboardEvent>>,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<(), String> {
-        self.run_input_with_clipboard_sync(input, clipboard_from_wayland, None, shutdown)
-            .await
-    }
-
-    pub(crate) async fn run_input_with_clipboard_sync(
-        &self,
         mut input: mpsc::Receiver<InputEvent>,
-        mut clipboard_from_wayland: Option<mpsc::Receiver<ClipboardEvent>>,
-        clipboard_sync: Option<Arc<ClipboardSyncGate>>,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), String> {
         let mut driver = InputDriver::new(
             self.control.clone(),
             self.destination.clone(),
             Arc::clone(&self.state),
+            self.clipboard.clone(),
         );
         let mut signals = MessageStream::from(&self.control);
         let outcome = 'input: loop {
@@ -444,24 +451,6 @@ impl QemuClient {
                     for event in batch {
                         if let Err(error) = driver.handle(event).await {
                             break 'input Err(error);
-                        }
-                    }
-                }
-                clip = recv_optional(&mut clipboard_from_wayland), if clipboard_from_wayland.is_some() => {
-                    match clip {
-                        Some(event) => {
-                            let is_set_text = matches!(event, ClipboardEvent::SetText { .. });
-                            if let Some(bridge) = self.clipboard.as_ref()
-                                && let Err(error) = bridge.handle_wayland_event(event).await
-                            {
-                                debug!(target: "clipboard", "clipboard send failed: {error}");
-                            }
-                            if is_set_text && let Some(gate) = clipboard_sync.as_ref() {
-                                gate.note_grab_flushed();
-                            }
-                        }
-                        None => {
-                            clipboard_from_wayland = None;
                         }
                     }
                 }
@@ -485,16 +474,19 @@ impl QemuClient {
         outcome
     }
 
-    /// Waits for the control peer to disconnect.
+    /// Waits for QEMU to go: for the control connection, or for the first console's listener,
+    /// which ends with QEMU also where the control connection is to a bus that stays.
     pub async fn closed(&self) {
-        self.control.closed().await;
-    }
-}
-
-async fn recv_optional<T>(receiver: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
-    match receiver.as_mut() {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
+        let listener = async {
+            match self.callbacks.first() {
+                Some(listener) => listener.closed().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = self.control.closed() => {}
+            _ = listener => {}
+        }
     }
 }
 
@@ -657,6 +649,14 @@ fn handle_properties_signal(message: &Message, state: &ConsoleState) {
     > = message.body().deserialize() else {
         return;
     };
+    if interface == KEYBOARD_INTERFACE {
+        if let Some(value) = changed.remove("Modifiers")
+            && let Ok(leds) = u32::try_from(value)
+        {
+            state.set_caps_lock(slot, leds & CAPS_LOCK_LED != 0);
+        }
+        return;
+    }
     if interface != MOUSE_INTERFACE {
         return;
     }
@@ -874,26 +874,36 @@ struct InputDriver {
     state: Arc<ConsoleState>,
     /// QEMU key number and owning console slot by evdev code.
     keys: HashMap<u32, (u32, u32)>,
+    /// Whether the Caps Lock presses passed on so far leave it on.
+    caps_wanted: bool,
     /// Owning console slot by pressed QEMU mouse button index.
     buttons: HashMap<u32, u32>,
     last_absolute: [(u32, u32); 2],
     last_surface_pointer: [Option<(f64, f64)>; 2],
     relative_remainder: [(f64, f64); 2],
     requested_sizes: [(u32, u32); 2],
+    clipboard: Option<ClipboardBridge>,
 }
 
 impl InputDriver {
-    fn new(control: Connection, destination: Option<String>, state: Arc<ConsoleState>) -> Self {
+    fn new(
+        control: Connection,
+        destination: Option<String>,
+        state: Arc<ConsoleState>,
+        clipboard: Option<ClipboardBridge>,
+    ) -> Self {
         Self {
             control,
             destination,
             state,
             keys: HashMap::new(),
+            caps_wanted: false,
             buttons: HashMap::new(),
             last_absolute: [(0, 0); 2],
             last_surface_pointer: [None, None],
             relative_remainder: [(0.0, 0.0); 2],
             requested_sizes: [(0, 0); 2],
+            clipboard,
         }
     }
 
@@ -915,16 +925,10 @@ impl InputDriver {
                     || keyboard_console(&self.state, console),
                     |(console, _)| *console,
                 );
-                let method = if pressed { "Press" } else { "Release" };
-                call_noreply(
-                    &self.control,
-                    self.destination.as_deref(),
-                    &self.path_for(console),
-                    KEYBOARD_INTERFACE,
-                    method,
-                    &(key,),
-                )
-                .await?;
+                if pressed && !self.keys.contains_key(&evdev_code) {
+                    self.settle_caps_lock(console, evdev_code).await?;
+                }
+                self.send_key(console, key, pressed).await?;
                 if pressed {
                     self.keys.insert(evdev_code, (console, key));
                 } else {
@@ -1081,6 +1085,13 @@ impl InputDriver {
                     }
                 }
             }
+            InputEvent::Clipboard(event) => {
+                if let Some(bridge) = self.clipboard.as_ref()
+                    && let Err(error) = bridge.handle_wayland_event(event).await
+                {
+                    debug!(target: "clipboard", "clipboard send failed: {error}");
+                }
+            }
             InputEvent::DisableOutput { console } => {
                 if let Some(slot) = console_slot(console) {
                     self.requested_sizes[slot] = (0, 0);
@@ -1099,6 +1110,38 @@ impl InputDriver {
             }
             InputEvent::ReleasePointerButtons => self.release_pointer_buttons().await,
             InputEvent::ReleaseAll => self.release_all().await,
+        }
+        Ok(())
+    }
+
+    async fn send_key(&self, console: u32, key: u32, pressed: bool) -> Result<(), String> {
+        call_noreply(
+            &self.control,
+            self.destination.as_deref(),
+            &self.path_for(console),
+            KEYBOARD_INTERFACE,
+            if pressed { "Press" } else { "Release" },
+            &(key,),
+        )
+        .await
+    }
+
+    /// Takes back a Caps Lock the guest was left with, before the first key it would change.
+    /// The browser resolves the case of a letter itself and keeps its own Caps Lock key, so
+    /// every letter would come out inverted and nobody could switch it off. The light is
+    /// taken for off from any Caps Lock key until the guest reports it again.
+    async fn settle_caps_lock(&mut self, console: u32, evdev_code: u32) -> Result<(), String> {
+        let stuck = self.state.caps_lock(console) && !self.caps_wanted;
+        if evdev_code == KEY_CAPSLOCK {
+            self.caps_wanted = !self.caps_wanted;
+        } else if stuck {
+            self.send_key(console, KEY_CAPSLOCK, true).await?;
+            self.send_key(console, KEY_CAPSLOCK, false).await?;
+        } else {
+            return Ok(());
+        }
+        for console in 0..2 {
+            self.state.set_caps_lock(console, false);
         }
         Ok(())
     }
@@ -1272,15 +1315,7 @@ impl InputDriver {
     async fn release_all(&mut self) {
         let keys: Vec<(u32, u32)> = self.keys.drain().map(|(_, held)| held).collect();
         for (console, key) in keys {
-            let _ = call_noreply(
-                &self.control,
-                self.destination.as_deref(),
-                &self.path_for(console),
-                KEYBOARD_INTERFACE,
-                "Release",
-                &(key,),
-            )
-            .await;
+            let _ = self.send_key(console, key, false).await;
         }
         self.release_pointer_buttons().await;
     }
@@ -1522,97 +1557,5 @@ mod tests {
         assert_eq!(finite_i32(-3.9), -3);
         assert_eq!(clamp_position(-10, 100), 0);
         assert_eq!(clamp_position(200, 100), 99);
-    }
-
-    #[tokio::test]
-    async fn run_input_with_clipboard_sync_flushes_gate_after_grab() {
-        use std::os::unix::net::UnixStream;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use zbus::Guid;
-        use zbus::connection::Builder;
-
-        struct StubClipboard {
-            grabs: Arc<AtomicUsize>,
-        }
-
-        #[zbus::interface(name = "org.qemu.Display1.Clipboard")]
-        impl StubClipboard {
-            fn register(&self) {}
-            fn unregister(&self) {}
-            fn grab(&self, _selection: u32, _serial: u32, _mimes: Vec<String>) {
-                self.grabs.fetch_add(1, Ordering::AcqRel);
-            }
-            fn release(&self, _selection: u32) {}
-        }
-
-        let (server_stream, client_stream) = UnixStream::pair().unwrap();
-        let grabs = Arc::new(AtomicUsize::new(0));
-        let guid = Guid::generate();
-        let server_task = tokio::spawn({
-            let grabs = Arc::clone(&grabs);
-            async move {
-                Builder::unix_stream(server_stream)
-                    .server(guid)
-                    .p2p()
-                    .serve_at("/org/qemu/Display1/Clipboard", StubClipboard { grabs })
-                    .build()
-                    .await
-                    .unwrap()
-            }
-        });
-        let client_conn = Builder::unix_stream(client_stream)
-            .p2p()
-            .build()
-            .await
-            .unwrap();
-        let _server_conn = server_task.await.unwrap();
-
-        let (to_wl_tx, _to_wl_rx) = mpsc::channel(4);
-        let bridge = ClipboardBridge::new(client_conn.clone(), None, to_wl_tx);
-        bridge.register().await.unwrap();
-        let client = QemuClient {
-            control: client_conn,
-            destination: None,
-            callbacks: Vec::new(),
-            consoles: vec![0],
-            state: Arc::new(ConsoleState::default()),
-            clipboard: Some(bridge),
-        };
-
-        let (_input_tx, input_rx) = mpsc::channel(8);
-        let (clip_tx, clip_rx) = mpsc::channel(8);
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let gate = Arc::new(ClipboardSyncGate::new());
-
-        let task = tokio::spawn({
-            let gate = Arc::clone(&gate);
-            async move {
-                client
-                    .run_input_with_clipboard_sync(input_rx, Some(clip_rx), Some(gate), stop_rx)
-                    .await
-            }
-        });
-
-        gate.note_grab_queued();
-        assert!(gate.is_busy());
-        let notified = gate.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        clip_tx
-            .send(ClipboardEvent::SetText {
-                selection: crate::event::CLIPBOARD_SELECTION_CLIPBOARD,
-                text: "synced".to_owned(),
-            })
-            .await
-            .unwrap();
-
-        tokio::time::timeout(Duration::from_secs(5), notified)
-            .await
-            .expect("ClipboardSyncGate did not wake after Grab");
-        assert!(!gate.is_busy());
-        assert_eq!(grabs.load(Ordering::Acquire), 1);
-
-        let _ = stop_tx.send(true);
-        task.await.unwrap().unwrap();
     }
 }

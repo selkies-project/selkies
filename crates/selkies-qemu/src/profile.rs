@@ -202,6 +202,10 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
         ("SELKIES_SCALING_DPI", "96".to_owned()),
         ("SELKIES_USE_CSS_SCALING", "false|locked".to_owned()),
         ("SELKIES_COLOR_SCHEME", "off".to_owned()),
+        // The guest gets keys, not characters.
+        ("SELKIES_PHYSICAL_KEYS", "true".to_owned()),
+        // The virtual machine is the session: a desktop of the same user is not part of it.
+        ("SELKIES_APP_WAYLAND_DISPLAY", "none".to_owned()),
         // Multi-monitor toggle matches attached QEMU graphic heads.
         (
             "SELKIES_SECOND_SCREEN",
@@ -290,6 +294,8 @@ mod tests {
             "SELKIES_SCALING_DPI=96",
             "SELKIES_USE_CSS_SCALING=false|locked",
             "SELKIES_COLOR_SCHEME=off",
+            "SELKIES_PHYSICAL_KEYS=true",
+            "SELKIES_APP_WAYLAND_DISPLAY=none",
             "SELKIES_SECOND_SCREEN=false|locked",
             "SELKIES_AUDIO_ENABLED=false|locked",
             "SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS=false",

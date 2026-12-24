@@ -309,7 +309,7 @@ mod tests {
         let theirs = rtc_rtp::codec::h264::H264Payloader::default()
             .payload(PACKET_MAX, &frame)
             .unwrap();
-        // This aggregates every small NAL into one STAP-A; Pion's payloader aggregates
+        // This aggregates every small NAL into one STAP-A; the crate's aggregates
         // the parameter sets alone and sends the slice separately.
         assert_eq!(ours.len(), 1);
         assert_eq!(theirs.len(), 2);

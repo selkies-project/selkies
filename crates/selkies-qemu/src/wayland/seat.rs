@@ -12,12 +12,11 @@
 //! through the bounded channel and its ordered overflow queue.
 
 use std::collections::{HashMap, VecDeque};
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::FileExt;
+use std::time::Duration;
 
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::time::Instant;
-use wayland_client::protocol::wl_keyboard::{self, KeymapFormat, WlKeyboard};
+use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_touch::{self, WlTouch};
@@ -26,31 +25,22 @@ use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v
     self, ZwpRelativePointerV1,
 };
 
-use crate::event::{CLIPBOARD_PASTE_GATE_MAX, ClipboardSyncGate, InputEvent, TouchKind};
+use crate::event::{InputEvent, TouchKind};
 use crate::wayland::surface::WaylandState;
 
 const INPUT_BACKLOG: usize = 512;
-const EVDEV_KEY_LEFTCTRL: u32 = 29;
-const EVDEV_KEY_LEFTSHIFT: u32 = 42;
-const EVDEV_KEY_V: u32 = 47;
-const EVDEV_KEY_RIGHTSHIFT: u32 = 54;
-const EVDEV_KEY_RIGHTCTRL: u32 = 97;
-const EVDEV_KEY_INSERT: u32 = 110;
-const EVDEV_KEY_LEFTMETA: u32 = 125;
-const EVDEV_KEY_RIGHTMETA: u32 = 126;
-/// Standard XKB depressed modifier bits delivered by `wl_keyboard::Event::Modifiers`.
-const XKB_MOD_SHIFT: u32 = 1 << 0;
-const XKB_MOD_CTRL: u32 = 1 << 2;
-const XKB_MOD_MOD4: u32 = 1 << 6;
-/// Upper bound on XKB v1 keymap text read from `wl_keyboard::Event::Keymap` to resolve `v`.
-const MAX_KEYMAP_BYTES: usize = 256 * 1024;
+/// How long input waits at most for the text of a copy on the host. The compositor answers in
+/// about a millisecond; a program that never does costs this once per copy.
+const COPY_WAIT: Duration = Duration::from_millis(80);
 
-/// Ordered, bounded staging for input produced while the D-Bus input channel is full or while a
-/// `Ctrl+V` / `Cmd+V` press waits briefly for an in-flight host clipboard `Grab` to flush.
+/// Ordered, bounded staging for input produced while the D-Bus input channel is full, or while
+/// the text of a copy on the host is read: whatever pastes in the guest, a shortcut of any
+/// layout or a menu, comes after the copy.
 #[derive(Debug, Default)]
 pub(crate) struct InputOutbox {
     events: VecDeque<InputEvent>,
-    paste_gate_deadline: Option<Instant>,
+    /// Input since a copy whose text is being read, and until when it waits.
+    held: Option<(VecDeque<InputEvent>, Instant)>,
 }
 
 impl InputOutbox {
@@ -58,53 +48,42 @@ impl InputOutbox {
         self.events.is_empty()
     }
 
-    pub(crate) fn arm_paste_gate(&mut self, deadline: Instant) {
-        if self.paste_gate_deadline.is_none() {
-            self.paste_gate_deadline = Some(deadline);
-        }
+    pub(crate) fn held_until(&self) -> Option<Instant> {
+        self.held.as_ref().map(|(_, until)| *until)
     }
 
-    pub(crate) fn paste_gate_deadline(&self) -> Option<Instant> {
-        self.paste_gate_deadline
+    /// Holds the input from here on until `release`, or for `COPY_WAIT`. One copy after another
+    /// does not prolong it.
+    pub(crate) fn hold(&mut self) {
+        self.held
+            .get_or_insert_with(|| (VecDeque::new(), Instant::now() + COPY_WAIT));
     }
 
-    pub(crate) fn paste_gate_active(
-        &mut self,
-        sync_gate: Option<&ClipboardSyncGate>,
-        now: Instant,
-    ) -> bool {
-        let Some(deadline) = self.paste_gate_deadline else {
-            return false;
-        };
-        if now >= deadline || !sync_gate.is_some_and(ClipboardSyncGate::is_busy) {
-            self.paste_gate_deadline = None;
-            return false;
+    /// Ends the hold: `copy` goes ahead of what waited for it.
+    pub(crate) fn release(&mut self, copy: Option<InputEvent>) {
+        self.events.extend(copy);
+        if let Some((held, _)) = self.held.take() {
+            self.events.extend(held);
         }
-        true
     }
 
     pub(crate) fn emit(&mut self, sender: &mpsc::Sender<InputEvent>, event: InputEvent) {
-        if self.paste_gate_deadline.is_some() {
-            self.stage(event);
-            return;
-        }
         self.flush(sender);
-        if self.events.is_empty() {
-            match sender.try_send(event) {
-                Ok(()) => return,
-                Err(TrySendError::Closed(_)) => return,
-                Err(TrySendError::Full(event)) => {
-                    self.stage(event);
-                    return;
-                }
-            }
+        if let Some((held, _)) = &mut self.held {
+            stage(held, event);
+        } else if !self.events.is_empty() {
+            stage(&mut self.events, event);
+        } else if let Err(TrySendError::Full(event)) = sender.try_send(event) {
+            stage(&mut self.events, event);
         }
-        self.stage(event);
     }
 
     pub(crate) fn flush(&mut self, sender: &mpsc::Sender<InputEvent>) -> usize {
-        if self.paste_gate_deadline.is_some() {
-            return 0;
+        // A backlog that fills up would lose a key's release.
+        if self.held.as_ref().is_some_and(|(held, until)| {
+            held.len() >= INPUT_BACKLOG / 2 || Instant::now() >= *until
+        }) {
+            self.release(None);
         }
         let mut sent = 0;
         while let Some(event) = self.events.pop_front() {
@@ -128,40 +107,36 @@ impl InputOutbox {
         permit: mpsc::Permit<'_, InputEvent>,
         sender: &mpsc::Sender<InputEvent>,
     ) {
-        if self.paste_gate_deadline.is_some() {
-            return;
-        }
         if let Some(event) = self.events.pop_front() {
             permit.send(event);
         }
         self.flush(sender);
     }
 
-    fn stage(&mut self, event: InputEvent) {
-        if self
-            .events
-            .back_mut()
-            .is_some_and(|last| merge_motion(last, &event))
-        {
-            return;
-        }
-        if self.events.len() == INPUT_BACKLOG {
-            if is_motion(&event) {
-                return;
-            }
-            if let Some(pos) = self.events.iter().position(is_motion) {
-                self.events.remove(pos);
-            } else {
-                self.events.pop_front();
-            }
-        }
-        self.events.push_back(event);
-    }
-
     #[cfg(test)]
     fn len(&self) -> usize {
         self.events.len()
     }
+}
+
+fn stage(events: &mut VecDeque<InputEvent>, event: InputEvent) {
+    if events
+        .back_mut()
+        .is_some_and(|last| merge_motion(last, &event))
+    {
+        return;
+    }
+    if events.len() >= INPUT_BACKLOG {
+        if is_motion(&event) {
+            return;
+        }
+        if let Some(pos) = events.iter().position(is_motion) {
+            events.remove(pos);
+        } else {
+            events.pop_front();
+        }
+    }
+    events.push_back(event);
 }
 
 fn is_motion(event: &InputEvent) -> bool {
@@ -280,7 +255,7 @@ struct PendingAbsoluteMotion {
 }
 
 /// Wheel, pointer-frame motion deduplication, fractional-detent, and active touch state for one seat.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct SeatInputState {
     vertical_120: i32,
     horizontal_120: i32,
@@ -296,130 +271,9 @@ pub(crate) struct SeatInputState {
     frame_absolute: Option<PendingAbsoluteMotion>,
     frame_relative: Option<(f64, f64)>,
     touches: HashMap<i32, ActiveTouch>,
-    ctrl_left: bool,
-    ctrl_right: bool,
-    meta_left: bool,
-    meta_right: bool,
-    shift_left: bool,
-    shift_right: bool,
-    /// Depressed modifier mask from `wl_keyboard::Event::Modifiers`, keeping modifier state
-    /// accurate when Ctrl/Meta/Shift is already held across focus enter.
-    mods_depressed: u32,
-    /// Evdev keycode mapped to keysym `v` in the active XKB keymap (defaults to US QWERTY `47`).
-    paste_v_code: u32,
-}
-
-impl Default for SeatInputState {
-    fn default() -> Self {
-        Self {
-            vertical_120: 0,
-            horizontal_120: 0,
-            continuous_vertical: 0.0,
-            continuous_horizontal: 0.0,
-            frame_vertical: 0,
-            frame_horizontal: 0,
-            frame_continuous_vertical: 0.0,
-            frame_continuous_horizontal: 0.0,
-            frame_discrete: false,
-            frame_had_absolute: false,
-            frame_emitted_relative: false,
-            frame_absolute: None,
-            frame_relative: None,
-            touches: HashMap::new(),
-            ctrl_left: false,
-            ctrl_right: false,
-            meta_left: false,
-            meta_right: false,
-            shift_left: false,
-            shift_right: false,
-            mods_depressed: 0,
-            paste_v_code: EVDEV_KEY_V,
-        }
-    }
 }
 
 impl SeatInputState {
-    fn record_key(&mut self, evdev_code: u32, pressed: bool) {
-        match evdev_code {
-            EVDEV_KEY_LEFTCTRL => {
-                self.ctrl_left = pressed;
-                if !pressed && !self.ctrl_right {
-                    self.mods_depressed &= !XKB_MOD_CTRL;
-                }
-            }
-            EVDEV_KEY_RIGHTCTRL => {
-                self.ctrl_right = pressed;
-                if !pressed && !self.ctrl_left {
-                    self.mods_depressed &= !XKB_MOD_CTRL;
-                }
-            }
-            EVDEV_KEY_LEFTMETA => {
-                self.meta_left = pressed;
-                if !pressed && !self.meta_right {
-                    self.mods_depressed &= !XKB_MOD_MOD4;
-                }
-            }
-            EVDEV_KEY_RIGHTMETA => {
-                self.meta_right = pressed;
-                if !pressed && !self.meta_left {
-                    self.mods_depressed &= !XKB_MOD_MOD4;
-                }
-            }
-            EVDEV_KEY_LEFTSHIFT => {
-                self.shift_left = pressed;
-                if !pressed && !self.shift_right {
-                    self.mods_depressed &= !XKB_MOD_SHIFT;
-                }
-            }
-            EVDEV_KEY_RIGHTSHIFT => {
-                self.shift_right = pressed;
-                if !pressed && !self.shift_left {
-                    self.mods_depressed &= !XKB_MOD_SHIFT;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn record_modifiers(&mut self, mods_depressed: u32) {
-        self.mods_depressed = mods_depressed;
-    }
-
-    fn set_paste_v_code(&mut self, code: Option<u32>) {
-        self.paste_v_code = code.unwrap_or(EVDEV_KEY_V);
-    }
-
-    fn clear_modifiers(&mut self) {
-        self.ctrl_left = false;
-        self.ctrl_right = false;
-        self.meta_left = false;
-        self.meta_right = false;
-        self.shift_left = false;
-        self.shift_right = false;
-        self.mods_depressed = 0;
-    }
-
-    fn ctrl_or_meta_held(&self) -> bool {
-        self.ctrl_left
-            || self.ctrl_right
-            || self.meta_left
-            || self.meta_right
-            || (self.mods_depressed & (XKB_MOD_CTRL | XKB_MOD_MOD4)) != 0
-    }
-
-    fn shift_held(&self) -> bool {
-        self.shift_left || self.shift_right || (self.mods_depressed & XKB_MOD_SHIFT) != 0
-    }
-
-    /// Whether pressing `evdev_code` initiates a clipboard paste shortcut (`Ctrl+V`, `Cmd+V`, or
-    /// `Shift+Insert`) using the active keymap's `v` keycode.
-    fn is_paste_trigger(&self, evdev_code: u32, pressed: bool) -> bool {
-        if !pressed {
-            return false;
-        }
-        (evdev_code == self.paste_v_code && self.ctrl_or_meta_held())
-            || (evdev_code == EVDEV_KEY_INSERT && self.shift_held())
-    }
     fn note_pointer_enter(&mut self) {
         self.frame_had_absolute = true;
         self.frame_emitted_relative = false;
@@ -642,7 +496,6 @@ impl Dispatch<WlSeat, ()> for WaylandState {
                 state.keyboard = Some(seat.get_keyboard(queue, ()));
             } else if !keyboard && let Some(keyboard) = state.keyboard.take() {
                 keyboard.release();
-                state.seat_state.clear_modifiers();
                 state.emit_input(InputEvent::ReleaseAll);
             }
 
@@ -664,7 +517,6 @@ impl WaylandState {
     }
 
     fn keyboard_leave(&mut self) {
-        self.seat_state.clear_modifiers();
         self.emit_input(InputEvent::ReleaseAll);
     }
 
@@ -778,149 +630,17 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                     wl_keyboard::KeyState::Released => false,
                     _ => return,
                 };
-                state.seat_state.record_key(key, pressed);
-                if state.seat_state.is_paste_trigger(key, pressed)
-                    && state
-                        .clipboard_sync
-                        .as_deref()
-                        .is_some_and(ClipboardSyncGate::is_busy)
-                {
-                    state
-                        .input_outbox
-                        .arm_paste_gate(Instant::now() + CLIPBOARD_PASTE_GATE_MAX);
-                }
                 state.emit_input(InputEvent::Key {
                     console: state.keyboard_console,
                     evdev_code: key,
                     pressed,
                 });
             }
-            wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
-                state.seat_state.record_modifiers(mods_depressed);
-            }
             wl_keyboard::Event::Leave { .. } => state.keyboard_leave(),
-            wl_keyboard::Event::Keymap { format, fd, size } => {
-                if matches!(format, WEnum::Value(KeymapFormat::XkbV1)) {
-                    state
-                        .seat_state
-                        .set_paste_v_code(read_xkb_v_evdev_code(fd, size));
-                } else {
-                    drop(fd);
-                }
-            }
+            wl_keyboard::Event::Keymap { fd, .. } => drop(fd),
             _ => {}
         }
     }
-}
-
-/// Reads an XKB v1 keymap `memfd` from offset 0 without perturbing any shared file offset and
-/// resolves the evdev keycode mapped to keysym `v`.
-fn read_xkb_v_evdev_code(fd: OwnedFd, size: u32) -> Option<u32> {
-    let cap = usize::try_from(size).ok()?.min(MAX_KEYMAP_BYTES);
-    if cap == 0 {
-        return None;
-    }
-    let file = std::fs::File::from(fd);
-    let mut buf = vec![0u8; cap];
-    let mut total = 0usize;
-    while total < cap {
-        let Ok(n) = file.read_at(&mut buf[total..], u64::try_from(total).ok()?) else {
-            break;
-        };
-        if n == 0 {
-            break;
-        }
-        total += n;
-    }
-    buf.truncate(total);
-    // Strip trailing NUL byte included in XKB v1 keymap buffers.
-    while buf.last() == Some(&0) {
-        buf.pop();
-    }
-    let text = std::str::from_utf8(&buf).ok()?;
-    parse_xkb_v_evdev_code(text)
-}
-
-/// Resolves the Linux evdev keycode (`xkb_keycode - 8`) bound to the base keysym `v` in an XKB v1
-/// text keymap, supporting non-QWERTY layouts such as Dvorak (`<AB09> = 60` -> `52`) and Colemak
-/// without adding a native `libxkbcommon` dependency.
-fn parse_xkb_v_evdev_code(keymap: &str) -> Option<u32> {
-    let mut codes: HashMap<&str, u32> = HashMap::new();
-    let mut aliases: Vec<(&str, &str)> = Vec::new();
-    let mut in_keycodes = false;
-    let mut in_symbols = false;
-
-    for raw_line in keymap.lines() {
-        let line = raw_line.trim();
-        if line.starts_with("xkb_keycodes") {
-            in_keycodes = true;
-            in_symbols = false;
-            continue;
-        }
-        if line.starts_with("xkb_symbols") {
-            in_keycodes = false;
-            in_symbols = true;
-            // Resolve any recorded keycode aliases once before scanning symbols.
-            for (alias, target) in aliases.drain(..) {
-                if let Some(&code) = codes.get(target) {
-                    codes.entry(alias).or_insert(code);
-                }
-            }
-            continue;
-        }
-        if line.starts_with("xkb_") {
-            in_keycodes = false;
-            in_symbols = false;
-            continue;
-        }
-
-        if in_keycodes {
-            if let Some(rest) = line.strip_prefix("alias") {
-                if let Some((lhs, rhs)) = rest.split_once('=')
-                    && let (Some(a), Some(b)) =
-                        (extract_xkb_key_name(lhs), extract_xkb_key_name(rhs))
-                {
-                    aliases.push((a, b));
-                }
-            } else if let Some((lhs, rhs)) = line.split_once('=')
-                && let Some(name) = extract_xkb_key_name(lhs)
-                && let Ok(code) = rhs.trim().trim_end_matches(';').trim().parse::<u32>()
-            {
-                codes.insert(name, code);
-            }
-        } else if in_symbols
-            && let Some(rest) = line.strip_prefix("key")
-            && rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '<')
-            && let Some((name, after_name)) = extract_xkb_key_name_and_rest(rest)
-            && let Some(first_sym) = extract_first_xkb_keysym(after_name)
-            && first_sym == "v"
-        {
-            return codes.get(name).and_then(|&xkb| xkb.checked_sub(8));
-        }
-    }
-    None
-}
-
-fn extract_xkb_key_name(text: &str) -> Option<&str> {
-    let start = text.find('<')?;
-    let end = text[start + 1..].find('>')?;
-    Some(&text[start + 1..start + 1 + end])
-}
-
-fn extract_xkb_key_name_and_rest(text: &str) -> Option<(&str, &str)> {
-    let start = text.find('<')?;
-    let end = text[start + 1..].find('>')?;
-    let name = &text[start + 1..start + 1 + end];
-    let rest = &text[start + 2 + end..];
-    Some((name, rest))
-}
-
-fn extract_first_xkb_keysym(text: &str) -> Option<&str> {
-    let open = text.find('[')?;
-    let close = text[open + 1..].find(']')?;
-    let inner = &text[open + 1..open + 1 + close];
-    let first = inner.split(',').next()?.trim();
-    (!first.is_empty()).then_some(first)
 }
 
 impl Dispatch<WlPointer, ()> for WaylandState {
@@ -1202,7 +922,7 @@ mod tests {
     #[test]
     fn pointer_focus_changes_do_not_release_held_keys() {
         let (sender, mut receiver) = mpsc::channel(4);
-        let mut state = WaylandState::new(2, sender, None);
+        let mut state = WaylandState::new(2, sender, false);
         state.emit_input(InputEvent::Key {
             console: 0,
             evdev_code: 30,
@@ -1340,7 +1060,7 @@ mod tests {
     #[test]
     fn legacy_seat_without_pointer_frame_dispatches_motion_immediately() {
         let (sender, mut receiver) = mpsc::channel(8);
-        let mut state = WaylandState::new(1, sender, None);
+        let mut state = WaylandState::new(1, sender, false);
         state.has_pointer_frame = false;
 
         state.handle_pointer_motion(0, 42.0, 24.0, 800, 600);
@@ -1373,7 +1093,7 @@ mod tests {
     #[test]
     fn wayland_state_pointer_frame_emits_single_motion_event_for_dual_motion_frame() {
         let (sender, mut receiver) = mpsc::channel(8);
-        let mut state = WaylandState::new(2, sender, None);
+        let mut state = WaylandState::new(2, sender, false);
         state.pointer_console = 0;
         state
             .seat_state
@@ -1463,7 +1183,7 @@ mod tests {
     #[test]
     fn keyboard_leave_releases_held_keys() {
         let (sender, mut receiver) = mpsc::channel(4);
-        let mut state = WaylandState::new(2, sender, None);
+        let mut state = WaylandState::new(2, sender, false);
         state.emit_input(InputEvent::Key {
             console: 1,
             evdev_code: 30,
@@ -1472,6 +1192,28 @@ mod tests {
         state.keyboard_leave();
         assert!(matches!(receiver.try_recv(), Ok(InputEvent::Key { .. })));
         assert!(matches!(receiver.try_recv(), Ok(InputEvent::ReleaseAll)));
+    }
+
+    #[test]
+    fn a_hold_ends_before_the_backlog_would_lose_an_event() {
+        let (sender, mut receiver) = mpsc::channel(INPUT_BACKLOG);
+        let mut outbox = InputOutbox::default();
+        let key = |evdev_code| InputEvent::Key {
+            console: 0,
+            evdev_code,
+            pressed: true,
+        };
+        outbox.held = Some((VecDeque::new(), Instant::now() + Duration::from_secs(60)));
+        for code in 0..100 {
+            outbox.emit(&sender, key(code));
+        }
+        assert!(receiver.try_recv().is_err());
+        for code in 100..400 {
+            outbox.emit(&sender, key(code));
+        }
+        for code in 0..400 {
+            assert_eq!(receiver.try_recv().ok(), Some(key(code)));
+        }
     }
 
     #[test]
@@ -1528,92 +1270,5 @@ mod tests {
             events.last(),
             Some(InputEvent::PointerAbsolute { x: 499.0, .. })
         ));
-    }
-
-    #[test]
-    fn paste_gate_defers_keys_in_fifo_order_until_grab_flushes_or_cap_expires() {
-        let (sender, mut receiver) = mpsc::channel(16);
-        let mut outbox = InputOutbox::default();
-        let mut seat = SeatInputState::default();
-        let gate = std::sync::Arc::new(ClipboardSyncGate::new());
-
-        // Modifier tracking enables paste gating for Ctrl/Meta+V and Shift+Insert, including
-        // authoritative `wl_keyboard::Event::Modifiers` across focus changes.
-        assert!(!seat.ctrl_or_meta_held());
-        seat.record_key(EVDEV_KEY_LEFTCTRL, true);
-        assert!(seat.is_paste_trigger(EVDEV_KEY_V, true));
-        assert!(!seat.is_paste_trigger(EVDEV_KEY_V, false));
-        seat.clear_modifiers();
-        assert!(!seat.ctrl_or_meta_held());
-        seat.record_modifiers(XKB_MOD_CTRL);
-        assert!(seat.is_paste_trigger(EVDEV_KEY_V, true));
-        seat.clear_modifiers();
-        seat.record_key(EVDEV_KEY_LEFTMETA, true);
-        assert!(seat.is_paste_trigger(EVDEV_KEY_V, true));
-        seat.clear_modifiers();
-        seat.record_key(EVDEV_KEY_LEFTSHIFT, true);
-        assert!(seat.is_paste_trigger(EVDEV_KEY_INSERT, true));
-        assert!(!seat.is_paste_trigger(EVDEV_KEY_V, true));
-
-        // Non-QWERTY keymap resolves `v` (e.g. Dvorak `<AB09> = 60` -> evdev `52`).
-        let dvorak = r#"
-            xkb_keymap {
-                xkb_keycodes "(unnamed)" {
-                    <AB04> = 55;
-                    <AB09> = 60;
-                    alias <DOT> = <AB09>;
-                };
-                xkb_symbols "(unnamed)" {
-                    key <AB04> { [ k, K ] };
-                    key <DOT> { [ v, V ] };
-                };
-            };
-        "#;
-        assert_eq!(parse_xkb_v_evdev_code(dvorak), Some(52));
-        seat.set_paste_v_code(parse_xkb_v_evdev_code(dvorak));
-        seat.clear_modifiers();
-        seat.record_modifiers(XKB_MOD_CTRL);
-        assert!(seat.is_paste_trigger(52, true));
-        assert!(!seat.is_paste_trigger(EVDEV_KEY_V, true));
-
-        // Arm the gate while a clipboard Grab is in flight: V press + release stage in FIFO order.
-        let now = Instant::now();
-        gate.note_grab_queued();
-        outbox.arm_paste_gate(now + CLIPBOARD_PASTE_GATE_MAX);
-        assert!(outbox.paste_gate_active(Some(&gate), now));
-
-        let v_down = InputEvent::Key {
-            console: 0,
-            evdev_code: EVDEV_KEY_V,
-            pressed: true,
-        };
-        let v_up = InputEvent::Key {
-            console: 0,
-            evdev_code: EVDEV_KEY_V,
-            pressed: false,
-        };
-        outbox.emit(&sender, v_down.clone());
-        outbox.emit(&sender, v_up.clone());
-        assert_eq!(outbox.flush(&sender), 0);
-        assert!(receiver.try_recv().is_err());
-
-        // Flushing the clipboard Grab immediately clears the gate and drains keys in FIFO order.
-        gate.note_grab_flushed();
-        assert!(!outbox.paste_gate_active(Some(&gate), now));
-        assert_eq!(outbox.flush(&sender), 2);
-        assert_eq!(receiver.try_recv().ok(), Some(v_down.clone()));
-        assert_eq!(receiver.try_recv().ok(), Some(v_up));
-
-        // Even if the Grab never finishes, the 80 ms hard cap releases queued keys.
-        gate.note_grab_queued();
-        let start = Instant::now();
-        outbox.arm_paste_gate(start + CLIPBOARD_PASTE_GATE_MAX);
-        outbox.emit(&sender, v_down.clone());
-        assert!(
-            outbox.paste_gate_active(Some(&gate), start + std::time::Duration::from_millis(40))
-        );
-        assert!(!outbox.paste_gate_active(Some(&gate), start + CLIPBOARD_PASTE_GATE_MAX));
-        assert_eq!(outbox.flush(&sender), 1);
-        assert_eq!(receiver.try_recv().ok(), Some(v_down));
     }
 }

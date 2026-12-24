@@ -22,7 +22,7 @@ log = { version = "0.4", features = ["std"] }
 rustix = { version = "1", features = ["fs", "mm", "net", "pipe", "rand"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha1 = "0.10"
+sha1 = "0.11"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
@@ -30,5 +30,6 @@ zbus = { version = "6", default-features = false, features = ["default-rt", "p2p
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 wayland-protocols = { version = "0.32", features = ["server"] }
 wayland-server = "0.31"

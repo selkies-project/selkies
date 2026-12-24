@@ -1698,7 +1698,7 @@ const NumpadTranslations_NumLockOff = {
     [KeyTable.XK_KP_Enter]: KeyTable.XK_Return,
 };
 
-/** Event-to-keysym resolution, following noVNC's handling of engine differences. */
+/** Event-to-keysym resolution, with what the browser engines do differently. */
 const KeyboardUtil = {
     /**
      * Physical key code of an event, derived from the legacy `keyCode` and

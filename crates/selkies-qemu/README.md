@@ -61,6 +61,11 @@ header.
   - `xdg_toplevel` configure sizes (scaled by `wl_output` scale) become
     `Console.SetUIInfo`, with the second console placed immediately to the right
     of the primary console.
+  - The guest gets keys, not characters, so it needs the keyboard layout of the
+    browser's machine, as with a monitor and keyboard of its own. The profile
+    sets `SELKIES_PHYSICAL_KEYS`: a character without a key on that layout is
+    typed with a dead key (ê), and text an input method composed in the browser
+    is left out; the Hangul and Japanese keys switch the guest's own.
 - **Clipboard:** `org.qemu.Display1.Clipboard` bridges UTF-8 plain text
   bidirectionally with Wayland's `ext_data_control_v1`. Guest clipboard sync
   requires both QEMU's `-chardev qemu-vdagent,id=vdagent0,name=vdagent,clipboard=on`
@@ -240,7 +245,10 @@ Two containers that share a PID namespace (`docker run --pid=container:NAME`,
 
 A guest's reboot keeps the session. When QEMU itself ends, `selkies qemu` ends
 with exit status 1; whatever restarts both can use `--wait`, with which the
-bridge waits for QEMU's socket.
+bridge waits for QEMU's socket. With `--reconnect` the server and its browsers
+stay instead, and the picture returns when QEMU is started again. What the
+dashboard offers (sound, clipboard, second display) stays as the first QEMU had
+it.
 
 ## Tests
 

@@ -29,7 +29,8 @@ use xkbcommon::xkb;
 
 use super::keysyms::{
     KEYSYM_ISO_LEVEL3_SHIFT, KEYSYM_SHIFT_L, KEYSYM_SHIFT_R, character_to_layout_keysym,
-    overlay_bind_keysym, universal_text_keysym,
+    cyrillic_to_qwerty, dead_key_keysyms, keysym_to_character, overlay_bind_keysym,
+    universal_text_keysym,
 };
 use super::seat::WaylandSeat;
 
@@ -69,6 +70,9 @@ pub struct WaylandKeymapOwner {
     overlay_codes: Vec<u32>,
     /// How many of `overlay_codes` are text spares.
     text_codes: usize,
+    /// The places of a US keyboard's keysyms, where the seat types with physical keys alone
+    /// ([`Self::physical`]).
+    us: Option<HashMap<u32, Placement>>,
     /// Held keysym to `(keycode, synthesized modifier keycodes)`.
     pressed: HashMap<u32, (u32, Vec<u32>)>,
     /// Synthesized modifier keycode to holder count.
@@ -140,7 +144,12 @@ impl WaylandKeymapOwner {
                     if (VENDOR_FIRST..=VENDOR_LAST).contains(&sym) {
                         spare += 1;
                     }
-                    map.entry(sym).or_insert((kc, level));
+                    let place = map.entry(sym).or_insert((kc, level));
+                    // The key that has it without AltGr: the dead circumflex of a German
+                    // keyboard is a key of its own, which a guest knows, and on AltGr+ä.
+                    if place.1 >= 2 && level < 2 {
+                        *place = (kc, level);
+                    }
                 }
             }
             if kc < SUB256_CEILING && kc >= lo.max(9) {
@@ -173,10 +182,48 @@ impl WaylandKeymapOwner {
             overlay_order: carried.iter().map(|(sym, _)| *sym).collect(),
             overlay_codes,
             text_codes,
+            us: None,
             pressed: HashMap::new(),
             mod_refs: HashMap::new(),
             down: HashSet::new(),
         })
+    }
+
+    /// Types with the keys of the base layout alone and binds none, for a program that passes
+    /// on the keys it gets rather than their characters, such as a virtual machine's display:
+    /// the guest reads them with a layout of its own, where a spare key says nothing or
+    /// something else.
+    pub fn physical(mut self) -> Self {
+        let us = pixelflux::wayland::keymap::compile_rmlvo("", "", "us", "", "")
+            .and_then(|text| Self::new(self.seat.clone(), &text).ok())
+            .map(|owner| owner.map);
+        self.us = Some(us.unwrap_or_default());
+        self.overlay_codes.clear();
+        self.text_codes = 0;
+        self
+    }
+
+    /// The keys that type `keysym` under [`Self::physical`]: its own; the dead key and letter
+    /// that spell it (ê); the one a Cyrillic letter shares with a Latin one the layout has; or
+    /// the one it has on a US keyboard, since the guest may have switched between that and
+    /// this layout. Empty where there is none.
+    fn physical_places(&self, keysym: u32) -> Vec<Placement> {
+        let own = |k: u32| self.map.get(&k).copied();
+        let ch = keysym_to_character(keysym);
+        // A layout names a letter by its own keysym, where the client may give the code point.
+        let keysym = ch.map_or(keysym, character_to_layout_keysym);
+        if let Some(place) = own(keysym) {
+            return vec![place];
+        }
+        if let Some(pair) = ch.and_then(|ch| dead_key_keysyms(ch, |k| self.map.contains_key(&k))) {
+            return pair.into_iter().filter_map(own).collect();
+        }
+        let us = || self.us.as_ref()?.get(&keysym).copied();
+        cyrillic_to_qwerty(keysym)
+            .and_then(own)
+            .or_else(us)
+            .into_iter()
+            .collect()
     }
 
     /// Whether the base keymap carries this keysym on some key and level, so it can be
@@ -417,6 +464,22 @@ impl WaylandKeymapOwner {
     /// overlay keycode is held down, which only the first run can meet); true once the full
     /// text is injected.
     pub fn type_text(&mut self, text: &str, neutralize: bool) -> Result<bool, String> {
+        if self.us.is_some() {
+            let places: Vec<Placement> = text
+                .chars()
+                .filter_map(|ch| {
+                    let own = character_to_layout_keysym(ch);
+                    if self.map.contains_key(&own) {
+                        Some(own)
+                    } else {
+                        universal_text_keysym(ch)
+                    }
+                })
+                .flat_map(|keysym| self.physical_places(keysym))
+                .collect();
+            self.tap_places(&places, neutralize)?;
+            return Ok(true);
+        }
         let mut keysyms = Vec::new();
         for ch in text.chars() {
             let mut ks = character_to_layout_keysym(ch);
@@ -488,6 +551,26 @@ impl WaylandKeymapOwner {
         Ok(true)
     }
 
+    /// Tap `places` in order; with `neutralize`, with the held Shift and AltGr lifted around
+    /// them.
+    fn tap_places(&mut self, places: &[Placement], neutralize: bool) -> Result<(), String> {
+        if places.is_empty() {
+            return Ok(());
+        }
+        let lifted = if neutralize {
+            self.lift_level_mods()?
+        } else {
+            Vec::new()
+        };
+        let mut events = Vec::new();
+        for (kc, level) in places {
+            let mods = self.mods_for_level(*level);
+            self.tap(*kc, &mods, &mut events);
+        }
+        self.inject_run(events)?;
+        self.restore_level_mods(&lifted)
+    }
+
     /// Press a keysym, overlay-binding it first when the base layout lacks it.
     ///
     /// Only modifiers not already down are synthesized; a modifier the client holds as its own
@@ -500,8 +583,18 @@ impl WaylandKeymapOwner {
             // Auto-repeat re-press: the first press already charged the refcounts.
             return self.inject(kc, 1);
         }
-        let (kc, mods) = match self.map.get(&keysym) {
-            Some((kc, level)) => (*kc, self.mods_for_level(*level)),
+        let mut place = self.map.get(&keysym).copied();
+        if place.is_none() && self.us.is_some() {
+            let mut places = self.physical_places(keysym);
+            place = places.pop();
+            if place.is_none() {
+                log::debug!(target: "input", "no key of the layout types keysym {keysym:#x}; left out");
+                return Ok(());
+            }
+            self.tap_places(&places, neutralize)?;
+        }
+        let (kc, mods) = match place {
+            Some((kc, level)) => (kc, self.mods_for_level(level)),
             None => {
                 let kc = self.overlay_bind(keysym)?;
                 if kc == 0 {
@@ -885,6 +978,64 @@ mod tests {
         assert!(owner.type_text("한국어 입력 abc", false).unwrap());
         let typed = seat.injected();
         assert!(typed.iter().filter(|(_, s)| *s == 1).count() >= 10);
+    }
+
+    /// The keys that go down, by keycode.
+    fn presses(seat: &FakeSeat) -> Vec<u32> {
+        let downs = seat.injected().into_iter().filter(|(_, state)| *state == 1);
+        let keys = downs.map(|(kc, _)| kc).collect();
+        seat.clear();
+        keys
+    }
+
+    #[test]
+    fn physical_keys_spell_what_the_layout_has_no_key_for() {
+        const SHIFT: u32 = 50;
+        let (de, us, ru) = (keymap_text("de"), keymap_text("us"), keymap_text("ru"));
+        if de.is_empty() {
+            eprintln!("skipped: xkb data files unavailable");
+            return;
+        }
+        let owner = |text: &str| {
+            let seat = Arc::new(FakeSeat::new(text));
+            let owner = WaylandKeymapOwner::new(seat.clone(), text).unwrap();
+            (owner.physical(), seat)
+        };
+        let base: HashSet<u32> = (9..=133).collect();
+
+        // The dead circumflex left of 1 and the e; z where the German keyboard has it; the dead
+        // acute left of Backspace and a shifted E.
+        let (mut german, seat) = owner(&de);
+        assert!(german.type_text("êz", true).unwrap());
+        assert_eq!(presses(&seat), [49, 26, 29]);
+        german.press(0xC9, true).unwrap();
+        assert_eq!(presses(&seat), [21, SHIFT, 26]);
+        german.release(0xC9).unwrap();
+        assert_eq!(seat.pressed(), Vec::<u32>::new());
+
+        // No key of the layout, no spare one either: the rest is typed.
+        assert!(german.type_text("a한b", true).unwrap());
+        assert_eq!(presses(&seat), [38, 56]);
+        german.press(0x0100_D55C, true).unwrap();
+        german.release(0x0100_D55C).unwrap();
+        assert_eq!(seat.injected(), Vec::new());
+
+        // A client that switched its own layout after the seat's was set: the key it struck.
+        let (mut russian, seat) = owner(&ru);
+        assert!(russian.type_text("ф", true).unwrap());
+        assert!(russian.type_text("a", true).unwrap());
+        assert_eq!(presses(&seat), [38, 38]);
+        let (mut american, seat) = owner(&us);
+        assert!(american.type_text("ф", true).unwrap());
+        assert_eq!(presses(&seat), [38]);
+
+        american.press(0x0100_0444, true).unwrap();
+        assert_eq!(presses(&seat), [38]);
+        american.release(0x0100_0444).unwrap();
+        assert_eq!(seat.pressed(), Vec::<u32>::new());
+
+        american.type_text("Größe, naïve, 한글!", true).unwrap();
+        assert!(presses(&seat).iter().all(|kc| base.contains(kc)));
     }
 
     #[test]

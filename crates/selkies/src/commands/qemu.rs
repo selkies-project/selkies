@@ -55,6 +55,7 @@ const QEMU_VALUE_FLAGS: &[&str] = &[
 const QEMU_BOOL_FLAGS: &[&str] = &[
     "p2p",
     "wait",
+    "reconnect",
     "microphone",
     "no-clipboard",
     "no-dmabuf",

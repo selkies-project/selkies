@@ -31,6 +31,8 @@ Connection (exactly one transport for normal run; optional for --print-selkies-e
   --qmp PATH                QEMU QMP Unix socket for -display dbus,p2p=yes (QEMU_QMP_SOCKET)
   --dbus-fd FD              Inherited connected P2P D-Bus socket descriptor (QEMU_DBUS_FD)
   --wait                    Wait for QEMU to become reachable before connecting (QEMU_WAIT)
+  --reconnect               Wait for QEMU again when it ends, instead of ending with it
+                            (QEMU_RECONNECT; not with --dbus-fd)
 
 Bridge options:
   --attach                  Attach to an already-running Wayland compositor instead of starting
@@ -118,6 +120,7 @@ impl AudioMode {
 pub struct Config {
     pub transport: Transport,
     pub wait_for_qemu: bool,
+    pub reconnect: bool,
     pub wayland_display: String,
     pub runtime_dir: Option<PathBuf>,
     pub consoles: u32,
@@ -158,6 +161,7 @@ impl Config {
             None => None,
         };
         let mut wait_for_qemu = parse_bool(env("QEMU_WAIT").as_deref().unwrap_or("false"))?;
+        let mut reconnect = parse_bool(env("QEMU_RECONNECT").as_deref().unwrap_or("false"))?;
         let mut wayland_display =
             nonempty(env("WAYLAND_DISPLAY")).unwrap_or_else(|| "wayland-0".to_owned());
         let mut runtime_dir = nonempty(env("XDG_RUNTIME_DIR")).map(PathBuf::from);
@@ -166,7 +170,8 @@ impl Config {
             AudioMode::parse(env("QEMU_AUDIO_MODE").as_deref().unwrap_or("pulse"))?;
         let mut audio_sink = nonempty(env("QEMU_AUDIO_SINK"));
         let mut audio_source = nonempty(env("QEMU_AUDIO_SOURCE"));
-        let mut pulse_server = nonempty(env("PULSE_SERVER"));
+        let session_pulse_server = nonempty(env("PULSE_SERVER"));
+        let mut pulse_server = None;
         let mut microphone = parse_bool(env("QEMU_MICROPHONE").as_deref().unwrap_or("false"))?;
         let mut clipboard = !parse_bool(env("QEMU_NO_CLIPBOARD").as_deref().unwrap_or("false"))?;
         let mut dmabuf = !parse_bool(env("QEMU_DBUS_NO_DMABUF").as_deref().unwrap_or("false"))?;
@@ -221,6 +226,7 @@ impl Config {
                     qmp_socket = None;
                 }
                 "wait" => wait_for_qemu = parse_optional_bool(inline.as_deref())?,
+                "reconnect" => reconnect = parse_optional_bool(inline.as_deref())?,
                 "wayland-display" => wayland_display = value(name)?,
                 "runtime-dir" => runtime_dir = Some(PathBuf::from(value(name)?)),
                 "consoles" => consoles = parse_consoles(&value(name)?)?,
@@ -237,6 +243,11 @@ impl Config {
                 "fixed-resolution" => fixed_resolution = Some(parse_resolution(&value(name)?)?),
                 _ => return Err(format!("unknown option --{name}\n{USAGE}")),
             }
+        }
+
+        // The session's own variable is no request for sound.
+        if audio_mode == AudioMode::Pulse {
+            pulse_server = pulse_server.or(session_pulse_server);
         }
 
         let transport_count = usize::from(dbus_addr.is_some())
@@ -296,6 +307,7 @@ impl Config {
         let mut config = Self {
             transport,
             wait_for_qemu,
+            reconnect,
             wayland_display,
             runtime_dir,
             consoles,
@@ -317,6 +329,9 @@ impl Config {
         self.wayland_display = self.wayland_display.trim().to_owned();
         if self.wayland_display.is_empty() || self.wayland_display.contains('\0') {
             return Err("the Wayland display name must not be empty or contain NUL".to_owned());
+        }
+        if self.reconnect && matches!(self.transport, Transport::Fd { .. }) {
+            return Err("--reconnect needs --qmp or --dbus-addr: a descriptor from --dbus-fd ends with QEMU".to_owned());
         }
         if self.audio_mode != AudioMode::Pulse && self.pulse_server.is_some() {
             return Err("--pulse-server requires --audio-mode pulse".to_owned());
@@ -517,6 +532,35 @@ mod tests {
             unreachable!()
         };
         assert_eq!(fd.transport, Transport::Fd { fd: 7 });
+    }
+
+    #[test]
+    fn a_session_with_a_sound_server_can_go_without_sound() {
+        let parse = |args: &[&str]| {
+            let session = |key: &str| (key == "PULSE_SERVER").then(|| "unix:/run/pulse".to_owned());
+            Config::parse(["--qmp", "/run/qmp.sock"].iter().chain(args), session)
+        };
+        let server = |args: &[&str]| match parse(args) {
+            Ok(Action::Run(config)) => config.pulse_server,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(server(&["--audio-mode", "off"]), None);
+        assert_eq!(server(&[]).as_deref(), Some("unix:/run/pulse"));
+        assert_eq!(
+            server(&["--pulse-server", "tcp:x"]).as_deref(),
+            Some("tcp:x")
+        );
+        assert!(parse(&["--audio-mode", "off", "--pulse-server", "tcp:x"]).is_err());
+    }
+
+    #[test]
+    fn reconnecting_needs_a_transport_that_can_be_opened_again() {
+        let parse = |args: &[&str]| Config::parse(args, |_| None);
+        let Ok(Action::Run(config)) = parse(&["--qmp", "/run/qmp.sock", "--reconnect"]) else {
+            panic!("expected Action::Run");
+        };
+        assert!(config.reconnect && !config.wait_for_qemu);
+        assert!(parse(&["--dbus-fd", "3", "--reconnect"]).is_err());
     }
 
     #[test]
