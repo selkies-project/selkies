@@ -408,6 +408,7 @@ pub static SUITES: &[Suite] = &[
             "audio-devices",
             "full-storage",
             "refused-storage",
+            "copy-plain-http",
             "handle-keys",
             "second-screen-keys",
             "drag-canceled",

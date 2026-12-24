@@ -24,6 +24,7 @@ import { seriesOf, streamMeters, streamReport, streamRows, streamStrip, streamTi
 import { collectDiagnosticsBundle, formatDiagnosticsBundle } from "../../../selkies-web-core/lib/diagnostics.ts";
 import { useSettings } from "@/state/settings-context";
 import { t } from "@/i18n";
+import { copyText } from "@/lib/copy-text";
 
 /** What one read of the core's state holds. */
 export interface Snapshot {
@@ -240,13 +241,10 @@ export function useStatsGraphs(snapshot: Snapshot | null, framerate: number): Re
 export function useCopyReport(snapshot: Snapshot | null): { copied: boolean; copy: () => Promise<void> } {
   const [copied, setCopied] = React.useState(false);
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(streamReport(snapshot?.info ?? null, snapshot?.client ?? null, snapshot?.latest ?? null));
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch (e) {
-      console.warn("Could not copy the stats:", e);
-    }
+    const report = streamReport(snapshot?.info ?? null, snapshot?.client ?? null, snapshot?.latest ?? null);
+    if (!await copyText(report, t("sections.stats.title"))) return;
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
   };
   return { copied, copy };
 }
@@ -292,14 +290,9 @@ export function useDiagnosticsBundle(): DiagnosticsDialogState {
   const close = () => setOpen(false);
 
   const copyBundle = async () => {
-    if (!bundleText) return;
-    try {
-      await navigator.clipboard.writeText(bundleText);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch (e) {
-      console.warn("Could not copy diagnostics:", e);
-    }
+    if (!bundleText || !await copyText(bundleText, t("sections.stats.diagnosticsTitle"))) return;
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
   };
 
   const downloadBundle = () => {

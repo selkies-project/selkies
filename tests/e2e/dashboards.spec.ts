@@ -2760,6 +2760,67 @@ async function noStorageBlock(host: Host, layout: string, refused = false): Prom
     return res;
 }
 
+/** The origin the plain HTTP check opens the page under, which no browser takes for a secure one as it does localhost. */
+const PLAIN_HOST = 'plain.test';
+
+/**
+ * The copy buttons on a page served over plain HTTP, where the browser has no
+ * clipboard interface: a sharing link and the diagnostics' JSON land on the
+ * clipboard, and a copy the browser refuses says so.
+ */
+async function plainHttpCopyBlock(host: Host): Promise<Checks> {
+    const res = new Checks('copy-plain-http');
+    const url = await dashboardServer(host, 'copy-plain-http', 'default', 'websockets', { SELKIES_ENABLE_SHARING: 'true' });
+    try {
+        const browser = await launchChromium([`--host-resolver-rules=MAP ${PLAIN_HOST} 127.0.0.1`]);
+        try {
+            const ctx = await modeContext(browser, 'websockets');
+            await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(url).origin });
+            // The clipboard is the browser's, so a page of a secure origin reads what the plain one copied.
+            const reader = await ctx.newPage();
+            await reader.route('**/*', (route) => route.fulfill({ contentType: 'text/html', body: '<p>reader</p>' }));
+            await reader.goto(url);
+            const copied = async (page: Page): Promise<string> => {
+                await reader.bringToFront();
+                const text = await reader.evaluate(() => navigator.clipboard.readText());
+                await page.bringToFront();
+                return text;
+            };
+            const page = await ctx.newPage();
+            await page.goto(url.replace(/\/\/[^:/]+/, `//${PLAIN_HOST}`), { waitUntil: 'load' });
+            await page.locator('.toggle-handle').waitFor({ timeout: 20_000 });
+            const plain = await ev<boolean>(page, 'isSecureContext === false && navigator.clipboard === undefined');
+            await sidebarSection(page, 'Sharing');
+            const link = page.locator('.sidebar .copy-button').first();
+            await link.click();
+            await sleep(500);
+            const shared = await copied(page);
+            res.check('a sharing link is copied', plain && shared.includes(PLAIN_HOST) && shared.endsWith('#shared'), [plain, shared]);
+            await sidebarSection(page, 'Stats');
+            await page.locator('.sidebar button:has-text("Export diagnostics")').click();
+            const json = page.locator('[role="dialog"] button:has-text("Copy JSON")');
+            await json.click({ timeout: 15_000 });
+            const said = await page.locator('[role="dialog"] button:has-text("Copied")').count();
+            await sleep(500);
+            const bundle = await copied(page);
+            const shown = await page.locator('[role="dialog"] pre').innerText();
+            res.check('and so is the JSON in its dialog, which stays open', said === 1 && bundle.length > 100 && bundle === shown, [said, bundle.length, shown.length]);
+            await page.keyboard.press('Escape');
+            await sleep(500);
+            await ev(page, 'document.execCommand = () => false');
+            await sidebarSection(page, 'Sharing');
+            await link.click();
+            const failure = page.locator('[data-sonner-toast]:has-text("Copy Failed")');
+            res.check('a copy that is refused says so', await failure.first().waitFor({ timeout: 4000 }).then(() => true, () => false));
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
 /** The sidebar's handle by keyboard: focusable, it opens and folds the drawer; pressed by the mouse, it leaves the stream its focus. */
 async function handleKeysBlock(host: Host): Promise<Checks> {
     const res = new Checks('handle-keys');
@@ -2944,6 +3005,7 @@ const RUNS: Record<string, Run> = {
     'audio-devices': async (h) => [await audioDevicesBlock(h)],
     'full-storage': perLayout((h, l) => noStorageBlock(h, l)),
     'refused-storage': async (h) => [await noStorageBlock(h, 'default', true)],
+    'copy-plain-http': async (h) => [await plainHttpCopyBlock(h)],
     'failed-folder': async (h) => [await failedFolderBlock(h)],
     'folder-loading': async (h) => [await folderLoadingBlock(h)],
     'handle-keys': async (h) => [await handleKeysBlock(h)],

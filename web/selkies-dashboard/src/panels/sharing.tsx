@@ -11,6 +11,7 @@ import { Check, Copy, Info } from "lucide-react";
 import { toast } from "sonner";
 import { computeRenderableSettings, getLastServerSettings, type ServerSettings } from "@/utils";
 import { t } from "@/i18n";
+import { copyText } from "@/lib/copy-text";
 import { shareablePagePath, shareablePageURL } from "../../../selkies-web-core/lib/page-url.ts";
 
 /**
@@ -91,27 +92,13 @@ export const Sharing = ({ show, showUrl = false }: SharingProps) => {
 
 	/** Copies a link to the local clipboard and reports the outcome as a toast. */
 	const handleCopyLink = async (fullUrl: string, id: string, label: string) => {
-		if (!navigator.clipboard) {
-			console.warn("Clipboard API not available.");
-			return;
-		}
-		try {
-			await navigator.clipboard.writeText(fullUrl);
-			setCopiedId(id);
-			setTimeout(() => setCopiedId(null), 2000);
-			
-			toast.success(t('notifications.copiedTitle', { label }), {
-				description: t('notifications.copiedMessage', { textToCopy: fullUrl }),
-				duration: 3000,
-			});
-		} catch (err) {
-			console.error("Failed to copy link: ", err);
-
-			toast.error(t('notifications.copyFailedTitle', { label }), {
-				description: t('notifications.copyFailedError'),
-				duration: 5000,
-			});
-		}
+		if (!await copyText(fullUrl, label, t('notifications.copyFailedError'))) return;
+		setCopiedId(id);
+		setTimeout(() => setCopiedId(null), 2000);
+		toast.success(t('notifications.copiedTitle', { label }), {
+			description: t('notifications.copiedMessage', { textToCopy: fullUrl }),
+			duration: 3000,
+		});
 	};
 
 	if (!show) return null;
