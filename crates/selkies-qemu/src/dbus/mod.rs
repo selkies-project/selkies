@@ -18,11 +18,13 @@
 
 pub mod audio;
 pub mod auth;
+pub mod chardev;
 pub mod clipboard;
 pub mod display;
 
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,7 +42,7 @@ use crate::keymap::{
     QEMU_BUTTON_WHEEL_DOWN, QEMU_BUTTON_WHEEL_LEFT, QEMU_BUTTON_WHEEL_RIGHT, QEMU_BUTTON_WHEEL_UP,
     evdev_to_qemu, linux_button_to_qemu,
 };
-use crate::qmp;
+use crate::{qmp, usbredir};
 use audio::{AudioInListener, AudioOut, AudioOutListener, Microphone};
 use clipboard::ClipboardBridge;
 use display::{ConsoleState, DisplayListener, Dmabuf2Listener, LISTENER_PATH, MapListener};
@@ -90,6 +92,7 @@ pub struct QemuProbe {
     pub graphic_consoles: u32,
     pub has_audio: bool,
     pub has_clipboard_interface: bool,
+    pub has_webcam: bool,
     pub vdagent: Option<qmp::VdagentStatus>,
 }
 
@@ -131,6 +134,7 @@ pub async fn probe(
         clipboard::CLIPBOARD_INTERFACE,
     )
     .await;
+    let webcam = chardev::find(&control, destination.as_deref(), chardev::WEBCAM_NAME).await;
     let vdagent = match transport {
         Transport::Qmp { socket } => qmp::query_vdagent(socket).await.ok(),
         _ => None,
@@ -140,6 +144,7 @@ pub async fn probe(
         graphic_consoles,
         has_audio,
         has_clipboard_interface,
+        has_webcam: matches!(webcam, Ok(Some(_))),
         vdagent,
     })
 }
@@ -424,6 +429,19 @@ impl QemuClient {
     /// Whether QEMU accepted clipboard registration.
     pub fn has_clipboard(&self) -> bool {
         self.clipboard.is_some()
+    }
+
+    /// Offers the guest the webcam at `socket` for as long as the future runs, where QEMU has a
+    /// character device for it.
+    pub async fn run_webcam(&self, socket: PathBuf) {
+        let destination = self.destination.as_deref();
+        match chardev::find(&self.control, destination, chardev::WEBCAM_NAME).await {
+            Ok(Some(path)) => {
+                usbredir::run(socket, || chardev::open(&self.control, destination, &path)).await;
+            }
+            Ok(None) => {}
+            Err(error) => debug!(target: "usbredir", "{error}"),
+        }
     }
 
     /// Runs the task that passes on input and the host's clipboard and watches properties, until

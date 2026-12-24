@@ -15,12 +15,14 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use selkies_qemu::config::{Action, AudioMode, Config};
+use selkies_qemu::config::{Action, AudioMode, Config, Transport};
 use selkies_qemu::dbus::audio::{AudioOut, MICROPHONE_CAPACITY, Microphone};
+use selkies_qemu::dbus::chardev::{self, CHARDEV_INTERFACE};
 use selkies_qemu::dbus::clipboard::{CLIPBOARD_INTERFACE, CLIPBOARD_PATH};
 use selkies_qemu::dbus::display::LISTENER_PATH;
 use selkies_qemu::dbus::{
-    AUDIO_PATH, KEYBOARD_INTERFACE, MOUSE_INTERFACE, MULTITOUCH_INTERFACE, QemuClient, console_path,
+    AUDIO_PATH, KEYBOARD_INTERFACE, MOUSE_INTERFACE, MULTITOUCH_INTERFACE, QemuClient,
+    console_path, probe,
 };
 use selkies_qemu::event::{
     CLIPBOARD_MIME_UTF8, CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, DisplayEvent,
@@ -398,12 +400,52 @@ impl MockClipboard {
     }
 }
 
+/// QEMU's object manager, as far as it tells of character devices.
+struct MockObjectManager;
+
+#[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
+impl MockObjectManager {
+    fn get_managed_objects(&self) -> zbus::fdo::ManagedObjects {
+        [
+            ("serial", "org.qemu.console.serial.0"),
+            ("cam", chardev::WEBCAM_NAME),
+            ("stick", "org.qemu.usbredir"),
+        ]
+        .into_iter()
+        .map(|(id, name)| {
+            let path = format!("{}/Chardev_{id}", chardev::ROOT_PATH);
+            let name = zbus::OwnedVariant::try_from(zbus::Variant::from(name)).unwrap();
+            let interface = zbus::names::OwnedInterfaceName::try_from(CHARDEV_INTERFACE).unwrap();
+            let properties = HashMap::from([("Name".to_owned(), name)]);
+            (
+                zbus::OwnedObjectPath::try_from(path).unwrap(),
+                HashMap::from([(interface, properties)]),
+            )
+        })
+        .collect()
+    }
+}
+
+/// A character device that greets whoever opens it.
+struct MockChardev;
+
+#[zbus::interface(name = "org.qemu.Display1.Chardev")]
+impl MockChardev {
+    fn register(&self, stream: zbus::OwnedFd) {
+        use std::io::Write;
+        let mut stream = UnixStream::from(OwnedFd::from(stream));
+        stream.write_all(b"hello").unwrap();
+    }
+}
+
 struct PeerOptions {
     consoles: Vec<(u32, &'static str, bool)>,
     with_audio: bool,
     with_clipboard: bool,
     /// What `Keyboard.Modifiers` says.
     leds: u32,
+    /// Whether there is a character device for the webcam, beside one for something else.
+    with_webcam: bool,
 }
 
 struct MockPeer {
@@ -425,6 +467,7 @@ impl MockPeer {
             with_audio: true,
             with_clipboard: true,
             leds: 0,
+            with_webcam: false,
         })
     }
 
@@ -460,6 +503,11 @@ impl MockPeer {
                         state: Arc::clone(&server_state),
                     },
                 );
+            }
+            if options.with_webcam {
+                builder = builder
+                    .serve_at(chardev::ROOT_PATH, MockObjectManager)
+                    .serve_at(format!("{}/Chardev_cam", chardev::ROOT_PATH), MockChardev);
             }
             for (console, kind, absolute) in options.consoles {
                 let path = console_path(console);
@@ -1233,6 +1281,7 @@ async fn a_caps_lock_left_on_in_the_guest_is_taken_back() {
             with_audio: false,
             with_clipboard: false,
             leds: 1 << 2,
+            with_webcam: false,
         });
         let (display_sender, _display_receiver) = display_channel();
         let (_stop, stopped) = watch::channel(false);
@@ -1344,6 +1393,7 @@ async fn text_consoles_and_missing_audio_are_skipped_gracefully() {
             with_audio: false,
             with_clipboard: false,
             leds: 0,
+            with_webcam: false,
         });
         let (display_sender, _display_receiver) = display_channel();
         let (_stop_tx, stop_rx) = watch::channel(false);
@@ -1367,6 +1417,47 @@ async fn text_consoles_and_missing_audio_are_skipped_gracefully() {
     })
     .await
     .expect("graphic console filtering test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_webcams_character_device_is_found_by_name_and_opened() {
+    use tokio::io::AsyncReadExt;
+    for with_webcam in [false, true] {
+        let peer = MockPeer::start_with(PeerOptions {
+            consoles: vec![(0, "Graphic", true)],
+            with_audio: false,
+            with_clipboard: false,
+            leds: 0,
+            with_webcam,
+        });
+        let transport = Transport::P2p {
+            addr: peer.address.clone(),
+        };
+        let (_stop, stopped) = watch::channel(false);
+        let probed = probe(&transport, false, 1, stopped).await.unwrap();
+        assert_eq!(probed.has_webcam, with_webcam);
+    }
+    let peer = MockPeer::start_with(PeerOptions {
+        consoles: vec![(0, "Graphic", true)],
+        with_audio: false,
+        with_clipboard: false,
+        leds: 0,
+        with_webcam: true,
+    });
+    let client = Builder::address(peer.address.as_str())
+        .p2p()
+        .build()
+        .await
+        .unwrap();
+    let path = chardev::find(&client, None, chardev::WEBCAM_NAME)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(path, "/org/qemu/Display1/Chardev_cam");
+    let mut stream = chardev::open(&client, None, &path).await.unwrap();
+    let mut greeting = [0; 5];
+    stream.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(&greeting, b"hello");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -68,6 +68,10 @@
   recording, webcam, and Ogg sockets. pixelflux's own token-gated HTTP server for those requests
   (`crates/pixelflux/src/computer_use/server.rs`, the `computer-use-server` feature) is built into its Python
   wheel alone (`PIXELFLUX_CU`); the `selkies` executable does not carry it.
+- `selkies qemu` (`crates/selkies-qemu`): what a virtual machine's guest controls reaches this process through QEMU,
+  its framebuffers, cursor, and clipboard over D-Bus, and, where QEMU has a character device for the webcam, USB
+  control and bulk requests in usbredir packets (`usbredir.rs`), whose lengths and counts are bounded. The camera's
+  frames come from the server's own webcam socket (`webcam.rs`), which its user alone can bind and connect to.
 - The session's media players (`media_player`, on by default; `media/mod.rs`): what any application on the session
   bus says of itself over MPRIS, which a web page fills in too through its browser (title, artist, album, artwork
   address, position), is read, and told as bounded text to the primary display's controllers alone, over both

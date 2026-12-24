@@ -1,7 +1,7 @@
 # selkies-qemu
 
 `selkies-qemu` is the QEMU `org.qemu.Display1` D-Bus display, input, clipboard,
-and audio client library integrated directly into the `selkies` binary as
+audio, and webcam client library integrated directly into the `selkies` binary as
 `selkies qemu`.
 
 - **Integrated single-command mode (default):** `selkies qemu` probes the
@@ -117,11 +117,36 @@ Selkies captures audio from a PulseAudio or PipeWire-Pulse null sink named
    `--audio-sink output` (plus `--microphone --audio-source output.SelkiesVirtualMic`
    if microphone forwarding is enabled).
 
+## Webcam
+
+The browser's camera becomes a USB camera of the guest, which needs nothing but
+the USB Video Class driver of its operating system (checked with Linux). It
+takes a `usb-redir` device whose D-Bus character device has this name:
+
+```sh
+-device qemu-xhci \
+-chardev dbus,id=webcam,name=org.qemu.usbredir.webcam \
+-device usb-redir,chardev=webcam
+```
+
+QEMU needs its usbredir support, a package of its own on some distributions
+(`qemu-hw-usb-redirect`). Nothing else is attached to a character device of
+another name, so other USB redirection is left alone.
+
+The camera is plugged in once Selkies has its virtual webcam: when the camera is
+first turned on in the side menu, or from the start with
+`SELKIES_WEBCAM_ON_START=demand`, where the browser is asked for its camera only
+while an application in the guest reads it. It has one size and rate, those of
+`SELKIES_WEBCAM_WIDTH` and `SELKIES_WEBCAM_HEIGHT` (1280x720), and whatever the
+browser sends is fitted to them. With `--attach`, the server on the other end
+needs `SELKIES_WEBCAM_PIXEL_FORMAT=MJPEG`, and `--webcam-socket` where its
+socket is not in `XDG_RUNTIME_DIR`.
+
 ## Pruning container-only Selkies UI (automatic & `--print-selkies-env`)
 
 Selkies' dashboard is designed for container desktops and includes features
-that cannot reach inside a VM (host `/dev/uinput` gamepads, host V4L2 webcam,
-host filesystem transfer, `proot-apps`, container CUPS printing, host DPI/CSS
+that cannot reach inside a VM (host `/dev/uinput` gamepads, host filesystem
+transfer, `proot-apps`, container CUPS printing, host DPI/CSS
 scaling, and window-manager color schemes).
 
 In default integrated mode, `selkies qemu` automatically probes QEMU and applies
@@ -139,6 +164,8 @@ starting the server via `selkies qemu --print-selkies-env`:
     PulseAudio/PipeWire-Pulse server answers `pactl info`.
   - Enables `SELKIES_MICROPHONE_ENABLED` only when audio is active and
     `--microphone` is requested.
+  - Enables `SELKIES_WEBCAM_ENABLED`, as MJPEG, only when QEMU has the character
+    device of the guest's [camera](#webcam).
   - Hides clipboard automatically when `--no-clipboard` is passed, when QEMU
     lacks `/org/qemu/Display1/Clipboard`, or when QMP `query-chardev` shows no
     `qemu-vdagent` device. Always locks `SELKIES_ENABLE_BINARY_CLIPBOARD=false|locked`

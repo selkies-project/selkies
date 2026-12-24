@@ -143,6 +143,10 @@ async fn run_once(
         client.has_clipboard()
     );
 
+    let webcam_task = config.webcam_socket_path().map(|socket| {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move { client.run_webcam(socket).await })
+    });
     let microphone_task = if config.microphone && config.audio_mode.captures_input() {
         let config = config.clone();
         let task_shutdown = task_shutdown_receiver.clone();
@@ -180,6 +184,7 @@ async fn run_once(
         wayland: Some(wayland_task),
         input: Some(input_task),
         microphone: microphone_task,
+        webcam: webcam_task,
     };
     let outcome = tokio::select! {
         result = tasks.wayland.as_mut().expect("wayland task active") => {
@@ -214,10 +219,15 @@ struct Tasks {
     wayland: Option<JoinHandle<Result<(), String>>>,
     input: Option<JoinHandle<Result<(), String>>>,
     microphone: Option<JoinHandle<()>>,
+    /// Has no end of its own: dropped, the guest's camera is unplugged.
+    webcam: Option<JoinHandle<()>>,
 }
 
 impl Tasks {
     async fn stop(&mut self) {
+        if let Some(webcam) = self.webcam.take() {
+            webcam.abort();
+        }
         if let Some(mut wayland) = self.wayland.take() {
             stop_with_timeout(&mut wayland).await;
         }

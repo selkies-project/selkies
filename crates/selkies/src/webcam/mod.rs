@@ -759,6 +759,35 @@ mod tests {
         client
     }
 
+    #[tokio::test]
+    async fn a_virtual_machines_camera_reads_the_ring() {
+        let dir = test_socket_dir("machine");
+        let cam = test_webcam(&dir, "MJPEG");
+        let camera = cam.ensure(Some(CODEC_MJPEG)).await.expect("MJPEG camera");
+        let mut reader = selkies_qemu::webcam::Webcam::connect(&dir.join(WEBCAM_SOCKET_NAME))
+            .await
+            .expect("connected");
+        let format = reader.format();
+        assert_eq!((format.width, format.height), (64, 48));
+        assert_eq!(
+            camera.clients(),
+            0,
+            "a camera that is plugged in is not read"
+        );
+        reader.start().expect("reading");
+        // No page sends its camera, so the device's own black picture comes.
+        let picture = tokio::time::timeout(Duration::from_secs(5), reader.frame())
+            .await
+            .expect("a picture")
+            .expect("the server");
+        assert!(picture.starts_with(&[0xFF, 0xD8]) && picture.ends_with(&[0xFF, 0xD9]));
+        assert_eq!(camera.clients(), 1);
+        reader.stop().await.expect("connected again");
+        wait_for_clients(&camera, 0).await;
+        assert_eq!(camera.clients(), 0);
+        cam.stop().await;
+    }
+
     async fn wait_for_clients(camera: &VirtualCamera, want: usize) {
         let deadline = Instant::now() + Duration::from_secs(3);
         while camera.clients() != want && Instant::now() < deadline {
