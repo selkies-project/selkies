@@ -42,6 +42,9 @@ impl SpoolWatcher {
         accepts: fn(&str) -> bool,
         on_document: OnDocument,
     ) -> std::io::Result<SpoolWatcher> {
+        if spool.as_os_str().is_empty() {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
         std::fs::create_dir_all(&spool)?;
         let mut seen: HashMap<String, (Look, bool)> = looked(&spool)
             .map(|(name, look)| (name, (look, true)))

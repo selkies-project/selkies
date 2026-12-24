@@ -22,8 +22,8 @@
 //! The configuration file overrides every other source and its default location is the
 //! world-writable `/tmp`, so it is trusted only when it is no symlink, is owned by root or this
 //! user, and is not group- or world-writable (`is_trusted_config_file`), re-checked on every
-//! reload; a system with no such owner and mode refuses it always. Its monitor polls the file's
-//! identity rather than watching the directory with inotify, so a change lands within `FILE_POLL`
+//! reload; on Windows it is trusted only when no account but this user, SYSTEM, and the
+//! Administrators owns it or may write it. Its monitor polls the file's identity rather than watching the directory with inotify, so a change lands within `FILE_POLL`
 //! instead of at once.
 //!
 //! This crate has no HTTP client: the REST and Cloudflare requests are built here as values, and
@@ -613,14 +613,16 @@ pub fn is_trusted_config_file(path: &Path) -> bool {
         }
         true
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        warn!(
-            target: "webrtc",
-            "RTC config file '{}' is refused: who may write it cannot be checked on this system.",
-            path.display()
-        );
-        false
+        use selkies_winsec::files::{Others, open_checked};
+        match open_checked(path, Others::MayRead) {
+            Ok(_) => true,
+            Err(e) => {
+                warn!(target: "webrtc", "Not trusting the RTC config file: {e}");
+                false
+            }
+        }
     }
 }
 
@@ -1117,10 +1119,10 @@ fn file_identity(path: &Path) -> Option<(u64, u64, i64, i64)> {
     Some((m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
 }
 
-/// No identity, so nothing to reload: [`is_trusted_config_file`] takes no file here.
-#[cfg(not(unix))]
-fn file_identity(_path: &Path) -> Option<(u64, u64, i64, i64)> {
-    None
+/// What changes when the file does: which file it is, its size, and its times.
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<selkies_winsec::files::Identity> {
+    selkies_winsec::files::identity_of(path).ok()
 }
 
 #[cfg(test)]
@@ -1426,13 +1428,19 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     #[test]
-    fn a_file_is_refused_where_who_may_write_it_cannot_be_read() {
-        let dir = temp_dir("refused");
+    fn a_file_of_this_user_is_trusted_and_read_again_when_it_changes() {
+        let dir = temp_dir("trust");
         let file = dir.join("rtc.json");
         std::fs::write(&file, b"{}").unwrap();
-        assert!(!is_trusted_config_file(&file));
+        assert!(is_trusted_config_file(&file));
+        assert!(!is_trusted_config_file(&dir), "a folder");
+        assert!(!is_trusted_config_file(&dir.join("absent.json")));
+        let first = file_identity(&file);
+        assert!(first.is_some());
+        std::fs::write(&file, b"{ }").unwrap();
+        assert_ne!(first, file_identity(&file));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

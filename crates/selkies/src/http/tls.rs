@@ -19,6 +19,11 @@
 //! make survives it. A pair from before the address names were issued is replaced rather than
 //! carried forward.
 //!
+//! On Windows no pair is configured by default, the state directory is `%LOCALAPPDATA%\Selkies`, and
+//! a list says who reaches a file: the pair is written so that no other account does, and a key
+//! another account may read, or a file one may change or owns, is not served, the pair of an earlier
+//! start included, so one planted there is made anew.
+//!
 //! The listener never restarts for a new certificate: rustls asks [`CertResolver`] for the
 //! key on every handshake, and [`watch_and_reload`] polls the files' stat every
 //! `cert_reload_interval` seconds, loads the new pair on a blocking thread before anything
@@ -26,7 +31,6 @@
 //! one serves the next handshake with no window in which nothing listens.
 
 use std::fs;
-#[cfg(target_os = "linux")]
 use std::io::Write;
 use std::net::IpAddr;
 #[cfg(target_os = "linux")]
@@ -109,14 +113,16 @@ pub fn self_signed_candidates(cfg: &TlsConfig) -> Vec<(PathBuf, PathBuf)> {
     if !cfg.cert.is_empty() && !cfg.key.is_empty() {
         candidates.push((absolute(&cfg.cert), absolute(&cfg.key)));
     }
-    let state = state_dir().join("selkies");
-    candidates.push((state.join("selkies.pem"), state.join("selkies.key")));
+    if let Some(state) = state_dir() {
+        candidates.push((state.join("selkies.pem"), state.join("selkies.key")));
+    }
     candidates
 }
 
-/// `$XDG_STATE_HOME`, else `~/.local/state`.
-fn state_dir() -> PathBuf {
-    match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+/// `selkies` under `$XDG_STATE_HOME`, else under `~/.local/state`.
+#[cfg(target_os = "linux")]
+fn state_dir() -> Option<PathBuf> {
+    let state = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => {
             let home = std::env::var_os("HOME")
@@ -124,8 +130,12 @@ fn state_dir() -> PathBuf {
                 .unwrap_or_else(|| PathBuf::from("/"));
             home.join(".local/state")
         }
-    }
+    };
+    Some(state.join("selkies"))
 }
+
+#[cfg(windows)]
+use crate::core::state_dir;
 
 /// A path made absolute against the working directory, without touching the filesystem.
 fn absolute(path: &str) -> PathBuf {
@@ -170,13 +180,34 @@ pub fn self_signed_names() -> (Vec<String>, Vec<IpAddr>) {
     )
 }
 
+/// The bytes of a file of the pair; `_secret` says that the key is in it.
+#[cfg(target_os = "linux")]
+fn read_part(path: &Path, _secret: bool) -> std::io::Result<Vec<u8>> {
+    fs::read(path)
+}
+
+/// The bytes of a file of the pair, refused where another account may change it, or may read it
+/// though the key is in it (`secret`).
+#[cfg(windows)]
+fn read_part(path: &Path, secret: bool) -> std::io::Result<Vec<u8>> {
+    use selkies_winsec::files::{Others, open_checked};
+    let others = if secret {
+        Others::MayNothing
+    } else {
+        Others::MayRead
+    };
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut open_checked(path, others)?, &mut bytes)?;
+    Ok(bytes)
+}
+
 /// The PEM certificates and the private key of a pair; the key is read from the certificate
 /// file when no key path is given.
 fn read_pair(
     cert: &Path,
     key: Option<&Path>,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsError> {
-    let cert_pem = fs::read(cert)?;
+    let cert_pem = read_part(cert, key.is_none())?;
     let certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(&cert_pem).collect::<Result<_, _>>()?;
     if certs.is_empty() {
@@ -186,7 +217,7 @@ fn read_pair(
         )));
     }
     let key_pem = match key {
-        Some(key) => fs::read(key)?,
+        Some(key) => read_part(key, true)?,
         None => cert_pem,
     };
     let key = match PrivateKeyDer::from_pem_slice(&key_pem) {
@@ -228,8 +259,12 @@ pub fn self_signed_pair_usable(cert: &Path, key: &Path) -> bool {
     if !(cert.is_file() && key.is_file()) {
         return false;
     }
-    let Ok((certs, _)) = read_pair(cert, Some(key)) else {
-        return false;
+    let certs = match read_pair(cert, Some(key)) {
+        Ok((certs, _)) => certs,
+        Err(error) => {
+            log::debug!(target: "server", "The pair at {} is made anew: {error}", cert.display());
+            return false;
+        }
     };
     let Some(leaf) = certs.first() else {
         return false;
@@ -309,8 +344,8 @@ fn ymd(when: jiff::Timestamp) -> (i32, u8, u8) {
 }
 
 /// Write the certificate, then the key readable by its owner alone; the mode is set after the
-/// write too, since creating leaves an existing file's mode alone. On Windows the
-/// directory's access rules hold.
+/// write too, since creating leaves an existing file's mode alone. On Windows both are made new, in
+/// the place of what is there, since a file written over stays its owner's.
 #[expect(
     clippy::disallowed_methods,
     reason = "the certificate and key paths the settings name"
@@ -327,9 +362,9 @@ fn write_pair(
     if let Some(parent) = key_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(cert_path, cert_pem)?;
     #[cfg(target_os = "linux")]
     {
+        fs::write(cert_path, cert_pem)?;
         let mut key_file = fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -342,9 +377,9 @@ fn write_pair(
             std::os::unix::fs::PermissionsExt::from_mode(0o600),
         )?;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        fs::write(key_path, key_pem)?;
+    #[cfg(windows)]
+    for (path, pem) in [(cert_path, cert_pem), (key_path, key_pem)] {
+        selkies_winsec::files::create_private(path)?.write_all(pem.as_bytes())?;
     }
     Ok(())
 }
@@ -413,6 +448,12 @@ pub fn build(cfg: &TlsConfig) -> Result<Option<Tls>, TlsError> {
         if key.is_some() { "its key in a separate file" } else { "its key in the same file" }
     );
     let certified = load_certified_key(&cert, key.as_deref()).inspect_err(|_| {
+        #[cfg(windows)]
+        log::error!(target: "server",
+            "The certificate or its key cannot be served. Leave https_cert and https_key unset to have a self-signed \
+             certificate made, or let no account but yours, SYSTEM, and the Administrators read the key and change \
+             either file.");
+        #[cfg(target_os = "linux")]
         log::error!(target: "server",
             "Certificate or private key file not found or incorrect. To use a self-signed certificate, install the \
              package \"ssl-cert\" and add the group \"ssl-cert\" to your user in Debian-based distributions, or \
@@ -434,15 +475,22 @@ pub fn build(cfg: &TlsConfig) -> Result<Option<Tls>, TlsError> {
     }))
 }
 
-/// The stat of one file of the pair: platform identity or attribute data, its size, and its
-/// modification and creation or status-change times, `None` where it cannot be read.
-type FileStamp = (PathBuf, Option<(u64, u64, u64, i64, i64, i64, i64)>);
+/// What tells one state of a file of the pair from the next: its identity, size, and modification
+/// and status-change times.
+#[cfg(target_os = "linux")]
+type Stamp = (u64, u64, u64, i64, i64, i64, i64);
+#[cfg(windows)]
+type Stamp = selkies_winsec::files::Identity;
+
+/// The [`Stamp`] of one file of the pair, `None` where it cannot be read.
+type FileStamp = (PathBuf, Option<Stamp>);
 
 /// Read the file identity and timestamps Unix exposes for change detection.
-#[cfg(not(target_os = "windows"))]
-fn metadata_stamp(metadata: &fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
+#[cfg(target_os = "linux")]
+fn stamp_of(path: &Path) -> std::io::Result<Stamp> {
     use std::os::unix::fs::MetadataExt;
-    (
+    let metadata = fs::metadata(path)?;
+    Ok((
         metadata.dev(),
         metadata.ino(),
         metadata.size(),
@@ -450,38 +498,18 @@ fn metadata_stamp(metadata: &fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64
         metadata.mtime_nsec(),
         metadata.ctime(),
         metadata.ctime_nsec(),
-    )
+    ))
 }
 
-/// Read the corresponding Windows identity, size, and 100-nanosecond timestamps.
-#[cfg(target_os = "windows")]
-fn metadata_stamp(metadata: &fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
-    use std::os::windows::fs::MetadataExt;
-    let timestamp = |value: u64| {
-        (
-            i64::try_from(value / 10_000_000).unwrap_or(i64::MAX),
-            i64::try_from((value % 10_000_000) * 100).unwrap_or(i64::MAX),
-        )
-    };
-    let (modified, modified_ns) = timestamp(metadata.last_write_time());
-    let (created, created_ns) = timestamp(metadata.creation_time());
-    (
-        u64::from(metadata.file_attributes()),
-        0,
-        metadata.file_size(),
-        modified,
-        modified_ns,
-        created,
-        created_ns,
-    )
-}
+#[cfg(windows)]
+use selkies_winsec::files::identity_of as stamp_of;
 
 /// What the reload watcher compares between polls: the stat of the certificate and of its key,
 /// falling back to the generated pair so the watcher is not blind to it when the configured path
 /// holds nothing, and `None` when there is no pair. Any difference is a change, not only a newer
 /// mtime: a renewed pair copied in with its times kept (`cp -p`, `rsync -t`, a restored backup)
-/// can be older than the one it replaces. Unix also compares its status-change time, which nothing
-/// sets back; Windows compares the attributes and timestamps its stable metadata exposes.
+/// can be older than the one it replaces. The time anything of a file changed is compared too, which
+/// copying sets back on neither system.
 pub fn pair_stamp(cfg: &TlsConfig) -> Option<Vec<FileStamp>> {
     let (mut cert, mut key) = configured_certs(cfg);
     if cert.is_none() {
@@ -494,8 +522,8 @@ pub fn pair_stamp(cfg: &TlsConfig) -> Option<Vec<FileStamp>> {
         }
     }
     let stamp = |path: PathBuf| -> FileStamp {
-        let meta = fs::metadata(&path).ok().map(|meta| metadata_stamp(&meta));
-        (path, meta)
+        let stamp = stamp_of(&path).ok();
+        (path, stamp)
     };
     let cert = cert?;
     Some(std::iter::once(cert).chain(key).map(stamp).collect())
@@ -590,8 +618,7 @@ mod tests {
         let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
         params.is_ca = rcgen::IsCa::ExplicitNoCa;
         let c = params.self_signed(&key_pair).unwrap();
-        fs::write(cert, c.pem()).unwrap();
-        fs::write(key, key_pair.serialize_pem()).unwrap();
+        write_pair(cert, key, &c.pem(), &key_pair.serialize_pem()).unwrap();
     }
 
     /// The provider the listener and the server's own clients (the audit webhook, the model API)
@@ -617,7 +644,13 @@ mod tests {
         let combined = work.join("both.pem");
         let mut both = fs::read(&cert).unwrap();
         both.extend(fs::read(&key).unwrap());
-        fs::write(&combined, both).unwrap();
+        write_pair(
+            &work.join("c.pem"),
+            &combined,
+            "",
+            str::from_utf8(&both).unwrap(),
+        )
+        .unwrap();
         load_certified_key(&combined, None).expect("the key is read from the certificate file");
     }
 

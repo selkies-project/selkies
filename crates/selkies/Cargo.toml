@@ -119,10 +119,12 @@ selkies-draw = { path = "../selkies-draw" }
 # The Windows session: its input, clipboard, displays, and spool.
 [target.'cfg(target_os = "windows")'.dependencies]
 selkies-display-agent = { path = "../selkies-display-agent" }
+selkies-winsec = { path = "../selkies-winsec" }
 socket2 = { version = "0.6", features = ["all"] }
 windows = { version = '0.62', features = [
     'Wdk_Foundation',
     'Wdk_Storage_FileSystem',
+    'Win32_Devices_DeviceAndDriverInstallation',
     'Win32_Foundation',
     'Win32_Graphics_Gdi',
     'Win32_Security',
@@ -130,6 +132,7 @@ windows = { version = '0.62', features = [
     'Win32_System_Com',
     'Win32_System_DataExchange',
     'Win32_System_IO',
+    'Win32_System_JobObjects',
     'Win32_System_Memory',
     'Win32_System_Ole',
     'Win32_System_Pipes',

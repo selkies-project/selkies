@@ -4151,6 +4151,7 @@ dependencies = [
  "selkies-draw",
  "selkies-qemu",
  "selkies-rtc",
+ "selkies-winsec",
  "selkies-wm",
  "serde",
  "serde-saphyr",
@@ -4283,6 +4284,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "sansio",
+ "selkies-winsec",
  "serde",
  "serde_json",
  "socket2",
@@ -4333,6 +4335,14 @@ dependencies = [
  "socket2",
  "tokio",
  "tower",
+]
+
+[[package]]
+name = "selkies-winsec"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+ "windows",
 ]
 
 [[package]]

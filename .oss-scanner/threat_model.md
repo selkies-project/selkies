@@ -201,6 +201,12 @@
   segment any local account could read and write, and shares its framebuffer (`SELKIES-FRAMEBUFFER`) only with a
   local X client that may read the root, read-only.
 
+- On Windows an access control list is a file's owner and mode (`crates/selkies-winsec`). What Selkies keeps, the
+  certificate with its key, the print spool, and the saved display layout, is in `%LOCALAPPDATA%\Selkies`, whose list
+  is its own and lets in the user, SYSTEM, and the Administrators alone; a folder of that name another account made is
+  refused. A TLS key any other account may read, and a certificate, tokens file, or RTC configuration file one may
+  change or owns, is refused as the owner and mode check refuses it on Linux, through the handle it is then read from.
+
 ## Components that matter most / least
 - Most: authentication and role checks (a viewer or slot token must never reach input, files, the clipboard or
   another role; a route takes the credentials its registration declares whatever its path, a request that presents

@@ -567,6 +567,29 @@ fn scan_args(args: &[String]) -> (HashMap<&'static str, String>, Vec<String>) {
     (found, unknown)
 }
 
+/// The built-in default of `def` as text.
+#[cfg(target_os = "linux")]
+fn default_text(def: &SettingDef, _env: &dyn Fn(&str) -> Option<String>) -> String {
+    def.default.to_string()
+}
+
+/// The built-in default of `def` as text. Where the table's is a path of Unix it is one in the state
+/// directory here, as the environment `env` reads places it, or none where that names no place;
+/// and no certificate is configured, so one is made.
+#[cfg(windows)]
+fn default_text(def: &SettingDef, env: &dyn Fn(&str) -> Option<String>) -> String {
+    let name = match def.name {
+        "https_cert" | "https_key" => return String::new(),
+        "rtc_config_json" => "rtc.json",
+        "app_ready_file" => "appready",
+        "webrtc_statistics_dir" => "statistics",
+        _ => return def.default.to_string(),
+    };
+    selkies_winsec::files::state_dir_in(|name| env(name).map(Into::into))
+        .map(|dir| dir.join(name).to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 impl Settings {
     /// Resolve every setting from the command line and the environment.
     ///
@@ -604,10 +627,10 @@ impl Settings {
             let mut raw = cli_val
                 .or(std_env)
                 .or(fallback)
-                .unwrap_or_else(|| def.default.to_string());
+                .unwrap_or_else(|| default_text(def, env));
             if is_override && def.kind != Kind::List && raw.trim().is_empty() {
                 is_override = false;
-                raw = def.default.to_string();
+                raw = default_text(def, env);
             }
             let value = match s.parse_value(def, &raw, &mut is_override) {
                 Ok(v) => v,
@@ -1914,6 +1937,24 @@ mod tests {
 
     /// A thread that holds the settings reads them again while a writer waits for the first read
     /// to end, as the encoder probe's answer does when it lands inside such a read at start.
+    /// A path of Unix would land at the root of whatever drive the server was started on, which every
+    /// account may write.
+    #[cfg(windows)]
+    #[test]
+    fn no_default_is_a_path_of_unix() {
+        let env = |name: &str| (name == "LOCALAPPDATA").then(|| r"C:\Local".to_string());
+        let s = Settings::parse(&[], &env);
+        assert_eq!((s.https_cert(), s.https_key()), ("", ""));
+        assert_eq!(s.rtc_config_json(), r"C:\Local\Selkies\rtc.json");
+        for def in DEFINITIONS {
+            let text = default_text(def, &env);
+            assert!(!text.starts_with('/'), "{}: {text}", def.name);
+        }
+        let args = ["--https-cert=/c.pem".to_string()];
+        assert_eq!(Settings::parse(&args, &env).https_cert(), "/c.pem");
+        assert_eq!(Settings::parse(&[], &|_| None).rtc_config_json(), "");
+    }
+
     #[test]
     fn a_nested_read_passes_a_waiting_writer() {
         if rerun_alone("settings::tests::a_nested_read_passes_a_waiting_writer") {

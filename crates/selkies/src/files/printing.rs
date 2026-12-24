@@ -57,8 +57,19 @@ pub const DEFAULT_QUEUE_INFO: &str = "Selkies printer";
 /// RFC 8011 `name(127)`).
 const MAX_QUEUE_NAME_LEN: usize = 127;
 
+/// The print spool: `configured` when set (`~` expanded), else `print` in the state directory
+/// ([`crate::core::state_dir`]), which is an empty path where there is none and nothing is spooled.
+#[cfg(windows)]
+pub fn spool_path(configured: &str) -> PathBuf {
+    if !configured.is_empty() {
+        return crate::core::expand_user(configured);
+    }
+    crate::core::state_dir().map_or_else(PathBuf::new, |state| state.join("print"))
+}
+
 /// The print spool: `configured` when set (`~` expanded), else `selkies/print` under the XDG
 /// state directory, as the server's other state is.
+#[cfg(target_os = "linux")]
 pub fn spool_path(configured: &str) -> PathBuf {
     let state_home = std::env::var("XDG_STATE_HOME")
         .ok()
@@ -70,7 +81,8 @@ pub fn spool_path(configured: &str) -> PathBuf {
     )
 }
 
-/// [`spool_path`] against an explicit `XDG_STATE_HOME` and `HOME`.
+/// `spool_path` against an explicit `XDG_STATE_HOME` and `HOME`.
+#[cfg(target_os = "linux")]
 pub fn spool_path_in(configured: &str, state_home: Option<&str>, home: &str) -> PathBuf {
     if !configured.is_empty() {
         return crate::core::expand_user(configured);

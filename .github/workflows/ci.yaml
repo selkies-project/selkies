@@ -164,9 +164,9 @@ jobs:
           rustup toolchain install "${pin}" --profile minimal --component clippy
           rustup default "${pin}"
       - name: Clippy
-        run: cargo clippy --locked -p selkies-rtc -p pcmflux -p selkies-confine --all-targets -- -D warnings
+        run: cargo clippy --locked -p selkies-rtc -p pcmflux -p selkies-confine -p selkies-winsec --all-targets -- -D warnings
       - name: Test
-        run: cargo test --locked -p selkies-rtc -p pcmflux -p selkies-confine --lib
+        run: cargo test --locked -p selkies-rtc -p pcmflux -p selkies-confine -p selkies-winsec --lib
 
   native-tests:
     name: Native capture tests (${{ matrix.arch }})

@@ -50,6 +50,9 @@ rand = "0.10"
 libc = "0.2"
 memchr = "2"
 
+[target.'cfg(windows)'.dependencies]
+selkies-winsec = { path = "../selkies-winsec" }
+
 [dev-dependencies]
 # Criterion's API, timed by CodSpeed's instrument under `cargo codspeed` (.github/workflows/codspeed.yaml,
 # which installs the cargo-codspeed of the same version) and by Criterion under `cargo bench`.

@@ -51,6 +51,16 @@ impl fmt::Display for Role {
     }
 }
 
+/// The folder of this server's own files, `%LOCALAPPDATA%\Selkies`, made where missing and closed to
+/// other accounts ([`selkies_winsec::files::state_dir`]). `None`, with the reason logged, where it
+/// cannot be: what would go there is then not kept at all.
+#[cfg(windows)]
+pub fn state_dir() -> Option<PathBuf> {
+    selkies_winsec::files::state_dir()
+        .inspect_err(|error| log::error!(target: "main", "No state directory: {error}"))
+        .ok()
+}
+
 /// `~` and `~/...` under `$HOME`, falling back to `$USERPROFILE` on Windows.
 ///
 /// Any other path stays as written; see [`expand_user_in`]. Windows services and scheduled

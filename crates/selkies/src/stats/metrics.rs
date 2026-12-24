@@ -97,6 +97,18 @@ fn open_no_follow(path: &Path, options: &mut OpenOptions) -> std::io::Result<Fil
     }
 }
 
+/// Make the folder of the statistics files, which on Windows is none that is always there.
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "webrtc_statistics_dir, named by the operator"
+)]
+fn make_folder(path: &Path) {
+    if let Err(error) = std::fs::create_dir_all(path) {
+        warn!(target: "webrtc", "No folder for the WebRTC statistics: {error}");
+    }
+}
+
 fn open_append(path: &Path) -> std::io::Result<File> {
     open_no_follow(path, OpenOptions::new().append(true).create(true))
 }
@@ -885,10 +897,15 @@ impl Metrics {
     }
 
     /// Point CSV capture at fresh timestamped files for a new connection. The header state
-    /// is reset off the runtime: a rewrite in flight on the writer may hold the lock.
+    /// is reset off the runtime: a rewrite in flight on the writer may hold the lock. On Windows a
+    /// name holds no colon, which would part it from a stream's, and the folder is made.
     pub async fn initialize_webrtc_csv_file(&self, webrtc_stats_dir: &str) {
         let timestamp = jiff::ZonedDateTime::now()
-            .strftime("%Y-%m-%d:%H:%M:%S")
+            .strftime(if cfg!(windows) {
+                "%Y-%m-%d-%H-%M-%S"
+            } else {
+                "%Y-%m-%d:%H:%M:%S"
+            })
             .to_string();
         {
             let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
@@ -900,7 +917,11 @@ impl Metrics {
             ));
         }
         let csv = self.csv.clone();
+        #[cfg(windows)]
+        let folder = std::path::PathBuf::from(webrtc_stats_dir);
         let _ = tokio::task::spawn_blocking(move || {
+            #[cfg(windows)]
+            make_folder(&folder);
             csv.lock().unwrap_or_else(|e| e.into_inner()).reset()
         })
         .await;

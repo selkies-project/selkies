@@ -5,7 +5,8 @@ stack, `crates/pixelflux` its screen-capture and video-encode library, `crates/p
 library, `crates/selkies-wm` the window manager the server runs under `--wm` (the window policy of pixelflux's
 compositor on Wayland, an x11rb manager on X11), `crates/selkies-draw` the one rasterizer the window manager's frames
 and menus and the desktop shell draw with, and `crates/selkies-desktop` that shell, its own binary the server starts
-under `--desktop`; `crates/selkies-confine` holds the paths requests name to their roots; `crates/selkies-display-agent`
+under `--desktop`; `crates/selkies-confine` holds the paths requests name to their roots; `crates/selkies-winsec` holds
+who may reach a file or a pipe on Windows; `crates/selkies-display-agent`
 is the Windows tool that makes a virtual monitor the primary display and puts the layout back, and its library, which
 the server calls; `crates/selkies-qemu` is
 the QEMU D-Bus display, input, clipboard, and audio client library
@@ -349,7 +350,8 @@ boundary. Everywhere else, they hold.
   compositor, input injection, screenshots, recording). `pcmflux`: audio capture, encode, and decode.
   `selkies-rtc`: the WebRTC transport. `selkies`: serving and access (HTTP, TLS, tokens, roles), settings,
   sessions, and the orchestration of the others. `selkies-wm`: window policy. `selkies-draw`: rasterization.
-  `selkies-desktop`: the shell. `selkies-confine`: paths under a root. `selkies-qemu`: QEMU D-Bus scanouts, input,
+  `selkies-desktop`: the shell. `selkies-confine`: paths under a root. `selkies-winsec`: who may reach a file or a pipe
+  on Windows. `selkies-qemu`: QEMU D-Bus scanouts, input,
   clipboard, and audio, presented through
   the session compositor and integrated into the `selkies` executable under `selkies qemu`. A library crate knows no
   HTTP, authentication, or setting names: the server reads its settings and passes values in.

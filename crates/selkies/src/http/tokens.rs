@@ -17,7 +17,8 @@
 //! streaming waits on, and every table runs the [`ReconcileHook`]s the transports register
 //! to hold their live clients to it. The tokens file is polled every [`TOKENS_FILE_POLL`]
 //! rather than watched, so a rename over it or a Kubernetes secret update is seen too, and
-//! refused unless root or this process's user owns it and nobody else can write to it.
+//! refused unless root or this process's user owns it and nobody else can write to it (on Windows,
+//! nobody but this user, SYSTEM, and the Administrators).
 
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
@@ -334,14 +335,19 @@ pub async fn handle_tokens(
 
 /// The token table `path` holds, or none when it is unsafe or holds none, with the reason
 /// logged. A symlink is followed, as a Kubernetes secret mount is one, and the file it
-/// reaches is the one checked. On Windows only the read is checked, not who may write.
+/// reaches is the one checked.
 pub fn read_tokens_file(path: &str) -> Option<Map<String, Json>> {
     let read = || -> std::io::Result<Option<Map<String, Json>>> {
+        #[cfg(windows)]
+        let file = {
+            use selkies_winsec::files::{Others, open_checked};
+            open_checked(std::path::Path::new(path), Others::MayRead)?
+        };
+        #[cfg(target_os = "linux")]
         let file = std::fs::File::open(path)?;
         #[cfg(target_os = "linux")]
-        let info = file.metadata()?;
-        #[cfg(target_os = "linux")]
         {
+            let info = file.metadata()?;
             let uid = nix::unistd::getuid().as_raw();
             if !(info.uid() == 0 || info.uid() == uid) || info.mode() & 0o022 != 0 {
                 log::warn!(target: "ws", "Refusing the tokens file {path:?}: another user owns it or can write to it.");
@@ -370,20 +376,19 @@ pub fn read_tokens_file(path: &str) -> Option<Map<String, Json>> {
 
 /// What tells one state of the tokens file from the next: its inode, change time, and size.
 #[cfg(target_os = "linux")]
-fn file_stamp(info: &std::fs::Metadata) -> (u64, i64, i64, u64) {
-    (info.ino(), info.ctime(), info.ctime_nsec(), info.size())
+fn file_stamp(path: &str) -> std::io::Result<(u64, i64, i64, u64)> {
+    let info = std::fs::metadata(path)?;
+    Ok((info.ino(), info.ctime(), info.ctime_nsec(), info.size()))
 }
 
-/// What tells one state of the tokens file from the next: when it was made and written, and its
-/// size.
+/// What tells one state of the tokens file from the next: which file it is, its times and size, and
+/// what is in it, since every one of the others can be set back and not every volume keeps them.
 #[cfg(windows)]
-fn file_stamp(info: &std::fs::Metadata) -> (u64, u64, u64) {
-    use std::os::windows::fs::MetadataExt;
-    (
-        info.creation_time(),
-        info.last_write_time(),
-        info.file_size(),
-    )
+fn file_stamp(path: &str) -> std::io::Result<(selkies_winsec::files::Identity, Vec<u8>)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut held = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut held)?;
+    Ok((selkies_winsec::files::identity(&file)?, held))
 }
 
 /// Provision the table from `path` at start and on every change, polling every `poll`.
@@ -401,12 +406,12 @@ pub async fn watch_tokens_file(table: TokenTable, path: String, secure_mode: boo
     let mut seen = None;
     loop {
         let stat_path = path.clone();
-        let stat = tokio::task::spawn_blocking(move || std::fs::metadata(&stat_path)).await;
+        let stat = tokio::task::spawn_blocking(move || file_stamp(&stat_path)).await;
         match stat {
-            Ok(Ok(info)) => {
-                let current = Some(file_stamp(&info));
-                if seen != Some(current) {
-                    seen = Some(current);
+            Ok(Ok(stamp)) => {
+                let current = Some(Some(stamp));
+                if seen != current {
+                    seen = current;
                     let read_path = path.clone();
                     if let Ok(Some(found)) =
                         tokio::task::spawn_blocking(move || read_tokens_file(&read_path)).await
@@ -544,7 +549,6 @@ mod tests {
         std::fs::rename(&staged, path).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     async fn settle(t: &TokenTable, expect: &[&str]) -> bool {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -565,6 +569,32 @@ mod tests {
         let mut have: Vec<String> = t.snapshot().into_keys().collect();
         have.sort();
         have
+    }
+
+    /// An edit in place that keeps the length and sets the time back, which leaves the file its
+    /// making, its index, its size, and its time.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_token_revoked_in_place_is_forgotten_whatever_the_file_says_of_itself() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tokens.json");
+        let of = |token: &str| format!(r#"{{"{token}": {{"role": "controller", "slot": null}}}}"#);
+        std::fs::write(&path, of("first")).unwrap();
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let t = TokenTable::new();
+        let watcher = tokio::spawn(watch_tokens_file(
+            t.clone(),
+            path.to_string_lossy().into_owned(),
+            true,
+            Duration::from_millis(50),
+        ));
+        assert!(settle(&t, &["first"]).await);
+        std::fs::write(&path, of("other")).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(written).unwrap();
+        drop(file);
+        assert!(settle(&t, &["other"]).await);
+        watcher.abort();
     }
 
     /// POSIX file modes, symlinks, and rename replacement drive this watcher test.
