@@ -5272,10 +5272,14 @@ export class Input {
         }
     }
 
-    /** Sends the button mask after flushing pending motion; under lock as a zero delta, since `this.x`/`this.y` hold deltas there. */
+    /**
+     * Sends the button mask after flushing pending motion; under lock and in
+     * trackpad mode as a zero delta, since `this.x`/`this.y` hold deltas in the
+     * one and nothing in the other.
+     */
     _sendMouseState(): void {
         this._flushCoalescedMouseMove();
-        if (this._isStreamLocked()) {
+        if (this._isStreamLocked() || this._trackpadMode) {
             this._sendPointer([ "m2", 0, 0, this.buttonMask, 0 ], false);
             return;
         }
@@ -5290,14 +5294,14 @@ export class Input {
         }
 
         console.log(`Input: Trackpad mode ${newMode ? 'enabled' : 'disabled'}.`);
+        // A held button is let go in the coordinates of the mode it was pressed in.
+        this._resetPointerState();
         this._trackpadMode = newMode;
         if (newMode) {
             this._startPointerEcho();
         } else {
             this._stopPointerEcho();
         }
-
-        this._resetPointerState();
 
         if (this._trackpadMode) {
             this.element.style.setProperty('cursor', 'none', 'important');

@@ -137,6 +137,26 @@ function makeInput({ locked = false } = {}): AuditedInput {
           JSON.stringify(input.sent));
 }
 
+// Trackpad mode sends motion alone, so `x` and `y` never follow the remote pointer there.
+for (const [name, end, trackpad] of [
+    ['a page blurred', (input) => { input.releaseInput(); }, true],
+    ['trackpad mode switched off', (input) => { input.setTrackpadMode(false); }, true],
+    ['trackpad mode switched on', (input) => { input.setTrackpadMode(true); }, false],
+    ['a page detached', (input) => { input.detach_context(); }, true],
+] satisfies Array<[string, (input: AuditedInput) => void, boolean]>) {
+    const input = makeInput();
+    const style = standIn<CSSStyleDeclaration>({ setProperty: () => {} });
+    Object.assign(input, { element: { style }, cursorDiv: { style }, listeners_context: [], _touchActionBefore: null, _echoDeltas: [],
+                           _showCompositionBox: () => {}, _placeEchoCursor: () => {}, _endFingerScroll: () => {} });
+    input._trackpadMode = trackpad;
+    input.x = trackpad ? 0 : 640; input.y = trackpad ? 0 : 360; input.buttonMask = 1;
+    end(input);
+    const released = input.sent.filter((m) => m.startsWith('m'));
+    check(`${name} mid-drag lets go where the pointer is`,
+          input.buttonMask === 0 && released.length === 1 && released[0].startsWith(trackpad ? 'm2,0,0,0,0,' : 'm,640,360,0,0,'),
+          JSON.stringify(input.sent));
+}
+
 {
     const input = makeInput();
     input.buttonMask = 1;
