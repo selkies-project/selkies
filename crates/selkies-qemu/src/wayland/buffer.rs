@@ -502,8 +502,15 @@ fn swizzle_row(format: u32, source: &[u8], destination: &mut [u8]) {
     }
 }
 
-/// Converts QEMU's straight ARGB cursor pixels to Wayland's premultiplied ARGB.
+/// Writes QEMU's ARGB cursor pixels as Wayland's premultiplied ARGB. QEMU passes on what the
+/// guest gave it without saying whether the alpha is multiplied in, as a Linux guest's cursor
+/// plane has it. Where a color exceeds its alpha it cannot be.
 pub(crate) fn premultiply_cursor(source: &[u8], destination: &mut [u8]) {
+    let straight = source
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|[blue, green, red, alpha]| blue.max(green).max(red) > alpha);
     for (source, destination) in source
         .as_chunks::<4>()
         .0
@@ -512,8 +519,9 @@ pub(crate) fn premultiply_cursor(source: &[u8], destination: &mut [u8]) {
     {
         let alpha = u16::from(source[3]);
         match alpha {
-            0 => destination.copy_from_slice(&[0, 0, 0, 0]),
             255 => destination.copy_from_slice(source),
+            _ if !straight => destination.copy_from_slice(source),
+            0 => destination.copy_from_slice(&[0, 0, 0, 0]),
             _ => {
                 destination[0] = ((u16::from(source[0]) * alpha + 127) / 255) as u8;
                 destination[1] = ((u16::from(source[1]) * alpha + 127) / 255) as u8;
@@ -578,6 +586,15 @@ mod tests {
             destination,
             [0, 0, 0, 0, 0, 0, 128, 128, 0xaa, 0xbb, 0xcc, 0xff]
         );
+    }
+
+    #[test]
+    fn a_cursor_the_guest_premultiplied_keeps_its_pixels() {
+        // A white edge at half and at a quarter, as a Linux guest's cursor plane takes it.
+        let source = [128, 128, 128, 128, 64, 64, 64, 64, 255, 255, 255, 255];
+        let mut destination = [0_u8; 12];
+        premultiply_cursor(&source, &mut destination);
+        assert_eq!(destination, source);
     }
 
     #[test]
