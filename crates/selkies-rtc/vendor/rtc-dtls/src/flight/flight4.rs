@@ -42,14 +42,15 @@ impl fmt::Display for Flight4 {
     }
 }
 
-impl Flight for Flight4 {
-    fn parse(
-        &self,
-        //tx: &mut mpsc::Sender<mpsc::Sender<()>>,
+impl Flight4 {
+    /// Processes the client's Certificate, ClientKeyExchange and CertificateVerify, and derives
+    /// the keys, returning the handshake sequence that follows them. Fails with no alert and no
+    /// error while the flight is incomplete.
+    fn process_client_flight(
         state: &mut State,
         cache: &HandshakeCache,
         cfg: &HandshakeConfig,
-    ) -> Result<Box<dyn Flight>, (Option<Alert>, Option<Error>)> {
+    ) -> Result<isize, (Option<Alert>, Option<Error>)> {
         let (seq, msgs) = match cache.full_pull_map(
             state.handshake_recv_sequence,
             &[
@@ -416,6 +417,30 @@ impl Flight for Flight4 {
             }
         }
 
+        Ok(seq)
+    }
+}
+
+impl Flight for Flight4 {
+    fn parse(
+        &self,
+        //tx: &mut mpsc::Sender<mpsc::Sender<()>>,
+        state: &mut State,
+        cache: &HandshakeCache,
+        cfg: &HandshakeConfig,
+    ) -> Result<Box<dyn Flight>, (Option<Alert>, Option<Error>)> {
+        // The client's flight is verified once per handshake. Each datagram brings the handshaker
+        // back here until the client's Finished arrives, and a client holding it back could
+        // otherwise make the server verify its CertificateVerify again for every one.
+        let seq = match state.client_flight_seq {
+            Some(seq) => seq,
+            None => {
+                let seq = Flight4::process_client_flight(state, cache, cfg)?;
+                state.client_flight_seq = Some(seq);
+                seq
+            }
+        };
+
         // Now, encrypted packets can be handled
         /*TODO:
         let (done_tx, mut done_rx) = mpsc::channel(1);
@@ -445,19 +470,114 @@ impl Flight for Flight4 {
             Err(_) => return Err((None, None)),
         };
 
-        state.handshake_recv_sequence = seq;
+        let finished =
+            if let Some(HandshakeMessage::Finished(h)) = msgs.get(&HandshakeType::Finished) {
+                h
+            } else {
+                return Err((
+                    Some(Alert {
+                        alert_level: AlertLevel::Fatal,
+                        alert_description: AlertDescription::InternalError,
+                    }),
+                    None,
+                ));
+            };
 
-        if let Some(HandshakeMessage::Finished(h)) = msgs.get(&HandshakeType::Finished) {
-            h
-        } else {
+        // RFC 5246 section 7.4.9: the recipient of a Finished MUST verify that its contents are
+        // correct. The client's covers every handshake message before it.
+        let transcript = cache.pull_and_merge(&[
+            HandshakeCachePullRule {
+                typ: HandshakeType::ClientHello,
+                epoch: cfg.initial_epoch,
+                is_client: true,
+                optional: false,
+            },
+            HandshakeCachePullRule {
+                typ: HandshakeType::ServerHello,
+                epoch: cfg.initial_epoch,
+                is_client: false,
+                optional: false,
+            },
+            HandshakeCachePullRule {
+                typ: HandshakeType::Certificate,
+                epoch: cfg.initial_epoch,
+                is_client: false,
+                optional: false,
+            },
+            HandshakeCachePullRule {
+                typ: HandshakeType::ServerKeyExchange,
+                epoch: cfg.initial_epoch,
+                is_client: false,
+                optional: false,
+            },
+            HandshakeCachePullRule {
+                typ: HandshakeType::CertificateRequest,
+                epoch: cfg.initial_epoch,
+                is_client: false,
+                optional: false,
+            },
+            HandshakeCachePullRule {
+                typ: HandshakeType::ServerHelloDone,
+                epoch: cfg.initial_epoch,
+                is_client: false,
+                optional: false,
+            },
+            HandshakeCachePullRule {
+                typ: HandshakeType::Certificate,
+                epoch: cfg.initial_epoch,
+                is_client: true,
+                optional: false,
+            },
+            HandshakeCachePullRule {
+                typ: HandshakeType::ClientKeyExchange,
+                epoch: cfg.initial_epoch,
+                is_client: true,
+                optional: false,
+            },
+            HandshakeCachePullRule {
+                typ: HandshakeType::CertificateVerify,
+                epoch: cfg.initial_epoch,
+                is_client: true,
+                optional: false,
+            },
+        ]);
+        let Some(hash_func) = state.cipher_suite.as_ref().map(|c| c.hash_func()) else {
             return Err((
                 Some(Alert {
                     alert_level: AlertLevel::Fatal,
                     alert_description: AlertDescription::InternalError,
                 }),
-                None,
+                Some(Error::ErrCipherSuiteUnset),
             ));
         };
+        let expected_verify_data = match prf_verify_data_client(
+            cfg.provider().crypto(),
+            &state.master_secret,
+            &transcript,
+            hash_func,
+        ) {
+            Ok(data) => data,
+            Err(err) => {
+                return Err((
+                    Some(Alert {
+                        alert_level: AlertLevel::Fatal,
+                        alert_description: AlertDescription::InternalError,
+                    }),
+                    Some(err),
+                ));
+            }
+        };
+        if !::crypto::constant_time_eq(&expected_verify_data, &finished.verify_data) {
+            return Err((
+                Some(Alert {
+                    alert_level: AlertLevel::Fatal,
+                    alert_description: AlertDescription::HandshakeFailure,
+                }),
+                Some(Error::ErrVerifyDataMismatch),
+            ));
+        }
+
+        state.handshake_recv_sequence = seq;
 
         // A psk suite is sent no CertificateRequest (see `generate`), so skip `client_auth`
         // rather than fail it for a certificate it was never asked for.
@@ -527,6 +647,9 @@ impl Flight for Flight4 {
         _cache: &HandshakeCache,
         cfg: &HandshakeConfig,
     ) -> Result<Vec<Packet>, (Option<Alert>, Option<Error>)> {
+        // Entering this flight, the client's next flight is yet to be verified.
+        state.client_flight_seq = None;
+
         let mut extensions = vec![Extension::RenegotiationInfo(ExtensionRenegotiationInfo {
             renegotiated_connection: 0,
         })];
