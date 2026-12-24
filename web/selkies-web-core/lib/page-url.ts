@@ -61,6 +61,38 @@ export function urlFragmentKeyword(): string {
 }
 
 /**
+ * The display id a page's `display` query parameter names (`2` or `display2`),
+ * where it has a valid one.
+ * @returns The display id, or null without one.
+ */
+export function queryDisplayId(): string | null {
+  if (typeof window === 'undefined' || !window.location) return null;
+  let raw: string | null;
+  try {
+    raw = new URLSearchParams(window.location.search).get('display');
+  } catch (_) {
+    return null;
+  }
+  if (!raw) return null;
+  const value = raw.trim().toLowerCase();
+  if (value === 'primary' || value === '1') return 'primary';
+  if (/^[2-9]\d*$/.test(value)) return `display${value}`;
+  if (/^display[2-9]\d*$/.test(value)) return value;
+  return null;
+}
+
+/** Whether the page's query asks for view-only sharing (`view=1`). */
+export function queryViewOnly(): boolean {
+  if (typeof window === 'undefined' || !window.location) return false;
+  try {
+    const value = new URLSearchParams(window.location.search).get('view');
+    return value === '1' || value === 'true';
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
  * The fragment for another page of this session, such as the second display's
  * window: the keyword, then the page's token when it came in the fragment. A
  * query token stays in the query, which the caller keeps.
@@ -83,6 +115,7 @@ export function fragmentWithSessionToken(keyword: string): string {
  */
 export function sessionPageURL(keyword: string): string {
   const here = new URL(window.location.href);
+  for (const key of ['display', 'view']) here.searchParams.delete(key);
   return `${here.origin}${here.pathname}${here.search}${fragmentWithSessionToken(keyword)}`;
 }
 
@@ -96,11 +129,26 @@ export function shareablePageURL(): string {
   try {
     const url = new URL(window.location.href);
     url.searchParams.delete('token');
+    for (const key of ['display', 'view']) url.searchParams.delete(key);
     url.hash = '';
     return url.href;
   } catch (_) {
     return `${window.location.origin}${window.location.pathname}`;
   }
+}
+
+/**
+ * The URL of another page of this session without a display keyword in its
+ * fragment, retaining this page's session token where it rode the fragment.
+ * The caller selects the display through the new tab's storage before it
+ * navigates, so the address bar stays clean.
+ */
+export function cleanSessionPageURL(): string {
+  const here = new URL(window.location.href);
+  for (const key of ['display', 'view']) here.searchParams.delete(key);
+  const { token } = readUrlFragment();
+  here.hash = token ? `token=${encodeURIComponent(token)}` : '';
+  return here.href;
 }
 
 /**

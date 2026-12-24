@@ -28,7 +28,7 @@ import App from './App';
 import PlayerGamepadButton from './panels/player-gamepad-button';
 import './index.css';
 import { getRoutePrefix } from './utils';
-import { urlFragmentKeyword } from '../../selkies-web-core/lib/page-url.ts';
+import { queryViewOnly, urlFragmentKeyword } from '../../selkies-web-core/lib/page-url.ts';
 import { getSessionToken } from '../../selkies-web-core/lib/session-token.ts';
 import "../../universal-touch-gamepad/universalTouchGamepad.ts";
 import { fields, stringOr } from '../../selkies-web-core/lib/narrow.ts';
@@ -86,7 +86,12 @@ async function waitForCore(timeoutMs = 10000): Promise<void> {
 
 const currentHash = urlFragmentKeyword();
 const noDashboardModes = ['#shared', '#player2', '#player3', '#player4'];
+const sharedDisplayHash = /^#display[2-9]\d*-shared$/.test(currentHash);
+const viewOnlyQuery = queryViewOnly();
 const playerClientModes = ['#player2', '#player3', '#player4'];
+/** A display cell in the grid overview embeds this page without its own chrome. */
+const embeddedCell = new URLSearchParams(window.location.search).get('embed') === '1';
+if (embeddedCell) document.documentElement.dataset.embed = '1';
 
 void (async () => {
   await detectInitialMode();
@@ -97,7 +102,8 @@ void (async () => {
     console.error(err);
   }
 
-  if (getSessionToken() !== '' || !noDashboardModes.includes(currentHash)) {
+  if (embeddedCell) return;
+  if (getSessionToken() !== '' || viewOnlyQuery || (!noDashboardModes.includes(currentHash) && !sharedDisplayHash)) {
     const dashboardRoot = document.createElement('div');
     dashboardRoot.id = 'dashboard-root';
     // Keystrokes on dashboard controls (slider arrows, menu navigation) drive

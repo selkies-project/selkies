@@ -86,7 +86,7 @@ import { FAB_FALLBACK, PLACEMENT_SPECS, arrowAngle, cardStyle, dockPoint, fabShi
 const FAN_BUTTON = "edge-glass size-full rounded-full border border-border shadow-lg data-[variant=secondary]:bg-background data-[variant=secondary]:hover:bg-background data-[variant=secondary]:hover:text-primary";
 
 /** The main group's buttons the fan puts first, before and after the toolbox menu, and those it puts last, by key; the rest of the group, the panels that float, sit between. */
-const LEAD = ["settings"];
+const LEAD = ["settings", "display-switcher"];
 const NEXT = ["stats-button", "fullscreen-button"];
 const CHROME = ["figures-strip"];
 
@@ -162,14 +162,22 @@ function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps)
   }, [onClose, anchorRef, bar.menuOpen]);
 
   const r = d.renderable;
-  const primary = !d.isSecondaryDisplay;
+  const shareView = d.isViewer || d.isViewShare;
+  const primary = !d.isSecondaryDisplay && !shareView;
   // The dialog panels (files, apps) and adding a second screen, each a button.
   const dialogs: ToolSpec[] = PANELS.filter((panel) => panel.dialog && panel.shown(ctx, "menu")).map((panel) => ({
     key: panel.id, label: t(panel.title), className: `${panel.id}-button`,
     icon: panel.icon && <panel.icon className="size-4" />, run: () => panel.dialog && d.openDialog(panel.dialog),
   }));
   const addScreen: ToolSpec[] = primary && r.secondScreen
-    ? [{ key: "add-screen", label: t('sections.screen.addScreenTitle'), className: "add-screen-button", icon: <ScreenShare className="size-4" />, run: d.addScreen }]
+    ? [{
+        key: "add-screen", label: t('sections.screen.addScreenTitle'), className: "add-screen-button",
+        icon: <ScreenShare className="size-4" />, run: d.addScreen,
+        menu: r.secondScreenDuplicate ? [
+          { key: "duplicate-screen", label: t('sections.screen.duplicateScreenTitle'), run: d.duplicateScreen },
+          { key: "extend-screen", label: t('sections.screen.extendScreenTitle'), run: d.addScreen },
+        ] : undefined,
+      }]
     : [];
   const named = (keys: string[]) => keys.map((key) => main.find((spec) => spec.key === key)).filter((spec): spec is ToolSpec => !!spec);
   const floats = main.filter((spec) => ![...LEAD, ...NEXT, ...CHROME].includes(spec.key));
@@ -292,7 +300,7 @@ export default function EdgeLayout() {
   const out = reveal.revealed || drag.free !== null || fanShown || bar.settingsOpen || bar.menuOpen;
   const glowing = !out && !bar.collapsed;
   const at = drag.free ?? dockPoint(dock, viewport, size);
-  const showStats = !d.isSecondaryDisplay && d.renderable.stats;
+  const showStats = !d.isSecondaryDisplay && !d.isViewer && !d.isViewShare && d.renderable.stats;
   // The settings button and a floating panel's shut the fan, so what they open
   // is not drawn over the fan, nor the fan over it.
   const fanBar: BarState = {

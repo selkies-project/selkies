@@ -23,8 +23,8 @@
  * @module
  */
 
-import { getRoutePrefix, getStorageAppName, isMobileClient, isMacDesktop } from "../../selkies-web-core/lib/util.ts";
-import { urlFragmentKeyword } from "../../selkies-web-core/lib/page-url.ts";
+import { getRoutePrefix, getStorageAppName, isMobileClient, isMacDesktop, isDisplayId, selectedDisplayId } from "../../selkies-web-core/lib/util.ts";
+import { queryDisplayId, queryViewOnly, urlFragmentKeyword } from "../../selkies-web-core/lib/page-url.ts";
 import { hardwareKeyboard } from "../../selkies-web-core/lib/hardware-keyboard.ts";
 import type { ServerSettingEntry } from "../../selkies-web-core/lib/conditional-settings.ts";
 import { isRecord } from "../../selkies-web-core/lib/narrow.ts";
@@ -50,9 +50,21 @@ const PER_DISPLAY_SETTINGS = [
 ];
 
 const urlHash = typeof window !== 'undefined' ? urlFragmentKeyword() : '';
-/** Which display this page is, from the `#display2` URL hash. */
-export const displayId = urlHash.startsWith('#display2') ? 'display2' : 'primary';
-export const isSecondaryDisplay = displayId === 'display2';
+const hashDisplay = /^#display([2-9]\d*)/.exec(urlHash);
+const queryDisplay = typeof window !== 'undefined' ? queryDisplayId() : null;
+const storedDisplay = urlHash === '' ? selectedDisplayId() : null;
+/** Which display this page streams; the core's `displayChanged` message updates it in place. */
+export let displayId: string =
+  hashDisplay ? `display${hashDisplay[1]}`
+    : queryDisplay ?? (storedDisplay && isDisplayId(storedDisplay) ? storedDisplay : 'primary');
+export let isSecondaryDisplay = displayId !== 'primary';
+
+/** Updates the display-scoped storage keys and visibility flags after an in-place switch. */
+export function setPageDisplayId(next: string): void {
+  if (!isDisplayId(next)) return;
+  displayId = next;
+  isSecondaryDisplay = next !== 'primary';
+}
 
 /**
  * Viewer-designated URL modes, known before the server answers with a role.
@@ -60,7 +72,11 @@ export const isSecondaryDisplay = displayId === 'display2';
  * sees controls it cannot use in the gap before `clientRoleUpdate` arrives.
  */
 export const isViewerUrlMode =
-  urlHash.toLowerCase().startsWith('#shared') || /^#player[234]$/.test(urlHash.toLowerCase());
+  urlHash.toLowerCase().startsWith('#shared') || /^#player[234]$/.test(urlHash.toLowerCase())
+  || (typeof window !== 'undefined' && queryViewOnly());
+
+/** Whether the page is a `?view=1` share link, which keeps a display-only dashboard. */
+export const isViewOnlyShare = typeof window !== 'undefined' && queryViewOnly();
 
 const storageAppName = getStorageAppName();
 
@@ -70,8 +86,8 @@ const storageAppName = getStorageAppName();
  */
 export function getPrefixedKey(key: string): string {
   const prefixedKey = `${storageAppName}_${key}`;
-  return screenScopedKey(key, (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
-    ? `${prefixedKey}_display2` : prefixedKey);
+  return screenScopedKey(key, (displayId !== 'primary' && PER_DISPLAY_SETTINGS.includes(key))
+    ? `${prefixedKey}_${displayId}` : prefixedKey);
 }
 
 /** Reads a stored boolean, `fallback` where nothing is stored. */
@@ -293,6 +309,8 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.fileDownload = transfers !== undefined ? transfers.includes('download') : true;
   // second_screen is effective availability (admin flag and backend capacity).
   r.secondScreen = s.second_screen?.value === true;
+  // Duplicate (clone) second display is offered by the Windows backend.
+  r.secondScreenDuplicate = s.server_os?.value === 'windows';
 
   return r;
 }

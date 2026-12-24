@@ -2044,6 +2044,8 @@ export class Input {
     _TAP_THRESHOLD_DISTANCE_SQ!: number;
     _touchScrollMode!: boolean;
     _trackpadMode!: boolean;
+    /** Whether the server streams a Windows desktop, where the cursor is drawn from shape updates and never composited into the frames. */
+    _serverWindows!: boolean;
     _trackpadTouches!: Map<number, TrackpadTouch>;
     _trackpadGestureMode!: string | null;
     _trackpadReleaseTimer!: ReturnType<typeof setTimeout> | null;
@@ -2300,6 +2302,7 @@ export class Input {
         /** Whether a one-finger drag in direct touch scrolls rather than drags (`setTouchScrollMode`). */
         this._touchScrollMode = false;
         this._trackpadMode = false;
+        this._serverWindows = false;
         this._trackpadTouches = new Map();
         this._trackpadGestureMode = null;
         /** Pending release of the button a trackpad tap pressed; a touch landing before it fires drags. */
@@ -5308,6 +5311,13 @@ export class Input {
     }
 
     /**
+     * @param windows Whether the server streams a Windows desktop.
+     */
+    setServerWindows(windows: boolean): void {
+        this._serverWindows = windows;
+    }
+
+    /**
      * The transport connected again: a page that still holds pointer lock on
      * the stream asks the new connection to composite the cursor again (`p,1`,
      * `SET_NATIVE_CURSOR_RENDERING,1`). The lock hid the page's own cursor, and
@@ -5318,7 +5328,7 @@ export class Input {
     resumePointerLock(): void {
         if (!this._isStreamLocked()) return;
         this.send("p,1");
-        this.send("SET_NATIVE_CURSOR_RENDERING,1");
+        if (!this._serverWindows) this.send("SET_NATIVE_CURSOR_RENDERING,1");
     }
 
     /**
@@ -6798,8 +6808,12 @@ export class Input {
         this._relCarryY = 0;
         if (this._isStreamLocked()) {
             this.send("p,1");
-            this.send("SET_NATIVE_CURSOR_RENDERING,1");
-            this.cursorDiv.style.visibility = 'hidden';
+            if (this._serverWindows) {
+                this.cursorDiv.style.visibility = 'visible';
+            } else {
+                this.send("SET_NATIVE_CURSOR_RENDERING,1");
+                this.cursorDiv.style.visibility = 'hidden';
+            }
         } else {
             this.send("p,0");
             this.send("SET_NATIVE_CURSOR_RENDERING,0");
@@ -7042,6 +7056,7 @@ export class Input {
      * @param onFailure
      */
     _requestPointerLock(element: Element, again: () => void, onFailure: (err: Error) => void): void {
+        if (this._serverWindows) return;
         const askRaw = Input._asksRawMotion();
         const lockPromise: Promise<void> | undefined = askRaw
             ? element.requestPointerLock({ unadjustedMovement: true })
@@ -7210,9 +7225,17 @@ export class Input {
         if (this._cursorImageBitmap || this._cursorBase64Data) {
             if (this.use_browser_cursors) {
                 this._updateBrowserCursor();
-            } else {
+            } else if (this._cursorImageBitmap) {
                 this.cursorDiv.style.display = 'block';
                 this._drawAndScaleCursor();
+            } else if (this._cursorBase64Data) {
+                this._cursorBitmapFromBase64(this._cursorBase64Data).then((bitmap: ImageBitmap): void => {
+                    this._cursorImageBitmap = bitmap;
+                    if (this.inputAttached && !this.use_browser_cursors && !this._trackpadMode) {
+                        this.cursorDiv.style.display = 'block';
+                        this._drawAndScaleCursor();
+                    }
+                }, (): void => {});
             }
         }
         this.listeners_context.push(addListener(window, 'keydown', this._handleKeyDown, this, true));
