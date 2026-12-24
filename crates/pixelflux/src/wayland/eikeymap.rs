@@ -109,6 +109,11 @@ impl TextKeymap {
         })
     }
 
+    /// The compositor's own keymap this one binds over.
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
     /// How many characters can be bound at once: the spare keys.
     pub(crate) fn capacity(&self) -> usize {
         self.spares.len()
