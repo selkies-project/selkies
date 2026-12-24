@@ -28,7 +28,7 @@ use super::munge::{StreamFormat, munge_sdp};
 use super::{
     Direction, DtlsFingerprint, IceParameters, LocalTransport, MAX_CODECS, MAX_FINGERPRINTS,
     MAX_ICE_VALUE, MAX_MEDIA_SECTIONS, MAX_REMOTE_SDP, MAX_RTCP_FB, MAX_RTCP_FB_TEXT, MAX_SSRCS,
-    SdpError, SdpType, Session, SessionDescription,
+    SdpError, SdpType, Session, SessionDescription, parameters_from_sdp,
 };
 
 fn head() -> String {
@@ -937,4 +937,15 @@ fn audio_goes_unsignaled_while_video_keeps_its_ssrcs() {
             "{audio}"
         );
     }
+}
+
+#[test]
+fn a_space_after_a_parameters_semicolon_is_not_its_name() {
+    assert_eq!(
+        parameters_from_sdp("minptime=10; useinbandfec=1"),
+        [
+            ("minptime".to_owned(), Some("10".to_owned())),
+            ("useinbandfec".to_owned(), Some("1".to_owned())),
+        ]
+    );
 }

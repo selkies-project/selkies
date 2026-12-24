@@ -467,7 +467,9 @@ impl Codec {
 
 /// Parse an `a=fmtp` value into parameters.
 pub fn parameters_from_sdp(text: &str) -> Vec<(String, Option<String>)> {
+    // A space may follow a semicolon, as in RFC 7587 section 7.
     text.split(';')
+        .map(str::trim)
         .map(|param| match param.split_once('=') {
             Some((k, v)) => (k.to_owned(), Some(v.to_owned())),
             None => (param.to_owned(), None),
