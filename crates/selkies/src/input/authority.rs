@@ -150,10 +150,19 @@ pub fn starts_with_any(msg: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|p| msg.starts_with(p))
 }
 
-/// Whether a page's message is its user acting through it (`PAGE_USE_PREFIXES`), which hands
-/// a display to the page in use.
+/// Whether a page's message is its user acting through it (`PAGE_USE_PREFIXES`, or a key pressed
+/// on a MIDI device), which hands a display to the page in use.
 pub fn page_put_to_use(msg: &str) -> bool {
-    starts_with_any(msg, PAGE_USE_PREFIXES)
+    starts_with_any(msg, PAGE_USE_PREFIXES) || presses_midi_key(msg)
+}
+
+/// Whether `msg` is a note on of a page's MIDI device, at a velocity, since one at 0 lets the key
+/// go. The rest of what a device sends it also sends by itself, as a clock or a worn pedal does.
+fn presses_midi_key(msg: &str) -> bool {
+    let note = msg
+        .strip_prefix("midi,m,")
+        .and_then(|fields| fields.split(',').nth(2));
+    note.is_some_and(|hex| hex.starts_with('9') && !hex.ends_with("00"))
 }
 
 /// What a transport knows about a message's sender, as the gates read it; each transport
@@ -390,6 +399,25 @@ mod tests {
     #[test]
     fn a_pen_puts_its_page_to_use() {
         assert!(page_put_to_use("pn,100,50,0.5,30,-20,370,1,0"));
+    }
+
+    /// Someone who plays on a page's MIDI device is at work through the page. A key let go of, as
+    /// a note off or a note on without velocity, says as little of it as a key's release, and a
+    /// pedal, a fader, a clock and the device's coming and going say nothing.
+    #[test]
+    fn a_midi_key_puts_its_page_to_use() {
+        assert!(page_put_to_use("midi,m,3,1250000,903c40"));
+        for other in [
+            "midi,m,3,1250000,803c40",
+            "midi,m,3,1250000,903c00",
+            "midi,m,3,1250000,b04040",
+            "midi,m,3,1250000,f8",
+            "midi,m,9",
+            "midi,c,9,UGlhbm8=,9",
+            "midi,d,9",
+        ] {
+            assert!(!page_put_to_use(other), "{other}");
+        }
     }
 
     fn names(filter: impl Fn(&Verb) -> bool) -> Vec<&'static str> {
