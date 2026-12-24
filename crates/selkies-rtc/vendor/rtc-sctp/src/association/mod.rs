@@ -1410,7 +1410,7 @@ impl Association {
         let mut stream_handle_data = false;
         if can_push && !self.is_acceptable_data(d) {
             debug!(
-                "[{}] discard invalid DATA: tsn={} si={} len={}",
+                "[{}] discard undeliverable DATA: tsn={} si={} len={}",
                 self.side,
                 d.tsn,
                 d.stream_identifier,
@@ -1530,6 +1530,11 @@ impl Association {
             // There has to be some user data (RFC 9260 section 3.3.1). As the receiver window is
             // counted in bytes of it, any amount of DATA without would fit.
             && !d.user_data.is_empty()
+            // After stop() nothing reads the stream until the peer's reset retires it.
+            && self
+                .streams
+                .get(&d.stream_identifier)
+                .is_none_or(StreamState::is_read_open)
     }
 
     fn handle_sack(&mut self, d: &ChunkSelectiveAck, now: Instant) -> Result<Vec<Packet>> {
@@ -2271,12 +2276,7 @@ impl Association {
     /// outgoing one, unless `stop()` or an earlier boundary already did.
     fn needs_reciprocal_reset(&self, id: StreamId) -> bool {
         self.peer_supports_reconfig
-            && self.streams.get(&id).is_some_and(|s| {
-                matches!(
-                    s.state,
-                    RecvSendState::Readable | RecvSendState::ReadWritable
-                )
-            })
+            && self.streams.get(&id).is_some_and(StreamState::is_read_open)
             && !self.pending_queue.is_resetting(id)
     }
 

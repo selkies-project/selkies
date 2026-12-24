@@ -1836,6 +1836,9 @@ mod stream_scheduler_test;
 #[path = "transmit_reset_test.rs"]
 mod transmit_reset_test;
 
+#[path = "stopped_receive_test.rs"]
+mod stopped_receive_test;
+
 /// DATA that is `ahead` of what was received in sequence.
 fn data_ahead(a: &Association, ahead: u32, stream_identifier: StreamId) -> ChunkPayloadData {
     ChunkPayloadData {
