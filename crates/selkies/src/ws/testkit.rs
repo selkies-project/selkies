@@ -554,6 +554,7 @@ pub struct FakeInput {
     pub released: Mutex<u32>,
     pub gamepads: Mutex<Vec<ClientId>>,
     pub lost_slots: Mutex<Vec<(ClientId, Vec<u32>)>>,
+    pub lost_midi: Mutex<Vec<ClientId>>,
     /// Every color scheme handed to the desktop, in order.
     pub color_schemes: Mutex<Vec<String>>,
 }
@@ -573,6 +574,9 @@ impl Input for FakeInput {
     }
     async fn release_gamepad_slots_for_conn(&self, conn_id: ClientId, lost: &[u32]) {
         self.lost_slots.lock().push((conn_id, lost.to_vec()));
+    }
+    fn release_midi_for_conn(&self, conn_id: ClientId) {
+        self.lost_midi.lock().push(conn_id);
     }
     async fn apply_client_keyboard_layout(&self, _layout: &str) {}
     fn apply_client_color_scheme(&self, scheme: &str) {

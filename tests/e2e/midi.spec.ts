@@ -18,7 +18,10 @@
 // WebSockets, past a connection that died without the server hearing of it.
 // Where there is no daemon to publish to, the switch must go off again. Where the
 // operator has the setting on, only the primary display's page may take the
-// devices: a second display's is another page of the same browser.
+// devices: a second display's is another page of the same browser. In secure
+// mode the input can be handed from one controller to another: a page handed it
+// must have its devices in the session, and one it is taken from no key down. A
+// viewer there is one by its token, not by its address, and is not asked either.
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { accessSync, constants, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -293,43 +296,44 @@ async function pagesRound(host: Host, res: Checks, transport: string): Promise<v
 /** The token that names the others in secure mode. */
 const MASTER = 'e2e-midi-master';
 
-/** Secure mode, where a token names the page's role and the keyboard and mouse are handed from one controller to another. */
+/** Secure mode, where the input is handed from one controller's token to another's. */
 async function secureRound(host: Host, graph: Graph, res: Checks, transport: string): Promise<void> {
     const { url } = await host.start({
         label: `${transport}-secure`, mode: transport,
         env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_MIDI_ENABLED: 'true', SELKIES_MASTER_TOKEN: MASTER, PIPEWIRE_RUNTIME_DIR: graph.dir },
     });
     /** Hands the input to one of the two controllers. */
-    const drives = async (token: string): Promise<boolean> => (await fetch(`${url}/api/tokens`, {
+    const handTo = async (token: string): Promise<boolean> => (await fetch(`${url}/api/tokens`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${MASTER}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...Object.fromEntries(['one', 'two'].map((t) => [t, { role: 'controller', slot: null, mk_control: t === token }])), watcher: { role: 'viewer', slot: null } }),
+        body: JSON.stringify(Object.fromEntries(['one', 'two', 'watcher'].map((of) => [of, { role: of === 'watcher' ? 'viewer' : 'controller', slot: null, mk_control: of === token }]))),
     })).ok;
-    res.check('the tokens are taken', await drives('two'));
+    res.check('the tokens are taken', await handTo('two'));
     const watcher = await launch(url, transport, '?token=watcher');
     try {
         const told = await waitFor(async () => (await inPage(watcher.page, 'window.__midi.told')) === true, 30);
+        // Its role may come after the settings.
         await inPage(watcher.page, 'new Promise((done) => setTimeout(done, 1000))');
         const asked = await inPage(watcher.page, 'window.__midi.asked');
-        res.check("a page whose token is a viewer's is not asked for its devices", told && asked === 0, { told, asked });
+        res.check("a page whose token is a viewer's is not asked", told && asked === 0, { told, asked });
     } finally {
         await watcher.browser.close();
     }
     const { browser, page } = await launch(url, transport, '?token=one');
     try {
         await waitFor(() => taken(page, 'keys'), 30);
-        await drives('one');
+        await handTo('one');
         res.check('a page handed the input has its devices in the session', await waitFor(() => graph.inputs().length === 2, 10), graph.inputs());
         graph.listen(DEVICES.keys);
-        await waitFor(async () => { await play(page, 'keys', 0x90, 50, 100); return graph.notes().some(({ key }) => key === 'D3'); }, 10);
+        // The link takes a moment to carry the first message.
+        const linked = graph.heard().length;
+        await waitFor(async () => { await play(page, 'keys', 0x90, 50, 100); return graph.notes(linked).length > 0; }, 10);
         const from = graph.heard().length;
+        const hears = (on: boolean): Promise<boolean> => waitFor(() => graph.notes(from).some((note) => note.key === 'F5' && note.on === on), 5, 0.1);
         await play(page, 'keys', 0x90, 77, 100);
-        await waitFor(() => graph.notes(from).some(({ key, on }) => key === 'F5' && on), 5, 0.1);
-        await drives('two');
-        await inPage(page, 'new Promise((done) => setTimeout(done, 500))');
-        await play(page, 'keys', 0x80, 77, 64);
-        res.check('a key held as the input is handed on is let go of',
-            await waitFor(() => graph.notes(from).some(({ key, on }) => key === 'F5' && !on), 5, 0.1), graph.notes(from));
+        const held = await hears(true);
+        await handTo('two');
+        res.check('and one it is taken from has no key down', held && (await hears(false)), graph.notes(from));
     } finally {
         await browser.close();
         await host.stop();

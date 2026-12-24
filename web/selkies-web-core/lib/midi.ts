@@ -54,7 +54,11 @@ export interface Midi extends SettingToggle {
   held: () => boolean;
   /** Takes the server's word that the session has nowhere to publish an input. */
   unavailable: () => void;
-  /** Tells that the server has said what the page may do, by which it takes the inputs or not, and was not told of them while it might not. */
+  /**
+   * Tells that the server has said what the page may do: whether it is one that
+   * plays them, and that its input is taken, which may have been refused so far,
+   * and the names of the devices with it.
+   */
   permitted: () => void;
   /** Tells that the connection is gone, and with it all the server was told. */
   disconnected: () => void;
@@ -141,7 +145,7 @@ export function createMidi(io: StoredPicks & { plays: () => boolean; send: (mess
     asking = true;
     try {
       const given = await requestAccess();
-      // Turned off, or made a viewer's page, while the user was being asked.
+      // Turned off, or found not to play them, while the user was being asked.
       if (!setting.on() || !io.plays()) return;
       access = given;
       access.onstatechange = follow;

@@ -81,8 +81,9 @@ pub trait Input: Send + Sync {
     /// Release the one-based gamepad slots a token lost in a table update.
     async fn release_gamepad_slots_for_conn(&self, conn_id: ClientId, lost: &[u32]);
 
-    /// Let go of what a connection's MIDI inputs hold, as a table update takes the input from it.
-    fn release_midi_for_conn(&self, _conn_id: ClientId) {}
+    /// Let go of what the MIDI inputs of a connection hold, as a table update takes the input from
+    /// it.
+    fn release_midi_for_conn(&self, conn_id: ClientId);
 
     /// Take a page's xkb layout hint (`de`, `ch(fr)`).
     async fn apply_client_keyboard_layout(&self, layout: &str);

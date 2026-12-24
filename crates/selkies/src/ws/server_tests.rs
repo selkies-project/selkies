@@ -1705,6 +1705,23 @@ async fn secure_input_needs_authority() {
 }
 
 #[tokio::test]
+async fn input_handed_on_lets_go_of_its_holder_s_midi() {
+    let rig = Rig::new();
+    *rig.tokens.table.lock() = Some(vec![
+        ("a".into(), entry("controller", Json::Null)),
+        ("b".into(), entry("controller", Json::Null)),
+    ]);
+    *rig.tokens.mk.lock() = Some("a".into());
+    rig.service.st.lock().last_connections.clear();
+    let holder = rig.connect("a", "", None).await.unwrap();
+    rig.service.st.lock().last_connections.clear();
+    let _next = rig.connect("b", "", None).await.unwrap();
+    *rig.tokens.mk.lock() = Some("b".into());
+    rig.service.reconcile_clients().await;
+    assert_eq!(*rig.input.lost_midi.lock(), [holder.id()]);
+}
+
+#[tokio::test]
 async fn stats_go_only_to_a_page_that_asked() {
     let rig = Rig::new();
     let mut owner = rig.owner("a").await;

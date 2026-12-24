@@ -3147,6 +3147,14 @@ async fn owner_reconciliation_closes_a_revoked_peer_and_keeps_the_rest() {
         1,
         "the slot it lost is released"
     );
+    assert!(rig.input.lost_midi.lock().is_empty(), "it has the input");
+    *rig.tokens.mk.lock() = Some("other".into());
+    rig.service.reconcile_webrtc_peers().await;
+    assert_eq!(
+        rig.input.lost_midi.lock().len(),
+        1,
+        "the input went to another token, which leaves its keys down"
+    );
     rig.service.shutdown().await;
 }
 

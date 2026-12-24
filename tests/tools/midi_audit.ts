@@ -132,6 +132,9 @@ midi.resolve(settings(false));
 pads.play([0x80, 36, 64], 2100);
 check('once, and hears them', said() === 'midi,m,1,2100000,802440' && asked.length === 1);
 
+midi.permitted();
+check('a server that takes them only now is told of them again', said() === `${named(1, 'Pads')} ${named(2, 'Clavier maître 61')}` && asked.length === 1);
+
 midi.pick('setMidi', false);
 check('turned off, all are taken back', said() === 'midi,d,1 midi,d,2' && !midi.held() && access.onstatechange === null && pads.closed === 1, { changes });
 
@@ -170,21 +173,27 @@ midi.pick('setMidi', true);
 await settle();
 check('a second display\'s page or a viewer\'s asks for none, however the setting is on', asked.length === 0 && !midi.held(), asked);
 
-let mayPlay = false;
-midi = page(() => mayPlay);
+let plays = false;
+midi = page(() => plays);
 midi.resolve(settings(true, true));
+await settle();
+const early = asked.length;
+plays = true;
 midi.permitted();
 await settle();
-check('nor does one the server has yet to say plays them', asked.length === 0 && !midi.held(), asked);
-mayPlay = true;
-midi.permitted();
-await settle();
-said();
-midi.permitted();
-check('which takes them once it has, and names them again each time it is told', asked.length === 1 && midi.held()
-    && said() === `${named(0, 'Clavier maître 61')} ${named(1, 'Pads')}`, asked);
+check('one the server says only later plays them asks then', early === 0 && asked.length === 1 && midi.held(), { early, asked });
 midi.close();
 said();
+
+asked.length = 0;
+let allow = (): void => { /* set as the browser is asked */ };
+answer = () => new Promise((resolve) => { allow = resolve; });
+midi = page(() => plays);
+midi.resolve(settings(true, true));
+plays = false;
+allow();
+await settle();
+check('and one that turns out not to while the user is asked takes none', asked.length === 1 && !midi.held() && said() === '', asked);
 
 midi = page();
 asked.length = 0;

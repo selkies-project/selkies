@@ -302,6 +302,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_input_holds_few_long_messages_and_many_short_ones() {
+        let taken = |bytes: &[u8]| {
+            let (commands, _unread) = channel();
+            let mut input = MidiInput {
+                commands,
+                waiting: Arc::default(),
+                lost: false,
+                thread: thread::spawn(|| {}),
+            };
+            let message = Message::new(bytes).unwrap();
+            (0..=QUEUE)
+                .take_while(|_| input.send(0, message.clone()))
+                .count()
+        };
+        let sysex = [&[0xF0][..], &[0; MAX_MESSAGE - 2], &[0xF7]].concat();
+        assert_eq!(taken(&[0xF8]), QUEUE);
+        let long = taken(&sysex) * MAX_MESSAGE;
+        assert!((512 << 10..=1 << 20).contains(&long), "{long} bytes");
+    }
+
+    #[test]
     fn an_input_has_its_slot_until_it_is_withdrawn() {
         let mut slots: Vec<Slot> = std::iter::from_fn(|| Slot::take().ok()).collect();
         assert_eq!(slots.len(), MAX_INPUTS);

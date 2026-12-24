@@ -919,7 +919,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		keysOn: mediaKeys.on,
 	});
 
-	/** Whether the server has said the page's role, which with a token is not the URL's. It says so after its settings. */
+	/** Whether the server has said the page's role, which it does after its settings: a token's is not in the URL. */
 	let roleTold = false;
 	/** The client's MIDI devices, handed to the session (lib/midi.ts). */
 	const midi = createMidi({

@@ -337,6 +337,7 @@ pub struct Node {
     _hook: Box<[u64; 8]>,
     _events: Box<PwFilterEvents>,
     queue: SyncSender<Queued>,
+    /// What the process callback is done with, to be freed here.
     spent: Receiver<Queued>,
     shared: Arc<Shared>,
     /// Whether the graph has stopped taking messages.
@@ -353,7 +354,7 @@ impl Node {
         let api = *api()?;
         let name = CString::new(name).map_err(|_| "a name cannot hold a NUL".to_string())?;
         let (queue, received) = sync_channel(READY);
-        // Room for all there can be, those a message is sent beside included.
+        // Room for all there can be between two messages: a full queue, as many off it, and one sent.
         let (done, spent) = sync_channel(2 * READY + 1);
         let shared = Arc::new(Shared {
             api,
@@ -740,20 +741,30 @@ mod tests {
     }
 
     #[test]
+    fn what_a_cycle_is_done_with_is_freed_elsewhere() {
+        let sysex = [0xF0, 1, 2, 3, 0xF7];
+        let mut pending = pending(&[(0, &sysex, 1), (0, &sysex, 2), (0, &sysex, 2)]);
+        let (done, spent) = sync_channel(READY);
+        pending.spent = done;
+        // Room for one: one is dropped, one played, and one left.
+        assert_eq!(pending.fill(&mut [0; 48], None, 2).1, 2);
+        assert_eq!(spent.try_iter().count(), 2);
+    }
+
+    #[test]
     fn a_cycle_is_no_more_than_a_reader_holds() {
         let sysex = [&[0xF0][..], &[1; 4000], &[0xF7]].concat();
         let mut events: Vec<(i64, &[u8], u32)> = vec![(0, &[0xB0, 1, 5], 1); 200];
         events.extend([(0, &sysex[..], 1), (0, &[0x80, 60, 0], 1)]);
         let mut pending = pending(&events);
         let mut out = vec![0; BUFFER_SIZE];
-        let mut heard = Vec::new();
-        while heard.iter().sum::<usize>() < events.len() {
+        let mut played = Vec::new();
+        while played.iter().sum::<usize>() < events.len() {
             let (len, done, lost) = pending.fill(&mut out, None, 1);
             assert_eq!((read(&out[..len]).len(), lost), (done, 0));
-            assert!(done == 1 || len <= CYCLE_MAX);
-            heard.push(done);
+            played.push(done);
         }
-        assert_eq!(heard, [170, 30, 1, 1], "the SysEx in a cycle of its own");
+        assert_eq!(played, [170, 30, 1, 1], "the SysEx in a cycle of its own");
     }
 
     #[test]

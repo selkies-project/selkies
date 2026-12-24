@@ -910,6 +910,7 @@ impl Input for NoopInput {
     async fn release_held_input(&self) {}
     async fn release_gamepads_for_conn(&self, _conn_id: ClientId) {}
     async fn release_gamepad_slots_for_conn(&self, _conn_id: ClientId, _lost: &[u32]) {}
+    fn release_midi_for_conn(&self, _conn_id: ClientId) {}
     async fn apply_client_keyboard_layout(&self, _layout: &str) {}
     fn apply_client_color_scheme(&self, _scheme: &str) {}
     fn finger_scroll_available(&self) -> bool {
