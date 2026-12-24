@@ -104,7 +104,7 @@ const SAME_FRAME_QUALITY: u32 = 45;
 /// quantizer or once the picture stops improving: at 2 Mbit/s at 1080p x265's rate control
 /// refines a screen of text by 0.7 dB a second, still short of that quality after ten. A band
 /// sweep runs this long at most too.
-const REFINE_S: f64 = 30.0;
+pub const REFINE_S: f64 = 30.0;
 
 /// Seconds the finest quantizer such a session has coded the still screen at stands before its
 /// rate control counts as done with the picture, where the session says its quantizer and does
