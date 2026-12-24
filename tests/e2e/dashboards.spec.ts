@@ -2580,6 +2580,24 @@ async function hiddenSidebarKeysBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** The stats' graphs go on past the history's cap, where a new sample pushes the oldest out and the length stays. */
+async function longStatsBlock(host: Host): Promise<Checks> {
+    const res = new Checks('long-stats');
+    await tappedSidebar(host, 'long-stats', async (page) => {
+        await sidebarSection(page, 'Stats');
+        await sleep(1500);
+        await ev(page, "(() => { const h = window.stream_stats.history; while (h.length < 600) h.push({ t: Date.now(), fps: h.length % 50, mbps: h.length % 7, rtt_ms: h.length % 9 }); })()");
+        await sleep(2500);
+        const lines = "[...document.querySelectorAll('.sidebar path[class*=\"series-1\"]')].map((p) => p.getAttribute('d'))";
+        const before = await ev<string[]>(page, lines);
+        await sleep(2500);
+        const after = await ev<string[]>(page, lines);
+        res.check('with ten minutes of history the graphs still move', before.length === 3 && before.every((d, i) => d !== after[i]),
+            [before.length, before.map((d, i) => d !== after[i])]);
+    });
+    return res;
+}
+
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
 const ENGINES: readonly Engine[] = ['chromium', 'firefox', 'webkit'];
 type Run = (host: Host) => Promise<Checks[]>;
@@ -2618,6 +2636,7 @@ const RUNS: Record<string, Run> = {
     layout: async (h) => [await layoutBlock(h)],
     'dialog-keys': async (h) => [await dialogKeysBlock(h)],
     'hidden-sidebar-keys': async (h) => [await hiddenSidebarKeysBlock(h)],
+    'long-stats': async (h) => [await longStatsBlock(h)],
     'app-name': async (h) => {
         const out: Checks[] = [];
         for (const mode of ['websockets', 'webrtc']) for (const appName of [APP_NAME, undefined, '']) out.push(await appNameBlock(h, mode, appName));
