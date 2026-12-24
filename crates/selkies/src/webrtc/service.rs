@@ -742,6 +742,18 @@ impl WebRtcService {
         }
     }
 
+    /// Whether the table still gives `token` the role a page signaled with; without a table, or a
+    /// token, its URL role stands.
+    fn token_stands(&self, token: Option<&str>, client_type: ClientType) -> bool {
+        let Some(token) = token.filter(|t| !t.is_empty() && self.deps.tokens.is_secure()) else {
+            return true;
+        };
+        self.deps
+            .tokens
+            .lookup(token)
+            .is_some_and(|e| client_type != ClientType::Controller || e.role == "controller")
+    }
+
     /// Start an RTC connection for a joining peer. A secondary's controller is gated on the
     /// effective second-screen availability first: the published setting can lag a host-side change,
     /// so the capacity is re-read and a refusal closes the peer's signaling socket with a fatal
@@ -762,6 +774,13 @@ impl WebRtcService {
         let (peer_id, display_id) = (peer_id.as_str(), display_id.as_str());
         let info = self.registry.read().as_ref().and_then(|r| r.peer(peer_id));
         let client_token = info.as_ref().map_or(token, |i| i.client_token.clone());
+        // A page may wait as long as it likes between its hello, where its token was looked up,
+        // and this, and no reconciliation sees it before it has a peer.
+        if !self.token_stands(client_token.as_deref(), client_type) {
+            info!(target: "webrtc", "Refusing a session to {peer_id}: its token was revoked before it began");
+            self.close_peer_signaling(peer_id, 4002, "Token revoked");
+            return;
+        }
         let client_slot = info.as_ref().and_then(|i| i.client_slot);
         let tab = info.as_ref().and_then(|i| i.tab_id.clone());
         let entry = info
@@ -826,7 +845,7 @@ impl WebRtcService {
             .start_rtc_connection(PeerRequest {
                 peer_id: peer_id.to_string(),
                 client_type,
-                client_token,
+                client_token: client_token.clone(),
                 display_id: display_id.to_string(),
                 client_slot,
                 fullcolor_codecs,
@@ -834,6 +853,15 @@ impl WebRtcService {
                 entry,
             })
             .await;
+        // Nor does one while it starts, which takes as long as gathering its candidates does.
+        if !self.token_stands(client_token.as_deref(), client_type) {
+            info!(target: "webrtc", "Disconnecting WebRTC peer {peer_id}: its token was revoked as it connected");
+            self.close_peer_signaling(peer_id, 4002, "Token revoked");
+            self.engine
+                .stop_rtc_connection(peer_id, client_type.as_str())
+                .await;
+            return;
+        }
         if client_type == ClientType::Controller {
             self.seed_start_rate(peer_id, display_id, info.and_then(|i| i.cc_start_kbps))
                 .await;
