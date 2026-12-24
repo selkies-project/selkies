@@ -19,8 +19,18 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-/// The Windows settings path of the installed Virtual Display Driver.
-pub const SETTINGS_PATH: &str = r"C:\VirtualDisplayDriver\vdd_settings.xml";
+/// The folder the Virtual Display Driver reads its settings from where the registry names none.
+const DEFAULT_FOLDER: &str = r"C:\VirtualDisplayDriver";
+
+/// The settings file of a driver whose registry value names `folder`: the driver puts the file's
+/// name behind that value as it stands, and an empty one is no folder.
+pub(super) fn settings_path(folder: Option<&str>) -> PathBuf {
+    let folder = folder.filter(|folder| !folder.trim().is_empty());
+    PathBuf::from(format!(
+        r"{}\vdd_settings.xml",
+        folder.unwrap_or(DEFAULT_FOLDER).trim_end_matches('\\')
+    ))
+}
 
 /// Bounds on the virtual monitor count the manager offers. The driver's XML loader treats a
 /// configured count of zero as one monitor, so one is the smallest count the driver realizes.
@@ -859,6 +869,19 @@ mod tests {
   </options>
 </vdd_settings>
 "#;
+
+    #[test]
+    fn the_settings_lie_in_the_folder_the_registry_names() {
+        let path = |folder| settings_path(folder).to_string_lossy().into_owned();
+        let usual = r"C:\VirtualDisplayDriver\vdd_settings.xml";
+        assert_eq!(path(None), usual);
+        assert_eq!(path(Some("")), usual);
+        assert_eq!(
+            path(Some(r"D:\Drivers\VDD")),
+            r"D:\Drivers\VDD\vdd_settings.xml"
+        );
+        assert_eq!(path(Some(r"D:\VDD\")), r"D:\VDD\vdd_settings.xml");
+    }
 
     #[test]
     fn parses_count_and_resolutions_preserving_multiple_refresh_rates() {

@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use selkies_winsec::pipe;
+use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+use windows::core::w;
 
 use super::vdd::*;
 use super::vdd_device;
@@ -20,6 +22,30 @@ use super::vdd_device;
 const PIPE_PATH: &str = r"\\.\pipe\MTTVirtualDisplayPipe";
 /// The account the host process of a user-mode driver runs as, LocalService, whose pipe it is.
 const DRIVER_ACCOUNT: &str = "S-1-5-19";
+
+/// The driver's settings file, in the folder its installer wrote to the registry
+/// ([`settings_path`]). Only an administrator writes that key.
+fn settings_file() -> PathBuf {
+    let mut folder = [0u16; 260];
+    let mut bytes = size_of_val(&folder) as u32;
+    // SAFETY: the buffer's own size goes with it, and the call ends the text it writes.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\MikeTheTech\VirtualDisplayDriver"),
+            w!("VDDPATH"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(folder.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    let folder = read.is_ok().then(|| {
+        let end = folder.iter().position(|unit| *unit == 0);
+        String::from_utf16_lossy(&folder[..end.unwrap_or(folder.len())])
+    });
+    settings_path(folder.as_deref())
+}
 
 /// Whether the configured EDID profile exists under the settings folder.
 fn edid_profile_exists(settings_path: &Path, profile_path: &str) -> bool {
@@ -103,7 +129,7 @@ fn pipe_online() -> bool {
 fn read_state() -> VddState {
     let mut state = VddState::unsupported();
     state.supported = true;
-    let path = Path::new(SETTINGS_PATH);
+    let path = &settings_file();
     let text = std::fs::read_to_string(path);
     state.installed = vdd_device::present();
     state.online = state.installed && pipe_online();
@@ -129,7 +155,7 @@ fn read_state() -> VddState {
         Err(error) => {
             state.editable = false;
             if state.installed {
-                state.message = Some(format!("Could not read {SETTINGS_PATH}: {error}"));
+                state.message = Some(format!("Could not read {}: {error}", path.display()));
             }
         }
     }
@@ -205,7 +231,7 @@ pub async fn apply(
     }
     static APPLY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = APPLY_LOCK.lock().await;
-    let path = PathBuf::from(SETTINGS_PATH);
+    let path = settings_file();
     let prepared = {
         let path = path.clone();
         tokio::task::spawn_blocking(move || {
