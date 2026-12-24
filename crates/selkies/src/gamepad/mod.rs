@@ -51,6 +51,8 @@ mod tests;
 pub mod uinput;
 #[cfg(target_os = "linux")]
 pub mod virtual_device;
+#[cfg(any(windows, test))]
+mod xinput;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

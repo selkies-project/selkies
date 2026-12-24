@@ -68,6 +68,8 @@ typedef struct _VIGEM_TARGET_T
     LPVOID NotificationUserData;
     BOOLEAN IsWaitReadyUnsupported;
 	HANDLE CancelNotificationThreadEvent;
+	// Selkies: joined by the unregistration, so no callback outlives it.
+	std::thread* NotificationThread;
     DS4_OUTPUT_BUFFER Ds4CachedOutputReport;
     HANDLE Ds4CachedOutputReportUpdateAvailable;
     CRITICAL_SECTION Ds4CachedOutputReportUpdateLock;

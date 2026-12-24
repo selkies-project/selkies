@@ -8,3 +8,7 @@ Only the sources the static build needs are copied: `src/ViGEmClient.cpp` with
 `build.rs` compiles them into a static library on Windows hosts (the driver
 itself remains an external prerequisite; see `docs/windows-drivers.md`).
 Update by re-copying from upstream and keeping this file's commit current.
+
+Selkies changes one thing, marked `Selkies:` where it does: the thread that waits for a
+controller's vibration ends with its unregistration, which cancels the request and joins the
+thread, where upstream leaves it running on a target and a client that are freed next.

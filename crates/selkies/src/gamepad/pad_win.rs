@@ -19,35 +19,11 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use super::mapper::{self, AXES_MAP, BTN_MAP};
+use super::mapper;
+use super::xinput::Report;
 
 /// ViGEm reports success with this value, not zero.
 const VIGEM_SUCCESS: u32 = 0x2000_0000;
-
-/// XInput button flags, in the order of `mapper::BTN_MAP`.
-const XINPUT_BUTTONS: [u16; 11] = [
-    0x1000, // A
-    0x2000, // B
-    0x4000, // X
-    0x8000, // Y
-    0x0100, // left shoulder
-    0x0200, // right shoulder
-    0x0020, // back
-    0x0010, // start
-    0x0400, // guide
-    0x0040, // left thumb
-    0x0080, // right thumb
-];
-
-/// The state one controller holds, mirrored on every update.
-#[derive(Clone, Copy, Default)]
-struct State {
-    buttons: u16,
-    left_trigger: u8,
-    right_trigger: u8,
-    sticks: [i16; 4],
-    hat: [i8; 2],
-}
 
 /// What a pad tells the client to play: each motor's level, 0 to 1, and how long in ms.
 pub type RumbleSink = Arc<dyn Fn(f64, f64, u32) + Send + Sync>;
@@ -66,11 +42,7 @@ unsafe extern "C" {
     fn vigem_target_free(target: *mut c_void);
     fn vigem_target_add(client: *mut c_void, target: *mut c_void) -> u32;
     fn vigem_target_remove(client: *mut c_void, target: *mut c_void) -> u32;
-    fn vigem_target_x360_update(
-        client: *mut c_void,
-        target: *mut c_void,
-        pad: XInputGamepad,
-    ) -> u32;
+    fn vigem_target_x360_update(client: *mut c_void, target: *mut c_void, pad: Report) -> u32;
     fn vigem_target_x360_register_notification(
         client: *mut c_void,
         target: *mut c_void,
@@ -121,7 +93,8 @@ impl Drop for Client {
     fn drop(&mut self) {
         unsafe {
             if !self.target.is_null() {
-                // Before the holder this callback reads can be freed with this client.
+                // Ends the notification thread, which reads the target, the client, and the
+                // rumble holder, all freed next.
                 vigem_target_x360_unregister_notification(self.target);
             }
             if !self.target.is_null() {
@@ -134,19 +107,6 @@ impl Drop for Client {
             }
         }
     }
-}
-
-/// The C layout `vigem_target_x360_update` expects.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct XInputGamepad {
-    buttons: u16,
-    left_trigger: u8,
-    right_trigger: u8,
-    left_x: i16,
-    left_y: i16,
-    right_x: i16,
-    right_y: i16,
 }
 
 impl Client {
@@ -192,28 +152,10 @@ impl Client {
         }
     }
 
-    fn update(&self, state: State) -> bool {
-        let mut pad = XInputGamepad {
-            buttons: state.buttons,
-            left_trigger: state.left_trigger,
-            right_trigger: state.right_trigger,
-            left_x: state.sticks[0],
-            left_y: state.sticks[1],
-            right_x: state.sticks[2],
-            right_y: state.sticks[3],
-        };
-        let (hat_x, hat_y) = (state.hat[0], state.hat[1]);
-        if hat_x > 0 {
-            pad.buttons |= 0x0008;
-        } else if hat_x < 0 {
-            pad.buttons |= 0x0004;
-        }
-        if hat_y > 0 {
-            pad.buttons |= 0x0002;
-        } else if hat_y < 0 {
-            pad.buttons |= 0x0001;
-        }
-        unsafe { vigem_target_x360_update(self.handle, self.target, pad) == VIGEM_SUCCESS }
+    fn update(&self, report: Report) -> bool {
+        // SAFETY: both handles are live until this client drops, and `Report` has the layout of
+        // the report the library takes by value.
+        unsafe { vigem_target_x360_update(self.handle, self.target, report) == VIGEM_SUCCESS }
     }
 }
 
@@ -228,7 +170,7 @@ pub struct Pad {
 
 struct Inner {
     client: Option<Client>,
-    state: State,
+    state: Report,
 }
 
 impl Pad {
@@ -238,7 +180,7 @@ impl Pad {
             index,
             inner: Mutex::new(Inner {
                 client: None,
-                state: State::default(),
+                state: Report::default(),
             }),
             rumble_sink: Arc::new(Mutex::new(None)),
         })
@@ -280,11 +222,9 @@ impl Pad {
     /// A motion sample; no sensor node takes it.
     pub fn send_motion(&self, _sample: &super::motion::MotionSample) {}
 
-    /// How many controls the client has moved since the last reset.
+    /// How many client controls are held away from rest.
     pub fn held_count(&self) -> usize {
-        self.inner
-            .lock()
-            .map_or(0, |i| i.state.buttons.count_ones() as usize)
+        self.inner.lock().map_or(0, |i| i.state.held_count())
     }
 
     /// Where a game's vibration on this pad is sent: ViGEm reports it as the levels
@@ -325,31 +265,8 @@ impl Pad {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
-        if event.ev_type == super::abi::EV_KEY {
-            let Some(at) = BTN_MAP.iter().position(|&code| code == event.ev_code) else {
-                return;
-            };
-            if event.ev_value == 0 {
-                inner.state.buttons &= !XINPUT_BUTTONS[at];
-            } else {
-                inner.state.buttons |= XINPUT_BUTTONS[at];
-            }
-        } else {
-            let Some(at) = AXES_MAP.iter().position(|&code| code == event.ev_code) else {
-                return;
-            };
-            let value = event.ev_value;
-            match at {
-                0 => inner.state.sticks[0] = value as i16,
-                1 => inner.state.sticks[1] = value as i16,
-                2 => inner.state.left_trigger = (value >> 8).clamp(0, 255) as u8,
-                3 => inner.state.sticks[2] = value as i16,
-                4 => inner.state.sticks[3] = value as i16,
-                5 => inner.state.right_trigger = (value >> 8).clamp(0, 255) as u8,
-                6 => inner.state.hat[0] = value.clamp(-1, 1) as i8,
-                7 => inner.state.hat[1] = value.clamp(-1, 1) as i8,
-                _ => return,
-            }
+        if !inner.state.apply(&event) {
+            return;
         }
         if let Some(client) = inner.client.as_ref() {
             client.update(inner.state);
@@ -359,7 +276,7 @@ impl Pad {
     /// Release everything the client is holding.
     pub fn reset_state(&self) {
         if let Ok(mut inner) = self.inner.lock() {
-            inner.state = State::default();
+            inner.state = Report::default();
             if let Some(client) = inner.client.as_ref() {
                 client.update(inner.state);
             }

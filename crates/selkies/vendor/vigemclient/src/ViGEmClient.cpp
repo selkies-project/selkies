@@ -753,6 +753,63 @@ VIGEM_ERROR vigem_target_remove(PVIGEM_CLIENT vigem, PVIGEM_TARGET target)
 	return VIGEM_ERROR_REMOVAL_FAILED;
 }
 
+//
+// Selkies: how long a notification request the bus refused waits before it is made again.
+// 
+#define VIGEM_NOTIFICATION_RETRY_MS 100
+
+//
+// Selkies: make one notification request and wait for its answer or for the unregistration,
+// whichever is first. TRUE with the answer in the buffer; FALSE once the thread has to end, with
+// no request left pending on the buffer or on the overlapped structure.
+// 
+static BOOL vigem_internal_await_notification(
+	PVIGEM_CLIENT Client,
+	PVIGEM_TARGET Target,
+	DWORD IoControlCode,
+	LPVOID Buffer,
+	DWORD Size,
+	LPOVERLAPPED Overlapped
+)
+{
+	// Cancel event first, so that it wins where both are signaled at once
+	const HANDLE waitEvents[] = { Target->CancelNotificationThreadEvent, Overlapped->hEvent };
+
+	while (WaitForSingleObject(Target->CancelNotificationThreadEvent, 0) == WAIT_TIMEOUT)
+	{
+		DWORD transferred = 0;
+		BOOL done = DeviceIoControl(
+			Client->hBusDevice, IoControlCode, Buffer, Size, Buffer, Size, &transferred, Overlapped
+		);
+
+		if (!done && GetLastError() == ERROR_IO_PENDING)
+		{
+			const DWORD waited = WaitForMultipleObjects(2, waitEvents, FALSE, INFINITE);
+
+			if (waited != WAIT_OBJECT_0 + 1)
+			{
+				CancelIoEx(Client->hBusDevice, Overlapped);
+				GetOverlappedResult(Client->hBusDevice, Overlapped, &transferred, TRUE);
+				return FALSE;
+			}
+
+			done = GetOverlappedResult(Client->hBusDevice, Overlapped, &transferred, TRUE);
+		}
+
+		if (done)
+			return TRUE;
+
+		const DWORD error = GetLastError();
+
+		if (error == ERROR_ACCESS_DENIED || error == ERROR_OPERATION_ABORTED || error == ERROR_INVALID_HANDLE)
+			return FALSE;
+
+		WaitForSingleObject(Target->CancelNotificationThreadEvent, VIGEM_NOTIFICATION_RETRY_MS);
+	}
+
+	return FALSE;
+}
+
 VIGEM_ERROR vigem_target_x360_register_notification(
 	PVIGEM_CLIENT vigem,
 	PVIGEM_TARGET target,
@@ -775,6 +832,9 @@ VIGEM_ERROR vigem_target_x360_register_notification(
 	if (target->Notification == reinterpret_cast<FARPROC>(notification))
 		return VIGEM_ERROR_CALLBACK_ALREADY_REGISTERED;
 
+	// Selkies: another callback takes the place of the last one, whose thread ends first
+	vigem_target_x360_unregister_notification(target);
+
 	target->Notification = reinterpret_cast<FARPROC>(notification);
 	target->NotificationUserData = userData;
 
@@ -788,10 +848,11 @@ VIGEM_ERROR vigem_target_x360_register_notification(
 	else
 		ResetEvent(target->CancelNotificationThreadEvent);
 
-	std::thread _async{
+	target->NotificationThread = new std::thread{
 		[](
 		PVIGEM_TARGET _Target,
 		PVIGEM_CLIENT _Client,
+		PFN_VIGEM_X360_NOTIFICATION _Notification,
 		LPVOID _UserData)
 		{
 			DEVICE_IO_CONTROL_BEGIN;
@@ -799,45 +860,16 @@ VIGEM_ERROR vigem_target_x360_register_notification(
 			XUSB_REQUEST_NOTIFICATION xrn;
 			XUSB_REQUEST_NOTIFICATION_INIT(&xrn, _Target->SerialNo);
 
-			do
+			while (vigem_internal_await_notification(
+				_Client, _Target, IOCTL_XUSB_REQUEST_NOTIFICATION, &xrn, xrn.Size, &lOverlapped))
 			{
-				DeviceIoControl(
-					_Client->hBusDevice,
-					IOCTL_XUSB_REQUEST_NOTIFICATION,
-					&xrn,
-					xrn.Size,
-					&xrn,
-					xrn.Size,
-					&transferred,
-					&lOverlapped
-				);
+				_Notification(_Client, _Target, xrn.LargeMotor, xrn.SmallMotor, xrn.LedNumber, _UserData);
+			}
 
-				if (GetOverlappedResult(_Client->hBusDevice, &lOverlapped, &transferred, TRUE) != 0)
-				{
-					if (_Target->Notification == nullptr)
-					{
-						DEVICE_IO_CONTROL_END;
-						return;
-					}
-
-					reinterpret_cast<PFN_VIGEM_X360_NOTIFICATION>(_Target->Notification)(
-						_Client, _Target, xrn.LargeMotor, xrn.SmallMotor, xrn.LedNumber, _UserData
-					);
-
-					continue;
-				}
-
-				if (GetLastError() == ERROR_ACCESS_DENIED || GetLastError() == ERROR_OPERATION_ABORTED)
-				{
-					DEVICE_IO_CONTROL_END;
-					return;
-				}
-			} while (TRUE);
+			DEVICE_IO_CONTROL_END;
 		},
-		target, vigem, userData
+		target, vigem, notification, userData
 	};
-
-	_async.detach();
 
 	return VIGEM_ERROR_NONE;
 }
@@ -864,6 +896,9 @@ VIGEM_ERROR vigem_target_ds4_register_notification(
 	if (target->Notification == reinterpret_cast<FARPROC>(notification))
 		return VIGEM_ERROR_CALLBACK_ALREADY_REGISTERED;
 
+	// Selkies: another callback takes the place of the last one, whose thread ends first
+	vigem_target_x360_unregister_notification(target);
+
 	target->Notification = reinterpret_cast<FARPROC>(notification);
 	target->NotificationUserData = userData;
 
@@ -877,10 +912,11 @@ VIGEM_ERROR vigem_target_ds4_register_notification(
 	else
 		ResetEvent(target->CancelNotificationThreadEvent);
 
-	std::thread _async{
+	target->NotificationThread = new std::thread{
 		[](
 		PVIGEM_TARGET _Target,
 		PVIGEM_CLIENT _Client,
+		PFN_VIGEM_DS4_NOTIFICATION _Notification,
 		LPVOID _UserData)
 		{
 			DEVICE_IO_CONTROL_BEGIN;
@@ -888,47 +924,20 @@ VIGEM_ERROR vigem_target_ds4_register_notification(
 			DS4_REQUEST_NOTIFICATION ds4rn;
 			DS4_REQUEST_NOTIFICATION_INIT(&ds4rn, _Target->SerialNo);
 
-			do
+			while (vigem_internal_await_notification(
+				_Client, _Target, IOCTL_DS4_REQUEST_NOTIFICATION, &ds4rn, ds4rn.Size, &lOverlapped))
 			{
-				DeviceIoControl(
-					_Client->hBusDevice,
-					IOCTL_DS4_REQUEST_NOTIFICATION,
-					&ds4rn,
-					ds4rn.Size,
-					&ds4rn,
-					ds4rn.Size,
-					&transferred,
-					&lOverlapped
+				_Notification(
+					_Client, _Target, ds4rn.Report.LargeMotor,
+					ds4rn.Report.SmallMotor,
+					ds4rn.Report.LightbarColor, _UserData
 				);
+			}
 
-				if (GetOverlappedResult(_Client->hBusDevice, &lOverlapped, &transferred, TRUE) != 0)
-				{
-					if (_Target->Notification == nullptr)
-					{
-						DEVICE_IO_CONTROL_END;
-						return;
-					}
-
-					reinterpret_cast<PFN_VIGEM_DS4_NOTIFICATION>(_Target->Notification)(
-						_Client, _Target, ds4rn.Report.LargeMotor,
-						ds4rn.Report.SmallMotor,
-						ds4rn.Report.LightbarColor, _UserData
-					);
-
-					continue;
-				}
-
-				if (GetLastError() == ERROR_ACCESS_DENIED || GetLastError() == ERROR_OPERATION_ABORTED)
-				{
-					DEVICE_IO_CONTROL_END;
-					return;
-				}
-			} while (TRUE);
+			DEVICE_IO_CONTROL_END;
 		},
-		target, vigem, userData
+		target, vigem, notification, userData
 	};
-
-	_async.detach();
 
 	return VIGEM_ERROR_NONE;
 }
@@ -937,6 +946,15 @@ void vigem_target_x360_unregister_notification(PVIGEM_TARGET target)
 {
 	if (target->CancelNotificationThreadEvent != nullptr)
 		SetEvent(target->CancelNotificationThreadEvent);
+
+	// Selkies: a callback still running returns before this does, so the caller may free the
+	// target, the client, and the user data; a callback must therefore not unregister itself
+	if (target->NotificationThread != nullptr)
+	{
+		target->NotificationThread->join();
+		delete target->NotificationThread;
+		target->NotificationThread = nullptr;
+	}
 
 	if (target->CancelNotificationThreadEvent != nullptr)
 	{
