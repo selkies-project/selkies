@@ -347,6 +347,9 @@ impl Rig {
 
 const UTF8: &str = "text/plain;charset=utf-8";
 const COPY: &[(&str, &[u8])] = &[(UTF8, b"ours"), ("text/html", b"<b>ours</b>")];
+/// The type KeePassXC and KDE's tools mark a password with.
+const HINT: &str = "x-kde-passwordManagerHint";
+const SECRET: &[(&str, &[u8])] = &[(UTF8, b"hunter2"), (HINT, b"secret")];
 
 #[test]
 fn a_copy_in_the_desktop_is_reported_and_read() {
@@ -417,6 +420,43 @@ fn a_session_that_ends_takes_this_sides_selection_with_it() {
     assert_eq!(rig.hub.types().unwrap(), [UTF8]);
     assert_eq!(rig.hub.read(UTF8).unwrap().unwrap(), b"ours");
     assert!(next.calls().iter().any(|c| c.starts_with("read")));
+}
+
+/// Mutter's copy of a password, which takes its place once the program that copied it quits, has
+/// lost the mark that keeps it out of the page's sight, so it reads as nothing.
+#[test]
+fn a_secret_its_owner_took_back_stays_gone() {
+    let (rig, desk) = (Rig::new(), Desk::new());
+    let _session = rig.session(&desk);
+    desk.copy(SECRET);
+    rig.told();
+    desk.own(Owned::Nobody);
+    assert_eq!(desk.pasted(UTF8), b"hunter2", "Mutter kept a copy");
+    assert!(rig.told().iter().all(Vec::is_empty));
+    assert!(rig.hub.types().unwrap().is_empty());
+    assert_eq!(rig.hub.read(UTF8).unwrap(), None);
+    desk.copy(&[(UTF8, b"theirs")]);
+    assert_eq!(rig.told(), [[UTF8]], "what is copied next is told");
+}
+
+/// The same holds for a password the page wrote and then cleared: Mutter keeps a copy of this
+/// side's selection too.
+#[test]
+fn a_secret_this_side_wrote_and_cleared_stays_gone() {
+    let (rig, desk) = (Rig::new(), Desk::new());
+    let _session = rig.session(&desk);
+    rig.hub.write(owned(SECRET)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while desk.lock().kept.is_none() {
+        assert!(Instant::now() < deadline, "Mutter never kept a copy");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    rig.told();
+    rig.hub.clear().unwrap();
+    assert_eq!(desk.pasted(UTF8), b"hunter2", "Mutter kept a copy");
+    assert!(rig.told().iter().all(Vec::is_empty));
+    assert!(rig.hub.types().unwrap().is_empty());
+    assert_eq!(rig.hub.read(UTF8).unwrap(), None);
 }
 
 /// What the desktop held before the session opened is for the watch to compare, not a copy,

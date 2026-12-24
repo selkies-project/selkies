@@ -755,6 +755,7 @@ pub static SUITES: &[Suite] = &[
             "gnome-headless",
             "gnome-headless-clipboard",
             "gnome-headless-clipboard-webrtc",
+            "gnome-headless-clipboard-secret",
             "gnome-clipboard",
             "gnome-clipboard-webrtc",
             "wayland",
