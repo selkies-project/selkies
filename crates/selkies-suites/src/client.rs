@@ -187,6 +187,7 @@ impl Client {
             "{uri} sent nothing within {HELLO:?}\n{}",
             server.log_tail()
         );
+        server.page_answered();
         client
     }
 

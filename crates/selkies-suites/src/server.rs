@@ -297,6 +297,16 @@ impl Server {
         tokio::time::sleep_until(ready.into()).await;
     }
 
+    /// Count the latest page from now, the server having answered it: it may take a page's
+    /// handshake up well after the page asked, the first one's above all.
+    pub(crate) fn page_answered(&self) {
+        let mut last = self
+            .last_page
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last = (*last).max(Some(Instant::now()));
+    }
+
     /// The server's exit status once it has exited.
     pub fn exited(&self) -> Option<std::process::ExitStatus> {
         self.child
