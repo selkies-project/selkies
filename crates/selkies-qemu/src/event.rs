@@ -42,27 +42,27 @@ pub const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
 pub const CLIPBOARD_MIME_UTF8: &str = "text/plain;charset=utf-8";
 /// QEMU selection id for the regular clipboard (`QEMU_CLIPBOARD_SELECTION_CLIPBOARD`).
 pub const CLIPBOARD_SELECTION_CLIPBOARD: u32 = 0;
-/// Maximum time a `Ctrl+V` / `Cmd+V` key press waits for an in-flight host clipboard `Grab` to
-/// flush into QEMU before being released anyway.
-pub const CLIPBOARD_PASTE_GATE_MAX: Duration = Duration::from_millis(80);
+/// Maximum time a paste shortcut (`Ctrl+V` / `Cmd+V` / `Shift+Insert`) waits for an in-flight
+/// host clipboard `Grab` to flush into QEMU before being released anyway.
+pub(crate) const CLIPBOARD_PASTE_GATE_MAX: Duration = Duration::from_millis(80);
 
-/// Tracks in-flight host-to-QEMU clipboard reads and queued `Grab` calls so a `Ctrl+V` / `Cmd+V`
+/// Tracks in-flight host-to-QEMU clipboard reads and queued `Grab` calls so a paste shortcut
 /// arriving immediately after WebSocket clipboard sync waits for `Grab` to reach QEMU instead of
 /// pasting stale content.
 #[derive(Debug, Default)]
-pub struct ClipboardSyncGate {
+pub(crate) struct ClipboardSyncGate {
     in_flight: AtomicUsize,
     notify: Notify,
 }
 
 impl ClipboardSyncGate {
     /// Creates an idle gate.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Marks a Wayland clipboard pipe read in flight until the returned guard is dropped.
-    pub fn begin_read(self: &Arc<Self>) -> ClipboardReadGuard {
+    pub(crate) fn begin_read(self: &Arc<Self>) -> ClipboardReadGuard {
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         ClipboardReadGuard {
             gate: Arc::clone(self),
@@ -71,13 +71,13 @@ impl ClipboardSyncGate {
 
     /// Marks a host `SetText` event queued for QEMU `Grab` delivery. Call this before dropping
     /// the [`ClipboardReadGuard`] so there is no gap between pipe completion and QEMU dispatch.
-    pub fn note_grab_queued(&self) {
+    pub(crate) fn note_grab_queued(&self) {
         self.in_flight.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Marks a queued host `SetText` event flushed to QEMU (or dropped on channel failure) and
     /// wakes any waiting paste gate once no clipboard sync remains in flight.
-    pub fn note_grab_flushed(&self) {
+    pub(crate) fn note_grab_flushed(&self) {
         let mut cur = self.in_flight.load(Ordering::Acquire);
         loop {
             let next = cur.saturating_sub(1);
@@ -99,7 +99,7 @@ impl ClipboardSyncGate {
     }
 
     /// Whether a host clipboard read or QEMU `Grab` flush is currently in flight.
-    pub fn is_busy(&self) -> bool {
+    pub(crate) fn is_busy(&self) -> bool {
         self.in_flight.load(Ordering::Acquire) > 0
     }
 
@@ -110,7 +110,7 @@ impl ClipboardSyncGate {
 }
 
 /// RAII guard for an active Wayland clipboard pipe read registered on [`ClipboardSyncGate`].
-pub struct ClipboardReadGuard {
+pub(crate) struct ClipboardReadGuard {
     gate: Arc<ClipboardSyncGate>,
 }
 

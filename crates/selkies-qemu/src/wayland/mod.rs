@@ -222,6 +222,10 @@ async fn wait_clipboard_sync(gate: Option<&ClipboardSyncGate>) {
     match gate {
         Some(gate) => {
             let notified = gate.notified();
+            tokio::pin!(notified);
+            // Register in the waiter list before inspecting `is_busy()` so a concurrent
+            // `notify_waiters()` cannot be missed between the check and the first poll.
+            notified.as_mut().enable();
             if gate.is_busy() {
                 notified.await;
             }

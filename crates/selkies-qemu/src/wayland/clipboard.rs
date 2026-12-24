@@ -283,7 +283,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                     }
                     return;
                 };
-                state.clipboard.pending_clear_deadline = None;
+                let had_pending_clear = state.clipboard.pending_clear_deadline.take().is_some();
                 // Ignore the selection echo created by our own `set_selection` call.
                 if state.clipboard.own_source.is_some() {
                     state.clipboard.active_offer = Some(offer);
@@ -303,6 +303,11 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                 };
                 let Ok((read_end, write_end)) = cloexec_pipe() else {
                     offer.destroy();
+                    if had_pending_clear && let Some(tx) = state.clipboard.to_qemu.as_ref() {
+                        let _ = tx.try_send(ClipboardEvent::Clear {
+                            selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                        });
+                    }
                     return;
                 };
                 offer.receive(mime, write_end.as_fd());
@@ -313,6 +318,11 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                     return;
                 };
                 let Ok(receiver) = pipe::Receiver::from_owned_fd(read_end) else {
+                    if had_pending_clear {
+                        let _ = tx.try_send(ClipboardEvent::Clear {
+                            selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                        });
+                    }
                     return;
                 };
                 let read_guard = state
@@ -324,14 +334,24 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                     let read_guard = read_guard;
                     let mut bytes = Vec::new();
                     let limit = u64::try_from(MAX_CLIPBOARD_BYTES + 1).unwrap_or(u64::MAX);
+                    let send_deferred_clear = || {
+                        if had_pending_clear {
+                            let _ = tx.try_send(ClipboardEvent::Clear {
+                                selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                            });
+                        }
+                    };
                     if let Err(error) = receiver.take(limit).read_to_end(&mut bytes).await {
                         debug!(target: "clipboard", "Wayland clipboard pipe read failed: {error}");
+                        send_deferred_clear();
                         return;
                     }
                     if bytes.len() > MAX_CLIPBOARD_BYTES {
+                        send_deferred_clear();
                         return;
                     }
                     let Ok(text) = String::from_utf8(bytes) else {
+                        send_deferred_clear();
                         return;
                     };
                     debug!(

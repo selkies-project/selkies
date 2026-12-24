@@ -12,10 +12,12 @@
 //! through the bounded channel and its ordered overflow queue.
 
 use std::collections::{HashMap, VecDeque};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileExt;
 
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::time::Instant;
-use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
+use wayland_client::protocol::wl_keyboard::{self, KeymapFormat, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_touch::{self, WlTouch};
@@ -29,10 +31,19 @@ use crate::wayland::surface::WaylandState;
 
 const INPUT_BACKLOG: usize = 512;
 const EVDEV_KEY_LEFTCTRL: u32 = 29;
+const EVDEV_KEY_LEFTSHIFT: u32 = 42;
 const EVDEV_KEY_V: u32 = 47;
+const EVDEV_KEY_RIGHTSHIFT: u32 = 54;
 const EVDEV_KEY_RIGHTCTRL: u32 = 97;
+const EVDEV_KEY_INSERT: u32 = 110;
 const EVDEV_KEY_LEFTMETA: u32 = 125;
 const EVDEV_KEY_RIGHTMETA: u32 = 126;
+/// Standard XKB depressed modifier bits delivered by `wl_keyboard::Event::Modifiers`.
+const XKB_MOD_SHIFT: u32 = 1 << 0;
+const XKB_MOD_CTRL: u32 = 1 << 2;
+const XKB_MOD_MOD4: u32 = 1 << 6;
+/// Upper bound on XKB v1 keymap text read from `wl_keyboard::Event::Keymap` to resolve `v`.
+const MAX_KEYMAP_BYTES: usize = 256 * 1024;
 
 /// Ordered, bounded staging for input produced while the D-Bus input channel is full or while a
 /// `Ctrl+V` / `Cmd+V` press waits briefly for an in-flight host clipboard `Grab` to flush.
@@ -269,7 +280,7 @@ struct PendingAbsoluteMotion {
 }
 
 /// Wheel, pointer-frame motion deduplication, fractional-detent, and active touch state for one seat.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct SeatInputState {
     vertical_120: i32,
     horizontal_120: i32,
@@ -289,17 +300,93 @@ pub(crate) struct SeatInputState {
     ctrl_right: bool,
     meta_left: bool,
     meta_right: bool,
+    shift_left: bool,
+    shift_right: bool,
+    /// Depressed modifier mask from `wl_keyboard::Event::Modifiers`, keeping modifier state
+    /// accurate when Ctrl/Meta/Shift is already held across focus enter.
+    mods_depressed: u32,
+    /// Evdev keycode mapped to keysym `v` in the active XKB keymap (defaults to US QWERTY `47`).
+    paste_v_code: u32,
+}
+
+impl Default for SeatInputState {
+    fn default() -> Self {
+        Self {
+            vertical_120: 0,
+            horizontal_120: 0,
+            continuous_vertical: 0.0,
+            continuous_horizontal: 0.0,
+            frame_vertical: 0,
+            frame_horizontal: 0,
+            frame_continuous_vertical: 0.0,
+            frame_continuous_horizontal: 0.0,
+            frame_discrete: false,
+            frame_had_absolute: false,
+            frame_emitted_relative: false,
+            frame_absolute: None,
+            frame_relative: None,
+            touches: HashMap::new(),
+            ctrl_left: false,
+            ctrl_right: false,
+            meta_left: false,
+            meta_right: false,
+            shift_left: false,
+            shift_right: false,
+            mods_depressed: 0,
+            paste_v_code: EVDEV_KEY_V,
+        }
+    }
 }
 
 impl SeatInputState {
     fn record_key(&mut self, evdev_code: u32, pressed: bool) {
         match evdev_code {
-            EVDEV_KEY_LEFTCTRL => self.ctrl_left = pressed,
-            EVDEV_KEY_RIGHTCTRL => self.ctrl_right = pressed,
-            EVDEV_KEY_LEFTMETA => self.meta_left = pressed,
-            EVDEV_KEY_RIGHTMETA => self.meta_right = pressed,
+            EVDEV_KEY_LEFTCTRL => {
+                self.ctrl_left = pressed;
+                if !pressed && !self.ctrl_right {
+                    self.mods_depressed &= !XKB_MOD_CTRL;
+                }
+            }
+            EVDEV_KEY_RIGHTCTRL => {
+                self.ctrl_right = pressed;
+                if !pressed && !self.ctrl_left {
+                    self.mods_depressed &= !XKB_MOD_CTRL;
+                }
+            }
+            EVDEV_KEY_LEFTMETA => {
+                self.meta_left = pressed;
+                if !pressed && !self.meta_right {
+                    self.mods_depressed &= !XKB_MOD_MOD4;
+                }
+            }
+            EVDEV_KEY_RIGHTMETA => {
+                self.meta_right = pressed;
+                if !pressed && !self.meta_left {
+                    self.mods_depressed &= !XKB_MOD_MOD4;
+                }
+            }
+            EVDEV_KEY_LEFTSHIFT => {
+                self.shift_left = pressed;
+                if !pressed && !self.shift_right {
+                    self.mods_depressed &= !XKB_MOD_SHIFT;
+                }
+            }
+            EVDEV_KEY_RIGHTSHIFT => {
+                self.shift_right = pressed;
+                if !pressed && !self.shift_left {
+                    self.mods_depressed &= !XKB_MOD_SHIFT;
+                }
+            }
             _ => {}
         }
+    }
+
+    fn record_modifiers(&mut self, mods_depressed: u32) {
+        self.mods_depressed = mods_depressed;
+    }
+
+    fn set_paste_v_code(&mut self, code: Option<u32>) {
+        self.paste_v_code = code.unwrap_or(EVDEV_KEY_V);
     }
 
     fn clear_modifiers(&mut self) {
@@ -307,10 +394,31 @@ impl SeatInputState {
         self.ctrl_right = false;
         self.meta_left = false;
         self.meta_right = false;
+        self.shift_left = false;
+        self.shift_right = false;
+        self.mods_depressed = 0;
     }
 
-    fn paste_modifier_held(&self) -> bool {
-        self.ctrl_left || self.ctrl_right || self.meta_left || self.meta_right
+    fn ctrl_or_meta_held(&self) -> bool {
+        self.ctrl_left
+            || self.ctrl_right
+            || self.meta_left
+            || self.meta_right
+            || (self.mods_depressed & (XKB_MOD_CTRL | XKB_MOD_MOD4)) != 0
+    }
+
+    fn shift_held(&self) -> bool {
+        self.shift_left || self.shift_right || (self.mods_depressed & XKB_MOD_SHIFT) != 0
+    }
+
+    /// Whether pressing `evdev_code` initiates a clipboard paste shortcut (`Ctrl+V`, `Cmd+V`, or
+    /// `Shift+Insert`) using the active keymap's `v` keycode.
+    fn is_paste_trigger(&self, evdev_code: u32, pressed: bool) -> bool {
+        if !pressed {
+            return false;
+        }
+        (evdev_code == self.paste_v_code && self.ctrl_or_meta_held())
+            || (evdev_code == EVDEV_KEY_INSERT && self.shift_held())
     }
     fn note_pointer_enter(&mut self) {
         self.frame_had_absolute = true;
@@ -671,9 +779,7 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                     _ => return,
                 };
                 state.seat_state.record_key(key, pressed);
-                if key == EVDEV_KEY_V
-                    && pressed
-                    && state.seat_state.paste_modifier_held()
+                if state.seat_state.is_paste_trigger(key, pressed)
                     && state
                         .clipboard_sync
                         .as_deref()
@@ -689,11 +795,132 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                     pressed,
                 });
             }
+            wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
+                state.seat_state.record_modifiers(mods_depressed);
+            }
             wl_keyboard::Event::Leave { .. } => state.keyboard_leave(),
-            wl_keyboard::Event::Keymap { fd, .. } => drop(fd),
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                if matches!(format, WEnum::Value(KeymapFormat::XkbV1)) {
+                    state
+                        .seat_state
+                        .set_paste_v_code(read_xkb_v_evdev_code(fd, size));
+                } else {
+                    drop(fd);
+                }
+            }
             _ => {}
         }
     }
+}
+
+/// Reads an XKB v1 keymap `memfd` from offset 0 without perturbing any shared file offset and
+/// resolves the evdev keycode mapped to keysym `v`.
+fn read_xkb_v_evdev_code(fd: OwnedFd, size: u32) -> Option<u32> {
+    let cap = usize::try_from(size).ok()?.min(MAX_KEYMAP_BYTES);
+    if cap == 0 {
+        return None;
+    }
+    let file = std::fs::File::from(fd);
+    let mut buf = vec![0u8; cap];
+    let mut total = 0usize;
+    while total < cap {
+        let Ok(n) = file.read_at(&mut buf[total..], u64::try_from(total).ok()?) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    buf.truncate(total);
+    // Strip trailing NUL byte included in XKB v1 keymap buffers.
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    let text = std::str::from_utf8(&buf).ok()?;
+    parse_xkb_v_evdev_code(text)
+}
+
+/// Resolves the Linux evdev keycode (`xkb_keycode - 8`) bound to the base keysym `v` in an XKB v1
+/// text keymap, supporting non-QWERTY layouts such as Dvorak (`<AB09> = 60` -> `52`) and Colemak
+/// without adding a native `libxkbcommon` dependency.
+fn parse_xkb_v_evdev_code(keymap: &str) -> Option<u32> {
+    let mut codes: HashMap<&str, u32> = HashMap::new();
+    let mut aliases: Vec<(&str, &str)> = Vec::new();
+    let mut in_keycodes = false;
+    let mut in_symbols = false;
+
+    for raw_line in keymap.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("xkb_keycodes") {
+            in_keycodes = true;
+            in_symbols = false;
+            continue;
+        }
+        if line.starts_with("xkb_symbols") {
+            in_keycodes = false;
+            in_symbols = true;
+            // Resolve any recorded keycode aliases once before scanning symbols.
+            for (alias, target) in aliases.drain(..) {
+                if let Some(&code) = codes.get(target) {
+                    codes.entry(alias).or_insert(code);
+                }
+            }
+            continue;
+        }
+        if line.starts_with("xkb_") {
+            in_keycodes = false;
+            in_symbols = false;
+            continue;
+        }
+
+        if in_keycodes {
+            if let Some(rest) = line.strip_prefix("alias") {
+                if let Some((lhs, rhs)) = rest.split_once('=')
+                    && let (Some(a), Some(b)) =
+                        (extract_xkb_key_name(lhs), extract_xkb_key_name(rhs))
+                {
+                    aliases.push((a, b));
+                }
+            } else if let Some((lhs, rhs)) = line.split_once('=')
+                && let Some(name) = extract_xkb_key_name(lhs)
+                && let Ok(code) = rhs.trim().trim_end_matches(';').trim().parse::<u32>()
+            {
+                codes.insert(name, code);
+            }
+        } else if in_symbols
+            && let Some(rest) = line.strip_prefix("key")
+            && rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '<')
+            && let Some((name, after_name)) = extract_xkb_key_name_and_rest(rest)
+            && let Some(first_sym) = extract_first_xkb_keysym(after_name)
+            && first_sym == "v"
+        {
+            return codes.get(name).and_then(|&xkb| xkb.checked_sub(8));
+        }
+    }
+    None
+}
+
+fn extract_xkb_key_name(text: &str) -> Option<&str> {
+    let start = text.find('<')?;
+    let end = text[start + 1..].find('>')?;
+    Some(&text[start + 1..start + 1 + end])
+}
+
+fn extract_xkb_key_name_and_rest(text: &str) -> Option<(&str, &str)> {
+    let start = text.find('<')?;
+    let end = text[start + 1..].find('>')?;
+    let name = &text[start + 1..start + 1 + end];
+    let rest = &text[start + 2 + end..];
+    Some((name, rest))
+}
+
+fn extract_first_xkb_keysym(text: &str) -> Option<&str> {
+    let open = text.find('[')?;
+    let close = text[open + 1..].find(']')?;
+    let inner = &text[open + 1..open + 1 + close];
+    let first = inner.split(',').next()?.trim();
+    (!first.is_empty()).then_some(first)
 }
 
 impl Dispatch<WlPointer, ()> for WaylandState {
@@ -1310,14 +1537,44 @@ mod tests {
         let mut seat = SeatInputState::default();
         let gate = std::sync::Arc::new(ClipboardSyncGate::new());
 
-        // Modifier tracking enables paste gating for Ctrl and Meta only while held.
-        assert!(!seat.paste_modifier_held());
+        // Modifier tracking enables paste gating for Ctrl/Meta+V and Shift+Insert, including
+        // authoritative `wl_keyboard::Event::Modifiers` across focus changes.
+        assert!(!seat.ctrl_or_meta_held());
         seat.record_key(EVDEV_KEY_LEFTCTRL, true);
-        assert!(seat.paste_modifier_held());
+        assert!(seat.is_paste_trigger(EVDEV_KEY_V, true));
+        assert!(!seat.is_paste_trigger(EVDEV_KEY_V, false));
         seat.clear_modifiers();
-        assert!(!seat.paste_modifier_held());
+        assert!(!seat.ctrl_or_meta_held());
+        seat.record_modifiers(XKB_MOD_CTRL);
+        assert!(seat.is_paste_trigger(EVDEV_KEY_V, true));
+        seat.clear_modifiers();
         seat.record_key(EVDEV_KEY_LEFTMETA, true);
-        assert!(seat.paste_modifier_held());
+        assert!(seat.is_paste_trigger(EVDEV_KEY_V, true));
+        seat.clear_modifiers();
+        seat.record_key(EVDEV_KEY_LEFTSHIFT, true);
+        assert!(seat.is_paste_trigger(EVDEV_KEY_INSERT, true));
+        assert!(!seat.is_paste_trigger(EVDEV_KEY_V, true));
+
+        // Non-QWERTY keymap resolves `v` (e.g. Dvorak `<AB09> = 60` -> evdev `52`).
+        let dvorak = r#"
+            xkb_keymap {
+                xkb_keycodes "(unnamed)" {
+                    <AB04> = 55;
+                    <AB09> = 60;
+                    alias <DOT> = <AB09>;
+                };
+                xkb_symbols "(unnamed)" {
+                    key <AB04> { [ k, K ] };
+                    key <DOT> { [ v, V ] };
+                };
+            };
+        "#;
+        assert_eq!(parse_xkb_v_evdev_code(dvorak), Some(52));
+        seat.set_paste_v_code(parse_xkb_v_evdev_code(dvorak));
+        seat.clear_modifiers();
+        seat.record_modifiers(XKB_MOD_CTRL);
+        assert!(seat.is_paste_trigger(52, true));
+        assert!(!seat.is_paste_trigger(EVDEV_KEY_V, true));
 
         // Arm the gate while a clipboard Grab is in flight: V press + release stage in FIFO order.
         let now = Instant::now();

@@ -1523,4 +1523,96 @@ mod tests {
         assert_eq!(clamp_position(-10, 100), 0);
         assert_eq!(clamp_position(200, 100), 99);
     }
+
+    #[tokio::test]
+    async fn run_input_with_clipboard_sync_flushes_gate_after_grab() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zbus::Guid;
+        use zbus::connection::Builder;
+
+        struct StubClipboard {
+            grabs: Arc<AtomicUsize>,
+        }
+
+        #[zbus::interface(name = "org.qemu.Display1.Clipboard")]
+        impl StubClipboard {
+            fn register(&self) {}
+            fn unregister(&self) {}
+            fn grab(&self, _selection: u32, _serial: u32, _mimes: Vec<String>) {
+                self.grabs.fetch_add(1, Ordering::AcqRel);
+            }
+            fn release(&self, _selection: u32) {}
+        }
+
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let grabs = Arc::new(AtomicUsize::new(0));
+        let guid = Guid::generate();
+        let server_task = tokio::spawn({
+            let grabs = Arc::clone(&grabs);
+            async move {
+                Builder::unix_stream(server_stream)
+                    .server(guid)
+                    .p2p()
+                    .serve_at("/org/qemu/Display1/Clipboard", StubClipboard { grabs })
+                    .build()
+                    .await
+                    .unwrap()
+            }
+        });
+        let client_conn = Builder::unix_stream(client_stream)
+            .p2p()
+            .build()
+            .await
+            .unwrap();
+        let _server_conn = server_task.await.unwrap();
+
+        let (to_wl_tx, _to_wl_rx) = mpsc::channel(4);
+        let bridge = ClipboardBridge::new(client_conn.clone(), None, to_wl_tx);
+        bridge.register().await.unwrap();
+        let client = QemuClient {
+            control: client_conn,
+            destination: None,
+            callbacks: Vec::new(),
+            consoles: vec![0],
+            state: Arc::new(ConsoleState::default()),
+            clipboard: Some(bridge),
+        };
+
+        let (_input_tx, input_rx) = mpsc::channel(8);
+        let (clip_tx, clip_rx) = mpsc::channel(8);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let gate = Arc::new(ClipboardSyncGate::new());
+
+        let task = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move {
+                client
+                    .run_input_with_clipboard_sync(input_rx, Some(clip_rx), Some(gate), stop_rx)
+                    .await
+            }
+        });
+
+        gate.note_grab_queued();
+        assert!(gate.is_busy());
+        let notified = gate.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        clip_tx
+            .send(ClipboardEvent::SetText {
+                selection: crate::event::CLIPBOARD_SELECTION_CLIPBOARD,
+                text: "synced".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), notified)
+            .await
+            .expect("ClipboardSyncGate did not wake after Grab");
+        assert!(!gate.is_busy());
+        assert_eq!(grabs.load(Ordering::Acquire), 1);
+
+        let _ = stop_tx.send(true);
+        task.await.unwrap().unwrap();
+    }
 }

@@ -29,7 +29,8 @@ use wayland_protocols::wp::viewporter::server::{
 use wayland_protocols::xdg::shell::server::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_server::backend::{ClientData, GlobalId, ObjectId};
 use wayland_server::protocol::{
-    wl_buffer, wl_compositor, wl_output, wl_region, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_region, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
 };
 use wayland_server::{
     Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
@@ -66,8 +67,9 @@ struct Stand {
     import_time: Duration,
     device: Option<device::ExtDataControlDeviceV1>,
     selection: Option<source::ExtDataControlSourceV1>,
-    /// The text the host's selection holds.
-    host_text: &'static str,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// The bytes the host's selection holds.
+    host_bytes: &'static [u8],
     /// The next reader of it gets no answer yet: its pipe waits in `slow_reader`.
     slow: bool,
     slow_reader: Option<OwnedFd>,
@@ -76,10 +78,14 @@ struct Stand {
 impl Stand {
     /// Puts `text` in the host's clipboard as Smithay does: the old source is cancelled first.
     fn copy_on_host(&mut self, dh: &DisplayHandle, text: &'static str) {
+        self.copy_bytes_on_host(dh, text.as_bytes());
+    }
+
+    fn copy_bytes_on_host(&mut self, dh: &DisplayHandle, bytes: &'static [u8]) {
         if let Some(old) = self.selection.take() {
             old.cancelled();
         }
-        self.host_text = text;
+        self.host_bytes = bytes;
         let device = self.device.as_ref().expect("a data control device");
         let client = device.client().expect("the client");
         let offer = client
@@ -126,7 +132,7 @@ struct Rig {
     clipboard_sync: Arc<ClipboardSyncGate>,
     _session: JoinHandle<Result<(), String>>,
     _stop: watch::Sender<bool>,
-    _input: mpsc::Receiver<InputEvent>,
+    input: mpsc::Receiver<InputEvent>,
 }
 
 impl Rig {
@@ -158,7 +164,7 @@ impl Rig {
             }
         });
         let (display, mut receiver) = display_channel();
-        let (input, _input) = mpsc::channel(256);
+        let (input_tx, input) = mpsc::channel(256);
         let (to_qemu, from_host) = mpsc::channel(16);
         let (from_guest, from_qemu) = mpsc::channel(16);
         let clipboard_sync = Arc::new(ClipboardSyncGate::new());
@@ -171,7 +177,7 @@ impl Rig {
                     connection,
                     consoles,
                     &mut receiver,
-                    &input,
+                    &input_tx,
                     Some(to_qemu),
                     Some(from_qemu),
                     Some(clipboard_sync),
@@ -188,7 +194,7 @@ impl Rig {
             clipboard_sync,
             _session,
             _stop,
-            _input,
+            input,
         }
     }
 
@@ -400,12 +406,13 @@ async fn transient_selection_none_is_debounced_during_swap_and_flushes_when_genu
     rig.until("a data control device", |s| s.device.is_some())
         .await;
 
-    // A brief Selection(None) followed by a replacement Selection(Some) within 50 ms must not
-    // forward a spurious Clear to QEMU.
-    rig.on_host(|stand, _| stand.clear_on_host()).await;
-    tokio::time::sleep(Duration::from_millis(15)).await;
-    rig.on_host(|stand, dh| stand.copy_on_host(dh, "swapped"))
-        .await;
+    // A Selection(None) followed immediately by a replacement Selection(Some) in the same
+    // compositor swap must not forward a spurious Clear to QEMU.
+    rig.on_host(|stand, dh| {
+        stand.clear_on_host();
+        stand.copy_on_host(dh, "swapped");
+    })
+    .await;
     assert_eq!(rig.next_from_host().await, Some(copied("swapped")));
     rig.clipboard_sync.note_grab_flushed();
 
@@ -416,6 +423,161 @@ async fn transient_selection_none_is_debounced_during_swap_and_flushes_when_genu
         Some(ClipboardEvent::Clear {
             selection: CLIPBOARD_SELECTION_CLIPBOARD,
         })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_clear_flushes_if_replacement_selection_read_fails() {
+    let mut rig = Rig::start(1);
+    rig.until("a data control device", |s| s.device.is_some())
+        .await;
+
+    // Selection(None) followed by a replacement selection whose pipe yields invalid UTF-8 must
+    // still flush the deferred Clear instead of silently dropping it.
+    rig.on_host(|stand, dh| {
+        stand.clear_on_host();
+        stand.copy_bytes_on_host(dh, &[0xFF, 0xFE]);
+    })
+    .await;
+    assert_eq!(
+        rig.next_from_host().await,
+        Some(ClipboardEvent::Clear {
+            selection: CLIPBOARD_SELECTION_CLIPBOARD,
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paste_shortcuts_gate_via_keyboard_dispatch_including_dvorak_modifiers_and_shift_insert() {
+    use std::io::Write;
+
+    let mut rig = Rig::start(1);
+    rig.until("a data control device and keyboard", |s| {
+        s.device.is_some() && s.keyboard.is_some()
+    })
+    .await;
+
+    // Deliver a Dvorak XKB keymap where `v` sits on evdev code 52 (`<AB09> = 60`), plus a
+    // `Modifiers` event reporting Ctrl already depressed across focus enter.
+    let dvorak = b"xkb_keymap {\n  xkb_keycodes \"dvorak\" {\n    <AB04> = 55;\n    <AB09> = 60;\n  };\n  xkb_symbols \"dvorak\" {\n    key <AB04> { [ k, K ] };\n    key <AB09> { [ v, V ] };\n  };\n};\0";
+    let mut tmp = tempfile::tempfile().unwrap();
+    tmp.write_all(dvorak).unwrap();
+    let km_len = u32::try_from(dvorak.len()).unwrap();
+    rig.on_host(move |stand, _| {
+        let kbd = stand.keyboard.as_ref().unwrap();
+        kbd.keymap(wl_keyboard::KeymapFormat::XkbV1, tmp.as_fd(), km_len);
+        kbd.modifiers(1, 1 << 2, 0, 0, 0);
+    })
+    .await;
+
+    // Start a slow host clipboard read so `clipboard_sync` is busy, then press Dvorak `v` (52).
+    rig.on_host(|stand, dh| {
+        stand.slow = true;
+        stand.copy_on_host(dh, "fresh-dvorak");
+    })
+    .await;
+    rig.until("the reader", |s| s.slow_reader.is_some()).await;
+    assert!(rig.clipboard_sync.is_busy());
+
+    rig.on_host(|stand, _| {
+        let kbd = stand.keyboard.as_ref().unwrap();
+        kbd.key(2, 10, 52, wl_keyboard::KeyState::Pressed);
+        kbd.key(3, 11, 52, wl_keyboard::KeyState::Released);
+    })
+    .await;
+
+    // Drain any initial Resize events; the Dvorak V key must NOT arrive while Grab is in flight.
+    let leaked = tokio::time::timeout(Duration::from_millis(25), async {
+        loop {
+            match rig.input.recv().await {
+                Some(ev @ InputEvent::Key { evdev_code: 52, .. }) => return Some(ev),
+                Some(_) => continue,
+                None => return None,
+            }
+        }
+    })
+    .await;
+    assert!(
+        leaked.is_err(),
+        "Dvorak Ctrl+V bypassed paste gate while clipboard read was in flight: {leaked:?}"
+    );
+
+    // Finish the clipboard pipe read and simulate QEMU Grab completion: both V events must flush
+    // immediately in FIFO order via `wait_clipboard_sync`.
+    rig.on_host(|stand, _| {
+        let _ = std::fs::File::from(stand.slow_reader.take().unwrap()).write_all(b"fresh-dvorak");
+    })
+    .await;
+    assert_eq!(rig.next_from_host().await, Some(copied("fresh-dvorak")));
+    rig.clipboard_sync.note_grab_flushed();
+
+    let first = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(ev @ InputEvent::Key { .. }) = rig.input.recv().await {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("Dvorak V press did not release after grab flush");
+    let second = tokio::time::timeout(WAIT, rig.input.recv())
+        .await
+        .expect("Dvorak V release did not follow press")
+        .unwrap();
+    assert_eq!(
+        first,
+        InputEvent::Key {
+            console: 0,
+            evdev_code: 52,
+            pressed: true,
+        }
+    );
+    assert_eq!(
+        second,
+        InputEvent::Key {
+            console: 0,
+            evdev_code: 52,
+            pressed: false,
+        }
+    );
+
+    // Also verify Shift+Insert (evdev 110) arms the paste gate via `Modifiers` Shift bit.
+    rig.on_host(|stand, dh| {
+        let kbd = stand.keyboard.as_ref().unwrap();
+        kbd.modifiers(4, 1 << 0, 0, 0, 0);
+        stand.slow = true;
+        stand.copy_on_host(dh, "fresh-insert");
+    })
+    .await;
+    rig.until("the insert reader", |s| s.slow_reader.is_some())
+        .await;
+    rig.on_host(|stand, _| {
+        let kbd = stand.keyboard.as_ref().unwrap();
+        kbd.key(5, 12, 110, wl_keyboard::KeyState::Pressed);
+    })
+    .await;
+    let leaked_ins = tokio::time::timeout(Duration::from_millis(25), rig.input.recv()).await;
+    assert!(
+        leaked_ins.is_err(),
+        "Shift+Insert bypassed paste gate: {leaked_ins:?}"
+    );
+    rig.on_host(|stand, _| {
+        let _ = std::fs::File::from(stand.slow_reader.take().unwrap()).write_all(b"fresh-insert");
+    })
+    .await;
+    assert_eq!(rig.next_from_host().await, Some(copied("fresh-insert")));
+    rig.clipboard_sync.note_grab_flushed();
+    let ins_ev = tokio::time::timeout(WAIT, rig.input.recv())
+        .await
+        .expect("Shift+Insert did not release after grab flush")
+        .unwrap();
+    assert_eq!(
+        ins_ev,
+        InputEvent::Key {
+            console: 0,
+            evdev_code: 110,
+            pressed: true,
+        }
     );
 }
 
@@ -518,19 +680,32 @@ macro_rules! plain_globals {
 
 ignore_requests!(
     wl_buffer::WlBuffer,
+    wl_keyboard::WlKeyboard,
     wl_output::WlOutput,
     wl_region::WlRegion,
-    wl_seat::WlSeat,
 );
 plain_globals!(
     wl_compositor::WlCompositor,
     wl_shm::WlShm,
     xdg_wm_base::XdgWmBase,
-    wl_seat::WlSeat,
     dmabuf::ZwpLinuxDmabufV1,
     manager::ExtDataControlManagerV1,
     viewporter::WpViewporter,
 );
+
+impl GlobalDispatch<wl_seat::WlSeat, ()> for Stand {
+    fn bind(
+        _state: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<wl_seat::WlSeat>,
+        (): &(),
+        init: &mut DataInit<'_, Self>,
+    ) {
+        let seat = init.init(resource, ());
+        seat.capabilities(wl_seat::Capability::Keyboard);
+    }
+}
 
 impl GlobalDispatch<wl_output::WlOutput, ()> for Stand {
     fn bind(
@@ -563,6 +738,12 @@ macro_rules! requests {
         }
     };
 }
+
+requests!(wl_seat::WlSeat, |state, _it, request, init| {
+    if let wl_seat::Request::GetKeyboard { id } = request {
+        state.keyboard = Some(init.init(id, ()));
+    }
+});
 
 requests!(wl_compositor::WlCompositor, |_state, _it, request, init| {
     match request {
@@ -708,7 +889,7 @@ requests!(
                 state.slow_reader = Some(fd);
                 return;
             }
-            let _ = std::fs::File::from(fd).write_all(state.host_text.as_bytes());
+            let _ = std::fs::File::from(fd).write_all(state.host_bytes);
         }
     }
 );
