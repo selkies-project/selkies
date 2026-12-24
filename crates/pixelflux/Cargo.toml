@@ -30,17 +30,6 @@ crate-type = ["rlib", "cdylib"]
 # The Python bridge (src/python.rs) and nothing else; `python` turns it on, and the wheel
 # build adds `extension-module` so the module links no libpython of its own.
 pyo3 = { version = "0.30.1", optional = true }
-wayland-server = { version = "0.31.10", features = ["dlopen"] }
-wayland-protocols = { version = "0.32", features = ["server", "client", "staging"] }
-wayland-client = "0.31"
-# The generated KDE output bindings (src/wayland/kdeproto.rs) build from the
-# XMLs vendored under protocols/, so the scanner, the backend it references, and
-# the bitflags its enums expand to are direct deps.
-wayland-scanner = "0.31"
-wayland-backend = "0.3"
-bitflags = "2"
-wayland-protocols-misc = { version = "0.3", features = ["client"] }
-wayland-protocols-wlr = { version = "0.3", features = ["client", "server"] }
 memmap2 = "0.9"
 turbojpeg = "1.3" 
 rayon = "1.10"
@@ -57,21 +46,12 @@ openh264-sys2 = "0.9"
 # linked: libvpx (VP8/VP9), SVT-AV1, and the virtual camera's dav1d and libde265 decoders;
 # x265 and kvazaar are the features below.
 codec-sys = { path = "codec-sys", features = ["vpx", "svtav1", "dav1d", "de265"] }
-# VA-API types from the bundled libva headers; the library itself is loaded at run time.
-va-sys = { path = "va-sys" }
 libc = "0.2"
 # fast_mode enables YuvConversionMode::Fast: empirically 1.23x faster than libyuv ARGBToI420
 # on x86-64-v3 (AVX2) at <=1 LSB error vs a float BT.709 reference (accuracy preserved).
 yuv = { version = "0.8.9", features = ["fast_mode"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-gbm = "0.18" 
 libloading = "0.9"
-xcursor = "0.3.1"
-# X11 host capture (replaces the C++ XShm/XFixes path): shm = XShm zero-copy grab,
-# xfixes = hardware cursor image, dri3 + render = the zero-copy DRI3 capture (GPU
-# buffers as pixmaps, the cursor composited by the server), damage = the server's
-# report that the screen changed. Pure-Rust XCB; links the system libxcb.
-x11rb = { version = "0.14", features = ["shm", "xfixes", "xtest", "randr", "damage", "dri3", "render"] }
 # Every default format but AVIF, whose feature is an encoder (rav1e) nothing calls: the overlay opens
 # whatever image it is given.
 image = { version = "=0.25.10", default-features = false, features = ["rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
@@ -79,8 +59,51 @@ base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 cfg-if = "1"
+
+# The Linux capture backends: the headless Smithay compositor with the portals and virtual devices
+# it serves, the X11 capture paths, and VA-API.
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-server = { version = "0.31.10", features = ["dlopen"] }
+wayland-protocols = { version = "0.32", features = ["server", "client", "staging"] }
+wayland-client = "0.31"
+# The generated KDE output bindings (src/wayland/kdeproto.rs) build from the
+# XMLs vendored under protocols/, so the scanner, the backend it references, and
+# the bitflags its enums expand to are direct deps.
+wayland-scanner = "0.31"
+wayland-backend = "0.3"
+bitflags = "2"
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client", "server"] }
+gbm = "0.18"
+xcursor = "0.3.1"
+# X11 host capture (replaces the C++ XShm/XFixes path): shm = XShm zero-copy grab,
+# xfixes = hardware cursor image, dri3 + render = the zero-copy DRI3 capture (GPU
+# buffers as pixmaps, the cursor composited by the server), damage = the server's
+# report that the screen changed. Pure-Rust XCB; links the system libxcb.
+x11rb = { version = "0.14", features = ["shm", "xfixes", "xtest", "randr", "damage", "dri3", "render"] }
 zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
 reis = "0.7"
+# VA-API types from the bundled libva headers; the library itself is loaded at run time.
+va-sys = { path = "va-sys" }
+
+# Selkies' fork: upstream 928d4a9b with the commits of its `selkies` branch on top.
+[target.'cfg(target_os = "linux")'.dependencies.smithay]
+git = "https://github.com/selkies-project/smithay"
+rev = "58744067e6e5d975f1e62a6616e4e59020fe2eb2"
+default-features = false
+features = [
+    "backend_drm",
+    "backend_egl",
+    "backend_gbm",
+    "backend_libinput",
+    "backend_udev",
+    "renderer_gl",
+    "renderer_pixman",
+    "use_system_lib",
+    "desktop",
+    "wayland_frontend",
+    "xwayland",
+]
 
 [dependencies.nvcodec-sys]
 path = "nvcodec-sys"
@@ -126,25 +149,6 @@ gpl = ["codec-sys/x264", "codec-sys/x265"]
 ## BSD-licensed Cisco OpenH264 as the software H.264 encoder and kvazaar as the software
 ## HEVC encoder of a build without `gpl`; the crate fails to compile with neither feature.
 openh264 = ["codec-sys/kvazaar"]
-
-# Selkies' fork: upstream 928d4a9b with the commits of its `selkies` branch on top.
-[dependencies.smithay]
-git = "https://github.com/selkies-project/smithay"
-rev = "58744067e6e5d975f1e62a6616e4e59020fe2eb2"
-default-features = false
-features = [
-    "backend_drm",
-    "backend_egl",
-    "backend_gbm",
-    "backend_libinput",
-    "backend_udev",
-    "renderer_gl", 
-    "renderer_pixman",
-    "use_system_lib",
-    "desktop",
-    "wayland_frontend",
-    "xwayland",
-]
 
 # OpenH264 with the decoder's fix, for a build of this crate alone; the workspace's manifest names
 # it for every other.

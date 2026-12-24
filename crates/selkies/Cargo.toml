@@ -26,10 +26,6 @@ path = "src/main.rs"
 pixelflux.workspace = true
 pcmflux.workspace = true
 selkies-rtc = { path = "../selkies-rtc" }
-selkies-wm = { path = "../selkies-wm" }
-pelorus = { path = "../pelorus" }
-selkies-draw = { path = "../selkies-draw" }
-selkies-qemu = { path = "../selkies-qemu" }
 log = { version = "0.4", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -65,9 +61,6 @@ thiserror = "2"
 parking_lot = "0.12"
 async-trait = "0.1"
 libc = "0.2"
-nix = { version = "0.32", features = ["fs", "socket", "net", "hostname", "signal", "process", "user", "poll", "ioctl"] }
-x11rb = { version = "0.14", features = ["xtest", "xfixes", "randr", "xkb", "xinput", "render", "res"] }
-libpulse-binding = "2.30"
 sysinfo = "0.40"
 nvml-wrapper = "0.13"
 prometheus-client = "0.26"
@@ -76,8 +69,20 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 jiff = "1"
 shlex = "2"
 tempfile = "3"
-xkbcommon = { version = "0.9", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+
+# The Linux session: its window manager and the rasterizer that draws the frames, the accessibility
+# bridge, the client of a QEMU virtual machine, the X server and its keymaps, the PulseAudio control
+# plane, and the session bus.
+[target.'cfg(target_os = "linux")'.dependencies]
+selkies-wm = { path = "../selkies-wm" }
+pelorus = { path = "../pelorus" }
+selkies-draw = { path = "../selkies-draw" }
+selkies-qemu = { path = "../selkies-qemu" }
+nix = { version = "0.32", features = ["fs", "socket", "net", "hostname", "signal", "process", "user", "poll", "ioctl"] }
+x11rb = { version = "0.14", features = ["xtest", "xfixes", "randr", "xkb", "xinput", "render", "res"] }
+libpulse-binding = "2.30"
+xkbcommon = { version = "0.9", default-features = false }
 # `selkies session` asks its own session bus which names it activates (`quarantine`), and the
 # window manager tells it the displays the services it starts are to use (`wm`)
 zbus = { version = "6", default-features = false, features = ["default-rt", "proxy", "service"] }
