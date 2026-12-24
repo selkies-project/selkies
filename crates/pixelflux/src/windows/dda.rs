@@ -60,6 +60,13 @@ fn lost(gpu: &Gpu, what: &str, e: &windows::core::Error) -> Lost {
     Lost { device, reason }
 }
 
+/// Whether an acquired frame shows a new desktop: one that says when it was presented does, and
+/// the `first` of a duplication does without, which on a still desktop comes with no time and is
+/// the only one there is until something changes.
+fn shows_desktop(first: bool, presented: i64) -> bool {
+    first || presented != 0
+}
+
 impl Dda {
     /// Duplicate `output`, whose adapter `gpu` is on, in linear floats where `white` tells an HDR
     /// desktop's SDR white. Where the system gives floats to no one, it maps the picture to 8
@@ -158,7 +165,8 @@ impl Dda {
 
     /// Copy the acquired frame, unless only the pointer moved in it.
     fn take(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO, desktop: Option<ID3D11Texture2D>) -> bool {
-        let Some(desktop) = desktop.filter(|_| info.LastPresentTime != 0) else {
+        let shows = shows_desktop(self.captured_ns.is_none(), info.LastPresentTime);
+        let Some(desktop) = desktop.filter(|_| shows) else {
             return false;
         };
         if self.captured_ns.is_none() {
@@ -167,7 +175,10 @@ impl Dda {
         self.note(info);
         // SAFETY: the two textures have the duplication's size and format.
         unsafe { self.gpu.context.CopyResource(&self.copy, &desktop) };
-        self.captured_ns = Some(crate::clock::from_counter(info.LastPresentTime));
+        self.captured_ns = Some(match info.LastPresentTime {
+            0 => crate::clock::now_ns(),
+            shown => crate::clock::from_counter(shown),
+        });
         true
     }
 }
@@ -232,5 +243,20 @@ impl Capturer for Dda {
         if shown {
             eprintln!("[Windows] Desktop Duplication leaves the pointer out of the picture.");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first frame is the desktop as it stands, whether or not it says when it was presented;
+    /// after it, one without a time moved the pointer alone.
+    #[test]
+    fn the_first_frame_of_a_still_desktop_is_kept() {
+        assert!(shows_desktop(true, 0));
+        assert!(shows_desktop(true, 7));
+        assert!(shows_desktop(false, 7));
+        assert!(!shows_desktop(false, 0));
     }
 }
