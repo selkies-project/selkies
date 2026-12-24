@@ -36,9 +36,10 @@
 //!
 //! The steer (`steer_bitrate_to_link`) reads a queue as the least round trip among a window's
 //! acked frames, each less its own crossing time, standing `LINK_QUEUE_MS` (plus half the
-//! path's jitter) over the floor, the stream that stood with the relay behind a paced path
-//! through two checks counted with it, or as `LINK_RISE_ACKS` round trips each longer than
-//! the last;
+//! path's jitter) over the floor, or as `LINK_RISE_ACKS` round trips each longer than the
+//! last; counted with it is the stream that stood with the relay behind a paced path through
+//! two checks, where the display asked for `CongestionSteer::APP_LIMITED` of its target or
+//! more;
 //! a queue that outlasts the cuts it answers, sent well under what the path delivered or under
 //! the wall the steer learned of it, is a longer path's or other traffic's and becomes the floor
 //! (`settle_path_floor`). Until the floor falls back near where it stood, and after it until the
@@ -209,7 +210,9 @@ pub struct DisplayLink {
     /// The stream that waited with the relay behind a paced path at the last check, in ms of
     /// it, and the least of that over the last two checks: what stood there, not a moment's.
     waiting_ms: f64,
-    waiting_stood_ms: f64,
+    pub waiting_stood_ms: f64,
+    /// The bytes of that stream at the last check (`GateEffects::waiting_bytes`).
+    pub waiting_bytes: u64,
     /// What the writer's gauge read the path delivering at the last check, in bits a second,
     /// where it paces the path (`GateEffects::paced_bps`).
     paced_bps: Option<f64>,
@@ -1120,8 +1123,15 @@ impl DisplayLink {
             // The writer's pacing keeps a late path to its bound and the rest of the stream
             // with the relay (`ws::flight`): that stands queued as what is in the path does,
             // and is read with it, or a target a little over the path would go on until the
-            // gate let the frames go.
-            let stood_ms = least_ms - floor_ms + self.waiting_stood_ms;
+            // gate let the frames go. A stream that asked for little of its target, what
+            // stands there included, shows no queue that way: one lost segment holds a quiet
+            // desktop's frames through two checks, on a path on time before it and after, and
+            // what little it delivers meanwhile is no measure of the path to cut to.
+            let asked = sent.saturating_sub(sent_then) + self.waiting_bytes;
+            let quiet = (asked as f64 * 8.0 / (now - last_tick))
+                < rate_now * 1_000.0 * CongestionSteer::APP_LIMITED;
+            let waited_ms = if quiet { 0.0 } else { self.waiting_stood_ms };
+            let stood_ms = least_ms - floor_ms + waited_ms;
             let standing = stood_ms > allowed_ms;
             let opening = last_tick <= 0.0 && self.sent_no_queue(rate_now);
             let queued = (standing || rising) && !catching_up && !opening;
@@ -1493,10 +1503,15 @@ pub trait GateEffects {
     fn waiting_frames(&self) -> usize {
         0
     }
-    /// Frames the page's relay left out of its paced path over the last two checks, for
-    /// want of room (`ws::relay`): stream standing behind the path to the steer, as what
-    /// waits is, and nothing the gate could let go.
+    /// Frames the page's relay left out of its paced path since the last check, for want of
+    /// room (`ws::relay`): stream standing behind the path to the steer, as what waits is,
+    /// and nothing the gate could let go.
     fn left_out_frames(&self) -> usize {
+        0
+    }
+    /// The bytes of the frames waiting and of those left out: what the stream asked the path
+    /// to carry past what was sent.
+    fn waiting_bytes(&self) -> usize {
         0
     }
     /// What the writer's gauge reads a path it paces delivering, in bits a second
@@ -1625,6 +1640,7 @@ impl DisplayLink {
         self.waiting_ms = (effects.waiting_frames() + effects.left_out_frames()) as f64
             / client_fps.max(1.0)
             * 1000.0;
+        self.waiting_bytes = effects.waiting_bytes() as u64;
         self.paced_bps = effects.paced_bps();
         self.page_heard_at = effects.heard_at();
         self.waiting_stood_ms = waited_ms.min(self.waiting_ms);
@@ -3182,6 +3198,37 @@ mod tests {
             "{:?}",
             s.rates()
         );
+    }
+
+    #[test]
+    fn what_a_quiet_stream_leaves_with_the_relay_is_no_queue_to_the_steer() {
+        // A desktop sends 300 kbit/s of its 4000 over a path that carries far more. One lost
+        // segment holds what follows it: a tenth of it is acked in the first half second,
+        // one frame in the next, and two checks find frames left out behind it. The round
+        // trips read the floor, and the target stays, where a cut would land on the little
+        // that was acked. A stream that asked for its target is cut there.
+        for (left_out_kbps, cut) in [(200.0, false), (3900.0, true)] {
+            let mut s = Steer::new();
+            let plan = |sent_kbps: f64, delivered_kbps: f64, every: usize| AckPlan {
+                delivered_kbps: Some(delivered_kbps),
+                acks: true,
+                spike_at: None,
+                every,
+                sent_kbps: Some(sent_kbps),
+            };
+            let t = s.run(&|_| 20.0, 0.0, 10.0, plan(300.0, 300.0, 1));
+            let t = s.run(&|_| 20.0, t, INTERVAL, plan(300.0, 30.0, 1));
+            assert_eq!(s.current(), 4000.0);
+            s.state.waiting_stood_ms = 300.0;
+            s.state.waiting_bytes = (left_out_kbps * 125.0 * INTERVAL) as u64;
+            s.run(&|_| 20.0, t, INTERVAL, plan(300.0, 300.0, 10));
+            assert_eq!(
+                s.current() < 4000.0,
+                cut,
+                "{left_out_kbps}: {:?}",
+                s.rates()
+            );
+        }
     }
 
     #[test]

@@ -3924,9 +3924,11 @@ impl WsService {
             }
             _ => 0,
         };
-        // What the relay left out of a paced path over the last two checks.
-        let left_out = relay.as_ref().map_or(0, |relay| {
-            relay.left_out_frames(2.0 * self.timings.backpressure_check_s)
+        // What the relay left out of a paced path since the last check, and the bytes of that
+        // and of what waits with it.
+        let (left_out, waiting_bytes) = relay.as_ref().map_or((0, 0), |relay| {
+            let span = self.timings.backpressure_check_s;
+            (relay.left_out_frames(span), relay.waiting_bytes(span))
         });
         let mut effects = CheckEffects {
             display: display_id,
@@ -3935,6 +3937,7 @@ impl WsService {
             client: client.clone(),
             waiting,
             left_out,
+            waiting_bytes,
             paced_bps: client.as_ref().and_then(|c| c.paced_bps()),
             held_back: client.as_ref().map_or(0.0, |c| c.held_back()),
             metrics: self.deps.metrics.clone(),
@@ -5482,6 +5485,7 @@ struct CheckEffects<'a> {
     /// is locked.
     waiting: usize,
     left_out: usize,
+    waiting_bytes: usize,
     paced_bps: Option<f64>,
     held_back: f64,
     metrics: Option<Arc<dyn crate::ws::host::Metrics>>,
@@ -5544,6 +5548,10 @@ impl GateEffects for CheckEffects<'_> {
 
     fn left_out_frames(&self) -> usize {
         self.left_out
+    }
+
+    fn waiting_bytes(&self) -> usize {
+        self.waiting_bytes
     }
 
     fn paced_bps(&self) -> Option<f64> {
