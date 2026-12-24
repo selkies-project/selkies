@@ -120,7 +120,7 @@ import { createPresentMeter, watchVideo } from './lib/present-meter.ts';
 import { FRAMERATE_DISPLAY, requestedFramerate, watchDisplayRefresh } from './lib/display-refresh.ts';
 import { operatorScalingDpi, screenScopedKey, watchScreen } from './lib/screen-scaling.ts';
 import type { ScreenWatch } from './lib/screen-scaling.ts';
-import { DISPLAY_SETTINGS, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
+import { DISPLAY_SETTINGS, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks, storedChoice, withoutHeldDerived } from './lib/held-settings.ts';
 import type { ClipboardChannelMessage, CursorData, DisplayConfig, DisplaySettingsPayload, PrintDocument, SettingsPayload } from './lib/webrtc.ts';
 import type { ClipboardDigest, ClipboardSkip } from './lib/clipboard-sync.ts';
 import type { DisplayRefreshWatch } from './lib/display-refresh.ts';
@@ -1543,12 +1543,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					continue;
 				}
 				if (knownSettings.includes(baseKey)) {
-					// Sent only beside the explicit-choice marker: the core stores every
-					// value it applies, so an unmarked paint-over may be the echo of the
-					// off an older dashboard derived under Turbo, and an unmarked
-					// cpu_encode_threading the server's default for the encoder it ran.
+					// Sent only where it is a choice: the core stores every value it
+					// applies, so another paint-over may be the echo of the off an older
+					// dashboard derived under Turbo, and another cpu_encode_threading
+					// the server's default for the encoder it ran.
 					if ((baseKey === 'use_paint_over_quality' || baseKey === 'cpu_encode_threading')
-						&& localStorage.getItem(`${key}_explicit_choice`) !== 'true') {
+						&& storedChoice(storageKeyFor, baseKey) === null) {
 						continue;
 					}
 					let value: string | boolean | number | null = localStorage.getItem(key);
@@ -2316,7 +2316,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				break;
 			case "settings":
 				console.log("Received settings msg from dashboard:", message.settings);
-				handleSettingsMessage(message.settings!);
+				handleSettingsMessage(withoutHeldDerived(storageKeyFor, message.settings!, message.derived ?? []), false, message.derived);
 				break;
 			case "command":
 				if (isSharedMode) { break; }
@@ -2564,8 +2564,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * page to another side of the primary, and the primary ignores it.
 	 * @param settings Keys named as the server names them.
 	 * @param [fromServer] Whether the server authored the payload.
+	 * @param [derived] The names no user picked, which leave a display shared with its owner as it is.
 	 */
-	function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: boolean): void {
+	function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: boolean, derived: readonly string[] = []): void {
 		const storeInt = fromServer ? (): void => {} : setIntParam;
 		const storeBool = fromServer ? (): void => {} : setBoolParam;
 		const storeString = fromServer ? (): void => {} : setStringParam;
@@ -2700,7 +2701,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		// A pick also rides the SETTINGS, the live verbs' values with it, marked
 		// as the user's: a page beside the display's owner changes it by that.
 		if (!fromServer) {
-			const picked = Object.keys(settings).filter((key: string): boolean => DISPLAY_SETTINGS.includes(key));
+			const picked = Object.keys(settings).filter((key: string): boolean => DISPLAY_SETTINGS.includes(key) && !derived.includes(key));
 			const live: Record<string, unknown> = { framerate: videoFramerate, video_bitrate: videoBitRate, audio_bitrate: audioBitRate,
 				video_crf: crf, rate_control_mode: rateControlMode };
 			for (const key of picked) {

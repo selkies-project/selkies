@@ -134,8 +134,8 @@ All messages sent to the client must be JavaScript objects with a `type` propert
 ### System & Settings
 
 *   **`settings`**
-    *   **Payload:** `{ type: 'settings', settings: <object> }`
-    *   **Description:** Applies core stream settings and propagates them to the server via WebSocket.
+    *   **Payload:** `{ type: 'settings', settings: <object>, derived?: <string[]> }`
+    *   **Description:** Applies core stream settings and propagates them to the server. Every setting is taken as the user's pick, which a page beside a display's owner changes the display by, but those `derived` names, which the dashboard worked out itself.
     *   **Supported `settings` properties:**
         *   `framerate` (Number): Target FPS (e.g., 60).
         *   `rate_control_mode` (String): `'crf'` or `'cbr'`.

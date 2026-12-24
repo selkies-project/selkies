@@ -136,6 +136,8 @@ declare global {
     enabled?: boolean;
     pipeline?: string;
     settings?: Record<string, unknown>;
+    /** The names in `settings` the dashboard derived itself, which are no pick of the user's. */
+    derived?: string[];
     deviceId?: string;
     context?: string;
     imageBlob?: Blob;

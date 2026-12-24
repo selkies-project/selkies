@@ -52,6 +52,7 @@ import { resolveSpec, resolveBoolean, resolveString, isEncoderBackends, isSettin
 import { getPrefixedKey, computeRenderableSettings, getLastServerSettings,
     getLastEffectiveCursorState, getLastAudioDevices, isSecondaryDisplay, onCoreMessage, serverSettingsOf, type ServerSetting, type ServerSettings } from "@/utils";
 import { t } from "@/i18n";
+import { storedChoice } from "../../../selkies-web-core/lib/held-settings.ts";
 import { numberOr, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
 
 export { displayLabel, canPlayEncoder, framerateLabel };
@@ -147,6 +148,8 @@ const EXPLICIT_CHOICE_SUFFIX = "_explicit_choice";
 const explicitChoiceKey = (spec: SettingSpec) => `${getPrefixedKey(spec.storageKey)}${EXPLICIT_CHOICE_SUFFIX}`;
 const isExplicitChoice = (spec: SettingSpec) => localStorage.getItem(explicitChoiceKey(spec)) === "true";
 const readExplicitStored = (spec: SettingSpec) => (key: string) => (isExplicitChoice(spec) ? readStored(key) : null);
+/** The same, and what the display this page shares streams with while the tab holds it, which is not re-derived either. */
+const readChoice = (key: string) => storedChoice(getPrefixedKey, key);
 
 /**
  * Drives a conditional setting: lazy init, then a re-resolve whenever the
@@ -198,9 +201,7 @@ function streamModeOptions(current: string): { value: string; label: string; dis
 
 const rateControlOptions = ["cbr", "crf"];
 const readHidpiStored = readExplicitStored(HIDPI_SPEC);
-const readRateControlStored = readExplicitStored(RATE_CONTROL_SPEC);
-const readPaintOverStored = readExplicitStored(USE_PAINT_OVER_QUALITY_SPEC);
-const readCpuThreadingStored = readExplicitStored(CPU_ENCODE_THREADING_SPEC);
+const readPaintOverPick = readExplicitStored(USE_PAINT_OVER_QUALITY_SPEC);
 /** Default `video_bitrate` in kbps, the unit the slider and the wire share. */
 const DEFAULT_VIDEO_BITRATE = 8000;
 
@@ -212,18 +213,27 @@ const roundDownToEven = (num: number) => {
 /**
  * Trailing debounce of settings posts: a burst coalesces into one post
  * carrying every setting changed in it, each at its last value, so a derived
- * change never drops the one that caused it.
+ * change never drops the one that caused it. The post names the settings last
+ * written as derived (`derived`), which the core does not take for the user's
+ * picks.
  */
 function settingsPoster(delay: number) {
     let pending: Record<string, unknown> = {};
+    const derivedNames = new Set<string>();
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    return (setting: Record<string, unknown>) => {
+    return (setting: Record<string, unknown>, derived = false) => {
         Object.assign(pending, setting);
+        for (const name of Object.keys(setting)) {
+            if (derived) derivedNames.add(name);
+            else derivedNames.delete(name);
+        }
         clearTimeout(timeoutId);
         timeoutId = setTimeout(() => {
             const settings = pending;
             pending = {};
-            window.postMessage({ type: "settings", settings }, window.location.origin);
+            const message = { type: "settings", settings, derived: [...derivedNames] };
+            derivedNames.clear();
+            window.postMessage(message, window.location.origin);
         }, delay);
     };
 }
@@ -330,19 +340,23 @@ export function useStreamSettings() {
     /**
      * The one write path for conditional settings: optimistic setState,
      * persistence only for an explicit choice (which pins it; a derived value
-     * keeps following), then propagation through the spec.
+     * keeps following), then propagation through the spec, as the user's pick
+     * where it is one or follows from one (`picked`).
      */
-    const writeConditional = <V>(spec: SettingSpec, uiValue: V, setValue: (value: V) => void, opts: { persist?: boolean } = {}) => {
+    const writeConditional = <V>(spec: SettingSpec, uiValue: V, setValue: (value: V) => void, opts: { persist?: boolean; picked?: boolean } = {}) => {
         setValue(uiValue);
         if (opts.persist) {
             localStorage.setItem(getPrefixedKey(spec.storageKey), spec.serialize ? spec.serialize(uiValue) : String(uiValue));
             localStorage.setItem(explicitChoiceKey(spec), "true");
         }
-        spec.propagate!(spec.toServer ? spec.toServer(uiValue) : uiValue, conditionalCtx, conditionalIo);
+        const derived = !opts.persist && !opts.picked;
+        spec.propagate!(spec.toServer ? spec.toServer(uiValue) : uiValue, conditionalCtx, {
+            ...conditionalIo, postSetting: (obj: Record<string, unknown>) => debouncedPostSetting(obj, derived),
+        });
     };
 
     const [hidpiEnabled, setHidpiEnabled] = useConditionalSetting(HIDPI_SPEC, serverSettings, conditionalCtx, resolveBoolean, readHidpiStored);
-    const [rateControlMode, setRateControlMode] = useConditionalSetting(RATE_CONTROL_SPEC, serverSettings, conditionalCtx, resolveString, readRateControlStored);
+    const [rateControlMode, setRateControlMode] = useConditionalSetting(RATE_CONTROL_SPEC, serverSettings, conditionalCtx, resolveString, readChoice);
     /**
      * With rate control disabled the server ignores rate_control_mode and
      * keeps the encoder's built-in default, so the dashboard neither pushes a
@@ -356,7 +370,7 @@ export function useStreamSettings() {
         if (!serverSettings) return;
         if (serverSettings.enable_rate_control?.value === false) return;
         const rcKey = RATE_CONTROL_SPEC.storageKey;
-        const resolved = resolveSpec(RATE_CONTROL_SPEC, serverSettings, conditionalCtx, readRateControlStored);
+        const resolved = resolveSpec(RATE_CONTROL_SPEC, serverSettings, conditionalCtx, readChoice);
         if (!isExplicitChoice(RATE_CONTROL_SPEC) && readStored(rcKey) !== null && readStored(rcKey) !== resolved) {
             localStorage.removeItem(getPrefixedKey(rcKey));
         }
@@ -398,36 +412,41 @@ export function useStreamSettings() {
     const [paintOverJpegQuality, setPaintOverJpegQuality] = useState(() => Number.parseInt(readStored("paint_over_jpeg_quality") ?? "", 10) || 90);
     const [videoPaintoverCRF, setVideoPaintoverCRF] = useState(() => Number.parseInt(readStored("video_paintover_crf") ?? "", 10) || 18);
     const [videoPaintoverBurstFrames, setVideoPaintoverBurstFrames] = useState(() => Number.parseInt(readStored("video_paintover_burst_frames") ?? "", 10) || 5);
-    const [usePaintOverQuality, setUsePaintOverQuality] = useConditionalSetting(USE_PAINT_OVER_QUALITY_SPEC, serverSettings, paintOverCtx, resolveBoolean, readPaintOverStored);
+    const [usePaintOverQuality, setUsePaintOverQuality] = useConditionalSetting(USE_PAINT_OVER_QUALITY_SPEC, serverSettings, paintOverCtx, resolveBoolean, readChoice);
     // Push the resolved paint-over value so the encoder agrees.
     const syncPaintOver = useEffectEvent(() => {
         if (!serverSettings) return;
         const key = USE_PAINT_OVER_QUALITY_SPEC.storageKey;
-        const resolved = resolveSpec(USE_PAINT_OVER_QUALITY_SPEC, serverSettings, paintOverCtx, readPaintOverStored);
+        const resolved = resolveSpec(USE_PAINT_OVER_QUALITY_SPEC, serverSettings, paintOverCtx, readChoice);
         // Same stale-echo rule as rate control.
         if (!isExplicitChoice(USE_PAINT_OVER_QUALITY_SPEC) && readStored(key) !== null && readStored(key) !== String(resolved)) {
             localStorage.removeItem(getPrefixedKey(key));
         }
-        if (isSettingPinned(USE_PAINT_OVER_QUALITY_SPEC, serverSettings, readPaintOverStored)) return;
+        if (isSettingPinned(USE_PAINT_OVER_QUALITY_SPEC, serverSettings, readChoice)) return;
         const serverValue = serverSettings.use_paint_over_quality?.value;
         if (resolved !== undefined && serverValue !== undefined && resolved !== serverValue) {
             writeConditional(USE_PAINT_OVER_QUALITY_SPEC, resolved === true, setUsePaintOverQuality, { persist: false });
         }
     });
     useEffect(() => { syncPaintOver(); }, [serverSettings]);
-    // A later encoder or Turbo change re-derives paint-over where nothing pins it.
+    // A later encoder or Turbo change re-derives paint-over where nothing pins it. One the
+    // user made here takes paint-over with it, also from a display this page shares.
+    const pickedHere = useRef(false);
     const rederivePaintOver = useEffectEvent(() => {
-        if (!serverSettings || isSettingPinned(USE_PAINT_OVER_QUALITY_SPEC, serverSettings, readPaintOverStored)) return;
-        const resolved = resolveSpec(USE_PAINT_OVER_QUALITY_SPEC, serverSettings, paintOverCtx, readPaintOverStored);
+        const picked = pickedHere.current;
+        pickedHere.current = false;
+        const read = picked ? readPaintOverPick : readChoice;
+        if (!serverSettings || isSettingPinned(USE_PAINT_OVER_QUALITY_SPEC, serverSettings, read)) return;
+        const resolved = resolveSpec(USE_PAINT_OVER_QUALITY_SPEC, serverSettings, paintOverCtx, read);
         if (resolved !== usePaintOverQuality) {
-            writeConditional(USE_PAINT_OVER_QUALITY_SPEC, resolved === true, setUsePaintOverQuality, { persist: false });
+            writeConditional(USE_PAINT_OVER_QUALITY_SPEC, resolved === true, setUsePaintOverQuality, { persist: false, picked });
         }
     });
     useEffect(() => { rederivePaintOver(); }, [encoder, videoStreamingMode]);
     const [useCpu, setUseCpu] = useConditionalSetting(USE_CPU_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     // The server's value is what the display's encoder runs with unless the user chose
     // (single-threaded for VP8): only an explicit pick read back from storage outranks it.
-    const [cpuEncodeThreading, setCpuEncodeThreading] = useConditionalSetting(CPU_ENCODE_THREADING_SPEC, serverSettings, conditionalCtx, resolveBoolean, readCpuThreadingStored);
+    const [cpuEncodeThreading, setCpuEncodeThreading] = useConditionalSetting(CPU_ENCODE_THREADING_SPEC, serverSettings, conditionalCtx, resolveBoolean, readChoice);
     const [video10Bit, setVideo10Bit] = useConditionalSetting(VIDEO_10BIT_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     /** 10-bit is offered only where this engine shows a 10-bit picture of the stream's format. */
     const [tenBitAnswer, setTenBitAnswer] = useState({ format: "", ok: false });
@@ -532,6 +551,7 @@ export function useStreamSettings() {
             setFramerate((!Number.isNaN(stored)
                 ? Math.max(serverSettings.framerate.min!, Math.min(serverSettings.framerate.max!, stored))
                 : Number(serverSettings.framerate.default)));
+            setFramerateChoice(readStored("framerate"));
         }
         if (serverSettings.video_bitrate) setVideoBitRate(clamped(serverSettings.video_bitrate, "video_bitrate"));
         const s_audio_bitrate = serverSettings.audio_bitrate;
@@ -873,7 +893,10 @@ export function useStreamSettings() {
         show,
         streamMode, setStreamMode: setStreamModeChoice, streamModeOptions: streamModeOptions(streamMode), webTransportMissing,
         encoder, encoderOptions: encoderOptionsShown,
-        setEncoder: (value: string) => storeAndPost('encoder', value, setEncoder),
+        setEncoder: (value: string) => {
+            pickedHere.current = value !== encoder;
+            storeAndPost('encoder', value, setEncoder);
+        },
         webcamEncoder, webcamEncoderLocked: !!wceServer?.locked,
         setWebcamEncoder: (value: string) => storeAndPost('webcam_encoder', value, setWebcamEncoderChoice),
         videoFullColor, toggleFullColor: () => writeConditional(VIDEO_FULLCOLOR_SPEC, !videoFullColor, setVideoFullColor, { persist: true }),
@@ -888,7 +911,10 @@ export function useStreamSettings() {
         setVideoBitRate: (value: number) => storeAndPost('video_bitrate', value, setVideoBitRate), bitrateFixed: fixed('video_bitrate'),
         videoCRF, videoCRFChoices, crfIndex: stopIndex(videoCRFChoices, videoCRF) as number,
         setVideoCRF: (value: number) => storeAndPost('video_crf', value, setVideoCRF), crfFixed: fixed('video_crf'),
-        videoStreamingMode, toggleTurbo: () => writeConditional(VIDEO_STREAMING_MODE_SPEC, !videoStreamingMode, setVideoStreamingMode, { persist: true }),
+        videoStreamingMode, toggleTurbo: () => {
+            pickedHere.current = true;
+            writeConditional(VIDEO_STREAMING_MODE_SPEC, !videoStreamingMode, setVideoStreamingMode, { persist: true });
+        },
         turboLocked: locked('video_streaming_mode'),
         jpegQuality, setJpegQuality: (value: number) => storeAndPost('jpeg_quality', value, setJpegQuality),
         jpegQualityRange: { min: serverSettings?.jpeg_quality?.min || 1, max: serverSettings?.jpeg_quality?.max || 100 }, jpegQualityFixed: fixed('jpeg_quality'),

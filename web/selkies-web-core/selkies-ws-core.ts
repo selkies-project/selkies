@@ -163,7 +163,7 @@ import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
-import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
+import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks, isHeldSetting, storedChoice, withoutHeldDerived } from './lib/held-settings.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, webTransportBar, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, selectedDisplayId, rememberSelectedDisplay, isDisplayId, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import {
@@ -691,19 +691,22 @@ let displayPosition = 'right';
  * instead of the separate-window secondary's copy of the primary's published scale. */
 let sameWindowSecondary = false;
 /**
- * Stored settings sent to the server only beside the explicit-choice marker a
- * dashboard writes when the user picks them. The core stores every value it
- * applies, so an unmarked one may be the echo of a default an older dashboard
- * derived under rules it no longer runs, which sent at connect would set the
- * server's cleanup against what the dashboard shows, or of the threads the
- * server defaulted for the encoder the display ran, which sent would pin them
- * through a later encoder change. One this page's dashboard
- * posted is its own, derived under the rules it runs now, and goes whatever
- * the marker (`postedExplicitOnly`).
+ * Stored settings sent to the server only where they are a choice
+ * (`storedChoice`): picked by the user, or the display's while the tab holds
+ * it. The core stores every value it applies, so another one may be the echo
+ * of a default an older dashboard derived under rules it no longer runs, which
+ * sent at connect would set the server's cleanup against what the dashboard
+ * shows, or of the threads the server defaulted for the encoder the display
+ * ran, which sent would pin them through a later encoder change. One this
+ * page's dashboard posted is its own, derived under the rules it runs now, and
+ * goes whatever the marker (`postedExplicitOnly`).
  */
 const EXPLICIT_ONLY_SETTINGS = ['use_paint_over_quality', 'cpu_encode_threading'];
 /** The explicit-only settings this page's dashboard has posted. */
 const postedExplicitOnly = new Set();
+/** Whether a stored setting is sent to the server. */
+const sendsStored = (key: string): boolean => !EXPLICIT_ONLY_SETTINGS.includes(key) || storedChoice(prefixedStorageKey, key) !== null
+    || (postedExplicitOnly.has(key) && !isHeldSetting(prefixedStorageKey, key));
 
 const PER_DISPLAY_SETTINGS = [
     'framerate', 'video_crf', 'video_fullcolor', 'video_10bit',
@@ -4512,8 +4515,7 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
     const dpr = streamDensity();
     reportedStreamDensity = dpr;
     const hasStoredParam = (key: string): boolean => window.localStorage.getItem(prefixedStorageKey(key)) !== null
-        && (!EXPLICIT_ONLY_SETTINGS.includes(key) || postedExplicitOnly.has(key)
-            || window.localStorage.getItem(`${prefixedStorageKey(key)}_explicit_choice`) === 'true');
+        && sendsStored(key);
     const storedEntries: [string, () => unknown][] = [
         ['video_crf', (): number | null => getIntParam('video_crf', 25)],
         ['encoder', (): string => getStringParam('encoder', 'h264enc')],
@@ -6466,7 +6468,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
       break;
     case 'settings':
       console.log('Received settings message:', message.settings);
-      handleSettingsMessage(message.settings!);
+      handleSettingsMessage(withoutHeldDerived(prefixedStorageKey, message.settings!, message.derived ?? []), false, true, message.derived);
       break;
     case 'getStats':
       console.log('Received getStats message.');
@@ -6873,8 +6875,10 @@ async function sendClipboardData(data: string | ArrayBuffer | Uint8Array, mimeTy
  * IDR beat the reset over the wire.
  * @param settings Keys named as the server knows them.
  * @param [fromServer]
+ * @param [send] Whether the server is told.
+ * @param [derived] The names no user picked, which leave a display shared with its owner as it is.
  */
-function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: boolean, send: boolean = true): void {
+function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: boolean, send: boolean = true, derived: readonly string[] = []): void {
   const storeInt = fromServer ? (): void => {} : setIntParam;
   const storeBool = fromServer ? (): void => {} : setBoolParam;
   const storeString = fromServer ? (): void => {} : setStringParam;
@@ -7097,7 +7101,7 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     settingsChanged = true;
   }
   if (settingsChanged && send) {
-    sendFullSettingsUpdateToServer('handleSettingsMessage', fromServer ? null : Object.keys(settings));
+    sendFullSettingsUpdateToServer('handleSettingsMessage', fromServer ? null : Object.keys(settings).filter((name) => !derived.includes(name)));
   }
   if (settings.force_aligned_resolution !== undefined && !isSharedMode) {
     if (window.manual_resolution && manual_width != null && manual_height != null) {
@@ -9231,10 +9235,7 @@ class WorkerWebSocket {
             continue;
           }
           if (knownSettings.includes(baseKey)) {
-            if (EXPLICIT_ONLY_SETTINGS.includes(baseKey) && !postedExplicitOnly.has(baseKey)
-                && localStorage.getItem(`${key}_explicit_choice`) !== 'true') {
-              continue;
-            }
+            if (!sendsStored(baseKey)) continue;
             let value: string | boolean | number | null = localStorage.getItem(key);
             if (booleanSettingKeys.includes(baseKey)) {
               value = (value === 'true');
