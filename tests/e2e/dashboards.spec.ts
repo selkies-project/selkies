@@ -2548,6 +2548,38 @@ async function dialogKeysBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** The drawer folded by its chord gives up the keyboard: the next key is the session's, and Tab finds nothing in it. */
+async function hiddenSidebarKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('hidden-sidebar-keys');
+    await tappedSidebar(host, 'hidden-sidebar-keys', async (page) => {
+        await sidebarOpen(page);
+        await page.locator('.sidebar-section-header').first().focus();
+        // Hears the chord after the client has, in the same task.
+        await ev(page, "window.addEventListener('keydown', (e) => { if (e.code === 'KeyM') window.__focusAtChord ??= document.activeElement?.id; }, true)");
+        await page.keyboard.press('Control+Shift+M');
+        const sliding = await ev<number>(page, "document.querySelector('.sidebar').getBoundingClientRect().right");
+        const mark = (await sentKeys(page)).length;
+        await page.keyboard.press('a');
+        await sleep(800);
+        const sent = (await sentKeys(page)).slice(mark);
+        const at = await ev<{ id: string; right: number; open: boolean }>(page,
+            "(() => { const s = document.querySelector('.sidebar'); return { id: document.activeElement?.id, right: s.getBoundingClientRect().right, open: s.classList.contains('is-open') }; })()");
+        res.check('the chord folds the drawer, which slides out', !at.open && sliding > 0 && at.right <= 0, [sliding, at]);
+        res.check('the next key reaches the session', sent.includes('kd,97') && sent.includes('ku,97'), sent);
+        res.check('the stream has the focus', at.id === 'overlayInput', at.id);
+        const atChord = await ev<string>(page, 'window.__focusAtChord');
+        res.check('from the chord on, before the drawer moves', atChord === 'overlayInput', atChord);
+        const reachable = await ev<boolean>(page,
+            "(() => { const b = document.querySelector('.sidebar-section-header'); b.focus(); return document.activeElement === b; })()");
+        res.check('nothing in the hidden drawer takes the focus', !reachable);
+        await page.keyboard.press('Control+Shift+M');
+        await sleep(800);
+        await page.locator('.sidebar-section-header').first().focus();
+        res.check('and the drawer opened again does', await ev<boolean>(page, "document.activeElement?.closest('.sidebar.is-open') !== null"));
+    });
+    return res;
+}
+
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
 const ENGINES: readonly Engine[] = ['chromium', 'firefox', 'webkit'];
 type Run = (host: Host) => Promise<Checks[]>;
@@ -2585,6 +2617,7 @@ const RUNS: Record<string, Run> = {
     'second-screen': async (h) => [...await perLayout(secondScreenBlock)(h), await secondScreenAutoBlock(h, 'default')],
     layout: async (h) => [await layoutBlock(h)],
     'dialog-keys': async (h) => [await dialogKeysBlock(h)],
+    'hidden-sidebar-keys': async (h) => [await hiddenSidebarKeysBlock(h)],
     'app-name': async (h) => {
         const out: Checks[] = [];
         for (const mode of ['websockets', 'webrtc']) for (const appName of [APP_NAME, undefined, '']) out.push(await appNameBlock(h, mode, appName));

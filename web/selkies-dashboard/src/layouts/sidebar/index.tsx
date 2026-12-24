@@ -129,6 +129,27 @@ function DialogRow({ title, hint, onOpen }: { title: string; hint: string; onOpe
   );
 }
 
+/**
+ * Keeps the keyboard out of the drawer while it is folded. It stays mounted, to
+ * slide out, so it is made inert; the focus is handed to the stream first where
+ * the drawer held it, since a key pressed in a dashboard control is not the
+ * session's.
+ * @param shown Whether the drawer is out.
+ * @returns The ref for the drawer's element.
+ */
+function useKeyboardHandover(shown: boolean): React.RefObject<HTMLElement | null> {
+  const drawer = React.useRef<HTMLElement>(null);
+  React.useLayoutEffect(() => {
+    const element = drawer.current;
+    if (!element) return;
+    if (!shown && element.contains(document.activeElement)) {
+      document.getElementById("overlayInput")?.focus({ preventScroll: true });
+    }
+    element.inert = !shown;
+  }, [shown]);
+  return drawer;
+}
+
 /** The drawer, its handle, and the sections. */
 export default function SidebarLayout() {
   const d = useDashboard();
@@ -145,6 +166,7 @@ export default function SidebarLayout() {
   // Hidden for a plain viewer and in gaming mode; a view-only share keeps the display switcher.
   const viewerShare = d.isViewer && d.isViewShare;
   const shown = open && (!d.isViewer || viewerShare) && !d.isGamingMode;
+  const drawer = useKeyboardHandover(shown);
   useChromeEvents({ open: shown, onToggle: () => setOpen((value) => !value), onFullscreen: () => setOpen(false) });
 
   const onHandleDown = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -198,7 +220,7 @@ export default function SidebarLayout() {
           <div className="toggle-indicator" />
         </div>
       )}
-      <aside className={`sidebar z-[2000] ${shown ? "is-open" : ""}`} aria-hidden={!shown}>
+      <aside ref={drawer} className={`sidebar z-[2000] ${shown ? "is-open folds-on-hotkey" : ""}`} aria-hidden={!shown}>
         <header className="sidebar-header">
           <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer" aria-label={t("projectLinkTitled", { title: d.uiTitle })}>
             {d.uiShowLogo && <SelkiesLogo width={30} height={30} />}

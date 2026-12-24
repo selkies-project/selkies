@@ -295,6 +295,8 @@ interface PointerPosition {
 
 /** CSS class on elements (and their descendants) whose input stays native. */
 const WHITELIST_CLASS = 'allow-native-input';
+/** CSS class on a dashboard's elements the menu hotkey folds away, for as long as it would. */
+const FOLDS_ON_HOTKEY_CLASS = 'folds-on-hotkey';
 
 /**
  * Shortest spacing of two pointer motion messages, in milliseconds. Motion
@@ -3177,7 +3179,10 @@ export class Input {
             else if (event.code === 'KeyG') hotkey = this.ongamepadhotkey;
             if (hotkey !== null && this._guac_markEvent(event)) {
                 // call() keeps `this` for the method-style default (enterFullscreen).
-                if (!event.repeat) hotkey.call(this);
+                if (!event.repeat) {
+                    if (hotkey === this.onmenuhotkey) this._takeKeyboardFromFolding();
+                    hotkey.call(this);
+                }
                 _stopEvent(event);
                 return;
             }
@@ -7348,6 +7353,15 @@ export class Input {
         }
         this.send("kr");
         this.resetKeyboard();
+    }
+
+    /**
+     * Hands the keyboard to the stream where a panel the menu hotkey folds has
+     * it. The dashboard folds it some frames later, and a key typed until then
+     * would go to a control on its way out rather than to the session.
+     */
+    _takeKeyboardFromFolding(): void {
+        if (this._targetHasClass(document.activeElement, FOLDS_ON_HOTKEY_CLASS)) this.element.focus({ preventScroll: true });
     }
 
     /**
