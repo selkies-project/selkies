@@ -29,7 +29,8 @@
 //! stream is that connection's datagram path to the peer's address, and losing it while it
 //! carries the nominated pair ends the connection at once rather than after consent expires. A
 //! stream that sends anything else first, or nothing within the first-frame timeout, is closed,
-//! as is one past the `MAX_STREAMS` a connection holds.
+//! as is one past the `MAX_STREAMS` a connection holds, and the oldest where more than
+//! `MAX_UNCLAIMED` have sent nothing.
 //! Writes are bounded: once a stream's send backlog passes `TCP_WRITE_HIGH_WATER`, packets are
 //! dropped the way a full UDP socket drops them, so a slow link costs frames rather than memory,
 //! and the media layers recover from loss as they do on UDP.
@@ -38,7 +39,7 @@
 //! a peer that cannot keep up loses datagrams rather than stalling the socket every session
 //! shares.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -61,6 +62,9 @@ pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 /// from, and a stream is given to the connection its first request names before the request is
 /// authenticated.
 pub const MAX_STREAMS: usize = 64;
+/// The accepted streams that have not sent their first frame a listener holds; one more ends the
+/// oldest, since a peer sends its check as soon as its stream is up.
+pub const MAX_UNCLAIMED: usize = 256;
 /// Send backlog, per stream, past which packets are dropped instead of queued.
 pub const TCP_WRITE_HIGH_WATER: usize = 1 << 20;
 /// The most a peer's inbound channel holds before datagrams are dropped.
@@ -437,6 +441,8 @@ pub struct TcpPoint {
     local: SocketAddr,
     table: Mutex<Table>,
     streams: Mutex<HashMap<(u64, SocketAddr), StreamSender>>,
+    /// What ends each stream no connection has claimed, the oldest first.
+    unclaimed: Mutex<VecDeque<Arc<Notify>>>,
     acceptor: Mutex<Option<JoinHandle<()>>>,
     first_frame_timeout: Duration,
     dropped: AtomicU64,
@@ -456,6 +462,7 @@ impl TcpPoint {
             local,
             table: Mutex::new(Table::default()),
             streams: Mutex::new(HashMap::new()),
+            unclaimed: Mutex::new(VecDeque::new()),
             acceptor: Mutex::new(None),
             first_frame_timeout,
             dropped: AtomicU64::new(0),
@@ -494,6 +501,7 @@ impl TcpPoint {
         let backlog = Arc::new(AtomicUsize::new(0));
         let dropped = Arc::new(AtomicU64::new(0));
         let shutdown = Arc::new(Notify::new());
+        self.hold_unclaimed(&shutdown);
         let mut closing = self.closing.subscribe();
         let writer_backlog = backlog.clone();
         let writer_task = tokio::spawn(async move {
@@ -556,6 +564,7 @@ impl TcpPoint {
                         if !self.add_stream(route.id, peer, sender.clone()) {
                             break 'read;
                         }
+                        self.release_unclaimed(&shutdown);
                         owner = Some(route.clone());
                         route
                     }
@@ -574,6 +583,7 @@ impl TcpPoint {
             }
         }
         writer_task.abort();
+        self.release_unclaimed(&shutdown);
         if let Some(route) = owner {
             let still_ours = {
                 let mut streams = self.streams.lock().unwrap();
@@ -629,6 +639,25 @@ impl TcpPoint {
             );
         }
         owner
+    }
+
+    /// Hold a stream no connection has claimed yet, ending the oldest past `MAX_UNCLAIMED`.
+    fn hold_unclaimed(&self, shutdown: &Arc<Notify>) {
+        let mut unclaimed = self.unclaimed.lock().unwrap();
+        unclaimed.push_back(shutdown.clone());
+        if unclaimed.len() > MAX_UNCLAIMED
+            && let Some(oldest) = unclaimed.pop_front()
+        {
+            debug!(target: "ice.mux", "{} ending the oldest of {MAX_UNCLAIMED} streams no connection claimed", self.local);
+            oldest.notify_one();
+        }
+    }
+
+    fn release_unclaimed(&self, shutdown: &Arc<Notify>) {
+        self.unclaimed
+            .lock()
+            .unwrap()
+            .retain(|held| !Arc::ptr_eq(held, shutdown));
     }
 
     /// Hold a connection's stream, in place of the one it had from `peer`; false past

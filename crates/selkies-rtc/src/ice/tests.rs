@@ -18,7 +18,7 @@ use super::config::{IceConfig, IceMuxes, IceServer, IceTopology, open_muxes};
 use super::connection::{ConnectionEvent, IceConnection, IceParameters, MAX_AUTHENTICATED};
 use super::gather::{bind_udp, host_addresses};
 use super::lite::LiteTimings;
-use super::mux::{MAX_STREAMS, TcpMux, UdpMux, inbound_channel};
+use super::mux::{MAX_STREAMS, MAX_UNCLAIMED, TcpMux, UdpMux, inbound_channel};
 use super::stun::{self, Class, Role};
 use super::{IceState, Inbound, Packet, Protocol};
 
@@ -1765,6 +1765,32 @@ async fn a_closed_stream_leaves_a_udp_pair_of_its_address() {
     server.run_for(Duration::from_millis(300)).await;
     assert!(server.completed(), "{:?}", server.conn.state());
     drop(server);
+    mux.close().await;
+}
+
+/// Streams that never say what they are for keep no peer out, however many are open.
+#[tokio::test]
+async fn idle_streams_keep_no_peer_out() {
+    let port = free_tcp_port();
+    let mux = Arc::new(TcpMux::new(port));
+    mux.open(&[LOOPBACK]).await.unwrap();
+    let mut server = Harness::new(tcp_config(&mux, false, true)).await;
+    let mut idle = Vec::new();
+    for _ in 0..MAX_UNCLAIMED + 64 {
+        idle.push(TcpStream::connect((LOOPBACK, port)).await.unwrap());
+    }
+    let peer = connected_over_tcp(&mut server, port, "among idle streams").await;
+    let mut held = 0;
+    for stream in &mut idle {
+        let mut byte = [0u8; 1];
+        held += usize::from(
+            tokio::time::timeout(Duration::from_millis(2), stream.read(&mut byte))
+                .await
+                .is_err(),
+        );
+    }
+    assert!(held <= MAX_UNCLAIMED, "{held} held");
+    drop((peer, server));
     mux.close().await;
 }
 
