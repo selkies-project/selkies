@@ -25,10 +25,17 @@
 //! enabled and refuses to enable it again.
 //!
 //! This side's own selections are not reported to the watch, and are read back from here: Mutter
-//! refuses a session the read of its own selection. Mutter keeps a copy of every selection and
+//! refuses a session the read of its own selection.
+//!
+//! A caller asks for the types, decides from them whether the bytes are a password, and reads them
+//! in another call, while Mutter reads whatever selection it holds when the read reaches it. So a
+//! read is served only for the selection its caller was told the types of: one the desktop changed
+//! since, at any step before the bytes come back, reads as nothing, and its change reaches the
+//! watch as any other. Mutter keeps a copy of every selection and
 //! puts it in place when the owner goes, this side's own included; that copy reaches the watch as
 //! the change of owner it is, except the copy of a password, which reads as nothing ([`Owner`]).
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::os::fd::OwnedFd;
@@ -123,8 +130,19 @@ enum Todo {
     Clear,
 }
 
-/// A read of the desktop's selection waiting for the worker, and where its pipe goes.
-type ReadRequest = (String, mpsc::SyncSender<Result<OwnedFd, String>>);
+/// A read of the desktop's selection waiting for the worker.
+struct ReadRequest {
+    mime: String,
+    /// The [`State::shown`] its caller was told the types of.
+    shown: u64,
+    /// Where the pipe goes; None where the desktop's selection changed first.
+    reply: mpsc::SyncSender<Result<Option<OwnedFd>, String>>,
+}
+
+thread_local! {
+    /// The hub and the [`State::shown`] whose types this thread was last told.
+    static SHOWN: Cell<(usize, u64)> = const { Cell::new((0, 0)) };
+}
 
 #[derive(Default)]
 struct State {
@@ -139,6 +157,8 @@ struct State {
     ours: Option<Offer>,
     /// The types the desktop's own selection offers.
     held: Vec<String>,
+    /// Numbers each `held`, so a read can be held to the one its caller saw.
+    shown: u64,
     /// Numbers the writes and clears; `settled` is the last one Mutter answered.
     no: u64,
     settled: u64,
@@ -154,6 +174,12 @@ struct State {
 impl State {
     fn carried_by(&self, link: &Arc<Link>) -> bool {
         self.link.as_ref().is_some_and(|l| Arc::ptr_eq(l, link))
+    }
+
+    /// The desktop's selection is now one offering `mimes`, or none known.
+    fn hold(&mut self, mimes: Vec<String>) {
+        self.held = mimes;
+        self.shown += 1;
     }
 }
 
@@ -236,16 +262,23 @@ impl Hub {
         s
     }
 
-    /// The types the clipboard offers, none for nothing copied or no session.
+    /// The types the clipboard offers, none for nothing copied or no session. The calling thread's
+    /// reads that follow are held to the selection these are the types of.
     pub(crate) fn types(&self) -> Result<Vec<String>, String> {
         let s = self.want();
         if let Some(e) = &s.refused {
             return Err(e.clone());
         }
-        Ok(s.ours.as_ref().map_or_else(|| s.held.clone(), Offer::mimes))
+        if let Some(ours) = &s.ours {
+            return Ok(ours.mimes());
+        }
+        SHOWN.set((self.addr(), s.shown));
+        Ok(s.held.clone())
     }
 
-    /// The clipboard's content as `mime`, or None where it does not offer that type.
+    /// The clipboard's content as `mime`, or None where it does not offer that type. The desktop's
+    /// selection is read only where it is still the one the calling thread was last told the types
+    /// of ([`Self::types`]), and reads as nothing where it changed before the bytes came.
     pub(crate) fn read(&self, mime: &str) -> Result<Option<Vec<u8>>, String> {
         let _one = self.reading.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, rx) = mpsc::sync_channel(1);
@@ -254,10 +287,17 @@ impl Hub {
             if let Some(ours) = &s.ours {
                 return Ok(ours.get(mime).map(<[u8]>::to_vec));
             }
-            if s.link.is_none() || !s.held.iter().any(|m| m == mime) {
+            if s.link.is_none()
+                || !s.held.iter().any(|m| m == mime)
+                || SHOWN.get() != (self.addr(), s.shown)
+            {
                 return Ok(None);
             }
-            s.read = Some((mime.to_string(), tx));
+            s.read = Some(ReadRequest {
+                mime: mime.to_string(),
+                shown: s.shown,
+                reply: tx,
+            });
             if let Some(link) = &s.link {
                 link.wake();
             }
@@ -265,7 +305,14 @@ impl Hub {
         let fd = rx
             .recv_timeout(IO_TIMEOUT)
             .map_err(|_| "Mutter did not answer the clipboard read")??;
+        let Some(fd) = fd else {
+            return Ok(None);
+        };
         read_fd_within(&fd, IO_TIMEOUT, READ_TOTAL, READ_CAP_MAX).map(Some)
+    }
+
+    fn addr(&self) -> usize {
+        std::ptr::from_ref(self).addr()
     }
 
     /// Take the selection with `entries`, or hold them for the next session where none is open.
@@ -309,7 +356,7 @@ impl Hub {
             return Err(e.clone());
         }
         let no = s.no;
-        s.held.clear();
+        s.hold(Vec::new());
         s.todo = Some((no, todo));
         if let Some(link) = &s.link {
             link.wake();
@@ -358,7 +405,7 @@ impl Hub {
         let mut s = self.lock();
         s.link = Some(link.clone());
         s.refused = None;
-        s.held.clear();
+        s.hold(Vec::new());
         s.read = None;
     }
 
@@ -366,7 +413,7 @@ impl Hub {
         let mut s = self.lock();
         if s.carried_by(link) {
             s.link = None;
-            s.held.clear();
+            s.hold(Vec::new());
             s.read = None;
         }
         self.changed.notify_all();
@@ -434,7 +481,7 @@ impl Hub {
                 Report::Copy => mimes.clone(),
                 Report::Look => Vec::new(),
             };
-            s.held = mimes;
+            s.hold(mimes);
             (s.watch.clone(), told)
         };
         if let Some(watch) = watch
@@ -561,6 +608,8 @@ struct Owner {
     /// that copy.
     secret_kept: Option<&'static str>,
     report: Option<Report>,
+    /// Counts the changes folded in, so a read can tell whether one came while it was served.
+    changes: u64,
 }
 
 impl Owner {
@@ -568,6 +617,7 @@ impl Owner {
     fn changed(&mut self, mimes: Vec<String>, own: bool) {
         let before = std::mem::replace(&mut self.mimes, mimes);
         let secret_kept = self.secret_kept.take();
+        self.changes += 1;
         self.own = own;
         self.report = (!own).then_some(Report::Copy);
         if own {
@@ -730,9 +780,23 @@ impl<B: Bus> Worker<'_, B> {
             return;
         }
         let read = self.hub.lock().read.take();
-        if let Some((mime, reply)) = read {
-            let _ = reply.try_send(self.bus.read(&mime));
+        if let Some(request) = read {
+            let _ = request.reply.try_send(self.read(&request));
         }
+    }
+
+    /// Serve `request` where the selection is still the one its caller was told of: no change of
+    /// owner is waiting to be reported, and none came before Mutter's reply, which it sends after
+    /// the signal of any change made before it served the read.
+    fn read(&mut self, request: &ReadRequest) -> Result<Option<OwnedFd>, String> {
+        self.drain();
+        if self.owner.report.is_some() || self.hub.lock().shown != request.shown {
+            return Ok(None);
+        }
+        let changes = self.owner.changes;
+        let fd = self.bus.read(&request.mime);
+        self.drain();
+        fd.map(|fd| (self.owner.changes == changes).then_some(fd))
     }
 
     /// Take the selection with `offer`, as part of enabling the clipboard where `enable`: Mutter
