@@ -15,7 +15,7 @@
 //! by a far corner still tiles where the hand went. A narrow output (a phone held upright) has
 //! room for one window across, so every edge there maximizes.
 
-use pixelflux::wm::{Extents, Rect, ResizeEdge, SizeHints, WindowId};
+use pixelflux::wm::{Extents, Rect, ResizeEdge, Size, SizeHints, WindowId};
 
 /// A quick-tile zone: where a tiled window lies on its output's work area.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -255,6 +255,10 @@ impl PixelResize {
 /// Smallest a client is ever sized.
 pub const MIN_SIZE: i32 = 32;
 
+/// The longest side a hint may ask for, the longest X11 gives a window: a client publishes any
+/// number, and its frame is drawn as large.
+const MAX_HINT: i32 = 32767;
+
 /// A client rectangle with the size hints applied: the minimum and maximum, then the increments
 /// from the base size, the side the edge keeps still staying still.
 pub fn constrain(rect: Rect, hints: &SizeHints, edge: ResizeEdge) -> Rect {
@@ -263,6 +267,18 @@ pub fn constrain(rect: Rect, hints: &SizeHints, edge: ResizeEdge) -> Rect {
 
 fn constrain_with_floor(rect: Rect, hints: &SizeHints, edge: ResizeEdge, default_min: i32) -> Rect {
     let mut r = rect;
+    let held = |hint: Option<Size>| {
+        hint.map(|s| Size {
+            w: s.w.clamp(0, MAX_HINT),
+            h: s.h.clamp(0, MAX_HINT),
+        })
+    };
+    let hints = SizeHints {
+        min: held(hints.min),
+        max: held(hints.max),
+        increment: held(hints.increment),
+        base: held(hints.base),
+    };
     let (min_w, min_h) = hints
         .min
         .map(|m| (m.w.max(1), m.h.max(1)))
@@ -284,10 +300,10 @@ fn constrain_with_floor(rect: Rect, hints: &SizeHints, edge: ResizeEdge, default
             }
         };
         if inc.w > 0 {
-            w = snap(w, base.w, inc.w, min_w.max(1));
+            w = snap(w, base.w, inc.w, min_w.max(1)).min(MAX_HINT);
         }
         if inc.h > 0 {
-            h = snap(h, base.h, inc.h, min_h.max(1));
+            h = snap(h, base.h, inc.h, min_h.max(1)).min(MAX_HINT);
         }
     }
     if edge.left() {
@@ -362,7 +378,6 @@ pub fn client_of(frame: Rect, extents: Extents) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pixelflux::wm::Size;
 
     fn grab(kind: GrabKind) -> Grab {
         Grab {
@@ -414,6 +429,38 @@ mod tests {
             constrain(Rect::new(0, 0, 5, 5), &SizeHints::default(), ResizeEdge::None).w,
             MIN_SIZE
         );
+    }
+
+    /// A client may publish any number: no hint takes a window past the sides X11 can give one.
+    #[test]
+    fn an_absurd_hint_stays_within_an_x11_size() {
+        let huge = Some(Size {
+            w: i32::MAX,
+            h: 1_000_000,
+        });
+        let one = Some(Size { w: 1, h: 1 });
+        for hints in [
+            SizeHints {
+                min: huge,
+                ..Default::default()
+            },
+            SizeHints {
+                base: huge,
+                increment: one,
+                ..Default::default()
+            },
+            SizeHints {
+                min: one,
+                increment: huge,
+                ..Default::default()
+            },
+        ] {
+            let r = constrain(Rect::new(0, 0, 300, 200), &hints, ResizeEdge::BottomRight);
+            assert!(
+                (1..=32767).contains(&r.w) && (1..=32767).contains(&r.h),
+                "{hints:?} gave {r:?}"
+            );
+        }
     }
 
     /// The pointer at an output's edges reaches the halves, the quarters at the ends of the
