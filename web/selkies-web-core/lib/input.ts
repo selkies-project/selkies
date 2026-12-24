@@ -3159,7 +3159,9 @@ export class Input {
         if (event.ctrlKey && event.shiftKey && this.shortcutsEnabled) {
             let hotkey = null;
             if (event.code === 'KeyM' && !this.gamingMode) hotkey = this.onmenuhotkey;
-            else if (event.code === 'KeyF' && document.fullscreenElement === null) hotkey = this.onfullscreenhotkey;
+            // Still held once fullscreen has begun, the chord that began it is not the session's.
+            else if (event.code === 'KeyF' && (document.fullscreenElement === null ||
+                (event.repeat && !(event.code in this._keyDownList)))) hotkey = this.onfullscreenhotkey;
             else if (event.code === 'KeyX') hotkey = this.ongaminghotkey;
             else if (event.code === 'KeyG') hotkey = this.ongamepadhotkey;
             if (hotkey !== null && this._guac_markEvent(event)) {

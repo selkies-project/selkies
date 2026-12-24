@@ -654,6 +654,32 @@ async function timedWire(steps: Timed[], opts: { gaming?: boolean; constructed?:
           `${JSON.stringify(calls)} stopped=${stopped} sent=${input.sent.join(' ')}`);
 }
 
+{
+    // The first press of the fullscreen hotkey enters fullscreen, where the chord is the session's.
+    setPlatform(ENGINES['blink-pc']);
+    const input = makeInput();
+    let entered = 0;
+    Object.assign(input, { shortcutsEnabled: true, onfullscreenhotkey: () => { entered++; Object.assign(document, { fullscreenElement: {} }); } });
+    const hold = (repeat: boolean): void => {
+        input._handleKeyDown(standIn<KeyboardEvent>({
+            code: 'KeyF', key: 'F', location: 0, keyCode: 0, isComposing: false, timeStamp: 0, repeat, isTrusted: true,
+            altKey: false, ctrlKey: true, metaKey: false, shiftKey: true,
+            target: standIn<Element>({ classList: { contains: () => false }, parentElement: null }),
+            getModifierState: (name: string) => name === 'Control' || name === 'Shift',
+            preventDefault() {}, stopPropagation() {},
+        }));
+    };
+    hold(false);
+    hold(true);
+    hold(true);
+    check('the fullscreen hotkey held on into fullscreen sends the session nothing', entered === 1 && input.sent.length === 0,
+          `entered=${entered} sent=${input.sent.join(' ')}`);
+    hold(false);
+    check('and pressed again there is the session\'s', input.sent.includes('kd,70'), input.sent.join(' '));
+    Object.assign(document, { fullscreenElement: null });
+    clearTimeout(input._momentaryChordModsTimer);
+}
+
 const KS = { a: 0x61, s: 0x73, w: 0x77 };
 const count = (sent: string[], msg: string): number => sent.filter((m) => m === msg).length;
 
