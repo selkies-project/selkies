@@ -165,6 +165,8 @@ pub mod recording_sink;
 pub mod report;
 /// Per-display visual change counter and quiet-settling wait shared by Wayland and X11.
 pub mod screen_change;
+/// Reads of a client's shared memory from every thread of an encode.
+mod shm_reads;
 /// What a capture hands its consumer, and the traits a consumer implements to receive it.
 pub mod sink;
 /// The exact pixels of a still screen, laid over a 4:2:0 video stream.
@@ -3084,12 +3086,19 @@ fn encode_shm_rows<T>(
         if data.stride.max(0) as usize != stride || offset.saturating_add(needed) > len {
             return Err(SHM_GONE.to_string());
         }
+        // The encoders read the rows on threads of their own, which smithay's guard leaves to die
+        // of the SIGBUS of a pool shrunk under them.
+        let reads = shm_reads::SharedReads::of(ptr, len).ok_or_else(|| SHM_GONE.to_string())?;
         // SAFETY: smithay maps the pool for `len` bytes for the span of this closure and the
-        // rows lie within them. Its guard turns the SIGBUS of a CPU read from a pool shrunk
-        // under it into the error mapped below. The mapping NVENC uploads a registered buffer
-        // from lies outside that guard and is read by the device alone (`ClientPins::claim`).
+        // rows lie within them, and `reads` keeps a page the client's file no longer has
+        // readable. The mapping NVENC uploads a registered buffer from lies outside both guards
+        // and is read by the device alone (`ClientPins::claim`).
         let rows = &unsafe { std::slice::from_raw_parts(ptr, len) }[offset..offset + needed];
-        encode(rows, owner)
+        let encoded = encode(rows, owner);
+        if reads.cut() {
+            return Err(SHM_GONE.to_string());
+        }
+        encoded
     })
     .map_err(|_| SHM_GONE.to_string())?
 }
