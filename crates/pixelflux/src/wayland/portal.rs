@@ -40,6 +40,8 @@
 //! The remote-desktop session carries the clipboard too, where it offers the methods for one
 //! ([`MutterOffers::carries_clipboard`], `mutterclip`), since such a Mutter offers its clients no
 //! data-control protocol.
+//! Where the remote-desktop session offers `SetKeymap`, its keymap can be set for text the
+//! host's layouts lack ([`MutterKeymap`], driven by `eiclient`).
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
