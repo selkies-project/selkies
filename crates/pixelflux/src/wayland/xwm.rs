@@ -405,6 +405,15 @@ fn window_type_of(surface: &X11Surface) -> WindowType {
     }
 }
 
+/// `text` to its first NUL: an X11 property may hold one, and the string of a Wayland event, which
+/// announces it to clients, panics on it.
+fn to_nul(mut text: String) -> String {
+    if let Some(end) = text.find('\0') {
+        text.truncate(end);
+    }
+    text
+}
+
 /// What the policy is told about an X11 window.
 pub fn window_info(
     state: &AppState,
@@ -440,9 +449,9 @@ pub fn window_info(
             override_redirect: surface.is_override_redirect(),
         }),
         window_type: window_type_of(surface),
-        title: surface.title(),
-        app_id: surface.class(),
-        instance: surface.instance(),
+        title: to_nul(surface.title()),
+        app_id: to_nul(surface.class()),
+        instance: to_nul(surface.instance()),
         parent,
         modal: surface.is_modal(),
         hints: SizeHints {
