@@ -29,6 +29,7 @@
 //! frame, shown until the resized one arrives.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -134,6 +135,69 @@ impl SessionAuthority for TokensAuthority {
     }
 }
 
+/// What one peer's signaling may hold while an earlier event of it is handled, the start of its
+/// session among them: a description at its longest and hundreds of candidates.
+pub(crate) const PEER_QUEUE_MAX_BYTES: usize = 2 * selkies_rtc::sdp::MAX_REMOTE_SDP;
+
+/// The way to a peer's task (`run_peer_events`), which handles its events in order.
+#[derive(Clone)]
+pub(crate) struct PeerQueue {
+    tx: mpsc::UnboundedSender<ClientEvent>,
+    queued: Arc<AtomicUsize>,
+}
+
+/// The task's end of a `PeerQueue`.
+pub(crate) struct PeerEvents {
+    rx: mpsc::UnboundedReceiver<ClientEvent>,
+    queued: Arc<AtomicUsize>,
+}
+
+/// What an event counts toward `PEER_QUEUE_MAX_BYTES`: what a page can send, as often as it likes.
+fn event_weight(event: &ClientEvent) -> usize {
+    match event {
+        ClientEvent::Sdp { kind, sdp, .. } => size_of::<ClientEvent>() + kind.len() + sdp.len(),
+        ClientEvent::Ice { ice, .. } => {
+            let text = |t: &Option<String>| t.as_ref().map_or(0, String::len);
+            size_of::<ClientEvent>() + text(&ice.candidate) + text(&ice.sdp_mid)
+        }
+        _ => 0,
+    }
+}
+
+impl PeerQueue {
+    pub(crate) fn new() -> (PeerQueue, PeerEvents) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let events = PeerEvents {
+            rx,
+            queued: Arc::clone(&queued),
+        };
+        (PeerQueue { tx, queued }, events)
+    }
+
+    /// Queue an event; false for one past the bound, which is dropped.
+    pub(crate) fn send(&self, event: ClientEvent) -> bool {
+        let weight = event_weight(&event);
+        if self.queued.fetch_add(weight, Ordering::AcqRel) + weight > PEER_QUEUE_MAX_BYTES
+            && weight > 0
+        {
+            self.queued.fetch_sub(weight, Ordering::AcqRel);
+            return false;
+        }
+        let _ = self.tx.send(event);
+        true
+    }
+}
+
+impl PeerEvents {
+    pub(crate) async fn recv(&mut self) -> Option<ClientEvent> {
+        let event = self.rx.recv().await?;
+        self.queued
+            .fetch_sub(event_weight(&event), Ordering::AcqRel);
+        Some(event)
+    }
+}
+
 /// What the service remembers. The lock is taken for short sections and never across an await.
 pub(crate) struct State {
     pub seeds: Seeds,
@@ -171,7 +235,7 @@ pub(crate) struct State {
     pub padded: HashMap<String, Vec<(String, Peer)>>,
     pub invalidation_log: HashMap<(String, bool), (f64, u32)>,
     pub stop_grace: Option<JoinHandle<()>>,
-    pub peer_events: HashMap<String, mpsc::UnboundedSender<ClientEvent>>,
+    pub peer_events: HashMap<String, PeerQueue>,
     /// Whether a page has the cursor composited into the video (`handle_pointer_visible`); a
     /// display's capture starts as this stands.
     pub pointer_visible: bool,
@@ -632,20 +696,22 @@ impl WebRtcService {
                 st.peer_events
                     .entry(peer.clone())
                     .or_insert_with(|| {
-                        let (tx, rx) = mpsc::unbounded_channel();
-                        tokio::spawn(self.clone().run_peer_events(rx));
-                        tx
+                        let (queue, events) = PeerQueue::new();
+                        tokio::spawn(self.clone().run_peer_events(events));
+                        queue
                     })
                     .clone()
             };
-            let _ = queue.send(event);
+            if !queue.send(event) {
+                debug!(target: "webrtc", "Dropping a signaling message of peer {peer}: {PEER_QUEUE_MAX_BYTES} bytes of them wait");
+            }
             if ended {
                 self.st.lock().peer_events.remove(&peer);
             }
         }
     }
 
-    async fn run_peer_events(self: Arc<Self>, mut events: mpsc::UnboundedReceiver<ClientEvent>) {
+    async fn run_peer_events(self: Arc<Self>, mut events: PeerEvents) {
         while let Some(event) = events.recv().await {
             match event {
                 ClientEvent::SessionStart(start) => self.handle_session_start(start).await,

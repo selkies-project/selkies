@@ -3175,3 +3175,31 @@ async fn announcements_reach_the_primary_displays_controllers_alone() {
     );
     assert!(typed(&mut controller).is_empty());
 }
+
+/// What a page signals while its peer's task is busy is held up to a bound, and the end of its
+/// session reaches the task all the same.
+#[tokio::test]
+async fn a_page_s_waiting_signaling_is_bounded() {
+    use crate::webrtc::service::{PEER_QUEUE_MAX_BYTES, PeerQueue};
+    use selkies_rtc::signaling::{ClientEvent, IceBody};
+
+    let (queue, mut events) = PeerQueue::new();
+    let answer = || ClientEvent::Sdp {
+        peer_id: "p".into(),
+        kind: "answer".into(),
+        sdp: "x".repeat(64 * 1024),
+    };
+    let candidate = || ClientEvent::Ice {
+        peer_id: "p".into(),
+        ice: IceBody::default(),
+    };
+    let taken = (0..1000).filter(|_| queue.send(answer())).count();
+    assert_eq!(taken, PEER_QUEUE_MAX_BYTES / (64 * 1024) - 1);
+    assert!((0..10_000).filter(|_| queue.send(candidate())).count() < 1000);
+    assert!(queue.send(ClientEvent::SessionEnd {
+        peer_id: "p".into(),
+        client_type: "viewer".into(),
+    }));
+    assert!(matches!(events.recv().await, Some(ClientEvent::Sdp { .. })));
+    assert!(queue.send(candidate()), "room again");
+}
