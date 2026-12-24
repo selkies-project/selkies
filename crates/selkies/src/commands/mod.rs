@@ -18,6 +18,7 @@
 pub mod bundle;
 pub mod carried;
 pub mod payload;
+pub mod qemu;
 pub mod session;
 pub mod session_gpu;
 pub mod sessions;
@@ -38,6 +39,10 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "session",
         summary: "start a desktop session and Selkies streaming it",
+    },
+    Command {
+        name: "qemu",
+        summary: "stream a running QEMU D-Bus VM through Selkies",
     },
     Command {
         name: "resize",
@@ -63,10 +68,10 @@ pub type ToolFn = fn(prog: &str, args: &[String]) -> i32;
 
 static TOOLS: Mutex<Option<HashMap<&'static str, ToolFn>>> = Mutex::new(None);
 
-/// Hands in the implementation of `name`, one of [`COMMANDS`] other than `session`; false
-/// for a name `--help` does not list.
+/// Hands in the implementation of `name`, one of [`COMMANDS`] other than `session` and `qemu`;
+/// false for a name `--help` does not list.
 pub fn install_tool(name: &'static str, tool: ToolFn) -> bool {
-    if name == "session" || !COMMANDS.iter().any(|c| c.name == name) {
+    if matches!(name, "session" | "qemu") || !COMMANDS.iter().any(|c| c.name == name) {
         return false;
     }
     TOOLS
@@ -104,6 +109,9 @@ pub fn run(argv: &[String]) -> Option<i32> {
     let args = &argv[2..];
     if command.name == "session" {
         return Some(session::main(args, &prog));
+    }
+    if command.name == "qemu" {
+        return Some(qemu::main(args, &prog));
     }
     match tool(command.name) {
         Some(tool) => Some(tool(&prog, args)),
@@ -150,8 +158,16 @@ mod tests {
     }
 
     #[test]
+    fn qemu_takes_its_own_arguments_under_its_own_name() {
+        assert_eq!(run(&argv(&["selkies", "qemu", "--help"])), Some(0));
+        assert_eq!(run(&argv(&["selkies", "qemu", "-h"])), Some(0));
+        assert_eq!(run(&argv(&["selkies", "qemu", "--qmp"])), Some(2));
+    }
+
+    #[test]
     fn tools_are_handed_in_by_name() {
         assert!(!install_tool("session", |_, _| 0));
+        assert!(!install_tool("qemu", |_, _| 0));
         assert!(!install_tool("bogus", |_, _| 0));
     }
 }

@@ -541,7 +541,7 @@ pub(crate) mod tests {
         for p in &payloads {
             got.extend_from_slice(&theirs.depacketize(&p.to_bytes()).unwrap());
         }
-        // Pion's depacketizer hands back the OBUs with size fields, which is the unit
+        // The crate's depacketizer hands back the OBUs with size fields, which is the unit
         // without its temporal delimiter.
         assert_eq!(got, [seq, frame].concat());
     }

@@ -3493,27 +3493,31 @@ impl WsService {
         };
         debug!(target: "ws", "Resetting frame IDs for display '{display_id}'.");
         link.lock().reset_frame_ids(now());
+        let owner = {
+            let reg = self.reg.lock();
+            let owner = reg.owners.get(display_id);
+            // A viewer of the primary may own it by the time its old acks arrive.
+            for (id, client) in &reg.clients {
+                let elsewhere = || reg.owners.iter().any(|(d, o)| d != display_id && o == id);
+                if owner == Some(id) || (display_id == PRIMARY_DISPLAY && !elsewhere()) {
+                    client.renumbered();
+                }
+            }
+            owner.and_then(|o| reg.clients.get(o).cloned())
+        };
         let message = format!("PIPELINE_RESETTING {display_id}");
         if display_id == PRIMARY_DISPLAY {
             self.tell_everyone(&message).await;
-        } else {
-            let owner = {
-                let reg = self.reg.lock();
-                reg.owners
-                    .get(display_id)
-                    .and_then(|o| reg.clients.get(o).cloned())
-            };
-            if let Some(owner) = owner {
-                match owner
-                    .send_live(Frame::text(message), "Pipeline reset")
-                    .await
-                {
-                    Err(SendError::Stalled) => self.discard(&[owner.id]),
-                    Err(_) => {
-                        warn!(target: "ws", "Could not notify client for '{display_id}' of reset; connection closed.")
-                    }
-                    Ok(()) => {}
+        } else if let Some(owner) = owner {
+            match owner
+                .send_live(Frame::text(message), "Pipeline reset")
+                .await
+            {
+                Err(SendError::Stalled) => self.discard(&[owner.id]),
+                Err(_) => {
+                    warn!(target: "ws", "Could not notify client for '{display_id}' of reset; connection closed.")
                 }
+                Ok(()) => {}
             }
         }
     }

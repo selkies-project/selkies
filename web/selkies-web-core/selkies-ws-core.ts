@@ -43,7 +43,8 @@
  * deepened by (AUDIO_PATH_HOLD_MS).
  * From the client: `0x02` microphone Opus, `0x06` webcam frames
  * (startWebcamCapture), and `0x05` gzipped large text once the server echoed
- * `_gz,1`. Text messages are control. The client sends `SETTINGS,{json}`,
+ * `_gz,1`. Text messages are control. `_ping,<n>` is answered `_pong,<n>` at
+ * once, which the client advertises as `_ping,1`. The client sends `SETTINGS,{json}`,
  * `r,WxH,displayId`, `START_VIDEO`, `STOP_VIDEO`, `START_AUDIO`, `STOP_AUDIO`,
  * `REQUEST_KEYFRAME`, `LOST_FRAME <id>` (a frame the decoder dropped, which
  * the encoder then predicts past), `DECODE_PACE <fps>` (the rate the decoder
@@ -162,7 +163,7 @@ import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import {
   wireCodecName, wireFrameIsKey, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor,
@@ -1344,16 +1345,21 @@ const decoderConfigFor = (config: VideoDecoderConfig): VideoDecoderConfig =>
  * engine with no software decoder for the codec (Chromium without FFmpeg's
  * video decoders, as on 32-bit ARM Android) refuses the preference, not the
  * stream, so the preference is dropped rather than the codec. Null where the
- * engine refuses the stream.
+ * engine refuses the stream; one that gives no answer within
+ * `DECODER_PROBE_TIMEOUT_MS` refuses nothing, and the decoder is tried.
  * @param config A config from `decoderConfigFor`.
  * @returns
  */
 async function supportedDecoderConfig(config: VideoDecoderConfig): Promise<VideoDecoderConfig | null> {
-  if ((await VideoDecoder.isConfigSupported(config)).supported) return config;
+  const refused = (asked: VideoDecoderConfig): Promise<boolean> => Promise.race([
+    VideoDecoder.isConfigSupported(asked).then((support: VideoDecoderSupport): boolean => !support.supported),
+    new Promise<boolean>((resolve) => setTimeout((): void => resolve(false), DECODER_PROBE_TIMEOUT_MS)),
+  ]);
+  if (!(await refused(config))) return config;
   if (config.hardwareAcceleration !== 'prefer-software') return null;
   const plain = { ...config };
   delete plain.hardwareAcceleration;
-  if (!(await VideoDecoder.isConfigSupported(plain)).supported) return null;
+  if (await refused(plain)) return null;
   if (preferSoftwareDecode) {
     console.warn(`[decode] This browser has no software decoder for ${config.codec}; leaving the choice of decoder to it.`);
     rememberSoftwareDecode(false);
@@ -4156,6 +4162,10 @@ function settleServerEncoder(encoder: string, entry?: ServerSettingEntry | null)
         codecRefusalPending = null;
     }
     if (!canDecodeEncoder(encoder)) { answerRefusedCodec(encoder, codecOfEncoder(encoder)); return; }
+    // An announcement ahead of the probe's answer passed on none: asked again once it is in.
+    void decoderSupportReady.then((): void => {
+        if (encoder === currentEncoderMode && !canDecodeEncoder(encoder)) answerRefusedCodec(encoder, codecOfEncoder(encoder));
+    });
     if (codecRefusalUnanswerable
         && (encoder !== codecRefusalHeld!.encoder || video_fullcolor !== codecRefusalHeld!.fullcolor)) {
         endCodecRefusal();
@@ -5340,9 +5350,12 @@ function debounce<A extends unknown[]>(func: (...args: A) => void, delay: number
   };
 }
 
-/** Hides the status bar and start button: a frame arrived, or the page is up with no stream to wait for. */
-function hideStreamOverlay(): void {
-  if (statusDisplayElement) statusDisplayElement.classList.add('hidden');
+/**
+ * Hides the status bar and start button: a frame arrived, or the page is up with no stream to wait for.
+ * @param keepNotice Whether the bar stays, for the notice it shows.
+ */
+function hideStreamOverlay(keepNotice = false): void {
+  if (statusDisplayElement && !keepNotice) statusDisplayElement.classList.add('hidden');
   if (playButtonElement) playButtonElement.classList.add('hidden');
 }
 
@@ -5424,12 +5437,16 @@ function resumeCarriedPipelines(): void {
   if (carried.webcam) startWebcamCapture();
 }
 
-/** Marks the stream as started and hides the status bar and start button. */
+/**
+ * Marks the stream as started and hides the status bar and start button. A
+ * stream this browser cannot decode starts too, by the frames it receives: its
+ * notice stands until `endCodecRefusal`.
+ */
 const startStream = (): void => {
   if (streamStarted || (reconnectingInPlace && !modeSinceOpen)) return;
   streamStarted = true;
   endReconnectInPlace();
-  hideStreamOverlay();
+  hideStreamOverlay(codecRefusalUnanswerable);
   console.log("Stream started (UI elements hidden).");
 };
 
@@ -7584,6 +7601,8 @@ self.onmessage = (e) => {
           d = whole.buffer;
         }
       }
+      // Answered here, at once: the server reads this path by it.
+      else if (d.startsWith('_ping,')) { try { send('_pong,' + d.slice(6)); } catch (err) {} return; }
       const at = statsOn ? performance.timeOrigin + performance.now() : 0;
       if (audioPort && audioOn && primary && d instanceof ArrayBuffer &&
           d.byteLength >= 2 && new Uint8Array(d, 0, 1)[0] === 0x01) {
@@ -8498,7 +8517,12 @@ class WorkerWebSocket {
     direct.binaryType = 'arraybuffer';
     let received = 0;
     const countReceived = (event: MessageEvent): void => {
-      if (event.data instanceof ArrayBuffer) received += event.data.byteLength;
+      const data: unknown = event.data;
+      if (data instanceof ArrayBuffer) received += data.byteLength;
+      else if (typeof data === 'string' && data.startsWith('_ping,')) {
+        event.stopImmediatePropagation();
+        try { direct.send('_pong,' + data.slice(6)); } catch (e) { /* a closing socket */ }
+      }
     };
     direct.addEventListener('message', countReceived);
     directReceived = () => received;
@@ -8687,6 +8711,9 @@ class WorkerWebSocket {
     if (typeof DecompressionStream !== 'undefined') {
       try { websocket!.send('_gz,1'); } catch (e) { /* handshake is best-effort */ }
     }
+    // The server's `_ping,<n>` is answered where the socket is read, past proxies that answer
+    // a protocol ping themselves.
+    try { websocket!.send('_ping,1'); } catch (e) { /* handshake is best-effort */ }
     // Padding frames (0x07) are dropped unread, so the server may probe this path with them.
     try { websocket!.send('_pad,1'); } catch (e) { /* handshake is best-effort */ }
     // Pieces (0x09) of a large message are joined back before anything reads them.
@@ -9219,6 +9246,13 @@ class WorkerWebSocket {
         // now. A page that owned the display before sends no first SETTINGS
         // again, which alone carries the window size, so the size goes too.
         console.log('[websockets] This page owns the display now.');
+        // A codec refused beside the owner was the owner's pick, and a refusal
+        // here said nothing of what the server holds: this page may ask now.
+        if (codecRefusalUnanswerable) {
+          encoderLocked = false;
+          endCodecRefusal();
+          answerRefusedCodec(currentEncoderMode, codecOfEncoder(currentEncoderMode));
+        }
         sendFullSettingsUpdateToServer('display owner');
         if (typeof handleResizeUI_globalRef === 'function') handleResizeUI_globalRef();
         return;

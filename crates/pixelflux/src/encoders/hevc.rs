@@ -72,6 +72,9 @@ pub struct HevcEncoder {
     /// quantizer offset of each 16x16 block of every frame, 0 where it refines nothing.
     refinement: Option<crate::ledger::Refinement>,
     offsets: Vec<f32>,
+    /// Whether `offsets` holds non-zero entries from a refined frame and must be cleared before
+    /// the next unrefined frame.
+    offsets_dirty: bool,
     /// The 16x16 blocks of the next frame that held still and are clean, one byte each in
     /// raster order, nonzero where constant (`constant_blocks`); empty where none is.
     constant: Vec<u8>,
@@ -149,7 +152,8 @@ impl HevcEncoder {
             pending: Pending::default(),
             held: None,
             refinement: None,
-            offsets: Vec::new(),
+            offsets: vec![0.0; width.div_ceil(16) * height.div_ceil(16)],
+            offsets_dirty: false,
             constant: Vec::new(),
             last_quality: None,
             last_bytes: None,
@@ -367,23 +371,27 @@ impl HevcEncoder {
         let full_range = self.is_full_range();
         let pts = self.next_pts;
         let refinement = self.refinement.take().filter(|_| held.is_none() && !key);
-        let offset = refinement.as_ref().map_or(0.0, |r| {
-            let q = |index: i32| Codec::H265.quantizer(index) as f32;
-            (q(r.target) - q(r.from)).min(0.0)
-        });
         let cols = self.planes.width.div_ceil(16);
         let rows = self.planes.height.div_ceil(16);
-        self.offsets.clear();
-        self.offsets.extend((0..rows).flat_map(|row| {
-            let refinement = refinement.as_ref();
-            (0..cols).map(move |col| {
-                if refinement.is_some_and(|r| r.plan.refines(col, row)) {
-                    offset
-                } else {
-                    0.0
+        if let Some(refinement) = refinement {
+            let q = |index: i32| Codec::H265.quantizer(index) as f32;
+            let offset = (q(refinement.target) - q(refinement.from)).min(0.0);
+            self.offsets.resize(rows * cols, 0.0);
+            for row in 0..rows {
+                let row_base = row * cols;
+                for col in 0..cols {
+                    self.offsets[row_base + col] = if refinement.plan.refines(col, row) {
+                        offset
+                    } else {
+                        0.0
+                    };
                 }
-            })
-        }));
+            }
+            self.offsets_dirty = true;
+        } else if self.offsets_dirty {
+            self.offsets.fill(0.0);
+            self.offsets_dirty = false;
+        }
         let constant = (!key && held.is_none() && !self.constant.is_empty())
             .then_some(self.constant.as_mut_slice());
         let coded = self.backend.encode(
@@ -569,6 +577,12 @@ mod x265 {
             unsafe { (*self.params).minCUSize }
         }
 
+        /// The VBV buffer size the library was configured with, in kbit.
+        #[cfg(test)]
+        pub fn vbv_bufsize(&self) -> i32 {
+            unsafe { (*self.params).rc.vbvBufferSize }
+        }
+
         fn set(&self, name: &str, value: &str) -> Result<(), String> {
             let (n, v) = (CString::new(name).unwrap(), CString::new(value).unwrap());
             match unsafe { ((*self.api).param_parse.unwrap())(self.params, n.as_ptr(), v.as_ptr()) }
@@ -579,19 +593,39 @@ mod x265 {
             }
         }
 
+        /// The buffer of a constant-rate session: what `video_vbv_multiplier` names, else the
+        /// policy default of `encoders::vbv_bits`, raised to `BUFFER_S` of the rate where that
+        /// leaves a frame `ROOMY_BITS` a pixel. x265's row-level control prices each row against
+        /// the buffer, so in a frame and a half at a high frame rate it codes moving pictures
+        /// coarser than the rate asks for. A longer buffer is worth its delay only at such rates:
+        /// a page of text scrolling at 1080p and 60 fps in eight frames was as coarse at
+        /// 3 Mbit/s and 0.4 s behind instead of 0.2.
+        fn vbv_bits(rate: RateSettings, pixels: usize) -> u32 {
+            const BUFFER_S: f64 = 1.0 / 30.0;
+            const ROOMY_BITS: f64 = 0.1;
+            let policy = rate.vbv();
+            let bps = rate.bps() as f64;
+            let roomy = bps / rate.fps.fps().max(1.0) >= ROOMY_BITS * pixels as f64;
+            if rate.vbv_multiplier > 0.0 || !roomy {
+                return policy;
+            }
+            policy.max((bps * BUFFER_S) as u32)
+        }
+
         /// The rate-control options of `rate` at quantizer `q`: a constant rate held to its
         /// VBV with the quantizer capped at 51, since the library's default ceiling admits
         /// out-of-spec quantizers that only force skips on a VBV underflow; else a constant
         /// rate factor.
-        fn rate_options(rate: RateSettings, q: u32) -> Vec<(&'static str, String)> {
+        fn rate_options(rate: RateSettings, q: u32, pixels: usize) -> Vec<(&'static str, String)> {
             let mut options = Vec::new();
             if rate.cbr {
                 let kbps = (rate.bps() / 1000).max(1);
-                let vbv_kbit = (rate.vbv() / 1000).max(1);
+                let vbv_bits = Self::vbv_bits(rate, pixels);
+                let vbv_kbit = (vbv_bits / 1000).max(1);
                 options.push(("bitrate", kbps.to_string()));
                 options.push(("vbv-maxrate", kbps.to_string()));
                 options.push(("vbv-bufsize", vbv_kbit.to_string()));
-                if rate.vbv() > 1000 {
+                if vbv_bits > 1000 {
                     options.push(("vbv-init", vbv_kbit.to_string()));
                 }
                 options.push(("strict-cbr", "1".into()));
@@ -631,7 +665,7 @@ mod x265 {
                 pictures: Default::default(),
                 aligned: [[0; 3]; 2],
                 current: 0,
-                options: Self::rate_options(rate, q),
+                options: Self::rate_options(rate, q, width * height),
                 retuned_from: None,
             };
             let (preset, tune) = (c"ultrafast", c"zerolatency");
@@ -755,7 +789,9 @@ mod x265 {
         /// `false` where it refuses them. Where they would move the stream's level or tier it
         /// keeps the old ones and still reports success, which `settled` tells after that frame.
         pub fn retune(&mut self, rate: RateSettings, q: u32) -> bool {
-            let options = Self::rate_options(rate, q);
+            let (width, height) =
+                unsafe { ((*self.params).sourceWidth, (*self.params).sourceHeight) };
+            let options = Self::rate_options(rate, q, width as usize * height as usize);
             if options == self.options {
                 return true;
             }
@@ -1577,5 +1613,35 @@ mod tests {
             let enc = HevcEncoder::new(&settings, false).expect("session");
             assert_eq!(enc.backend.frame_rate(), (num, den), "{}", Backend::LIBRARY);
         }
+    }
+
+    /// A constant-rate x265 session has a thirtieth of a second for its buffer where its rate
+    /// leaves a frame room, the default of every encoder where it does not, and what the caller
+    /// names in either case.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn an_x265_buffer_grows_only_where_the_rate_leaves_room() {
+        let buffer = |fps: f64, kbps: i32, multiplier: f64| {
+            let settings = CaptureSettings {
+                width: 1920,
+                height: 1080,
+                target_fps: fps,
+                codec: Codec::H265,
+                video_cbr_mode: true,
+                video_bitrate_kbps: kbps,
+                video_vbv_multiplier: multiplier,
+                ..Default::default()
+            };
+            let mut enc = HevcEncoder::new(&settings, false).expect("session");
+            let opened = enc.backend.vbv_bufsize();
+            enc.reconfigure_rate(&settings).expect("the same rate");
+            assert_eq!(enc.backend.vbv_bufsize(), opened, "kept by a retune");
+            opened
+        };
+        assert_eq!(buffer(120.0, 40_000, 0.0), 1333, "four frames");
+        assert_eq!(buffer(60.0, 20_000, 0.0), 666, "two frames");
+        assert_eq!(buffer(60.0, 3000, 0.0), 75, "a frame and a half");
+        assert_eq!(buffer(120.0, 8000, 0.0), 100, "a frame and a half");
+        assert_eq!(buffer(120.0, 40_000, 2.0), 666, "as named");
     }
 }

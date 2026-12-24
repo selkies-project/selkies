@@ -354,7 +354,8 @@ fn encodes_in_child(codec: Codec) -> bool {
 /// Whether a forked child outlives `f`: a fatal signal in it is the finding, an exit is not, and
 /// neither reaches the caller. The child has a minute, and one that neither returns nor dies
 /// in it has stalled, which is as final. What it prints goes nowhere, so a library that
-/// announces itself on open speaks for a session and not for the probe. The fork waits until
+/// announces itself on open speaks for a session and not for the probe, and it leaves no core,
+/// which would be one of the whole server. The fork waits until
 /// no SVT-AV1 handle is alive (`svtav1::LIFECYCLE`), as at the import-time probe: one being
 /// created, released, or run holds process-wide state the child would inherit half-built or
 /// locked. One a sandbox refuses to fork counts as alive.
@@ -372,6 +373,11 @@ fn survives_in_child(f: impl FnOnce()) -> bool {
             unsafe {
                 libc::signal(libc::SIGALRM, libc::SIG_DFL);
                 libc::alarm(60);
+                let none = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                libc::setrlimit(libc::RLIMIT_CORE, &none);
                 let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
                 if null >= 0 {
                     libc::dup2(null, 1);

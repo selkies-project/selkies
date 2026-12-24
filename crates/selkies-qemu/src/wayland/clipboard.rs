@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: MPL-2.0
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! Wayland `ext-data-control-v1` clipboard bridge.
+//!
+//! Uses `ext_data_control_manager_v1` (advertised by Selkies' Smithay compositor alongside
+//! `wl_data_device`) so clipboard sync works regardless of keyboard focus or popups. Pipe reads
+//! and writes are Tokio tasks with bounded payload sizes, so a slow or silent peer stalls neither
+//! the Wayland event loop nor the exit.
+
+use std::os::fd::AsFd;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use log::debug;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::unix::pipe;
+use tokio::task::JoinHandle;
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1::{
+    self, ExtDataControlDeviceV1,
+};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1::{
+    self, ExtDataControlOfferV1,
+};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::{
+    self, ExtDataControlSourceV1,
+};
+
+use crate::dbus::clipboard::is_utf8_text_mime;
+use crate::event::{
+    CLIPBOARD_MIME_UTF8, CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, InputEvent,
+    MAX_CLIPBOARD_BYTES,
+};
+use crate::wayland::surface::WaylandState;
+
+/// Per-offer MIME list accumulated before `ext_data_control_device_v1::selection`.
+#[derive(Default)]
+pub(crate) struct OfferMimes {
+    mimes: Mutex<Vec<String>>,
+}
+
+impl OfferMimes {
+    fn push(&self, mime: String) {
+        let mut mimes = self.mimes.lock().unwrap_or_else(PoisonError::into_inner);
+        if mimes.len() < 64 {
+            mimes.push(mime);
+        }
+    }
+
+    fn preferred_utf8(&self) -> Option<String> {
+        let mimes = self.mimes.lock().unwrap_or_else(PoisonError::into_inner);
+        mimes
+            .iter()
+            .find(|mime| mime.eq_ignore_ascii_case(CLIPBOARD_MIME_UTF8))
+            .or_else(|| mimes.iter().find(|mime| is_utf8_text_mime(mime)))
+            .cloned()
+    }
+}
+
+/// Active Wayland clipboard objects and echo-suppression state.
+pub(crate) struct WaylandClipboard {
+    pub(crate) manager: Option<ExtDataControlManagerV1>,
+    pub(crate) device: Option<ExtDataControlDeviceV1>,
+    active_offer: Option<ExtDataControlOfferV1>,
+    /// Reads the text of `active_offer`. Input is held back meanwhile.
+    pub(crate) reading: Option<JoinHandle<Option<String>>>,
+    own_source: Option<(ExtDataControlSourceV1, Arc<str>)>,
+    enabled: bool,
+}
+
+impl WaylandClipboard {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            manager: None,
+            device: None,
+            active_offer: None,
+            reading: None,
+            own_source: None,
+            enabled,
+        }
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(crate) fn apply_from_qemu(
+        &mut self,
+        event: ClipboardEvent,
+        queue: &QueueHandle<WaylandState>,
+    ) {
+        let (Some(manager), Some(device)) = (self.manager.as_ref(), self.device.as_ref()) else {
+            return;
+        };
+        match event {
+            ClipboardEvent::SetText { selection, text } => {
+                if selection != CLIPBOARD_SELECTION_CLIPBOARD || text.len() > MAX_CLIPBOARD_BYTES {
+                    return;
+                }
+                if let Some((old, _)) = self.own_source.take() {
+                    old.destroy();
+                }
+                let payload: Arc<str> = Arc::from(text);
+                let source = manager.create_data_source(queue, Arc::clone(&payload));
+                source.offer(CLIPBOARD_MIME_UTF8.to_owned());
+                source.offer("text/plain".to_owned());
+                source.offer("UTF8_STRING".to_owned());
+                device.set_selection(Some(&source));
+                self.own_source = Some((source, payload));
+            }
+            ClipboardEvent::Clear { selection } => {
+                if selection != CLIPBOARD_SELECTION_CLIPBOARD {
+                    return;
+                }
+                if let Some((old, _)) = self.own_source.take() {
+                    device.set_selection(None);
+                    old.destroy();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn destroy(&mut self) {
+        if let Some(reading) = self.reading.take() {
+            reading.abort();
+        }
+        if let Some(offer) = self.active_offer.take() {
+            offer.destroy();
+        }
+        if let Some((source, _)) = self.own_source.take() {
+            source.destroy();
+        }
+        if let Some(device) = self.device.take() {
+            device.destroy();
+        }
+        if let Some(manager) = self.manager.take() {
+            manager.destroy();
+        }
+    }
+}
+
+impl WaylandState {
+    pub(crate) fn ensure_data_control(&mut self, queue: &QueueHandle<Self>) {
+        if !self.clipboard.is_enabled() || self.clipboard.device.is_some() {
+            return;
+        }
+        if let (Some(manager), Some(seat)) = (self.clipboard.manager.as_ref(), self.seat.as_ref()) {
+            self.clipboard.device = Some(manager.get_data_device(seat, queue, ()));
+        }
+    }
+
+    /// Passes on what was copied on the host, ahead of the input since. A copy without readable
+    /// text clears the guest's clipboard, which would paste the one before it.
+    pub(crate) fn copied_on_host(&mut self, text: Option<String>) {
+        self.clipboard.reading = None;
+        let selection = CLIPBOARD_SELECTION_CLIPBOARD;
+        self.input_outbox
+            .release(Some(InputEvent::Clipboard(match text {
+                Some(text) => ClipboardEvent::SetText { selection, text },
+                None => ClipboardEvent::Clear { selection },
+            })));
+    }
+}
+
+/// Starts reading the text of `offer`, where it has any.
+fn read_text(offer: &ExtDataControlOfferV1) -> Option<JoinHandle<Option<String>>> {
+    let mime = offer.data::<OfferMimes>()?.preferred_utf8()?;
+    let (read_end, write_end) = cloexec_pipe().ok()?;
+    offer.receive(mime, write_end.as_fd());
+    let receiver = pipe::Receiver::from_owned_fd(read_end).ok()?;
+    Some(tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        let limit = u64::try_from(MAX_CLIPBOARD_BYTES + 1).unwrap_or(u64::MAX);
+        if let Err(error) = receiver.take(limit).read_to_end(&mut bytes).await {
+            debug!(target: "clipboard", "Wayland clipboard pipe read failed: {error}");
+            return None;
+        }
+        debug!(target: "clipboard", "read {} bytes from the Wayland clipboard", bytes.len());
+        if bytes.len() > MAX_CLIPBOARD_BYTES {
+            return None;
+        }
+        String::from_utf8(bytes).ok()
+    }))
+}
+
+impl Dispatch<ExtDataControlOfferV1, OfferMimes> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _offer: &ExtDataControlOfferV1,
+        event: ext_data_control_offer_v1::Event,
+        data: &OfferMimes,
+        _connection: &Connection,
+        _queue: &QueueHandle<Self>,
+    ) {
+        if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
+            data.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlSourceV1, Arc<str>> for WaylandState {
+    fn event(
+        state: &mut Self,
+        source: &ExtDataControlSourceV1,
+        event: ext_data_control_source_v1::Event,
+        payload: &Arc<str>,
+        _connection: &Connection,
+        _queue: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_data_control_source_v1::Event::Send { mime_type, fd } => {
+                if !is_utf8_text_mime(&mime_type) {
+                    drop(fd);
+                    return;
+                }
+                let text = Arc::clone(payload);
+                // The reader decides when a pipe takes the text, so waiting for it must not hold
+                // a blocking thread, which the runtime would wait for at exit.
+                match pipe::Sender::from_owned_fd(fd) {
+                    Ok(mut sender) => {
+                        tokio::spawn(async move {
+                            let _ = sender.write_all(text.as_bytes()).await;
+                        });
+                    }
+                    Err(error) => {
+                        debug!(target: "clipboard", "a clipboard reader passed no pipe: {error}");
+                    }
+                }
+            }
+            ext_data_control_source_v1::Event::Cancelled => {
+                if state
+                    .clipboard
+                    .own_source
+                    .as_ref()
+                    .is_some_and(|(active, _)| active == source)
+                {
+                    state.clipboard.own_source = None;
+                }
+                source.destroy();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _device: &ExtDataControlDeviceV1,
+        event: ext_data_control_device_v1::Event,
+        _data: &(),
+        _connection: &Connection,
+        _queue: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_data_control_device_v1::Event::DataOffer { id } => {
+                // Offer object tracked once `selection` references it; if a prior unused offer
+                // existed it is replaced on selection.
+                let _ = id;
+            }
+            ext_data_control_device_v1::Event::Selection { id } => {
+                if let Some(old) = state.clipboard.active_offer.take() {
+                    old.destroy();
+                }
+                // A program may answer late, after something else was copied.
+                if let Some(reading) = state.clipboard.reading.take() {
+                    reading.abort();
+                }
+                state.clipboard.reading = id.as_ref().and_then(|offer| {
+                    // The bridge's own selection comes back as an offer too.
+                    let own = state.clipboard.own_source.is_some();
+                    (!own).then(|| read_text(offer)).flatten()
+                });
+                state.clipboard.active_offer = id;
+                if state.clipboard.reading.is_some() {
+                    state.input_outbox.hold();
+                } else if state.clipboard.own_source.is_some() {
+                    state.input_outbox.release(None);
+                } else {
+                    state.copied_on_host(None);
+                }
+            }
+            ext_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
+                offer.destroy();
+            }
+            ext_data_control_device_v1::Event::Finished => {
+                if let Some(device) = state.clipboard.device.take() {
+                    device.destroy();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(WaylandState, ExtDataControlDeviceV1, [
+        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, OfferMimes::default()),
+    ]);
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn cloexec_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(std::io::Error::from)
+}
+
+#[cfg(target_vendor = "apple")]
+fn cloexec_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    let (read_end, write_end) = rustix::pipe::pipe().map_err(std::io::Error::from)?;
+    rustix::io::fcntl_setfd(&read_end, rustix::io::FdFlags::CLOEXEC)
+        .map_err(std::io::Error::from)?;
+    rustix::io::fcntl_setfd(&write_end, rustix::io::FdFlags::CLOEXEC)
+        .map_err(std::io::Error::from)?;
+    Ok((read_end, write_end))
+}
