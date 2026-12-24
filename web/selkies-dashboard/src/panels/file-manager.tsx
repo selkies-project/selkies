@@ -48,7 +48,7 @@ interface Failure {
   message: string
 }
 
-/** Listings by directory path, `""` being the file-manager root. */
+/** Listings by directory path, `""` being the file-manager root; one still on its way, or that failed, has none. */
 type Listings = Record<string, FileManagerItem[]>
 
 function normalizePath(path: string): string {
@@ -126,8 +126,7 @@ export function FileManager({
   className,
   t = (key) => key,
 }: FileManagerProps) {
-  const [listings, setListings] = React.useState<Listings>({ "": [] })
-  const [loading, setLoading] = React.useState(true)
+  const [listings, setListings] = React.useState<Listings>({})
   const [cwd, setCwd] = React.useState("")
   const [view, setView] = React.useState<FileManagerView>("details")
   const [showHidden, setShowHidden] = React.useState(false)
@@ -152,12 +151,10 @@ export function FileManager({
       (entries) => {
         if (!live) return
         setListings((prev) => ({ ...prev, "": entries }))
-        setLoading(false)
       },
       (e: Error) => {
         if (!live) return
         setFailure({ dir: "", message: e?.message || String(e) })
-        setLoading(false)
       }
     )
     return () => {
@@ -251,6 +248,7 @@ export function FileManager({
   )
 
   const pathParts = getPathParts(cwd)
+  const listed = cwd in listings
   const entries = visible(listings[cwd])
   const error = failure?.dir === cwd ? failure.message : ""
 
@@ -382,7 +380,7 @@ export function FileManager({
         {/* The column is what centres the loading and empty states when the
             listing is short, and what grows with it when it is not. */}
         <div className="flex min-h-full flex-col p-3">
-        {loading ? (
+        {!listed ? !error && (
           <div className="flex flex-1 items-center justify-center text-muted-foreground">
             {t("files.loading")}
           </div>

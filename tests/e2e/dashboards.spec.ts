@@ -2648,6 +2648,20 @@ async function failedFolderBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** A folder still on its way reads as loading, not as empty. */
+async function folderLoadingBlock(host: Host): Promise<Checks> {
+    const res = new Checks('folder-loading');
+    await tappedSidebar(host, 'folder-loading', async (page) => {
+        await standInFolders(page);
+        const manager = await openFileManager(page);
+        await manager.getByRole('button', { name: 'slow' }).first().click();
+        await sleep(500);
+        res.check('a folder on its way shows as loading', (await manager.getByText('Loading...').count()) === 1 && (await manager.getByText('This folder is empty.').count()) === 0);
+        await manager.getByText('inside.txt').waitFor({ timeout: 5000 });
+    });
+    return res;
+}
+
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
 const ENGINES: readonly Engine[] = ['chromium', 'firefox', 'webkit'];
 type Run = (host: Host) => Promise<Checks[]>;
@@ -2688,6 +2702,7 @@ const RUNS: Record<string, Run> = {
     'hidden-sidebar-keys': async (h) => [await hiddenSidebarKeysBlock(h)],
     'long-stats': async (h) => [await longStatsBlock(h)],
     'failed-folder': async (h) => [await failedFolderBlock(h)],
+    'folder-loading': async (h) => [await folderLoadingBlock(h)],
     'app-name': async (h) => {
         const out: Checks[] = [];
         for (const mode of ['websockets', 'webrtc']) for (const appName of [APP_NAME, undefined, '']) out.push(await appNameBlock(h, mode, appName));
