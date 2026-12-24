@@ -27,7 +27,7 @@
 //! This side's own selections are not reported to the watch, and are read back from here: Mutter
 //! refuses a session the read of its own selection. Mutter keeps a copy of every selection and
 //! puts it in place when the owner goes, this side's own included; that copy reaches the watch as
-//! the change of owner it is.
+//! the change of owner it is, except the copy of a password, which reads as nothing ([`Owner`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -43,6 +43,7 @@ use zbus::proxy::SignalStream;
 use zbus::{Message, OwnedVariant, Proxy, Variant};
 
 use crate::sink::SelectionWatch;
+use crate::wayland::frontend::CLIPBOARD_SECRET_HINTS;
 use crate::wayland::portal::PortalSession;
 use crate::wayland::wlclient::{IO_TIMEOUT, READ_CAP_MAX, read_fd_within, write_fd_all};
 
@@ -64,6 +65,36 @@ const PASTES_MAX: usize = 8;
 const SIGNALS_MAX: usize = 256;
 /// Types taken from one selection: a program announcing more is not one a page could use.
 const MIMES_MAX: usize = 256;
+/// The types Mutter's clipboard manager keeps a copy of a selection under, the one it prefers
+/// last: a copy of its private `supported_mimetypes` (`meta-clipboard-manager.c`, the same in 46.0
+/// and 50.1), whose patterns hold no wildcard, so [`kept_mime`] compares them whole.
+const KEPT_MIMES: [&str; 9] = [
+    "image/tiff",
+    "image/bmp",
+    "image/gif",
+    "image/jpeg",
+    "image/webp",
+    "image/png",
+    "image/svg+xml",
+    "text/plain",
+    "text/plain;charset=utf-8",
+];
+
+/// The type Mutter keeps its copy of a selection offering `mimes` under, if it keeps one.
+fn kept_mime(mimes: &[String]) -> Option<&'static str> {
+    KEPT_MIMES
+        .iter()
+        .rev()
+        .copied()
+        .find(|kept| mimes.iter().any(|m| m == kept))
+}
+
+/// Whether a selection offering `mimes` is marked a secret, by any spelling of the hint.
+fn is_secret(mimes: &[String]) -> bool {
+    mimes
+        .iter()
+        .any(|m| CLIPBOARD_SECRET_HINTS.contains(&m.as_str()))
+}
 
 /// What this side offers, and the number of the write that offered it.
 #[derive(Clone)]
@@ -508,21 +539,45 @@ enum Report {
 
 /// The clipboard's owner as Mutter's `SelectionOwnerChanged` signals tell it, folded one by one
 /// so that a burst of them is reported once, as what it came to.
+///
+/// When an owner goes, Mutter's clipboard manager puts its own copy of the selection in its place,
+/// under one type ([`KEPT_MIMES`]) and without the type that marked a password as one, so a
+/// password would come back as plain text. Mutter sets that copy synchronously inside the change
+/// that drops the owner, and the session hears of each change before the manager does, so its
+/// signals are the owner going (no types), then the copy, with nothing between: the owner after a
+/// marked one went, offering only the type Mutter keeps it under, is that copy and reads as
+/// nothing. The rule mirrors Mutter's private table rather than any interface, and it has two
+/// gaps, both on the safe side: where Mutter's fetch had not finished there is no copy, and a
+/// person's next copy offering that one type alone reads as nothing too; and Mutter 46 does not
+/// cancel the fetch from an earlier owner, which may land late and become the copy of a later
+/// selection, so that what is hidden is another text, never a password shown.
 #[derive(Default)]
 struct Owner {
     /// This session owns the selection.
     own: bool,
     /// The types the selection offers.
     mimes: Vec<String>,
+    /// The type Mutter keeps its copy of a password under, while the next change of owner may be
+    /// that copy.
+    secret_kept: Option<&'static str>,
     report: Option<Report>,
 }
 
 impl Owner {
     /// Fold in one change of owner, to one offering `mimes`; `own` where it is this session.
     fn changed(&mut self, mimes: Vec<String>, own: bool) {
+        let before = std::mem::replace(&mut self.mimes, mimes);
+        let secret_kept = self.secret_kept.take();
         self.own = own;
-        self.mimes = mimes;
         self.report = (!own).then_some(Report::Copy);
+        if own {
+            return;
+        }
+        if self.mimes.is_empty() {
+            self.secret_kept = is_secret(&before).then(|| kept_mime(&before)).flatten();
+        } else if secret_kept.is_some_and(|kept| self.mimes == [kept]) {
+            self.mimes.clear();
+        }
     }
 }
 

@@ -3034,7 +3034,7 @@ const CLIPBOARD_TEXT_MIMES: &[&str] = &[
 /// `secret`), in KDE's spelling and the prefixed ones a toolkit that validates mime types can
 /// see. It is read with the copy it marks, so the consumer can keep the secret out of every
 /// history it would otherwise enter.
-const CLIPBOARD_SECRET_HINTS: &[&str] = &[
+pub(crate) const CLIPBOARD_SECRET_HINTS: &[&str] = &[
     "x-kde-passwordManagerHint",
     "text/x-kde-passwordManagerHint",
     "application/x-kde-passwordManagerHint",

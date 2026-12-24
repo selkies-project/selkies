@@ -10,29 +10,6 @@ use zbus::wire::StructureBuilder;
 
 use super::*;
 
-/// The types Mutter's clipboard manager keeps a copy under, the one it prefers last
-/// (`meta-clipboard-manager.c`, the same in 46 and 50).
-const MUTTER_KEPT: [&str; 9] = [
-    "image/tiff",
-    "image/bmp",
-    "image/gif",
-    "image/jpeg",
-    "image/webp",
-    "image/png",
-    "image/svg+xml",
-    "text/plain",
-    "text/plain;charset=utf-8",
-];
-
-/// The type the stand-in's clipboard manager keeps a selection offering `mimes` under.
-fn kept_by_mutter(mimes: &[String]) -> Option<&'static str> {
-    MUTTER_KEPT
-        .iter()
-        .rev()
-        .copied()
-        .find(|kept| mimes.iter().any(|m| m == kept))
-}
-
 /// Who owns the stand-in's selection, and what reading it gives.
 #[derive(Clone)]
 enum Owned {
@@ -111,7 +88,7 @@ impl Desk {
             }
             Owned::Session(_) => {
                 d.kept = None;
-                let Some(best) = kept_by_mutter(&mimes).map(str::to_string) else {
+                let Some(best) = kept_mime(&mimes).map(str::to_string) else {
                     return;
                 };
                 let pipe = ask(&mut d, &best);
@@ -126,7 +103,7 @@ impl Desk {
                 });
             }
             Owned::Program(e) => {
-                d.kept = kept_by_mutter(&mimes)
+                d.kept = kept_mime(&mimes)
                     .and_then(|best| e.iter().find(|(m, _)| m == best))
                     .cloned();
             }
@@ -348,7 +325,7 @@ impl Rig {
 const UTF8: &str = "text/plain;charset=utf-8";
 const COPY: &[(&str, &[u8])] = &[(UTF8, b"ours"), ("text/html", b"<b>ours</b>")];
 /// The type KeePassXC and KDE's tools mark a password with.
-const HINT: &str = "x-kde-passwordManagerHint";
+const HINT: &str = CLIPBOARD_SECRET_HINTS[0];
 const SECRET: &[(&str, &[u8])] = &[(UTF8, b"hunter2"), (HINT, b"secret")];
 
 #[test]
