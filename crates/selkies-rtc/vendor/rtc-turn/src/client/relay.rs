@@ -26,6 +26,13 @@ const PERM_LIFETIME: Duration = Duration::from_secs(300);
 /// stops retrying it. Each rejection carries a fresh nonce, so a well-behaved server accepts the
 /// first retry; the bound only stops a server that keeps rejecting from looping the client.
 pub(super) const MAX_RETRY_ATTEMPTS: u16 = 3;
+/// How soon a refresh that got no answer is tried again.
+///
+/// The refresh timers move a full interval ahead when a refresh is sent, not when it is
+/// answered. Waiting that interval after a lost refresh leaves little or no margin: at the
+/// default allocation interval of half the lifetime, the next attempt lands on the moment the
+/// server expires the allocation.
+const REFRESH_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// Smallest step the allocation-refresh timer may advance by.
 ///
 /// The timer advances by a fixed cadence from its own previous value, which keeps the refresh
@@ -703,6 +710,49 @@ impl Relay<'_> {
             );
         }
         Ok(())
+    }
+
+    /// Puts a binding whose ChannelBind went unanswered back where it was before the request,
+    /// with its channel number: a first bind back to `Idle`, a refresh back to `Ready`. Either
+    /// way the next send binds again.
+    pub(super) fn rewind_binding(&mut self, bind_addr: SocketAddr) {
+        if let Some(b) = self.client.binding_mgr.get_by_addr(&bind_addr) {
+            match b.state() {
+                BindingState::Request => b.set_state(BindingState::Idle),
+                BindingState::Refresh => b.set_state(BindingState::Ready),
+                _ => {}
+            }
+        }
+    }
+
+    /// Reports a keep-alive Refresh that got no answer, and tries again soon rather than a full
+    /// interval later.
+    pub(super) fn handle_refresh_allocation_timeout(&mut self, now: Instant, id: TransactionId) {
+        if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
+            relay.refresh_alloc_timer = relay
+                .refresh_alloc_timer
+                .min(now.add(REFRESH_RETRY_INTERVAL));
+            self.client.events.push_back(Event::RefreshAllocationError(
+                id,
+                self.relayed_addr,
+                Error::ErrTimeout,
+            ));
+        }
+    }
+
+    /// Reports a timer-driven permission refresh that got no answer, and tries again soon rather
+    /// than a full interval later.
+    pub(super) fn handle_refresh_permissions_timeout(&mut self, now: Instant, id: TransactionId) {
+        if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
+            relay.refresh_perms_timer = relay
+                .refresh_perms_timer
+                .min(now.add(REFRESH_RETRY_INTERVAL));
+            self.client.events.push_back(Event::RefreshPermissionsError(
+                id,
+                self.relayed_addr,
+                Error::ErrTimeout,
+            ));
+        }
     }
 
     fn send_channel_data(&mut self, now: Instant, data: &[u8], channel_number: u16) -> Result<()> {

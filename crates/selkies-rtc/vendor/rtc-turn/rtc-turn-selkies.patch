@@ -1,5 +1,5 @@
 diff --git a/src/client/client_test.rs b/src/client/client_test.rs
-index 9c2f798..6324fdd 100644
+index 9c2f798..79fc68d 100644
 --- a/src/client/client_test.rs
 +++ b/src/client/client_test.rs
 @@ -8,6 +8,16 @@ fn test_crypto_provider() -> std::sync::Arc<dyn crypto::RTCCryptoProvider> {
@@ -154,7 +154,7 @@ index 9c2f798..6324fdd 100644
  
      assert!(
          !client.relays.contains_key(&relayed_addr),
-@@ -940,6 +1002,446 @@ fn test_an_error_reply_without_a_nonce_is_reported_under_the_id_allocate_returne
+@@ -940,6 +1002,693 @@ fn test_an_error_reply_without_a_nonce_is_reported_under_the_id_allocate_returne
      Ok(())
  }
  
@@ -598,10 +598,257 @@ index 9c2f798..6324fdd 100644
 +    Ok(())
 +}
 +
++// Refreshes nobody answers.
++//
++// A ChannelBind, Refresh or CreatePermission that keeps something alive on the server has to be
++// tried again in time when it runs out of retransmissions. See webrtc-rs/rtc#294.
++
++/// A client holding an allocation granted at `at` with a 600 s lifetime, a permitted peer, and a
++/// channel to that peer bound at `at`. Nothing is left queued.
++fn client_with_bound_channel(at: Instant) -> Result<(Client, RelayedAddr, SocketAddr)> {
++    let (mut client, relayed_addr) = client_with_allocation(at)?;
++    let bind = bind_channel(&mut client, relayed_addr, at)?;
++    answer(&mut client, at, &bind, None, vec![])?;
++    while client.poll_write().is_some() {}
++    while client.poll_event().is_some() {}
++    Ok((client, relayed_addr, STALE_NONCE_PEER.parse().unwrap()))
++}
++
++/// Every request the client has queued, decoded. ChannelData and indications are skipped.
++fn drain_requests(client: &mut Client) -> Vec<Message> {
++    std::iter::from_fn(|| next_request(client)).collect()
++}
++
++/// A ChannelBind refresh that times out must be tried again before the server expires the
++/// channel.
++///
++/// A channel binding lasts 10 minutes on the server unless refreshed (RFC 8656 §12). `send`
++/// refreshes a `Ready` binding older than 300 s by moving it to `Refresh` and sending a
++/// ChannelBind. If that transaction times out, nothing reaches `handle_channel_bind_response`:
++/// `TransactionMap::handle_timeout` only removes the transaction. The binding stays in `Refresh`,
++/// which `send` treats as usable but never refreshes again, so it keeps sending ChannelData on a
++/// channel the server drops 10 minutes after the last successful bind. Relayed data then stops
++/// with no error.
++#[test]
++fn test_timed_out_channel_bind_refresh_is_retried_before_the_channel_expires() -> Result<()> {
++    let base = Instant::now();
++    let t = |secs| base + Duration::from_secs(secs);
++    let (mut client, relayed_addr, peer) = client_with_bound_channel(t(0))?;
++
++    // The server expires the channel at t(600) unless a ChannelBind succeeds before then.
++    let channel_expires = t(600);
++
++    // Run the client's own timers up to the send, so time never goes backwards.
++    let mut now = t(301);
++    while let Some(deadline) = client.poll_timeout() {
++        if deadline > now {
++            break;
++        }
++        client.handle_timeout(deadline)?;
++    }
++    drain_requests(&mut client);
++    while client.poll_event().is_some() {}
++
++    // A send just past 300 s starts the refresh.
++    client.relay(relayed_addr)?.send_to(now, b"frame", peer)?;
++    let refresh = drain_requests(&mut client)
++        .into_iter()
++        .find(|msg| msg.typ.method == METHOD_CHANNEL_BIND)
++        .expect("a binding older than 300 s is refreshed on send")
++        .transaction_id;
++
++    // The server never answers. Send every 3 s, as ICE consent checks on the pair would, and
++    // drive the client's timers in between, until the channel has expired. After the refresh
++    // times out, any new ChannelBind counts, whether a send or a timer sent it.
++    let mut timed_out = false;
++    let mut rebinds = 0;
++    let mut count_rebinds = |requests: Vec<Message>, timed_out: bool| {
++        if timed_out {
++            rebinds += requests
++                .iter()
++                .filter(|msg| {
++                    msg.typ.method == METHOD_CHANNEL_BIND && msg.transaction_id != refresh
++                })
++                .count();
++        }
++    };
++    while now < channel_expires {
++        let next_send = now + Duration::from_secs(3);
++        while let Some(deadline) = client.poll_timeout() {
++            if deadline > next_send {
++                break;
++            }
++            client.handle_timeout(deadline)?;
++            while let Some(event) = client.poll_event() {
++                if matches!(event, Event::TransactionTimeout(id) if id == refresh) {
++                    timed_out = true;
++                }
++            }
++            count_rebinds(drain_requests(&mut client), timed_out);
++        }
++        now = next_send;
++        client.relay(relayed_addr)?.send_to(now, b"frame", peer)?;
++        count_rebinds(drain_requests(&mut client), timed_out);
++    }
++
++    assert!(timed_out, "the unanswered ChannelBind refresh times out");
++    assert!(
++        rebinds > 0,
++        "after the refresh timed out, no ChannelBind was sent before the channel expired at \
++         600 s; the binding is stuck in {:?} and ChannelData now goes to a dead channel",
++        client.binding_mgr.find_by_addr(&peer).unwrap().state(),
++    );
++
++    client.close()
++}
++
++/// An allocation Refresh that times out must be tried again before the allocation expires.
++///
++/// The refresh timer moves forward when the request is sent (`Relay::handle_timeout`), not when
++/// it is answered. At the default spacing of half the lifetime, the next attempt after a timeout
++/// is due at the moment the server expires the allocation, so one lost refresh loses the relay.
++#[test]
++fn test_timed_out_allocation_refresh_is_retried_before_the_allocation_expires() -> Result<()> {
++    let base = Instant::now();
++    let t = |secs| base + Duration::from_secs(secs);
++    // Granted at t(0) with a 600 s lifetime, so the server expires it at t(600) unless a Refresh
++    // succeeds before then.
++    let (mut client, _relayed_addr, _peer) = client_with_bound_channel(t(0))?;
++    let allocation_expires = t(600);
++
++    // Drive every deadline the client reports, answering nothing, until the allocation expires.
++    let mut refreshes = vec![];
++    let mut timeouts = vec![];
++    while let Some(deadline) = client.poll_timeout() {
++        if deadline >= allocation_expires {
++            break;
++        }
++        client.handle_timeout(deadline)?;
++        for msg in drain_requests(&mut client) {
++            // Retransmissions repeat the same id; only a new id is a new attempt.
++            let id = msg.transaction_id;
++            if msg.typ.method == METHOD_REFRESH && !refreshes.iter().any(|(_, seen)| *seen == id) {
++                refreshes.push((deadline, id));
++            }
++        }
++        while let Some(event) = client.poll_event() {
++            if let Event::TransactionTimeout(id) = event {
++                timeouts.push(id);
++            }
++        }
++    }
++
++    let (first_at, first) = *refreshes
++        .first()
++        .expect("the allocation is refreshed at half its lifetime");
++    assert_eq!(first_at, t(300));
++    assert!(
++        timeouts.contains(&first),
++        "the unanswered Refresh times out"
++    );
++    assert!(
++        refreshes.len() > 1,
++        "after the Refresh at 300 s timed out, no new Refresh was sent before the allocation \
++         expired at 600 s"
++    );
++
++    client.close()
++}
++
++/// A keep-alive Refresh that times out is reported as an event carrying its transaction id and
++/// the allocation it was refreshing, so a caller can tell which relay is at risk.
++#[test]
++fn test_timed_out_allocation_refresh_is_reported_with_its_transaction_id() -> Result<()> {
++    let base = Instant::now();
++    let t = |secs| base + Duration::from_secs(secs);
++    let (mut client, relayed_addr, _peer) = client_with_bound_channel(t(0))?;
++
++    // Drive the timers through the first Refresh at 300 s and its timeout, answering nothing.
++    let mut first_refresh = None;
++    let mut failures = vec![];
++    while let Some(deadline) = client.poll_timeout() {
++        if deadline >= t(320) {
++            break;
++        }
++        client.handle_timeout(deadline)?;
++        for msg in drain_requests(&mut client) {
++            if msg.typ.method == METHOD_REFRESH && first_refresh.is_none() {
++                first_refresh = Some(msg.transaction_id);
++            }
++        }
++        while let Some(event) = client.poll_event() {
++            if let Event::RefreshAllocationError(id, relayed, err) = event {
++                failures.push((id, relayed, err));
++            }
++        }
++    }
++
++    let first_refresh = first_refresh.expect("the allocation is refreshed at half its lifetime");
++    let (id, relayed, err) = failures
++        .first()
++        .expect("the timed-out Refresh is reported as RefreshAllocationError");
++    assert_eq!(*id, first_refresh);
++    assert_eq!(*relayed, relayed_addr);
++    assert_eq!(*err, Error::ErrTimeout);
++
++    client.close()
++}
++
++/// A timer-driven permission refresh that times out is tried again before the next scheduled
++/// refresh, and is reported as an event.
++///
++/// Permissions last 300 s and are refreshed every 120 s. Waiting the full interval after a lost
++/// refresh leaves one more chance before the permission expires and the server drops the peer's
++/// traffic.
++#[test]
++fn test_timed_out_permission_refresh_is_retried_and_reported() -> Result<()> {
++    let base = Instant::now();
++    let t = |secs| base + Duration::from_secs(secs);
++    let (mut client, relayed_addr, _peer) = client_with_bound_channel(t(0))?;
++
++    let mut refreshes = vec![];
++    let mut failures = vec![];
++    while let Some(deadline) = client.poll_timeout() {
++        if deadline >= t(240) {
++            break;
++        }
++        client.handle_timeout(deadline)?;
++        for msg in drain_requests(&mut client) {
++            if msg.typ.method == METHOD_CREATE_PERMISSION
++                && !refreshes.iter().any(|(_, id)| *id == msg.transaction_id)
++            {
++                refreshes.push((deadline, msg.transaction_id));
++            }
++        }
++        while let Some(event) = client.poll_event() {
++            if let Event::RefreshPermissionsError(id, relayed, err) = event {
++                failures.push((id, relayed, err));
++            }
++        }
++    }
++
++    let (first_at, first) = *refreshes
++        .first()
++        .expect("permissions are refreshed every 120 s");
++    assert_eq!(first_at, t(120));
++    assert!(
++        refreshes.len() > 1,
++        "after the permission refresh at 120 s timed out, it wasn't tried again before 240 s"
++    );
++    let (id, relayed, err) = failures
++        .first()
++        .expect("the timed-out refresh is reported as RefreshPermissionsError");
++    assert_eq!(*id, first);
++    assert_eq!(*relayed, relayed_addr);
++    assert_eq!(*err, Error::ErrTimeout);
++
++    client.close()
++}
++
  /// The authenticated retry after a 401 is a new transaction, and RFC 8489 §6 wants every new
  /// transaction under a fresh, cryptographically random 96-bit id. It used to go out under the
  /// anonymous request's id with its last byte bumped — predictable, and the only reason
-@@ -1355,7 +1857,11 @@ fn test_forged_success_responses_are_discarded() -> Result<()> {
+@@ -1355,7 +2104,11 @@ fn test_forged_success_responses_are_discarded() -> Result<()> {
  /// Servers can't sign all of their errors. One that is signed has to be signed right, though.
  #[test]
  fn test_error_responses_may_be_unsigned() -> Result<()> {
@@ -614,7 +861,7 @@ index 9c2f798..6324fdd 100644
          for (mut test, request) in signed_requests()? {
              let error = build(
                  &[
-@@ -1373,7 +1879,7 @@ fn test_error_responses_may_be_unsigned() -> Result<()> {
+@@ -1373,7 +2126,7 @@ fn test_error_responses_may_be_unsigned() -> Result<()> {
              assert_eq!(
                  !test.client.has_transaction(&request.transaction_id),
                  accepted,
@@ -623,7 +870,7 @@ index 9c2f798..6324fdd 100644
                  request.typ.method
              );
          }
-@@ -1414,11 +1920,12 @@ fn test_response_to_a_request_signed_with_replaced_credentials() -> Result<()> {
+@@ -1414,11 +2167,12 @@ fn test_response_to_a_request_signed_with_replaced_credentials() -> Result<()> {
      let mut test = TestClient::established()?;
      test.client.refresh_allocations(test.now)?;
      let request = test.request();
@@ -638,7 +885,7 @@ index 9c2f798..6324fdd 100644
      assert!(test.client.has_transaction(&request.transaction_id));
      test.receive(TURN_SERVER, &build(&response, Some("pass")))?;
      assert!(!test.client.has_transaction(&request.transaction_id));
-@@ -1430,7 +1937,7 @@ fn test_response_to_a_request_signed_with_replaced_credentials() -> Result<()> {
+@@ -1430,7 +2184,7 @@ fn test_response_to_a_request_signed_with_replaced_credentials() -> Result<()> {
      test.client.refresh_allocations(test.now)?;
      let request = test.request();
      let response = granted(&request, RELAYED, 300);
@@ -647,7 +894,7 @@ index 9c2f798..6324fdd 100644
      assert!(!test.client.has_transaction(&request.transaction_id));
      Ok(())
  }
-@@ -1597,3 +2104,268 @@ fn test_messages_from_strangers_are_silently_discarded() -> Result<()> {
+@@ -1597,3 +2351,268 @@ fn test_messages_from_strangers_are_silently_discarded() -> Result<()> {
      assert!(test.receive(STUN_SERVER, &malformed).is_err());
      Ok(())
  }
@@ -917,10 +1164,27 @@ index 9c2f798..6324fdd 100644
 +    Ok(())
 +}
 diff --git a/src/client/mod.rs b/src/client/mod.rs
-index c2d6e07..c890ef2 100644
+index c2d6e07..87f7636 100644
 --- a/src/client/mod.rs
 +++ b/src/client/mod.rs
-@@ -396,34 +396,39 @@ impl Client {
+@@ -90,6 +90,16 @@ pub enum Event {
+     /// A CreatePermission failed.
+     CreatePermissionError(TransactionId, Error),
+ 
++    /// A Refresh that keeps this allocation alive got no answer. The client tries again
++    /// shortly; until one succeeds the allocation is at risk of expiring. The id is the one
++    /// its [`Event::TransactionTimeout`] carries.
++    RefreshAllocationError(TransactionId, RelayedAddr, Error),
++    /// A CreatePermission the client sent on its own timer, to keep this allocation's
++    /// permissions alive, got no answer. The client tries again shortly; until one succeeds
++    /// the permissions are at risk of expiring. The id is the one its
++    /// [`Event::TransactionTimeout`] carries.
++    RefreshPermissionsError(TransactionId, RelayedAddr, Error),
++
+     /// Data arrived from a peer through the relay.
+     ///
+     /// The channel number is `Some` when it came as ChannelData and `None` when it came as a
+@@ -396,34 +406,39 @@ impl Client {
                      self.handle_allocate_response(now, msg, tr.transaction_type)?;
                  }
                  METHOD_CREATE_PERMISSION => {
@@ -967,7 +1231,7 @@ index c2d6e07..c890ef2 100644
                      }
                  }
                  _ => {}
-@@ -507,12 +512,15 @@ impl Client {
+@@ -507,12 +522,15 @@ impl Client {
          let msg = {
              let attrs: Vec<Box<dyn Setter + '_>> = if !self.software.text.is_empty() {
                  vec![
@@ -985,7 +1249,7 @@ index c2d6e07..c890ef2 100644
              };
  
              let mut msg = Message::new();
-@@ -647,7 +655,7 @@ impl Client {
+@@ -647,7 +665,7 @@ impl Client {
      pub fn allocate(&mut self, now: Instant) -> Result<TransactionId> {
          let mut msg = Message::new();
          msg.build(&[
@@ -994,7 +1258,7 @@ index c2d6e07..c890ef2 100644
              Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)),
              Box::new(RequestedTransport {
                  // Always a UDP relay, however the server is reached: REQUESTED-TRANSPORT
-@@ -715,7 +723,7 @@ impl Client {
+@@ -715,7 +733,7 @@ impl Client {
                  // remembers the id allocate() returned, so the caller still hears about this
                  // allocation under the one it holds.
                  msg.build(&[
@@ -1003,11 +1267,61 @@ index c2d6e07..c890ef2 100644
                      Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)),
                      Box::new(RequestedTransport {
                          // Always a UDP relay, however the server is reached: REQUESTED-TRANSPORT
+@@ -840,6 +858,34 @@ impl Client {
+         });
+     }
+ 
++    /// Undoes the state a request that ran out of retransmissions left waiting on its answer, so
++    /// the next attempt comes before the server expires what the request was keeping alive.
++    fn handle_transaction_timeout(&mut self, now: Instant, tr: Transaction) {
++        match tr.transaction_type {
++            TransactionType::ChannelBindRequest(relayed_addr, bind_addr, _) => {
++                if let Ok(mut relay) = self.relay(relayed_addr) {
++                    relay.rewind_binding(bind_addr);
++                }
++            }
++            // A zero lifetime is a `close()`: nothing is left to keep alive.
++            TransactionType::RefreshRequest(relayed_addr, lifetime, retry)
++                if !lifetime.is_zero() =>
++            {
++                if let Ok(mut relay) = self.relay(relayed_addr) {
++                    relay.handle_refresh_allocation_timeout(now, retry.first_id);
++                }
++            }
++            // `None` is the timer's refresh of every permission; a first CreatePermission
++            // carries its peer, and its caller already holds the id to match the timeout to.
++            TransactionType::CreatePermissionRequest(relayed_addr, None, retry) => {
++                if let Ok(mut relay) = self.relay(relayed_addr) {
++                    relay.handle_refresh_permissions_timeout(now, retry.first_id);
++                }
++            }
++            _ => {}
++        }
++    }
++
+     // PerformTransaction performs STUN transaction
+     fn perform_transaction(
+         &mut self,
+diff --git a/src/client/proto.rs b/src/client/proto.rs
+index 04c14e2..df25d31 100644
+--- a/src/client/proto.rs
++++ b/src/client/proto.rs
+@@ -39,7 +39,9 @@ impl sansio::Protocol<TaggedBytesMut, TaggedBytesMut, ()> for Client {
+     }
+ 
+     fn handle_timeout(&mut self, now: Instant) -> Result<(), Self::Error> {
+-        self.tr_map.handle_timeout(now);
++        for tr in self.tr_map.handle_timeout(now) {
++            self.handle_transaction_timeout(now, tr);
++        }
+ 
+         #[allow(clippy::map_clone)]
+         let relayed_addrs: Vec<SocketAddr> = self.relays.keys().map(|key| *key).collect();
 diff --git a/src/client/relay.rs b/src/client/relay.rs
-index a27d62f..acb4a8c 100644
+index a27d62f..0632957 100644
 --- a/src/client/relay.rs
 +++ b/src/client/relay.rs
-@@ -22,7 +22,10 @@ const PERM_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
+@@ -22,7 +22,17 @@ const PERM_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
  // https://datatracker.ietf.org/doc/html/rfc8656#name-permissions-2
  // The Permission Lifetime MUST be 300 seconds (= 5 minutes).
  const PERM_LIFETIME: Duration = Duration::from_secs(300);
@@ -1016,10 +1330,17 @@ index a27d62f..acb4a8c 100644
 +/// stops retrying it. Each rejection carries a fresh nonce, so a well-behaved server accepts the
 +/// first retry; the bound only stops a server that keeps rejecting from looping the client.
 +pub(super) const MAX_RETRY_ATTEMPTS: u16 = 3;
++/// How soon a refresh that got no answer is tried again.
++///
++/// The refresh timers move a full interval ahead when a refresh is sent, not when it is
++/// answered. Waiting that interval after a lost refresh leaves little or no margin: at the
++/// default allocation interval of half the lifetime, the next attempt lands on the moment the
++/// server expires the allocation.
++const REFRESH_RETRY_INTERVAL: Duration = Duration::from_secs(5);
  /// Smallest step the allocation-refresh timer may advance by.
  ///
  /// The timer advances by a fixed cadence from its own previous value, which keeps the refresh
-@@ -85,9 +88,9 @@ impl RelayState {
+@@ -85,9 +95,9 @@ impl RelayState {
          match Nonce::get_from_as(msg, ATTR_NONCE) {
              Ok(nonce) => {
                  self.nonce = nonce;
@@ -1031,7 +1352,7 @@ index a27d62f..acb4a8c 100644
          }
      }
  }
-@@ -128,6 +131,7 @@ impl Relay<'_> {
+@@ -128,6 +138,7 @@ impl Relay<'_> {
                      now,
                      &[peer_addr],
                      Some(peer_addr),
@@ -1039,7 +1360,7 @@ index a27d62f..acb4a8c 100644
                  )?));
              }
              Ok(None)
-@@ -251,13 +255,14 @@ impl Relay<'_> {
+@@ -251,13 +262,14 @@ impl Relay<'_> {
                          bind_number,
                          nonce,
                          long_term_integrity_key,
@@ -1055,7 +1376,7 @@ index a27d62f..acb4a8c 100644
                      Box::new(MessageType::new(METHOD_SEND, CLASS_INDICATION)),
                      Box::new(proto::data::Data(p.to_vec())),
                      Box::new(proto::peeraddr::PeerAddress {
-@@ -288,6 +293,7 @@ impl Relay<'_> {
+@@ -288,6 +300,7 @@ impl Relay<'_> {
                      bind_number,
                      nonce,
                      long_term_integrity_key,
@@ -1063,7 +1384,7 @@ index a27d62f..acb4a8c 100644
                  )?;
              }
  
-@@ -314,12 +320,13 @@ impl Relay<'_> {
+@@ -314,12 +327,13 @@ impl Relay<'_> {
          now: Instant,
          peer_addrs: &[SocketAddr],
          peer_addr_opt: Option<SocketAddr>,
@@ -1078,7 +1399,7 @@ index a27d62f..acb4a8c 100644
                      Box::new(MessageType::new(METHOD_CREATE_PERMISSION, CLASS_REQUEST)),
                  ];
  
-@@ -344,12 +351,13 @@ impl Relay<'_> {
+@@ -344,12 +358,13 @@ impl Relay<'_> {
                  msg
              };
  
@@ -1093,7 +1414,7 @@ index a27d62f..acb4a8c 100644
                  Some(integrity_key),
              ))
          } else {
-@@ -359,51 +367,83 @@ impl Relay<'_> {
+@@ -359,51 +374,83 @@ impl Relay<'_> {
  
      pub(super) fn handle_create_permission_response(
          &mut self,
@@ -1203,7 +1524,7 @@ index a27d62f..acb4a8c 100644
                  Box::new(MessageType::new(METHOD_REFRESH, CLASS_REQUEST)),
                  Box::new(proto::lifetime::Lifetime(lifetime)),
                  Box::new(username),
-@@ -416,12 +456,13 @@ impl Relay<'_> {
+@@ -416,12 +463,13 @@ impl Relay<'_> {
                  Box::new(FINGERPRINT),
              ])?;
  
@@ -1218,7 +1539,7 @@ index a27d62f..acb4a8c 100644
                  Some(integrity_key),
              );
  
-@@ -435,8 +476,11 @@ impl Relay<'_> {
+@@ -435,8 +483,11 @@ impl Relay<'_> {
          &mut self,
          now: Instant,
          res: Message,
@@ -1230,7 +1551,7 @@ index a27d62f..acb4a8c 100644
          let result = if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
              if res.typ.class == CLASS_ERROR_RESPONSE {
                  let mut code = ErrorCodeAttribute::default();
-@@ -445,7 +489,15 @@ impl Relay<'_> {
+@@ -445,7 +496,15 @@ impl Relay<'_> {
                      Err(Error::Other(format!("{}", res.typ)))
                  } else if code.code == CODE_STALE_NONCE {
                      relay.set_nonce_from_msg(&res);
@@ -1247,7 +1568,7 @@ index a27d62f..acb4a8c 100644
                      Ok(())
                  } else {
                      Err(Error::Other(format!("{} (error {})", res.typ, code)))
-@@ -478,6 +530,10 @@ impl Relay<'_> {
+@@ -478,6 +537,10 @@ impl Relay<'_> {
              self.client.relays.remove(&self.relayed_addr);
              debug!("allocation released; relay {} dropped", self.relayed_addr);
          }
@@ -1258,7 +1579,7 @@ index a27d62f..acb4a8c 100644
  
          result
      }
-@@ -490,13 +546,14 @@ impl Relay<'_> {
+@@ -490,13 +553,14 @@ impl Relay<'_> {
                  debug!("no permission to refresh");
                  return Ok(());
              }
@@ -1274,7 +1595,7 @@ index a27d62f..acb4a8c 100644
      fn channel_bind(
          &mut self,
          now: Instant,
-@@ -505,10 +562,11 @@ impl Relay<'_> {
+@@ -505,10 +569,11 @@ impl Relay<'_> {
          bind_number: u16,
          nonce: Nonce,
          long_term_integrity_key: Vec<u8>,
@@ -1287,7 +1608,7 @@ index a27d62f..acb4a8c 100644
                  Box::new(MessageType::new(METHOD_CHANNEL_BIND, CLASS_REQUEST)),
                  Box::new(proto::peeraddr::PeerAddress {
                      ip: bind_addr.ip(),
-@@ -534,11 +592,12 @@ impl Relay<'_> {
+@@ -534,11 +599,12 @@ impl Relay<'_> {
          };
  
          debug!("UDPConn.bind call PerformTransaction 1");
@@ -1301,7 +1622,7 @@ index a27d62f..acb4a8c 100644
              Some(long_term_integrity_key),
          );
  
-@@ -550,6 +609,7 @@ impl Relay<'_> {
+@@ -550,6 +616,7 @@ impl Relay<'_> {
          now: Instant,
          res: Message,
          bind_addr: SocketAddr,
@@ -1309,7 +1630,7 @@ index a27d62f..acb4a8c 100644
      ) -> Result<()> {
          if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
              let result = if res.typ.class == CLASS_ERROR_RESPONSE {
-@@ -559,7 +619,15 @@ impl Relay<'_> {
+@@ -559,7 +626,15 @@ impl Relay<'_> {
                      Err(Error::Other(format!("{}", res.typ)))
                  } else if code.code == CODE_STALE_NONCE {
                      relay.set_nonce_from_msg(&res);
@@ -1326,7 +1647,7 @@ index a27d62f..acb4a8c 100644
                  } else {
                      Err(Error::Other(format!("{} (error {})", res.typ, code)))
                  }
-@@ -589,6 +657,54 @@ impl Relay<'_> {
+@@ -589,6 +664,97 @@ impl Relay<'_> {
          }
      }
  
@@ -1378,11 +1699,54 @@ index a27d62f..acb4a8c 100644
 +        Ok(())
 +    }
 +
++    /// Puts a binding whose ChannelBind went unanswered back where it was before the request,
++    /// with its channel number: a first bind back to `Idle`, a refresh back to `Ready`. Either
++    /// way the next send binds again.
++    pub(super) fn rewind_binding(&mut self, bind_addr: SocketAddr) {
++        if let Some(b) = self.client.binding_mgr.get_by_addr(&bind_addr) {
++            match b.state() {
++                BindingState::Request => b.set_state(BindingState::Idle),
++                BindingState::Refresh => b.set_state(BindingState::Ready),
++                _ => {}
++            }
++        }
++    }
++
++    /// Reports a keep-alive Refresh that got no answer, and tries again soon rather than a full
++    /// interval later.
++    pub(super) fn handle_refresh_allocation_timeout(&mut self, now: Instant, id: TransactionId) {
++        if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
++            relay.refresh_alloc_timer = relay
++                .refresh_alloc_timer
++                .min(now.add(REFRESH_RETRY_INTERVAL));
++            self.client.events.push_back(Event::RefreshAllocationError(
++                id,
++                self.relayed_addr,
++                Error::ErrTimeout,
++            ));
++        }
++    }
++
++    /// Reports a timer-driven permission refresh that got no answer, and tries again soon rather
++    /// than a full interval later.
++    pub(super) fn handle_refresh_permissions_timeout(&mut self, now: Instant, id: TransactionId) {
++        if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
++            relay.refresh_perms_timer = relay
++                .refresh_perms_timer
++                .min(now.add(REFRESH_RETRY_INTERVAL));
++            self.client.events.push_back(Event::RefreshPermissionsError(
++                id,
++                self.relayed_addr,
++                Error::ErrTimeout,
++            ));
++        }
++    }
++
      fn send_channel_data(&mut self, now: Instant, data: &[u8], channel_number: u16) -> Result<()> {
          let mut ch_data = proto::chandata::ChannelData {
              data: data.to_vec(),
 diff --git a/src/client/transaction.rs b/src/client/transaction.rs
-index 95ec96e..52aa619 100644
+index 95ec96e..a57d262 100644
 --- a/src/client/transaction.rs
 +++ b/src/client/transaction.rs
 @@ -8,9 +8,28 @@ use std::time::{Duration, Instant};
@@ -1467,21 +1831,45 @@ index 95ec96e..52aa619 100644
              TransactionType::ChannelBindRequest(..) => METHOD_CHANNEL_BIND,
          }
      }
-@@ -217,10 +267,15 @@ impl TransactionMap {
+@@ -206,7 +256,9 @@ impl TransactionMap {
+         eto
+     }
  
+-    pub(crate) fn handle_timeout(&mut self, now: Instant) {
++    /// Retransmits what is due, and removes and returns the transactions that ran out of
++    /// retransmissions, so the client can undo the state that was waiting on their answers.
++    pub(crate) fn handle_timeout(&mut self, now: Instant) -> Vec<Transaction> {
+         let mut keys = vec![];
+         for (key, tr) in self.tr_map.iter_mut() {
+             tr.handle_timeout(now);
+@@ -215,16 +267,24 @@ impl TransactionMap {
+             }
+         }
+ 
++        let mut timed_out = vec![];
          for key in keys {
-             let exhausted = self.tr_map.remove(&key);
+-            let exhausted = self.tr_map.remove(&key);
 -            // The authenticated Allocate retry is the one request whose caller knows it by
 -            // another id than the one on the wire.
+-            let timed_out = match exhausted.as_ref().map(|tr| &tr.transaction_type) {
+-                Some(TransactionType::AllocateRequest { allocation, .. }) => *allocation,
++            let Some(tr) = self.tr_map.remove(&key) else {
++                continue;
++            };
 +            // Where the request on the wire and the one its caller knows have different ids:
 +            // the authenticated Allocate retry, and a request sent again after a 438 (Stale Nonce).
-             let timed_out = match exhausted.as_ref().map(|tr| &tr.transaction_type) {
-                 Some(TransactionType::AllocateRequest { allocation, .. }) => *allocation,
-+                Some(
-+                    TransactionType::CreatePermissionRequest(_, _, retry)
-+                    | TransactionType::RefreshRequest(_, _, retry)
-+                    | TransactionType::ChannelBindRequest(_, _, retry),
-+                ) => retry.first_id,
++            let id = match &tr.transaction_type {
++                TransactionType::AllocateRequest { allocation, .. } => *allocation,
++                TransactionType::CreatePermissionRequest(_, _, retry)
++                | TransactionType::RefreshRequest(_, _, retry)
++                | TransactionType::ChannelBindRequest(_, _, retry) => retry.first_id,
                  _ => key,
              };
-             self.events.push_back(Event::TransactionTimeout(timed_out));
+-            self.events.push_back(Event::TransactionTimeout(timed_out));
++            self.events.push_back(Event::TransactionTimeout(id));
++            timed_out.push(tr);
+         }
++        timed_out
+     }
+ 
+     pub(crate) fn poll_transmit(&mut self) -> Option<TransportMessage<BytesMut>> {

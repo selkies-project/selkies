@@ -1442,6 +1442,253 @@ fn test_a_retried_permission_that_is_never_answered_times_out_under_its_first_id
     Ok(())
 }
 
+// Refreshes nobody answers.
+//
+// A ChannelBind, Refresh or CreatePermission that keeps something alive on the server has to be
+// tried again in time when it runs out of retransmissions. See webrtc-rs/rtc#294.
+
+/// A client holding an allocation granted at `at` with a 600 s lifetime, a permitted peer, and a
+/// channel to that peer bound at `at`. Nothing is left queued.
+fn client_with_bound_channel(at: Instant) -> Result<(Client, RelayedAddr, SocketAddr)> {
+    let (mut client, relayed_addr) = client_with_allocation(at)?;
+    let bind = bind_channel(&mut client, relayed_addr, at)?;
+    answer(&mut client, at, &bind, None, vec![])?;
+    while client.poll_write().is_some() {}
+    while client.poll_event().is_some() {}
+    Ok((client, relayed_addr, STALE_NONCE_PEER.parse().unwrap()))
+}
+
+/// Every request the client has queued, decoded. ChannelData and indications are skipped.
+fn drain_requests(client: &mut Client) -> Vec<Message> {
+    std::iter::from_fn(|| next_request(client)).collect()
+}
+
+/// A ChannelBind refresh that times out must be tried again before the server expires the
+/// channel.
+///
+/// A channel binding lasts 10 minutes on the server unless refreshed (RFC 8656 §12). `send`
+/// refreshes a `Ready` binding older than 300 s by moving it to `Refresh` and sending a
+/// ChannelBind. If that transaction times out, nothing reaches `handle_channel_bind_response`:
+/// `TransactionMap::handle_timeout` only removes the transaction. The binding stays in `Refresh`,
+/// which `send` treats as usable but never refreshes again, so it keeps sending ChannelData on a
+/// channel the server drops 10 minutes after the last successful bind. Relayed data then stops
+/// with no error.
+#[test]
+fn test_timed_out_channel_bind_refresh_is_retried_before_the_channel_expires() -> Result<()> {
+    let base = Instant::now();
+    let t = |secs| base + Duration::from_secs(secs);
+    let (mut client, relayed_addr, peer) = client_with_bound_channel(t(0))?;
+
+    // The server expires the channel at t(600) unless a ChannelBind succeeds before then.
+    let channel_expires = t(600);
+
+    // Run the client's own timers up to the send, so time never goes backwards.
+    let mut now = t(301);
+    while let Some(deadline) = client.poll_timeout() {
+        if deadline > now {
+            break;
+        }
+        client.handle_timeout(deadline)?;
+    }
+    drain_requests(&mut client);
+    while client.poll_event().is_some() {}
+
+    // A send just past 300 s starts the refresh.
+    client.relay(relayed_addr)?.send_to(now, b"frame", peer)?;
+    let refresh = drain_requests(&mut client)
+        .into_iter()
+        .find(|msg| msg.typ.method == METHOD_CHANNEL_BIND)
+        .expect("a binding older than 300 s is refreshed on send")
+        .transaction_id;
+
+    // The server never answers. Send every 3 s, as ICE consent checks on the pair would, and
+    // drive the client's timers in between, until the channel has expired. After the refresh
+    // times out, any new ChannelBind counts, whether a send or a timer sent it.
+    let mut timed_out = false;
+    let mut rebinds = 0;
+    let mut count_rebinds = |requests: Vec<Message>, timed_out: bool| {
+        if timed_out {
+            rebinds += requests
+                .iter()
+                .filter(|msg| {
+                    msg.typ.method == METHOD_CHANNEL_BIND && msg.transaction_id != refresh
+                })
+                .count();
+        }
+    };
+    while now < channel_expires {
+        let next_send = now + Duration::from_secs(3);
+        while let Some(deadline) = client.poll_timeout() {
+            if deadline > next_send {
+                break;
+            }
+            client.handle_timeout(deadline)?;
+            while let Some(event) = client.poll_event() {
+                if matches!(event, Event::TransactionTimeout(id) if id == refresh) {
+                    timed_out = true;
+                }
+            }
+            count_rebinds(drain_requests(&mut client), timed_out);
+        }
+        now = next_send;
+        client.relay(relayed_addr)?.send_to(now, b"frame", peer)?;
+        count_rebinds(drain_requests(&mut client), timed_out);
+    }
+
+    assert!(timed_out, "the unanswered ChannelBind refresh times out");
+    assert!(
+        rebinds > 0,
+        "after the refresh timed out, no ChannelBind was sent before the channel expired at \
+         600 s; the binding is stuck in {:?} and ChannelData now goes to a dead channel",
+        client.binding_mgr.find_by_addr(&peer).unwrap().state(),
+    );
+
+    client.close()
+}
+
+/// An allocation Refresh that times out must be tried again before the allocation expires.
+///
+/// The refresh timer moves forward when the request is sent (`Relay::handle_timeout`), not when
+/// it is answered. At the default spacing of half the lifetime, the next attempt after a timeout
+/// is due at the moment the server expires the allocation, so one lost refresh loses the relay.
+#[test]
+fn test_timed_out_allocation_refresh_is_retried_before_the_allocation_expires() -> Result<()> {
+    let base = Instant::now();
+    let t = |secs| base + Duration::from_secs(secs);
+    // Granted at t(0) with a 600 s lifetime, so the server expires it at t(600) unless a Refresh
+    // succeeds before then.
+    let (mut client, _relayed_addr, _peer) = client_with_bound_channel(t(0))?;
+    let allocation_expires = t(600);
+
+    // Drive every deadline the client reports, answering nothing, until the allocation expires.
+    let mut refreshes = vec![];
+    let mut timeouts = vec![];
+    while let Some(deadline) = client.poll_timeout() {
+        if deadline >= allocation_expires {
+            break;
+        }
+        client.handle_timeout(deadline)?;
+        for msg in drain_requests(&mut client) {
+            // Retransmissions repeat the same id; only a new id is a new attempt.
+            let id = msg.transaction_id;
+            if msg.typ.method == METHOD_REFRESH && !refreshes.iter().any(|(_, seen)| *seen == id) {
+                refreshes.push((deadline, id));
+            }
+        }
+        while let Some(event) = client.poll_event() {
+            if let Event::TransactionTimeout(id) = event {
+                timeouts.push(id);
+            }
+        }
+    }
+
+    let (first_at, first) = *refreshes
+        .first()
+        .expect("the allocation is refreshed at half its lifetime");
+    assert_eq!(first_at, t(300));
+    assert!(
+        timeouts.contains(&first),
+        "the unanswered Refresh times out"
+    );
+    assert!(
+        refreshes.len() > 1,
+        "after the Refresh at 300 s timed out, no new Refresh was sent before the allocation \
+         expired at 600 s"
+    );
+
+    client.close()
+}
+
+/// A keep-alive Refresh that times out is reported as an event carrying its transaction id and
+/// the allocation it was refreshing, so a caller can tell which relay is at risk.
+#[test]
+fn test_timed_out_allocation_refresh_is_reported_with_its_transaction_id() -> Result<()> {
+    let base = Instant::now();
+    let t = |secs| base + Duration::from_secs(secs);
+    let (mut client, relayed_addr, _peer) = client_with_bound_channel(t(0))?;
+
+    // Drive the timers through the first Refresh at 300 s and its timeout, answering nothing.
+    let mut first_refresh = None;
+    let mut failures = vec![];
+    while let Some(deadline) = client.poll_timeout() {
+        if deadline >= t(320) {
+            break;
+        }
+        client.handle_timeout(deadline)?;
+        for msg in drain_requests(&mut client) {
+            if msg.typ.method == METHOD_REFRESH && first_refresh.is_none() {
+                first_refresh = Some(msg.transaction_id);
+            }
+        }
+        while let Some(event) = client.poll_event() {
+            if let Event::RefreshAllocationError(id, relayed, err) = event {
+                failures.push((id, relayed, err));
+            }
+        }
+    }
+
+    let first_refresh = first_refresh.expect("the allocation is refreshed at half its lifetime");
+    let (id, relayed, err) = failures
+        .first()
+        .expect("the timed-out Refresh is reported as RefreshAllocationError");
+    assert_eq!(*id, first_refresh);
+    assert_eq!(*relayed, relayed_addr);
+    assert_eq!(*err, Error::ErrTimeout);
+
+    client.close()
+}
+
+/// A timer-driven permission refresh that times out is tried again before the next scheduled
+/// refresh, and is reported as an event.
+///
+/// Permissions last 300 s and are refreshed every 120 s. Waiting the full interval after a lost
+/// refresh leaves one more chance before the permission expires and the server drops the peer's
+/// traffic.
+#[test]
+fn test_timed_out_permission_refresh_is_retried_and_reported() -> Result<()> {
+    let base = Instant::now();
+    let t = |secs| base + Duration::from_secs(secs);
+    let (mut client, relayed_addr, _peer) = client_with_bound_channel(t(0))?;
+
+    let mut refreshes = vec![];
+    let mut failures = vec![];
+    while let Some(deadline) = client.poll_timeout() {
+        if deadline >= t(240) {
+            break;
+        }
+        client.handle_timeout(deadline)?;
+        for msg in drain_requests(&mut client) {
+            if msg.typ.method == METHOD_CREATE_PERMISSION
+                && !refreshes.iter().any(|(_, id)| *id == msg.transaction_id)
+            {
+                refreshes.push((deadline, msg.transaction_id));
+            }
+        }
+        while let Some(event) = client.poll_event() {
+            if let Event::RefreshPermissionsError(id, relayed, err) = event {
+                failures.push((id, relayed, err));
+            }
+        }
+    }
+
+    let (first_at, first) = *refreshes
+        .first()
+        .expect("permissions are refreshed every 120 s");
+    assert_eq!(first_at, t(120));
+    assert!(
+        refreshes.len() > 1,
+        "after the permission refresh at 120 s timed out, it wasn't tried again before 240 s"
+    );
+    let (id, relayed, err) = failures
+        .first()
+        .expect("the timed-out refresh is reported as RefreshPermissionsError");
+    assert_eq!(*id, first);
+    assert_eq!(*relayed, relayed_addr);
+    assert_eq!(*err, Error::ErrTimeout);
+
+    client.close()
+}
+
 /// The authenticated retry after a 401 is a new transaction, and RFC 8489 §6 wants every new
 /// transaction under a fresh, cryptographically random 96-bit id. It used to go out under the
 /// anonymous request's id with its last byte bumped — predictable, and the only reason
