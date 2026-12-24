@@ -2743,6 +2743,38 @@ fn a_dmabuf_takes_the_prime_2_descriptor_only_where_the_driver_lists_it() {
     }
 }
 
+/// A frame at another place in the same buffer, as a swapchain in one allocation hands over, is
+/// imported as laid out rather than read through the import of the frame before it; the first
+/// one's own import is kept no longer than its layout stands.
+#[test]
+fn a_dmabuf_laid_out_anew_is_imported_anew() {
+    use crate::encoders::dmabuf::{DRM_FORMAT_XBGR8888, DmabufDesc};
+    mock::reset(Driver::generous());
+    let mut enc = VaapiEncoder::on_device(
+        device(),
+        &settings(Codec::H264, false),
+        Codec::H264,
+        Input::Dmabuf,
+    )
+    .unwrap();
+    let buffer = tiled_dmabuf(0);
+    let first = DmabufDesc::from(&buffer);
+    let mut moved = first;
+    moved.planes[0].offset = 4096;
+    let mut wider = first;
+    wider.planes[0].stride += 256;
+    let mut swapped = first;
+    swapped.drm_format = DRM_FORMAT_XBGR8888;
+    for (n, (frame, imports)) in [(first, 1), (first, 1), (moved, 2), (wider, 3), (swapped, 4)]
+        .into_iter()
+        .enumerate()
+    {
+        enc.encode_dmabuf_desc(&frame, n as u64, 25, n == 0)
+            .unwrap();
+        assert_eq!(mock::with(|d| d.imported.len()), imports, "frame {n}");
+    }
+}
+
 /// On iHD, an external dmabuf carrying Meteor Lake / Arrow Lake's compressed Tile 4 clear-color
 /// modifier (`0x10000000000000f`) is rejected before `vaCreateSurfaces` is called (so the Wayland
 /// direct-scanout path falls back to compositing instead of feeding iHD's broken import), while an

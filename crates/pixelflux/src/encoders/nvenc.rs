@@ -4682,7 +4682,12 @@ impl NvencEncoder {
             let fd = plane0.fd;
             let drm_format = dmabuf.drm_format;
             let modifier = dmabuf.modifier;
-            let identity = DmaBufIdentity::probe(fd, modifier, self.width, self.height);
+            let session_sized = DmabufDesc {
+                width: self.width,
+                height: self.height,
+                ..*dmabuf
+            };
+            let identity = DmaBufIdentity::probe(fd, &session_sized);
             let _ = (self.cuda.cuCtxPushCurrent_v2)(self.cuda_context);
 
             // First, before anything can fail: each signal the server was asked for has exactly
