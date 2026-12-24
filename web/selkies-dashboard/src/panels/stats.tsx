@@ -50,7 +50,7 @@ import { FloatingPanel } from "@/panels/floating-panel";
 import { SectionAccordion, SectionItem } from "@/panels/section-accordion";
 import { meterLabel, snapshotGauges, snapshotMeters, snapshotRows, snapshotStrip, snapshotTiles, useCopyReport, useDiagnosticsBundle, useStatsFramerate, useStatsGraphs, useStreamSnapshot, type DiagnosticsDialogState, type GaugeSpec, type GraphData, type Snapshot, type Status, type StatusMarkComponent } from "@/panels/stats-data";
 import { graphPath } from "../../../selkies-web-core/lib/stream-stats-view.ts";
-import { getPrefixedKey } from "@/utils";
+import { getPrefixedKey, storeItem } from "@/utils";
 import { t } from "@/i18n";
 
 const GRAPH_WIDTH = 240;
@@ -411,7 +411,7 @@ export function StreamStats({ bar }: { bar?: boolean }) {
 
   const toggle = (
     <HeaderButton label={detailed ? t("stats.compactView") : t("stats.detailedView")} onClick={() => {
-      localStorage.setItem(getPrefixedKey("stats_detailed"), String(!detailed));
+      storeItem(getPrefixedKey("stats_detailed"), String(!detailed));
       setDetailed(!detailed);
     }}>
       {detailed ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}

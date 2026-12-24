@@ -28,6 +28,8 @@
  * @module
  */
 
+import { storeItem } from './page-storage.ts';
+
 /** What a display streams with, as `display_settings` carries it. */
 export const DISPLAY_SETTINGS: string[] = ['encoder', 'framerate', 'video_crf', 'video_fullcolor', 'video_10bit',
   'video_streaming_mode', 'jpeg_quality', 'paint_over_jpeg_quality', 'use_paint_over_quality',
@@ -86,7 +88,7 @@ export function restoreHeldPicks(keyFor: (name: string) => string, appName: stri
       const pick = window.localStorage.getItem(pickKeyFor(keyFor, name));
       if (pick === null) continue;
       if (pick === '') window.localStorage.removeItem(key);
-      else window.localStorage.setItem(key, pick);
+      else storeItem(key, pick);
       window.localStorage.removeItem(pickKeyFor(keyFor, name));
     }
   } catch (e) { /* storage unavailable */ }
@@ -111,9 +113,9 @@ export function holdDisplaySettings(keyFor: (name: string) => string, appName: s
       if (window.localStorage.getItem(key) === value
           && (name !== DERIVED_SETTING || window.localStorage.getItem(pickKey) !== null)) continue;
       if (window.localStorage.getItem(pickKey) === null) {
-        window.localStorage.setItem(pickKey, window.localStorage.getItem(key) ?? '');
+        storeItem(pickKey, window.localStorage.getItem(key) ?? '');
       }
-      window.localStorage.setItem(key, value);
+      storeItem(key, value);
       changed[name] = values[name];
     }
     if (Object.keys(changed).length > 0) {

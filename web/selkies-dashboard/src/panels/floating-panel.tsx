@@ -13,7 +13,7 @@
  * @module
  */
 import * as React from "react";
-import { getPrefixedKey } from "@/utils";
+import { getPrefixedKey, storeItem } from "@/utils";
 import { type Fraction, isFraction, place, useAnchorDrag, useElementSize, useViewport } from "@/panels/anchor";
 
 const MARGIN = 16;
@@ -42,7 +42,7 @@ export function FloatingPanel({ initial, storageKey, className, children }: Floa
   const size = useElementSize(ref, { width: 300, height: 200 });
   const position = place(anchor, viewport, size, MARGIN);
   const { dragging, begin } = useAnchorDrag(setAnchor, viewport, size, MARGIN, (last) => {
-    if (storageKey && last) localStorage.setItem(getPrefixedKey(storageKey), JSON.stringify(last));
+    if (storageKey && last) storeItem(getPrefixedKey(storageKey), JSON.stringify(last));
   });
 
   const onPointerDown = (event: React.PointerEvent) => {

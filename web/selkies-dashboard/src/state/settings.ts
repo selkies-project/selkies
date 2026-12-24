@@ -50,7 +50,7 @@ import { resolveSpec, resolveBoolean, resolveString, isEncoderBackends, isSettin
     KEYBOARD_KEYS_ONLY_SPEC, IME_PREEDIT_SPEC, IME_PREEDIT_MODES, MAC_OPTION_AS_ALT_SPEC,
     type SettingSpec } from "../../../selkies-web-core/lib/conditional-settings.ts";
 import { getPrefixedKey, computeRenderableSettings, getLastServerSettings,
-    getLastEffectiveCursorState, getLastAudioDevices, isSecondaryDisplay, onCoreMessage, serverSettingsOf, type ServerSetting, type ServerSettings } from "@/utils";
+    getLastEffectiveCursorState, getLastAudioDevices, isSecondaryDisplay, onCoreMessage, serverSettingsOf, storeItem, type ServerSetting, type ServerSettings } from "@/utils";
 import { t } from "@/i18n";
 import { storedChoice } from "../../../selkies-web-core/lib/held-settings.ts";
 import { numberOr, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
@@ -350,8 +350,8 @@ export function useStreamSettings() {
     const writeConditional = <V>(spec: SettingSpec, uiValue: V, setValue: (value: V) => void, opts: { persist?: boolean; picked?: boolean } = {}) => {
         setValue(uiValue);
         if (opts.persist) {
-            localStorage.setItem(getPrefixedKey(spec.storageKey), spec.serialize ? spec.serialize(uiValue) : String(uiValue));
-            localStorage.setItem(explicitChoiceKey(spec), "true");
+            storeItem(getPrefixedKey(spec.storageKey), spec.serialize ? spec.serialize(uiValue) : String(uiValue));
+            storeItem(explicitChoiceKey(spec), "true");
         }
         const derived = !opts.persist && !opts.picked;
         spec.propagate!(spec.toServer ? spec.toServer(uiValue) : uiValue, conditionalCtx, {
@@ -706,7 +706,7 @@ export function useStreamSettings() {
     const setDpi = (value: string) => {
         const newDpi = Number.parseInt(value, 10);
         setSelectedDpi(newDpi);
-        localStorage.setItem(getPrefixedKey('scaling_dpi'), newDpi.toString());
+        storeItem(getPrefixedKey('scaling_dpi'), newDpi.toString());
         debouncedPostSetting({ scaling_dpi: newDpi });
     };
 
@@ -720,7 +720,7 @@ export function useStreamSettings() {
     /** Stores a plain setting and posts it to the server. */
     const storeAndPost = <V extends string | number>(key: string, value: V, setValue: (v: V) => void) => {
         setValue(value);
-        localStorage.setItem(getPrefixedKey(key), String(value));
+        storeItem(getPrefixedKey(key), String(value));
         debouncedPostSetting({ [key]: value });
     };
 
@@ -756,7 +756,7 @@ export function useStreamSettings() {
         const choice = index === framerateOptions.display ? FRAMERATE_DISPLAY : String(selected);
         setFramerate(selected);
         setFramerateChoice(choice);
-        localStorage.setItem(getPrefixedKey('framerate'), choice);
+        storeItem(getPrefixedKey('framerate'), choice);
         debouncedPostSetting({ framerate: choice === FRAMERATE_DISPLAY ? choice : selected });
     };
 
@@ -792,8 +792,8 @@ export function useStreamSettings() {
         const evenHeight = roundDownToEven(height);
         setManualWidth(evenWidth.toString());
         setManualHeight(evenHeight.toString());
-        localStorage.setItem(getPrefixedKey('manual_width'), evenWidth.toString());
-        localStorage.setItem(getPrefixedKey('manual_height'), evenHeight.toString());
+        storeItem(getPrefixedKey('manual_width'), evenWidth.toString());
+        storeItem(getPrefixedKey('manual_height'), evenHeight.toString());
         window.postMessage({ type: 'setManualResolution', width: evenWidth, height: evenHeight }, window.location.origin);
         deriveHidpiForResolution(true);
         deriveDpiForResolution();

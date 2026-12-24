@@ -163,8 +163,9 @@ import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
-import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks, isHeldSetting, storedChoice, withoutHeldDerived } from './lib/held-settings.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, webTransportBar, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, selectedDisplayId, rememberSelectedDisplay, isDisplayId, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
+import { storeItem } from './lib/page-storage.ts';
+import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, isHeldSetting, releaseHeldSettings, restoreHeldPicks, storedChoice, withoutHeldDerived } from './lib/held-settings.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream, selectedDisplayId, rememberSelectedDisplay, isDisplayId, webTransportBar } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import {
   wireCodecName, wireFrameIsKey, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor,
@@ -1340,19 +1341,6 @@ window.onload = (): void => {
 };
 
 const storageAppName = getStorageAppName();
-/**
- * localStorage write that degrades a full or unavailable store to a warning
- * instead of throwing QuotaExceededError into the caller.
- * @param key
- * @param value
- */
-const safeSetItem = (key: string, value: string): void => {
-  try {
-    window.localStorage.setItem(key, value);
-  } catch (e) {
-    console.warn("Selkies: could not persist '%s' to localStorage:", key, e);
-  }
-};
 
 /**
  * Storage key of the software-decode preference. A hardware H.264 decoder can
@@ -2069,7 +2057,7 @@ const setParam = (key: string, value: number | boolean | string | null | undefin
   if (value === null || value === undefined) {
     window.localStorage.removeItem(finalKey);
   } else {
-    safeSetItem(finalKey, value.toString());
+    storeItem(finalKey, value.toString());
   }
 };
 /** Stores an integer setting; `null` removes the key. */
@@ -2118,7 +2106,7 @@ function encoderIsFallback(): boolean {
 function storeFallbackEncoder(encoder: string, why: string): void {
   try {
     if (window.localStorage.getItem(ENCODER_PICK_KEY) === null) {
-      safeSetItem(ENCODER_PICK_KEY, getStringParam('encoder', ''));
+      storeItem(ENCODER_PICK_KEY, getStringParam('encoder', ''));
     }
     window.sessionStorage.setItem(FALLBACK_TAB_KEY, fallbackStamp(why));
   } catch (e) { /* storage unavailable */ }
@@ -2142,10 +2130,10 @@ function holdCrashSafeSettings(why: string): void {
     for (const [name, value] of Object.entries(CRASH_SAFE_SETTINGS)) {
       const key = prefixedStorageKey(name);
       if (window.localStorage.getItem(`${key}_pick`) === null) {
-        safeSetItem(`${key}_pick`, window.localStorage.getItem(key) ?? '');
+        storeItem(`${key}_pick`, window.localStorage.getItem(key) ?? '');
       }
       if (value === null) window.localStorage.removeItem(key);
-      else safeSetItem(key, value);
+      else storeItem(key, value);
     }
     window.sessionStorage.setItem(FALLBACK_TAB_KEY, fallbackStamp(why));
   } catch (e) { /* storage unavailable */ }
@@ -4402,7 +4390,7 @@ function switchDisplayInPlace(target: string, position?: string): void {
       const url = new URL(window.location.href);
       url.searchParams.delete('display');
       if (/^#display\d+/.test(fragment)) url.hash = token ? `token=${encodeURIComponent(token)}` : '';
-      window.history.replaceState(null, '', url.href);
+      window.history.replaceState(window.history.state, '', url.href);
     } catch (e) { /* history unavailable */ }
   }
   reloadDisplayScopedSettings();
@@ -8979,7 +8967,7 @@ class WorkerWebSocket {
     webTransportFailed = 0;
     webTransportOutcome = null;
     window.__SELKIES_STREAMING_MODE__ = mode;
-    safeSetItem(`${storageAppName}_stream_mode`, mode);
+    storeItem(`${storageAppName}_stream_mode`, mode);
     const moves = wanted ? webTransportBar() === null && websocket instanceof WorkerWebSocket : webTransportOn;
     if (!moves) { tellTransport(); return; }
     console.log(`[websockets] The server streams over ${wanted ? 'WebTransport' : 'the WebSocket'} now; going over to it.`);
@@ -10888,7 +10876,7 @@ function reloadPossiblyFlippingMode(res: Response): void {
   try { flipGuard = sessionStorage.getItem('selkies_mode_flip'); } catch (e) { /* ignore */ }
   if (!wsEverOpened && !flipGuard && res.status === 409) {
     try { sessionStorage.setItem('selkies_mode_flip', '1'); } catch (e) { /* ignore */ }
-    safeSetItem(`${storageAppName}_stream_mode`, 'webrtc');
+    storeItem(`${storageAppName}_stream_mode`, 'webrtc');
     console.warn('[websockets] Server is serving WebRTC (endpoint 409); switching stored mode.');
   }
   location.reload();
@@ -12158,7 +12146,7 @@ function initiateFallback(error: Error | DOMException, context: string): void {
     } else {
         let crashCount = Number.parseInt(window.localStorage.getItem(CRASH_COUNT_KEY) || '0');
         crashCount++;
-        safeSetItem(CRASH_COUNT_KEY, crashCount.toString());
+        storeItem(CRASH_COUNT_KEY, crashCount.toString());
         const why = `decoder crash ${crashCount} in this browser (${context}: ${(error && error.message) || error})`;
         let encoder = null;
         if (crashCount >= 3) {
@@ -12168,7 +12156,7 @@ function initiateFallback(error: Error | DOMException, context: string): void {
         } else {
             // Un-escalating from jpeg would loop the ladder on builds whose
             // WebCodecs claims H.264 support but fails at decode().
-            safeSetItem(CRASH_COUNT_KEY, '0');
+            storeItem(CRASH_COUNT_KEY, '0');
         }
         if (encoder) storeFallbackEncoder(encoder, why);
         holdCrashSafeSettings(why);

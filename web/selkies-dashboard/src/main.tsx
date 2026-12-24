@@ -21,6 +21,7 @@
  * vendored copy.
  * @module
  */
+import '../../selkies-web-core/lib/page-storage.ts';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';

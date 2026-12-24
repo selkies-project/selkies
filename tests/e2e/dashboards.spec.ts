@@ -2713,6 +2713,50 @@ async function audioDevicesBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** Fills the page's `localStorage` until it takes nothing more, before any script of the page runs. */
+const FULL_STORAGE_JS = `if (!localStorage.getItem('fill0')) {
+    for (let size = 1 << 20, n = 0; size >= 1; ) {
+        try { localStorage.setItem('fill' + n, 'x'.repeat(size)); n++; } catch { size >>= 1; }
+    }
+}`;
+
+/**
+ * A browser without storage to give keeps the dashboard, and a switch in it
+ * reaches the server: one whose store is full, or `refused`, Firefox with
+ * cookies blocked, where `localStorage` throws as it is read.
+ */
+async function noStorageBlock(host: Host, layout: string, refused = false): Promise<Checks> {
+    const name = `${refused ? 'refused' : 'full'}-storage-${layout}`;
+    const res = new Checks(name);
+    const url = await dashboardServer(host, name, layout, 'websockets', { SELKIES_RATE_CONTROL_MODE: 'crf' });
+    try {
+        const browser = refused ? await launchBrowser('firefox', { 'network.cookie.cookieBehavior': 2 }) : await launchChromium();
+        try {
+            const ctx = await modeContext(browser, 'websockets');
+            await ctx.addInitScript({ content: WIRE_TAP_JS });
+            if (!refused) await ctx.addInitScript({ content: FULL_STORAGE_JS });
+            const page = await ctx.newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            await sleep(5000);
+            const taken = await ev<string>(page, "(() => { try { localStorage.setItem('probe', 'x'.repeat(4096)); return localStorage.getItem('probe') ? 'kept' : 'lost'; } catch (e) { return e.name; } })()");
+            const chrome = await page.locator(CHROME).count();
+            res.check('the dashboard stays on the page', chrome > 0, [chrome, taken]);
+            if (layout === 'default' && chrome) {
+                await sidebarSection(page, 'Video');
+                await page.locator('#usePaintOverQualityToggle').click();
+                await sleep(1500);
+                const sent = await ev<string[]>(page, "(window.__wireSent || []).filter((d) => typeof d === 'string' && d.startsWith('SETTINGS,') && d.includes('use_paint_over_quality'))");
+                res.check('and a switch applies', sent.at(-1)?.includes('"use_paint_over_quality":false') === true, sent.at(-1)?.slice(0, 200));
+            }
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
 const ENGINES: readonly Engine[] = ['chromium', 'firefox', 'webkit'];
 type Run = (host: Host) => Promise<Checks[]>;
@@ -2753,6 +2797,8 @@ const RUNS: Record<string, Run> = {
     'hidden-sidebar-keys': async (h) => [await hiddenSidebarKeysBlock(h)],
     'long-stats': async (h) => [await longStatsBlock(h)],
     'audio-devices': async (h) => [await audioDevicesBlock(h)],
+    'full-storage': perLayout((h, l) => noStorageBlock(h, l)),
+    'refused-storage': async (h) => [await noStorageBlock(h, 'default', true)],
     'failed-folder': async (h) => [await failedFolderBlock(h)],
     'folder-loading': async (h) => [await folderLoadingBlock(h)],
     'app-name': async (h) => {

@@ -20,7 +20,7 @@ import * as React from "react";
 import { Crosshair, Gamepad2, Gauge, Hand, Keyboard, Maximize, Touchpad } from "lucide-react";
 import { STREAMS, type StreamSpec } from "@/panels/catalog";
 import { useDashboard } from "@/state/dashboard";
-import { getPrefixedKey, onCoreMessage } from "@/utils";
+import { getPrefixedKey, onCoreMessage, storeItem } from "@/utils";
 import { t } from "@/i18n";
 
 /**
@@ -193,8 +193,8 @@ const barPrefsListeners = new Set<() => void>();
 /** Replaces both preferences, keeps the keys, and wakes every reader. */
 function writeBarPrefs(next: ChromePrefs): void {
   barPrefs = next;
-  localStorage.setItem(getPrefixedKey("bar_strip"), String(next.barStrip));
-  localStorage.setItem(getPrefixedKey("bar_translucency"), String(next.translucency));
+  storeItem(getPrefixedKey("bar_strip"), String(next.barStrip));
+  storeItem(getPrefixedKey("bar_translucency"), String(next.translucency));
   barPrefsListeners.forEach((listener) => listener());
 }
 

@@ -7,7 +7,7 @@
 import { Fragment, useState } from "react";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { SwitchRow } from "@/panels/controls";
-import { computeRenderableSettings, getLastServerSettings, getPrefixedKey } from "@/utils";
+import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, storeItem } from "@/utils";
 import { t } from "@/i18n";
 import { PROJECT_URL, useDashboard } from "@/state/dashboard";
 
@@ -68,7 +68,7 @@ export function ShortcutsMenu() {
 	const toggle = () => {
 		const value = !enabled;
 		setEnabled(value);
-		localStorage.setItem(getPrefixedKey("keyboard_shortcuts"), String(value));
+		storeItem(getPrefixedKey("keyboard_shortcuts"), String(value));
 		window.postMessage({ type: 'settings', settings: { keyboard_shortcuts: value } },
 			window.location.origin);
 	};

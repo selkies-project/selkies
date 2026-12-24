@@ -405,6 +405,8 @@ pub static SUITES: &[Suite] = &[
             "cpu-threading",
             "app-name",
             "audio-devices",
+            "full-storage",
+            "refused-storage",
         ],
         name: None,
     },

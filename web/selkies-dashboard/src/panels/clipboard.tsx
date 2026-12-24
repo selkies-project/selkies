@@ -8,7 +8,7 @@ import { useState, useEffect, useRef } from "react";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { ActionButton, SwitchRow, Clip } from "@/panels/controls";
-import { computeRenderableSettings, getLastClipboardContent, getLastServerSettings, getPrefixedKey, onCoreMessage, serverSettingsOf, storedBool, type ServerSetting } from "@/utils";
+import { computeRenderableSettings, getLastClipboardContent, getLastServerSettings, getPrefixedKey, onCoreMessage, serverSettingsOf, storedBool, type ServerSetting, storeItem } from "@/utils";
 import { t } from "@/i18n";
 
 /**
@@ -102,7 +102,7 @@ export function Clipboard() {
 	const toggleClientSetting = (key: string, value: boolean,
 		setValue: (v: boolean) => void) => {
 		setValue(value);
-		localStorage.setItem(getPrefixedKey(key), String(value));
+		storeItem(getPrefixedKey(key), String(value));
 		window.postMessage({ type: 'settings', settings: { [key]: value } }, window.location.origin);
 	};
 

@@ -35,7 +35,7 @@ import { PALETTE_CHORDS, PALETTE_KEYS, TOUCH_SCROLL_KEY, TRACKPAD_SPEEDS, TRACKP
   formatChord, parseChord, readUserChords, writeUserChords, type ChordEvent } from "../../../selkies-web-core/lib/touch-controls.ts";
 import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, getPrintJobs, hardwareKeyboard,
   displayId as initialDisplayId, isMobileClient, isSecondaryDisplay, isViewerUrlMode, isViewOnlyShare, onCoreMessage, serverSettingsOf,
-  setPageDisplayId, storedBool, type Renderable, type ServerSettings } from "@/utils";
+  setPageDisplayId, storedBool, type Renderable, type ServerSettings, storeItem } from "@/utils";
 import { getStorageAppName, isDisplayId } from "../../../selkies-web-core/lib/util.ts";
 import { LAYOUTS, layoutById, resolveLayout, storeLayout, type LayoutSpec } from "@/layouts";
 import { errorName, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
@@ -395,7 +395,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   React.useEffect(() => {
-    localStorage.setItem(getPrefixedKey("stats_strip"), String(statsOpen));
+    storeItem(getPrefixedKey("stats_strip"), String(statsOpen));
   }, [statsOpen]);
 
   const toggleGamepad = React.useCallback(() => {

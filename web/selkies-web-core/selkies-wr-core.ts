@@ -120,6 +120,7 @@ import { createPresentMeter, watchVideo } from './lib/present-meter.ts';
 import { FRAMERATE_DISPLAY, requestedFramerate, watchDisplayRefresh } from './lib/display-refresh.ts';
 import { operatorScalingDpi, screenScopedKey, watchScreen } from './lib/screen-scaling.ts';
 import type { ScreenWatch } from './lib/screen-scaling.ts';
+import { storeItem } from './lib/page-storage.ts';
 import { DISPLAY_SETTINGS, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks, storedChoice, withoutHeldDerived } from './lib/held-settings.ts';
 import type { ClipboardChannelMessage, CursorData, DisplayConfig, DisplaySettingsPayload, PrintDocument, SettingsPayload } from './lib/webrtc.ts';
 import type { ClipboardDigest, ClipboardSkip } from './lib/clipboard-sync.ts';
@@ -704,14 +705,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	const storageAppName = getStorageAppName();
 	/** The last server_settings payload, posted again when the display's settings change under the dashboards. */
 	let lastServerSettings: Record<string, ServerSettingEntry> | null = null;
-	/** Writes a key, degrading a full or unavailable store to a warning. */
-	const safeSetItem = (key: string, value: string): void => {
-		try {
-			window.localStorage.setItem(key, value);
-		} catch (e) {
-			console.warn("Selkies: could not persist '%s' to localStorage:", key, e);
-		}
-	};
 
 	/**
 	 * Settings that get a `_display2` suffix on the second-display page, so the
@@ -807,7 +800,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (value === null || value === undefined) {
 				window.localStorage.removeItem(prefixedKey);
 		} else {
-				safeSetItem(prefixedKey, value.toString());
+				storeItem(prefixedKey, value.toString());
 		}
 	};
 	const getBoolParam = <D>(key: string, default_value: D): boolean | D => {
@@ -823,7 +816,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (value === null || value === undefined) {
 				window.localStorage.removeItem(prefixedKey);
 		} else {
-				safeSetItem(prefixedKey, value.toString());
+				storeItem(prefixedKey, value.toString());
 		}
 	};
 	const getStringParam = <D>(key: string, default_value: D): string | D => {
@@ -836,7 +829,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (value === null || value === undefined) {
 				window.localStorage.removeItem(prefixedKey);
 		} else {
-				safeSetItem(prefixedKey, value.toString());
+				storeItem(prefixedKey, value.toString());
 		}
 	};
 
@@ -2209,7 +2202,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 						const { token } = readUrlFragment();
 						url.hash = token ? `token=${encodeURIComponent(token)}` : '';
 					}
-					window.history.replaceState(null, '', url.href);
+					window.history.replaceState(window.history.state, '', url.href);
 				} catch (e) { /* history unavailable */ }
 				window.location.reload();
 				break;

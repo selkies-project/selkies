@@ -29,6 +29,7 @@
  * @module
  */
 
+import { storeItem } from "./lib/page-storage.ts";
 import { getStorageAppName } from "./lib/util.ts";
 import { titleFromManifest } from "./lib/page-title.ts";
 import { fields, stringOr } from "./lib/narrow.ts";
@@ -63,14 +64,6 @@ const STREAM_MODE_WEBTRANSPORT = "webtransport";
 const urlForKey: string = window.location.origin + window.location.pathname;
 const storageAppName: string = getStorageAppName();
 const getPrefixedKey = (key: string): string => {return `${storageAppName}_${key}`}
-/** Writes a key, degrading a full or unavailable store to a warning. */
-const safeSetItem = (key: string, value: string): void => {
-    try {
-        localStorage.setItem(key, value);
-    } catch (e) {
-        console.warn(`Selkies: could not persist '${key}' to localStorage:`, e);
-    }
-};
 
 /**
  * Migrates settings from the legacy key prefix and prunes token-scoped keys.
@@ -121,12 +114,12 @@ const safeSetItem = (key: string, value: string): void => {
                 const newKey = newPrefix + suffix;
                 if (localStorage.getItem(newKey) === null) {
                     const val = localStorage.getItem(oldKey);
-                    if (val !== null) safeSetItem(newKey, val);
+                    if (val !== null) storeItem(newKey, val);
                 }
             }
             console.log(`Migrated ${oldKeys.length} setting(s) from old storage prefix "${oldPrefix}" to "${newPrefix}".`);
         }
-        safeSetItem(migratedFlagKey, '1');
+        storeItem(migratedFlagKey, '1');
     } catch (e) {
         console.warn('Storage key migration skipped due to error:', e);
     }
@@ -166,7 +159,7 @@ function handleMessage(event: MessageEvent<{ type?: string; mode?: string }>): v
     const mode = message.type === "mode" ? transportNamed(message.mode) : undefined;
     if (mode) {
         console.log(`Switching streaming mode to: ${mode}`);
-        safeSetItem(getPrefixedKey('stream_mode'), mode);
+        storeItem(getPrefixedKey('stream_mode'), mode);
         if ((mode === STREAM_MODE_WEBRTC) === (window.__SELKIES_STREAMING_MODE__ === STREAM_MODE_WEBRTC)) return;
 
         setTimeout(() => {
@@ -181,7 +174,7 @@ function handleMessage(event: MessageEvent<{ type?: string; mode?: string }>): v
  * @throws On any other mode.
  */
 function switchStreamingMode(newMode: string): void {
-    safeSetItem(getPrefixedKey('stream_mode'), newMode);
+    storeItem(getPrefixedKey('stream_mode'), newMode);
     window.__SELKIES_STREAMING_MODE__ = newMode;
     switch (newMode) {
         case STREAM_MODE_WEBRTC:
