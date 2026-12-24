@@ -936,7 +936,10 @@ impl Dispatcher {
     /// only the characters its keymap cannot spell pasted via the clipboard in between, which
     /// only a toolkit honoring the paste chord takes; a lone one nothing took rides KWin's
     /// temporary keymap after all. Without the fake input the batch is one
-    /// paste. Never through the keymap overlay.
+    /// paste. Never through the keymap overlay. On a host capture whose host lets its
+    /// keymap be set (Mutter's `SetKeymap`), the batch goes to the host whole after the
+    /// virtual keyboard, typed as keys over its own keymap with spare keys bound to what its
+    /// layout lacks ([`Self::host_type_text`]).
     async fn flush_text_buffer(self: &Arc<Self>, buffer: &mut String) {
         if buffer.is_empty() {
             return;
@@ -945,6 +948,10 @@ impl Dispatcher {
         match self.wl_type_text(&text).await {
             Ok(()) => return,
             Err(e) => debug!(target: "input", "virtual-keyboard batch failed ({e})"),
+        }
+        match self.host_type_text(&text).await {
+            Ok(()) => return,
+            Err(e) => debug!(target: "input", "host keymap batch not taken ({e})"),
         }
         let stretches = self.fake_input_stretches(&text).await;
         // A paste ahead of the first typed stretch would split a batch a missing fake input pastes whole.
@@ -1928,6 +1935,18 @@ impl Dispatcher {
     /// case of a Caps Lock letter onto another level. A Caps Lock the seat holds locked already
     /// gives that lower case its capital alone. `Error::Unavailable` when nothing was typed
     /// and the next rung should run.
+    /// Type `text` on the host of a host capture through its keymap, in order with the keys
+    /// sent before it; `Error::Unavailable` where the host takes no text that way.
+    async fn host_type_text(&self, text: &str) -> Result<(), pixelflux::Error> {
+        let Some(seat) = self.seat.clone() else {
+            return Err(pixelflux::Error::Unavailable("no compositor seat".into()));
+        };
+        let text = text.to_string();
+        tokio::task::spawn_blocking(move || seat.type_text_host(text))
+            .await
+            .unwrap_or_else(|e| Err(pixelflux::Error::Capture(e.to_string())))
+    }
+
     async fn fake_input_type(&self, mut keysyms: Vec<u32>) -> Result<(), pixelflux::Error> {
         let Some(seat) = self.seat.clone() else {
             return Err(pixelflux::Error::Unavailable("no compositor seat".into()));
