@@ -49,7 +49,7 @@ pub(super) fn start_screens(
     display_id: Option<u32>,
     track: Track,
 ) -> Result<pixelflux::recorder::RecordingStatus, pixelflux::Error> {
-    pixelflux::start_recording_screens(dir, path, display_id, track)
+    pixelflux::start_recording_screens(dir.map(Into::into), path, display_id, track)
 }
 
 /// Start the capture of the session's sound, left in `audio`, and say what its packets are; `None`

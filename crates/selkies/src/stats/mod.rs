@@ -823,7 +823,12 @@ mod tests {
             renderer: None,
         };
         let info = stream_info_message(&report);
-        assert_eq!(info["encode_node"], "/dev/dri/renderD129");
+        let node = if cfg!(windows) {
+            "adapter 1"
+        } else {
+            "/dev/dri/renderD129"
+        };
+        assert_eq!(info["encode_node"], node);
         assert_eq!(info["striped"], false);
         assert!(!info.contains_key("renderer"));
         assert_eq!(described_size(&info), None, "an X11 capture says none");

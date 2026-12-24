@@ -79,7 +79,7 @@ mod capture_remote;
 /// The contract between a system's screen capture and the encoders.
 pub mod capturer;
 /// The clock frames are stamped with.
-mod clock;
+pub mod clock;
 /// Encoder backends and the codec identities, wire framing, and rate-control policy they share.
 pub mod encoders;
 /// The one error type the public API returns.

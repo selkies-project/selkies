@@ -137,6 +137,12 @@ impl CaptureHandle for DisplayCapture {
         }
     }
 
+    #[cfg(windows)]
+    fn realized_geometry(&self, _output: u32) -> Result<Option<(i32, i32, f64)>, String> {
+        Ok(None)
+    }
+
+    #[cfg(not(windows))]
     fn realized_geometry(&self, output: u32) -> Result<Option<(i32, i32, f64)>, String> {
         self.inner()
             .get_realized_geometry(output)

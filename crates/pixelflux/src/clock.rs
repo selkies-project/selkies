@@ -10,7 +10,7 @@
 
 /// Nanoseconds of `CLOCK_MONOTONIC`, the clock PipeWire stamps frames with.
 #[cfg(unix)]
-pub(crate) fn now_ns() -> i64 {
+pub fn now_ns() -> i64 {
     let mut t = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -29,7 +29,7 @@ unsafe extern "system" {
 
 /// Nanoseconds of the performance counter, the clock Windows stamps captured frames with.
 #[cfg(windows)]
-pub(crate) fn now_ns() -> i64 {
+pub fn now_ns() -> i64 {
     let mut count = 0;
     // SAFETY: the call writes the one integer it is handed.
     unsafe { QueryPerformanceCounter(&mut count) };

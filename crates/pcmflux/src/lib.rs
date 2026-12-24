@@ -671,6 +671,58 @@ impl AudioFrame {
     }
 }
 
+/// What a consumer in the process declares its track as: the values of an Ogg Opus identification
+/// header, without the container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpusStreamInfo {
+    pub channels: u8,
+    /// Encoder lookahead in 48 kHz samples, which an Opus decoder discards first.
+    pub pre_skip: u16,
+    pub input_sample_rate: u32,
+    pub mapping_family: u8,
+    /// Multistream count, coupled count, and channel mapping for family 1; empty for family 0.
+    pub mapping: Vec<u8>,
+}
+
+/// Describe the Opus stream `settings` produces, including the encoder's actual lookahead.
+/// This creates and discards an encoder but opens no audio device. A following capture start
+/// applies the same validated settings and encoder application, so the declared track matches.
+pub fn opus_stream_info(settings: &AudioCaptureSettings) -> Result<OpusStreamInfo, Error> {
+    let parsed = settings.validate()?;
+    let mut encoder = PcmEncoder::new(
+        parsed.sample_rate,
+        parsed.channels,
+        parsed.use_vbr,
+        parsed.opus_bitrate,
+        parsed.opus_complexity,
+    )
+    .map_err(Error::Start)?;
+    let scale = 48_000 / u64::from(parsed.sample_rate);
+    let pre_skip = (encoder.lookahead().max(0) as u64 * scale).min(u64::from(u16::MAX)) as u16;
+    let channels = u8::try_from(parsed.channels)
+        .map_err(|_| Error::Settings("channel count does not fit Opus".to_string()))?;
+    let (mapping_family, mapping) = match multiopus_layout(parsed.channels) {
+        Some((streams, coupled, table)) => {
+            let mut mapping = vec![
+                u8::try_from(streams)
+                    .map_err(|_| Error::Settings("stream count does not fit Opus".to_string()))?,
+                u8::try_from(coupled)
+                    .map_err(|_| Error::Settings("coupled count does not fit Opus".to_string()))?,
+            ];
+            mapping.extend_from_slice(table);
+            (1, mapping)
+        }
+        None => (0, Vec::new()),
+    };
+    Ok(OpusStreamInfo {
+        channels,
+        pre_skip,
+        input_sample_rate: parsed.sample_rate,
+        mapping_family,
+        mapping,
+    })
+}
+
 impl fmt::Debug for AudioFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AudioFrame")
@@ -2323,6 +2375,35 @@ mod tests {
     /// thread running into process exit: `stop_and_join` takes the lock anyway,
     /// so the handle is still taken and joined. The join itself would hang if the stop were
     /// not set before it.
+    #[test]
+    fn a_track_is_declared_as_the_encoder_makes_it() {
+        for (channels, mapping_family) in [(1, 0), (2, 0), (6, 1), (8, 1)] {
+            let info = opus_stream_info(&AudioCaptureSettings {
+                channels,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(i32::from(info.channels), channels);
+            assert_eq!(info.mapping_family, mapping_family);
+            let table = if channels > 2 {
+                channels as usize + 2
+            } else {
+                0
+            };
+            assert_eq!(info.mapping.len(), table);
+        }
+        for sample_rate in [8_000, 24_000, 48_000] {
+            let mut encoder = PcmEncoder::new(sample_rate, 2, true, 128_000, None).unwrap();
+            let info = opus_stream_info(&AudioCaptureSettings {
+                sample_rate,
+                ..Default::default()
+            })
+            .unwrap();
+            let lookahead = encoder.lookahead() * (48_000 / sample_rate as i32);
+            assert_eq!(i32::from(info.pre_skip), lookahead);
+        }
+    }
+
     #[test]
     fn stop_and_join_takes_a_poisoned_lifecycle_lock() {
         use std::sync::Arc;
