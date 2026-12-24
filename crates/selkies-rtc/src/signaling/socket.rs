@@ -69,6 +69,18 @@ pub struct PeerSocket {
     closing: Notify,
 }
 
+impl Outbound {
+    /// What this counts toward `OUTBOX_MAX_BYTES`. A ping or a pong counts its place in the queue
+    /// too, since its payload may be empty.
+    fn weight(&self) -> usize {
+        match self {
+            Outbound::Text(text) => text.len(),
+            Outbound::Ping(data) | Outbound::Pong(data) => size_of::<Outbound>() + data.len(),
+            Outbound::Close { .. } | Outbound::Abort => 0,
+        }
+    }
+}
+
 /// The queue the route writes from.
 #[derive(Debug)]
 pub struct SocketOutbox {
@@ -100,9 +112,7 @@ impl SocketOutbox {
     /// The next thing to write, `None` once the socket's handles are gone.
     pub async fn recv(&mut self) -> Option<Outbound> {
         let next = self.rx.recv().await?;
-        if let Outbound::Text(text) = &next {
-            self.queued.fetch_sub(text.len(), Ordering::AcqRel);
-        }
+        self.queued.fetch_sub(next.weight(), Ordering::AcqRel);
         self.read.notify_waiters();
         Some(next)
     }
@@ -126,16 +136,21 @@ impl PeerSocket {
     /// The socket is closed, or this line took its queue past `OUTBOX_MAX_BYTES`, which cuts
     /// it. Either way the line was not queued.
     pub fn send_text(&self, text: String) -> Result<(), SocketGone> {
+        self.queue(Outbound::Text(text))
+    }
+
+    fn queue(&self, outbound: Outbound) -> Result<(), SocketGone> {
         if self.is_closed() {
             return Err(SocketGone);
         }
-        let queued = self.queued.fetch_add(text.len(), Ordering::AcqRel) + text.len();
+        let weight = outbound.weight();
+        let queued = self.queued.fetch_add(weight, Ordering::AcqRel) + weight;
         if queued > OUTBOX_MAX_BYTES {
-            self.queued.fetch_sub(text.len(), Ordering::AcqRel);
+            self.queued.fetch_sub(weight, Ordering::AcqRel);
             self.abort();
             return Err(SocketGone);
         }
-        self.tx.send(Outbound::Text(text)).map_err(|_| SocketGone)
+        self.tx.send(outbound).map_err(|_| SocketGone)
     }
 
     /// Whether a relayed line of `len` bytes leaves half the queue's bound for this socket's own.
@@ -156,24 +171,18 @@ impl PeerSocket {
 
     /// Queue a keepalive ping.
     pub fn ping(&self) {
-        if !self.is_closed() {
-            let _ = self.tx.send(Outbound::Ping(Vec::new()));
-        }
+        let _ = self.queue(Outbound::Ping(Vec::new()));
     }
 
     /// Queue a ping carrying `data`, written behind everything sent so far; its pong measures
     /// the round trip (`PeerRegistry::set_on_pong`).
     pub fn ping_with(&self, data: Vec<u8>) {
-        if !self.is_closed() {
-            let _ = self.tx.send(Outbound::Ping(data));
-        }
+        let _ = self.queue(Outbound::Ping(data));
     }
 
     /// Queue the answer to a ping.
     pub fn pong(&self, data: Vec<u8>) {
-        if !self.is_closed() {
-            let _ = self.tx.send(Outbound::Pong(data));
-        }
+        let _ = self.queue(Outbound::Pong(data));
     }
 
     /// Close with a close frame. The first close wins.

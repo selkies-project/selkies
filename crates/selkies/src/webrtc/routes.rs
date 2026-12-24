@@ -13,6 +13,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{ConnectInfo, State};
 use axum::http::request::Parts;
@@ -31,6 +32,9 @@ use crate::http::listen::ConnInfo;
 use crate::webrtc::service::WebRtcService;
 use crate::ws::client::close_message;
 use crate::ws::upgrade::{UpgradeRejection, WebSocket, WebSocketUpgrade};
+
+/// How long a page's socket has to take what was queued for it once its service ended.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The routes this transport mounts: `/api/ws` and `/api/webrtc/signaling`. `/api/turn` is served by
 /// `crate::http`, which reads the service as its `TurnSource`.
@@ -122,7 +126,7 @@ pub async fn serve_signaling(
     let (peer_socket, mut outbox) = socket();
     let (inbound_tx, inbound_rx) = mpsc::channel(64);
     let (mut sink, mut stream) = ws.split();
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(outbound) = outbox.recv().await {
             let sent = match outbound {
                 Outbound::Text(text) => sink.send(Message::text(text)).await,
@@ -166,12 +170,63 @@ pub async fn serve_signaling(
         .serve(peer_socket, inbound_rx, &raddr, host.as_deref(), ceiling)
         .await;
     reader.abort();
-    let _ = writer.await;
+    // A page that stopped reading takes neither its close nor what waits ahead of it.
+    if tokio::time::timeout(CLOSE_TIMEOUT, &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::entry_address;
+    use selkies_rtc::signaling::{OUTBOX_MAX_BYTES, SignalingOptions};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// A page that has the server queue pongs and reads none of them is let go of, its socket
+    /// with it, before it said who it is.
+    #[tokio::test]
+    async fn a_page_that_reads_no_pong_loses_its_socket() {
+        let registry = PeerRegistry::new(SignalingOptions::default());
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |upgrade: WebSocketUpgrade| async move {
+                upgrade
+                    .on_upgrade(move |ws| serve_signaling(registry, ws, "page".into(), None, None))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut page = tokio::net::TcpStream::connect(address).await.unwrap();
+        page.write_all(
+            b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\
+              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut head = [0; 12];
+        page.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 101");
+        let mut ping = vec![0x89, 0x80 | 125, 0, 0, 0, 0];
+        ping.resize(6 + 125, 0);
+        let pings = ping.repeat(1000);
+        let mut sent = 0;
+        let ended = tokio::time::timeout(Duration::from_secs(20), async {
+            while page.write_all(&pings).await.is_ok() {
+                sent += pings.len();
+                if sent > 4 * OUTBOX_MAX_BYTES {
+                    return false;
+                }
+            }
+            true
+        })
+        .await;
+        assert_eq!(ended, Ok(true), "{sent} bytes of pings taken");
+    }
 
     #[test]
     fn a_host_header_names_its_address_with_or_without_a_port() {

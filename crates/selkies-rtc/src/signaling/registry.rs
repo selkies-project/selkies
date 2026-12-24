@@ -389,7 +389,12 @@ impl PeerRegistry {
     ) {
         let text = loop {
             match inbound.recv().await {
-                Some(Inbound::Ping(data)) => socket.pong(data),
+                Some(Inbound::Ping(data)) => {
+                    socket.pong(data);
+                    if socket.is_closed() {
+                        return;
+                    }
+                }
                 Some(Inbound::Pong(_)) => {}
                 Some(Inbound::Text(text)) => break text,
                 Some(Inbound::Binary) => {

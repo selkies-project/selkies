@@ -994,6 +994,36 @@ async fn a_page_that_stops_reading_is_cut_not_grown() {
     assert_eq!(taken, super::OUTBOX_MAX_BYTES / line.len());
 }
 
+/// Pings from a page that reads none of the answers, before a hello and after one.
+#[tokio::test]
+async fn unread_pongs_count_toward_the_queue_s_bound() {
+    for hello in [None, Some(hello("viewer", -1))] {
+        let registry = PeerRegistry::new(options(true));
+        let (peer_socket, _outbox) = socket();
+        let (feed, inbound) = mpsc::channel(1024);
+        let served = Arc::clone(&registry);
+        let serve_socket = Arc::clone(&peer_socket);
+        let task = tokio::spawn(async move {
+            served
+                .serve(serve_socket, inbound, "page", None, None)
+                .await;
+        });
+        if let Some(hello) = &hello {
+            feed.send(Inbound::Text(hello.clone())).await.unwrap();
+        }
+        for _ in 0..OUTBOX_MAX_BYTES / 125 {
+            if feed.send(Inbound::Ping(vec![0; 125])).await.is_err() {
+                break;
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("a page past the bound is let go")
+            .unwrap();
+        assert!(peer_socket.was_aborted());
+    }
+}
+
 /// What one page sends never costs another its session: a line no description fills closes its
 /// sender, and lines sent faster than the server peer reads them wait for it.
 #[tokio::test]
