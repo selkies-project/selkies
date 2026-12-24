@@ -433,6 +433,9 @@ impl Hub {
         self.lock().watch = None;
     }
 
+    /// Have the session behind `link` carry the clipboard from now on, in place of any before it.
+    /// What the desktop held is not known until its worker hears, and a read waiting for the
+    /// session before is dropped, which fails its caller at once.
     fn link(&self, link: &Arc<Link>) {
         let mut s = self.lock();
         s.link = Some(link.clone());
@@ -441,6 +444,9 @@ impl Hub {
         s.read = None;
     }
 
+    /// The session behind `link` carries the clipboard no more. Where it still did, what the
+    /// desktop holds is no longer known and a waiting read is dropped; a change waiting for Mutter
+    /// stays for the next session, and its caller is woken to see that none is open.
     fn detach(&self, link: &Arc<Link>) {
         let mut s = self.lock();
         if s.carried_by(link) {
@@ -564,6 +570,10 @@ pub(crate) struct HostSlot {
 }
 
 impl HostSlot {
+    /// Make `host` the connected host, or none. The watch of the host that goes is kept with its
+    /// socket, and armed on the next host on that socket whose session carries the clipboard: a
+    /// restarted GNOME Shell comes back on its socket with a new hub, and the caller, whose watch
+    /// stays armed while the socket answers, never arms another itself.
     pub(crate) fn set(&self, host: Option<HostClipboard>) {
         let mut slot = self.host.lock().unwrap_or_else(|e| e.into_inner());
         let mut departed = self.departed.lock().unwrap_or_else(|e| e.into_inner());
