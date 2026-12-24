@@ -753,6 +753,8 @@ pub static SUITES: &[Suite] = &[
             "restart",
             "gnome-restart",
             "gnome-headless",
+            "gnome-headless-clipboard",
+            "gnome-headless-clipboard-webrtc",
             "gnome-clipboard",
             "gnome-clipboard-webrtc",
             "wayland",
