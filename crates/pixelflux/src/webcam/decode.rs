@@ -539,7 +539,13 @@ impl VpxBackend {
                 let detail = unsafe { CStr::from_ptr(detail) }.to_string_lossy();
                 text = format!("{text}: {detail}");
             }
-            return Err(DecodeError::Corrupt(text));
+            // The VP9 decoder loses a frame buffer to every damaged key frame before its first
+            // whole one (libvpx 1.17.0), and without one it decodes nothing again.
+            return Err(if res == VPX_CODEC_MEM_ERROR {
+                DecodeError::Fatal(text)
+            } else {
+                DecodeError::Corrupt(text)
+            });
         }
         let mut iter: vpx_codec_iter_t = ptr::null_mut();
         let mut image = None;
@@ -1239,6 +1245,16 @@ mod tests {
         }
     }
 
+    /// A VP9 profile 2 key frame, 10-bit 4:2:0 at 320x240.
+    const VP9_10_BIT_KEY: [u8; 77] = [
+        0x92, 0x49, 0x83, 0x42, 0x00, 0x09, 0xf8, 0x07, 0x7b, 0x03, 0x1c, 0x12, 0x0e, 0x0c, 0x2c,
+        0x00, 0x00, 0x48, 0x47, 0xa8, 0x3d, 0x8f, 0xc8, 0xc0, 0x0c, 0x30, 0x00, 0x6b, 0x41, 0x13,
+        0x20, 0x95, 0xe2, 0x6a, 0x41, 0xdc, 0xb8, 0x00, 0x11, 0x50, 0x1b, 0x55, 0x82, 0x76, 0x20,
+        0x4f, 0xd6, 0xa9, 0x82, 0x10, 0xc5, 0xe9, 0x8f, 0xe0, 0xa3, 0xf7, 0xcd, 0x66, 0x00, 0xbc,
+        0xd3, 0xeb, 0x11, 0x3a, 0xb5, 0xed, 0x25, 0x7b, 0x25, 0x6d, 0xa9, 0x8e, 0xf7, 0xf7, 0xfa,
+        0x2b, 0x10,
+    ];
+
     /// The bits of an H.265 parameter set: fixed-width fields and Exp-Golomb codes.
     #[derive(Default)]
     struct Bits(Vec<bool>);
@@ -1552,19 +1568,22 @@ mod tests {
     /// cannot decode it.
     #[test]
     fn a_10_bit_vp9_frame_never_decodes_as_8_bit() {
-        const KEY: [u8; 77] = [
-            0x92, 0x49, 0x83, 0x42, 0x00, 0x09, 0xf8, 0x07, 0x7b, 0x03, 0x1c, 0x12, 0x0e, 0x0c,
-            0x2c, 0x00, 0x00, 0x48, 0x47, 0xa8, 0x3d, 0x8f, 0xc8, 0xc0, 0x0c, 0x30, 0x00, 0x6b,
-            0x41, 0x13, 0x20, 0x95, 0xe2, 0x6a, 0x41, 0xdc, 0xb8, 0x00, 0x11, 0x50, 0x1b, 0x55,
-            0x82, 0x76, 0x20, 0x4f, 0xd6, 0xa9, 0x82, 0x10, 0xc5, 0xe9, 0x8f, 0xe0, 0xa3, 0xf7,
-            0xcd, 0x66, 0x00, 0xbc, 0xd3, 0xeb, 0x11, 0x3a, 0xb5, 0xed, 0x25, 0x7b, 0x25, 0x6d,
-            0xa9, 0x8e, 0xf7, 0xf7, 0xfa, 0x2b, 0x10,
-        ];
         let mut d = VideoDecoder::new(Codec::Vp9).unwrap();
         assert!(
-            !matches!(d.decode(&KEY), Ok(true)),
+            !matches!(d.decode(&VP9_10_BIT_KEY), Ok(true)),
             "a 10-bit picture was handed on as an 8-bit one"
         );
+    }
+
+    /// Damaged VP9 key frames take the decoder's frame buffers one by one, and once none is left
+    /// it is thrown away rather than kept refusing every whole frame after them.
+    #[test]
+    fn a_vp9_decoder_out_of_frame_buffers_is_replaced() {
+        let mut d = VideoDecoder::new(Codec::Vp9).unwrap();
+        let cut = &VP9_10_BIT_KEY[..VP9_10_BIT_KEY.len() / 2];
+        let ends: Vec<_> = (0..13).map(|_| d.decode(cut).unwrap_err()).collect();
+        assert!(matches!(ends[0], DecodeError::Corrupt(_)), "{ends:?}");
+        assert!(matches!(ends[12], DecodeError::Fatal(_)), "{ends:?}");
     }
 
     #[test]
