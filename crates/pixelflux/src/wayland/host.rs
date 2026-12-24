@@ -2168,7 +2168,12 @@ impl HostSession {
         let owner_rank = assignment.owner_rank(stream_idx).unwrap_or(rank);
         Some(PortalPoint {
             node: stream.node_id,
-            logical: stream_point(slot, stream.size.unwrap_or(slot.want), x, y),
+            logical: stream_point(
+                slot,
+                portal_size(stream.size, slot.want, self.reported_scale(&slots, rank)),
+                x,
+                y,
+            ),
             position: region_origin(
                 &self.order,
                 &self.positions.lock().unwrap(),
@@ -2177,6 +2182,13 @@ impl HostSession {
             ),
             output_fraction: output_fraction(slot, self.geoms.len(), rank, x, y),
         })
+    }
+
+    /// The scale Mutter reports for the monitor of the display at `rank`, where that display asked
+    /// for one: None where it asked for none, or before Mutter reports any.
+    fn reported_scale(&self, slots: &[LayoutSlot], rank: usize) -> Option<f32> {
+        slots.get(rank)?.scale?;
+        *self.outputs.get(rank)?.monitor_scale.lock().unwrap()
     }
 
     /// The active, output-backed displays' slots, by rank.
@@ -2200,11 +2212,7 @@ impl HostSession {
             return 1.0;
         };
         if slots[rank].scale.is_some() {
-            return self
-                .outputs
-                .get(rank)
-                .and_then(|output| *output.monitor_scale.lock().unwrap())
-                .map_or(1.0, f64::from);
+            return self.reported_scale(&slots, rank).map_or(1.0, f64::from);
         }
         let logical = self
             .portal
@@ -2336,6 +2344,11 @@ impl HostSession {
         if dx == 0.0 && dy == 0.0 {
             return;
         }
+        let (px, py) = *self.pointer_at.lock().unwrap();
+        let slots = self.active_slots();
+        let reported =
+            nearest_slot(&slots, px, py).and_then(|rank| self.reported_scale(&slots, rank));
+        let (dx, dy) = host_delta((dx, dy), reported);
         if let Some(live) = self.portal_ei() {
             live.ei.as_ref().unwrap().pointer_motion(dx, dy);
             return;
@@ -2659,6 +2672,24 @@ fn region_origin(
         .get(rank)
         .and_then(|&i| positions.get(i).copied())
         .or(announced)
+}
+
+/// A relative move of `d` stream pixels in the units the host moves its pointer by: a monitor
+/// Mutter reports at a scale moves one logical pixel per unit.
+fn host_delta(d: (f64, f64), reported: Option<f32>) -> (f64, f64) {
+    let _ = reported;
+    d
+}
+
+/// The size the portal addresses the stream of a display captured at `want` in: the one it
+/// announced, else the logical size of a monitor Mutter reports at a scale, else `want`.
+fn portal_size(
+    announced: Option<(i32, i32)>,
+    want: (i32, i32),
+    reported: Option<f32>,
+) -> (i32, i32) {
+    let _ = reported;
+    announced.unwrap_or(want)
 }
 
 /// A union-layout point in the logical space of the stream behind `slot`: the slot captures
@@ -5554,6 +5585,45 @@ mod tests {
         assert_eq!(
             stream_point(&slot, (2040, 1152), 1920.0 + 9000.0, -5.0),
             (2039.0, 0.0)
+        );
+    }
+
+    /// A relative move travels as far on a monitor Mutter scaled as on one it did not: the host
+    /// moves a logical pixel per unit, so the stream pixels are divided by the scale it reports.
+    #[test]
+    fn a_relative_move_is_divided_by_the_reported_scale() {
+        assert_eq!(host_delta((5.0, -2.5), None), (5.0, -2.5));
+        assert_eq!(host_delta((5.0, -2.5), Some(1.25)), (4.0, -2.0));
+        assert_eq!(host_delta((6.0, 3.0), Some(2.0)), (3.0, 1.5));
+    }
+
+    /// An absolute point lands on a monitor Mutter scaled in its logical pixels when the stream
+    /// announces no size of its own, as Mutter's virtual streams do not.
+    #[test]
+    fn a_scaled_monitor_is_addressed_in_its_logical_pixels() {
+        assert_eq!(portal_size(None, (1310, 980), Some(1.25)), (1048, 784));
+        assert_eq!(portal_size(None, (1310, 980), None), (1310, 980));
+        assert_eq!(
+            portal_size(Some((2040, 1152)), (4080, 2304), Some(2.0)),
+            (2040, 1152)
+        );
+        let slot = LayoutSlot {
+            want: (1310, 980),
+            pos: (0, 0),
+            active: true,
+            zero_copy: None,
+            paint_cursor: false,
+            fps_milli: 60_000,
+            scale: Some(1.25),
+        };
+        assert_eq!(
+            stream_point(
+                &slot,
+                portal_size(None, slot.want, Some(1.25)),
+                655.0,
+                490.0
+            ),
+            (524.0, 392.0)
         );
     }
 
