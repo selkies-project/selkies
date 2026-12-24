@@ -4,39 +4,40 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! The Computer Use backend on Windows: a GDI screenshot of the interactive desktop and
-//! `SendInput` for keys and pointer. The action layer resolves keysyms through this backend,
-//! so the keycodes it later passes back are our own: a virtual key plus [`KEYCODE_BASE`],
-//! which keeps the mapping in one place instead of pretending an X keymap exists here.
+//! The Computer Use actions on Windows: keys, buttons, and the wheel through `SendInput`, a
+//! screenshot read by GDI.
 //!
-//! Only the primary display is addressable, matching the desktop the server streams.
+//! The action layer names a key by its X keycode, the kernel's plus eight. The kernel numbers
+//! the keys of a PC keyboard by the scan codes that keyboard sends, so a named key goes in as
+//! the scan code of the key it is, whatever the layout puts on it, and a character as the key the
+//! foreground window's layout types it with. One no key types goes in as itself.
 
-use std::io::Cursor;
+use std::collections::HashMap;
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::POINT;
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
-};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_ADD, VK_APPS, VK_BACK, VK_CAPITAL, VK_DECIMAL,
-    VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LCONTROL,
-    VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-    VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0, VK_OEM_1,
-    VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS,
-    VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP, VK_VOLUME_DOWN,
-    VK_VOLUME_MUTE, VK_VOLUME_UP,
+    GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
+    MAPVK_VK_TO_VSC_EX, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyExW, SendInput, VIRTUAL_KEY, VK_NUMLOCK, VK_PAUSE,
+    VK_SNAPSHOT, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
+use xkeysym::Keysym;
 
-use super::{CuBackend, CuButton, ScreenshotBuffer};
+use super::{
+    CuBackend, CuButton, SCREENSHOT_ADMISSION, ScreenshotAdmission, ScreenshotBuffer,
+    ScreenshotFrame, ScreenshotPixelFormat, ScreenshotPixels,
+};
+use crate::windows::monitors::{self, Monitor};
+use crate::windows::{Physical, gdi};
 
 /// How long a readback may take, of which there is none.
 pub(crate) const READBACK_TIMEOUT: Duration = Duration::ZERO;
@@ -60,20 +61,41 @@ impl GpuReadback {
 
 /// The desktop, whose input and pixels need no connection.
 pub(crate) fn resolve_backend() -> Result<Box<dyn CuBackend>, String> {
-    Ok(Box::new(CuWindowsBackend))
+    Ok(Box::new(Desktop))
 }
 
-/// The keysym of a character: Latin-1 as itself, any other in the Unicode plane.
+/// The keysym a character types as, a line's end as Return.
 pub(super) fn keysym_for_char(c: char) -> u32 {
-    match u32::from(c) {
-        code @ 0x20..=0xff => code,
-        code => 0x0100_0000 | code,
-    }
+    Keysym::from_char(if c == '\n' { '\r' } else { c }).raw()
 }
 
-/// No keysym is known by name.
-pub(super) fn keysym_named(_name: &str) -> u32 {
-    0
+/// The keysym X calls `name`, in its own case or any (`Minus` for `minus`); 0 for none.
+pub(super) fn keysym_named(name: &str) -> u32 {
+    // The second names of two keys, which the table leaves out.
+    match name.to_ascii_lowercase().as_str() {
+        "page_up" => return 0xff55,
+        "page_down" => return 0xff56,
+        _ => {}
+    }
+    // The planes a name lies in: the characters of every alphabet, the function keys, and the
+    // media keys.
+    let planes = (0x20..0x20ff_u32)
+        .chain(0xfe00..0xffff)
+        .chain(0x1008_fe00..0x1008_ffff);
+    let named = |same: fn(&str, &str) -> bool| {
+        planes.clone().find(|&raw| {
+            Keysym::new(raw)
+                .name()
+                .and_then(|known| known.split_once("XK_"))
+                .is_some_and(|(vendor, known)| {
+                    name.split_at_checked(vendor.len())
+                        .is_some_and(|(of, rest)| same(vendor, of) && same(known, rest))
+                })
+        })
+    };
+    named(|a, b| a == b)
+        .or_else(|| named(str::eq_ignore_ascii_case))
+        .unwrap_or(0)
 }
 
 /// No compositor is nested here.
@@ -81,163 +103,229 @@ pub(super) fn type_in_app(_backend: &dyn CuBackend, _text: &str) -> bool {
     false
 }
 
-/// A capture counts the changes as it codes them.
+/// A capture counts the changes as it codes them, and nothing does without one.
 pub(super) fn watch_changes() {}
 
-/// Keycodes this backend hands the action layer are a virtual key plus this base.
-const KEYCODE_BASE: u32 = 8;
-/// The wheel's per-notch delta, matching the WHEEL_DELTA convention.
-const WHEEL_DELTA: i32 = 120;
+/// What an X keycode is above the kernel's.
+const X_OFFSET: u32 = 8;
+/// Above every keycode: the character this far below it, typed as itself.
+const CHARACTER: u32 = 0x0100_0000;
 
-/// The Windows Computer Use device.
-pub struct CuWindowsBackend;
-
-/// Map a keysym to the virtual key the action layer should hold. The named keys cover the
-/// actions an agent sends; printable ASCII maps its lowercase letter or digit.
-fn named_vk(keysym: u32) -> Option<VIRTUAL_KEY> {
-    let vk = match keysym {
-        0xff08 => VK_BACK,
-        0xff09 | 0xfe20 => VIRTUAL_KEY(VK_TAB.0),
-        0xff0d | 0xff8d => VK_RETURN,
-        0xff1b => VK_ESCAPE,
-        0xffff => VK_DELETE,
-        0xff50 => VK_HOME,
-        0xff51 => VK_LEFT,
-        0xff52 => VK_UP,
-        0xff53 => VK_RIGHT,
-        0xff54 => VK_DOWN,
-        0xff55 => VK_PRIOR,
-        0xff56 => VK_NEXT,
-        0xff57 => VK_END,
-        0xff63 => VK_INSERT,
-        0xff67 => VK_APPS,
-        0xff7f => VK_NUMLOCK,
-        0xffe1 => VK_LSHIFT,
-        0xffe2 => VK_RSHIFT,
-        0xffe3 => VK_LCONTROL,
-        0xffe4 => VK_RCONTROL,
-        0xffe5 => VK_CAPITAL,
-        0xffe9 => VK_LMENU,
-        0xffea | 0xfe03 | 0xff7e => VK_RMENU,
-        0xffeb | 0xffe7 => VK_LWIN,
-        0xffec | 0xffe8 => VK_RWIN,
-        0xff61 => VK_SNAPSHOT,
-        0xff14 => VIRTUAL_KEY(VK_SCROLL_VK),
-        0xff13 => VK_PAUSE,
-        0x20 => VK_SPACE,
-        0xffb0..=0xffb9 => VIRTUAL_KEY(VK_NUMPAD0.0 + (keysym - 0xffb0) as u16),
-        0xffbe..=0xffd5 => VIRTUAL_KEY(VK_F1.0 + (keysym - 0xffbe) as u16),
-        0xffaa => VK_MULTIPLY,
-        0xffab => VK_ADD,
-        0xffad => VK_SUBTRACT,
-        0xffae | 0xff9f => VK_DECIMAL,
-        0xffaf => VK_DIVIDE,
-        0x1008ff11 => VK_VOLUME_DOWN,
-        0x1008ff12 => VK_VOLUME_MUTE,
-        0x1008ff13 => VK_VOLUME_UP,
-        0x1008ff14 => VK_MEDIA_PLAY_PAUSE,
-        0x1008ff15 => VK_MEDIA_STOP,
-        0x1008ff16 => VK_MEDIA_PREV_TRACK,
-        0x1008ff17 => VK_MEDIA_NEXT_TRACK,
-        0x61..=0x7a => VIRTUAL_KEY((keysym - 0x20) as u16),
-        0x41..=0x5a | 0x30..=0x39 => VIRTUAL_KEY(keysym as u16),
-        0x3b => VIRTUAL_KEY(VK_OEM_1.0),
-        0x2f => VIRTUAL_KEY(VK_OEM_2.0),
-        0x60 => VIRTUAL_KEY(VK_OEM_3.0),
-        0x5b => VIRTUAL_KEY(VK_OEM_4.0),
-        0x5c => VIRTUAL_KEY(VK_OEM_5.0),
-        0x5d => VIRTUAL_KEY(VK_OEM_6.0),
-        0x27 => VIRTUAL_KEY(VK_OEM_7.0),
-        0x2d => VIRTUAL_KEY(VK_OEM_MINUS.0),
-        0x3d => VIRTUAL_KEY(VK_OEM_PLUS.0),
-        0x2c => VIRTUAL_KEY(VK_OEM_COMMA.0),
-        0x2e => VIRTUAL_KEY(VK_OEM_PERIOD.0),
-        _ => return None,
-    };
-    Some(vk)
+/// A key as `SendInput` takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Key {
+    /// The scan code of a PC keyboard, and whether it is one of the extended keys.
+    Scan(u16, bool),
+    /// A key whose scan code is a sequence, by its virtual key.
+    Virtual(VIRTUAL_KEY),
 }
 
-/// `VK_SCROLL` is the one named key not pulled into the import list above by a pattern match.
-const VK_SCROLL_VK: u16 = 0x91;
+/// The keys past the first 88, which the kernel numbers on its own: its number, and the scan code
+/// each sends behind the extended keys' prefix.
+const EXTENDED: [(u32, u16); 27] = [
+    (96, 0x1c),
+    (97, 0x1d),
+    (98, 0x35),
+    (100, 0x38),
+    (102, 0x47),
+    (103, 0x48),
+    (104, 0x49),
+    (105, 0x4b),
+    (106, 0x4d),
+    (107, 0x4f),
+    (108, 0x50),
+    (109, 0x51),
+    (110, 0x52),
+    (111, 0x53),
+    (113, 0x20),
+    (114, 0x2e),
+    (115, 0x30),
+    (125, 0x5b),
+    (126, 0x5c),
+    (127, 0x5d),
+    (140, 0x21),
+    (155, 0x6c),
+    (163, 0x19),
+    (164, 0x22),
+    (165, 0x10),
+    (166, 0x24),
+    (172, 0x32),
+];
 
-/// Whether a virtual key needs the extended-key flag.
-fn extended(vk: VIRTUAL_KEY) -> bool {
-    matches!(
-        vk,
-        VK_UP
-            | VK_DOWN
-            | VK_LEFT
-            | VK_RIGHT
-            | VK_HOME
-            | VK_END
-            | VK_PRIOR
-            | VK_NEXT
-            | VK_INSERT
-            | VK_DELETE
-            | VK_RMENU
-            | VK_RCONTROL
-            | VK_RWIN
-            | VK_APPS
-            | VK_DIVIDE
-            | VK_SNAPSHOT
-    )
-}
+/// The keys F13 to F24: the kernel's number, and the scan code.
+const FUNCTION: [(u32, u16); 12] = [
+    (183, 0x64),
+    (184, 0x65),
+    (185, 0x66),
+    (186, 0x67),
+    (187, 0x68),
+    (188, 0x69),
+    (189, 0x6a),
+    (190, 0x6b),
+    (191, 0x6c),
+    (192, 0x6d),
+    (193, 0x6e),
+    (194, 0x76),
+];
 
-fn send(entries: &[INPUT]) {
-    unsafe {
-        let _ = SendInput(entries, std::mem::size_of::<INPUT>() as i32);
+/// The key an X keycode names.
+fn key_of(keycode: u32) -> Option<Key> {
+    let kernel = keycode.checked_sub(X_OFFSET)?;
+    let listed = |keys: &[(u32, u16)]| keys.iter().find(|k| k.0 == kernel).map(|k| k.1);
+    match kernel {
+        69 => Some(Key::Virtual(VK_NUMLOCK)),
+        99 => Some(Key::Virtual(VK_SNAPSHOT)),
+        119 => Some(Key::Virtual(VK_PAUSE)),
+        1..=88 => Some(Key::Scan(kernel as u16, false)),
+        _ => listed(&EXTENDED)
+            .map(|scan| Key::Scan(scan, true))
+            .or_else(|| listed(&FUNCTION).map(|scan| Key::Scan(scan, false))),
     }
 }
 
-impl CuBackend for CuWindowsBackend {
+/// The X keycode of the key with scan code `scan`, `extended` or not.
+fn keycode_of(scan: u16, extended: bool) -> Option<u32> {
+    let listed = |keys: &[(u32, u16)]| keys.iter().find(|k| k.1 == scan).map(|k| k.0);
+    let kernel = match (extended, scan) {
+        (true, _) => listed(&EXTENDED),
+        (false, 1..=88) => Some(u32::from(scan)),
+        (false, _) => listed(&FUNCTION),
+    };
+    kernel.map(|kernel| kernel + X_OFFSET)
+}
+
+/// Where along an axis of `size` pixels from `origin` the pixel at `at` lies, in the 65,536 steps
+/// `SendInput` counts it by: the least that it takes for that pixel.
+fn steps(at: i32, origin: i32, size: i32) -> i32 {
+    let (at, size) = (i64::from(at) - i64::from(origin), i64::from(size.max(1)));
+    let at = at.clamp(0, size - 1);
+    ((at * 65_536 + size - 1) / size) as i32
+}
+
+/// The wheel's turn for `lines`, of which one is a notch.
+fn notches(lines: f64) -> i32 {
+    (lines * 120.0).round() as i32
+}
+
+/// Put `inputs` in as one, ahead of or behind any other.
+fn send(inputs: &[INPUT]) {
+    static REFUSED: Once = Once::new();
+    // SAFETY: the call reads the inputs whose size it is told.
+    let taken = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    if (taken as usize) < inputs.len() {
+        REFUSED.call_once(|| {
+            eprintln!(
+                "[ComputerUse] Windows took no input: {}. A window of a program run as administrator \
+                 or the secure desktop takes it from nobody below them.",
+                std::io::Error::last_os_error()
+            );
+        });
+    }
+}
+
+/// One change of a key.
+fn keyboard(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS, pressed: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: if pressed {
+                    flags
+                } else {
+                    flags | KEYEVENTF_KEYUP
+                },
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// One change of the pointer.
+fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: data as u32,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// The monitor an action names, 0 the primary one.
+fn monitor(display: u32) -> Result<Monitor, String> {
+    monitors::at(display).ok_or_else(|| format!("Unknown display: {display}"))
+}
+
+/// The desktop of the session this process runs in.
+struct Desktop;
+
+impl CuBackend for Desktop {
     fn name(&self) -> &'static str {
         "windows"
     }
 
     fn fb_size(&self) -> Result<(i32, i32), String> {
-        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-        Ok((w, h))
+        self.display_fb_size(0)
     }
 
-    fn key(&self, scancode: u32, pressed: bool) {
-        let vk = scancode.saturating_sub(KEYCODE_BASE);
-        if vk == 0 {
+    fn display_fb_size(&self, display: u32) -> Result<(i32, i32), String> {
+        let monitor = monitor(display)?;
+        Ok((monitor.width() as i32, monitor.height() as i32))
+    }
+
+    fn key(&self, keycode: u32, pressed: bool) {
+        if let Some(c) = keycode.checked_sub(CHARACTER).and_then(char::from_u32) {
+            let mut units = [0; 2];
+            let typed: Vec<INPUT> = c
+                .encode_utf16(&mut units)
+                .iter()
+                .map(|&unit| keyboard(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE, pressed))
+                .collect();
+            send(&typed);
             return;
         }
-        let Ok(vk) = u16::try_from(vk) else {
-            return;
-        };
-        let vk = VIRTUAL_KEY(vk);
-        let mut flags = if pressed {
-            windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0)
-        } else {
-            KEYEVENTF_KEYUP
-        };
-        if extended(vk) {
-            flags |= KEYEVENTF_EXTENDEDKEY;
+        match key_of(keycode) {
+            Some(Key::Scan(scan, extended)) => {
+                let flags = if extended {
+                    KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY
+                } else {
+                    KEYEVENTF_SCANCODE
+                };
+                send(&[keyboard(VIRTUAL_KEY(0), scan, flags, pressed)]);
+            }
+            Some(Key::Virtual(vk)) => {
+                let extended = vk != VK_PAUSE;
+                let flags = KEYBD_EVENT_FLAGS(u32::from(extended) * KEYEVENTF_EXTENDEDKEY.0);
+                send(&[keyboard(vk, 0, flags, pressed)]);
+            }
+            None => {}
         }
-        send(&[INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    wScan: 0,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        }]);
     }
 
     fn mouse_move(&self, x: f64, y: f64) {
-        let _ = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::SetCursorPos(
-                x.round() as i32,
-                y.round() as i32,
-            )
-        };
+        let _pixels = Physical::enter();
+        // The primary monitor lies at the desktop's origin.
+        // SAFETY: the metrics are reads.
+        let [left, top, width, height] = [
+            SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+            SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN,
+        ]
+        .map(|metric| unsafe { GetSystemMetrics(metric) });
+        send(&[mouse(
+            steps(x.round() as i32, left, width),
+            steps(y.round() as i32, top, height),
+            0,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        )]);
     }
 
     fn button(&self, btn: CuButton, pressed: bool) {
@@ -249,156 +337,250 @@ impl CuBackend for CuWindowsBackend {
             (CuButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
             (CuButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
         };
-        send(&[INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: 0,
-                    dwFlags: flag,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        }]);
+        send(&[mouse(0, 0, 0, flag)]);
     }
 
+    /// The actions count down the page and to the right; the wheel counts up the page.
     fn scroll(&self, dx: f64, dy: f64) {
-        let mut entries = Vec::new();
-        if dy != 0.0 {
-            entries.push(INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: (dy.round() as i32).saturating_mul(WHEEL_DELTA) as u32,
-                        dwFlags: MOUSEEVENTF_WHEEL,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
-        }
-        if dx != 0.0 {
-            entries.push(INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: (dx.round() as i32).saturating_mul(WHEEL_DELTA) as u32,
-                        dwFlags: MOUSEEVENTF_HWHEEL,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
-        }
-        if !entries.is_empty() {
-            send(&entries);
+        let turns: Vec<INPUT> = [
+            (-notches(dy), MOUSEEVENTF_WHEEL),
+            (notches(dx), MOUSEEVENTF_HWHEEL),
+        ]
+        .into_iter()
+        .filter(|(turn, _)| *turn != 0)
+        .map(|(turn, wheel)| mouse(0, 0, turn, wheel))
+        .collect();
+        if !turns.is_empty() {
+            send(&turns);
         }
     }
 
     fn screenshot_png(&self, display: u32) -> Result<Vec<u8>, String> {
-        if display != 0 {
-            return Err(format!("Unknown display: {display}"));
+        let _permit = SCREENSHOT_ADMISSION
+            .get_or_init(ScreenshotAdmission::default)
+            .acquire(display)?;
+        let _pixels = Physical::enter();
+        let monitor = monitor(display)?;
+        let pixels = gdi::read(&monitor)?;
+        ScreenshotFrame {
+            pixels: ScreenshotPixels::from(pixels),
+            width: monitor.width(),
+            height: monitor.height(),
+            format: ScreenshotPixelFormat::Bgrx,
         }
-        let (w, h) = self.fb_size()?;
-        if w <= 0 || h <= 0 {
-            return Err("the desktop has no size".to_string());
-        }
-        let (w, h) = (w as usize, h as usize);
-        let screen = unsafe { GetDC(None) };
-        if screen.is_invalid() {
-            return Err("the desktop DC could not be opened".to_string());
-        }
-        let mem = unsafe { CreateCompatibleDC(Some(screen)) };
-        let bitmap = unsafe { CreateCompatibleBitmap(screen, w as i32, h as i32) };
-        let mut result = Err("the desktop could not be read".to_string());
-        if !mem.is_invalid() && !bitmap.is_invalid() {
-            let old = unsafe { SelectObject(mem, bitmap.into()) };
-            let copied =
-                unsafe { BitBlt(mem, 0, 0, w as i32, h as i32, Some(screen), 0, 0, SRCCOPY) };
-            if copied.is_ok() {
-                let mut info = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w as i32,
-                        biHeight: -(h as i32),
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    bmiColors: [Default::default(); 1],
-                };
-                let mut pixels = vec![0u8; w * h * 4];
-                let read = unsafe {
-                    GetDIBits(
-                        mem,
-                        bitmap,
-                        0,
-                        h as u32,
-                        Some(pixels.as_mut_ptr().cast()),
-                        &mut info,
-                        DIB_RGB_COLORS,
-                    )
-                };
-                if read != 0 {
-                    for stripe in pixels.chunks_exact_mut(w * 4) {
-                        for px in stripe.as_chunks_mut::<4>().0 {
-                            px.swap(0, 2);
-                        }
-                    }
-                    let image = image::RgbaImage::from_raw(w as u32, h as u32, pixels)
-                        .ok_or_else(|| "the desktop pixels were the wrong size".to_string())?;
-                    let mut png = Vec::new();
-                    if image
-                        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-                        .is_ok()
-                    {
-                        result = Ok(png);
-                    }
-                }
-                unsafe {
-                    SelectObject(mem, old);
-                }
-            }
-        }
-        if !bitmap.is_invalid() {
-            unsafe {
-                let _ = DeleteObject(bitmap.into());
-            }
-        }
-        if !mem.is_invalid() {
-            unsafe {
-                let _ = DeleteDC(mem);
-            }
-        }
-        unsafe {
-            let _ = ReleaseDC(None, screen);
-        }
-        result
+        .encode_png()
     }
 
     fn cursor_pos(&self) -> Result<(f64, f64), String> {
-        let mut point = POINT { x: 0, y: 0 };
-        if unsafe { GetCursorPos(&mut point) }.is_err() {
-            return Err("the cursor position could not be read".to_string());
-        }
+        let _pixels = Physical::enter();
+        let mut point = POINT::default();
+        // SAFETY: the call writes the point it is handed.
+        unsafe { GetCursorPos(&mut point) }
+            .map_err(|e| format!("the pointer's place cannot be read: {e}"))?;
         Ok((f64::from(point.x), f64::from(point.y)))
     }
 
-    fn resolve_keysyms(&self, keysyms: &[u32]) -> Vec<(u32, u32)> {
-        keysyms
+    /// Bind each keysym to its character, typed as itself: no layout has to change for it.
+    fn with_transient_keysyms(&self, keysyms: &[u32], seq: &mut dyn FnMut(&HashMap<u32, u32>)) {
+        let bound = keysyms
             .iter()
-            .filter_map(|sym| named_vk(*sym).map(|vk| (u32::from(vk.0) + KEYCODE_BASE, 0)))
-            .collect()
+            .filter_map(|&raw| Some((raw, CHARACTER + u32::from(Keysym::new(raw).key_char()?))))
+            .collect();
+        seq(&bound);
     }
 
-    fn altgr_keycode(&self) -> u32 {
-        u32::from(VK_RMENU.0) + KEYCODE_BASE
+    /// The keys the foreground window's layout types the characters with. One it types with
+    /// Control, or with a dead key behind it, counts as none.
+    fn resolve_keysyms(&self, keysyms: &[u32]) -> Vec<(u32, u32)> {
+        // SAFETY: the calls ask for the layout of a thread, the caller's own where no window
+        // has the focus.
+        let layout =
+            unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), None)) };
+        let place = |raw: u32| {
+            if let Some(keycode) = function_key(raw) {
+                return Some((keycode, 0));
+            }
+            let c = u16::try_from(u32::from(Keysym::new(raw).key_char()?)).ok()?;
+            // SAFETY: the calls read the layout, which the system keeps loaded.
+            let (typed, scan) = unsafe {
+                let typed = VkKeyScanExW(c, layout);
+                let vk = u32::from(typed as u16 & 0xff);
+                (
+                    typed,
+                    MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, Some(layout)),
+                )
+            };
+            let level = match (typed as u16) >> 8 {
+                0 => 0,
+                1 => 1,
+                6 => 2,
+                7 => 3,
+                _ => return None,
+            };
+            let keycode = keycode_of((scan & 0xff) as u16, scan >> 8 == 0xe0)?;
+            (typed != -1 && scan != 0).then_some((keycode, level))
+        };
+        keysyms
+            .iter()
+            .map(|&raw| place(raw).unwrap_or((0, 0)))
+            .collect()
+    }
+}
+
+/// The X keycode of the key a keysym names that types no character, or the one Return and its
+/// like do.
+fn function_key(raw: u32) -> Option<u32> {
+    let kernel = match raw {
+        0xff08 => 14,
+        0xff09 => 15,
+        0xff0d => 28,
+        0xff1b => 1,
+        0xffff => 111,
+        0xff50 => 102,
+        0xff51 => 105,
+        0xff52 => 103,
+        0xff53 => 106,
+        0xff54 => 108,
+        0xff55 => 104,
+        0xff56 => 109,
+        0xff57 => 107,
+        0xff63 => 110,
+        0xff67 => 127,
+        0xff7f => 69,
+        0xff14 => 70,
+        0xff13 => 119,
+        0xff61 => 99,
+        0xff8d => 96,
+        0xffe1 => 42,
+        0xffe2 => 54,
+        0xffe3 => 29,
+        0xffe4 => 97,
+        0xffe5 => 58,
+        0xffe9 => 56,
+        0xffea | 0xfe03 => 100,
+        0xffeb => 125,
+        0xffec => 126,
+        0xffbe..=0xffc7 => 59 + raw - 0xffbe,
+        0xffc8 | 0xffc9 => 87 + raw - 0xffc8,
+        0xffca..=0xffd5 => 183 + raw - 0xffca,
+        0x1008_ff11 => 114,
+        0x1008_ff12 => 113,
+        0x1008_ff13 => 115,
+        0x1008_ff14 => 164,
+        0x1008_ff15 => 166,
+        0x1008_ff16 => 165,
+        0x1008_ff17 => 163,
+        _ => return None,
+    };
+    Some(kernel + X_OFFSET)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{action, level_modifiers, scancode_for_keyname};
+    use super::*;
+
+    /// Every key the actions name is a key of the PC keyboard, the one its name says.
+    #[test]
+    fn a_named_key_is_the_key_of_that_name() {
+        let scan = |name: &str| key_of(scancode_for_keyname(name).unwrap());
+        for (name, key) in [
+            ("return", Key::Scan(0x1c, false)),
+            ("escape", Key::Scan(0x01, false)),
+            ("space", Key::Scan(0x39, false)),
+            ("ctrl", Key::Scan(0x1d, false)),
+            ("rctrl", Key::Scan(0x1d, true)),
+            ("shift", Key::Scan(0x2a, false)),
+            ("ralt", Key::Scan(0x38, true)),
+            ("super", Key::Scan(0x5b, true)),
+            ("menu", Key::Scan(0x5d, true)),
+            ("delete", Key::Scan(0x53, true)),
+            ("up", Key::Scan(0x48, true)),
+            ("kp_8", Key::Scan(0x48, false)),
+            ("kp_enter", Key::Scan(0x1c, true)),
+            ("f1", Key::Scan(0x3b, false)),
+            ("f12", Key::Scan(0x58, false)),
+            ("f13", Key::Scan(0x64, false)),
+            ("f24", Key::Scan(0x76, false)),
+            ("numlock", Key::Virtual(VK_NUMLOCK)),
+            ("pause", Key::Virtual(VK_PAUSE)),
+            ("printscreen", Key::Virtual(VK_SNAPSHOT)),
+        ] {
+            assert_eq!(scan(name), Some(key), "{name}");
+        }
+        for keycode in 1..=255 {
+            if let Some(Key::Scan(scan, extended)) = key_of(keycode) {
+                assert_eq!(keycode_of(scan, extended), Some(keycode));
+            }
+        }
+    }
+
+    /// A character resolves to one answer each, in order: its key and the modifiers it takes, or
+    /// none, and then it is typed as itself.
+    #[test]
+    fn a_character_resolves_to_its_key_and_level() {
+        let asked = ['a', 'A', '1', '!', '한', '\n'].map(keysym_for_char);
+        let found = Desktop.resolve_keysyms(&asked);
+        assert_eq!(found.len(), asked.len());
+        let us = keycode_of(0x1e, false).unwrap();
+        assert_eq!(found[..2], [(us, 0), (us, 1)]);
+        assert_eq!(found[2].0, found[3].0);
+        assert_eq!((found[2].1, found[3].1), (0, 1));
+        assert_eq!(found[4], (0, 0));
+        assert_eq!(found[5], (36, 0));
+        assert_eq!(
+            level_modifiers(found[1].1, 0, Desktop.altgr_keycode()),
+            [50]
+        );
+        Desktop.with_transient_keysyms(&asked[4..5], &mut |bound| {
+            assert_eq!(bound[&asked[4]], CHARACTER + u32::from('한'));
+        });
+    }
+
+    /// The names of X stand for their keysyms, in any case.
+    #[test]
+    fn a_keysym_is_known_by_name() {
+        for (name, raw) in [
+            ("minus", 0x2d),
+            ("Minus", 0x2d),
+            ("bracketleft", 0x5b),
+            ("udiaeresis", 0xfc),
+            ("Udiaeresis", 0xdc),
+            ("Page_Up", 0xff55),
+            ("XF86AudioMute", 0x1008_ff12),
+            ("no such key", 0),
+        ] {
+            assert_eq!(keysym_named(name), raw, "{name}");
+        }
+    }
+
+    /// Every pixel of every desktop's width is hit by the steps counted for it.
+    #[test]
+    fn a_step_names_its_pixel() {
+        for size in [800, 1366, 1920, 3840, 7680, 11_520] {
+            for at in 0..size {
+                let step = i64::from(steps(at - 640, -640, size));
+                assert_eq!(step * i64::from(size) / 65_536, i64::from(at), "of {size}");
+                assert!(step < 65_536);
+            }
+        }
+        assert_eq!(steps(5000, 0, 1920), steps(1919, 0, 1920));
+        assert_eq!((notches(3.0), notches(-1.0)), (360, -120));
+    }
+
+    /// A click goes where it is told, and a screenshot is the size it says.
+    #[test]
+    fn the_desktop_is_moved_on_and_read() {
+        let reply = action(r#"{"action":"mouse_move","coordinate":[123,45]}"#).unwrap();
+        assert!(reply.contains("\"ok\""), "{reply}");
+        assert_eq!(Desktop.cursor_pos().unwrap(), (123.0, 45.0));
+        let (width, height) = Desktop.fb_size().unwrap();
+        let png = Desktop.screenshot_png(0).unwrap();
+        let picture = image::load_from_memory(&png).unwrap();
+        assert_eq!(
+            (picture.width() as i32, picture.height() as i32),
+            (width, height)
+        );
+        assert!(Desktop.screenshot_png(99).is_err());
     }
 }

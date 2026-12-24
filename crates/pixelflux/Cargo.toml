@@ -108,6 +108,8 @@ features = [
 # The Windows capture: Windows.Graphics.Capture frames as D3D11 textures. pcmflux binds its sound
 # through the same crate.
 [target.'cfg(windows)'.dependencies]
+# The keysyms X names keys and characters by, which the Computer Use actions speak.
+xkeysym = "0.2"
 windows = { version = "0.62", features = [
     "Foundation",
     "Foundation_Collections",

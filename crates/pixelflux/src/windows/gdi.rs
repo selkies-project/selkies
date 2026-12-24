@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::monitors::Monitor;
 use super::wait::Alarm;
-use crate::capturer::fit::Geometry;
+use crate::capturer::fit::{Geometry, Size};
 use crate::capturer::{Capturer, Changed, Facts, Lost, Payload, Picture};
 
 /// The memory a monitor is read into, and the desktop it is read from.
@@ -194,6 +194,22 @@ impl Gdi {
             );
         }
     }
+}
+
+/// The pixels of `monitor` as it is now, as packed B,G,R,X rows without the pointer.
+pub(crate) fn read(monitor: &Monitor) -> Result<Vec<u8>, String> {
+    let size = Size {
+        width: monitor.width(),
+        height: monitor.height(),
+    };
+    let geometry = Geometry {
+        source: size,
+        output: size,
+    };
+    let mut screen = Gdi::open(monitor, geometry, false)?;
+    screen.grab()?;
+    let picture = screen.picture().ok_or("the desktop was not read")?;
+    Ok(picture.payload.rows().0.to_vec())
 }
 
 impl Capturer for Gdi {

@@ -29,7 +29,7 @@ mod capture;
 mod cursor;
 mod dda;
 mod draw;
-mod gdi;
+pub(crate) mod gdi;
 pub(crate) mod monitors;
 mod recording;
 mod run;
@@ -74,10 +74,10 @@ impl Drop for Apartment {
 
 /// The desktop in the monitors' own pixels for the calling thread until the guard drops, whatever
 /// scale the process is told of.
-struct Physical(DPI_AWARENESS_CONTEXT);
+pub(crate) struct Physical(DPI_AWARENESS_CONTEXT);
 
 impl Physical {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         // SAFETY: a setting of the calling thread's, put back by `Drop`.
         Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
     }

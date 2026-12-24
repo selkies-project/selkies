@@ -1435,6 +1435,7 @@ dependencies = [
  "windows",
  "x11rb 0.14.0",
  "xcursor",
+ "xkeysym",
  "xxhash-rust",
  "yuv",
  "zbus",
