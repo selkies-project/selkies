@@ -473,6 +473,9 @@ pub struct Session {
     desktop_group: Option<i32>,
     /// The unique identifier of the current desktop, in every process it started.
     desktop_id: Option<String>,
+    /// The adopted children already present when the current desktop started, which belong to
+    /// shared session services and stay up across a desktop restart.
+    desktop_preserved: BTreeSet<i32>,
     /// The Wayland socket the runtime directory held before Selkies started.
     sockets_before: BTreeSet<String>,
     /// The socket of Selkies' compositor, once found, which a restarted desktop reuses.
@@ -728,6 +731,7 @@ impl Session {
             desktop: None,
             desktop_group: None,
             desktop_id: None,
+            desktop_preserved: BTreeSet::new(),
             sockets_before: BTreeSet::new(),
             selkies_socket: None,
             requested_display,
@@ -1280,10 +1284,12 @@ impl Session {
             .collect()
     }
 
-    /// Remove the Wayland sockets and lock files the old desktop left in the runtime directory,
-    /// keeping the ones that were there before Selkies started and Selkies' own compositor
-    /// socket. A compositor killed before it could unlink its socket must not leave a dead
-    /// fixed-name socket for the next desktop to mistake for a live compositor.
+    /// Remove dead Wayland sockets and lock files the old desktop left in the runtime
+    /// directory, keeping the ones that were there before Selkies started, Selkies' own
+    /// compositor socket, and any socket that still answers. A compositor killed before it
+    /// could unlink its socket must not leave a dead fixed-name socket for the next desktop to
+    /// mistake for a live compositor, while a host's or another process's live socket in a
+    /// shared runtime directory is not unlinked.
     fn remove_desktop_sockets(&self) {
         let Ok(entries) = fs::read_dir(&self.runtime_dir) else {
             return;
@@ -1298,6 +1304,9 @@ impl Session {
                 || self.sockets_before.contains(socket)
                 || self.selkies_socket.as_deref() == Some(socket)
             {
+                continue;
+            }
+            if answers(&self.runtime_dir.join(socket)) {
                 continue;
             }
             let _ = fs::remove_file(entry.path());
@@ -1395,6 +1404,12 @@ impl Session {
             .unwrap_or_default();
         let home = env.get("HOME").map(PathBuf::from).filter(|h| h.is_dir());
         let quiet = self.quiet_desktop;
+        let ours: BTreeSet<u32> = self.children.iter().map(Child::id).collect();
+        let session_marker = self.session_marker();
+        self.desktop_preserved = Self::adopted_processes(&ours)
+            .into_iter()
+            .filter(|pid| !Self::adopted_belongs_to_desktop(*pid, &session_marker, &[]))
+            .collect();
         let (index, pgid) = self
             .spawn_in_group(&argv, Some(&env), home.as_deref(), None, quiet, true)
             .map_err(|e| format!("the desktop did not start: {e}"))?;
@@ -1438,6 +1453,18 @@ impl Session {
         }
     }
 
+    /// The `SELKIES_SESSION_ID=<id>` entry carried by every process of the session.
+    fn session_marker(&self) -> Vec<u8> {
+        format!(
+            "{SESSION_ID_VAR}={}",
+            self.env
+                .get(SESSION_ID_VAR)
+                .map(String::as_str)
+                .unwrap_or("")
+        )
+        .into_bytes()
+    }
+
     /// The processes whose environment carries `var=value`, which a session or desktop stamps
     /// on everything it starts so descendants that leave its process group are still found and
     /// stopped.
@@ -1469,6 +1496,27 @@ impl Session {
             }
         }
         found
+    }
+
+    /// Whether adopted process `pid` belongs to the desktop rather than a shared session
+    /// service. A readable environment carrying the session identifier but not the desktop
+    /// identifier shows a shared service orphaned it; an unreadable environment (an agent that
+    /// made itself undumpable) or one without the session identifier (as after `env -i`) is
+    /// treated as the desktop's.
+    fn adopted_belongs_to_desktop(pid: i32, session_marker: &[u8], desktop_marker: &[u8]) -> bool {
+        let Ok(environ) = fs::read(format!("/proc/{pid}/environ")) else {
+            return true;
+        };
+        let mut shared = false;
+        for entry in environ.split(|b| *b == 0) {
+            if !desktop_marker.is_empty() && entry == desktop_marker {
+                return true;
+            }
+            if entry == session_marker {
+                shared = true;
+            }
+        }
+        !shared
     }
 
     /// The children the launcher adopted because their parent exited, outside its own child
@@ -1531,13 +1579,14 @@ impl Session {
     }
 
     /// End what remains of the desktop after its wrapper exited: its process group, every
-    /// process carrying its desktop id, and any orphan the launcher adopted, which catches
+    /// process carrying its desktop id, and adopted orphans that belong to it, which catches
     /// descendants that started a process group or session of their own or hid their
-    /// environment. Selkies and the session's shared buses and sound server are direct children
-    /// of the launcher and predate the desktop id, so they stay up. Waits for the signals to
-    /// take effect, escalating from SIGTERM to SIGKILL after five seconds; when a stop was
-    /// requested, returns early for the session's shutdown to finish. Removes the old desktop's
-    /// sockets from the runtime directory and logs an escalation or survivors.
+    /// environment. Orphans already present before the desktop started and readable orphans
+    /// carrying only the session identifier belong to shared session services and stay up, as
+    /// do Selkies and those services themselves. Waits for the signals to take effect,
+    /// escalating from SIGTERM to SIGKILL after five seconds; when a stop was requested, returns
+    /// early for the session's shutdown to finish. Removes the old desktop's dead sockets from
+    /// the runtime directory and logs an escalation or survivors.
     fn stop_desktop(&mut self) {
         let group = self.desktop_group.take();
         let desktop_id = self.desktop_id.take();
@@ -1545,15 +1594,25 @@ impl Session {
             return;
         }
         let ours: BTreeSet<u32> = self.children.iter().map(Child::id).collect();
+        let preserved = std::mem::take(&mut self.desktop_preserved);
+        let session_marker = self.session_marker();
+        let desktop_marker = desktop_id
+            .as_deref()
+            .map(|id| format!("{DESKTOP_ID_VAR}={id}").into_bytes())
+            .unwrap_or_default();
         let strays = || -> Vec<i32> {
             let mut found = desktop_id
                 .as_deref()
                 .map(|id| Self::marked_processes(DESKTOP_ID_VAR, id))
                 .unwrap_or_default();
             for pid in Self::adopted_processes(&ours) {
-                if !found.contains(&pid) {
-                    found.push(pid);
+                if preserved.contains(&pid)
+                    || found.contains(&pid)
+                    || !Self::adopted_belongs_to_desktop(pid, &session_marker, &desktop_marker)
+                {
+                    continue;
                 }
+                found.push(pid);
             }
             found
         };
@@ -3121,7 +3180,7 @@ mod tests {
     }
 
     /// Stopping a desktop removes dead application sockets and lock files left in the runtime
-    /// directory while keeping Selkies' compositor socket.
+    /// directory while keeping Selkies' compositor socket and live foreign sockets.
     #[test]
     fn stopping_a_desktop_removes_its_stale_wayland_sockets_but_keeps_selkies() {
         if !isolated() {
@@ -3136,6 +3195,8 @@ mod tests {
         let runtime_dir = session.runtime_dir.clone();
         let selkies_socket = UnixListener::bind(runtime_dir.join("wayland-1")).unwrap();
         assert_eq!(session.capture_socket().unwrap(), "wayland-1");
+        let foreign_socket = UnixListener::bind(runtime_dir.join("wayland-5")).unwrap();
+        fs::write(runtime_dir.join("wayland-5.lock"), "").unwrap();
         {
             let stale = UnixListener::bind(runtime_dir.join("wayland-0")).unwrap();
             drop(stale);
@@ -3150,6 +3211,12 @@ mod tests {
         assert!(!runtime_dir.join("wayland-0").exists());
         assert!(!runtime_dir.join("wayland-0.lock").exists());
         assert!(runtime_dir.join("wayland-1").exists());
+        assert!(
+            runtime_dir.join("wayland-5").exists(),
+            "a live foreign socket is not unlinked"
+        );
+        assert!(runtime_dir.join("wayland-5.lock").exists());
+        drop(foreign_socket);
         drop(selkies_socket);
         let _ = fs::remove_dir_all(runtime_dir);
     }
@@ -3184,6 +3251,25 @@ mod tests {
             .spawn(&argv(&["sleep", "30"]), None, None, None, false)
             .unwrap();
         let shared_pid = session.children[shared].id() as i32;
+        let shared_service = session
+            .spawn(
+                &argv(&[
+                    "sh",
+                    "-c",
+                    r#"sleep 30 & echo $! > "$HOME/shared_orphan.pid""#,
+                ]),
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        session.children[shared_service].wait().unwrap();
+        let shared_orphan_pid: i32 = fs::read_to_string(home.path().join("shared_orphan.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         let entry = Entry::from([(
             "Exec".to_string(),
             r#"sh -c 'sleep 30 & echo $! > "$HOME/group.pid"; setsid sleep 30 & echo $! > "$HOME/escaped.pid"; setsid env -i /usr/bin/sleep 30 & echo $! > "$HOME/hidden.pid"; exit 0'"#
@@ -3240,6 +3326,7 @@ mod tests {
         assert!(kill(Pid::from_raw(escaped_pid), None::<Signal>).is_ok());
         assert!(kill(Pid::from_raw(hidden_pid), None::<Signal>).is_ok());
         assert!(kill(Pid::from_raw(shared_pid), None::<Signal>).is_ok());
+        assert!(kill(Pid::from_raw(shared_orphan_pid), None::<Signal>).is_ok());
         session.stop_desktop();
         assert!(
             kill(Pid::from_raw(group_pid), None::<Signal>).is_err(),
@@ -3257,11 +3344,19 @@ mod tests {
             kill(Pid::from_raw(shared_pid), None::<Signal>).is_ok(),
             "the session's shared child is not part of the desktop and stays up"
         );
+        assert!(
+            kill(Pid::from_raw(shared_orphan_pid), None::<Signal>).is_ok(),
+            "a shared session service's adopted orphan stays up across a desktop restart"
+        );
         assert!(!session.groups.contains(&group));
         assert!(session.desktop_group.is_none());
         assert!(session.desktop_id.is_none());
         assert_eq!(session.desktop, Some(index));
         session.stop();
+        assert!(
+            kill(Pid::from_raw(shared_orphan_pid), None::<Signal>).is_err(),
+            "the shared orphan ends with the session"
+        );
     }
 
     #[test]
