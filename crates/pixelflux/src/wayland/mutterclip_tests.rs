@@ -990,6 +990,30 @@ fn a_flood_of_owner_changes_takes_bounded_room() {
     );
 }
 
+/// Where changes of owner were dropped, the selection reads as nothing until the next change, and
+/// a next offering a single type Mutter keeps a copy under, after an owner went, reads as nothing
+/// too: the password whose copy it may be went in the gap.
+#[test]
+fn a_gap_in_the_changes_of_owner_hides_what_may_be_a_password() {
+    let mimes = |m: &[&str]| m.iter().map(|m| (*m).to_string()).collect::<Vec<_>>();
+    let mut owner = Owner::default();
+    owner.changed(mimes(&[UTF8, HINT]), false);
+    owner.lost();
+    assert!(owner.mimes.is_empty());
+    owner.changed(Vec::new(), false);
+    owner.changed(mimes(&[UTF8]), false);
+    assert!(
+        owner.mimes.is_empty(),
+        "what may be Mutter's copy of a password"
+    );
+    owner.changed(mimes(&[UTF8, "text/plain"]), false);
+    assert_eq!(
+        owner.mimes,
+        mimes(&[UTF8, "text/plain"]),
+        "the next copy is seen"
+    );
+}
+
 /// A remote-desktop session that answers every call but `SetSelection`, which it never answers.
 fn silent_on_select(server: &zbus::Connection, mut calls: zbus::MessageStream) {
     while let Some(Ok(call)) = zbus::block_on(std::future::poll_fn(|cx| {

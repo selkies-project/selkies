@@ -64,11 +64,10 @@ const READ_TOTAL: Duration = Duration::from_secs(10);
 /// Pastes served at once, each on a thread of its own; one more is answered with nothing at once.
 /// A program asking in a loop and never reading holds no more threads and buffers than these.
 const PASTES_MAX: usize = 8;
-/// Signals held while a call waits for its reply, past which transfer requests are dropped: a
-/// burst of them comes from a program fetching in a loop, and Mutter gives up by itself on a
-/// transfer nobody answers. Changes of owner are all kept, since the order of them is what
-/// [`Owner`] reads; Mutter makes them one at a time on the loop that answers the call, so no more
-/// of them come ahead of the reply than it made before it.
+/// Signals held while a call waits for its reply, past which the rest are dropped: a burst of them
+/// comes from a program copying or fetching in a loop, and Mutter gives up by itself on a transfer
+/// nobody answers. A change of owner dropped leaves [`Event::Lost`] in its place, so [`Owner`]
+/// knows the order it reads has a gap.
 const SIGNALS_MAX: usize = 256;
 /// How long a call on Mutter's session may wait for its reply. A caller waits as long for the
 /// worker, so a call past it has failed for its caller already; the session's connection sets no
@@ -90,6 +89,25 @@ const KEPT_MIMES: [&str; 9] = [
     "text/plain",
     "text/plain;charset=utf-8",
 ];
+
+/// Which change of owner, after a password's owner went, may be Mutter's copy of the password.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    /// One offering this type alone, the one Mutter keeps that password under.
+    Under(&'static str),
+    /// One offering any single type Mutter keeps a copy under: changes were lost, so which
+    /// password, if any, went is not known.
+    Unknown,
+}
+
+impl Kept {
+    fn may_be_copy(self, mimes: &[String]) -> bool {
+        match self {
+            Kept::Under(kept) => mimes == [kept],
+            Kept::Unknown => mimes.len() == 1 && kept_mime(mimes).is_some(),
+        }
+    }
+}
 
 /// The type Mutter keeps its copy of a selection offering `mimes` under, if it keeps one.
 fn kept_mime(mimes: &[String]) -> Option<&'static str> {
@@ -610,9 +628,8 @@ struct Owner {
     own: bool,
     /// The types the selection offers.
     mimes: Vec<String>,
-    /// The type Mutter keeps its copy of a password under, while the next change of owner may be
-    /// that copy.
-    secret_kept: Option<&'static str>,
+    /// Which next change of owner may be Mutter's copy of a password, while one may be.
+    secret_kept: Option<Kept>,
     report: Option<Report>,
     /// Counts the changes folded in, so a read can tell whether one came while it was served.
     changes: u64,
@@ -630,10 +647,26 @@ impl Owner {
             return;
         }
         if self.mimes.is_empty() {
-            self.secret_kept = is_secret(&before).then(|| kept_mime(&before)).flatten();
-        } else if secret_kept.is_some_and(|kept| self.mimes == [kept]) {
+            self.secret_kept = if is_secret(&before) {
+                kept_mime(&before).map(Kept::Under)
+            } else if before.is_empty() {
+                secret_kept
+            } else {
+                None
+            };
+        } else if secret_kept.is_some_and(|kept| kept.may_be_copy(&self.mimes)) {
             self.mimes.clear();
         }
+    }
+
+    /// Changes of owner were dropped, so who owns the selection is not known: it reads as nothing
+    /// until the next change, which may be Mutter's copy of a password that went meanwhile.
+    fn lost(&mut self) {
+        self.mimes.clear();
+        self.own = false;
+        self.changes += 1;
+        self.secret_kept = Some(Kept::Unknown);
+        self.report = Some(Report::Look);
     }
 }
 
@@ -647,6 +680,8 @@ enum Event {
         mime: String,
         serial: u32,
     },
+    /// Changes of owner were dropped here ([`SIGNALS_MAX`]).
+    Lost,
     /// The hub has a change or a read for Mutter.
     Work,
     Ended,
@@ -755,6 +790,7 @@ impl<B: Bus> Worker<'_, B> {
     fn event(&mut self, event: Event) {
         match event {
             Event::Owner { mimes, own } => self.owner.changed(mimes, own),
+            Event::Lost => self.owner.lost(),
             Event::Transfer { mime, serial } => self.paste(mime, serial),
             Event::Work => {}
             Event::Ended => self.ended = true,
@@ -940,8 +976,12 @@ impl Signals {
             };
             let Some(event) = event else { continue };
             self.ended = matches!(event, Event::Ended);
-            if !matches!(event, Event::Transfer { .. }) || self.queue.len() < SIGNALS_MAX {
+            if self.queue.len() < SIGNALS_MAX {
                 self.queue.push_back(event);
+            } else if matches!(event, Event::Owner { .. })
+                && !matches!(self.queue.back(), Some(Event::Lost))
+            {
+                self.queue.push_back(Event::Lost);
             }
         }
     }
