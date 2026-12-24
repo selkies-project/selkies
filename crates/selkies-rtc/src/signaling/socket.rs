@@ -21,6 +21,10 @@ use tokio::sync::{Notify, mpsc};
 /// what a page reading its socket leaves behind.
 pub const OUTBOX_MAX_BYTES: usize = 8 * 1024 * 1024;
 
+/// The longest message a page may send: a description at `sdp::MAX_REMOTE_SDP`, escaped, and
+/// its envelope.
+pub const MESSAGE_MAX_BYTES: usize = 2 * crate::sdp::MAX_REMOTE_SDP + 4096;
+
 static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
 
 /// What a WebSocket delivered.
@@ -58,6 +62,8 @@ pub struct PeerSocket {
     id: u64,
     tx: mpsc::UnboundedSender<Outbound>,
     queued: Arc<AtomicUsize>,
+    /// Told of each line read from the queue.
+    read: Arc<Notify>,
     closed: AtomicBool,
     aborted: AtomicBool,
     closing: Notify,
@@ -68,22 +74,25 @@ pub struct PeerSocket {
 pub struct SocketOutbox {
     rx: mpsc::UnboundedReceiver<Outbound>,
     queued: Arc<AtomicUsize>,
+    read: Arc<Notify>,
 }
 
 /// Make a socket and the outbox its writes come out of.
 pub fn socket() -> (Arc<PeerSocket>, SocketOutbox) {
     let (tx, rx) = mpsc::unbounded_channel();
     let queued = Arc::new(AtomicUsize::new(0));
+    let read = Arc::new(Notify::new());
     (
         Arc::new(PeerSocket {
             id: NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed),
             tx,
             queued: Arc::clone(&queued),
+            read: Arc::clone(&read),
             closed: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
             closing: Notify::new(),
         }),
-        SocketOutbox { rx, queued },
+        SocketOutbox { rx, queued, read },
     )
 }
 
@@ -94,6 +103,7 @@ impl SocketOutbox {
         if let Outbound::Text(text) = &next {
             self.queued.fetch_sub(text.len(), Ordering::AcqRel);
         }
+        self.read.notify_waiters();
         Some(next)
     }
 }
@@ -126,6 +136,22 @@ impl PeerSocket {
             return Err(SocketGone);
         }
         self.tx.send(Outbound::Text(text)).map_err(|_| SocketGone)
+    }
+
+    /// Whether a relayed line of `len` bytes leaves half the queue's bound for this socket's own.
+    pub(super) fn has_room(&self, len: usize) -> bool {
+        self.queued.load(Ordering::Acquire) + len <= OUTBOX_MAX_BYTES / 2
+    }
+
+    /// Resolve once `has_room` holds.
+    pub(super) async fn room(&self, len: usize) {
+        loop {
+            let read = self.read.notified();
+            if self.has_room(len) {
+                return;
+            }
+            read.await;
+        }
     }
 
     /// Queue a keepalive ping.

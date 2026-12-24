@@ -24,7 +24,7 @@ use super::lifecycle::{DisplayGraphs, Release, StopGrace};
 use super::registry::{
     HELD_LINES_MAX, PeerRegistry, SessionAuthority, SignalingOptions, TokenPermissions,
 };
-use super::socket::{Inbound, Outbound, PeerSocket, socket};
+use super::socket::{Inbound, MESSAGE_MAX_BYTES, OUTBOX_MAX_BYTES, Outbound, PeerSocket, socket};
 use super::wire::{ClientType, HELLO_MAX_BYTES, SessionStart, hello_page_size};
 use super::{ClientEvent, RegistryConnector, SignalingClient};
 
@@ -992,6 +992,58 @@ async fn a_page_that_stops_reading_is_cut_not_grown() {
     assert!(peer_socket.is_closed());
     assert!(peer_socket.was_aborted());
     assert_eq!(taken, super::OUTBOX_MAX_BYTES / line.len());
+}
+
+/// What one page sends never costs another its session: a line no description fills closes its
+/// sender, and lines sent faster than the server peer reads them wait for it.
+#[tokio::test]
+async fn a_page_flooding_the_server_peer_ends_no_other_s_session() {
+    let rig = Rig::start(true, "controller", "").await;
+    let server_id = rig.page.sent()[1]
+        .strip_prefix("SESSION_OK ")
+        .unwrap()
+        .to_owned();
+    let large = rig.join(&[&hello("viewer", -1), "SESSION server"]).await;
+    large
+        .send(&format!("{server_id} {}", "x".repeat(OUTBOX_MAX_BYTES)))
+        .await;
+    settle().await;
+    assert!(
+        !rig.page.closed() && !rig.server.closed(),
+        "the others stay"
+    );
+    assert_eq!(large.close_code(), Some(1009));
+
+    let many = rig.join(&[&hello("viewer", -1), "SESSION server"]).await;
+    let line = format!("{server_id} {}", "x".repeat(MESSAGE_MAX_BYTES / 2));
+    let count = 4 * OUTBOX_MAX_BYTES / line.len();
+    for _ in 0..count {
+        many.send(&line).await;
+    }
+    for _ in 0..200 {
+        settle().await;
+        if rig.server.closed()
+            || rig
+                .server
+                .sent()
+                .iter()
+                .filter(|l| l.len() > line.len() / 2)
+                .count()
+                == count
+        {
+            break;
+        }
+    }
+    assert!(!rig.page.closed() && !many.closed() && !rig.server.closed());
+    assert_eq!(
+        rig.server
+            .sent()
+            .iter()
+            .filter(|l| l.len() > line.len() / 2)
+            .count(),
+        count,
+        "every line arrives"
+    );
 }
 
 // The server peer's client

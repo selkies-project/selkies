@@ -19,7 +19,9 @@ use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
-use selkies_rtc::signaling::{ClientType, Inbound, Outbound, PeerRegistry, socket};
+use selkies_rtc::signaling::{
+    ClientType, Inbound, MESSAGE_MAX_BYTES, Outbound, PeerRegistry, socket,
+};
 use tokio::sync::mpsc;
 use tokio_websockets::Message;
 
@@ -93,7 +95,9 @@ pub async fn signaling_handler(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     crate::settings::encoder_probe::resolved().await;
-    upgrade.on_upgrade(move |ws| serve_signaling(registry, ws, raddr, host, ceiling))
+    upgrade
+        .max_message_size(MESSAGE_MAX_BYTES)
+        .on_upgrade(move |ws| serve_signaling(registry, ws, raddr, host, ceiling))
 }
 
 /// The IP address a request's `Host` header names, with or without its port (`203.0.113.7:8080`,
@@ -116,7 +120,7 @@ pub async fn serve_signaling(
     ceiling: Option<ClientType>,
 ) {
     let (peer_socket, mut outbox) = socket();
-    let (inbound_tx, inbound_rx) = mpsc::channel(1024);
+    let (inbound_tx, inbound_rx) = mpsc::channel(64);
     let (mut sink, mut stream) = ws.split();
     let writer = tokio::spawn(async move {
         while let Some(outbound) = outbox.recv().await {

@@ -38,8 +38,8 @@
 //!
 //! Close codes: 1000 a client removed or a stale socket a resume replaced; 1001 the server
 //! going away, which a page reconnects from; 1002 a hello that is no hello; 1009 a hello past
-//! `HELLO_MAX_BYTES`; 4000 a verdict at the handshake, with its reason, which a page does not
-//! retry; 4001 a bad token, or a page a newer one superseded.
+//! `HELLO_MAX_BYTES` or a message past `MESSAGE_MAX_BYTES`; 4000 a verdict at the handshake, with
+//! its reason, which a page does not retry; 4001 a bad token, or a page a newer one superseded.
 
 pub mod client;
 pub mod lifecycle;
@@ -54,7 +54,8 @@ pub use registry::{
     SignalingOptions, TokenPermissions,
 };
 pub use socket::{
-    Inbound, OUTBOX_MAX_BYTES, Outbound, PeerSocket, SocketGone, SocketOutbox, socket,
+    Inbound, MESSAGE_MAX_BYTES, OUTBOX_MAX_BYTES, Outbound, PeerSocket, SocketGone, SocketOutbox,
+    socket,
 };
 pub use wire::{
     ClientType, HELLO_MAX_BYTES, Hello, HelloMetadata, IceBody, IceMessage, MAX_PAGE_SIZE, SdpBody,

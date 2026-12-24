@@ -46,7 +46,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::socket::{Inbound, PeerSocket};
+use super::socket::{Inbound, MESSAGE_MAX_BYTES, PeerSocket};
 use super::wire::{ClientType, Hello, Refusal, SessionStart, parse_hello, split_word};
 use crate::sdp::offer::random_id;
 
@@ -222,6 +222,16 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// What became of a line a peer sent.
+enum Handled {
+    Done,
+    /// The peer is no longer registered.
+    Gone,
+    /// The server peer's queue has no room for the line, of this length: every page shares it,
+    /// so its sender waits rather than have it cut.
+    Full(Arc<PeerSocket>, usize),
 }
 
 /// The end of a connection's service, run when `serve` returns or is dropped.
@@ -423,8 +433,24 @@ impl PeerRegistry {
                     socket.ping();
                 }
                 Ok(Some(Inbound::Text(text))) => {
-                    if !self.handle_text(&peer_id, &socket, &text) {
+                    if text.len() > MESSAGE_MAX_BYTES {
+                        warn!(target: "signaling", "Closing peer {peer_id}: a message of {} bytes", text.len());
+                        socket.close(1009, "message too large");
                         return;
+                    }
+                    loop {
+                        match self.handle_text(&peer_id, &socket, &text) {
+                            Handled::Done => break,
+                            Handled::Gone => return,
+                            Handled::Full(server, len) => tokio::select! {
+                                () = server.room(len) => {}
+                                () = server.closed_here() => {}
+                                () = socket.closed_here() => {
+                                    end.cut = socket.was_aborted();
+                                    return;
+                                }
+                            },
+                        }
                     }
                 }
                 Ok(Some(Inbound::Binary)) => {
@@ -919,15 +945,15 @@ impl PeerRegistry {
         Ok(())
     }
 
-    /// Handle one text line from a registered peer. Returns whether the connection goes on.
-    fn handle_text(&self, peer_id: &str, socket: &Arc<PeerSocket>, msg: &str) -> bool {
+    /// Handle one text line from a registered peer.
+    fn handle_text(&self, peer_id: &str, socket: &Arc<PeerSocket>, msg: &str) -> Handled {
         let mut state = self.state();
         let Some(status) = state.peers.get(peer_id).map(|peer| peer.status.clone()) else {
             error!(target: "signaling", "Peer {peer_id} not found in the registry");
-            return false;
+            return Handled::Gone;
         };
         match status {
-            Status::Session => Self::relay_session(&mut state, peer_id, msg),
+            Status::Session => return Self::relay_session(&mut state, peer_id, msg),
             Status::Room(room_id) => Self::relay_room(&state, peer_id, socket, &room_id, msg),
             Status::Idle if msg.starts_with("SESSION") => {
                 Self::start_session(&mut state, peer_id, socket, msg)
@@ -939,19 +965,19 @@ impl PeerRegistry {
                 debug!(target: "signaling", "Ignoring an unknown message from {peer_id}");
             }
         }
-        true
+        Handled::Done
     }
 
     /// Relay `<peer-id> <message>` between session partners, in either direction. What a cut
     /// partner cannot take waits for its resume, up to `HELD_LINES_MAX`.
-    fn relay_session(state: &mut State, peer_id: &str, msg: &str) {
+    fn relay_session(state: &mut State, peer_id: &str, msg: &str) -> Handled {
         let Some((other_id, body)) = split_word(msg) else {
             warn!(target: "signaling", "Malformed session message from {peer_id}");
-            return;
+            return Handled::Done;
         };
         if !state.peers.contains_key(other_id) {
             warn!(target: "signaling", "Peer {other_id} not found for session message relay");
-            return;
+            return Handled::Done;
         }
         let partners = state
             .sessions
@@ -963,20 +989,24 @@ impl PeerRegistry {
                 .is_some_and(|peer| peer == peer_id);
         if !partners {
             warn!(target: "signaling", "Rejecting session relay {peer_id} -> {other_id}: not session partners");
-            return;
+            return Handled::Done;
         }
         let Some(other) = state.peers.get_mut(other_id) else {
-            return;
+            return Handled::Done;
         };
         if other.status != Status::Session {
             warn!(target: "signaling", "Rejecting session relay {peer_id} -> {other_id}: target not in a session");
-            return;
+            return Handled::Done;
         }
         debug!(target: "signaling", "{peer_id} -> {other_id}: {} bytes", body.len());
         let line = format!("{peer_id} {body}");
+        if other.is_server && !other.socket.is_closed() && !other.socket.has_room(line.len()) {
+            return Handled::Full(Arc::clone(&other.socket), line.len());
+        }
         if other.socket.send_text(line.clone()).is_err() && other.held.len() < HELD_LINES_MAX {
             other.held.push(line);
         }
+        Handled::Done
     }
 
     fn relay_room(
