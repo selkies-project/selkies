@@ -41,7 +41,6 @@ pub mod oh264;
 #[cfg(any(feature = "openh264", test))]
 pub mod oh264_refs;
 /// PNG watermark overlay composited onto frames before encoding.
-#[cfg(target_os = "linux")]
 pub mod overlay;
 pub mod reference;
 /// What the full-frame software sessions share: planar input, quantizer, rate settings.

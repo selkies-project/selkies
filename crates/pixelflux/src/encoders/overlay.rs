@@ -8,8 +8,10 @@
 //!
 //! Supports static positioning (top-left, top-right, bottom-left, bottom-right, center) and an
 //! animated "DVD-screensaver" bounce mode. The watermark is rendered into the compositor frame on
-//! the GPU path (no readback) or blitted onto the host-ARGB buffer on the CPU path.
+//! the GPU path (no readback), which only the Linux compositor has, or blitted onto the
+//! host-ARGB buffer on the CPU path.
 
+#[cfg(target_os = "linux")]
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -21,9 +23,11 @@ use smithay::{
             },
         },
     },
-    utils::{Physical, Point, Rectangle, Transform},
+    utils::{Point, Transform},
 };
 use std::path::Path;
+
+use crate::geometry::{Physical, Rectangle};
 
 #[derive(Clone, Copy, PartialEq)]
 /// Watermark anchor: corners (TL/TR/BL/BR), middle (MI), or bouncing (AN).
@@ -67,6 +71,7 @@ pub struct OverlayState {
     wm_loaded: bool,
     is_animated: bool,
     wm_pixels: Vec<u8>,
+    #[cfg(target_os = "linux")]
     render_buffer: Option<MemoryRenderBuffer>,
 }
 
@@ -85,6 +90,7 @@ impl Default for OverlayState {
             wm_loaded: false,
             is_animated: false,
             wm_pixels: Vec::new(),
+            #[cfg(target_os = "linux")]
             render_buffer: None,
         }
     }
@@ -142,29 +148,21 @@ impl OverlayState {
             self.wm_width = rgba.width();
             self.wm_height = rgba.height();
             self.wm_loaded = true;
-            let buffer_scale = output_scale.ceil().max(1.0) as i32;
-
             let pixels = rgba.into_vec();
-            let mut gpu_pixels = pixels.clone();
-            for pixel in gpu_pixels.as_chunks_mut::<4>().0 {
-                let alpha = u16::from(pixel[3]);
-                for channel in &mut pixel[..3] {
-                    *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
-                }
+            #[cfg(target_os = "linux")]
+            {
+                self.render_buffer = Some(self.upload(&pixels, output_scale));
             }
-            self.render_buffer = Some(MemoryRenderBuffer::from_slice(
-                &gpu_pixels,
-                Fourcc::Abgr8888,
-                (self.wm_width as i32, self.wm_height as i32),
-                buffer_scale,
-                Transform::Normal,
-                None,
-            ));
+            #[cfg(not(target_os = "linux"))]
+            let _ = output_scale;
             self.wm_pixels = pixels;
         } else {
             self.wm_loaded = false;
             self.wm_pixels = Vec::new();
-            self.render_buffer = None;
+            #[cfg(target_os = "linux")]
+            {
+                self.render_buffer = None;
+            }
         }
     }
 
@@ -312,6 +310,28 @@ impl OverlayState {
             WatermarkLocation::None => {}
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+impl OverlayState {
+    /// The loaded image as the compositor draws it, from its straight-alpha `pixels`.
+    fn upload(&self, pixels: &[u8], output_scale: f64) -> MemoryRenderBuffer {
+        let mut gpu_pixels = pixels.to_vec();
+        for pixel in gpu_pixels.as_chunks_mut::<4>().0 {
+            let alpha = u16::from(pixel[3]);
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+            }
+        }
+        MemoryRenderBuffer::from_slice(
+            &gpu_pixels,
+            Fourcc::Abgr8888,
+            (self.wm_width as i32, self.wm_height as i32),
+            output_scale.ceil().max(1.0) as i32,
+            Transform::Normal,
+            None,
+        )
+    }
 
     /// Render element for the watermark; `None` when no watermark is loaded.
     pub fn get_watermark_element<R>(
@@ -408,6 +428,7 @@ mod tests {
         let mut frame = vec![0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
         overlay.blend_bgra(&mut frame, 12, 3, 1);
         assert_eq!(frame, [32, 64, 255, 255, 32, 64, 128, 255, 0, 0, 0, 255]);
+        #[cfg(target_os = "linux")]
         overlay
             .render_buffer
             .as_mut()
@@ -422,6 +443,7 @@ mod tests {
         overlay.load_watermark(path.to_str().unwrap(), 1.0);
         assert!(!overlay.wm_loaded);
         assert!(overlay.wm_pixels.is_empty());
+        #[cfg(target_os = "linux")]
         assert!(overlay.render_buffer.is_none());
     }
 }

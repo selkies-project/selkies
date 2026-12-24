@@ -76,6 +76,7 @@ mod capture;
 pub mod capturer;
 /// The clock frames are stamped with.
 mod clock;
+/// A cursor's image as a consumer takes it, from any backend.
 /// Encoder backends and the codec identities, wire framing, and rate-control policy they share.
 pub mod encoders;
 /// The one error type the public API returns.
@@ -848,7 +849,7 @@ pub(crate) fn join_within(handle: thread::JoinHandle<()>, what: &str) {
     while !handle.is_finished() {
         if std::time::Instant::now() >= deadline {
             eprintln!(
-                "[X11] the {what} thread did not end within {} s; it is left behind",
+                "[pixelflux] the {what} thread did not end within {} s; it is left behind",
                 STOP_JOIN_TIMEOUT.as_secs()
             );
             return;
