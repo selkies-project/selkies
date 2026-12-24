@@ -257,10 +257,12 @@ impl EiInjector {
         self.push(Cmd::Text(text.to_string()));
     }
 
-    /// Say that `count` characters of a text were not typed and why: a warning the first time
-    /// in the session, debug lines after.
-    pub(crate) fn note_untyped(&self, count: usize, why: &str) {
-        note_untyped(&self.warned, count, why);
+    /// Say that `count` characters go to another way of typing text, this Mutter having no
+    /// `SetKeymap`: a warning the first time in the session, debug lines after.
+    pub(crate) fn note_unbindable(&self, count: usize) {
+        warn_once(&self.warned, &format!(
+            "{count} characters of text go around the EIS keyboard: this Mutter cannot have its keymap set"
+        ));
     }
 
     pub(crate) fn key(&self, xkb_keycode: u32, keysym: Option<u32>, pressed: bool) {
@@ -286,15 +288,17 @@ impl Drop for EiInjector {
 /// Say that `count` characters of a text were not typed and why: a warning the first time
 /// `warned` is clear, debug lines after.
 fn note_untyped(warned: &AtomicBool, count: usize, why: &str) {
-    if count == 0 {
-        return;
+    if count > 0 {
+        warn_once(warned, &format!("{count} characters not typed: {why}"));
     }
+}
+
+/// Log `what` as a warning the first time `warned` is clear, at debug level after.
+fn warn_once(warned: &AtomicBool, what: &str) {
     if warned.swap(true, Ordering::Relaxed) {
-        crate::log::debug!("[HostCapture] {count} characters not typed: {why}.");
+        crate::log::debug!("[HostCapture] {what}.");
     } else {
-        eprintln!(
-            "[HostCapture] {count} characters not typed: {why}. Later ones are logged at debug level."
-        );
+        eprintln!("[HostCapture] {what}. Later ones are logged at debug level.");
     }
 }
 

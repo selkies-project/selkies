@@ -1122,6 +1122,16 @@ impl ScreenCapture {
         running_compositor().map_or(Ok(()), |be| be.sync_seat())
     }
 
+    /// Type `text` on the host of a host capture as keys, after the keys injected before it,
+    /// binding the characters the host's layout lacks to spare keys of its keymap. Blocking.
+    /// [`Error::Unavailable`] where the host takes no text that way.
+    pub fn type_text_host(&self, text: &str) -> Result<(), Error> {
+        running_compositor().map_or(
+            Err(Error::Unavailable("no compositor runs".into())),
+            |be| be.type_text_host(text),
+        )
+    }
+
     /// The capture geometry actually live on the given display `(width, height, scale)`;
     /// `None` when no Wayland backend runs or the compositor did not answer in time (a
     /// timeout is distinct from a real answer so the caller treats it as unknown rather than

@@ -1253,6 +1253,12 @@ fn set_keymap_options(keymap: Option<(&OwnedFd, u32)>) -> Options<'_> {
 /// A direct session's `SetKeymap`, where its Mutter has one.
 pub(crate) struct MutterKeymap(Proxy<'static>);
 
+impl crate::wayland::eiclient::KeymapSetter for MutterKeymap {
+    fn set(&self, keymap: Option<&str>, layout: u32) -> Result<(), String> {
+        MutterKeymap::set(self, keymap, layout)
+    }
+}
+
 impl MutterKeymap {
     /// Set `keymap` (XKB text) to start on layout `layout`, or give Mutter its own keymap back
     /// with `None`. Blocks until Mutter answers, which it does once the replacement keyboard

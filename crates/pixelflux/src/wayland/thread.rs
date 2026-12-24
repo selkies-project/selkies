@@ -6669,6 +6669,7 @@ pub(crate) fn run_wayland_thread(cfg: WaylandThreadConfig) {
                 cmd,
                 ThreadCommand::KeyboardKey { .. }
                     | ThreadCommand::KeyboardKeys { .. }
+                    | ThreadCommand::TypeHostText { .. }
                     | ThreadCommand::PointerMotion { .. }
                     | ThreadCommand::PointerRelativeMotion { .. }
                     | ThreadCommand::PointerButton { .. }
@@ -7322,6 +7323,10 @@ pub(crate) fn run_wayland_thread(cfg: WaylandThreadConfig) {
             ThreadCommand::SyncSeat { reply } => {
                 let _ = state.dh.flush_clients();
                 let _ = reply.send(());
+            }
+            ThreadCommand::TypeHostText { text, reply } => {
+                let typed = state.host.as_ref().is_some_and(|h| h.type_text(&text));
+                let _ = reply.send(typed);
             }
             ThreadCommand::Barrier { reply } => {
                 // The shutdown path fences on this after its StopCaptures:
