@@ -1828,3 +1828,50 @@ async fn a_pad_with_motion_has_sensors_beside_it_and_is_replugged_for_them() {
         "kernel pads take no motion"
     );
 }
+
+/// A page may bring its pad with motion and without over and over: what each replug ended is
+/// not kept.
+#[tokio::test]
+async fn a_pad_replugged_again_and_again_keeps_no_ended_tasks() {
+    let slots = GamepadSlots::new(&scratch("replugs"), false);
+    slots.start().await;
+    let pad = slots.pad(0).unwrap().clone();
+    let at_first = pad.task_count();
+    for round in 0..100 {
+        pad.want_motion(round % 2 == 0);
+        assert!(pad.apply_motion().await);
+    }
+    assert!(
+        pad.task_count() <= at_first + 2,
+        "{} tasks kept, {at_first} at first",
+        pad.task_count()
+    );
+    slots.close().await;
+}
+
+/// Nor does each ask wait for its turn: one that has yet to look sees what came after it.
+#[tokio::test]
+async fn a_page_that_swaps_its_pad_without_pause_queues_one_replug() {
+    let slots = GamepadSlots::new(&scratch("swaps"), false);
+    slots.start().await;
+    let alive = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let at_first = alive();
+    for _ in 0..100 {
+        slots.handle_message(7, "js,c,0,UFJPQkU=,4,17");
+        slots.handle_message(7, "js,c,0,UFJPQkU=,4,17,m");
+    }
+    assert!(alive() <= at_first + 1, "{} tasks wait", alive() - at_first);
+    let pad = slots.pad(0).unwrap();
+    for _ in 0..100 {
+        if pad.has_motion() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(pad.has_motion(), "the last ask is what the pad became");
+    slots.close().await;
+}

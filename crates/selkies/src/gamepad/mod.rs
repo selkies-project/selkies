@@ -415,8 +415,7 @@ impl GamepadSlots {
                 conn,
             },
         );
-        pad.want_motion(motion);
-        if motion != pad.has_motion() {
+        if pad.want_motion(motion) {
             let pad = pad.clone();
             tokio::spawn(async move { pad.apply_motion().await });
         }
