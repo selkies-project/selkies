@@ -30,7 +30,7 @@
 import * as React from "react";
 import { ArrowUp, ChevronRight, ExternalLink, Loader2, Square, SquarePen } from "lucide-react";
 import { cn } from "cn";
-import { t } from "@/i18n";
+import { t, tn } from "@/i18n";
 import { listModels, type ModelConfig } from "@/pelorus/api";
 import { conversationFor, describeCall, type Exchange } from "@/pelorus/conversation";
 import { useFollowEnd } from "@/pelorus/follow";
@@ -62,7 +62,7 @@ function CompactExchange({ exchange }: { exchange: Exchange }) {
           <button type="button" className="flex items-center gap-1 self-start rounded px-1 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
             aria-expanded={shown} onClick={() => setOpen(!shown)}>
             <ChevronRight className={cn("size-3 transition-transform", shown && "rotate-90")} />
-            {t("pelorus.steps", { count: exchange.steps.length })}
+            {tn("pelorus.steps", exchange.steps.length)}
             {exchange.running && <Loader2 className="size-3 animate-spin" />}
           </button>
           {shown && (

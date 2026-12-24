@@ -52,7 +52,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { useTheme } from "@/components/ui/theme-provider";
-import { t } from "@/i18n";
+import { t, tn } from "@/i18n";
 import { listModels, type ModelConfig, type ModelList } from "@/pelorus/api";
 import { conversationFor, describeCall, type Exchange, type Step } from "@/pelorus/conversation";
 import { useFollowEnd } from "@/pelorus/follow";
@@ -180,7 +180,7 @@ function ExchangeView({ exchange, onOpen }: { exchange: Exchange; onOpen: (sourc
           <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-muted-foreground hover:text-foreground"
             aria-expanded={shown} onClick={() => setOpen(!shown)}>
             <ChevronRight className={`size-3 transition-transform ${shown ? "rotate-90" : ""}`} />
-            {t("pelorus.thoughtProcess")} · {t("pelorus.steps", { count: exchange.steps.length })}
+            {t("pelorus.thoughtProcess")} · {tn("pelorus.steps", exchange.steps.length)}
             {exchange.running && <Loader2 className="ml-auto size-3.5 animate-spin" />}
           </button>
           {shown && <div className="border-t border-border px-3">{exchange.steps.map((step) => <StepView key={step.number} step={step} onOpen={onOpen} />)}</div>}

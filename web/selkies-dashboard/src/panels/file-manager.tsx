@@ -35,6 +35,7 @@ import { Label } from "@/components/ui/label"
 import { cn } from "@/lib/utils"
 import { toast } from "sonner"
 import { onCoreMessage } from "@/utils"
+import { tn } from "@/i18n"
 
 import { fields, messageOf } from "../../../selkies-web-core/lib/narrow.ts"
 import { type FileManagerItem, downloadSessionFile, listSessionFiles, request } from "@/lib/session-files"
@@ -330,9 +331,7 @@ export function FileManager({
             narrow viewport has one row of each to wrap. */}
         <div className="mt-2 flex items-center justify-between gap-3">
           <span className="pl-10 text-xs text-muted-foreground">
-            {t(entries.length === 1 ? "files.itemCountOne" : "files.itemCount", {
-              count: entries.length,
-            })}
+            {tn("files.itemCount", entries.length)}
           </span>
           <div className="flex items-center gap-1">
             <Button

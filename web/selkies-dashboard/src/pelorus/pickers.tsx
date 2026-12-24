@@ -23,7 +23,7 @@ import { Check, ChevronDown, Loader2, RefreshCw } from "lucide-react";
 import { cn } from "cn";
 import { Button } from "@/components/ui/button";
 import { Menu, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@/components/ui/menu";
-import { t } from "@/i18n";
+import { t, tn } from "@/i18n";
 import type { NamesState } from "@/pelorus/names";
 
 /** The look of a picker's trigger: a field's height and border, its text left-aligned. */
@@ -165,7 +165,7 @@ export function ModelPicker({ value, onChange, names, defaultModel, className, i
             <div className="border-t border-border px-3 py-1.5 text-xs text-muted-foreground">
               {names.error && !names.loading
                 ? <span className="text-destructive">{names.error}</span>
-                : t("pelorus.modelsFound", { count: all.length })}
+                : tn("pelorus.modelsFound", all.length)}
             </div>
           </Popover.Popup>
         </Popover.Positioner>
