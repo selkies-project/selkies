@@ -5619,8 +5619,9 @@ function hideStreamOverlay(keepNotice = false): void {
 /**
  * Whether an input message ends a press that is among the input held: the
  * release of a key last held as pressed, a gamepad's button or axis back at
- * rest that was last held away from it, or a pointer message with no button
- * where the last one held has some.
+ * rest that was last held away from it, a pointer message with no button
+ * where the last one held has some, or the fingers of a touchscreen (`tc`),
+ * fewer than the last ones held.
  * @param message
  * @returns
  */
@@ -5632,6 +5633,10 @@ function endsHeldPress(message: string): boolean {
     if ((value !== 'b' && value !== 'a') || amount !== '0') return false;
     const control = lastHeld((held) => held[0] === 'js' && held[1] === value && held[2] === slot && held[3] === number);
     return control !== undefined && control[4] !== '0';
+  }
+  if (kind === 'tc') {
+    const fingers = lastHeld((held) => held[0] === 'tc');
+    return fingers !== undefined && message.split(',').length < fingers.length;
   }
   if ((kind !== 'm' && kind !== 'm2') || number !== '0') return false;
   const pointer = lastHeld((held) => held[0] === 'm' || held[0] === 'm2');
