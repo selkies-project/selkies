@@ -19,12 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
-};
-
 use super::adapters::Gpu;
 use super::source::{Source, reads};
+use super::urgency::Urgency;
 use super::{Apartment, Physical, monitors};
 use crate::capturer::cadence::{Cadence, Recovery, Step};
 use crate::capturer::fit::Size;
@@ -455,8 +452,8 @@ pub(super) fn run(
     let _com = Apartment::enter();
     let _pixels = Physical::enter();
     let _report = crate::report::enter(&controls.report);
-    // SAFETY: a hint of the calling thread's own, which nothing depends on.
-    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    let _urgency = Urgency::enter();
+    crate::boost_thread_priority(-15);
     let id = settings.display_id;
     let device = monitors::at(id)
         .ok_or_else(|| format!("there is no monitor {id}"))?

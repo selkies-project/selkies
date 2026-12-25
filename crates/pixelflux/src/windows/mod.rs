@@ -18,6 +18,7 @@
 //! | `adapters`, `monitors` | What the machine has |
 //! | `cursor` | The pointer's image as it changes |
 //! | `recording` | The recorder's commands (`recorder`) |
+//! | `urgency` | What the process asks of the system's schedulers while it captures |
 //! | `wait` | Waits finer than the system's tick |
 
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -36,6 +37,7 @@ mod recording;
 mod run;
 mod source;
 mod stage;
+mod urgency;
 mod wait;
 mod wgc;
 

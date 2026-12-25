@@ -399,6 +399,7 @@ impl ScreenCapture {
         let (deliver_tx, deliver_rx) = std::sync::mpsc::sync_channel::<Delivery>(1);
         let opening = crate::still::opening(settings.width, settings.height);
         let deliver_handle = thread::spawn(move || {
+            crate::boost_thread_priority(-10);
             sink.still(opening);
             while let Ok(delivery) = deliver_rx.recv() {
                 if SHUTDOWN.load(Ordering::Relaxed) {

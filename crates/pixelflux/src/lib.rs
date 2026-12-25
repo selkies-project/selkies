@@ -934,9 +934,49 @@ pub(crate) fn boost_thread_priority(nice: libc::c_int) {
     }
 }
 
+/// Give the calling thread the priority of Windows that `nice` stands for, which any process may:
+/// one above the ordinary, and the highest short of the real-time class from -15 on.
+#[cfg(windows)]
+pub(crate) fn boost_thread_priority(nice: i32) {
+    use ::windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+    };
+    let priority = if nice <= -15 {
+        THREAD_PRIORITY_HIGHEST
+    } else {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    };
+    // SAFETY: a setting of the calling thread's own.
+    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), priority) } {
+        crate::log::debug!("[pixelflux] The thread keeps its priority: {e}");
+    }
+}
+
 /// No level is asked for where the scheduler is not told apart by one yet.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn boost_thread_priority(_nice: i32) {}
+
+#[cfg(all(test, windows))]
+mod thread_priority_tests {
+    use ::windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+
+    /// A capture's thread goes ahead of the one that delivers, and both ahead of the rest.
+    #[test]
+    fn a_nice_level_is_a_priority_of_windows() {
+        let after = |nice: Option<i32>| {
+            std::thread::spawn(move || {
+                if let Some(nice) = nice {
+                    crate::boost_thread_priority(nice);
+                }
+                // SAFETY: the call reads the calling thread's priority.
+                unsafe { GetThreadPriority(GetCurrentThread()) }
+            })
+            .join()
+            .unwrap()
+        };
+        assert_eq!([None, Some(-10), Some(-15)].map(after), [0, 1, 2]);
+    }
+}
 
 #[cfg(test)]
 mod annexb_frame_type_tests {
