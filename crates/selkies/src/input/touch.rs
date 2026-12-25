@@ -45,6 +45,8 @@ pub mod pointer {
 
 /// The contacts a screen has at once, every page's together: two hands'.
 pub const CONTACTS: usize = 10;
+/// The most fingers kept as lost, those of pages that never came back among them.
+const MOST_LOST: usize = 64;
 /// How often a frame is said again while a finger is down.
 const KEEP_ALIVE: Duration = Duration::from_millis(50);
 /// How long a page's fingers stay down with nothing from it. The page says them every 500 ms
@@ -153,14 +155,12 @@ impl Fingers {
             self.say(&still, now);
         }
         for page in silent {
-            // A finger the page still has down when it is back is one the host lost.
-            let on_glass: Vec<Finger> = self.on_glass(page);
             self.cancel(link, Some(page), now);
-            self.lost.extend(on_glass);
         }
     }
 
-    /// Take `page`'s fingers away, or every page's.
+    /// Take `page`'s fingers away, or every page's. One the page still has down when it speaks
+    /// again is one the host lost, and does not land anew.
     pub fn cancel(&mut self, link: &dyn XLink, page: Option<u64>, now: Instant) {
         let pages: Vec<u64> = match page {
             Some(page) => vec![page],
@@ -172,8 +172,13 @@ impl Fingers {
                 canceled: true,
                 ..TouchSample::default()
             };
+            let on_glass = self.on_glass(page);
             self.sample(link, &gone, now);
+            self.lost.extend(on_glass);
         }
+        // Those of a page that never comes back are let go in time.
+        let over = self.lost.len().saturating_sub(MOST_LOST);
+        self.lost.drain(..over);
     }
 
     /// Take the fingers of one page from how they were to how `sample` says they are.
@@ -542,5 +547,15 @@ mod tests {
             "the button is let go as the input comes back"
         );
         assert_eq!(rig.say(1, &[(3, (6, 6))], false), Seen::new());
+    }
+
+    /// Another page's leaving (`release_held_input`) takes every finger.
+    #[test]
+    fn a_finger_taken_away_for_another_page_does_not_press_again() {
+        let mut rig = Rig::new();
+        rig.say(1, &[(7, (10, 10))], false);
+        rig.fingers.cancel(&rig.link, None, rig.now);
+        assert_eq!(rig.seen(), [[(0, CANCEL, (10, 10))]]);
+        assert_eq!(rig.say(1, &[(7, (300, 300))], false), Seen::new());
     }
 }
