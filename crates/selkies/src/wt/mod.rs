@@ -13,5 +13,6 @@
 //! the server is started in it or a page chooses it, and the UDP port is open in that mode alone.
 
 pub mod cert;
+pub mod congestion;
 pub mod session;
 pub mod ticket;
