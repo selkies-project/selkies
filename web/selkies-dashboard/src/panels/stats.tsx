@@ -365,7 +365,8 @@ function DiagnosticsDialog({ diag }: { diag: DiagnosticsDialogState }) {
           <DialogTitle>{t("sections.stats.diagnosticsTitle")}</DialogTitle>
           <DialogDescription>{t("sections.stats.diagnosticsPrivacyNote")}</DialogDescription>
         </DialogHeader>
-        <div className="max-h-[55vh] overflow-auto rounded-md border bg-muted/40 p-3">
+        {/* A stop of Tab, so the keyboard scrolls it. */}
+        <div role="region" aria-label={t("sections.stats.diagnosticsTitle")} tabIndex={0} className="max-h-[55vh] overflow-auto rounded-md border bg-muted/40 p-3">
           <pre className="whitespace-pre-wrap break-words font-mono text-xs text-foreground">
             {diag.loading ? t("sections.stats.diagnosticsLoading") : diag.bundleText}
           </pre>

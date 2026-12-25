@@ -283,6 +283,9 @@ function JobConsole({ job }: { job: AppJob }) {
             {text && (
                 <pre
                     ref={scroller}
+                    role="region"
+                    aria-label={jobLabel(job)}
+                    tabIndex={0}
                     onScroll={(event) => {
                         const node = event.currentTarget;
                         pinned.current = node.scrollHeight - node.scrollTop - node.clientHeight < 8;

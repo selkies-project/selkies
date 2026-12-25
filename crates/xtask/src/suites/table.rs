@@ -429,6 +429,8 @@ pub static SUITES: &[Suite] = &[
             "long-stats",
             "failed-folder",
             "folder-loading",
+            "file-list-keys",
+            "scroll-keys",
         ],
         name: None,
     },

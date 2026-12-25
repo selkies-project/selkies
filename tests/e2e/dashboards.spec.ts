@@ -2682,6 +2682,54 @@ async function failedFolderBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** The keys of the session's file list: the arrows walk it, Home and End go to its ends, and Tab goes on as from any button. */
+async function fileListKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('file-list-keys');
+    await tappedSidebar(host, 'file-list-keys', async (page) => {
+        await standInFolders(page);
+        await post(page, { type: 'fileDialog', request: { id: 'e2e', mode: 'open', title: '', name: '', multiple: false, directory: false, accept: [], accept_label: '' } });
+        await page.getByRole('button', { name: 'Session files' }).click();
+        await page.getByRole('option').first().focus();
+        const steps: string[] = [];
+        for (const key of ['ArrowDown', 'End', 'ArrowDown', 'ArrowUp', 'Home', 'ArrowUp', 'Tab']) {
+            await page.keyboard.press(key);
+            steps.push(await ev<string>(page, 'document.activeElement?.textContent ?? ""'));
+        }
+        res.check('the arrows walk it, Home and End go to its ends, and Tab goes on', steps.join() === 'slow/,constructor/,constructor/,late/,locked/,locked/,slow/', steps);
+    });
+    return res;
+}
+
+/** The diagnostics scroll from the keyboard in WebKit, which makes no scrolling box a stop of Tab by itself. */
+async function scrollKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('scroll-keys');
+    const url = await dashboardServer(host, 'scroll-keys', 'default');
+    try {
+        const browser = await launchBrowser('webkit');
+        try {
+            const page = await (await modeContext(browser, 'websockets', { viewport: { width: 1000, height: 500 } })).newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            await waitWsVideo(page);
+            await sidebarSection(page, 'Stats');
+            await page.locator('.sidebar button:has-text("Export diagnostics")').click();
+            const text = page.getByRole('dialog').locator('pre');
+            await text.filter({ hasText: '{' }).waitFor({ timeout: 15000 });
+            const top = (): Promise<number> => text.evaluate((pre) => pre.parentElement?.scrollTop ?? -1);
+            for (let i = 0; i < 6 && !(await top()); i++) {
+                await page.keyboard.press('Tab');
+                await page.keyboard.press('ArrowDown');
+                await sleep(300);
+            }
+            res.check('Tab comes to the diagnostics, and an arrow scrolls them', await top() > 0, await top());
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
 /** A folder still on its way reads as loading, not as empty, and a folder named like a member of every object lists as any other. */
 async function folderLoadingBlock(host: Host): Promise<Checks> {
     const res = new Checks('folder-loading');
@@ -3382,6 +3430,8 @@ const RUNS: Record<string, Run> = {
     'storage-reload': async (h) => [await reloadWithoutStorageBlock(h, true), await reloadWithoutStorageBlock(h, false)],
     'failed-folder': async (h) => [await failedFolderBlock(h)],
     'folder-loading': async (h) => [await folderLoadingBlock(h)],
+    'file-list-keys': async (h) => [await fileListKeysBlock(h)],
+    'scroll-keys': async (h) => [await scrollKeysBlock(h)],
     'handle-keys': async (h) => [await handleKeysBlock(h)],
     'second-screen-keys': async (h) => [await secondScreenKeysBlock(h)],
     'toast-keys': async (h) => [await toastKeysBlock(h)],
