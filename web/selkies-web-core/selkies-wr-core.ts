@@ -961,6 +961,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		return HIDPI_SPEC.toServer(hidpi) === true;
 	}
 
+	/** Hides the play button, which gives the keyboard it had to the stream. */
+	function hidePlayButton(): void {
+		if (!playButtonElement) return;
+		if (document.activeElement === playButtonElement) document.getElementById('overlayInput')?.focus({ preventScroll: true });
+		playButtonElement.classList.add('hidden');
+	}
+
 	/**
 	 * Starts playback after the user's gesture and takes the wake lock. A video
 	 * with no picture yet asks for a key frame (`START_VIDEO`), since WebKit
@@ -969,7 +976,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	function playStream(): void {
 		showStart = false;
-		if (playButtonElement) playButtonElement.classList.add('hidden');
+		hidePlayButton();
 		webrtc!.playStream();
 		if (videoElement && videoElement.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
 			try { webrtc!.sendDataChannelMessage('START_VIDEO'); } catch (_) {}
@@ -1221,7 +1228,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * Shows the sentence-cased status (the internal value stays lower-case for
 	 * comparisons); once connected, hides it and shows the play button if
 	 * playback still needs a gesture, unless the page was told its video is
-	 * declined, whose notice stays.
+	 * declined, whose notice stays. The button takes the keyboard from the
+	 * stream, which has no picture yet, as Tab does not reach it from there.
 	 */
 	function updateStatusDisplay(): void {
 		if (statusDisplayElement && !videoDeclined) {
@@ -1230,6 +1238,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				statusDisplayElement.classList.add("hidden");
 				if (playButtonElement && showStart) {
 					playButtonElement.classList.remove('hidden');
+					const active = document.activeElement;
+					if (!active || active === document.body || active.id === 'overlayInput') playButtonElement.focus({ preventScroll: true });
 				}
 			}
 		}
@@ -3374,7 +3384,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			playButtonElement = document.createElement('button');
 			playButtonElement.id = 'playButton';
 			playButtonElement.textContent = 'Play Stream';
-			playButtonElement.classList.add('hidden');
+			// Its keys are its own: the input core leaves them alone under this class.
+			playButtonElement.classList.add('hidden', 'allow-native-input');
 			playButtonElement.addEventListener("click", playStream);
 
 			statusDisplayElement = document.createElement('div');
@@ -3408,7 +3419,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			videoElement.addEventListener('playing', (): void => {
 				if (!showStart || videoElement!.paused) return;
 				showStart = false;
-				if (playButtonElement) playButtonElement.classList.add('hidden');
+				hidePlayButton();
 				armResumeWatchdog();
 			});
 			// Safari pauses a video it let start once the stream's audio arrives, with

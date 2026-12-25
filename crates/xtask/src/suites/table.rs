@@ -420,6 +420,7 @@ pub static SUITES: &[Suite] = &[
             "focus-return",
             "nested-dialog",
             "toast-keys",
+            "play-key",
             "drag-canceled",
             "stats-match-display",
             "dialog-keys",

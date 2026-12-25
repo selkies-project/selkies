@@ -3198,6 +3198,39 @@ async function toastKeysBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** The button WebRTC shows where the browser wants a gesture before it plays: it has the keyboard, and Enter on it plays. */
+async function playKeyBlock(host: Host): Promise<Checks> {
+    const res = new Checks('play-key');
+    const url = await dashboardServer(host, 'play-key', 'default', 'webrtc');
+    try {
+        const browser = await launchChromium();
+        try {
+            const ctx = await modeContext(browser, 'webrtc');
+            // As a browser that plays nothing before a gesture: the harness allows autoplay.
+            await ctx.addInitScript({ content: `(() => {
+                const media = HTMLMediaElement.prototype, play = media.play;
+                let clicked = false;
+                window.addEventListener('click', (event) => { clicked ||= event.isTrusted; }, true);
+                Object.defineProperty(media, 'autoplay', { get: () => false, set: () => {} });
+                media.play = function () { return clicked ? play.call(this) : Promise.reject(new DOMException('no gesture', 'NotAllowedError')); };
+            })();` });
+            const page = await ctx.newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            const button = page.locator('#playButton');
+            await button.waitFor({ state: 'visible', timeout: 30_000 });
+            res.check('the button has the keyboard', await button.evaluate((b) => b === document.activeElement));
+            await page.keyboard.press('Enter');
+            res.check('Enter on it plays the stream', await waitWrVideo(page, 15) && !(await button.isVisible()));
+            res.check('which has the keyboard then', await ev<string>(page, 'document.activeElement?.id') === 'overlayInput');
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
 /** The file manager's own dialog over it: Escape shuts it alone, and the focus is back on the button that opened it, not behind both. */
 async function nestedDialogBlock(host: Host): Promise<Checks> {
     const res = new Checks('nested-dialog');
@@ -3344,6 +3377,7 @@ const RUNS: Record<string, Run> = {
     'handle-keys': async (h) => [await handleKeysBlock(h)],
     'second-screen-keys': async (h) => [await secondScreenKeysBlock(h)],
     'toast-keys': async (h) => [await toastKeysBlock(h)],
+    'play-key': async (h) => [await playKeyBlock(h)],
     'nested-dialog': async (h) => [await nestedDialogBlock(h)],
     'hotkey-way': async (h) => [...await perLayout(hotkeyWayBlock)(h), await streamHelpBlock(h)],
     'focus-return': async (h) => [await focusReturnBlock(h, 'wish'), await focusReturnBlock(h, 'edge')],
