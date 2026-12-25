@@ -34,9 +34,9 @@ use crate::inspect::{
     AuditMatrixRow, AuditNavReport, ElementRole, InspectElement, InspectTree, RegionKind,
 };
 use crate::state::{
-    ActivatorEdge, HubTab, LaunchProgress, ModalKind, PerfOsdLevel, RunningSessionCard, SavedHost,
+    ActivatorState, HubTab, LaunchProgress, ModalKind, PerfOsdLevel, RunningSessionCard, SavedHost,
     SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace, StatsOverlayMode, TelemetrySample,
-    UiState, ViewerGrantEntry,
+    UiState, ViewerGrantEntry, clamp_f32,
 };
 use crate::widgets;
 
@@ -106,6 +106,23 @@ fn rect_contains(rect: [f32; 4], x: f32, y: f32) -> bool {
         && y <= rect[1] + rect[3]
 }
 
+/// Sanitizes viewport [`DisplayMetrics`] against zero dimensions and non-finite scale or insets.
+fn sanitize_metrics(mut metrics: DisplayMetrics) -> DisplayMetrics {
+    metrics.width = metrics.width.max(1);
+    metrics.height = metrics.height.max(1);
+    metrics.scale = if metrics.scale.is_finite() && metrics.scale > 0.0 {
+        metrics.scale
+    } else {
+        1.0
+    };
+    for inset in &mut metrics.insets {
+        if !inset.is_finite() || *inset < 0.0 {
+            *inset = 0.0;
+        }
+    }
+    metrics
+}
+
 /// Complete platform-agnostic UI runtime shared by web, native, and headless `--agent` hosts.
 #[derive(Clone, Debug)]
 pub struct SelkiesUi {
@@ -148,7 +165,7 @@ impl SelkiesUi {
             || state.is_in_hub();
         let mut ui = Self {
             state,
-            metrics,
+            metrics: sanitize_metrics(metrics),
             clock: AnimClock::new(true),
             focused_id: None,
             hovered_id: None,
@@ -264,6 +281,10 @@ impl SelkiesUi {
             return HitResult::UiControl;
         }
 
+        if !x.is_finite() || !y.is_finite() {
+            return HitResult::PassThrough;
+        }
+
         if self.state.open_dropdown.is_some() {
             let in_dropdown = self
                 .last_tree
@@ -304,6 +325,19 @@ impl SelkiesUi {
             } else {
                 HitResult::BackdropDismiss
             };
+        }
+
+        if self.state.motion.open_spring.current > 0.01
+            && !self.state.dashboard_open
+            && !self.state.is_in_hub()
+        {
+            let on_persistent_osd = self
+                .last_tree
+                .hit_test_any(x, y)
+                .is_some_and(|el| is_activator_id(&el.id) || el.id.starts_with("stats_overlay:"));
+            if !on_persistent_osd {
+                return HitResult::PassThrough;
+            }
         }
 
         if self.last_tree.hit_test_any(x, y).is_some()
@@ -574,6 +608,10 @@ impl SelkiesUi {
         if self.is_completely_hidden() {
             return;
         }
+        let safe = self.metrics.safe_rect();
+        if safe[2] < 40.0 || safe[3] < 40.0 {
+            return;
+        }
 
         let dropdown_open = self.state.open_dropdown.is_some();
         let placement_open = self.state.screen_placement.open;
@@ -641,7 +679,7 @@ impl SelkiesUi {
 
         match input {
             UiInput::Resize(metrics) => {
-                self.metrics = *metrics;
+                self.metrics = sanitize_metrics(*metrics);
                 self.dirty = true;
                 let _ = self.inspect();
                 Vec::new()
@@ -676,6 +714,9 @@ impl SelkiesUi {
 
     /// Handles pointer motion for active activator/stats/slider drags and hover transitions.
     fn handle_pointer_move(&mut self, x: f32, y: f32) -> Vec<UiCommand> {
+        if !x.is_finite() || !y.is_finite() {
+            return Vec::new();
+        }
         if self.state.activator.dragging {
             let dx = x - self.state.activator.drag_start[0];
             let dy = y - self.state.activator.drag_start[1];
@@ -686,29 +727,17 @@ impl SelkiesUi {
                 let safe = self.metrics.safe_rect();
                 let safe_w = safe[2].max(1.0);
                 let safe_h = safe[3].max(1.0);
-                let nx = (self.state.activator.drag_origin_px[0] + dx)
-                    .clamp(safe[0] + 12.0, safe[0] + safe_w - 12.0);
-                let ny = (self.state.activator.drag_origin_px[1] + dy)
-                    .clamp(safe[1] + 12.0, safe[1] + safe_h - 12.0);
-                let xf = ((nx - safe[0]) / safe_w).clamp(0.02, 0.98);
-                let yf = ((ny - safe[1]) / safe_h).clamp(0.02, 0.98);
-
-                let d_top = yf;
-                let d_bot = 1.0 - yf;
-                let d_left = xf;
-                let d_right = 1.0 - xf;
-                let min_d = d_top.min(d_bot).min(d_left).min(d_right);
-                let edge = if min_d > 0.14 {
-                    ActivatorEdge::Free
-                } else if (min_d - d_top).abs() <= f32::EPSILON {
-                    ActivatorEdge::Top
-                } else if (min_d - d_bot).abs() <= f32::EPSILON {
-                    ActivatorEdge::Bottom
-                } else if (min_d - d_left).abs() <= f32::EPSILON {
-                    ActivatorEdge::Left
-                } else {
-                    ActivatorEdge::Right
-                };
+                let pad_x = 12.0_f32.min(safe_w * 0.5);
+                let pad_y = 12.0_f32.min(safe_h * 0.5);
+                let min_x = safe[0] + pad_x;
+                let max_x = (safe[0] + safe_w - pad_x).max(min_x);
+                let min_y = safe[1] + pad_y;
+                let max_y = (safe[1] + safe_h - pad_y).max(min_y);
+                let nx = clamp_f32(self.state.activator.drag_origin_px[0] + dx, min_x, max_x);
+                let ny = clamp_f32(self.state.activator.drag_origin_px[1] + dy, min_y, max_y);
+                let xf = clamp_f32((nx - safe[0]) / safe_w, 0.02, 0.98);
+                let yf = clamp_f32((ny - safe[1]) / safe_h, 0.02, 0.98);
+                let edge = ActivatorState::snap_edge_from_position(xf, yf);
 
                 self.state.activator.x_frac = xf;
                 self.state.activator.y_frac = yf;
@@ -727,16 +756,16 @@ impl SelkiesUi {
             let oh = self.state.stats_overlay.last_rect[3].max(32.0);
             let max_x = (safe[0] + safe_w - ow).max(safe[0]);
             let max_y = (safe[1] + safe_h - oh).max(safe[1]);
-            let nx = (x - self.state.stats_overlay.drag_offset[0]).clamp(safe[0], max_x);
-            let ny = (y - self.state.stats_overlay.drag_offset[1]).clamp(safe[1], max_y);
-            self.state.stats_overlay.x_frac = ((nx - safe[0]) / safe_w).clamp(0.0, 1.0);
-            self.state.stats_overlay.y_frac = ((ny - safe[1]) / safe_h).clamp(0.0, 1.0);
+            let nx = clamp_f32(x - self.state.stats_overlay.drag_offset[0], safe[0], max_x);
+            let ny = clamp_f32(y - self.state.stats_overlay.drag_offset[1], safe[1], max_y);
+            self.state.stats_overlay.x_frac = clamp_f32((nx - safe[0]) / safe_w, 0.0, 1.0);
+            self.state.stats_overlay.y_frac = clamp_f32((ny - safe[1]) / safe_h, 0.0, 1.0);
             self.dirty = true;
             return Vec::new();
         }
 
         if let Some(slider) = self.active_slider.clone() {
-            let frac = ((x - slider.track[0]) / slider.track[2].max(1.0)).clamp(0.0, 1.0);
+            let frac = clamp_f32((x - slider.track[0]) / slider.track[2].max(1.0), 0.0, 1.0);
             let cmds = widgets::apply_slider_fraction(&slider.id, frac, &mut self.state);
             self.dirty = true;
             return cmds;
@@ -786,6 +815,9 @@ impl SelkiesUi {
 
     /// Handles left-button pointer down: backdrop dismiss, pass-through blur, drag start, or press.
     fn handle_pointer_down(&mut self, x: f32, y: f32) -> Vec<UiCommand> {
+        if !x.is_finite() || !y.is_finite() {
+            return Vec::new();
+        }
         match self.hit_test(x, y) {
             HitResult::BackdropDismiss => return self.dismiss_top_backdrop(),
             HitResult::PassThrough => {
@@ -839,7 +871,7 @@ impl SelkiesUi {
             self.pressed_id = Some(hit.id.clone());
             self.state.pressed_id = Some(hit.id.clone());
             self.focused_id = Some(hit.id.clone());
-            let frac = ((x - hit.rect[0]) / hit.rect[2].max(1.0)).clamp(0.0, 1.0);
+            let frac = clamp_f32((x - hit.rect[0]) / hit.rect[2].max(1.0), 0.0, 1.0);
             let cmds = widgets::apply_slider_fraction(&hit.id, frac, &mut self.state);
             self.dirty = true;
             return cmds;
@@ -903,6 +935,9 @@ impl SelkiesUi {
 
     /// Handles a touch tap at `(x, y)`, supporting backdrop dismiss, slider jump, and actions.
     fn handle_touch_tap(&mut self, x: f32, y: f32) -> Vec<UiCommand> {
+        if !x.is_finite() || !y.is_finite() {
+            return Vec::new();
+        }
         match self.hit_test(x, y) {
             HitResult::BackdropDismiss => return self.dismiss_top_backdrop(),
             HitResult::PassThrough => {
@@ -917,7 +952,7 @@ impl SelkiesUi {
         };
         if is_slider_element(&hit) {
             self.focused_id = Some(hit.id.clone());
-            let frac = ((x - hit.rect[0]) / hit.rect[2].max(1.0)).clamp(0.0, 1.0);
+            let frac = clamp_f32((x - hit.rect[0]) / hit.rect[2].max(1.0), 0.0, 1.0);
             let cmds = widgets::apply_slider_fraction(&hit.id, frac, &mut self.state);
             self.dirty = true;
             return cmds;
@@ -960,6 +995,9 @@ impl SelkiesUi {
 
     /// Handles touch swipe gestures for opening/closing overlays and switching tabs.
     fn handle_swipe(&mut self, from: (f32, f32), to: (f32, f32)) -> Vec<UiCommand> {
+        if !from.0.is_finite() || !from.1.is_finite() || !to.0.is_finite() || !to.1.is_finite() {
+            return Vec::new();
+        }
         let dx = to.0 - from.0;
         let dy = to.1 - from.1;
         let mut cmds = Vec::new();
@@ -971,6 +1009,7 @@ impl SelkiesUi {
             && dy.abs() > dx.abs()
         {
             self.state.dashboard_open = true;
+            self.state.motion.open_spring.set_target(1.0);
             self.state.snapshot.input_ownership = InputOwnership::OsdCaptured;
             cmds.push(UiCommand::SetInputOwnership(InputOwnership::OsdCaptured));
             self.dirty = true;
@@ -989,10 +1028,14 @@ impl SelkiesUi {
         if self.state.dashboard_open && dy > 80.0 && dy.abs() > dx.abs() * 1.4 {
             if self.state.modal != ModalKind::None {
                 self.state.modal = ModalKind::None;
+                self.state.motion.modal_spring.set_target(0.0);
             } else if self.state.drawer_open {
                 self.state.drawer_open = false;
+                self.state.motion.drawer_spring.set_target(0.0);
             } else {
                 self.state.dashboard_open = false;
+                self.state.motion.open_spring.set_target(0.0);
+                self.keyboard_captured = false;
                 self.state.snapshot.input_ownership = InputOwnership::Streaming;
                 cmds.push(UiCommand::SetInputOwnership(InputOwnership::Streaming));
             }
@@ -1003,39 +1046,53 @@ impl SelkiesUi {
         cmds
     }
 
+    /// Toggles the main dashboard overlay open or closed, keeping spring targets, nested overlays,
+    /// focus, and input ownership synchronized.
+    fn toggle_dashboard(&mut self) -> Vec<UiCommand> {
+        if self.state.is_in_hub() {
+            return Vec::new();
+        }
+        self.state.dashboard_open = !self.state.dashboard_open;
+        self.keyboard_captured = self.state.dashboard_open;
+        if self.state.dashboard_open {
+            self.state.motion.open_spring.set_target(1.0);
+        } else {
+            self.state.drawer_open = false;
+            self.state.modal = ModalKind::None;
+            self.state.open_dropdown = None;
+            self.state.screen_placement.open = false;
+            self.state.motion.open_spring.set_target(0.0);
+            self.state.motion.drawer_spring.set_target(0.0);
+            self.state.motion.modal_spring.set_target(0.0);
+            self.state.motion.dropdown_spring.set_target(0.0);
+        }
+        let ownership = if self.state.dashboard_open {
+            InputOwnership::OsdCaptured
+        } else {
+            InputOwnership::Streaming
+        };
+        self.state.snapshot.input_ownership = ownership;
+        self.dirty = true;
+        self.sync_focus_after_transition();
+        vec![UiCommand::SetInputOwnership(ownership)]
+    }
+
     /// Handles normalized keyboard shortcuts, spatial navigation, activation, and palette typing.
     fn handle_key(&mut self, key: KeyCode, mods: crate::input::Modifiers) -> Vec<UiCommand> {
         // Ctrl+Shift+M toggles the main dashboard overlay.
         if mods.ctrl && mods.shift && matches!(key, KeyCode::Char('m' | 'M')) {
-            if !self.state.is_in_hub() {
-                self.state.dashboard_open = !self.state.dashboard_open;
-                self.keyboard_captured = self.state.dashboard_open;
-                if !self.state.dashboard_open {
-                    self.state.drawer_open = false;
-                    self.state.modal = ModalKind::None;
-                    self.state.open_dropdown = None;
-                    self.state.screen_placement.open = false;
-                }
-                let ownership = if self.state.dashboard_open {
-                    InputOwnership::OsdCaptured
-                } else {
-                    InputOwnership::Streaming
-                };
-                self.state.snapshot.input_ownership = ownership;
-                self.dirty = true;
-                self.sync_focus_after_transition();
-                return vec![UiCommand::SetInputOwnership(ownership)];
-            }
-            return Vec::new();
+            return self.toggle_dashboard();
         }
 
         // Ctrl+Shift+P opens the Command Palette.
         if mods.ctrl && mods.shift && matches!(key, KeyCode::Char('p' | 'P')) {
             if !self.state.is_in_hub() {
                 self.state.dashboard_open = true;
+                self.state.motion.open_spring.set_target(1.0);
             }
             self.keyboard_captured = true;
             self.state.modal = ModalKind::CommandPalette;
+            self.state.motion.modal_spring.set_target(1.0);
             self.state.palette_query.clear();
             self.dirty = true;
             self.sync_focus_after_transition();
@@ -1091,28 +1148,7 @@ impl SelkiesUi {
     /// Handles console gamepad buttons (`Guide`, `East`, D-pad, `South`, `L1`/`R1`).
     fn handle_pad(&mut self, button: PadButton) -> Vec<UiCommand> {
         match button {
-            PadButton::Guide => {
-                if !self.state.is_in_hub() {
-                    self.state.dashboard_open = !self.state.dashboard_open;
-                    self.keyboard_captured = self.state.dashboard_open;
-                    if !self.state.dashboard_open {
-                        self.state.drawer_open = false;
-                        self.state.modal = ModalKind::None;
-                        self.state.open_dropdown = None;
-                        self.state.screen_placement.open = false;
-                    }
-                    let ownership = if self.state.dashboard_open {
-                        InputOwnership::OsdCaptured
-                    } else {
-                        InputOwnership::Streaming
-                    };
-                    self.state.snapshot.input_ownership = ownership;
-                    self.dirty = true;
-                    self.sync_focus_after_transition();
-                    return vec![UiCommand::SetInputOwnership(ownership)];
-                }
-                Vec::new()
-            }
+            PadButton::Guide => self.toggle_dashboard(),
             PadButton::East => self.back_out(),
             PadButton::Up | PadButton::Down | PadButton::Left | PadButton::Right => {
                 if let Some(dir) = button.to_nav_dir() {
@@ -1379,7 +1415,7 @@ impl AgentHost for SelkiesUi {
     }
 
     fn resize(&mut self, metrics: DisplayMetrics) -> AgentReply {
-        self.metrics = metrics;
+        self.metrics = sanitize_metrics(metrics);
         self.dirty = true;
         let tree = self.inspect();
         AgentReply::Action {
@@ -2167,5 +2203,291 @@ mod tests {
             y: mid_y,
             button: MouseButton::Left,
         });
+    }
+
+    #[test]
+    fn pad_guide_toggles_dashboard_open_and_closed_and_east_backs_out_layers() {
+        let mut ui = SelkiesUi::demo_web();
+        ui.state.dashboard_open = false;
+        ui.state.motion.open_spring.snap(0.0);
+        ui.keyboard_captured = false;
+        ui.state.snapshot.input_ownership = InputOwnership::Streaming;
+
+        // Guide from idle opens dashboard, sets open_spring target, captures keyboard, and focuses.
+        let open_cmds = ui.handle_input(&UiInput::PadPress(PadButton::Guide));
+        assert!(ui.state.dashboard_open);
+        assert_eq!(ui.state.motion.open_spring.target, 1.0);
+        assert!(ui.keyboard_captured);
+        assert!(ui.focused_id.is_some());
+        assert_eq!(
+            open_cmds,
+            vec![UiCommand::SetInputOwnership(InputOwnership::OsdCaptured)]
+        );
+
+        // Open nested layers and verify PadButton::Guide closes every layer cleanly.
+        ui.state.drawer_open = true;
+        ui.state.modal = ModalKind::Diagnostics;
+        ui.state.screen_placement.open = true;
+        let _ = widgets::dispatch_action_with_rect(
+            "dropdown:open:encoder",
+            [100.0, 100.0, 200.0, 36.0],
+            &mut ui.state,
+        );
+        let close_cmds = ui.handle_input(&UiInput::PadPress(PadButton::Guide));
+        assert!(!ui.state.dashboard_open);
+        assert!(!ui.state.drawer_open);
+        assert_eq!(ui.state.modal, ModalKind::None);
+        assert!(ui.state.open_dropdown.is_none());
+        assert!(!ui.state.screen_placement.open);
+        assert_eq!(ui.state.motion.open_spring.target, 0.0);
+        assert!(!ui.keyboard_captured);
+        assert_eq!(
+            close_cmds,
+            vec![UiCommand::SetInputOwnership(InputOwnership::Streaming)]
+        );
+
+        // Re-open and step back with PadButton::East: dropdown -> placement -> modal -> drawer -> dashboard.
+        let _ = ui.handle_input(&UiInput::PadPress(PadButton::Guide));
+        ui.state.drawer_open = true;
+        ui.state.modal = ModalKind::Diagnostics;
+        ui.state.screen_placement.open = true;
+        let _ = widgets::dispatch_action_with_rect(
+            "dropdown:open:encoder",
+            [100.0, 100.0, 200.0, 36.0],
+            &mut ui.state,
+        );
+
+        let _ = ui.handle_input(&UiInput::PadPress(PadButton::East));
+        assert!(ui.state.open_dropdown.is_none());
+        assert!(ui.state.screen_placement.open);
+
+        let _ = ui.handle_input(&UiInput::PadPress(PadButton::East));
+        assert!(!ui.state.screen_placement.open);
+        assert_eq!(ui.state.modal, ModalKind::Diagnostics);
+
+        let _ = ui.handle_input(&UiInput::PadPress(PadButton::East));
+        assert_eq!(ui.state.modal, ModalKind::None);
+        assert!(ui.state.drawer_open);
+
+        let _ = ui.handle_input(&UiInput::PadPress(PadButton::East));
+        assert!(!ui.state.drawer_open);
+        assert!(ui.state.dashboard_open);
+
+        let east_close_cmds = ui.handle_input(&UiInput::PadPress(PadButton::East));
+        assert!(!ui.state.dashboard_open);
+        assert_eq!(ui.state.motion.open_spring.target, 0.0);
+        assert!(!ui.keyboard_captured);
+        assert_eq!(
+            east_close_cmds,
+            vec![UiCommand::SetInputOwnership(InputOwnership::Streaming)]
+        );
+
+        // During collapse animation (open_spring.current > 0.01 && !dashboard_open), clicks pass through.
+        ui.state.motion.open_spring.snap(0.45);
+        assert_eq!(ui.hit_test(960.0, 540.0), HitResult::PassThrough);
+    }
+
+    #[test]
+    fn web_apps_and_files_actions_delegate_to_host_dialogs_without_opening_modals() {
+        let mut ui = SelkiesUi::demo_web();
+        ui.state.dashboard_open = true;
+        ui.state.motion.open_spring.snap(1.0);
+        let _ = widgets::dispatch_action_with_rect(
+            "dropdown:open:encoder",
+            [100.0, 100.0, 200.0, 36.0],
+            &mut ui.state,
+        );
+
+        for action in ["apps:open", "modal:apps"] {
+            ui.state.dashboard_open = true;
+            ui.state.motion.open_spring.snap(1.0);
+            ui.state.modal = ModalKind::Diagnostics;
+            let cmds = widgets::dispatch_action(action, &mut ui.state);
+            assert_eq!(
+                cmds,
+                vec![UiCommand::AppsAction {
+                    op: "open_dialog".to_owned(),
+                    app: None,
+                    job_id: None,
+                }]
+            );
+            assert_eq!(ui.state.modal, ModalKind::None);
+            assert!(ui.state.open_dropdown.is_none());
+            assert!(!ui.state.dashboard_open);
+            assert_eq!(ui.state.motion.open_spring.target, 0.0);
+        }
+
+        for action in ["files:open", "modal:files"] {
+            ui.state.dashboard_open = true;
+            ui.state.motion.open_spring.snap(1.0);
+            ui.state.modal = ModalKind::Diagnostics;
+            let cmds = widgets::dispatch_action(action, &mut ui.state);
+            assert_eq!(
+                cmds,
+                vec![UiCommand::BrowseFiles {
+                    path: "__open_dialog__".to_owned(),
+                }]
+            );
+            assert_eq!(ui.state.modal, ModalKind::None);
+            assert!(ui.state.open_dropdown.is_none());
+            assert!(!ui.state.dashboard_open);
+            assert_eq!(ui.state.motion.open_spring.target, 0.0);
+        }
+
+        // Native clients continue opening the built-in Rust modals and refreshing listings.
+        ui.state.snapshot.capabilities = ClientCapabilities::desktop_native();
+        ui.state.files.cwd = "/home/user".to_owned();
+        let native_apps = widgets::dispatch_action("apps:open", &mut ui.state);
+        assert_eq!(ui.state.modal, ModalKind::Apps);
+        assert!(ui.state.apps.loading);
+        assert_eq!(
+            native_apps,
+            vec![UiCommand::AppsAction {
+                op: "refresh".to_owned(),
+                app: None,
+                job_id: None,
+            }]
+        );
+
+        let native_files = widgets::dispatch_action("files:open", &mut ui.state);
+        assert_eq!(ui.state.modal, ModalKind::Files);
+        assert!(ui.state.files.loading);
+        assert_eq!(
+            native_files,
+            vec![UiCommand::BrowseFiles {
+                path: "/home/user".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn activator_drag_updates_edge_dynamically_across_all_four_edges() {
+        use crate::state::ActivatorEdge;
+
+        let mut ui = SelkiesUi::demo_web();
+        ui.state.active_shell = UiShellId::Tactile;
+        ui.state.dashboard_open = false;
+        let tree = ui.inspect();
+        let pill = tree
+            .elements
+            .iter()
+            .find(|el| is_activator_id(&el.id))
+            .expect("activator element")
+            .clone();
+        let start_x = pill.rect[0] + pill.rect[2] * 0.5;
+        let start_y = pill.rect[1] + pill.rect[3] * 0.5;
+
+        assert_eq!(ui.state.activator.edge, ActivatorEdge::Bottom);
+        let _ = ui.handle_input(&UiInput::PointerDown {
+            x: start_x,
+            y: start_y,
+            button: MouseButton::Left,
+        });
+
+        // Drag to Left edge (x_frac < 0.08, y_frac ~ 0.5).
+        let _ = ui.handle_input(&UiInput::PointerMove { x: 30.0, y: 540.0 });
+        assert_eq!(ui.state.activator.edge, ActivatorEdge::Left);
+        assert!(ActivatorState::is_vertical_edge(ui.state.activator.edge));
+
+        // Drag to Top edge (x_frac ~ 0.5, y_frac < 0.12).
+        let _ = ui.handle_input(&UiInput::PointerMove { x: 960.0, y: 30.0 });
+        assert_eq!(ui.state.activator.edge, ActivatorEdge::Top);
+        assert!(!ActivatorState::is_vertical_edge(ui.state.activator.edge));
+
+        // Drag to Right edge (x_frac > 0.92, y_frac ~ 0.5).
+        let _ = ui.handle_input(&UiInput::PointerMove {
+            x: 1890.0,
+            y: 540.0,
+        });
+        assert_eq!(ui.state.activator.edge, ActivatorEdge::Right);
+        assert!(ActivatorState::is_vertical_edge(ui.state.activator.edge));
+
+        // Drag back to Bottom edge (x_frac ~ 0.5, y_frac > 0.88).
+        let _ = ui.handle_input(&UiInput::PointerMove {
+            x: 960.0,
+            y: 1050.0,
+        });
+        assert_eq!(ui.state.activator.edge, ActivatorEdge::Bottom);
+
+        let _ = ui.handle_input(&UiInput::PointerUp {
+            x: 960.0,
+            y: 1050.0,
+            button: MouseButton::Left,
+        });
+    }
+
+    #[test]
+    fn extreme_resizes_and_secondary_display_never_panic() {
+        let mut ui = SelkiesUi::demo_web();
+        ui.state.is_secondary_display = true;
+        ui.state.stats_overlay.mode = StatsOverlayMode::FullPanel;
+        ui.state
+            .push_toast(ToastLevel::Info, "Secondary display ready", 5000);
+
+        // Zero dimensions and non-finite scale/insets are sanitized on Resize.
+        let _ = ui.handle_input(&UiInput::Resize(DisplayMetrics {
+            width: 0,
+            height: 0,
+            scale: f32::NAN,
+            insets: [f32::NAN, -10.0, f32::INFINITY, 0.0],
+            touch: false,
+            dark_mode: true,
+        }));
+        assert_eq!(ui.metrics.width, 1);
+        assert_eq!(ui.metrics.height, 1);
+        assert_eq!(ui.metrics.scale, 1.0);
+
+        let sizes = [
+            (1, 1),
+            (64, 64),
+            (200, 120),
+            (320, 240),
+            (2560, 1440),
+            (3840, 2160),
+        ];
+
+        for shell in UiShellId::ALL {
+            ui.state.active_shell = shell;
+            ui.state.snapshot.active_shell = shell;
+            for (w, h) in sizes {
+                let metrics = DisplayMetrics {
+                    width: w,
+                    height: h,
+                    scale: 1.0,
+                    insets: [0.0; 4],
+                    touch: false,
+                    dark_mode: true,
+                };
+                let _ = ui.handle_input(&UiInput::Resize(metrics));
+
+                for open in [false, true] {
+                    ui.state.dashboard_open = open;
+                    ui.state
+                        .motion
+                        .open_spring
+                        .snap(if open { 1.0 } else { 0.0 });
+                    ui.state.modal = if open {
+                        ModalKind::Diagnostics
+                    } else {
+                        ModalKind::None
+                    };
+                    ui.state.screen_placement.open = open;
+                    let _ = ui.draw_gpu();
+                    let _ = ui.draw_cpu();
+                    let _ = ui.inspect();
+                }
+
+                // Exercise dropdown and overlay draws directly at every size.
+                let _ = widgets::dispatch_action_with_rect(
+                    "dropdown:open:encoder",
+                    [4.0, 4.0, 120.0, 32.0],
+                    &mut ui.state,
+                );
+                let _ = ui.draw_gpu();
+                ui.state.open_dropdown = None;
+                ui.state.modal = ModalKind::None;
+                ui.state.screen_placement.open = false;
+            }
+        }
     }
 }

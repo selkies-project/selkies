@@ -29,6 +29,20 @@ use crate::settings::{DPI_STOPS, ServerSettingState, SettingsStore};
 /// Fixed ring-buffer sample capacity (10 minutes at 1 Hz) for [`TelemetryHistory`].
 pub const TELEMETRY_HISTORY_CAPACITY: usize = 600;
 
+/// Clamps `val` to `[min, max]`, guarding against inverted bounds (`min > max`) and non-finite
+/// floating-point values so layout and input math can never panic.
+pub(crate) fn clamp_f32(val: f32, min: f32, max: f32) -> f32 {
+    let lo = if min.is_finite() { min } else { 0.0 };
+    let hi = if max.is_finite() { max.max(lo) } else { lo };
+    if val.is_finite() {
+        val.clamp(lo, hi)
+    } else if val.is_infinite() && val.is_sign_positive() {
+        hi
+    } else {
+        lo
+    }
+}
+
 /// Single timestamped telemetry sample covering transport, pipeline, and host resource metrics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySample {
@@ -943,6 +957,42 @@ impl ActivatorState {
             Self::anchor_for_shell(shell)
         }
     }
+
+    /// Returns `true` when `edge` is a vertical viewport edge (`Left` or `Right`), allowing
+    /// edge-snapping shells to orient their activator pill vertically along side edges.
+    pub const fn is_vertical_edge(edge: ActivatorEdge) -> bool {
+        matches!(edge, ActivatorEdge::Left | ActivatorEdge::Right)
+    }
+
+    /// Determines which viewport edge to snap the activator to from normalized safe-area
+    /// coordinates `(x_frac, y_frac)`.
+    ///
+    /// Coordinates within the left (`< 0.08`), right (`> 0.92`), top (`< 0.12`), or bottom
+    /// (`> 0.88`) bands snap to the nearest matching edge; interior positions stay
+    /// [`ActivatorEdge::Free`].
+    pub fn snap_edge_from_position(x_frac: f32, y_frac: f32) -> ActivatorEdge {
+        let xf = clamp_f32(x_frac, 0.0, 1.0);
+        let yf = clamp_f32(y_frac, 0.0, 1.0);
+        let mut best: Option<(f32, ActivatorEdge)> = None;
+        let mut consider = |dist: f32, edge: ActivatorEdge| {
+            if best.is_none_or(|(best_d, _)| dist < best_d) {
+                best = Some((dist, edge));
+            }
+        };
+        if xf < 0.08 {
+            consider(xf, ActivatorEdge::Left);
+        }
+        if xf > 0.92 {
+            consider(1.0 - xf, ActivatorEdge::Right);
+        }
+        if yf < 0.12 {
+            consider(yf, ActivatorEdge::Top);
+        }
+        if yf > 0.88 {
+            consider(1.0 - yf, ActivatorEdge::Bottom);
+        }
+        best.map_or(ActivatorEdge::Free, |(_, edge)| edge)
+    }
 }
 
 /// Presentation mode for the universal draggable floating telemetry overlay.
@@ -1319,7 +1369,7 @@ impl UiMotion {
         self.toggle_springs
             .get(key)
             .map_or(if target_on { 1.0 } else { 0.0 }, |spring| {
-                spring.current.clamp(0.0, 1.0)
+                clamp_f32(spring.current, 0.0, 1.0)
             })
     }
 
@@ -1337,7 +1387,7 @@ impl UiMotion {
     pub fn hover_value(&self, id: &str) -> f32 {
         self.hover_springs
             .get(id)
-            .map_or(0.0, |spring| spring.current.clamp(0.0, 1.0))
+            .map_or(0.0, |spring| clamp_f32(spring.current, 0.0, 1.0))
     }
 
     /// Updates hover spring targets so `hovered_id` animates toward `1.0` and all others decay to
@@ -2242,5 +2292,44 @@ mod tests {
         assert!(!motion.tick(16, false, false));
         assert_eq!(motion.open_spring.current, 0.0);
         assert_eq!(motion.toggle_value("audio_enabled", false), 0.0);
+    }
+
+    #[test]
+    fn activator_edge_snapping_and_safe_clamp_handle_all_edges_and_extremes() {
+        assert!(ActivatorState::is_vertical_edge(ActivatorEdge::Left));
+        assert!(ActivatorState::is_vertical_edge(ActivatorEdge::Right));
+        assert!(!ActivatorState::is_vertical_edge(ActivatorEdge::Top));
+        assert!(!ActivatorState::is_vertical_edge(ActivatorEdge::Bottom));
+        assert!(!ActivatorState::is_vertical_edge(ActivatorEdge::Free));
+
+        assert_eq!(
+            ActivatorState::snap_edge_from_position(0.04, 0.5),
+            ActivatorEdge::Left
+        );
+        assert_eq!(
+            ActivatorState::snap_edge_from_position(0.96, 0.5),
+            ActivatorEdge::Right
+        );
+        assert_eq!(
+            ActivatorState::snap_edge_from_position(0.5, 0.08),
+            ActivatorEdge::Top
+        );
+        assert_eq!(
+            ActivatorState::snap_edge_from_position(0.5, 0.92),
+            ActivatorEdge::Bottom
+        );
+        assert_eq!(
+            ActivatorState::snap_edge_from_position(0.5, 0.5),
+            ActivatorEdge::Free
+        );
+        assert_eq!(
+            ActivatorState::snap_edge_from_position(f32::NAN, 0.5),
+            ActivatorEdge::Left
+        );
+
+        assert_eq!(clamp_f32(5.0, 10.0, 2.0), 10.0);
+        assert_eq!(clamp_f32(f32::NAN, 1.0, 5.0), 1.0);
+        assert_eq!(clamp_f32(f32::INFINITY, 1.0, 5.0), 5.0);
+        assert_eq!(clamp_f32(f32::NEG_INFINITY, 1.0, 5.0), 1.0);
     }
 }

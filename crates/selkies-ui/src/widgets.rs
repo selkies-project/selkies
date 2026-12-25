@@ -28,7 +28,7 @@ use crate::inspect::{ElementRole, RegionKind};
 use crate::settings::{ConditionalContext, ServerSettingState};
 use crate::state::{
     DropdownOption, DropdownState, HubTab, LaunchProgress, ModalKind, PerfOsdLevel,
-    StatsOverlayMode, ToastLevel, TouchGamepadProfile, UiState,
+    StatsOverlayMode, ToastLevel, TouchGamepadProfile, UiState, clamp_f32,
 };
 use crate::theme::{Color, ShellPalette, ThemeMode, Translucency};
 use crate::ui_kit;
@@ -112,12 +112,26 @@ fn bounded_u32_stops(stops: &[u32], server: Option<&ServerSettingState>) -> Vec<
     }
 }
 
+/// Clamps `val` to `[min, max]`, safely handling inverted bounds (`min > max`) and non-finite
+/// values.
+fn clamp_f64(val: f64, min: f64, max: f64) -> f64 {
+    let lo = if min.is_finite() { min } else { 0.0 };
+    let hi = if max.is_finite() { max.max(lo) } else { lo };
+    if val.is_finite() {
+        val.clamp(lo, hi)
+    } else if val.is_infinite() && val.is_sign_positive() {
+        hi
+    } else {
+        lo
+    }
+}
+
 /// Picks a value from `stops` corresponding to normalized slider fraction `frac` in `[0.0, 1.0]`.
 fn pick_stop_u32(stops: &[u32], frac: f32) -> u32 {
     if stops.is_empty() {
         return 0;
     }
-    let f = frac.clamp(0.0, 1.0);
+    let f = clamp_f32(frac, 0.0, 1.0);
     let max_idx = stops.len().saturating_sub(1);
     let idx = (f * (max_idx as f32)).round() as usize;
     stops[idx.min(max_idx)]
@@ -178,27 +192,31 @@ pub fn slider_fraction_for_setting(key: &str, state: &UiState) -> f32 {
             let max = server.and_then(|s| s.max).unwrap_or(100.0);
             let span = (max - min).max(1.0);
             let cur = resolved_num.unwrap_or(if key == "jpeg_quality" { 40.0 } else { 90.0 });
-            ((cur - min) / span).clamp(0.0, 1.0) as f32
+            clamp_f64((cur - min) / span, 0.0, 1.0) as f32
         }
         "audio_volume" => {
             let cur = resolved_num.unwrap_or(100.0);
-            (cur / 100.0).clamp(0.0, 1.0) as f32
+            clamp_f64(cur / 100.0, 0.0, 1.0) as f32
         }
         "media_seek" => {
             if let Some(mp) = &state.media_player
+                && mp.length_secs.is_finite()
                 && mp.length_secs > 0.0
             {
-                (mp.position_secs / mp.length_secs).clamp(0.0, 1.0)
+                clamp_f32(mp.position_secs / mp.length_secs, 0.0, 1.0)
             } else {
                 0.0
             }
         }
-        "media_volume" => state
-            .media_player
-            .as_ref()
-            .and_then(|mp| mp.volume)
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0),
+        "media_volume" => clamp_f32(
+            state
+                .media_player
+                .as_ref()
+                .and_then(|mp| mp.volume)
+                .unwrap_or(1.0),
+            0.0,
+            1.0,
+        ),
         _ => 0.0,
     }
 }
@@ -206,15 +224,16 @@ pub fn slider_fraction_for_setting(key: &str, state: &UiState) -> f32 {
 /// Applies a proportional normalized slider fraction `frac` (`0.0..=1.0`) for `id`, updates
 /// `state`, and returns the outbound [`UiCommand`]s to emit.
 pub fn apply_slider_fraction(id: &str, frac: f32, state: &mut UiState) -> Vec<UiCommand> {
-    let f = frac.clamp(0.0, 1.0);
+    let f = clamp_f32(frac, 0.0, 1.0);
 
     // Media sliders operate on the live MPRIS player rather than SettingsStore.
     if matches!(id, "slider:media_seek" | "control:media.seek") {
         if let Some(mp) = state.media_player.as_mut()
             && mp.can_seek
+            && mp.length_secs.is_finite()
             && mp.length_secs > 0.0
         {
-            let secs = (f * mp.length_secs).clamp(0.0, mp.length_secs);
+            let secs = clamp_f32(f * mp.length_secs, 0.0, mp.length_secs);
             mp.position_secs = secs;
             return vec![UiCommand::MediaControl {
                 action: "seek".to_owned(),
@@ -295,12 +314,12 @@ pub fn apply_slider_fraction(id: &str, frac: f32, state: &mut UiState) -> Vec<Ui
         }
         "jpeg_quality" | "paint_over_jpeg_quality" => {
             let min = server.and_then(|s| s.min).unwrap_or(1.0);
-            let max = server.and_then(|s| s.max).unwrap_or(100.0);
-            let val = (min + (max - min) * f64::from(f)).round().clamp(min, max) as u32;
+            let max = server.and_then(|s| s.max).unwrap_or(100.0).max(min);
+            let val = clamp_f64((min + (max - min) * f64::from(f)).round(), min, max) as u32;
             json!(val)
         }
         "audio_volume" => {
-            let val = (f * 100.0).round().clamp(0.0, 100.0) as u32;
+            let val = clamp_f32((f * 100.0).round(), 0.0, 100.0) as u32;
             json!(val)
         }
         _ => {
@@ -308,16 +327,18 @@ pub fn apply_slider_fraction(id: &str, frac: f32, state: &mut UiState) -> Vec<Ui
                 .strip_prefix("control:")
                 .and_then(|cid| CONTROL_CATALOG.iter().find(|spec| spec.id == cid));
             let (min, max, step) = match spec.map(|s| s.widget) {
-                Some(ControlWidgetKind::Slider { min, max, step, .. }) => (min, max, step.max(1.0)),
-                _ => (
-                    server.and_then(|s| s.min).unwrap_or(0.0),
-                    server.and_then(|s| s.max).unwrap_or(100.0),
-                    1.0,
-                ),
+                Some(ControlWidgetKind::Slider { min, max, step, .. }) => {
+                    (min, max.max(min), step.max(1.0))
+                }
+                _ => {
+                    let lo = server.and_then(|s| s.min).unwrap_or(0.0);
+                    let hi = server.and_then(|s| s.max).unwrap_or(100.0).max(lo);
+                    (lo, hi, 1.0)
+                }
             };
             let raw = min + (max - min) * f64::from(f);
             let snapped = ((raw - min) / step).round() * step + min;
-            let clamped = snapped.clamp(min, max);
+            let clamped = clamp_f64(snapped, min, max);
             if (step.fract()).abs() <= f64::EPSILON {
                 json!(clamped.round() as i64)
             } else {
@@ -410,8 +431,8 @@ pub(crate) fn tinted_badge_colors(
 
 /// Computes the horizontal width needed to draw a [`ui_kit::badge_pill`] without text truncation.
 pub(crate) fn badge_pill_width(canvas: &Canvas, label: &str, height: f32) -> f32 {
-    let pad_x = (height * 0.28).clamp(4.0, 10.0);
-    let sz = (height * 0.54).clamp(9.0, 12.0).min(height);
+    let pad_x = clamp_f32(height * 0.28, 4.0, 10.0);
+    let sz = clamp_f32(height * 0.54, 9.0, 12.0).min(height.max(1.0));
     let text_w = canvas.measure_text_face(Face::MonoBold, sz, label).0;
     (text_w + pad_x * 2.0 + 4.0).ceil()
 }
@@ -467,7 +488,8 @@ fn draw_elevated_panel(canvas: &mut Canvas, shell: UiShellId, rect: [f32; 4], st
     } else {
         canvas.rounded_rect(rect, style.radius, style.fill_bot);
         if style.specular_alpha > 0 {
-            let inset = style.radius.clamp(2.0, rect[2] * 0.25);
+            let max_inset = (rect[2] * 0.25).max(0.0);
+            let inset = clamp_f32(style.radius, 2.0_f32.min(max_inset), max_inset);
             let line_w = (rect[2] - inset * 2.0).max(0.0);
             if line_w > 1.0 {
                 canvas.hairline_h(
@@ -634,9 +656,12 @@ pub fn draw_modal(
     let palette = palette_for_state(state);
     let shell = state.active_shell;
     let safe = metrics.safe_rect();
+    if safe[2] < 40.0 || safe[3] < 40.0 {
+        return;
+    }
     let pad = if metrics.is_compact() { 8.0 } else { 16.0 };
-    let avail_w = (safe[2] - pad * 2.0).max(180.0);
-    let avail_h = (safe[3] - pad * 2.0).max(160.0);
+    let avail_w = (safe[2] - pad * 2.0).max(180.0_f32.min(safe[2]));
+    let avail_h = (safe[3] - pad * 2.0).max(160.0_f32.min(safe[3]));
     let card_w = avail_w.min(640.0);
     let card_h = avail_h.min(modal_preferred_height(state.modal, metrics.touch));
     let card_x = safe[0] + (safe[2] - card_w) * 0.5;
@@ -1175,7 +1200,7 @@ fn draw_command_palette_body(
             Face::Regular
         };
         if show_id_tag {
-            let id_w = (row_rect[2] * 0.36).clamp(96.0, 180.0);
+            let id_w = clamp_f32(row_rect[2] * 0.36, 96.0, 180.0);
             let id_x = right_edge - chevron_w - id_w - 6.0;
             let label_w = (id_x - (row_rect[0] + 12.0) - 8.0).max(40.0);
             let fitted_label = fit_text_face(label_face, &label, label_w, 13.0);
@@ -1412,9 +1437,9 @@ fn draw_pair_qr_body(
 
     let compact = body[2] < 430.0;
     let qr_size = if compact {
-        body[3].sub_sat_min(btn_h + 114.0).clamp(76.0, 124.0)
+        clamp_f32(body[3].sub_sat_min(btn_h + 114.0), 76.0, 124.0)
     } else {
-        body[3].clamp(96.0, 164.0)
+        clamp_f32(body[3], 96.0, 164.0)
     };
     let qr_x = if compact {
         body[0] + (body[2] - qr_size) * 0.5
@@ -1517,7 +1542,7 @@ fn draw_pair_qr_body(
     }
 
     if action_y + btn_h <= body[1] + body[3] + 0.5 {
-        let btn_w = info_w.clamp(132.0, 192.0);
+        let btn_w = clamp_f32(info_w, 132.0, 192.0);
         draw_button(
             canvas,
             palette,
@@ -1719,7 +1744,7 @@ fn draw_diagnostics_body(
     }
 
     let btn_y = box_y + box_h + gap;
-    let btn_w = body[2].clamp(132.0, 204.0);
+    let btn_w = clamp_f32(body[2], 132.0, 204.0);
     draw_button(
         canvas,
         palette,
@@ -1848,7 +1873,7 @@ fn draw_action_card_body(
     }
 
     let btn_y = body[1] + info_h + 12.0;
-    let btn_w = body[2].clamp(136.0, 210.0);
+    let btn_w = clamp_f32(body[2], 136.0, 210.0);
     draw_button(
         canvas,
         palette,
@@ -2131,7 +2156,7 @@ fn draw_apps_body(
     );
 
     let toolbar_y = body[1] + kicker_h + 6.0;
-    let refresh_w = body[2].clamp(120.0, 172.0);
+    let refresh_w = clamp_f32(body[2], 120.0, 172.0);
     draw_button(
         canvas,
         palette,
@@ -2269,7 +2294,7 @@ fn draw_apps_body(
         );
 
         let badge_h = 20.0_f32;
-        let badge_w = badge_pill_width(canvas, action_label, badge_h).clamp(58.0, 96.0);
+        let badge_w = clamp_f32(badge_pill_width(canvas, action_label, badge_h), 58.0, 96.0);
         let text_w = (rect[2] - badge_w - 28.0).max(40.0);
         let fitted_title = fit_text_face(Face::Bold, title, text_w, 13.0);
         let _ = canvas.text_clipped_face(
@@ -2336,27 +2361,40 @@ pub fn draw_stats_overlay(
     let palette = palette_for_state(state);
     let shell = state.active_shell;
     let safe = metrics.safe_rect();
+    if safe[2] < 40.0 || safe[3] < 40.0 {
+        return;
+    }
     let snap = &state.snapshot.telemetry;
     let latest = state.telemetry.latest().copied().unwrap_or_default();
 
+    let avail_w = (safe[2] - 16.0).max(40.0).min(safe[2]);
+    let avail_h = (safe[3] - 16.0).max(40.0).min(safe[3]);
     let (w, h) = match mode {
         StatsOverlayMode::Off => return,
         StatsOverlayMode::CompactStrip => {
-            let strip_h = if metrics.touch { 44.0 } else { 34.0 };
-            let strip_w = (safe[2] - 16.0).clamp(240.0, 480.0);
-            (strip_w, strip_h)
+            let strip_h: f32 = if metrics.touch { 44.0 } else { 34.0 };
+            let strip_w = clamp_f32(avail_w, 240.0_f32.min(avail_w), 480.0);
+            (strip_w, strip_h.min(safe[3]))
         }
         StatsOverlayMode::FullPanel => {
-            let panel_w = (safe[2] - 16.0).clamp(260.0, 396.0);
-            let panel_h = (safe[3] - 16.0).clamp(180.0, 276.0);
+            let panel_w = clamp_f32(avail_w, 260.0_f32.min(avail_w), 396.0);
+            let panel_h = clamp_f32(avail_h, 180.0_f32.min(avail_h), 276.0);
             (panel_w, panel_h)
         }
     };
 
     let max_x = (safe[0] + safe[2] - w).max(safe[0]);
     let max_y = (safe[1] + safe[3] - h).max(safe[1]);
-    let x = (safe[0] + state.stats_overlay.x_frac.clamp(0.0, 1.0) * safe[2]).clamp(safe[0], max_x);
-    let y = (safe[1] + state.stats_overlay.y_frac.clamp(0.0, 1.0) * safe[3]).clamp(safe[1], max_y);
+    let x = clamp_f32(
+        safe[0] + clamp_f32(state.stats_overlay.x_frac, 0.0, 1.0) * safe[2],
+        safe[0],
+        max_x,
+    );
+    let y = clamp_f32(
+        safe[1] + clamp_f32(state.stats_overlay.y_frac, 0.0, 1.0) * safe[3],
+        safe[1],
+        max_y,
+    );
     let rect = [x, y, w, h];
 
     let panel_bot = palette.surface_1.blend_over(palette.bg_canvas);
@@ -2602,7 +2640,7 @@ pub fn draw_stats_overlay(
         // Host CPU / GPU / RAM utilization bars.
         let bar_gap = 6.0_f32;
         let bar_w = (inner_w - bar_gap * 2.0) / 3.0;
-        let bar_h = (y + h - cy - 8.0).clamp(24.0, 38.0);
+        let bar_h = clamp_f32(y + h - cy - 8.0, 24.0, 38.0);
         for (idx, (lbl, pct, col)) in [
             ("CPU", latest.cpu_pct, palette.focus_halo),
             ("GPU", latest.gpu_pct, palette.accent),
@@ -2613,10 +2651,11 @@ pub fn draw_stats_overlay(
         {
             let bx = inner_x + (idx as f32) * (bar_w + bar_gap);
             canvas.rounded_rect([bx, cy, bar_w, bar_h], 6.0, surface_2);
-            let txt = format!("{lbl} {:.0}%", pct.clamp(0.0, 100.0));
-            let fitted_txt = fit_text_face(Face::MonoBold, &txt, bar_w - 8.0, 10.0);
+            let pct_clamped = clamp_f32(pct, 0.0, 100.0);
+            let txt = format!("{lbl} {pct_clamped:.0}%");
+            let fitted_txt = fit_text_face(Face::MonoBold, &txt, (bar_w - 8.0).max(0.0), 10.0);
             let _ = canvas.text_clipped_face(
-                [bx + 4.0, cy + 3.0, bar_w - 8.0, 14.0],
+                [bx + 4.0, cy + 3.0, (bar_w - 8.0).max(0.0), 14.0],
                 10.0,
                 Face::MonoBold,
                 palette.text_primary,
@@ -2625,7 +2664,7 @@ pub fn draw_stats_overlay(
             );
             let track = [bx + 4.0, cy + bar_h - 9.0, (bar_w - 8.0).max(4.0), 5.0];
             canvas.rounded_rect(track, 2.5, palette.surface_3);
-            let fw = (track[2] * (pct / 100.0).clamp(0.0, 1.0)).clamp(0.0, track[2]);
+            let fw = clamp_f32(track[2] * (pct_clamped / 100.0), 0.0, track[2]);
             if fw > 1.0 {
                 canvas.rounded_rect([track[0], track[1], fw, track[3]], 2.5, col);
             }
@@ -2709,6 +2748,9 @@ pub fn draw_dropdown(
     let palette = palette_for_state(state);
     let shell = state.active_shell;
     let safe = metrics.safe_rect();
+    if safe[2] < 40.0 || safe[3] < 40.0 {
+        return;
+    }
     let row_h = if metrics.touch { 46.0 } else { 34.0 };
     let header_h = 28.0_f32;
     let pad = 8.0_f32;
@@ -2716,12 +2758,10 @@ pub fn draw_dropdown(
 
     let max_visible = dd.options.len().clamp(1, 8);
     let list_h = (max_visible as f32) * row_h + ((max_visible.saturating_sub(1)) as f32) * gap;
-    let pop_w = dd.anchor[2]
-        .clamp(180.0, 280.0)
-        .min((safe[2] - 16.0).max(160.0));
-    let pop_h = (header_h + pad * 2.0 + list_h + 4.0).min((safe[3] - 16.0).max(120.0));
+    let pop_w = clamp_f32(dd.anchor[2], 180.0, 280.0).min((safe[2] - 16.0).max(40.0).min(safe[2]));
+    let pop_h = (header_h + pad * 2.0 + list_h + 4.0).min((safe[3] - 16.0).max(40.0).min(safe[3]));
 
-    let slide_offset = (1.0 - state.motion.dropdown_spring.current.clamp(0.0, 1.0)) * 8.0;
+    let slide_offset = (1.0 - clamp_f32(state.motion.dropdown_spring.current, 0.0, 1.0)) * 8.0;
     let mut x = if dd.anchor[2] > 0.0 {
         dd.anchor[0]
     } else {
@@ -2735,11 +2775,13 @@ pub fn draw_dropdown(
     } else {
         safe[1] + (safe[3] - pop_h) * 0.5
     };
-    x = x.clamp(
+    x = clamp_f32(
+        x,
         safe[0] + 4.0,
         (safe[0] + safe[2] - pop_w - 4.0).max(safe[0] + 4.0),
     );
-    y = (y + slide_offset).clamp(
+    y = clamp_f32(
+        y + slide_offset,
         safe[1] + 4.0,
         (safe[1] + safe[3] - pop_h - 4.0).max(safe[1] + 4.0),
     );
@@ -2924,6 +2966,9 @@ pub fn draw_screen_placement(
     let palette = palette_for_state(state);
     let shell = state.active_shell;
     let safe = metrics.safe_rect();
+    if safe[2] < 40.0 || safe[3] < 40.0 {
+        return;
+    }
     let scrim = if state.theme_dark {
         Color::rgba(4, 6, 14, 152)
     } else {
@@ -3041,8 +3086,12 @@ pub fn draw_toasts(canvas: &mut Canvas, state: &UiState, metrics: &DisplayMetric
     let palette = palette_for_state(state);
     let shell = state.active_shell;
     let safe = metrics.safe_rect();
+    if safe[2] < 40.0 || safe[3] < 40.0 {
+        return;
+    }
     let margin = 12.0_f32;
-    let toast_w = (safe[2] - margin * 2.0).clamp(160.0, 340.0);
+    let max_toast_w = (safe[2] - margin * 2.0).max(40.0).min(safe[2]);
+    let toast_w = clamp_f32(max_toast_w, 160.0_f32.min(max_toast_w), 340.0);
     let toast_h = 36.0_f32;
     let gap = 6.0_f32;
     let count = state.toasts.len().min(3);
@@ -3564,14 +3613,26 @@ pub fn dispatch_action_with_rect(
             state.motion.dropdown_spring.set_target(0.0);
             return cmds;
         }
-        "files:open" => {
-            state.modal = ModalKind::Files;
-            state.motion.modal_spring.set_target(1.0);
-            state.files.loading = true;
-            state.files.error = None;
-            cmds.push(UiCommand::BrowseFiles {
-                path: state.files.cwd.clone(),
-            });
+        "files:open" | "modal:files" => {
+            if !state.snapshot.capabilities.is_native {
+                state.open_dropdown = None;
+                state.modal = ModalKind::None;
+                state.dashboard_open = false;
+                state.motion.dropdown_spring.set_target(0.0);
+                state.motion.modal_spring.set_target(0.0);
+                state.motion.open_spring.set_target(0.0);
+                cmds.push(UiCommand::BrowseFiles {
+                    path: "__open_dialog__".to_owned(),
+                });
+            } else {
+                state.modal = ModalKind::Files;
+                state.motion.modal_spring.set_target(1.0);
+                state.files.loading = true;
+                state.files.error = None;
+                cmds.push(UiCommand::BrowseFiles {
+                    path: state.files.cwd.clone(),
+                });
+            }
             return cmds;
         }
         "files:upload" | "modal:action:files_upload" => {
@@ -3590,15 +3651,29 @@ pub fn dispatch_action_with_rect(
             cmds.push(UiCommand::BrowseFiles { path: parent });
             return cmds;
         }
-        "apps:open" => {
-            state.modal = ModalKind::Apps;
-            state.motion.modal_spring.set_target(1.0);
-            state.apps.loading = true;
-            cmds.push(UiCommand::AppsAction {
-                op: "refresh".to_owned(),
-                app: None,
-                job_id: None,
-            });
+        "apps:open" | "modal:apps" => {
+            if !state.snapshot.capabilities.is_native {
+                state.open_dropdown = None;
+                state.modal = ModalKind::None;
+                state.dashboard_open = false;
+                state.motion.dropdown_spring.set_target(0.0);
+                state.motion.modal_spring.set_target(0.0);
+                state.motion.open_spring.set_target(0.0);
+                cmds.push(UiCommand::AppsAction {
+                    op: "open_dialog".to_owned(),
+                    app: None,
+                    job_id: None,
+                });
+            } else {
+                state.modal = ModalKind::Apps;
+                state.motion.modal_spring.set_target(1.0);
+                state.apps.loading = true;
+                cmds.push(UiCommand::AppsAction {
+                    op: "refresh".to_owned(),
+                    app: None,
+                    job_id: None,
+                });
+            }
             return cmds;
         }
         "apps:refresh" => {
@@ -3639,11 +3714,6 @@ pub fn dispatch_action_with_rect(
             state.motion.modal_spring.set_target(1.0);
             return cmds;
         }
-        "modal:files" => {
-            state.modal = ModalKind::Files;
-            state.motion.modal_spring.set_target(1.0);
-            return cmds;
-        }
         "modal:file_dialog" => {
             state.modal = ModalKind::FileDialog;
             state.motion.modal_spring.set_target(1.0);
@@ -3651,11 +3721,6 @@ pub fn dispatch_action_with_rect(
         }
         "modal:print" => {
             state.modal = ModalKind::Print;
-            state.motion.modal_spring.set_target(1.0);
-            return cmds;
-        }
-        "modal:apps" => {
-            state.modal = ModalKind::Apps;
             state.motion.modal_spring.set_target(1.0);
             return cmds;
         }
@@ -4573,10 +4638,34 @@ mod tests {
         );
 
         // Files, apps, sharing, clipboard, gamepad, media, and second-display commands.
+        // Web hosts delegate files/apps to host portals; native hosts open the built-in modals.
+        assert_eq!(
+            dispatch_action("files:open", &mut state),
+            vec![UiCommand::BrowseFiles {
+                path: "__open_dialog__".to_owned()
+            }]
+        );
+        assert_eq!(
+            dispatch_action("apps:open", &mut state),
+            vec![UiCommand::AppsAction {
+                op: "open_dialog".to_owned(),
+                app: None,
+                job_id: None,
+            }]
+        );
+        state.snapshot.capabilities = ClientCapabilities::desktop_native();
         assert_eq!(
             dispatch_action("files:open", &mut state),
             vec![UiCommand::BrowseFiles {
                 path: String::new()
+            }]
+        );
+        assert_eq!(
+            dispatch_action("apps:open", &mut state),
+            vec![UiCommand::AppsAction {
+                op: "refresh".to_owned(),
+                app: None,
+                job_id: None,
             }]
         );
         assert_eq!(

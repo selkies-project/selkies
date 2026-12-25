@@ -9,10 +9,11 @@
 //! AURA pairs Midnight Glass (dark) or Daylight Frost (light) translucent surfaces with iridescent
 //! pearl-rose, lavender, and aqua accents across a GPU-animated, progressive two-tier Selkies
 //! control surface:
-//! - **Minimized Activator (`!state.dashboard_open && open_t <= 0.01`)**: a draggable `26x26` px
-//!   frosted iridescent pearl orb (`"activator"`, `>= 48x48` px on touch) positioned via
-//!   [`crate::state::ActivatorState::effective_position`]. On GPU pointer hover, it smoothly
-//!   blooms with a soft rose-lavender-aqua radial glow into a `142x34` px pearl glass capsule
+//! - **Minimized Activator (`!state.dashboard_open && open_t <= 0.01`)**: a draggable `24x24` px
+//!   low-glare translucent pearl orb (`"activator"`, `>= 48x48` px on touch) anchored via
+//!   [`crate::state::ActivatorState::effective_position`], respecting snapped edges (`Top`,
+//!   `Bottom`, `Left`, `Right`, or `Free`). On GPU pointer hover, a soft iridescent
+//!   rose-lavender-aqua halo appears as it blooms inward into a `138x32` px pearl glass capsule
 //!   showing the live session title and FPS (or a pulsing crimson dot while recording).
 //! - **Tier-1 Spatial Bento Capsule (`state.dashboard_open || open_t > 0.01`)**: blooms smoothly
 //!   out of the activator on GPU via [`ui_kit::lerp_rect`] (snapping cleanly on CPU and Inspect),
@@ -41,7 +42,7 @@ use crate::input::DisplayMetrics;
 use crate::inspect::{ElementRole, RegionKind};
 use crate::presets::QualityPreset;
 use crate::settings::ConditionalContext;
-use crate::state::{MediaPlayerInfo, RenderableFlags, StatsOverlayMode, UiState};
+use crate::state::{ActivatorEdge, MediaPlayerInfo, RenderableFlags, StatsOverlayMode, UiState};
 use crate::theme::{Color, ShellPalette, ThemeMode, Translucency};
 use crate::ui_kit;
 use crate::widgets;
@@ -202,7 +203,7 @@ pub fn draw(
     focused_id: Option<&str>,
 ) {
     let safe = metrics.safe_rect();
-    if safe[2] <= 0.0 || safe[3] <= 0.0 {
+    if safe[2] < 40.0 || safe[3] < 40.0 {
         return;
     }
 
@@ -256,16 +257,33 @@ pub fn draw(
     }
 
     let resting_orb = activator_rect_for(state, safe, metrics.touch, 0.0);
-    let compact = metrics.width < 780 || safe[3] < 500.0;
+    let compact = metrics.width < 780 || safe[2] < 720.0 || safe[3] < 500.0;
 
     if compact {
-        let pad_x = if safe[2] < 420.0 { 8.0 } else { 6.0 };
-        let target_sheet = [
-            safe[0] + pad_x,
-            safe[1] + 6.0,
-            (safe[2] - pad_x * 2.0).max(200.0),
-            (safe[3] - 12.0).max(160.0),
-        ];
+        let pad_x = if safe[2] < 120.0 {
+            4.0
+        } else if safe[2] < 420.0 {
+            8.0
+        } else {
+            6.0
+        };
+        let pad_y = if safe[3] < 120.0 { 4.0 } else { 6.0 };
+        let max_sheet_w = (safe[2] - pad_x * 2.0).max(0.0);
+        let max_sheet_h = (safe[3] - pad_y * 2.0).max(0.0);
+        if max_sheet_w < 32.0 || max_sheet_h < 32.0 {
+            return;
+        }
+        let show_drawer = state.drawer_open || (canvas.is_gpu() && drawer_t > 0.5);
+        let landscape = safe[3] < 500.0 && safe[2] >= 540.0;
+        let sheet_h = if show_drawer {
+            max_sheet_h
+        } else if landscape {
+            landscape_sheet_height(&ctx, max_sheet_w, max_sheet_h)
+        } else {
+            portrait_sheet_height(&ctx, max_sheet_w, max_sheet_h)
+        };
+        let sheet_y = safe[1] + (safe[3] - sheet_h) * 0.5;
+        let target_sheet = [safe[0] + pad_x, sheet_y, max_sheet_w, sheet_h];
         let animating_open = canvas.is_gpu() && open_t < 0.995;
         let sheet_rect = if animating_open {
             ui_kit::lerp_rect(resting_orb, target_sheet, open_t)
@@ -273,7 +291,7 @@ pub fn draw(
             target_sheet
         };
 
-        if animating_open && (open_t < 0.35 || sheet_rect[2] < 200.0 || sheet_rect[3] < 160.0) {
+        if animating_open && (open_t < 0.35 || sheet_rect[2] < 120.0 || sheet_rect[3] < 96.0) {
             draw_capsule_shell(canvas, &ctx, sheet_rect, 20.0);
             return;
         }
@@ -281,7 +299,7 @@ pub fn draw(
         if animating_open {
             canvas.push_clip(sheet_rect);
         }
-        if state.drawer_open || (canvas.is_gpu() && drawer_t > 0.5) {
+        if show_drawer {
             let slide_x = if canvas.is_gpu() && drawer_t < 0.995 {
                 safe[2] * (1.0 - drawer_t)
             } else {
@@ -294,7 +312,7 @@ pub fn draw(
                 sheet_rect[3],
             ];
             draw_tier2_drawer(canvas, &ctx, drawer_rect, true);
-        } else if safe[3] < 500.0 && safe[2] >= 540.0 {
+        } else if landscape {
             draw_mobile_landscape_capsule(canvas, &ctx, sheet_rect);
         } else {
             draw_mobile_portrait_capsule(canvas, &ctx, sheet_rect);
@@ -305,29 +323,35 @@ pub fn draw(
         return;
     }
 
-    // Desktop / tablet progressive layout: capsule smoothly shifts left as drawer slides in.
-    let drawer_w = (safe[2] * 0.30).clamp(356.0, 412.0);
-    let drawer_h = (safe[3] - 28.0).min(744.0);
-    let target_drawer_x = safe[0] + safe[2] - drawer_w - 16.0;
+    // Desktop / tablet progressive layout: capsule smoothly shifts left as drawer slides in,
+    // sizing its height tightly to the actual visible content rows.
+    let max_drawer_w = (safe[2] - 32.0).max(0.0);
+    let min_drawer_w = 356.0_f32.min(max_drawer_w);
+    let cap_drawer_w = 412.0_f32.min(max_drawer_w).max(min_drawer_w);
+    let drawer_w = (safe[2] * 0.30).clamp(min_drawer_w, cap_drawer_w);
+    let max_h = (safe[3] - 28.0).max(0.0);
+    let drawer_h = max_h.min(if metrics.touch { 720.0 } else { 660.0 });
+    let target_drawer_x = (safe[0] + safe[2] - drawer_w - 16.0).max(safe[0] + 16.0);
     let drawer_y = safe[1] + (safe[3] - drawer_h) * 0.5;
 
-    let centered_cap_w = (safe[2] - 40.0).min(860.0);
-    let cap_h = (safe[3] - 28.0).min(if metrics.touch { 744.0 } else { 692.0 });
-    let cap_y = safe[1] + (safe[3] - cap_h) * 0.5;
+    let centered_cap_w = (safe[2] - 40.0).clamp(0.0, 860.0);
+    let centered_plan = plan_desktop_capsule(&ctx, centered_cap_w, max_h);
     let centered_cap = [
         safe[0] + (safe[2] - centered_cap_w) * 0.5,
-        cap_y,
+        safe[1] + (safe[3] - centered_plan.capsule_h) * 0.5,
         centered_cap_w,
-        cap_h,
+        centered_plan.capsule_h,
     ];
 
-    let avail_left_w = (target_drawer_x - (safe[0] + 16.0) - 14.0).max(320.0);
+    let avail_left_w =
+        (target_drawer_x - (safe[0] + 16.0) - 14.0).max(320.0_f32.min(centered_cap_w));
     let docked_cap_w = avail_left_w.min(860.0);
+    let docked_plan = plan_desktop_capsule(&ctx, docked_cap_w, max_h);
     let docked_cap = [
         safe[0] + 16.0 + ((avail_left_w - docked_cap_w) * 0.5).max(0.0),
-        cap_y,
+        safe[1] + (safe[3] - docked_plan.capsule_h) * 0.5,
         docked_cap_w,
-        cap_h,
+        docked_plan.capsule_h,
     ];
 
     let target_cap = ui_kit::lerp_rect(centered_cap, docked_cap, drawer_t);
@@ -369,37 +393,48 @@ pub fn draw(
     }
 }
 
-/// Computes the activator bounding rectangle positioned via
-/// [`crate::state::ActivatorState::effective_position`] and clamped strictly inside `safe`.
+/// Computes the activator bounding rectangle anchored via
+/// [`crate::state::ActivatorState::effective_position`], respecting snapped edges (`Top`,
+/// `Bottom`, `Left`, `Right`, or `Free`) so hover expansion blooms inward without clipping.
 fn activator_rect_for(state: &UiState, safe: [f32; 4], touch: bool, hover_t: f32) -> [f32; 4] {
     let ht = hover_t.clamp(0.0, 1.0);
-    let (w, h) = if touch {
-        let w = (TOUCH_HIT_PX + (152.0 - TOUCH_HIT_PX) * ht).min((safe[2] - 8.0).max(TOUCH_HIT_PX));
-        (w, TOUCH_HIT_PX)
+    let (raw_w, raw_h) = if touch {
+        (TOUCH_HIT_PX + (152.0 - TOUCH_HIT_PX) * ht, TOUCH_HIT_PX)
     } else {
-        let w = (26.0 + (142.0 - 26.0) * ht).min((safe[2] - 8.0).max(26.0));
-        let h = 26.0 + (34.0 - 26.0) * ht;
-        (w, h)
+        (24.0 + (138.0 - 24.0) * ht, 24.0 + (32.0 - 24.0) * ht)
     };
+    let w = raw_w.min(safe[2].max(0.0));
+    let h = raw_h.min(safe[3].max(0.0));
 
-    let (x_frac, y_frac, _edge) = state.activator.effective_position(UiShellId::Aura);
+    let (x_frac, y_frac, edge) = state.activator.effective_position(UiShellId::Aura);
+    let base_margin: f32 = if touch { 6.0 } else { 4.0 };
+    let margin_x = base_margin.min((safe[2] - w).max(0.0) * 0.5);
+    let margin_y = base_margin.min((safe[3] - h).max(0.0) * 0.5);
+    let min_x = safe[0] + margin_x;
+    let max_x = (safe[0] + safe[2] - w - margin_x).max(min_x);
+    let min_y = safe[1] + margin_y;
+    let max_y = (safe[1] + safe[3] - h - margin_y).max(min_y);
+
     let cx = safe[0] + x_frac.clamp(0.0, 1.0) * safe[2];
     let cy = safe[1] + y_frac.clamp(0.0, 1.0) * safe[3];
-    let pad = 4.0_f32.min((safe[2] - w).max(0.0) * 0.5);
-    let pad_y = 4.0_f32.min((safe[3] - h).max(0.0) * 0.5);
-    let x = (cx - w * 0.5).clamp(safe[0] + pad, (safe[0] + safe[2] - w - pad).max(safe[0]));
-    let y = (cy - h * 0.5).clamp(
-        safe[1] + pad_y,
-        (safe[1] + safe[3] - h - pad_y).max(safe[1]),
-    );
+    let mut x = (cx - w * 0.5).clamp(min_x, max_x);
+    let mut y = (cy - h * 0.5).clamp(min_y, max_y);
+    match edge {
+        ActivatorEdge::Top => y = min_y,
+        ActivatorEdge::Bottom => y = max_y,
+        ActivatorEdge::Left => x = min_x,
+        ActivatorEdge::Right => x = max_x,
+        ActivatorEdge::Free => {}
+    }
     [x, y, w, h]
 }
 
 /// Draws the tiny draggable morphing pearl orb activator (`"activator"`, `RegionKind::Osd`).
 ///
-/// Resting on desktop, it is a `26x26` px frosted iridescent pearl orb (`>= 48x48` px on touch).
-/// Hovering smoothly blooms it into a `142x34` px pearl glass capsule showing the session title
-/// and live FPS readout.
+/// Resting on desktop, it is a refined low-glare `24x24` px translucent pearl orb (`>= 48x48` px
+/// on touch) with a muted border and minimal resting glow (`alpha <= 20`). Hovering smoothly
+/// brings in a soft rose-lavender-aqua halo as it blooms inward into a `138x32` px pearl glass
+/// capsule showing the session title and live FPS readout.
 fn draw_morphing_activator(canvas: &mut Canvas, aura: &AuraCtx<'_>, safe: [f32; 4]) {
     let focused = aura.focused_id == Some("activator");
     let hover_t = if canvas.is_gpu() {
@@ -410,11 +445,28 @@ fn draw_morphing_activator(canvas: &mut Canvas, aura: &AuraCtx<'_>, safe: [f32; 
         0.0
     };
     let rect = activator_rect_for(aura.state, safe, aura.metrics.touch, hover_t);
+    if rect[2] < 12.0 || rect[3] < 12.0 {
+        return;
+    }
     let radius = rect[3] * 0.5;
     let cx = rect[0] + rect[2] * 0.5;
     let cy = rect[1] + rect[3] * 0.5;
 
-    let bg_solid = aura.theme.capsule_bg_solid(aura.palette.bg_canvas);
+    let rest_top = if aura.theme.dark {
+        Color::hex(0x111623).with_alpha(184)
+    } else {
+        Color::hex(0xf4f7fc).with_alpha(196)
+    };
+    let rest_bot = if aura.theme.dark {
+        Color::hex(0x0b0f19).with_alpha(192)
+    } else {
+        Color::hex(0xeaf0f9).with_alpha(204)
+    };
+    let panel_top = ui_kit::lerp_color(rest_top, aura.theme.capsule_top, hover_t);
+    let panel_bot = ui_kit::lerp_color(rest_bot, aura.theme.capsule_bot, hover_t);
+    let bg_solid = panel_top
+        .lerp(panel_bot, 0.5)
+        .blend_over(aura.palette.bg_canvas);
     let fg = best_ink(bg_solid, aura.palette);
     let status_col = if aura.state.recording.active {
         aura.theme.rose_danger
@@ -426,61 +478,66 @@ fn draw_morphing_activator(canvas: &mut Canvas, aura: &AuraCtx<'_>, safe: [f32; 
     canvas.begin_region(RegionKind::Osd, "Selkies Activator", rect);
 
     if canvas.is_gpu() {
-        let bloom_a = scale_u8(78, 0.38 + hover_t * 0.62);
-        canvas.radial_glow(
-            [cx - rect[2] * 0.18, cy],
-            rect[2].max(rect[3]) * 0.65,
-            PEARL_ROSE.with_alpha(bloom_a),
-        );
-        canvas.radial_glow(
-            [cx, cy],
-            rect[2].max(rect[3]) * 0.72,
-            PEARL_VIOLET.with_alpha(bloom_a),
-        );
-        canvas.radial_glow(
-            [cx + rect[2] * 0.18, cy],
-            rect[2].max(rect[3]) * 0.65,
-            PEARL_AQUA.with_alpha(bloom_a.saturating_sub(10)),
-        );
+        if hover_t > 0.05 {
+            let t = ((hover_t - 0.05) / 0.95).clamp(0.0, 1.0);
+            let peak = if aura.theme.dark { 52 } else { 36 };
+            let bloom_a = scale_u8(peak, t);
+            canvas.radial_glow(
+                [cx - rect[2] * 0.18, cy],
+                rect[2].max(rect[3]) * 0.62,
+                PEARL_ROSE.with_alpha(bloom_a),
+            );
+            canvas.radial_glow(
+                [cx, cy],
+                rect[2].max(rect[3]) * 0.68,
+                PEARL_VIOLET.with_alpha(bloom_a),
+            );
+            canvas.radial_glow(
+                [cx + rect[2] * 0.18, cy],
+                rect[2].max(rect[3]) * 0.62,
+                PEARL_AQUA.with_alpha(bloom_a.saturating_sub(8)),
+            );
+        } else {
+            let rest_a = if aura.theme.dark { 14 } else { 10 };
+            canvas.radial_glow([cx, cy], rect[3] * 0.58, PEARL_VIOLET.with_alpha(rest_a));
+        }
         if focused {
-            canvas.focus_glow(rect, radius, 9.0, aura.palette.focus_halo.with_alpha(158));
+            canvas.focus_glow(rect, radius, 8.0, aura.palette.focus_halo.with_alpha(144));
         }
     }
 
+    let rest_border = if aura.theme.dark {
+        Color::rgba(255, 255, 255, 22)
+    } else {
+        Color::rgba(20, 30, 52, 24)
+    };
     let border_col = if focused {
         aura.palette.focus_halo
     } else if aura.state.recording.active {
-        aura.theme.rose_danger.with_alpha(190)
+        aura.theme.rose_danger.with_alpha(150)
     } else {
-        ui_kit::lerp_color(
-            aura.theme.border_strong,
-            PEARL_VIOLET.with_alpha(190),
-            hover_t,
-        )
+        ui_kit::lerp_color(rest_border, PEARL_VIOLET.with_alpha(150), hover_t)
+    };
+    let spec_a = scale_u8(aura.theme.specular_alpha, 0.22 + hover_t * 0.65);
+    let shadow = if canvas.is_gpu() {
+        aura.theme
+            .shadow
+            .with_alpha(scale_u8(aura.theme.shadow.a, 0.45 + hover_t * 0.55))
+    } else {
+        Color::TRANSPARENT
     };
 
     ui_kit::glass_panel(
-        canvas,
-        rect,
-        radius,
-        aura.theme.capsule_top,
-        aura.theme.capsule_bot,
-        border_col,
-        aura.theme.specular_alpha,
-        if canvas.is_gpu() {
-            aura.theme.shadow
-        } else {
-            Color::TRANSPARENT
-        },
+        canvas, rect, radius, panel_top, panel_bot, border_col, spec_a, shadow,
     );
 
     if hover_t < 0.25 {
-        // Resting frosted iridescent pearl orb: subtle health ring + crisp Selkies glyph (or REC dot).
-        let ring_r = (rect[3] * 0.5 - 2.0).max(8.0);
+        // Resting low-glare pearl orb: subtle thin status ring + crisp Selkies glyph (or REC dot).
+        let ring_r = (rect[3] * 0.5 - 2.0).max(7.0);
         let ring_track = if aura.theme.dark {
-            Color::rgba(255, 255, 255, 28)
+            Color::rgba(255, 255, 255, 18)
         } else {
-            Color::rgba(20, 30, 52, 26)
+            Color::rgba(20, 30, 52, 18)
         };
         let health_frac = if aura.state.recording.active {
             1.0
@@ -492,39 +549,35 @@ fn draw_morphing_activator(canvas: &mut Canvas, aura: &AuraCtx<'_>, safe: [f32; 
         canvas.arc_ring(
             [cx, cy],
             ring_r,
-            2.0,
+            1.5,
             health_frac,
             ring_track,
-            status_col,
+            status_col.with_alpha(175),
             if aura.state.recording.active {
-                PEARL_ROSE
+                PEARL_ROSE.with_alpha(175)
             } else {
-                PEARL_AQUA
+                PEARL_AQUA.with_alpha(175)
             },
         );
 
         if aura.state.recording.active {
             let pulse = if canvas.is_gpu() {
-                0.7 + 0.3 * (aura.state.motion.pulse_secs * 4.5).sin().abs()
+                0.72 + 0.28 * (aura.state.motion.pulse_secs * 4.5).sin().abs()
             } else {
                 1.0
             };
-            let dot_r = (rect[3] * 0.19).clamp(4.0, 7.0) * pulse;
+            let dot_r = (rect[3] * 0.19).clamp(3.5, 6.5) * pulse;
             if canvas.is_gpu() {
-                canvas.radial_glow(
-                    [cx, cy],
-                    dot_r * 2.5,
-                    aura.theme.rose_danger.with_alpha(140),
-                );
+                canvas.radial_glow([cx, cy], dot_r * 2.2, aura.theme.rose_danger.with_alpha(80));
             }
             canvas.circle([cx, cy], dot_r, aura.theme.rose_danger);
         } else {
-            let icon_sz = (rect[3] * 0.50).clamp(11.0, 20.0);
+            let icon_sz = (rect[3] * 0.48).clamp(10.0, 20.0);
             canvas.icon(rect, icon_sz, icon::MONITOR, fg);
         }
     } else {
         // Expanded pearl glass capsule ("Selkies · 60 fps").
-        let dot_sz = (rect[3] - 12.0).clamp(16.0, 22.0);
+        let dot_sz = (rect[3] - 12.0).clamp(14.0, 22.0);
         let dot_rect = [
             rect[0] + 8.0,
             rect[1] + (rect[3] - dot_sz) * 0.5,
@@ -565,31 +618,308 @@ fn draw_morphing_activator(canvas: &mut Canvas, aura: &AuraCtx<'_>, safe: [f32; 
     canvas.end_region();
 }
 
+/// Planned section heights for the desktop/tablet Tier-1 capsule so its outer glass frame hugs
+/// actual visible rows with zero trailing dead space.
+struct DesktopLayoutPlan {
+    pad_x: f32,
+    pad_y: f32,
+    hdr_h: f32,
+    tight_w: bool,
+    hero_stacked: bool,
+    hero_h: f32,
+    show_presets: bool,
+    preset_card_h: f32,
+    bento_h: f32,
+    show_shells_inline: bool,
+    show_shells_row: bool,
+    shell_row_h: f32,
+    mid_h: f32,
+    dock_h: f32,
+    capsule_h: f32,
+}
+
+/// Computes tight section heights and the exact outer capsule height for desktop/tablet viewports.
+fn plan_desktop_capsule(aura: &AuraCtx<'_>, cap_w: f32, max_h: f32) -> DesktopLayoutPlan {
+    let touch = aura.metrics.touch;
+    let pad_x = if cap_w < 680.0 { 12.0 } else { 18.0 };
+    let pad_y = 12.0;
+    let inner_w = (cap_w - pad_x * 2.0).max(0.0);
+    let tight_w = inner_w < 680.0;
+    let hdr_h = if touch { TOUCH_HIT_PX } else { 44.0 };
+    let ctx = conditional_ctx(aura.state);
+
+    let streams = stream_toggle_specs(aura.state, &ctx, &aura.theme, aura.r);
+    let hero_stacked = touch && tight_w;
+    let show_stats_row = !touch && inner_w >= 580.0 && aura.r.stats;
+    let hero_h = if hero_stacked {
+        if streams.is_empty() { 60.0 } else { 112.0 }
+    } else if touch {
+        72.0
+    } else if show_stats_row && !streams.is_empty() {
+        74.0
+    } else {
+        62.0
+    };
+
+    let show_presets = !aura.state.presets.presets.is_empty();
+    let preset_card_h = if touch {
+        if tight_w { 86.0 } else { 104.0 }
+    } else {
+        110.0
+    };
+
+    let show_shells_inline = aura.state.shell_policy.can_switch() && !touch && !tight_w;
+    let show_shells_row = aura.state.shell_policy.can_switch() && !show_shells_inline;
+    let bento_h = quick_controls_bento_height(aura, &ctx, show_shells_inline, tight_w);
+    let shell_row_h = if touch { TOUCH_HIT_PX } else { 32.0 };
+
+    let has_mpris = aura.r.media && aura.state.media_player.is_some();
+    let mid_h = if touch {
+        78.0
+    } else if has_mpris {
+        72.0
+    } else {
+        66.0
+    };
+    let dock_h = if touch { 52.0 } else { 50.0 };
+
+    let limit = (max_h - pad_y).max(0.0);
+    let mut y = pad_y + hdr_h + 16.0;
+    let mut last_end = y;
+
+    if limit - y >= 48.0 {
+        if y + hero_h <= limit + 0.5 {
+            last_end = y + hero_h;
+            y = last_end + 10.0;
+        }
+        if show_presets {
+            let block_h = 15.0 + 5.0 + preset_card_h;
+            if y + block_h <= limit + 0.5 {
+                last_end = y + block_h;
+                y = last_end + 10.0;
+            }
+        }
+        let bento_block_h = 15.0 + 5.0 + bento_h;
+        if y + bento_block_h <= limit + 0.5 {
+            last_end = y + bento_block_h;
+            y = last_end + 10.0;
+        }
+        if show_shells_row && y + shell_row_h <= limit + 0.5 {
+            last_end = y + shell_row_h;
+            y = last_end + 10.0;
+        }
+        if y + mid_h + 10.0 + dock_h <= limit + 0.5 {
+            last_end = y + mid_h;
+            y = last_end + 10.0;
+        }
+        if y + dock_h <= limit + 0.5 {
+            last_end = y + dock_h;
+        }
+    }
+
+    let min_h = (pad_y * 2.0 + hdr_h + 16.0).min(max_h);
+    let capsule_h = (last_end + pad_y).clamp(min_h, max_h.max(min_h));
+
+    DesktopLayoutPlan {
+        pad_x,
+        pad_y,
+        hdr_h,
+        tight_w,
+        hero_stacked,
+        hero_h,
+        show_presets,
+        preset_card_h,
+        bento_h,
+        show_shells_inline,
+        show_shells_row,
+        shell_row_h,
+        mid_h,
+        dock_h,
+        capsule_h,
+    }
+}
+
+/// Computes the tight height required by the visible rows across the Quick Controls bento cards.
+fn quick_controls_bento_height(
+    aura: &AuraCtx<'_>,
+    ctx: &ConditionalContext,
+    show_shells_inline: bool,
+    tight_w: bool,
+) -> f32 {
+    let touch = aura.metrics.touch;
+    if touch {
+        // Touch cards stack two 48px control rows under a 16px header with 10px padding.
+        let _ = (ctx, show_shells_inline, tight_w);
+        return 20.0 + 16.0 + 2.0 * (6.0 + TOUCH_HIT_PX);
+    }
+
+    let row_h = 28.0;
+    // Card 1: Volume slider + Audio Output/Input dropdowns + optional desktop Mic/Webcam row.
+    let c1_rows = 2 + usize::from(
+        !aura.r.is_secondary_display && (aura.r.microphone_toggle || aura.r.webcam_toggle),
+    );
+    let c1_h = 20.0 + 16.0 + (c1_rows as f32) * (6.0 + row_h);
+
+    // Card 2: Display modes + optional Gaming/Add-Display row + optional Recording/DPI row.
+    let has_gaming = aura.r.gaming_mode;
+    let has_add_disp = !aura.r.is_secondary_display && aura.r.second_screen;
+    let row2_uses_rec = aura.r.recording && !has_gaming && !has_add_disp;
+    let has_row2 = has_gaming || has_add_disp || row2_uses_rec;
+    let has_rec_r3 = aura.r.recording && !row2_uses_rec;
+    let has_dpi = aura.state.is_setting_visible("scaling_dpi");
+    let has_row3 = has_rec_r3 || has_dpi;
+    let c2_rows = 1 + usize::from(has_row2) + usize::from(has_row3);
+    let c2_h = 20.0 + 16.0 + (c2_rows as f32) * (6.0 + row_h);
+
+    // Card 3: Title/Theme row + Translucency stops + optional Stats stops + optional Shell strip.
+    let c3_extra = 1 + usize::from(aura.r.stats) + usize::from(show_shells_inline);
+    let c3_h = 20.0 + 24.0 + (c3_extra as f32) * (6.0 + 26.0);
+
+    c1_h.max(c2_h).max(c3_h)
+}
+
+/// Distributes `rows` evenly inside `avail_h` so cards with fewer visible rows never leave a
+/// lopsided dark void at the bottom of a bento grid.
+fn distribute_card_rows(
+    avail_h: f32,
+    rows: usize,
+    min_h: f32,
+    max_h: f32,
+    min_gap: f32,
+) -> (f32, f32, f32) {
+    if rows == 0 || avail_h <= 0.0 {
+        return (min_h, min_gap, 0.0);
+    }
+    let n = rows as f32;
+    let gaps = (rows.saturating_sub(1)) as f32;
+    let hi_h = max_h.max(min_h);
+    let raw_h = (avail_h - gaps * min_gap) / n;
+    let row_h = raw_h.clamp(
+        min_h.min(avail_h),
+        hi_h.min(avail_h).max(min_h.min(avail_h)),
+    );
+    let rem_after_rows = (avail_h - row_h * n).max(0.0);
+    let max_gap = 10.0_f32.max(min_gap);
+    let gap = if rows > 1 {
+        (rem_after_rows / gaps).clamp(min_gap, max_gap)
+    } else {
+        min_gap
+    };
+    let used = row_h * n + gaps * gap;
+    let top_offset = ((avail_h - used) * 0.5).max(0.0);
+    (row_h, gap, top_offset)
+}
+
+/// Computes the tight sheet height for compact portrait viewports so no trailing void appears.
+fn portrait_sheet_height(aura: &AuraCtx<'_>, sheet_w: f32, max_h: f32) -> f32 {
+    let pad = 12.0;
+    let inner_w = (sheet_w - pad * 2.0).max(0.0);
+    let brand_h = 34.0;
+    let act_h = TOUCH_HIT_PX;
+    let mut y = pad + brand_h + 8.0 + act_h + 16.0;
+    let mut last_end = y;
+    let limit = (max_h - pad).max(0.0);
+
+    if inner_w >= 40.0 && limit - y >= TOUCH_HIT_PX {
+        let ctx = conditional_ctx(aura.state);
+        let streams = stream_toggle_specs(aura.state, &ctx, &aura.theme, aura.r);
+        let hero_h = if streams.is_empty() { 60.0 } else { 112.0 };
+        if y + hero_h <= limit + 0.5 {
+            last_end = y + hero_h;
+            y = last_end + 8.0;
+        }
+        if !aura.state.presets.presets.is_empty() {
+            let count = aura.state.presets.presets.len().min(4);
+            let rows = count.div_ceil(2);
+            let card_h = 88.0;
+            let grid_h = (rows as f32) * card_h + ((rows.saturating_sub(1)) as f32) * GAP;
+            let block_h = 15.0 + 5.0 + grid_h;
+            if y + block_h <= limit + 0.5 {
+                last_end = y + block_h;
+                y = last_end + 8.0;
+            }
+        }
+        if y + 52.0 <= limit + 0.5 {
+            last_end = y + 52.0;
+            y = last_end + 8.0;
+        }
+        if y + TOUCH_HIT_PX <= limit + 0.5 {
+            last_end = y + TOUCH_HIT_PX;
+            y = last_end + 8.0;
+        }
+        if y + TOUCH_HIT_PX <= limit + 0.5 {
+            last_end = y + TOUCH_HIT_PX;
+            y = last_end + 8.0;
+        }
+        if aura.state.shell_policy.can_switch() && y + TOUCH_HIT_PX <= limit + 0.5 {
+            last_end = y + TOUCH_HIT_PX;
+            y = last_end + 8.0;
+        }
+        if y + TOUCH_HIT_PX <= limit + 0.5 {
+            last_end = y + TOUCH_HIT_PX;
+        }
+    }
+
+    let min_h = (pad * 2.0 + brand_h + 8.0 + act_h + 8.0).min(max_h);
+    (last_end + pad).clamp(min_h, max_h.max(min_h))
+}
+
+/// Computes the tight sheet height for compact landscape viewports so no trailing void appears.
+fn landscape_sheet_height(aura: &AuraCtx<'_>, sheet_w: f32, max_h: f32) -> f32 {
+    let pad = 8.0;
+    let inner_w = (sheet_w - pad * 2.0).max(0.0);
+    let mut y = pad + TOUCH_HIT_PX + 8.0;
+    let mut last_end = pad + TOUCH_HIT_PX;
+    let limit = (max_h - pad).max(0.0);
+
+    if inner_w >= 40.0 && limit - y >= TOUCH_HIT_PX {
+        if y + 54.0 <= limit + 0.5 {
+            last_end = y + 54.0;
+            y = last_end + 8.0;
+        }
+        if !aura.state.presets.presets.is_empty() && y + 50.0 <= limit + 0.5 {
+            last_end = y + 50.0;
+            y = last_end + 8.0;
+        }
+        if y + TOUCH_HIT_PX <= limit + 0.5 {
+            last_end = y + TOUCH_HIT_PX;
+            y = last_end + 8.0;
+        }
+        if y + TOUCH_HIT_PX <= limit + 0.5 {
+            last_end = y + TOUCH_HIT_PX;
+        }
+    }
+
+    let min_h = (pad * 2.0 + TOUCH_HIT_PX).min(max_h);
+    (last_end + pad).clamp(min_h, max_h.max(min_h))
+}
+
 /// Draws the Tier-1 Spatial Bento Capsule for desktop, handheld, and tablet viewports.
 fn draw_tier1_desktop_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4]) {
     let touch = aura.metrics.touch;
     let glass_bg = aura.theme.capsule_bg_solid(aura.palette.bg_canvas);
+    let plan = plan_desktop_capsule(aura, rect[2], rect[3]);
 
     draw_capsule_shell(canvas, aura, rect, 22.0);
 
-    let pad_x = if rect[2] < 680.0 { 12.0 } else { 18.0 };
-    let pad_y = 12.0;
-    let inner_x = rect[0] + pad_x;
-    let inner_w = (rect[2] - pad_x * 2.0).max(200.0);
-    let bottom = rect[1] + rect[3] - pad_y;
-    let mut y = rect[1] + pad_y;
+    let inner_x = rect[0] + plan.pad_x;
+    let inner_w = (rect[2] - plan.pad_x * 2.0).max(0.0);
+    if inner_w < 32.0 {
+        return;
+    }
+    let bottom = rect[1] + rect[3] - plan.pad_y + 0.5;
+    let mut y = rect[1] + plan.pad_y;
 
     // 1. Header Chrome Region (Selkies brand lockup + Tune Manually CTA + Close).
-    let hdr_h = if touch { TOUCH_HIT_PX } else { 44.0 };
     let chrome_rect = [
         rect[0],
         rect[1],
         rect[2],
-        (pad_y + hdr_h + 10.0).min(rect[3]),
+        (plan.pad_y + plan.hdr_h + 10.0).min(rect[3]),
     ];
     canvas.begin_region(RegionKind::Chrome, "Selkies Capsule Header", chrome_rect);
-    draw_desktop_header(canvas, aura, glass_bg, [inner_x, y, inner_w, hdr_h]);
-    y += hdr_h + 8.0;
+    draw_desktop_header(canvas, aura, glass_bg, [inner_x, y, inner_w, plan.hdr_h]);
+    y += plan.hdr_h + 8.0;
     canvas.hairline_h(rect[0] + 1.0, y, rect[2] - 2.0, aura.theme.border);
     y += 8.0;
     canvas.end_region();
@@ -605,39 +935,26 @@ fn draw_tier1_desktop_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f3
     );
 
     let ctx = conditional_ctx(aura.state);
-    let tight_w = inner_w < 680.0;
 
     // 2. Hero Health Card.
-    let hero_h = if touch && tight_w {
-        118.0
-    } else if touch {
-        76.0
-    } else {
-        80.0
-    };
-    if y + hero_h <= bottom {
+    if y + plan.hero_h <= bottom {
         draw_hero_health_card(
             canvas,
             aura,
             &ctx,
             glass_bg,
-            [inner_x, y, inner_w, hero_h],
-            touch && tight_w,
+            [inner_x, y, inner_w, plan.hero_h],
+            plan.hero_stacked,
         );
-        y += hero_h + 10.0;
+        y += plan.hero_h + 10.0;
     }
 
     // 3. Experience Profiles (file-driven preset cards).
-    if !aura.state.presets.presets.is_empty() {
+    if plan.show_presets {
         let kicker_h = 15.0;
         let presets: Vec<&QualityPreset> = aura.state.presets.presets.iter().take(4).collect();
         let active_tag = active_preset_kicker_tag(aura.state);
-        let card_h = if touch {
-            if tight_w { 88.0 } else { 106.0 }
-        } else {
-            114.0
-        };
-        if y + kicker_h + 5.0 + card_h <= bottom {
+        if y + kicker_h + 5.0 + plan.preset_card_h <= bottom {
             ui_kit::section_kicker(
                 canvas,
                 [inner_x, y, inner_w, kicker_h],
@@ -650,7 +967,7 @@ fn draw_tier1_desktop_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f3
             y += kicker_h + 5.0;
 
             let cols = presets.len().max(1);
-            let card_w = (inner_w - GAP * ((cols - 1) as f32)) / (cols as f32);
+            let card_w = ((inner_w - GAP * ((cols - 1) as f32)) / (cols as f32)).max(0.0);
             for (idx, preset) in presets.iter().enumerate() {
                 let cx = inner_x + (idx as f32) * (card_w + GAP);
                 draw_vertical_preset_card(
@@ -659,25 +976,16 @@ fn draw_tier1_desktop_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f3
                     glass_bg,
                     preset,
                     idx,
-                    [cx, y, card_w, card_h],
+                    [cx, y, card_w, plan.preset_card_h],
                 );
             }
-            y += card_h + 10.0;
+            y += plan.preset_card_h + 10.0;
         }
     }
 
     // 4. Quick Controls (3-column bento on desktop, 2-column touch-safe layout on narrow tablet).
     let kicker_h = 15.0;
-    let show_shells_inline = aura.state.shell_policy.can_switch() && !touch && !tight_w;
-    let show_shells_row = aura.state.shell_policy.can_switch() && !show_shells_inline;
-    let bento_h = if touch {
-        152.0
-    } else if show_shells_inline {
-        146.0
-    } else {
-        136.0
-    };
-    if y + kicker_h + 5.0 + bento_h <= bottom {
+    if y + kicker_h + 5.0 + plan.bento_h <= bottom {
         ui_kit::section_kicker(
             canvas,
             [inner_x, y, inner_w, kicker_h],
@@ -687,77 +995,109 @@ fn draw_tier1_desktop_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f3
         );
         y += kicker_h + 5.0;
 
-        if tight_w && touch {
-            let col_w = (inner_w - GAP) * 0.5;
-            draw_audio_bento_card(canvas, aura, &ctx, glass_bg, [inner_x, y, col_w, bento_h]);
+        if plan.tight_w && touch {
+            let col_w = ((inner_w - GAP) * 0.5).max(0.0);
+            draw_audio_bento_card(
+                canvas,
+                aura,
+                &ctx,
+                glass_bg,
+                [inner_x, y, col_w, plan.bento_h],
+            );
             draw_capture_and_theme_compact_card(
                 canvas,
                 aura,
                 glass_bg,
-                [inner_x + col_w + GAP, y, col_w, bento_h],
+                [inner_x + col_w + GAP, y, col_w, plan.bento_h],
             );
         } else {
-            let col_w = (inner_w - GAP * 2.0) / 3.0;
-            draw_audio_bento_card(canvas, aura, &ctx, glass_bg, [inner_x, y, col_w, bento_h]);
+            let col_w = ((inner_w - GAP * 2.0) / 3.0).max(0.0);
+            draw_audio_bento_card(
+                canvas,
+                aura,
+                &ctx,
+                glass_bg,
+                [inner_x, y, col_w, plan.bento_h],
+            );
             draw_display_capture_bento_card(
                 canvas,
                 aura,
                 &ctx,
                 glass_bg,
-                [inner_x + col_w + GAP, y, col_w, bento_h],
+                [inner_x + col_w + GAP, y, col_w, plan.bento_h],
             );
             draw_glass_theme_bento_card(
                 canvas,
                 aura,
                 glass_bg,
-                [inner_x + (col_w + GAP) * 2.0, y, col_w, bento_h],
-                show_shells_inline,
+                [inner_x + (col_w + GAP) * 2.0, y, col_w, plan.bento_h],
+                plan.show_shells_inline,
             );
         }
-        y += bento_h + 10.0;
+        y += plan.bento_h + 10.0;
     }
 
     // Dedicated policy-gated Theme Switcher strip on touch or narrow tablets.
-    let shell_row_h = if touch { TOUCH_HIT_PX } else { 32.0 };
-    if show_shells_row && y + shell_row_h <= bottom {
-        draw_shell_switcher_strip(canvas, aura, glass_bg, [inner_x, y, inner_w, shell_row_h]);
-        y += shell_row_h + 10.0;
+    if plan.show_shells_row && y + plan.shell_row_h <= bottom {
+        draw_shell_switcher_strip(
+            canvas,
+            aura,
+            glass_bg,
+            [inner_x, y, inner_w, plan.shell_row_h],
+        );
+        y += plan.shell_row_h + 10.0;
     }
 
-    // 5. Conditional Bottom Bento: REAL MPRIS Media ONLY when active; otherwise Gamepads & Tools.
-    let dock_h = if touch { 52.0 } else { 54.0 };
-    let mid_h = if touch { 74.0 } else { 76.0 };
-    if y + mid_h + 10.0 + dock_h <= bottom {
+    // 5. Conditional Bottom Bento: REAL MPRIS Media ONLY when active; otherwise Gamepads & Tools
+    //    (and full-width Quick Tools / MPRIS on secondary displays where gamepads are hidden).
+    if y + plan.mid_h + 10.0 + plan.dock_h <= bottom {
+        let show_gamepads = aura.r.gamepads && !aura.r.is_secondary_display;
         if aura.r.media
             && let Some(media) = aura.state.media_player.as_ref()
         {
-            let left_w = (inner_w * 0.33).max(if touch { 204.0 } else { 200.0 });
-            let right_w = (inner_w - left_w - GAP).max(200.0);
-            draw_gamepad_quick_card(canvas, aura, glass_bg, [inner_x, y, left_w, mid_h]);
-            draw_live_mpris_media_card(
-                canvas,
-                aura,
-                glass_bg,
-                media,
-                [inner_x + left_w + GAP, y, right_w, mid_h],
-            );
-        } else {
-            let left_w = (inner_w * 0.48).max(200.0);
-            let right_w = (inner_w - left_w - GAP).max(200.0);
-            draw_gamepad_quick_card(canvas, aura, glass_bg, [inner_x, y, left_w, mid_h]);
+            if show_gamepads {
+                let min_left = (if touch { 204.0_f32 } else { 200.0_f32 }).min(inner_w * 0.45);
+                let max_left = (inner_w - GAP - min_left).max(min_left);
+                let left_w = (inner_w * 0.33).clamp(min_left, max_left);
+                let right_w = (inner_w - left_w - GAP).max(0.0);
+                draw_gamepad_quick_card(canvas, aura, glass_bg, [inner_x, y, left_w, plan.mid_h]);
+                draw_live_mpris_media_card(
+                    canvas,
+                    aura,
+                    glass_bg,
+                    media,
+                    [inner_x + left_w + GAP, y, right_w, plan.mid_h],
+                );
+            } else {
+                draw_live_mpris_media_card(
+                    canvas,
+                    aura,
+                    glass_bg,
+                    media,
+                    [inner_x, y, inner_w, plan.mid_h],
+                );
+            }
+        } else if show_gamepads {
+            let min_left = 180.0_f32.min(inner_w * 0.48);
+            let max_left = (inner_w - GAP - min_left).max(min_left);
+            let left_w = (inner_w * 0.48).clamp(min_left, max_left);
+            let right_w = (inner_w - left_w - GAP).max(0.0);
+            draw_gamepad_quick_card(canvas, aura, glass_bg, [inner_x, y, left_w, plan.mid_h]);
             draw_session_tools_card(
                 canvas,
                 aura,
                 glass_bg,
-                [inner_x + left_w + GAP, y, right_w, mid_h],
+                [inner_x + left_w + GAP, y, right_w, plan.mid_h],
             );
+        } else {
+            draw_session_tools_card(canvas, aura, glass_bg, [inner_x, y, inner_w, plan.mid_h]);
         }
-        y += mid_h + 10.0;
+        y += plan.mid_h + 10.0;
     }
 
     // 6. Workspace Dock (strictly gated on RenderableFlags & capabilities).
-    if y + dock_h <= bottom {
-        draw_workspace_dock_row(canvas, aura, glass_bg, [inner_x, y, inner_w, dock_h]);
+    if y + plan.dock_h <= bottom {
+        draw_workspace_dock_row(canvas, aura, glass_bg, [inner_x, y, inner_w, plan.dock_h]);
     }
 
     canvas.end_region();
@@ -770,41 +1110,60 @@ fn draw_mobile_portrait_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [
 
     let pad = 12.0;
     let inner_x = rect[0] + pad;
-    let inner_w = (rect[2] - pad * 2.0).max(200.0);
-    let bottom = rect[1] + rect[3] - pad;
+    let inner_w = (rect[2] - pad * 2.0).max(0.0);
+    if inner_w < 32.0 {
+        return;
+    }
+    let bottom = rect[1] + rect[3] - pad + 0.5;
     let mut y = rect[1] + pad;
 
     let brand_h = 34.0;
-    let act_h = TOUCH_HIT_PX;
+    let act_h = TOUCH_HIT_PX.min((rect[3] - pad * 2.0).max(0.0));
     let chrome_h = pad + brand_h + 8.0 + act_h + 8.0;
     canvas.begin_region(
         RegionKind::Chrome,
         "Selkies Mobile Header",
         [rect[0], rect[1], rect[2], chrome_h.min(rect[3])],
     );
-    draw_brand_lockup(canvas, aura, glass_bg, [inner_x, y, inner_w, brand_h], true);
-    y += brand_h + 8.0;
+    if y + brand_h <= bottom {
+        draw_brand_lockup(canvas, aura, glass_bg, [inner_x, y, inner_w, brand_h], true);
+        y += brand_h + 8.0;
+    }
 
-    let close_w = TOUCH_HIT_PX;
-    let tune_w = (inner_w - close_w - GAP).max(120.0);
-    draw_pearl_cta_button(
-        canvas,
-        aura,
-        [inner_x, y, tune_w, act_h],
-        "drawer:toggle",
-        "Tune Manually",
-        aura.state.drawer_open,
-    );
-    draw_icon_close_button(
-        canvas,
-        aura,
-        glass_bg,
-        [inner_x + tune_w + GAP, y, close_w, act_h],
-        "close_dashboard",
-    );
-    y += act_h + 8.0;
-    canvas.hairline_h(rect[0] + 1.0, y, rect[2] - 2.0, aura.theme.border);
-    y += 8.0;
+    if y + act_h <= bottom && act_h >= 24.0 {
+        let close_w = TOUCH_HIT_PX.min(inner_w);
+        let tune_w = (inner_w - close_w - GAP).max(0.0);
+        if tune_w >= 48.0 {
+            draw_pearl_cta_button(
+                canvas,
+                aura,
+                [inner_x, y, tune_w, act_h],
+                "drawer:toggle",
+                "Tune Manually",
+                aura.state.drawer_open,
+            );
+            draw_icon_close_button(
+                canvas,
+                aura,
+                glass_bg,
+                [inner_x + tune_w + GAP, y, close_w, act_h],
+                "close_dashboard",
+            );
+        } else {
+            draw_icon_close_button(
+                canvas,
+                aura,
+                glass_bg,
+                [inner_x + (inner_w - close_w).max(0.0), y, close_w, act_h],
+                "close_dashboard",
+            );
+        }
+        y += act_h + 8.0;
+        if y < bottom {
+            canvas.hairline_h(rect[0] + 1.0, y, rect[2] - 2.0, aura.theme.border);
+            y += 8.0;
+        }
+    }
     canvas.end_region();
 
     let content_h = (bottom - y).max(0.0);
@@ -818,9 +1177,10 @@ fn draw_mobile_portrait_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [
     );
 
     let ctx = conditional_ctx(aura.state);
+    let streams = stream_toggle_specs(aura.state, &ctx, &aura.theme, aura.r);
 
     // 1. Stacked Hero Health Card.
-    let hero_h = 114.0;
+    let hero_h = if streams.is_empty() { 60.0 } else { 112.0 };
     if y + hero_h <= bottom {
         draw_hero_health_card(
             canvas,
@@ -838,7 +1198,7 @@ fn draw_mobile_portrait_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [
         let kicker_h = 15.0;
         let presets: Vec<&QualityPreset> = aura.state.presets.presets.iter().take(4).collect();
         let active_tag = active_preset_kicker_tag(aura.state);
-        let card_h = 94.0;
+        let card_h = 88.0;
         let rows = presets.len().div_ceil(2);
         let grid_h = (rows as f32) * card_h + ((rows.saturating_sub(1)) as f32) * GAP;
         if y + kicker_h + 5.0 + grid_h <= bottom {
@@ -853,7 +1213,7 @@ fn draw_mobile_portrait_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [
             );
             y += kicker_h + 5.0;
 
-            let col_w = (inner_w - GAP) * 0.5;
+            let col_w = ((inner_w - GAP) * 0.5).max(0.0);
             for (idx, preset) in presets.iter().enumerate() {
                 let col = idx % 2;
                 let row = idx / 2;
@@ -993,8 +1353,11 @@ fn draw_mobile_landscape_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: 
 
     let pad = 8.0;
     let inner_x = rect[0] + pad;
-    let inner_w = (rect[2] - pad * 2.0).max(200.0);
-    let bottom = rect[1] + rect[3] - pad;
+    let inner_w = (rect[2] - pad * 2.0).max(0.0);
+    if inner_w < 32.0 {
+        return;
+    }
+    let bottom = rect[1] + rect[3] - pad + 0.5;
     let mut y = rect[1] + pad;
 
     canvas.begin_region(
@@ -1017,16 +1380,18 @@ fn draw_mobile_landscape_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: 
         0.0
     };
     let right_w = theme_w + extra + tune_w + close_w + TIGHT_GAP * 2.0;
-    let brand_w = (inner_w - right_w - GAP).max(96.0);
-    draw_brand_lockup(
-        canvas,
-        aura,
-        glass_bg,
-        [inner_x, y, brand_w, TOUCH_HIT_PX],
-        true,
-    );
+    let brand_w = (inner_w - right_w - GAP).max(0.0);
+    if brand_w >= 48.0 {
+        draw_brand_lockup(
+            canvas,
+            aura,
+            glass_bg,
+            [inner_x, y, brand_w, TOUCH_HIT_PX],
+            true,
+        );
+    }
 
-    let mut bx = inner_x + inner_w - right_w;
+    let mut bx = (inner_x + inner_w - right_w).max(inner_x);
     draw_glass_chip(
         canvas,
         aura,
@@ -1129,8 +1494,10 @@ fn draw_mobile_landscape_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: 
     // Row 3: Direct 4-stop Translucency + optional Theme Switcher.
     if y + TOUCH_HIT_PX <= bottom {
         if aura.state.shell_policy.can_switch() {
-            let trans_w = (inner_w * 0.48).max(216.0);
-            let shell_w = (inner_w - trans_w - GAP).max(200.0);
+            let min_trans = 216.0_f32.min(inner_w * 0.5);
+            let max_trans = (inner_w - GAP - min_trans).max(min_trans);
+            let trans_w = (inner_w * 0.48).clamp(min_trans, max_trans);
+            let shell_w = (inner_w - trans_w - GAP).max(0.0);
             draw_translucency_stops_row(
                 canvas,
                 aura,
@@ -1145,8 +1512,10 @@ fn draw_mobile_landscape_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: 
                 [inner_x + trans_w + GAP, y, shell_w, TOUCH_HIT_PX],
             );
         } else {
-            let trans_w = (inner_w * 0.56).max(240.0);
-            let mode_w = (inner_w - trans_w - GAP).max(160.0);
+            let min_trans = 240.0_f32.min(inner_w * 0.56);
+            let max_trans = (inner_w - GAP - 120.0_f32.min(inner_w * 0.4)).max(min_trans);
+            let trans_w = (inner_w * 0.56).clamp(min_trans, max_trans);
+            let mode_w = (inner_w - trans_w - GAP).max(0.0);
             draw_translucency_stops_row(
                 canvas,
                 aura,
@@ -1342,9 +1711,12 @@ fn draw_hero_health_card(
     );
 
     let pad_x = if stacked { 10.0 } else { 14.0 };
-    let pad_y = if rect[3] < 60.0 { 4.0 } else { 9.0 };
+    let pad_y = if rect[3] < 60.0 { 4.0 } else { 8.0 };
     let inner_x = rect[0] + pad_x;
-    let inner_w = (rect[2] - pad_x * 2.0).max(120.0);
+    let inner_w = (rect[2] - pad_x * 2.0).max(0.0);
+    if inner_w < 32.0 {
+        return;
+    }
 
     let latest = aura.state.telemetry.latest();
     let fps = latest.map_or(aura.state.snapshot.telemetry.fps, |s| s.fps);
@@ -1368,8 +1740,12 @@ fn draw_hero_health_card(
     let streams = stream_toggle_specs(aura.state, ctx, &aura.theme, aura.r);
 
     if stacked {
-        let top_h = (rect[3] - TOUCH_HIT_PX - pad_y * 2.0 - 6.0).max(40.0);
-        let ring_r = ((top_h - 4.0) * 0.5).clamp(16.0, 24.0);
+        let top_h = if streams.is_empty() {
+            (rect[3] - pad_y * 2.0).max(32.0)
+        } else {
+            (rect[3] - TOUCH_HIT_PX - pad_y * 2.0 - 6.0).max(36.0)
+        };
+        let ring_r = ((top_h - 4.0) * 0.5).clamp(15.0, 23.0);
         let ring_cx = inner_x + ring_r + 2.0;
         let ring_cy = rect[1] + pad_y + top_h * 0.5;
         draw_health_ring_with_fps(
@@ -1385,22 +1761,24 @@ fn draw_hero_health_card(
         );
 
         let info_x = ring_cx + ring_r + 12.0;
-        let info_w = (inner_x + inner_w - info_x).max(40.0);
-        draw_health_copy(
-            canvas,
-            aura,
-            ctx,
-            [info_x, rect[1] + pad_y, info_w, top_h],
-            ring_col,
-            fps,
-            rtt,
-            mbps,
-            fg,
-            muted,
-        );
+        let info_w = (inner_x + inner_w - info_x).max(0.0);
+        if info_w >= 24.0 {
+            draw_health_copy(
+                canvas,
+                aura,
+                ctx,
+                [info_x, rect[1] + pad_y, info_w, top_h],
+                ring_col,
+                fps,
+                rtt,
+                mbps,
+                fg,
+                muted,
+            );
+        }
 
-        let pills_y = rect[1] + rect[3] - pad_y - TOUCH_HIT_PX;
         if !streams.is_empty() {
+            let pills_y = rect[1] + rect[3] - pad_y - TOUCH_HIT_PX;
             draw_chip_row(
                 canvas,
                 aura,
@@ -1415,9 +1793,11 @@ fn draw_hero_health_card(
         let ring_r = if rect[3] < 60.0 {
             19.0
         } else if touch {
-            24.0
+            23.0
+        } else if rect[3] < 68.0 {
+            22.0
         } else {
-            26.0
+            25.0
         };
         let ring_cx = inner_x + ring_r + 2.0;
         let ring_cy = rect[1] + rect[3] * 0.5;
@@ -1433,44 +1813,91 @@ fn draw_hero_health_card(
             fg,
         );
 
-        let show_stats_row = !touch && rect[3] >= 74.0 && inner_w >= 580.0 && aura.r.stats;
-        let pills_h = if touch { TOUCH_HIT_PX } else { 29.0 };
-        let pills_w = if touch {
-            (inner_w * 0.56).clamp(276.0, 460.0)
+        let show_stats_row = !touch && inner_w >= 580.0 && aura.r.stats;
+        let has_right_panel = show_stats_row || !streams.is_empty();
+        let pills_h = if touch { TOUCH_HIT_PX } else { 26.0 };
+        let max_pw = (inner_w * 0.58).max(0.0);
+        let min_pw = (if touch { 276.0_f32 } else { 280.0_f32 }).min(max_pw);
+        let cap_pw = (if touch { 460.0_f32 } else { 396.0_f32 })
+            .min(max_pw)
+            .max(min_pw);
+        let pills_w = if has_right_panel {
+            (inner_w * if touch { 0.56 } else { 0.49 }).clamp(min_pw, cap_pw)
         } else {
-            (inner_w * 0.49).clamp(300.0, 396.0)
+            0.0
         };
         let pills_x = inner_x + inner_w - pills_w;
         let info_x = ring_cx + ring_r + 14.0;
-        let info_w = (pills_x - info_x - 10.0).max(80.0);
-        draw_health_copy(
-            canvas,
-            aura,
-            ctx,
-            [info_x, rect[1] + pad_y, info_w, rect[3] - pad_y * 2.0],
-            ring_col,
-            fps,
-            rtt,
-            mbps,
-            fg,
-            muted,
-        );
+        let info_right = if has_right_panel {
+            pills_x - 10.0
+        } else {
+            inner_x + inner_w
+        };
+        let info_w = (info_right - info_x).max(0.0);
+        if info_w >= 32.0 {
+            draw_health_copy(
+                canvas,
+                aura,
+                ctx,
+                [
+                    info_x,
+                    rect[1] + pad_y,
+                    info_w,
+                    (rect[3] - pad_y * 2.0).max(0.0),
+                ],
+                ring_col,
+                fps,
+                rtt,
+                mbps,
+                fg,
+                muted,
+            );
+        }
 
-        if show_stats_row {
-            let top_y = rect[1] + 9.0;
-            if !streams.is_empty() {
-                draw_chip_row(
-                    canvas,
-                    aura,
-                    card_bg,
-                    [pills_x, top_y, pills_w, pills_h],
-                    TIGHT_GAP,
-                    &streams,
-                );
-            }
+        if show_stats_row && !streams.is_empty() && rect[3] >= 70.0 {
+            let top_y = rect[1] + 8.0;
+            draw_chip_row(
+                canvas,
+                aura,
+                card_bg,
+                [pills_x, top_y, pills_w, pills_h],
+                TIGHT_GAP,
+                &streams,
+            );
 
             let stats_h = 26.0;
-            let stats_y = rect[1] + rect[3] - 9.0 - stats_h;
+            let stats_y = rect[1] + rect[3] - 8.0 - stats_h;
+            let stats_btns = [
+                ChipSpec {
+                    id: "stats_overlay:cycle",
+                    role: ElementRole::Button,
+                    label: stats_hud_label(aura.state.stats_overlay.mode).to_owned(),
+                    icon_glyph: Some(icon::ACTIVITY),
+                    active: aura.state.stats_overlay.mode != StatsOverlayMode::Off,
+                    danger: false,
+                    dot_color: None,
+                },
+                ChipSpec {
+                    id: "modal:diagnostics",
+                    role: ElementRole::Button,
+                    label: "Detailed Stats".to_owned(),
+                    icon_glyph: Some(icon::CPU),
+                    active: false,
+                    danger: false,
+                    dot_color: None,
+                },
+            ];
+            draw_chip_row(
+                canvas,
+                aura,
+                card_bg,
+                [pills_x, stats_y, pills_w, stats_h],
+                TIGHT_GAP,
+                &stats_btns,
+            );
+        } else if show_stats_row && streams.is_empty() {
+            let stats_h = 28.0;
+            let stats_y = rect[1] + (rect[3] - stats_h) * 0.5;
             let stats_btns = [
                 ChipSpec {
                     id: "stats_overlay:cycle",
@@ -1930,8 +2357,11 @@ fn draw_audio_bento_card(
 
     let pad = 10.0;
     let ix = rect[0] + pad;
-    let iw = (rect[2] - pad * 2.0).max(40.0);
-    let bottom = rect[1] + rect[3] - pad;
+    let iw = (rect[2] - pad * 2.0).max(0.0);
+    if iw < 32.0 {
+        return;
+    }
+    let bottom = rect[1] + rect[3] - pad + 0.5;
     let touch = aura.metrics.touch;
 
     let audio_on = setting_bool(aura.state, ctx, "audio_enabled", true);
@@ -1944,10 +2374,11 @@ fn draw_audio_bento_card(
     };
 
     let hdr_h = 16.0;
-    let val_w = 48.0;
-    let fit_title = canvas.fit_text_face(Face::Bold, 12.5, "Audio & Devices", iw - val_w - 4.0);
+    let val_w = 48.0_f32.min(iw * 0.4);
+    let title_w = (iw - val_w - 4.0).max(0.0);
+    let fit_title = canvas.fit_text_face(Face::Bold, 12.5, "Audio & Devices", title_w);
     let _ = canvas.text_clipped_face(
-        [ix, rect[1] + pad, iw - val_w - 4.0, hdr_h],
+        [ix, rect[1] + pad, title_w, hdr_h],
         12.5,
         Face::Bold,
         fg,
@@ -1964,10 +2395,54 @@ fn draw_audio_bento_card(
         &fit_val,
     );
 
-    let mut cy = rect[1] + pad + hdr_h + 6.0;
+    let mut row3_pills = Vec::new();
+    if !touch && !aura.r.is_secondary_display {
+        if aura.r.microphone_toggle {
+            let mic_on = setting_bool(aura.state, ctx, "microphone_enabled", false);
+            row3_pills.push(ChipSpec {
+                id: "control:audio.microphone_toggle",
+                role: ElementRole::Toggle,
+                label: if mic_on {
+                    "Mic On".to_owned()
+                } else {
+                    "Mic Off".to_owned()
+                },
+                icon_glyph: Some(if mic_on { icon::MIC } else { icon::MIC_SLASH }),
+                active: mic_on,
+                danger: false,
+                dot_color: None,
+            });
+        }
+        if aura.r.webcam_toggle {
+            let cam_on = setting_bool(aura.state, ctx, "webcam_enabled", false);
+            row3_pills.push(ChipSpec {
+                id: "control:media.webcam_toggle",
+                role: ElementRole::Toggle,
+                label: if cam_on {
+                    "Webcam On".to_owned()
+                } else {
+                    "Webcam Off".to_owned()
+                },
+                icon_glyph: Some(icon::CAMERA),
+                active: cam_on,
+                danger: false,
+                dot_color: None,
+            });
+        }
+    }
+
+    let body_top = rect[1] + pad + hdr_h + 6.0;
+    let avail_h = (bottom - body_top).max(0.0);
+    let row_count = 2 + usize::from(!row3_pills.is_empty());
+    let (row_h, row_gap, top_off) = if touch {
+        distribute_card_rows(avail_h, 2, TOUCH_HIT_PX, TOUCH_HIT_PX, 6.0)
+    } else {
+        distribute_card_rows(avail_h, row_count, 26.0, 34.0, 6.0)
+    };
+    let mut cy = body_top + top_off;
 
     // Draggable Volume slider (`control:audio.volume`).
-    let slider_hit_h = if touch { TOUCH_HIT_PX } else { 28.0 };
+    let slider_hit_h = row_h;
     let slider_hit = [ix, cy, iw, slider_hit_h];
     let slider_focused = aura.focused_id == Some("control:audio.volume");
     if slider_focused {
@@ -2020,11 +2495,10 @@ fn draw_audio_bento_card(
         Some(fg),
         Some(card_bg),
     );
-    cy += slider_hit_h + 6.0;
+    cy += slider_hit_h + row_gap;
 
     // Audio Output & Input device dropdown triggers.
-    let btn_h = if touch { TOUCH_HIT_PX } else { 28.0 };
-    if cy + btn_h <= bottom + 2.0 {
+    if cy + row_h <= bottom + 2.0 {
         let out_lbl = short_audio_device_label(
             &aura.state.audio_devices.outputs,
             &aura.state.audio_devices.selected_output,
@@ -2067,58 +2541,23 @@ fn draw_audio_bento_card(
             canvas,
             aura,
             card_bg,
-            [ix, cy, iw, btn_h],
+            [ix, cy, iw, row_h],
             TIGHT_GAP,
             &devices,
         );
-        cy += btn_h + 6.0;
+        cy += row_h + row_gap;
     }
 
     // Desktop quick Mic / Webcam toggles (strictly gated on RenderableFlags).
-    if !touch && !aura.r.is_secondary_display && cy + btn_h <= bottom + 2.0 {
-        let mut pills = Vec::new();
-        if aura.r.microphone_toggle {
-            let mic_on = setting_bool(aura.state, ctx, "microphone_enabled", false);
-            pills.push(ChipSpec {
-                id: "control:audio.microphone_toggle",
-                role: ElementRole::Toggle,
-                label: if mic_on {
-                    "Mic On".to_owned()
-                } else {
-                    "Mic Off".to_owned()
-                },
-                icon_glyph: Some(if mic_on { icon::MIC } else { icon::MIC_SLASH }),
-                active: mic_on,
-                danger: false,
-                dot_color: None,
-            });
-        }
-        if aura.r.webcam_toggle {
-            let cam_on = setting_bool(aura.state, ctx, "webcam_enabled", false);
-            pills.push(ChipSpec {
-                id: "control:media.webcam_toggle",
-                role: ElementRole::Toggle,
-                label: if cam_on {
-                    "Webcam On".to_owned()
-                } else {
-                    "Webcam Off".to_owned()
-                },
-                icon_glyph: Some(icon::CAMERA),
-                active: cam_on,
-                danger: false,
-                dot_color: None,
-            });
-        }
-        if !pills.is_empty() {
-            draw_chip_row(
-                canvas,
-                aura,
-                card_bg,
-                [ix, cy, iw, btn_h],
-                TIGHT_GAP,
-                &pills,
-            );
-        }
+    if !row3_pills.is_empty() && cy + row_h <= bottom + 2.0 {
+        draw_chip_row(
+            canvas,
+            aura,
+            card_bg,
+            [ix, cy, iw, row_h],
+            TIGHT_GAP,
+            &row3_pills,
+        );
     }
 }
 
@@ -2235,8 +2674,11 @@ fn draw_display_capture_bento_card(
 
     let pad = 10.0;
     let ix = rect[0] + pad;
-    let iw = (rect[2] - pad * 2.0).max(40.0);
-    let bottom = rect[1] + rect[3] - pad;
+    let iw = (rect[2] - pad * 2.0).max(0.0);
+    if iw < 32.0 {
+        return;
+    }
+    let bottom = rect[1] + rect[3] - pad + 0.5;
     let touch = aura.metrics.touch;
     let hdr_h = 16.0;
 
@@ -2249,11 +2691,11 @@ fn draw_display_capture_bento_card(
             DisplayMode::Seamless => "Seamless",
         }
     };
-    let status_w = 56.0;
-    let fit_title =
-        canvas.fit_text_face(Face::Bold, 12.5, "Display & Capture", iw - status_w - 4.0);
+    let status_w = 56.0_f32.min(iw * 0.42);
+    let title_w = (iw - status_w - 4.0).max(0.0);
+    let fit_title = canvas.fit_text_face(Face::Bold, 12.5, "Display & Capture", title_w);
     let _ = canvas.text_clipped_face(
-        [ix, rect[1] + pad, iw - status_w - 4.0, hdr_h],
+        [ix, rect[1] + pad, title_w, hdr_h],
         12.5,
         Face::Bold,
         fg,
@@ -2275,8 +2717,8 @@ fn draw_display_capture_bento_card(
         &fit_st,
     );
 
-    let mut cy = rect[1] + pad + hdr_h + 6.0;
-    let row_h = if touch { TOUCH_HIT_PX } else { 28.0 };
+    // Collect actual visible rows so card height is distributed cleanly without bottom voids.
+    let mut rows: Vec<Vec<ChipSpec<'static>>> = Vec::with_capacity(3);
 
     // Row 1: Display modes (Windowed, Fullscreen when r.fullscreen, Seamless when supported).
     let mut row1 = vec![ChipSpec {
@@ -2310,10 +2752,7 @@ fn draw_display_capture_bento_card(
             dot_color: None,
         });
     }
-    if cy + row_h <= bottom + 2.0 {
-        draw_chip_row(canvas, aura, card_bg, [ix, cy, iw, row_h], TIGHT_GAP, &row1);
-        cy += row_h + 6.0;
-    }
+    rows.push(row1);
 
     // Row 2: Gaming Mode (when r.gaming_mode) + Add Display (when !secondary && r.second_screen).
     let mut row2 = Vec::new();
@@ -2340,18 +2779,18 @@ fn draw_display_capture_bento_card(
             dot_color: None,
         });
     }
-    if aura.r.recording && (touch || row2.is_empty()) {
+    let rec_in_row2 = aura.r.recording && (touch || row2.is_empty());
+    if rec_in_row2 {
         row2.push(recording_chip(aura, muted));
     }
-    if !row2.is_empty() && cy + row_h <= bottom + 2.0 {
-        draw_chip_row(canvas, aura, card_bg, [ix, cy, iw, row_h], TIGHT_GAP, &row2);
-        cy += row_h + 6.0;
+    if !row2.is_empty() {
+        rows.push(row2);
     }
 
     // Row 3 (desktop): Recording (ONLY when r.recording) or DPI quick trigger when recording off.
-    if !touch && cy + row_h <= bottom + 2.0 {
+    if !touch {
         let mut row3 = Vec::new();
-        if aura.r.recording && !row2.iter().any(|c| c.id == "recording:toggle") {
+        if aura.r.recording && !rec_in_row2 {
             row3.push(recording_chip(aura, muted));
         }
         if aura.state.is_setting_visible("scaling_dpi") && row3.len() < 2 {
@@ -2372,8 +2811,24 @@ fn draw_display_capture_bento_card(
             });
         }
         if !row3.is_empty() {
-            draw_chip_row(canvas, aura, card_bg, [ix, cy, iw, row_h], TIGHT_GAP, &row3);
+            rows.push(row3);
         }
+    }
+
+    let body_top = rect[1] + pad + hdr_h + 6.0;
+    let avail_h = (bottom - body_top).max(0.0);
+    let (row_h, row_gap, top_off) = if touch {
+        distribute_card_rows(avail_h, rows.len(), TOUCH_HIT_PX, TOUCH_HIT_PX, 6.0)
+    } else {
+        distribute_card_rows(avail_h, rows.len(), 26.0, 34.0, 6.0)
+    };
+    let mut cy = body_top + top_off;
+    for row in &rows {
+        if cy + row_h > bottom + 2.0 {
+            break;
+        }
+        draw_chip_row(canvas, aura, card_bg, [ix, cy, iw, row_h], TIGHT_GAP, row);
+        cy += row_h + row_gap;
     }
 }
 
@@ -2575,7 +3030,7 @@ fn draw_glass_theme_bento_card(
     // Desktop Row 1: Title + Midnight Glass / Daylight Frost toggle.
     let theme_h = 24.0;
     let theme_w = 122.0_f32.min(iw * 0.56);
-    let title_w = (iw - theme_w - 6.0).max(40.0);
+    let title_w = (iw - theme_w - 6.0).max(0.0);
     let fit_title = canvas.fit_text_face(Face::Bold, 12.5, "Glass & Theme", title_w);
     let _ = canvas.text_clipped_face(
         [ix, rect[1] + pad, title_w, theme_h],
@@ -2609,27 +3064,27 @@ fn draw_glass_theme_bento_card(
         },
     );
 
-    let mut cy = rect[1] + pad + theme_h + 6.0;
+    let body_top = rect[1] + pad + theme_h + 6.0;
+    let avail_h = (bottom + 0.5 - body_top).max(0.0);
+    let extra_rows = 1 + usize::from(aura.r.stats) + usize::from(show_shells_inline);
+    let (row_h, row_gap, top_off) = distribute_card_rows(avail_h, extra_rows, 25.0, 34.0, 6.0);
+    let mut cy = body_top + top_off;
 
     // Row 2: Direct 4-stop Translucency buttons (`set:translucency:0..3`).
-    let row_h = 26.0;
     if cy + row_h <= bottom + 2.0 {
         draw_translucency_stops_row(canvas, aura, card_bg, [ix, cy, iw, row_h], 4.0);
-        cy += row_h + 6.0;
+        cy += row_h + row_gap;
     }
 
     // Row 3: Direct 3-stop Floating Stats Overlay buttons (`set:stats_overlay:0..2`).
     if aura.r.stats && cy + row_h <= bottom + 2.0 {
         draw_stats_overlay_stops_row(canvas, aura, card_bg, [ix, cy, iw, row_h], 4.0);
-        cy += row_h + 6.0;
+        cy += row_h + row_gap;
     }
 
     // Row 4: Policy-gated Theme Switcher (`shell:*`).
-    if show_shells_inline {
-        let sh_h = (bottom - cy).clamp(24.0, 26.0);
-        if cy + sh_h <= bottom + 2.0 {
-            draw_shell_switcher_strip(canvas, aura, card_bg, [ix, cy, iw, sh_h]);
-        }
+    if show_shells_inline && cy + row_h <= bottom + 2.0 {
+        draw_shell_switcher_strip(canvas, aura, card_bg, [ix, cy, iw, row_h]);
     }
 }
 
@@ -2800,11 +3255,14 @@ fn draw_gamepad_quick_card(
         Color::TRANSPARENT,
     );
 
-    let pad = 10.0;
-    let ix = rect[0] + pad;
-    let iw = (rect[2] - pad * 2.0).max(40.0);
+    let pad = if aura.metrics.touch { 6.0 } else { 8.0 };
+    let ix = rect[0] + 10.0;
+    let iw = (rect[2] - 20.0).max(0.0);
+    if iw < 32.0 {
+        return;
+    }
     let touch = aura.metrics.touch;
-    let hdr_h = if touch { 14.0 } else { 18.0 };
+    let hdr_h = if touch { 14.0 } else { 16.0 };
 
     let pad_count = aura.state.live_gamepads.len();
     let pad_status = if pad_count == 0 {
@@ -2814,10 +3272,11 @@ fn draw_gamepad_quick_card(
     } else {
         format!("{pad_count} Pads")
     };
-    let st_w = 58.0;
-    let fit_t = canvas.fit_text_face(Face::Bold, 12.0, "Gamepads & Input", iw - st_w - 4.0);
+    let st_w = 58.0_f32.min(iw * 0.42);
+    let title_w = (iw - st_w - 4.0).max(0.0);
+    let fit_t = canvas.fit_text_face(Face::Bold, 12.0, "Gamepads & Input", title_w);
     let _ = canvas.text_clipped_face(
-        [ix, rect[1] + pad - 2.0, iw - st_w - 4.0, hdr_h],
+        [ix, rect[1] + pad, title_w, hdr_h],
         12.0,
         Face::Bold,
         fg,
@@ -2826,7 +3285,7 @@ fn draw_gamepad_quick_card(
     );
     let fit_s = canvas.fit_text_face(Face::Mono, 10.0, &pad_status, st_w);
     let _ = canvas.text_clipped_face(
-        [ix + iw - st_w, rect[1] + pad - 2.0, st_w, hdr_h],
+        [ix + iw - st_w, rect[1] + pad, st_w, hdr_h],
         10.0,
         Face::Mono,
         if pad_count > 0 {
@@ -2838,8 +3297,8 @@ fn draw_gamepad_quick_card(
         &fit_s,
     );
 
-    let btn_h = if touch { TOUCH_HIT_PX } else { 32.0 };
-    let btn_y = rect[1] + rect[3] - pad - btn_h + if touch { 4.0 } else { 0.0 };
+    let btn_h = if touch { TOUCH_HIT_PX } else { 28.0 };
+    let btn_y = (rect[1] + rect[3] - pad - btn_h).max(rect[1] + pad + hdr_h + 4.0);
     let mut buttons = vec![
         ChipSpec {
             id: "gamepad:touch_toggle",
@@ -2903,11 +3362,14 @@ fn draw_session_tools_card(
         Color::TRANSPARENT,
     );
 
-    let pad = 10.0;
-    let ix = rect[0] + pad;
-    let iw = (rect[2] - pad * 2.0).max(40.0);
+    let pad = if aura.metrics.touch { 6.0 } else { 8.0 };
+    let ix = rect[0] + 10.0;
+    let iw = (rect[2] - 20.0).max(0.0);
+    if iw < 32.0 {
+        return;
+    }
     let touch = aura.metrics.touch;
-    let hdr_h = if touch { 14.0 } else { 18.0 };
+    let hdr_h = if touch { 14.0 } else { 16.0 };
 
     let res_tag = if !aura.state.stream_info.resolution_label.is_empty() {
         aura.state.stream_info.resolution_label.clone()
@@ -2920,9 +3382,10 @@ fn draw_session_tools_card(
         "Live Session".to_owned()
     };
     let tag_w = 110.0_f32.min(iw * 0.48);
-    let fit_t = canvas.fit_text_face(Face::Bold, 12.0, "Quick Tools", iw - tag_w - 4.0);
+    let title_w = (iw - tag_w - 4.0).max(0.0);
+    let fit_t = canvas.fit_text_face(Face::Bold, 12.0, "Quick Tools", title_w);
     let _ = canvas.text_clipped_face(
-        [ix, rect[1] + pad - 2.0, iw - tag_w - 4.0, hdr_h],
+        [ix, rect[1] + pad, title_w, hdr_h],
         12.0,
         Face::Bold,
         fg,
@@ -2931,7 +3394,7 @@ fn draw_session_tools_card(
     );
     let fit_res = canvas.fit_text_face(Face::Mono, 10.0, &res_tag, tag_w);
     let _ = canvas.text_clipped_face(
-        [ix + iw - tag_w, rect[1] + pad - 2.0, tag_w, hdr_h],
+        [ix + iw - tag_w, rect[1] + pad, tag_w, hdr_h],
         10.0,
         Face::Mono,
         muted,
@@ -2939,8 +3402,8 @@ fn draw_session_tools_card(
         &fit_res,
     );
 
-    let btn_h = if touch { TOUCH_HIT_PX } else { 32.0 };
-    let btn_y = rect[1] + rect[3] - pad - btn_h + if touch { 4.0 } else { 0.0 };
+    let btn_h = if touch { TOUCH_HIT_PX } else { 28.0 };
+    let btn_y = (rect[1] + rect[3] - pad - btn_h).max(rect[1] + pad + hdr_h + 4.0);
     let mut actions = vec![
         ChipSpec {
             id: "modal:palette",
@@ -3011,15 +3474,15 @@ fn draw_live_mpris_media_card(
         Color::TRANSPARENT,
     );
 
-    let pad = 10.0;
+    let pad = 8.0;
     let touch = aura.metrics.touch;
-    let btn_sz = if touch { TOUCH_HIT_PX } else { 30.0 };
+    let btn_sz = if touch { TOUCH_HIT_PX } else { 28.0 };
     let ctrl_w = btn_sz * 3.0 + TIGHT_GAP * 2.0;
-    let top_h = if touch { TOUCH_HIT_PX } else { 36.0 };
+    let top_h = if touch { TOUCH_HIT_PX } else { 32.0 };
     let top_y = rect[1] + if touch { (rect[3] - top_h) * 0.5 } else { pad };
 
     let is_playing = media.state.eq_ignore_ascii_case("playing");
-    let art_sz = 34.0;
+    let art_sz = 32.0_f32.min(top_h);
     let art_rect = [
         rect[0] + pad,
         top_y + (top_h - art_sz) * 0.5,
@@ -3042,8 +3505,8 @@ fn draw_live_mpris_media_card(
     );
 
     let info_x = art_rect[0] + art_sz + 10.0;
-    let ctrl_x = rect[0] + rect[2] - pad - ctrl_w;
-    let info_w = (ctrl_x - info_x - 10.0).max(40.0);
+    let ctrl_x = (rect[0] + rect[2] - pad - ctrl_w).max(rect[0] + pad);
+    let info_w = (ctrl_x - info_x - 10.0).max(0.0);
     let title = if media.title.trim().is_empty() {
         "Media Playing"
     } else {
@@ -3059,24 +3522,26 @@ fn draw_live_mpris_media_card(
         "Paused"
     };
 
-    let fit_track = canvas.fit_text_face(Face::Bold, 12.5, title, info_w);
-    let _ = canvas.text_clipped_face(
-        [info_x, top_y + 1.0, info_w, 16.0],
-        12.5,
-        Face::Bold,
-        fg,
-        TextAlign::Left,
-        &fit_track,
-    );
-    let fit_artist = canvas.fit_text_face(Face::Regular, 10.5, artist, info_w);
-    let _ = canvas.text_clipped_face(
-        [info_x, top_y + 19.0, info_w, 14.0],
-        10.5,
-        Face::Regular,
-        muted,
-        TextAlign::Left,
-        &fit_artist,
-    );
+    if info_w >= 16.0 {
+        let fit_track = canvas.fit_text_face(Face::Bold, 12.5, title, info_w);
+        let _ = canvas.text_clipped_face(
+            [info_x, top_y, info_w, 16.0],
+            12.5,
+            Face::Bold,
+            fg,
+            TextAlign::Left,
+            &fit_track,
+        );
+        let fit_artist = canvas.fit_text_face(Face::Regular, 10.5, artist, info_w);
+        let _ = canvas.text_clipped_face(
+            [info_x, top_y + 17.0, info_w, 14.0],
+            10.5,
+            Face::Regular,
+            muted,
+            TextAlign::Left,
+            &fit_artist,
+        );
+    }
 
     let btn_y = top_y + (top_h - btn_sz) * 0.5;
     let play_id = if is_playing {
@@ -3268,9 +3733,12 @@ fn draw_workspace_dock_row(
     rect: [f32; 4],
 ) {
     let mut items = build_workspace_dock_items(aura, rect[2] < 600.0);
+    if items.is_empty() || rect[2] < 24.0 || rect[3] < 20.0 {
+        return;
+    }
     let gap = if rect[2] < 640.0 { TIGHT_GAP } else { GAP };
     if aura.metrics.touch {
-        let max_tiles = (((rect[2] + gap) / (TOUCH_HIT_PX + gap)).floor() as usize).max(2);
+        let max_tiles = (((rect[2] + gap) / (TOUCH_HIT_PX + gap)).floor() as usize).max(1);
         if items.len() > max_tiles {
             let leave = items.pop();
             items.truncate(max_tiles.saturating_sub(1));
@@ -3280,8 +3748,11 @@ fn draw_workspace_dock_row(
         }
     }
 
-    let count = items.len().max(1);
-    let tile_w = (rect[2] - gap * ((count - 1) as f32)) / (count as f32);
+    let count = items.len();
+    let tile_w = ((rect[2] - gap * ((count - 1) as f32)) / (count as f32)).max(0.0);
+    if tile_w < 12.0 {
+        return;
+    }
     for (idx, item) in items.iter().enumerate() {
         let tx = rect[0] + (idx as f32) * (tile_w + gap);
         draw_dock_tile(
@@ -3302,7 +3773,10 @@ fn draw_compact_dock_row(
     rect: [f32; 4],
 ) {
     let mut items = build_workspace_dock_items(aura, true);
-    let max_tiles = (((rect[2] + TIGHT_GAP) / (TOUCH_HIT_PX + TIGHT_GAP)).floor() as usize).max(2);
+    if items.is_empty() || rect[2] < 24.0 || rect[3] < 20.0 {
+        return;
+    }
+    let max_tiles = (((rect[2] + TIGHT_GAP) / (TOUCH_HIT_PX + TIGHT_GAP)).floor() as usize).max(1);
     if items.len() > max_tiles {
         let leave = items.pop();
         items.truncate(max_tiles.saturating_sub(1));
@@ -3311,8 +3785,11 @@ fn draw_compact_dock_row(
         }
     }
 
-    let count = items.len().max(1);
-    let tile_w = (rect[2] - TIGHT_GAP * ((count - 1) as f32)) / (count as f32);
+    let count = items.len();
+    let tile_w = ((rect[2] - TIGHT_GAP * ((count - 1) as f32)) / (count as f32)).max(0.0);
+    if tile_w < 12.0 {
+        return;
+    }
     for (idx, item) in items.iter().enumerate() {
         let tx = rect[0] + (idx as f32) * (tile_w + TIGHT_GAP);
         draw_dock_tile(
@@ -3431,7 +3908,10 @@ fn draw_tier2_drawer(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4], st
 
     let pad = if rect[3] < 420.0 { 10.0 } else { 14.0 };
     let inner_x = rect[0] + pad;
-    let inner_w = (rect[2] - pad * 2.0).max(160.0);
+    let inner_w = (rect[2] - pad * 2.0).max(0.0);
+    if inner_w < 32.0 {
+        return;
+    }
     let bottom = rect[1] + rect[3] - pad;
     let mut y = rect[1] + pad;
 
@@ -3441,7 +3921,11 @@ fn draw_tier2_drawer(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4], st
         42.0
     } else {
         40.0
-    };
+    }
+    .min((bottom - y).max(0.0));
+    if hdr_h < 20.0 {
+        return;
+    }
     let tab_h = if touch { TOUCH_HIT_PX } else { 32.0 };
     let chrome_h = pad + hdr_h + 10.0 + tab_h + 10.0;
     canvas.begin_region(
@@ -3458,13 +3942,17 @@ fn draw_tier2_drawer(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4], st
         standalone,
     );
     y += hdr_h + 8.0;
-    canvas.hairline_h(rect[0] + 1.0, y, rect[2] - 2.0, aura.theme.border);
-    y += 8.0;
+    if y + tab_h <= bottom {
+        canvas.hairline_h(rect[0] + 1.0, y, rect[2] - 2.0, aura.theme.border);
+        y += 8.0;
 
-    draw_animated_drawer_tabs(canvas, aura, glass_bg, [inner_x, y, inner_w, tab_h]);
-    y += tab_h + 8.0;
-    canvas.hairline_h(rect[0] + 1.0, y, rect[2] - 2.0, aura.theme.border);
-    y += 10.0;
+        draw_animated_drawer_tabs(canvas, aura, glass_bg, [inner_x, y, inner_w, tab_h]);
+        y += tab_h + 8.0;
+        if y < bottom {
+            canvas.hairline_h(rect[0] + 1.0, y, rect[2] - 2.0, aura.theme.border);
+            y += 10.0;
+        }
+    }
     canvas.end_region();
 
     let content_h = (bottom - y).max(0.0);
@@ -3507,7 +3995,10 @@ fn draw_animated_drawer_tabs(
     ];
 
     let gap = TIGHT_GAP;
-    let tab_w = (rect[2] - gap * 3.0) / 4.0;
+    let tab_w = ((rect[2] - gap * 3.0) / 4.0).max(0.0);
+    if tab_w < 12.0 {
+        return;
+    }
 
     // Sliding glowing pill indicator behind the active tab on GPU.
     if canvas.is_gpu() {
@@ -3552,61 +4043,80 @@ fn draw_drawer_header(
     standalone: bool,
 ) {
     let touch = aura.metrics.touch;
-    let btn_h = if touch { TOUCH_HIT_PX } else { 32.0 };
+    let btn_h = (if touch { TOUCH_HIT_PX } else { 32.0 }).min(rect[3]);
     let btn_y = rect[1] + (rect[3] - btn_h) * 0.5;
     let fg = best_ink(parent_bg, aura.palette);
     let muted = best_muted_ink(parent_bg, &aura.theme, aura.palette);
 
     let right_w = if standalone {
+        let close_w = (if touch { TOUCH_HIT_PX } else { 32.0 }).min(rect[2]);
         let back_w = if touch { 68.0 } else { 62.0 };
-        let close_w = if touch { TOUCH_HIT_PX } else { 32.0 };
         let rec_w = if aura.r.recording {
             if touch { 62.0 } else { 56.0 }
         } else {
             0.0
         };
         let extra = if rec_w > 0.0 { rec_w + TIGHT_GAP } else { 0.0 };
-        let total = extra + back_w + TIGHT_GAP + close_w;
-        let mut bx = rect[0] + rect[2] - total;
-        if rec_w > 0.0 {
+        let full_total = extra + back_w + TIGHT_GAP + close_w;
+        if rect[2] >= full_total {
+            let mut bx = rect[0] + rect[2] - full_total;
+            if rec_w > 0.0 {
+                draw_glass_chip(
+                    canvas,
+                    aura,
+                    parent_bg,
+                    [bx, btn_y, rec_w, btn_h],
+                    &recording_chip(aura, muted),
+                );
+                bx += rec_w + TIGHT_GAP;
+            }
             draw_glass_chip(
                 canvas,
                 aura,
                 parent_bg,
-                [bx, btn_y, rec_w, btn_h],
-                &recording_chip(aura, muted),
+                [bx, btn_y, back_w, btn_h],
+                &ChipSpec {
+                    id: "drawer:toggle",
+                    role: ElementRole::Button,
+                    label: "Back".to_owned(),
+                    icon_glyph: Some(icon::ARROW_LEFT),
+                    active: false,
+                    danger: false,
+                    dot_color: None,
+                },
             );
-            bx += rec_w + TIGHT_GAP;
+            bx += back_w + TIGHT_GAP;
+            draw_icon_close_button(
+                canvas,
+                aura,
+                parent_bg,
+                [bx, btn_y, close_w, btn_h],
+                "close_dashboard",
+            );
+            full_total + GAP
+        } else {
+            draw_icon_close_button(
+                canvas,
+                aura,
+                parent_bg,
+                [
+                    rect[0] + (rect[2] - close_w).max(0.0),
+                    btn_y,
+                    close_w,
+                    btn_h,
+                ],
+                "close_dashboard",
+            );
+            close_w + GAP
         }
-        draw_glass_chip(
-            canvas,
-            aura,
-            parent_bg,
-            [bx, btn_y, back_w, btn_h],
-            &ChipSpec {
-                id: "drawer:toggle",
-                role: ElementRole::Button,
-                label: "Back".to_owned(),
-                icon_glyph: Some(icon::ARROW_LEFT),
-                active: false,
-                danger: false,
-                dot_color: None,
-            },
-        );
-        bx += back_w + TIGHT_GAP;
-        draw_icon_close_button(
-            canvas,
-            aura,
-            parent_bg,
-            [bx, btn_y, close_w, btn_h],
-            "close_dashboard",
-        );
-        total + GAP
     } else {
         0.0
     };
 
-    let title_w = (rect[2] - right_w).max(60.0);
+    let title_w = (rect[2] - right_w).max(0.0);
+    if title_w < 24.0 {
+        return;
+    }
     let title_str = if title_w >= 210.0 {
         "Manual Controls & Telemetry"
     } else {
@@ -4791,8 +5301,9 @@ fn draw_dropdown_trigger_row(
 
     let pad_x = 10.0;
     let chev_w = 16.0;
-    let val_w = (rect[2] * 0.44).clamp(64.0, 150.0);
-    let lbl_w = (rect[2] - pad_x * 2.0 - val_w - chev_w - 8.0).max(32.0);
+    let max_val_w = (rect[2] * 0.44).max(0.0);
+    let val_w = max_val_w.min(150.0);
+    let lbl_w = (rect[2] - pad_x * 2.0 - val_w - chev_w - 8.0).max(0.0);
     let fit_lbl = canvas.fit_text_face(Face::Regular, 11.5, label, lbl_w);
     let _ = canvas.text_clipped_face(
         [rect[0] + pad_x, rect[1], lbl_w, rect[3]],
@@ -5357,11 +5868,14 @@ fn draw_chip_row(
     gap: f32,
     items: &[ChipSpec<'_>],
 ) {
-    if items.is_empty() {
+    if items.is_empty() || rect[2] <= 0.0 || rect[3] <= 0.0 {
         return;
     }
     let count = items.len();
-    let item_w = (rect[2] - gap * ((count - 1) as f32)) / (count as f32);
+    let item_w = ((rect[2] - gap * ((count - 1) as f32)) / (count as f32)).max(0.0);
+    if item_w < 4.0 {
+        return;
+    }
     for (idx, item) in items.iter().enumerate() {
         let x = rect[0] + (idx as f32) * (item_w + gap);
         draw_glass_chip(canvas, aura, parent_bg, [x, rect[1], item_w, rect[3]], item);
@@ -6077,16 +6591,16 @@ mod tests {
             "activator must never mention AURA: {}",
             act.label
         );
-        // Tiny resting 26x26 orb on desktop.
-        assert!((act.rect[2] - 26.0).abs() < 0.5, "width={}", act.rect[2]);
-        assert!((act.rect[3] - 26.0).abs() < 0.5, "height={}", act.rect[3]);
+        // Tiny resting 24x24 orb on desktop.
+        assert!((act.rect[2] - 24.0).abs() < 0.5, "width={}", act.rect[2]);
+        assert!((act.rect[3] - 24.0).abs() < 0.5, "height={}", act.rect[3]);
 
-        // Hover blooms orb into ~142x34 capsule.
+        // Hover blooms orb into ~138x32 capsule.
         ui.state.hovered_id = Some("activator".to_owned());
         let hover_tree = ui.inspect();
         let hover_act = hover_tree.find_id("activator").expect("hovered activator");
-        assert!((hover_act.rect[2] - 142.0).abs() < 0.5);
-        assert!((hover_act.rect[3] - 34.0).abs() < 0.5);
+        assert!((hover_act.rect[2] - 138.0).abs() < 0.5);
+        assert!((hover_act.rect[3] - 32.0).abs() < 0.5);
 
         // Open dashboard: header title uses state.app_title() ("Selkies"), never "AURA", and
         // locked shell_policy hides all theme switcher chips.
@@ -6382,5 +6896,228 @@ mod tests {
 
         let cpu = ui.draw_cpu();
         assert!(cpu.pixels.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn aura_handles_secondary_display_extreme_viewports_and_all_activator_edges() {
+        use crate::batch::UiCmd;
+
+        // 1. Resting GPU activator glow stays subtle (alpha <= 20) and blooms inward along every
+        //    snapped edge without clipping off-screen.
+        for edge in [
+            ActivatorEdge::Top,
+            ActivatorEdge::Bottom,
+            ActivatorEdge::Left,
+            ActivatorEdge::Right,
+            ActivatorEdge::Free,
+        ] {
+            for preset in ViewportPreset::ALL {
+                let mut ui = aura_demo(true);
+                ui.state.dashboard_open = false;
+                ui.state.motion.open_spring.snap(0.0);
+                ui.state.motion.activator_hover.snap(0.0);
+                ui.state.activator.user_positioned = true;
+                ui.state.activator.edge = edge;
+                ui.state.activator.x_frac = 0.5;
+                ui.state.activator.y_frac = 0.5;
+                ui.metrics = preset.metrics();
+                let safe = ui.metrics.safe_rect();
+
+                let rest_tree = ui.inspect();
+                let rest_act = rest_tree.find_id("activator").expect("resting activator");
+                assert!(
+                    rest_tree.lints().is_empty(),
+                    "rest lints on {preset:?}/{edge:?}"
+                );
+                assert!(rest_act.rect[0] >= safe[0] - 0.1);
+                assert!(rest_act.rect[1] >= safe[1] - 0.1);
+                assert!(rest_act.rect[0] + rest_act.rect[2] <= safe[0] + safe[2] + 0.1);
+                assert!(rest_act.rect[1] + rest_act.rect[3] <= safe[1] + safe[3] + 0.1);
+                if ui.metrics.touch {
+                    assert!(rest_act.rect[2] >= TOUCH_HIT_PX && rest_act.rect[3] >= TOUCH_HIT_PX);
+                } else {
+                    assert!((rest_act.rect[2] - 24.0).abs() < 0.5);
+                    assert!((rest_act.rect[3] - 24.0).abs() < 0.5);
+                }
+
+                // Verify resting GPU glow alpha <= 20 (no blinding resting halo).
+                let gpu_rest = ui.draw_gpu();
+                for cmd in &gpu_rest.commands {
+                    if let UiCmd::RadialGlow { color, .. } = cmd {
+                        assert!(
+                            color[3] <= 20,
+                            "resting activator glow alpha {} exceeded 20 on {preset:?}/{edge:?}",
+                            color[3]
+                        );
+                    }
+                }
+
+                // Hover blooms inward while staying anchored to the snapped edge.
+                ui.state.hovered_id = Some("activator".to_owned());
+                ui.state.motion.activator_hover.snap(1.0);
+                let hover_tree = ui.inspect();
+                let hover_act = hover_tree.find_id("activator").expect("hovered activator");
+                assert!(
+                    hover_tree.lints().is_empty(),
+                    "hover lints on {preset:?}/{edge:?}"
+                );
+                assert!(hover_act.rect[0] >= safe[0] - 0.1);
+                assert!(hover_act.rect[1] >= safe[1] - 0.1);
+                assert!(hover_act.rect[0] + hover_act.rect[2] <= safe[0] + safe[2] + 0.1);
+                assert!(hover_act.rect[1] + hover_act.rect[3] <= safe[1] + safe[3] + 0.1);
+
+                match edge {
+                    ActivatorEdge::Left => {
+                        assert!((hover_act.rect[0] - rest_act.rect[0]).abs() < 0.5);
+                    }
+                    ActivatorEdge::Right => {
+                        let rest_r = rest_act.rect[0] + rest_act.rect[2];
+                        let hover_r = hover_act.rect[0] + hover_act.rect[2];
+                        assert!((hover_r - rest_r).abs() < 0.5);
+                    }
+                    ActivatorEdge::Top => {
+                        assert!((hover_act.rect[1] - rest_act.rect[1]).abs() < 0.5);
+                    }
+                    ActivatorEdge::Bottom => {
+                        let rest_b = rest_act.rect[1] + rest_act.rect[3];
+                        let hover_b = hover_act.rect[1] + hover_act.rect[3];
+                        assert!((hover_b - rest_b).abs() < 0.5);
+                    }
+                    ActivatorEdge::Free => {}
+                }
+            }
+        }
+
+        // 2. Secondary display (`#display2`) across all 6 ViewportPresets: zero panics, zero
+        //    lints, primary-only controls hidden, and tight dynamic capsule height.
+        let primary_full_h = {
+            let mut ui = aura_demo(false);
+            ui.state.dashboard_open = true;
+            ui.state.motion.open_spring.snap(1.0);
+            ui.metrics = ViewportPreset::Desktop1080p.metrics();
+            let tree = ui.inspect();
+            let chrome = tree
+                .regions
+                .iter()
+                .find(|r| r.kind == RegionKind::Chrome)
+                .expect("chrome region");
+            let content = tree
+                .regions
+                .iter()
+                .find(|r| r.kind == RegionKind::Content)
+                .expect("content region");
+            (content.rect[1] + content.rect[3]) - chrome.rect[1]
+        };
+
+        let secondary_locked_h = {
+            let mut ui = aura_demo(true);
+            ui.state.is_secondary_display = true;
+            ui.state.dashboard_open = true;
+            ui.state.motion.open_spring.snap(1.0);
+            ui.metrics = ViewportPreset::Desktop1080p.metrics();
+            let tree = ui.inspect();
+            assert!(tree.find_id("display2:open_picker").is_none());
+            assert!(tree.find_id("stream:audio").is_none());
+            assert!(tree.find_id("stream:microphone").is_none());
+            assert!(tree.find_id("stream:webcam").is_none());
+            assert!(tree.find_id("stream:gamepad").is_none());
+            assert!(tree.lints().is_empty());
+            let chrome = tree
+                .regions
+                .iter()
+                .find(|r| r.kind == RegionKind::Chrome)
+                .expect("chrome region");
+            let content = tree
+                .regions
+                .iter()
+                .find(|r| r.kind == RegionKind::Content)
+                .expect("content region");
+            (content.rect[1] + content.rect[3]) - chrome.rect[1]
+        };
+        assert!(
+            secondary_locked_h < primary_full_h,
+            "secondary locked capsule ({secondary_locked_h}) should shrink tighter than primary full ({primary_full_h})"
+        );
+
+        for preset in ViewportPreset::ALL {
+            for (open, drawer, tab) in [
+                (false, false, 0),
+                (true, false, 0),
+                (true, true, 0),
+                (true, true, 1),
+                (true, true, 2),
+                (true, true, 3),
+            ] {
+                let mut ui = aura_demo(true);
+                ui.state.is_secondary_display = true;
+                ui.state.dashboard_open = open;
+                ui.state.drawer_open = drawer;
+                ui.state.active_tab = tab;
+                ui.state
+                    .motion
+                    .snap_to_flags(open, drawer, false, false, false, tab);
+                ui.metrics = preset.metrics();
+                let tree = ui.inspect();
+                let lints = tree.lints();
+                assert!(
+                    lints.is_empty(),
+                    "#display2 lints on {preset:?} (open={open}, drawer={drawer}, tab={tab}): {lints:?}"
+                );
+            }
+        }
+
+        // 3. Extreme viewports (1x1, 64x64, 200x120, 2560x1440, 3840x2160) across desktop/touch,
+        //    rest/hovered activator, Tier-1, Tier-2, GPU, and CPU with zero panics.
+        let extreme_sizes = [
+            (1_u32, 1_u32),
+            (64, 64),
+            (200, 120),
+            (2560, 1440),
+            (3840, 2160),
+        ];
+        for (w, h) in extreme_sizes {
+            for touch in [false, true] {
+                for (open, drawer, hovered) in [
+                    (false, false, false),
+                    (false, false, true),
+                    (true, false, false),
+                    (true, true, false),
+                ] {
+                    let mut ui = aura_demo(false);
+                    ui.state.is_secondary_display = w < 256;
+                    ui.state.dashboard_open = open;
+                    ui.state.drawer_open = drawer;
+                    ui.state.hovered_id = hovered.then(|| "activator".to_owned());
+                    ui.state
+                        .motion
+                        .snap_to_flags(open, drawer, false, false, false, 0);
+                    ui.state
+                        .motion
+                        .activator_hover
+                        .snap(if hovered { 1.0 } else { 0.0 });
+                    ui.metrics = DisplayMetrics {
+                        width: w,
+                        height: h,
+                        scale: 1.0,
+                        insets: [0.0; 4],
+                        touch,
+                        dark_mode: true,
+                    };
+
+                    let tree = ui.inspect();
+                    if w >= 2560 {
+                        let lints = tree.lints();
+                        assert!(
+                            lints.is_empty(),
+                            "high-res lints on {w}x{h} (touch={touch}, open={open}, drawer={drawer}): {lints:?}"
+                        );
+                    }
+                    let _ = ui.draw_gpu();
+                    if w <= 256 {
+                        let _ = ui.draw_cpu();
+                    }
+                }
+            }
+        }
     }
 }
