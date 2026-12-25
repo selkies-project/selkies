@@ -80,6 +80,18 @@ export function listener(text: string, target: string, event: string): string {
     throw new Error(`${target}'s ${event} listener is unterminated`);
 }
 
+/**
+ * A function of a core, over the names it reads.
+ * @param expression Its source, as `declaration` or `literal` cuts it out.
+ * @param scope What stands for the names; one it assigns is its own from then on.
+ */
+export function bind(expression: string, scope: Record<string, unknown>): (...args: unknown[]) => unknown {
+    const build: unknown = vm.runInThisContext(`(function (${Object.keys(scope).join(', ')}) { return ${expression}; })`);
+    const fn: unknown = typeof build === 'function' ? Reflect.apply(build, undefined, Object.values(scope)) : undefined;
+    if (typeof fn !== 'function') throw new Error('not a function');
+    return (...args: unknown[]): unknown => Reflect.apply(fn, undefined, args);
+}
+
 /** Helpers a worker source splices in that its own module imports. */
 const IMPORTED: Record<string, (...args: never[]) => unknown> = { createStripeClock, createChunkStamp, createFrameFit, createPresentMeter, isSkiaWebKit };
 

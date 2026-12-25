@@ -14,11 +14,14 @@
  *
  * What stops a reload from repeating itself must outlive it all the same
  * (`keepForReload`): where the browser's store does not take it, it rides the
- * page's `history.state`, which `location.reload()` carries.
+ * page's `history.state`, which `location.reload()` carries, and the next load
+ * finds it in the store that stands in. So it stays with the tab, as an item of
+ * `sessionStorage` does, until the page writes or removes it.
  *
- * Importing the module replaces a store the browser refuses. An entry point
- * imports it first, since modules read their settings as they load. A full one
- * is replaced by the first write it does not take (`storeItem`).
+ * Importing the module replaces a store the browser refuses, or one that did
+ * not take what the page's last load kept. An entry point imports it first,
+ * since modules read their settings as they load. A full one is replaced by the
+ * first write it does not take (`storeItem`).
  * @module
  */
 
@@ -33,26 +36,58 @@ type StoreName = 'localStorage' | 'sessionStorage';
  * module, so the name is one both find.
  */
 const BEHIND = Symbol.for('selkies.storage.behind');
-/** The entry of `history.state` that holds what `keepForReload` could not store. */
+/** The entry of `history.state` that holds, by store, what `keepForReload` could not store. */
 const KEPT = '__selkiesKept';
+
+/** What the page's `history.state` keeps of a store for its next load. */
+function keptInHistory(name: StoreName): Record<string, unknown> {
+  try {
+    return fields(fields(fields(window.history.state)[KEPT])[name]);
+  } catch {
+    return {};
+  }
+}
+
+/** Keeps `value` in `history.state`, or drops the item (null); a state that is not a plain object is its host's and stays. */
+function keepInHistory(name: StoreName, key: string, value: string | null): void {
+  const kept = { ...keptInHistory(name) };
+  if (value === null && !Object.hasOwn(kept, key)) return;
+  if (value === null) Reflect.deleteProperty(kept, key);
+  else kept[key] = value;
+  try {
+    const state: unknown = window.history.state;
+    if (state !== null && state !== undefined && (!isRecord(state) || Array.isArray(state))) return;
+    window.history.replaceState({ ...state, [KEPT]: { ...fields(fields(state)[KEPT]), [name]: kept } }, '');
+  } catch { /* no history: nothing outlives this load */ }
+}
 
 /**
  * A `Storage` in memory, its items also its own properties as a browser's store
  * has them, save those named like a member of it (`length`, `key`), which
  * would hide the member. Over a full store it starts from the items there and
  * passes every change on, so what is removed frees room and what fits is kept.
+ * What the history keeps of the store goes over those items, and is changed or
+ * dropped there as the page changes it.
  */
 class PageStorage implements Storage {
   [name: string]: unknown;
   readonly #items = new Map<string, string>();
+  readonly #store: StoreName;
   readonly #full: Storage | null;
 
-  /** @param full The store it stands in for, where there is one to read. */
-  constructor(full: Storage | null = null) {
+  /**
+   * @param store The store it stands in for.
+   * @param full The browser's own, where there is one to read.
+   */
+  constructor(store: StoreName, full: Storage | null = null) {
+    this.#store = store;
     this.#full = full;
     for (let i = 0; full && i < full.length; i++) {
       const name = full.key(i);
       if (name !== null) this.#put(name, full.getItem(name) ?? '');
+    }
+    for (const [name, value] of Object.entries(keptInHistory(store))) {
+      if (typeof value === 'string') this.#put(name, value);
     }
   }
 
@@ -82,12 +117,15 @@ class PageStorage implements Storage {
     try {
       this.#full?.setItem(name, value);
     } catch { /* no room: the item lasts as long as the page */ }
+    if (!Object.hasOwn(keptInHistory(this.#store), name)) return;
+    keepInHistory(this.#store, name, this.#full?.getItem(name) === String(value) ? null : String(value));
   }
 
   removeItem(name: string): void {
     this.#items.delete(String(name));
     if (Object.hasOwn(this, name)) Reflect.deleteProperty(this, name);
     this.#full?.removeItem(name);
+    keepInHistory(this.#store, name, null);
   }
 
   clear(): void {
@@ -107,11 +145,22 @@ function refused(name: StoreName): boolean {
 /** Puts a page's own store in the place of the browser's. */
 function standIn(name: StoreName, why: string, full?: Storage): void {
   console.warn(`Selkies: ${name} is ${why}; what it does not take lasts as long as the page.`);
-  Object.defineProperty(window, name, { configurable: true, value: new PageStorage(full) });
+  Object.defineProperty(window, name, { configurable: true, value: new PageStorage(name, full) });
 }
 
 for (const name of typeof window === 'undefined' ? [] : ['localStorage', 'sessionStorage'] as const) {
   if (refused(name)) standIn(name, 'refused by the browser');
+  else if (Object.keys(keptInHistory(name)).length > 0 && !(BEHIND in window[name])) standIn(name, 'full', window[name]);
+}
+
+/** Writes an item, over a store that stands in where the browser's has no room for it. */
+function write(name: StoreName, key: string, value: string): void {
+  try {
+    window[name].setItem(key, value);
+  } catch {
+    standIn(name, 'full', window[name]);
+    window[name].setItem(key, value);
+  }
 }
 
 /**
@@ -121,12 +170,7 @@ for (const name of typeof window === 'undefined' ? [] : ['localStorage', 'sessio
  * @param value
  */
 export function storeItem(key: string, value: string): void {
-  try {
-    window.localStorage.setItem(key, value);
-  } catch {
-    standIn('localStorage', 'full', window.localStorage);
-    window.localStorage.setItem(key, value);
-  }
+  write('localStorage', key, value);
 }
 
 /**
@@ -146,28 +190,6 @@ export function outlastsPage(name: StoreName, key: string): boolean {
   }
 }
 
-/** What the page's `history.state` keeps for its next load. */
-function keptInHistory(): Record<string, unknown> {
-  try {
-    return fields(fields(window.history.state)[KEPT]);
-  } catch {
-    return {};
-  }
-}
-
-/** Keeps `value` in `history.state`, or drops the item (null); a state that is not a plain object is its host's and stays. */
-function keepInHistory(key: string, value: string | null): void {
-  const kept = { ...keptInHistory() };
-  if (value === null && !Object.hasOwn(kept, key)) return;
-  if (value === null) Reflect.deleteProperty(kept, key);
-  else kept[key] = value;
-  try {
-    const state: unknown = window.history.state;
-    if (state !== null && state !== undefined && (!isRecord(state) || Array.isArray(state))) return;
-    window.history.replaceState({ ...state, [KEPT]: kept }, '');
-  } catch { /* no history: nothing outlives this load */ }
-}
-
 /**
  * Stores an item the page's next load must find: in the store named, else in
  * `history.state`.
@@ -176,11 +198,8 @@ function keepInHistory(key: string, value: string | null): void {
  * @param value
  */
 export function keepForReload(name: StoreName, key: string, value: string): void {
-  try {
-    if (name === 'localStorage') storeItem(key, value);
-    else window[name].setItem(key, value);
-  } catch { /* full: the history has it */ }
-  keepInHistory(key, outlastsPage(name, key) && window[name].getItem(key) === value ? null : value);
+  write(name, key, value);
+  keepInHistory(name, key, outlastsPage(name, key) ? null : value);
 }
 
 /**
@@ -190,8 +209,6 @@ export function keepForReload(name: StoreName, key: string, value: string): void
  * @returns Null where there is none.
  */
 export function keptForReload(name: StoreName, key: string): string | null {
-  const kept = keptInHistory()[key];
-  if (typeof kept === 'string') return kept;
   try {
     return window[name].getItem(key);
   } catch {
@@ -208,5 +225,4 @@ export function dropKept(name: StoreName, key: string): void {
   try {
     window[name].removeItem(key);
   } catch { /* nothing there to drop */ }
-  keepInHistory(key, null);
 }

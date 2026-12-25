@@ -163,7 +163,7 @@ import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
-import { storeItem } from './lib/page-storage.ts';
+import { storeItem, keepForReload } from './lib/page-storage.ts';
 import { flipStreamMode, storeStreamMode, streamModeSettled } from './lib/mode-switch.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, isHeldSetting, releaseHeldSettings, restoreHeldPicks, storedChoice, withoutHeldDerived } from './lib/held-settings.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream, selectedDisplayId, rememberSelectedDisplay, isDisplayId, webTransportBar } from './lib/util.ts';
@@ -2102,11 +2102,11 @@ function encoderIsFallback(): boolean {
 function storeFallbackEncoder(encoder: string, why: string): void {
   try {
     if (window.localStorage.getItem(ENCODER_PICK_KEY) === null) {
-      storeItem(ENCODER_PICK_KEY, getStringParam('encoder', ''));
+      keepForReload('localStorage', ENCODER_PICK_KEY, getStringParam('encoder', ''));
     }
-    window.sessionStorage.setItem(FALLBACK_TAB_KEY, fallbackStamp(why));
+    keepForReload('sessionStorage', FALLBACK_TAB_KEY, fallbackStamp(why));
+    keepForReload('localStorage', prefixedStorageKey('encoder'), encoder);
   } catch (e) { /* storage unavailable */ }
-  setStringParam('encoder', encoder);
 }
 /** Stores `pick` as the user's own encoder, ending any fallback. */
 function storeEncoderPick(pick: string): void {
@@ -2126,12 +2126,12 @@ function holdCrashSafeSettings(why: string): void {
     for (const [name, value] of Object.entries(CRASH_SAFE_SETTINGS)) {
       const key = prefixedStorageKey(name);
       if (window.localStorage.getItem(`${key}_pick`) === null) {
-        storeItem(`${key}_pick`, window.localStorage.getItem(key) ?? '');
+        keepForReload('localStorage', `${key}_pick`, window.localStorage.getItem(key) ?? '');
       }
       if (value === null) window.localStorage.removeItem(key);
-      else storeItem(key, value);
+      else keepForReload('localStorage', key, value);
     }
-    window.sessionStorage.setItem(FALLBACK_TAB_KEY, fallbackStamp(why));
+    keepForReload('sessionStorage', FALLBACK_TAB_KEY, fallbackStamp(why));
   } catch (e) { /* storage unavailable */ }
 }
 // A tab that holds nothing gets its picks back (lib/held-settings.ts).
@@ -12057,7 +12057,9 @@ function restartDecodersForAcceleration(): void {
  * forgets the preference, counts a crash, and reloads: a shared viewer just
  * resyncs, a controller resets its settings to safe defaults for its tab
  * (`holdCrashSafeSettings`), stepping the encoder down for the tab too
- * (`storeFallbackEncoder`) to h264enc and, at three crashes, to jpeg. jpeg mode runs no VideoDecoder, so an error there is
+ * (`storeFallbackEncoder`) to h264enc and, at three crashes, to jpeg. What the
+ * ladder stores outlives its reload in a browser without storage to give too
+ * (`keepForReload`), or it would start over, and reload, for ever. jpeg mode runs no VideoDecoder, so an error there is
  * handover noise from a stream the server has yet to stop and never escalates.
  * @param error
  * @param context Which decoder failed.
@@ -12133,7 +12135,7 @@ function initiateFallback(error: Error | DOMException, context: string): void {
     } else {
         let crashCount = Number.parseInt(window.localStorage.getItem(CRASH_COUNT_KEY) || '0');
         crashCount++;
-        storeItem(CRASH_COUNT_KEY, crashCount.toString());
+        keepForReload('localStorage', CRASH_COUNT_KEY, crashCount.toString());
         const why = `decoder crash ${crashCount} in this browser (${context}: ${(error && error.message) || error})`;
         let encoder = null;
         if (crashCount >= 3) {
@@ -12143,7 +12145,7 @@ function initiateFallback(error: Error | DOMException, context: string): void {
         } else {
             // Un-escalating from jpeg would loop the ladder on builds whose
             // WebCodecs claims H.264 support but fails at decode().
-            storeItem(CRASH_COUNT_KEY, '0');
+            keepForReload('localStorage', CRASH_COUNT_KEY, '0');
         }
         if (encoder) storeFallbackEncoder(encoder, why);
         holdCrashSafeSettings(why);

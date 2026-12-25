@@ -16,13 +16,12 @@
  * @module
  */
 import { join } from 'node:path';
-import vm from 'node:vm';
 
 import { CPU_ENCODE_THREADING_SPEC, RATE_CONTROL_SPEC, USE_PAINT_OVER_QUALITY_SPEC, VIDEO_STREAMING_MODE_SPEC, isSettingPinned, resolveSpec,
     type ServerSettingEntry } from '../../web/selkies-web-core/lib/conditional-settings.ts';
 import { holdDisplaySettings, isHeldSetting, releaseHeldSettings, restoreHeldPicks, storedChoice, withoutHeldDerived } from '../../web/selkies-web-core/lib/held-settings.ts';
 import { fields } from '../../web/selkies-web-core/lib/narrow.ts';
-import { CORE, WEB, declaration, literal, readSource } from './core_source.ts';
+import { CORE, WEB, bind, declaration, literal, readSource } from './core_source.ts';
 
 let failed = 0;
 
@@ -86,14 +85,6 @@ function dashboard(values: Record<string, unknown>): Record<string, unknown> {
         paintOver, posts: posts.use_paint_over_quality,
         rate: resolveSpec(RATE_CONTROL_SPEC, settings, ctx, read), threads: resolveSpec(CPU_ENCODE_THREADING_SPEC, settings, ctx, read),
     };
-}
-
-/** A function of a core, over the names it reads. */
-function bind(expression: string, scope: Record<string, unknown>): (...args: unknown[]) => unknown {
-    const build: unknown = vm.runInThisContext(`(function (${Object.keys(scope).join(', ')}) { return ${expression}; })`);
-    const fn: unknown = typeof build === 'function' ? Reflect.apply(build, undefined, Object.values(scope)) : undefined;
-    if (typeof fn !== 'function') throw new Error('not a function');
-    return (...args: unknown[]): unknown => Reflect.apply(fn, undefined, args);
 }
 
 const wsSource = readSource(CORE);

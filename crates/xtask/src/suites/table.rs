@@ -729,6 +729,7 @@ pub static SUITES: &[Suite] = &[
             "nowebcodecs",
             "cleared",
             "broken",
+            "refused",
             "hidden",
         ],
         name: None,

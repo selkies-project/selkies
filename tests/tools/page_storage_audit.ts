@@ -9,7 +9,9 @@
  * (`lib/page-storage.ts`), over several loads: what keeps a reload from
  * repeating itself outlives it. A page answered 401 stops reloading, one whose
  * transport the server does not serve turns to the other once, and a tab has
- * an id only where it keeps it. The store that stands in reads as the
+ * an id only where it keeps it. One whose decoder always fails walks the crash
+ * ladder of the WebSockets core, its own functions run here, to JPEG and stays
+ * there until its user picks an encoder. The store that stands in reads as the
  * browser's own, items named like its members too.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
@@ -17,6 +19,7 @@
  */
 import { registerHooks } from 'node:module';
 
+import { CORE as WS_CORE, bind, declaration, readSource } from './core_source.ts';
 import { freshModule } from './stand_in.ts';
 
 let failed = 0;
@@ -115,8 +118,47 @@ const importModeSwitch = async () => freshModule<typeof import('../../web/selkie
     await import(`${CORE}/mode-switch.ts?load=${load}`), ['flipStreamMode', 'streamModeSettled', 'storedStreamMode']);
 const importAuthGuard = async () => freshModule<typeof import('../../web/selkies-web-core/lib/auth-guard.ts')>(
     await import(`${CORE}/auth-guard.ts?load=${load}`), ['installAuthGuard']);
+const importHeldSettings = async () => freshModule<typeof import('../../web/selkies-web-core/lib/held-settings.ts')>(
+    await import(`${CORE}/held-settings.ts?load=${load}`), ['restoreHeldPicks', 'holdKeys']);
 const importUtil = async () => freshModule<typeof import('../../web/selkies-web-core/lib/util.ts')>(
     await import(`${CORE}/util.ts?load=${load}`), ['pageTabId']);
+
+const wsSource = readSource(WS_CORE);
+const keyFor = (name: string): string => `app_${name}`;
+
+/** What the WebSockets core does with its page's storage on this load. */
+interface Ladder {
+    /** A decoder fails with its software retry spent. */
+    crash: () => void;
+    /** The user picks an encoder. */
+    pick: (encoder: string) => void;
+}
+
+/** The page loads the WebSockets core, whose crash ladder runs over its storage. */
+async function loadLadder(browser: Browser): Promise<Ladder> {
+    await loadPage(browser);
+    const storage = await importPageStorage();
+    const held = await importHeldSettings();
+    held.restoreHeldPicks(keyFor, 'app');
+    const keys = held.holdKeys(keyFor, 'app');
+    const stored: Record<string, unknown> = {
+        ...storage, ...held, window: globalThis, prefixedStorageKey: keyFor, fallbackStamp: (why: string) => why,
+        ENCODER_PICK_KEY: keys.encoderPick, FALLBACK_TAB_KEY: keys.fallbackTab, CRASH_COUNT_KEY: 'app_crash_count',
+        getStringParam: (name: string, fallback: string) => globalThis.localStorage.getItem(keyFor(name)) ?? fallback,
+        setStringParam: (name: string, value: string) => { storage.storeItem(keyFor(name), value); },
+    };
+    Object.assign(globalThis, { isFallingBack: false });
+    const crash = bind(declaration(wsSource, 'initiateFallback'), {
+        ...stored, answerTenBitDecodeError: () => false, softwareDecodeAttempted: true, softwareDecodeSwitchedAt: -Infinity, SOFTWARE_DECODE_SETTLE_MS: 0,
+        currentEncoderMode: globalThis.localStorage.getItem(keyFor('encoder')) ?? 'h264enc', codecOfEncoder: () => 'h264', isVideoEncoder: () => true,
+        isSharedMode: false, preferSoftwareDecode: false, rememberSoftwareDecode: () => {}, websocket: null, metricsIntervalId: null, statusDisplayElement: null,
+        console: { log: () => {}, warn: () => {}, error: () => {} }, setTimeout: (reload: () => void) => { reload(); },
+        storeFallbackEncoder: bind(declaration(wsSource, 'storeFallbackEncoder'), stored),
+        holdCrashSafeSettings: bind(declaration(wsSource, 'holdCrashSafeSettings'), stored),
+    });
+    const pick = bind(declaration(wsSource, 'storeEncoderPick'), stored);
+    return { crash: () => { crash(new Error('decode'), 'test'); }, pick: (encoder) => { pick(encoder); } };
+}
 
 for (const browser of ['working', 'refused', 'full'] as const) {
     openTab(browser);
@@ -147,6 +189,21 @@ for (const browser of ['working', 'refused', 'full'] as const) {
     const settled = await importModeSwitch();
     check(`${browser} storage: one that connected may turn again, from the transport it used`,
         settled.storedStreamMode() === 'webrtc' && settled.flipStreamMode('websockets') && settled.storedStreamMode() === 'websockets');
+
+    openTab(browser);
+    const encoders: string[] = [];
+    const encoder = (): string => globalThis.localStorage.getItem(keyFor('encoder')) ?? 'the server\'s';
+    for (let before = -1; before < page.reloads && page.reloads < 8;) {
+        before = page.reloads;
+        const ladder = await loadLadder(browser);
+        encoders.push(encoder());
+        if (encoder() !== 'jpeg') ladder.crash();
+    }
+    check(`${browser} storage: a page whose decoder always fails ends on JPEG after three reloads`,
+        encoders.join() === "the server's,h264enc,h264enc,jpeg", encoders);
+    (await loadLadder(browser)).pick('h264enc');
+    await loadLadder(browser);
+    check(`${browser} storage: and leaves it for the encoder its user picks`, encoder() !== 'jpeg', encoder());
 
     openTab(browser);
     const ids: (string | null)[] = [];
