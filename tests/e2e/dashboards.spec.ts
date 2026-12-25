@@ -3075,6 +3075,14 @@ async function streamHelpBlock(host: Host): Promise<Checks> {
     try {
         const browser = await launchChromium();
         try {
+            for (const [name, touches] of [['a Mac', 0], ['an iPad', 5]] as const) {
+                const page = await open(browser, url, `Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' }); Object.defineProperty(navigator, 'maxTouchPoints', { get: () => ${touches} });`);
+                const help = await told(page);
+                await page.keyboard.press('Control+Meta+Shift+M');
+                await sleep(700);
+                res.check(`${name} is told of the chord with Command, which leads to the dashboard`, !!help?.startsWith('Ctrl + Cmd + Shift + M') && await keyboardAt(page) === 'handle', [help, await keyboardAt(page)]);
+                await page.context().close();
+            }
             const controller = await open(browser, url);
             const viewer = await open(browser, `${url}/?view=1`);
             const sidebar = await viewer.locator('.toggle-handle').count();

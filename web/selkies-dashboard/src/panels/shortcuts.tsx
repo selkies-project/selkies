@@ -10,6 +10,7 @@ import { SwitchRow } from "@/panels/controls";
 import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, onCoreMessage, storeItem } from "@/utils";
 import { t } from "@/i18n";
 import { PROJECT_URL, useDashboard } from "@/state/dashboard";
+import { isApplePlatform } from "../../../selkies-web-core/lib/util.ts";
 
 /**
  * The keyboard shortcuts: the core-owned chords as dense rows of keys and the
@@ -19,8 +20,8 @@ import { PROJECT_URL, useDashboard } from "@/state/dashboard";
  * @module
  */
 
-/** The chord that leads the keyboard from the stream to the dashboard, and back. */
-const FOCUS_COMBO = "Ctrl + Alt + Shift + M";
+/** The chord that leads the keyboard from the stream to the dashboard, and back; on a Mac or an iPad the one VoiceOver leaves alone. */
+const FOCUS_COMBO = isApplePlatform() ? "Ctrl + Cmd + Shift + M" : "Ctrl + Alt + Shift + M";
 
 const shortcuts = [
 	{ label: t('sections.shortcuts.fullscreen'), combo: "Ctrl + Shift + F" },

@@ -86,7 +86,7 @@
  */
 
 import { GamepadManager } from './gamepad.ts';
-import { Queue, isMacDesktop } from './util.ts';
+import { Queue, isApplePlatform, isMacDesktop } from './util.ts';
 import { elementByTag, isElement, isRecord, isTag, nodeOr } from './narrow.ts';
 
 /** One relative move sent past the last pointer echo: its sequence number and its deltas. */
@@ -1621,7 +1621,7 @@ const fixedkeys: Record<string, string> = {
 
 /** Platform and engine probes that select keyboard quirks. */
 const browser = {
-    isMac: function(): boolean { return /Mac|iPod|iPhone|iPad/.test(navigator.platform); },
+    isMac: isApplePlatform,
     isIOS: function(): boolean { return /iPod|iPhone|iPad/.test(navigator.platform); },
     isWindows: function(): boolean { return /Win/.test(navigator.platform); },
     isLinux: function(): boolean { return /Linux/.test(navigator.platform); },
@@ -1916,7 +1916,8 @@ const _stopEvent = function (e: Event): void {
  *
  * One instance is live per page: `attach` detaches any previous one. Hotkeys:
  * Ctrl+Shift+M opens the dashboard menu (`onmenuhotkey`), with Alt it leads
- * the keyboard there and back, Ctrl+Shift+F enters
+ * the keyboard there and back (with Command as well on a Mac, where
+ * VoiceOver takes the chord with Option), Ctrl+Shift+F enters
  * plain fullscreen (`onfullscreenhotkey`, `enterFullscreen` by default),
  * Ctrl+Shift+X toggles gaming mode (`ongaminghotkey`, `toggleGamingMode` by
  * default), Ctrl+Shift+G toggles the gamepad overlay (`ongamepadhotkey`), and
@@ -2000,7 +2001,7 @@ export class Input {
     _rawEvents!: PointerEvent[];
     _frameEvents!: PointerEvent[];
     _frameSentTime!: number;
-    /** The menu hotkey was pressed; `keyboard` where Alt with it asks for the keyboard to go to the menu. */
+    /** The menu hotkey was pressed; `keyboard` where Alt, or Command on a Mac, asks for the keyboard to go to the menu. */
     onmenuhotkey!: ((keyboard: boolean) => void) | null;
     gamingMode!: boolean;
     _fullscreenKeyboardLock!: boolean;
@@ -3215,8 +3216,9 @@ export class Input {
             if (hotkey !== null && this._guac_markEvent(event)) {
                 // call() keeps `this` for the method-style default (enterFullscreen).
                 if (!event.repeat) {
+                    const keyboard = event.altKey || (event.metaKey && browser.isMac());
                     const back = hotkey === this.onmenuhotkey && this._takeKeyboardFromFolding();
-                    if (!(back && event.altKey)) hotkey.call(this, event.altKey);
+                    if (!(back && keyboard)) hotkey.call(this, keyboard);
                 }
                 _stopEvent(event);
                 return;

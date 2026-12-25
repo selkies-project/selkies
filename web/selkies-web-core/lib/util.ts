@@ -568,6 +568,14 @@ export function rememberSelectedDisplay(displayId: SelectedDisplayId): void {
 }
 
 /**
+ * Whether the keyboard is Apple's, with Command and Option: a Mac, an iPhone, or
+ * an iPad, which calls itself a Mac in its desktop-class default.
+ */
+export function isApplePlatform(): boolean {
+    return /Mac|iPod|iPhone|iPad/.test(navigator.platform);
+}
+
+/**
  * macOS proper, a narrower question than the Mac family `navigator.platform`
  * names: an iPad in its desktop-class default reports `MacIntel` like a Mac
  * does, and its touch points are what tell the two apart. `navigator.platform`

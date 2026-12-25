@@ -13,6 +13,8 @@ description: Keyboard shortcuts, clipboard, file transfers, the microphone and w
 
 **Open Side Menu: `Control + Shift + M` or the Side Menu Button**
 
+**Keyboard to the Side Menu and Back: `Control + Alt + Shift + M` (`Control + Command + Shift + M` on a Mac or an iPad)**
+
 **On-Screen Touch Gamepad: `Control + Shift + G`**
 
 Fullscreen mode is available with the shortcut `Control + Shift + F`, or by pressing the fullscreen button in the side menu. It leaves the pointer and the keyboard to the browser, so the side menu and its button stay usable, and `Escape` leaves it.
@@ -23,7 +25,7 @@ The cursor can be locked into the web interface using `Control + Shift + Left Cl
 
 Locked movement is relayed to the remote desktop as-is, so the only acceleration applied to it is your own machine's. The client asks the browser for raw mouse movement to leave that curve out, which is what games and 3D applications expect; browsers offer it on Windows, and refuse it on Linux and Android, where locked movement keeps the local acceleration curve. macOS offers it too but is not asked by default, because its curve is what carries a slow hand across the remote screen and the client has nothing to put in its place, which makes the pointer feel heavy. The **Raw pointer motion** toggle in the screen settings decides either way, on any platform; the choice is kept per browser, and `--raw-pointer-motion` sets the deployment's default or locks it.
 
-The side menu is available by clicking the small button on the right side of the interface, or by using the shortcut `Control + Shift + M`; gaming mode is the one mode that hides both. The shortcut leaves the keyboard to the session, so you can type on beside the open menu. `Control + Alt + Shift + M` moves the keyboard to the menu, opening it if needed, for use without a mouse; pressed again there, it returns the keyboard to the session.
+The side menu is available by clicking the small button on the right side of the interface, or by using the shortcut `Control + Shift + M`; gaming mode is the one mode that hides both. The shortcut leaves the keyboard to the session, so you can type on beside the open menu. `Control + Alt + Shift + M` moves the keyboard to the menu, opening it if needed, for use without a mouse; pressed again there, it returns the keyboard to the session. On a Mac or an iPad `Command` in place of `Alt` does the same, since VoiceOver keeps the chord with `Option` for itself.
 
 `Control + Shift + G` toggles the on-screen touch gamepad overlay (the [Universal Touch Gamepad](components/web-client.md#universal-touch-gamepad)), which is also available from the side menu. Where the device reports its motion (a phone or tablet; iOS asks for the permission at the first touch with the gamepad on the screen), the touch gamepad's pad carries it as an accelerometer and a gyroscope, which games read through SDL or evdev the way they read a DualSense's: the device held in front of you is the controller, screen up. This needs the Input Interposer the container images preload; kernel gamepads (`--uinput-gamepad`) have no motion. On Windows the pad is a DualShock 4 meanwhile, and the color a game gives its light bar rings the touch gamepad's settings icon.
 
