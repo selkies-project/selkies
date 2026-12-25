@@ -1557,7 +1557,10 @@ mod tests {
     /// `strlen` bytes with no NUL, and on every keymap change that keyboard removed and a new
     /// one added with the keymap compiled and written back, started on the layout asked for,
     /// resumed some milliseconds later, the call answered after. A key sent to the keyboard
-    /// in between reaches nothing.
+    /// in between reaches nothing. The new keymap starts with no modifier in effect, while the
+    /// seat goes on counting the keys each keyboard holds down, a removed one's included: a
+    /// press of a key the seat already counts is dropped, and so is a release that leaves it
+    /// counted.
     struct FakeMutter {
         seen: Arc<Mutex<Mutter>>,
         ctl: mpsc::Sender<Ctl>,
@@ -1686,6 +1689,7 @@ mod tests {
             (device, state)
         };
         let mut keyboard = None;
+        let mut seat_down: HashMap<u32, u32> = HashMap::new();
         loop {
             let mut fds = [libc::pollfd {
                 fd: ctx.as_raw_fd(),
@@ -1716,7 +1720,18 @@ mod tests {
                             continue;
                         };
                         let code = xkb::Keycode::new(k.key + EVDEV_OFFSET);
-                        let changed = if matches!(k.state, eis::keyboard::KeyState::Press) {
+                        let press = matches!(k.state, eis::keyboard::KeyState::Press);
+                        let down = seat_down.entry(k.key).or_insert(0);
+                        let counted = *down;
+                        *down = if press {
+                            counted + 1
+                        } else {
+                            counted.saturating_sub(1)
+                        };
+                        if (press && counted > 0) || (!press && counted != 1) {
+                            continue;
+                        }
+                        let changed = if press {
                             let text = state.key_get_utf8(code);
                             if !text.chars().any(char::is_control) {
                                 out.typed.push_str(&text);
@@ -1970,6 +1985,28 @@ mod tests {
         injector.type_text("äÖ");
         injector.key(50, None, false);
         assert_eq!(mutter.wait_typed("äÖäÖ"), "äÖäÖ");
+    }
+
+    /// A key the user holds when a keymap change replaces the keyboard is still held on the new
+    /// one: a Shift held over a text still raises the letter typed after it, and raises letters
+    /// once it is pressed again later.
+    #[test]
+    fn a_key_held_across_a_keymap_change_stays_held() {
+        let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
+        let injector = mutter.injector();
+        let tap = |code| {
+            injector.key(code, None, true);
+            injector.key(code, None, false);
+        };
+        injector.key(50, None, true);
+        injector.type_text("é");
+        tap(53);
+        injector.key(50, None, false);
+        tap(29);
+        injector.key(50, None, true);
+        tap(53);
+        injector.key(50, None, false);
+        assert_eq!(mutter.wait_typed("éXyX"), "éXyX");
     }
 
     /// The injector, run against a minimal in-process EIS server, emits the protocol a
