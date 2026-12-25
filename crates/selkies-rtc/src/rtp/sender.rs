@@ -1817,8 +1817,9 @@ impl RtpSender {
     }
 
     /// Whether the peer has sent nothing at all for `PEER_SILENCE_S` or `PEER_SILENCE_PACKETS`,
-    /// so frames are not sent to a client that left without a goodbye or down a cut path. Its first packet after the silence asks for a
-    /// key frame: the frames skipped meanwhile broke the prediction chain.
+    /// so frames are not sent to a client that left without a goodbye, or down a cut path. Its
+    /// first packet after the silence asks for a key frame: the frames skipped meanwhile broke the
+    /// prediction chain.
     fn peer_gone(&mut self, transport: &mut dyn SenderTransport, now: f64) -> bool {
         let heard_at = transport.peer_heard_at();
         // The transport works the time out anew each call, so the same moment reads a hair apart.
