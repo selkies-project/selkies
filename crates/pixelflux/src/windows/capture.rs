@@ -388,9 +388,6 @@ impl ScreenCapture {
         if !settings.recording_socket.is_empty() {
             eprintln!("[Windows] The recording socket is a Unix one; nothing is served on it.");
         }
-        if !settings.watermark_path.is_empty() {
-            eprintln!("[Windows] The watermark is not drawn.");
-        }
 
         let controls = Arc::new(Controls::new(&settings));
         let err: Arc<Mutex<Option<String>>> = Arc::default();

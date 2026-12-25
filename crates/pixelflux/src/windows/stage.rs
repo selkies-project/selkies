@@ -7,6 +7,7 @@
 //! What becomes of a captured texture on its way to the encoder: drawn to the stream's size and
 //! to 8 bits where it is neither yet (`draw`), and read into memory for a session that takes its
 //! pictures there: where it changed alone, since what lies in memory is the picture before it.
+//! The watermark goes on by a pass of its own, at the stream's size (`draw::Compose`).
 
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
@@ -15,9 +16,11 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 
 use super::adapters::Gpu;
-use super::draw::Draw;
+use super::draw::{Compose, Draw};
+use crate::capturer::duplicate::{Shape, Turn};
 use crate::capturer::fit::{Geometry, Size};
 use crate::capturer::{Area, Changed, Payload};
+use crate::encoders::overlay::OverlayState;
 use crate::geometry::{Physical, Rectangle};
 
 /// Where a session reads its pictures.
@@ -162,6 +165,15 @@ impl Drop for Staging {
     }
 }
 
+/// The watermark's pass over the drawn picture.
+struct Mark {
+    compose: Compose,
+    /// Its top left in the picture.
+    place: (i32, i32),
+    /// The newest picture has it, where it is now.
+    drawn: bool,
+}
+
 /// The way of one capture's textures to its encoder.
 pub(super) struct Stage {
     gpu: Gpu,
@@ -173,6 +185,7 @@ pub(super) struct Stage {
     pinned_behind: Behind,
     /// The newest picture's changes were counted.
     noted: bool,
+    mark: Option<Mark>,
     /// The drawn picture is the newest one, and so is the one in memory.
     drawn: bool,
     read: Option<Reads>,
@@ -192,6 +205,7 @@ impl Stage {
             pinned: Vec::new(),
             pinned_behind: Behind::all(),
             noted: false,
+            mark: None,
             drawn: false,
             read: None,
         })
@@ -202,6 +216,61 @@ impl Stage {
         self.drawn = false;
         self.read = None;
         self.noted = false;
+        if let Some(mark) = &mut self.mark {
+            mark.drawn = false;
+        }
+    }
+
+    /// Have `watermark` on the pictures where it lies now, which `moved` it from where it was.
+    pub fn mark(
+        &mut self,
+        watermark: &OverlayState,
+        moved: &[Rectangle<i32, Physical>],
+    ) -> Result<(), String> {
+        let mark = match &mut self.mark {
+            Some(_) if moved.is_empty() => return Ok(()),
+            Some(mark) => mark,
+            none => {
+                let (rgba, width, height) = watermark.sprite().ok_or("there is no watermark")?;
+                let bgra = rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&[r, g, b, a]| [b, g, r, a]);
+                let mut compose = Compose::new(
+                    &self.gpu,
+                    self.geometry.output,
+                    Turn::None,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    None,
+                )?;
+                compose.shape(&Shape {
+                    size: Size { width, height },
+                    pixels: bgra.collect(),
+                    blends: true,
+                })?;
+                none.insert(Mark {
+                    compose,
+                    place: (0, 0),
+                    drawn: false,
+                })
+            }
+        };
+        mark.place = watermark.position();
+        mark.drawn = false;
+        self.read = None;
+        for behind in self.copies() {
+            for r in moved {
+                behind.0.add(r.loc.x, r.loc.y, r.size.w, r.size.h);
+            }
+        }
+        Ok(())
+    }
+
+    /// What each copy in memory lacks.
+    fn copies(&mut self) -> impl Iterator<Item = &mut Behind> {
+        let staging = self.staging.as_mut().map(|staging| &mut staging.behind);
+        staging.into_iter().chain([&mut self.pinned_behind])
     }
 
     /// Count where the newest picture differs from the one last coded, in the picture's own
@@ -210,13 +279,13 @@ impl Stage {
         if std::mem::replace(&mut self.noted, true) {
             return;
         }
-        let staging = self.staging.as_mut().map(|staging| &mut staging.behind);
-        for behind in staging.into_iter().chain([&mut self.pinned_behind]) {
+        let geometry = self.geometry;
+        for behind in self.copies() {
             match changed {
                 Changed::Nothing => {}
                 Changed::Somewhere => behind.0.add_unknown(),
                 Changed::At(rects) => {
-                    for r in rects.iter().map(|r| self.geometry.scaled(r)) {
+                    for r in rects.iter().map(|r| geometry.scaled(r)) {
                         behind.0.add(r.loc.x, r.loc.y, r.size.w, r.size.h);
                     }
                 }
@@ -241,6 +310,15 @@ impl Stage {
                 shown
             }
             None => picture,
+        };
+        let shown = match &mut self.mark {
+            Some(mark) => {
+                if !std::mem::replace(&mut mark.drawn, true) {
+                    mark.compose.draw(shown, Some(mark.place))?;
+                }
+                mark.compose.target()
+            }
+            None => shown,
         };
         if reads == Reads::Texture {
             return Ok(Payload::Texture(shown));
@@ -431,6 +509,68 @@ mod tests {
                 assert_eq!(at(0, 31 / s), 50, "more than half is all");
                 let at = shows(60, Changed::Somewhere, reads);
                 assert_eq!(at(20 / s, 30 / s), 60);
+            }
+        }
+    }
+
+    /// The watermark is on the texture and in memory as the CPU blends it, and leaves nothing
+    /// where it was.
+    #[test]
+    fn the_watermark_goes_where_it_is_put() {
+        use crate::encoders::overlay::Marked;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mark.png");
+        let mark = |x: u32, y: u32| [200, (x * 60) as u8, (y * 80) as u8, (x * 85) as u8];
+        image::RgbaImage::from_fn(4, 3, |x, y| image::Rgba(mark(x, y)))
+            .save(&path)
+            .unwrap();
+        let gpu = Gpu::open(None).unwrap();
+        let size = Size {
+            width: 16,
+            height: 12,
+        };
+        let pixels =
+            |by: u32| -> Vec<u8> { (0..16 * 12 * 4).map(|i| (i * by) as u8 | 1).collect() };
+        // Bottom right, and moving.
+        for location in [4, 6] {
+            let settings = crate::CaptureSettings {
+                watermark_path: path.to_str().unwrap().into(),
+                watermark_location_enum: location,
+                ..Default::default()
+            };
+            let mut marked = Marked::new(&settings);
+            let mut stage = Stage::new(&gpu, same(size), None).unwrap();
+            for (count, by) in [29, 29, 29, 53, 53].into_iter().enumerate() {
+                let bytes = pixels(by);
+                let picture = filled(&gpu, size, DXGI_FORMAT_B8G8R8A8_UNORM, &bytes);
+                let mut moved = Vec::new();
+                marked.place((16, 12), false, &mut moved);
+                let changed = if [0, 3].contains(&count) {
+                    stage.renew();
+                    Changed::Somewhere
+                } else {
+                    Changed::Nothing
+                };
+                let mark = marked.watermark().unwrap();
+                stage.mark(mark, &moved).unwrap();
+                let mut want = bytes;
+                mark.blend_bgra(&mut want, 64, 16, 12);
+                for reads in [Reads::Texture, Reads::Memory, Reads::PinnedMemory] {
+                    let shown = match stage.payload(&picture, changed, reads).unwrap() {
+                        Payload::Texture(shown) => {
+                            let mut read = Stage::new(&gpu, same(size), None).unwrap();
+                            let rows = read.payload(shown, Changed::Somewhere, Reads::Memory);
+                            rows.unwrap().rows().0.to_vec()
+                        }
+                        rows => rows.rows().0.to_vec(),
+                    };
+                    for (at, (got, want)) in shown.iter().zip(&want).enumerate() {
+                        assert!(
+                            at % 4 == 3 || got.abs_diff(*want) <= 1,
+                            "{location} {reads:?} picture {count} at {at}: {got}, not {want}"
+                        );
+                    }
+                }
             }
         }
     }

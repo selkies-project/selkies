@@ -314,6 +314,11 @@ impl Run {
                 true
             }
         };
+        let lost = |reason| Lost {
+            device: true,
+            reason,
+        };
+        source.place_mark(&mut self.changed).map_err(lost)?;
         let changed = match (known, self.changed.is_empty()) {
             (false, _) => Changed::Somewhere,
             (true, true) => Changed::Nothing,
@@ -324,10 +329,6 @@ impl Run {
         if requested {
             pipeline.request_idr();
         }
-        let lost = |reason| Lost {
-            device: true,
-            reason,
-        };
         let Some(payload) = source.picture(reads(pipeline)).map_err(lost)? else {
             return Ok(false);
         };

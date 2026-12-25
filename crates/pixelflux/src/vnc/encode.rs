@@ -20,7 +20,7 @@ use super::framebuffer::{PIXEL, Rect};
 use super::screen::Picture;
 use crate::CaptureSettings;
 use crate::encoders::FrameSource;
-use crate::encoders::overlay::OverlayState;
+use crate::encoders::overlay::Marked;
 use crate::encoders::software::FrameTiming;
 use crate::geometry::{Physical, Rectangle};
 use crate::pace::{FramePace, TickTrigger};
@@ -86,7 +86,8 @@ pub fn run(controls: &Controls, mut settings: CaptureSettings, deliver: &dyn Fn(
 
         let Picture { pixels, .. } = &*picture;
         let stride = usize::from(picture.width) * PIXEL;
-        let frame = marked.draw(pixels, stride, (width, height), resized, &mut changed);
+        marked.place((width, height), resized, &mut changed);
+        let frame = marked.draw(pixels, stride, (width, height), &changed);
         let encode_start_ns = crate::clock::now_ns();
         let mut stripes = pipeline.process_reported(frame, stride, &changed);
         FrameTiming::stamp(&mut stripes, captured_ns, encode_start_ns);
@@ -187,69 +188,5 @@ impl Controls {
         }
         pipeline.set_link_rate(self.link_kbps.load(Ordering::Relaxed));
         self.force_idr.swap(false, Ordering::Relaxed)
-    }
-}
-
-/// The picture with the watermark on it, where the settings name one: a copy of its own, since
-/// the published picture is what the next update is compared with.
-struct Marked {
-    watermark: OverlayState,
-    location: i32,
-    copy: Vec<u8>,
-    /// Where the watermark lies on `copy`.
-    drawn: Option<Damage>,
-}
-
-impl Marked {
-    fn new(settings: &CaptureSettings) -> Self {
-        let mut watermark = OverlayState::default();
-        if !settings.watermark_path.is_empty() {
-            watermark.load_watermark(&settings.watermark_path, 1.0);
-        }
-        Self {
-            watermark,
-            location: settings.watermark_location_enum,
-            copy: Vec::new(),
-            drawn: None,
-        }
-    }
-
-    /// The frame to encode for `pixels`, what the watermark covers and uncovers added to
-    /// `changed`.
-    fn draw<'a>(
-        &'a mut self,
-        pixels: &'a [u8],
-        stride: usize,
-        (width, height): (i32, i32),
-        resized: bool,
-        changed: &mut Vec<Damage>,
-    ) -> &'a [u8] {
-        if !self.watermark.is_active() {
-            return pixels;
-        }
-        if resized || self.copy.len() != pixels.len() {
-            self.copy = pixels.to_vec();
-            self.drawn = None;
-        }
-        self.watermark.update_position(width, height, self.location);
-        let onto = self.watermark.damage_rect(width, height);
-        if onto != self.drawn {
-            changed.extend(self.drawn);
-            changed.extend(onto);
-        }
-        // Blending over a mark already there would deepen it, so what lies under it is laid anew.
-        for area in changed.iter().copied().chain(onto) {
-            let left = area.loc.x.clamp(0, width) as usize * PIXEL;
-            let right = (area.loc.x + area.size.w).clamp(0, width) as usize * PIXEL;
-            for y in area.loc.y.clamp(0, height)..(area.loc.y + area.size.h).clamp(0, height) {
-                let row = y as usize * stride;
-                self.copy[row + left..row + right]
-                    .copy_from_slice(&pixels[row + left..row + right]);
-            }
-        }
-        self.watermark
-            .blend_bgra(&mut self.copy, stride, width, height);
-        self.drawn = onto;
-        &self.copy
     }
 }

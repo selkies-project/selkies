@@ -27,7 +27,9 @@ use crate::CaptureSettings;
 use crate::capturer::adapters::{Choice, Wanted, choose};
 use crate::capturer::fit::{Geometry, Size, fit};
 use crate::capturer::{Capturer, Lost, Payload};
+use crate::encoders::overlay::Marked;
 use crate::encoders::{Codec, FrameSource};
+use crate::geometry::{Physical, Rectangle};
 use crate::pipeline::X11Pipeline;
 
 /// A way to capture a monitor.
@@ -68,6 +70,7 @@ pub(super) struct Source {
     /// The ways that were refused before this one, and why.
     pub declined: Vec<(&'static str, String)>,
     stage: Option<Stage>,
+    marked: Marked,
     factory: IDXGIFactory1,
     white: Option<f32>,
 }
@@ -161,6 +164,7 @@ impl Source {
                         carried,
                         declined,
                         stage,
+                        marked: Marked::new(settings),
                         factory,
                         white,
                     });
@@ -301,6 +305,25 @@ impl Source {
         }
     }
 
+    /// Put the watermark, where there is one, on the picture about to be coded, and add where that
+    /// changes it to `changed`.
+    ///
+    /// # Errors
+    /// The device does not draw it.
+    pub fn place_mark(
+        &mut self,
+        changed: &mut Vec<Rectangle<i32, Physical>>,
+    ) -> Result<(), String> {
+        let Size { width, height } = self.geometry.output;
+        let known = changed.len();
+        self.marked
+            .place((width as i32, height as i32), false, changed);
+        match (self.marked.watermark(), &mut self.stage) {
+            (Some(watermark), Some(stage)) => stage.mark(watermark, &changed[known..]),
+            _ => Ok(()),
+        }
+    }
+
     /// The newest picture's rows, which a still screen's exact pixels are cut from.
     pub fn rows(&mut self) -> Option<(&[u8], usize)> {
         self.picture(Reads::Memory).ok()?.map(Payload::rows)
@@ -317,6 +340,14 @@ impl Source {
         match (picture.payload, &mut self.stage) {
             (Payload::Texture(texture), Some(stage)) => {
                 stage.payload(texture, picture.changed, reads).map(Some)
+            }
+            (Payload::Rows { data, stride, .. }, _) if self.marked.watermark().is_some() => {
+                let Size { width, height } = self.geometry.output;
+                let (width, height) = (width as i32, height as i32);
+                // GDI does not tell where the screen changed.
+                let whole = [Rectangle::new((0, 0).into(), (width, height).into())];
+                let rows = self.marked.draw(data, stride, (width, height), &whole);
+                Ok(Some(Payload::bgra(rows, stride)))
             }
             (payload, _) => Ok(Some(payload)),
         }
