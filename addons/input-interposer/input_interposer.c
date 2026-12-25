@@ -1900,25 +1900,37 @@ static void udyn_drop_client_locked(udyn_creator_t *c, int idx) {
     c->nclients--;
 }
 
+/* What the accept thread of one created device works on: the descriptors are its own copy,
+ * since a teardown clears the creator's before it joins the thread. */
+typedef struct {
+    udyn_creator_t *creator;
+    int listen_fd;
+    int stop_fd;
+} udyn_server_t;
+
 /* Accept loop for one created device; exits when the stop pipe is written on
  * UI_DEV_DESTROY or close(). */
 static void *udyn_server_thread(void *arg) {
-    udyn_creator_t *c = arg;
+    udyn_server_t server = *(udyn_server_t *)arg;
+    udyn_creator_t *c = server.creator;
+    free(arg);
     for (;;) {
         struct pollfd pfds[2];
-        pfds[0].fd = c->listen_fd; pfds[0].events = POLLIN; pfds[0].revents = 0;
-        pfds[1].fd = c->stop_pipe[0]; pfds[1].events = POLLIN; pfds[1].revents = 0;
+        pfds[0].fd = server.listen_fd; pfds[0].events = POLLIN; pfds[0].revents = 0;
+        pfds[1].fd = server.stop_fd; pfds[1].events = POLLIN; pfds[1].revents = 0;
         int r = poll(pfds, 2, -1);
         if (r < 0) { if (errno == EINTR) continue; break; }
         if (pfds[1].revents & POLLIN) break;
         if (pfds[0].revents & POLLIN) {
-            int cfd = accept4(c->listen_fd, NULL, NULL, SOCK_CLOEXEC);
+            int cfd = accept4(server.listen_fd, NULL, NULL, SOCK_CLOEXEC);
             if (cfd < 0) continue;
             /* The socket directory can be shared with other accounts: only the
              * session's own user, or root, reads the events this device makes. */
             if (!peer_is_session_user(cfd)) { real_close(cfd); continue; }
             pthread_mutex_lock(&udyn_mutex);
-            if (c->nclients < UDYN_MAX_CLIENTS) c->clients[c->nclients++] = cfd;
+            /* A device torn down meanwhile has handed its readers over to be closed. */
+            if (c->listen_fd == server.listen_fd && c->nclients < UDYN_MAX_CLIENTS)
+                c->clients[c->nclients++] = cfd;
             else real_close(cfd);
             pthread_mutex_unlock(&udyn_mutex);
         }
@@ -2041,7 +2053,10 @@ static int udyn_create_device_locked(udyn_creator_t *c) {
         unlink(desc); unlink(sock); real_close(listen_fd); errno = EIO; return -1;
     }
     c->listen_fd = listen_fd; c->event_num = chosen; c->created = 1;
-    if (pthread_create(&c->thread, NULL, udyn_server_thread, c) != 0) {
+    udyn_server_t *server = malloc(sizeof(*server));
+    if (server) *server = (udyn_server_t){ c, listen_fd, c->stop_pipe[0] };
+    if (!server || pthread_create(&c->thread, NULL, udyn_server_thread, server) != 0) {
+        free(server);
         real_close(c->stop_pipe[0]); real_close(c->stop_pipe[1]);
         c->stop_pipe[0] = c->stop_pipe[1] = -1;
         unlink(desc); unlink(sock);
@@ -2243,7 +2258,13 @@ static int udyn_open_consumer(const char *path, int flags) {
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, sock, sizeof(addr.sun_path) - 1);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { real_close(fd); return -2; }
+    /* A node appears as its socket is bound, a moment before its creator listens on it, so
+     * a refusal is a dead creator's only once it lasts. */
+    int rc;
+    for (int i = 0; (rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr))) < 0 &&
+                    errno == ECONNREFUSED && i < 10; i++)
+        usleep(2 * 1000);
+    if (rc < 0) { real_close(fd); return -2; }
     if (!peer_is_session_user(fd)) {
         sji_log_error("Refusing virtual uinput device %d: another user serves it.", num);
         real_close(fd);
@@ -2755,8 +2776,8 @@ static atomic_int inotify_watches_used = 0;
 /* The evdev node basename whose socket basename is `name` (a fixed slot's, or
  * selkies_event<N>.sock or .desc of an app-created node), NULL for any other
  * name (a js socket included). An app-created node's descriptor is renamed into
- * place after its socket is bound, so that rename is what tells a watcher the
- * node can be opened. A dynamic name is returned in per-thread storage valid
+ * place before its socket is bound, so its watcher is told of it twice and the
+ * second, the socket's, is when the node can be opened. A dynamic name is returned in per-thread storage valid
  * until the next call. */
 static const char *ev_node_for_socket_name(const char *name) {
     for (int i = 0; i < NUM_EV_INTERPOSERS; i++) {
@@ -3340,8 +3361,8 @@ ssize_t read(int fd, void *buf, size_t count) {
 #ifdef __GLIBC__
 /* The fortified read() (a destination whose size the compiler knows but a
  * count it cannot prove fits): the real entry point keeps its overflow abort
- * for every fd, then an interposed handle or shadowed inotify fd is served by
- * read() above. */
+ * for every fd, then an interposed handle, a created device's reader, or a
+ * shadowed inotify fd is served by read() above. */
 ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen) {
     if (load_real_func(&real___read_chk, "__read_chk") < 0) {
         errno = EFAULT;
@@ -3351,6 +3372,11 @@ ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen) {
         return real___read_chk(fd, buf, nbytes, buflen);
     }
     int interposed = inotify_fd_tracked(fd);
+    if (!interposed && udyn_active) {
+        pthread_mutex_lock(&udyn_mutex);
+        interposed = udyn_consumer_for_fd_locked(fd) != NULL;
+        pthread_mutex_unlock(&udyn_mutex);
+    }
     if (!interposed && !no_interposed_handles()) {
         pthread_mutex_lock(&interposers_mutex);
         interposed = find_interposer_for_fd_locked(fd, NULL, NULL) != NULL;

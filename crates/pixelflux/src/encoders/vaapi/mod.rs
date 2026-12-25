@@ -2441,7 +2441,7 @@ impl VaapiEncoder {
             .first()
             .map(|p| p.fd)
             .ok_or("the dmabuf carries no object")?;
-        let identity = DmaBufIdentity::probe(fd, dmabuf.modifier, dmabuf.width, dmabuf.height);
+        let identity = DmaBufIdentity::probe(fd, dmabuf);
         if let Some(at) = self.imports.iter().position(|i| i.0 == fd) {
             if self.imports[at].1 == identity {
                 return Ok(self.imports[at].2);

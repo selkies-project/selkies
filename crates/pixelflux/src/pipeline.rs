@@ -104,7 +104,7 @@ const SAME_FRAME_QUALITY: u32 = 45;
 /// quantizer or once the picture stops improving: at 2 Mbit/s at 1080p x265's rate control
 /// refines a screen of text by 0.7 dB a second, still short of that quality after ten. A band
 /// sweep runs this long at most too.
-const REFINE_S: f64 = 30.0;
+pub const REFINE_S: f64 = 30.0;
 
 /// Seconds the finest quantizer such a session has coded the still screen at stands before its
 /// rate control counts as done with the picture, where the session says its quantizer and does
@@ -222,8 +222,8 @@ pub fn cleanup_due(
         st.dirty_run = st.dirty_run.saturating_add(1);
         st.no_motion_frame_count = 0;
         st.paint_over_sent = false;
-        st.rate_rerun = false;
         if damage.is_motion() {
+            st.rate_rerun = false;
             st.cleanup_kbps = 0;
         }
         st.moved |= damage.is_motion();
@@ -262,7 +262,6 @@ pub fn cleanup_due(
     st.paint_over_sent = true;
     st.moved = false;
     st.unclean_frames = 0;
-    st.cleanup_kbps = 0;
     st.cleanup_keyed = due == Cleanup::Key;
     if due == Cleanup::Key {
         st.change_mass = 0.0;
@@ -308,6 +307,21 @@ impl StripeState {
         } else if f64::from(kbps) >= CLEANUP_RATE_RISE * f64::from(self.cleanup_kbps) {
             self.rate_rerun = true;
             self.cleanup_kbps = 0;
+        }
+    }
+
+    /// The region's frames come at `fps`. A cleanup through the rate control runs for seconds and
+    /// counts them in frames, so what it has left grows with a capture rate over the one it was
+    /// counted at. Congestion control sheds the capture rate on a short link and climbs back by a
+    /// quarter a second: a cleanup begun at 6 frames a second was over in 6 s of that climb, before
+    /// the target had come back. A capture rate that falls leaves the count, and the cleanup its
+    /// longer time at a rate that is short.
+    pub fn capture_rate_rose(&mut self, fps: f64) {
+        if self.h264_burst_frames_remaining > 0 && self.cleanup_fps > 0.0 && fps > self.cleanup_fps
+        {
+            let left = f64::from(self.h264_burst_frames_remaining) * fps / self.cleanup_fps;
+            self.h264_burst_frames_remaining = left.round() as i32;
+            self.cleanup_fps = fps;
         }
     }
 
@@ -1235,6 +1249,9 @@ fn decide_constant_rate(
     // A session that holds its refresh and a band of a frame (libvpx's VP8) sweeps the refresh
     // a band a frame, as a converging one's fallback does, rather than holding it whole.
     let sweeps = holds && encoder.band.is_some();
+    if converges {
+        st.capture_rate_rose(settings.target_fps);
+    }
     let cleanup = cleanup_due(
         st,
         settings.paint_over_trigger(),
@@ -1246,7 +1263,7 @@ fn decide_constant_rate(
     );
     let refresh_qp = held_refresh_quality(settings, encoder);
     // A cleanup through the rate control that ended at a lower rate runs again (`rate_rose`).
-    let rerun = std::mem::take(&mut st.rate_rerun) && converges && !damage.is_dirty();
+    let rerun = converges && !damage.is_dirty() && std::mem::take(&mut st.rate_rerun);
     // The bands of a sweep, each sized to a frame's budget, are coded at the paint-over quantizer:
     // the fallback of a cleanup through the rate control, and a held refresh swept outside Turbo
     // (libvpx's VP8 at 8 fps 0.5 Mbit/s 37.6 -> 42.8 dB). Under Turbo, whose frames between the
@@ -1386,6 +1403,7 @@ fn decide_constant_rate(
         if converges && (cleanup != Cleanup::None || rerun || (burst > 0 && recovery_idr)) {
             if (st.h264_burst_frames_remaining <= 0 && !st.settled) || recovery_idr || rerun {
                 st.h264_burst_frames_remaining = cleanup_frames(settings, encoder);
+                st.cleanup_fps = settings.target_fps.max(1.0);
                 st.cleanup_kbps = settings.video_bitrate_kbps;
                 st.idle_frames = 0;
                 st.over_frames = 0;
@@ -1876,15 +1894,16 @@ fn decide_constant_quality(
     d
 }
 
-/// Rows per band of the content hash a full-frame X11 session reads its damage from: one band is
-/// under `SMALL_AREA` of a screen from 720 rows up, so a caret or a clock reads as the small
-/// change it is.
-pub(crate) const DAMAGE_BAND_ROWS: usize = 32;
+/// Rows per band of the content hash a full-frame X11 session reads its damage from. A change
+/// counts as every band it reaches into, so the bands are thinner than a caret is tall: one of 18
+/// rows counts as four bands at most, within `SMALL_AREA` of a screen from 512 rows up, so a caret
+/// or a clock reads as the small change it is wherever it stands.
+pub(crate) const DAMAGE_BAND_ROWS: usize = 8;
 
 /// Which bands of `DAMAGE_BAND_ROWS` rows of a host frame (`stride` bytes per row, `height` rows)
 /// changed against the frame before, read from a content hash per band
 /// (`StripeState::content_dirty`, one state per band in `bands`, with its damage blocks). The
-/// bands hash in turn on the calling thread: a band takes tens of microseconds, less than waking
+/// bands hash in turn on the calling thread: a band takes microseconds, less than waking
 /// the rayon pool for it costs, which on a many-core host spent several times the hash in CPU
 /// and added milliseconds waiting on the slowest worker.
 fn hash_bands(
@@ -3720,6 +3739,113 @@ mod tests {
         let again = run(&mut st, &s, Damage::None, 200);
         assert!(!again.is_empty(), "the rate back arms the cleanup again");
         assert!(again.iter().all(|d| !d.force_idr), "no other key frame");
+    }
+
+    /// What a session says of frames its rate control still refines a still screen with, none of
+    /// the size of the one before: `n` counts them.
+    fn refining(s: &CaptureSettings, n: u32) -> EncoderQuality {
+        let budget = frame_budget(s.video_bitrate_kbps, s.target_fps) as usize;
+        EncoderQuality {
+            last: None,
+            bytes: Some(if n.is_multiple_of(2) {
+                budget
+            } else {
+                budget / 2
+            }),
+            holds: false,
+            reopens: false,
+            keys: true,
+            band: None,
+            coarse_pass: 0,
+            measures: false,
+            psnr: None,
+            refit: None,
+            follows_cap: true,
+            finer: 0,
+            ends_on_key: false,
+        }
+    }
+
+    /// A refresh falls due without the region having moved once a key frame was asked for or a
+    /// small change came, and finds the cleanup running or over. Either way the picture is the
+    /// one that cleanup's rate refined, so the rate that comes back past it still arms another.
+    #[test]
+    fn a_refresh_due_on_a_still_region_keeps_the_rate_its_cleanup_ran_at() {
+        let (still, caret) = (Damage::None, Damage::Area(0.001));
+        for (what, cleaned, between, asked, returning) in [
+            ("a key frame asked for as it runs", 30, still, true, still),
+            ("a small change as it runs", 30, caret, false, still),
+            ("a small change after it", 700, caret, false, still),
+            ("a change as the rate returns", 700, still, false, caret),
+        ] {
+            let mut st = StripeState::default();
+            let mut frame = 0u16;
+            let mut run = |kbps, damage, asked, frames: u32| {
+                let s = CaptureSettings {
+                    video_bitrate_kbps: kbps,
+                    ..hw_settings()
+                };
+                st.rate_rose(kbps);
+                (0..frames)
+                    .filter(|&n| {
+                        frame += 1;
+                        let encoder = refining(&s, n);
+                        decide_hw_fullframe(&mut st, &s, frame, damage, false, asked, encoder).send
+                    })
+                    .count()
+            };
+            run(1000, Damage::Area(1.0), false, 1);
+            assert!(run(1000, still, false, cleaned) >= 30, "{what}");
+            run(1000, between, asked, 1);
+            run(1000, still, false, 700);
+            assert_eq!(run(1000, still, false, 100), 0, "{what}: it ended");
+            run(8000, returning, false, 1);
+            let again = run(8000, still, false, 100);
+            assert!(again > 30, "{what}: {again} frames at the rate back");
+        }
+    }
+
+    /// A cleanup runs for its seconds (`CONVERGE_S`) while the capture rate, which congestion
+    /// control sheds on a short link, climbs back; and one whose capture rate is shed and climbs
+    /// back has the frames it began with.
+    #[test]
+    fn a_cleanup_keeps_its_seconds_as_the_capture_rate_climbs_back() {
+        let run = |rate: &dyn Fn(f64) -> f64| {
+            let mut s = CaptureSettings {
+                video_bitrate_kbps: 1000,
+                target_fps: rate(0.0),
+                ..hw_settings()
+            };
+            let mut st = StripeState::default();
+            let first = refining(&s, 0);
+            decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, first);
+            let (mut t, mut last, mut sent) = (0.0, 0.0, 0);
+            for n in 1..3000u16 {
+                s.target_fps = rate(t);
+                let encoder = refining(&s, n.into());
+                let d = decide_hw_fullframe(&mut st, &s, n, Damage::None, false, false, encoder);
+                t += 1.0 / s.target_fps;
+                if d.send {
+                    (last, sent) = (t, sent + 1);
+                }
+            }
+            (last, sent)
+        };
+        for from in [6.0, 15.0, 60.0] {
+            let (seconds, _) = run(&|t| (from * 1.25f64.powf(t.floor())).min(60.0));
+            assert!(
+                (seconds - CONVERGE_S).abs() < 0.5,
+                "{seconds:.1} s of a cleanup begun at {from} frames a second"
+            );
+        }
+        let (_, sent) = run(&|t| if (1.0..3.0).contains(&t) { 6.0 } else { 60.0 });
+        assert!((sent - 600i32).abs() < 3, "{sent} frames of one shed to 6");
+        // Its frames are counted at 1 a second at least, the two seconds of the first with them.
+        let (seconds, _) = run(&|t| if t < 2.0 { 0.5 } else { 60.0 });
+        assert!(
+            (11.0..12.5).contains(&seconds),
+            "{seconds:.1} s of a cleanup begun at half a frame a second"
+        );
     }
 
     #[test]
@@ -6626,24 +6752,50 @@ mod tests {
         );
     }
 
+    /// A caret reads as the small change it is at every height of a 720-row screen, whichever
+    /// bands it stands across.
+    #[test]
+    fn a_caret_is_a_small_change_wherever_it_stands() {
+        let (w, h, caret) = (4usize, 720usize, 18usize);
+        let frame = vec![7u8; w * 4 * h];
+        for top in 0..=h - caret {
+            let mut bands = Vec::new();
+            hash_damage(&mut bands, &frame, w * 4, h, 10, 20);
+            let mut blinked = frame.clone();
+            for row in top..top + caret {
+                blinked[row * w * 4] = 0;
+            }
+            let damage = hash_damage(&mut bands, &blinked, w * 4, h, 10, 20);
+            assert!(
+                damage.is_dirty() && !damage.is_motion(),
+                "{damage:?} with the caret from row {top}"
+            );
+        }
+    }
+
     /// The rows a band hash found changed map onto full-width rectangles, one per run of bands,
     /// the last clipped to the frame; before any hash the whole frame is dirty.
     #[test]
     fn band_rects_cover_the_runs_of_changed_bands() {
         let r = |y: i32, h: i32| Rectangle::new((0, y).into(), (64, h).into());
-        assert_eq!(band_rects(&[], 64, 100), vec![r(0, 100)]);
-        assert_eq!(band_rects(&[false, false, false, false], 64, 100), vec![]);
+        let band = DAMAGE_BAND_ROWS as i32;
+        let height = 3 * band + 4;
+        assert_eq!(band_rects(&[], 64, height), vec![r(0, height)]);
         assert_eq!(
-            band_rects(&[true, true, false, true], 64, 100),
-            vec![r(0, 64), r(96, 4)]
+            band_rects(&[false, false, false, false], 64, height),
+            vec![]
+        );
+        assert_eq!(
+            band_rects(&[true, true, false, true], 64, height),
+            vec![r(0, 2 * band), r(3 * band, 4)]
         );
         assert_eq!(band_damage(&[true, true, false, true]), Damage::Area(0.75));
         assert_eq!(band_damage(&[]), Damage::Area(1.0));
     }
 
     /// Band hashes taken elsewhere read as the share of the bands that changed: a caret's band of
-    /// a 1080p screen is a small change and three are motion; a first frame, or one of another
-    /// height, is all new.
+    /// a 1080p screen is a small change and a window's 96 rows are motion; a first frame, or one
+    /// of another height, is all new.
     #[test]
     fn hashed_damage_reports_the_bands_that_changed() {
         let n = 1080usize.div_ceil(DAMAGE_BAND_ROWS);
@@ -6657,7 +6809,7 @@ mod tests {
         assert_eq!(d, Damage::Area(1.0 / n as f32));
         assert!(!d.is_motion());
         let mut window = caret.clone();
-        for band in &mut window[10..13] {
+        for band in &mut window[320 / DAMAGE_BAND_ROWS..416 / DAMAGE_BAND_ROWS] {
             *band ^= 1;
         }
         assert!(hashed_damage(&mut last, window).is_motion());

@@ -1526,11 +1526,11 @@ impl WsService {
                 info!(target: "ws", "Ignoring DPI {dpi} from '{display_id}': the desktop DPI follows the primary display.");
                 return;
             }
-            if self.deps.display.set_dpi(dpi).await {
-                info!(target: "ws", "Successfully set DPI to {dpi}");
-            } else {
+            if !self.deps.display.set_dpi(dpi).await {
                 error!(target: "ws", "Failed to set DPI to {dpi}");
+                return;
             }
+            info!(target: "ws", "Successfully set DPI to {dpi}");
             self.update_cursor_cap(f64::from(dpi));
         } else {
             if display_id == PRIMARY_DISPLAY {
@@ -2695,12 +2695,13 @@ impl WsService {
         {
             input.apply_client_color_scheme(&scheme);
         }
-        if new_dpi.is_some() && new_dpi != old_dpi {
-            self.apply_dpi_change(did, new_dpi.as_deref().unwrap_or(""), old_dpi.as_deref())
-                .await;
-        }
-        if let Some(d) = self.st.lock().displays.get_mut(did) {
-            d.scaling_dpi = new_dpi;
+        // A density the desktop did not take is not held, so the next settings that ask for it
+        // are a change again.
+        if let Some(dpi) = new_dpi.filter(|dpi| old_dpi.as_ref() != Some(dpi))
+            && self.apply_dpi_change(did, &dpi, old_dpi.as_deref()).await
+            && let Some(d) = self.st.lock().displays.get_mut(did)
+        {
+            d.scaling_dpi = Some(dpi);
         }
         let mut needs_fallback_reconfigure = false;
         let new_params = self.st.lock().displays.get(did).map(|d| d.video_params());
@@ -2730,15 +2731,18 @@ impl WsService {
     }
 
     /// Apply a page's new density to the desktop: `set_dpi` on X11, the compositor's output
-    /// scale on Wayland, each display its own screen, with the cursor following.
-    async fn apply_dpi_change(&self, did: &str, new_dpi: &str, old_dpi: Option<&str>) {
+    /// scale on Wayland, each display its own screen, with the cursor following. Whether the
+    /// desktop took it.
+    async fn apply_dpi_change(&self, did: &str, new_dpi: &str, old_dpi: Option<&str>) -> bool {
         info!(target: "ws", "DPI changed from {} to {new_dpi}. Applying system-level change.", old_dpi.unwrap_or("none"));
         let dpi = new_dpi.parse::<f64>().unwrap_or(96.0);
         if !Self::is_wayland() {
-            self.deps.display.set_dpi(dpi as i32).await;
+            if !self.deps.display.set_dpi(dpi as i32).await {
+                return false;
+            }
             self.apply_cursor_size_for_dpi(dpi, did, false).await;
             self.update_cursor_cap(dpi);
-            return;
+            return true;
         }
         let (in_layout, size) = {
             let st = self.st.lock();
@@ -2763,6 +2767,7 @@ impl WsService {
             self.update_cursor_cap(dpi);
             self.apply_cursor_size_for_dpi(dpi, did, true).await;
         }
+        true
     }
 
     /// Apply changed video parameters: live where the capture can take them, a restart for a
@@ -3489,27 +3494,31 @@ impl WsService {
         };
         debug!(target: "ws", "Resetting frame IDs for display '{display_id}'.");
         link.lock().reset_frame_ids(now());
+        let owner = {
+            let reg = self.reg.lock();
+            let owner = reg.owners.get(display_id);
+            // A viewer of the primary may own it by the time its old acks arrive.
+            for (id, client) in &reg.clients {
+                let elsewhere = || reg.owners.iter().any(|(d, o)| d != display_id && o == id);
+                if owner == Some(id) || (display_id == PRIMARY_DISPLAY && !elsewhere()) {
+                    client.renumbered();
+                }
+            }
+            owner.and_then(|o| reg.clients.get(o).cloned())
+        };
         let message = format!("PIPELINE_RESETTING {display_id}");
         if display_id == PRIMARY_DISPLAY {
             self.tell_everyone(&message).await;
-        } else {
-            let owner = {
-                let reg = self.reg.lock();
-                reg.owners
-                    .get(display_id)
-                    .and_then(|o| reg.clients.get(o).cloned())
-            };
-            if let Some(owner) = owner {
-                match owner
-                    .send_live(Frame::text(message), "Pipeline reset")
-                    .await
-                {
-                    Err(SendError::Stalled) => self.discard(&[owner.id]),
-                    Err(_) => {
-                        warn!(target: "ws", "Could not notify client for '{display_id}' of reset; connection closed.")
-                    }
-                    Ok(()) => {}
+        } else if let Some(owner) = owner {
+            match owner
+                .send_live(Frame::text(message), "Pipeline reset")
+                .await
+            {
+                Err(SendError::Stalled) => self.discard(&[owner.id]),
+                Err(_) => {
+                    warn!(target: "ws", "Could not notify client for '{display_id}' of reset; connection closed.")
                 }
+                Ok(()) => {}
             }
         }
     }

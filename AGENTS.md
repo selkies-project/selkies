@@ -5,7 +5,8 @@ stack, `crates/pixelflux` its screen-capture and video-encode library, `crates/p
 library, `crates/selkies-wm` the window manager the server runs under `--wm` (the window policy of pixelflux's
 compositor on Wayland, an x11rb manager on X11), `crates/selkies-draw` the one rasterizer the window manager's frames
 and menus and the desktop shell draw with, and `crates/selkies-desktop` that shell, its own binary the server starts
-under `--desktop`; `crates/selkies-turn-rest` is the TURN REST credential service the `turn-rest` image runs, a binary
+under `--desktop`; `crates/selkies-qemu` is the QEMU D-Bus display, input, clipboard, and audio client library
+integrated into the `selkies` binary as `selkies qemu`; `crates/selkies-turn-rest` is the TURN REST credential service the `turn-rest` image runs, a binary
 of its own that shares none of the server's code, `crates/selkies-suites` the integration suites that drive a built
 server as a black box and the harness they share, and `crates/xtask` the repository's own tooling (`cargo xtask`: the
 generated pages, fragments, and images, and the license gate); neither of the last two depends on a crate of the
@@ -346,8 +347,9 @@ boundary. Everywhere else, they hold.
   compositor, input injection, screenshots, recording). `pcmflux`: audio capture, encode, and decode.
   `selkies-rtc`: the WebRTC transport. `selkies`: serving and access (HTTP, TLS, tokens, roles), settings,
   sessions, and the orchestration of the others. `selkies-wm`: window policy. `selkies-draw`: rasterization.
-  `selkies-desktop`: the shell. A library crate knows no HTTP, authentication, or setting names: the server reads
-  its settings and passes values in.
+  `selkies-desktop`: the shell. `selkies-qemu`: QEMU D-Bus scanouts, input, clipboard, and audio, presented through
+  the session compositor and integrated into the `selkies` executable under `selkies qemu`. A library crate knows no
+  HTTP, authentication, or setting names: the server reads its settings and passes values in.
 - Dependencies point one way: the server depends on the libraries, never the reverse, and no crate reaches into
   another's internals. What a crate exports is what another crate calls; everything else stays private.
 - One interface per axis of variation, with the difference behind it: X11 and Wayland (and host capture), the

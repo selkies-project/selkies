@@ -237,13 +237,14 @@ impl PathTrains {
         }
     }
 
-    /// One tick: the run to start, if any, and whether the last one showed the path widened, its
-    /// probe free to go. `steer` takes what the run read for its capacity where that is sound.
+    /// One tick: the run to start, if any, and where the last one showed the path widened, its
+    /// probe free to go, whether its reading was sound. `steer` takes what a sound one read for its
+    /// capacity, and has the one it holds doubted by any other.
     pub fn tick(
         &mut self,
         steer: &mut CongestionSteer,
         tick: TrainTick,
-    ) -> (Option<TrainRun>, bool) {
+    ) -> (Option<TrainRun>, Option<bool>) {
         let TrainTick {
             target_kbps,
             ceiling_kbps,
@@ -260,7 +261,7 @@ impl PathTrains {
                 least_rtt_s: self.least_rtt_s,
                 ..PathTrains::default()
             };
-            return (None, false);
+            return (None, None);
         }
         if std::mem::take(&mut self.late) {
             self.late_s = (self.late_s * 2.0).min(PathProbe::QUIET_MAX_S);
@@ -269,10 +270,10 @@ impl PathTrains {
         let ended = self.ended.take();
         if queue_s > 0.0 || steer.holding(now) {
             *self = self.anew();
-            return (None, false);
+            return (None, None);
         }
         if padded {
-            return (None, false);
+            return (None, None);
         }
         let capacity = steer.capacity_kbps.unwrap_or(0.0).max(target_kbps) * 125.0;
         let share = content_bps.map_or(1.0, |content| content / (target_kbps * 1_000.0));
@@ -310,7 +311,7 @@ impl PathTrains {
                 } else {
                     steer.doubt_capacity();
                 }
-                return (None, true);
+                return (None, Some(sound));
             }
         }
         let waits = if still {
@@ -321,7 +322,7 @@ impl PathTrains {
         // Below that rate the shortest train would stand longer than a run's step.
         let slow = least as f64 > capacity * 1.5 * TrainRun::GROW_S;
         if slow || back_s > Self::LATE_S || share >= Self::CONTENT_SHARE || now < waits {
-            return (None, false);
+            return (None, None);
         }
         self.next_at = now + Self::LOST_S;
         let most = most.min((capacity * TrainRun::MOST_S) as usize).max(1);
@@ -335,7 +336,7 @@ impl PathTrains {
             most,
             passed: self.passed,
         };
-        (Some(run), false)
+        (Some(run), None)
     }
 }
 
@@ -401,7 +402,7 @@ mod tests {
             let (mut asked, mut now) = (Asked::default(), 0.0);
             while now < until {
                 let mut steer = CongestionSteer::default();
-                let (run, free) = trains.tick(
+                let (run, read) = trains.tick(
                     &mut steer,
                     TrainTick {
                         target_kbps: self.held,
@@ -415,8 +416,9 @@ mod tests {
                         now,
                     },
                 );
-                if free {
+                if let Some(sound) = read {
                     let kbps = steer.capacity_kbps.filter(|_| steer.widened());
+                    assert_eq!(kbps.is_some(), sound);
                     asked.widened.push((now, kbps));
                 }
                 trains.run = run.or(trains.run);
@@ -574,6 +576,36 @@ mod tests {
                 gaps.len() >= 2 && gaps[0] >= PathTrains::QUIET_S && gaps[1] >= 1.8 * gaps[0],
                 "{at:?}"
             );
+        }
+    }
+
+    /// A run that only has the capacity doubted is told from a sound one before it, on whose word
+    /// the steer goes on climbing.
+    #[test]
+    fn a_doubt_behind_a_sound_reading_is_not_another() {
+        let (mut trains, mut steer) = (PathTrains::default(), CongestionSteer::default());
+        for (now, whole) in [(1.0, true), (2.0, false)] {
+            trains.ended = Some(TrainEnd {
+                asked: 30_000,
+                bytes: 30_000,
+                span_s: 0.01,
+                spread: false,
+                passed: (0, 0.0),
+                whole,
+            });
+            let tick = TrainTick {
+                target_kbps: 800.0,
+                ceiling_kbps: 8_000.0,
+                content_bps: Some(0.0),
+                queue_s: 0.0,
+                padded: false,
+                back_s: 0.0,
+                least: PEER.0,
+                most: PEER.1,
+                now,
+            };
+            assert_eq!(trains.tick(&mut steer, tick), (None, Some(whole)));
+            assert!(steer.widened());
         }
     }
 

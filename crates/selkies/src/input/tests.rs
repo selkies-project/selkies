@@ -2982,6 +2982,21 @@ fn which_socket_input_and_clipboard_are_aimed_at() {
 }
 
 #[tokio::test]
+async fn a_session_without_a_nested_compositor_leaves_the_users_desktop_alone() {
+    let (runtime, _listeners) = live_sockets(&["wayland-1", "wayland-0"]);
+    let seat = Arc::new(FakeSeat::new(&keymap_text("us")));
+    let cfg = InputConfig {
+        is_wayland: true,
+        wayland_socket: Some("wayland-1".into()),
+        app_wayland_display: "none".into(),
+        ..Default::default()
+    };
+    let (h, _rec) = dispatcher(cfg, Some(seat as Arc<dyn WaylandSeat>));
+    assert_eq!(h.app_wayland_display_in(&runtime.text()), "wayland-1");
+    assert!(!h.state.lock().app_wl_is_separate);
+}
+
+#[tokio::test]
 async fn a_nested_compositor_appearing_after_startup_is_adopted_within_backoff() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct NotifySink(Arc<AtomicUsize>);

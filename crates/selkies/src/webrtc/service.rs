@@ -1445,12 +1445,12 @@ impl WebRtcService {
             return;
         }
         if !wayland {
-            if self.deps.display.set_dpi(dpi).await {
-                self.st.lock().last_applied_dpi = Some(dpi);
-                info!(target: "webrtc", "Successfully set DPI to {dpi}");
-            } else {
+            if !self.deps.display.set_dpi(dpi).await {
                 error!(target: "webrtc", "Failed to set DPI to {dpi}");
+                return;
             }
+            self.st.lock().last_applied_dpi = Some(dpi);
+            info!(target: "webrtc", "Successfully set DPI to {dpi}");
         }
         self.update_cursor_cap(f64::from(dpi));
         let configured = settings().cursor_size();

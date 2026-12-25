@@ -131,7 +131,7 @@ mod tests {
     fn rtc_rtp_payloader_agrees_byte_for_byte_with_a_picture_id() {
         use rtc_rtp::packetizer::Payloader;
         let frame = Bytes::from((0..3000u32).map(|i| i as u8).collect::<Vec<_>>());
-        // Pion's payloader starts its picture id at 0 and keeps it private.
+        // The crate's payloader starts its picture id at 0 and keeps it private.
         let mut theirs = rtc_rtp::codec::vp8::Vp8Payloader::default();
         theirs.enable_picture_id = true;
         let theirs = theirs.payload(PACKET_MAX, &frame).unwrap();

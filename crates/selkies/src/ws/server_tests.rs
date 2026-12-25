@@ -341,6 +341,109 @@ async fn frames_fan_out_as_pixelflux_framed_them_and_acks_measure_the_owner() {
     }
 }
 
+/// A clock's ping goes to a page that answers them itself as text, past a proxy that would
+/// answer a protocol ping, and its answer is the clock's round trip but no word of the page's.
+#[tokio::test]
+async fn a_page_that_says_so_answers_the_clocks_pings_itself() {
+    let rig = Rig::new();
+    let mut owner = rig.written("a").await;
+    let pings = |page: &RigPage| {
+        let sent = page.page.sent.lock();
+        let protocol = sent.iter().filter(|f| matches!(f, Frame::Ping(_))).count();
+        (protocol, sent.len())
+    };
+    owner.clear().await;
+    owner.client().ping_behind();
+    settle().await;
+    assert_eq!(pings(&owner).0, 1, "a page that said nothing");
+    owner.say("_ping,1").await;
+    settle().await;
+    owner.clear().await;
+    let counter = owner.client().ping_behind();
+    owner.client().fire_ahead(Frame::Ping(Bytes::new()));
+    settle().await;
+    assert!(owner.has(&format!("_ping,{counter}")).await);
+    assert_eq!(pings(&owner).0, 1, "the heartbeat stays the socket's");
+    assert!(owner.client().uplink.lock().ping_outstanding(counter));
+    owner.say(&format!("_pong,{counter}")).await;
+    assert!(!owner.client().uplink.lock().ping_outstanding(counter));
+}
+
+/// The opening ping's answer is a proxy's until the page says it answers pings itself: that
+/// reading goes, and the page's own takes its place.
+#[tokio::test]
+async fn a_page_that_answers_pings_replaces_the_openings_round_trip() {
+    let rig = Rig::new();
+    let mut owner = rig.written("a").await;
+    let client = owner.client().clone();
+    client.ping_opening(|_| {});
+    let proxied = client.uplink.lock().next_ping - 1;
+    client.note_pong(&proxied.to_be_bytes());
+    assert!(client.opening_rtt_ms().is_some());
+    let late = client.ping_behind();
+    client.uplink.lock().observe_floor(250, 1.0);
+    owner.say("_ping,1").await;
+    assert_eq!(client.opening_rtt_ms(), None);
+    client.note_pong(&proxied.to_be_bytes());
+    client.note_pong(&late.to_be_bytes());
+    assert_eq!(client.uplink.lock().rtt_us, None, "nor in the ping clock");
+    assert_eq!(
+        client.uplink.lock().observe_floor(42_000, 2.0),
+        42_000,
+        "nor in its floor"
+    );
+    assert_eq!(
+        client.opening_rtt_ms(),
+        None,
+        "a late answer of the proxy's"
+    );
+    let own = client.uplink.lock().next_ping - 1;
+    assert!(own > proxied);
+    owner.say("_ping,1").await;
+    assert_eq!(
+        client.uplink.lock().next_ping - 1,
+        own,
+        "said again, it pings no more"
+    );
+    owner.say(&format!("_pong,{own}")).await;
+    assert!(client.opening_rtt_ms().is_some());
+}
+
+/// An encoder that restarts numbers its frames from the start again, and the page's acks of the
+/// frames before it are still on their way: none of them answers the new frame of its id.
+#[tokio::test]
+async fn an_ack_from_before_a_restart_is_no_round_trip_of_the_new_frames() {
+    let rig = Rig::new();
+    let mut owner = rig.written("a").await;
+    let capture = rig.primary_capture();
+    capture.deliver(1, 1, true);
+    settle().await;
+    let counted = |page: &RigPage| page.binaries().iter().map(Bytes::len).sum::<usize>();
+    let before = counted(&owner);
+    let viewer = rig.viewer().await;
+    settle().await;
+    rig.service
+        .reset_frame_ids_and_notify(PRIMARY_DISPLAY)
+        .await;
+    assert!(
+        viewer.client().names_an_earlier_frame(0),
+        "a viewer may own the display by its next ack"
+    );
+    capture.deliver(1, 1, true);
+    settle().await;
+    let link = rig.service.link(PRIMARY_DISPLAY).unwrap();
+    owner
+        .say(&format!("CLIENT_FRAME_ACK 1 0 1763700000123.4 {before}"))
+        .await;
+    assert_eq!(link.lock().rtt_floor_ms, None, "the frame 1 before");
+    let after = counted(&owner);
+    assert!(after > before, "the new frame 1 went out");
+    owner
+        .say(&format!("CLIENT_FRAME_ACK 1 0 1763700000173.4 {after}"))
+        .await;
+    assert!(link.lock().rtt_floor_ms.is_some(), "the new frame 1");
+}
+
 #[tokio::test]
 async fn still_updates_reach_the_pages_that_lay_them_over_their_video_ahead_of_their_frame() {
     use pixelflux::sink::StillUpdate;
@@ -3583,6 +3686,26 @@ async fn a_pong_behind_the_first_settings_is_read_while_they_start_the_capture()
     assert_eq!(coded, 2000);
 }
 
+/// A handshake that waits before the opening ping, for the table that says who the peer is, has
+/// nothing of the peer's read into memory.
+#[tokio::test]
+async fn nothing_is_read_before_the_opening_ping_went() {
+    use tokio_websockets::Message;
+    let page = crate::ws::client::testing::Page::new(1, "controller");
+    let (tx, mut socket) = futures::channel::mpsc::unbounded::<Result<Message, ()>>();
+    tx.unbounded_send(Ok(Message::text("kd,97"))).unwrap();
+    let mut early = std::collections::VecDeque::new();
+    let waits = tokio::time::sleep(Duration::from_millis(50));
+    crate::ws::handler::read_beside(&page.client, &mut socket, &mut early, waits).await;
+    assert!(early.is_empty(), "read while the peer is unknown");
+    let greets = async {
+        page.client.ping_opening(|_| {});
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    crate::ws::handler::read_beside(&page.client, &mut socket, &mut early, greets).await;
+    assert_eq!(early.len(), 1, "read once the ping went");
+}
+
 /// The opening ping's pong is timed as it arrives, not once the handshake lets the read loop
 /// run, and what the page sent ahead of it is kept in order.
 #[tokio::test]
@@ -3813,6 +3936,34 @@ fn sized(rig: &Rig) -> Vec<String> {
         .into_iter()
         .filter(|c| c.starts_with("screen") || c.starts_with("realize"))
         .collect()
+}
+
+/// A density the desktop refused is asked of it again by the next settings that carry it, and one
+/// it took is not.
+#[tokio::test]
+async fn a_density_the_desktop_refused_is_tried_again() {
+    let rig = Rig::new();
+    let mut page = rig.controller().await;
+    page.say(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a"}"#)
+        .await;
+    let tried = || {
+        std::mem::take(&mut *rig.display.calls.lock())
+            .into_iter()
+            .filter(|c| c.starts_with("dpi"))
+            .collect::<Vec<_>>()
+    };
+    tried();
+    let settings = r#"SETTINGS,{"scaling_dpi":192}"#;
+    *rig.display.refuses_dpi.lock() = true;
+    page.say(settings).await;
+    assert_eq!(tried(), ["dpi 192"]);
+    rig.service.handle_scaling(192.0, PRIMARY_DISPLAY).await;
+    assert_eq!(tried(), ["dpi 192"]);
+    *rig.display.refuses_dpi.lock() = false;
+    page.say(settings).await;
+    assert_eq!(tried(), ["dpi 192"], "refused by both ways to ask for it");
+    page.say(settings).await;
+    assert!(tried().is_empty(), "taken, it is no change any more");
 }
 
 /// A nested session's screen is its own compositor's, so the in-place resize carries it along;

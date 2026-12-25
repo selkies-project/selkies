@@ -128,6 +128,14 @@ impl Uplink {
         counter.to_be_bytes().to_vec()
     }
 
+    /// Forget every round trip read and every ping still out: another peer answers from here on,
+    /// as where the page takes the pings over from a proxy (`Client::set_answers_pings`).
+    pub fn answered_anew(&mut self) {
+        self.pending.clear();
+        self.rtt_us = None;
+        self.floors = FloorHistory::default();
+    }
+
     /// Resolve one received pong against the clock; whether it matched a ping of ours.
     pub fn note_pong(&mut self, payload: &[u8], now: f64) -> bool {
         let Ok(bytes) = <[u8; 8]>::try_from(payload) else {

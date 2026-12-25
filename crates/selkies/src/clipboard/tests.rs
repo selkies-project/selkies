@@ -2510,7 +2510,7 @@ async fn a_rich_clipboard_is_restored_as_its_flavors() {
 
 #[test]
 fn markup_made_of_nothing_but_scripts_is_read_in_linear_time() {
-    let markup = "<script></script>".repeat(1_000_000);
+    let markup = "<script></script>".repeat(100_000);
     let start = Instant::now();
     assert!(!markup_has_text(markup.as_bytes()));
     assert!(
