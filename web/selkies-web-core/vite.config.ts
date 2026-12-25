@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { defineConfig, transformWithOxc, type Plugin } from 'vite';
 import { codecovRollupPlugin } from '@codecov/rollup-plugin';
 import { minify } from 'html-minifier-next';
+import { reloadOnLostFile } from './lib/page-reload.ts';
 
 // The build's statistics go to Codecov's bundle analysis where CI hands it the
 // upload token. The plugin is typed for Rollup, whose hooks Vite's bundler runs as they are:
@@ -41,15 +42,30 @@ function minifyHtml(): Plugin {
   };
 }
 
-// selkies-ws-core.ts inlines three lib modules into Blob workers by source
+// The script that loads a page again when it lost a file, inline in each page's
+// head: a `pre` hook's tags stand ahead of the files Vite adds there
+function pageReload(): Plugin {
+  return {
+    name: 'selkies-page-reload',
+    apply: 'build',
+    transformIndexHtml: {
+      order: 'pre',
+      handler: () => [{ tag: 'script', children: `(${reloadOnLostFile.toString()})()`, injectTo: 'head' }],
+    },
+  };
+}
+
+// selkies-ws-core.ts inlines five lib modules into Blob workers by source
 // (`?raw`): a bundler rename would leave the stringified copy's bindings
 // unresolved. Vite hands back the raw file, so a TypeScript source would
 // land in the worker verbatim and fail to parse; run it through the OXC
 // transform and hand the worker the emitted JavaScript instead. Only those
-// three are inlined this way.
+// five are inlined this way.
 const RAW_TS_MODULES = new Set([
   'lib/decode-gate.ts',
   'lib/decode-pace.ts',
+  'lib/webtransport-repair.ts',
+  'lib/webtransport-socket.ts',
   'lib/wire-codecs.ts',
 ]);
 function stripRawTs(): Plugin {
@@ -134,6 +150,7 @@ export default defineConfig({
     allowedHosts: process.env.SELKIES_VITE_HOST ? true : undefined,
   },
   plugins: [
+    pageReload(),
     minifyHtml(),
     opusWasm(),
     stripRawTs(),

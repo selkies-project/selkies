@@ -66,6 +66,10 @@ pub fn api_routes(config: &HttpConfig) -> Routes<AppState> {
     if config.enable_metrics_http {
         routes = routes.get("/api/metrics", Access::Viewer, handle_metrics);
     }
+    #[cfg(windows)]
+    {
+        routes = routes.merge(super::displays::routes());
+    }
     routes.map(|endpoint| endpoint.route_layer(DefaultBodyLimit::max(JSON_BODY_LIMIT)))
 }
 
@@ -111,7 +115,7 @@ async fn handle_health() -> &'static str {
 ///
 /// A controller may switch: it already drives the desktop, so withholding the transport from
 /// it protects nothing; the master token remains the operator's way in. Refused when dual mode
-/// is disabled.
+/// is disabled, and to a mode that is not among those available.
 async fn handle_switch(State(state): State<AppState>, _grant: Grant, body: Bytes) -> Response {
     if !state.config.enable_dual_mode {
         return json_error(StatusCode::FORBIDDEN, "Dual streaming mode disabled");
@@ -131,6 +135,10 @@ async fn handle_switch(State(state): State<AppState>, _grant: Grant, body: Bytes
         }
         Err(e) => return json_error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
+    if !state.supervisor.available_modes().contains(&mode) {
+        let message = format!("Service {mode} not found");
+        return json_error(StatusCode::BAD_REQUEST, &message);
+    }
     match state.supervisor.switch_to_mode(&mode).await {
         Ok(()) => axum::Json(json!({"status": "success", "mode": mode})).into_response(),
         Err(message) => json_error(StatusCode::BAD_REQUEST, &message),
@@ -140,7 +148,7 @@ async fn handle_switch(State(state): State<AppState>, _grant: Grant, body: Bytes
 /// The session's mode as `/api/session` answers it: whether the desktop shell runs, whether the
 /// window manager's menus offer the switch, whether the server may switch it, and whether the
 /// session's application runs (`null` where there is no `autostart`).
-fn session_mode_body(mode: selkies_wm::core::SessionMode) -> Json {
+fn session_mode_body(mode: crate::wm::SessionMode) -> Json {
     json!({
         "desktop": mode.desktop,
         "switchable": mode.switchable,

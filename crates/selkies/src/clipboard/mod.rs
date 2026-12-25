@@ -66,6 +66,9 @@
 //! The typing route for compositors without a virtual keyboard (KWin) rides on the same
 //! ladders: the text is written as a secret, pasted with Shift+Insert, and the previous
 //! clipboard restored once the focused application has fetched it ([`paste`]).
+//!
+//! On Windows `x11_win.rs` is the Win32 clipboard under the X11 monitor's calls, and there is no
+//! compositor beneath it; `windows_formats` is what the formats there hold.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
@@ -75,10 +78,13 @@ pub mod outbound;
 pub mod paste;
 pub mod png;
 pub mod verbs;
+#[cfg(any(windows, test))]
+pub mod windows_formats;
+#[cfg_attr(windows, path = "x11_win.rs")]
 pub mod x11;
 pub mod xclip;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 use std::collections::HashMap;
@@ -359,8 +365,13 @@ pub trait Session: Send + Sync + 'static {
 
 /// pixelflux's clipboard surface as the Wayland rungs call it: the capture compositor's
 /// selection (sink and offer) and the data-control client to an app compositor's socket.
-/// Implemented for [`pixelflux::ScreenCapture`]; errors are the message pixelflux gave.
+/// Implemented for [`pixelflux::ScreenCapture`], and for another machine the session shows
+/// ([`crate::remote::Machine`]); errors are the message pixelflux gave.
 pub trait CompositorClipboard: Send + Sync + 'static {
+    /// Whose clipboard it is, for the log.
+    fn name(&self) -> &'static str {
+        "Wayland"
+    }
     /// Register the consumer of what client applications copy to the capture compositor's
     /// clipboard; every registration stages a read of the whole current selection.
     fn set_clipboard_sink(
@@ -398,6 +409,7 @@ pub trait CompositorClipboard: Send + Sync + 'static {
     fn clipboard_unwatch_app(&self, display: &str);
 }
 
+#[cfg(target_os = "linux")]
 impl CompositorClipboard for pixelflux::ScreenCapture {
     fn set_clipboard_sink(
         &self,
@@ -1110,7 +1122,7 @@ impl Clipboard {
                             true
                         }
                         Err(e) => {
-                            warn!(target: "input", "native wayland clipboard set failed: {e}");
+                            warn!(target: "input", "native {} clipboard set failed: {e}", comp.name());
                             false
                         }
                     },

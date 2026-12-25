@@ -40,7 +40,7 @@ const focus = async (page: Page): Promise<void> => {
     await within(page.evaluate(() => { window.dispatchEvent(new Event('focus')); }));
 };
 
-for (const mode of ['websockets', 'webrtc']) {
+for (const mode of ['websockets', 'webtransport', 'webrtc']) {
     test(mode, async () => {
         const res = new Checks(`clipecho-${mode}`);
         const host = new Host(suiteOf(import.meta.filename));

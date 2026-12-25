@@ -17,9 +17,11 @@
 //! streaming waits on, and every table runs the [`ReconcileHook`]s the transports register
 //! to hold their live clients to it. The tokens file is polled every [`TOKENS_FILE_POLL`]
 //! rather than watched, so a rename over it or a Kubernetes secret update is seen too, and
-//! refused unless root or this process's user owns it and nobody else can write to it.
+//! refused unless root or this process's user owns it and nobody else can write to it (on Windows,
+//! nobody but this user, SYSTEM, and the Administrators).
 
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -287,7 +289,7 @@ impl TokenTable {
     }
 
     /// Forget every token (a revocation, for a test).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn clear(&self) {
         let mut state = self.0.state.write();
         state.tokens.clear();
@@ -333,15 +335,25 @@ pub async fn handle_tokens(
 
 /// The token table `path` holds, or none when it is unsafe or holds none, with the reason
 /// logged. A symlink is followed, as a Kubernetes secret mount is one, and the file it
-/// reaches is the one checked.
+/// reaches is the one checked. On Windows one that another account may read is unsafe too: a token
+/// in it is a session.
 pub fn read_tokens_file(path: &str) -> Option<Map<String, Json>> {
     let read = || -> std::io::Result<Option<Map<String, Json>>> {
+        #[cfg(windows)]
+        let file = {
+            use selkies_winsec::files::{Others, open_checked};
+            open_checked(std::path::Path::new(path), Others::MayNothing)?
+        };
+        #[cfg(target_os = "linux")]
         let file = std::fs::File::open(path)?;
-        let info = file.metadata()?;
-        let uid = nix::unistd::getuid().as_raw();
-        if !(info.uid() == 0 || info.uid() == uid) || info.mode() & 0o022 != 0 {
-            log::warn!(target: "ws", "Refusing the tokens file {path:?}: another user owns it or can write to it.");
-            return Ok(None);
+        #[cfg(target_os = "linux")]
+        {
+            let info = file.metadata()?;
+            let uid = nix::unistd::getuid().as_raw();
+            if !(info.uid() == 0 || info.uid() == uid) || info.mode() & 0o022 != 0 {
+                log::warn!(target: "ws", "Refusing the tokens file {path:?}: another user owns it or can write to it.");
+                return Ok(None);
+            }
         }
         let text = std::io::read_to_string(file)?;
         let table: Json = serde_json::from_str(&text).map_err(std::io::Error::other)?;
@@ -363,26 +375,44 @@ pub fn read_tokens_file(path: &str) -> Option<Map<String, Json>> {
     }
 }
 
+/// What tells one state of the tokens file from the next: its inode, change time, and size.
+#[cfg(target_os = "linux")]
+fn file_stamp(path: &str) -> std::io::Result<(u64, i64, i64, u64)> {
+    let info = std::fs::metadata(path)?;
+    Ok((info.ino(), info.ctime(), info.ctime_nsec(), info.size()))
+}
+
+/// What tells one state of the tokens file from the next: which file it is, its times and size, and
+/// what is in it, since every one of the others can be set back and not every volume keeps them.
+#[cfg(windows)]
+fn file_stamp(path: &str) -> std::io::Result<(selkies_winsec::files::Identity, Vec<u8>)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut held = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut held)?;
+    Ok((selkies_winsec::files::identity(&file)?, held))
+}
+
 /// Provision the table from `path` at start and on every change, polling every `poll`.
 ///
 /// The file holds the body `/api/tokens` takes and is provisioned the same way, so a restart
 /// needs no POST. A POST still replaces the table until the file next changes, and a file
 /// that cannot be used leaves the table as it was. Without a master token the file is ignored
-/// and the watcher returns at once.
+/// and the watcher returns at once. A change is the file's identity moving ([`file_stamp`]), so a
+/// file renamed over it (a Kubernetes secret update) reads as new however little else differs.
 pub async fn watch_tokens_file(table: TokenTable, path: String, secure_mode: bool, poll: Duration) {
     if !secure_mode {
         log::warn!(target: "ws", "tokens_file is ignored: it needs secure mode, which a master token turns on.");
         return;
     }
-    let mut seen: Option<Option<(u64, i64, i64, u64)>> = None;
+    let mut seen = None;
     loop {
         let stat_path = path.clone();
-        let stat = tokio::task::spawn_blocking(move || std::fs::metadata(&stat_path)).await;
+        let stat = tokio::task::spawn_blocking(move || file_stamp(&stat_path)).await;
         match stat {
-            Ok(Ok(info)) => {
-                let current = Some((info.ino(), info.ctime(), info.ctime_nsec(), info.size()));
-                if seen != Some(current) {
-                    seen = Some(current);
+            Ok(Ok(stamp)) => {
+                let current = Some(Some(stamp));
+                if seen != current {
+                    seen = current;
                     let read_path = path.clone();
                     if let Ok(Some(found)) =
                         tokio::task::spawn_blocking(move || read_tokens_file(&read_path)).await
@@ -406,7 +436,9 @@ pub async fn watch_tokens_file(table: TokenTable, path: String, secure_mode: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::http::testing::tempfile_dir;
+    #[cfg(target_os = "linux")]
     use std::os::unix::fs::PermissionsExt;
 
     fn table(entries: Json) -> Map<String, Json> {
@@ -510,6 +542,7 @@ mod tests {
         assert_eq!(t.lookup("ctrl").unwrap().slot_json(), json!(1));
     }
 
+    #[cfg(target_os = "linux")]
     fn write(path: &std::path::Path, body: &str, mode: u32) {
         let staged = path.with_extension("new");
         std::fs::write(&staged, body).unwrap();
@@ -532,12 +565,58 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn keys(t: &TokenTable) -> Vec<String> {
         let mut have: Vec<String> = t.snapshot().into_keys().collect();
         have.sort();
         have
     }
 
+    /// An edit in place that keeps the length and sets the time back, which leaves the file its
+    /// making, its index, its size, and its time.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_token_revoked_in_place_is_forgotten_whatever_the_file_says_of_itself() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tokens.json");
+        let of = |token: &str| format!(r#"{{"{token}": {{"role": "controller", "slot": null}}}}"#);
+        let mut file = selkies_winsec::files::create_private(&path).unwrap();
+        std::io::Write::write_all(&mut file, of("first").as_bytes()).unwrap();
+        drop(file);
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let t = TokenTable::new();
+        let watcher = tokio::spawn(watch_tokens_file(
+            t.clone(),
+            path.to_string_lossy().into_owned(),
+            true,
+            Duration::from_millis(50),
+        ));
+        assert!(settle(&t, &["first"]).await);
+        std::fs::write(&path, of("other")).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(written).unwrap();
+        drop(file);
+        assert!(settle(&t, &["other"]).await);
+        watcher.abort();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_tokens_file_another_account_may_read_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tokens.json");
+        let mut file = selkies_winsec::files::create_private(&path).unwrap();
+        std::io::Write::write_all(&mut file, br#"{"t": {"role": "viewer", "slot": null}}"#)
+            .unwrap();
+        drop(file);
+        let text = path.to_string_lossy();
+        assert!(read_tokens_file(&text).is_some());
+        crate::http::testing::let_users_read(&path);
+        assert!(read_tokens_file(&text).is_none());
+    }
+
+    /// POSIX file modes, symlinks, and rename replacement drive this watcher test.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn tokens_file_provisions_without_a_post() {
         let root = tempfile_dir("selkies-tokens-file-");

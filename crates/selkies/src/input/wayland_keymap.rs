@@ -29,8 +29,8 @@ use xkbcommon::xkb;
 
 use super::keysyms::{
     KEYSYM_ISO_LEVEL3_SHIFT, KEYSYM_SHIFT_L, KEYSYM_SHIFT_R, character_to_layout_keysym,
-    cyrillic_to_qwerty, dead_key_keysyms, keysym_to_character, overlay_bind_keysym,
-    universal_text_keysym,
+    cyrillic_to_qwerty, dead_key_keysyms, hangul_to_qwerty, keysym_to_character,
+    overlay_bind_keysym, universal_text_keysym,
 };
 use super::seat::WaylandSeat;
 
@@ -204,9 +204,10 @@ impl WaylandKeymapOwner {
     }
 
     /// The keys that type `keysym` under [`Self::physical`]: its own; the dead key and letter
-    /// that spell it (ê); the one a Cyrillic letter shares with a Latin one the layout has; or
-    /// the one it has on a US keyboard, since the guest may have switched between that and
-    /// this layout. Empty where there is none.
+    /// that spell it (ê); those a Hangul syllable is made of on a Korean keyboard, for the
+    /// guest's own input method to compose; the one a Cyrillic letter shares with a Latin one
+    /// the layout has; or the one it has on a US keyboard, since the guest may have switched
+    /// between that and this layout. Empty where there is none.
     fn physical_places(&self, keysym: u32) -> Vec<Placement> {
         let own = |k: u32| self.map.get(&k).copied();
         let ch = keysym_to_character(keysym);
@@ -218,10 +219,14 @@ impl WaylandKeymapOwner {
         if let Some(pair) = ch.and_then(|ch| dead_key_keysyms(ch, |k| self.map.contains_key(&k))) {
             return pair.into_iter().filter_map(own).collect();
         }
-        let us = || self.us.as_ref()?.get(&keysym).copied();
+        let us = |keysym: u32| self.us.as_ref()?.get(&keysym).copied();
+        if let Some(keys) = ch.and_then(hangul_to_qwerty) {
+            let place = |key: char| own(key as u32).or_else(|| us(key as u32));
+            return keys.chars().filter_map(place).collect();
+        }
         cyrillic_to_qwerty(keysym)
             .and_then(own)
-            .or_else(us)
+            .or_else(|| us(keysym))
             .into_iter()
             .collect()
     }
@@ -1014,10 +1019,10 @@ mod tests {
         assert_eq!(seat.pressed(), Vec::<u32>::new());
 
         // No key of the layout, no spare one either: the rest is typed.
-        assert!(german.type_text("a한b", true).unwrap());
+        assert!(german.type_text("a日b", true).unwrap());
         assert_eq!(presses(&seat), [38, 56]);
-        german.press(0x0100_D55C, true).unwrap();
-        german.release(0x0100_D55C).unwrap();
+        german.press(0x0100_65E5, true).unwrap();
+        german.release(0x0100_65E5).unwrap();
         assert_eq!(seat.injected(), Vec::new());
 
         // A client that switched its own layout after the seat's was set: the key it struck.
@@ -1032,6 +1037,15 @@ mod tests {
         american.press(0x0100_0444, true).unwrap();
         assert_eq!(presses(&seat), [38]);
         american.release(0x0100_0444).unwrap();
+        assert_eq!(seat.pressed(), Vec::<u32>::new());
+
+        // A syllable by the keys it is made of, the last held as long as the client holds it.
+        assert!(american.type_text("한", true).unwrap());
+        assert_eq!(presses(&seat), [42, 45, 39]);
+        american.press(0x0100_AF49, true).unwrap();
+        assert_eq!(seat.pressed(), [27]);
+        assert_eq!(presses(&seat), [SHIFT, 27, 43, 45, 27]);
+        american.release(0x0100_AF49).unwrap();
         assert_eq!(seat.pressed(), Vec::<u32>::new());
 
         american.type_text("Größe, naïve, 한글!", true).unwrap();

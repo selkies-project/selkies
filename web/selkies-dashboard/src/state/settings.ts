@@ -36,8 +36,9 @@
  * @module
  */
 import { useState, useEffect, useEffectEvent, useCallback, useMemo, useRef } from "react";
+import { toast } from "sonner";
 import { displayLabel, canPlayEncoder, decoderSupportReady, canDecodeFullColor, canDecodeTenBit, tenBitFormat,
-    codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, isMacDesktop } from "../../../selkies-web-core/lib/util.ts";
+    codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, isMacDesktop, webTransportBar } from "../../../selkies-web-core/lib/util.ts";
 import { switchStreamMode } from "../../../selkies-web-core/lib/mode-switch.ts";
 import { BITRATE_STOPS, CRF_STOPS, FRAMERATE_STOPS, framerateStopIndex, stopIndex, stopsWithin, withDisplayStop } from "../../../selkies-web-core/lib/slider-stops.ts";
 import { FRAMERATE_DISPLAY, followsDisplay, framerateLabel, matchDisplay } from "../../../selkies-web-core/lib/display-refresh.ts";
@@ -175,8 +176,25 @@ function useConditionalSetting<T>(spec: SettingSpec, serverSettings: ServerSetti
 
 const STREAM_MODE_WEBRTC = "webrtc";
 const STREAM_MODE_WEBSOCKETS = "websockets";
+const STREAM_MODE_WEBTRANSPORT = "webtransport";
 /** The transports the mode menu offers. */
-export const STREAMING_MODES = [STREAM_MODE_WEBSOCKETS, STREAM_MODE_WEBRTC];
+const STREAMING_MODES = [STREAM_MODE_WEBSOCKETS, STREAM_MODE_WEBTRANSPORT, STREAM_MODE_WEBRTC];
+
+/**
+ * The streaming modes to choose from: those the server offers and the one it
+ * runs. WebTransport says that it is experimental and, on a page that can have
+ * none, why, and cannot be chosen there.
+ */
+function streamModeOptions(current: string): { value: string; label: string; disabled?: boolean }[] {
+    const offered = window.__SELKIES_MODES__ ?? [STREAM_MODE_WEBSOCKETS, STREAM_MODE_WEBRTC];
+    return STREAMING_MODES.filter((mode) => mode === current || offered.includes(mode)).map((mode) => {
+        if (mode !== STREAM_MODE_WEBTRANSPORT) return { value: mode, label: displayLabel(mode) };
+        const bar = webTransportBar();
+        const says = [t('streamingModes.experimental')];
+        if (bar) says.push(t(bar === 'insecure' ? 'streamingModes.needsHttps' : 'streamingModes.notThisBrowser'));
+        return { value: mode, label: `${displayLabel(mode)} (${says.join(', ')})`, disabled: bar !== null };
+    });
+}
 
 const rateControlOptions = ["cbr", "crf"];
 const readHidpiStored = readExplicitStored(HIDPI_SPEC);
@@ -234,6 +252,8 @@ export function useStreamSettings() {
         return STREAM_MODE_WEBSOCKETS;
     });
     const isWebrtc = streamMode === STREAM_MODE_WEBRTC;
+    /** Why this page streams over the WebSocket while the server's mode is WebTransport (the core's `streamTransport`). */
+    const [webTransportMissing, setWebTransportMissing] = useState<string | null>(null);
 
     /**
      * The encoders the menu lists: the static list seeds it and the server's
@@ -456,6 +476,10 @@ export function useStreamSettings() {
 
     useEffect(() => onCoreMessage((message) => {
         if (message.type === "serverSettings") setServerSettings(serverSettingsOf(message.payload));
+        if (message.type === "streamTransport" && typeof message.mode === "string") {
+            setStreamMode(message.mode);
+            setWebTransportMissing(stringOr(message.reason) ?? null);
+        }
         if (message.type === "effectiveCursorState" && typeof message.value === "boolean") setEffectiveCursor(message.value);
         if (message.type === "displayRefresh") {
     const rate = numberOr(message.rate);
@@ -642,10 +666,11 @@ export function useStreamSettings() {
         debouncedPostSetting({ scaling_dpi: newDpi });
     };
 
-    /** Switches the transport (`switchStreamMode`); the core reloads into it. */
+    /** Switches the transport (`switchStreamMode`); the core goes over to it, by a reload where another core carries it. */
     const setStreamModeChoice = async (mode: string) => {
         if (mode === streamMode) return;
         if (await switchStreamMode(mode)) setStreamMode(mode);
+        else toast.error(t('streamingModes.failed'));
     };
 
     /** Stores a plain setting and posts it to the server. */
@@ -846,7 +871,7 @@ export function useStreamSettings() {
         renderable,
         isWebrtc,
         show,
-        streamMode, setStreamMode: setStreamModeChoice,
+        streamMode, setStreamMode: setStreamModeChoice, streamModeOptions: streamModeOptions(streamMode), webTransportMissing,
         encoder, encoderOptions: encoderOptionsShown,
         setEncoder: (value: string) => storeAndPost('encoder', value, setEncoder),
         webcamEncoder, webcamEncoderLocked: !!wceServer?.locked,

@@ -14,6 +14,8 @@
 //! name. A name only the other backend's sessions carry stands for their desktop, as `plasma`
 //! does for KDE's Wayland session on Plasma 5, and a name no file carries runs as a command.
 
+pub use crate::core::which;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,18 +44,6 @@ pub fn read_entry(path: &Path) -> Entry {
         }
     }
     entry
-}
-
-/// The first executable `name` resolves to: as given when it carries a directory, else in an
-/// absolute directory of `PATH` ([`crate::core::program_on_path`]).
-pub fn which(name: &str) -> Option<PathBuf> {
-    if name.contains('/') {
-        let path = PathBuf::from(name);
-        return fs::metadata(&path)
-            .is_ok_and(|metadata| crate::core::is_program(&path, &metadata))
-            .then_some(path);
-    }
-    crate::core::program_on_path(name)
 }
 
 /// The XDG data directories, the user's first: `XDG_DATA_HOME` or `~/.local/share`, then

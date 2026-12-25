@@ -59,6 +59,7 @@ COPY infra/packaging/xkbcommon.sh /toolchain/infra/packaging/
 RUN PATH="/opt/python/cp312-cp312/bin:${PATH}" BUILD=/tmp sh -c '. /toolchain/infra/packaging/xkbcommon.sh'
 COPY infra/bundle/pipewire.sh infra/bundle/egl-x11.sh infra/bundle/dbus.sh infra/bundle/alsa-pulse.sh \
     /toolchain/infra/bundle/
+COPY infra/bundle/patches/alsa /toolchain/infra/bundle/patches/alsa
 RUN sh /toolchain/infra/bundle/dbus.sh "${SELKIES_TOOLCHAIN}/dbus" \
     && sh /toolchain/infra/bundle/pipewire.sh "${SELKIES_TOOLCHAIN}/pipewire" \
     && sh /toolchain/infra/bundle/alsa-pulse.sh "${SELKIES_TOOLCHAIN}/alsa-pulse" \

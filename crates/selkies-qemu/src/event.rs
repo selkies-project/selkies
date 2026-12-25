@@ -198,6 +198,31 @@ impl DisplayEvent {
     }
 }
 
+/// What a console is asked to be: the screen its picture is shown on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Screen {
+    pub width: u32,
+    pub height: u32,
+    /// Pixels per inch, or 0 where nothing says.
+    pub dpi: u32,
+    /// In millihertz, or 0 where nothing says.
+    pub refresh: u32,
+}
+
+impl Screen {
+    /// The size in millimetres, which tells a guest how far to scale itself; 0 by 0 where the
+    /// density is unknown.
+    pub fn millimetres(&self) -> (u16, u16) {
+        let length = |pixels: u32| {
+            let tenths = u64::from(self.dpi) * 10;
+            (u64::from(pixels) * 254 + tenths / 2)
+                .checked_div(tenths)
+                .map_or(0, |length| u16::try_from(length).unwrap_or(u16::MAX))
+        };
+        (length(self.width), length(self.height))
+    }
+}
+
 /// Keyboard, pointer, touch, and resize input produced by Wayland.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputEvent {
@@ -245,8 +270,7 @@ pub enum InputEvent {
     },
     Resize {
         console: u32,
-        width: u32,
-        height: u32,
+        screen: Screen,
     },
     DisableOutput {
         console: u32,
@@ -486,6 +510,20 @@ mod tests {
             format: PIXMAN_X8R8G8B8,
             damage: None,
         }
+    }
+
+    #[test]
+    fn a_screen_is_as_large_as_its_density_makes_it() {
+        let screen = |dpi| Screen {
+            width: 3840,
+            height: 2160,
+            dpi,
+            refresh: 60_000,
+        };
+        assert_eq!(screen(96).millimetres(), (1016, 572));
+        assert_eq!(screen(192).millimetres(), (508, 286));
+        assert_eq!(screen(0).millimetres(), (0, 0));
+        assert_eq!(screen(1).millimetres(), (u16::MAX, 54_864));
     }
 
     #[test]

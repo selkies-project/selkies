@@ -32,10 +32,10 @@ use super::session::PeakOffset;
 #[cfg(feature = "gpl")]
 use super::sps::{WideFrameNum, h264_frame_num_range};
 use crate::CaptureSettings;
+use crate::geometry::{Physical, Rectangle};
 use crate::ledger::{BlockLedger, RefinePace, RefreshPace};
 use crate::pipeline::{Cleanup, Damage};
 use rayon::prelude::*;
-use smithay::utils::{Physical, Rectangle};
 #[cfg(feature = "gpl")]
 use std::ffi::CString;
 #[cfg(feature = "gpl")]
@@ -1747,7 +1747,7 @@ impl FrameTiming {
         let timing = FrameTiming {
             capture_ns,
             encode_start_ns,
-            encode_end_ns: crate::wayland::host::now_ns(),
+            encode_end_ns: crate::clock::now_ns(),
         };
         for stripe in stripes {
             stripe.timing = timing;
@@ -3250,7 +3250,7 @@ mod tests {
         assert!(super::rate_control(&cbr).1 > 0);
     }
 
-    use super::{Codec, StripeState, compute_stripe_geometries};
+    use super::{Codec, Rectangle, StripeState, compute_stripe_geometries};
 
     /// Without `gpl` a constant-rate stripe is cleaned up through OpenH264's rate control past the
     /// frames it skips: a page coded far over the target is followed by seconds of skipped frames,
@@ -3599,7 +3599,7 @@ mod tests {
             ..Default::default()
         };
         let mut stripes = Vec::new();
-        let full = [smithay::utils::Rectangle::new((0, 0).into(), (w, h).into())];
+        let full = [Rectangle::new((0, 0).into(), (w, h).into())];
         let dirty = super::encode_cpu(
             &mut stripes,
             &pixels,
@@ -4958,7 +4958,10 @@ mod qp_bound_sweep {
             video_vbv_multiplier: crate::encoders::CAPPED_VBV_FRAMES,
             ..uncapped.clone()
         };
-        let whole = [smithay::utils::Rectangle::new((0, 0).into(), (w, h).into())];
+        let whole = [crate::geometry::Rectangle::new(
+            (0, 0).into(),
+            (w, h).into(),
+        )];
         let (mut a, mut b) = (Vec::new(), Vec::new());
         let (mut keys, mut cleanup) = (0, 0);
         for t in 0..150u16 {
@@ -5039,7 +5042,10 @@ mod qp_bound_sweep {
         if peak > 0 {
             s.video_bitrate_kbps = peak;
         }
-        let whole = [smithay::utils::Rectangle::new((0, 0).into(), (w, h).into())];
+        let whole = [crate::geometry::Rectangle::new(
+            (0, 0).into(),
+            (w, h).into(),
+        )];
         let (mut stripes, mut stream, mut sizes, mut keys) =
             (Vec::new(), Vec::new(), Vec::new(), 0);
         for t in 0..frames {
@@ -5266,7 +5272,10 @@ mod qp_bound_sweep {
             video_vbv_multiplier: crate::encoders::CAPPED_VBV_FRAMES,
             ..Default::default()
         };
-        let whole = [smithay::utils::Rectangle::new((0, 0).into(), (w, h).into())];
+        let whole = [crate::geometry::Rectangle::new(
+            (0, 0).into(),
+            (w, h).into(),
+        )];
         let (mut stripes, mut sizes, mut keys) = (Vec::new(), Vec::new(), 0);
         let mut refreshing = false;
         for t in 0..300usize {
@@ -5353,7 +5362,7 @@ mod qp_bound_sweep {
             ..Default::default()
         };
         let still = crate::encoders::scrolled_text(W, H, 0);
-        let moving = [smithay::utils::Rectangle::new(
+        let moving = [crate::geometry::Rectangle::new(
             (0, 0).into(),
             (w, h / 2).into(),
         )];

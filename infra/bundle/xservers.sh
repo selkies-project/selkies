@@ -77,9 +77,10 @@ fetch() {
     name="$(basename "$1")"
     if [ ! -f "${CACHE}/${name}" ]; then
         case "$1" in
-            # X.Org's CDN, and the host behind it, which answers GitHub's runners unevenly
+            # X.Org's CDN, and the host behind it, which answers GitHub's runners unevenly. The
+            # CDN is asked once: at times it redirects over plain HTTP, which no wait changes
             https://www.x.org/releases/*)
-                FETCH_ATTEMPTS=3 sh "${REPO}/scripts/ci/fetch.sh" "$1" "${CACHE}/${name}.part" "$2" \
+                FETCH_ATTEMPTS=1 sh "${REPO}/scripts/ci/fetch.sh" "$1" "${CACHE}/${name}.part" "$2" \
                     || sh "${REPO}/scripts/ci/fetch.sh" \
                         "https://xorg.freedesktop.org/archive/${1#https://www.x.org/releases/}" \
                         "${CACHE}/${name}.part" "$2" || return 1

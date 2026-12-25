@@ -60,12 +60,24 @@ header.
     relative deltas while the guest is in relative mode (such as BIOS or GRUB).
   - `xdg_toplevel` configure sizes (scaled by `wl_output` scale) become
     `Console.SetUIInfo`, with the second console placed immediately to the right
-    of the primary console.
+    of the primary console. The size in millimetres goes along, from the DPI of
+    the page, so that a guest on a HiDPI client scales its own desktop; an
+    attached bridge takes it from the compositor's output. QEMU 11.2 also takes
+    the page's frame rate as the monitor's refresh rate.
+  - With two consoles the guest needs `spice-vdagent` and QEMU the
+    `qemu-vdagent` device below: a position then names its screen. A plain
+    `usb-tablet` knows none, and the guest stretches it over both, so the
+    pointer is off on either.
   - The guest gets keys, not characters, so it needs the keyboard layout of the
     browser's machine, as with a monitor and keyboard of its own. The profile
     sets `SELKIES_PHYSICAL_KEYS`: a character without a key on that layout is
-    typed with a dead key (ê), and text an input method composed in the browser
-    is left out; the Hangul and Japanese keys switch the guest's own.
+    typed with a dead key (ê). It also takes the keyboard as keys only
+    (`SELKIES_KEYBOARD_KEYS_ONLY`), so the browser's input method stays out of
+    the way: the keys reach the guest's own, which composes. Hangul that
+    arrives composed all the same, from a phone's keyboard for one, is typed
+    with the keys it is made of, and other composed text is left out.
+  - The Hangul, Hanja, and media keys need `-device virtio-keyboard-pci`:
+    QEMU's `usb-kbd` has none of them, and its PS/2 keyboard has no Hangul.
 - **Clipboard:** `org.qemu.Display1.Clipboard` bridges UTF-8 plain text
   bidirectionally with Wayland's `ext_data_control_v1`. Guest clipboard sync
   requires both QEMU's `-chardev qemu-vdagent,id=vdagent0,name=vdagent,clipboard=on`
@@ -146,8 +158,9 @@ socket is not in `XDG_RUNTIME_DIR`.
 
 Selkies' dashboard is designed for container desktops and includes features
 that cannot reach inside a VM (host `/dev/uinput` gamepads, host filesystem
-transfer, `proot-apps`, container CUPS printing, host DPI/CSS
-scaling, and window-manager color schemes).
+transfer, `proot-apps`, container CUPS printing, CSS scaling, and window-manager
+color schemes), or that show the desktop of the user running the server rather
+than the guest (its media players).
 
 In default integrated mode, `selkies qemu` automatically probes QEMU and applies
 this pruned profile as server defaults (any explicit CLI flag or `SELKIES_*`
@@ -170,6 +183,9 @@ starting the server via `selkies qemu --print-selkies-env`:
     lacks `/org/qemu/Display1/Clipboard`, or when QMP `query-chardev` shows no
     `qemu-vdagent` device. Always locks `SELKIES_ENABLE_BINARY_CLIPBOARD=false|locked`
     because `selkies-qemu` currently bridges UTF-8 text only.
+  - Offers the primary display's page Ctrl+Alt+Del and the machine's reset and
+    power button (`SELKIES_VM_CONTROLS`) only with `--qmp` in integrated mode.
+    `--vm-controls=false` takes them away.
 - **Static profile mode** (no transport flags): emits the same pruned profile
   from CLI flags alone (`--consoles`, `--audio-mode`, `--microphone`,
   `--no-clipboard`, `--fixed-resolution`).

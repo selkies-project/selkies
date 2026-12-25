@@ -71,7 +71,7 @@ export interface StreamInfo {
 
 /** This page's description of the stream. */
 export interface StreamClient {
-  transport: 'websockets' | 'webrtc';
+  transport: 'websockets' | 'webtransport' | 'webrtc';
   decoder: 'hardware' | 'software' | 'unknown';
   decoder_evidence: string;
   hardware_expected: boolean;

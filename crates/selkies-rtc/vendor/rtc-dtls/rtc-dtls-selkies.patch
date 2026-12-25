@@ -465,6 +465,78 @@ index 6fd67aa..1a8d17f 100644
      );
  
      Ok(())
+diff --git a/src/handshake/handshake_message_client_hello.rs b/src/handshake/handshake_message_client_hello.rs
+index eb590b3..db1d7ec 100644
+--- a/src/handshake/handshake_message_client_hello.rs
++++ b/src/handshake/handshake_message_client_hello.rs
+@@ -73,6 +73,9 @@ impl fmt::Debug for HandshakeMessageClientHello {
+ 
+ const HANDSHAKE_MESSAGE_CLIENT_HELLO_VARIABLE_WIDTH_START: usize = 34;
+ 
++/// The longest session ID [RFC5246 Section-7.4.1.2].
++const MAX_SESSION_ID_LENGTH: usize = 32;
++
+ impl HandshakeMessageClientHello {
+     /// The handshake type that identifies this message on the wire.
+     pub fn handshake_type(&self) -> HandshakeType {
+@@ -154,8 +157,13 @@ impl HandshakeMessageClientHello {
+         let minor = reader.read_u8()?;
+         let random = HandshakeRandom::unmarshal(reader)?;
+ 
+-        // Session ID
+-        reader.read_u8()?;
++        // Session ID. Sessions are not resumed, so its value does not matter.
++        let session_id_len = reader.read_u8()? as usize;
++        if session_id_len > MAX_SESSION_ID_LENGTH {
++            return Err(Error::ErrLengthMismatch);
++        }
++        let mut session_id = [0u8; MAX_SESSION_ID_LENGTH];
++        reader.read_exact(&mut session_id[..session_id_len])?;
+ 
+         let cookie_len = reader.read_u8()? as usize;
+         let mut cookie = vec![0; cookie_len];
+diff --git a/src/handshake/handshake_message_client_hello/handshake_message_client_hello_test.rs b/src/handshake/handshake_message_client_hello/handshake_message_client_hello_test.rs
+index 14c8900..13acd30 100644
+--- a/src/handshake/handshake_message_client_hello/handshake_message_client_hello_test.rs
++++ b/src/handshake/handshake_message_client_hello/handshake_message_client_hello_test.rs
+@@ -73,3 +73,37 @@ fn test_handshake_message_client_hello() -> Result<()> {
+ 
+     Ok(())
+ }
++
++/// A ClientHello with these encoded parts after the version and the random value.
++fn client_hello(session_id: &[u8], cipher_suites: &[u8], rest: &[u8]) -> Vec<u8> {
++    let mut raw = vec![0xfe, 0xfd];
++    raw.extend_from_slice(&[0x11; 32]);
++    raw.push(session_id.len() as u8);
++    raw.extend_from_slice(session_id);
++    raw.push(0); // no cookie
++    raw.extend_from_slice(&(cipher_suites.len() as u16).to_be_bytes());
++    raw.extend_from_slice(cipher_suites);
++    raw.extend_from_slice(&[1, 0]); // null compression
++    raw.extend_from_slice(rest);
++    raw
++}
++
++const SUPPORTED_GROUPS_X25519: [u8; 10] = [0, 8, 0, 10, 0, 4, 0, 2, 0, 0x1d];
++
++#[test]
++fn session_id_is_skipped() -> Result<()> {
++    for session_id in [&[][..], &[0xc0; 1], &[0xc0; 32]] {
++        let raw = client_hello(session_id, &[0xc0, 0x2b], &SUPPORTED_GROUPS_X25519);
++        let hello = HandshakeMessageClientHello::unmarshal(&mut raw.as_slice())?;
++        assert!(hello.cookie.is_empty());
++        assert_eq!(
++            hello.cipher_suites,
++            [CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256]
++        );
++        assert_eq!(hello.extensions.len(), 1);
++    }
++
++    let raw = client_hello(&[0xc0; 33], &[0xc0, 0x2b], &SUPPORTED_GROUPS_X25519);
++    assert!(HandshakeMessageClientHello::unmarshal(&mut raw.as_slice()).is_err());
++    Ok(())
++}
 diff --git a/src/prf/prf_test.rs b/src/prf/prf_test.rs
 index 7b479a0..f404e1d 100644
 --- a/src/prf/prf_test.rs

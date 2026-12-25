@@ -5,7 +5,7 @@ description: Run the Selkies desktop container, with or without a GPU, and open 
 
 ## Quick Start
 
-The container carries a desktop, a browser, and an audio stack, so there is nothing to install and nothing to prepare. Selkies streams over plain WebSockets on a **single port (default `8080`)**; WebRTC is an opt-in transport (`--mode=webrtc`). Open <https://localhost:8080> when it is up, and accept the container's self-signed certificate.
+The container carries a desktop, a browser, and an audio stack, so there is nothing to install and nothing to prepare. Selkies streams over plain WebSockets on a **single port (default `8080`)**; WebTransport (`--mode=webtransport`, experimental) and WebRTC (`--mode=webrtc`) are opt-in transports. Open <https://localhost:8080> when it is up, and accept the container's self-signed certificate.
 
 > **The default login is `ubuntu` / `mypasswd`.** Change it with `-e PASSWD=...` (or `-e SELKIES_BASIC_AUTH_PASSWORD=`), and do that before putting a session anywhere others can reach it; the container's log warns while the placeholder is in use.
 
@@ -62,7 +62,7 @@ The [Desktop Container](https://github.com/selkies-project/selkies/tree/main/add
 
 Instructions are available in the [Desktop Container](components/desktop-image.md) section.
 
-**With the default WebSocket transport, a single exposed port is all you need.** A TURN server only becomes relevant if you opt into the WebRTC transport (`--mode=webrtc`) inside a Docker® or Kubernetes container without `--network=host` or `hostNetwork: true`, or in other cases where the HTML5 web interface loads but the WebRTC connection fails. In that case, follow the instructions from [WebRTC and Firewall Issues](firewall.md) to make the container or self-hosted standalone instance use an external TURN server. This is required for all self-hosted WebRTC applications, unlike proprietary services which provide a TURN server for you.
+**With the default WebSocket transport, a single exposed port is all you need.** WebTransport needs the same port number published for UDP as well (`-p 8080:8080/udp`). A TURN server only becomes relevant if you opt into the WebRTC transport (`--mode=webrtc`) inside a Docker® or Kubernetes container without `--network=host` or `hostNetwork: true`, or in other cases where the HTML5 web interface loads but the WebRTC connection fails. In that case, follow the instructions from [WebRTC and Firewall Issues](firewall.md) to make the container or self-hosted standalone instance use an external TURN server. This is required for all self-hosted WebRTC applications, unlike proprietary services which provide a TURN server for you.
 
 ## Apptainer
 

@@ -16,8 +16,10 @@
 
 use std::sync::Arc;
 
+use pixelflux::Error;
+#[cfg(target_os = "linux")]
+use pixelflux::ScreenCapture;
 use pixelflux::sink::TextCaretSink;
-use pixelflux::{Error, ScreenCapture};
 
 /// The bit of [`WaylandSeat::get_keyboard_state`]'s modifier mask that says Caps Lock is locked.
 pub const CAPS_LOCKED: u32 = 0x10;
@@ -74,6 +76,7 @@ pub trait WaylandSeat: Send + Sync {
     fn set_text_caret_sink(&self, sink: Arc<dyn TextCaretSink>);
 }
 
+#[cfg(target_os = "linux")]
 impl WaylandSeat for ScreenCapture {
     fn inject_key(&self, keycode: u32, state: u32) -> Result<(), Error> {
         ScreenCapture::inject_key(self, keycode, state)

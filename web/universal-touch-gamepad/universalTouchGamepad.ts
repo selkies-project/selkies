@@ -18,7 +18,9 @@
  * `window.postMessage`: `TOUCH_GAMEPAD_SETUP` (`targetDivId`, optional
  * `initialProfileName`, `visible`) names the host element and may show the
  * overlay; `TOUCH_GAMEPAD_VISIBILITY` (`visible`, optional `targetDivId`)
- * shows or hides it, hiding also disconnects the pad. Layouts are the
+ * shows or hides it, hiding also disconnects the pad; `TOUCH_GAMEPAD_LIGHT`
+ * (`color`, red, green, and blue from 0 to 255) rings the settings icon with
+ * the color of a controller's light bar, black taking it away. Layouts are the
  * `profiles` table (8-bit, 16-bit, modern); the pick persists under the
  * `universalTouchGamepad_currentProfile` localStorage key. Buttons are hit
  * tested per cluster so a finger sliding between neighbors re-targets
@@ -509,6 +511,7 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
                 display: flex; align-items: center; justify-content: center;
                 cursor: pointer; z-index: 2010;
                 pointer-events: auto; transition: background-color 0.1s ease-out;
+                box-shadow: 0 0 0 3px var(--pad-light, transparent);
             }
             .settings-icon-host:hover { background-color: rgba(0, 0, 0, 0.5); }
             .settings-icon-host svg { width: 24px; height: 24px; fill: rgba(255, 255, 255, 0.8); }
@@ -1058,6 +1061,18 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
         return typeof value === 'object' && value !== null;
     }
 
+    /**
+     * Shows a light bar's color.
+     * @param color Red, green, and blue, 0 to 255; anything else is a light that is off.
+     */
+    function showLight(color: unknown) {
+        const [red, green, blue] = (Array.isArray(color) ? color : []).map(Number);
+        const lit = [red, green, blue].every((level) => level >= 0 && level <= 255) && red + green + blue > 0;
+        const { style } = createGamepadControlsOverlay();
+        if (lit) style.setProperty('--pad-light', `rgb(${red} ${green} ${blue})`);
+        else style.removeProperty('--pad-light');
+    }
+
     // The dashboards post from the page's own origin; a frame of another may not drive the pad.
     function onPadMessage(event: MessageEvent) {
         if (event.origin !== window.location.origin) return;
@@ -1090,6 +1105,9 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
                         hostAnchorElement = null;
                     }
                 }
+                break;
+            case 'TOUCH_GAMEPAD_LIGHT':
+                if (isGamepadVisible) showLight(payload?.color);
                 break;
             case 'TOUCH_GAMEPAD_VISIBILITY':
                  if (!hostAnchorElement && targetDivId) {

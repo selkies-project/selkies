@@ -1,5 +1,5 @@
 diff --git a/src/association/association_test.rs b/src/association/association_test.rs
-index f25a0fa..5719d2a 100644
+index f25a0fa..3f3d661 100644
 --- a/src/association/association_test.rs
 +++ b/src/association/association_test.rs
 @@ -18,6 +18,19 @@ fn create_association(config: TransportConfig) -> Association {
@@ -46,7 +46,27 @@ index f25a0fa..5719d2a 100644
              a.poll_timeout(),
              "duplicate SACK must not restart T3"
          );
-@@ -1926,7 +1941,7 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
+@@ -1656,6 +1671,9 @@ mod timer_deadline_test;
+ #[path = "retransmission_review_test.rs"]
+ mod retransmission_review_test;
+ 
++#[path = "forward_tsn_receive_test.rs"]
++mod forward_tsn_receive_test;
++
+ #[test]
+ fn test_reconfig_backoff_must_double_once() -> Result<()> {
+     let mut a = timed_test_association();
+@@ -1818,6 +1836,9 @@ mod stream_scheduler_test;
+ #[path = "transmit_reset_test.rs"]
+ mod transmit_reset_test;
+ 
++#[path = "stopped_receive_test.rs"]
++mod stopped_receive_test;
++
+ /// DATA that is `ahead` of what was received in sequence.
+ fn data_ahead(a: &Association, ahead: u32, stream_identifier: StreamId) -> ChunkPayloadData {
+     ChunkPayloadData {
+@@ -1926,7 +1947,7 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
      for initial in [0, 1000, u32::MAX - 10, u32::MAX] {
          let mut a = create_association(TransportConfig::default());
          a.peer_last_tsn = initial;
@@ -55,7 +75,7 @@ index f25a0fa..5719d2a 100644
              let d = data_ahead(&a, ahead, 1);
              a.handle_data(&d)?;
              assert!(a.payload_queue.is_empty(), "{initial} + {ahead}");
-@@ -1936,6 +1951,17 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
+@@ -1936,6 +1957,17 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
          assert!(a.payload_queue.pop_duplicates().is_empty());
          assert!(a.immediate_ack_triggered);
  
@@ -73,6 +93,114 @@ index f25a0fa..5719d2a 100644
          for ahead in [MAX_TSN_AHEAD, MAX_TSN_AHEAD - 1, 2] {
              let d = data_ahead(&a, ahead, 1);
              a.handle_data(&d)?;
+diff --git a/src/association/forward_tsn_receive_test.rs b/src/association/forward_tsn_receive_test.rs
+new file mode 100644
+index 0000000..4bfa04d
+--- /dev/null
++++ b/src/association/forward_tsn_receive_test.rs
+@@ -0,0 +1,102 @@
++use super::*;
++
++fn data(
++    tsn: u32,
++    ssn: u16,
++    unordered: bool,
++    begin: bool,
++    end: bool,
++    payload: &'static [u8],
++) -> ChunkPayloadData {
++    ChunkPayloadData {
++        tsn,
++        stream_identifier: 1,
++        stream_sequence_number: ssn,
++        unordered,
++        beginning_fragment: begin,
++        ending_fragment: end,
++        payload_type: PayloadProtocolIdentifier::Binary,
++        user_data: Bytes::from_static(payload),
++        ..Default::default()
++    }
++}
++
++fn read(a: &mut Association) -> Result<Option<Vec<u8>>> {
++    let Some(message) = a.stream(1)?.read_sctp()? else {
++        return Ok(None);
++    };
++    let mut buf = vec![0; 64];
++    let n = message.read(&mut buf)?;
++    buf.truncate(n);
++    Ok(Some(buf))
++}
++
++// The order of DATA is chosen by the peer per message. How this side sends
++// on the stream must not decide which abandoned DATA is skipped.
++
++#[test]
++fn test_forward_tsn_skips_ordered_messages_whatever_this_side_sends() -> Result<()> {
++    for local_unordered in [false, true] {
++        let mut a = timed_test_association();
++        a.open_stream(1, PayloadProtocolIdentifier::Binary)?
++            .set_reliability_params(local_unordered, ReliabilityType::Reliable, 0)?;
++        let first = a.peer_last_tsn.wrapping_add(1);
++        // SSN 0 was abandoned by the peer; SSN 1 waits behind it.
++        a.handle_data(&data(
++            first.wrapping_add(1),
++            1,
++            false,
++            true,
++            true,
++            b"second",
++        ))?;
++        assert_eq!(None, read(&mut a)?, "local_unordered={local_unordered}");
++        a.handle_forward_tsn(&ChunkForwardTsn {
++            new_cumulative_tsn: first,
++            streams: vec![ChunkForwardTsnStream {
++                identifier: 1,
++                sequence: 0,
++            }],
++        })?;
++        assert_eq!(
++            Some(b"second".to_vec()),
++            read(&mut a)?,
++            "local_unordered={local_unordered}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn test_forward_tsn_drops_unordered_fragments_whatever_this_side_sends() -> Result<()> {
++    for local_unordered in [false, true] {
++        let mut a = timed_test_association();
++        a.open_stream(1, PayloadProtocolIdentifier::Binary)?
++            .set_reliability_params(local_unordered, ReliabilityType::Reliable, 0)?;
++        let first = a.peer_last_tsn.wrapping_add(1);
++        let full = a.get_my_receiver_window_credit();
++        // The first fragment of an unordered message was abandoned.
++        a.handle_data(&data(
++            first.wrapping_add(1),
++            0,
++            true,
++            false,
++            true,
++            b"orphaned tail",
++        ))?;
++        assert!(a.get_my_receiver_window_credit() < full);
++        a.handle_forward_tsn(&ChunkForwardTsn {
++            new_cumulative_tsn: first.wrapping_add(1),
++            streams: vec![],
++        })?;
++        assert_eq!(
++            full,
++            a.get_my_receiver_window_credit(),
++            "local_unordered={local_unordered}"
++        );
++        a.handle_data(&data(first.wrapping_add(2), 0, true, true, true, b"next"))?;
++        assert_eq!(Some(b"next".to_vec()), read(&mut a)?);
++        assert_eq!(None, read(&mut a)?);
++    }
++    Ok(())
++}
 diff --git a/src/association/message_selection_test.rs b/src/association/message_selection_test.rs
 index a585e30..7b1cf7a 100644
 --- a/src/association/message_selection_test.rs
@@ -96,7 +224,7 @@ index a585e30..7b1cf7a 100644
          assert_eq!(1, a.pending_queue.len());
          assert_eq!(queued.len(), a.pending_queue.get_num_bytes());
 diff --git a/src/association/mod.rs b/src/association/mod.rs
-index eec78c0..e10d542 100644
+index eec78c0..2bfefde 100644
 --- a/src/association/mod.rs
 +++ b/src/association/mod.rs
 @@ -24,7 +24,10 @@ use crate::chunk::{
@@ -119,7 +247,16 @@ index eec78c0..e10d542 100644
  use rustc_hash::{FxHashMap, FxHashSet};
  use std::collections::{HashMap, VecDeque};
  use std::net::SocketAddr;
-@@ -200,6 +202,8 @@ pub struct Association {
+@@ -189,6 +191,8 @@ pub struct Association {
+     outgoing_reset: Option<reset::OutgoingReset>,
+     reconfig_requests: HashMap<u32, reset::IncomingReset>,
+     completed_resets: VecDeque<reset::CompletedReset>,
++    /// Requests that arrived ahead of the next expected one, by sequence number.
++    early_resets: HashMap<u32, ParamOutgoingResetRequest>,
+ 
+     // Non-RFC internal data
+     remote_addr: SocketAddr,
+@@ -200,6 +204,8 @@ pub struct Association {
      my_max_num_inbound_streams: u16,
      my_max_num_outbound_streams: u16,
      my_cookie: Option<ParamStateCookie>,
@@ -128,7 +265,7 @@ index eec78c0..e10d542 100644
  
      pub(crate) payload_queue: PayloadQueue,
      inflight_queue: PayloadQueue,
-@@ -231,6 +235,7 @@ pub struct Association {
+@@ -231,6 +237,7 @@ pub struct Association {
  
      // Congestion control parameters
      max_receive_buffer_size: u32,
@@ -136,7 +273,15 @@ index eec78c0..e10d542 100644
      // my congestion window size
      pub(crate) cwnd: u32,
      // calculated peer's receiver windows size
-@@ -310,6 +315,7 @@ impl Default for Association {
+@@ -299,6 +306,7 @@ impl Default for Association {
+             outgoing_reset: None,
+             reconfig_requests: HashMap::default(),
+             completed_resets: VecDeque::new(),
++            early_resets: HashMap::default(),
+ 
+             // Non-RFC internal data
+             remote_addr: SocketAddr::from_str("0.0.0.0:0").unwrap(),
+@@ -310,6 +318,7 @@ impl Default for Association {
              my_max_num_inbound_streams: u16::MAX,
              my_max_num_outbound_streams: u16::MAX,
              my_cookie: None,
@@ -144,7 +289,7 @@ index eec78c0..e10d542 100644
  
              payload_queue: PayloadQueue::default(),
              inflight_queue: PayloadQueue::default(),
-@@ -332,6 +338,7 @@ impl Default for Association {
+@@ -332,6 +341,7 @@ impl Default for Association {
  
              // Congestion control parameters
              max_receive_buffer_size: 0,
@@ -152,7 +297,7 @@ index eec78c0..e10d542 100644
              // my congestion window size
              cwnd: 0,
              // calculated peer's receiver windows size
-@@ -397,9 +404,13 @@ impl Association {
+@@ -397,9 +407,13 @@ impl Association {
          // min > max) and overflowed near `u32::MAX`, both reachable through
          // `EndpointConfig::max_payload_size` and MTU-derived payload budgets.
          let cwnd = mtu.saturating_mul(2).max(4380).min(mtu.saturating_mul(4));
@@ -169,7 +314,7 @@ index eec78c0..e10d542 100644
          if tsn == 0 {
              tsn += 1;
          }
-@@ -408,6 +419,7 @@ impl Association {
+@@ -408,6 +422,7 @@ impl Association {
              side,
              handshake_completed: false,
              max_receive_buffer_size: config.max_receive_buffer_size(),
@@ -177,7 +322,7 @@ index eec78c0..e10d542 100644
              max_message_size: config.max_message_size(),
              my_max_num_outbound_streams: config.max_num_outbound_streams(),
              my_max_num_inbound_streams: config.max_num_inbound_streams(),
-@@ -424,6 +436,7 @@ impl Association {
+@@ -424,6 +439,7 @@ impl Association {
              transport_protocol: protocol,
  
              my_verification_tag: local_aid,
@@ -185,7 +330,7 @@ index eec78c0..e10d542 100644
              my_next_tsn: tsn,
              my_next_rsn: tsn,
              min_tsn2measure_rtt: tsn,
-@@ -975,7 +988,15 @@ impl Association {
+@@ -975,7 +991,15 @@ impl Association {
          self.handle_chunk_start();
  
          for c in &p.chunks {
@@ -202,7 +347,7 @@ index eec78c0..e10d542 100644
          }
  
          self.handle_chunk_end(now);
-@@ -1022,17 +1043,19 @@ impl Association {
+@@ -1022,17 +1046,19 @@ impl Association {
              }
              return Err(Error::ErrAbortChunk(err_str));
          } else if let Some(c) = chunk_any.downcast_ref::<ChunkError>() {
@@ -229,7 +374,15 @@ index eec78c0..e10d542 100644
              vec![]
          } else if let Some(c) = chunk_any.downcast_ref::<ChunkHeartbeat>() {
              self.handle_heartbeat(c)?
-@@ -1151,7 +1174,7 @@ impl Association {
+@@ -1103,6 +1129,7 @@ impl Association {
+             i.initial_tsn - 1
+         };
+         self.peer_last_rsn = i.initial_tsn.wrapping_sub(1);
++        self.early_resets.clear();
+         self.peer_supports_reconfig = false;
+ 
+         // Adopt the peer's advertised receive window and seed ssthresh from it,
+@@ -1151,7 +1178,7 @@ impl Association {
          };
  
          if self.my_cookie.is_none() {
@@ -238,7 +391,24 @@ index eec78c0..e10d542 100644
          }
  
          if let Some(my_cookie) = &self.my_cookie {
-@@ -1484,6 +1507,19 @@ impl Association {
+@@ -1200,6 +1227,7 @@ impl Association {
+             i.initial_tsn - 1
+         };
+         self.peer_last_rsn = i.initial_tsn.wrapping_sub(1);
++        self.early_resets.clear();
+         self.peer_supports_reconfig = false;
+         if self.source_port != p.common_header.destination_port
+             || self.destination_port != p.common_header.source_port
+@@ -1387,7 +1415,7 @@ impl Association {
+         let mut stream_handle_data = false;
+         if can_push && !self.is_acceptable_data(d) {
+             debug!(
+-                "[{}] discard invalid DATA: tsn={} si={} len={}",
++                "[{}] discard undeliverable DATA: tsn={} si={} len={}",
+                 self.side,
+                 d.tsn,
+                 d.stream_identifier,
+@@ -1484,6 +1512,19 @@ impl Association {
              }
          }
  
@@ -258,7 +428,19 @@ index eec78c0..e10d542 100644
          self.handle_peer_last_tsn_and_acknowledgement(immediate_sack)
      }
  
-@@ -1531,6 +1567,16 @@ impl Association {
+@@ -1494,6 +1535,11 @@ impl Association {
+             // There has to be some user data (RFC 9260 section 3.3.1). As the receiver window is
+             // counted in bytes of it, any amount of DATA without would fit.
+             && !d.user_data.is_empty()
++            // After stop() nothing reads the stream until the peer's reset retires it.
++            && self
++                .streams
++                .get(&d.stream_identifier)
++                .is_none_or(StreamState::is_read_open)
+     }
+ 
+     fn handle_sack(&mut self, d: &ChunkSelectiveAck, now: Instant) -> Result<Vec<Packet>> {
+@@ -1531,6 +1577,16 @@ impl Association {
              return Ok(vec![]);
          }
  
@@ -275,7 +457,26 @@ index eec78c0..e10d542 100644
          // Process selective ack
          let (bytes_acked_per_stream, total_bytes_acked, htna) =
              self.process_selective_ack(d, now)?;
-@@ -1930,10 +1976,46 @@ impl Association {
+@@ -1841,8 +1897,18 @@ impl Association {
+                 reset::ReceiveResetAction::Reply(result) => {
+                     reply.push(self.reconfig_response_packet(sequence, result));
+                 }
++                reset::ReceiveResetAction::Hold => {}
+                 reset::ReceiveResetAction::Apply => {
+                     self.reset_streams_if_any(sequence, true, reply)?;
++                    // Requests held because they arrived before this one can
++                    // now be processed, in order.
++                    while let Some(next) = self.take_next_early_reset() {
++                        let sequence = next.reconfig_request_sequence_number;
++                        if let reset::ReceiveResetAction::Apply = self.accept_incoming_reset(&next)
++                        {
++                            self.reset_streams_if_any(sequence, true, reply)?;
++                        }
++                    }
+                 }
+             }
+             self.immediate_ack_triggered = true;
+@@ -1930,10 +1996,46 @@ impl Association {
  
          let mut htna = d.cumulative_tsn_ack;
  
@@ -325,7 +526,7 @@ index eec78c0..e10d542 100644
  
                  let newly_acknowledged = self.inflight_queue.acknowledge(tsn);
                  let n_bytes_acked = if newly_acknowledged {
-@@ -1975,8 +2057,6 @@ impl Association {
+@@ -1975,8 +2077,6 @@ impl Association {
                              htna = tsn;
                          }
                      }
@@ -334,7 +535,21 @@ index eec78c0..e10d542 100644
                  }
              }
          }
-@@ -2936,8 +3016,8 @@ impl Association {
+@@ -2191,12 +2291,7 @@ impl Association {
+     /// outgoing one, unless `stop()` or an earlier boundary already did.
+     fn needs_reciprocal_reset(&self, id: StreamId) -> bool {
+         self.peer_supports_reconfig
+-            && self.streams.get(&id).is_some_and(|s| {
+-                matches!(
+-                    s.state,
+-                    RecvSendState::Readable | RecvSendState::ReadWritable
+-                )
+-            })
++            && self.streams.get(&id).is_some_and(StreamState::is_read_open)
+             && !self.pending_queue.is_resetting(id)
+     }
+ 
+@@ -2936,8 +3031,8 @@ impl Association {
                  .get(&c.stream_identifier)
                  .copied()
                  .ok_or_else(|| Error::OtherSctpErr("missing transmit stream".into()))?;
@@ -345,7 +560,7 @@ index eec78c0..e10d542 100644
          } else {
              None
          };
-@@ -2946,8 +3026,8 @@ impl Association {
+@@ -2946,8 +3041,8 @@ impl Association {
              self.transmit_streams.insert(si, tx);
          }
          for mut c in tail {
@@ -356,7 +571,7 @@ index eec78c0..e10d542 100644
                  c.tsn = self.generate_next_tsn();
                  inflight.push(c.tsn);
                  self.inflight_queue.push_no_check(c);
-@@ -3153,6 +3233,22 @@ impl Association {
+@@ -3153,6 +3248,22 @@ impl Association {
              }
          }
  
@@ -379,7 +594,7 @@ index eec78c0..e10d542 100644
          (chunks, sis_to_reset)
      }
  
-@@ -3353,14 +3449,14 @@ impl Association {
+@@ -3353,14 +3464,14 @@ impl Association {
          let si = first.stream_identifier;
          let slot = self.transmit_streams.get_mut(&si);
          let mut tx = slot.as_deref().copied().unwrap_or_default();
@@ -396,7 +611,7 @@ index eec78c0..e10d542 100644
              c.tsn = self.generate_next_tsn();
  
              // RTT baseline only; maxPacketLifeTime measures from `created_at`.
-@@ -3438,6 +3534,13 @@ impl Association {
+@@ -3438,6 +3549,13 @@ impl Association {
          self.awake_write_loop();
      }
  
@@ -410,6 +625,78 @@ index eec78c0..e10d542 100644
      /// buffered_amount returns total amount (in bytes) of currently buffered user data.
      /// This is used only by testing.
      pub(crate) fn buffered_amount(&self) -> usize {
+diff --git a/src/association/reset.rs b/src/association/reset.rs
+index 01a52dd..9d954bd 100644
+--- a/src/association/reset.rs
++++ b/src/association/reset.rs
+@@ -1,9 +1,20 @@
+ //! Reset requests retain their wire identity until the result is known.
+ //! Receipt (RFC 6525 E1) does not commit a new SSN space (H4), and duplicate
+ //! queries must not reset a reused SID or repeat a partially completed request.
++//!
++//! A request numbered past the next expected one is held, not refused, so that a
++//! peer with more than one request in flight (against RFC 6525 section 5.1.1, as
++//! pion and rtc 0.21.1 do) loses nothing when an earlier request is lost or
++//! overtaken. Such a peer drops a request on any response, so answering "Bad
++//! Sequence Number" would lose it for good, and every later request with it.
++//! Held requests are processed, in order, once the missing one arrives.
+ 
+ use super::*;
+ 
++/// How far past the next expected Re-configuration Request Sequence Number a
++/// request is held rather than refused.
++pub(super) const MAX_EARLY_RESETS: u32 = 16;
++
+ #[derive(Debug, Clone)]
+ pub(super) struct IncomingReset {
+     pub(super) original: ParamOutgoingResetRequest,
+@@ -20,6 +31,9 @@ pub(super) struct CompletedReset {
+ pub(super) enum ReceiveResetAction {
+     Apply,
+     Reply(ReconfigResult),
++    /// Ahead of the next expected request: kept, unanswered, until the requests
++    /// before it are processed.
++    Hold,
+ }
+ 
+ #[derive(Debug, Copy, Clone)]
+@@ -70,8 +84,21 @@ impl Association {
+                 ReconfigResult::ErrorBadSequenceNumber
+             });
+         }
+-        if sequence != self.peer_last_rsn.wrapping_add(1) {
+-            return ReceiveResetAction::Reply(ReconfigResult::ErrorBadSequenceNumber);
++        let ahead = sequence.wrapping_sub(self.peer_last_rsn.wrapping_add(1));
++        if ahead != 0 {
++            if ahead > MAX_EARLY_RESETS {
++                return ReceiveResetAction::Reply(ReconfigResult::ErrorBadSequenceNumber);
++            }
++            return match self.early_resets.get(&sequence) {
++                Some(held) if held != request => {
++                    ReceiveResetAction::Reply(ReconfigResult::ErrorBadSequenceNumber)
++                }
++                Some(_) => ReceiveResetAction::Hold,
++                None => {
++                    self.early_resets.insert(sequence, request.clone());
++                    ReceiveResetAction::Hold
++                }
++            };
+         }
+         self.peer_last_rsn = sequence;
+         self.reconfig_requests.insert(
+@@ -84,6 +111,12 @@ impl Association {
+         ReceiveResetAction::Apply
+     }
+ 
++    /// The held request that is now the next expected one, if any.
++    pub(super) fn take_next_early_reset(&mut self) -> Option<ParamOutgoingResetRequest> {
++        self.early_resets
++            .remove(&self.peer_last_rsn.wrapping_add(1))
++    }
++
+     pub(super) fn complete_incoming_reset(&mut self, sequence: u32) {
+         let Some(reset) = self.reconfig_requests.remove(&sequence) else {
+             return;
 diff --git a/src/association/retransmission_review_test.rs b/src/association/retransmission_review_test.rs
 index df2b65a..c15b713 100644
 --- a/src/association/retransmission_review_test.rs
@@ -445,6 +732,378 @@ index df2b65a..c15b713 100644
      a.rto_mgr.set_new_rtt(160);
      assert_eq!(Duration::from_millis(90), a.rtt());
  }
+diff --git a/src/association/stopped_receive_test.rs b/src/association/stopped_receive_test.rs
+new file mode 100644
+index 0000000..40e76b4
+--- /dev/null
++++ b/src/association/stopped_receive_test.rs
+@@ -0,0 +1,285 @@
++use super::transmit_reset_test::{
++    receive_reset_response, reconfig_results, reset_config, reset_requests,
++};
++use super::*;
++
++fn data(
++    tsn: u32,
++    si: u16,
++    ssn: u16,
++    begin: bool,
++    end: bool,
++    payload: &'static [u8],
++) -> ChunkPayloadData {
++    ChunkPayloadData {
++        tsn,
++        stream_identifier: si,
++        stream_sequence_number: ssn,
++        beginning_fragment: begin,
++        ending_fragment: end,
++        payload_type: PayloadProtocolIdentifier::Binary,
++        user_data: Bytes::from_static(payload),
++        ..Default::default()
++    }
++}
++
++fn readable_ids(a: &mut Association) -> Vec<u16> {
++    let mut ids = vec![];
++    while let Some(event) = a.poll() {
++        if let Event::Stream(StreamEvent::Readable { id }) = event {
++            ids.push(id);
++        }
++    }
++    ids
++}
++
++#[test]
++fn test_stop_releases_unread_messages_and_their_window() -> Result<()> {
++    for close in [false, true] {
++        let mut a = timed_test_association();
++        let now = Instant::now();
++        a.open_stream(1, PayloadProtocolIdentifier::Binary)?;
++        let first = a.peer_last_tsn.wrapping_add(1);
++        let full = a.get_my_receiver_window_credit();
++        a.handle_data(&data(first, 1, 0, true, true, b"complete"))?;
++        a.handle_data(&data(
++            first.wrapping_add(1),
++            1,
++            1,
++            true,
++            false,
++            b"first fragment",
++        ))?;
++        assert!(a.get_my_receiver_window_credit() < full);
++        if close {
++            a.stream(1)?.close(now)?;
++        } else {
++            a.stream(1)?.stop(now)?;
++        }
++        assert_eq!(full, a.get_my_receiver_window_credit());
++        assert!(matches!(
++            a.stream(1)?.read_sctp(),
++            Err(Error::ErrStreamClosed)
++        ));
++        readable_ids(&mut a);
++        // The rest of the message is acknowledged but never delivered.
++        a.handle_data(&data(
++            first.wrapping_add(2),
++            1,
++            1,
++            false,
++            true,
++            b"last fragment",
++        ))?;
++        assert_eq!(first.wrapping_add(2), a.peer_last_tsn);
++        assert_eq!(full, a.get_my_receiver_window_credit());
++        assert!(readable_ids(&mut a).is_empty());
++    }
++    Ok(())
++}
++
++#[test]
++fn test_data_for_a_stopped_stream_is_acknowledged_without_readable_events() -> Result<()> {
++    let mut a = timed_test_association();
++    let now = Instant::now();
++    a.open_stream(1, PayloadProtocolIdentifier::Binary)?;
++    a.open_stream(2, PayloadProtocolIdentifier::Binary)?;
++    a.stream(1)?.close(now)?;
++    let first = a.peer_last_tsn.wrapping_add(1);
++    let full = a.get_my_receiver_window_credit();
++    a.handle_data(&data(first, 2, 0, true, true, b"open 0"))?;
++    a.handle_data(&data(first.wrapping_add(1), 1, 0, true, true, b"closed 0"))?;
++    // A gap: the closed stream's DATA is still tracked for the SACK.
++    a.handle_data(&data(first.wrapping_add(4), 1, 2, true, true, b"closed 2"))?;
++    assert_eq!(first.wrapping_add(1), a.peer_last_tsn);
++    assert!(
++        !a.payload_queue
++            .get_gap_ack_blocks(a.peer_last_tsn)
++            .is_empty()
++    );
++    a.handle_data(&data(first.wrapping_add(3), 1, 1, true, true, b"closed 1"))?;
++    a.handle_data(&data(first.wrapping_add(2), 2, 1, true, true, b"open 1"))?;
++    assert_eq!(first.wrapping_add(4), a.peer_last_tsn);
++    assert!(
++        a.payload_queue
++            .get_gap_ack_blocks(a.peer_last_tsn)
++            .is_empty()
++    );
++    assert_eq!(vec![2, 2], readable_ids(&mut a));
++    for expected in [&b"open 0"[..], b"open 1"] {
++        let message = a.stream(2)?.read_sctp()?.unwrap();
++        let mut buf = vec![0; 64];
++        let n = message.read(&mut buf)?;
++        assert_eq!(expected, &buf[..n]);
++    }
++    assert!(a.stream(2)?.read_sctp()?.is_none());
++    assert_eq!(full, a.get_my_receiver_window_credit());
++    Ok(())
++}
++
++#[test]
++fn test_peer_reset_completes_for_a_stopped_stream_with_unread_data() -> Result<()> {
++    for close in [false, true] {
++        let mut a = timed_test_association();
++        let now = Instant::now();
++        a.open_stream(1, PayloadProtocolIdentifier::Binary)?;
++        let first = a.peer_last_tsn.wrapping_add(1);
++        a.handle_data(&data(first, 1, 0, true, true, b"never read"))?;
++        if close {
++            a.stream(1)?.close(now)?;
++        } else {
++            a.stream(1)?.stop(now)?;
++        }
++        let ours = reset_requests(&a.gather_outbound(now).0).remove(0);
++        receive_reset_response(&mut a, now, &ours, ReconfigResult::SuccessPerformed)?;
++        while a.poll().is_some() {}
++        let reciprocal = ParamOutgoingResetRequest {
++            reconfig_request_sequence_number: a.expected_reset_sequence(),
++            reconfig_response_sequence_number: ours.reconfig_request_sequence_number,
++            sender_last_tsn: a.peer_last_tsn,
++            stream_identifiers: vec![1],
++        };
++        // Unread data of a stopped stream cannot keep the reset In progress.
++        let reply = a.handle_reconfig(now, &reset_config(&reciprocal))?;
++        assert_eq!(
++            vec![ReconfigResult::SuccessPerformed],
++            reconfig_results(&reply)
++        );
++        assert!(!a.streams.contains_key(&1));
++        assert!(matches!(
++            a.poll(),
++            Some(Event::AssociationLost {
++                id: 1,
++                reason: AssociationError::Reset
++            })
++        ));
++        assert!(a.poll().is_none(), "the stream is retired once");
++        // stop() already reset this direction.
++        assert!(reset_requests(&a.gather_outbound(now).0).is_empty());
++        // The peer may now use the SID again.
++        a.handle_data(&data(
++            first.wrapping_add(1),
++            1,
++            0,
++            true,
++            true,
++            b"next channel",
++        ))?;
++        assert!(a.stream(1)?.read_sctp()?.is_some());
++    }
++    Ok(())
++}
++
++#[test]
++fn test_a_stopped_stream_cannot_exhaust_the_receive_window() -> Result<()> {
++    for data_before_stop in [true, false] {
++        let mut a = timed_test_association();
++        let now = Instant::now();
++        a.max_receive_buffer_size = 10;
++        a.open_stream(1, PayloadProtocolIdentifier::Binary)?;
++        a.open_stream(2, PayloadProtocolIdentifier::Binary)?;
++        let first = a.peer_last_tsn.wrapping_add(1);
++        let fill = data(first, 1, 0, true, true, b"ten bytes!");
++        if data_before_stop {
++            a.handle_data(&fill)?;
++            a.stream(1)?.stop(now)?;
++        } else {
++            a.stream(1)?.stop(now)?;
++            a.handle_data(&fill)?;
++        }
++        // Another stream's fragmented message still fits once the stopped
++        // stream holds nothing.
++        a.handle_data(&data(first.wrapping_add(1), 2, 0, true, false, b"abcd"))?;
++        a.handle_data(&data(first.wrapping_add(2), 2, 0, false, false, b"efgh"))?;
++        a.handle_data(&data(first.wrapping_add(3), 2, 0, false, true, b"ijkl"))?;
++        assert_eq!(first.wrapping_add(3), a.peer_last_tsn);
++        let message = a.stream(2)?.read_sctp()?.unwrap();
++        let mut buf = vec![0; 16];
++        let n = message.read(&mut buf)?;
++        assert_eq!(b"abcdefghijkl", &buf[..n]);
++    }
++    Ok(())
++}
++
++#[test]
++fn test_deferred_reset_of_a_stopped_stream_completes_with_its_data() -> Result<()> {
++    let mut a = timed_test_association();
++    let now = Instant::now();
++    a.open_stream(1, PayloadProtocolIdentifier::Binary)?;
++    a.stream(1)?.stop(now)?;
++    let ours = reset_requests(&a.gather_outbound(now).0).remove(0);
++    receive_reset_response(&mut a, now, &ours, ReconfigResult::SuccessPerformed)?;
++    let first = a.peer_last_tsn.wrapping_add(1);
++    // E2: the peer's reset waits for two DATA, which arrive out of order.
++    let reset = ParamOutgoingResetRequest {
++        reconfig_request_sequence_number: a.expected_reset_sequence(),
++        reconfig_response_sequence_number: ours.reconfig_request_sequence_number,
++        sender_last_tsn: first.wrapping_add(1),
++        stream_identifiers: vec![1],
++    };
++    let reply = a.handle_reconfig(now, &reset_config(&reset))?;
++    assert_eq!(vec![ReconfigResult::InProgress], reconfig_results(&reply));
++    let reply = a.handle_data(&data(first.wrapping_add(1), 1, 1, true, true, b"old 1"))?;
++    assert!(reconfig_results(&reply).is_empty());
++    let reply = a.handle_data(&data(first, 1, 0, true, true, b"old 0"))?;
++    assert_eq!(
++        vec![ReconfigResult::SuccessPerformed],
++        reconfig_results(&reply)
++    );
++    assert!(!a.streams.contains_key(&1));
++    a.handle_data(&data(first.wrapping_add(2), 1, 0, true, true, b"new 0"))?;
++    let message = a.stream(1)?.read_sctp()?.unwrap();
++    let mut buf = vec![0; 16];
++    let n = message.read(&mut buf)?;
++    assert_eq!(b"new 0", &buf[..n]);
++    Ok(())
++}
++
++#[test]
++fn test_closing_completes_a_peer_reset_waiting_for_unread_data() -> Result<()> {
++    for close in [false, true] {
++        let mut a = timed_test_association();
++        let now = Instant::now();
++        a.open_stream(1, PayloadProtocolIdentifier::Binary)?;
++        let first = a.peer_last_tsn.wrapping_add(1);
++        a.handle_data(&data(first, 1, 0, true, true, b"unread"))?;
++        let reset = ParamOutgoingResetRequest {
++            reconfig_request_sequence_number: a.expected_reset_sequence(),
++            reconfig_response_sequence_number: a.my_next_rsn.wrapping_sub(1),
++            sender_last_tsn: first,
++            stream_identifiers: vec![1],
++        };
++        // The peer closes first: its reset waits for the unread message.
++        let reply = a.handle_reconfig(now, &reset_config(&reset))?;
++        assert_eq!(vec![ReconfigResult::InProgress], reconfig_results(&reply));
++        while a.poll().is_some() {}
++        if close {
++            a.stream(1)?.close(now)?;
++        } else {
++            a.stream(1)?.stop(now)?;
++        }
++        assert!(!a.streams.contains_key(&1));
++        assert!(matches!(
++            a.poll(),
++            Some(Event::AssociationLost {
++                id: 1,
++                reason: AssociationError::Reset
++            })
++        ));
++        assert!(a.poll().is_none());
++        let packets = a.gather_outbound(now).0;
++        let parsed: Vec<Packet> = packets
++            .iter()
++            .map(|raw| Packet::unmarshal(raw).unwrap())
++            .collect();
++        assert_eq!(
++            vec![ReconfigResult::SuccessPerformed],
++            reconfig_results(&parsed)
++        );
++        // The local close resets this direction once.
++        let requests = reset_requests(&packets);
++        assert_eq!(1, requests.len());
++        assert_eq!(vec![1], requests[0].stream_identifiers);
++    }
++    Ok(())
++}
+diff --git a/src/association/stream.rs b/src/association/stream.rs
+index 3b03adc..22beecd 100644
+--- a/src/association/stream.rs
++++ b/src/association/stream.rs
+@@ -281,7 +281,9 @@ impl Stream<'_> {
+     }
+ 
+     /// stop closes the read-direction of the stream.
+-    /// Future calls to read are not permitted after calling stop.
++    /// Future calls to read are not permitted after calling stop. Messages not
++    /// read yet are dropped, and DATA that arrives later is acknowledged
++    /// without being delivered.
+     ///
+     /// `now` is the instant the caller is acting at: resetting the stream queues an outgoing
+     /// chunk, so it is on the same write path as [`write_sctp`](Self::write_sctp).
+@@ -290,12 +292,7 @@ impl Stream<'_> {
+             .association
+             .streams
+             .get(&self.stream_identifier)
+-            .is_some_and(|s| {
+-                matches!(
+-                    s.state,
+-                    RecvSendState::Readable | RecvSendState::ReadWritable
+-                )
+-            });
++            .is_some_and(StreamState::is_read_open);
+         if reset {
+             // Reset the outgoing stream
+             // https://tools.ietf.org/html/rfc6525
+@@ -304,7 +301,13 @@ impl Stream<'_> {
+         }
+         if let Some(s) = self.association.streams.get_mut(&self.stream_identifier) {
+             s.state = ((s.state as u8) & 0x2).into();
++            // Nothing can read these messages any more. Keeping them would
++            // hold receive window and an incoming reset waiting for a drain.
++            s.reassembly_queue = ReassemblyQueue::new(self.stream_identifier);
+         }
++        // A peer reset already deferred for those messages can complete now.
++        self.association
++            .retry_deferred_resets(self.stream_identifier);
+ 
+         Ok(())
+     }
+@@ -507,25 +510,29 @@ impl StreamState {
+         }
+     }
+ 
++    /// Whether the application may still read, i.e. `stop()` has not closed the read half.
++    pub(crate) fn is_read_open(&self) -> bool {
++        matches!(
++            self.state,
++            RecvSendState::Readable | RecvSendState::ReadWritable
++        )
++    }
++
+     pub(crate) fn handle_data(&mut self, pd: &ChunkPayloadData) -> bool {
+         self.reassembly_queue.push(pd.clone())
+     }
+ 
+-    pub(crate) fn handle_forward_tsn_for_ordered(&mut self, ssn: u16) {
+-        if self.unordered {
+-            return; // unordered chunks are handled by handleForwardUnordered method
+-        }
++    // The peer chooses ordered or unordered delivery per message (RFC 9260
++    // section 6.6), so `self.unordered`, which only sets how this side sends,
++    // must not select what FORWARD TSN skips (RFC 3758 section 3.6).
+ 
++    pub(crate) fn handle_forward_tsn_for_ordered(&mut self, ssn: u16) {
+         // Remove all chunks older than or equal to the new TSN from
+         // the reassembly_queue.
+         self.reassembly_queue.forward_tsn_for_ordered(ssn);
+     }
+ 
+     pub(crate) fn handle_forward_tsn_for_unordered(&mut self, new_cumulative_tsn: u32) {
+-        if !self.unordered {
+-            return; // ordered chunks are handled by handleForwardTSNOrdered method
+-        }
+-
+         // Remove all chunks older than or equal to the new TSN from
+         // the reassembly_queue.
+         self.reassembly_queue
 diff --git a/src/association/timer.rs b/src/association/timer.rs
 index 1d36678..1f5fa8d 100644
 --- a/src/association/timer.rs
@@ -631,9 +1290,35 @@ index 5738dd3..022b19a 100644
      }
  }
 diff --git a/src/association/transmit_reset_test.rs b/src/association/transmit_reset_test.rs
-index 39efcc3..cb2c287 100644
+index 39efcc3..2299180 100644
 --- a/src/association/transmit_reset_test.rs
 +++ b/src/association/transmit_reset_test.rs
+@@ -1,6 +1,6 @@
+ use super::*;
+ 
+-fn reset_requests(packets: &[Bytes]) -> Vec<ParamOutgoingResetRequest> {
++pub(super) fn reset_requests(packets: &[Bytes]) -> Vec<ParamOutgoingResetRequest> {
+     packets
+         .iter()
+         .flat_map(|raw| Packet::unmarshal(raw).unwrap().chunks)
+@@ -14,7 +14,7 @@ fn reset_requests(packets: &[Bytes]) -> Vec<ParamOutgoingResetRequest> {
+         .collect()
+ }
+ 
+-fn receive_reset_response(
++pub(super) fn receive_reset_response(
+     a: &mut Association,
+     now: Instant,
+     request: &ParamOutgoingResetRequest,
+@@ -33,7 +33,7 @@ fn receive_reset_response(
+     Ok(())
+ }
+ 
+-fn reset_config(request: &ParamOutgoingResetRequest) -> ChunkReconfig {
++pub(super) fn reset_config(request: &ParamOutgoingResetRequest) -> ChunkReconfig {
+     ChunkReconfig {
+         param_a: Some(Box::new(request.clone())),
+         ..Default::default()
 @@ -109,7 +109,7 @@ fn test_reset_result_renumbers_only_released_messages() -> Result<()> {
                      let now = Instant::now();
                      let ppi = PayloadProtocolIdentifier::Binary;
@@ -643,6 +1328,15 @@ index 39efcc3..cb2c287 100644
                      a.stream(1)?
                          .write_sctp(now, &Bytes::from_static(b"old"), ppi)?;
                      let old_tsn = transmitted_data(&a.gather_outbound(now).0)[0].tsn;
+@@ -658,7 +658,7 @@ fn test_incoming_reset_without_peer_advertisement_gets_response_only() -> Result
+     Ok(())
+ }
+ 
+-fn reconfig_results(packets: &[Packet]) -> Vec<ReconfigResult> {
++pub(super) fn reconfig_results(packets: &[Packet]) -> Vec<ReconfigResult> {
+     packets
+         .iter()
+         .flat_map(|p| &p.chunks)
 @@ -729,7 +729,7 @@ fn test_pending_reset_can_contain_two_stream_generations() -> Result<()> {
                              }
                          }
@@ -652,7 +1346,94 @@ index 39efcc3..cb2c287 100644
                      let mut receiver = timed_test_association();
                      receiver.peer_last_tsn = sent[0].tsn - 1;
                      for chunk in &sent {
-@@ -1302,3 +1302,39 @@ fn test_acknowledged_data_keeps_unanswered_reset_from_closing_association() -> R
+@@ -1102,6 +1102,86 @@ fn test_duplicate_reset_with_changed_payload_never_reexecutes() -> Result<()> {
+     Ok(())
+ }
+ 
++/// A peer with two requests in flight (pion, rtc 0.21.1) drops a request on any
++/// response, so refusing the second because the first was lost lost it for good,
++/// and every request after it (rtc#349). It is held until the first arrives.
++#[test]
++fn test_request_ahead_of_a_lost_one_is_held_until_the_gap_fills() -> Result<()> {
++    for first in [10u32, u32::MAX] {
++        let mut a = timed_test_association();
++        let now = Instant::now();
++        let ppi = PayloadProtocolIdentifier::Binary;
++        let request = |sequence: u32, streams: Vec<u16>| ParamOutgoingResetRequest {
++            reconfig_request_sequence_number: sequence,
++            sender_last_tsn: 0,
++            stream_identifiers: streams,
++            ..Default::default()
++        };
++        a.peer_last_tsn = 0;
++        a.peer_last_rsn = first.wrapping_sub(1);
++        a.open_stream(1, ppi)?;
++        a.open_stream(2, ppi)?;
++        let lost = request(first, vec![1]);
++        let second = request(first.wrapping_add(1), vec![2]);
++
++        // The first request is lost: the second arrives alone, and again when
++        // the peer retransmits it. Neither is answered, and nothing is reset.
++        for _ in 0..2 {
++            let reply = a.handle_reconfig(now, &reset_config(&second))?;
++            assert!(reconfig_results(&reply).is_empty(), "{first}: {reply:?}");
++            assert!(a.stream(2).is_ok());
++        }
++        // A different request under the same number is still refused.
++        assert_eq!(
++            vec![ReconfigResult::ErrorBadSequenceNumber],
++            reconfig_results(
++                &a.handle_reconfig(now, &reset_config(&request(first.wrapping_add(1), vec![1])))?
++            )
++        );
++
++        // The retransmitted first request completes both, in order.
++        let reply = a.handle_reconfig(now, &reset_config(&lost))?;
++        assert_eq!(
++            vec![
++                ReconfigResult::SuccessPerformed,
++                ReconfigResult::SuccessPerformed
++            ],
++            reconfig_results(&reply)
++        );
++        assert!(a.stream(1).is_err() && a.stream(2).is_err());
++        assert_eq!(first.wrapping_add(1), a.peer_last_rsn);
++        assert!(a.early_resets.is_empty());
++
++        // Both are replays now, and the next request is accepted.
++        a.open_stream(2, ppi)?;
++        assert_eq!(
++            vec![ReconfigResult::SuccessPerformed],
++            reconfig_results(&a.handle_reconfig(now, &reset_config(&second))?)
++        );
++        assert!(
++            a.stream(2).is_ok(),
++            "a replay must not reset the reused SID"
++        );
++        assert_eq!(
++            vec![ReconfigResult::SuccessPerformed],
++            reconfig_results(
++                &a.handle_reconfig(now, &reset_config(&request(first.wrapping_add(2), vec![2])))?
++            )
++        );
++
++        // Too far ahead is still refused, and holds nothing.
++        let far = first
++            .wrapping_add(3)
++            .wrapping_add(reset::MAX_EARLY_RESETS + 1);
++        assert_eq!(
++            vec![ReconfigResult::ErrorBadSequenceNumber],
++            reconfig_results(&a.handle_reconfig(now, &reset_config(&request(far, vec![1])))?)
++        );
++        assert!(a.early_resets.is_empty());
++    }
++    Ok(())
++}
++
+ fn responses(packets: &[Bytes]) -> Vec<ReconfigResult> {
+     let packets: Vec<Packet> = packets
+         .iter()
+@@ -1302,3 +1382,39 @@ fn test_acknowledged_data_keeps_unanswered_reset_from_closing_association() -> R
      assert!(a.is_closed());
      Ok(())
  }

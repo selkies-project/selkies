@@ -38,6 +38,7 @@ fn resize_tool(prog: &str, args: &[String]) -> i32 {
         eprintln!("usage: {prog} <WxH>");
         return 2;
     };
+    #[cfg(target_os = "linux")]
     if let Some(answer) = selkies::display::control::request_resize(resolution) {
         println!("{answer}");
         return 0;
@@ -107,9 +108,12 @@ fn main() -> ExitCode {
         print!("{}", Settings::help_text(&selkies::commands::help_epilog()));
         return ExitCode::SUCCESS;
     }
-    selkies::commands::carried::become_unpacked();
-    if selkies::commands::standalone::wanted(&args, |name| std::env::var(name).ok()) {
-        return ExitCode::from(selkies::commands::standalone::main().clamp(0, 255) as u8);
+    #[cfg(target_os = "linux")]
+    {
+        selkies::commands::carried::become_unpacked();
+        if selkies::commands::standalone::wanted(&args, |name| std::env::var(name).ok()) {
+            return ExitCode::from(selkies::commands::standalone::main().clamp(0, 255) as u8);
+        }
     }
     selkies::commands::install_tool("gpu-probe", gpu_probe_tool);
     selkies::commands::install_tool("resize", resize_tool);
@@ -118,6 +122,8 @@ fn main() -> ExitCode {
     if let Some(status) = selkies::commands::run(&std::env::args().collect::<Vec<_>>()) {
         return ExitCode::from(status.clamp(0, 255) as u8);
     }
+    #[cfg(windows)]
+    selkies::server::keep_log();
     selkies::log::configure(false);
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     selkies::server::configure_video_allocations();
@@ -128,8 +134,10 @@ fn main() -> ExitCode {
             warn!(target: "settings", "Ignoring unrecognized argument {}", token.split('=').next().unwrap_or(token));
         }
     }
+    #[cfg(target_os = "linux")]
     let quarantine = selkies::quarantine::Mode::parse(resolved.quarantine_xdg());
     settings::install(resolved);
+    #[cfg(target_os = "linux")]
     if let Some(root) = selkies::quarantine::apply_to_process(quarantine) {
         info!(target: "main", "The session's writes are quarantined ({}) under {}", quarantine.name(), root.display());
     }

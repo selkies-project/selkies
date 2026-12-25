@@ -36,9 +36,8 @@ import { cn } from "@/lib/utils"
 import { toast } from "sonner"
 import { onCoreMessage } from "@/utils"
 
-import { withSessionToken } from "../../../selkies-web-core/lib/session-token.ts"
 import { fields, messageOf } from "../../../selkies-web-core/lib/narrow.ts"
-import { type FileManagerItem, listSessionFiles, request } from "@/lib/session-files"
+import { type FileManagerItem, downloadSessionFile, listSessionFiles, request } from "@/lib/session-files"
 
 /** How the pane lays a directory out, chosen by the view switcher. */
 type FileManagerView = "details" | "list" | "cards"
@@ -191,25 +190,6 @@ export function FileManager({
     [ensureLoaded]
   )
 
-  // A download is a navigation rather than a fetch, so it cannot carry a
-  // header; the query token is what reaches the route in that case. A folder
-  // has no single file to fetch, so it goes to the archive route instead.
-  // Page-relative: the browser resolves them against this page.
-  const fileUrl = React.useCallback(
-    (entryPath: string) => {
-      const segments = entryPath.split("/").map((seg) => encodeURIComponent(seg))
-      return withSessionToken(["api/files", ...segments].join("/"))
-    },
-    []
-  )
-
-  const archiveUrl = React.useCallback(
-    (entryPath: string) => {
-      return withSessionToken(`api/file-manager/zip?path=${encodeURIComponent(entryPath)}`)
-    },
-    []
-  )
-
   const post = (action: string, body: unknown) => request(`${apiBase}/${action}`, body)
 
   // A file's name is not its download: the row's Download button is, so a
@@ -222,19 +202,9 @@ export function FileManager({
     [navigateTo]
   )
 
-  // A save through an anchor's download attribute: a navigation to the same
-  // URL fires beforeunload before the request leaves, and the core tears the
-  // session down on that event even though the attachment keeps the tab.
   const handleDownload = React.useCallback(
-    (item: FileManagerItem) => {
-      const anchor = document.createElement("a")
-      anchor.href = item.is_dir ? archiveUrl(item.path) : fileUrl(item.path)
-      anchor.download = ""
-      document.body.appendChild(anchor)
-      anchor.click()
-      anchor.remove()
-    },
-    [archiveUrl, fileUrl]
+    (item: FileManagerItem) => downloadSessionFile(item.path, item.is_dir),
+    []
   )
 
   const handleCreateFolder = async () => {

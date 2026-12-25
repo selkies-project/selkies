@@ -95,7 +95,7 @@
  * `touchinput:touch`, `sidebarVisibilityChanged`, `statsOpen`, `pagePing`,
  * answered with `pagePong` (lib/page-ping.ts), and
  * `setColorScheme` (lib/color-scheme.ts, which takes it itself), and posts
- * `pipelineStatusUpdate`, `sidebarButtonStatusUpdate`, `serverSettings`,
+ * `pipelineStatusUpdate`, `sidebarButtonStatusUpdate`, `serverSettings`, `streamTransport`,
  * `systemApps`, `stats` (to the parent window), `clientRoleUpdate`,
  * `effectiveCursorState`, `scalingDpiFollowed`,
  * `screenScalingChanged` (lib/screen-scaling.ts), `trackpadModeUpdate`,
@@ -155,7 +155,7 @@ import { currentColorScheme, onColorSchemeChange } from './lib/color-scheme.ts';
 import { installAuthGuard } from './lib/auth-guard.ts';
 import { workersBlocked } from './lib/worker-block.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders, sessionTokenProtocols } from './lib/session-token.ts';
-import { urlFragmentKeyword } from './lib/page-url.ts';
+import { queryDisplayId, queryViewOnly, readUrlFragment, urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, isEncoderBackends, tenBitStream, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
@@ -163,7 +163,7 @@ import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, webTransportBar, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, selectedDisplayId, rememberSelectedDisplay, isDisplayId, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import {
   wireCodecName, wireFrameIsKey, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor,
@@ -176,6 +176,11 @@ import { installConsoleDiagnostics } from './lib/diagnostics.ts';
 // The decode gate, likewise by source, for the worker's own copy of it.
 import decodeGateSource from './lib/decode-gate.ts?raw';
 import decodePaceSource from './lib/decode-pace.ts?raw';
+// The session socket over WebTransport, by source, for the socket worker, and
+// the module it imports ahead of it.
+import webTransportRepairSource from './lib/webtransport-repair.ts?raw';
+import webTransportSocketSource from './lib/webtransport-socket.ts?raw';
+import type { WebTransportOutcome } from './lib/webtransport-socket.ts';
 import { createStripeClock } from './lib/stripe-clock.ts';
 import { createChunkStamp } from './lib/chunk-stamp.ts';
 import { createFrameFit } from './lib/fit-frame.ts';
@@ -187,6 +192,7 @@ import { DecodePace } from './lib/decode-pace.ts';
 import { DecodeGate } from './lib/decode-gate.ts';
 import { WebcamCapture, WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
 import { createPrintJobs, printDocument } from './lib/print-jobs.ts';
+import { offerCopiedFiles } from './lib/copied-files.ts';
 import { createFileDialogs } from './lib/file-dialogs.ts';
 import { forwardAppsEvent } from './lib/app-commands.ts';
 import type { ClipboardDigest, ClipboardSkip, LocalClipboardSender } from './lib/clipboard-sync.ts';
@@ -311,12 +317,12 @@ function extractOpusFrames(arrayBuffer: ArrayBuffer): ArrayBuffer[] {
  * closure state of one session; the public surface is the `window` contract
  * described in the module docblock.
  */
-export default function websockets(): void {
+export default function websockets(overWebTransport: boolean): void {
 installConsoleDiagnostics();
 window.selkiesCollectTransportDiagnostics = (): Promise<Record<string, unknown>> => {
   const latest = window.stream_stats?.latest ?? null;
   return Promise.resolve({
-    transport: 'websockets',
+    transport: webTransportOn ? 'webtransport' : 'websockets',
     fps: window.fps ?? null,
     rtt_ms: latest?.rtt_ms ?? null,
     throttled: latest?.throttled ?? null,
@@ -349,7 +355,7 @@ interface SocketClose {
 /** A JSON message from the server on the session socket, by its `type`. */
 /** The JSON messages the server sends over the socket, by `type`. */
 const SERVER_MESSAGE_TYPES: readonly string[] = ['stream_info', 'stream_stats', 'display_settings', 'server_settings',
-  'server_apps', 'print_document', 'file_dialog', 'media_player', 'pipeline_status', 'stream_resolution'];
+  'server_apps', 'print_document', 'file_dialog', 'clipboard_files', 'media_player', 'pipeline_status', 'stream_resolution'];
 
 /**
  * Whether a parsed socket message is one the server sends: a known `type`
@@ -369,6 +375,7 @@ function isServerMessage(value: unknown): value is ServerMessage {
     case 'pipeline_status': return true;
     case 'print_document': return typeof value.name === 'string' && typeof value.size_bytes === 'number';
     case 'file_dialog': return typeof value.id === 'string';
+    case 'clipboard_files': return Array.isArray(value.files);
     case 'media_player': return typeof value.state === 'string';
     case 'stream_resolution': return dimension(value.width) && dimension(value.height);
     default: return false;
@@ -396,6 +403,7 @@ type ServerMessage =
   | { type: 'server_apps'; apps?: unknown }
   | ({ type: 'print_document' } & PrintDocument)
   | { type: 'file_dialog'; id: string }
+  | { type: 'clipboard_files'; files: unknown[] }
   | { type: 'media_player'; state: string }
   | { type: 'pipeline_status'; video?: boolean; audio?: boolean }
   | { type: 'stream_resolution'; displayId?: string; width: number | string; height: number | string };
@@ -420,6 +428,7 @@ type SocketWorkerMessage =
   | { type: 'buffered'; amount: number }
   | { type: 'audioTick' | 'open' | 'error' }
   | { type: 'pagePong'; key: number }
+  | { type: 'webtransport'; outcome: WebTransportOutcome }
   | ({ type: 'close' } & SocketClose);
 
 /** A decoded JPEG stripe: a frame or a bitmap, closed once drawn, or an image, which has nothing to close. */
@@ -427,6 +436,42 @@ type StripeImage =
   | (VideoFrame & { width?: undefined; height?: undefined })
   | (ImageBitmap & { displayWidth?: undefined; displayHeight?: undefined })
   | (HTMLImageElement & { displayWidth?: undefined; displayHeight?: undefined; close?: undefined });
+
+/** What the socket worker asks the server for a WebTransport session with (`openWebTransport`). */
+interface WebTransportAsk {
+  /** `/api/webtransport` on the page's own origin, with the query of the socket's URL. */
+  offer: string;
+  headers: Record<string, string>;
+  /** How long the session may take to open, in ms. */
+  patience: number;
+  /** Whether this page has had one: a server not reached is then waited for rather than asked for a WebSocket. */
+  again: boolean;
+}
+
+/**
+ * Whether a session has opened on this page, whether its socket is one now,
+ * and how many attempts in a row came to nothing: an offer whose session did
+ * not open, or one that was cut before it had held for RECONNECT_STABLE_MS, as
+ * a network cuts it that lets a handshake through and little after it.
+ */
+let webTransportOpened = false;
+let webTransportOn = false;
+let webTransportFailed = 0;
+/** Whether the socket opened last asked for a session first. */
+let webTransportAsked = false;
+/**
+ * Whether the server's mode is WebTransport, what the last attempt at a session
+ * came to, and whether the socket was closed here to go from one transport to
+ * the other, whose successor then opens at once.
+ */
+let webTransportWanted = overWebTransport;
+let webTransportOutcome: WebTransportOutcome | null = null;
+let changingTransport = false;
+
+/** How long a WebTransport session may take to open before the WebSocket is opened instead. */
+const WEBTRANSPORT_PATIENCE_MS = 1500;
+/** The longest an attempt at one takes, its offer and twice that patience (`openWebTransport`). */
+const WEBTRANSPORT_ATTEMPT_MS = 6000;
 
 /**
  * The session socket as the client drives it: a `WebSocket`, or the
@@ -561,6 +606,8 @@ let jpegStripeRenderQueue: { image: StripeImage; startY: number; frameId: number
 let jpegStripeDecodesPending = 0;
 let isVideoPipelineActive = true;
 let isAudioPipelineActive = true;
+/** Audio paused only because this page streamed the second display; restored on primary. */
+let audioPausedForSecondary = false;
 let isMicrophoneActive = false;
 let isWebcamActive = false;
 let isGamepadEnabled: boolean;
@@ -622,6 +669,9 @@ let webcamMaxBitrate: number | undefined;
 let preferredWebcamDeviceId: string | null = null;
 let displayId = 'primary';
 let displayPosition = 'right';
+/** This page switched to the second display in the same window; it keeps its own density
+ * instead of the separate-window secondary's copy of the primary's published scale. */
+let sameWindowSecondary = false;
 /**
  * Stored settings sent to the server only beside the explicit-choice marker a
  * dashboard writes when the user picks them. The core stores every value it
@@ -682,6 +732,8 @@ let socketOpenedAt = 0;
 let entryPageValidators: string | null = null;
 /** Opens a new session socket with every handler bound; set by initWebsockets. */
 let reopenSessionSocket: (() => void) | null = null;
+/** Initializes the playback audio pipeline for a switch back to the primary display; set by initWebsockets. */
+let resumeAudioForPrimaryDisplay: (() => void) | null = null;
 /**
  * First in-place reconnect after a drop, doubled per attempt up to
  * RECONNECT_MAX_MS: an attempt is one GET while the server is away, so a
@@ -871,12 +923,15 @@ let serverWayland = false;
 let serverFingerScroll = false;
 /** Whether the session takes a pen's pressure, tilt and eraser (the display config's `pen`). */
 let serverPen = false;
+/** Whether the session takes fingers as a touchscreen's contacts (the display config's `touch`). */
+let serverTouch = false;
 /** Whether the session's gamepad slots take a pad's motion (the display config's `gamepad_motion`). */
 let serverGamepadMotion = false;
 /** Stream pixels per CSS pixel this page requests and draws at (lib/stream-density.ts). */
 function streamDensity(): number {
   return streamDensityOf({ useCssScaling, localScale: scalingDPI / 96, manual: window.manual_resolution,
-                           displayId, layouts: latestDisplayLayouts, shared: isSharedMode, wayland: serverWayland });
+                           displayId: sameWindowSecondary ? 'primary' : displayId, layouts: latestDisplayLayouts,
+                           shared: isSharedMode, wayland: serverWayland });
 }
 /** The density the last request was built on; a change re-requests on a secondary. */
 let appliedStreamDensity = 0;
@@ -1029,7 +1084,7 @@ let use_browser_cursors = true;
  */
 function applyEffectiveCursorSetting(): void {
     const userPreference = use_browser_cursors;
-    const isMultiMonitorActive = (displayId === 'display2' || (displayId === 'primary' && isSecondaryDisplayConnected));
+    const isMultiMonitorActive = (displayId !== 'primary' || (displayId === 'primary' && isSecondaryDisplayConnected));
     const finalSetting = isMultiMonitorActive ? true : userPreference;
     if (window.webrtcInput && typeof window.webrtcInput.setUseBrowserCursors === 'function') {
         console.log(`Applying effective cursor setting. Multi-monitor: ${isMultiMonitorActive}, User Pref: ${userPreference}, Final: ${finalSetting}`);
@@ -1180,22 +1235,36 @@ const authToken = getSessionToken();
  * roles. A session token riding the hash beside it is not part of the keyword.
  */
 const hash = urlFragmentKeyword();
-if (hash.startsWith('#display2')) {
-    displayId = 'display2';
-    const parts = hash.split('-');
-    if (parts.length > 1) {
-        const position = parts[1];
-        if (['left', 'right', 'up', 'down'].includes(position)) {
-            displayPosition = position;
-        }
+const hashDisplay = /^#display([2-9]\d*)(?:-(left|right|up|down|duplicate|shared))?/.exec(hash);
+const hashDisplayShared = hashDisplay?.[2] === 'shared';
+const queryDisplay = queryDisplayId();
+const viewOnlyQuery = queryViewOnly();
+if (hashDisplay) {
+    displayId = `display${hashDisplay[1]}`;
+    if (hashDisplay[2] && !hashDisplayShared) displayPosition = hashDisplay[2];
+} else if (queryDisplay) {
+    displayId = queryDisplay;
+} else if (hash === '') {
+    const stored = selectedDisplayId();
+    if (stored && isDisplayId(stored) && stored !== 'primary') {
+        // A tab that switched displays in place keeps its monitor on reload
+        // without carrying a display keyword in the URL.
+        displayId = stored;
+        displayPosition = 'right';
+        sameWindowSecondary = true;
     }
 }
+audioPausedForSecondary = displayId !== 'primary';
 
+if (viewOnlyQuery) {
+    detectedSharedModeType = 'shared';
+    playerInputTargetIndex = undefined;
+}
 if (authToken) {
     isTokenAuthMode = true;
     console.log("Client is running in Token Authentication mode.");
 } else {
-    if (hash === '#shared') {
+    if (hash === '#shared' || hashDisplayShared) {
         detectedSharedModeType = 'shared';
         playerInputTargetIndex = undefined;
     } else if (hash === '#player2') {
@@ -1218,6 +1287,12 @@ let sharedClientState = 'idle';
 let sharedVideoPaused = false;
 let isSharedMode = detectedSharedModeType !== null;
 /**
+ * Whether this page plays the session's audio. The page a controller streams a
+ * second display on leaves it to the primary's page, open in the same browser;
+ * a viewer hears the session whichever display its link names.
+ */
+const playsAudio = (): boolean => displayId === 'primary' || isSharedMode;
+/**
  * Whether the server executes `cmd,` messages, mirroring its `command_enabled`
  * setting; true until a server_settings payload says otherwise, so a server
  * that never advertises the key leaves commands enabled.
@@ -1227,8 +1302,8 @@ let serverCommandEnabled = true;
 if (isSharedMode) {
   console.log(`Client is running in ${detectedSharedModeType} mode.`);
 }
-if (displayId === 'display2') {
-    console.log("Client is running in Secondary Display mode.");
+if (displayId !== 'primary') {
+    console.log(`Client is running in Secondary Display mode (${displayId}).`);
 }
 window.onload = (): void => {
   'use strict';
@@ -1245,7 +1320,7 @@ const safeSetItem = (key: string, value: string): void => {
   try {
     window.localStorage.setItem(key, value);
   } catch (e) {
-    console.warn(`Selkies: could not persist '${key}' to localStorage:`, e);
+    console.warn("Selkies: could not persist '%s' to localStorage:", key, e);
   }
 };
 
@@ -1844,6 +1919,7 @@ function describeClient(): void {
   const decodePathConfirmed = !jpeg && (preferSoftwareDecode || decode.hardware === false || decode.format !== undefined);
   if (decodePathConfirmed) reconcileDecodePacePath(verdict.decoder);
   streamStats.setClient(Object.assign({
+    transport: webTransportOn ? 'webtransport' as const : 'websockets' as const,
     codec: codecOfEncoder(currentEncoderMode) || currentEncoderMode,
     resolution: canvas && canvas.width > 0 ? `${canvas.width}x${canvas.height}` : '',
     sink: currentSink.split(/ \u2014 |; /)[0].replace(/\.$/, ''),
@@ -1938,7 +2014,7 @@ let rateControlMode = 'cbr';
  */
 const prefixedStorageKey = (key: string): string => {
   const prefixedKey = `${storageAppName}_${key}`;
-  return screenScopedKey(key, (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
+  return screenScopedKey(key, (displayId !== 'primary' && PER_DISPLAY_SETTINGS.includes(key))
     ? `${prefixedKey}_${displayId}` : prefixedKey);
 };
 /**
@@ -4206,6 +4282,112 @@ function sendFullSettingsUpdateToServer(reason: string, picked: string[] | null 
     }
 }
 
+/**
+ * Re-reads the per-display settings from storage after this page switches
+ * displays on the same socket, so the new display starts with its own stored
+ * picks (or fresh defaults) instead of keeping the old display's runtime values.
+ */
+function reloadDisplayScopedSettings(): void {
+  framerate = getFloatParam('framerate', 60);
+  video_crf = getIntParam('video_crf', 25);
+  video_fullcolor = getBoolParam('video_fullcolor', false);
+  video_10bit = getBoolParam('video_10bit', false);
+  video_streaming_mode = getBoolParam('video_streaming_mode', false);
+  jpeg_quality = getIntParam('jpeg_quality', 60);
+  paint_over_jpeg_quality = getIntParam('paint_over_jpeg_quality', 90);
+  use_cpu = getBoolParam('use_cpu', false);
+  cpu_encode_threading = getBoolParam('cpu_encode_threading', true);
+  video_paintover_crf = getIntParam('video_paintover_crf', 18);
+  video_paintover_burst_frames = getIntParam('video_paintover_burst_frames', 5);
+  use_paint_over_quality = getBoolParam('use_paint_over_quality', true);
+  currentEncoderMode = getStringParam('encoder', 'h264enc');
+  scaleLocallyManual = getBoolParam('scaleLocallyManual', true);
+  window.manual_resolution = getBoolParam('manual_resolution', false);
+  useCssScaling = getBoolParam('useCssScaling', false);
+  rateControlMode = getStringParam('rate_control_mode', 'cbr');
+  videoBitrate = getIntParam('video_bitrate', 8000);
+  use_browser_cursors = getBoolParam('use_browser_cursors', true);
+  force_aligned_resolution = getBoolParam('force_aligned_resolution', false);
+  manual_width = getIntParam('manual_width', null);
+  manual_height = getIntParam('manual_height', null);
+  scalingDPI = getStringParam('scaling_dpi', null) === null
+    ? autoDeriveDpi()
+    : getIntParam('scaling_dpi', 96);
+}
+
+/**
+ * Switches this page's stream to another display on the live session socket,
+ * without navigating or adding a display keyword to the URL. The socket keeps
+ * its connection; the server moves its display seat, rebuilds the desktop
+ * layout, and streams the new display from its next keyframe. Only the
+ * displays of a host's own monitors change hands so: elsewhere the server
+ * gives a second display to a page of its own, and this one keeps what it has.
+ * @param target The display to render.
+ * @param position The second display's placement, where asked for.
+ */
+function switchDisplayInPlace(target: string, position?: string): void {
+  if (isSharedMode || clientRole === 'viewer' || target === displayId || !isDisplayId(target)) return;
+  if (lastServerSettings?.server_os?.value !== 'windows') return;
+  if (target !== 'primary' && lastServerSettings.second_screen?.value === false) return;
+  if (!initialSettingsSent || !websocket || websocket.readyState !== WebSocket.OPEN) {
+    console.warn('[websockets] Cannot switch display: the session socket is not open yet.');
+    return;
+  }
+  const previous = displayId;
+  displayId = target;
+  sameWindowSecondary = target !== 'primary';
+  if (target !== 'primary') {
+    displayPosition = position && ['left', 'right', 'up', 'down', 'duplicate'].includes(position)
+      ? position : 'right';
+  } else {
+    displayPosition = 'right';
+  }
+  rememberSelectedDisplay(displayId);
+  // A page opened with a display keyword or query clears it in place; a clean
+  // URL never gains one, and a stored selection carries the switch across reloads.
+  const fragment = urlFragmentKeyword();
+  if (/^#display\d+/.test(fragment) || new URLSearchParams(window.location.search).has('display')) {
+    const { token } = readUrlFragment();
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('display');
+      if (/^#display\d+/.test(fragment)) url.hash = token ? `token=${encodeURIComponent(token)}` : '';
+      window.history.replaceState(null, '', url.href);
+    } catch (e) { /* history unavailable */ }
+  }
+  reloadDisplayScopedSettings();
+  performServerInitiatedVideoReset(`display switch '${previous}' -> '${displayId}'`);
+  const videoContainer = document.querySelector('.video-container');
+  videoContainer?.classList.add('display-switching');
+  setTimeout((): void => videoContainer?.classList.remove('display-switching'), 1500);
+  if (window.webrtcInput) {
+    window.webrtcInput.displayId = displayId;
+    window.webrtcInput.setDisplayLayouts(latestDisplayLayouts, displayId);
+  }
+  if (displayId !== 'primary') {
+    if (isAudioPipelineActive) {
+      audioPausedForSecondary = true;
+      isAudioPipelineActive = false;
+      window.postMessage({ type: 'pipelineStatusUpdate', audio: false }, window.location.origin);
+      if (audioDecoderWorker) audioDecoderWorker.postMessage({ type: 'updatePipelineStatus', data: { isActive: false } });
+      if (websocket.setAudioActive) websocket.setAudioActive(false);
+    }
+  } else if (audioPausedForSecondary && audioEnabled && !workersBlocked()) {
+    audioPausedForSecondary = false;
+    isAudioPipelineActive = true;
+    window.postMessage({ type: 'pipelineStatusUpdate', audio: true }, window.location.origin);
+    if (audioDecoderWorker) audioDecoderWorker.postMessage({ type: 'updatePipelineStatus', data: { isActive: true } });
+    if (websocket.setAudioActive) websocket.setAudioActive(true);
+    resumeAudioForPrimaryDisplay?.();
+  } else if (audioPausedForSecondary) {
+    audioPausedForSecondary = false;
+  }
+  sendFullSettingsUpdateToServer(`display switched to '${displayId}'`);
+  applyEffectiveCursorSetting();
+  followStreamDensity();
+  console.log(`[websockets] Display switched from '${previous}' to '${displayId}'.`);
+}
+
 // The desktop follows the page's color scheme as it changes (lib/color-scheme.ts).
 onColorSchemeChange((scheme: string): void => {
     sendFullSettingsUpdateToServer(`color scheme ${scheme}`);
@@ -4340,7 +4522,7 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
     const ccStart = recalledCcStart(displayId);
     if (ccStart !== null) settingsToSend['ccStartKbps'] = ccStart;
     settingsToSend['displayScale'] = currentDisplayScale(dpr);
-    if (displayId === 'display2') {
+    if (displayId !== 'primary') {
         settingsToSend['displayPosition'] = displayPosition;
     }
     settingsToSend['audioRedundancy'] = true;
@@ -4668,7 +4850,7 @@ function fitPinnedCanvas(): void {
  * reset the canvas buffer after `stream_resolution` has reconciled it.
  */
 function restylePinnedPrimaryOnInitialServerSettings(isInitialServerSettings: boolean): void {
-  if (!isInitialServerSettings || isSharedMode || window.enable_resize !== false || displayId === 'display2') {
+  if (!isInitialServerSettings || isSharedMode || window.enable_resize !== false || displayId !== 'primary') {
     return;
   }
   const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
@@ -5495,6 +5677,7 @@ const initializeInput = (): void => {
   inputInstance.displayId = displayId;
   inputInstance.setFingerScroll(serverFingerScroll);
   inputInstance.setPen(serverPen);
+  inputInstance.setTouch(serverTouch);
   inputInstance.setGamepadMotion(gamepadMotionWanted());
   inputInstance.motionBacklog = (): number => (websocket ? websocket.bufferedAmount : 0);
   inputInstance.setShortcutsEnabled(keyboardShortcuts);
@@ -5600,7 +5783,7 @@ const initializeInput = (): void => {
       console.log("handleResizeUI: Auto-resize skipped, manual resolution mode is active.");
       return;
     }
-    if (window.enable_resize === false && displayId !== 'display2') {
+    if (window.enable_resize === false && displayId === 'primary') {
       fitPinnedCanvas();
       return;
     }
@@ -5669,7 +5852,7 @@ const initializeInput = (): void => {
     window.addEventListener('resize', originalWindowResizeHandler);
     const dpr = streamDensity();
     const initialWindowRes = inputInstance.getWindowResolution();
-    const canResize = window.enable_resize !== false || displayId === 'display2';
+    const canResize = window.enable_resize !== false || displayId !== 'primary';
     let [currentAutoWidth, currentAutoHeight] = canResize
       ? capCssForStream(initialWindowRes[0], initialWindowRes[1], dpr)
       : initialWindowRes;
@@ -5924,6 +6107,14 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
   if (inputToggles.pick(message.type, message.value) || mediaKeys.pick(message.type, message.value)
     || mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)) return;
   switch (message.type) {
+    case 'machineButton':
+      if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(`vm,${String(message.value)}`);
+      break;
+    case 'switchDisplay':
+      if (typeof message.displayId === 'string' && isDisplayId(message.displayId)) {
+        switchDisplayInPlace(message.displayId, typeof message.position === 'string' ? message.position : undefined);
+      }
+      break;
     case 'setVolume':
       if (typeof message.value === 'number' && audioGainNode) {
         currentVolume = Math.max(0, Math.min(1, message.value));
@@ -5996,7 +6187,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
             sendResolutionToServer(manual_width, manual_height);
             applyManualCanvasStyle(manual_width, manual_height, scaleLocallyManual);
           } else if (!isSharedMode) {
-            if (window.enable_resize !== false || displayId === 'display2') {
+            if (window.enable_resize !== false || displayId !== 'primary') {
               const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
               const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
               sendResolutionToServer(autoWidth, autoHeight);
@@ -6067,7 +6258,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         console.log("Shared mode: setManualResolution message ignored.");
         break;
       }
-      if (window.enable_resize === false && displayId !== 'display2') {
+      if (window.enable_resize === false && displayId === 'primary') {
         console.log("setManualResolution ignored: the server keeps this display's size (enable_resize=false).");
         break;
       }
@@ -6115,7 +6306,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
       setIntParam('manual_width', null);
       setIntParam('manual_height', null);
       setBoolParam('manual_resolution', false);
-      if (window.enable_resize !== false || displayId === 'display2') {
+      if (window.enable_resize !== false || displayId !== 'primary') {
         const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
         const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
         resetCanvasStyle(autoWidth, autoHeight);
@@ -6769,7 +6960,7 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
   if (settings.force_aligned_resolution !== undefined && !isSharedMode) {
     if (window.manual_resolution && manual_width != null && manual_height != null) {
       applyManualCanvasStyle(manual_width, manual_height, scaleLocallyManual);
-    } else if (window.enable_resize !== false || displayId === 'display2') {
+    } else if (window.enable_resize !== false || displayId !== 'primary') {
       const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
       const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
       if (send && initialSettingsSent) {
@@ -7380,6 +7571,8 @@ function initWebsockets(): void {
  * sends with that thread too; Chromium delivers to the worker directly.
  */
 const SOCKET_WORKER_SRC = `
+${webTransportRepairSource.replace(/^export /gm, '')}
+${webTransportSocketSource.replace(/^import .*$/gm, '').replace(/^export /gm, '')}
 let ws = null, audioPort = null, audioOn = true, primary = true;
 let lastTick = 0;
 // When the last pieces came that the server marked as starving the audio
@@ -7424,6 +7617,10 @@ let busySince = -1;
 let receivedBytes = 0;
 // The pieces (0x09) of the message being joined.
 let pieces = [];
+// Whether the socket is a WebTransport session, whose frames are counted and
+// acked as they arrive (onarrival) rather than in their turn; and whether the
+// page closed the socket while one was still being opened.
+let apart = false, closed = false;
 let sentSeq = 0, probeSeq = 0, probeMark = -1, probeAt = 0;
 const pings = new Map();
 function send(data) {
@@ -7447,6 +7644,9 @@ function send(data) {
 }
 function buffered() {
   if (!ws) return 0;
+  // A session's own count is right, and its probe would speak for the control
+  // stream alone, not for the webcam's.
+  if (apart) return ws.bufferedAmount;
   const raw = ws.bufferedAmount;
   if (raw < gone) gone = raw;
   const now = performance.now();
@@ -7486,6 +7686,15 @@ function reportBuffered() {
     self.postMessage({ type: 'buffered', amount: left });
     if (left === 0) { clearInterval(bufferedTimer); bufferedTimer = null; }
   }, ${BUFFERED_DRAIN_MS});
+}
+
+// The newest frame's id and when it came, for the acks said on receipt.
+function noteVideo(d) {
+  if (videoAckSource !== 'receive' || d.byteLength <= 6) return;
+  const head = new Uint8Array(d, 0, 4);
+  if (head[0] !== 0x03 && (head[0] !== 0x04 || d.byteLength <= 10)) return;
+  videoLastId = (head[2] << 8) | head[3];
+  videoLastIdAt = performance.now();
 }
 
 function syncVideoAckTimer() {
@@ -7564,13 +7773,57 @@ self.onmessage = (e) => {
   }
   if (m.type === 'open') {
     primary = m.primary !== false;
-    try {
-      ws = new WebSocket(m.url, m.protocols || []);
-    } catch (err) {
-      // Uncaught here, the page would wait on a socket that never opens.
+    const connect = () => {
+      try {
+        ws = new WebSocket(m.url, m.protocols || []);
+      } catch (err) {
+        // Uncaught here, the page would wait on a socket that never opens.
+        self.postMessage({ type: 'close', code: 1006, reason: '', wasClean: false });
+        return;
+      }
+      attach();
+    };
+    if (!m.webtransport) { connect(); return; }
+    // The WebSocket is opened once the session is given up, never beside it:
+    // each would claim the display.
+    const { offer, headers, patience, again } = m.webtransport;
+    openWebTransport(offer, headers, patience).then(({ session, outcome }) => {
+      if (closed) { if (session) session.close(); return; }
+      self.postMessage({ type: 'webtransport', outcome });
+      if (outcome === 'unreached' && again) {
+        self.postMessage({ type: 'close', code: 1006, reason: '', wasClean: false });
+        return;
+      }
+      if (!session) { connect(); return; }
+      ws = session;
+      apart = true;
+      attach();
+      ws.onopen();
+      session.listen();
+    });
+    return;
+  }
+  if (!ws) {
+    if (m.type === 'close' && !closed) {
+      closed = true;
       self.postMessage({ type: 'close', code: 1006, reason: '', wasClean: false });
-      return;
     }
+    return;
+  }
+  if (m.type === 'send') {
+    try { send(m.data); } catch (err) { /* a closing socket reports through onclose */ }
+    reportBuffered();
+    return;
+  }
+  if (m.type === 'pagePing') {
+    pings.set(++sentSeq, m.key);
+    try { send('_sent,' + sentSeq); } catch (err) { /* a closing socket reports through onclose */ }
+    reportBuffered();
+    return;
+  }
+  if (m.type === 'close') { try { ws.close(m.code, m.reason); } catch (err) {} return; }
+};
+function attach() {
     ws.binaryType = 'arraybuffer';
     sentBytes = 0; gone = 0; busySince = -1; probeMark = -1; receivedBytes = 0; pieces = [];
     pings.clear();
@@ -7580,10 +7833,14 @@ self.onmessage = (e) => {
       self.postMessage({ type: 'close', code: ev.code, reason: ev.reason, wasClean: ev.wasClean });
       ws = null;
     };
+    if (apart) ws.onarrival = (d, newest) => {
+      receivedBytes += d.byteLength;
+      if (newest) noteVideo(d);
+    };
     ws.onmessage = (ev) => {
       let d = ev.data;
       if (d instanceof ArrayBuffer) {
-        receivedBytes += d.byteLength;
+        if (!apart) receivedBytes += d.byteLength;
         // A 0x09 piece: joined back into the message it cut (joinPiece).
         if (d.byteLength >= 2 && new Uint8Array(d, 0, 1)[0] === 0x09) {
           const flags = new Uint8Array(d, 1, 1)[0];
@@ -7616,11 +7873,7 @@ self.onmessage = (e) => {
       if (videoPort && videoDivert && d instanceof ArrayBuffer && d.byteLength > 6) {
         const t = new Uint8Array(d, 0, 1)[0];
         if (t === 0x03 || (t === 0x04 && d.byteLength > 10)) {
-          if (videoAckSource === 'receive') {
-            const head = new Uint8Array(d, 2, 2);
-            videoLastId = (head[0] << 8) | head[1];
-            videoLastIdAt = performance.now();
-          }
+          if (!apart) noteVideo(d);
           if (at) videoPort.postMessage({ buffer: d, at }, [d]);
           else videoPort.postMessage(d, [d]);
           return;
@@ -7639,22 +7892,7 @@ self.onmessage = (e) => {
         self.postMessage({ type: 'message', data: d, at }, [d]);
       } else self.postMessage({ type: 'message', data: d });
     };
-    return;
-  }
-  if (!ws) return;
-  if (m.type === 'send') {
-    try { send(m.data); } catch (err) { /* a closing socket reports through onclose */ }
-    reportBuffered();
-    return;
-  }
-  if (m.type === 'pagePing') {
-    pings.set(++sentSeq, m.key);
-    try { send('_sent,' + sentSeq); } catch (err) { /* a closing socket reports through onclose */ }
-    reportBuffered();
-    return;
-  }
-  if (m.type === 'close') { try { ws.close(m.code, m.reason); } catch (err) {} return; }
-};
+}
 `;
 
 /**
@@ -7692,8 +7930,10 @@ class WorkerWebSocket {
    * @param [onBlocked] Called, in place of any event of this socket, when
    *     the page's policy refused the worker before it ever reported
    *     (`workersBlocked`); the owner then reads the socket on the page.
+   * @param [webtransport] What to ask for a WebTransport session with before
+   *     the WebSocket is opened, where the server offers one.
    */
-  constructor(url: string, primary: boolean, protocols: string[] = [], onBlocked?: () => void) {
+  constructor(url: string, primary: boolean, protocols: string[] = [], onBlocked?: () => void, webtransport?: WebTransportAsk) {
     this.readyState = WebSocket.CONNECTING;
     this.binaryType = 'arraybuffer';
     this.onopen = this.onmessage = this.onerror = this.onclose = null;
@@ -7716,6 +7956,14 @@ class WorkerWebSocket {
       }
       if (m.type === 'buffered') { this._buffered = m.amount; return; }
       if (m.type === 'pagePong') { pagePings.answered(m.key); return; }
+      if (m.type === 'webtransport') {
+        webTransportOutcome = m.outcome;
+        webTransportOn = m.outcome === 'opened';
+        webTransportOpened ||= webTransportOn;
+        if (m.outcome === 'blocked') webTransportFailed++;
+        console.log(`[websockets] ${m.outcome === 'opened' ? 'Connected over WebTransport' : `No WebTransport session (${m.outcome})`}.`);
+        return;
+      }
       if (m.type === 'audioTick') {
         if (audioContext && audioContext.state !== 'running' && !playbackPaused()) {
           audioContext.resume().catch((): void => {});
@@ -7751,7 +7999,7 @@ class WorkerWebSocket {
         }
       }, 0);
     };
-    this._worker.postMessage({ type: 'open', url, primary, protocols });
+    this._worker.postMessage({ type: 'open', url, primary, protocols, webtransport });
   }
 
   /**
@@ -7954,7 +8202,7 @@ class WorkerWebSocket {
    * @returns True where a pipeline kept through a reconnect was rewired.
    */
   async function initializeAudio(): Promise<true | undefined> {
-    if (displayId !== 'primary') {
+    if (!playsAudio()) {
         console.log("Secondary display: Audio pipeline initialization skipped.");
         return;
     }
@@ -8486,11 +8734,11 @@ class WorkerWebSocket {
   let websocketEndpointURL = new URL(`${ws_protocol}${window.location.host}${pathname}`);
   // A token from the page's fragment rides the subprotocols, never the URL.
   const tokenProtocols = sessionTokenProtocols();
+  const wsParams = new URLSearchParams();
   if (isTokenAuthMode) {
-      if (tokenProtocols.length === 0) websocketEndpointURL.search = `?token=${encodeURIComponent(authToken)}`;
+      if (tokenProtocols.length === 0) wsParams.set('token', authToken);
   } else if (isSharedMode) {
       // The role and slot ride as query parameters; a fragment never reaches the server.
-      const wsParams = new URLSearchParams();
       wsParams.set('role', 'viewer');
       if (detectedSharedModeType && detectedSharedModeType.startsWith('player')) {
           const playerSlot = detectedSharedModeType.replace('player', '');
@@ -8498,8 +8746,8 @@ class WorkerWebSocket {
               wsParams.set('slot', playerSlot);
           }
       }
-      websocketEndpointURL.search = wsParams.toString();
   }
+  if ([...wsParams.keys()].length > 0) websocketEndpointURL.search = wsParams.toString();
   // Under /api like the signaling socket, so one proxy rule covers everything.
   websocketEndpointURL.pathname += 'api/websockets';
 
@@ -8528,6 +8776,59 @@ class WorkerWebSocket {
     directReceived = () => received;
     websocket = asSessionSocket(direct);
   };
+  /**
+   * What to ask for a WebTransport session with: nothing in the server's
+   * other mode, on a page that can have none (`webTransportBar`), or once the
+   * network is known not to carry it: an offer came to nothing on a page that
+   * never had a session, or two attempts in a row did on one that had.
+   */
+  const webTransportAsk = (): WebTransportAsk | undefined => {
+    webTransportAsked = false;
+    if (!webTransportWanted || webTransportBar() !== null || webTransportFailed >= (webTransportOpened ? 2 : 1)) return undefined;
+    const offer = new URL(websocketEndpointURL.href);
+    offer.protocol = location.protocol;
+    offer.pathname = offer.pathname.replace(/websockets$/, 'webtransport');
+    offer.searchParams.delete('token');
+    webTransportAsked = true;
+    return { offer: offer.href, headers: sessionAuthHeaders(), patience: WEBTRANSPORT_PATIENCE_MS, again: webTransportOpened };
+  };
+  /**
+   * Tells the dashboard the server's mode and, where that is WebTransport and
+   * this page streams over the WebSocket, why: `browser` (`webTransportBar`;
+   * outside a secure context nothing streams here, `runPreflightChecks`),
+   * `network` where a session did not open or did not hold, else `none`, as of a server that has none for this page, or a page
+   * whose policy keeps the socket out of a worker.
+   */
+  const tellTransport = (): void => {
+    let reason: string | null = null;
+    if (webTransportWanted && !webTransportOn) {
+      const network = webTransportFailed > 0 || webTransportOutcome === 'unreached';
+      reason = webTransportBar() ?? (network ? 'network' : 'none');
+    }
+    describeClient();
+    window.postMessage({ type: 'streamTransport', mode: webTransportWanted ? 'webtransport' : 'websockets', reason }, window.location.origin);
+  };
+  /**
+   * Follows the server's mode, which it names on every connection and again
+   * when somebody switches it. Another transport takes a new socket, opened as
+   * after a drop: the page keeps its picture and sound, and the server the
+   * display and its capture. A page that cannot have a session stays as it is.
+   */
+  const followTransport = (mode: unknown): void => {
+    if (mode !== 'websockets' && mode !== 'webtransport') return;
+    const wanted = mode === 'webtransport';
+    if (wanted === webTransportWanted) { tellTransport(); return; }
+    webTransportWanted = wanted;
+    webTransportFailed = 0;
+    webTransportOutcome = null;
+    window.__SELKIES_STREAMING_MODE__ = mode;
+    safeSetItem(`${storageAppName}_stream_mode`, mode);
+    const moves = wanted ? webTransportBar() === null && websocket instanceof WorkerWebSocket : webTransportOn;
+    if (!moves) { tellTransport(); return; }
+    console.log(`[websockets] The server streams over ${wanted ? 'WebTransport' : 'the WebSocket'} now; going over to it.`);
+    changingTransport = true;
+    websocket!.close();
+  };
   /** Wires the decoders' lines into the socket just opened. */
   const wireSessionSocket = (): void => {
     // The socket itself is in a worker, so this handle is what page-side
@@ -8554,13 +8855,13 @@ class WorkerWebSocket {
     try {
       if (!socketWorkerEnabled) throw new Error('socket_worker=false');
       if (workersBlocked()) throw new Error("the page's Content-Security-Policy refuses workers");
-      const candidate: WorkerWebSocket = new WorkerWebSocket(websocketEndpointURL.href, displayId === 'primary', tokenProtocols, (): void => {
+      const candidate: WorkerWebSocket = new WorkerWebSocket(websocketEndpointURL.href, playsAudio(), tokenProtocols, (): void => {
         if (websocket !== candidate) return;
         console.warn("[websockets] the page's Content-Security-Policy refused the socket worker; reading on the page");
         openPageSocket();
         wireSessionSocket();
         bindSessionSocket();
-      });
+      }, webTransportAsk());
       websocket = candidate;
       if (streamStats.open) websocket.setStats!(true);
     } catch (e) {
@@ -8663,6 +8964,26 @@ class WorkerWebSocket {
   };
 
   /**
+   * Starts the session's sound on a page that came back from a second display
+   * (`switchDisplayInPlace`), once the server's settings are here: the pipeline
+   * is built where the page never had one, and its decoder started over where
+   * it did.
+   */
+  resumeAudioForPrimaryDisplay = (): void => {
+    void initializeAudio().then((kept: true | undefined): void => {
+      if (!kept) void initializeDecoderAudio();
+      if (audioDecoderWorker) audioDecoderWorker.postMessage({ type: 'updatePipelineStatus', data: { isActive: true } });
+      if (websocket && websocket.readyState === WebSocket.OPEN) {
+        if (serverSettingsReceived) {
+          try { websocket.send('START_AUDIO'); } catch (e) { /* closed */ }
+        } else {
+          pendingInitialAudioStart = true;
+        }
+      }
+    });
+  };
+
+  /**
    * Sends the initial SETTINGS payload (every stored user pick, the client
    * geometry or manual resolution, the `scaling_dpi` the desktop is asked for
    * seeded into this very first payload so the desktop comes up at the right
@@ -8713,7 +9034,8 @@ class WorkerWebSocket {
     }
     // The server's `_ping,<n>` is answered where the socket is read, past proxies that answer
     // a protocol ping themselves.
-    try { websocket!.send('_ping,1'); } catch (e) { /* handshake is best-effort */ }
+    // Over WebTransport none can stand between, and this page's own code answers its pings.
+    if (!webTransportOn) { try { websocket!.send('_ping,1'); } catch (e) { /* handshake is best-effort */ } }
     // Padding frames (0x07) are dropped unread, so the server may probe this path with them.
     try { websocket!.send('_pad,1'); } catch (e) { /* handshake is best-effort */ }
     // Pieces (0x09) of a large message are joined back before anything reads them.
@@ -8803,7 +9125,7 @@ class WorkerWebSocket {
       if (ccStart !== null) settingsToSend['ccStartKbps'] = ccStart;
       settingsToSend['displayScale'] = currentDisplayScale(dpr);
       reportedStreamDensity = dpr;
-      if (displayId === 'display2') {
+      if (displayId !== 'primary') {
           settingsToSend['displayPosition'] = displayPosition;
       }
       settingsToSend['audioRedundancy'] = true;
@@ -8844,6 +9166,8 @@ class WorkerWebSocket {
         console.error('[websockets] Error constructing or sending initial settings:', e);
       }
     } else {
+        // All a viewer's settings may say. Unasked, it is shown the primary.
+        if (displayId !== 'primary') websocket!.send(`SETTINGS,${JSON.stringify({ displayId })}`);
         console.log("Shared mode: WebSocket opened. Waiting for 'MODE websockets' from server to start identification sequence.");
     }
     taggedClipboardFetch.armLegacyWindow(5000);
@@ -8952,8 +9276,8 @@ class WorkerWebSocket {
       }
 
       if (dataTypeByte === 1) {
-        if (displayId !== 'primary') return;
-        
+        if (!playsAudio()) return;
+
         const audioHeaderLength = 2;
         if (arrayBuffer.byteLength < audioHeaderLength) return;
 
@@ -9042,7 +9366,7 @@ class WorkerWebSocket {
         const referenceFrameId = dataView.getUint16(10, false);
         const h264Payload = arrayBuffer.slice(EXPECTED_HEADER_LENGTH);
 
-        // A shared viewer sends no SETTINGS, so the stream geometry is learned
+        // A shared viewer asks for no size, so the stream geometry is learned
         // from the frame header itself; the canvas box the sinks mirror follows.
         if (isSharedMode && stripeWidth > 0 && stripeHeight > 0 &&
             (manual_width !== stripeWidth || manual_height !== stripeHeight)) {
@@ -9235,6 +9559,13 @@ class WorkerWebSocket {
         streamStats.setConnection(event.data.substring(11) === 'poor');
         return;
       }
+      if (event.data.startsWith('DISPLAY_SWITCHED ')) {
+        const switched = event.data.substring('DISPLAY_SWITCHED '.length).trim();
+        if (!isSharedMode && switched === displayId) {
+          window.postMessage({ type: 'displayChanged', displayId }, window.location.origin);
+        }
+        return;
+      }
       if (event.data === 'PAGE_VISIBILITY') {
         pageVisibilityWanted = true;
         reportPageVisibility();
@@ -9393,12 +9724,12 @@ class WorkerWebSocket {
         clientMode = 'websockets';
         console.log('[websockets] Switched to websockets mode.');
         status = 'initializing';
-        loadingText = 'Initializing WebSocket mode...';
+        loadingText = `Initializing ${webTransportOn ? 'WebTransport' : 'WebSocket'} mode...`;
         updateStatusDisplay();
 
         if (!isTokenAuthMode) {
             const hash = urlFragmentKeyword();
-            if (hash === '#shared') {
+            if (hash === '#shared' || /^#display[2-9]\d*-shared$/.test(hash) || viewOnlyQuery) {
                 clientRole = 'viewer'; clientSlot = null;
             } else if (hash.startsWith('#player')) {
                 clientRole = 'viewer'; clientSlot = Number.parseInt(hash.substring(7), 10) || null;
@@ -9522,7 +9853,7 @@ class WorkerWebSocket {
           }
           else if (obj.type === 'server_settings') {
               lastServerSettings = obj.settings;
-              if (displayId !== 'primary' && obj.settings.second_screen && obj.settings.second_screen.value === false) {
+              if (!isSharedMode && displayId !== 'primary' && obj.settings.second_screen && obj.settings.second_screen.value === false) {
                   console.error("The server reports no second display is available. This client will not function.");
                   if (statusDisplayElement) {
                       statusDisplayElement.textContent = 'Error: A second display is not available on this server.';
@@ -9570,6 +9901,8 @@ class WorkerWebSocket {
               // for an unlocked bool keeps the client's persisted value.
               const ce = obj.settings && obj.settings.command_enabled;
               serverCommandEnabled = (ce && typeof ce.value === 'boolean') ? ce.value : true;
+              const so = obj.settings && obj.settings.server_os;
+              window.webrtcInput?.setServerWindows(so?.value === 'windows');
               // The start policy reads the server values (same reasoning as
               // command_enabled) and runs before the held initial audio
               // request is resolved, so nothing is started only to be stopped.
@@ -9628,6 +9961,7 @@ class WorkerWebSocket {
               void maybeSendInitialClipboard();
               titleFromSettings(obj.settings);
               window.postMessage({ type: 'serverSettings', payload: obj.settings }, window.location.origin);
+              followTransport(obj.settings.mode?.value);
               if (Object.keys(changes).length > 0) {
                   console.log('Client settings were sanitized by server rules. Sending updates back to server:', changes);
                   handleSettingsMessage(changes, true);
@@ -9687,11 +10021,13 @@ class WorkerWebSocket {
             }
           } else if (obj.type === 'print_document') {
             // A second display page is the same browser as the primary one.
-            if (!urlFragmentKeyword().startsWith('#display2')) void printJobs.announce(obj.name, obj.size_bytes);
+            if (displayId === 'primary') void printJobs.announce(obj.name, obj.size_bytes);
           } else if (obj.type === 'file_dialog') {
-            if (!urlFragmentKeyword().startsWith('#display2')) fileDialogs.receive(obj);
+            if (displayId === 'primary') fileDialogs.receive(obj);
+          } else if (obj.type === 'clipboard_files') {
+            if (displayId === 'primary' && clipboard_out_enabled) offerCopiedFiles(obj);
           } else if (obj.type === 'media_player') {
-            if (!urlFragmentKeyword().startsWith('#display2')) mediaPlayer.receive(obj);
+            if (displayId === 'primary') mediaPlayer.receive(obj);
           } else if (obj.type === 'pipeline_status') {
             let statusChanged = false;
             if (obj.video !== undefined && obj.video !== isVideoPipelineActive) {
@@ -9720,8 +10056,9 @@ class WorkerWebSocket {
          } else if (obj.type === 'stream_resolution') {
            // Another display's resolution would rescale this page's canvas and
            // input mapping; a server without the field only ever sent the primary's.
+           // A viewer is told of the display it is shown alone, which the server picks.
            const resolutionDisplayId = obj.displayId || 'primary';
-           if (resolutionDisplayId !== displayId) {
+           if (!isSharedMode && resolutionDisplayId !== displayId) {
              console.log(`Ignoring stream_resolution for display '${resolutionDisplayId}' (this page renders '${displayId}').`);
            } else if (isSharedMode) {
              if (sharedClientState === 'error' || sharedClientState === 'idle') {
@@ -9751,12 +10088,14 @@ class WorkerWebSocket {
                      canvasContext.setTransform(1, 0, 0, 1, 0, 0);
                      canvasContext.clearRect(0, 0, canvas!.width, canvas!.height);
                    }
+                   pictureCleared(false);
                  }
                } else {
                  console.warn(`Shared mode: Received invalid stream_resolution dimensions: ${obj.width}x${obj.height}`);
                }
              }
            } else {
+             document.querySelector('.video-container')?.classList.remove('display-switching');
              const appliedWidth = Number.parseInt(String(obj.width), 10);
              const appliedHeight = Number.parseInt(String(obj.height), 10);
              if (appliedWidth > 0 && appliedHeight > 0) {
@@ -9771,8 +10110,11 @@ class WorkerWebSocket {
                    bufferWidth === lastRequestedStreamRes[0] && bufferHeight === lastRequestedStreamRes[1];
                if (canvas && bufferWidth > 0 && bufferHeight > 0 &&
                    (canvas.width !== bufferWidth || canvas.height !== bufferHeight)) {
+                 // Frames can come ahead of their size.
+                 const started = Object.keys(vncStripeDecoders).length > 0;
                  clearAllVncStripeDecoders();
-                 if (!window.manual_resolution && window.enable_resize === false && displayId !== 'display2') {
+                 pictureCleared(started);
+                 if (!window.manual_resolution && window.enable_resize === false && displayId === 'primary') {
                    setRealizedBuffer(bufferWidth, bufferHeight);
                    fitPinnedCanvas();
                  } else if (requested) {
@@ -9888,6 +10230,11 @@ class WorkerWebSocket {
               window.webrtcInput.rumble(slot, strong, weak, ms);
             }
             else if (typeof systemMsg.action === 'string' &&
+                systemMsg.action.startsWith('light,') && window.webrtcInput) {
+              const [slot, ...color] = systemMsg.action.split(',').slice(1).map(Number);
+              window.webrtcInput.gamepadLight(slot, color);
+            }
+            else if (typeof systemMsg.action === 'string' &&
                 systemMsg.action.startsWith('pointer,') && window.webrtcInput) {
               window.webrtcInput.onPointerEcho(systemMsg.action);
             }
@@ -9912,11 +10259,11 @@ class WorkerWebSocket {
             const parts = event.data.split(' ');
             const resetDisplayId = parts.length > 1 ? parts[1] : 'primary';
             console.log(`[websockets] Received PIPELINE_RESETTING for display '${resetDisplayId}'.`);
-            if ((isSharedMode && resetDisplayId === 'primary') || (!isSharedMode && resetDisplayId === displayId)) {
+            if (isSharedMode || resetDisplayId === displayId) {
                 performServerInitiatedVideoReset(`PIPELINE_RESETTING from server for display '${resetDisplayId}'`);
 
                 if (isSharedMode) {
-                    console.log(`Shared mode: Primary pipeline reset. Client remains in ready state.`);
+                    console.log(`Shared mode: Pipeline reset. Client remains in ready state.`);
                     sharedClientState = 'ready';
                 } else {
                     console.log(`Display '${displayId}': Video reset complete.`);
@@ -9939,6 +10286,8 @@ class WorkerWebSocket {
                 }
                 serverPen = !!payload.pen;
                 if (window.webrtcInput) window.webrtcInput.setPen(serverPen);
+                serverTouch = !!payload.touch;
+                if (window.webrtcInput) window.webrtcInput.setTouch(serverTouch);
                 serverGamepadMotion = !!payload.gamepad_motion;
                 if (window.webrtcInput) window.webrtcInput.setGamepadMotion(gamepadMotionWanted());
                 if (window.webrtcInput && window.webrtcInput.setDisplayLayouts) {
@@ -9946,7 +10295,7 @@ class WorkerWebSocket {
                 }
                 followStreamDensity();
                 if (displayId === 'primary') {
-                    const secondaryConnected = payload.displays!.includes('display2');
+                    const secondaryConnected = payload.displays!.some((d) => d !== 'primary');
                     if (isSecondaryDisplayConnected !== secondaryConnected) {
                         console.log(`Secondary display connection status changed to: ${secondaryConnected}`);
                         isSecondaryDisplayConnected = secondaryConnected;
@@ -10081,7 +10430,7 @@ class WorkerWebSocket {
   const onSocketError = (event: object): void => {
     console.error('[websockets] Error:', event);
     status = 'error';
-    loadingText = 'WebSocket connection error.';
+    loadingText = `${webTransportOn ? 'WebTransport' : 'WebSocket'} connection error.`;
     updateStatusDisplay();
     if (metricsIntervalId) {
       clearInterval(metricsIntervalId);
@@ -10111,6 +10460,12 @@ class WorkerWebSocket {
    */
   const onSocketClose = (event: SocketClose): void => {
     console.log('[websockets] Connection closed', event);
+    const wasOver = webTransportOn ? 'WebTransport' : 'WebSocket';
+    if (webTransportOn) {
+      webTransportOn = false;
+      if (performance.now() - socketOpenedAt >= RECONNECT_STABLE_MS) webTransportFailed = 0;
+      else if (event.code === 1006) webTransportFailed++;
+    }
     pageVisibilityWanted = false;
     stillOverlay.reset();
     pagePings.closed();
@@ -10141,7 +10496,7 @@ class WorkerWebSocket {
     modeSinceOpen = false;
     loadingText = superseded
       ? 'Session opened elsewhere. Reload this page to take over.'
-      : 'WebSocket disconnected. Attempting to reconnect...';
+      : `${wasOver} disconnected. Attempting to reconnect...`;
     updateStatusDisplay();
     if (metricsIntervalId) {
       clearInterval(metricsIntervalId);
@@ -10222,8 +10577,9 @@ class WorkerWebSocket {
       streamStarted = false;
       if (statusDisplayElement && !reconnectingInPlace) statusDisplayElement.classList.remove('hidden');
       if (socketOpenedAt && performance.now() - socketOpenedAt >= RECONNECT_STABLE_MS) reconnectAttempts = 0;
-      scheduleReconnect(event.code === 1006 && reconnectAttempts === 0);
+      scheduleReconnect((event.code === 1006 || changingTransport) && reconnectAttempts === 0);
     }
+    changingTransport = false;
     socketOpenedAt = 0;
   };
 
@@ -10303,10 +10659,11 @@ function reopenInPlace(unasked: boolean = false): void {
   console.log(`[websockets] Reconnecting in place (attempt ${reconnectAttempts}).`);
   reopenSessionSocket!();
   // A path that swallows the handshake holds the socket connecting for minutes.
+  // A WebTransport session asked for first has its own limits ahead of the socket's.
   const sock = websocket;
   setTimeout((): void => {
     if (websocket === sock && sock!.readyState === WebSocket.CONNECTING) sock!.close();
-  }, RECONNECT_OPEN_MS);
+  }, RECONNECT_OPEN_MS + (webTransportAsked ? WEBTRANSPORT_ATTEMPT_MS : 0));
 }
 
 window.addEventListener('online', (): void => {
@@ -11470,7 +11827,7 @@ function sendLostFrame(id: number): void {
     }
 }
 
-let lastKeyframeRequestTime = 0;
+let lastKeyframeRequestTime = -Infinity;
 /**
  * Asks the server for an IDR when a decoder waits for its first keyframe
  * (a recreated stripe decoder, a shared viewer joining). The GOP is
@@ -11490,6 +11847,20 @@ function requestKeyframe(replaced = false): void {
         websocket.send("REQUEST_KEYFRAME");
         requests.keyframes++;
     }
+}
+
+/**
+ * Sees to it that a picture just cleared comes back, which a still screen
+ * would not send again on its own: asks for it now where `started` frames were
+ * lost with it, and where nothing has been shown a little later, as the server
+ * drops a request close behind another page's.
+ */
+function pictureCleared(started: boolean): void {
+    const at = performance.now();
+    if (started) requestKeyframe(true);
+    setTimeout((): void => {
+        if (lastVideoOutputAt < at && !document.hidden) requestKeyframe();
+    }, 600);
 }
 
 /**

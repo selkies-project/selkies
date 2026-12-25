@@ -43,12 +43,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use crate::geometry::{Physical, Rectangle};
 use image::ImageEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use rayon::prelude::*;
-use smithay::utils::{Physical, Rectangle};
 
-use crate::computer_use::GpuReadback;
+use crate::computer_use::{GpuReadback, READBACK_TIMEOUT};
 
 /// Side of the square blocks damage, clears, and tiles are counted in, in pixels.
 const BLOCK: i32 = 16;
@@ -663,7 +663,7 @@ fn gather(job: &mut Job, bands: &mpsc::Receiver<GpuReadback>) -> bool {
         let Ok(band) = bands.recv() else {
             return false;
         };
-        let deadline = Instant::now() + crate::RENDER_FENCE_TIMEOUT;
+        let deadline = Instant::now() + READBACK_TIMEOUT;
         if let Err(e) = band.read(deadline, |rows| job.pixels.extend_from_slice(rows)) {
             crate::log::debug!("[Still] {e}.");
             job.cancel.store(true, Ordering::Relaxed);
@@ -1068,6 +1068,7 @@ mod tests {
     }
 
     /// `rect` of an RGBA `frame` as wide as `w`, as the GPU hands a band over once it crossed.
+    #[cfg(target_os = "linux")]
     fn band_of(frame: &[u8], w: i32, rect: Rectangle<i32, Physical>) -> GpuReadback {
         let rows: Vec<u8> = (rect.loc.y..rect.loc.y + rect.size.h)
             .flat_map(|y| {
@@ -1087,6 +1088,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_frame_the_gpu_holds_is_read_in_bands_and_sent_whole() {
         let (w, h) = (1920, 1080);
@@ -1136,6 +1138,7 @@ mod tests {
         assert_eq!(read.next_band(tick), Some(rect(48, 64, 16, 16)));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_read_a_change_gives_up_is_due_again_and_one_left_is_not() {
         let (w, h) = (1920, 1080);

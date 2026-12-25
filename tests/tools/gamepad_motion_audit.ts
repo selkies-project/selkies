@@ -48,13 +48,14 @@ const element: StandIn<HTMLElement> = {
 };
 let angle = 0;
 let asked = 0;
+const posted: unknown[] = [];
 Object.assign(globalThis, {
     window: {
         devicePixelRatio: 1,
         requestAnimationFrame: () => 0,
         addEventListener: (type: string, l: Listener) => { on(type).add(l); },
         removeEventListener: (type: string, l: Listener) => { on(type).delete(l); },
-        postMessage() {},
+        postMessage: (message: unknown) => { posted.push(message); },
         location: { origin: 'http://localhost' },
     },
     document: {
@@ -131,6 +132,18 @@ const announces = (sent: string[]): string[] => sent.filter((m) => m.startsWith(
     fire('devicemotion', motion([1, 2, 3], [0, 0, 0]));
     check('a session that stops taking motion hears no more of it', sent.length === 0 && on('devicemotion').size === 0,
           JSON.stringify(sent));
+}
+
+// --- a light bar --------------------------------------------------------------
+{
+    const { input } = page(TOUCH_GAMEPAD_ID);
+    posted.length = 0;
+    input.gamepadLight(1, [1, 2, 3]);
+    check('the light of another slot is not this pad\'s', posted.length === 0, JSON.stringify(posted));
+    input.gamepadLight(0, [0, 128, 255]);
+    check('a game\'s light goes to the touch gamepad that drives its slot',
+          JSON.stringify(posted) === JSON.stringify([{ type: 'TOUCH_GAMEPAD_LIGHT', payload: { color: [0, 128, 255] } }]),
+          JSON.stringify(posted));
 }
 
 // --- a physical pad ---------------------------------------------------------

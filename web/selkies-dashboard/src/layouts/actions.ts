@@ -49,7 +49,7 @@ export interface Action {
 export interface Actions {
   /** The stream switches this page may use; none on a second display's page. */
   streams: StreamSpec[];
-  /** A touch client's own, once the page has seen a touch: the touch gamepad (on the primary's page). */
+  /** A touch client's own, once the page has seen a touch: the touch gamepad (on the primary's page, where the host has gamepads). */
   touchGamepad: Action | null;
   /** Trackpad mode on a touch client. */
   trackpad: Action | null;
@@ -72,11 +72,12 @@ export function useActions(): Actions {
   const d = useDashboard();
   const r = d.renderable;
   const primary = !d.isSecondaryDisplay;
-  const touch = d.isTouch;
+  const interactive = !d.isViewer && !d.isViewShare;
+  const touch = d.isTouch && interactive;
   const gaming = t("gamingModeTitle");
   return {
-    streams: primary && r.coreButtons ? STREAMS.filter((stream) => stream.allowed(r)) : [],
-    touchGamepad: touch && primary ? {
+    streams: primary && interactive && r.coreButtons ? STREAMS.filter((stream) => stream.allowed(r)) : [],
+    touchGamepad: touch && primary && r.hostGamepads ? {
       className: "touch-gamepad-button", label: t("topMenu.touchGamepad"), title: t("topMenu.touchGamepad"),
       icon: Gamepad2, active: d.touchGamepad, run: d.toggleTouchGamepad,
     } : null,
@@ -97,11 +98,11 @@ export function useActions(): Actions {
       className: "fullscreen-button", label: t("topMenu.toggleFullscreen"), title: t("topMenu.toggleFullscreen"),
       icon: FullscreenIcon, run: d.toggleFullscreen,
     } : null,
-    gamingMode: r.gamingMode ? {
+    gamingMode: interactive && r.gamingMode ? {
       className: "gaming-mode-button", label: gaming, title: `${gaming} — ${t("gamingModeHint")}`,
       icon: Crosshair, run: d.toggleGamingMode,
     } : null,
-    stats: primary && r.stats ? {
+    stats: primary && interactive && r.stats ? {
       className: "stats-button", label: t("topMenu.systemMonitoring"), title: t("topMenu.systemMonitoring"),
       icon: Gauge, active: d.statsOpen, run: () => d.setStatsOpen(!d.statsOpen),
     } : null,

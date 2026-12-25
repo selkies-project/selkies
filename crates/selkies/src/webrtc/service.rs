@@ -49,7 +49,9 @@ use tokio::task::JoinHandle;
 
 use crate::display::capture::format_cursor;
 use crate::display::geometry::cursor_size_for_dpi;
-use crate::display::{Layouts, wayland_output_id};
+use crate::display::{
+    Layouts, captured_monitor, displays_without_monitor, realized_line, wayland_output_id,
+};
 use crate::settings::{STREAM_SETTINGS, settings};
 use crate::stats::described_size;
 use crate::webrtc::channel::ChannelTx;
@@ -151,6 +153,9 @@ pub(crate) struct State {
     pub last_resize_success: bool,
     pub last_applied_dpi: Option<i32>,
     pub host_output_capacity: Option<i64>,
+    /// Whether the displays are the host's monitors, and how many it has.
+    pub host_monitors: bool,
+    pub host_monitor_count: Option<usize>,
     pub enable_binary_clipboard: bool,
     pub peer_tabs: HashMap<String, Option<String>>,
     pub owner_tabs: HashMap<String, String>,
@@ -175,6 +180,8 @@ pub(crate) struct State {
     pub padded: HashMap<String, Vec<(String, Peer)>>,
     pub invalidation_log: HashMap<(String, bool), (f64, u32)>,
     pub stop_grace: Option<JoinHandle<()>>,
+    /// How often a page left a host's monitors, which only the last leaving puts back.
+    pub host_left: u64,
     pub peer_events: HashMap<String, mpsc::UnboundedSender<ClientEvent>>,
     /// Whether a page has the cursor composited into the video (`handle_pointer_visible`); a
     /// display's capture starts as this stands.
@@ -194,6 +201,8 @@ pub struct WebRtcService {
     client: Mutex<Option<SignalingClient>>,
     pub(crate) st: Mutex<State>,
     pub(crate) display_lock: tokio::sync::Mutex<()>,
+    /// Held while a host's monitors are arranged for the pages or put back.
+    host_turn: tokio::sync::Mutex<()>,
     pub(crate) primary_sized: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     mic_lock: tokio::sync::Mutex<Option<(crate::audio::AudioControl, Option<u32>, bool)>>,
@@ -295,6 +304,7 @@ impl WebRtcService {
             })
         };
         let enable_binary_clipboard = settings().enable_binary_clipboard().on;
+        let host_monitors = deps.display.host_monitors();
         let service = Arc::new_cyclic(|me: &Weak<WebRtcService>| WebRtcService {
             me: me.clone(),
             deps,
@@ -317,6 +327,8 @@ impl WebRtcService {
                 last_resize_success: true,
                 last_applied_dpi: None,
                 host_output_capacity: None,
+                host_monitors,
+                host_monitor_count: None,
                 enable_binary_clipboard,
                 peer_tabs: HashMap::new(),
                 owner_tabs: HashMap::new(),
@@ -334,11 +346,13 @@ impl WebRtcService {
                 padded: HashMap::new(),
                 invalidation_log: HashMap::new(),
                 stop_grace: None,
+                host_left: 0,
                 peer_events: HashMap::new(),
                 pointer_visible: false,
                 shutdown: false,
             }),
             display_lock: tokio::sync::Mutex::new(()),
+            host_turn: tokio::sync::Mutex::new(()),
             primary_sized: watch::channel(false).0,
             tasks: Mutex::new(Vec::new()),
             mic_lock: tokio::sync::Mutex::new(None),
@@ -411,6 +425,9 @@ impl WebRtcService {
         };
         PipelineConfig {
             display_id: display.to_string(),
+            monitor: st
+                .host_monitors
+                .then(|| captured_monitor(display, d.map_or("", |d| d.position.as_str()))),
             encoder: d.map_or_else(|| seeds.encoder.clone(), |d| d.encoder.clone()),
             framerate: d.map_or(seeds.framerate, |d| d.framerate),
             video_bitrate,
@@ -589,6 +606,15 @@ impl WebRtcService {
         self.st.lock().last_applied_dpi =
             Some(self.deps.display.applied_dpi().unwrap_or(startup_dpi));
         self.deps.display.retire_displays().await;
+        // A host's monitors take it with the first page (`start_primary_media`).
+        if !self.deps.display.host_monitors() {
+            self.take_manual_size(&pipeline).await;
+        }
+    }
+
+    /// Give the display the size an administrator set, and the pipeline what came of it.
+    async fn take_manual_size(&self, pipeline: &Arc<dyn MediaPipeline>) {
+        let manual = self.st.lock().manual_dims;
         if let Some((w, h)) = manual {
             let realized = self
                 .deps
@@ -596,7 +622,10 @@ impl WebRtcService {
                 .resize_display(&format!("{w}x{h}"), pipeline.framerate())
                 .await
                 .unwrap_or((w, h));
-            self.st.lock().manual_dims = Some(realized);
+            // A host's monitors are asked anew for each first page, for the size that was set.
+            if !self.deps.display.host_monitors() {
+                self.st.lock().manual_dims = Some(realized);
+            }
             pipeline.set_geometry(realized.0, realized.1, None);
         }
     }
@@ -681,7 +710,42 @@ impl WebRtcService {
         }
     }
 
-    /// Start an RTC connection for a joining peer. A secondary's controller is gated on the
+    /// The display a viewer that asked for `asked` is shown, the rule WebSockets viewers are seated
+    /// by too (`ws::state::Registry::seat_viewer`): that one while a controller streams it, the
+    /// primary otherwise. A view-only link never opens a display.
+    fn shown_to_viewer(&self, asked: &str) -> String {
+        let laid_out = self.st.lock().displays.contains_key(asked);
+        let controlled = self
+            .engine
+            .peers
+            .lock()
+            .iter()
+            .any(|(_, p)| p.display_id == asked && p.client_type == ClientType::Controller);
+        if laid_out && controlled {
+            asked
+        } else {
+            "primary"
+        }
+        .to_string()
+    }
+
+    /// Have a viewer's page sign in again where another display is its own now. A peer streams the
+    /// display its media was negotiated for as long as it lives, so a viewer is moved by a new
+    /// session, which the page starts by itself on the close of its signaling socket.
+    fn reseat_viewer(&self, peer_id: &str, shown: &str) {
+        let registry = self.registry.read().clone();
+        let Some(asked) = registry.and_then(|r| r.peer(peer_id)).map(|i| i.display_id) else {
+            return;
+        };
+        let now = self.shown_to_viewer(&asked);
+        if now != shown {
+            info!(target: "webrtc", "Viewer {peer_id} is shown '{now}' now.");
+            self.close_peer_signaling(peer_id, 1001, "Shown another display.");
+        }
+    }
+
+    /// Start an RTC connection for a joining peer, a viewer's on the display it is shown
+    /// ([`Self::shown_to_viewer`]). A secondary's controller is gated on the
     /// effective second-screen availability first: the published setting can lag a host-side change,
     /// so the capacity is re-read and a refusal closes the peer's signaling socket with a fatal
     /// verdict, as a bare return would leave the page on "Connecting..." forever. The registry's
@@ -698,7 +762,14 @@ impl WebRtcService {
             tenbit_codecs,
         } = start;
         let client_type = ClientType::parse(&client_type).unwrap_or(ClientType::Viewer);
+        let display_id = match client_type {
+            ClientType::Viewer => self.shown_to_viewer(&display_id),
+            ClientType::Controller => display_id,
+        };
         let (peer_id, display_id) = (peer_id.as_str(), display_id.as_str());
+        if self.deps.display.host_monitors() && self.refresh_second_screen_capacity().await {
+            self.broadcast_server_settings();
+        }
         let info = self.registry.read().as_ref().and_then(|r| r.peer(peer_id));
         let client_token = info.as_ref().map_or(token, |i| i.client_token.clone());
         let client_slot = info.as_ref().and_then(|i| i.client_slot);
@@ -776,6 +847,9 @@ impl WebRtcService {
         if client_type == ClientType::Controller {
             self.seed_start_rate(peer_id, display_id, info.and_then(|i| i.cc_start_kbps))
                 .await;
+        } else {
+            // Its display may have left while the start ran, and failed it.
+            self.reseat_viewer(peer_id, display_id);
         }
         if let Some(metrics) = &self.deps.rtc_metrics
             && settings().enable_webrtc_statistics().on
@@ -838,6 +912,9 @@ impl WebRtcService {
         if !self.policy.lock().second_screen {
             return (false, "Second screens are disabled on this server.".into());
         }
+        if self.deps.display.remote() {
+            return (false, crate::remote::ONE_DISPLAY.into());
+        }
         if !self.wayland() {
             return (true, String::new());
         }
@@ -867,7 +944,11 @@ impl WebRtcService {
     /// Re-read what bounds a second display on this backend; true when the answer changed.
     pub(crate) async fn refresh_second_screen_capacity(&self) -> bool {
         if !self.wayland() {
-            return false;
+            let Some(count) = self.deps.display.host_monitor_count().await else {
+                return false;
+            };
+            let known = self.st.lock().host_monitor_count.replace(count);
+            return known != Some(count);
         }
         if settings().wayland_host_display().trim().is_empty() {
             if self.input().is_none() {
@@ -891,7 +972,7 @@ impl WebRtcService {
     /// The settings a page is greeted with, in what `display` streams with in place of the boot
     /// values, `second_screen` and `ui_sidebar_show_apps` as effective availability, so dashboards
     /// never offer a second display the server would refuse nor an apps panel whose every button
-    /// would fail.
+    /// would fail, and `gamepads_available` where the host has none.
     pub fn server_settings_payload(&self, display: &str) -> Json {
         let mut payload = settings().client_payload();
         let live: Map<String, Json> = {
@@ -908,23 +989,32 @@ impl WebRtcService {
         {
             entry.insert("value".into(), json!(false));
         }
+        if self.input().is_some_and(|i| !i.gamepads_available()) {
+            payload.insert("gamepads_available".into(), json!({"value": false}));
+        }
         if self.input().is_some_and(|i| !i.apps_available())
             && let Some(Json::Object(entry)) = payload.get_mut("ui_sidebar_show_apps")
             && entry.get("value") == Some(&Json::Bool(true))
         {
             entry.insert("value".into(), json!(false));
         }
+        // What a page offers for the host's monitors: only where the displays are those.
+        if self.deps.display.host_monitors() {
+            payload.insert("server_os".into(), json!({"value": "windows"}));
+            let count = self.st.lock().host_monitor_count.unwrap_or(1);
+            payload.insert("display_count".into(), json!({"value": count}));
+        }
         json!({"settings": payload})
     }
 
     /// The `display_config_update` body: the roster, the backend and whether it takes a touchpad's
-    /// scroll as a finger's, a pen's pressure, tilt and eraser, or a gamepad's motion, and each
-    /// laid-out display's rectangle, its client's reported scale, and the desktop box that client
-    /// draws it in, so a page can map a cross-display drag into its
-    /// neighbor's region.
+    /// scroll as a finger's, a pen's pressure, tilt and eraser, fingers, or a gamepad's motion, and
+    /// each laid-out display's rectangle, its client's reported scale, and the desktop box that
+    /// client draws it in, so a page can map a cross-display drag into its neighbor's region.
     pub fn display_config_payload(&self) -> Json {
         let finger_scroll = self.input().is_some_and(|i| i.finger_scroll_available());
         let pen = self.input().is_some_and(|i| i.pen_available());
+        let touch = self.input().is_some_and(|i| i.touch_available());
         let gamepad_motion = self.input().is_some_and(|i| i.gamepad_motion_available());
         let st = self.st.lock();
         let mut displays = vec!["primary".to_string()];
@@ -934,6 +1024,7 @@ impl WebRtcService {
             "wayland": self.wayland(),
             "finger_scroll": finger_scroll,
             "pen": pen,
+            "touch": touch,
             "gamepad_motion": gamepad_motion,
         });
         let mut layouts = Map::new();
@@ -967,6 +1058,25 @@ impl WebRtcService {
     pub(crate) fn broadcast_server_settings(&self) {
         self.engine
             .broadcast("server_settings", &self.server_settings_payload("primary"));
+    }
+
+    /// The host gained or lost monitors: the displays past its last go, the rest are laid out
+    /// anew, and every page is told how many there are.
+    pub async fn refresh_after_display_change(&self) {
+        self.refresh_second_screen_capacity().await;
+        let gone = {
+            let st = self.st.lock();
+            displays_without_monitor(st.displays.keys(), st.host_monitor_count.unwrap_or(0))
+        };
+        if !gone.is_empty() {
+            let _guard = self.display_lock.lock().await;
+            for display_id in gone {
+                self.drop_secondary(&display_id, "The host no longer has this display.")
+                    .await;
+            }
+        }
+        self.reconfigure_displays().await;
+        self.broadcast_server_settings();
     }
 
     /// Resend the current cursor, to one channel or to every peer.
@@ -1061,6 +1171,13 @@ impl WebRtcService {
             return;
         };
         self.cancel_primary_stop_grace();
+        if self.deps.display.host_monitors() {
+            let _guard = self.display_lock.lock().await;
+            self.arrange_host().await;
+            if !pipeline.is_screen_capturing() {
+                self.take_manual_size(&pipeline).await;
+            }
+        }
         self.await_primary_size(&pipeline).await;
         let starting = self.wayland() && !pipeline.is_screen_capturing();
         if starting {
@@ -1142,6 +1259,72 @@ impl WebRtcService {
         {
             info!(target: "webrtc", "No size from the primary's page within {} s; starting its capture at the display's size.", self.timings.primary_size_wait_s);
         }
+    }
+
+    /// Arrange a host's monitors for the page that comes, whatever it is to see or do there. One
+    /// that has no connection yet may never get it, and is counted as gone from here on.
+    pub(crate) async fn arrange_host(&self) {
+        if !self.deps.display.host_monitors() {
+            return;
+        }
+        let _turn = self.host_turn.lock().await;
+        if self.st.lock().shutdown {
+            return;
+        }
+        self.deps.display.ensure_virtual_primary().await;
+        if !self.engine.has_peers() {
+            self.schedule_host_release();
+        }
+    }
+
+    /// Put a host's monitors back after the reconnect grace, where no page of any display is there
+    /// by then and none left since.
+    fn schedule_host_release(&self) {
+        if !self.deps.display.host_monitors() {
+            return;
+        }
+        let left = {
+            let mut st = self.st.lock();
+            st.host_left += 1;
+            st.host_left
+        };
+        let service = self.arc();
+        let grace = Duration::from_secs_f64(self.timings.reconnect_grace_s);
+        tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            let _guard = service.display_lock.lock().await;
+            let _turn = service.host_turn.lock().await;
+            let pipelines: Vec<Arc<dyn MediaPipeline>> = {
+                let st = service.st.lock();
+                if st.shutdown || st.host_left != left || service.engine.has_peers() {
+                    return;
+                }
+                st.pipelines.values().cloned().collect()
+            };
+            for pipeline in pipelines {
+                pipeline.stop().await;
+            }
+            service.put_host_back().await;
+        });
+    }
+
+    /// Leave a host's monitors as they were before the first page, with nothing remembered of the
+    /// sizes they had, so that the next page is given its own. The caller has the host's turn.
+    async fn put_host_back(&self) {
+        if !self.deps.display.host_monitors() {
+            return;
+        }
+        self.deps.display.retire_displays().await;
+        self.deps.display.restore_virtual_primary().await;
+        if let Some(pipeline) = self.pipeline("primary") {
+            let (w, h, _) = pipeline.geometry();
+            pipeline.set_geometry(w, h, None);
+        }
+        let mut st = self.st.lock();
+        st.last_resize_request = None;
+        st.last_resize_success = false;
+        st.primary_dims = None;
+        st.layouts.clear();
     }
 
     /// Stop the primary after the reconnect grace unless a consumer reclaims it first: a page reload
@@ -1417,8 +1600,8 @@ impl WebRtcService {
             return;
         }
         let dpi = (dpi_value.round() as i64).clamp(96, 288) as i32;
-        if settings().was_provided("scaling_dpi") {
-            info!(target: "webrtc", "Ignoring client DPI sync: scaling_dpi is operator-overridden.");
+        if let Some(reason) = crate::display::dpi_fixed() {
+            info!(target: "webrtc", "Ignoring client DPI sync: {reason}.");
             return;
         }
         let wayland = self.wayland();
@@ -1438,12 +1621,13 @@ impl WebRtcService {
             return;
         }
         if !wayland {
-            if !self.deps.display.set_dpi(dpi).await {
+            if self.deps.display.set_dpi(dpi).await {
+                info!(target: "webrtc", "Successfully set DPI to {dpi}");
+            } else if !self.deps.display.remote() {
                 error!(target: "webrtc", "Failed to set DPI to {dpi}");
                 return;
             }
             self.st.lock().last_applied_dpi = Some(dpi);
-            info!(target: "webrtc", "Successfully set DPI to {dpi}");
         }
         self.update_cursor_cap(f64::from(dpi));
         let configured = settings().cursor_size();
@@ -1666,6 +1850,11 @@ impl WebRtcService {
         for pipeline in pipelines {
             pipeline.stop().await;
         }
+        {
+            let _guard = self.display_lock.lock().await;
+            let _turn = self.host_turn.lock().await;
+            self.put_host_back().await;
+        }
         if let Some(registry) = self.registry.read().clone() {
             registry.close_clients();
         }
@@ -1724,7 +1913,8 @@ impl WebRtcService {
         if (old_w, old_h) != (w, h) {
             pipeline.set_geometry(w, h, region);
         }
-        info!(target: "webrtc", "Wayland realized geometry for '{display}': {w}x{h} @ scale {scale} (asked {old_w}x{old_h})");
+        let line = realized_line(settings().wayland().on, display, (w, h, scale));
+        info!(target: "webrtc", "{line} (asked {old_w}x{old_h})");
         self.engine
             .send_remote_resolution(&format!("{w}x{h}"), display);
         Some((w, h))
@@ -1780,6 +1970,7 @@ impl EngineHost for WebRtcService {
     }
 
     async fn stop_display_media(&self, display: &str) {
+        self.schedule_host_release();
         if display == "primary" {
             self.schedule_primary_stop_grace();
             return;
@@ -1869,6 +2060,9 @@ impl EngineHost for WebRtcService {
         self.on_peer_data_message(msg, display, peer).await;
     }
     async fn peer_gone(&self, peer: &str, entry: &PeerSnapshot) {
+        if entry.client_type == ClientType::Viewer {
+            self.reseat_viewer(peer, &entry.display_id);
+        }
         let tab = {
             let mut st = self.st.lock();
             let stale = clock::monotonic() - 3600.0;
@@ -1963,7 +2157,20 @@ impl EngineHost for WebRtcService {
     /// unpaused one must re-open a capture the rule stopped, else a viewer arriving while every
     /// prior consumer is hidden gets a permanently black stream: a paused capture emits no RTP, so
     /// the browser never even sends a PLI.
+    ///
+    /// A controller that came or went may give a viewer another display (`reseat_viewer`).
     async fn consumers_changed(&self, display: &str) {
+        let viewers: Vec<(String, String)> = self
+            .engine
+            .peers
+            .lock()
+            .iter()
+            .filter(|(_, p)| p.client_type == ClientType::Viewer)
+            .map(|(id, p)| (id.clone(), p.display_id.clone()))
+            .collect();
+        for (viewer, shown) in viewers {
+            self.reseat_viewer(&viewer, &shown);
+        }
         let Some(pipeline) = self.pipeline(display) else {
             return;
         };

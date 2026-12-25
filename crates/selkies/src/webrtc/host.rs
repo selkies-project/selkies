@@ -30,6 +30,24 @@ pub trait DisplayPlane: Send + Sync {
     async fn ensure_window_manager(&self, display_count: usize);
     /// X11: retire every display's output or monitor.
     async fn retire_displays(&self);
+    /// Whether the one display is another machine's screen ([`Display::remote`]).
+    fn remote(&self) -> bool {
+        false
+    }
+
+    /// Whether the displays are the host's monitors ([`Display::host_monitors`]).
+    fn host_monitors(&self) -> bool {
+        false
+    }
+    /// The host's monitors, how many there are, where the displays are those.
+    async fn host_monitor_count(&self) -> Option<usize> {
+        None
+    }
+    /// Make a virtual monitor the host's primary for as long as clients stream it, where the host
+    /// has one.
+    async fn ensure_virtual_primary(&self) {}
+    /// Undo [`Self::ensure_virtual_primary`] once no client is left.
+    async fn restore_virtual_primary(&self) {}
     /// X11: the root's realized size.
     async fn root_size(&self) -> Option<(i32, i32)>;
     /// X11: grow the framebuffer without a mode change; whether it took.
@@ -98,6 +116,26 @@ impl DisplayPlane for ServerPlane {
         self.0.retire_displays().await;
     }
 
+    fn host_monitors(&self) -> bool {
+        self.0.host_monitors()
+    }
+
+    fn remote(&self) -> bool {
+        self.0.remote()
+    }
+
+    async fn host_monitor_count(&self) -> Option<usize> {
+        self.0.host_monitor_count().await
+    }
+
+    async fn ensure_virtual_primary(&self) {
+        self.0.ensure_virtual_primary().await;
+    }
+
+    async fn restore_virtual_primary(&self) {
+        self.0.restore_virtual_primary().await;
+    }
+
     async fn root_size(&self) -> Option<(i32, i32)> {
         self.0.current_root_size().await
     }
@@ -107,7 +145,7 @@ impl DisplayPlane for ServerPlane {
     }
 
     async fn resize_display(&self, res: &str, fps: f64) -> Option<(i32, i32)> {
-        crate::display::resize::resize_display(res, Some(fps), None).await
+        self.0.resize_display(res, fps).await
     }
 
     async fn apply_extended_layout(&self, layouts: &mut Layouts, w: i32, h: i32, fps: f64) -> bool {

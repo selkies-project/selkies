@@ -11,11 +11,14 @@
 //! rate while the capture delivers the stream's, from a capture's start and when the stream is
 //! thinned live (`ScreenCapture::update_framerate`), and is held to the stream's rate only where
 //! the display takes it as its own: no display rate, or one lifted live
-//! (`ScreenCapture::update_display_rate`). On X11 the fake vblank the capture publishes runs at
+//! (`ScreenCapture::update_display_rate`). The refresh its output advertises is the display's
+//! rate throughout, the capture being of a view over that output, as a session's is. On X11 the fake vblank the capture publishes runs at
 //! the display's rate.
 //!
 //! A binary of its own, the compositor being one per process, and ignored where cargo runs every
 //! test at once: `cargo test -p pixelflux --test display_rate -- --include-ignored`.
+
+#![cfg(target_os = "linux")]
 
 mod common;
 
@@ -105,6 +108,16 @@ fn judge(res: &mut Results, label: &str, measured: (f64, f64), callbacks: f64, f
     );
 }
 
+/// Checks that the client's output advertises a refresh of `want` frames a second.
+fn advertised(res: &mut Results, label: &str, client: &Observer, want: f64) {
+    let millihertz = (want * 1000.0) as i32;
+    res.check(
+        &format!("{label}: the output advertises {want} fps"),
+        wait_until(Duration::from_secs(2), || client.refresh() == millihertz),
+        client.refresh(),
+    );
+}
+
 /// The root window's `_FAKE_SCREEN_MILLIHZ`, 0 where it is not set.
 fn fake_vblank_millihz() -> u32 {
     let Ok((conn, screen)) = x11rb::connect(None) else {
@@ -156,6 +169,7 @@ fn wayland(res: &mut Results, client: &Observer) {
                 STREAM_FPS,
                 STREAM_FPS,
             );
+            advertised(res, "a stream at its display's rate", client, STREAM_FPS);
             let _ = cap.stop_capture();
         }
         Err(e) => res.check("a stream at its display's rate: capture", false, e),
@@ -173,11 +187,18 @@ fn wayland(res: &mut Results, client: &Observer) {
         DISPLAY_FPS,
         STREAM_FPS,
     );
+    advertised(
+        res,
+        "a stream thinner than its display",
+        client,
+        DISPLAY_FPS,
+    );
 
     let thinner = STREAM_FPS / 2.0;
     let _ = cap.update_framerate(thinner);
     let measured = rates(client, &delivered);
     judge(res, "a stream thinned live", measured, DISPLAY_FPS, thinner);
+    advertised(res, "a stream thinned live", client, DISPLAY_FPS);
 
     let _ = cap.update_display_rate(0.0);
     let measured = rates(client, &delivered);
@@ -188,6 +209,7 @@ fn wayland(res: &mut Results, client: &Observer) {
         thinner,
         thinner,
     );
+    advertised(res, "a display rate lifted live", client, thinner);
     let _ = cap.stop_capture();
 }
 

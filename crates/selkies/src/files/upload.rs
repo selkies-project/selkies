@@ -30,9 +30,9 @@
 //! ([`FileRoot::open_dir_fd`](super::FileRoot::open_dir_fd)): every component down to it was
 //! opened relative to the one before and verified from the descriptor it opened to, so a
 //! symlink planted over an intermediate name after the request's path was validated cannot
-//! redirect the body or the final rename outside the root, and `O_NOFOLLOW` on the staging
+//! redirect the body or the final rename outside the root, and following no link at the staging
 //! leaf does the same for the file itself. Both shapes carry the mode of a file of this user's
-//! they replace onto the replacement ([`carry_destination_mode`]) and are refused for
+//! they replace onto the replacement ([`dir::replace_file`]) and are refused for
 //! view-only credentials. A chunked transfer is tracked by its destination, so a slice for a
 //! path whose staging file another slice is still writing is refused rather than interleaved.
 //!
@@ -41,7 +41,6 @@
 //! next (`X-Upload-Credit`), unless the kernel does not count the segments out of order (before
 //! Linux 5.4), by which a path that loses packets is told while a file is under way.
 
-use std::os::fd::{AsFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -50,17 +49,14 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
-use nix::fcntl::AtFlags;
-use nix::fcntl::{OFlag, openat, renameat};
-use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, fstatat};
-use nix::unistd::{UnlinkatFlags, unlinkat};
+use selkies_confine::{Handle, dir};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
 use super::confine::FileRoot;
 use super::confine::WalkError;
 use super::pacing::{
-    SmallUploads, TRANSFER_MIN_GAUGED_BYTES, UplinkGauge, monotonic, pace_gauged, segments,
+    RawFd, SmallUploads, TRANSFER_MIN_GAUGED_BYTES, UplinkGauge, monotonic, pace_gauged, segments,
 };
 use super::{ChunkState, FilesState, RequestAuth, json_error, strerror};
 use crate::http::auth::Grant;
@@ -81,39 +77,17 @@ pub fn staging_leaf_name() -> String {
     format!("{UPLOAD_STAGING_PREFIX}{:016x}.part", rand::random::<u64>())
 }
 
-/// Give the staged upload `staging` the permission bits of `dest`, the file it is about to
-/// replace, both named relative to `dir_fd`, so re-uploading over an existing file keeps its
-/// mode: an executable script stays executable and a private file stays private. A new
-/// destination, one that is not a regular file, or one another account (not `euid`) owns keeps
-/// the staging file's creation mode, and the set-ID and sticky bits are never carried: a file
-/// another account planted under the name must not leave the upload writable by it, or a
-/// set-ID program of this user's that it can run.
-pub fn carry_destination_mode(dir_fd: &OwnedFd, staging: &str, dest: &str, euid: u32) {
-    let Ok(st) = fstatat(dir_fd.as_fd(), dest, AtFlags::AT_SYMLINK_NOFOLLOW) else {
-        return;
-    };
-    if SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG || st.st_uid != euid
-    {
-        return;
-    }
-    let mode = Mode::from_bits_truncate(st.st_mode & 0o777);
-    if let Err(e) = fchmodat(dir_fd.as_fd(), staging, mode, FchmodatFlags::FollowSymlink) {
-        log::debug!(target: "server", "Could not carry the mode of {dest} onto the staged upload: {e}");
-    }
-}
-
 /// Rename the complete staged upload `staging` onto `dest`, both relative to `dir_fd`, the
-/// held descriptor of the directory they live in, carrying its mode over: the rename moves the
-/// object the confinement opened rather than re-walking a path that could have been swapped.
-pub fn finalize_upload(dir_fd: &OwnedFd, staging: &str, dest: &str) -> std::io::Result<()> {
-    carry_destination_mode(dir_fd, staging, dest, nix::unistd::geteuid().as_raw());
-    renameat(dir_fd.as_fd(), staging, dir_fd.as_fd(), dest)?;
-    Ok(())
+/// held descriptor of the directory they live in, carrying its mode over ([`dir::replace_file`]):
+/// the rename moves the object the confinement opened rather than re-walking a path that could
+/// have been swapped.
+pub fn finalize_upload(dir_fd: &Handle, staging: &str, dest: &str) -> std::io::Result<()> {
+    dir::replace_file(dir_fd, staging, dest)
 }
 
 /// Remove `leaf` under `dir_fd`, ignoring a file that is already gone or cannot go.
-fn remove_quietly(dir_fd: &OwnedFd, leaf: &str) {
-    let _ = unlinkat(dir_fd.as_fd(), leaf, UnlinkatFlags::NoRemoveDir);
+fn remove_quietly(dir_fd: &Handle, leaf: &str) {
+    let _ = dir::remove_file(dir_fd, leaf);
 }
 
 /// What a request that is dropped before it settles (its connection closed mid-body) leaves to
@@ -123,7 +97,7 @@ fn remove_quietly(dir_fd: &OwnedFd, leaf: &str) {
 /// released, discarded or done), so it does nothing after them.
 pub(super) struct Unsettled<'a> {
     pub state: &'a FilesState,
-    pub dir_fd: &'a OwnedFd,
+    pub dir_fd: &'a Handle,
     pub leaf: &'a str,
     pub chunked: Option<&'a Path>,
 }
@@ -223,7 +197,7 @@ impl Target {
     }
 
     /// Open the directory the target is in, making what is missing of it.
-    pub async fn open(&self, root: &FileRoot) -> Result<Arc<OwnedFd>, (StatusCode, String)> {
+    pub async fn open(&self, root: &FileRoot) -> Result<Arc<Handle>, (StatusCode, String)> {
         let (root, dirs) = (root.clone(), self.dirs.clone());
         match tokio::task::spawn_blocking(move || root.open_dir_fd(&dirs, true)).await {
             Ok(Ok(fd)) => Ok(Arc::new(fd)),
@@ -243,7 +217,7 @@ impl Target {
 }
 
 /// Rename a whole upload's staging file onto its destination, or remove it and say why not.
-pub(super) async fn settle(dir_fd: &Arc<OwnedFd>, staging: &str, leaf: &str) -> Result<(), String> {
+pub(super) async fn settle(dir_fd: &Arc<Handle>, staging: &str, leaf: &str) -> Result<(), String> {
     let (fd, staging, leaf) = (dir_fd.clone(), staging.to_string(), leaf.to_string());
     let settled = tokio::task::spawn_blocking(move || {
         finalize_upload(&fd, &staging, &leaf).inspect_err(|_| remove_quietly(&fd, &staging))
@@ -261,6 +235,10 @@ pub(super) fn finished(state: &FilesState, name: &str, bytes: u64) {
         "file.upload.end",
         json!({"filename": name, "size_bytes": bytes}),
     );
+    let uploaded = state.hooks.lock().uploaded.clone();
+    if let Some(uploaded) = uploaded {
+        uploaded(name);
+    }
 }
 
 /// The handler (module docs).
@@ -466,15 +444,7 @@ pub async fn upload_into(
             if existing.is_some_and(|s| s.busy) {
                 return in_flight();
             }
-            let staged = existing.map(|s| {
-                fstatat(
-                    parent_fd.as_fd(),
-                    s.part.as_str(),
-                    AtFlags::AT_SYMLINK_NOFOLLOW,
-                )
-                .map(|st| st.st_size as u64)
-                .ok()
-            });
+            let staged = existing.map(|s| dir::size(&parent_fd, &s.part).ok());
             let continues = matches!(existing, Some(s) if s.id == upload_id && s.offset == offset)
                 && staged.flatten() == Some(offset);
             if !continues {
@@ -572,7 +542,7 @@ pub async fn upload_into(
 }
 
 /// Drop a chunked transfer's tracking entry and its `.part` file in `dir_fd` together.
-fn discard_chunked_upload(state: &FilesState, dest: &Path, dir_fd: &OwnedFd, part: &str) {
+fn discard_chunked_upload(state: &FilesState, dest: &Path, dir_fd: &Handle, part: &str) {
     state.chunked.lock().remove(dest);
     remove_quietly(dir_fd, part);
 }
@@ -598,29 +568,22 @@ fn expire_stale_chunked_uploads(state: &FilesState) {
 
 /// Open the staging file `leaf` in `dir_fd`: a new one, or to `append` to the one there.
 pub(super) async fn open_staging(
-    dir_fd: &Arc<OwnedFd>,
+    dir_fd: &Arc<Handle>,
     leaf: &str,
     append: bool,
 ) -> Result<tokio::fs::File, String> {
-    let mut flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    flags |= if append {
-        OFlag::O_APPEND
-    } else {
-        OFlag::O_EXCL
-    };
     let (fd, leaf_name) = (dir_fd.clone(), leaf.to_string());
-    let raw = tokio::task::spawn_blocking(move || {
-        openat(
-            fd.as_fd(),
-            leaf_name.as_str(),
-            flags,
-            Mode::from_bits_truncate(0o644),
-        )
+    let file = tokio::task::spawn_blocking(move || {
+        if append {
+            dir::append_file(&fd, &leaf_name)
+        } else {
+            dir::create_file(&fd, &leaf_name)
+        }
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
-    Ok(tokio::fs::File::from_std(std::fs::File::from(raw)))
+    Ok(tokio::fs::File::from_std(file))
 }
 
 /// Stream a request body into the file `leaf` names in the open directory `dir_fd`.
@@ -654,7 +617,7 @@ async fn stream_upload_body(
     declared: Option<u64>,
     body: Body,
     leaf: &str,
-    dir_fd: &Arc<OwnedFd>,
+    dir_fd: &Arc<Handle>,
     append: bool,
 ) -> Result<(u64, bool), String> {
     let cap = state
@@ -720,31 +683,12 @@ async fn stream_upload_body(
     Ok((written, short))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
-    //! An upload carries the mode of a file it replaces only from this user's own file, never its
-    //! set-ID or sticky bits.
+    //! What an upload leaves of the socket it was paced on, and whether it is offered credit.
 
-    use super::super::pacing::{SO_BUF_LOCK, SOCK_RCVBUF_LOCK, socket_option};
+    use super::super::window::{SO_BUF_LOCK, SOCK_RCVBUF_LOCK, socket_option};
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    fn carried(dest_mode: u32, foreign: bool) -> u32 {
-        let root = super::super::testing::scratch("selkies-upload-mode");
-        let dest = root.join("dest");
-        let staging = root.join("staging");
-        std::fs::write(&dest, b"").unwrap();
-        std::fs::write(&staging, b"").unwrap();
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(dest_mode)).unwrap();
-        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let dir_fd = std::fs::File::open(&root).unwrap();
-        let dir_fd = OwnedFd::from(dir_fd);
-        let euid = nix::unistd::geteuid().as_raw() + u32::from(foreign);
-        carry_destination_mode(&dir_fd, "staging", "dest", euid);
-        let mode = std::fs::metadata(&staging).unwrap().permissions().mode() & 0o7777;
-        std::fs::remove_dir_all(&root).unwrap();
-        mode
-    }
 
     /// Whether the process sized the socket's receive buffer (`SO_BUF_LOCK`'s receive bit).
     fn sized(fd: RawFd) -> bool {
@@ -804,7 +748,7 @@ mod tests {
             session_tokens: Vec::new(),
             remote: None,
         };
-        let dir_fd = Arc::new(OwnedFd::from(std::fs::File::open(&root).unwrap()));
+        let dir_fd = Arc::new(Handle::from(std::fs::File::open(&root).unwrap()));
         let streamed = stream_upload_body(
             &state,
             &auth,
@@ -851,7 +795,7 @@ mod tests {
             session_tokens: Vec::new(),
             remote: None,
         };
-        let dir_fd = Arc::new(OwnedFd::from(std::fs::File::open(&root).unwrap()));
+        let dir_fd = Arc::new(Handle::from(std::fs::File::open(&root).unwrap()));
         let upload = |leaf: &'static str, declared: u64| {
             let body = Body::from(vec![0u8; 64 * 1024]);
             let (state, auth, dir_fd, uploads) = (&state, &auth, &dir_fd, &uploads);
@@ -892,26 +836,5 @@ mod tests {
         assert!(streamed.is_err());
         assert!(!sized(fd), "a failed upload gives it back");
         std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn modes_carry_from_this_users_own_file_alone() {
-        assert_eq!(
-            carried(0o700, false),
-            0o700,
-            "this user's own file passes its permission bits on"
-        );
-        assert_eq!(carried(0o4755, false), 0o755, "set-UID is not carried");
-        assert_eq!(carried(0o2775, false), 0o775, "set-GID is not carried");
-        assert_eq!(
-            carried(0o777, true),
-            0o644,
-            "another account's world-writable file passes nothing on"
-        );
-        assert_eq!(
-            carried(0o4755, true),
-            0o644,
-            "another account's set-UID file passes nothing on"
-        );
     }
 }

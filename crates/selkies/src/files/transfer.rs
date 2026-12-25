@@ -33,7 +33,9 @@ use bytes::Bytes;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
 use serde_json::json;
 use tokio::io::AsyncReadExt;
+#[cfg(target_os = "linux")]
 use tower::ServiceExt;
+#[cfg(target_os = "linux")]
 use tower_http::services::ServeFile;
 
 use super::confine::Pinned;
@@ -257,6 +259,7 @@ pub struct FileServe<'a> {
 /// `HEAD`, `Range`, and conditional answers it negotiates read that object and no name looked
 /// up again, with the `Content-Type` `ServeFile` guesses from the resolved path's name where its
 /// answer carries one (the descriptor's own path names no type).
+#[cfg(target_os = "linux")]
 pub async fn serve_pinned(file: &Pinned, request: Request<Body>) -> Response {
     let mut response = match ServeFile::new(file.proc_path()).oneshot(request).await {
         Ok(response) => response.map(Body::new),
@@ -270,6 +273,9 @@ pub async fn serve_pinned(file: &Pinned, request: Request<Body>) -> Response {
     }
     response
 }
+
+#[cfg(windows)]
+pub(super) use crate::http::pinned_entry::serve as serve_pinned;
 
 /// A file served whole or in part by the plain file response, recorded for the audit as
 /// `event` once it goes out: the whole file or the range asked for, with the bytes served. A

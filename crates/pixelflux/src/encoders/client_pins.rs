@@ -26,8 +26,11 @@
 //! misread, since nothing else can be mapped there.
 
 use std::any::Any;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::Weak;
 
+#[cfg(target_os = "linux")]
 use libc::c_void;
 
 /// The buffer a client's rows are read through: a wl_buffer's data, which tells one buffer
@@ -48,6 +51,7 @@ pub(crate) trait HostRegister {
 }
 
 /// Where a buffer's rows are uploaded from.
+#[cfg(target_os = "linux")]
 enum Pages {
     /// Presented once, uploaded where smithay maps it.
     Seen,
@@ -62,6 +66,7 @@ enum Pages {
 }
 
 /// One client buffer's rows, `len` bytes smithay maps at `base`.
+#[cfg(target_os = "linux")]
 struct ClientRows {
     base: usize,
     len: usize,
@@ -71,6 +76,7 @@ struct ClientRows {
     pages: Pages,
 }
 
+#[cfg(target_os = "linux")]
 impl ClientRows {
     fn is(&self, owner: &RowsOwner) -> bool {
         std::ptr::addr_eq(self.owner.as_ptr(), Arc::as_ptr(owner))
@@ -87,6 +93,7 @@ impl ClientRows {
 
 /// The first page under `len` bytes at `base` and the length of whole pages covering them, or
 /// `None` where the page size cannot be read or the end of the span would overflow.
+#[cfg(target_os = "linux")]
 fn page_span(base: usize, len: usize) -> Option<(usize, usize)> {
     // SAFETY: sysconf has no preconditions.
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
@@ -98,6 +105,7 @@ fn page_span(base: usize, len: usize) -> Option<(usize, usize)> {
 }
 
 /// Map the pages under `len` bytes at `base` a second time and page-lock that mapping.
+#[cfg(target_os = "linux")]
 fn lock(base: usize, len: usize, cuda: &impl HostRegister) -> Pages {
     let Some((start, span)) = page_span(base, len) else {
         return Pages::Unlocked;
@@ -121,13 +129,49 @@ fn lock(base: usize, len: usize, cuda: &impl HostRegister) -> Pages {
 }
 
 /// The client rows one session holds registered, and the uploads it has made.
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 pub(crate) struct ClientPins {
     rows: Vec<ClientRows>,
     uploads: u64,
 }
 
+/// No client shm to pin where no compositor maps one: uploads read the address they are given.
+#[cfg(not(target_os = "linux"))]
+#[derive(Default)]
+pub(crate) struct ClientPins;
+
+#[cfg(not(target_os = "linux"))]
 impl ClientPins {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+
+    pub(crate) fn claim(
+        &mut self,
+        base: usize,
+        _len: usize,
+        _owner: &RowsOwner,
+        _cuda: &impl HostRegister,
+    ) -> usize {
+        base
+    }
+
+    pub(crate) fn age(&mut self, _cuda: &impl HostRegister) {}
+
+    pub(crate) fn release(&mut self, _cuda: &impl HostRegister) {}
+
+    pub(crate) fn is_empty(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ClientPins {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
     /// The address to upload the `len` bytes smithay maps at `base`, read through `owner`, from:
     /// their page-locked mapping where the buffer was presented before, else `base` itself. The
     /// address stays valid until the next call on this table. A page-locked mapping lies outside
@@ -219,7 +263,7 @@ impl ClientPins {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::cell::RefCell;

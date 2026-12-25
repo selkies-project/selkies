@@ -21,11 +21,11 @@ use crate::audio::{AudioControl, VIRTUAL_MIC_SOURCE_NAMES};
 use crate::clipboard::Clipboard;
 use crate::core::Role;
 use crate::files::{CaptureSinkProvisioner, FilesState, SessionDirectory};
-use crate::gamepad::virtual_device::VirtualInputDevice;
 use crate::gamepad::{ConnId, GamepadHost, GamepadSlots, SlotAuthority};
 use crate::http::MetricsSource;
 use crate::http::supervisor::{ModeSupervisor, StreamingService};
-use crate::input::{Dispatcher, PointerSink, VirtualDeviceSink};
+use crate::input::{Dispatcher, PointerSink};
+use crate::server::devices::PublishedDevices;
 use crate::settings::settings;
 use crate::stats::metrics::Metrics as StatsMetrics;
 use crate::webcam::demand::Recorders;
@@ -44,6 +44,23 @@ impl LateService {
 
 #[async_trait]
 impl StreamingService for LateService {
+    fn offers(&self, mode: &str) -> bool {
+        self.0.get().is_some_and(|service| service.offers(mode))
+    }
+
+    async fn enter(&self, mode: &str) -> Result<(), String> {
+        match self.0.get() {
+            Some(service) => service.enter(mode).await,
+            None => Err("service not built".into()),
+        }
+    }
+
+    async fn entered(&self) {
+        if let Some(service) = self.0.get() {
+            service.entered().await;
+        }
+    }
+
     async fn start(&self) -> Result<(), String> {
         match self.0.get() {
             Some(service) => service.start().await,
@@ -77,12 +94,20 @@ impl StreamingService for LateService {
             None => Json::Object(serde_json::Map::new()),
         }
     }
+
+    async fn refresh_displays(&self) {
+        if let Some(service) = self.0.get() {
+            service.refresh_displays().await;
+        }
+    }
 }
 
-/// The WebSockets transport as the supervisor drives it: the input stack comes up with the
-/// service and goes down with it, the persistent gamepads and captures staying.
+/// The WebSockets transport as the supervisor drives it, alone and with WebTransport beside it:
+/// the input stack comes up with the service and goes down with it, the persistent gamepads and
+/// captures staying.
 pub struct WsStreaming {
     pub service: Arc<WsService>,
+    pub webtransport: Arc<crate::wt::WebTransport>,
     pub dispatcher: Arc<Dispatcher>,
     pub clipboard: Arc<Clipboard>,
     pub gamepads: Arc<GamepadSlots>,
@@ -93,6 +118,31 @@ pub struct WsStreaming {
 
 #[async_trait]
 impl StreamingService for WsStreaming {
+    /// WebTransport takes the addresses of a TCP listener, and a server on a Unix socket alone has
+    /// none.
+    fn offers(&self, mode: &str) -> bool {
+        mode != "webtransport" || self.webtransport.has_addrs()
+    }
+
+    /// The UDP port is open in the one mode alone. Its sessions end with it as in a cut, after
+    /// which a page comes back over the WebSocket and finds its capture and its keys as they were.
+    async fn enter(&self, mode: &str) -> Result<(), String> {
+        self.service.expect_back();
+        if mode == "webtransport" {
+            let opened = self.webtransport.open().await;
+            return opened.map_err(|e| format!("WebTransport cannot be served: {e}."));
+        }
+        self.webtransport.stop().await;
+        Ok(())
+    }
+
+    /// The settings name the mode, which a page follows.
+    async fn entered(&self) {
+        let service = self.service.clone();
+        // One page that takes nothing must not hold the switch.
+        tokio::spawn(async move { service.tell_settings().await });
+    }
+
     /// Bring the input stack up, realize the configured density on Wayland (X11's was settled
     /// before the listener opened), and serve until asked to stop.
     async fn start(&self) -> Result<(), String> {
@@ -106,6 +156,7 @@ impl StreamingService for WsStreaming {
             self.screens.realize_startup_dpi().await;
         }
         self.stop.notified().await;
+        self.webtransport.stop().await;
         self.service.shutdown().await;
         self.clipboard.stop();
         self.dispatcher.disconnect().await;
@@ -127,6 +178,10 @@ impl StreamingService for WsStreaming {
 
     async fn diagnostics(&self) -> Json {
         self.service.diagnostics().await
+    }
+
+    async fn refresh_displays(&self) {
+        self.service.refresh_after_display_change().await;
     }
 }
 
@@ -171,64 +226,6 @@ impl PointerSink for WsPointerSink {
     fn pointer_echo(&self, conn: ConnId, action: &str) {
         if let Some(service) = self.0.get() {
             service.send_system_action(action, Some(conn));
-        }
-    }
-}
-
-/// The keyboard and pointer a session publishes (`publish_input_devices`), opened once the
-/// dispatcher can say whether the display reads kernel input.
-#[derive(Default)]
-pub struct PublishedDevices {
-    keyboard: OnceLock<Arc<VirtualInputDevice>>,
-    pointer: OnceLock<Arc<VirtualInputDevice>>,
-}
-
-impl PublishedDevices {
-    /// Open the devices where asked for, once per process, since applications hold them
-    /// across a transport switch.
-    pub async fn open(&self, dispatcher: &Arc<Dispatcher>) {
-        use crate::gamepad::virtual_device::{publish_wanted, published_device_specs};
-        let (wanted, dir) = {
-            let s = settings();
-            (
-                publish_wanted(s.publish_input_devices().on, s.wayland_host_display()),
-                crate::settings::socket_dir(s.js_socket_path()),
-            )
-        };
-        if !wanted || self.keyboard.get().is_some() {
-            return;
-        }
-        let kernel = !dispatcher.display_reads_kernel_input().await;
-        for spec in published_device_specs() {
-            let device = VirtualInputDevice::from_spec(&spec, std::path::Path::new(&dir));
-            if !device.open(kernel).await {
-                warn!(target: "input", "Published device {} could not be opened", spec.name);
-                continue;
-            }
-            let slot = if spec.key == "keyboard" {
-                &self.keyboard
-            } else {
-                &self.pointer
-            };
-            let _ = slot.set(device);
-        }
-    }
-}
-
-impl VirtualDeviceSink for PublishedDevices {
-    fn key(&self, evdev_code: u32, down: bool) {
-        if let Some(device) = self.keyboard.get() {
-            device.emit(
-                crate::gamepad::abi::EV_KEY,
-                evdev_code as u16,
-                i32::from(down),
-            );
-        }
-    }
-
-    fn pointer(&self, ev_type: u16, code: u16, value: i32) {
-        if let Some(device) = self.pointer.get() {
-            device.emit(ev_type, code, value);
         }
     }
 }
@@ -278,9 +275,7 @@ impl host::Supervisor for TransportSupervisor {
             return;
         }
         tokio::spawn(async move {
-            let child = tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(&command)
+            let child = super::platform::hook_command(&command)
                 .kill_on_drop(true)
                 .spawn();
             let mut child = match child {

@@ -17,19 +17,22 @@
 //! already-running Wayland compositor instead of starting the embedded streaming server. Passing
 //! `--print-selkies-env` prints the resolved `SELKIES_*` profile and exits.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use log::{error, info, warn};
-use selkies_qemu::config::{Action, Config, USAGE};
+use selkies_qemu::config::{Action, Config, Transport, USAGE};
 use selkies_qemu::profile::{
     DetectedCapabilities, ProfileRequest, render_selkies_env, resolve_capabilities,
     selkies_env_pairs,
 };
-use tokio::sync::{oneshot, watch};
+use selkies_qemu::qmp;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::http;
+use crate::machine;
 use crate::quarantine;
 use crate::server::{self, RunHooks};
 use crate::settings::{self, Settings};
@@ -348,7 +351,7 @@ fn run_attach(config: &Config, prog: &str) -> i32 {
             info!(target: "main", "Received {name}, shutting down");
             let _ = shutdown_tx.send(true);
         });
-        let outcome = selkies_qemu::run(config, shutdown_rx).await;
+        let outcome = selkies_qemu::run(config, watch::channel([0; 2]).1, shutdown_rx).await;
         signal_task.abort();
         outcome
     });
@@ -389,6 +392,7 @@ fn run_integrated(
             audio_in: config.audio_mode.captures_input() && config.microphone,
             clipboard: config.clipboard,
             webcam: false,
+            qmp: false,
             fixed_resolution: config.fixed_resolution,
         },
         &|name| std::env::var(name).ok(),
@@ -520,9 +524,11 @@ fn run_integrated(
         });
 
         let (wayland_tx, wayland_rx) = oneshot::channel();
+        let (densities_tx, densities) = watch::channel([0; 2]);
         let mut server_task = tokio::spawn(server::run_with_hooks(RunHooks {
             wayland_ready: Some(wayland_tx),
             shutdown: Some(shutdown_rx.clone()),
+            densities: Some(densities_tx),
         }));
 
         let mut startup_shutdown_rx = shutdown_rx.clone();
@@ -562,6 +568,12 @@ fn run_integrated(
         };
 
         config.wayland_display = wayland_socket;
+        if let Transport::Qmp { socket } = &config.transport
+            && settings::settings().vm_controls().on
+            && let Some(presses) = machine::buttons()
+        {
+            tokio::spawn(press_buttons(socket.clone(), presses));
+        }
         info!(
             target: "qemu",
             "attaching QEMU bridge to embedded Wayland compositor {:?}",
@@ -569,7 +581,7 @@ fn run_integrated(
         );
 
         let mut bridge_task =
-            tokio::spawn(async move { selkies_qemu::run(&config, shutdown_rx).await });
+            tokio::spawn(async move { selkies_qemu::run(&config, densities, shutdown_rx).await });
 
         let exit_code = tokio::select! {
             res = &mut bridge_task => {
@@ -607,6 +619,20 @@ fn run_integrated(
         signal_task.abort();
         exit_code
     })
+}
+
+/// Passes the presses of the machine's buttons on to QEMU.
+async fn press_buttons(socket: PathBuf, mut presses: mpsc::Receiver<machine::Button>) {
+    while let Some(button) = presses.recv().await {
+        let command = match button {
+            machine::Button::Reset => "system_reset",
+            machine::Button::Power => "system_powerdown",
+        };
+        match qmp::run_command(&socket, command).await {
+            Ok(()) => info!(target: "qemu", "QEMU took {command}"),
+            Err(error) => warn!(target: "qemu", "{command} failed: {error}"),
+        }
+    }
 }
 
 async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
@@ -791,6 +817,7 @@ mod tests {
             audio_in: false,
             clipboard: true,
             webcam: false,
+            qmp: false,
             fixed_resolution: Some((1920, 1080)),
         };
         let env = env_map(&[("SELKIES_PORT", "9090")]);
@@ -822,6 +849,7 @@ mod tests {
 
         let caps = DetectedCapabilities {
             webcam: true,
+            qmp: false,
             ..caps
         };
         let settings = resolve_integrated_settings(&[], &caps, &env);

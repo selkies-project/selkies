@@ -5,9 +5,10 @@
  */
 
 // End-to-end regression checks: the X11/Wayland x WebSockets/WebRTC matrix
-// streaming to a real browser, plus three regression-prone paths: Prometheus
+// streaming to a real browser, plus four regression-prone paths: Prometheus
 // collector re-registration on a mode switch, the WebRTC pacer draining
-// large packets, and multipart clipboard reassembly after a client cleanup.
+// large packets, multipart clipboard reassembly after a client cleanup, and
+// a first frame that reaches the page ahead of the stream's size.
 import { spawn } from 'node:child_process';
 
 import type { Page } from '@playwright/test';
@@ -202,11 +203,69 @@ async function blockPacer(r: Checks, host: Host): Promise<void> {
     }
 }
 
+/**
+ * Holds the stream's size back until the first frame has been taken, as it
+ * comes where the server is slow to lay the desktop out, and notes whether a
+ * key frame was asked for by the time the page had taken the size.
+ */
+const SIZE_AFTER_FRAME_JS = `
+(() => {
+  window.__sizeTaken = null;
+  let asked = 0, held = null;
+  const post = Worker.prototype.postMessage;
+  Worker.prototype.postMessage = function(m, ...rest) {
+    if (m && m.data === 'REQUEST_KEYFRAME') asked++;
+    return post.call(this, m, ...rest);
+  };
+  const handler = Object.getOwnPropertyDescriptor(Worker.prototype, 'onmessage');
+  Object.defineProperty(Worker.prototype, 'onmessage', { ...handler, set(f) {
+    if (typeof f !== 'function') { handler.set.call(this, f); return; }
+    handler.set.call(this, (e) => {
+      const said = e.data && e.data.data;
+      if (window.__sizeTaken === null && typeof said === 'string' && said.includes('"stream_resolution"')) { held = e; return; }
+      f.call(this, e);
+      if (!held || !(said instanceof ArrayBuffer) || new Uint8Array(said)[0] !== 4) return;
+      const before = asked;
+      f.call(this, held);
+      held = null;
+      window.__sizeTaken = { asked: asked - before };
+    });
+  } });
+})();`;
+
+/**
+ * A frame can reach a page ahead of the stream's size, which clears what the
+ * page has of it. A still desktop sends nothing more on its own, so the page
+ * has to ask for the picture again.
+ */
+async function blockSize(r: Checks, host: Host): Promise<void> {
+    const { url } = await host.start({ label: 'size', mode: 'websockets', env: { SELKIES_ENABLE_RESIZE: 'false' } });
+    try {
+        const { browser, page } = await launchClient(url, {
+            mode: 'websockets',
+            // Not the desktop's own size, which would clear nothing.
+            viewport: { width: 1000, height: 700 },
+            prepare: async (context) => { await context.addInitScript({ content: SIZE_AFTER_FRAME_JS }); },
+        });
+        try {
+            const taken = await page.waitForFunction(() => Reflect.get(window, '__sizeTaken') as unknown, null, { timeout: 15_000 });
+            const said = await taken.jsonValue();
+            r.check('a size behind the first frame: the page asks for the picture again', JSON.stringify(said) === '{"asked":1}', said);
+            r.check('a size behind the first frame: video flowing', Boolean(await waitWsVideo(page)));
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+}
+
 const BLOCKS: readonly [string, (r: Checks, host: Host) => Promise<void>][] = [
     ['matrix', blockMatrix],
     ['switch', blockSwitch],
     ['clipboard', blockClipboard],
     ['pacer', blockPacer],
+    ['size', blockSize],
 ];
 
 for (const [name, block] of BLOCKS) {

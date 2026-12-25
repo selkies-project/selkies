@@ -16,9 +16,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::Config;
 use crate::dbus::QemuClient;
-use crate::dbus::audio::{
-    AudioOut, AudioOutputThread, MICROPHONE_CAPACITY, Microphone, run_microphone,
-};
+use crate::dbus::audio::{AudioOut, MICROPHONE_CAPACITY, Microphone, run_microphone};
 use crate::event::{ClipboardEvent, InputEvent, display_channel};
 use crate::wayland;
 
@@ -36,17 +34,23 @@ enum Ended {
 
 /// Runs a QEMU D-Bus ↔ Wayland bridge session until `shutdown` becomes `true`, QEMU ends, or the
 /// Wayland session does. With `config.reconnect` a QEMU that was there and ended is waited for,
-/// and a new session begins.
+/// and a new session begins. `densities` are the pixels per inch of the screens the consoles are
+/// shown on, 0 where only the compositor can say.
 ///
 /// # Errors
 ///
 /// Returns an error if QEMU or Wayland fails to connect or terminates abnormally.
-pub async fn run(config: &Config, shutdown: watch::Receiver<bool>) -> Result<(), String> {
+pub async fn run(
+    config: &Config,
+    densities: watch::Receiver<[u32; 2]>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
     let mut config = config.clone();
     keep(config.reconnect, shutdown.clone(), |again| {
         config.wait_for_qemu |= again;
-        let (config, shutdown) = (config.clone(), shutdown.clone());
-        async move { run_once(config, shutdown).await }
+        let (config, densities) = (config.clone(), densities.clone());
+        let shutdown = shutdown.clone();
+        async move { run_once(config, densities, shutdown).await }
     })
     .await
 }
@@ -86,6 +90,7 @@ where
 /// One session, and whether QEMU took it.
 async fn run_once(
     mut config: Config,
+    densities: watch::Receiver<[u32; 2]>,
     mut shutdown: watch::Receiver<bool>,
 ) -> (bool, Result<(), Ended>) {
     if *shutdown.borrow() {
@@ -101,22 +106,18 @@ async fn run_once(
         (None, None)
     };
 
-    let audio_output = AudioOut::new();
-    let microphone = Microphone::new(MICROPHONE_CAPACITY);
-    let playback = if config.audio_mode.plays_output() {
-        match AudioOutputThread::start(&config, audio_output.clone()) {
-            Ok(playback) => Some(playback),
-            Err(error) => return (false, Err(Ended::Here(error))),
-        }
+    let audio_output = if config.audio_mode.plays_output() {
+        AudioOut::playing(&config)
     } else {
-        None
+        AudioOut::new()
     };
+    let microphone = Microphone::new(MICROPHONE_CAPACITY);
 
     let client = tokio::select! {
         result = QemuClient::connect(
             &config,
             display_sender,
-            audio_output,
+            audio_output.clone(),
             Arc::clone(&microphone),
             clip_to_wayland_tx,
             shutdown.clone(),
@@ -126,7 +127,7 @@ async fn run_once(
         },
         () = wait_for_shutdown(&mut shutdown) => {
             let _ = task_shutdown_sender.send(true);
-            drop(playback);
+            audio_output.close();
             return (false, Ok(()));
         }
     };
@@ -166,6 +167,7 @@ async fn run_once(
                 &mut display_receiver,
                 input,
                 active_clip_from_qemu_rx,
+                densities,
                 task_shutdown,
             )
             .await
@@ -200,7 +202,7 @@ async fn run_once(
     };
     let _ = task_shutdown_sender.send(true);
     tasks.stop().await;
-    drop(playback);
+    audio_output.close();
     (true, outcome)
 }
 
@@ -285,7 +287,8 @@ mod tests {
             panic!("expected Action::Run");
         };
         let (_tx, rx) = watch::channel(true);
-        assert_eq!(run(&config, rx).await, Ok(()));
+        let (_, densities) = watch::channel([0; 2]);
+        assert_eq!(run(&config, densities, rx).await, Ok(()));
     }
 
     fn gone() -> Result<(), Ended> {

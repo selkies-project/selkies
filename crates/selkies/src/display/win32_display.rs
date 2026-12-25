@@ -1,0 +1,956 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! Win32 display enumeration and mode setting for the Windows session. Only active outputs of the
+//! compatible dynamic driver participate in browser-driven mode changes; an ordinary physical
+//! `DISPLAY_DEVICEW` stays untouched. Original layouts are restored through the same API after a
+//! dynamic engagement. This module owns no driver handle; actual-mode verification comes back
+//! through [`outputs`].
+//!
+//! All calls are made on whichever thread asks — `ChangeDisplaySettingsExW` is a blocking
+//! system call already, and the server reaches these entry points through `spawn_blocking`.
+
+use std::os::windows::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use log::{debug, info, warn};
+use parking_lot::Mutex;
+
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CDS_FULLSCREEN, CDS_GLOBAL, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
+    DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICEW, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+    DM_POSITION, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsExW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_DISPLAYCHANGE,
+};
+use windows::core::PCWSTR;
+
+use super::{Layout, Layouts};
+
+/// This server's hold on the saved layout ([`hold_layout`]).
+static LAYOUT_HOLD: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+/// Whether a display agent snapshot on disk belongs to this session's promotion (or a prior
+/// server's), so restoring it when the session ends puts the user's saved layout back.
+static VIRTUAL_SNAPSHOT_OWNED: AtomicBool = AtomicBool::new(false);
+
+/// One enumerated display: its Win32 device name and current mode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    pub name: String,
+    /// The adapter description Windows reports for this output (for example the driver name).
+    pub adapter: String,
+    pub width: i32,
+    pub height: i32,
+    pub refresh: f64,
+    /// Position of this output in the virtual desktop, in pixels.
+    pub x: i32,
+    pub y: i32,
+    /// Whether this is the primary display.
+    pub primary: bool,
+}
+
+/// The current mode of the display `name`; `None` where it shows nothing.
+fn current_settings(name: &str) -> Option<DEVMODEW> {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut mode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    unsafe {
+        EnumDisplaySettingsExW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+            Default::default(),
+        )
+    }
+    .as_bool()
+    .then_some(mode)
+}
+
+/// The displays Windows currently offers, as the capture counts them (`pixelflux::displays`): the
+/// primary first, then the Virtual Display Driver's outputs, then any other. The display id in
+/// CaptureSettings, the layout keys, and the place input goes to are all counted in that one list,
+/// so a second browser screen shows the monitor it is laid out on and clicks land there. Where a
+/// display's settings cannot be read, it keeps its place in the list with the monitor's rectangle.
+pub fn outputs() -> Vec<Output> {
+    pixelflux::displays()
+        .into_iter()
+        .map(|display| {
+            let (x, y, width, height) = display.bounds;
+            let shown = Output {
+                name: display.name,
+                adapter: display.adapter,
+                width,
+                height,
+                refresh: 0.0,
+                x,
+                y,
+                primary: display.primary,
+            };
+            match current_settings(&shown.name) {
+                Some(mode) => Output {
+                    width: mode.dmPelsWidth as i32,
+                    height: mode.dmPelsHeight as i32,
+                    refresh: f64::from(mode.dmDisplayFrequency),
+                    // SAFETY: a display's settings carry its position, a printer's the other.
+                    x: unsafe { mode.Anonymous1.Anonymous2.dmPosition.x },
+                    // SAFETY: as above.
+                    y: unsafe { mode.Anonymous1.Anonymous2.dmPosition.y },
+                    ..shown
+                },
+                None => shown,
+            }
+        })
+        .collect()
+}
+
+/// The current realized mode of `name`, matched as a Win32 device name.
+pub fn current_mode(name: &str) -> Option<Output> {
+    outputs()
+        .into_iter()
+        .find(|output| output.name.eq_ignore_ascii_case(name))
+}
+
+/// The modes a display offers, as `WxH` strings, deduplicated in enumeration order.
+pub fn modes(name: Option<&str>) -> Vec<String> {
+    let name = name.map(str::to_string).unwrap_or_else(|| {
+        outputs()
+            .first()
+            .map(|o| o.name.clone())
+            .unwrap_or_default()
+    });
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut seen = Vec::new();
+    for index in 0..4096u32 {
+        let mut mode = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if !unsafe {
+            EnumDisplaySettingsExW(
+                PCWSTR::from_raw(wide.as_ptr()),
+                windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(index),
+                &mut mode,
+                Default::default(),
+            )
+        }
+        .as_bool()
+        {
+            break;
+        }
+        let entry = format!("{}x{}", mode.dmPelsWidth, mode.dmPelsHeight);
+        if !seen.contains(&entry) {
+            seen.push(entry);
+        }
+    }
+    seen
+}
+
+/// The advertised mode best suited to a client request of `width`x`height`: the largest that
+/// fits, or the smallest when none does. Virtual displays offer fixed modes, so an exact
+/// browser size is rarely available; choosing among the real modes is what makes a resize work.
+/// The stream's frame rate does not constrain that choice: it is independent of monitor refresh.
+pub fn fit_mode(name: &str, width: i32, height: i32, _refresh: Option<f64>) -> Option<(i32, i32)> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut best: Option<(u64, u32, u32)> = None;
+    let mut smallest: Option<(u64, u32, u32)> = None;
+    let mut mode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    for index in 0..4096u32 {
+        if !unsafe {
+            EnumDisplaySettingsExW(
+                PCWSTR::from_raw(wide.as_ptr()),
+                windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(index),
+                &mut mode,
+                Default::default(),
+            )
+        }
+        .as_bool()
+        {
+            break;
+        }
+        let (w, h) = (mode.dmPelsWidth, mode.dmPelsHeight);
+        if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
+            continue;
+        }
+        let area = u64::from(w) * u64::from(h);
+        if w <= width as u32 && h <= height as u32 && best.is_none_or(|b| area > b.0) {
+            best = Some((area, w, h));
+        }
+        if smallest.is_none_or(|s| area < s.0) {
+            smallest = Some((area, w, h));
+        }
+    }
+    best.or(smallest).map(|(_, w, h)| (w as i32, h as i32))
+}
+
+/// Apply a temporary client-driven or original-layout mode: Windows restores the user's mode
+/// when the session exits, even on a crash, instead of persisting it in the registry.
+pub fn set_mode_transient(
+    name: &str,
+    width: i32,
+    height: i32,
+    refresh: Option<f64>,
+    x: Option<i32>,
+    y: Option<i32>,
+) -> bool {
+    set_mode_inner(name, width, height, refresh, x, y, true)
+}
+
+/// Whether `name` is an output of a dynamic virtual-display backend whose mode a browser may
+/// change: the monitor SudoVDA made for this server (`sudovda_device`), or one of the
+/// [Virtual Display Driver]'s ([`is_driver_output`]).
+///
+/// [Virtual Display Driver]: https://github.com/VirtualDrivers/Virtual-Display-Driver
+///
+/// The driver is never installed or bundled by Selkies; its signed package is the operator's
+/// to install, and only the outputs it already created are claimed. Every browser-driven setter
+/// refuses an output this answers `false` for, physical and other drivers' alike, a monitor
+/// SudoVDA made for another program among them.
+pub fn is_dynamic_output(name: &str) -> bool {
+    super::sudovda_device::owns(name) || is_driver_output(name)
+}
+
+/// Whether `name` is an output of the user-installed Virtual Display Driver, identified by its
+/// adapter hardware id: one of those its settings list.
+pub fn is_driver_output(name: &str) -> bool {
+    adapter_hardware_id(name).is_some_and(|id| is_virtual_display_driver_id(&id))
+}
+
+/// Whether `name` is Windows' fallback Microsoft Basic Display Driver output, a synthetic
+/// adapter rather than a physical monitor driver.
+pub fn is_basic_display_output(name: &str) -> bool {
+    adapter_hardware_id(name)
+        .is_some_and(|id| id.to_ascii_lowercase().starts_with("root\\basicdisplay"))
+}
+
+/// The adapter hardware id Win32 reports for the GDI device `name`, where one enumerates.
+fn adapter_hardware_id(name: &str) -> Option<String> {
+    for index in 0.. {
+        let mut device = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &mut device, 0) }.as_bool() {
+            break;
+        }
+        if same_device_name(&String::from_utf16_lossy(&device.DeviceName), name) {
+            return Some(
+                String::from_utf16_lossy(&device.DeviceID)
+                    .trim_end_matches('\0')
+                    .to_string(),
+            );
+        }
+    }
+    None
+}
+
+/// Whether a reported `DeviceName` and the name [`outputs`] carries are the same device:
+/// the fixed-size field arrives NUL-padded, the carried name is trimmed, and identity is
+/// case-insensitive.
+fn same_device_name(reported: &str, name: &str) -> bool {
+    reported
+        .trim_end_matches('\0')
+        .eq_ignore_ascii_case(name.trim_end_matches('\0'))
+}
+
+/// Whether an adapter hardware id is the Virtual Display Driver's (`Root\MttVDD`): the
+/// signed indirect-display driver whose advertised modes a browser resize snaps among.
+fn is_virtual_display_driver_id(id: &str) -> bool {
+    id.to_ascii_lowercase().starts_with("root\\mttvdd")
+}
+
+/// Try a browser-sized mode directly on a compatible dynamic output, accepting only its realized
+/// geometry. A driver that refuses or snaps to another size sends the caller to its ordinary
+/// fallback. `CDS_FULLSCREEN` makes an accepted mode temporary.
+pub fn set_client_mode_transient(
+    name: &str,
+    width: i32,
+    height: i32,
+    refresh: Option<f64>,
+) -> bool {
+    if !is_dynamic_output(name) {
+        return false;
+    }
+    if width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0 {
+        return false;
+    }
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let Some(mut mode) = current_settings(name) else {
+        debug!(target: "display", "Current mode for {name} could not be read before {width}x{height}");
+        return false;
+    };
+    mode.dmPelsWidth = width as u32;
+    mode.dmPelsHeight = height as u32;
+    mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    if let Some(hz) = refresh {
+        mode.dmDisplayFrequency = hz as u32;
+        mode.dmFields |= DM_DISPLAYFREQUENCY;
+    }
+    let status = unsafe {
+        ChangeDisplaySettingsExW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            Some(&mode),
+            None,
+            CDS_FULLSCREEN,
+            Some(std::ptr::null()),
+        )
+    };
+    if status != DISP_CHANGE_SUCCESSFUL {
+        debug!(target: "display", "Win32 refused the client-sized mode {width}x{height} on {name}: {status:?}");
+        return false;
+    }
+    match current_mode(name) {
+        Some(actual) if actual.width == width && actual.height == height => {
+            log::info!(target: "display", "Driver applied a client-sized display mode: {width}x{height}");
+            true
+        }
+        Some(actual) => {
+            debug!(target: "display", "Win32 reported success for {width}x{height} on {name}, but realized {}x{}", actual.width, actual.height);
+            false
+        }
+        None => {
+            debug!(target: "display", "Win32 reported success for {width}x{height}, but {name} no longer enumerates");
+            false
+        }
+    }
+}
+
+/// Give every active Virtual Display Driver output a sensible default mode after a driver
+/// reload, placing them left to right beside the non-dynamic outputs. Windows otherwise leaves
+/// a newly added virtual monitor on its 640x480 fallback or wherever it last appeared. Client
+/// layouts are applied afterwards by each transport.
+pub fn default_dynamic_outputs() {
+    let outputs = outputs();
+    let dynamic: Vec<&Output> = outputs
+        .iter()
+        .filter(|output| is_driver_output(&output.name))
+        .collect();
+    if dynamic.is_empty() {
+        return;
+    }
+    let (target_w, target_h) = fit_mode(&dynamic[0].name, 1920, 1080, None)
+        .unwrap_or((dynamic[0].width, dynamic[0].height));
+    if target_w <= 0 || target_h <= 0 {
+        return;
+    }
+    let base_x = outputs
+        .iter()
+        .filter(|output| !is_driver_output(&output.name))
+        .map(|output| output.x + output.width)
+        .max()
+        .unwrap_or(0);
+    let mut changed = false;
+    for (index, output) in dynamic.iter().enumerate() {
+        let slot = i32::try_from(index).unwrap_or(0);
+        let x = base_x + slot * target_w;
+        if layout_realized(output, target_w, target_h, x, 0) {
+            continue;
+        }
+        if set_mode_transient(&output.name, target_w, target_h, None, Some(x), Some(0)) {
+            changed = true;
+        } else {
+            debug!(
+                target: "display",
+                "Default mode {target_w}x{target_h} at ({x}, 0) for '{}' was not realized.",
+                output.name
+            );
+        }
+    }
+    if changed {
+        announce_change();
+    }
+}
+
+/// Apply one `WxH` mode, and optionally an x/y position, to a compatible dynamic display.
+/// Physical outputs are not changed implicitly by browser-driven refresh or layout operations.
+pub fn set_mode(
+    name: &str,
+    width: i32,
+    height: i32,
+    refresh: Option<f64>,
+    x: Option<i32>,
+    y: Option<i32>,
+) -> bool {
+    is_dynamic_output(name) && set_mode_inner(name, width, height, refresh, x, y, false)
+}
+
+/// Which of the `rates` a size is offered at suits a stream of `wanted` frames a second: the lowest
+/// that shows each of them, or the highest where none does, and the first where no rate is asked
+/// for. Windows tells whole numbers, 59 for 59.94, so the wanted rate is one as well.
+fn best_rate(rates: &[u32], wanted: Option<f64>) -> Option<usize> {
+    let Some(wanted) = wanted.filter(|hz| *hz > 0.0) else {
+        return (!rates.is_empty()).then_some(0);
+    };
+    (0..rates.len()).min_by_key(|&at| {
+        let rate = rates[at];
+        let short = f64::from(rate) < wanted.floor();
+        (short, if short { u32::MAX - rate } else { rate })
+    })
+}
+
+/// Apply an advertised mode, at the rate [`best_rate`] picks.
+fn set_mode_inner(
+    name: &str,
+    width: i32,
+    height: i32,
+    refresh: Option<f64>,
+    x: Option<i32>,
+    y: Option<i32>,
+    transient: bool,
+) -> bool {
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut mode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let mut offered = Vec::new();
+    for index in 0..4096u32 {
+        if !unsafe {
+            EnumDisplaySettingsExW(
+                PCWSTR::from_raw(wide.as_ptr()),
+                windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(index),
+                &mut mode,
+                Default::default(),
+            )
+        }
+        .as_bool()
+        {
+            break;
+        }
+        if mode.dmPelsWidth == width as u32 && mode.dmPelsHeight == height as u32 {
+            offered.push(mode);
+        }
+    }
+    let rates: Vec<u32> = offered.iter().map(|mode| mode.dmDisplayFrequency).collect();
+    let Some(mut mode) = best_rate(&rates, refresh).map(|at| offered[at]) else {
+        return false;
+    };
+    mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    if refresh.is_some() {
+        mode.dmFields |= DM_DISPLAYFREQUENCY;
+    }
+    if x.is_some() || y.is_some() {
+        mode.dmFields |= DM_POSITION;
+    }
+    if let Some(px) = x {
+        mode.Anonymous1.Anonymous2.dmPosition.x = px;
+    }
+    if let Some(py) = y {
+        mode.Anonymous1.Anonymous2.dmPosition.y = py;
+    }
+    let status = unsafe {
+        ChangeDisplaySettingsExW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            Some(&mode),
+            None,
+            if transient {
+                CDS_FULLSCREEN
+            } else {
+                CDS_UPDATEREGISTRY | CDS_GLOBAL
+            },
+            Some(std::ptr::null()),
+        )
+    };
+    status == DISP_CHANGE_SUCCESSFUL && mode_is_realized(name, width, height, x, y)
+}
+
+/// Whether `output` already sits at the rectangle a layout asks for, so applying it again can
+/// skip the system mode-set and the desktop-change broadcast that briefly blocks a live stream.
+fn layout_realized(output: &Output, width: i32, height: i32, x: i32, y: i32) -> bool {
+    output.width == width && output.height == height && output.x == x && output.y == y
+}
+
+/// Check the geometry Windows actually realized after a successful mode-set call.
+fn mode_is_realized(name: &str, width: i32, height: i32, x: Option<i32>, y: Option<i32>) -> bool {
+    let Some(actual) = current_mode(name) else {
+        debug!(target: "display", "Windows applied {width}x{height}, but {name} no longer enumerates");
+        return false;
+    };
+    let matches = actual.width == width
+        && actual.height == height
+        && x.is_none_or(|expected| actual.x == expected)
+        && y.is_none_or(|expected| actual.y == expected);
+    if !matches {
+        debug!(target: "display", "Windows reported success for {width}x{height} on {name}, but realized {}x{} at ({}, {})", actual.width, actual.height, actual.x, actual.y);
+    }
+    matches
+}
+
+/// Tell running applications the display set changed.
+pub fn announce_change() {
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_DISPLAYCHANGE,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            1000,
+            Some(&mut 0usize),
+        );
+    }
+}
+
+/// Parse a `WxH` string into a size.
+pub fn parse_res(text: &str) -> Option<(i32, i32)> {
+    let (w, h) = text.trim().split_once(['x', 'X'])?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+/// The Windows monitor a layout key names: a logical display id (`primary`, `display2`, ...)
+/// or a Win32 device name, in the primary-first order [`outputs`] enumerates.
+fn layout_monitor<'a>(outputs: &'a [Output], key: &str) -> Option<&'a Output> {
+    outputs
+        .iter()
+        .find(|output| output.name.eq_ignore_ascii_case(key))
+        .or_else(|| {
+            let index = usize::try_from(super::monitor_index(key)).unwrap_or(usize::MAX);
+            outputs.get(index)
+        })
+}
+
+/// The rectangle a display id names as Windows currently realizes it. Primary and secondary
+/// ids resolve in the same primary-first order [`outputs`] uses.
+pub fn output_layout(display_id: &str) -> Option<Layout> {
+    let outputs = outputs();
+    let output = layout_monitor(&outputs, display_id)?;
+    Some(Layout::new(output.x, output.y, output.width, output.height))
+}
+
+/// Apply `layouts` to the Windows monitors their keys name. Each layout's key is a logical
+/// display id (`primary` is the primary monitor, `display2` the second, and `displayN` the
+/// Nth) or a Win32 device name; its rectangle is `(x, y, w, h)` in desktop coordinates.
+/// The primary is a monitor of its size where SudoVDA makes one (`sudovda_device`).
+/// Dynamic outputs ([`is_dynamic_output`]) take the fitted advertised mode and position and report
+/// their realized rectangle back in `layouts`; physical outputs are never moved or mode-set
+/// and report the geometry Windows already has them at.
+pub fn apply_layout(layouts: &mut Layouts, refresh: Option<f64>) -> bool {
+    leave_clone_topology();
+    if let Some(primary) = layouts.get(crate::core::PRIMARY_DISPLAY) {
+        super::sudovda_device::fit_primary(primary.w, primary.h, refresh);
+    }
+    let outputs = outputs();
+    if outputs.is_empty() || layouts.is_empty() {
+        return false;
+    }
+    let mut all_ok = true;
+    let mut changed = false;
+    let mut keys: Vec<String> = layouts.keys().cloned().collect();
+    keys.sort_by_key(|key| (key.as_str() != crate::core::PRIMARY_DISPLAY, key.clone()));
+    for key in keys {
+        let Some(layout) = layouts.get(&key).copied() else {
+            continue;
+        };
+        let matched = layout_monitor(&outputs, &key).cloned();
+        let Some(output) = matched else {
+            debug!(target: "display", "Layout key '{key}' names no Windows monitor.");
+            all_ok = false;
+            continue;
+        };
+        let realized = if is_dynamic_output(&output.name) {
+            let (fit_w, fit_h) =
+                fit_mode(&output.name, layout.w, layout.h, refresh).unwrap_or((layout.w, layout.h));
+            if layout_realized(&output, fit_w, fit_h, layout.x, layout.y) {
+                Layout::new(layout.x, layout.y, fit_w, fit_h)
+            } else if set_mode_transient(
+                &output.name,
+                fit_w,
+                fit_h,
+                refresh,
+                Some(layout.x),
+                Some(layout.y),
+            ) {
+                changed = true;
+                Layout::new(layout.x, layout.y, fit_w, fit_h)
+            } else {
+                debug!(
+                    target: "display",
+                    "Layout key '{key}': '{}' refused {fit_w}x{fit_h} at ({}, {}).",
+                    output.name, layout.x, layout.y
+                );
+                all_ok = false;
+                continue;
+            }
+        } else {
+            Layout::new(output.x, output.y, output.width, output.height)
+        };
+        if let Some(entry) = layouts.get_mut(&key) {
+            *entry = realized;
+        }
+    }
+    if all_ok && changed {
+        announce_change();
+    }
+    all_ok
+}
+
+/// Leave clone topology for an extended layout when the session was duplicating displays.
+pub fn leave_clone_topology() -> bool {
+    if !selkies_display_agent::win::is_cloned() {
+        return true;
+    }
+    match selkies_display_agent::win::extend_topology() {
+        Ok(()) => {
+            debug!(target: "display", "Windows display topology left duplicate mode for an extended layout.");
+            announce_change();
+            true
+        }
+        Err(error) => {
+            warn!(target: "display", "Windows display topology could not leave duplicate mode: {error}");
+            false
+        }
+    }
+}
+
+/// Duplicate the primary display on the session's monitors in one clone-topology apply. Every
+/// layout entry takes the realized primary rectangle, since clone exposes one desktop for all
+/// mirrored screens and the secondary captures the primary monitor.
+pub fn apply_duplicate(layouts: &mut Layouts) -> bool {
+    if let Err(error) = selkies_display_agent::win::clone_topology() {
+        debug!(target: "display", "Windows duplicate display topology could not be applied: {error}");
+        return false;
+    }
+    let list = outputs();
+    let Some(primary) = list
+        .iter()
+        .find(|output| output.primary)
+        .or_else(|| list.first())
+    else {
+        return false;
+    };
+    let rect = Layout::new(primary.x, primary.y, primary.width, primary.height);
+    for layout in layouts.values_mut() {
+        *layout = rect;
+    }
+    announce_change();
+    true
+}
+
+/// Take this server's hold on the saved layout, a file of the state directory that one process at a
+/// time has open and the system closes with it: a layout that is saved while nobody holds it was
+/// left by a server that ended without putting it back. Whether this server has the hold.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a file of a fixed name in the state directory"
+)]
+fn hold_layout() -> bool {
+    let mut held = LAYOUT_HOLD.lock();
+    if held.is_none() {
+        *held = selkies_winsec::files::state_dir()
+            .and_then(|state| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .share_mode(0)
+                    .open(state.join("display-layout.lock"))
+            })
+            .ok();
+    }
+    held.is_some()
+}
+
+/// Run `command` here, or through a serving display agent where this process cannot.
+fn agent(
+    command: &str,
+    here: impl FnOnce(&std::path::Path) -> Result<String, String>,
+) -> Result<String, String> {
+    use selkies_display_agent::win::{default_state_path, send_command};
+    let direct = default_state_path().and_then(|state| here(&state));
+    direct.or_else(|error| {
+        send_command(command).map_err(|pipe| format!("{error}; agent pipe: {pipe}"))
+    })
+}
+
+/// Whether a layout is saved that this server is to put back.
+fn layout_saved() -> bool {
+    selkies_display_agent::win::default_state_path().is_ok_and(|state| state.exists())
+        && hold_layout()
+}
+
+/// Make the installed Virtual Display Driver output the primary display while a session has
+/// clients. The display agent snapshots the prior physical layout when it first promotes; a host
+/// with no VDD output, or whose promotion fails, keeps its existing primary untouched. It is
+/// checked on every reconfiguration because a driver reload (for example after a settings save)
+/// can return Windows' primary to the Basic Display; the snapshot is kept across that promotion.
+/// Where SudoVDA makes a monitor of the page's size, that is the primary, once the size is known.
+pub fn ensure_virtual_primary() {
+    if super::sudovda_device::available() {
+        return;
+    }
+    if outputs()
+        .iter()
+        .any(|output| output.primary && is_dynamic_output(&output.name))
+    {
+        if layout_saved() {
+            VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
+        }
+        return;
+    }
+    match agent("use-virtual", selkies_display_agent::win::use_virtual) {
+        Ok(reply) => {
+            if reply.contains("already primary") {
+                debug!(target: "display", "Virtual Display Driver output already primary ({reply}).");
+            } else {
+                hold_layout();
+                VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
+                info!(target: "display", "Virtual Display Driver output made primary: {reply}");
+            }
+        }
+        Err(error) => {
+            if error.contains("no Virtual Display Driver output") {
+                debug!(target: "display", "No Virtual Display Driver output to promote ({error}).");
+            } else {
+                warn!(target: "display", "Virtual Display Driver output could not be made primary: {error}");
+            }
+        }
+    }
+}
+
+/// Make `name`, a monitor made for this server, the primary display, saving the layout first where
+/// `save` says that it is the user's.
+///
+/// # Errors
+/// Windows did not take it.
+pub fn make_primary(name: &str, save: bool) -> Result<(), String> {
+    use selkies_display_agent::win::{default_state_path, make_primary};
+    let state = default_state_path()?;
+    if make_primary(name, save.then_some(state.as_path()))? {
+        info!(target: "display", "Virtual monitor {name} is the primary display.");
+        if save && layout_saved() {
+            VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
+        }
+    }
+    Ok(())
+}
+
+/// Restore the physical layout snapshotted by [`ensure_virtual_primary`] after the last client
+/// leaves, and take the monitor made for this server away.
+pub fn restore_virtual_primary() {
+    restore_saved_layout();
+    super::sudovda_device::remove();
+}
+
+fn restore_saved_layout() {
+    let owned = VIRTUAL_SNAPSHOT_OWNED.swap(false, Ordering::AcqRel);
+    if !owned {
+        return;
+    }
+    leave_clone_topology();
+    match agent("restore", selkies_display_agent::win::restore) {
+        Ok(reply) => {
+            info!(target: "display", "Virtual Display Driver session restored the saved layout: {reply}")
+        }
+        Err(error) => warn!(
+            target: "display",
+            "Virtual Display Driver saved layout could not be restored: {error}"
+        ),
+    }
+    LAYOUT_HOLD.lock().take();
+}
+
+/// At a start, put back the layout a server that crashed, or that Windows ended, left behind: the
+/// user's own monitors would otherwise stay demoted until a client came and left. One another
+/// server still holds is that server's.
+pub fn restore_left_layout() {
+    if layout_saved() {
+        info!(target: "display", "The last server ended without putting the display layout back.");
+        VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
+        restore_saved_layout();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A NUL-padded reported device name is the trimmed name [`outputs`] carries.
+    #[test]
+    fn a_padded_device_name_matches_the_trimmed_one() {
+        assert!(same_device_name(
+            "\\\\.\\DISPLAY12\0\0\0\0",
+            "\\\\.\\DISPLAY12"
+        ));
+        assert!(same_device_name("\\\\.\\DISPLAY1", "\\\\.\\display1"));
+        assert!(!same_device_name("\\\\.\\DISPLAY12\0", "\\\\.\\DISPLAY1"));
+        assert!(!same_device_name("", "\\\\.\\DISPLAY12"));
+    }
+
+    #[test]
+    fn a_monitor_runs_at_the_lowest_rate_that_shows_every_frame() {
+        let rate = |rates: &[u32], wanted| best_rate(rates, wanted).map(|at| rates[at]);
+        assert_eq!(rate(&[60, 90, 120], Some(75.0)), Some(90));
+        assert_eq!(rate(&[30, 60, 120, 144], Some(60.0)), Some(60));
+        assert_eq!(rate(&[144, 120, 60, 30], Some(61.0)), Some(120));
+        assert_eq!(rate(&[59, 120], Some(59.94)), Some(59));
+        assert_eq!(rate(&[30, 60, 50], Some(144.0)), Some(60), "none is enough");
+        assert_eq!(rate(&[30, 60], None), Some(30));
+        assert_eq!(rate(&[], Some(60.0)), None);
+    }
+
+    /// The Virtual Display Driver's hardware id, and no physical or other virtual adapter's,
+    /// is the one whose outputs a browser may resize.
+    #[test]
+    fn only_the_virtual_display_drivers_hardware_id_is_dynamic() {
+        assert!(is_virtual_display_driver_id("Root\\MttVDD"));
+        assert!(is_virtual_display_driver_id("root\\mttvdd"));
+        assert!(!is_virtual_display_driver_id(
+            "PCI\\VEN_1002&DEV_1901&SUBSYS_8DD0103C&REV_CA"
+        ));
+        assert!(!is_virtual_display_driver_id("Root\\reemon"));
+        assert!(!is_virtual_display_driver_id("Root\\OtherVdd"));
+    }
+
+    /// An output already at a layout's rectangle needs no mode-set or desktop-change broadcast.
+    #[test]
+    fn an_output_already_at_the_layout_rectangle_is_left_alone() {
+        let output = Output {
+            name: "\\\\.\\DISPLAY12".into(),
+            adapter: "Virtual Display Driver".into(),
+            width: 1280,
+            height: 800,
+            refresh: 60.0,
+            x: 1440,
+            y: 0,
+            primary: false,
+        };
+        assert!(layout_realized(&output, 1280, 800, 1440, 0));
+        assert!(!layout_realized(&output, 1280, 800, 0, 0));
+        assert!(!layout_realized(&output, 1366, 768, 1440, 0));
+        assert!(!layout_realized(&output, 1280, 800, 1440, 120));
+    }
+
+    /// Logical layout ids and raw Win32 names resolve to the same primary-first monitors.
+    #[test]
+    fn layout_keys_resolve_to_primary_first_windows_monitors() {
+        let outputs = vec![
+            Output {
+                name: "\\\\.\\DISPLAY1".into(),
+                adapter: "Virtual Display Driver".into(),
+                width: 1920,
+                height: 1080,
+                refresh: 60.0,
+                x: 0,
+                y: 0,
+                primary: true,
+            },
+            Output {
+                name: "\\\\.\\DISPLAY12".into(),
+                adapter: "Virtual Display Driver".into(),
+                width: 1280,
+                height: 720,
+                refresh: 60.0,
+                x: 1920,
+                y: 0,
+                primary: false,
+            },
+        ];
+        assert_eq!(
+            layout_monitor(&outputs, "primary").map(|o| o.name.as_str()),
+            Some("\\\\.\\DISPLAY1")
+        );
+        assert_eq!(
+            layout_monitor(&outputs, "display2").map(|o| o.name.as_str()),
+            Some("\\\\.\\DISPLAY12")
+        );
+        assert_eq!(
+            layout_monitor(&outputs, "\\\\.\\DISPLAY12").map(|o| o.name.as_str()),
+            Some("\\\\.\\DISPLAY12")
+        );
+        assert!(layout_monitor(&outputs, "display3").is_none());
+    }
+
+    /// A Virtual Display Driver output takes a transient advertised mode and gives it back:
+    /// the browser-resize path on hardware that has the driver installed.
+    #[test]
+    #[ignore = "requires the Virtual Display Driver (Root\\MttVDD) installed"]
+    fn a_virtual_display_driver_output_accepts_and_restores_a_transient_mode() {
+        crate::http::testing::ensure_settings();
+        let list = outputs();
+        let Some(original) = list.iter().find(|o| is_dynamic_output(&o.name)).cloned() else {
+            eprintln!("skipped: no Virtual Display Driver output enumerates");
+            return;
+        };
+        let (fit_w, fit_h) = fit_mode(&original.name, 2560, 1440, Some(60.0))
+            .expect("the driver advertises a mode a 2560x1440 request fits");
+        assert!(
+            set_mode_transient(
+                &original.name,
+                fit_w,
+                fit_h,
+                Some(60.0),
+                Some(original.x),
+                Some(original.y)
+            ),
+            "transient {fit_w}x{fit_h} must realize on {}",
+            original.name
+        );
+        let resized = current_mode(&original.name).expect("the output still enumerates");
+        assert_eq!((resized.width, resized.height), (fit_w, fit_h));
+        assert!(
+            set_mode_transient(
+                &original.name,
+                original.width,
+                original.height,
+                Some(original.refresh),
+                Some(original.x),
+                Some(original.y)
+            ),
+            "the original mode must restore"
+        );
+        let restored = current_mode(&original.name).expect("the output still enumerates");
+        assert_eq!(
+            (restored.width, restored.height),
+            (original.width, original.height)
+        );
+    }
+
+    /// Every display id names the monitor its capture shows, in the same place: a click on a second
+    /// screen lands on the monitor that screen shows.
+    #[test]
+    fn the_layout_counts_the_monitors_as_the_capture_does() {
+        let captured = pixelflux::ScreenCapture::new().list_outputs().unwrap();
+        let laid_out = outputs();
+        assert_eq!(captured.len(), laid_out.len());
+        for ((id, x, y, width, height, ..), output) in captured.into_iter().zip(&laid_out) {
+            let at = (output.x, output.y, output.width, output.height);
+            assert_eq!(at, (x, y, width, height), "monitor {id} is {}", output.name);
+            let key = match id {
+                0 => crate::core::PRIMARY_DISPLAY.to_string(),
+                _ => format!("display{}", id + 1),
+            };
+            assert_eq!(output_layout(&key), Some(Layout::new(x, y, width, height)));
+        }
+    }
+
+    /// Requires an interactive Windows desktop; run with `--ignored`.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn displays_are_enumerated() {
+        let list = outputs();
+        assert!(!list.is_empty(), "Windows must offer at least one display");
+        assert!(
+            list.iter().any(|o| o.primary),
+            "one display must be primary"
+        );
+    }
+}

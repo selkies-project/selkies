@@ -31,12 +31,9 @@ use std::mem::size_of;
 use std::os::fd::RawFd;
 use std::sync::OnceLock;
 
-use super::codec::{
-    Codec, VIDEO_HEADER_LEN, frame_type_from_key, h264_frame_type, h265_frame_type,
-    push_video_header, vp8_is_key, vp9_is_key,
-};
+use super::codec::{Codec, VIDEO_HEADER_LEN, push_video_header, unit_frame_type};
 use super::reference::Reference;
-use super::sps::{self, ColorSignal};
+use super::sps::{ColorSignal, DeviceSets};
 use crate::CaptureSettings;
 
 const V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
@@ -478,20 +475,6 @@ fn known_conversion(driver: &str) -> Option<ColorSignal> {
     }
 }
 
-/// What the session has learned about the color its device produces.
-enum Color {
-    /// No access unit has come back yet, and nothing is on record for this device either, so
-    /// what the stream will say is not known until one arrives.
-    Unknown,
-    /// The device declares its own color, whatever it is, and the stream is left alone.
-    Declared(ColorSignal),
-    /// The device declares nothing and its conversion is on record, so every sequence parameter
-    /// set is written with it on the way out.
-    Writing(ColorSignal),
-    /// The device declares nothing and nothing is known about it, so nothing is claimed.
-    Untagged,
-}
-
 /// Whether this machine carries an M2M encode node at all.
 pub fn available() -> bool {
     node().is_some()
@@ -533,18 +516,10 @@ pub struct V4l2M2mEncoder {
     bitrate_bps: u32,
     fps: f64,
     omit_headers: bool,
-    color: Color,
-    /// What to declare when the device declares nothing, or `None` for a device off the record.
-    fallback: Option<ColorSignal>,
-    /// A sequence parameter set arrives with every key frame and is identical each time, so it is
-    /// written once and matched by bytes after that.
-    written_sps: Option<(Vec<u8>, Vec<u8>)>,
-    /// Whether the first access unit has settled what the stream says.
-    decided: bool,
-    /// The reorder bound every H.264 set is held to. The session queues one frame and waits for
-    /// its unit before the next, so pictures leave in the order they are shown whatever the
-    /// device's picture order count: a device that reordered would wait for a frame never queued.
-    reorder: sps::NoReorder,
+    /// The H.264 sets as they go out. The session queues one frame and waits for its unit before
+    /// the next, so pictures leave in the order they are shown whatever the device's picture order
+    /// count: a device that reordered would wait for a frame never queued.
+    sets: DeviceSets,
 }
 
 unsafe impl Send for V4l2M2mEncoder {}
@@ -590,17 +565,7 @@ impl V4l2M2mEncoder {
             bitrate_bps: (settings.video_bitrate_kbps.max(1) as u32).saturating_mul(1000),
             fps: settings.target_fps.max(1.0),
             omit_headers: settings.omit_stripe_headers,
-            // A device on record is described from the start rather than from its first access
-            // unit: the session line is printed before a frame exists, and a line saying limited
-            // range while the stream will say full is a line that misleads whoever reads it.
-            color: match known_conversion(&info.driver) {
-                Some(signal) => Color::Writing(signal),
-                None => Color::Unknown,
-            },
-            fallback: known_conversion(&info.driver),
-            written_sps: None,
-            decided: false,
-            reorder: sps::NoReorder::new("The M2M encoder", true),
+            sets: DeviceSets::new("The M2M encoder", known_conversion(&info.driver)),
         };
         // A device answers "not at that rate" only by refusing, and only once the port is
         // enabled: the frame rate reaches the firmware at `STREAMON`, not at the ioctl that
@@ -896,28 +861,9 @@ impl V4l2M2mEncoder {
         self.codec
     }
 
-    /// The wire picture type of one access unit, read with the codec's own syntax: an H.265 NAL
-    /// header is two bytes where H.264's is one, and VP8 and VP9 carry no NAL units at all.
-    fn frame_type(&self, bytes: &[u8]) -> u8 {
-        match self.codec {
-            Codec::H265 => h265_frame_type(bytes),
-            Codec::Vp8 => frame_type_from_key(vp8_is_key(bytes)),
-            Codec::Vp9 => frame_type_from_key(vp9_is_key(bytes)),
-            _ => h264_frame_type(bytes),
-        }
-    }
-
     /// The firmware converts to 4:2:0 and the encoder takes nothing else.
     pub fn is_fullcolor(&self) -> bool {
         false
-    }
-
-    /// What the stream says about its color, once an access unit has settled it.
-    fn signal(&self) -> Option<ColorSignal> {
-        match self.color {
-            Color::Declared(signal) | Color::Writing(signal) => Some(signal),
-            Color::Unknown | Color::Untagged => None,
-        }
     }
 
     /// The kernel's stateful interface names no reference and takes no invalidation.
@@ -932,96 +878,16 @@ impl V4l2M2mEncoder {
     /// The range the stream declares, which is the device's to decide: a session that says
     /// nothing is described as limited, since that is what a decoder given nothing assumes.
     pub fn is_full_range(&self) -> bool {
-        self.signal().is_some_and(|signal| signal.full_range)
+        self.sets.signal().is_some_and(|signal| signal.full_range)
     }
 
-    /// Learn what the first sequence parameter set says, and write one into every later set when
-    /// the device said nothing and its conversion is on record; then hold every set to a reorder
-    /// bound of zero. Only H.264 carries either here: an H.265 set names its own reordering, and
-    /// VP8 and VP9 carry no parameter sets.
+    /// `unit` with its sequence parameter sets as they go out ([`DeviceSets`]), or None where it
+    /// goes out as it came. Only H.264 carries what is written there: an H.265 set names its own
+    /// reordering, and VP8 and VP9 carry no parameter sets.
     fn tag_sequence(&mut self, unit: &[u8]) -> Option<Vec<u8>> {
-        if self.codec != Codec::H264 {
-            return None;
-        }
-        let sets = sps::sequence_parameter_sets(unit);
-        if sets.is_empty() {
-            return None;
-        }
-        if !self.decided {
-            self.decided = true;
-            let (start, end) = sets[0];
-            self.color = match sps::read_color(&unit[start..end]) {
-                Some(signal) => {
-                    println!(
-                        "[pixelflux] The M2M encoder declares its own color: matrix {}, {} range.",
-                        signal.matrix,
-                        if signal.full_range { "full" } else { "limited" }
-                    );
-                    Color::Declared(signal)
-                }
-                None => match self.fallback {
-                    Some(signal) => {
-                        println!(
-                            "[pixelflux] The M2M encoder declares no color; writing matrix {}, {} range into its headers.",
-                            signal.matrix,
-                            if signal.full_range { "full" } else { "limited" }
-                        );
-                        Color::Writing(signal)
-                    }
-                    None => {
-                        eprintln!(
-                            "[pixelflux] The M2M encoder declares no color and none is on record for it; the stream carries none, and a decoder will guess from the frame size."
-                        );
-                        Color::Untagged
-                    }
-                },
-            };
-        }
-
-        let mut out: Option<Vec<u8>> = None;
-        let mut copied = 0;
-        for (start, end) in sets {
-            let original = &unit[start..end];
-            let colored = match self.color {
-                Color::Writing(signal) => self.write_color(original, signal),
-                _ => None,
-            };
-            let set = colored.as_deref().unwrap_or(original);
-            let Some(replacement) = self.reorder.set(set).or(colored) else {
-                continue;
-            };
-            let out = out.get_or_insert_with(|| Vec::with_capacity(unit.len() + 16 * 4));
-            out.extend_from_slice(&unit[copied..start]);
-            out.extend_from_slice(&replacement);
-            copied = end;
-        }
-        let mut out = out?;
-        out.extend_from_slice(&unit[copied..]);
-        Some(out)
-    }
-
-    /// `original` declaring `signal`, or None where the set cannot be written, in which case it
-    /// is left as it came: a stream that carries no color is watchable, and one carrying a set
-    /// built wrong is not.
-    fn write_color(&mut self, original: &[u8], signal: ColorSignal) -> Option<Vec<u8>> {
-        if let Some((was, now)) = &self.written_sps
-            && was == original
-        {
-            return Some(now.clone());
-        }
-        match sps::write_color(original, signal) {
-            Ok(written) => {
-                self.written_sps = Some((original.to_vec(), written.clone()));
-                Some(written)
-            }
-            Err(e) => {
-                if self.written_sps.is_none() {
-                    eprintln!("[pixelflux] The sequence parameter set was left as it came: {e}");
-                    self.color = Color::Untagged;
-                }
-                None
-            }
-        }
+        (self.codec == Codec::H264)
+            .then(|| self.sets.apply(unit))
+            .flatten()
     }
 
     /// Apply a live bitrate or frame rate change. Both are writable while streaming on this path,
@@ -1082,7 +948,7 @@ impl V4l2M2mEncoder {
             push_video_header(
                 &mut out,
                 self.codec,
-                self.frame_type(bytes),
+                unit_frame_type(self.codec, bytes),
                 frame_number as u16,
                 0,
                 self.width as u16,
@@ -1124,6 +990,7 @@ impl Drop for V4l2M2mEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoders::sps;
     use crate::encoders::sps::fixtures::{PI4_SPS, VCE_SPS, reorder_of, without};
 
     /// A session of `codec` on a device of `driver` that never opened a node, for what a session
@@ -1143,14 +1010,7 @@ mod tests {
             bitrate_bps: 8_000_000,
             fps: 30.0,
             omit_headers: true,
-            color: match known_conversion(driver) {
-                Some(signal) => Color::Writing(signal),
-                None => Color::Unknown,
-            },
-            fallback: known_conversion(driver),
-            written_sps: None,
-            decided: false,
-            reorder: sps::NoReorder::new("The M2M encoder", true),
+            sets: DeviceSets::new("The M2M encoder", known_conversion(driver)),
         }
     }
 
@@ -1622,7 +1482,7 @@ mod hardware_tests {
             "no frame came back"
         );
 
-        let Some(signal) = encoder.signal() else {
+        let Some(signal) = encoder.sets.signal() else {
             assert_eq!(
                 decoder.color_tags().map(|tags| tags.matrix),
                 Some(2),

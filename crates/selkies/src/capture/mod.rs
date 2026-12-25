@@ -29,6 +29,7 @@ use pixelflux::{CaptureSettings, Error, LiveTunables, ScreenCapture, StreamInfo,
 use tokio::sync::broadcast;
 
 use crate::core::DisplayId;
+use crate::remote::Machine;
 
 pub mod still;
 
@@ -105,6 +106,8 @@ impl FrameSink for Fanout {
 pub struct DisplayCapture {
     display_id: DisplayId,
     capture: Arc<ScreenCapture>,
+    /// The machine the capture shows, where the display is another one's.
+    remote: Option<Arc<Machine>>,
     tx: broadcast::Sender<Arc<FrameBatch>>,
 }
 
@@ -115,7 +118,16 @@ impl DisplayCapture {
         Self {
             display_id,
             capture: Arc::new(ScreenCapture::new()),
+            remote: None,
             tx,
+        }
+    }
+
+    /// The capture of the screen of `machine`, which is driven through it while it runs.
+    pub fn of_machine(display_id: DisplayId, machine: Arc<Machine>) -> Self {
+        Self {
+            remote: Some(machine),
+            ..Self::new(display_id)
         }
     }
 
@@ -131,7 +143,19 @@ impl DisplayCapture {
         let sink: Arc<dyn FrameSink> = Arc::new(Fanout {
             tx: self.tx.clone(),
         });
-        self.capture.start_capture(sink, settings)
+        let size = (settings.width, settings.height);
+        self.capture.start_capture(sink, settings)?;
+        if let Some(machine) = &self.remote {
+            // A page that may not size the display leaves the machine the size it has.
+            let sized = crate::settings::settings().enable_resize().on;
+            machine.attach(&self.capture, sized.then_some(size));
+        }
+        Ok(())
+    }
+
+    /// The machine the capture shows, where the display is another one's.
+    pub fn machine(&self) -> Option<&Arc<Machine>> {
+        self.remote.as_ref()
     }
 
     /// Stop the capture; subscribers see no more frames but keep their receivers.
@@ -207,6 +231,8 @@ impl DisplayCapture {
         LiveTunables::from_settings(settings)
     }
 
+    /// Move the capture to another region of the root; another machine's screen has none, and is
+    /// captured whole.
     pub fn update_capture_region(
         &self,
         x: i32,
@@ -214,6 +240,9 @@ impl DisplayCapture {
         width: i32,
         height: i32,
     ) -> Result<(), Error> {
+        if self.remote.is_some() {
+            return Ok(());
+        }
         self.capture.update_capture_region(x, y, width, height)
     }
 

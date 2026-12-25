@@ -19,7 +19,7 @@
  * @module
  */
 import { VirtualKeyboardButton, type Corner } from "@/panels/gamepads";
-import PlayerGamepadButton from "@/panels/player-gamepad-button";
+import PlayerGamepadButton, { NoGamepadsNotice } from "@/panels/player-gamepad-button";
 import { useDashboard } from "@/state/dashboard";
 import { usePhysicalGamepad } from "@/state/physical-gamepad";
 
@@ -35,10 +35,12 @@ export function ViewerControls() {
   const d = useDashboard();
   const physicalPad = usePhysicalGamepad();
   const { pad, input } = d.viewerGrants;
-  const padShown = pad && d.isTouch && (!physicalPad || d.touchGamepad);
+  const { hostGamepads } = d.renderable;
+  const padShown = pad && hostGamepads && d.isTouch && (!physicalPad || d.touchGamepad);
   const grants = `${pad}:${input}`;
   return (
     <>
+      {pad && !hostGamepads && <NoGamepadsNotice />}
       {padShown && <PlayerGamepadButton key={grants} isActive={d.touchGamepad} onToggle={d.toggleTouchGamepad} start={PAD_START} />}
       {input && <VirtualKeyboardButton key={`${grants}:${padShown}`} start={padShown ? KEYS_BESIDE_PAD : KEYS_ALONE} />}
     </>

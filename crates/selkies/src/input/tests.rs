@@ -45,6 +45,7 @@ struct Rec {
     calls: Mutex<Vec<String>>,
     layouts: Mutex<Layouts>,
     sender: Mutex<Sender>,
+    native_scale: Mutex<Option<(f64, f64)>>,
 }
 
 impl Rec {
@@ -79,6 +80,9 @@ impl InputHost for Rec {
     fn send_cursor(&self, _cursor: &CursorMessage) {}
     fn display_layouts(&self) -> Layouts {
         self.layouts.lock().unwrap().clone()
+    }
+    fn video_to_native_scale(&self, _display_id: &str) -> Option<(f64, f64)> {
+        *self.native_scale.lock().unwrap()
     }
     async fn resize(&self, resolution: &str, display_id: &DisplayId) {
         self.call(format!("resize {resolution} {display_id}"));
@@ -2062,6 +2066,120 @@ async fn pen_on_a_kernel_tablet() {
     );
 }
 
+/// A page's fingers on a host that takes contacts: every finger in one message, each where its
+/// display is on the desktop whatever size its stream has, and gone with the page.
+#[tokio::test]
+async fn fingers() {
+    use super::touch::{Contact, TouchPanel, pointer};
+
+    #[derive(Clone, Default)]
+    struct Screen(Arc<Mutex<Vec<Vec<Contact>>>>);
+    impl TouchPanel for Screen {
+        fn inject(&mut self, frame: &[Contact]) -> Result<(), String> {
+            self.0.lock().unwrap().push(frame.to_vec());
+            Ok(())
+        }
+    }
+    const DOWN: u32 = pointer::INRANGE | pointer::INCONTACT | pointer::DOWN;
+    const UPDATE: u32 = pointer::INRANGE | pointer::INCONTACT | pointer::UPDATE;
+
+    let link = Arc::new(FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]));
+    let (h, rec) = x11(link.clone());
+    assert!(!h.touch_available(), "an X server has no such screen");
+    send(&h, &["tc,0,0,5,5,1"], A).await;
+    let screen = Screen::default();
+    assert!(h.x().unwrap().adopt_touch(screen.clone()).await);
+    assert!(h.touch_available());
+    /// Contacts as their number, flags, and position.
+    type Frame = Vec<(u32, u32, (i32, i32))>;
+    // The keep-alive's frames, which come when they are due, are left out.
+    let seen = || -> Vec<Frame> {
+        let frames = std::mem::take(&mut *screen.0.lock().unwrap());
+        let mut seen: Vec<Vec<_>> = Vec::new();
+        for frame in frames {
+            let frame: Vec<_> = frame
+                .iter()
+                .map(|c| (c.id, c.pointer_flags, c.at))
+                .collect();
+            let still = frame.iter().all(|c| c.1 == UPDATE);
+            let before = seen
+                .last()
+                .map(|f: &Vec<_>| f.iter().map(|c: &(u32, u32, _)| c.2));
+            if !(still && before.is_some_and(|b| b.eq(frame.iter().map(|c| c.2)))) {
+                seen.push(frame);
+            }
+        }
+        seen
+    };
+
+    send(&h, &["tc,0,0,100,50,-7,300,60,2"], A).await;
+    assert_eq!(seen(), [[(0, DOWN, (100, 50)), (1, DOWN, (300, 60))]]);
+    let broken = [
+        "tc",
+        "tc,",
+        "tc,0",
+        "tc,x,0,1,1,3",
+        "tc,0,0,1,3",
+        "tc,0,0,1,1,",
+        "tc,0,0,nan,1,3",
+    ];
+    send(&h, &broken, A).await;
+    send(&h, &["tc,0,1"], A).await;
+    assert!(
+        seen().iter().flatten().all(|c| c.1 == UPDATE),
+        "a message that is not whole, or that a later one overtook, lifts nothing"
+    );
+    send(&h, &["tc,1,0,101,50,4"], A).await;
+    let end = pointer::UP | pointer::CANCELED;
+    assert_eq!(
+        seen().last().unwrap(),
+        &[(0, UPDATE, (101, 50)), (1, end, (300, 60))]
+    );
+    h.release_conn(A.unwrap());
+    settle(&h).await;
+    assert_eq!(seen().last().unwrap(), &[(0, end, (101, 50))]);
+
+    rec.layouts.lock().unwrap().extend([
+        (
+            "primary".to_string(),
+            Rect {
+                x: 0,
+                y: 0,
+                w: 2560,
+                h: 1440,
+            },
+        ),
+        (
+            "display2".to_string(),
+            Rect {
+                x: -1920,
+                y: 200,
+                w: 1920,
+                h: 1080,
+            },
+        ),
+    ]);
+    *rec.native_scale.lock().unwrap() = Some((1.5, 1.5));
+    h.on_message("tc,0,0,100,50,1", "display2", Some(2)).await;
+    settle(&h).await;
+    assert_eq!(
+        seen(),
+        [[(0, DOWN, (-1770, 275))]],
+        "a stream of 1280x720 of a monitor of 1920x1080 left of the primary"
+    );
+    h.release_mouse_buttons().await;
+    settle(&h).await;
+    assert_eq!(seen().last().unwrap(), &[(0, end, (-1770, 275))]);
+
+    let viewer = Sender {
+        role: Some(Role::Viewer),
+        ..Default::default()
+    };
+    *rec.sender.lock().unwrap() = viewer;
+    send(&h, &["tc,0,0,1,1,1"], Some(3)).await;
+    assert!(seen().is_empty(), "a viewer has no fingers here");
+}
+
 /// A touchpad's scroll as a finger's.
 #[tokio::test]
 async fn finger_scroll() {
@@ -2128,6 +2246,33 @@ async fn finger_scroll() {
         !x.finger_scroll_available() && finger(&seat).is_empty(),
         "X11 takes no finger's scroll"
     );
+}
+
+/// A touchpad's scroll on a wheel that takes less than a notch: 100 pixels a notch on a desktop at
+/// 96 DPI and the less of it the denser the desktop, both axes, and nothing of it lost.
+#[tokio::test]
+async fn a_finger_turns_a_fine_wheel_by_fractions() {
+    let link = Arc::new(FakeLink {
+        fine_wheel: true,
+        ..FakeLink::new(HashMap::new(), Vec::new())
+    });
+    let (h, _) = x11(link.clone());
+    assert!(h.finger_scroll_available(), "the page is told to send it");
+    let wheels = async |messages: &[&str]| {
+        send(&h, messages, A).await;
+        h.x().unwrap().call(|_| ()).await;
+        std::mem::take(&mut link.recorded.lock().unwrap().wheels)
+    };
+    assert_eq!(
+        wheels(&["sf,50,100", "sfe"]).await,
+        [(true, 60), (false, -120)],
+        "right is right, and down is a wheel turned toward the user"
+    );
+    let small = wheels(&["sf,0,-0.625"; 80]).await;
+    assert!(small.iter().all(|(horizontal, _)| !horizontal));
+    assert_eq!(small.iter().map(|(_, delta)| delta).sum::<i32>(), 60);
+    h.set_system_dpi(192.0);
+    assert_eq!(wheels(&["sf,0,100"]).await, [(false, -60)]);
 }
 
 /// A click sent right behind a key waits for the keyboard worker, as a scroll does, so a
@@ -3363,4 +3508,50 @@ async fn a_message_without_a_transport_gate_is_held_to_the_table() {
         "no command ran or answered"
     );
     assert!(h.state.lock().pressed_keys.is_empty(), "no key was pressed");
+}
+
+/// The virtual machine's buttons are the primary display's controller page's, and only where the
+/// setting offers them.
+#[tokio::test]
+async fn the_machines_buttons_are_the_primary_pages_alone() {
+    use crate::machine::{self, Button};
+    let mut presses = machine::buttons().expect("no other test takes the buttons");
+    assert!(machine::buttons().is_none(), "there is one machine");
+    let rec = Arc::new(Rec::default());
+    let page = |vm_controls| {
+        let cfg = InputConfig {
+            vm_controls,
+            ..Default::default()
+        };
+        Dispatcher::new(
+            cfg,
+            rec.clone(),
+            Arc::new(Pads::default()),
+            rec.clone(),
+            None,
+            None,
+            Arc::new(crate::session_screens::AppsRunner::default()),
+        )
+    };
+    let sender = |role| Sender {
+        role: Some(role),
+        holds_mk_token: true,
+        input_authorized: true,
+        ..Default::default()
+    };
+
+    *rec.sender.lock().unwrap() = sender(Role::Viewer);
+    let refused = page(true).on_message("vm,reset", "primary", A).await;
+    assert_eq!(refused, Admission::UnauthorizedViewer);
+    *rec.sender.lock().unwrap() = sender(Role::Controller);
+    page(false).on_message("vm,reset", "primary", A).await;
+    page(true).on_message("vm,reset", "display2", A).await;
+    page(true).on_message("vm,quit", "primary", A).await;
+    page(true).on_message("vm", "primary", A).await;
+    assert!(presses.try_recv().is_err(), "none of these is a press");
+
+    page(true).on_message("vm,power", "primary", A).await;
+    page(true).on_message("vm,reset", "primary", A).await;
+    assert_eq!(presses.try_recv(), Ok(Button::Power));
+    assert_eq!(presses.try_recv(), Ok(Button::Reset));
 }

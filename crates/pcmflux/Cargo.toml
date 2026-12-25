@@ -26,10 +26,10 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = ["pulse"]
-# PulseAudio/PipeWire live capture (`AudioCapture`) and mic playback (`AudioPlayback`).
+# PulseAudio/PipeWire (on Windows WASAPI) live capture (`AudioCapture`) and mic playback (`AudioPlayback`).
 # Leave off (`default-features = false`) for applications feeding PCM directly into
 # `PushAudioEncoder` with no sound server dependency.
-pulse = ["dep:libpulse-binding", "dep:bytemuck"]
+pulse = ["dep:libpulse-binding", "dep:bytemuck", "dep:windows", "dep:windows-core"]
 # `python` builds the Python bridge (src/python.rs) over the Rust API; without it the
 # crate links no interpreter. The Python build (setup.py) also asks for the extension
 # module; left off, the crate links the interpreter, which is what `cargo test
@@ -41,10 +41,29 @@ abi3-extension-module = ["extension-module", "pyo3/abi3-py311"]
 
 [dependencies]
 pyo3 = { version = "0.30.1", optional = true }
-libpulse-binding = { version = "2.30", optional = true }
 opusic-sys = "0.7"
 bytemuck = { version = "1", optional = true }
 libc = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libpulse-binding = { version = "2.30", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", optional = true, features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+# What `windows` is built on, named for the code its `implement` macro writes.
+windows-core = { version = "0.62", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

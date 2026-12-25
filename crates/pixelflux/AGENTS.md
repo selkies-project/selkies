@@ -77,7 +77,7 @@ substantial quality improvement) >> Overall Bandwidth Efficiency (since encoded 
 .mp4/.mkv)
 
 Note that parity between X11 and Wayland, as well as between WebSockets and WebRTC, between the default dashboard
-and the wish dashboard, or across encoders and codecs (the hardware encoders, NVENC, VA-API, V4L2 M2M and Tegra, and
+and the wish dashboard, or across encoders and codecs (the hardware encoders, NVENC, VA-API, V4L2 M2M, Tegra and Media Foundation, and
 the software ones, x264, OpenH264, x265, kvazaar, libvpx, SVT-AV1 and libjpeg-turbo; H.264, H.265, AV1, VP8, VP9 and
 JPEG), is considered a key focus (things that were not wired up correctly on either side, and similar discrepancies,
 are subject to fixes or deduplication; a fix or a feature made for one encoder or codec is checked against every
@@ -248,11 +248,12 @@ so on text at one quality index the two depths code alike.
 `VideoDecoder::color_tags` reads what a stream declares, and the unit tests hold each
 encoder to it; the sequence headers travel with every IDR so a client joining or resynchronizing on any key
 frame can decode, which `encoders/v4l2m2m.rs` keeps true itself for the devices whose drivers will not
-(`REPEAT_SEQ_HEADER` is asked for and the parameter sets are put back where it is refused), since neither
+(`REPEAT_SEQ_HEADER` is asked for and the parameter sets are put back where it is refused, as
+`encoders/mediafoundation` does where an encoder of Windows leaves them out), since neither
 FFmpeg's nor GStreamer's M2M encoder guarantees it. Every H.264 stream bounds reordering at zero in its SPS, since
 Chromium's hardware decoders hold a whole decoded picture buffer back where a stream declares no bound: the software
 encoders and NVENC write the restriction, and the sessions whose device or driver writes its own SPS (VA-API, V4L2
-M2M, Tegra) write it back where it is missing (`sps::bound_reorder`), each only where it proves its pictures leave
+M2M, Tegra, Media Foundation) write it back where it is missing (`sps::bound_reorder`), each only where it proves its pictures leave
 in display order; the unit tests hold each encoder to it. Every session takes the capture's frame rate as the fraction
 it names (`encoders::frame_rate`: 59.94 is 60000/1001), never a whole number, so its rate control and the timing its
 stream declares hold to the rate the capture is paced at. x264 takes no other frame rate while it is open: at a
@@ -357,7 +358,7 @@ one window no longer holds the text around it at motion quality. x264's sessions
 macroblock quantizer offsets applied as given (`rc.b_qp_offsets`, below), NVENC's H.264, HEVC, and AV1 through the QP delta map under the rate control, and libvpx's
 VP8 through its region-of-interest map, x265 through its per-block quantizer offsets, kvazaar
 through its map of a delta a tree block, and VA-API's H.264 through the driver's regions of
-interest, a region a run of blocks along a row and at most ten steps finer than the frame, on X11 (XShm, the shared framebuffer, DRI3) and Wayland; a
+interest, a region a run of blocks along a row and at a constant rate at most ten steps finer than the frame, on X11 (XShm, the shared framebuffer, DRI3) and Wayland; a
 constant rate whose frames already run over it refines nothing. NvFBC, whose driver says only
 that a frame is new, VP9, which skips a block whose source has not changed whatever its
 quantizer, VA-API's HEVC, whose regions Intel's iHD codes into a worse picture, SVT-AV1, and the
@@ -411,6 +412,11 @@ frames have been slice headers alone for `EMPTY_S`: x264 keeps its quantizer on 
 not change. On Intel's iHD the VA-API rate control itself is bounded per codec
 (`vaapi::ConstantRate`): under the session's
 buffer of a frame and a half it skips every block and pads the frame to the target.
+
+A VNC server's framebuffer is a capture source of its own (`src/vnc`, `CaptureSettings::vnc_url`), beside both
+backends and on every platform: decoded into one framebuffer, published update by update, and coded by the
+`X11Pipeline` every host frame takes, told every change as a compositor tells them. Its decoders were written from
+RFC 6143 and hold to it; what a server sends is bounded where it is read (the `vnc` module docblock).
 
 Host capture of an external Wayland compositor (`wayland/host.rs`, `wayland_host_display`) picks each
 rung per capability from the host's registry, never by a setting: frames through

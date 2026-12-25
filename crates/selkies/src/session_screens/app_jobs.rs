@@ -34,8 +34,6 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value as Json, json};
@@ -394,6 +392,17 @@ pub enum Refused {
     NoSession,
 }
 
+/// Ask the runner's process group to end.
+#[cfg(target_os = "linux")]
+fn end_group(pgid: i32) {
+    use nix::sys::signal::{Signal, killpg};
+    let _ = killpg(nix::unistd::Pid::from_raw(pgid), Signal::SIGTERM);
+}
+
+/// No runner is started on Windows.
+#[cfg(windows)]
+fn end_group(_pgid: i32) {}
+
 impl JobBoard {
     /// Queue `op` on `app`: the job's id, the `apps_job` action announcing it, and whether the
     /// caller has to start a task to run the queue, which happens exactly when none is running it.
@@ -461,7 +470,7 @@ impl JobBoard {
         if let Some(job) = board.jobs.iter_mut().find(|j| j.id == id) {
             job.pgid = Some(pgid);
             if job.cancel {
-                let _ = killpg(Pid::from_raw(pgid), Signal::SIGTERM);
+                end_group(pgid);
             }
         }
     }
@@ -554,7 +563,7 @@ impl JobBoard {
             JobState::Running if !job.cancel => {
                 job.cancel = true;
                 if let Some(pgid) = job.pgid {
-                    let _ = killpg(Pid::from_raw(pgid), Signal::SIGTERM);
+                    end_group(pgid);
                 }
                 None
             }

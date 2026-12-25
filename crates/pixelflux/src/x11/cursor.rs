@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use crate::capturer::pointer;
 use crate::sink::{CursorImage, CursorSink};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
@@ -332,66 +333,14 @@ fn deliver(payload: Option<&Payload>) {
     }
 }
 
-/// XFixes ARGB image -> callback payload: cropped to the visible bounding box (hotspot
-/// re-based to it), downscaled so the longest edge fits `cap`, un-premultiplied, and
-/// PNG-encoded. Scaling runs in premultiplied space — per-channel filtering is only linear
-/// there, and fully transparent texels cannot bleed dark fringes into edges — and straight
-/// alpha is produced last, since that is what PNG carries. A fully transparent image is an
-/// intentional pointer hide.
+/// The XFixes image as the callback's payload (`pointer::to_png`).
 fn cursor_to_png(img: &GetCursorImageReply, cap: i32) -> (&'static str, Vec<u8>, i32, i32) {
-    let w = img.width as usize;
-    let h = img.height as usize;
-    if w == 0 || h == 0 || img.cursor_image.len() < w * h {
-        return ("hide", Vec::new(), 0, 0);
-    }
-    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
-    for y in 0..h {
-        for x in 0..w {
-            if img.cursor_image[y * w + x] != 0 {
-                x0 = x0.min(x);
-                y0 = y0.min(y);
-                x1 = x1.max(x);
-                y1 = y1.max(y);
-            }
-        }
-    }
-    if x0 > x1 || y0 > y1 {
-        return ("hide", Vec::new(), 0, 0);
-    }
-    let (cw, ch) = (x1 - x0 + 1, y1 - y0 + 1);
-    let mut rgba = Vec::with_capacity(cw * ch * 4);
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let p = img.cursor_image[y * w + x];
-            rgba.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, (p >> 24) as u8]);
-        }
-    }
-    let mut hot_x = i32::from(img.xhot) - x0 as i32;
-    let mut hot_y = i32::from(img.yhot) - y0 as i32;
-    let mut image = match image::RgbaImage::from_raw(cw as u32, ch as u32, rgba) {
-        Some(i) => i,
-        None => return ("error", Vec::new(), 0, 0),
-    };
-    if cap > 0 && (cw > cap as usize || ch > cap as usize) {
-        let scale = cap as f32 / cw.max(ch) as f32;
-        let nw = ((cw as f32 * scale) as u32).max(1);
-        let nh = ((ch as f32 * scale) as u32).max(1);
-        image = image::imageops::resize(&image, nw, nh, image::imageops::FilterType::Lanczos3);
-        hot_x = (hot_x as f32 * scale) as i32;
-        hot_y = (hot_y as f32 * scale) as i32;
-    }
-    crate::unpremultiply_rgba(&mut image);
-    // A hotspot can lie outside the visible bbox (its neighborhood was cropped as
-    // fully transparent). Consumers treat the hotspot as an offset INTO the
-    // bitmap, so clamp to the cropped bounds instead of emitting off-image
-    // coordinates.
-    let hot_x = hot_x.clamp(0, image.width() as i32 - 1);
-    let hot_y = hot_y.clamp(0, image.height() as i32 - 1);
-    let mut png = Vec::new();
-    match image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png) {
-        Ok(()) => ("png", png, hot_x, hot_y),
-        Err(_) => ("error", Vec::new(), 0, 0),
-    }
+    pointer::to_png(
+        &img.cursor_image,
+        (img.width as usize, img.height as usize),
+        (i32::from(img.xhot), i32::from(img.yhot)),
+        cap,
+    )
 }
 
 #[cfg(test)]

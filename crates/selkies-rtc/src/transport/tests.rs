@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::dtls::Certificate;
 use crate::ice::config::{IceConfig, IceTopology, open_muxes};
-use crate::ice::{CandidateType, Protocol};
+use crate::ice::tests::stun_server;
+use crate::ice::{CandidateType, IceServer, Protocol};
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const WAIT: Duration = Duration::from_secs(15);
@@ -63,6 +64,29 @@ impl Side {
             .expect("something arrives")
             .expect("the transport is up")
     }
+}
+
+/// A STUN server that answers once the offer has left: its first answer is lost, and the second
+/// request goes out half a second after the first. The candidate follows as an event.
+#[tokio::test]
+async fn a_reflexive_candidate_that_comes_late_is_trickled() {
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let port = stun_server(move |_| asked.fetch_add(1, Ordering::Relaxed) > 0);
+    let started = Instant::now();
+    let mut side = Side::new(config(IceConfig {
+        servers: vec![IceServer::new(&format!("stun:127.0.0.1:{port}"))],
+        ..IceConfig::default()
+    }))
+    .await;
+    assert!(started.elapsed() < Duration::from_millis(480));
+    let host = side.transport.local_candidates();
+    assert!(host.len() == 1 && !side.transport.candidates_complete());
+    let event = tokio::time::timeout(WAIT, side.io.events.recv()).await;
+    let Ok(Some(TransportEvent::LocalCandidate(late))) = event else {
+        panic!("no candidate followed: {event:?}");
+    };
+    assert_eq!(late.kind, CandidateType::Srflx);
+    assert_eq!(late.related_port, Some(host[0].port));
 }
 
 /// Hand each side the other's parameters and candidates, then start both.

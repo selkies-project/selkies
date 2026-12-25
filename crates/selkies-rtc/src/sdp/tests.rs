@@ -28,7 +28,7 @@ use super::munge::{StreamFormat, munge_sdp};
 use super::{
     Direction, DtlsFingerprint, IceParameters, LocalTransport, MAX_CODECS, MAX_FINGERPRINTS,
     MAX_ICE_VALUE, MAX_MEDIA_SECTIONS, MAX_REMOTE_SDP, MAX_RTCP_FB, MAX_RTCP_FB_TEXT, MAX_SSRCS,
-    SdpError, SdpType, Session, SessionDescription,
+    SdpError, SdpType, Session, SessionDescription, parameters_from_sdp,
 };
 
 fn head() -> String {
@@ -713,6 +713,22 @@ fn an_answer_settles_the_codecs_the_peer_took_in_the_offers_order() {
     );
 }
 
+#[test]
+fn codecs_come_in_the_media_lines_order() {
+    let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+        m=video 9 UDP/TLS/RTP/SAVPF 98 96 97\r\nc=IN IP4 0.0.0.0\r\n\
+        a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=rtpmap:96 VP8/90000\r\n\
+        a=rtpmap:100 H264/90000\r\na=rtpmap:98 VP9/90000\r\n";
+    let parsed = SessionDescription::parse(sdp).expect("it parses");
+    let listed: Vec<u8> = parsed.media[0]
+        .codecs
+        .iter()
+        .map(|c| c.payload_type)
+        .collect();
+    assert_eq!(listed, [98, 96, 97, 100]);
+    assert_eq!(parsed.media[0].codecs[2].apt(), Some(96));
+}
+
 /// A section's formats as payload type and lowercase MIME type.
 fn formats(codecs: &[super::Codec]) -> Vec<(u8, String)> {
     codecs
@@ -937,4 +953,15 @@ fn audio_goes_unsignaled_while_video_keeps_its_ssrcs() {
             "{audio}"
         );
     }
+}
+
+#[test]
+fn a_space_after_a_parameters_semicolon_is_not_its_name() {
+    assert_eq!(
+        parameters_from_sdp("minptime=10; useinbandfec=1"),
+        [
+            ("minptime".to_owned(), Some("10".to_owned())),
+            ("useinbandfec".to_owned(), Some("1".to_owned())),
+        ]
+    );
 }
