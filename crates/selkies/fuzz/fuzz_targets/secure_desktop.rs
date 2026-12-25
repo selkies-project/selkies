@@ -7,9 +7,9 @@
 //! What a server sends the secure-desktop helper, which runs as SYSTEM (`src/secure_desktop`): a
 //! connection's messages, each behind a byte that says where the input is by then and how much
 //! Windows takes at once. A message is refused or comes back byte for byte from what was read of it;
-//! nothing goes in on the user's own desktop but releases of what the helper pressed, no pictures
-//! are handed over there, and nothing is left held or shown once the server is gone. A reply that
-//! reads at all comes back the same way.
+//! nothing goes in on the user's own desktop, what the helper pressed is released on the one it was
+//! pressed on, no pictures are handed over on the user's, and nothing is left held or shown once the
+//! server is gone. A reply that reads at all comes back the same way.
 #![no_main]
 
 use std::cell::Cell;
@@ -37,19 +37,31 @@ use secure_desktop::wire::{Monitor, Place, REPLY, REQUEST, Refusal, Reply, Reque
 struct Machine<'a> {
     /// Where the input is, and the most events one call takes.
     now: &'a Cell<(Place, usize)>,
+    /// The desktop the helper is on, which events go into.
+    on: Place,
     held: Vec<Event>,
     shown: Vec<u32>,
 }
 
 impl Desk for Machine<'_> {
-    fn look(&mut self) -> (Place, u64) {
-        (self.now.get().0, 0)
+    fn look(&mut self, held: &[Event]) -> (Place, u64) {
+        let (place, _) = self.now.get();
+        if place != self.on {
+            assert!(held.is_empty() || self.on == Place::Secure, "{held:?}");
+            for event in held {
+                assert!(self.held.contains(event), "{event:?}");
+                note(&mut self.held, *event);
+            }
+            assert!(self.held.is_empty(), "{:?}", self.held);
+            self.on = place;
+        }
+        (place, 0)
     }
 
     fn send(&mut self, events: &[Event]) -> usize {
         let releases = events.iter().all(|event| self.held.contains(event));
-        let (place, takes) = self.now.get();
-        assert!(releases || place == Place::Secure, "{events:?}");
+        let (_, takes) = self.now.get();
+        assert_eq!(self.on, Place::Secure, "{events:?}");
         let taken = if releases {
             events.len()
         } else {
@@ -91,6 +103,7 @@ fuzz_target!(|data: &[u8]| {
     let input = Cell::new((Place::User, 0));
     let mut guard = Guard::new(Machine {
         now: &input,
+        on: Place::User,
         held: Vec::new(),
         shown: Vec::new(),
     });
