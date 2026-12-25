@@ -32,8 +32,8 @@
 // as the browser's accessibility tree gives them to a screen reader: every
 // control and dialog has a name, no other's; a state that is painted is told,
 // a slider's as its label words it, and a toggle's name is not what its next
-// press does; and a dialog that closes gives the keyboard back to something on
-// screen. About two minutes a layout.
+// press does; no hidden control is a stop of Tab; and a dialog that closes
+// gives the keyboard back to something on screen. About two minutes a layout.
 //
 // spacing: the rows of a panel keep one rhythm. A label sits one field gap
 // above its control and a row one stack gap below the last, the sidebar's
@@ -135,13 +135,14 @@ const MUST_TOUCH: Record<string, readonly string[]> = { default: ['soft keys', '
 // The roles whose element a screen reader's user lands on or is sent into, so each has to have a name.
 const NAMED = new Set(['button', 'checkbox', 'combobox', 'dialog', 'alertdialog', 'link', 'listbox', 'menu', 'menuitem', 'menuitemcheckbox', 'option', 'progressbar', 'searchbox', 'slider', 'spinbutton', 'switch', 'tab', 'textbox']);
 
-const TOLD_KEYS = ['name', 'alike', 'back', 'state'] as const;
+const TOLD_KEYS = ['name', 'alike', 'back', 'state', 'hidden'] as const;
 type Told = (typeof TOLD_KEYS)[number];
 const TOLD: Record<Told, string> = {
     name: 'every control and dialog has a name',
     alike: 'no two in a view are told alike',
     back: 'a dialog gives the keyboard back',
     state: 'a state is told, and apart from the name',
+    hidden: 'nothing hidden is a stop of Tab',
 };
 
 type Row = Record<string, unknown>;
@@ -550,7 +551,7 @@ async function toldBadly(page: Page): Promise<[Told, string][]> {
         if (['button', 'link', 'switch'].includes(role) && !['Close', 'Translucent panels'].includes(name) && met.has(`${role} ${name}`)) bad.push(['alike', `${role} ${name}`]);
         met.add(`${role} ${name}`);
     }
-    const untold = await within(page.evaluate(() => {
+    const inPage = await within(page.evaluate(() => {
         const label = (el: Element): string => (el.getAttribute('aria-label') ?? el.textContent ?? '').trim().slice(0, 30) || el.tagName;
         const told = (el: Element): string => el.getAttribute('aria-valuetext') ?? (el instanceof HTMLInputElement ? el.value : '');
         const sliders = [...document.querySelectorAll<HTMLInputElement>('input[type="range"]')].filter((el) => el.checkVisibility() && !(el.labels?.[0]?.textContent ?? told(el)).includes(told(el)))
@@ -562,9 +563,14 @@ async function toldBadly(page: Page): Promise<[Told, string][]> {
             const paint = all.map((el) => getComputedStyle(el).backgroundColor);
             return all.filter((el, i) => paint.filter((other) => other === paint[i]).length === 1 && !el.matches('[aria-pressed], [aria-selected], [aria-current], [aria-checked]')).map(label);
         });
-        return [...untold.map((what) => `${what}: painted as chosen`), ...sliders];
+        // The stream's own input is told by its name and drawn by nothing; a focus guard sends the focus on, so nothing behind a dialog is a stop.
+        const hidden = [...document.querySelectorAll<HTMLElement>('a[href], button, input, select, textarea, [tabindex]')]
+            .filter((el) => el.tabIndex >= 0 && !el.matches(':disabled, #overlayInput, [data-base-ui-focus-guard]') && !el.closest('[inert], [data-base-ui-inert]') && el.checkVisibility({ visibilityProperty: true }))
+            .filter((el) => el.closest('[aria-hidden="true"]') || !el.checkVisibility({ opacityProperty: true }) || el.getBoundingClientRect().right <= 0 || el.getBoundingClientRect().left >= innerWidth).map(label);
+        return { untold: [...untold.map((what) => `${what}: painted as chosen`), ...sliders], hidden };
     }));
-    untold.forEach((what) => bad.push(['state', what]));
+    inPage.untold.forEach((what) => bad.push(['state', what]));
+    inPage.hidden.forEach((what) => bad.push(['hidden', what]));
     return bad;
 }
 
@@ -593,7 +599,7 @@ async function toldBlock(host: Host, res: Checks, layout: string): Promise<void>
         try {
             for (const [name, client, touch] of CLIENTS.filter(([kind]) => kind !== 'tablet')) {
                 const page = await pageFor(browser, url, 'light', client);
-                const bad = { name: new Map<string, string>(), alike: new Map<string, string>(), back: new Map<string, string>(), state: new Map<string, string>() } satisfies Record<Told, Map<string, string>>;
+                const bad = { name: new Map<string, string>(), alike: new Map<string, string>(), back: new Map<string, string>(), state: new Map<string, string>(), hidden: new Map<string, string>() } satisfies Record<Told, Map<string, string>>;
                 const w: Walk = { found: [], views: [], touch, read: async (view) => {
                     for (const [check, what] of await toldBadly(page)) if (!bad[check].has(what)) bad[check].set(what, view.slice(name.length + 1));
                 }, closed: async (view) => {

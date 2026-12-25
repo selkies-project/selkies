@@ -39,6 +39,8 @@ export function keyboardAssist(): HTMLInputElement {
   field = document.createElement('input');
   field.type = 'search';
   field.id = ASSIST_ID;
+  // Focused by script alone: Tab would stop at a field nobody sees.
+  field.tabIndex = -1;
   Object.assign(field.style, {
     position: 'absolute', left: '-9999px', top: '-9999px', width: '1px', height: '1px',
     opacity: '0', border: '0', padding: '0', caretColor: 'transparent',
