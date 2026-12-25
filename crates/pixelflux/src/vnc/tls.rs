@@ -83,31 +83,40 @@ impl fmt::Debug for Fingerprint {
     }
 }
 
-/// Which certificate a server may show.
+/// Which certificate a server may show, and whether it has to show one.
 #[derive(Clone, Debug, Default)]
-pub struct Trust(Option<Fingerprint>);
+pub struct Trust {
+    pinned: Option<Fingerprint>,
+    demanded: bool,
+}
 
 impl Trust {
-    /// Trust the certificate of the SHA-256 fingerprint `pinned` alone, or with an empty one what
-    /// the system trusts.
-    pub fn new(pinned: &str) -> Result<Self, String> {
-        let pinned = pinned.trim();
-        if pinned.is_empty() {
-            return Ok(Self::default());
-        }
-        let fingerprint = Fingerprint::parse(pinned)
-            .ok_or("the VNC server's certificate is pinned by its SHA-256 fingerprint, 64 hexadecimal digits")?;
-        Ok(Self(Some(fingerprint)))
+    /// Trust the certificate of the SHA-256 fingerprint `wanted` alone, or what the system trusts,
+    /// where `wanted` is empty or, if the server has to show one, `trusted`.
+    pub fn new(wanted: &str) -> Result<Self, String> {
+        let wanted = wanted.trim();
+        let pinned = if wanted.is_empty() || wanted.eq_ignore_ascii_case("trusted") {
+            None
+        } else {
+            Some(Fingerprint::parse(wanted).ok_or(
+                "the VNC server's certificate is pinned by its SHA-256 fingerprint, 64 hexadecimal digits, or is \
+                 any this system trusts with the word trusted",
+            )?)
+        };
+        Ok(Self {
+            pinned,
+            demanded: !wanted.is_empty(),
+        })
     }
 
-    /// Whether one certificate is pinned, without which nothing may be sent then.
-    pub fn pinned(&self) -> bool {
-        self.0.is_some()
+    /// Whether the server has to show a certificate, without which nothing may be sent then.
+    pub fn demanded(&self) -> bool {
+        self.demanded
     }
 
     fn config(&self) -> Result<ClientConfig, String> {
         let provider = Arc::new(aws_lc_rs::default_provider());
-        let known = match self.0 {
+        let known = match self.pinned {
             Some(pinned) => Known::Pinned(pinned),
             None => {
                 let mut roots = RootCertStore::empty();
@@ -362,8 +371,13 @@ mod tests {
         for text in ["", "BA:78", &text[1..], &format!("{text}00"), "x"] {
             assert_eq!(Fingerprint::parse(text), None, "{text}");
         }
-        assert!(Trust::new(" ").is_ok_and(|trust| !trust.pinned()));
-        assert!(Trust::new(text).is_ok_and(|trust| trust.pinned()));
+        let of = |wanted| {
+            let trust: Trust = Trust::new(wanted).unwrap();
+            (trust.pinned.is_some(), trust.demanded())
+        };
+        assert_eq!(of(" "), (false, false));
+        assert_eq!(of(text), (true, true));
+        assert_eq!(of("trusted"), (false, true));
         assert!(Trust::new("sha256").is_err());
     }
 }

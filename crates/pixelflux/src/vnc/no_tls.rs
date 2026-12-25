@@ -31,7 +31,7 @@ impl Trust {
         }
     }
 
-    pub fn pinned(&self) -> bool {
+    pub fn demanded(&self) -> bool {
         false
     }
 }

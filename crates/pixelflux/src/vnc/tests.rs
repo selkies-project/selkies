@@ -670,7 +670,15 @@ mod tls {
     /// A certificate for the loopback address and what a server shows it with, and its
     /// fingerprint.
     fn certificate() -> (Arc<ServerConfig>, String) {
+        certificate_in(None)
+    }
+
+    /// [`certificate`], left as PEM in `file` too.
+    fn certificate_in(file: Option<&std::path::Path>) -> (Arc<ServerConfig>, String) {
         let made = rcgen::generate_simple_self_signed(["127.0.0.1".to_string()]).unwrap();
+        if let Some(file) = file {
+            std::fs::write(file, made.cert.pem()).unwrap();
+        }
         let der = made.cert.der().clone();
         let fingerprint = Sha256::digest(&der)
             .iter()
@@ -692,16 +700,20 @@ mod tls {
         Peer(StreamOwned::new(tls, peer.0))
     }
 
-    /// Offer VeNCrypt with a certificate and a login beside no authentication, up to the TLS.
-    fn offer_vencrypt(peer: &mut Peer) {
+    /// VeNCrypt's types with a certificate and nothing more, and with a login.
+    const NONE: u8 = 4;
+    const PLAIN: u8 = 6;
+
+    /// Offer VeNCrypt with a certificate and `kind` beside no authentication, up to the TLS.
+    fn offer_vencrypt(peer: &mut Peer, kind: u8) {
         peer.send(b"RFB 003.008\n");
         assert_eq!(peer.take::<12>(), *b"RFB 003.008\n");
         peer.send(&[2, 1, 19]);
         assert_eq!(peer.take(), [19]);
         peer.send(&[0, 2]);
         assert_eq!(peer.take(), [0, 2]);
-        peer.send(&[0, 1, 0, 0, 1, 6]);
-        assert_eq!(peer.take(), [0, 0, 1, 6]);
+        peer.send(&[0, 1, 0, 0, 1, kind]);
+        assert_eq!(peer.take(), [0, 0, 1, kind]);
         peer.send(&[1]);
     }
 
@@ -715,7 +727,7 @@ mod tls {
         let capture = Arc::new(ScreenCapture::new());
         let (starting, frames) = start(&capture, settings);
         let mut peer = Peer::connected(&listener);
-        offer_vencrypt(&mut peer);
+        offer_vencrypt(&mut peer, PLAIN);
         let mut peer = secure(peer, &config);
         assert_eq!(peer.take(), *b"\0\0\0\x02\0\0\0\x06mesecret");
         peer.send(&[0; 4]);
@@ -749,7 +761,7 @@ mod tls {
             let (starting, _frames) = start(&capture, settings);
             let mut peer = Peer::connected(&listener);
             if scheme == "tcp" {
-                offer_vencrypt(&mut peer);
+                offer_vencrypt(&mut peer, PLAIN);
             }
             let mut heard = Vec::new();
             let refused = secure(peer, &config).0.read_to_end(&mut heard);
@@ -758,6 +770,52 @@ mod tls {
             let shown = error.replace(':', "").to_lowercase();
             assert!(shown.contains(&fingerprint), "{error}");
         }
+    }
+
+    /// Run in a process of its own, where the server's certificate is one the system trusts.
+    #[test]
+    fn a_session_that_was_encrypted_does_not_go_on_in_the_clear() {
+        const TRUSTED: &str = "PIXELFLUX_TEST_TRUSTED";
+        let name = "vnc::tests::tls::a_session_that_was_encrypted_does_not_go_on_in_the_clear";
+        let Some(trusted) = std::env::var_os(TRUSTED) else {
+            let folder = tempfile::tempdir().unwrap();
+            let trusted = folder.path().join("root.pem");
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact", "--nocapture"])
+                .env(TRUSTED, &trusted)
+                .env("SSL_CERT_FILE", &trusted)
+                .output()
+                .unwrap();
+            assert!(run.status.success(), "{run:?}");
+            return;
+        };
+        let (config, _) = certificate_in(Some(std::path::Path::new(&trusted)));
+        let (listener, settings) = listen("tcp");
+        let capture = Arc::new(ScreenCapture::new());
+        let (starting, frames) = start(&capture, settings);
+        let session = |rgb| {
+            let mut peer = Peer::connected(&listener);
+            offer_vencrypt(&mut peer, NONE);
+            let mut peer = secure(peer, &config);
+            peer.send(&[0; 4]);
+            peer.init((64, 64));
+            peer.paint((64, 64), rgb);
+            await_color(&frames, 64, rgb);
+        };
+        session([10, 200, 30]);
+        starting.join().unwrap().unwrap();
+        // The next one is somebody else, who says the server has no encryption.
+        for types in [&[1, 1][..], &[2, 2, 1]] {
+            let mut peer = Peer::connected(&listener);
+            peer.send(b"RFB 003.008\n");
+            assert_eq!(peer.take::<12>(), *b"RFB 003.008\n");
+            peer.send(types);
+            let mut heard = Vec::new();
+            let _ = peer.0.read_to_end(&mut heard);
+            assert!(heard.is_empty(), "nothing is picked: {heard:?}");
+        }
+        session([200, 10, 30]);
+        capture.stop_capture().unwrap();
     }
 
     #[test]

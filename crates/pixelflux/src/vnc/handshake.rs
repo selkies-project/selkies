@@ -16,8 +16,14 @@
 //! their own ([`Failure::Anonymous`]). Those are no authentication, or VNC authentication with the
 //! password of the settings, which encrypts a challenge with DES under the password's first eight
 //! bytes and protects neither the password from a patient listener nor anything sent after it: it
-//! is what servers have, and a connection that leaves the machine belongs in a tunnel. With a
-//! certificate pinned nothing is sent over a connection that is not encrypted by it.
+//! is what servers have, and a connection that leaves the machine belongs in a tunnel. Each time
+//! the password is answered so the operator is told ([`Stream::exposes`]).
+//!
+//! What a server offers is said in the clear, so whoever sits between can leave VeNCrypt out of it.
+//! Where the settings or an earlier session show that the server encrypts, only an encrypted
+//! connection is therefore taken ([`Credentials::encrypted`]): with a certificate pinned or a
+//! trusted one asked for, with a user name, which nothing but VeNCrypt takes, and after a session
+//! that was encrypted. Nothing past the version is sent over any other.
 //!
 //! A server says why it refuses, and the reason is what the operator reads. A refusal that asking
 //! again cannot change (a password missing or wrong, no security type in common) is told apart
@@ -53,6 +59,9 @@ pub trait Stream: Read + Write {
         false
     }
 
+    /// The password is answered next, and the connection is not encrypted.
+    fn exposes(&self) {}
+
     /// Whether [`Self::encrypt`] can encrypt it.
     fn can_encrypt(&self) -> bool {
         false
@@ -71,10 +80,38 @@ pub trait Stream: Read + Write {
 pub struct Credentials<'a> {
     pub username: &'a str,
     pub password: &'a str,
-    /// The connection has to be encrypted by a server with a certificate.
-    pub certified: bool,
+    /// Why the connection has to be encrypted by a server with a certificate, where it has to.
+    pub encrypted: Option<Demand>,
     /// Take VeNCrypt where the server offers it.
     pub vencrypt: bool,
+}
+
+/// Why only an encrypted connection is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Demand {
+    /// The settings name the certificate, or ask for a trusted one.
+    Certificate,
+    /// The settings name a user, whom only an encrypted connection is told.
+    Username,
+    /// A connection of this session's was encrypted before.
+    Before,
+}
+
+impl Demand {
+    /// The end of a connection that is not. A setting is the same the next time, while the server
+    /// that did encrypt may be back then, and whoever answered in its place gone.
+    fn unmet(self) -> Failure {
+        let why = match self {
+            Self::Certificate => "vnc_certificate asks for an encrypted connection",
+            Self::Username => "a user name goes over an encrypted connection alone",
+            Self::Before => "the connection was encrypted before",
+        };
+        let why = format!("{why}, and the server does not encrypt with a certificate");
+        match self {
+            Self::Certificate | Self::Username => Failure::Refused(why),
+            Self::Before => Failure::Lost(why),
+        }
+    }
 }
 
 /// How the client proves who it is.
@@ -144,6 +181,9 @@ pub fn open(stream: &mut impl Stream, with: &Credentials) -> Result<Init, Failur
         Proof::None => {}
         Proof::Challenge => {
             let challenge = wire::array(stream)?;
+            if !stream.encrypted() {
+                stream.exposes();
+            }
             send(stream, &response(with.password, challenge))?;
         }
         Proof::Login => {
@@ -214,10 +254,10 @@ fn security(stream: &mut impl Stream, version: Version, with: &Credentials) -> R
     let has_vencrypt = with.vencrypt && stream.can_encrypt() && offered.contains(&VENCRYPT);
     let picked = if has_vencrypt && version != Version::V3_3 {
         VENCRYPT
-    } else if with.certified && !stream.encrypted() {
-        return Err(Failure::Refused(
-            "a certificate is pinned, and the server does not encrypt with one".to_string(),
-        ));
+    } else if let Some(demand) = with.encrypted
+        && !stream.encrypted()
+    {
+        return Err(demand.unmet());
     } else if offered.contains(&NONE) {
         NONE
     } else if !offered.contains(&VNC_AUTHENTICATION) {
@@ -362,9 +402,19 @@ mod tests {
         /// Whether the connection can be encrypted, and how much was heard before it was.
         tls: bool,
         clear: Option<usize>,
+        /// How often the password was about to be answered in the clear.
+        exposed: std::cell::Cell<usize>,
     }
 
     impl Stream for Script<'_> {
+        fn encrypted(&self) -> bool {
+            self.clear.is_some()
+        }
+
+        fn exposes(&self) {
+            self.exposed.set(self.exposed.get() + 1);
+        }
+
         fn can_encrypt(&self) -> bool {
             self.tls
         }
@@ -405,7 +455,7 @@ mod tests {
         Credentials {
             username,
             password,
-            certified: false,
+            encrypted: None,
             vencrypt: true,
         }
     }
@@ -480,10 +530,66 @@ mod tests {
             (open(&mut script, credentials), script.heard)
         };
         assert!(shake(&other).0.is_ok());
-        other.certified = true;
+        other.encrypted = Some(Demand::Certificate);
         let (opened, heard) = shake(&other);
         assert!(matches!(opened, Err(Failure::Refused(_))), "{opened:?}");
         assert_eq!(heard.len(), 12, "the version alone");
+    }
+
+    /// A server that has VeNCrypt, and someone between who leaves it out of the list, or says it is of
+    /// a version without certificates.
+    #[test]
+    fn a_connection_that_has_to_be_encrypted_is_not_talked_out_of_it() {
+        let rest = [&CHALLENGE[..], OK, &init()].concat();
+        for offered in [&[1, 2][..], &[2, 1, 2], &[1, 1]] {
+            let says = [b"RFB 003.008\n", offered, &rest].concat();
+            let shake = |encrypted| {
+                let mut script = Script {
+                    says: &says,
+                    tls: true,
+                    ..Script::default()
+                };
+                let credentials = Credentials {
+                    encrypted,
+                    ..with("me", "secret")
+                };
+                let opened = open(&mut script, &credentials);
+                (opened, script.heard.len(), script.exposed.get())
+            };
+            for demand in [Demand::Certificate, Demand::Username] {
+                let (opened, heard, exposed) = shake(Some(demand));
+                assert!(matches!(opened, Err(Failure::Refused(_))), "{opened:?}");
+                assert_eq!((heard, exposed), (12, 0), "the version alone");
+            }
+            let (opened, heard, _) = shake(Some(Demand::Before));
+            assert!(matches!(opened, Err(Failure::Lost(_))), "{opened:?}");
+            assert_eq!(heard, 12);
+        }
+    }
+
+    #[test]
+    fn a_password_answered_in_the_clear_is_told_and_one_over_tls_is_not() {
+        let says = [b"RFB 003.008\n\x01\x02", &CHALLENGE[..], OK, &init()].concat();
+        let mut script = Script {
+            says: &says,
+            ..Script::default()
+        };
+        assert!(open(&mut script, &with("", "pw")).is_ok());
+        assert_eq!(script.exposed.get(), 1);
+        let says = [
+            b"RFB 003.008\n\x01\x13\0\x02\0\x01\0\0\x01\x05\x01",
+            &CHALLENGE[..],
+            OK,
+            &init(),
+        ]
+        .concat();
+        let mut script = Script {
+            says: &says,
+            tls: true,
+            ..Script::default()
+        };
+        assert!(open(&mut script, &with("", "pw")).is_ok());
+        assert_eq!(script.exposed.get(), 0);
     }
 
     #[test]

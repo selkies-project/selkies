@@ -141,7 +141,7 @@ fuzz_target!(|data: &[u8]| {
             let credentials = handshake::Credentials {
                 username: if pick & 16 == 0 { "" } else { "user" },
                 password,
-                certified: pick & 32 != 0,
+                encrypted: (pick & 32 != 0).then_some(handshake::Demand::Certificate),
                 vencrypt: pick & 64 == 0,
             };
             if let Ok(init) = handshake::open(&mut from, &credentials) {

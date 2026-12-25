@@ -411,6 +411,11 @@ pub struct Incoming {
 }
 
 impl Incoming {
+    /// Whether the handshake had it encrypted.
+    pub fn encrypted(&self) -> bool {
+        matches!(self.from, Source::Direct(ReadHalf::Encrypted(_)))
+    }
+
     /// Wait without end for the server from here on, as a session on a still screen does.
     pub fn established(&self) {
         self.switch.line.established.store(true, Ordering::Relaxed);
@@ -493,7 +498,16 @@ impl Write for Both<'_> {
 
 impl handshake::Stream for Both<'_> {
     fn encrypted(&self) -> bool {
-        self.target.tls
+        self.target.tls || self.from.encrypted()
+    }
+
+    fn exposes(&self) {
+        eprintln!(
+            "[VNC] warning: {} is answered with the password in the clear, whose first eight characters \
+             whoever reads the connection can find out; use wss:// or a server with VeNCrypt and a certificate, \
+             or a tunnel, and set vnc_certificate to take nothing less",
+            self.target
+        );
     }
 
     /// Not within a WebSocket, whose own TLS is `wss://`.

@@ -355,11 +355,12 @@ pub struct CaptureSettings {
     /// The password for a VNC server that asks for one, empty for none.
     pub vnc_password: vnc::Password,
     /// The user name for a VNC server that asks for one beside the password, which it is given
-    /// over TLS alone.
+    /// over TLS alone: with one set, nothing but an encrypted connection is taken.
     pub vnc_username: String,
     /// The SHA-256 fingerprint of the one certificate a VNC server may show, whoever issued it;
-    /// nothing is then sent to a server that does not encrypt with it. Empty, a certificate has to
-    /// be for the host and lead to a root the system trusts.
+    /// nothing is then sent to a server that does not encrypt with it. `trusted` asks for the same
+    /// encryption with a certificate for the host that leads to a root the system trusts; empty,
+    /// such a one is taken where the server offers it.
     pub vnc_certificate: String,
 }
 
