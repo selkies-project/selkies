@@ -64,8 +64,8 @@ Invoke-Tool 'cargo' @('rustc', '--locked', '--release', '--manifest-path', (Join
 Set-Content (Join-Path $work 'version.h') "#define NUMBERS $($numbers -join ',')", "#define VERSION `"$Version`""
 Invoke-Tool 'rc' @('/nologo', "/i$work", "/fo$work\selkies-pads.res", (Join-Path $here 'selkies-pads.rc'))
 # The framework's version is the one the INF names. The C library is linked in, as the host process
-# has none to offer.
-Invoke-Tool 'cl' @('/nologo', '/c', '/W4', '/WX', '/O2', '/GS', '/guard:cf', '/Zi', '/MT',
+# has none to offer. C4324, a structure padded for its alignment, is of the framework's own headers.
+Invoke-Tool 'cl' @('/nologo', '/c', '/W4', '/wd4324', '/WX', '/O2', '/GS', '/guard:cf', '/Zi', '/MT',
     '/D_WIN64', '/D_AMD64_', '/DWIN32_LEAN_AND_MEAN', '/DUMDF_DRIVER',
     '/DUMDF_VERSION_MAJOR=2', '/DUMDF_VERSION_MINOR=15',
     '/D_WIN32_WINNT=0x0A00', '/DWINVER=0x0A00', '/DNTDDI_VERSION=0x0A00000B',
