@@ -5919,8 +5919,10 @@ const initializeInput = (): void => {
    * dragged to a monitor of another density, an OS scaling change) fires no
    * resize event. While `scaling_dpi` sits on its automatic default it is
    * re-derived too, so the remote UI density follows the display the window
-   * is on. matchMedia resolution queries are one-shot at a given dppx, so
-   * the query is re-armed after each change.
+   * is on. A manual resolution shown exactly is laid out again instead, its
+   * size on the page being its pixels over the ratio. matchMedia resolution
+   * queries are one-shot at a given dppx, so the query is re-armed after
+   * each change.
    */
   const watchDevicePixelRatio = (): void => {
     let mql: MediaQueryList | null = null;
@@ -5930,6 +5932,7 @@ const initializeInput = (): void => {
       seenDpr = window.devicePixelRatio || 1;
       screenWatch?.check();
       maybeFollowDpr();
+      directManualLocalScalingHandler();
       if (typeof handleResizeUI_globalRef === 'function') handleResizeUI_globalRef();
       arm();
     };

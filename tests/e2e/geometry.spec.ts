@@ -136,6 +136,10 @@ async function manual(res: Checks, tag: string, page: Page, host: Host, mode: st
     await sleep(300);
     const pointer = await host.pointer();
     res.check(`${tag}: the pointer on its second pixel is on that pixel`, pointer?.join() === '1,1', pointer);
+    // The same screen at twice the density: the window's size in CSS pixels stays, and no resize tells of it.
+    await (await page.context().newCDPSession(page)).send('Emulation.setDeviceMetricsOverride', { width: WIDTH + 1, height: HEIGHT + 1, screenWidth: WIDTH + 1, screenHeight: HEIGHT + 1, deviceScaleFactor: 2, mobile: false });
+    const dense = await laid('240.5,150.5,160,100');
+    res.check(`${tag}: at a pixel ratio of 2 it is laid out again, a stream pixel to a device pixel`, dense?.join() === '240.5,150.5,160,100', dense);
 }
 
 const WIDTH = 640;

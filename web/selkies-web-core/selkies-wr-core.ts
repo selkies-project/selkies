@@ -2016,15 +2016,17 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	/**
 	 * Manual mode detaches the auto-resize listener, but the manual style's
 	 * centering offsets still depend on the container size, so they are
-	 * recomputed on every window geometry change (fullscreen, resize). The
-	 * listener gates itself and is registered once.
+	 * recomputed on every window geometry change (fullscreen, resize), and on
+	 * a change of the pixel ratio alone, which an exact box is sized by. It
+	 * gates itself and is registered once.
 	 */
-	window.addEventListener('resize', (): void => {
+	const restyleManual = (): void => {
 		if (window.manualResolution && !isSharedMode
 			&& manualWidth! > 0 && manualHeight! > 0 && videoElement && videoElement.parentElement) {
 			applyManualStyle(manualWidth!, manualHeight!, scaleLocal);
 		}
-	});
+	};
+	window.addEventListener('resize', restyleManual);
 
 	/** Debounces window resizes into handleResizeUI. */
 	function resizeStart(): void {
@@ -2098,6 +2100,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			seenDpr = window.devicePixelRatio || 1;
 			screenWatch?.check();
 			maybeFollowDpr();
+			restyleManual();
 			if (!window.manualResolution && !isSharedMode) { resizeStart(); }
 			arm();
 		};
