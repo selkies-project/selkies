@@ -2730,6 +2730,80 @@ async function scrollKeysBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** Keeps in `window.__told` each text that comes up in the page where a screen reader says it by itself: in a live region that is not turned off. */
+const TOLD_JS = `(() => {
+    window.__told = [];
+    const said = (node) => {
+        const element = node instanceof Element ? node : node.parentElement;
+        const region = element?.closest('[aria-live], [role="alert"], [role="status"]');
+        const text = (node.textContent ?? '').trim();
+        if (region && region.getAttribute('aria-live') !== 'off' && text && element.checkVisibility()) window.__told.push(text);
+    };
+    new MutationObserver((changes) => {
+        for (const change of changes) {
+            if (change.type === 'childList') change.addedNodes.forEach((node) => {
+                const own = node instanceof Element ? [node, ...node.querySelectorAll('*')] : [];
+                if (!own.length) said(node);
+                else for (const part of own) for (const text of part.childNodes) if (text.nodeType === Node.TEXT_NODE) said(text);
+            });
+            else if (change.type === 'characterData') said(change.target);
+            else if (change.target.matches('[role="status"]') && /\\bhidden\\b/.test(change.oldValue ?? '') && !change.target.classList.contains('hidden')) said(change.target);
+        }
+    }).observe(document, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class'], attributeOldValue: true });
+})()`;
+
+/** What comes up beside the keyboard is said: an upload as it starts and ends and not at every percent of it, a folder that fails, and the notices of a connection made and lost. */
+async function saidBlock(host: Host, mode: 'websockets' | 'webrtc'): Promise<Checks> {
+    const res = new Checks(`said-${mode}`);
+    const url = await dashboardServer(host, `said-${mode}`, 'default', mode);
+    let up = true;
+    try {
+        const browser = await launchChromium();
+        try {
+            const ctx = await modeContext(browser, mode);
+            await ctx.addInitScript({ content: TOLD_JS });
+            const page = await ctx.newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            await waitVideo(page, mode);
+            const first = await ev<string[]>(page, 'window.__told');
+            res.check('the page says that it connects', first.some((text) => text.startsWith('Connecting')), first);
+            const told = async (act: () => Promise<unknown>): Promise<string[]> => {
+                await ev(page, 'window.__told.length = 0');
+                await act();
+                await sleep(800);
+                return ev<string[]>(page, 'window.__told');
+            };
+            const upload = (status: string, progress = 0): Promise<void> => post(page, { type: 'fileUpload', payload: { status, fileName: 'a.txt', progress } });
+            const uploaded = await told(async () => {
+                await upload('start');
+                for (let percent = 10; percent <= 100; percent += 10) { await sleep(120); await upload('progress', percent); }
+                await upload('end');
+            });
+            res.check('an upload is said as it starts and as it ends, not at each percent', uploaded.length === 2 && !uploaded.some((text) => text.includes('%')), uploaded);
+            await standInFolders(page);
+            const manager = await openFileManager(page);
+            const denied = await told(() => manager.getByRole('button', { name: 'locked' }).first().click());
+            res.check('a folder that fails to open says why', denied.includes('Permission denied'), denied);
+            await closeDialogs(page);
+            // Over WebRTC the picture goes on without the server's socket, and no notice shows.
+            if (mode === 'webrtc') return res;
+            await ev(page, 'window.__told.length = 0');
+            up = false;
+            await host.stop();
+            const notice = page.locator('#status-display');
+            await notice.waitFor({ state: 'visible', timeout: 20000 });
+            await sleep(500);
+            const lost = await ev<string[]>(page, 'window.__told');
+            res.check('a lost connection is said', lost.length > 0, [lost, await notice.textContent()]);
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        if (up) await host.stop();
+    }
+    return res;
+}
+
 /** A folder still on its way reads as loading, not as empty, and a folder named like a member of every object lists as any other. */
 async function folderLoadingBlock(host: Host): Promise<Checks> {
     const res = new Checks('folder-loading');
@@ -3432,6 +3506,7 @@ const RUNS: Record<string, Run> = {
     'folder-loading': async (h) => [await folderLoadingBlock(h)],
     'file-list-keys': async (h) => [await fileListKeysBlock(h)],
     'scroll-keys': async (h) => [await scrollKeysBlock(h)],
+    said: async (h) => [await saidBlock(h, 'websockets'), await saidBlock(h, 'webrtc')],
     'handle-keys': async (h) => [await handleKeysBlock(h)],
     'second-screen-keys': async (h) => [await secondScreenKeysBlock(h)],
     'toast-keys': async (h) => [await toastKeysBlock(h)],

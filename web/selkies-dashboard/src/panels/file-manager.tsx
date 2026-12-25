@@ -331,7 +331,7 @@ export function FileManager({
             first row keeps only the path and the actions that change it and a
             narrow viewport has one row of each to wrap. */}
         <div className="mt-2 flex items-center justify-between gap-3">
-          <span className="pl-10 text-xs text-muted-foreground">
+          <span aria-live="polite" className="pl-10 text-xs text-muted-foreground">
             {tn("files.itemCount", entries.length)}
           </span>
           <div className="flex items-center gap-1">
@@ -375,7 +375,7 @@ export function FileManager({
 
       {/* Error Display */}
       {error && (
-        <div className="shrink-0 border-b bg-destructive/10 px-4 py-2 text-sm text-destructive">
+        <div role="alert" className="shrink-0 border-b bg-destructive/10 px-4 py-2 text-sm text-destructive">
           {error}
         </div>
       )}

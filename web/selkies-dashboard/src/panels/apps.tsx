@@ -578,7 +578,7 @@ const parsedData = { include: Array.isArray(listed) ? listed.filter(isApp) : [] 
                             </div>
                         )}
                         {error && (
-                            <div className="flex flex-col items-center justify-center gap-4 py-16 text-center">
+                            <div role="alert" className="flex flex-col items-center justify-center gap-4 py-16 text-center">
                                 <span className="flex size-11 items-center justify-center rounded-full bg-destructive/10">
                                     <CircleAlert className="size-5 text-destructive" />
                                 </span>
@@ -690,7 +690,7 @@ const parsedData = { include: Array.isArray(listed) ? listed.filter(isApp) : [] 
                                             );
                                         })
                                     ) : (
-                                        <div className="col-span-full flex flex-col items-center justify-center gap-3 py-16 text-center">
+                                        <div aria-live="polite" className="col-span-full flex flex-col items-center justify-center gap-3 py-16 text-center">
                                             <SearchX className="size-8 text-muted-foreground/50" />
                                             <p className="text-muted-foreground">{t('appsModal.noAppsFound')}</p>
                                         </div>

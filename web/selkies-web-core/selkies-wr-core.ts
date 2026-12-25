@@ -3391,6 +3391,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			statusDisplayElement = document.createElement('div');
 			statusDisplayElement.id = 'status-display';
 			statusDisplayElement.className = 'status-bar';
+			statusDisplayElement.setAttribute('role', 'status');
 			statusDisplayElement.textContent = 'Connecting...';
 
 			// Editable: the overlay hosts IME composition, and no browser activates an IME on a

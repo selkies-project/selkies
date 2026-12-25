@@ -4976,6 +4976,7 @@ const initializeUI = (): void => {
   statusDisplayElement = document.createElement('div');
   statusDisplayElement.id = 'status-display';
   statusDisplayElement.className = 'status-bar';
+  statusDisplayElement.setAttribute('role', 'status');
   statusDisplayElement.textContent = 'Connecting...';
   videoContainer.appendChild(statusDisplayElement);
   overlayInput = document.createElement('input');

@@ -192,7 +192,7 @@ export function AudioDeviceSettings() {
   };
   return (
     <>
-      {s.audioDeviceError && <p className="text-xs text-destructive">{s.audioDeviceError}</p>}
+      {s.audioDeviceError && <p role="alert" className="text-xs text-destructive">{s.audioDeviceError}</p>}
       {s.show.audioInputDevice && (
         <Field htmlFor="audioInputSelect" label={tl('sections.audio.inputLabel')}>
           <NativeSelect id="audioInputSelect" value={s.selectedInputDeviceId} disabled={s.isLoadingAudioDevices || !!s.audioDeviceError}

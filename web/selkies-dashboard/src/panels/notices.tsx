@@ -144,7 +144,8 @@ const errMsg = stringOr(upload.message), code = stringOr(upload.code);
       if (status === 'start') {
         toast.loading(t('uploads.uploadingFile', { fileName }), { id: fileName });
       } else if (status === 'progress') {
-        toast.loading(t('uploads.uploadingFileProgress', { fileName, progress }), { id: fileName });
+        // Shown, not said: a screen reader would read out every percent. The start and the end are said.
+        toast.loading(<span aria-live="off">{t('uploads.uploadingFileProgress', { fileName, progress })}</span>, { id: fileName });
       } else if (status === 'end') {
         toast.success(t('uploads.uploadSuccessFile', { fileName }), { id: fileName });
       } else if (status === 'error') {

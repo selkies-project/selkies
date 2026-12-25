@@ -113,7 +113,7 @@ function SessionFiles({ request, onAnswer, footer }: {
     options[Math.max(0, Math.min(options.length - 1, to))]?.focus();
   };
   let listing: ReactNode = null;
-  if (error) listing = <p className="p-2 text-sm text-destructive">{error}</p>;
+  if (error) listing = <p role="alert" className="p-2 text-sm text-destructive">{error}</p>;
   else if (entries?.length === 0) listing = <p className="p-2 text-sm text-muted-foreground">{t("fileDialog.empty")}</p>;
   else if (entries) {
     listing = entries.map((entry) => (
@@ -141,7 +141,7 @@ function SessionFiles({ request, onAnswer, footer }: {
         {listing}
       </div>
       {saving && <Input aria-label={t("fileDialog.fileName")} value={name} onChange={(e) => setName(e.target.value)} />}
-      {replacing && <p className="text-sm text-destructive">{t("fileDialog.replaceWarning", { name: named })}</p>}
+      {replacing && <p role="alert" className="text-sm text-destructive">{t("fileDialog.replaceWarning", { name: named })}</p>}
       <DialogFooter>
         {footer}
         <Button disabled={!ready} onClick={finish}>{action}</Button>
