@@ -419,7 +419,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * How long a peer connection may stay `failed` or `disconnected` before a
 	 * new session replaces it: `failed` is final, and its short grace only lets
 	 * a signaling drop arriving with it take the reconnect instead;
-	 * `disconnected` heals by itself when the path comes back in time.
+	 * `disconnected` heals by itself when the path comes back in time, unless
+	 * the server answers a request meanwhile: the network is up then and only
+	 * the media's path is gone, so its session is replaced at once.
 	 */
 	const PC_FAILED_GRACE_MS = 400;
 	const PC_DISCONNECTED_GRACE_MS = 8000;
@@ -3634,7 +3636,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					}
 					if (!fatalConnectionHalt && pcRecoveryTimer === null) {
 						const graceMs = state === "failed" ? PC_FAILED_GRACE_MS : PC_DISCONNECTED_GRACE_MS;
-						pcRecoveryTimer = setTimeout((): void => {
+						const replaceSession = (): void => {
 							pcRecoveryTimer = null;
 							const st = webrtc!.peerConnection && webrtc!.peerConnection.connectionState;
 							if (st === "connected" || fatalConnectionHalt) return;
@@ -3642,7 +3644,16 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 							if (signaling.state !== 'connected') return;
 							console.warn(`[webrtc] connection ${st}; reconnecting in place.`);
 							signaling.reconnect();
-						}, graceMs);
+						};
+						const timer = setTimeout(replaceSession, graceMs);
+						pcRecoveryTimer = timer;
+						if (state === "disconnected") {
+							void entryPageTag(sessionAuthHeaders()).then((tag: string | null): void => {
+								if (tag === null || pcRecoveryTimer !== timer || window.__selkiesModeSwitching) return;
+								clearTimeout(timer);
+								replaceSession();
+							});
+						}
 					}
 				}
 				updateStatusDisplay();
