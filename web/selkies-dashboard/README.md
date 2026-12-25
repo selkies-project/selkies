@@ -6,7 +6,7 @@ The web interface served over the streaming core: React and TypeScript, built wi
 
 ```
 src/
-  main.tsx          bootstrap: probes /api/status, starts the runtime-served core, mounts App
+  main.tsx          bootstrap: publishes /api/status, waits for the runtime-served core, mounts App
   App.tsx           the providers, the layout, and what every layout shares (dialogs, notices, floating stats)
   state/            dashboard.tsx (the shared state and the core's echoes), settings.ts (the stream settings' rules)
   panels/           one component per panel, drawn wherever a layout puts it

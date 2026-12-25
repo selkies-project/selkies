@@ -834,7 +834,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/printing.spec.ts",
         tier: "e2e",
         timeout: 1200,
-        selectors: &["websockets", "webrtc", "policy"],
+        selectors: &["websockets", "webrtc", "policy", "late"],
         name: None,
     },
     Suite {

@@ -127,7 +127,9 @@ function isServerSettings(payload: unknown): payload is ServerSettings {
 
 /**
  * Hands `handler` every message the core posts to this window: from this
- * origin, and an object, which is what every message of the core's is.
+ * origin, and an object, which is what every message of the core's is. Until
+ * the dashboard has mounted, first the last of each type posted before: the
+ * core runs ahead of this bundle, and says some things once.
  * @returns The unsubscribe, for an effect's cleanup.
  */
 export function onCoreMessage(handler: (message: CoreMessage) => void): () => void {
@@ -136,6 +138,7 @@ export function onCoreMessage(handler: (message: CoreMessage) => void): () => vo
     const message = event.data;
     if (typeof message === 'object' && message !== null) handler(message);
   };
+  for (const early of window.__SELKIES_EARLY__?.values() ?? []) if (isRecord(early)) handler(early);
   window.addEventListener('message', listener);
   return () => window.removeEventListener('message', listener);
 }

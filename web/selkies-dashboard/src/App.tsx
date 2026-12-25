@@ -71,6 +71,8 @@ interface AppProps {
 /** Wraps the chrome in the providers every panel relies on. */
 export default function App({ dashboardRoot }: AppProps) {
   const monitors = hostMonitorPanels();
+  // Every panel listens to the core by now, its effects having run ahead of this one.
+  React.useEffect(() => { delete window.__SELKIES_EARLY__; }, []);
   return (
     <ThemeProvider defaultTheme="system" storageKey="theme">
       <DesktopColorScheme />
