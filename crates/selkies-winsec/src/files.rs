@@ -17,7 +17,7 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, HANDLE};
@@ -198,6 +198,20 @@ pub fn create_private(path: &Path) -> io::Result<File> {
         )
         .map_err(os_error)?;
         Ok(File::from_raw_handle(made.0))
+    }
+}
+
+/// Refuse the file or folder behind `handle`, opened from `path`, where an account without
+/// administrator rights could change it or exchange what is in it; this user is one here too, as for
+/// [`check_program`]. It is for what a program with administrator rights writes in.
+///
+/// # Errors
+/// `PermissionDenied` naming the account, or what reading the list failed with.
+pub fn check_administrators_own(handle: BorrowedHandle<'_>, path: &Path) -> io::Result<()> {
+    let list = Descriptor::of_file(HANDLE(handle.as_raw_handle()))?;
+    match list.intruder(SYSTEM, WRITE | REMOVE_WITHIN) {
+        Some(intruder) => Err(refused(path, intruder)),
+        None => Ok(()),
     }
 }
 

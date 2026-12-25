@@ -32,6 +32,16 @@ A host without a monitor needs one to capture, and a virtual one can take the si
 
 The driver reads its settings from `vdd_settings.xml` in the folder its registry value `VDDPATH` under `HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver` names, `C:\VirtualDisplayDriver` without one, and Selkies reads and writes them there. **Manage displays** in the dashboard changes the number of monitors and the list of modes there. A version whose settings have an `<edid_integration>` section can take its modes from the EDID profile in `EDID\monitor_profile.xml` instead. Rewriting the settings and restarting the driver need a server that runs as administrator.
 
+Such a server writes only in a folder that no account without administrator rights may change, since what another account puts there could lead its writes elsewhere. A folder made at the root of a drive lets every signed-in account change it, so **Manage displays** refuses to save until the folder is the administrators' alone. In a prompt started as administrator:
+
+```
+icacls C:\VirtualDisplayDriver /setowner "*S-1-5-32-544" /T
+icacls C:\VirtualDisplayDriver /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
+icacls C:\VirtualDisplayDriver\* /reset /T
+```
+
+The driver itself reads the folder as LocalService, which that leaves it; it writes no log there then.
+
 `selkies-display-agent` makes a virtual monitor the primary display and puts the layout back afterwards. The server does this itself where it may. Where it may not, run `selkies-display-agent serve` as administrator in the same session, and the server asks it over a named pipe. The pipe takes commands from SYSTEM and one account alone, the agent's own unless `--user` names the server's, as it has to where another account is the administrator. `status`, `use-virtual`, and `restore` do each step by hand. The saved layout is in `%LOCALAPPDATA%\Selkies` of the account that saved it. One that a server left behind, because it crashed or Windows ended it, is put back when the next server starts.
 
 ## Printing

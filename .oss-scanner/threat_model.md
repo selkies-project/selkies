@@ -48,7 +48,8 @@
   display manager's routes in `displays.rs`, controller-only as well: `GET /api/displays` lists the host's monitors,
   and `POST /api/displays/vdd` takes a bounded number of virtual monitors and a checked list of modes, writes them to
   the Virtual Display Driver's fixed settings file, and restarts that driver, with no path or command taken from the
-  request — the web client in `static_files.rs`: a
+  request, through a held handle of that folder that follows no link, and from an elevated server only where no account
+  without administrator rights may change the folder, its `Backups`, or the file — the web client in `static_files.rs`: a
   `web_root` directory no path or link leaves, or the table `embedded.rs` serves, which a request names by key,
   with the manifest built from the settings and the entry page's `<title>` set, escaped, to the name they give, the
   one file `ui_icon` names served under the client's three fixed icon names alone, and the one file

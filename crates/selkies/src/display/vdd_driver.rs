@@ -119,6 +119,11 @@ fn reload_driver(count: u32) -> Result<(), String> {
     pipe_reload_command(&format!("SETDISPLAYCOUNT {count}"))
 }
 
+/// Whether this server writes with administrator rights, for others where it cannot tell.
+fn guarded() -> bool {
+    selkies_winsec::acl::is_elevated().unwrap_or(true)
+}
+
 /// Whether the driver pipe answers.
 fn pipe_online() -> bool {
     pipe_command("PING").is_ok()
@@ -130,7 +135,7 @@ fn read_state() -> VddState {
     let mut state = VddState::unsupported();
     state.supported = true;
     let path = &settings_file();
-    let text = std::fs::read_to_string(path);
+    let text = read_settings(path);
     state.installed = vdd_device::present();
     state.online = state.installed && pipe_online();
     match text {
@@ -155,7 +160,7 @@ fn read_state() -> VddState {
         Err(error) => {
             state.editable = false;
             if state.installed {
-                state.message = Some(format!("Could not read {}: {error}", path.display()));
+                state.message = Some(error);
             }
         }
     }
@@ -235,7 +240,7 @@ pub async fn apply(
     let prepared = {
         let path = path.clone();
         tokio::task::spawn_blocking(move || {
-            let next = apply_settings_at(&path, count, resolutions.as_deref(), mode)?;
+            let next = apply_settings_at(&path, guarded(), count, resolutions.as_deref(), mode)?;
             reload_driver(next.count)?;
             Ok::<_, String>(next)
         })

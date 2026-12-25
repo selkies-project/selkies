@@ -13,11 +13,15 @@
 //! into more modes than the driver can advertise; a count-only save leaves the rest of the
 //! driver's configuration untouched.
 
+use std::ffi::OsStr;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+use selkies_confine::{FileRoot, Handle, dir, realpath};
 
 /// The folder the Virtual Display Driver reads its settings from where the registry names none.
 const DEFAULT_FOLDER: &str = r"C:\VirtualDisplayDriver";
@@ -727,75 +731,152 @@ fn combine_resolutions(manual: &[VddResolution], profile: &[VddResolution]) -> V
     combined
 }
 
-/// A timestamped backup beside the settings file; older backups past the last ten are removed.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "fixed Virtual Display Driver settings folder, not a request-named path"
-)]
-fn backup_settings(path: &Path, original: &str) -> Result<(), String> {
-    let Some(folder) = path.parent() else {
-        return Ok(());
-    };
-    let backups = folder.join("Backups");
-    std::fs::create_dir_all(&backups)
-        .map_err(|error| format!("Could not create VDD backup folder: {error}"))?;
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    let name = format!("vdd_settings_{millis}.xml");
-    std::fs::write(backups.join(&name), original)
-        .map_err(|error| format!("Could not back up vdd_settings.xml: {error}"))?;
-    if let Ok(entries) = std::fs::read_dir(&backups) {
-        let mut names: Vec<String> = entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| entry.file_name().into_string().ok())
+/// The driver's folder, held: everything Selkies reads and writes there goes through this handle and
+/// follows no link, since the folder may be one other accounts put their own files and links in.
+struct Folder {
+    dir: Handle,
+    path: PathBuf,
+    /// Whether to refuse what an account without administrator rights could change.
+    guarded: bool,
+}
+
+/// The driver's settings file, in its folder, and the folder in it that keeps the ones before.
+const SETTINGS: &str = "vdd_settings.xml";
+const BACKUPS: &str = "Backups";
+/// How many of those are kept.
+const KEPT: usize = 10;
+
+impl Folder {
+    /// The folder of the settings file `path`. A server with administrator rights has it `guarded`:
+    /// what another account may change there would have this server write, or remove, where that
+    /// account may not.
+    fn open(path: &Path, guarded: bool) -> Result<Self, String> {
+        let folder = path
+            .parent()
+            .ok_or_else(|| "vdd_settings.xml has no parent folder".to_string())?;
+        let failed =
+            |error: &dyn std::fmt::Display| format!("Could not open {}: {error}", folder.display());
+        if guarded && std::fs::symlink_metadata(folder).is_ok_and(|found| found.is_symlink()) {
+            return Err(failed(&"it is a link"));
+        }
+        let dir = FileRoot::new(realpath(folder))
+            .open_dir_fd(&[], false)
+            .map_err(|error| failed(&error))?;
+        let held = Folder {
+            dir,
+            path: folder.to_path_buf(),
+            guarded,
+        };
+        held.check(&held.dir, "")?;
+        Ok(held)
+    }
+
+    /// Refuse `held`, which is `name` in this folder, or the folder itself for an empty one, where it
+    /// is guarded and another account may change it.
+    #[cfg(windows)]
+    fn check(&self, held: &impl std::os::windows::io::AsHandle, name: &str) -> Result<(), String> {
+        if !self.guarded {
+            return Ok(());
+        }
+        selkies_winsec::files::check_administrators_own(held.as_handle(), &self.path.join(name))
+            .map_err(|error| {
+                format!(
+                    "The Virtual Display Driver's settings were not changed, since a server that runs as administrator \
+                     writes only where nobody else may: {error}. Give the folder to the administrators alone (icacls, \
+                     as \"Virtual monitors\" in the documentation of the Windows drivers has it)."
+                )
+            })
+    }
+
+    /// The driver is one of Windows.
+    #[cfg(not(windows))]
+    fn check<T>(&self, _held: &T, _name: &str) -> Result<(), String> {
+        let _ = (self.guarded, &self.path);
+        Ok(())
+    }
+
+    /// The settings as they are.
+    fn settings(&self) -> Result<String, String> {
+        let failed = |error| {
+            let path = self.path.join(SETTINGS);
+            format!("Could not read {}: {error}", path.display())
+        };
+        let (file, _) = dir::open_file(&self.dir, OsStr::new(SETTINGS)).map_err(failed)?;
+        self.check(&file, SETTINGS)?;
+        std::io::read_to_string(file).map_err(failed)
+    }
+
+    /// Keep `original` beside the settings file under the time, and the last ones before it.
+    fn back_up(&self, original: &str) -> Result<(), String> {
+        let failed = |error| format!("Could not back up {SETTINGS}: {error}");
+        match dir::make_directory(&self.dir, BACKUPS) {
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(failed(error)),
+            _ => {}
+        }
+        let backups = dir::open_directory(&self.dir, OsStr::new(BACKUPS)).map_err(failed)?;
+        self.check(&backups, BACKUPS)?;
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0);
+        dir::create_file(&backups, &format!("vdd_settings_{millis}.xml"))
+            .and_then(|mut file| file.write_all(original.as_bytes()))
+            .map_err(failed)?;
+        let mut names: Vec<String> = dir::entries(&backups)
+            .map_err(failed)?
+            .filter(|(_, status)| status.kind == dir::Kind::File)
+            .filter_map(|(name, _)| name.into_string().ok())
             .filter(|name| name.starts_with("vdd_settings_") && name.ends_with(".xml"))
             .collect();
         names.sort();
-        while names.len() > 10 {
-            let oldest = names.remove(0);
-            let _ = std::fs::remove_file(backups.join(oldest));
+        for oldest in &names[..names.len().saturating_sub(KEPT)] {
+            let _ = dir::remove_file(&backups, oldest);
         }
+        Ok(())
     }
-    Ok(())
+
+    /// Put `contents` in the place of the settings `original`, which are kept, through a temporary
+    /// file.
+    fn replace(&self, original: &str, contents: &str) -> Result<(), String> {
+        self.back_up(original)?;
+        let temporary = format!("vdd_settings.{}.tmp", std::process::id());
+        let failed = |error| format!("Could not write VDD settings: {error}");
+        let made = match dir::create_file(&self.dir, &temporary) {
+            // One that a server of this number left.
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                dir::remove_file(&self.dir, &temporary).map_err(failed)?;
+                dir::create_file(&self.dir, &temporary)
+            }
+            made => made,
+        };
+        made.and_then(|mut file| file.write_all(contents.as_bytes()))
+            .map_err(failed)?;
+        dir::replace_file(&self.dir, &temporary, SETTINGS).map_err(|error| {
+            let _ = dir::remove_file(&self.dir, &temporary);
+            format!(
+                "Could not replace {} (is the driver settings file writable?): {error}",
+                self.path.join(SETTINGS).display()
+            )
+        })
+    }
 }
 
-/// Write `contents` to `path` through a same-folder temporary file, after backing up the
-/// current contents.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "fixed Virtual Display Driver settings file, not a request-named path"
-)]
-fn write_settings_atomic(path: &Path, contents: &str) -> Result<(), String> {
-    let original = std::fs::read_to_string(path)
-        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
-    backup_settings(path, &original)?;
-    let folder = path
-        .parent()
-        .ok_or_else(|| "vdd_settings.xml has no parent folder".to_string())?;
-    let temporary = folder.join(format!("vdd_settings.{}.tmp", std::process::id()));
-    std::fs::write(&temporary, contents)
-        .map_err(|error| format!("Could not write VDD settings: {error}"))?;
-    if let Err(error) = std::fs::rename(&temporary, path) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(format!(
-            "Could not replace {} (is the driver settings file writable?): {error}",
-            path.display()
-        ));
-    }
-    Ok(())
+/// The text of the driver's settings file at `path`, no link in its place followed.
+pub(super) fn read_settings(path: &Path) -> Result<String, String> {
+    Folder::open(path, false)?.settings()
 }
 
-/// Read and write the VDD settings at `path`; tests drive temporary copies of the XML.
+/// Read and write the VDD settings at `path`; tests drive temporary copies of the XML. `guarded` is
+/// for a server with administrator rights, which writes only where other accounts may not.
 pub(super) fn apply_settings_at(
     path: &Path,
+    guarded: bool,
     count: Option<u32>,
     resolutions: Option<&[VddResolution]>,
     mode: Option<VddMode>,
 ) -> Result<VddConfig, String> {
-    let current_xml = std::fs::read_to_string(path)
-        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    let folder = Folder::open(path, guarded)?;
+    let current_xml = folder.settings()?;
     let current = parse_vdd_xml(&current_xml)?;
     let rewritten = if resolutions.is_none() && mode.is_none() {
         rewrite_vdd_xml(&current_xml, count, None, None, None)?
@@ -835,7 +916,7 @@ pub(super) fn apply_settings_at(
         )?
     };
     let next = parse_vdd_xml(&rewritten)?;
-    write_settings_atomic(path, &rewritten)?;
+    folder.replace(&current_xml, &rewritten)?;
     Ok(next)
 }
 
@@ -1033,6 +1114,7 @@ mod tests {
         std::fs::write(&path, SAMPLE).expect("write sample");
         let next = apply_settings_at(
             &path,
+            false,
             Some(1),
             Some(&[VddResolution {
                 width: 1920,
@@ -1070,7 +1152,7 @@ mod tests {
 </IddCxMonitorConfig>
 "#;
         std::fs::write(&profile, original_profile).expect("write profile");
-        let next = apply_settings_at(&path, None, None, Some(VddMode::Edid))
+        let next = apply_settings_at(&path, false, None, None, Some(VddMode::Edid))
             .expect("enabling EDID generates the driver list");
         assert_eq!(next.edid.mode, VddMode::Edid);
         assert_eq!(next.resolutions[0].width, 1920);
@@ -1095,7 +1177,7 @@ mod tests {
             std::fs::read_to_string(&profile).expect("read profile"),
             original_profile
         );
-        let manual = apply_settings_at(&path, None, None, Some(VddMode::Manual))
+        let manual = apply_settings_at(&path, false, None, None, Some(VddMode::Manual))
             .expect("switching back restores the manual list");
         assert_eq!(manual.edid.mode, VddMode::Manual);
         assert_eq!(manual.resolutions.len(), 1);
@@ -1105,7 +1187,7 @@ mod tests {
             .replace("<width>1280</width>", "<width>1440</width>")
             .replace("<height>800</height>", "<height>900</height>");
         std::fs::write(&path, edited).expect("edit manual resolutions");
-        let again = apply_settings_at(&path, None, None, Some(VddMode::Edid))
+        let again = apply_settings_at(&path, false, None, None, Some(VddMode::Edid))
             .expect("manual edits survive the stale saved marker");
         assert_eq!(again.manual_resolutions[0].width, 1440);
         assert_eq!(again.manual_resolutions[0].height, 900);
@@ -1120,7 +1202,7 @@ mod tests {
             "<global><g_refresh_rate>120</g_refresh_rate></global>\n  <resolutions>",
         );
         std::fs::write(&path, xml).expect("write settings");
-        let next = apply_settings_at(&path, Some(3), None, None).expect("count-only apply");
+        let next = apply_settings_at(&path, false, Some(3), None, None).expect("count-only apply");
         assert_eq!(next.count, 3);
         assert_eq!(next.resolutions[0].width, 1280);
         let written = std::fs::read_to_string(&path).expect("read settings");
@@ -1136,6 +1218,7 @@ mod tests {
         std::fs::write(&path, EDID_SAMPLE).expect("write settings");
         let next = apply_settings_at(
             &path,
+            false,
             None,
             Some(&[VddResolution {
                 width: 1440,
@@ -1155,8 +1238,75 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("vdd_settings.xml");
         std::fs::write(&path, EDID_SAMPLE).expect("write settings");
-        assert!(apply_settings_at(&path, None, None, Some(VddMode::Edid)).is_err());
+        assert!(apply_settings_at(&path, false, None, None, Some(VddMode::Edid)).is_err());
         let written = std::fs::read_to_string(&path).expect("read settings");
         assert!(written.contains("<source_priority>manual</source_priority>"));
+    }
+
+    /// Another account's link in the place of the backups' folder, or of the settings file, leads the
+    /// writes of a server with more rights than it has nowhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_drivers_folder_is_not_followed() {
+        let top = tempfile::tempdir().expect("tempdir");
+        let (folder, outside) = (top.path().join("vdd"), top.path().join("outside"));
+        for made in [&folder, &outside] {
+            std::fs::create_dir(made).unwrap();
+        }
+        let path = folder.join(SETTINGS);
+        let saves = || apply_settings_at(&path, true, Some(1), None, None);
+        let kept = || std::fs::read_dir(&outside).unwrap().count();
+        std::fs::write(&path, SAMPLE).unwrap();
+        for old in 0..12 {
+            std::fs::write(outside.join(format!("vdd_settings_{old}.xml")), "theirs").unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, folder.join(BACKUPS)).unwrap();
+        saves().unwrap_err();
+        assert_eq!(kept(), 12);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SAMPLE);
+        std::fs::remove_file(folder.join(BACKUPS)).unwrap();
+        // The temporary file's name is known too.
+        let temporary = folder.join(format!("vdd_settings.{}.tmp", std::process::id()));
+        let theirs = outside.join("vdd_settings_0.xml");
+        std::os::unix::fs::symlink(&theirs, &temporary).unwrap();
+        saves().unwrap();
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
+        std::fs::rename(&path, outside.join(SETTINGS)).unwrap();
+        std::os::unix::fs::symlink(outside.join(SETTINGS), &path).unwrap();
+        saves().unwrap_err();
+        read_settings(&path).unwrap_err();
+        std::fs::rename(&folder, top.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(top.path().join("moved"), &folder).unwrap();
+        assert!(saves().unwrap_err().contains("link"));
+    }
+
+    #[test]
+    fn the_last_ten_settings_are_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SETTINGS);
+        std::fs::write(&path, SAMPLE).unwrap();
+        let backups = dir.path().join(BACKUPS);
+        std::fs::create_dir(&backups).unwrap();
+        for old in 0..12 {
+            std::fs::write(backups.join(format!("vdd_settings_{old:02}.xml")), "old").unwrap();
+        }
+        std::fs::write(backups.join("mine.xml"), "mine").unwrap();
+        apply_settings_at(&path, false, Some(1), None, None).unwrap();
+        assert_eq!(std::fs::read_dir(&backups).unwrap().count(), KEPT + 1);
+        assert!(backups.join("mine.xml").exists() && !backups.join("vdd_settings_02.xml").exists());
+    }
+
+    /// The folder is this user's, who may change it without administrator rights.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_others_may_change_is_refused_by_a_server_with_administrator_rights() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SETTINGS);
+        std::fs::write(&path, SAMPLE).unwrap();
+        let refused = apply_settings_at(&path, true, Some(1), None, None).unwrap_err();
+        assert!(refused.contains("icacls"), "{refused}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SAMPLE);
+        assert!(!dir.path().join(BACKUPS).exists());
+        apply_settings_at(&path, false, Some(1), None, None).unwrap();
     }
 }

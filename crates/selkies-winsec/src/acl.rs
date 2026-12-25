@@ -26,8 +26,8 @@ use windows::Win32::Security::{
     GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
     GetTokenInformation, INHERIT_ONLY_ACE, LookupAccountNameW, LookupAccountSidW,
     OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SID_NAME_USE, SidTypeUser, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SID_NAME_USE, SidTypeUser, TOKEN_ELEVATION,
+    TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -161,6 +161,31 @@ fn look_up(sid: &str) -> Option<(String, SID_NAME_USE)> {
         _ => sid.to_string(),
     };
     Some((name, kind))
+}
+
+/// Whether this process has an administrator's rights, as one started with "Run as administrator" has.
+///
+/// # Errors
+/// The process token cannot be read.
+pub fn is_elevated() -> io::Result<bool> {
+    let mut token = HANDLE::default();
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut length = 0;
+    // SAFETY: the token handle is this function's own, closed once, and the structure is as long as
+    // said.
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+        let asked = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut length,
+        );
+        let _ = CloseHandle(token);
+        asked?;
+    }
+    Ok(elevation.TokenIsElevated != 0)
 }
 
 /// An account's name as a user reads it (`BUILTIN\Users`), else its SID.
