@@ -209,6 +209,11 @@ fn main() {
                 .unwrap();
         }
         if lib.feature == "x265" {
+            // Its thread pool asks the registry how many processors there are, which its pkg-config
+            // file does not say.
+            if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows") {
+                println!("cargo:rustc-link-lib=advapi32");
+            }
             // The API table's entry point carries the build number in its name, so the shim
             // below names whichever one this header declares.
             let generated = std::fs::read_to_string(out.join("x265.rs")).unwrap();

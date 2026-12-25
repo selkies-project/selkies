@@ -1,0 +1,84 @@
+#!/bin/sh
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Build the Windows programs of a release on Linux: selkies.exe with the web
+# client in it and selkies-display-agent.exe, for x86_64-pc-windows-gnu with
+# mingw-w64, and beside them what else the installer carries (msi.sh).
+#
+# The codec libraries are the ones the Linux releases link, built from the same
+# commits with the same patches (infra/packaging/codecs.sh). They, the C++
+# library, and GCC's and the thread library's runtimes go into the programs, so
+# that these need nothing Windows 10 does not have: a program that imports
+# anything else fails the build.
+#
+# Usage: build.sh <output directory>
+#   SELKIES_VERSION    the version stamped into the programs (0.0.0.dev0)
+#   SELKIES_BUILD_DIR  where it builds (build/windows)
+#   SELKIES_CARGO_PROFILE  the profile (release)
+set -eu
+
+REPO="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
+mkdir -p "${1:?usage: build.sh <output directory>}"
+OUT="$(cd "$1" && pwd)"
+VERSION="${SELKIES_VERSION:-0.0.0.dev0}"
+BUILD="${SELKIES_BUILD_DIR:-${REPO}/build/windows}"
+TARGET=x86_64-pc-windows-gnu
+PROFILE="${SELKIES_CARGO_PROFILE:-release}"
+export CROSS=x86_64-w64-mingw32
+
+test -f "${REPO}/dist/web/index.html" || {
+    echo "no web client in dist/web; build it with scripts/ci/build-web.sh" >&2
+    exit 1
+}
+mkdir -p "${BUILD}"
+[ -f "${BUILD}/codecs/done" ] || {
+    sh "${REPO}/infra/packaging/codecs.sh" "${BUILD}/codecs" "${REPO}/crates/pixelflux"
+    touch "${BUILD}/codecs/done"
+}
+
+SRC="${BUILD}/src"
+rm -rf "${SRC}"
+mkdir -p "${SRC}"
+cp -a "${REPO}/Cargo.toml" "${REPO}/Cargo.lock" "${REPO}/crates" "${SRC}/"
+# The names of the keys come out of the web client's source
+mkdir -p "${SRC}/web/selkies-web-core/lib"
+cp -a "${REPO}/web/selkies-web-core/lib/input.ts" "${SRC}/web/selkies-web-core/lib/"
+sh "${REPO}/infra/packaging/stamp-version.sh" "${SRC}" "${VERSION}"
+
+# shellcheck disable=SC1091  # written by codecs.sh
+. "${BUILD}/codecs/env.sh"
+export PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_LIBDIR="${BUILD}/codecs/lib/pkgconfig"
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CROSS}-gcc"
+export CC_x86_64_pc_windows_gnu="${CROSS}-gcc" CXX_x86_64_pc_windows_gnu="${CROSS}-g++" AR_x86_64_pc_windows_gnu="${CROSS}-ar"
+# The headers' names are written in the case Windows ignores
+mkdir -p "${BUILD}/include" "${BUILD}/static"
+echo '#include <windows.h>' > "${BUILD}/include/Windows.h"
+echo '#include <setupapi.h>' > "${BUILD}/include/SetupAPI.h"
+export CXXFLAGS_x86_64_pc_windows_gnu="-I${BUILD}/include"
+export BINDGEN_EXTRA_CLANG_ARGS="--target=${CROSS} ${BINDGEN_EXTRA_CLANG_ARGS:--isystem /usr/${CROSS}/include}"
+# The linker takes the first of a name it finds, which is the archive in a folder that holds no
+# import library; what unwinds the stack is an archive of another name. The symbols of pixelflux's library for Python are more than one can export.
+for archive in libstdc++.a libwinpthread.a libpthread.a; do
+    cp "$("${CROSS}-g++" -print-file-name="${archive}")" "${BUILD}/static/"
+done
+cp "$("${CROSS}-g++" -print-file-name=libgcc_eh.a)" "${BUILD}/static/libgcc_s.a"
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-L native=${BUILD}/static -C link-arg=-Wl,--exclude-all-symbols"
+export SELKIES_WEB_DIST="${REPO}/dist/web" CARGO_TARGET_DIR="${BUILD}/target"
+cd "${SRC}"
+cargo build --profile "${PROFILE}" --locked --target "${TARGET}" -p selkies -p selkies-display-agent --bins
+
+for program in selkies selkies-display-agent; do
+    cp "${CARGO_TARGET_DIR}/${TARGET}/${PROFILE}/${program}.exe" "${OUT}/"
+    imports="$("${CROSS}-objdump" -p "${OUT}/${program}.exe" | sed -n 's/^.*DLL Name: //p' | sort -fu)"
+    [ -n "${imports}" ] || { echo "build.sh: ${program}.exe imports nothing" >&2; exit 1; }
+    if echo "${imports}" | grep -iE '^(lib|vcruntime|msvcp|zlib)'; then
+        echo "build.sh: ${program}.exe needs the libraries above, which Windows does not have" >&2
+        exit 1
+    fi
+done
+
+cp "${REPO}/docs/assets/logo/favicon.ico" "${OUT}/"
+cp "${REPO}/LICENSE" "${OUT}/LICENSE.txt"
+sh "${REPO}/infra/windows/notices.sh" "${BUILD}/codecs/src" "${TARGET}" > "${OUT}/THIRD-PARTY-NOTICES.txt"
