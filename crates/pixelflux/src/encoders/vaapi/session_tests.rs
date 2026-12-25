@@ -2591,8 +2591,8 @@ fn hevc_predicts_in_the_direction_the_driver_takes() {
 
 /// A driver that takes regions of interest with a quantizer delta under its rate control
 /// (`VAConfigAttribEncROI`) is handed a refinement as a region a run of blocks along a row, each
-/// at the delta to the target within `REFINE_REACH`; one that takes none under a constant rate
-/// refines nothing, and a key frame carries no regions.
+/// at the delta to the target, held within `REFINE_REACH` at a constant rate alone; one that takes
+/// none under a constant rate refines nothing, and a key frame carries no regions.
 #[test]
 fn a_refinement_reaches_the_driver_as_regions_of_interest() {
     use crate::ledger::{BlockLedger, Refinement};
@@ -2655,7 +2655,19 @@ fn a_refinement_reaches_the_driver_as_regions_of_interest() {
         session(Codec::H264, true).refines().is_none(),
         "no quantizer delta under the rate control"
     );
-    assert!(session(Codec::H264, false).refines().is_some());
+    let mut enc = session(Codec::H264, false);
+    let refiner = enc.refines().expect("a constant quantizer takes regions");
+    encode(&mut enc, 0, true);
+    enc.refine_blocks(&Refinement {
+        reach: refiner.reach,
+        ..refinement
+    });
+    encode(&mut enc, 1, false);
+    assert_eq!(
+        regions(),
+        Some(vec![(0, 0, 32, 16, -27), (48, 0, 48, 16, -27)]),
+        "a constant quantizer takes the whole delta"
+    );
 }
 
 /// A driver offering HEVC temporal motion-vector prediction is told it on predicted frames, with

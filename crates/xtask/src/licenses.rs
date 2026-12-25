@@ -252,6 +252,11 @@ const ROLES: &[Role] = &[
         notes: "cryptography from `aws-lc-rs`",
     },
     Role {
+        crates: &["quinn", "quinn-proto", "web-transport-proto"],
+        how: "WebTransport: QUIC, and the HTTP/3 session over it",
+        notes: "cryptography from `aws-lc-rs`",
+    },
+    Role {
         crates: &["rcgen"],
         how: "self-signed certificates",
         notes: "",

@@ -63,6 +63,7 @@ dependency of the workspace's crates, by what it does:
 | `tokio`, `tokio-util`, `futures`, `async-trait`, `bytes` | MIT; Apache-2.0 OR MIT | permissive | async runtime |  |
 | `axum`, `matchit`, `tokio-websockets`, `hyper`, `hyper-util`, `tower`, `tower-http`, `http`, `http-body-util` | MIT; BSD-3-Clause AND MIT; Apache-2.0 OR MIT | permissive | HTTP and WebSocket server |  |
 | `rustls`, `tokio-rustls`, `hyper-rustls`, `rustls-native-certs` | Apache-2.0 OR ISC OR MIT; Apache-2.0 OR MIT | permissive | HTTPS, TLS to TURN servers, and the outgoing requests of the TURN REST and Cloudflare sources | cryptography from `aws-lc-rs` |
+| `quinn`, `quinn-proto`, `web-transport-proto` | Apache-2.0 OR MIT | permissive | WebTransport: QUIC, and the HTTP/3 session over it | cryptography from `aws-lc-rs` |
 | `rcgen` | Apache-2.0 OR MIT | permissive | self-signed certificates |  |
 | `aws-lc-rs`, `aws-lc-sys`, `rand` | (Apache-2.0 OR ISC) AND ISC; Apache-2.0 AND (Apache-2.0 OR ISC) AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) AND BSD-3-Clause AND ISC AND MIT; Apache-2.0 OR MIT | permissive | the WebRTC stack's ciphers, key exchange, signatures, and random values; hashes, HMAC credentials, constant-time comparison, random identifiers | `aws-lc-sys` called directly for AES-CCM and MD5, which `aws-lc-rs` does not expose |
 | `x11rb` | Apache-2.0 OR MIT | permissive | X11 input injection (XTEST), the clipboard (XFixes), and the display's outputs (RandR) | speaks the X protocol itself, no libxcb |

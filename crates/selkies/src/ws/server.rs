@@ -412,13 +412,21 @@ impl WsService {
     /// back to back; so this asks only where the relay has not, and the relay waits for it.
     pub(crate) fn schedule_idr_for_page(&self, client: ClientId, display_id: &str) {
         self.deepen_references(display_id, false);
-        let relay = self
-            .reg
-            .lock()
-            .relays
-            .get(display_id)
-            .and_then(|group| group.get(&client).cloned());
+        let (relay, still) = {
+            let reg = self.reg.lock();
+            (
+                reg.relays
+                    .get(display_id)
+                    .and_then(|group| group.get(&client).cloned()),
+                reg.clients.get(&client).is_some_and(|c| c.still()),
+            )
+        };
         if relay.as_ref().is_some_and(|r| r.sync_pending()) {
+            // The still tiles start over with a key frame, and the relay's may have gone before the
+            // page said it lays them over its video (`_still,1`).
+            if still && let Some(capture) = self.capture_of(display_id) {
+                capture.request_still();
+            }
             return;
         }
         self.schedule_idr(display_id, KeyFrameCause::Page);
