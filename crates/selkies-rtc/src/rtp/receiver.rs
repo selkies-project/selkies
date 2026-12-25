@@ -51,13 +51,14 @@
 //! An SSRC is the peer's to invent, so the per-source tables are bounded (`SOURCES_MAX`), and
 //! the NACK generator walks at most its reach for a jump in the numbering, whatever the jump.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use bytes::Bytes;
 
 use super::codecs::{self, Codec};
 use super::packet::{
-    HeaderExtensionsMap, RTP_HISTORY_SIZE, RtpPacket, uint16_add, uint16_gt, unwrap_rtx,
+    HeaderExtensionsMap, RTP_HISTORY_SIZE, RtpPacket, uint16_add, uint16_gt, uint32_add, uint32_gt,
+    unwrap_rtx,
 };
 use super::params::{CodecParameters, ReceiveParameters};
 use super::rate::RemoteBitrateEstimator;
@@ -76,57 +77,81 @@ const AUDIO_PREFETCH: usize = 4;
 /// The video one holds as many as a NACK reaches back: a frame of more packets than it holds can
 /// never be whole.
 const VIDEO_CAPACITY: u16 = RTP_HISTORY_SIZE;
+/// How long a missing video packet is asked for and waited for, and how often it is asked for:
+/// the NACK or the retransmission can be lost too (RFC 4588 6.3).
+const VIDEO_WAIT_S: f64 = 1.0;
+const NACK_RETRY_S: f64 = 0.1;
+/// `VIDEO_WAIT_S` on the clock every video codec's RTP timestamps run on.
+const VIDEO_WAIT_TICKS: i64 = 90_000;
 
-/// Deduces the packets missing from what arrives.
+/// Deduces the packets missing from what arrives, and when to ask for each.
 #[derive(Default)]
 pub struct NackGenerator {
     pub max_seq: Option<u16>,
-    pub missing: BTreeSet<u16>,
+    /// The missing packets: when each was found missing, and when it was last asked for.
+    missing: BTreeMap<u16, (f64, Option<f64>)>,
 }
 
 impl NackGenerator {
-    /// Mark a new packet as received; whether it showed a packet missing.
-    pub fn add(&mut self, sequence_number: u16) -> bool {
+    /// Mark a new packet as received at `now`, and those it shows missing.
+    pub fn add(&mut self, sequence_number: u16, now: f64) {
         let Some(max_seq) = self.max_seq else {
             self.max_seq = Some(sequence_number);
-            return false;
+            return;
         };
-        let mut missed = false;
         if uint16_gt(sequence_number, max_seq) {
             // Only the last RTP_HISTORY_SIZE are ever kept, so nothing older is walked.
             let gap = sequence_number.wrapping_sub(max_seq);
-            let first = if gap > RTP_HISTORY_SIZE {
+            let mut seq = if gap > RTP_HISTORY_SIZE {
                 sequence_number.wrapping_sub(RTP_HISTORY_SIZE)
             } else {
                 max_seq.wrapping_add(1)
             };
-            let mut seq = first;
             while seq != sequence_number {
-                self.missing.insert(seq);
-                missed = true;
+                self.missing.insert(seq, (now, None));
                 seq = seq.wrapping_add(1);
             }
             self.max_seq = Some(sequence_number);
         } else {
             self.missing.remove(&sequence_number);
         }
-        self.truncate();
-        missed
     }
 
-    /// Limit the missing packets tracked: otherwise the RTCP feedback grows indefinitely.
-    fn truncate(&mut self) {
+    /// The missing packets to ask for at `now`, oldest first across the sequence wrap: those not
+    /// asked for yet, and those whose answer is `NACK_RETRY_S` late.
+    pub fn due(&mut self, now: f64) -> Vec<u16> {
+        self.truncate(now);
+        let mut due = Vec::new();
+        for (seq, (_, asked)) in &mut self.missing {
+            if asked.is_none_or(|at| now - at >= NACK_RETRY_S) {
+                *asked = Some(now);
+                due.push(*seq);
+            }
+        }
+        self.sort(&mut due);
+        due
+    }
+
+    /// Limit the missing packets tracked, or the RTCP feedback grows indefinitely: to the last
+    /// RTP_HISTORY_SIZE, and to those the jitter buffer still waits for.
+    fn truncate(&mut self, now: f64) {
         if let Some(max_seq) = self.max_seq {
             let min_seq = uint16_add(max_seq, -i32::from(RTP_HISTORY_SIZE));
-            self.missing.retain(|seq| !uint16_gt(min_seq, *seq));
+            self.missing
+                .retain(|seq, (since, _)| !uint16_gt(min_seq, *seq) && now - *since < VIDEO_WAIT_S);
         }
     }
 
-    /// What is missing, oldest first across the sequence wrap.
-    pub fn missing_sorted(&self) -> Vec<u16> {
+    fn sort(&self, seqs: &mut [u16]) {
         let origin = self.max_seq.map_or(0, |m| m.wrapping_sub(RTP_HISTORY_SIZE));
-        let mut lost: Vec<u16> = self.missing.iter().copied().collect();
-        lost.sort_by_key(|seq| seq.wrapping_sub(origin));
+        seqs.sort_by_key(|seq| seq.wrapping_sub(origin));
+    }
+
+    /// What is missing, oldest first across the sequence wrap.
+    #[cfg(test)]
+    fn missing_sorted(&self) -> Vec<u16> {
+        let mut lost: Vec<u16> = self.missing.keys().copied().collect();
+        self.sort(&mut lost);
         lost
     }
 }
@@ -322,8 +347,39 @@ impl JitterBuffer {
             pli = pli || self.is_video;
         }
         let pos = (seq % self.capacity) as usize;
+        let newest = packet.timestamp;
         self.packets[pos] = Some(packet);
-        (pli, self.remove_frames())
+        let mut frames = self.remove_frames();
+        // A video frame a second behind is not coming whole any more.
+        while self.is_video
+            && let Some(missing) = self.overdue(newest)
+        {
+            self.smart_remove(missing + 1);
+            pli = true;
+            frames.extend(self.remove_frames());
+        }
+        (pli, frames)
+    }
+
+    /// Where the first packet missing is, counted from the origin, once the oldest packet held
+    /// is `VIDEO_WAIT_TICKS` behind `newest` and one is held behind the hole.
+    fn overdue(&self, newest: u32) -> Option<u16> {
+        let origin = self.origin?;
+        let (mut missing, mut oldest) = (None, None);
+        for count in 0..self.capacity {
+            let Some(packet) = self.slot(origin.wrapping_add(count)) else {
+                missing = missing.or(Some(count));
+                continue;
+            };
+            let oldest = *oldest.get_or_insert(packet.timestamp);
+            if !uint32_gt(newest, uint32_add(oldest, VIDEO_WAIT_TICKS)) {
+                return None;
+            }
+            if missing.is_some() {
+                return missing;
+            }
+        }
+        None
     }
 
     fn remove_frames(&mut self) -> Vec<JitterFrame> {
@@ -615,11 +671,10 @@ impl RtpReceiver {
             packet = unwrap_rtx(&packet, apt, original_ssrc);
             codec = media;
         }
-        if let Some(nack) = self.nack.as_mut()
-            && nack.add(packet.sequence_number)
-        {
-            let lost = nack.missing_sorted();
-            if let Some(ssrc) = self.rtcp_ssrc {
+        if let Some(nack) = self.nack.as_mut() {
+            nack.add(packet.sequence_number, now);
+            let lost = nack.due(now);
+            if let Some(ssrc) = self.rtcp_ssrc.filter(|_| !lost.is_empty()) {
                 self.rtcp.push_back(
                     RtcpPacket::Rtpfb(RtpfbPacket::nack(ssrc, packet.ssrc, lost)).serialize(),
                 );
@@ -1047,22 +1102,54 @@ mod tests {
     #[test]
     fn nack_generator_tracks_its_reach_across_the_wrap() {
         let mut n = NackGenerator::default();
-        assert!(!n.add(65534));
-        assert!(n.add(1));
-        assert_eq!(n.missing_sorted(), vec![65535, 0]);
-        assert!(!n.add(0));
+        n.add(65534, 0.0);
+        assert!(n.due(0.0).is_empty());
+        n.add(1, 0.0);
+        assert_eq!(n.due(0.0), vec![65535, 0]);
+        n.add(0, 0.0);
         assert_eq!(n.missing_sorted(), vec![65535]);
-        assert!(n.add(30000));
+        n.add(30000, 0.0);
+        let lost = n.due(0.0);
         assert_eq!(
-            n.missing.len(),
+            lost.len(),
             RTP_HISTORY_SIZE as usize,
             "a jump keeps the reach only"
         );
-        assert!(
-            n.missing_sorted()
-                .windows(2)
-                .all(|w| w[1] == w[0].wrapping_add(1))
-        );
+        assert!(lost.windows(2).all(|w| w[1] == w[0].wrapping_add(1)));
+    }
+
+    #[test]
+    fn a_packet_that_does_not_come_is_asked_for_again_and_given_up_after_a_second() {
+        // 30 fps, two packets a frame, the second packet of frame 5 lost with its answers.
+        let mut r = receiver("video/VP8", 96, 90000, "video");
+        let mut twcc = TwccReceiver::new();
+        let (mut asked, mut plis, mut first_behind) = (Vec::new(), 0, None);
+        for i in (0..120u16).filter(|i| *i != 11) {
+            let (frame, now) = (u32::from(i / 2), f64::from(i / 2) / 30.0);
+            let mut p = packet(96, i, 3000 * frame, Bytes::from_static(&[0x90, 0, 0]));
+            p.marker = i % 2 == 1;
+            let out = r.handle_rtp(p, 0, now, &mut twcc);
+            if let Some(f) = out.iter().find(|f| f.rtp_timestamp > 5 * 3000) {
+                first_behind.get_or_insert((f.rtp_timestamp / 3000, now, out.len()));
+            }
+            for c in r.take_rtcp() {
+                match &RtcpPacket::parse(&c).unwrap()[0] {
+                    RtcpPacket::Rtpfb(fb) => {
+                        assert_eq!(fb.lost, vec![11]);
+                        asked.push(now);
+                    }
+                    RtcpPacket::Psfb(_) => plis += 1,
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        assert!((8..=11).contains(&asked.len()), "{asked:?}");
+        assert!(asked.windows(2).all(|w| w[1] - w[0] >= 0.0999), "{asked:?}");
+        let (frame, at, frames) = first_behind.expect("the frames behind the hole come out");
+        assert_eq!(frame, 6, "the frame with the hole alone is lost");
+        assert!((1.1..1.3).contains(&at), "a second after it: {at}");
+        assert!(frames > 25, "all that waited come at once: {frames}");
+        assert_eq!(plis, 1);
     }
 
     #[test]
