@@ -1372,8 +1372,9 @@ fn policy_altgr(policy: &KeymapPolicy) -> Option<u32> {
         .map(|(kc, _)| kc.saturating_sub(EVDEV_OFFSET))
 }
 
-/// The compositor's keymap as text, read from the size it gives, up to a NUL where there is
-/// one: Mutter sends the text's length alone, without one.
+/// The compositor's keymap as text. The mmap is read once, and the text ends at its first NUL
+/// or at the size EIS gives, whichever comes first: a server may count a terminating NUL in that
+/// size or send none, as Mutter does.
 fn keymap_text(keymap: &reis::event::Keymap) -> Option<String> {
     let map = unsafe {
         memmap2::MmapOptions::new()
@@ -1385,19 +1386,10 @@ fn keymap_text(keymap: &reis::event::Keymap) -> Option<String> {
     std::str::from_utf8(&map[..end]).ok().map(str::to_string)
 }
 
-/// Compile the compositor's keymap into a resolver over its base layout. The mmap is read once;
-/// a keymap that does not compile leaves keys to the raw-keycode path. The text ends at its first
-/// NUL or at the size EIS gives, whichever comes first: a server may count a terminating NUL in
-/// that size or send none, as Mutter does.
+/// Compile the compositor's keymap ([`keymap_text`]) into a resolver over its base layout; a
+/// keymap that does not compile leaves keys to the raw-keycode path.
 fn keymap_policy(keymap: &reis::event::Keymap) -> Option<KeymapPolicy> {
-    let map = unsafe {
-        memmap2::MmapOptions::new()
-            .len(keymap.size as usize)
-            .map(keymap.fd.as_raw_fd())
-            .ok()?
-    };
-    let end = map.iter().position(|&b| b == 0).unwrap_or(map.len());
-    policy_from_text(std::str::from_utf8(&map[..end]).ok()?)
+    policy_from_text(&keymap_text(keymap)?)
 }
 
 /// A base-layout resolver over keymap text, or `None` when it does not compile.
