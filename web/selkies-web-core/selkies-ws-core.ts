@@ -176,6 +176,7 @@ import { installConsoleDiagnostics } from './lib/diagnostics.ts';
 // The decode gate, likewise by source, for the worker's own copy of it.
 import decodeGateSource from './lib/decode-gate.ts?raw';
 import decodePaceSource from './lib/decode-pace.ts?raw';
+import opusModuleSource from './lib/opus-module.ts?raw';
 // The session socket over WebTransport, by source, for the socket worker, and
 // the module it imports ahead of it.
 import webTransportRepairSource from './lib/webtransport-repair.ts?raw';
@@ -10829,13 +10830,13 @@ function buildMultiopusDescription(channels: number): ArrayBuffer | null {
  * `init`.
  */
 const audioDecoderWorkerCode = `
+${opusModuleSource.replace(/^export /gm, '')}
   let decoderAudio;
   let pipelineActive = true;
   let currentDecodeQueueSize = 0;
   // libopus-wasm, where the engine has no AudioDecoder, and whether no decoder
   // can be had, which leaves packets undecoded until the page asks again.
   let opusUrl = null;
-  let opusModule = null;
   let decoderUnavailable = false;
   // Set once the page hands over the worklet's line; until then decoded packets
   // go back through the page, which is also the path a worklet-less build takes.
@@ -11088,8 +11089,7 @@ const audioDecoderWorkerCode = `
     };
     dec.ready = (async () => {
       if (!opusUrl) throw new Error('no AudioDecoder and no WASM decoder to fall back on');
-      opusModule = opusModule || import(opusUrl);
-      const opus = await opusModule;
+      const opus = await loadOpus(opusUrl, () => dec.state !== 'closed');
       for (let k = 0; k < streams; k++) {
         decoders.push(await opus.createDecoder({ sampleRate: 48000, channels: head ? (k < coupled ? 2 : 1) : channels }));
       }
@@ -11245,6 +11245,8 @@ const audioDecoderWorkerCode = `
             } catch (err) { /* a reconfiguring decoder drops the packet */ }
           });
         };
+        // The line of a new socket: the network may carry a codec now that was given up on.
+        if (decoderUnavailable) await initializeDecoderInWorker();
         break;
       case 'updatePipelineStatus': pipelineActive = data.isActive; break;
       case 'close':
@@ -11339,6 +11341,7 @@ registerProcessor('mic-worklet-processor', MicWorkletProcessor);
  * `opusUrl` of `init`.
  */
 const micEncodeWorkerCode = `
+${opusModuleSource.replace(/^export /gm, '')}
   let encoder = null, tsUs = 0, active = true, wirePort = null, wasm = false;
   // One Opus packet out as a 0x02 frame.
   const send = (opus) => {
@@ -11354,7 +11357,7 @@ const micEncodeWorkerCode = `
   // WebCodecs path asks for, in its default 20 ms frames, which the worklet's
   // render quanta are gathered into here.
   const wasmEncoder = async (url) => {
-    const opus = await import(url);
+    const opus = await loadOpus(url, () => active);
     const enc = await opus.createEncoder({ sampleRate: 24000, channels: 1, frameSize: 480,
       application: opus.Application.RestrictedLowDelay, bitrate: ${MIC_BITRATE} });
     const frame = new Int16Array(enc.frameSize);

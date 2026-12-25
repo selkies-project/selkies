@@ -12,9 +12,10 @@
 // WebCodecs audio, and play on the output device the page picks; a <video>
 // sink the browser will not start without a user gesture starts on the next
 // press, and sound paused in the system's media controls stays paused until
-// play there or the next press. Over WebRTC, a manual resolution shown 1:1 is
-// drawn nearest-sampled in Chromium only, since Firefox's compositor draws
-// that slower than a smoothed video.
+// play there or the next press. libopus is asked for again where its request
+// failed. Over WebRTC, a manual resolution shown 1:1 is drawn nearest-sampled
+// in Chromium only, since Firefox's compositor draws that slower than a
+// smoothed video.
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { chromium, test } from '@playwright/test';
 
@@ -24,7 +25,7 @@ import { Checks } from '../lib/checks.ts';
 import { pulseNullSink, pulseSine, pulseUnload } from '../lib/desktop.ts';
 import { sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
-import { NO_WEBCODECS_AUDIO_JS, sendClipboardFromClient } from '../lib/page.ts';
+import { loseOpusOnce, NO_WEBCODECS_AUDIO_JS, sendClipboardFromClient } from '../lib/page.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 // A field of the class the dashboards put on their root, whose keys the input
@@ -460,15 +461,17 @@ async function gestureBlock(host: Host, engine: Engine): Promise<Checks> {
  * An engine without WebCodecs audio plays the stream's sound through libopus
  * in WASM: the decode worker says it fell back, and the playback worklet is
  * fed PCM that carries the desktop's tone. Surround comes as pcmflux's
- * multistream packets, split and decoded a stream at a time.
+ * multistream packets, split and decoded a stream at a time. With `lost` the
+ * first request for the codec fails.
  */
-async function wasmBlock(host: Host, engine: Engine, channels = 2): Promise<Checks> {
-    const res = new Checks(`wasm-${engine}-${channels}ch`);
+async function wasmBlock(host: Host, engine: Engine, channels = 2, lost = false): Promise<Checks> {
+    const res = new Checks(`wasm-${engine}-${channels}ch${lost ? '-lost' : ''}`);
     const { url } = await host.start({ label: `wasm-${engine}-${channels}`, env: channels !== 2 ? { SELKIES_AUDIO_CHANNELS: String(channels) } : {} });
     try {
         const [browser, ctx] = await engineLaunch(engine);
         try {
             await ctx.addInitScript({ content: NO_WEBCODECS_AUDIO_JS });
+            const failed = lost ? await loseOpusOnce(ctx) : null;
             const page = await firstPage(engine, ctx);
             const said: string[] = [];
             const errors: string[] = [];
@@ -490,6 +493,7 @@ async function wasmBlock(host: Host, engine: Engine, channels = 2): Promise<Chec
             } finally {
                 pulseUnload(tone);
             }
+            if (failed) res.check(`[${engine}] the first request for the codec failed`, failed() === 1, failed());
             res.check(`[${engine}] the decode worker fell back on libopus in WASM`, said.some((t) => t.includes('decodes on libopus in WASM')), said.filter((t) => t.includes('Audio Decoder')).slice(0, 3));
             res.check(`[${engine}] ${channels}-channel packets reach playback`, depth > 0, depth);
             res.check(`[${engine}] and play as sound, not silence`, level > 0, level);
@@ -670,6 +674,7 @@ const RUNS: Record<string, (host: Host) => Promise<Checks[]>> = {
     pause: async (h) => [await pauseBlock(h, 'chromium')],
     output: async (h) => [await outputBlock(h, 'chromium'), await outputBlock(h, 'firefox')],
     wasm: async (h) => [await wasmBlock(h, 'chromium'), await wasmBlock(h, 'firefox'), await wasmBlock(h, 'webkit'), await wasmBlock(h, 'chromium', 6)],
+    'wasm-lost': async (h) => [await wasmBlock(h, 'chromium', 2, true), await wasmBlock(h, 'firefox', 2, true), await wasmBlock(h, 'webkit', 2, true)],
     striped: async (h) => [await stripedBlock(h, 'chromium'), await stripedBlock(h, 'firefox'), await stripedBlock(h, 'webkit')],
     'chromium-wr': async (h) => [await engineBlock(h, 'chromium', 'webrtc')],
     'firefox-wr': async (h) => {

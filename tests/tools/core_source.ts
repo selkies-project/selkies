@@ -90,6 +90,7 @@ const RAW_SOURCES: Record<string, () => string> = {
     webTransportRepairSource: () => readSource(join(WEB, 'lib', 'webtransport-repair.ts')).replace(/^export /gm, ''),
     webTransportSocketSource: () => readSource(join(WEB, 'lib', 'webtransport-socket.ts')).replace(/^import .*$/gm, '').replace(/^export /gm, ''),
     decodePaceSource: () => readSource(join(WEB, 'lib', 'decode-pace.ts')).replace(/^export /gm, ''),
+    opusModuleSource: () => readSource(join(WEB, 'lib', 'opus-module.ts')).replace(/^export /gm, ''),
 };
 
 /** Resolves one `${...}` the client would have interpolated. */
