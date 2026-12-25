@@ -180,8 +180,8 @@
       <Custom Action="AddUdpRule" Sequence="6404">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
       <Custom Action="UndoService" Sequence="6405">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND AND NOT SERVICEKEPT</Custom>
       <Custom Action="InstallService" Sequence="6406">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND AND NOT SERVICEKEPT</Custom>
-      <Custom Action="RemoveService" Sequence="6407">&amp;Service=2 AND SERVICEFOUND AND NOT REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
-      <Custom Action="StartService" Sequence="6408">SERVICEFOUND AND NOT &amp;Service=2 AND NOT REINSTALL AND NOT REMOVE~="ALL"</Custom>
+      <Custom Action="RemoveService" Sequence="6407">Installed AND &amp;Service=2 AND SERVICEFOUND AND NOT REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="StartService" Sequence="6408">SERVICEFOUND AND NOT Installed</Custom>
     </InstallExecuteSequence>
     <UIRef Id="SetupUI" />
   </Product>
