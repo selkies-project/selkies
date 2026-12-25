@@ -383,14 +383,20 @@ impl Display for ServerDisplay {
 
     #[cfg(windows)]
     async fn ensure_virtual_primary(&self) {
-        let _ = tokio::task::spawn_blocking(crate::display::win32_display::ensure_virtual_primary)
-            .await;
+        let arrive = || {
+            crate::display::privacy::cover();
+            crate::display::win32_display::ensure_virtual_primary();
+        };
+        let _ = tokio::task::spawn_blocking(arrive).await;
     }
 
     #[cfg(windows)]
     async fn restore_virtual_primary(&self) {
-        let _ = tokio::task::spawn_blocking(crate::display::win32_display::restore_virtual_primary)
-            .await;
+        let leave = || {
+            crate::display::win32_display::restore_virtual_primary();
+            crate::display::privacy::uncover();
+        };
+        let _ = tokio::task::spawn_blocking(leave).await;
     }
 
     async fn current_root_size(&self) -> Option<(i32, i32)> {

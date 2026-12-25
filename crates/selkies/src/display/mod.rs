@@ -79,6 +79,9 @@ pub mod manager;
 pub mod modes;
 #[cfg_attr(windows, path = "monitors_win.rs")]
 pub mod monitors;
+#[cfg(windows)]
+#[path = "privacy_win.rs"]
+pub mod privacy;
 #[cfg_attr(windows, path = "resize_win.rs")]
 pub mod resize;
 #[cfg(any(windows, test))]

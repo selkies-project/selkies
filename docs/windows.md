@@ -75,6 +75,12 @@ The same goes for every program the signed-in user runs. The server has that use
 
 The window of a program that runs as administrator still takes no input from the server, and the clipboard does not reach that desktop. A pen and the first finger on a touch screen are the pointer there. The setting has no effect in the environment of the user or on a server started by hand, whose log says so.
 
+### Keeping the session from people beside the host
+
+`--privacy-screen=true` turns the host's own monitors black while a page streams, and its keyboard and mouse have no effect. The page sees and drives the desktop as ever. `Ctrl+Alt+Del` works at the host, and everything is back once the last page or the server is gone. It takes Windows 10 version 2004 or later.
+
+It does not hide the lock screen and the prompts for administrator rights, which Windows shows on a desktop of its own, or the pointer, and a touchscreen or a pen of the host's still works. Where Windows refuses the screen, the log says so and the session is streamed in sight, so look at the monitors once before relying on it.
+
 ## What works
 
 | Capability | On Windows |

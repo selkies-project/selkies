@@ -196,6 +196,7 @@ const SECTIONS: &[Section] = &[
             "uinput_mouse_socket",
             "publish_input_devices",
             "secure_desktop",
+            "privacy_screen",
             "keyboard_shortcuts",
             "mac_cmd_as_ctrl",
             "mac_ctrl_click_as_right_click",

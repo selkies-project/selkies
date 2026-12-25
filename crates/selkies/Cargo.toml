@@ -129,6 +129,7 @@ windows = { version = '0.62', features = [
     'Storage_Streams',
     'Wdk_Foundation',
     'Wdk_Storage_FileSystem',
+    'Wdk_System_SystemServices',
     'Win32_Devices_DeviceAndDriverInstallation',
     'Win32_Foundation',
     'Win32_Globalization',

@@ -224,7 +224,8 @@ pub trait Display: Send + Sync {
     }
 
     /// Make a virtual monitor the host's primary for as long as clients stream it, where the
-    /// host has one.
+    /// host has one, and keep the host's own monitors and input to the session where
+    /// `privacy_screen` asks for it.
     async fn ensure_virtual_primary(&self) {}
 
     /// Undo [`Self::ensure_virtual_primary`] once no client is left.
