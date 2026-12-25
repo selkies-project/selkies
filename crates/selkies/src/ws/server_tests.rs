@@ -809,66 +809,6 @@ async fn the_gate_counts_the_frames_the_writer_holds_back_from_a_late_path() {
     );
 }
 
-/// What the relay left out behind one held frame counts at the check that follows, late as it
-/// may run, and not at the next once more: a queue to the steer is what stood through two.
-#[tokio::test]
-async fn what_was_left_out_counts_at_one_check() {
-    let rig = Rig::with_timings(crate::ws::server::Timings {
-        reconnect_grace_s: 0.05,
-        hidden_owner_handoff_s: 0.05,
-        idle_owner_handoff_s: 3.0,
-        backpressure_check_s: 0.5,
-        liveness: crate::ws::client::Liveness::default(),
-    });
-    let mut owner = rig.written("a").await;
-    settle().await;
-    let capture = rig.primary_capture();
-    let link = rig.service.link(PRIMARY_DISPLAY).unwrap();
-    describe_encoder(&rig, "x264", false);
-    for id in 1..=2u16 {
-        capture.deliver(id, id - 1, id == 1);
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        owner.say(&stamped(id, counted(&owner))).await;
-    }
-    // The third stands out past the bound, by the page's word of an ack it repeats. The
-    // writer holds back the fourth, and the six behind it find no room.
-    let had = counted(&owner);
-    capture.deliver(3, 2, false);
-    tokio::time::sleep(Duration::from_millis(160)).await;
-    owner.say(&stamped(2, had)).await;
-    for id in 4..=10u16 {
-        capture.deliver(id, id - 1, false);
-        settle().await;
-    }
-    let check = async |late_ms: f64| {
-        rig.service
-            .backpressure_check(PRIMARY_DISPLAY, &link, crate::ws::now(), late_ms)
-            .await;
-        let link = link.lock();
-        (link.waiting_bytes, link.waiting_stood_ms)
-    };
-    let checked_at = crate::ws::now();
-    let (six, _) = check(0.0).await;
-    assert!(six > 0 && owner.client().paced());
-    settle().await;
-    // Three more right behind that check, and the next one runs 0.7 s late.
-    for id in 11..=13u16 {
-        capture.deliver(id, id - 1, false);
-        settle().await;
-    }
-    crate::ws::clock_tests::advance(1.2);
-    let late_ms = (crate::ws::now() - checked_at - 0.5) * 1000.0;
-    let (three, stood_ms) = check(late_ms).await;
-    assert_eq!(2 * three, six, "stood {stood_ms} ms");
-    assert!(stood_ms > 0.0);
-    // The path lets through what it held.
-    owner.say(&stamped(3, counted(&owner))).await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    owner.say(&stamped(4, counted(&owner))).await;
-    crate::ws::clock_tests::advance(0.5);
-    assert_eq!(check(0.0).await, (0, 0.0));
-}
-
 #[tokio::test]
 async fn a_paused_or_secondary_socket_leaves_the_primary_fan_out() {
     let rig = Rig::new();

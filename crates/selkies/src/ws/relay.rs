@@ -167,9 +167,6 @@ pub const VIDEO_RELAY_PACED_SECONDS: f64 = 0.1;
 /// wait (`Waiting`): what a paced path has no room for is left out, not queued, and the
 /// path is paced until its stream fits it for this long.
 pub const VIDEO_RELAY_LEFT_OUT_SECONDS: f64 = 0.25;
-/// How long a frame left out is remembered: well past the span a check that runs late looks
-/// back over.
-const LEFT_OUT_KEPT_SECONDS: f64 = 5.0;
 /// How many of the frames a relay sent it remembers, as far back as a frame may predict from.
 pub const VIDEO_RELAY_SENT_MEMORY: usize = 4096;
 /// How many frames ahead of a possible `frame_num` wrap an open run is reported.
@@ -345,9 +342,9 @@ struct Inner {
     sent: VecDeque<u16>,
     sent_set: HashSet<u16>,
     lost_run: u32,
-    /// When each of the owner's frames was left out for want of room on a paced path, and
-    /// its bytes, over the last `LEFT_OUT_KEPT_SECONDS`.
-    left_out: VecDeque<(f64, usize)>,
+    /// When each of the owner's frames was left out for want of room on a paced path, over
+    /// the last second.
+    left_out: VecDeque<f64>,
     lost_since: f64,
     lost_first: Option<u16>,
     lost_told: bool,
@@ -441,29 +438,18 @@ impl Inner {
         false
     }
 
-    /// Note one of the owner's frames, of `size` bytes, left out at `now` for want of room on
-    /// a paced path.
-    fn left_out(&mut self, now: f64, size: usize) {
-        self.left_out_since(now, 0.0);
-        self.left_out.push_back((now, size));
+    /// Note one of the owner's frames left out at `now` for want of room on a paced path.
+    fn left_out(&mut self, now: f64) {
+        self.left_out_since(now, 1.0);
+        self.left_out.push_back(now);
     }
 
-    /// How many of the owner's frames were left out within `span` seconds before `now`, and
-    /// their bytes.
-    fn left_out_since(&mut self, now: f64, span: f64) -> (usize, usize) {
-        while self
-            .left_out
-            .front()
-            .is_some_and(|(at, _)| now - at > LEFT_OUT_KEPT_SECONDS)
-        {
+    /// How many of the owner's frames were left out within `span` seconds before `now`.
+    fn left_out_since(&mut self, now: f64, span: f64) -> usize {
+        while self.left_out.front().is_some_and(|at| now - at > 1.0) {
             self.left_out.pop_front();
         }
-        self.left_out
-            .iter()
-            .filter(|(at, _)| now - at <= span)
-            .fold((0, 0), |(frames, bytes), (_, size)| {
-                (frames + 1, bytes + size)
-            })
+        self.left_out.iter().filter(|at| now - **at <= span).count()
     }
 
     /// Whether a frame predicting past a run stays from going past the room for now: in a
@@ -879,7 +865,6 @@ impl VideoRelay {
         frame_id: u16,
         reference: u16,
         anchor: bool,
-        size: usize,
         pacing: BulkPacing,
     ) -> Option<bool> {
         let at = now();
@@ -905,7 +890,7 @@ impl VideoRelay {
         let forcible = paced && inner.forced.is_none() && !inner.cascade_holds(at);
         if !inner.sent_set.contains(&reference) {
             if paced {
-                inner.left_out(at, size);
+                inner.left_out(at);
             }
             self.lose(inner, frame_id, at);
             return self.repair(inner, room, forcible, paced.then_some(&pacing));
@@ -928,7 +913,7 @@ impl VideoRelay {
                 return Some(true);
             }
             if paced {
-                inner.left_out(at, size);
+                inner.left_out(at);
             }
             inner.lost_first = Some(frame_id);
             inner.lost_told = false;
@@ -937,7 +922,7 @@ impl VideoRelay {
             return self.repair(inner, room, forcible, paced.then_some(&pacing));
         }
         if full {
-            inner.left_out(at, size);
+            inner.left_out(at);
             self.lose(inner, frame_id, at);
             return self.repair(inner, room, forcible, paced.then_some(&pacing));
         }
@@ -1129,8 +1114,7 @@ impl VideoRelay {
             } else if h.reference != h.frame_id {
                 inner.since_key += 1;
                 inner.anchored = inner.anchored || h.anchor;
-                let forward =
-                    self.forward(&mut inner, h.frame_id, h.reference, h.anchor, size, pacing);
+                let forward = self.forward(&mut inner, h.frame_id, h.reference, h.anchor, pacing);
                 deliver = forward == Some(true);
                 if forward.is_none() {
                     inner.live_rows.clear();
@@ -1427,19 +1411,13 @@ impl VideoRelay {
     /// within `VIDEO_RELAY_LEFT_OUT_SECONDS`, which is the same stream waiting.
     fn waits(&self) -> bool {
         let mut inner = self.inner.lock();
-        !inner.backlog.is_empty() || inner.left_out_since(now(), VIDEO_RELAY_LEFT_OUT_SECONDS).0 > 0
+        !inner.backlog.is_empty() || inner.left_out_since(now(), VIDEO_RELAY_LEFT_OUT_SECONDS) > 0
     }
 
     /// The owner's frames left out for want of room on its paced path within `span` seconds:
     /// stream that stands behind the path as what waits here does, to the display's steer.
     pub fn left_out_frames(&self, span: f64) -> usize {
-        self.inner.lock().left_out_since(now(), span).0
-    }
-
-    /// The bytes of those frames and of the ones that wait here.
-    pub fn waiting_bytes(&self, span: f64) -> usize {
-        let mut inner = self.inner.lock();
-        inner.backlog_bytes + inner.left_out_since(now(), span).1
+        self.inner.lock().left_out_since(now(), span)
     }
 
     pub fn lost_first(&self) -> Option<u16> {
@@ -2134,9 +2112,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            (r.relay.left_out_frames(1.0), r.relay.waiting_bytes(1.0)),
-            (4, 5 * delta(3, 2).data.len()),
-            "frames 3 to 6 were left out, and the seventh waits"
+            r.relay.left_out_frames(1.0),
+            4,
+            "frames 3 to 6 were left out"
         );
         r.hand(1);
         r.drained();

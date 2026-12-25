@@ -36,10 +36,10 @@
 //!
 //! The steer (`steer_bitrate_to_link`) reads a queue as the least round trip among a window's
 //! acked frames, each less its own crossing time, standing `LINK_QUEUE_MS` (plus half the
-//! path's jitter) over the floor, or as `LINK_RISE_ACKS` round trips each longer than the
-//! last; counted with it is the stream that stood with the relay behind a paced path through
-//! two checks, where the display asked for `CongestionSteer::APP_LIMITED` of its target or
-//! more;
+//! path's jitter) over the floor, the stream that stood with the relay behind a paced path
+//! through two checks counted with it, or as `LINK_RISE_ACKS` round trips each longer than
+//! the last; a cut with the least round trip at the floor is taken back at the next acks where
+//! the newest is there too (`HeldCut`);
 //! a queue that outlasts the cuts it answers, sent well under what the path delivered or under
 //! the wall the steer learned of it, is a longer path's or other traffic's and becomes the floor
 //! (`settle_path_floor`). Until the floor falls back near where it stood, and after it until the
@@ -210,9 +210,11 @@ pub struct DisplayLink {
     /// The stream that waited with the relay behind a paced path at the last check, in ms of
     /// it, and the least of that over the last two checks: what stood there, not a moment's.
     waiting_ms: f64,
-    pub waiting_stood_ms: f64,
-    /// The bytes of that stream at the last check (`GateEffects::waiting_bytes`).
-    pub waiting_bytes: usize,
+    waiting_stood_ms: f64,
+    /// The steer before the last cut, where the path's least round trip showed no queue, until acks
+    /// tell of the path again, and when such a cut was last taken back.
+    held_cut: Option<HeldCut>,
+    taken_back_at: Option<f64>,
     /// What the writer's gauge read the path delivering at the last check, in bits a second,
     /// where it paces the path (`GateEffects::paced_bps`).
     paced_bps: Option<f64>,
@@ -585,6 +587,7 @@ impl DisplayLink {
         self.link_acks.clear();
         self.link_acks_from = self.sent_bytes;
         self.link_steer = None;
+        self.held_cut = None;
         self.link_delivered_bps = 0.0;
         self.link_carried = None;
         self.link_jitter_ms = None;
@@ -937,6 +940,7 @@ impl DisplayLink {
         if !matches!(self.sounding.phase, SoundPhase::Idle)
             && let Some(outcome) = self.sound_land(display_id, now, target_kbps, lo_kbps, encoder)
         {
+            self.held_cut = None;
             return outcome;
         }
         let last_tick = self.link_tick_at.unwrap_or(0.0);
@@ -1021,9 +1025,6 @@ impl DisplayLink {
         } else {
             None
         };
-        let pad_sent = self
-            .pad_bytes
-            .saturating_sub(self.link_tick_pad.unwrap_or(self.pad_bytes));
         let mut acked_offered_bps = None;
         let mut capacity_bps = None;
         let mut measured_bps = None;
@@ -1031,6 +1032,11 @@ impl DisplayLink {
         let delivered_bps;
         let queue_s;
         let mut standing_s = None;
+        let applied = self.video_bitrate_kbps(target);
+        // A check with no ack, after what was held is through, leaves the cut to the next one.
+        let held_cut = self.held_cut.take();
+        let mut taken_back = false;
+        let mut held_back = false;
         if window.is_empty() {
             delivered_bps = 0.0;
             queue_s = LINK_QUEUE_MS / 1000.0;
@@ -1126,21 +1132,31 @@ impl DisplayLink {
             // The writer's pacing keeps a late path to its bound and the rest of the stream
             // with the relay (`ws::flight`): that stands queued as what is in the path does,
             // and is read with it, or a target a little over the path would go on until the
-            // gate let the frames go. A stream that asked for little of its target, what
-            // stands there included, shows no queue that way: one lost segment holds a quiet
-            // desktop's frames through two checks, on a path on time before it and after, and
-            // what little it delivers meanwhile is no measure of the path to cut to. Padding
-            // is not the stream's, and a tick that measured no offer calls none quiet.
-            let quiet = offered_bps.is_some_and(|offered| {
-                let waiting = self.waiting_bytes as f64 - pad_sent as f64;
-                offered + waiting * 8.0 / (now - last_tick)
-                    < rate_now * 1_000.0 * CongestionSteer::APP_LIMITED
-            });
-            let waited_ms = if quiet { 0.0 } else { self.waiting_stood_ms };
-            let stood_ms = least_ms - floor_ms + waited_ms;
+            // gate let the frames go.
+            //
+            // One lost segment holds up what follows it, and once it is through the frames held
+            // back count for a queue, or their round trips for one that builds, on a path whose
+            // least is at its floor. The next acks tell: the newest round trip is the path's own
+            // again, where a narrow path's stands. What was counted up to here is none of the next
+            // queue, and a cut that follows soon stands.
+            if let Some(cut) = held_cut.filter(|_| newest_ms <= allowed_ms) {
+                self.link_steer = Some(cut.steer);
+                self.link_kbps = Some(cut.kbps);
+                self.peak_settled = cut.peak_settled;
+                self.waiting_ms = 0.0;
+                self.waiting_stood_ms = 0.0;
+                self.taken_back_at = Some(now);
+                taken_back = true;
+            }
+            let stood_ms = least_ms - floor_ms + self.waiting_stood_ms;
             let standing = stood_ms > allowed_ms;
             let opening = last_tick <= 0.0 && self.sent_no_queue(rate_now);
             let queued = (standing || rising) && !catching_up && !opening;
+            held_back = queued
+                && least_ms - floor_ms <= allowed_ms
+                && self
+                    .taken_back_at
+                    .is_none_or(|at| now - at > CongestionSteer::STALL_EPISODE_S);
             // Past half the round trip's jitter, as the queue's allowance reads it: a window's
             // least round trip on a jittery path wanders by that much with nothing queued.
             if window.len() >= LINK_RISE_ACKS && !catching_up {
@@ -1202,14 +1218,17 @@ impl DisplayLink {
         // the stream alone, as on a tick without padding.
         let (mut steer_offered_bps, mut steer_acked_bps, mut steer_goodput_bps) =
             (offered_bps, acked_offered_bps, delivered_bps);
-        if (self.link_probe.as_ref().is_some_and(|p| p.padding)
-            || self.sounding.rate_kbps.is_some())
-            && let Some(offered) = offered_bps.filter(|o| *o > 0.0 && now > last_tick)
+        if self.link_probe.as_ref().is_some_and(|p| p.padding) || self.sounding.rate_kbps.is_some()
         {
-            let content = (offered - pad_sent as f64 * 8.0 / (now - last_tick)).max(0.0);
-            steer_goodput_bps = delivered_bps * (content / offered).min(1.0);
-            steer_offered_bps = Some(content);
-            steer_acked_bps = None;
+            let padded = self
+                .pad_bytes
+                .saturating_sub(self.link_tick_pad.unwrap_or(self.pad_bytes));
+            if let Some(offered) = offered_bps.filter(|o| *o > 0.0 && now > last_tick) {
+                let content = (offered - padded as f64 * 8.0 / (now - last_tick)).max(0.0);
+                steer_goodput_bps = delivered_bps * (content / offered).min(1.0);
+                steer_offered_bps = Some(content);
+                steer_acked_bps = None;
+            }
         }
         let steer = self.link_steer.get_or_insert_with(CongestionSteer::default);
         steer.share_path(
@@ -1223,8 +1242,19 @@ impl DisplayLink {
         if queue_s > 0.0 && now < steer.hold_until && steer.narrowed(delivered_bps) {
             steer.end_hold(now);
         }
-        let rate = steer
-            .target(SteerTick {
+        // A stream that fills its path is cut to that, and clears a narrow one by it.
+        let quiet = delivered_bps < current * 1_000.0 * CongestionSteer::APP_LIMITED;
+        let before = (held_back && quiet).then(|| HeldCut {
+            steer: steer.clone(),
+            kbps: current,
+            peak_settled: self.peak_settled,
+        });
+        // What a held segment lets go at once is no rate to climb to: the tick that takes a cut
+        // back does no more.
+        let rate = if taken_back {
+            current
+        } else {
+            steer.target(SteerTick {
                 current,
                 ceiling: target,
                 floor: lo_kbps,
@@ -1242,8 +1272,10 @@ impl DisplayLink {
                 pace_bps: None,
                 standing_s,
             })
-            .round();
-        let restored = steer.restored;
+        }
+        .round();
+        self.held_cut = before.filter(|before| rate < before.kbps);
+        let restored = steer.restored || taken_back;
         // A queue that cut the peak showed it its path; content that fills it since asks for
         // more of the path than the peak allows.
         if queue_s > 0.0 && rate < current {
@@ -1260,6 +1292,9 @@ impl DisplayLink {
         self.link_kbps = Some(rate);
         let cleanup_bps = path_now.filter(|bps| bps.is_infinite()).or(completed_bps);
         let settled = now >= steer.hold_until;
+        let pad_sent = self
+            .pad_bytes
+            .saturating_sub(self.link_tick_pad.unwrap_or(self.pad_bytes));
         let content_bps = offered_bps
             .filter(|_| now > last_tick)
             .map(|offered| (offered - pad_sent as f64 * 8.0 / (now - last_tick)).max(0.0));
@@ -1319,8 +1354,11 @@ impl DisplayLink {
             pad_bps,
             train,
         };
-        if rate != current.round() {
-            let why = if restored {
+        if rate != applied.round() {
+            let why = if taken_back {
+                "round trips back at the floor after held frames: the rate before the cut"
+                    .to_string()
+            } else if restored {
                 "round trips back at the floor after a stall: the rate before it".to_string()
             } else {
                 format!(
@@ -1330,9 +1368,9 @@ impl DisplayLink {
                 )
             };
             let line = format!(
-                "Congestion control[{display_id}]: video bitrate {current:.0} -> {rate:.0} kbps ({why})"
+                "Congestion control[{display_id}]: video bitrate {applied:.0} -> {rate:.0} kbps ({why})"
             );
-            if rate < current || restored {
+            if rate < applied || restored {
                 info!(target: "ws", "{line}");
             } else {
                 debug!(target: "ws", "{line}");
@@ -1346,6 +1384,14 @@ impl DisplayLink {
         }
         outcome
     }
+}
+
+/// The steer and its target before a cut (`DisplayLink::held_cut`).
+#[derive(Clone, Debug)]
+struct HeldCut {
+    steer: CongestionSteer,
+    kbps: f64,
+    peak_settled: bool,
 }
 
 /// What one steer tick tells the path probe.
@@ -1504,15 +1550,10 @@ pub trait GateEffects {
     fn waiting_frames(&self) -> usize {
         0
     }
-    /// Frames the page's relay left out of its paced path since the last check, for want of
-    /// room (`ws::relay`): stream standing behind the path to the steer, as what waits is,
-    /// and nothing the gate could let go.
+    /// Frames the page's relay left out of its paced path over the last two checks, for
+    /// want of room (`ws::relay`): stream standing behind the path to the steer, as what
+    /// waits is, and nothing the gate could let go.
     fn left_out_frames(&self) -> usize {
-        0
-    }
-    /// The bytes of the frames waiting and of those left out: what the stream asked the path
-    /// to carry past what was sent.
-    fn waiting_bytes(&self) -> usize {
         0
     }
     /// What the writer's gauge reads a path it paces delivering, in bits a second
@@ -1641,7 +1682,6 @@ impl DisplayLink {
         self.waiting_ms = (effects.waiting_frames() + effects.left_out_frames()) as f64
             / client_fps.max(1.0)
             * 1000.0;
-        self.waiting_bytes = effects.waiting_bytes();
         self.paced_bps = effects.paced_bps();
         self.page_heard_at = effects.heard_at();
         self.waiting_stood_ms = waited_ms.min(self.waiting_ms);
@@ -3201,58 +3241,104 @@ mod tests {
         );
     }
 
-    #[test]
-    fn what_a_quiet_stream_leaves_with_the_relay_is_no_queue_to_the_steer() {
-        // A desktop sends 300 kbit/s of its 4000 over a path that carries far more. One lost
-        // segment holds what follows it: a tenth of it is acked in the first half second,
-        // one frame in the next, and two checks find frames left out behind it. The round
-        // trips read the floor, and the target stays, where a cut would land on the little
-        // that was acked, also where a probe padded the stream up to the target. A stream
-        // that asked for its target is cut there.
-        for (left_out_kbps, pad_kbps, cut) in [
-            (200.0, 0.0, false),
-            (200.0, 3500.0, false),
-            (3900.0, 0.0, true),
-        ] {
-            let mut s = Steer::new();
-            let plan = |sent_kbps: f64, delivered_kbps: f64, every: usize| AckPlan {
-                delivered_kbps: Some(delivered_kbps),
-                acks: true,
-                spike_at: None,
-                every,
-                sent_kbps: Some(sent_kbps),
-            };
-            let t = s.run(&|_| 20.0, 0.0, 10.0, plan(300.0, 300.0, 1));
-            let t = s.run(&|_| 20.0, t, INTERVAL, plan(300.0, 30.0, 1));
-            assert_eq!(s.current(), 4000.0);
-            s.state.waiting_stood_ms = 300.0;
-            s.state.waiting_bytes = (left_out_kbps * 125.0 * INTERVAL) as usize;
-            s.state.pad_bytes += (pad_kbps * 125.0 * INTERVAL) as u64;
-            s.run(&|_| 20.0, t, INTERVAL, plan(300.0 + pad_kbps, 300.0, 10));
-            assert_eq!(
-                s.current() < 4000.0,
-                cut,
-                "{left_out_kbps}, {pad_kbps}: {:?}",
-                s.rates()
-            );
+    fn plan(sent_kbps: f64, delivered_kbps: f64, every: usize) -> AckPlan {
+        AckPlan {
+            delivered_kbps: Some(delivered_kbps),
+            acks: true,
+            spike_at: None,
+            every,
+            sent_kbps: Some(sent_kbps),
         }
     }
 
     #[test]
-    fn a_steers_first_tick_calls_no_stream_quiet() {
-        // Nothing says yet what the stream asked for, and what stands behind the path counts.
+    fn a_cut_for_what_one_lost_segment_held_is_taken_back() {
+        // A desktop sends 300 kbit/s of its 4000. A lost segment holds what follows it: a tenth
+        // is acked in half a second, and two checks count frames left out behind it. The cut
+        // lands on what was acked. A tick later the round trips say what the path is: at the
+        // floor the target is back with the capacity it had, and what still counts then cuts
+        // nothing more. Where they stand, the cut does.
+        for (after_ms, after_kbps, back) in [(20.0, 6000.0, true), (320.0, 300.0, false)] {
+            let mut s = Steer::new();
+            s.target = 8000.0;
+            s.state.link_kbps = Some(4000.0);
+            let t = s.run(&|_| 20.0, 0.0, 10.0, plan(300.0, 300.0, 1));
+            let t = s.run(&|_| 20.0, t, 0.5, plan(300.0, 30.0, 1));
+            let capacity = s.state.link_steer.as_ref().unwrap().capacity_kbps;
+            s.state.waiting_ms = 300.0;
+            s.state.waiting_stood_ms = 300.0;
+            let t = s.run(&|_| 20.0, t, 0.5, plan(300.0, 300.0, 10));
+            let cut = s.current();
+            assert!(cut < 1000.0, "{:?}", s.rates());
+            // Nothing is acked for a check: it says nothing.
+            let quiet = AckPlan {
+                acks: false,
+                ..plan(300.0, 300.0, 1)
+            };
+            let t = s.run(&|_| 20.0, t, 0.5, quiet);
+            assert_eq!(s.current(), cut, "{:?}", s.rates());
+            let t = s.run(&|_| after_ms, t, 0.5, plan(300.0, after_kbps, 1));
+            if !back {
+                assert!(s.current() <= cut, "{:?}", s.rates());
+                continue;
+            }
+            assert_eq!(s.current(), 4000.0, "{:?}", s.rates());
+            let steer = s.state.link_steer.as_ref().unwrap();
+            assert_eq!(steer.capacity_kbps, capacity);
+            assert_eq!((s.state.waiting_ms, s.state.waiting_stood_ms), (0.0, 0.0));
+            s.run(&|_| 20.0, t, 2.0, plan(300.0, 300.0, 1));
+            assert_eq!(s.current(), 4000.0, "{:?}", s.rates());
+        }
+    }
+
+    #[test]
+    fn a_cut_for_round_trips_that_rose_behind_one_lost_segment_is_taken_back() {
+        // The tick falls as the held frames come through: three acks, each later than the last,
+        // behind some at the floor. On a narrow path the next ones stand as long.
+        for (after_ms, back) in [(20.0, true), (320.0, false)] {
+            let mut s = Steer::new();
+            let mut t = s.run(&|_| 20.0, 0.0, 10.0, plan(300.0, 300.0, 1));
+            t = s.run(&|_| 20.0, t, 0.5, plan(300.0, 30.0, 1));
+            s.run(
+                &|at| 20.0 + 1500.0 * (at - t - 0.3).max(0.0),
+                t,
+                0.5,
+                plan(300.0, 30.0, 1),
+            );
+            let cut = s.current();
+            assert!(cut < 1000.0, "{:?}", s.rates());
+            s.run(&|_| after_ms, t + 0.5, 0.5, plan(300.0, 300.0, 1));
+            assert_eq!(s.current() == 4000.0, back, "{after_ms}: {:?}", s.rates());
+        }
+    }
+
+    #[test]
+    fn a_cut_that_comes_again_is_not_taken_back() {
+        // One held segment after another: the first cut is taken back, the next one stands.
         let mut s = Steer::new();
-        s.state.waiting_stood_ms = 300.0;
-        s.state.waiting_bytes = (3900.0 * 125.0 * INTERVAL) as usize;
-        let plan = AckPlan {
-            delivered_kbps: Some(1000.0),
-            acks: true,
-            spike_at: None,
-            every: 1,
-            sent_kbps: None,
-        };
-        s.run(&|_| 20.0, 1000.0, INTERVAL, plan);
-        assert!(s.current() < 4000.0, "{:?}", s.rates());
+        let mut t = s.run(&|_| 20.0, 0.0, 10.0, plan(300.0, 300.0, 1));
+        for _ in 0..4 {
+            t = s.run(&|_| 20.0, t, 0.5, plan(300.0, 30.0, 1));
+            s.state.waiting_stood_ms = 300.0;
+            t = s.run(&|_| 20.0, t, 0.5, plan(300.0, 300.0, 10));
+        }
+        let rates = s.rates();
+        assert_eq!(rates[1], 4000, "{rates:?}");
+        assert_eq!(rates.iter().filter(|r| **r == 4000).count(), 1, "{rates:?}");
+    }
+
+    #[test]
+    fn the_cut_of_a_stream_that_fills_its_path_is_not_taken_back() {
+        // The writer's pacing keeps a narrow path's round trips inside the allowance, and the
+        // cut is what clears the rest.
+        let mut s = Steer::new();
+        let t = s.flat(20.0, 0.0, 10.0, Some(3000.0));
+        s.state.waiting_stood_ms = 100.0;
+        let t = s.flat(50.0, t, 0.5, Some(3000.0));
+        let cut = s.current();
+        assert!(cut < 3000.0, "{:?}", s.rates());
+        s.flat(20.0, t, 0.5, Some(3000.0));
+        assert_eq!(s.current(), cut, "{:?}", s.rates());
     }
 
     #[test]
