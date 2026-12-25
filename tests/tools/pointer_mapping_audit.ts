@@ -200,6 +200,14 @@ for (const transport of ['WebSocket', 'WebRTC'] as const) {
         `${map(0, 0).join()} ${map(1280, 720).join()} ${map(1281, 721).join()}`);
 }
 
+for (const transport of ['WebSocket', 'WebRTC'] as const) {
+    // A 1280x720 window at a ratio of 2 whose stream has a pixel for each CSS pixel.
+    const { map } = layOut({ transport, density: 1, alignment: 2, css: [640, 360] });
+    Object.assign(window, { devicePixelRatio: 2 });
+    const at = [[0, 0], [200, 100], [201, 101], [1279, 719]].map(([x, y]) => map(x / 2, y / 2).join()).join(' ');
+    check(`${transport}: both device pixels of an enlarged stream pixel are that pixel`, at === '0,0 100,50 100,50 639,359', at);
+}
+
 {
     const input = bare<Input>(Input);
     input._mousePointer = standIn<PointerEvent>({ clientX: 100.6, clientY: 50.6 });

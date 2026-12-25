@@ -278,6 +278,20 @@ type ModifierEvent = KeyboardEvent | (MouseEvent & { isComposing?: undefined; ke
 /** A mouse or pointer event as the button and motion handler reads it; a mouse event predicts nothing. */
 type ButtonMotionEvent = PointerEvent | (MouseEvent & { getPredictedEvents?: undefined });
 
+/**
+ * The stream pixel shown on the device pixel that starts at a position. On a
+ * dense page an enlarged picture spreads a stream pixel over several device
+ * pixels, so the middle of the device pixel decides; elsewhere it is the
+ * nearest one.
+ * @param at Stream pixels from the picture's start, unrounded.
+ * @param scale Stream pixels per CSS pixel.
+ * @returns The pixel, not held to the stream's size.
+ */
+function _streamPixel(at: number, scale: number): number {
+    const dpr = window.devicePixelRatio;
+    return dpr > 1 && scale < dpr ? Math.floor(at + scale / dpr / 2) : Math.round(at);
+}
+
 /** One listener `addListener` registered, as `removeListeners` takes it back. */
 type ListenerRecord = [target: EventTarget, name: string, listener: EventListener, options: AddEventListenerOptions];
 
@@ -4341,8 +4355,8 @@ export class Input {
                             this.m.mouseMultiX * dpr_for_input_coords,
                             this.m.mouseMultiY * dpr_for_input_coords,
                             event.screenX, event.screenY)) {
-                        this.x = Math.round(rx);
-                        this.y = Math.round(ry);
+                        this.x = _streamPixel(rx, this.m.mouseMultiX * dpr_for_input_coords);
+                        this.y = _streamPixel(ry, this.m.mouseMultiY * dpr_for_input_coords);
                         this._holdToDisplay();
                     }
                 } else {
@@ -5108,8 +5122,8 @@ export class Input {
         if (this._mapToLayout(rx, ry, scaleX, scaleY, screenX, screenY)) {
             return true;
         }
-        this.x = Math.max(0, Math.min(box.sinkW, Math.round(rx)));
-        this.y = Math.max(0, Math.min(box.sinkH, Math.round(ry)));
+        this.x = Math.max(0, Math.min(box.sinkW, _streamPixel(rx, scaleX)));
+        this.y = Math.max(0, Math.min(box.sinkH, _streamPixel(ry, scaleY)));
         this._holdToDisplay();
         return true;
     }
@@ -5461,8 +5475,8 @@ export class Input {
                         this.m.mouseMultiX * dpr_for_input_coords,
                         this.m.mouseMultiY * dpr_for_input_coords,
                         touchPoint.screenX, touchPoint.screenY)) {
-                    this.x = Math.round(rx);
-                    this.y = Math.round(ry);
+                    this.x = _streamPixel(rx, this.m.mouseMultiX * dpr_for_input_coords);
+                    this.y = _streamPixel(ry, this.m.mouseMultiY * dpr_for_input_coords);
                     this._holdToDisplay();
                 }
             } else {
