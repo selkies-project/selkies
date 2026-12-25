@@ -413,6 +413,9 @@ struct Device {
     keymap: Option<KeymapPolicy>,
     /// Whether it is the keyboard the keymap change waited for asked for.
     ours: bool,
+    /// Whether it has been resumed before: the keys the user holds are pressed on a keyboard
+    /// once, as it is first resumed.
+    taken_held: bool,
     /// The logical rectangles this device's absolute motion may land in; none means anywhere.
     regions: Vec<Rect>,
 }
@@ -729,6 +732,7 @@ impl Worker {
                     emulating: false,
                     sequence: 0,
                     ours,
+                    taken_held: false,
                 });
             }
             EiEvent::DeviceRemoved(evt) => {
@@ -742,13 +746,24 @@ impl Worker {
             }
             EiEvent::DeviceResumed(evt) => {
                 self.last_serial = evt.serial;
-                if let Some(d) = self.find_mut(&evt.device) {
-                    d.resumed = true;
-                    d.emulating = false;
-                    if d.ours {
-                        d.ours = false;
-                        self.keyboard_resumed();
-                    }
+                let Some(i) = self
+                    .devices
+                    .iter()
+                    .position(|d| d.device == *evt.device.device())
+                else {
+                    return;
+                };
+                let d = &mut self.devices[i];
+                d.resumed = true;
+                d.emulating = false;
+                let first = !std::mem::replace(&mut d.taken_held, true);
+                let keyboard = d.keyboard.is_some();
+                if d.ours {
+                    d.ours = false;
+                    self.keyboard_resumed();
+                }
+                if first && keyboard {
+                    self.press_held(i);
                 }
             }
             EiEvent::KeyboardModifiers(evt) => {
@@ -850,6 +865,100 @@ impl Worker {
         }
     }
 
+    /// Release on the keyboard every key the user holds, before a keymap change replaces it.
+    /// Mutter starts the new keymap with no modifier in effect but goes on counting the old
+    /// keyboard's keys as down on the seat, so the same key pressed or released on the new
+    /// keyboard would be dropped as a repeat and stay dead for the rest of the session
+    /// (measured on 50.1). The modifiers stay held in our books and are pressed again on the new
+    /// keyboard ([`Worker::press_held`]); a held letter is let go, so its release sends nothing.
+    fn lift_held(&mut self) {
+        let Some(i) = self.ready_index(|d| d.keyboard.is_some()) else {
+            return;
+        };
+        let mut keys: Vec<u32> = self
+            .mod_refs
+            .keys()
+            .copied()
+            .chain(self.pressed.values().map(|(evdev, _)| *evdev))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.is_empty() {
+            return;
+        }
+        self.start(i);
+        let kbd = self.devices[i].keyboard.clone().unwrap();
+        for &key in &keys {
+            kbd.key(key, key_state(false));
+        }
+        self.frame(i);
+        let _ = self.context.flush();
+        let modifier = |evdev: u32| {
+            self.mirror.as_ref().is_some_and(|state| {
+                acts_while_held(
+                    state
+                        .key_get_one_sym(xkb::Keycode::new(evdev + EVDEV_OFFSET))
+                        .raw(),
+                )
+            })
+        };
+        let dropped: Vec<u32> = self
+            .pressed
+            .iter()
+            .filter(|(_, (evdev, _))| !modifier(*evdev))
+            .map(|(code, _)| *code)
+            .collect();
+        for code in dropped {
+            let (_, mods) = self.pressed.remove(&code).unwrap();
+            for m in mods {
+                match self.mod_refs.get(&m).copied().unwrap_or(0) {
+                    0 | 1 => {
+                        self.mod_refs.remove(&m);
+                    }
+                    n => {
+                        self.mod_refs.insert(m, n - 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Press on keyboard `index`, just resumed, the modifiers the user holds: they were released
+    /// on the keyboard it replaces ([`Worker::lift_held`]), or went with it on a switch of the
+    /// user's, and their releases come later. Only keys that act while held (Shift, Control,
+    /// Alt, Super, AltGr) are pressed again; a letter would be typed twice, and a lock key
+    /// toggled.
+    fn press_held(&mut self, index: usize) {
+        let Some(state) = self.mirror.as_ref() else {
+            return;
+        };
+        let mut keys: Vec<u32> = self
+            .mod_refs
+            .keys()
+            .copied()
+            .chain(self.pressed.values().map(|(evdev, _)| *evdev))
+            .filter(|&evdev| {
+                acts_while_held(
+                    state
+                        .key_get_one_sym(xkb::Keycode::new(evdev + EVDEV_OFFSET))
+                        .raw(),
+                )
+            })
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.is_empty() {
+            return;
+        }
+        self.start(index);
+        let kbd = self.devices[index].keyboard.clone().unwrap();
+        for key in keys {
+            kbd.key(key, key_state(true));
+            self.mirror_key(key, true);
+        }
+        self.frame(index);
+    }
+
     /// Whether the host's keyboard has no modifier but Num Lock in effect, so a character
     /// typed on its layout's own key comes out as that key's level says.
     fn neutral(&self) -> bool {
@@ -909,11 +1018,17 @@ impl Worker {
         let Some(cycle) = self.cycle.as_mut() else {
             return;
         };
-        if cycle.ask.as_ref().is_some_and(|(_, at)| now >= *at)
-            && let (Some((keymap, _)), Some(link)) = (cycle.ask.take(), self.link.as_ref())
+        if self.link.is_some()
+            && cycle.ask.as_ref().is_some_and(|(_, at)| now >= *at)
+            && let Some((keymap, _)) = cycle.ask.take()
         {
             cycle.deadline = Some(now + KEYMAP_CYCLE_LIMIT);
-            if !link.ask(keymap, self.layout) {
+            self.lift_held();
+            if !self
+                .link
+                .as_ref()
+                .is_some_and(|link| link.ask(keymap, self.layout))
+            {
                 self.give_up("the keymap thread has ended");
             }
             return;
@@ -1305,6 +1420,13 @@ fn button_state(pressed: bool) -> ei::button::ButtonState {
     } else {
         ei::button::ButtonState::Released
     }
+}
+
+/// Whether keysym `sym` is a modifier that acts only while its key is down: Shift, Control,
+/// Meta, Alt, Super, Hyper, AltGr (ISO Level 3 and 5 Shift), and Mode_switch; not the lock and
+/// latch keys, which a second press would toggle.
+fn acts_while_held(sym: u32) -> bool {
+    matches!(sym, 0xffe1..=0xffe4 | 0xffe7..=0xffee | 0xfe03 | 0xfe11 | 0xff7e)
 }
 
 fn key_state(pressed: bool) -> ei::keyboard::KeyState {
@@ -2007,6 +2129,20 @@ mod tests {
         tap(53);
         injector.key(50, None, false);
         assert_eq!(mutter.wait_typed("éXyX"), "éXyX");
+    }
+
+    /// A letter held across a keymap change is not pressed again on the new keyboard: it is
+    /// typed once.
+    #[test]
+    fn a_letter_held_across_a_keymap_change_is_typed_once() {
+        let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
+        let injector = mutter.injector();
+        injector.key(38, None, true);
+        injector.type_text("é");
+        injector.key(38, None, false);
+        injector.key(29, None, true);
+        injector.key(29, None, false);
+        assert_eq!(mutter.wait_typed("aéy"), "aéy");
     }
 
     /// The injector, run against a minimal in-process EIS server, emits the protocol a
