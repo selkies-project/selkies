@@ -1216,9 +1216,8 @@ impl PortalSession {
 /// growing and writing so Mutter may map it while this side still holds it.
 ///
 /// Not against further seals: Mutter 50.1 dereferences a null pointer on a keymap memfd that
-/// already carries `F_SEAL_SEAL`, so the seal usually advised last crashes the Shell
-/// (mutter#5283, seen with 50.1-0ubuntu2.6). The three seals already make the content
-/// immutable.
+/// already carries `F_SEAL_SEAL`, so the seal usually advised last crashes the Shell. The
+/// three seals already make the content immutable.
 pub(crate) fn keymap_memfd(text: &str) -> Result<OwnedFd, String> {
     use std::io::{Seek, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
