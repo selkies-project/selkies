@@ -251,6 +251,8 @@ struct Buffered {
     marker: bool,
     data: Bytes,
     codec: Codec,
+    /// It came on the RTX stream.
+    retransmitted: bool,
 }
 
 /// A frame the jitter buffer completed.
@@ -298,7 +300,9 @@ impl JitterBuffer {
             Some(origin) => (seq.wrapping_sub(origin), origin.wrapping_sub(seq)),
         };
         if misorder < delta {
-            if misorder >= MAX_MISORDER {
+            // One far behind is a sender that restarted its numbering, but on the RTX stream it
+            // is a copy the page probes the path with or that came too late (RFC 4588 4).
+            if misorder >= MAX_MISORDER && !packet.retransmitted {
                 self.remove(self.capacity);
                 self.origin = Some(seq);
                 delta = 0;
@@ -598,7 +602,8 @@ impl RtpReceiver {
             return None;
         }
         let mut packet = packet;
-        if codec.is_rtx() {
+        let retransmitted = codec.is_rtx();
+        if retransmitted {
             let original_ssrc = *self.rtx_ssrc.get(&packet.ssrc)?;
             let apt = codec.apt()?;
             let media = self.codecs.get(&apt)?.clone();
@@ -637,6 +642,7 @@ impl RtpReceiver {
             marker: packet.marker,
             data,
             codec: kind,
+            retransmitted,
         });
         if pli {
             self.send_pli(packet.ssrc);
@@ -995,6 +1001,27 @@ mod tests {
         let next = send(4, 3000, true, &[0x90, 0, 4]);
         assert_eq!(next.len(), 1);
         assert_eq!((next[0].rtp_timestamp, &next[0].data[..]), (3000, &[4][..]));
+    }
+
+    #[test]
+    fn a_retransmission_far_behind_does_not_reset_the_buffer() {
+        let mut r = receiver("video/VP8", 96, 90000, "video");
+        let mut twcc = TwccReceiver::new();
+        let frame = |seq: u16| {
+            let payload = Bytes::from_static(&[0x90, 0, 1]);
+            let mut p = packet(96, seq, 3000 * u32::from(seq), payload);
+            p.marker = true;
+            p
+        };
+        for seq in 0..300 {
+            assert_eq!(r.handle_rtp(frame(seq), 0, 0.0, &mut twcc).len(), 1);
+        }
+        let mut rtx = RtpPacket::new(120, 5000, 300, 8);
+        rtx.payload = Payload::one(Bytes::from_static(&[0, 100, 0x90, 0, 1]));
+        assert!(r.handle_rtp(rtx, 0, 0.0, &mut twcc).is_empty());
+        assert_eq!(r.take_rtcp().count(), 0, "no key frame is asked for");
+        assert_eq!(r.handle_rtp(frame(300), 0, 0.0, &mut twcc).len(), 1);
+        assert_eq!(r.take_rtcp().count(), 0);
     }
 
     #[test]
