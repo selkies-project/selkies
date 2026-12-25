@@ -1175,7 +1175,8 @@ impl Worker {
 
     /// Type `text` as keys from its start; where a character has no key, bind it and the ones
     /// after it that have none, as many as the spare keys hold, and return the text from it on
-    /// to type once the keymap carrying them is in place.
+    /// to type once the keymap carrying them is in place. With no keymap thread left nothing is
+    /// bound: a change nobody asks for would hold all input behind it.
     fn emit_text(&mut self, text: &str) -> Option<String> {
         let mut untyped = 0;
         for (at, ch) in text.char_indices() {
@@ -1196,6 +1197,7 @@ impl Worker {
                 .text
                 .as_mut()
                 .filter(|t| sym != 0 && t.capacity() > 0)
+                .filter(|_| self.link.is_some())
                 .filter(|_| self.retry_at.is_none_or(|at| now >= at))
             else {
                 untyped += 1;
