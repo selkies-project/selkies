@@ -260,12 +260,16 @@ fn jpeg(from: &mut impl Read, fb: &mut Framebuffer, rect: Rect) -> Result<(), St
     }
     let mut packed = vec![0; length(from)?];
     wire::fill(from, &mut packed)?;
+    // The decoder's own limit is for progressive ones alone. Coded data has no such pair of bytes.
+    let scans = packed.windows(2).filter(|pair| *pair == [0xff, 0xda]);
+    if scans.count() > MAX_SCANS {
+        return Err(format!("Tight: a JPEG of more than {MAX_SCANS} scans"));
+    }
     let (width, height) = (usize::from(rect.w), usize::from(rect.h));
     let options = DecoderOptions::default()
         .set_max_width(width)
         .set_max_height(height)
         .set_strict_mode(true)
-        .jpeg_set_max_scans(MAX_SCANS)
         .jpeg_set_out_colorspace(ColorSpace::BGRA);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&packed), options);
     let broken = |e| format!("Tight: a JPEG that cannot be decoded: {e}");
@@ -595,6 +599,16 @@ mod tests {
         let mut huge = JPEG.to_vec();
         huge[size..size + 4].fill(0xff);
         assert!(once(rect, &with_jpeg(&huge)).is_err());
+    }
+
+    /// Each has the decoder go over the picture again, and tens of thousands fit into a rectangle.
+    #[test]
+    fn a_jpeg_of_many_scans_is_refused() {
+        let start = JPEG.windows(2).position(|two| two == [0xff, 0xda]);
+        let (head, scan) = JPEG[..JPEG.len() - 2].split_at(start.unwrap());
+        let many = [head, &scan.repeat(MAX_SCANS + 1), &[0xff, 0xd9]].concat();
+        let refused = once(Rect::new(0, 0, 16, 8), &with_jpeg(&many)).unwrap_err();
+        assert!(refused.contains("more than 16 scans"), "{refused}");
     }
 
     #[test]
