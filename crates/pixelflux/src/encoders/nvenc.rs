@@ -219,18 +219,25 @@ struct CudaFunctions {
     cuMemHostRegister_v2:
         unsafe extern "C" fn(p: *mut c_void, bytesize: usize, flags: u32) -> CUresult,
     cuMemHostUnregister: unsafe extern "C" fn(p: *mut c_void) -> CUresult,
-    cuGraphicsEGLRegisterImage: unsafe extern "C" fn(
-        pCudaResource: *mut CUgraphicsResource,
-        image: EGLImageKHR,
-        flags: u32,
-    ) -> CUresult,
+    /// EGL interop entry points, bound only where present: drivers without EGL interop (such as
+    /// WSL2's `libcuda.so.1`) still probe and encode host frames through NVENC, while dmabuf
+    /// imports return an error instead of failing `load_cuda`.
+    cuGraphicsEGLRegisterImage: Option<
+        unsafe extern "C" fn(
+            pCudaResource: *mut CUgraphicsResource,
+            image: EGLImageKHR,
+            flags: u32,
+        ) -> CUresult,
+    >,
     cuGraphicsUnregisterResource: unsafe extern "C" fn(resource: CUgraphicsResource) -> CUresult,
-    cuGraphicsResourceGetMappedEglFrame: unsafe extern "C" fn(
-        pEglFrame: *mut CUeglFrame,
-        resource: CUgraphicsResource,
-        index: u32,
-        mipLevel: u32,
-    ) -> CUresult,
+    cuGraphicsResourceGetMappedEglFrame: Option<
+        unsafe extern "C" fn(
+            pEglFrame: *mut CUeglFrame,
+            resource: CUgraphicsResource,
+            index: u32,
+            mipLevel: u32,
+        ) -> CUresult,
+    >,
     cuDeviceGetCount: unsafe extern "C" fn(count: *mut i32) -> CUresult,
     cuDeviceGetName: unsafe extern "C" fn(name: *mut c_char, len: i32, dev: CUdevice) -> CUresult,
     cuDeviceGetUuid: unsafe extern "C" fn(uuid: *mut CUuuid, dev: CUdevice) -> CUresult,
@@ -2109,12 +2116,15 @@ impl NvencEncoder {
                 cuLaunchKernel: load!(lib, b"cuLaunchKernel\0"),
                 cuMemHostRegister_v2: load!(lib, b"cuMemHostRegister_v2\0"),
                 cuMemHostUnregister: load!(lib, b"cuMemHostUnregister\0"),
-                cuGraphicsEGLRegisterImage: load!(lib, b"cuGraphicsEGLRegisterImage\0"),
+                cuGraphicsEGLRegisterImage: lib
+                    .get(b"cuGraphicsEGLRegisterImage\0")
+                    .ok()
+                    .map(|s| *s),
                 cuGraphicsUnregisterResource: load!(lib, b"cuGraphicsUnregisterResource\0"),
-                cuGraphicsResourceGetMappedEglFrame: load!(
-                    lib,
-                    b"cuGraphicsResourceGetMappedEglFrame\0"
-                ),
+                cuGraphicsResourceGetMappedEglFrame: lib
+                    .get(b"cuGraphicsResourceGetMappedEglFrame\0")
+                    .ok()
+                    .map(|s| *s),
                 cuDeviceGetCount: load!(lib, b"cuDeviceGetCount\0"),
                 cuDeviceGetName: load!(lib, b"cuDeviceGetName\0"),
                 cuDeviceGetUuid: load!(lib, b"cuDeviceGetUuid\0"),
@@ -4727,6 +4737,16 @@ impl NvencEncoder {
                     (self.cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
                     return Err("a session opened without an EGL display imports no dmabuf".into());
                 };
+                let (Some(register_egl_image), Some(get_mapped_egl_frame)) = (
+                    self.cuda.cuGraphicsEGLRegisterImage,
+                    self.cuda.cuGraphicsResourceGetMappedEglFrame,
+                ) else {
+                    (self.cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
+                    return Err(
+                        "CUDA driver lacks EGL interop symbols; dmabuf import is unavailable"
+                            .into(),
+                    );
+                };
                 let stride = plane0.stride as i32;
                 let offset = plane0.offset as i32;
 
@@ -4763,21 +4783,15 @@ impl NvencEncoder {
                 }
 
                 let mut cuda_resource: CUgraphicsResource = ptr::null_mut();
-                if (self.cuda.cuGraphicsEGLRegisterImage)(&mut cuda_resource, egl_image, 1)
-                    != CUresult::CUDA_SUCCESS
-                {
+                if register_egl_image(&mut cuda_resource, egl_image, 1) != CUresult::CUDA_SUCCESS {
                     (egl.eglDestroyImageKHR)(self.egl_display, egl_image);
                     (self.cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
                     return Err("Failed to register EGLImage".into());
                 }
 
                 let mut egl_frame: CUeglFrame = std::mem::zeroed();
-                if (self.cuda.cuGraphicsResourceGetMappedEglFrame)(
-                    &mut egl_frame,
-                    cuda_resource,
-                    0,
-                    0,
-                ) != CUresult::CUDA_SUCCESS
+                if get_mapped_egl_frame(&mut egl_frame, cuda_resource, 0, 0)
+                    != CUresult::CUDA_SUCCESS
                 {
                     (self.cuda.cuGraphicsUnregisterResource)(cuda_resource);
                     (egl.eglDestroyImageKHR)(self.egl_display, egl_image);
