@@ -213,6 +213,20 @@ function JobStateIcon({ job }: { job: AppJob }) {
 }
 
 /**
+ * A job's download progress as a thin bar.
+ * @param props The job, how far it is in percent, and where the bar sits.
+ * @returns The bar.
+ */
+function JobProgress({ job, percent, className }: { job: AppJob; percent: number; className: string }) {
+    return (
+        <div role="progressbar" aria-label={jobLabel(job)} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(percent)}
+            className={cn("overflow-hidden rounded-full bg-muted", className)}>
+            <div className="h-full bg-primary transition-[width]" style={{ width: `${percent}%` }} />
+        </div>
+    );
+}
+
+/**
  * A job's header: its state, what it does, its download progress, and the
  * button that cancels it while pending or clears it once finished.
  * @param props The job.
@@ -230,11 +244,7 @@ function JobHeader({ job }: { job: AppJob }) {
                         <span className="shrink-0 font-mono text-[0.625rem] text-destructive">{job.code}</span>
                     )}
                 </div>
-                {job.progress !== null && !finished && (
-                    <div className="mt-1 h-1 overflow-hidden rounded-full bg-muted">
-                        <div className="h-full bg-primary transition-[width]" style={{ width: `${job.progress}%` }} />
-                    </div>
-                )}
+                {job.progress !== null && !finished && <JobProgress job={job} percent={job.progress} className="mt-1 h-1" />}
             </div>
             <Button
                 variant="ghost"
@@ -671,11 +681,7 @@ const parsedData = { include: Array.isArray(listed) ? listed.filter(isApp) : [] 
                                                             {app.full_name}
                                                         </CardTitle>
                                                     </CardContent>
-                                                    {pending?.progress != null && (
-                                                        <div className="absolute inset-x-2 bottom-1.5 h-0.5 overflow-hidden rounded-full bg-muted">
-                                                            <div className="h-full bg-primary transition-[width]" style={{ width: `${pending.progress}%` }} />
-                                                        </div>
-                                                    )}
+                                                    {pending?.progress != null && <JobProgress job={pending} percent={pending.progress} className="absolute inset-x-2 bottom-1.5 h-0.5" />}
                                                 </Card>
                                             );
                                         })

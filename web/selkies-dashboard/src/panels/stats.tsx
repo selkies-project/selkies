@@ -332,8 +332,8 @@ function Uplinks({ latest }: { latest: Snapshot["latest"] }) {
   if (!latest || !(latest.mic || latest.webcam)) return null;
   return (
     <div className="flex flex-col gap-1 text-muted-foreground pointer-events-none">
-      {latest.mic && <div className="flex items-center gap-1.5"><Mic className="h-3.5 w-3.5" aria-label="mic" />{latest.mic}</div>}
-      {latest.webcam && <div className="flex items-center gap-1.5"><Video className="h-3.5 w-3.5" aria-label="webcam" />{latest.webcam}</div>}
+      {latest.mic && <div className="flex items-center gap-1.5"><Mic role="img" className="h-3.5 w-3.5" aria-label={t("topMenu.microphone")} />{latest.mic}</div>}
+      {latest.webcam && <div className="flex items-center gap-1.5"><Video role="img" className="h-3.5 w-3.5" aria-label={t("topMenu.webcam")} />{latest.webcam}</div>}
     </div>
   );
 }

@@ -34,19 +34,19 @@ interface SwitchRowProps {
   /** The element id, which tests and labels address. */
   id: string;
   label: React.ReactNode;
-  /** The control's detail, shown on hover after the label. */
+  /** The control's detail, shown on hover after the label and read to a screen reader with the switch. */
   title?: string;
   checked: boolean;
   onToggle: () => void;
   disabled?: boolean;
 }
 
-/** A label with a switch at the row's end; the id names the switch button itself, as a native control's would. */
+/** A label with a switch at the row's end; the id is the switch button's own, which makes the label its name. */
 export function SwitchRow({ id, label, title, checked, onToggle, disabled }: SwitchRowProps) {
   return (
     <div className="setting-item toggle-item flex items-center justify-between gap-3">
       <Label htmlFor={id} title={hint(label, title)} className="min-w-0"><Clip>{label}</Clip></Label>
-      <Switch id={id} nativeButton checked={checked} onCheckedChange={onToggle} disabled={disabled} />
+      <Switch id={id} nativeButton render={<button type="button" />} checked={checked} onCheckedChange={onToggle} disabled={disabled} aria-description={title} />
     </div>
   );
 }

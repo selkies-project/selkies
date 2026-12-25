@@ -28,6 +28,11 @@
 // surface's, so the ring, not its fill, is what separates it from the track.
 // Disabled controls are exempt.
 //
+// told: the same views on a desktop and a phone, and the prompts beside them,
+// as the browser's accessibility tree gives them to a screen reader: every
+// control and dialog has a name, no other's, and a dialog that closes gives
+// the keyboard back to something on screen. About two minutes a layout.
+//
 // spacing: the rows of a panel keep one rhythm. A label sits one field gap
 // above its control and a row one stack gap below the last, the sidebar's
 // sections end as far under their last row as each other, and a bar layout's
@@ -124,6 +129,17 @@ const MUST: Record<string, readonly string[]> = {
 };
 // A touch client's own views; its tools are more than a fan holds, so the edge fan has a second page there.
 const MUST_TOUCH: Record<string, readonly string[]> = { default: ['soft keys', 'touch gamepad', 'toast print'], wish: ['soft keys', 'touch gamepad', 'toast print'], edge: ['fan page 2', 'soft keys', 'touch gamepad', 'toast print'] };
+
+// The roles whose element a screen reader's user lands on or is sent into, so each has to have a name.
+const NAMED = new Set(['button', 'checkbox', 'combobox', 'dialog', 'alertdialog', 'link', 'listbox', 'menu', 'menuitem', 'menuitemcheckbox', 'option', 'progressbar', 'searchbox', 'slider', 'spinbutton', 'switch', 'tab', 'textbox']);
+
+const TOLD_KEYS = ['name', 'alike', 'back'] as const;
+type Told = (typeof TOLD_KEYS)[number];
+const TOLD: Record<Told, string> = {
+    name: 'every control and dialog has a name',
+    alike: 'no two in a view are told alike',
+    back: 'a dialog gives the keyboard back',
+};
 
 type Row = Record<string, unknown>;
 const r = (v: unknown): string => JSON.stringify(v);
@@ -223,6 +239,10 @@ interface Walk {
     found: Row[];
     views: string[];
     touch: boolean;
+    /** Reads a view in place of the contrast audit. */
+    read?: (view: string) => Promise<void>;
+    /** Reads the page once the dialog of a view is closed. */
+    closed?: (view: string) => Promise<void>;
 }
 
 /** One view at rest, hovered (where a pointer hovers) and focused, scrolled through each time. */
@@ -230,6 +250,10 @@ async function audit(page: Page, view: string, w: Walk): Promise<void> {
     await sleep(500);
     await settled(page);
     w.views.push(view);
+    if (w.read) {
+        await w.read(view);
+        return;
+    }
     await sweep(page, view, 'rest', w.found);
     if (!w.touch) await forced(page, ['hover'], () => sweep(page, view, 'hovered', w.found));
     await call(page, REST_JS, INTERACTIVE);
@@ -265,6 +289,7 @@ async function dialogView(page: Page, opener: Locator, tag: string, name: string
     if (await waitFor(page, '[role="dialog"]')) await audit(page, `${tag} ${name} dialog`, w);
     await page.keyboard.press('Escape');
     await sleep(500);
+    await w.closed?.(`${tag} ${name} dialog`);
 }
 
 async function sidebarViews(page: Page, tag: string, w: Walk): Promise<void> {
@@ -399,6 +424,7 @@ async function barViews(page: Page, tag: string, w: Walk): Promise<void> {
             await page.locator(`[role="menu"] [role="menuitem"]:has-text("${name}")`).first().click();
             if (await waitFor(page, '[role="dialog"]')) await audit(page, `${tag} ${name} dialog`, w);
             await closeDialogs(page);
+            await w.closed?.(`${tag} ${name} dialog`);
         }
     }
     // The floating panels and the stats, each opened by its own button and closed by it again.
@@ -456,6 +482,12 @@ async function pageFor(browser: Browser, url: string, theme: string, client: Bro
     return page;
 }
 
+/** Appends what failed to the file `LOOK_DUMP` names, in full, a JSON object a line. */
+function dump(rows: Row[]): void {
+    const file = process.env.LOOK_DUMP ?? '';
+    if (file && /^\/[^\0]*$/.test(file) && !file.split('/').includes('..')) rows.forEach((row) => { appendFileSync(file, `${r(row)}\n`); });
+}
+
 async function contrastBlock(host: Host, res: Checks, layout: string): Promise<void> {
     const { url } = await host.start({ label: `contrast-${layout}`, mode: 'websockets', env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: layout } });
     try {
@@ -485,14 +517,78 @@ async function contrastBlock(host: Host, res: Checks, layout: string): Promise<v
                             below.push(f);
                         }
                     }
-                    const dump = process.env.LOOK_DUMP ?? '';
-                    if (dump && /^\/[^\0]*$/.test(dump) && !dump.split('/').includes('..')) {
-                        for (const f of below) appendFileSync(dump, `${r({ ...f, layout, theme })}\n`);
-                    }
+                    dump(below.map((f) => ({ ...f, layout, theme })));
                     const kinds = [...new Set(rows.map((f) => String(f.kind)))].sort();
                     res.check(`${layout} ${theme}, ${state}: ${rows.length} texts, icons and controls read at AA (${kinds.join(', ')})`, below.length === 0 && rows.length > 100,
                         below.slice(0, 8).map((f) => [f.view, f.kind, f.text, f.ratio, (typeof f.where === 'string' ? f.where : '').slice(-50)]));
                 }
+            }
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+}
+
+/** What is wrong with a view for a screen reader and the keyboard, by the check it fails (TOLD). */
+async function toldBadly(page: Page): Promise<[Told, string][]> {
+    const cdp = await page.context().newCDPSession(page);
+    const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+    await cdp.detach();
+    const bad: [Told, string][] = [];
+    const met = new Set<string>();
+    for (const node of nodes.filter((n) => !n.ignored)) {
+        const [role, name] = [String(node.role?.value), String(node.name?.value ?? '').trim()];
+        if (NAMED.has(role) && !name) bad.push(['name', role]);
+        // Two ways to the same end may share a name: a dialog's corner and its foot, the menu's foot and the fan.
+        if (['button', 'link', 'switch'].includes(role) && !['Close', 'Translucent panels'].includes(name) && met.has(`${role} ${name}`)) bad.push(['alike', `${role} ${name}`]);
+        met.add(`${role} ${name}`);
+    }
+    return bad;
+}
+
+/** The dialogs the walk of a layout does not open: an application's file prompt, by a message as the core sends it, and, from the sidebar, the diagnostics and the second screen's arrows. */
+async function promptViews(page: Page, tag: string, layout: string, w: Walk): Promise<void> {
+    await within(page.evaluate("window.postMessage({ type: 'fileDialog', request: { id: 'look', mode: 'save', title: '', name: 'a.txt', multiple: false, directory: false, accept: [], accept_label: '' } }, location.origin)"));
+    if (await waitFor(page, '[role="dialog"]')) await audit(page, `${tag} file prompt`, w);
+    await page.getByRole('button', { name: 'Session files' }).click();
+    await audit(page, `${tag} file prompt, session files`, w);
+    await closeDialogs(page);
+    await w.closed?.(`${tag} file prompt`);
+    if (layout !== 'default') return;
+    await sidebarSection(page, 'Stats', true);
+    await dialogView(page, page.locator('.sidebar button:has-text("Export diagnostics")'), tag, 'diagnostics', w);
+    await within(page.evaluate('window.open = () => null'));
+    await sidebarSection(page, 'Screen Settings', true);
+    await page.locator('.sidebar button:has-text("Add Screen")').click();
+    if (await waitFor(page, '.screen-placement-overlay button')) await audit(page, `${tag} second screen`, w);
+    await page.keyboard.press('Escape');
+}
+
+async function toldBlock(host: Host, res: Checks, layout: string): Promise<void> {
+    const { url } = await host.start({ label: `told-${layout}`, mode: 'websockets', env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: layout } });
+    try {
+        const browser = await launchBrowser('chromium');
+        try {
+            for (const [name, client, touch] of CLIENTS.filter(([kind]) => kind !== 'tablet')) {
+                const page = await pageFor(browser, url, 'light', client);
+                const bad = { name: new Map<string, string>(), alike: new Map<string, string>(), back: new Map<string, string>() } satisfies Record<Told, Map<string, string>>;
+                const w: Walk = { found: [], views: [], touch, read: async (view) => {
+                    for (const [check, what] of await toldBadly(page)) if (!bad[check].has(what)) bad[check].set(what, view.slice(name.length + 1));
+                }, closed: async (view) => {
+                    const at = await within(page.evaluate(() => (document.activeElement === document.body || !document.activeElement?.checkVisibility({ visibilityProperty: true }) ? document.activeElement?.tagName ?? 'nothing' : '')));
+                    if (at) bad.back.set(view.slice(name.length + 1), at);
+                } };
+                await (layout === 'default' ? sidebarViews : barViews)(page, name, w);
+                await noticeViews(page, name, w);
+                await promptViews(page, name, layout, w);
+                await page.context().close();
+                const want = [...MUST[layout], ...(touch ? MUST_TOUCH[layout] : []), 'file prompt', ...(layout === 'default' ? ['diagnostics dialog', 'second screen'] : [])];
+                const missing = want.filter((view) => !w.views.includes(`${name} ${view}`));
+                res.check(`${layout} ${name}: every view opens for a screen reader (${w.views.length} views)`, missing.length === 0, missing);
+                TOLD_KEYS.forEach((key) => { res.check(`${layout} ${name}: ${TOLD[key]}`, bad[key].size === 0, Object.fromEntries(bad[key])); });
+                dump(TOLD_KEYS.flatMap((key) => [...bad[key]].map(([control, view]) => ({ layout, client: name, check: key, control, view }))));
             }
         } finally {
             await browser.close();
@@ -593,7 +689,7 @@ async function spacingBlock(host: Host, res: Checks, layout: string): Promise<vo
     }
 }
 
-for (const which of ['contrast-default', 'contrast-wish', 'contrast-edge', 'spacing']) {
+for (const which of ['contrast-default', 'contrast-wish', 'contrast-edge', 'told-default', 'told-wish', 'told-edge', 'spacing']) {
     test(which, async () => {
         const [kind, only] = which.split('-');
         const layouts = only ? [only] : [...LAYOUTS];
@@ -604,6 +700,7 @@ for (const which of ['contrast-default', 'contrast-wish', 'contrast-edge', 'spac
                 const res = new Checks(`look-${kind}-${layout}`);
                 blocks.push(res);
                 if (kind === 'contrast') await contrastBlock(host, res, layout);
+                else if (kind === 'told') await toldBlock(host, res, layout);
                 else await spacingBlock(host, res, layout);
             }
         } finally {

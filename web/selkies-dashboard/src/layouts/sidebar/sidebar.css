@@ -583,7 +583,7 @@ html[data-translucency="3"] .stream-strip { background: rgba(0, 0, 0, 0.35); }
 /* The links' caption sits on the list's edges, its mark centered over the copy buttons. */
 .sidebar .sharing-header { padding: 0; }
 .sidebar .sharing-header > span:first-child { font-size: 13px; }
-.sidebar .sharing-info { width: 30px; }
+.sidebar .sharing-info { width: 30px; cursor: help; }
 .sidebar .sharing-link-item { padding: 7px 0; border-bottom: 1px solid var(--sk-border-soft); }
 .sidebar .sharing-link-item:last-child { border-bottom: none; padding-bottom: 0; }
 .sidebar .sharing-link {

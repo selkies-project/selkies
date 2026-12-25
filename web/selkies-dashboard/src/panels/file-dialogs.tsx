@@ -128,7 +128,7 @@ function SessionFiles({ request, onAnswer, footer }: {
         </Button>
         <span className="truncate">/{dir}</span>
       </div>
-      <div role="listbox" aria-multiselectable={request.multiple} className="max-h-64 overflow-y-auto rounded border">
+      <div role="listbox" aria-label={t("fileDialog.sessionFiles")} aria-multiselectable={request.multiple} className="max-h-64 overflow-y-auto rounded border">
         {listing}
       </div>
       {saving && <Input aria-label={t("fileDialog.fileName")} value={name} onChange={(e) => setName(e.target.value)} />}

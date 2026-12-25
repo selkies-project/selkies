@@ -507,8 +507,9 @@ interface FileRowProps {
  */
 function FileRow({ file, view, allowDownload, t, onOpen, onDownload }: FileRowProps) {
   const Icon = file.is_dir ? Folder : FileIcon
+  const nameId = React.useId()
 
-  // Every row carries the button: a file's downloads that file, a folder's
+  // Every row carries the button, named with the file it is for: a file's downloads that file, a folder's
   // downloads the folder as an archive. The row's own click is the navigation,
   // so the button is what keeps the download from depending on knowing a row
   // is clickable.
@@ -517,6 +518,8 @@ function FileRow({ file, view, allowDownload, t, onOpen, onDownload }: FileRowPr
       variant="ghost"
       size="icon-sm"
       aria-label={t("files.download")}
+      id={`${nameId}-download`}
+      aria-labelledby={`${nameId}-download ${nameId}`}
       title={t("files.download")}
       className="relative"
       onClick={() => onDownload(file)}
@@ -539,8 +542,8 @@ function FileRow({ file, view, allowDownload, t, onOpen, onDownload }: FileRowPr
           onClick={() => onOpen(file)}
           className="flex min-w-0 items-center gap-2 text-left after:absolute after:inset-0 after:content-['']"
         >
-          <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
-          <span className="truncate text-sm font-medium">{file.name}</span>
+          <Icon className="h-4 w-4 shrink-0 text-muted-foreground" {...(file.is_dir ? { role: "img", "aria-label": t("files.folderLabel") } : {})} />
+          <span id={nameId} className="truncate text-sm font-medium">{file.name}</span>
         </button>
         <div className="max-sm:hidden text-xs text-muted-foreground">{formatBytes(file.size)}</div>
         <div className="max-lg:hidden text-xs text-muted-foreground">{formatDate(file.mtime)}</div>
@@ -560,7 +563,7 @@ function FileRow({ file, view, allowDownload, t, onOpen, onDownload }: FileRowPr
           <Icon className="h-4 w-4 text-muted-foreground" />
         </div>
         <div className="min-w-0">
-          <div className="truncate text-sm font-medium">{file.name}</div>
+          <div id={nameId} className="truncate text-sm font-medium">{file.name}</div>
           <div className="mt-1 text-xs text-muted-foreground">
             {file.is_dir ? t("files.folderLabel") : formatBytes(file.size)} · {formatDate(file.mtime)}
           </div>
