@@ -16,14 +16,14 @@ use std::path::Path;
 
 use selkies_winsec::files::state_dir_in;
 
-/// The files the server and its commands make in the state directory.
-const MADE: [&str; 7] = [
+/// The files the server and its commands make in the state directory, but for the saved display
+/// layout, which goes as it is put back: a server that still runs holds it, and needs it yet.
+const MADE: [&str; 6] = [
     "selkies.pem",
     "selkies.key",
     super::password::FILE,
     "server.log",
     "server.old.log",
-    "display-layout.txt",
     "display-layout.lock",
 ];
 /// The print spool, which goes where no document waits in it.
@@ -108,5 +108,21 @@ mod tests {
         left.sort();
         assert_eq!(left, ["print", "rtc.json"]);
         assert!(dir.join("print/letter.pdf").is_file());
+    }
+
+    /// A server started by hand runs on as the product is removed, and has yet to put the user's
+    /// monitors back.
+    #[test]
+    fn a_layout_a_server_holds_stays_for_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let top = tempfile::tempdir().unwrap();
+        let file = |name: &str| top.path().join(name);
+        std::fs::write(file("display-layout.txt"), "x").unwrap();
+        std::fs::write(file("selkies.key"), "x").unwrap();
+        let mut held = std::fs::OpenOptions::new();
+        let held = held.write(true).create(true).truncate(false).share_mode(0);
+        let _held = held.open(file("display-layout.lock")).unwrap();
+        assert!(remove(top.path()).is_err());
+        assert!(file("display-layout.txt").exists() && !file("selkies.key").exists());
     }
 }
