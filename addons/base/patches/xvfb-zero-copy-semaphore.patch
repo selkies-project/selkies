@@ -19,18 +19,18 @@ both sides share does.
   context has GL_EXT_semaphore_fd.
 
 diff --git a/glamor/glamor_egl.c b/glamor/glamor_egl.c
-index 082e794..576342c 100644
+index 861b069..92d48e5 100644
 --- a/glamor/glamor_egl.c
 +++ b/glamor/glamor_egl.c
-@@ -1783,6 +1783,65 @@ glamor_egl_flush_fenced(ScreenPtr screen)
-     return fd;
+@@ -1726,6 +1726,65 @@ glamor_egl_syncobj_supported(ScreenPtr screen)
+ #endif /* GLAMOR_DRI3_SYNCOBJ */
  }
  
 +/*
 + * GPU semaphores a client shares with glamor's context (GL_EXT_semaphore_fd).
 + * Work the client queues on another API of the same GPU can wait on one for
 + * the rendering glamor queued before its signal, with no CPU round trip in
-+ * between: a sync file (glamor_egl_flush_fenced) does not do that on every
++ * between: a sync file (glamor_egl_flush_fence_fd) does not do that on every
 + * driver, NVIDIA's waiting for it on the CPU.
 + */
 +Bool
@@ -85,16 +85,16 @@ index 082e794..576342c 100644
 +    glDeleteSemaphoresEXT(1, &semaphore);
 +}
 +
- static dri3_screen_info_rec glamor_dri3_info = {
-     .version = 2,
- 
+ static void glamor_egl_pixmap_destroy(CallbackListPtr *pcbl, ScreenPtr pScreen, PixmapPtr pixmap)
+ {
+     ScreenPtr screen = pixmap->drawable.pScreen;
 diff --git a/glamor/glamor_egl.h b/glamor/glamor_egl.h
-index dcc5cb9..e2ab6b2 100644
+index df90e44..6aa8049 100644
 --- a/glamor/glamor_egl.h
 +++ b/glamor/glamor_egl.h
-@@ -91,6 +91,24 @@ Bool glamor_egl_syncobj_capable(ScreenPtr screen);
+@@ -81,6 +81,24 @@ typedef struct {
   */
- int glamor_egl_flush_fenced(ScreenPtr screen);
+ Bool glamor_egl_init_internal(const glamor_egl_conf_t* glamor_egl_conf, int *caps);
  
 +/**
 + * Whether the screen shares GPU semaphores with clients (GL_EXT_semaphore_fd).
@@ -118,18 +118,18 @@ index dcc5cb9..e2ab6b2 100644
   * Create an EGLDisplay from a native display type. This is a little quirky
   * for a few reasons.
 diff --git a/hw/vfb/InitOutput.c b/hw/vfb/InitOutput.c
-index 779be96..78381c5 100644
+index e23f474..9a219ac 100644
 --- a/hw/vfb/InitOutput.c
 +++ b/hw/vfb/InitOutput.c
-@@ -82,6 +82,7 @@ from The Open Group.
+@@ -84,6 +84,7 @@ from The Open Group.
  #include "glamor.h"
  #include "glamor_egl.h"
  #include "glamor_priv.h"
 +#include "vfbsemaphore.h"
  #ifdef DRI3
- #include "Xext/present/present_priv.h"
+ #include "present.h"
  #endif
-@@ -146,6 +147,8 @@ typedef struct {
+@@ -148,6 +149,8 @@ typedef struct {
  #ifdef GLAMOR
      int dri_fd;
      Bool gpuScreen;
@@ -138,7 +138,7 @@ index 779be96..78381c5 100644
      CreateScreenResourcesProcPtr createScreenResources;
  #endif
  } vfbScreenInfo, *vfbScreenInfoPtr;
-@@ -961,6 +964,7 @@ vfbGlamorInit(ScreenPtr pScreen)
+@@ -969,6 +972,7 @@ vfbGlamorInit(ScreenPtr pScreen)
          close(pvfb->dri_fd);
          return FALSE;
      }
@@ -146,7 +146,7 @@ index 779be96..78381c5 100644
  
      /* Software renderers keep the memory framebuffer: a readback from
       * llvmpipe is a memcpy, and the GPU path would only add overhead. */
-@@ -1502,4 +1506,18 @@ InitOutput(int argc, char **argv)
+@@ -1513,4 +1517,18 @@ InitOutput(int argc, char **argv)
          }
      }
  
@@ -166,10 +166,10 @@ index 779be96..78381c5 100644
 +#endif
  }                               /* end InitOutput */
 diff --git a/hw/vfb/meson.build b/hw/vfb/meson.build
-index 65f6ccc..0b85c1b 100644
+index 659786b..5ecf529 100644
 --- a/hw/vfb/meson.build
 +++ b/hw/vfb/meson.build
-@@ -9,6 +9,7 @@ srcs = [
+@@ -11,6 +11,7 @@ srcs = [
  vfb_glamor = []
  if build_glamor
      vfb_glamor += glamor

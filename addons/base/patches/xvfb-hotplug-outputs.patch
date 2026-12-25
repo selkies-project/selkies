@@ -17,7 +17,7 @@ framebuffer.
   and the screen's physical size is given to an output only while its CRTC
   is the whole screen.
 
-Applies after xvfb-gpu-screen-pixmap.patch (xlibre-xserver-25.2.2).
+Applies after xvfb-gpu-screen-pixmap.patch (xlibre-xserver-25.2.4).
 
 diff --git a/hw/vfb/InitOutput.c b/hw/vfb/InitOutput.c
 --- a/hw/vfb/InitOutput.c

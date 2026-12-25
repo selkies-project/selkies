@@ -364,9 +364,9 @@ own_archives "${d}/build"
 ninja -C "${d}/build" hw/xwayland/Xwayland
 install -Dm755 "${d}/build/hw/xwayland/Xwayland" "${TREE}/libexec/selkies/Xwayland"
 
-XLIBRE_TAG="xlibre-xserver-25.2.2"
+XLIBRE_TAG="xlibre-xserver-25.2.4"
 d="$(fetch "https://github.com/X11Libre/xserver/archive/refs/tags/${XLIBRE_TAG}.tar.gz" \
-    3c1f07f4b5f8a483473097be4b964ee97a2b92adde9de6c0d8d9d7217a382810 xlibre)"
+    e7d73947858b822bad93e331d48d86476fd44c986b274f2363e7bf217511a381 xlibre)"
 for p in "${REPO}"/addons/base/patches/xvfb-*.patch "${REPO}"/infra/bundle/patches/xlibre-*.patch; do
     patch -d "${d}" -p1 < "${p}"
 done
