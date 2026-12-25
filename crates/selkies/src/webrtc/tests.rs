@@ -3035,9 +3035,8 @@ async fn owner_an_heir_that_held_no_size_is_told_it_owns_the_display() {
     }
 }
 
-/// A STUN server that never answers, for the peers the engine starts from here on: their
-/// server-reflexive gathering waits out its bound, holding their start. It answers nothing once
-/// dropped either.
+/// A STUN server that never answers, for the peers the engine starts from here on: their start
+/// waits the 300 ms an offer waits for one. It answers nothing once dropped either.
 fn silent_stun(rig: &Rig) -> std::net::UdpSocket {
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = silent.local_addr().unwrap();
@@ -3065,7 +3064,7 @@ async fn a_peer_still_gathering_keeps_its_display_consumed() {
             .start_rtc_connection(PeerRequest::new("b", ClientType::Controller, "primary"))
             .await
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         rig.service.engine.peers.lock().get("b").is_none(),
         "b is still gathering"
@@ -3096,7 +3095,7 @@ async fn an_aborted_start_leaves_its_display_releasable() {
             .start_rtc_connection(PeerRequest::new("b", ClientType::Controller, "primary"))
             .await
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     start.abort();
     assert!(start.await.is_err_and(|e| e.is_cancelled()));
     rig.service
@@ -3110,11 +3109,15 @@ async fn an_aborted_start_leaves_its_display_releasable() {
 }
 
 /// The owner's reload keeps the display while its new connection gathers against a STUN server
-/// that never answers, which outlasts the reconnect grace: its session has started, its peer
-/// connection is not in the engine yet.
+/// that never answers, which outlasts a reconnect grace of 50 ms: its session has started, its
+/// peer connection is not in the engine yet.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_a_reload_still_gathering_keeps_the_display() {
-    let rig = Rig::new((1920, 1080), quick());
+    let timings = Timings {
+        reconnect_grace_s: 0.05,
+        ..Timings::default()
+    };
+    let rig = Rig::new((1920, 1080), timings);
     rig.service.begin().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     rig.peer("a", ClientType::Controller, "primary").await;
@@ -3142,7 +3145,7 @@ async fn owner_a_reload_still_gathering_keeps_the_display() {
     tx.send(Inbound::Text("SESSION server".into()))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     let reloaded = rig
         .service
         .st

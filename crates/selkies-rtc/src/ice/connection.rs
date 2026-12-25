@@ -12,11 +12,11 @@
 //! relay where one is configured for a full agent; every point delivers to the one inbound
 //! channel the task reads. `gather` builds the candidates: host candidates advertising the public
 //! address of their family behind 1:1 NAT (`IceConfig::public_ips`), with unique local preferences
-//! per address, then server-reflexive candidates by a STUN query over the IPv4 host points within
-//! a bound. A TURN allocation runs beside the queries: a relay ready by the time they end is
-//! among the gathered candidates, and one still allocating does not hold the offer back (a TURN
-//! server that answers nothing would hold it for the allocation's whole timeout); it is added
-//! when it lands (`late_relay`), its candidate trickled to the peer.
+//! per address, then server-reflexive candidates by a STUN query over the IPv4 host points, and
+//! beside the queries a TURN allocation. What a server answers within `SRFLX_OFFER_WAIT` is among
+//! the gathered candidates. One that takes longer does not hold the offer back, since a server no
+//! packet reaches never answers at all: its candidate is added when it lands (`late_candidate`)
+//! and trickled to the peer.
 //!
 //! Every STUN request is authenticated here before any agent sees it (`stun::authenticate_request`):
 //! one that fails is answered 400 and its source stays unlearned, one that passes teaches the
@@ -65,14 +65,13 @@ use super::{
     Packet, Protocol,
 };
 
-/// Seconds the server-reflexive gathering waits in all.
+/// How long an answer of the STUN server is waited for in all, its name's lookup included.
 const GATHER_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the offer waits for it: the round trip to a distant server. A candidate that comes
+/// later follows the offer.
+const SRFLX_OFFER_WAIT: Duration = Duration::from_millis(300);
 /// The retransmission schedule of a server-reflexive query, RTO 0.5 s doubling.
 const SRFLX_RTO: Duration = Duration::from_millis(500);
-/// How long the queries still out are waited for once one is answered: the server is there, so
-/// this covers a datagram lost and sent again, and an address with no way to the server (an
-/// isolated network, a host-only bridge) costs no more.
-const SRFLX_GRACE: Duration = Duration::from_secs(1);
 /// Early checks kept for replay at `start`.
 const MAX_EARLY_CHECKS: usize = 64;
 /// The most source addresses a connection holds as authenticated. A peer reaches it from a
@@ -91,14 +90,17 @@ const UDP_MAX_DATAGRAM: usize = 65_536;
 /// The number the next connection without a label logs under.
 static NEXT_UNLABELED: AtomicU64 = AtomicU64::new(1);
 
-/// A future's output if it is ready at this poll, without waiting for it.
-fn futures_now<T>(future: &mut Pin<Box<dyn Future<Output = T> + Send>>) -> Option<T> {
-    let waker = std::task::Waker::noop();
-    let mut context = std::task::Context::from_waker(waker);
-    match future.as_mut().poll(&mut context) {
-        std::task::Poll::Ready(value) => Some(value),
-        std::task::Poll::Pending => None,
-    }
+/// Work of the gathering that outlives a call, kept between them.
+type Pending<T> = Option<Pin<Box<dyn Future<Output = T> + Send>>>;
+
+/// The output of `work` once it lands, never while there is none. Cancel-safe.
+async fn landed<T>(work: &mut Pending<T>) -> T {
+    let output = match work {
+        Some(future) => future.await,
+        None => std::future::pending().await,
+    };
+    *work = None;
+    output
 }
 
 /// The ICE parameters one side signals.
@@ -144,6 +146,15 @@ impl LocalPoint {
             },
             Sender::Mux(attachment) => attachment.send(peer, data),
             Sender::Relay(relay) => relay.send(peer, data),
+        }
+    }
+
+    /// The UDP socket it sends from, if that is its own or the mux's.
+    fn udp_socket(&self) -> Option<Arc<UdpSocket>> {
+        match &self.sender {
+            Sender::Udp { socket, .. } => Some(socket.clone()),
+            Sender::Mux(attachment) => attachment.udp_socket(),
+            Sender::Relay(_) => None,
         }
     }
 
@@ -220,12 +231,16 @@ pub struct IceConnection {
     last_received: Instant,
     state: IceState,
     closed: bool,
-    /// A TURN allocation gathering left running (`late_relay`).
-    pending_relay: Option<PendingRelay>,
+    /// What gathering left running (`late_candidate`): a TURN allocation, the lookup of the STUN
+    /// server's name, and the queries it has not answered.
+    pending_relay: Pending<Result<TurnRelay, IceError>>,
+    pending_lookup: Pending<io::Result<Option<SocketAddr>>>,
+    srflx_queries: Vec<SrflxQuery>,
+    /// When the STUN server's answers are given up.
+    srflx_until: tokio::time::Instant,
+    /// Server-reflexive candidates added and not handed out yet.
+    late: VecDeque<Candidate>,
 }
-
-/// A TURN allocation in flight.
-type PendingRelay = Pin<Box<dyn Future<Output = Result<TurnRelay, IceError>> + Send>>;
 
 impl IceConnection {
     /// A connection for one peer; its points deliver to `inbound_tx`.
@@ -292,6 +307,10 @@ impl IceConnection {
             state: IceState::New,
             closed: false,
             pending_relay: None,
+            pending_lookup: None,
+            srflx_queries: Vec::new(),
+            srflx_until: tokio::time::Instant::now(),
+            late: VecDeque::new(),
         })
     }
 
@@ -359,7 +378,7 @@ impl IceConnection {
     ///
     /// Host candidates come first, one per address on the UDP mux or a socket of their own,
     /// and one passive TCP candidate per address on the TCP mux; a STUN or TURN server adds
-    /// its candidates within `GATHER_TIMEOUT`. An address that cannot be bound or shared is
+    /// its candidates within `SRFLX_OFFER_WAIT`. An address that cannot be bound or shared is
     /// logged and skipped, never raised.
     pub async fn gather(
         &mut self,
@@ -486,8 +505,7 @@ impl IceConnection {
         }
         let servers = Servers::from_ice_servers(&self.config.servers);
         if servers.stun.is_some() || servers.turn.is_some() {
-            self.gather_from_servers(&servers, &host_points, inbound, component)
-                .await;
+            self.gather_from_servers(servers, inbound).await;
         }
         Ok(self.local_candidates.clone())
     }
@@ -513,168 +531,183 @@ impl IceConnection {
             .unwrap_or(bound)
     }
 
-    /// Server-reflexive queries over the IPv4 host points within `GATHER_TIMEOUT`, and
-    /// `SRFLX_GRACE` of the first answer, and a TURN
-    /// allocation beside them, kept among the candidates if it is done when they are and left
-    /// running for `late_relay` otherwise; datagrams that are not their answers are kept for
-    /// later.
+    /// Ask the STUN server for the host points' reflexive addresses and the TURN server for a
+    /// relay. What they answer within `SRFLX_OFFER_WAIT` is among the candidates, the relay not
+    /// waited for beyond the reflexive ones; the rest is left to `late_candidate`. Datagrams that
+    /// are not the answers are kept for later.
     async fn gather_from_servers(
         &mut self,
-        servers: &Servers,
-        host_points: &[Arc<LocalPoint>],
+        servers: Servers,
         inbound: &mut mpsc::Receiver<Inbound>,
-        component: u16,
     ) {
-        let mut deadline = tokio::time::Instant::now() + GATHER_TIMEOUT;
-        let mut relay: Option<PendingRelay> = servers.turn.as_ref().map(|server| {
+        let started = tokio::time::Instant::now();
+        self.srflx_until = started + GATHER_TIMEOUT;
+        if let Some(server) = servers.turn {
             let tx = self.inbound_tx.clone();
-            Box::pin(turn::allocate(server.clone(), tx)) as PendingRelay
-        });
-        let mut queries: Vec<SrflxQuery> = Vec::new();
-        if let Some((host, port)) = &servers.stun {
+            self.pending_relay = Some(Box::pin(turn::allocate(server, tx)));
+        }
+        if let Some((host, port)) = servers.stun {
+            let sockets: Vec<_> = self.points.iter().filter_map(|p| p.udp_socket()).collect();
+            let lookup = async move {
+                let mut found = tokio::net::lookup_host((host, port)).await?;
+                // A socket just bound takes nothing before the runtime has seen it writable: the
+                // query would be dropped, and its answer half a second late.
+                for socket in sockets {
+                    socket.writable().await?;
+                }
+                Ok(found.find(|a| a.is_ipv4()))
+            };
             // A resolver without an answer takes longer than the gathering may.
-            let lookup = tokio::net::lookup_host((host.as_str(), *port));
-            let found = tokio::time::timeout_at(deadline, lookup).await;
-            match found.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) {
-                Ok(mut addrs) => {
-                    if let Some(server) = addrs.find(|a| a.is_ipv4()) {
-                        for point in host_points.iter().filter(|p| p.bound.is_ipv4()) {
-                            if let Ok(request) = stun::plain_binding_request() {
-                                point.expect_response(request.transaction_id.0, false);
-                                let _ = point.send(server, &request.raw);
-                                queries.push(SrflxQuery {
-                                    point: point.clone(),
-                                    tid: request.transaction_id.0,
-                                    raw: request.raw,
-                                    server,
-                                    retry_at: tokio::time::Instant::now() + SRFLX_RTO,
-                                    delay: SRFLX_RTO * 2,
-                                    tries: 1,
-                                });
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    info!(target: "ice", "{} STUN server {host} does not resolve: {e}", self.name)
-                }
-            }
+            let until = self.srflx_until;
+            self.pending_lookup = Some(Box::pin(async move {
+                tokio::time::timeout_at(until, lookup).await?
+            }));
         }
-        let mut relay_result: Option<Result<TurnRelay, IceError>> = None;
-        while !queries.is_empty() && tokio::time::Instant::now() < deadline {
-            let next_retry = queries
-                .iter()
-                .map(|q| q.retry_at)
-                .min()
-                .unwrap_or(deadline)
-                .min(deadline);
+        let offer_at = started + SRFLX_OFFER_WAIT;
+        while self.pending_lookup.is_some() || !self.srflx_queries.is_empty() {
             tokio::select! {
-                message = inbound.recv() => {
-                    match message {
-                        Some(Inbound::Packet(packet)) => {
-                            if let Some(index) = self.srflx_answer(&packet, &queries) {
-                                let query = queries.swap_remove(index);
-                                query.point.forget_response(&query.tid);
-                                deadline = deadline.min(tokio::time::Instant::now() + SRFLX_GRACE);
-                                if let Ok(message) = stun::parse(&packet.data)
-                                    && let Some(mapped) = stun::mapped_address(&message)
-                                {
-                                    let base = &query.point.candidate;
-                                    let candidate = Candidate {
-                                        foundation: candidate_foundation(CandidateType::Srflx, Protocol::Udp, &base.host),
-                                        component,
-                                        transport: Protocol::Udp,
-                                        priority: candidate_priority(component, CandidateType::Srflx, 65535),
-                                        host: mapped.ip().to_string(),
-                                        port: mapped.port(),
-                                        kind: CandidateType::Srflx,
-                                        related_address: Some(base.host.clone()),
-                                        related_port: Some(base.port),
-                                        tcptype: None,
-                                        generation: None,
-                                    };
-                                    self.agent.add_local(LocalEntry {
-                                        candidate: candidate.clone(),
-                                        bound: query.point.bound,
-                                        protocol: Protocol::Udp,
-                                    });
-                                    self.local_candidates.push(candidate);
-                                }
-                            } else {
-                                self.deferred.push(Inbound::Packet(packet));
-                            }
+                message = inbound.recv() => match message {
+                    Some(Inbound::Packet(packet)) => {
+                        if !self.take_srflx_answer(&packet) {
+                            self.deferred.push(Inbound::Packet(packet));
                         }
-                        Some(other) => self.deferred.push(other),
-                        None => break,
                     }
-                }
-                result = async { match relay.as_mut() { Some(r) => r.await, None => std::future::pending().await } }, if relay.is_some() && relay_result.is_none() => {
-                    relay_result = Some(result);
-                }
-                _ = tokio::time::sleep_until(next_retry) => {
-                    let now = tokio::time::Instant::now();
-                    queries.retain_mut(|q| {
-                        if now >= q.retry_at {
-                            if q.tries > 6 {
-                                q.point.forget_response(&q.tid);
-                                return false;
-                            }
-                            q.tries += 1;
-                            q.retry_at = now + q.delay;
-                            q.delay *= 2;
-                            let _ = q.point.send(q.server, &q.raw);
-                        }
-                        true
-                    });
-                }
+                    Some(other) => self.deferred.push(other),
+                    None => break,
+                },
+                _ = self.late_candidate() => {}
+                () = tokio::time::sleep_until(offer_at) => break,
             }
         }
-        for query in queries {
-            query.point.forget_response(&query.tid);
+        // Those gathered so far are in the offer, and a relay that answered at once is too.
+        self.late.clear();
+        tokio::select! {
+            biased;
+            _ = self.late_candidate() => {}
+            () = std::future::ready(()) => {}
         }
-        // A relay that answered at once is in the offer; any other follows it.
-        if relay_result.is_none()
-            && let Some(pending) = relay.as_mut()
-        {
-            relay_result = futures_now(pending);
-        }
-        match relay_result {
-            Some(Ok(relay)) => {
-                self.add_relay(relay, component);
-            }
-            Some(Err(e)) => {
-                info!(target: "ice", "{} TURN relay candidate not gathered: {e}", self.name)
-            }
-            None => {
-                if relay.is_some() {
-                    debug!(target: "ice", "{} TURN relay candidate still allocating; it follows the offer", self.name);
-                    self.pending_relay = relay;
-                }
-            }
+        self.late.clear();
+        if self.gathering() {
+            debug!(target: "ice", "{} STUN or TURN server still out; its candidates follow the offer", self.name);
         }
     }
 
-    /// Whether a TURN allocation is still in flight, its candidate yet to follow the offer.
-    pub fn relay_pending(&self) -> bool {
+    /// Whether a STUN or TURN server is still to answer, or a candidate it gave still to be
+    /// taken from `late_candidate`: candidates yet to follow the offer.
+    pub fn gathering(&self) -> bool {
         self.pending_relay.is_some()
+            || self.pending_lookup.is_some()
+            || !self.srflx_queries.is_empty()
+            || !self.late.is_empty()
     }
 
-    /// The relay candidate of the allocation `gather` left running, once it lands; `None` where
-    /// it failed or there is none, never resolving while none is in flight. Cancel-safe: the
-    /// allocation is kept between calls.
-    pub async fn late_relay(&mut self) -> Option<Candidate> {
-        let result = match self.pending_relay.as_mut() {
-            Some(pending) => pending.await,
-            None => return std::future::pending().await,
-        };
-        self.pending_relay = None;
-        match result {
-            Ok(relay) => Some(self.add_relay(relay, 1)),
-            Err(e) => {
-                info!(target: "ice", "{} TURN relay candidate not gathered: {e}", self.name);
-                None
+    /// The next candidate of the servers `gather` left waiting, already added; `None` where the
+    /// last of them failed, never resolving while none is out. Cancel-safe: the work is kept
+    /// between calls. The STUN server's answers come in through `handle_inbound`.
+    pub async fn late_candidate(&mut self) -> Option<Candidate> {
+        loop {
+            if let Some(candidate) = self.late.pop_front() {
+                return Some(candidate);
+            }
+            let retry_at = self.srflx_queries.iter().map(|q| q.retry_at).min();
+            tokio::select! {
+                relay = landed(&mut self.pending_relay) => match relay {
+                    Ok(relay) => return Some(self.add_relay(relay, 1)),
+                    Err(e) => {
+                        info!(target: "ice", "{} TURN relay candidate not gathered: {e}", self.name);
+                    }
+                },
+                server = landed(&mut self.pending_lookup) => match server {
+                    Ok(Some(server)) => self.query_reflexive(server),
+                    Ok(None) => {}
+                    Err(e) => {
+                        info!(target: "ice", "{} The STUN server's name does not resolve: {e}", self.name);
+                    }
+                },
+                () = async { match retry_at { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
+                    self.retry_queries();
+                }
+            }
+            if !self.gathering() {
+                return None;
             }
         }
+    }
+
+    /// Ask `server` for the reflexive address of each IPv4 host point.
+    fn query_reflexive(&mut self, server: SocketAddr) {
+        for point in &self.points {
+            let host =
+                point.protocol == Protocol::Udp && point.candidate.kind == CandidateType::Host;
+            if !host || !point.bound.is_ipv4() {
+                continue;
+            }
+            let Ok(request) = stun::plain_binding_request() else {
+                continue;
+            };
+            point.expect_response(request.transaction_id.0, false);
+            let _ = point.send(server, &request.raw);
+            self.srflx_queries.push(SrflxQuery {
+                point: point.clone(),
+                tid: request.transaction_id.0,
+                raw: request.raw,
+                server,
+                retry_at: (tokio::time::Instant::now() + SRFLX_RTO).min(self.srflx_until),
+                delay: SRFLX_RTO * 2,
+            });
+        }
+    }
+
+    /// Send the queries that are due again, and drop them all once their time is up.
+    fn retry_queries(&mut self) {
+        let (now, until) = (tokio::time::Instant::now(), self.srflx_until);
+        self.srflx_queries.retain_mut(|q| {
+            if now >= until {
+                q.point.forget_response(&q.tid);
+                return false;
+            }
+            if now >= q.retry_at {
+                q.retry_at = (now + q.delay).min(until);
+                q.delay *= 2;
+                let _ = q.point.send(q.server, &q.raw);
+            }
+            true
+        });
+    }
+
+    /// Whether `packet` answers a server-reflexive query, whose candidate is then added.
+    fn take_srflx_answer(&mut self, packet: &Packet) -> bool {
+        let Some(index) = self.srflx_answer(packet) else {
+            return false;
+        };
+        let query = self.srflx_queries.swap_remove(index);
+        query.point.forget_response(&query.tid);
+        let mapped = stun::parse(&packet.data).ok();
+        let Some(mapped) = mapped.as_ref().and_then(stun::mapped_address) else {
+            return true;
+        };
+        let base = &query.point.candidate;
+        let candidate = Candidate {
+            foundation: candidate_foundation(CandidateType::Srflx, Protocol::Udp, &base.host),
+            component: base.component,
+            transport: Protocol::Udp,
+            priority: candidate_priority(base.component, CandidateType::Srflx, 65535),
+            host: mapped.ip().to_string(),
+            port: mapped.port(),
+            kind: CandidateType::Srflx,
+            related_address: Some(base.host.clone()),
+            related_port: Some(base.port),
+            tcptype: None,
+            generation: None,
+        };
+        self.agent.add_local(LocalEntry {
+            candidate: candidate.clone(),
+            bound: query.point.bound,
+            protocol: Protocol::Udp,
+        });
+        self.local_candidates.push(candidate.clone());
+        self.late.push_back(candidate);
+        true
     }
 
     /// Add a relay point for an allocation that landed, returning its candidate.
@@ -706,15 +739,15 @@ impl IceConnection {
         candidate
     }
 
-    fn srflx_answer(&self, packet: &Packet, queries: &[SrflxQuery]) -> Option<usize> {
-        if !stun::is_stun(&packet.data) {
+    fn srflx_answer(&self, packet: &Packet) -> Option<usize> {
+        if self.srflx_queries.is_empty() || !stun::is_stun(&packet.data) {
             return None;
         }
         let message = stun::parse(&packet.data).ok()?;
         if stun::class(&message) != Class::Success {
             return None;
         }
-        queries
+        self.srflx_queries
             .iter()
             .position(|q| q.tid == message.transaction_id.0 && q.point.bound == packet.local)
     }
@@ -908,6 +941,9 @@ impl IceConnection {
             }
             Inbound::Packet(packet) => packet,
         };
+        if self.take_srflx_answer(&packet) {
+            return None;
+        }
         let Some(local_index) = self.point_index(packet.local, packet.protocol) else {
             debug!(target: "ice.agent", "{} datagram on unknown point {}", self.name, packet.local);
             return None;
@@ -1181,6 +1217,10 @@ impl IceConnection {
         for lookup in self.lookups.drain(..) {
             lookup.abort();
         }
+        self.pending_relay = None;
+        self.pending_lookup = None;
+        self.srflx_queries.clear();
+        self.late.clear();
         self.agent.close();
         *self.selected.lock().unwrap() = None;
         for point in self.points.drain(..) {
@@ -1219,7 +1259,6 @@ struct SrflxQuery {
     server: SocketAddr,
     retry_at: tokio::time::Instant,
     delay: Duration,
-    tries: u32,
 }
 
 /// Read a socket of the connection's own, delivering every datagram to its task.
