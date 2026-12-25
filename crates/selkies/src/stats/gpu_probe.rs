@@ -341,6 +341,10 @@ pub trait ClientProbes {
 /// How the session's applications reach the GPU `found` describes: the client-side
 /// variables, all present and all strings. `vendors` is the glvnd list, read from the host
 /// where `None`.
+///
+/// Where the list is empty, the host's EGL library is asked with no ICD file: a Mesa built
+/// without glvnd, as Alpine's is, answers for itself, and a glvnd without vendors gives
+/// nothing.
 pub fn client_facts(
     found: &Facts,
     probes: &dyn ClientProbes,
@@ -368,6 +372,12 @@ pub fn client_facts(
             });
             &host_vendors
         }
+    };
+    let unlisted = [(MESA_VENDOR.to_string(), String::new())];
+    let vendors = if vendors.is_empty() {
+        &unlisted
+    } else {
+        vendors
     };
     for (name, icd) in vendors {
         let seen = probes.renderer(node, icd, None);
@@ -864,6 +874,22 @@ mod tests {
                 && fake.displays.lock().unwrap().last().map(String::as_str) == Some(""),
             "a driver that could not be asked leaves the presentation fact unanswered, on a software server: {unanswered:?}"
         );
+    }
+
+    #[test]
+    fn a_mesa_without_glvnd_answers_for_itself() {
+        let mut amd = found();
+        amd.set("SELKIES_GPU_DRIVER", "amdgpu");
+        for (seen, vendor, driver) in [
+            ("AMD Radeon RX 7900 XTX (radeonsi)", "mesa", "native"),
+            ("llvmpipe (LLVM 21.1.8, 256 bits)", "", ""),
+        ] {
+            let fake = Fake::new(&[("", seen)], &[(("", false), (seen, true))], None);
+            let got = client_facts(&amd, &fake, Some(&[]));
+            assert_eq!(got.get("SELKIES_GPU_GL_VENDOR"), vendor, "{seen}");
+            assert_eq!(got.get("SELKIES_GPU_MESA_DRIVER"), driver, "{seen}");
+            assert_eq!(got.get("SELKIES_GPU_EGL_X11"), "mesa", "{seen}");
+        }
     }
 
     #[test]
