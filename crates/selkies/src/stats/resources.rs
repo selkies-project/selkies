@@ -213,13 +213,51 @@ impl<T> Latch<T> {
 
 static NVML: Latch<Nvml> = Latch::new();
 
+/// Load and initialize the driver's NVML.
+#[cfg(not(windows))]
+fn open_nvml() -> Result<Nvml, String> {
+    Nvml::init().map_err(|e| e.to_string())
+}
+
+/// Load and initialize the driver's NVML from the system's folder, where the driver puts it: by its
+/// name alone Windows would take one from the program's folder first and from `PATH` last.
+#[cfg(windows)]
+fn open_nvml() -> Result<Nvml, String> {
+    let library = system_library("nvml.dll")?;
+    let nvml = Nvml::builder().lib_path(library.as_os_str()).init();
+    nvml.map_err(|e| e.to_string())
+}
+
+/// Load the library `name`, and what it is linked to, from the system's folder alone; its path,
+/// under which it is found loaded from then on.
+#[cfg(windows)]
+fn system_library(name: &str) -> Result<PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    let said = |e: windows::core::Error| format!("{name}: {e}");
+    let mut path = [0u16; 1024];
+    // SAFETY: a library of the system or the driver, which stays loaded, and a buffer whose size
+    // goes with it.
+    let written = unsafe {
+        let wide = windows::core::HSTRING::from(name);
+        let library = LoadLibraryExW(&wide, None, LOAD_LIBRARY_SEARCH_SYSTEM32).map_err(said)?;
+        GetModuleFileNameW(Some(library), &mut path) as usize
+    };
+    if written == 0 || written == path.len() {
+        return Err(said(windows::core::Error::from_thread()));
+    }
+    Ok(std::ffi::OsString::from_wide(&path[..written]).into())
+}
+
 /// NVIDIA via NVML: no subprocess, exact per-device PCI identity.
 fn nvml_gpus() -> Vec<GpuStat> {
     NVML.with(
         || {
-            Nvml::init().map_err(|e| {
+            open_nvml().map_err(|e| {
                 debug!(target: "stats", "NVML init failed; not retrying: {e}");
-                e.to_string()
+                e
             })
         },
         |nvml| match read_nvml(nvml) {
@@ -1407,6 +1445,35 @@ impl ResourceMonitor {
         if let Some(task) = task {
             let _ = task.await;
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// A file of the name beside the program, which the ordinary search takes, is not loaded.
+    #[test]
+    fn a_library_comes_from_the_system_folder_alone() {
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let name = "selkies_planted.dll";
+        let planted = std::env::current_exe().unwrap().with_file_name(name);
+        std::fs::copy(system.join("version.dll"), &planted).unwrap();
+        let wide = windows::core::HSTRING::from(name);
+        // SAFETY: a copy of a library of the system's.
+        let ordinary = unsafe { windows::Win32::System::LibraryLoader::LoadLibraryW(&wide) };
+        if let Ok(library) = ordinary {
+            // SAFETY: loaded above and not used.
+            let _ = unsafe { windows::Win32::Foundation::FreeLibrary(library) };
+        }
+        let loaded = system_library(name);
+        std::fs::remove_file(planted).unwrap();
+        assert!(ordinary.is_ok(), "{ordinary:?}");
+        assert!(loaded.is_err(), "{loaded:?}");
+        let version = system_library("version.dll").unwrap();
+        assert!(version.is_absolute(), "{version:?}");
+        let folder = version.parent().unwrap().to_string_lossy().to_lowercase();
+        assert_eq!(folder, system.to_string_lossy().to_lowercase());
     }
 }
 

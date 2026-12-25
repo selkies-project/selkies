@@ -25,13 +25,16 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, REGDB_E_CLASSNOTREG};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::core::{HRESULT, Interface, factory};
+use windows::Win32::System::WinRT::RoGetActivationFactory;
+use windows::core::{HRESULT, HSTRING, IUnknown, Interface, RuntimeName, factory};
 
 use super::adapters::Gpu;
 use super::monitors::Monitor;
@@ -72,11 +75,34 @@ pub(super) struct Wgc {
     alarm: Alarm,
 }
 
+/// Whether this Windows has the class `C`, for whose sake the `windows` crate otherwise loads any
+/// file named for it (`Windows.Graphics.Capture.dll` and shorter) beside the program: it takes a
+/// class the system does not know for one of the program's own.
+fn known<C: RuntimeName>() -> bool {
+    let name = HSTRING::from(C::NAME);
+    // SAFETY: the name outlives the call, which gives a reference of its own.
+    let ask = || unsafe { RoGetActivationFactory::<IUnknown>(&name) };
+    let mut answer = ask();
+    if answer
+        .as_ref()
+        .is_err_and(|e| e.code() == CO_E_NOTINITIALIZED)
+    {
+        // SAFETY: COM stays up for the life of the process, as the crate itself has it.
+        let _ = unsafe { CoIncrementMTAUsage() };
+        answer = ask();
+    }
+    !answer.is_err_and(|e| e.code() == REGDB_E_CLASSNOTREG)
+}
+
 /// Have the captures of this process go without the yellow border, asked once. The system answers
 /// an application of the desktop without asking the user.
 fn borderless() -> bool {
     static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ANSWER.get_or_init(|| {
+        // Windows 10 captures, and has no such class.
+        if !known::<GraphicsCaptureAccess>() {
+            return false;
+        }
         let Ok(asked) =
             GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
         else {
@@ -103,7 +129,9 @@ impl Wgc {
         cursor: bool,
     ) -> Result<Self, String> {
         let said = |what: &'static str| move |e: windows::core::Error| format!("{what}: {e}");
-        if !GraphicsCaptureSession::IsSupported().map_err(said("no such capture"))? {
+        if !known::<GraphicsCaptureSession>()
+            || !GraphicsCaptureSession::IsSupported().map_err(said("no such capture"))?
+        {
             return Err("the system does not support it".into());
         }
         let device: IDirect3DDevice = gpu
@@ -279,5 +307,29 @@ impl Drop for Wgc {
         self.held = None;
         let _ = self.session.Close();
         let _ = self.pool.Close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Planted;
+
+    impl RuntimeName for Planted {
+        const NAME: &'static str = "Pixelflux.Planted.Class";
+    }
+
+    struct Stock;
+
+    impl RuntimeName for Stock {
+        const NAME: &'static str = "Windows.Foundation.Uri";
+    }
+
+    /// A class only a library beside the program could have is not asked of one.
+    #[test]
+    fn a_class_the_system_does_not_have_is_unknown() {
+        assert!(!known::<Planted>());
+        assert!(known::<Stock>());
     }
 }
