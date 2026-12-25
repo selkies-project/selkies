@@ -883,6 +883,11 @@ export class CoreBridge {
     this.lastCaptured = captured;
     this.canvas.style.pointerEvents = captured ? 'auto' : 'none';
     this.dashboardRoot.classList.toggle('allow-native-input', true);
+    if (captured) {
+      this.canvas.focus({ preventScroll: true });
+    } else if (document.activeElement === this.canvas) {
+      this.canvas.blur();
+    }
     postToCore({ type: 'sidebarVisibilityChanged', isOpen: captured });
     this.onCaptureChange(captured);
   }

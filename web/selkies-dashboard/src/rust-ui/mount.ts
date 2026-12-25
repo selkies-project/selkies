@@ -172,6 +172,8 @@ function padButtonFallbackKey(
 export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRustUi> {
   const canvas = document.createElement('canvas');
   canvas.id = 'selkies-rust-ui-canvas';
+  canvas.className = 'allow-native-input';
+  canvas.tabIndex = -1;
   canvas.setAttribute('aria-label', 'Selkies UI Overlay');
   Object.assign(canvas.style, {
     position: 'fixed',
@@ -182,6 +184,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     pointerEvents: 'none',
     touchAction: 'none',
     background: 'transparent',
+    outline: 'none',
     display: 'block',
   });
   dashboardRoot.appendChild(canvas);
@@ -513,11 +516,20 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       alt: event.altKey,
       meta: event.metaKey,
     };
-    const isGlobalChord =
+    const isMenuToggleChord =
       mods.ctrl &&
       mods.shift &&
       typeof key !== 'string' &&
-      (key.char === 'm' || key.char === 'M' || key.char === 'p' || key.char === 'P');
+      (key.char === 'm' || key.char === 'M');
+    if (isMenuToggleChord && event.defaultPrevented) {
+      // selkies-web-core already intercepted Ctrl+Shift+M and posted
+      // `{ type: 'toggleDashboard' }`; avoid double-toggling the overlay.
+      return;
+    }
+
+    const isGlobalChord =
+      isMenuToggleChord ||
+      (mods.ctrl && mods.shift && typeof key !== 'string' && (key.char === 'p' || key.char === 'P'));
 
     if (!isGlobalChord && !bridge.inputCaptured()) return;
     event.stopImmediatePropagation();
