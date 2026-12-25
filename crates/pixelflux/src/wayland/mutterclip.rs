@@ -938,14 +938,15 @@ impl<B: Bus> Worker<'_, B> {
         self.bus.select(&[])
     }
 
-    /// Serve `mime` of this side's selection on a thread of its own. A type it does not have, and
-    /// one paste too many at once, get an end of data right away. A transfer Mutter refuses is
+    /// Serve `mime` of this side's selection on a thread of its own. A type it does not have, one
+    /// paste too many at once, and one no thread could be started for get an end of data right
+    /// away. A transfer Mutter refuses is
     /// one a newer selection canceled, and nobody waits for it.
     fn paste(&mut self, mime: String, serial: u32) {
         let Ok(fd) = self.bus.transfer(serial) else {
             return;
         };
-        let done = self.bus.finisher(serial);
+        let done = Finish(Some(self.bus.finisher(serial)));
         let offer = self
             .offered
             .clone()
@@ -953,7 +954,7 @@ impl<B: Bus> Worker<'_, B> {
             .filter(|_| self.pastes.load(Ordering::Acquire) < PASTES_MAX);
         let Some(offer) = offer else {
             drop(fd);
-            done(false);
+            done.done(false);
             return;
         };
         let serving = Serving::begin(&self.pastes);
@@ -966,18 +967,32 @@ impl<B: Bus> Worker<'_, B> {
 /// Write `mime` of `offer` into a paster's pipe and tell Mutter how it went, once the pipe is
 /// closed and the paster has seen the end of the data. The paste stops counting before the
 /// paster sees that end, so a paster that has its data holds no room.
-fn serve(
-    offer: &Offer,
-    mime: &str,
-    fd: OwnedFd,
-    done: Box<dyn FnOnce(bool) + Send>,
-    serving: Serving,
-) {
+fn serve(offer: &Offer, mime: &str, fd: OwnedFd, done: Finish, serving: Serving) {
     let data = offer.get(mime).unwrap_or_default();
     let sent = write_fd_all(&fd, data, IO_TIMEOUT).is_ok();
     drop(serving);
     drop(fd);
-    done(sent);
+    done.done(sent);
+}
+
+/// Mutter's `SelectionWriteDone` for one paste, sent as failed where it was dropped unsent: a
+/// paste whose thread could not be started still ends for Mutter and its paster.
+struct Finish(Option<Box<dyn FnOnce(bool) + Send>>);
+
+impl Finish {
+    fn done(mut self, sent: bool) {
+        if let Some(done) = self.0.take() {
+            done(sent);
+        }
+    }
+}
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            done(false);
+        }
+    }
 }
 
 /// One paste being served, counted until dropped.
