@@ -314,6 +314,14 @@ mod tests {
         compile_rmlvo("", "pc105", names, "", "").expect("the xkb data files are in the sandbox")
     }
 
+    /// What a keymap carries counts the keys an X client receives, as a bind does: `€`, which
+    /// us has past 255 alone, is not carried there.
+    #[test]
+    fn a_keymap_carries_only_what_keys_up_to_255_type() {
+        assert!(!carries(&layouts("us"), &[0x20ac]));
+        assert!(carries(&layouts("de"), &[0x20ac]));
+    }
+
     /// What `code` types with `layout` active and no modifier, through a state as a client
     /// keeps one: a key with fewer layouts than the active one wraps to its first.
     fn typed(text: &str, code: u32, layout: u32) -> u32 {

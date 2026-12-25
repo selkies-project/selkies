@@ -2333,6 +2333,33 @@ mod tests {
         assert_eq!(mutter.wait_typed("Xy"), "Xy");
     }
 
+    /// Text typed while a Shift held over a keymap change is pressed again comes out as sent,
+    /// whatever the new keyboard's first report of its modifiers says.
+    #[test]
+    fn text_after_a_shift_is_pressed_again_comes_out_as_sent() {
+        let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
+        let injector = mutter.injector();
+        injector.key(50, None, true);
+        injector.type_text("é");
+        injector.type_text("ab");
+        injector.key(50, None, false);
+        assert_eq!(mutter.wait_typed("éab"), "éab");
+    }
+
+    /// A refused keymap change leaves the binds of the one before it standing, and the
+    /// characters they bind are typed on them.
+    #[test]
+    fn a_refused_keymap_change_leaves_the_binds_before_it_in_use() {
+        let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
+        let injector = mutter.injector();
+        injector.type_text("é");
+        assert_eq!(mutter.wait_typed("é"), "é");
+        mutter.refuse.store(true, Ordering::Relaxed);
+        injector.type_text("ü");
+        injector.type_text("é");
+        assert_eq!(mutter.wait_typed("éé"), "éé");
+    }
+
     /// The refusal of a keymap change given up on, coming late, does not end the wait for the
     /// change asked for after it.
     #[test]
