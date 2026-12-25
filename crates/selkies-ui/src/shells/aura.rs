@@ -4,26 +4,32 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Shell 02 (`AURA`): Scandinavian spatial glass Selkies UI shell.
+//! Shell 02 (`AURA`): Scandinavian spatial glass Selkies dashboard.
 //!
 //! AURA pairs Midnight Glass (dark) or Daylight Frost (light) translucent surfaces with iridescent
-//! pearl-rose, lavender, and aqua accents across a progressive two-tier layout:
-//! - **Idle (`!state.dashboard_open`)**: a calm top-center iridescent Edge Beacon (`idle_beacon`)
-//!   strictly inside the top safe-area inset showing a pearl gradient bar, ambient GPU glow,
-//!   status dot, and terse stream health readout.
-//! - **Tier-1 Spatial Bento Capsule (`state.dashboard_open`)**: a centered frosted glass capsule
-//!   combining the brand lockup and `Tune Manually` CTA header, a recessed Hero Health Card with a
-//!   smooth antialiased [`Canvas::arc_ring`] FPS gauge and glowing stream toggle pills, 4 vertical
-//!   file-driven Experience Profile bento cards, a 3-column Quick Controls bento grid (Audio &
-//!   Volume slider, Capture & Focus, Glass & Theme with 4-way translucency and policy-gated Shell
-//!   Switcher), a Touch & Gamepad plus MPRIS media row, and a Workspace Dock.
-//! - **Tier-2 Slide-Over Glass Drawer (`state.drawer_open`)**: a right-side frosted glass drawer
-//!   beside Tier-1 on desktop and tablet viewports (or a full safe-area replacement sheet on
-//!   compact mobile viewports `< 780px` wide or `< 500px` tall) featuring four tabs (`Video`,
-//!   `Display`, `Input`, and `Stats`), categorized `CONTROL_CATALOG` rows with real
-//!   [`ui_kit::toggle_switch`] and [`ui_kit::slider_bar`] widgets, precedence badges, Viewer
-//!   Grants, and live [`Canvas::area_sparkline`] plus pipeline waterfall and dynamic WS/WebRTC
-//!   telemetry tiles.
+//! pearl-rose, lavender, and aqua accents across a GPU-animated, progressive two-tier Selkies
+//! control surface:
+//! - **Minimized Activator (`!state.dashboard_open && open_t <= 0.01`)**: a draggable `26x26` px
+//!   frosted iridescent pearl orb (`"activator"`, `>= 48x48` px on touch) positioned via
+//!   [`crate::state::ActivatorState::effective_position`]. On GPU pointer hover, it smoothly
+//!   blooms with a soft rose-lavender-aqua radial glow into a `142x34` px pearl glass capsule
+//!   showing the live session title and FPS (or a pulsing crimson dot while recording).
+//! - **Tier-1 Spatial Bento Capsule (`state.dashboard_open || open_t > 0.01`)**: blooms smoothly
+//!   out of the activator on GPU via [`ui_kit::lerp_rect`] (snapping cleanly on CPU and Inspect),
+//!   combining the Selkies header (`state.app_title()`, [`ui_kit::draw_selkies_mark`], and live
+//!   [`crate::state::StreamPipelineInfo`] subtitle), a Hero Health Card with antialiased
+//!   [`Canvas::arc_ring`] FPS gauge, capability-gated stream toggles, and Stats HUD trigger,
+//!   file-driven Experience Profiles (`preset:*`), a 3-column Quick Controls bento grid (Audio &
+//!   Devices, Display & Capture, Glass & Theme with direct `set:translucency:0..3`,
+//!   `set:stats_overlay:0..2`, and policy-gated `shell:*`), a conditional bottom bento showing
+//!   live MPRIS playback only when a real remote player is active (and Gamepads & Session Tools
+//!   otherwise), and a capability-gated Workspace Dock.
+//! - **Tier-2 Slide-Over Glass Drawer (`state.drawer_open || drawer_t > 0.01`)**: slides in from
+//!   the right edge on desktop/tablet (or replaces the sheet on compact viewports) with an
+//!   animated sliding tab indicator across `Video`, `Display`, `Audio/Pad`, and `Stats`, wired to
+//!   real direct selectors, dropdown popovers, draggable sliders, [`ui_kit::toggle_switch_animated`],
+//!   [`ui_kit::live_gamepad_visualizer`], live [`Canvas::area_sparkline`], latency waterfall,
+//!   pipeline audit, and 12 WebSockets / 16 WebRTC telemetry tiles.
 
 use crate::contract::{ConnectionStatus, DisplayMode, SettingPrecedence, TransportKind, UiShellId};
 use crate::controls::{ControlCategory, ControlSpec, ControlWidgetKind, filter_controls};
@@ -35,15 +41,16 @@ use crate::input::DisplayMetrics;
 use crate::inspect::{ElementRole, RegionKind};
 use crate::presets::QualityPreset;
 use crate::settings::ConditionalContext;
-use crate::state::{TouchGamepadProfile, UiState};
+use crate::state::{MediaPlayerInfo, RenderableFlags, StatsOverlayMode, UiState};
 use crate::theme::{Color, ShellPalette, ThemeMode, Translucency};
 use crate::ui_kit;
+use crate::widgets;
 
 /// Minimum touch target dimension in logical pixels when `metrics.touch` is `true`.
 const TOUCH_HIT_PX: f32 = 48.0;
-/// Standard horizontal gutter between interactive elements in a row.
+/// Standard gutter between interactive elements.
 const GAP: f32 = 8.0;
-/// Tight horizontal gutter inside dense bento cards.
+/// Compact gutter inside dense bento cards.
 const TIGHT_GAP: f32 = 6.0;
 
 /// Iridescent pearl-rose primary accent (`#f3a4cf`).
@@ -52,11 +59,10 @@ const PEARL_ROSE: Color = Color::hex(0xf3a4cf);
 const PEARL_VIOLET: Color = Color::hex(0xc2b0f8);
 /// Iridescent nordic aqua end-stop accent (`#89e3e8`).
 const PEARL_AQUA: Color = Color::hex(0x89e3e8);
-/// Dark ink paired with luminous pearl-gradient surfaces for > 10:1 contrast.
+/// High-contrast dark ink paired with luminous pearl-gradient surfaces (> 10:1 contrast).
 const PEARL_INK: Color = Color::hex(0x111522);
 
-/// Mode-aware visual tokens extending [`ShellPalette`] with AURA's Midnight Glass and Daylight
-/// Frost layered surfaces, specular highlights, and iridescent accents.
+/// Mode- and translucency-aware visual tokens for Midnight Glass and Daylight Frost surfaces.
 #[derive(Clone, Copy)]
 struct AuraTheme {
     dark: bool,
@@ -82,11 +88,11 @@ struct AuraTheme {
 }
 
 impl AuraTheme {
-    /// Builds AURA's mode- and translucency-aware visual tokens.
-    fn build(dark: bool, tier: Translucency) -> Self {
-        let ga = tier.glass_alpha();
-        let card_a = ga.saturating_sub(14).max(168);
-        let chip_a = ga.saturating_add(14);
+    /// Builds AURA's Midnight Glass or Daylight Frost tokens for `tier` and `alpha_scale`.
+    fn build(dark: bool, tier: Translucency, alpha_scale: f32) -> Self {
+        let ga = scale_u8(tier.glass_alpha(), alpha_scale);
+        let card_a = scale_u8(tier.glass_alpha().saturating_sub(14).max(168), alpha_scale);
+        let chip_a = scale_u8(tier.glass_alpha().saturating_add(14), alpha_scale);
         if dark {
             Self {
                 dark: true,
@@ -95,14 +101,14 @@ impl AuraTheme {
                 card_top: Color::hex(0x171d2e).with_alpha(card_a),
                 card_bot: Color::hex(0x121726).with_alpha(card_a),
                 chip_bg: Color::hex(0x1e263a).with_alpha(chip_a),
-                chip_active_top: Color::rgba(243, 164, 207, 46),
-                chip_active_bot: Color::rgba(194, 176, 248, 34),
-                recessed: Color::rgba(9, 12, 20, 175),
-                border: Color::rgba(255, 255, 255, 30),
-                border_strong: Color::rgba(255, 255, 255, 58),
-                active_border: Color::rgba(243, 164, 207, 165),
-                specular_alpha: 42,
-                shadow: Color::rgba(3, 6, 14, 175),
+                chip_active_top: Color::rgba(243, 164, 207, scale_u8(48, alpha_scale)),
+                chip_active_bot: Color::rgba(194, 176, 248, scale_u8(36, alpha_scale)),
+                recessed: Color::rgba(9, 12, 20, scale_u8(178, alpha_scale)),
+                border: Color::rgba(255, 255, 255, scale_u8(32, alpha_scale)),
+                border_strong: Color::rgba(255, 255, 255, scale_u8(60, alpha_scale)),
+                active_border: Color::rgba(243, 164, 207, scale_u8(170, alpha_scale)),
+                specular_alpha: scale_u8(44, alpha_scale),
+                shadow: Color::rgba(3, 6, 14, scale_u8(178, alpha_scale)),
                 accent_ink: PEARL_ROSE,
                 emerald: Color::hex(0x34d399),
                 amber: Color::hex(0xf59e0b),
@@ -118,14 +124,14 @@ impl AuraTheme {
                 card_top: Color::hex(0xffffff).with_alpha(card_a),
                 card_bot: Color::hex(0xf5f7fd).with_alpha(card_a),
                 chip_bg: Color::hex(0xe9eef9).with_alpha(chip_a),
-                chip_active_top: Color::rgba(196, 63, 136, 30),
-                chip_active_bot: Color::rgba(111, 92, 224, 24),
-                recessed: Color::rgba(222, 229, 243, 195),
-                border: Color::rgba(20, 30, 52, 28),
-                border_strong: Color::rgba(20, 30, 52, 58),
-                active_border: Color::rgba(180, 46, 119, 145),
-                specular_alpha: 210,
-                shadow: Color::rgba(17, 26, 46, 42),
+                chip_active_top: Color::rgba(196, 63, 136, scale_u8(32, alpha_scale)),
+                chip_active_bot: Color::rgba(111, 92, 224, scale_u8(26, alpha_scale)),
+                recessed: Color::rgba(222, 229, 243, scale_u8(198, alpha_scale)),
+                border: Color::rgba(20, 30, 52, scale_u8(30, alpha_scale)),
+                border_strong: Color::rgba(20, 30, 52, scale_u8(60, alpha_scale)),
+                active_border: Color::rgba(180, 46, 119, scale_u8(148, alpha_scale)),
+                specular_alpha: scale_u8(210, alpha_scale),
+                shadow: Color::rgba(17, 26, 46, scale_u8(46, alpha_scale)),
                 accent_ink: Color::hex(0xb42e77),
                 emerald: Color::hex(0x059669),
                 amber: Color::hex(0xb45309),
@@ -157,19 +163,65 @@ struct AuraCtx<'a> {
     theme: AuraTheme,
     translator: &'a Translator,
     focused_id: Option<&'a str>,
+    r: RenderableFlags,
+    open_t: f32,
+}
+
+impl AuraCtx<'_> {
+    /// Returns smooth GPU hover intensity in `[0.0, 1.0]` for element `id` (`0.0` on CPU/Inspect).
+    fn hover_t(&self, canvas: &Canvas, id: &str) -> f32 {
+        if canvas.is_gpu() {
+            self.state.motion.hover_value(id)
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns smooth GPU toggle slide fraction in `[0.0, 1.0]` (instant snap on CPU/Inspect).
+    fn toggle_t(&self, canvas: &Canvas, key: &str, active: bool) -> f32 {
+        if canvas.is_gpu() {
+            self.state.motion.toggle_value(key, active)
+        } else if active {
+            1.0
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Draws one complete AURA shell frame onto `canvas`.
 ///
-/// Renders either the top-center translucent iridescent Edge Beacon when idle or the progressive
-/// Tier-1 Spatial Bento Capsule and optional Tier-2 Slide-Over Glass Drawer strictly inside
-/// `metrics.safe_rect()`.
+/// Renders either the tiny draggable morphing pearl orb activator when minimized or the
+/// GPU-animated Tier-1 Spatial Bento Capsule and optional Tier-2 Slide-Over Glass Drawer strictly
+/// inside `metrics.safe_rect()`. Only the capsule and drawer rectangles are registered as regions
+/// so clicks outside them trigger [`crate::runtime::HitResult::BackdropDismiss`].
 pub fn draw(
     canvas: &mut Canvas,
     state: &UiState,
     metrics: &DisplayMetrics,
     focused_id: Option<&str>,
 ) {
+    let safe = metrics.safe_rect();
+    if safe[2] <= 0.0 || safe[3] <= 0.0 {
+        return;
+    }
+
+    let r = state.renderable();
+    let open_t = if canvas.is_gpu() {
+        state.motion.open_spring.current.clamp(0.0, 1.0)
+    } else if state.dashboard_open {
+        1.0
+    } else {
+        0.0
+    };
+    let drawer_t = if canvas.is_gpu() {
+        state.motion.drawer_spring.current.clamp(0.0, 1.0)
+    } else if state.drawer_open {
+        1.0
+    } else {
+        0.0
+    };
+
     let mode = if state.theme_dark {
         ThemeMode::Dark
     } else {
@@ -177,12 +229,13 @@ pub fn draw(
     };
     let tier = translucency_tier(state.translucency);
     let palette = ShellPalette::for_shell(UiShellId::Aura, mode, tier);
-    let theme = AuraTheme::build(state.theme_dark, tier);
+    let alpha_scale = if canvas.is_gpu() && (state.dashboard_open || open_t > 0.01) {
+        open_t.clamp(0.12, 1.0)
+    } else {
+        1.0
+    };
+    let theme = AuraTheme::build(state.theme_dark, tier, alpha_scale);
     let translator = state.translator();
-    let safe = metrics.safe_rect();
-    if safe[2] <= 0.0 || safe[3] <= 0.0 {
-        return;
-    }
 
     let ctx = AuraCtx {
         state,
@@ -191,102 +244,228 @@ pub fn draw(
         theme,
         translator: &translator,
         focused_id,
+        r,
+        open_t,
     };
 
-    if !state.dashboard_open {
-        draw_idle_beacon(canvas, &ctx, safe);
+    if !state.dashboard_open && open_t <= 0.01 {
+        if r.chrome || r.connection_indicator {
+            draw_morphing_activator(canvas, &ctx, safe);
+        }
         return;
     }
 
+    let resting_orb = activator_rect_for(state, safe, metrics.touch, 0.0);
     let compact = metrics.width < 780 || safe[3] < 500.0;
+
     if compact {
         let pad_x = if safe[2] < 420.0 { 8.0 } else { 6.0 };
-        let sheet_rect = [
+        let target_sheet = [
             safe[0] + pad_x,
             safe[1] + 6.0,
             (safe[2] - pad_x * 2.0).max(200.0),
             (safe[3] - 12.0).max(160.0),
         ];
-        if state.drawer_open {
-            draw_tier2_drawer(canvas, &ctx, sheet_rect, true);
+        let animating_open = canvas.is_gpu() && open_t < 0.995;
+        let sheet_rect = if animating_open {
+            ui_kit::lerp_rect(resting_orb, target_sheet, open_t)
+        } else {
+            target_sheet
+        };
+
+        if animating_open && (open_t < 0.35 || sheet_rect[2] < 200.0 || sheet_rect[3] < 160.0) {
+            draw_capsule_shell(canvas, &ctx, sheet_rect, 20.0);
+            return;
+        }
+
+        if animating_open {
+            canvas.push_clip(sheet_rect);
+        }
+        if state.drawer_open || (canvas.is_gpu() && drawer_t > 0.5) {
+            let slide_x = if canvas.is_gpu() && drawer_t < 0.995 {
+                safe[2] * (1.0 - drawer_t)
+            } else {
+                0.0
+            };
+            let drawer_rect = [
+                sheet_rect[0] + slide_x,
+                sheet_rect[1],
+                sheet_rect[2],
+                sheet_rect[3],
+            ];
+            draw_tier2_drawer(canvas, &ctx, drawer_rect, true);
         } else if safe[3] < 500.0 && safe[2] >= 540.0 {
             draw_mobile_landscape_capsule(canvas, &ctx, sheet_rect);
         } else {
             draw_mobile_portrait_capsule(canvas, &ctx, sheet_rect);
         }
+        if animating_open {
+            canvas.pop_clip();
+        }
         return;
     }
 
-    if state.drawer_open {
-        let drawer_w = (safe[2] * 0.30).clamp(356.0, 412.0);
-        let drawer_h = (safe[3] - 28.0).min(744.0);
-        let drawer_x = safe[0] + safe[2] - drawer_w - 16.0;
-        let drawer_y = safe[1] + (safe[3] - drawer_h) * 0.5;
-        let drawer_rect = [drawer_x, drawer_y, drawer_w, drawer_h];
+    // Desktop / tablet progressive layout: capsule smoothly shifts left as drawer slides in.
+    let drawer_w = (safe[2] * 0.30).clamp(356.0, 412.0);
+    let drawer_h = (safe[3] - 28.0).min(744.0);
+    let target_drawer_x = safe[0] + safe[2] - drawer_w - 16.0;
+    let drawer_y = safe[1] + (safe[3] - drawer_h) * 0.5;
 
-        let avail_left_w = drawer_x - (safe[0] + 16.0) - 14.0;
-        let cap_w = avail_left_w.min(860.0);
-        let cap_h = (safe[3] - 28.0).min(if metrics.touch { 744.0 } else { 684.0 });
-        let cap_x = safe[0] + 16.0 + ((avail_left_w - cap_w) * 0.5).max(0.0);
-        let cap_y = safe[1] + (safe[3] - cap_h) * 0.5;
-        let cap_rect = [cap_x, cap_y, cap_w, cap_h];
+    let centered_cap_w = (safe[2] - 40.0).min(860.0);
+    let cap_h = (safe[3] - 28.0).min(if metrics.touch { 744.0 } else { 692.0 });
+    let cap_y = safe[1] + (safe[3] - cap_h) * 0.5;
+    let centered_cap = [
+        safe[0] + (safe[2] - centered_cap_w) * 0.5,
+        cap_y,
+        centered_cap_w,
+        cap_h,
+    ];
 
-        draw_tier1_desktop_capsule(canvas, &ctx, cap_rect);
-        draw_tier2_drawer(canvas, &ctx, drawer_rect, false);
+    let avail_left_w = (target_drawer_x - (safe[0] + 16.0) - 14.0).max(320.0);
+    let docked_cap_w = avail_left_w.min(860.0);
+    let docked_cap = [
+        safe[0] + 16.0 + ((avail_left_w - docked_cap_w) * 0.5).max(0.0),
+        cap_y,
+        docked_cap_w,
+        cap_h,
+    ];
+
+    let target_cap = ui_kit::lerp_rect(centered_cap, docked_cap, drawer_t);
+    let animating_open = canvas.is_gpu() && open_t < 0.995;
+    let cap_rect = if animating_open {
+        ui_kit::lerp_rect(resting_orb, target_cap, open_t)
     } else {
-        let cap_w = (safe[2] - 40.0).min(860.0);
-        let cap_h = (safe[3] - 28.0).min(if metrics.touch { 744.0 } else { 684.0 });
-        let cap_x = safe[0] + (safe[2] - cap_w) * 0.5;
-        let cap_y = safe[1] + (safe[3] - cap_h) * 0.5;
-        draw_tier1_desktop_capsule(canvas, &ctx, [cap_x, cap_y, cap_w, cap_h]);
+        target_cap
+    };
+
+    if animating_open && (open_t < 0.35 || cap_rect[2] < 220.0 || cap_rect[3] < 160.0) {
+        draw_capsule_shell(canvas, &ctx, cap_rect, 22.0);
+        return;
+    }
+
+    if animating_open {
+        canvas.push_clip(cap_rect);
+    }
+    draw_tier1_desktop_capsule(canvas, &ctx, cap_rect);
+    if animating_open {
+        canvas.pop_clip();
+    }
+
+    if state.drawer_open || drawer_t > 0.01 {
+        let slide_offset = if canvas.is_gpu() {
+            (drawer_w + 24.0) * (1.0 - drawer_t)
+        } else {
+            0.0
+        };
+        let drawer_rect = [target_drawer_x + slide_offset, drawer_y, drawer_w, drawer_h];
+        let drawer_clip = canvas.is_gpu() && drawer_t < 0.995;
+        if drawer_clip {
+            canvas.push_clip(safe);
+        }
+        draw_tier2_drawer(canvas, &ctx, drawer_rect, false);
+        if drawer_clip {
+            canvas.pop_clip();
+        }
     }
 }
 
-/// Draws the calm top-center iridescent Edge Beacon strictly inside the top safe-area inset.
-fn draw_idle_beacon(canvas: &mut Canvas, aura: &AuraCtx<'_>, safe: [f32; 4]) {
-    let beacon_h = if aura.metrics.touch {
-        TOUCH_HIT_PX
+/// Computes the activator bounding rectangle positioned via
+/// [`crate::state::ActivatorState::effective_position`] and clamped strictly inside `safe`.
+fn activator_rect_for(state: &UiState, safe: [f32; 4], touch: bool, hover_t: f32) -> [f32; 4] {
+    let ht = hover_t.clamp(0.0, 1.0);
+    let (w, h) = if touch {
+        let w = (TOUCH_HIT_PX + (152.0 - TOUCH_HIT_PX) * ht).min((safe[2] - 8.0).max(TOUCH_HIT_PX));
+        (w, TOUCH_HIT_PX)
     } else {
-        28.0
+        let w = (26.0 + (142.0 - 26.0) * ht).min((safe[2] - 8.0).max(26.0));
+        let h = 26.0 + (34.0 - 26.0) * ht;
+        (w, h)
     };
-    let beacon_w = (if aura.metrics.touch {
-        228.0_f32
-    } else {
-        204.0_f32
-    })
-    .min((safe[2] - 24.0).max(TOUCH_HIT_PX));
-    let beacon_x = safe[0] + (safe[2] - beacon_w) * 0.5;
-    let beacon_y = safe[1] + 6.0;
-    let beacon_rect = [beacon_x, beacon_y, beacon_w, beacon_h];
-    let radius = beacon_h * 0.5;
 
-    canvas.begin_region(RegionKind::IdleIndicator, "Aura Edge Beacon", beacon_rect);
-    let focused = aura.focused_id == Some("idle_beacon");
+    let (x_frac, y_frac, _edge) = state.activator.effective_position(UiShellId::Aura);
+    let cx = safe[0] + x_frac.clamp(0.0, 1.0) * safe[2];
+    let cy = safe[1] + y_frac.clamp(0.0, 1.0) * safe[3];
+    let pad = 4.0_f32.min((safe[2] - w).max(0.0) * 0.5);
+    let pad_y = 4.0_f32.min((safe[3] - h).max(0.0) * 0.5);
+    let x = (cx - w * 0.5).clamp(safe[0] + pad, (safe[0] + safe[2] - w - pad).max(safe[0]));
+    let y = (cy - h * 0.5).clamp(
+        safe[1] + pad_y,
+        (safe[1] + safe[3] - h - pad_y).max(safe[1]),
+    );
+    [x, y, w, h]
+}
+
+/// Draws the tiny draggable morphing pearl orb activator (`"activator"`, `RegionKind::Osd`).
+///
+/// Resting on desktop, it is a `26x26` px frosted iridescent pearl orb (`>= 48x48` px on touch).
+/// Hovering smoothly blooms it into a `142x34` px pearl glass capsule showing the session title
+/// and live FPS readout.
+fn draw_morphing_activator(canvas: &mut Canvas, aura: &AuraCtx<'_>, safe: [f32; 4]) {
+    let focused = aura.focused_id == Some("activator");
+    let hover_t = if canvas.is_gpu() {
+        aura.state.motion.activator_hover.current.clamp(0.0, 1.0)
+    } else if aura.state.hovered_id.as_deref() == Some("activator") {
+        1.0
+    } else {
+        0.0
+    };
+    let rect = activator_rect_for(aura.state, safe, aura.metrics.touch, hover_t);
+    let radius = rect[3] * 0.5;
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+
     let bg_solid = aura.theme.capsule_bg_solid(aura.palette.bg_canvas);
     let fg = best_ink(bg_solid, aura.palette);
+    let status_col = if aura.state.recording.active {
+        aura.theme.rose_danger
+    } else {
+        status_color(aura.state.snapshot.status, &aura.theme)
+    };
+    let label = activator_capsule_label(aura.state);
+
+    canvas.begin_region(RegionKind::Osd, "Selkies Activator", rect);
 
     if canvas.is_gpu() {
+        let bloom_a = scale_u8(78, 0.38 + hover_t * 0.62);
         canvas.radial_glow(
-            [beacon_x + beacon_w * 0.5, beacon_y + 4.0],
-            beacon_w * 0.45,
-            PEARL_VIOLET.with_alpha(58),
+            [cx - rect[2] * 0.18, cy],
+            rect[2].max(rect[3]) * 0.65,
+            PEARL_ROSE.with_alpha(bloom_a),
+        );
+        canvas.radial_glow(
+            [cx, cy],
+            rect[2].max(rect[3]) * 0.72,
+            PEARL_VIOLET.with_alpha(bloom_a),
+        );
+        canvas.radial_glow(
+            [cx + rect[2] * 0.18, cy],
+            rect[2].max(rect[3]) * 0.65,
+            PEARL_AQUA.with_alpha(bloom_a.saturating_sub(10)),
         );
         if focused {
-            canvas.focus_glow(beacon_rect, radius, 9.0, PEARL_VIOLET.with_alpha(150));
+            canvas.focus_glow(rect, radius, 9.0, aura.palette.focus_halo.with_alpha(158));
         }
     }
 
+    let border_col = if focused {
+        aura.palette.focus_halo
+    } else if aura.state.recording.active {
+        aura.theme.rose_danger.with_alpha(190)
+    } else {
+        ui_kit::lerp_color(
+            aura.theme.border_strong,
+            PEARL_VIOLET.with_alpha(190),
+            hover_t,
+        )
+    };
+
     ui_kit::glass_panel(
         canvas,
-        beacon_rect,
+        rect,
         radius,
         aura.theme.capsule_top,
         aura.theme.capsule_bot,
-        if focused {
-            aura.palette.focus_halo
-        } else {
-            aura.theme.border_strong
-        },
+        border_col,
         aura.theme.specular_alpha,
         if canvas.is_gpu() {
             aura.theme.shadow
@@ -295,44 +474,89 @@ fn draw_idle_beacon(canvas: &mut Canvas, aura: &AuraCtx<'_>, safe: [f32; 4]) {
         },
     );
 
-    // Sleek iridescent pearl gradient bar along the upper rim (#f3a4cf -> #c2b0f8 -> #89e3e8).
-    let bar_w = (beacon_w * 0.48).clamp(56.0, 112.0);
-    let bar_h = 4.0;
-    let bar_x = beacon_x + (beacon_w - bar_w) * 0.5;
-    let bar_y = beacon_y + 3.0;
-    draw_pearl_gradient_bar(canvas, [bar_x, bar_y, bar_w, bar_h], bar_h * 0.5);
+    if hover_t < 0.25 {
+        // Resting frosted iridescent pearl orb: subtle health ring + crisp Selkies glyph (or REC dot).
+        let ring_r = (rect[3] * 0.5 - 2.0).max(8.0);
+        let ring_track = if aura.theme.dark {
+            Color::rgba(255, 255, 255, 28)
+        } else {
+            Color::rgba(20, 30, 52, 26)
+        };
+        let health_frac = if aura.state.recording.active {
+            1.0
+        } else if matches!(aura.state.snapshot.status, ConnectionStatus::Connected) {
+            0.88
+        } else {
+            0.35
+        };
+        canvas.arc_ring(
+            [cx, cy],
+            ring_r,
+            2.0,
+            health_frac,
+            ring_track,
+            status_col,
+            if aura.state.recording.active {
+                PEARL_ROSE
+            } else {
+                PEARL_AQUA
+            },
+        );
 
-    // Status dot + terse mono telemetry readout inside the pill.
-    let dot_r = 3.5;
-    let status_col = status_color(aura.state.snapshot.status, &aura.theme);
-    let label = idle_beacon_label(aura.state);
-    let font_sz = if aura.metrics.touch { 12.0 } else { 11.0 };
-    let text_top = beacon_y + bar_h + 4.0;
-    let text_h = (beacon_h - bar_h - 6.0).max(font_sz);
-    let avail_w = (beacon_w - 28.0).max(16.0);
-    let fitted = canvas.fit_text_face(Face::Mono, font_sz, &label, avail_w);
-    let (tw, _) = canvas.measure_text_face(Face::Mono, font_sz, &fitted);
-    let total_w = dot_r * 2.0 + 6.0 + tw;
-    let start_x = beacon_x + ((beacon_w - total_w) * 0.5).max(8.0);
-    let dot_cy = text_top + text_h * 0.5;
-    if canvas.is_gpu() {
-        canvas.radial_glow([start_x + dot_r, dot_cy], 9.0, status_col.with_alpha(105));
+        if aura.state.recording.active {
+            let pulse = if canvas.is_gpu() {
+                0.7 + 0.3 * (aura.state.motion.pulse_secs * 4.5).sin().abs()
+            } else {
+                1.0
+            };
+            let dot_r = (rect[3] * 0.19).clamp(4.0, 7.0) * pulse;
+            if canvas.is_gpu() {
+                canvas.radial_glow(
+                    [cx, cy],
+                    dot_r * 2.5,
+                    aura.theme.rose_danger.with_alpha(140),
+                );
+            }
+            canvas.circle([cx, cy], dot_r, aura.theme.rose_danger);
+        } else {
+            let icon_sz = (rect[3] * 0.50).clamp(11.0, 20.0);
+            canvas.icon(rect, icon_sz, icon::MONITOR, fg);
+        }
+    } else {
+        // Expanded pearl glass capsule ("Selkies · 60 fps").
+        let dot_sz = (rect[3] - 12.0).clamp(16.0, 22.0);
+        let dot_rect = [
+            rect[0] + 8.0,
+            rect[1] + (rect[3] - dot_sz) * 0.5,
+            dot_sz,
+            dot_sz,
+        ];
+        if aura.state.recording.active {
+            let r_center = [dot_rect[0] + dot_sz * 0.5, dot_rect[1] + dot_sz * 0.5];
+            canvas.circle(r_center, 5.0, aura.theme.rose_danger);
+        } else {
+            ui_kit::draw_selkies_mark(canvas, dot_rect, PEARL_ROSE, PEARL_AQUA, PEARL_INK);
+        }
+
+        let tx = dot_rect[0] + dot_sz + 7.0;
+        let tw = (rect[0] + rect[2] - tx - 10.0).max(12.0);
+        let font_sz = if aura.metrics.touch { 12.0 } else { 11.0 };
+        let fitted = canvas.fit_text_face(Face::MonoBold, font_sz, &label, tw);
+        let _ = canvas.text_clipped_face(
+            [tx, rect[1] + 2.0, tw, rect[3] - 4.0],
+            font_sz,
+            Face::MonoBold,
+            fg,
+            TextAlign::Left,
+            &fitted,
+        );
     }
-    canvas.circle([start_x + dot_r, dot_cy], dot_r, status_col);
-
-    let text_rect = [
-        start_x + dot_r * 2.0 + 6.0,
-        text_top,
-        (beacon_x + beacon_w - (start_x + dot_r * 2.0 + 6.0) - 6.0).max(8.0),
-        text_h,
-    ];
-    let _ = canvas.text_clipped_face(text_rect, font_sz, Face::Mono, fg, TextAlign::Left, &fitted);
 
     canvas.tag_element(
-        "idle_beacon",
-        ElementRole::Beacon,
+        "activator",
+        ElementRole::Button,
         &label,
-        beacon_rect,
+        rect,
         focused,
         true,
         Some(fg),
@@ -349,25 +573,25 @@ fn draw_tier1_desktop_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f3
     draw_capsule_shell(canvas, aura, rect, 22.0);
 
     let pad_x = if rect[2] < 680.0 { 12.0 } else { 18.0 };
-    let pad_y = if touch { 12.0 } else { 14.0 };
+    let pad_y = 12.0;
     let inner_x = rect[0] + pad_x;
     let inner_w = (rect[2] - pad_x * 2.0).max(200.0);
     let bottom = rect[1] + rect[3] - pad_y;
     let mut y = rect[1] + pad_y;
 
-    // 1. Header Chrome Region.
-    let hdr_h = if touch { TOUCH_HIT_PX } else { 46.0 };
+    // 1. Header Chrome Region (Selkies brand lockup + Tune Manually CTA + Close).
+    let hdr_h = if touch { TOUCH_HIT_PX } else { 44.0 };
     let chrome_rect = [
         rect[0],
         rect[1],
         rect[2],
         (pad_y + hdr_h + 10.0).min(rect[3]),
     ];
-    canvas.begin_region(RegionKind::Chrome, "Aura Capsule Header", chrome_rect);
+    canvas.begin_region(RegionKind::Chrome, "Selkies Capsule Header", chrome_rect);
     draw_desktop_header(canvas, aura, glass_bg, [inner_x, y, inner_w, hdr_h]);
     y += hdr_h + 8.0;
     canvas.hairline_h(rect[0] + 1.0, y, rect[2] - 2.0, aura.theme.border);
-    y += 10.0;
+    y += 8.0;
     canvas.end_region();
 
     let content_h = (bottom - y).max(0.0);
@@ -376,20 +600,20 @@ fn draw_tier1_desktop_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f3
     }
     canvas.begin_region(
         RegionKind::Content,
-        "Aura Spatial Bento",
+        "Selkies Spatial Bento",
         [inner_x, y, inner_w, content_h],
     );
 
     let ctx = conditional_ctx(aura.state);
     let tight_w = inner_w < 680.0;
 
-    // 2. Hero Connection Health Card.
+    // 2. Hero Health Card.
     let hero_h = if touch && tight_w {
         118.0
     } else if touch {
         76.0
     } else {
-        82.0
+        80.0
     };
     if y + hero_h <= bottom {
         draw_hero_health_card(
@@ -400,20 +624,20 @@ fn draw_tier1_desktop_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f3
             [inner_x, y, inner_w, hero_h],
             touch && tight_w,
         );
-        y += hero_h + 11.0;
+        y += hero_h + 10.0;
     }
 
-    // 3. EXPERIENCE PROFILES (Kicker + 4 Vertical Bento Preset Cards).
+    // 3. Experience Profiles (file-driven preset cards).
     if !aura.state.presets.presets.is_empty() {
-        let kicker_h = 16.0;
+        let kicker_h = 15.0;
         let presets: Vec<&QualityPreset> = aura.state.presets.presets.iter().take(4).collect();
         let active_tag = active_preset_kicker_tag(aura.state);
         let card_h = if touch {
-            if tight_w { 92.0 } else { 112.0 }
+            if tight_w { 88.0 } else { 106.0 }
         } else {
-            124.0
+            114.0
         };
-        if y + kicker_h + 6.0 + card_h <= bottom {
+        if y + kicker_h + 5.0 + card_h <= bottom {
             ui_kit::section_kicker(
                 canvas,
                 [inner_x, y, inner_w, kicker_h],
@@ -423,7 +647,7 @@ fn draw_tier1_desktop_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f3
                     .map(|tag| (tag, aura.theme.accent_ink)),
                 aura.theme.kicker,
             );
-            y += kicker_h + 6.0;
+            y += kicker_h + 5.0;
 
             let cols = presets.len().max(1);
             let card_w = (inner_w - GAP * ((cols - 1) as f32)) / (cols as f32);
@@ -438,22 +662,22 @@ fn draw_tier1_desktop_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f3
                     [cx, y, card_w, card_h],
                 );
             }
-            y += card_h + 11.0;
+            y += card_h + 10.0;
         }
     }
 
-    // 4. QUICK CONTROLS (Kicker + 3-Column Bento Grid).
-    let kicker_h = 16.0;
+    // 4. Quick Controls (3-column bento on desktop, 2-column touch-safe layout on narrow tablet).
+    let kicker_h = 15.0;
     let show_shells_inline = aura.state.shell_policy.can_switch() && !touch && !tight_w;
     let show_shells_row = aura.state.shell_policy.can_switch() && !show_shells_inline;
     let bento_h = if touch {
-        148.0
+        152.0
     } else if show_shells_inline {
-        142.0
+        146.0
     } else {
-        132.0
+        136.0
     };
-    if y + kicker_h + 6.0 + bento_h <= bottom {
+    if y + kicker_h + 5.0 + bento_h <= bottom {
         ui_kit::section_kicker(
             canvas,
             [inner_x, y, inner_w, kicker_h],
@@ -461,10 +685,9 @@ fn draw_tier1_desktop_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f3
             None,
             aura.theme.kicker,
         );
-        y += kicker_h + 6.0;
+        y += kicker_h + 5.0;
 
         if tight_w && touch {
-            // Narrow side-by-side tablet: 2-column bento so every button stays >= 48px wide.
             let col_w = (inner_w - GAP) * 0.5;
             draw_audio_bento_card(canvas, aura, &ctx, glass_bg, [inner_x, y, col_w, bento_h]);
             draw_capture_and_theme_compact_card(
@@ -476,7 +699,7 @@ fn draw_tier1_desktop_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f3
         } else {
             let col_w = (inner_w - GAP * 2.0) / 3.0;
             draw_audio_bento_card(canvas, aura, &ctx, glass_bg, [inner_x, y, col_w, bento_h]);
-            draw_capture_bento_card(
+            draw_display_capture_bento_card(
                 canvas,
                 aura,
                 &ctx,
@@ -494,30 +717,45 @@ fn draw_tier1_desktop_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f3
         y += bento_h + 10.0;
     }
 
-    // Optional policy-gated Shell Switcher row when touch or narrow tablet keeps it out of Card 3.
-    let shell_row_h = if touch { TOUCH_HIT_PX } else { 34.0 };
+    // Dedicated policy-gated Theme Switcher strip on touch or narrow tablets.
+    let shell_row_h = if touch { TOUCH_HIT_PX } else { 32.0 };
     if show_shells_row && y + shell_row_h <= bottom {
         draw_shell_switcher_strip(canvas, aura, glass_bg, [inner_x, y, inner_w, shell_row_h]);
         y += shell_row_h + 10.0;
     }
 
-    // 5. Bottom Bento Row: Touch & Gamepad (left) + MPRIS Media (right) + Workspace Dock.
-    let dock_h = if touch { 54.0 } else { 56.0 };
-    let mid_h = if touch { 76.0 } else { 78.0 };
-    let can_fit_mid_and_dock = y + mid_h + 10.0 + dock_h <= bottom;
-    if can_fit_mid_and_dock {
-        let left_w = (inner_w * 0.31).max(if touch { 196.0 } else { 190.0 });
-        let right_w = (inner_w - left_w - GAP).max(200.0);
-        draw_touch_gamepad_card(canvas, aura, glass_bg, [inner_x, y, left_w, mid_h]);
-        draw_mpris_media_card(
-            canvas,
-            aura,
-            glass_bg,
-            [inner_x + left_w + GAP, y, right_w, mid_h],
-        );
+    // 5. Conditional Bottom Bento: REAL MPRIS Media ONLY when active; otherwise Gamepads & Tools.
+    let dock_h = if touch { 52.0 } else { 54.0 };
+    let mid_h = if touch { 74.0 } else { 76.0 };
+    if y + mid_h + 10.0 + dock_h <= bottom {
+        if aura.r.media
+            && let Some(media) = aura.state.media_player.as_ref()
+        {
+            let left_w = (inner_w * 0.33).max(if touch { 204.0 } else { 200.0 });
+            let right_w = (inner_w - left_w - GAP).max(200.0);
+            draw_gamepad_quick_card(canvas, aura, glass_bg, [inner_x, y, left_w, mid_h]);
+            draw_live_mpris_media_card(
+                canvas,
+                aura,
+                glass_bg,
+                media,
+                [inner_x + left_w + GAP, y, right_w, mid_h],
+            );
+        } else {
+            let left_w = (inner_w * 0.48).max(200.0);
+            let right_w = (inner_w - left_w - GAP).max(200.0);
+            draw_gamepad_quick_card(canvas, aura, glass_bg, [inner_x, y, left_w, mid_h]);
+            draw_session_tools_card(
+                canvas,
+                aura,
+                glass_bg,
+                [inner_x + left_w + GAP, y, right_w, mid_h],
+            );
+        }
         y += mid_h + 10.0;
     }
 
+    // 6. Workspace Dock (strictly gated on RenderableFlags & capabilities).
     if y + dock_h <= bottom {
         draw_workspace_dock_row(canvas, aura, glass_bg, [inner_x, y, inner_w, dock_h]);
     }
@@ -525,7 +763,7 @@ fn draw_tier1_desktop_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f3
     canvas.end_region();
 }
 
-/// Draws the mobile portrait Tier-1 sheet matching `aura_ref_mobile.png` with >= 48px touch hits.
+/// Draws the mobile portrait Tier-1 sheet with `>= 48` px touch targets inside safe insets.
 fn draw_mobile_portrait_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4]) {
     let glass_bg = aura.theme.capsule_bg_solid(aura.palette.bg_canvas);
     draw_capsule_shell(canvas, aura, rect, 20.0);
@@ -536,13 +774,12 @@ fn draw_mobile_portrait_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [
     let bottom = rect[1] + rect[3] - pad;
     let mut y = rect[1] + pad;
 
-    // Two-row mobile header: brand lockup above Tune Manually + Close (48px tall).
     let brand_h = 34.0;
     let act_h = TOUCH_HIT_PX;
     let chrome_h = pad + brand_h + 8.0 + act_h + 8.0;
     canvas.begin_region(
         RegionKind::Chrome,
-        "Aura Mobile Header",
+        "Selkies Mobile Header",
         [rect[0], rect[1], rect[2], chrome_h.min(rect[3])],
     );
     draw_brand_lockup(canvas, aura, glass_bg, [inner_x, y, inner_w, brand_h], true);
@@ -576,14 +813,14 @@ fn draw_mobile_portrait_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [
     }
     canvas.begin_region(
         RegionKind::Content,
-        "Aura Mobile Bento",
+        "Selkies Mobile Bento",
         [inner_x, y, inner_w, content_h],
     );
 
     let ctx = conditional_ctx(aura.state);
 
-    // 1. Stacked Hero Health Card (ring + status above 5 stream pills).
-    let hero_h = 116.0;
+    // 1. Stacked Hero Health Card.
+    let hero_h = 114.0;
     if y + hero_h <= bottom {
         draw_hero_health_card(
             canvas,
@@ -593,15 +830,15 @@ fn draw_mobile_portrait_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [
             [inner_x, y, inner_w, hero_h],
             true,
         );
-        y += hero_h + 10.0;
+        y += hero_h + 8.0;
     }
 
-    // 2. EXPERIENCE PROFILES (2x2 Bento Grid matching aura_ref_mobile.png).
+    // 2. Experience Profiles (2x2 bento grid).
     if !aura.state.presets.presets.is_empty() {
         let kicker_h = 15.0;
         let presets: Vec<&QualityPreset> = aura.state.presets.presets.iter().take(4).collect();
         let active_tag = active_preset_kicker_tag(aura.state);
-        let card_h = 100.0;
+        let card_h = 94.0;
         let rows = presets.len().div_ceil(2);
         let grid_h = (rows as f32) * card_h + ((rows.saturating_sub(1)) as f32) * GAP;
         if y + kicker_h + 5.0 + grid_h <= bottom {
@@ -631,48 +868,32 @@ fn draw_mobile_portrait_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [
                     [cx, cy, col_w, card_h],
                 );
             }
-            y += grid_h + 10.0;
+            y += grid_h + 8.0;
         }
     }
 
-    // 3. QUICK CONTROLS (Audio slider card + compact action row + Shell Switcher + Dock).
-    let kicker_h = 15.0;
-    if y + kicker_h + 5.0 + TOUCH_HIT_PX <= bottom {
-        ui_kit::section_kicker(
-            canvas,
-            [inner_x, y, inner_w, kicker_h],
-            "QUICK CONTROLS",
-            None,
-            aura.theme.kicker,
-        );
-        y += kicker_h + 5.0;
-    }
-
-    // Audio Volume Slider strip (touch-friendly 54px card with 48px slider hitbox).
-    let audio_h = 56.0;
+    // 3. Draggable Audio Volume Strip.
+    let audio_h = 52.0;
     if y + audio_h <= bottom {
         draw_compact_audio_strip(canvas, aura, &ctx, glass_bg, [inner_x, y, inner_w, audio_h]);
         y += audio_h + 8.0;
     }
 
-    // Compact Quick Actions Row (Rec, Theme, Translucency, Display Mode).
+    // 4. Direct 4-stop Translucency bar (`set:translucency:0..3`).
+    if y + TOUCH_HIT_PX <= bottom {
+        draw_translucency_stops_row(
+            canvas,
+            aura,
+            glass_bg,
+            [inner_x, y, inner_w, TOUCH_HIT_PX],
+            TIGHT_GAP,
+        );
+        y += TOUCH_HIT_PX + 8.0;
+    }
+
+    // 5. Quick Actions Row (Theme, Stats HUD, Fullscreen, optional Recording).
     if y + TOUCH_HIT_PX <= bottom {
         let mut quick = Vec::new();
-        if aura.state.snapshot.capabilities.supports_recording {
-            quick.push(ChipSpec {
-                id: "recording:toggle",
-                role: ElementRole::Toggle,
-                label: if aura.state.recording.active {
-                    "REC".to_owned()
-                } else {
-                    "Rec".to_owned()
-                },
-                icon_glyph: Some(icon::RECORD),
-                active: aura.state.recording.active,
-                danger: aura.state.recording.active,
-                dot_color: None,
-            });
-        }
         quick.push(ChipSpec {
             id: "theme:toggle",
             role: ElementRole::Button,
@@ -690,37 +911,56 @@ fn draw_mobile_portrait_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [
             danger: false,
             dot_color: None,
         });
-        quick.push(ChipSpec {
-            id: "translucency:cycle",
-            role: ElementRole::Button,
-            label: translucency_name(aura.state.translucency).to_owned(),
-            icon_glyph: None,
-            active: false,
-            danger: false,
-            dot_color: None,
-        });
-        let is_fs = aura.state.snapshot.display_mode == DisplayMode::Fullscreen;
-        quick.push(ChipSpec {
-            id: if is_fs {
-                "mode:windowed"
-            } else {
-                "mode:fullscreen"
-            },
-            role: ElementRole::Chip,
-            label: if is_fs {
-                "Window".to_owned()
-            } else {
-                "Full".to_owned()
-            },
-            icon_glyph: Some(if is_fs {
-                icon::EXIT_FULLSCREEN
-            } else {
-                icon::FULLSCREEN
-            }),
-            active: is_fs,
-            danger: false,
-            dot_color: None,
-        });
+        if aura.r.stats {
+            quick.push(ChipSpec {
+                id: "stats_overlay:cycle",
+                role: ElementRole::Button,
+                label: stats_hud_short_label(aura.state.stats_overlay.mode).to_owned(),
+                icon_glyph: Some(icon::ACTIVITY),
+                active: aura.state.stats_overlay.mode != StatsOverlayMode::Off,
+                danger: false,
+                dot_color: None,
+            });
+        }
+        if aura.r.fullscreen {
+            let is_fs = aura.state.snapshot.display_mode == DisplayMode::Fullscreen;
+            quick.push(ChipSpec {
+                id: if is_fs {
+                    "mode:windowed"
+                } else {
+                    "mode:fullscreen"
+                },
+                role: ElementRole::Chip,
+                label: if is_fs {
+                    "Window".to_owned()
+                } else {
+                    "Full".to_owned()
+                },
+                icon_glyph: Some(if is_fs {
+                    icon::EXIT_FULLSCREEN
+                } else {
+                    icon::FULLSCREEN
+                }),
+                active: is_fs,
+                danger: false,
+                dot_color: None,
+            });
+        }
+        if aura.r.recording {
+            quick.push(ChipSpec {
+                id: "recording:toggle",
+                role: ElementRole::Toggle,
+                label: if aura.state.recording.active {
+                    "REC".to_owned()
+                } else {
+                    "Rec".to_owned()
+                },
+                icon_glyph: Some(icon::RECORD),
+                active: aura.state.recording.active,
+                danger: aura.state.recording.active,
+                dot_color: None,
+            });
+        }
         draw_chip_row(
             canvas,
             aura,
@@ -732,13 +972,13 @@ fn draw_mobile_portrait_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [
         y += TOUCH_HIT_PX + 8.0;
     }
 
-    // Optional policy-gated Shell Switcher row.
+    // 6. Optional policy-gated Theme Switcher row.
     if aura.state.shell_policy.can_switch() && y + TOUCH_HIT_PX <= bottom {
         draw_shell_switcher_strip(canvas, aura, glass_bg, [inner_x, y, inner_w, TOUCH_HIT_PX]);
         y += TOUCH_HIT_PX + 8.0;
     }
 
-    // Compact Workspace Dock row (fits 5 crisp touch tiles cleanly across 350px).
+    // 7. Compact Workspace Dock row.
     if y + TOUCH_HIT_PX <= bottom {
         draw_compact_dock_row(canvas, aura, glass_bg, [inner_x, y, inner_w, TOUCH_HIT_PX]);
     }
@@ -746,7 +986,7 @@ fn draw_mobile_portrait_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [
     canvas.end_region();
 }
 
-/// Draws the compact landscape phone Tier-1 sheet (`844x390`, `touch = true`, `safe = 756x369`).
+/// Draws the compact landscape phone Tier-1 sheet (`844x390`, `touch = true`).
 fn draw_mobile_landscape_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4]) {
     let glass_bg = aura.theme.capsule_bg_solid(aura.palette.bg_canvas);
     draw_capsule_shell(canvas, aura, rect, 18.0);
@@ -757,10 +997,9 @@ fn draw_mobile_landscape_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: 
     let bottom = rect[1] + rect[3] - pad;
     let mut y = rect[1] + pad;
 
-    // Header row (48px touch height).
     canvas.begin_region(
         RegionKind::Chrome,
-        "Aura Landscape Header",
+        "Selkies Landscape Header",
         [
             rect[0],
             rect[1],
@@ -770,9 +1009,14 @@ fn draw_mobile_landscape_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: 
     );
     let close_w = TOUCH_HIT_PX;
     let tune_w = 128.0;
-    let theme_w = 80.0;
-    let glass_w = 78.0;
-    let right_w = theme_w + glass_w + tune_w + close_w + TIGHT_GAP * 3.0;
+    let theme_w = 82.0;
+    let stats_w = if aura.r.stats { 88.0 } else { 0.0 };
+    let extra = if stats_w > 0.0 {
+        stats_w + TIGHT_GAP
+    } else {
+        0.0
+    };
+    let right_w = theme_w + extra + tune_w + close_w + TIGHT_GAP * 2.0;
     let brand_w = (inner_w - right_w - GAP).max(96.0);
     draw_brand_lockup(
         canvas,
@@ -807,22 +1051,24 @@ fn draw_mobile_landscape_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: 
         },
     );
     bx += theme_w + TIGHT_GAP;
-    draw_glass_chip(
-        canvas,
-        aura,
-        glass_bg,
-        [bx, y, glass_w, TOUCH_HIT_PX],
-        &ChipSpec {
-            id: "translucency:cycle",
-            role: ElementRole::Button,
-            label: translucency_name(aura.state.translucency).to_owned(),
-            icon_glyph: None,
-            active: false,
-            danger: false,
-            dot_color: None,
-        },
-    );
-    bx += glass_w + TIGHT_GAP;
+    if stats_w > 0.0 {
+        draw_glass_chip(
+            canvas,
+            aura,
+            glass_bg,
+            [bx, y, stats_w, TOUCH_HIT_PX],
+            &ChipSpec {
+                id: "stats_overlay:cycle",
+                role: ElementRole::Button,
+                label: stats_hud_short_label(aura.state.stats_overlay.mode).to_owned(),
+                icon_glyph: Some(icon::ACTIVITY),
+                active: aura.state.stats_overlay.mode != StatsOverlayMode::Off,
+                danger: false,
+                dot_color: None,
+            },
+        );
+        bx += stats_w + TIGHT_GAP;
+    }
     draw_pearl_cta_button(
         canvas,
         aura,
@@ -848,13 +1094,13 @@ fn draw_mobile_landscape_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: 
     }
     canvas.begin_region(
         RegionKind::Content,
-        "Aura Landscape Bento",
+        "Selkies Landscape Bento",
         [inner_x, y, inner_w, content_h],
     );
 
     let ctx = conditional_ctx(aura.state);
 
-    // Row 1: Compact Hero Health + 5 Stream Toggles (54px).
+    // Row 1: Compact Hero Health + Stream Toggles.
     let hero_h = 54.0;
     if y + hero_h <= bottom {
         draw_hero_health_card(
@@ -868,7 +1114,7 @@ fn draw_mobile_landscape_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: 
         y += hero_h + 8.0;
     }
 
-    // Row 2: 4 Presets inline (50px).
+    // Row 2: 4 Presets inline.
     if !aura.state.presets.presets.is_empty() && y + 50.0 <= bottom {
         let presets: Vec<&QualityPreset> = aura.state.presets.presets.iter().take(4).collect();
         let cols = presets.len().max(1);
@@ -880,25 +1126,45 @@ fn draw_mobile_landscape_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: 
         y += 50.0 + 8.0;
     }
 
-    // Row 3: Display Modes + Recording + Shell Switcher (or dedicated Shell Switcher row).
+    // Row 3: Direct 4-stop Translucency + optional Theme Switcher.
     if y + TOUCH_HIT_PX <= bottom {
         if aura.state.shell_policy.can_switch() {
-            let mode_w = (inner_w * 0.44).max(200.0);
-            let shell_w = (inner_w - mode_w - GAP).max(200.0);
-            draw_display_modes_strip(canvas, aura, glass_bg, [inner_x, y, mode_w, TOUCH_HIT_PX]);
+            let trans_w = (inner_w * 0.48).max(216.0);
+            let shell_w = (inner_w - trans_w - GAP).max(200.0);
+            draw_translucency_stops_row(
+                canvas,
+                aura,
+                glass_bg,
+                [inner_x, y, trans_w, TOUCH_HIT_PX],
+                4.0,
+            );
             draw_shell_switcher_strip(
                 canvas,
                 aura,
                 glass_bg,
-                [inner_x + mode_w + GAP, y, shell_w, TOUCH_HIT_PX],
+                [inner_x + trans_w + GAP, y, shell_w, TOUCH_HIT_PX],
             );
         } else {
-            draw_display_modes_strip(canvas, aura, glass_bg, [inner_x, y, inner_w, TOUCH_HIT_PX]);
+            let trans_w = (inner_w * 0.56).max(240.0);
+            let mode_w = (inner_w - trans_w - GAP).max(160.0);
+            draw_translucency_stops_row(
+                canvas,
+                aura,
+                glass_bg,
+                [inner_x, y, trans_w, TOUCH_HIT_PX],
+                4.0,
+            );
+            draw_display_modes_strip(
+                canvas,
+                aura,
+                glass_bg,
+                [inner_x + trans_w + GAP, y, mode_w, TOUCH_HIT_PX],
+            );
         }
         y += TOUCH_HIT_PX + 8.0;
     }
 
-    // Row 4: Workspace Dock (48px).
+    // Row 4: Workspace Dock.
     if y + TOUCH_HIT_PX <= bottom {
         draw_workspace_dock_row(canvas, aura, glass_bg, [inner_x, y, inner_w, TOUCH_HIT_PX]);
     }
@@ -906,10 +1172,11 @@ fn draw_mobile_landscape_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: 
     canvas.end_region();
 }
 
-/// Paints the frosted glass outer capsule shell and optional subtle GPU aurora ambient glows.
+/// Paints the frosted glass outer capsule shell and iridescent GPU ambient glows.
 fn draw_capsule_shell(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4], radius: f32) {
     if canvas.is_gpu() {
-        let glow_a = if aura.theme.dark { 34 } else { 22 };
+        let base_a = if aura.theme.dark { 36 } else { 22 };
+        let glow_a = scale_u8(base_a, aura.open_t.clamp(0.15, 1.0));
         canvas.radial_glow(
             [rect[0] + rect[2] * 0.22, rect[1] + rect[3] * 0.14],
             rect[2] * 0.36,
@@ -943,8 +1210,8 @@ fn draw_capsule_shell(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4], r
     );
 }
 
-/// Draws the desktop/tablet Tier-1 capsule header with iridescent emblem, `AURA` title, `Selkies`
-/// pill, mono session subtitle, iridescent `Tune Manually` CTA, and circular Close button.
+/// Draws the desktop/tablet Tier-1 capsule header with Selkies brand mark, `state.app_title()`,
+/// live `stream_info` subtitle, iridescent `Tune Manually` CTA, and Close button.
 fn draw_desktop_header(canvas: &mut Canvas, aura: &AuraCtx<'_>, parent_bg: Color, rect: [f32; 4]) {
     let touch = aura.metrics.touch;
     let btn_h = if touch { TOUCH_HIT_PX } else { 34.0 };
@@ -987,7 +1254,8 @@ fn draw_desktop_header(canvas: &mut Canvas, aura: &AuraCtx<'_>, parent_bg: Color
     );
 }
 
-/// Draws the iridescent emblem, `AURA` title, `Selkies` badge pill, and mono session subtitle.
+/// Draws the iridescent Selkies mark, `state.app_title()`, and live session subtitle from
+/// `state.stream_info`.
 fn draw_brand_lockup(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
@@ -998,75 +1266,31 @@ fn draw_brand_lockup(
     let emblem_sz = if compact { 30.0 } else { 34.0 };
     let emblem_y = rect[1] + (rect[3] - emblem_sz) * 0.5;
     let emblem_rect = [rect[0], emblem_y, emblem_sz, emblem_sz];
-    if canvas.is_gpu() {
-        canvas.radial_glow(
-            [rect[0] + emblem_sz * 0.5, emblem_y + emblem_sz * 0.5],
-            emblem_sz * 0.9,
-            PEARL_VIOLET.with_alpha(78),
-        );
-    }
-    canvas.grad_h(emblem_rect, emblem_sz * 0.34, PEARL_ROSE, PEARL_AQUA);
-    canvas.icon(emblem_rect, emblem_sz * 0.56, icon::SPARKLE, PEARL_INK);
+    ui_kit::draw_selkies_mark(canvas, emblem_rect, PEARL_ROSE, PEARL_AQUA, PEARL_INK);
 
     let tx = rect[0] + emblem_sz + 10.0;
     let tw = (rect[0] + rect[2] - tx).max(36.0);
-    let title_col = if aura.theme.dark {
-        PEARL_VIOLET
-    } else {
-        aura.theme.accent_ink
-    };
-    let fg_title = if title_col.contrast_ratio(parent_bg) >= 4.5 {
-        title_col
-    } else {
-        best_ink(parent_bg, aura.palette)
-    };
+    let fg_title = best_ink(parent_bg, aura.palette);
+    let title = aura.state.app_title();
 
-    let title_sz: f32 = if compact { 14.0 } else { 15.0 };
+    let title_sz: f32 = if compact { 14.0 } else { 15.5 };
     let top_h = (title_sz + 4.0).min(rect[3] * 0.56);
-    let top_y = rect[1] + if rect[3] >= 34.0 { 2.0 } else { 0.0 };
-    let (aura_w, _) = canvas.measure_text_face(Face::Bold, title_sz, "AURA");
-    let aura_box = [tx, top_y, aura_w.min(tw), top_h];
-    let fit_aura = canvas.fit_text_face(Face::Bold, title_sz, "AURA", aura_box[2]);
+    let top_y = rect[1] + if rect[3] >= 34.0 { 1.0 } else { 0.0 };
+    let fit_title = canvas.fit_text_face(Face::Bold, title_sz, title, tw);
     let _ = canvas.text_clipped_face(
-        aura_box,
+        [tx, top_y, tw, top_h],
         title_sz,
         Face::Bold,
         fg_title,
         TextAlign::Left,
-        &fit_aura,
+        &fit_title,
     );
 
-    // Subtle "Selkies" pill right beside AURA when horizontal space permits.
-    let pill_x = tx + aura_w + 8.0;
-    let pill_w = 54.0;
-    if pill_x + pill_w <= rect[0] + rect[2] {
-        let pill_h = 18.0;
-        let pill_y = top_y + (top_h - pill_h) * 0.5;
-        let pill_bg = aura.theme.chip_bg.blend_over(parent_bg);
-        let pill_fg = best_muted_ink(pill_bg, &aura.theme, aura.palette);
-        ui_kit::badge_pill(
-            canvas,
-            [pill_x, pill_y, pill_w, pill_h],
-            "Selkies",
-            pill_fg,
-            aura.theme.chip_bg,
-            aura.theme.border,
-        );
-    }
-
-    // Mono subtitle underneath ("Display 1 · Wayland · Zero-Copy · WebRTC").
+    // Live session subtitle derived directly from state.stream_info and transport.
     let sub_y = top_y + top_h + 1.0;
     let sub_h = (rect[1] + rect[3] - sub_y).max(0.0);
     if sub_h >= 11.0 {
-        let proto = match aura.state.snapshot.transport {
-            TransportKind::WebSockets => "WebSockets",
-            TransportKind::WebRtc => "WebRTC",
-        };
-        let sub_text = if tw >= 220.0 {
-            format!("Display 1 · Wayland · Zero-Copy · {proto}")
-        } else {
-            format!("Display 1 · {proto}")
-        };
+        let sub_text = session_subtitle(aura.state, tw >= 220.0);
         let sub_sz = 10.5_f32.min(sub_h);
         let fit_sub = canvas.fit_text_face(Face::Mono, sub_sz, &sub_text, tw);
         let sub_fg = best_muted_ink(parent_bg, &aura.theme, aura.palette);
@@ -1081,9 +1305,9 @@ fn draw_brand_lockup(
     }
 
     canvas.tag_element(
-        "aura_title",
+        "selkies_title",
         ElementRole::Label,
-        "AURA",
+        title,
         rect,
         false,
         false,
@@ -1092,8 +1316,8 @@ fn draw_brand_lockup(
     );
 }
 
-/// Draws the recessed Hero Health Card with smooth [`Canvas::arc_ring`] FPS gauge, connection
-/// status headline, mono telemetry metadata, glowing stream toggle pills, and Detailed Stats CTA.
+/// Draws the Hero Health Card with smooth [`Canvas::arc_ring`] FPS gauge, real connection status,
+/// capability-gated stream toggle pills, and direct Stats HUD + Detailed Stats buttons.
 fn draw_hero_health_card(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
@@ -1118,7 +1342,7 @@ fn draw_hero_health_card(
     );
 
     let pad_x = if stacked { 10.0 } else { 14.0 };
-    let pad_y = if rect[3] < 60.0 { 4.0 } else { 10.0 };
+    let pad_y = if rect[3] < 60.0 { 4.0 } else { 9.0 };
     let inner_x = rect[0] + pad_x;
     let inner_w = (rect[2] - pad_x * 2.0).max(120.0);
 
@@ -1141,10 +1365,9 @@ fn draw_hero_health_card(
         0.2
     };
 
-    let streams = stream_toggle_specs(aura.state, ctx, &aura.theme);
+    let streams = stream_toggle_specs(aura.state, ctx, &aura.theme, aura.r);
 
     if stacked {
-        // Portrait phone / narrow touch tablet: ring + status on top, 5 stream pills below.
         let top_h = (rect[3] - TOUCH_HIT_PX - pad_y * 2.0 - 6.0).max(40.0);
         let ring_r = ((top_h - 4.0) * 0.5).clamp(16.0, 24.0);
         let ring_cx = inner_x + ring_r + 2.0;
@@ -1166,6 +1389,7 @@ fn draw_hero_health_card(
         draw_health_copy(
             canvas,
             aura,
+            ctx,
             [info_x, rect[1] + pad_y, info_w, top_h],
             ring_col,
             fps,
@@ -1176,23 +1400,24 @@ fn draw_hero_health_card(
         );
 
         let pills_y = rect[1] + rect[3] - pad_y - TOUCH_HIT_PX;
-        draw_chip_row(
-            canvas,
-            aura,
-            card_bg,
-            [inner_x, pills_y, inner_w, TOUCH_HIT_PX],
-            TIGHT_GAP,
-            &streams,
-        );
+        if !streams.is_empty() {
+            draw_chip_row(
+                canvas,
+                aura,
+                card_bg,
+                [inner_x, pills_y, inner_w, TOUCH_HIT_PX],
+                TIGHT_GAP,
+                &streams,
+            );
+        }
     } else {
-        // Wide desktop / tablet / landscape phone: left ring + status, right stream pills (+ stats CTA).
         let touch = aura.metrics.touch;
         let ring_r = if rect[3] < 60.0 {
             19.0
         } else if touch {
             24.0
         } else {
-            27.0
+            26.0
         };
         let ring_cx = inner_x + ring_r + 2.0;
         let ring_cy = rect[1] + rect[3] * 0.5;
@@ -1208,12 +1433,12 @@ fn draw_hero_health_card(
             fg,
         );
 
-        let show_stats_btn = !touch && rect[3] >= 78.0 && inner_w >= 620.0;
-        let pills_h = if touch { TOUCH_HIT_PX } else { 30.0 };
+        let show_stats_row = !touch && rect[3] >= 74.0 && inner_w >= 580.0 && aura.r.stats;
+        let pills_h = if touch { TOUCH_HIT_PX } else { 29.0 };
         let pills_w = if touch {
             (inner_w * 0.56).clamp(276.0, 460.0)
         } else {
-            (inner_w * 0.48).clamp(290.0, 380.0)
+            (inner_w * 0.49).clamp(300.0, 396.0)
         };
         let pills_x = inner_x + inner_w - pills_w;
         let info_x = ring_cx + ring_r + 14.0;
@@ -1221,6 +1446,7 @@ fn draw_hero_health_card(
         draw_health_copy(
             canvas,
             aura,
+            ctx,
             [info_x, rect[1] + pad_y, info_w, rect[3] - pad_y * 2.0],
             ring_col,
             fps,
@@ -1230,37 +1456,50 @@ fn draw_hero_health_card(
             muted,
         );
 
-        if show_stats_btn {
+        if show_stats_row {
             let top_y = rect[1] + 9.0;
-            draw_chip_row(
-                canvas,
-                aura,
-                card_bg,
-                [pills_x, top_y, pills_w, pills_h],
-                TIGHT_GAP,
-                &streams,
-            );
+            if !streams.is_empty() {
+                draw_chip_row(
+                    canvas,
+                    aura,
+                    card_bg,
+                    [pills_x, top_y, pills_w, pills_h],
+                    TIGHT_GAP,
+                    &streams,
+                );
+            }
 
-            let stats_w = 172.0_f32.min(pills_w);
             let stats_h = 26.0;
-            let stats_x = inner_x + inner_w - stats_w;
             let stats_y = rect[1] + rect[3] - 9.0 - stats_h;
-            draw_glass_chip(
-                canvas,
-                aura,
-                card_bg,
-                [stats_x, stats_y, stats_w, stats_h],
-                &ChipSpec {
+            let stats_btns = [
+                ChipSpec {
+                    id: "stats_overlay:cycle",
+                    role: ElementRole::Button,
+                    label: stats_hud_label(aura.state.stats_overlay.mode).to_owned(),
+                    icon_glyph: Some(icon::ACTIVITY),
+                    active: aura.state.stats_overlay.mode != StatsOverlayMode::Off,
+                    danger: false,
+                    dot_color: None,
+                },
+                ChipSpec {
                     id: "modal:diagnostics",
                     role: ElementRole::Button,
                     label: "Detailed Stats".to_owned(),
-                    icon_glyph: Some(icon::ACTIVITY),
+                    icon_glyph: Some(icon::CPU),
                     active: false,
                     danger: false,
                     dot_color: None,
                 },
+            ];
+            draw_chip_row(
+                canvas,
+                aura,
+                card_bg,
+                [pills_x, stats_y, pills_w, stats_h],
+                TIGHT_GAP,
+                &stats_btns,
             );
-        } else {
+        } else if !streams.is_empty() {
             let pills_y = rect[1] + (rect[3] - pills_h) * 0.5;
             draw_chip_row(
                 canvas,
@@ -1274,7 +1513,7 @@ fn draw_hero_health_card(
     }
 
     canvas.tag_element(
-        "aura_health_ring",
+        "selkies_health_ring",
         ElementRole::Chart,
         &format!("{fps:.0} FPS {rtt:.0} ms"),
         [rect[0], rect[1], 140.0_f32.min(rect[2]), rect[3]],
@@ -1330,7 +1569,7 @@ fn draw_health_ring_with_fps(
     );
 }
 
-/// Draws the connection quality headline (`Crystal Clear`) and mono stream metadata line.
+/// Draws the connection quality headline and live stream metadata line.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper formats connection health headline and live telemetry readout"
@@ -1338,6 +1577,7 @@ fn draw_health_ring_with_fps(
 fn draw_health_copy(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
+    ctx: &ConditionalContext,
     rect: [f32; 4],
     dot_col: Color,
     fps: f32,
@@ -1375,8 +1615,9 @@ fn draw_health_copy(
     let sub_h = (rect[1] + rect[3] - sub_y).max(0.0);
     if sub_h >= 11.0 {
         let sub_sz = 11.0_f32.min(sub_h);
-        let meta = if rect[2] >= 220.0 {
-            format!("{fps:.0} fps · {rtt:.0} ms · {mbps:.1} Mbps · H265 HW")
+        let codec_tag = active_encoder_badge(aura.state, ctx);
+        let meta = if rect[2] >= 210.0 {
+            format!("{fps:.0} fps · {rtt:.0} ms · {mbps:.1} Mbps · {codec_tag}")
         } else {
             format!("{fps:.0} fps · {rtt:.0} ms · {mbps:.1}M")
         };
@@ -1392,8 +1633,8 @@ fn draw_health_copy(
     }
 }
 
-/// Draws one vertical Experience Profile bento card with rounded icon square, bold label, 1-2 line
-/// summary, and mono technical spec footer.
+/// Draws one vertical Experience Profile bento card with icon square, bold label, summary, and
+/// technical spec footer.
 fn draw_vertical_preset_card(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
@@ -1405,8 +1646,9 @@ fn draw_vertical_preset_card(
     let id = format!("preset:{}", preset.id);
     let active = aura.state.active_preset_id.as_deref() == Some(preset.id.as_str());
     let focused = aura.focused_id == Some(id.as_str());
+    let hover_t = aura.hover_t(canvas, &id);
 
-    let (top_fill, bot_fill) = if active {
+    let (base_top, base_bot) = if active {
         (
             aura.theme.chip_active_top.blend_over(aura.theme.card_top),
             aura.theme.chip_active_bot.blend_over(aura.theme.card_bot),
@@ -1414,16 +1656,27 @@ fn draw_vertical_preset_card(
     } else {
         (aura.theme.card_top, aura.theme.card_bot)
     };
+    let top_fill = ui_kit::lerp_color(
+        base_top,
+        aura.theme.chip_active_top.blend_over(base_top),
+        hover_t * 0.55,
+    );
+    let bot_fill = ui_kit::lerp_color(
+        base_bot,
+        aura.theme.chip_active_bot.blend_over(base_bot),
+        hover_t * 0.55,
+    );
     let bg_solid = top_fill.lerp(bot_fill, 0.5).blend_over(parent_bg);
     let fg = best_ink(bg_solid, aura.palette);
     let muted = best_muted_ink(bg_solid, &aura.theme, aura.palette);
 
     if canvas.is_gpu() {
-        if active {
+        if active || hover_t > 0.02 {
+            let glow_a = scale_u8(52, if active { 0.85 } else { hover_t * 0.7 });
             canvas.radial_glow(
                 [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.35],
                 rect[2] * 0.62,
-                PEARL_VIOLET.with_alpha(46),
+                PEARL_VIOLET.with_alpha(glow_a),
             );
         }
         if focused {
@@ -1436,7 +1689,7 @@ fn draw_vertical_preset_card(
     } else if active {
         aura.theme.active_border
     } else {
-        aura.theme.border
+        ui_kit::lerp_color(aura.theme.border, aura.theme.active_border, hover_t * 0.7)
     };
     ui_kit::glass_panel(
         canvas,
@@ -1456,13 +1709,12 @@ fn draw_vertical_preset_card(
         canvas.outline(rect, 14.0, if focused { 2.0 } else { 1.5 }, border);
     }
 
-    let pad = if rect[3] < 106.0 { 9.0 } else { 11.0 };
+    let pad = if rect[3] < 102.0 { 8.0 } else { 10.0 };
     let ix = rect[0] + pad;
     let iw = (rect[2] - pad * 2.0).max(20.0);
     let mut cy = rect[1] + pad;
 
-    // Top-left icon square (iridescent gradient when active).
-    let ico_sz = if rect[3] < 106.0 { 24.0 } else { 28.0 };
+    let ico_sz = if rect[3] < 102.0 { 22.0 } else { 26.0 };
     let ico_rect = [ix, cy, ico_sz, ico_sz];
     let glyph = preset_icon(preset, idx);
     if active {
@@ -1473,10 +1725,9 @@ fn draw_vertical_preset_card(
         canvas.outline(ico_rect, 8.0, 1.0, aura.theme.border);
         canvas.icon(ico_rect, ico_sz * 0.56, glyph, fg);
     }
-    cy += ico_sz + 7.0;
+    cy += ico_sz + 6.0;
 
-    // Bold preset label.
-    let name_sz = if rect[3] < 106.0 { 12.0 } else { 13.0 };
+    let name_sz = if rect[3] < 102.0 { 12.0 } else { 13.0 };
     let name_h = name_sz + 3.0;
     let fit_name = canvas.fit_text_face(Face::Bold, name_sz, &preset.label, iw);
     let _ = canvas.text_clipped_face(
@@ -1487,9 +1738,8 @@ fn draw_vertical_preset_card(
         TextAlign::Left,
         &fit_name,
     );
-    cy += name_h + 3.0;
+    cy += name_h + 2.0;
 
-    // Footer spec line pinned to bottom of card.
     let spec_sz = 10.0;
     let spec_h = 13.0;
     let spec_y = rect[1] + rect[3] - pad - spec_h;
@@ -1509,8 +1759,7 @@ fn draw_vertical_preset_card(
         &fit_spec,
     );
 
-    // 1-2 line summary between name and footer when vertical room allows.
-    let summary_avail = spec_y - cy - 3.0;
+    let summary_avail = spec_y - cy - 2.0;
     if summary_avail >= 12.0 {
         let sum_sz = 10.5;
         let line_h: f32 = 13.0;
@@ -1560,7 +1809,7 @@ fn draw_vertical_preset_card(
     );
 }
 
-/// Draws a compact horizontal preset pill for short landscape mobile screens.
+/// Draws a compact horizontal preset pill for short landscape mobile viewports.
 fn draw_compact_preset_pill(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
@@ -1655,8 +1904,9 @@ fn draw_compact_preset_pill(
     );
 }
 
-/// Draws Quick Controls Card 1 (`Audio & Volume`): speaker icon, real `ui_kit::slider_bar`, and
-/// quick Mic / Webcam toggle pills.
+/// Draws Quick Controls Card 1 (`Audio & Devices`): draggable `control:audio.volume` slider,
+/// real audio output/input dropdown triggers (`dropdown:open:audio_output` /
+/// `dropdown:open:audio_input`), and desktop Mic / Webcam quick toggles.
 fn draw_audio_bento_card(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
@@ -1678,23 +1928,24 @@ fn draw_audio_bento_card(
         Color::TRANSPARENT,
     );
 
-    let pad = 11.0;
+    let pad = 10.0;
     let ix = rect[0] + pad;
     let iw = (rect[2] - pad * 2.0).max(40.0);
+    let bottom = rect[1] + rect[3] - pad;
     let touch = aura.metrics.touch;
 
     let audio_on = setting_bool(aura.state, ctx, "audio_enabled", true);
-    let vol_pct = setting_f32(aura.state, ctx, "audio.volume", 85.0).clamp(0.0, 100.0);
+    let vol_frac = widgets::slider_fraction_for_setting("audio_volume", aura.state);
+    let vol_pct = (vol_frac * 100.0).round();
     let vol_label = if audio_on {
         format!("{vol_pct:.0}%")
     } else {
         "Muted".to_owned()
     };
 
-    // Card header.
-    let hdr_h = 18.0;
+    let hdr_h = 16.0;
     let val_w = 48.0;
-    let fit_title = canvas.fit_text_face(Face::Bold, 12.5, "Audio & Volume", iw - val_w - 4.0);
+    let fit_title = canvas.fit_text_face(Face::Bold, 12.5, "Audio & Devices", iw - val_w - 4.0);
     let _ = canvas.text_clipped_face(
         [ix, rect[1] + pad, iw - val_w - 4.0, hdr_h],
         12.5,
@@ -1713,10 +1964,11 @@ fn draw_audio_bento_card(
         &fit_val,
     );
 
-    // Interactive volume slider row.
-    let slider_hit_h = if touch { TOUCH_HIT_PX } else { 32.0 };
-    let slider_y = rect[1] + pad + hdr_h + 8.0;
-    let slider_hit = [ix, slider_y, iw, slider_hit_h];
+    let mut cy = rect[1] + pad + hdr_h + 6.0;
+
+    // Draggable Volume slider (`control:audio.volume`).
+    let slider_hit_h = if touch { TOUCH_HIT_PX } else { 28.0 };
+    let slider_hit = [ix, cy, iw, slider_hit_h];
     let slider_focused = aura.focused_id == Some("control:audio.volume");
     if slider_focused {
         if canvas.is_gpu() {
@@ -1730,17 +1982,12 @@ fn draw_audio_bento_card(
         canvas.outline(slider_hit, 10.0, 1.5, aura.palette.focus_halo);
     }
 
-    let ico_sz = 26.0;
-    let ico_rect = [
-        ix + 2.0,
-        slider_y + (slider_hit_h - ico_sz) * 0.5,
-        ico_sz,
-        ico_sz,
-    ];
-    canvas.rounded_rect(ico_rect, 8.0, aura.theme.chip_bg);
+    let ico_sz = 24.0;
+    let ico_rect = [ix + 2.0, cy + (slider_hit_h - ico_sz) * 0.5, ico_sz, ico_sz];
+    canvas.rounded_rect(ico_rect, 7.0, aura.theme.chip_bg);
     canvas.icon(
         ico_rect,
-        15.0,
+        14.0,
         if audio_on {
             icon::SPEAKER
         } else {
@@ -1751,12 +1998,12 @@ fn draw_audio_bento_card(
 
     let bar_x = ico_rect[0] + ico_sz + 8.0;
     let bar_w = (ix + iw - bar_x - 4.0).max(24.0);
-    let bar_h = 20.0;
-    let bar_y = slider_y + (slider_hit_h - bar_h) * 0.5;
+    let bar_h = 18.0;
+    let bar_y = cy + (slider_hit_h - bar_h) * 0.5;
     ui_kit::slider_bar(
         canvas,
         [bar_x, bar_y, bar_w, bar_h],
-        if audio_on { vol_pct / 100.0 } else { 0.0 },
+        if audio_on { vol_frac } else { 0.0 },
         PEARL_ROSE,
         PEARL_VIOLET,
         aura.theme.recessed,
@@ -1773,15 +2020,66 @@ fn draw_audio_bento_card(
         Some(fg),
         Some(card_bg),
     );
+    cy += slider_hit_h + 6.0;
 
-    // Bottom Mic & Webcam pills.
-    let btn_h = if touch { TOUCH_HIT_PX } else { 32.0 };
-    let btn_y = rect[1] + rect[3] - pad - btn_h;
-    if btn_y >= slider_y + slider_hit_h + 4.0 {
-        let mic_on = setting_bool(aura.state, ctx, "microphone_enabled", false);
-        let cam_on = setting_bool(aura.state, ctx, "webcam_enabled", false);
-        let pills = [
+    // Audio Output & Input device dropdown triggers.
+    let btn_h = if touch { TOUCH_HIT_PX } else { 28.0 };
+    if cy + btn_h <= bottom + 2.0 {
+        let out_lbl = short_audio_device_label(
+            &aura.state.audio_devices.outputs,
+            &aura.state.audio_devices.selected_output,
+            "Speaker",
+        );
+        let in_lbl = short_audio_device_label(
+            &aura.state.audio_devices.inputs,
+            &aura.state.audio_devices.selected_input,
+            "Mic In",
+        );
+        let devices = [
             ChipSpec {
+                id: "dropdown:open:audio_output",
+                role: ElementRole::Button,
+                label: out_lbl,
+                icon_glyph: Some(icon::SPEAKER),
+                active: aura
+                    .state
+                    .open_dropdown
+                    .as_ref()
+                    .is_some_and(|d| d.setting_key == "audio_output"),
+                danger: false,
+                dot_color: None,
+            },
+            ChipSpec {
+                id: "dropdown:open:audio_input",
+                role: ElementRole::Button,
+                label: in_lbl,
+                icon_glyph: Some(icon::MIC),
+                active: aura
+                    .state
+                    .open_dropdown
+                    .as_ref()
+                    .is_some_and(|d| d.setting_key == "audio_input"),
+                danger: false,
+                dot_color: None,
+            },
+        ];
+        draw_chip_row(
+            canvas,
+            aura,
+            card_bg,
+            [ix, cy, iw, btn_h],
+            TIGHT_GAP,
+            &devices,
+        );
+        cy += btn_h + 6.0;
+    }
+
+    // Desktop quick Mic / Webcam toggles (strictly gated on RenderableFlags).
+    if !touch && !aura.r.is_secondary_display && cy + btn_h <= bottom + 2.0 {
+        let mut pills = Vec::new();
+        if aura.r.microphone_toggle {
+            let mic_on = setting_bool(aura.state, ctx, "microphone_enabled", false);
+            pills.push(ChipSpec {
                 id: "control:audio.microphone_toggle",
                 role: ElementRole::Toggle,
                 label: if mic_on {
@@ -1793,8 +2091,11 @@ fn draw_audio_bento_card(
                 active: mic_on,
                 danger: false,
                 dot_color: None,
-            },
-            ChipSpec {
+            });
+        }
+        if aura.r.webcam_toggle {
+            let cam_on = setting_bool(aura.state, ctx, "webcam_enabled", false);
+            pills.push(ChipSpec {
                 id: "control:media.webcam_toggle",
                 role: ElementRole::Toggle,
                 label: if cam_on {
@@ -1806,20 +2107,22 @@ fn draw_audio_bento_card(
                 active: cam_on,
                 danger: false,
                 dot_color: None,
-            },
-        ];
-        draw_chip_row(
-            canvas,
-            aura,
-            card_bg,
-            [ix, btn_y, iw, btn_h],
-            TIGHT_GAP,
-            &pills,
-        );
+            });
+        }
+        if !pills.is_empty() {
+            draw_chip_row(
+                canvas,
+                aura,
+                card_bg,
+                [ix, cy, iw, btn_h],
+                TIGHT_GAP,
+                &pills,
+            );
+        }
     }
 }
 
-/// Draws a single compact audio slider strip for mobile portrait screens.
+/// Draws a single compact draggable audio volume slider strip for mobile portrait screens.
 fn draw_compact_audio_strip(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
@@ -1851,7 +2154,8 @@ fn draw_compact_audio_strip(
     );
 
     let audio_on = setting_bool(aura.state, ctx, "audio_enabled", true);
-    let vol_pct = setting_f32(aura.state, ctx, "audio.volume", 85.0).clamp(0.0, 100.0);
+    let vol_frac = widgets::slider_fraction_for_setting("audio_volume", aura.state);
+    let vol_pct = (vol_frac * 100.0).round();
     let ico_rect = [rect[0] + 10.0, rect[1] + (rect[3] - 28.0) * 0.5, 28.0, 28.0];
     canvas.rounded_rect(ico_rect, 8.0, aura.theme.chip_bg);
     canvas.icon(
@@ -1887,7 +2191,7 @@ fn draw_compact_audio_strip(
     ui_kit::slider_bar(
         canvas,
         [bar_x, rect[1] + (rect[3] - 20.0) * 0.5, bar_w, 20.0],
-        if audio_on { vol_pct / 100.0 } else { 0.0 },
+        if audio_on { vol_frac } else { 0.0 },
         PEARL_ROSE,
         PEARL_VIOLET,
         aura.theme.recessed,
@@ -1906,9 +2210,9 @@ fn draw_compact_audio_strip(
     );
 }
 
-/// Draws Quick Controls Card 2 (`Capture & Focus`): Record MP4, Windowed/Fullscreen,
-/// capability-gated Seamless, and Gaming Mode.
-fn draw_capture_bento_card(
+/// Draws Quick Controls Card 2 (`Display & Capture`): Windowed/Fullscreen, capability-gated
+/// Seamless, Gaming Mode, Add Display (`display2:open_picker`), and strictly gated Recording.
+fn draw_display_capture_bento_card(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
     ctx: &ConditionalContext,
@@ -1929,18 +2233,25 @@ fn draw_capture_bento_card(
         Color::TRANSPARENT,
     );
 
-    let pad = 11.0;
+    let pad = 10.0;
     let ix = rect[0] + pad;
     let iw = (rect[2] - pad * 2.0).max(40.0);
+    let bottom = rect[1] + rect[3] - pad;
     let touch = aura.metrics.touch;
-    let hdr_h = 18.0;
+    let hdr_h = 16.0;
+
     let status_txt = if aura.state.recording.active {
         "REC"
     } else {
-        "Ready"
+        match aura.state.snapshot.display_mode {
+            DisplayMode::Windowed => "Window",
+            DisplayMode::Fullscreen => "Full",
+            DisplayMode::Seamless => "Seamless",
+        }
     };
-    let status_w = 46.0;
-    let fit_title = canvas.fit_text_face(Face::Bold, 12.5, "Capture & Focus", iw - status_w - 4.0);
+    let status_w = 56.0;
+    let fit_title =
+        canvas.fit_text_face(Face::Bold, 12.5, "Display & Capture", iw - status_w - 4.0);
     let _ = canvas.text_clipped_face(
         [ix, rect[1] + pad, iw - status_w - 4.0, hdr_h],
         12.5,
@@ -1964,31 +2275,11 @@ fn draw_capture_bento_card(
         &fit_st,
     );
 
-    let row_h = if touch { TOUCH_HIT_PX } else { 32.0 };
-    let r1_y = rect[1] + pad + hdr_h + 8.0;
-    let r2_y = r1_y + row_h + 7.0;
+    let mut cy = rect[1] + pad + hdr_h + 6.0;
+    let row_h = if touch { TOUCH_HIT_PX } else { 28.0 };
 
-    let mut row1 = Vec::new();
-    if aura.state.snapshot.capabilities.supports_recording {
-        row1.push(ChipSpec {
-            id: "recording:toggle",
-            role: ElementRole::Toggle,
-            label: if aura.state.recording.active {
-                "Stop REC".to_owned()
-            } else {
-                "Record MP4".to_owned()
-            },
-            icon_glyph: None,
-            active: aura.state.recording.active,
-            danger: aura.state.recording.active,
-            dot_color: Some(if aura.state.recording.active {
-                aura.theme.rose_danger
-            } else {
-                muted
-            }),
-        });
-    }
-    row1.push(ChipSpec {
+    // Row 1: Display modes (Windowed, Fullscreen when r.fullscreen, Seamless when supported).
+    let mut row1 = vec![ChipSpec {
         id: "mode:windowed",
         role: ElementRole::Chip,
         label: aura.translator.tl("display.windowed"),
@@ -1996,19 +2287,9 @@ fn draw_capture_bento_card(
         active: aura.state.snapshot.display_mode == DisplayMode::Windowed,
         danger: false,
         dot_color: None,
-    });
-    draw_chip_row(
-        canvas,
-        aura,
-        card_bg,
-        [ix, r1_y, iw, row_h],
-        TIGHT_GAP,
-        &row1,
-    );
-
-    if r2_y + row_h <= rect[1] + rect[3] - pad + 2.0 {
-        let gaming_on = setting_bool(aura.state, ctx, "input.gaming_mode", false);
-        let mut row2 = vec![ChipSpec {
+    }];
+    if aura.r.fullscreen {
+        row1.push(ChipSpec {
             id: "mode:fullscreen",
             role: ElementRole::Chip,
             label: aura.translator.tl("display.fullscreen"),
@@ -2016,46 +2297,109 @@ fn draw_capture_bento_card(
             active: aura.state.snapshot.display_mode == DisplayMode::Fullscreen,
             danger: false,
             dot_color: None,
-        }];
-        if aura.state.snapshot.capabilities.supports_seamless {
-            row2.push(ChipSpec {
-                id: "mode:seamless",
-                role: ElementRole::Chip,
-                label: "Seamless".to_owned(),
-                icon_glyph: None,
-                active: aura.state.snapshot.display_mode == DisplayMode::Seamless,
+        });
+    }
+    if aura.state.snapshot.capabilities.supports_seamless && !touch {
+        row1.push(ChipSpec {
+            id: "mode:seamless",
+            role: ElementRole::Chip,
+            label: "Seamless".to_owned(),
+            icon_glyph: None,
+            active: aura.state.snapshot.display_mode == DisplayMode::Seamless,
+            danger: false,
+            dot_color: None,
+        });
+    }
+    if cy + row_h <= bottom + 2.0 {
+        draw_chip_row(canvas, aura, card_bg, [ix, cy, iw, row_h], TIGHT_GAP, &row1);
+        cy += row_h + 6.0;
+    }
+
+    // Row 2: Gaming Mode (when r.gaming_mode) + Add Display (when !secondary && r.second_screen).
+    let mut row2 = Vec::new();
+    if aura.r.gaming_mode {
+        let gaming_on = setting_bool(aura.state, ctx, "input.gaming_mode", false);
+        row2.push(ChipSpec {
+            id: "control:input.gaming_mode",
+            role: ElementRole::Toggle,
+            label: "Gaming".to_owned(),
+            icon_glyph: Some(icon::GAMEPAD),
+            active: gaming_on,
+            danger: false,
+            dot_color: None,
+        });
+    }
+    if !aura.r.is_secondary_display && aura.r.second_screen {
+        row2.push(ChipSpec {
+            id: "display2:open_picker",
+            role: ElementRole::Button,
+            label: "Add Display".to_owned(),
+            icon_glyph: Some(icon::MONITOR),
+            active: aura.state.screen_placement.open,
+            danger: false,
+            dot_color: None,
+        });
+    }
+    if aura.r.recording && (touch || row2.is_empty()) {
+        row2.push(recording_chip(aura, muted));
+    }
+    if !row2.is_empty() && cy + row_h <= bottom + 2.0 {
+        draw_chip_row(canvas, aura, card_bg, [ix, cy, iw, row_h], TIGHT_GAP, &row2);
+        cy += row_h + 6.0;
+    }
+
+    // Row 3 (desktop): Recording (ONLY when r.recording) or DPI quick trigger when recording off.
+    if !touch && cy + row_h <= bottom + 2.0 {
+        let mut row3 = Vec::new();
+        if aura.r.recording && !row2.iter().any(|c| c.id == "recording:toggle") {
+            row3.push(recording_chip(aura, muted));
+        }
+        if aura.state.is_setting_visible("scaling_dpi") && row3.len() < 2 {
+            let dpi = setting_f32(aura.state, ctx, "scaling_dpi", 96.0);
+            let pct = ((dpi / 96.0) * 100.0).round();
+            row3.push(ChipSpec {
+                id: "dropdown:open:scaling_dpi",
+                role: ElementRole::Button,
+                label: format!("Scale {pct:.0}%"),
+                icon_glyph: Some(icon::SLIDERS),
+                active: aura
+                    .state
+                    .open_dropdown
+                    .as_ref()
+                    .is_some_and(|d| d.setting_key == "scaling_dpi"),
                 danger: false,
                 dot_color: None,
             });
         }
-        if !touch || row2.len() < 2 {
-            row2.push(ChipSpec {
-                id: "control:input.gaming_mode",
-                role: ElementRole::Toggle,
-                label: if row2.len() >= 2 {
-                    "Gaming".to_owned()
-                } else {
-                    "Gaming Mode".to_owned()
-                },
-                icon_glyph: None,
-                active: gaming_on,
-                danger: false,
-                dot_color: None,
-            });
+        if !row3.is_empty() {
+            draw_chip_row(canvas, aura, card_bg, [ix, cy, iw, row_h], TIGHT_GAP, &row3);
         }
-        draw_chip_row(
-            canvas,
-            aura,
-            card_bg,
-            [ix, r2_y, iw, row_h],
-            TIGHT_GAP,
-            &row2,
-        );
     }
 }
 
-/// Draws a combined Capture & Glass Theme card when narrow touch tablet splits Quick Controls into
-/// two wide columns so every button stays >= 48px wide.
+/// Builds the recording toggle chip specification (caller must gate on `aura.r.recording`).
+fn recording_chip(aura: &AuraCtx<'_>, muted: Color) -> ChipSpec<'static> {
+    ChipSpec {
+        id: "recording:toggle",
+        role: ElementRole::Toggle,
+        label: if aura.state.recording.active {
+            "Stop REC".to_owned()
+        } else {
+            "Record".to_owned()
+        },
+        icon_glyph: None,
+        active: aura.state.recording.active,
+        danger: aura.state.recording.active,
+        dot_color: Some(if aura.state.recording.active {
+            aura.theme.rose_danger
+        } else {
+            muted
+        }),
+    }
+}
+
+/// Draws a combined Display & Glass card when narrow touch tablet splits Quick Controls into two
+/// columns so every touch button stays `>= 48` px wide.
 fn draw_capture_and_theme_compact_card(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
@@ -2078,7 +2422,7 @@ fn draw_capture_and_theme_compact_card(
     let pad = 10.0;
     let ix = rect[0] + pad;
     let iw = (rect[2] - pad * 2.0).max(40.0);
-    let hdr_h = 18.0;
+    let hdr_h = 16.0;
     let fit_title = canvas.fit_text_face(Face::Bold, 12.5, "Display & Glass", iw);
     let _ = canvas.text_clipped_face(
         [ix, rect[1] + pad, iw, hdr_h],
@@ -2090,8 +2434,44 @@ fn draw_capture_and_theme_compact_card(
     );
 
     let r1_y = rect[1] + pad + hdr_h + 6.0;
-    let mut row1 = Vec::new();
-    if aura.state.snapshot.capabilities.supports_recording {
+    let mut row1 = vec![ChipSpec {
+        id: "theme:toggle",
+        role: ElementRole::Button,
+        label: if aura.state.theme_dark {
+            "Midnight".to_owned()
+        } else {
+            "Frost".to_owned()
+        },
+        icon_glyph: Some(if aura.state.theme_dark {
+            icon::MOON
+        } else {
+            icon::SUN
+        }),
+        active: false,
+        danger: false,
+        dot_color: None,
+    }];
+    if aura.r.fullscreen {
+        let is_fs = aura.state.snapshot.display_mode == DisplayMode::Fullscreen;
+        row1.push(ChipSpec {
+            id: if is_fs {
+                "mode:windowed"
+            } else {
+                "mode:fullscreen"
+            },
+            role: ElementRole::Chip,
+            label: if is_fs {
+                "Window".to_owned()
+            } else {
+                "Full".to_owned()
+            },
+            icon_glyph: None,
+            active: is_fs,
+            danger: false,
+            dot_color: None,
+        });
+    }
+    if aura.r.recording {
         row1.push(ChipSpec {
             id: "recording:toggle",
             role: ElementRole::Toggle,
@@ -2106,24 +2486,6 @@ fn draw_capture_and_theme_compact_card(
             dot_color: None,
         });
     }
-    row1.push(ChipSpec {
-        id: "mode:windowed",
-        role: ElementRole::Chip,
-        label: "Window".to_owned(),
-        icon_glyph: None,
-        active: aura.state.snapshot.display_mode == DisplayMode::Windowed,
-        danger: false,
-        dot_color: None,
-    });
-    row1.push(ChipSpec {
-        id: "mode:fullscreen",
-        role: ElementRole::Chip,
-        label: "Full".to_owned(),
-        icon_glyph: None,
-        active: aura.state.snapshot.display_mode == DisplayMode::Fullscreen,
-        danger: false,
-        dot_color: None,
-    });
     draw_chip_row(
         canvas,
         aura,
@@ -2135,48 +2497,13 @@ fn draw_capture_and_theme_compact_card(
 
     let r2_y = r1_y + TOUCH_HIT_PX + 6.0;
     if r2_y + TOUCH_HIT_PX <= rect[1] + rect[3] - pad + 2.0 {
-        let row2 = [
-            ChipSpec {
-                id: "theme:toggle",
-                role: ElementRole::Button,
-                label: if aura.state.theme_dark {
-                    "Midnight".to_owned()
-                } else {
-                    "Frost".to_owned()
-                },
-                icon_glyph: Some(if aura.state.theme_dark {
-                    icon::MOON
-                } else {
-                    icon::SUN
-                }),
-                active: false,
-                danger: false,
-                dot_color: None,
-            },
-            ChipSpec {
-                id: "translucency:cycle",
-                role: ElementRole::Button,
-                label: translucency_name(aura.state.translucency).to_owned(),
-                icon_glyph: None,
-                active: false,
-                danger: false,
-                dot_color: None,
-            },
-        ];
-        draw_chip_row(
-            canvas,
-            aura,
-            card_bg,
-            [ix, r2_y, iw, TOUCH_HIT_PX],
-            TIGHT_GAP,
-            &row2,
-        );
+        draw_translucency_stops_row(canvas, aura, card_bg, [ix, r2_y, iw, TOUCH_HIT_PX], 4.0);
     }
 }
 
-/// Draws Quick Controls Card 3 (`Glass & Theme`): Midnight Glass / Daylight Frost toggle, 4-way
-/// translucency segmented bar (`Solid | Whisper | Frosted | Crystal`), and optional policy-gated
-/// inline Shell Switcher pills.
+/// Draws Quick Controls Card 3 (`Glass & Theme`): Midnight Glass / Daylight Frost toggle, direct
+/// 4-stop Translucency buttons (`set:translucency:0..3`), direct 3-stop Stats Overlay buttons
+/// (`set:stats_overlay:0..2`), and policy-gated Theme Switcher (`shell:*`).
 fn draw_glass_theme_bento_card(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
@@ -2186,7 +2513,6 @@ fn draw_glass_theme_bento_card(
 ) {
     let card_bg = aura.theme.card_bg_solid(parent_bg);
     let fg = best_ink(card_bg, aura.palette);
-    let muted = best_muted_ink(card_bg, &aura.theme, aura.palette);
     ui_kit::glass_panel(
         canvas,
         rect,
@@ -2198,14 +2524,14 @@ fn draw_glass_theme_bento_card(
         Color::TRANSPARENT,
     );
 
-    let pad = 11.0;
+    let pad = 10.0;
     let ix = rect[0] + pad;
     let iw = (rect[2] - pad * 2.0).max(40.0);
+    let bottom = rect[1] + rect[3] - pad;
     let touch = aura.metrics.touch;
 
     if touch {
-        // Touch tablet: header + 48px theme button + 48px 4-way translucency bar.
-        let hdr_h = 18.0;
+        let hdr_h = 16.0;
         let fit_title = canvas.fit_text_face(Face::Bold, 12.5, "Glass & Theme", iw);
         let _ = canvas.text_clipped_face(
             [ix, rect[1] + pad, iw, hdr_h],
@@ -2240,16 +2566,15 @@ fn draw_glass_theme_bento_card(
             },
         );
         let seg_y = theme_y + TOUCH_HIT_PX + 6.0;
-        if seg_y + TOUCH_HIT_PX <= rect[1] + rect[3] - pad + 2.0 {
-            draw_translucency_seg_bar(canvas, aura, card_bg, [ix, seg_y, iw, TOUCH_HIT_PX]);
+        if seg_y + TOUCH_HIT_PX <= bottom + 2.0 {
+            draw_translucency_stops_row(canvas, aura, card_bg, [ix, seg_y, iw, TOUCH_HIT_PX], 4.0);
         }
         return;
     }
 
-    // Desktop: title + right Theme pill on row 1, 4-way translucency bar on row 2, optional shell
-    // pills on row 3.
-    let theme_h = 26.0;
-    let theme_w = 118.0_f32.min(iw * 0.56);
+    // Desktop Row 1: Title + Midnight Glass / Daylight Frost toggle.
+    let theme_h = 24.0;
+    let theme_w = 122.0_f32.min(iw * 0.56);
     let title_w = (iw - theme_w - 6.0).max(40.0);
     let fit_title = canvas.fit_text_face(Face::Bold, 12.5, "Glass & Theme", title_w);
     let _ = canvas.text_clipped_face(
@@ -2284,106 +2609,104 @@ fn draw_glass_theme_bento_card(
         },
     );
 
-    let lbl_y = rect[1] + pad + theme_h + 6.0;
-    let fit_sub = canvas.fit_text_face(Face::Regular, 10.5, "Translucency Depth (0 to 3)", iw);
-    let _ = canvas.text_clipped_face(
-        [ix, lbl_y, iw, 13.0],
-        10.5,
-        Face::Regular,
-        muted,
-        TextAlign::Left,
-        &fit_sub,
-    );
+    let mut cy = rect[1] + pad + theme_h + 6.0;
 
-    let seg_y = lbl_y + 16.0;
-    let seg_h = 28.0;
-    draw_translucency_seg_bar(canvas, aura, card_bg, [ix, seg_y, iw, seg_h]);
+    // Row 2: Direct 4-stop Translucency buttons (`set:translucency:0..3`).
+    let row_h = 26.0;
+    if cy + row_h <= bottom + 2.0 {
+        draw_translucency_stops_row(canvas, aura, card_bg, [ix, cy, iw, row_h], 4.0);
+        cy += row_h + 6.0;
+    }
 
+    // Row 3: Direct 3-stop Floating Stats Overlay buttons (`set:stats_overlay:0..2`).
+    if aura.r.stats && cy + row_h <= bottom + 2.0 {
+        draw_stats_overlay_stops_row(canvas, aura, card_bg, [ix, cy, iw, row_h], 4.0);
+        cy += row_h + 6.0;
+    }
+
+    // Row 4: Policy-gated Theme Switcher (`shell:*`).
     if show_shells_inline {
-        let sh_y = seg_y + seg_h + 7.0;
-        let sh_h = (rect[1] + rect[3] - pad - sh_y).clamp(24.0, 28.0);
-        if sh_y + sh_h <= rect[1] + rect[3] - pad + 2.0 {
-            draw_shell_switcher_strip(canvas, aura, card_bg, [ix, sh_y, iw, sh_h]);
+        let sh_h = (bottom - cy).clamp(24.0, 26.0);
+        if cy + sh_h <= bottom + 2.0 {
+            draw_shell_switcher_strip(canvas, aura, card_bg, [ix, cy, iw, sh_h]);
         }
     }
 }
 
-/// Draws the 4-way translucency pill bar (`Solid | Whisper | Frosted | Crystal`) bound to
-/// `translucency:cycle`.
-fn draw_translucency_seg_bar(
+/// Draws four direct Translucency stop buttons (`set:translucency:0..3`: Solid | Light | Frosted
+/// | Crystal) with zero blind cycling.
+fn draw_translucency_stops_row(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
     parent_bg: Color,
     rect: [f32; 4],
+    gap: f32,
 ) {
-    let focused = aura.focused_id == Some("translucency:cycle");
-    let bar_bg = aura.theme.recessed.blend_over(parent_bg);
-    let fg = best_ink(bar_bg, aura.palette);
-    let muted = best_muted_ink(bar_bg, &aura.theme, aura.palette);
-
-    if canvas.is_gpu() && focused {
-        canvas.focus_glow(rect, 10.0, 7.0, aura.palette.focus_halo.with_alpha(145));
-    }
-    canvas.rounded_rect(rect, 10.0, aura.theme.recessed);
-    canvas.outline(
-        rect,
-        10.0,
-        if focused { 2.0 } else { 1.0 },
-        if focused {
-            aura.palette.focus_halo
-        } else {
-            aura.theme.border
-        },
-    );
-
-    let labels = ["Solid", "Whisper", "Frosted", "Crystal"];
     let active_idx = usize::from(translucency_tier(aura.state.translucency).level());
-    let inner_pad = 3.0;
-    let seg_w = (rect[2] - inner_pad * 2.0) / 4.0;
-    let seg_h = (rect[3] - inner_pad * 2.0).max(14.0);
-    let sz = if rect[3] >= 40.0 { 11.0 } else { 10.0 };
-
-    for (idx, &name) in labels.iter().enumerate() {
-        let sx = rect[0] + inner_pad + (idx as f32) * seg_w;
-        let sy = rect[1] + inner_pad;
-        let is_active = idx == active_idx;
-        let ink = if is_active {
-            let act_bg = aura.theme.chip_bg.blend_over(bar_bg);
-            canvas.rounded_rect([sx, sy, seg_w, seg_h], 7.0, aura.theme.chip_bg);
-            canvas.outline([sx, sy, seg_w, seg_h], 7.0, 1.0, aura.theme.border_strong);
-            best_ink(act_bg, aura.palette)
-        } else {
-            muted
-        };
-        let fit = canvas.fit_text_face(
-            if is_active { Face::Bold } else { Face::Regular },
-            sz,
-            name,
-            (seg_w - 4.0).max(8.0),
-        );
-        let _ = canvas.text_clipped_face(
-            [sx + 2.0, sy, (seg_w - 4.0).max(8.0), seg_h],
-            sz,
-            if is_active { Face::Bold } else { Face::Regular },
-            ink,
-            TextAlign::Center,
-            &fit,
-        );
-    }
-
-    canvas.tag_element(
-        "translucency:cycle",
-        ElementRole::Button,
-        translucency_name(aura.state.translucency),
-        rect,
-        focused,
-        true,
-        Some(fg),
-        Some(bar_bg),
-    );
+    let stops = [
+        ("set:translucency:0", "Solid"),
+        ("set:translucency:1", "Light"),
+        ("set:translucency:2", "Frosted"),
+        ("set:translucency:3", "Crystal"),
+    ];
+    let items: Vec<ChipSpec> = stops
+        .iter()
+        .enumerate()
+        .map(|(idx, (id, label))| ChipSpec {
+            id,
+            role: ElementRole::Chip,
+            label: (*label).to_owned(),
+            icon_glyph: None,
+            active: idx == active_idx,
+            danger: false,
+            dot_color: None,
+        })
+        .collect();
+    draw_chip_row(canvas, aura, parent_bg, rect, gap, &items);
 }
 
-/// Draws the policy-gated live Shell Switcher row (`shell:*`), ONLY invoked when
+/// Draws three direct Floating Stats Overlay stop buttons (`set:stats_overlay:0..2`).
+fn draw_stats_overlay_stops_row(
+    canvas: &mut Canvas,
+    aura: &AuraCtx<'_>,
+    parent_bg: Color,
+    rect: [f32; 4],
+    gap: f32,
+) {
+    let active_mode = aura.state.stats_overlay.mode;
+    let items = [
+        ChipSpec {
+            id: "set:stats_overlay:0",
+            role: ElementRole::Chip,
+            label: "HUD Off".to_owned(),
+            icon_glyph: None,
+            active: active_mode == StatsOverlayMode::Off,
+            danger: false,
+            dot_color: None,
+        },
+        ChipSpec {
+            id: "set:stats_overlay:1",
+            role: ElementRole::Chip,
+            label: "HUD Strip".to_owned(),
+            icon_glyph: None,
+            active: active_mode == StatsOverlayMode::CompactStrip,
+            danger: false,
+            dot_color: None,
+        },
+        ChipSpec {
+            id: "set:stats_overlay:2",
+            role: ElementRole::Chip,
+            label: "HUD Full".to_owned(),
+            icon_glyph: None,
+            active: active_mode == StatsOverlayMode::FullPanel,
+            danger: false,
+            dot_color: None,
+        },
+    ];
+    draw_chip_row(canvas, aura, parent_bg, rect, gap, &items);
+}
+
+/// Draws the policy-gated Theme Switcher strip (`shell:*`), ONLY invoked when
 /// `state.shell_policy.can_switch()` is `true`.
 fn draw_shell_switcher_strip(
     canvas: &mut Canvas,
@@ -2392,7 +2715,7 @@ fn draw_shell_switcher_strip(
     rect: [f32; 4],
 ) {
     let policy = aura.state.shell_policy.normalized();
-    let compact = rect[2] < 270.0;
+    let compact = rect[2] < 280.0;
     let items: Vec<ChipSpec> = policy
         .allowed
         .iter()
@@ -2413,24 +2736,25 @@ fn draw_shell_switcher_strip(
     draw_chip_row(canvas, aura, parent_bg, rect, 4.0, &items);
 }
 
-/// Draws a single row of display mode chips (`Windowed`, `Fullscreen`, optional `Seamless`).
+/// Draws a single row of display mode chips (`Windowed`, optional `Fullscreen`, optional
+/// `Seamless`).
 fn draw_display_modes_strip(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
     parent_bg: Color,
     rect: [f32; 4],
 ) {
-    let mut modes = vec![
-        ChipSpec {
-            id: "mode:windowed",
-            role: ElementRole::Chip,
-            label: aura.translator.tl("display.windowed"),
-            icon_glyph: None,
-            active: aura.state.snapshot.display_mode == DisplayMode::Windowed,
-            danger: false,
-            dot_color: None,
-        },
-        ChipSpec {
+    let mut modes = vec![ChipSpec {
+        id: "mode:windowed",
+        role: ElementRole::Chip,
+        label: aura.translator.tl("display.windowed"),
+        icon_glyph: None,
+        active: aura.state.snapshot.display_mode == DisplayMode::Windowed,
+        danger: false,
+        dot_color: None,
+    }];
+    if aura.r.fullscreen {
+        modes.push(ChipSpec {
             id: "mode:fullscreen",
             role: ElementRole::Chip,
             label: aura.translator.tl("display.fullscreen"),
@@ -2438,8 +2762,8 @@ fn draw_display_modes_strip(
             active: aura.state.snapshot.display_mode == DisplayMode::Fullscreen,
             danger: false,
             dot_color: None,
-        },
-    ];
+        });
+    }
     if aura.state.snapshot.capabilities.supports_seamless {
         modes.push(ChipSpec {
             id: "mode:seamless",
@@ -2454,8 +2778,9 @@ fn draw_display_modes_strip(
     draw_chip_row(canvas, aura, parent_bg, rect, TIGHT_GAP, &modes);
 }
 
-/// Draws the bottom-left `Touch & Gamepad` bento card (`Touch Pad` + `Soft Keys`).
-fn draw_touch_gamepad_card(
+/// Draws the bottom-left Gamepads & Input bento card wired to live `state.live_gamepads`,
+/// `gamepad:touch_toggle`, `gamepad:rumble_toggle`, and optional `control:input.soft_keys`.
+fn draw_gamepad_quick_card(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
     parent_bg: Color,
@@ -2481,14 +2806,16 @@ fn draw_touch_gamepad_card(
     let touch = aura.metrics.touch;
     let hdr_h = if touch { 14.0 } else { 18.0 };
 
-    let pad_state = match aura.state.touch_gamepad {
-        TouchGamepadProfile::Off => "Off",
-        TouchGamepadProfile::EightBit => "8-Bit",
-        TouchGamepadProfile::SixteenBit => "16-Bit",
-        TouchGamepadProfile::Modern => "Modern",
+    let pad_count = aura.state.live_gamepads.len();
+    let pad_status = if pad_count == 0 {
+        "No Pads".to_owned()
+    } else if pad_count == 1 {
+        "1 Pad".to_owned()
+    } else {
+        format!("{pad_count} Pads")
     };
-    let st_w = 50.0;
-    let fit_t = canvas.fit_text_face(Face::Bold, 12.0, "Touch & Gamepad", iw - st_w - 4.0);
+    let st_w = 58.0;
+    let fit_t = canvas.fit_text_face(Face::Bold, 12.0, "Gamepads & Input", iw - st_w - 4.0);
     let _ = canvas.text_clipped_face(
         [ix, rect[1] + pad - 2.0, iw - st_w - 4.0, hdr_h],
         12.0,
@@ -2497,29 +2824,44 @@ fn draw_touch_gamepad_card(
         TextAlign::Left,
         &fit_t,
     );
-    let fit_s = canvas.fit_text_face(Face::Mono, 10.0, pad_state, st_w);
+    let fit_s = canvas.fit_text_face(Face::Mono, 10.0, &pad_status, st_w);
     let _ = canvas.text_clipped_face(
         [ix + iw - st_w, rect[1] + pad - 2.0, st_w, hdr_h],
         10.0,
         Face::Mono,
-        muted,
+        if pad_count > 0 {
+            aura.theme.emerald
+        } else {
+            muted
+        },
         TextAlign::Right,
         &fit_s,
     );
 
     let btn_h = if touch { TOUCH_HIT_PX } else { 32.0 };
     let btn_y = rect[1] + rect[3] - pad - btn_h + if touch { 4.0 } else { 0.0 };
-    let buttons = [
+    let mut buttons = vec![
         ChipSpec {
-            id: "pad_overlay:cycle",
+            id: "gamepad:touch_toggle",
             role: ElementRole::Toggle,
             label: "Touch Pad".to_owned(),
             icon_glyph: Some(icon::GAMEPAD),
-            active: aura.state.touch_gamepad != TouchGamepadProfile::Off,
+            active: aura.state.touch_gamepad_open,
             danger: false,
             dot_color: None,
         },
         ChipSpec {
+            id: "gamepad:rumble_toggle",
+            role: ElementRole::Toggle,
+            label: "Rumble".to_owned(),
+            icon_glyph: Some(icon::ACTIVITY),
+            active: aura.state.gamepad_rumble,
+            danger: false,
+            dot_color: None,
+        },
+    ];
+    if aura.r.soft_buttons && iw >= 270.0 && !touch {
+        buttons.push(ChipSpec {
             id: "control:input.soft_keys",
             role: ElementRole::Button,
             label: "Soft Keys".to_owned(),
@@ -2527,8 +2869,8 @@ fn draw_touch_gamepad_card(
             active: false,
             danger: false,
             dot_color: None,
-        },
-    ];
+        });
+    }
     draw_chip_row(
         canvas,
         aura,
@@ -2539,9 +2881,9 @@ fn draw_touch_gamepad_card(
     );
 }
 
-/// Draws the sleek bottom-right MPRIS Now Playing Media card with iridescent album art, track
-/// title, transport buttons, and glowing progress bar.
-fn draw_mpris_media_card(
+/// Draws the bottom-right Session Tools & Pipeline card shown ONLY when no remote MPRIS media
+/// player is active, reclaiming that vertical space for real Selkies tools.
+fn draw_session_tools_card(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
     parent_bg: Color,
@@ -2562,14 +2904,122 @@ fn draw_mpris_media_card(
     );
 
     let pad = 10.0;
+    let ix = rect[0] + pad;
+    let iw = (rect[2] - pad * 2.0).max(40.0);
     let touch = aura.metrics.touch;
-    let btn_sz = if touch { TOUCH_HIT_PX } else { 32.0 };
+    let hdr_h = if touch { 14.0 } else { 18.0 };
+
+    let res_tag = if !aura.state.stream_info.resolution_label.is_empty() {
+        aura.state.stream_info.resolution_label.clone()
+    } else if aura.state.snapshot.telemetry.width > 0 && aura.state.snapshot.telemetry.height > 0 {
+        format!(
+            "{}x{}",
+            aura.state.snapshot.telemetry.width, aura.state.snapshot.telemetry.height
+        )
+    } else {
+        "Live Session".to_owned()
+    };
+    let tag_w = 110.0_f32.min(iw * 0.48);
+    let fit_t = canvas.fit_text_face(Face::Bold, 12.0, "Quick Tools", iw - tag_w - 4.0);
+    let _ = canvas.text_clipped_face(
+        [ix, rect[1] + pad - 2.0, iw - tag_w - 4.0, hdr_h],
+        12.0,
+        Face::Bold,
+        fg,
+        TextAlign::Left,
+        &fit_t,
+    );
+    let fit_res = canvas.fit_text_face(Face::Mono, 10.0, &res_tag, tag_w);
+    let _ = canvas.text_clipped_face(
+        [ix + iw - tag_w, rect[1] + pad - 2.0, tag_w, hdr_h],
+        10.0,
+        Face::Mono,
+        muted,
+        TextAlign::Right,
+        &fit_res,
+    );
+
+    let btn_h = if touch { TOUCH_HIT_PX } else { 32.0 };
+    let btn_y = rect[1] + rect[3] - pad - btn_h + if touch { 4.0 } else { 0.0 };
+    let mut actions = vec![
+        ChipSpec {
+            id: "modal:palette",
+            role: ElementRole::Button,
+            label: "Search".to_owned(),
+            icon_glyph: Some(icon::SEARCH),
+            active: false,
+            danger: false,
+            dot_color: None,
+        },
+        ChipSpec {
+            id: "modal:presets",
+            role: ElementRole::Button,
+            label: "Presets".to_owned(),
+            icon_glyph: Some(icon::SPARKLE),
+            active: false,
+            danger: false,
+            dot_color: None,
+        },
+    ];
+    if aura.state.is_setting_visible("manual_resolution") && iw >= 260.0 && !touch {
+        actions.push(ChipSpec {
+            id: "dropdown:open:resolution",
+            role: ElementRole::Button,
+            label: "Resolution".to_owned(),
+            icon_glyph: Some(icon::MONITOR),
+            active: aura
+                .state
+                .open_dropdown
+                .as_ref()
+                .is_some_and(|d| d.setting_key == "resolution"),
+            danger: false,
+            dot_color: None,
+        });
+    }
+    draw_chip_row(
+        canvas,
+        aura,
+        card_bg,
+        [ix, btn_y, iw, btn_h],
+        TIGHT_GAP,
+        &actions,
+    );
+}
+
+/// Draws the REAL MPRIS Now Playing card ONLY when `state.media_player` is `Some(media)`.
+///
+/// Wired directly to `media:previous`, `media:play`/`media:pause`, `media:next`, and live track
+/// title, artist, and playback position.
+fn draw_live_mpris_media_card(
+    canvas: &mut Canvas,
+    aura: &AuraCtx<'_>,
+    parent_bg: Color,
+    media: &MediaPlayerInfo,
+    rect: [f32; 4],
+) {
+    let card_bg = aura.theme.card_bg_solid(parent_bg);
+    let fg = best_ink(card_bg, aura.palette);
+    let muted = best_muted_ink(card_bg, &aura.theme, aura.palette);
+    ui_kit::glass_panel(
+        canvas,
+        rect,
+        14.0,
+        aura.theme.card_top,
+        aura.theme.card_bot,
+        aura.theme.border,
+        aura.theme.specular_alpha / 2,
+        Color::TRANSPARENT,
+    );
+
+    let pad = 10.0;
+    let touch = aura.metrics.touch;
+    let btn_sz = if touch { TOUCH_HIT_PX } else { 30.0 };
     let ctrl_w = btn_sz * 3.0 + TIGHT_GAP * 2.0;
-    let top_h = if touch { TOUCH_HIT_PX } else { 38.0 };
+    let top_h = if touch { TOUCH_HIT_PX } else { 36.0 };
     let top_y = rect[1] + if touch { (rect[3] - top_h) * 0.5 } else { pad };
 
-    // Iridescent album artwork tile.
-    let art_sz = 36.0;
+    let is_playing = media.state.eq_ignore_ascii_case("playing");
+    let art_sz = 34.0;
     let art_rect = [
         rect[0] + pad,
         top_y + (top_h - art_sz) * 0.5,
@@ -2584,25 +3034,43 @@ fn draw_mpris_media_card(
         );
     }
     canvas.grad_v(art_rect, 9.0, PEARL_VIOLET, PEARL_AQUA);
-    canvas.icon(art_rect, 18.0, icon::PLAY, PEARL_INK);
+    canvas.icon(
+        art_rect,
+        16.0,
+        if is_playing { icon::PAUSE } else { icon::PLAY },
+        PEARL_INK,
+    );
 
-    // Track metadata between artwork and transport controls.
     let info_x = art_rect[0] + art_sz + 10.0;
     let ctrl_x = rect[0] + rect[2] - pad - ctrl_w;
     let info_w = (ctrl_x - info_x - 10.0).max(40.0);
-    let fit_track = canvas.fit_text_face(Face::Bold, 12.5, "Remote MPRIS Media", info_w);
+    let title = if media.title.trim().is_empty() {
+        "Media Playing"
+    } else {
+        media.title.trim()
+    };
+    let artist = if !media.artist.trim().is_empty() {
+        media.artist.trim()
+    } else if !media.album.trim().is_empty() {
+        media.album.trim()
+    } else if is_playing {
+        "Playing"
+    } else {
+        "Paused"
+    };
+
+    let fit_track = canvas.fit_text_face(Face::Bold, 12.5, title, info_w);
     let _ = canvas.text_clipped_face(
-        [info_x, top_y + 2.0, info_w, 16.0],
+        [info_x, top_y + 1.0, info_w, 16.0],
         12.5,
         Face::Bold,
         fg,
         TextAlign::Left,
         &fit_track,
     );
-    let fit_artist =
-        canvas.fit_text_face(Face::Regular, 10.5, "Session Audio · MPRIS Bridge", info_w);
+    let fit_artist = canvas.fit_text_face(Face::Regular, 10.5, artist, info_w);
     let _ = canvas.text_clipped_face(
-        [info_x, top_y + 20.0, info_w, 14.0],
+        [info_x, top_y + 19.0, info_w, 14.0],
         10.5,
         Face::Regular,
         muted,
@@ -2610,17 +3078,18 @@ fn draw_mpris_media_card(
         &fit_artist,
     );
 
-    // Media transport buttons (Prev, Play/Pause, Next).
     let btn_y = top_y + (top_h - btn_sz) * 0.5;
+    let play_id = if is_playing {
+        "media:pause"
+    } else {
+        "media:play"
+    };
+    let play_glyph = if is_playing { icon::PAUSE } else { icon::PLAY };
+    let play_label = if is_playing { "Pause" } else { "Play" };
     let ctrls = [
-        (
-            "control:media.mpris_previous",
-            icon::SKIP_BACK,
-            false,
-            "Prev",
-        ),
-        ("control:media.mpris_play_pause", icon::PAUSE, true, "Play"),
-        ("control:media.mpris_next", icon::SKIP_FWD, false, "Next"),
+        ("media:previous", icon::SKIP_BACK, false, "Previous"),
+        (play_id, play_glyph, true, play_label),
+        ("media:next", icon::SKIP_FWD, false, "Next"),
     ];
     for (idx, (id, glyph, primary, label)) in ctrls.iter().enumerate() {
         let bx = ctrl_x + (idx as f32) * (btn_sz + TIGHT_GAP);
@@ -2651,7 +3120,7 @@ fn draw_mpris_media_card(
             let solid = fill.blend_over(card_bg);
             (best_ink(solid, aura.palette), solid)
         };
-        canvas.icon(b_rect, 15.0, glyph, icon_ink);
+        canvas.icon(b_rect, 14.0, glyph, icon_ink);
         canvas.tag_element(
             id,
             ElementRole::Button,
@@ -2664,80 +3133,106 @@ fn draw_mpris_media_card(
         );
     }
 
-    // Subtle media progress bar underneath on desktop.
-    if !touch && rect[3] >= 70.0 {
+    // Real playback progress bar on desktop.
+    if !touch && rect[3] >= 68.0 {
         let bar_y = rect[1] + rect[3] - 18.0;
-        let bar_x = rect[0] + pad + 34.0;
-        let bar_w = (rect[2] - pad * 2.0 - 68.0).max(40.0);
+        let time_w = 34.0;
+        let bar_x = rect[0] + pad + time_w + 4.0;
+        let bar_w = (rect[2] - pad * 2.0 - time_w * 2.0 - 8.0).max(40.0);
+        let pos_txt = format_mm_ss(media.position_secs);
+        let len_txt = if media.length_secs > 0.0 {
+            format_mm_ss(media.length_secs)
+        } else {
+            "LIVE".to_owned()
+        };
+        let frac = widgets::slider_fraction_for_setting("media_seek", aura.state);
+
         let _ = canvas.text_clipped_face(
-            [rect[0] + pad, bar_y - 2.0, 30.0, 12.0],
+            [rect[0] + pad, bar_y - 1.0, time_w, 12.0],
             9.5,
             Face::Mono,
             muted,
             TextAlign::Left,
-            "LIVE",
+            &pos_txt,
         );
+        let seek_rect = [bar_x, bar_y - 3.0, bar_w, 16.0];
+        let seek_focused = aura.focused_id == Some("slider:media_seek");
         ui_kit::slider_bar(
             canvas,
-            [bar_x, bar_y - 4.0, bar_w, 16.0],
-            0.38,
+            seek_rect,
+            frac,
             PEARL_ROSE,
             PEARL_VIOLET,
             aura.theme.recessed,
             Color::WHITE,
-            false,
+            seek_focused,
         );
+        if media.can_seek && media.length_secs > 0.0 {
+            canvas.tag_element(
+                "slider:media_seek",
+                ElementRole::Slider,
+                "Media Seek",
+                seek_rect,
+                seek_focused,
+                true,
+                Some(fg),
+                Some(card_bg),
+            );
+        }
         let _ = canvas.text_clipped_face(
-            [rect[0] + rect[2] - pad - 30.0, bar_y - 2.0, 30.0, 12.0],
+            [rect[0] + rect[2] - pad - time_w, bar_y - 1.0, time_w, 12.0],
             9.5,
             Face::Mono,
             muted,
             TextAlign::Right,
-            "SYNC",
+            &len_txt,
         );
     }
 }
 
-/// Draws the bottom Workspace Dock row with Phosphor icons (`Files`, `Apps`, `Presets`, `Pelorus`,
-/// `Pair`, capability-gated `Hub`, and `Disconnect`).
-fn draw_workspace_dock_row(
-    canvas: &mut Canvas,
-    aura: &AuraCtx<'_>,
-    parent_bg: Color,
-    rect: [f32; 4],
-) {
-    let mut items = vec![
-        DockSpec {
-            id: "modal:files",
+/// Builds the capability- and `RenderableFlags`-gated Workspace Dock tile list.
+fn build_workspace_dock_items(aura: &AuraCtx<'_>, narrow: bool) -> Vec<DockSpec> {
+    let mut items = Vec::new();
+    if aura.r.files {
+        items.push(DockSpec {
+            id: "files:open",
             label: aura.translator.tl("sections.files.title"),
             glyph: icon::FOLDER,
             danger: false,
-        },
-        DockSpec {
-            id: "modal:apps",
+        });
+    }
+    if aura.r.apps {
+        items.push(DockSpec {
+            id: "apps:open",
             label: aura.translator.tl("sections.apps.title"),
             glyph: icon::GRID,
             danger: false,
-        },
-        DockSpec {
-            id: "modal:presets",
-            label: aura.translator.tl("presets.title"),
-            glyph: icon::SPARKLE,
+        });
+    }
+    if aura.r.clipboard {
+        items.push(DockSpec {
+            id: "clipboard:copy_local",
+            label: "Clipboard".to_owned(),
+            glyph: icon::CLIPBOARD,
             danger: false,
-        },
-        DockSpec {
+        });
+    }
+    if aura.r.sharing {
+        items.push(DockSpec {
+            id: "share:copy:shared",
+            label: "Share".to_owned(),
+            glyph: icon::SHARE,
+            danger: false,
+        });
+    }
+    if aura.r.pelorus {
+        items.push(DockSpec {
             id: "modal:pelorus",
             label: aura.translator.tl("pelorus.title"),
             glyph: icon::TERMINAL,
             danger: false,
-        },
-        DockSpec {
-            id: "modal:pair",
-            label: "Pair".to_owned(),
-            glyph: icon::QR,
-            danger: false,
-        },
-    ];
+        });
+    }
     if aura.state.snapshot.capabilities.supports_sealskin_hub {
         items.push(DockSpec {
             id: "hub:open",
@@ -2745,10 +3240,16 @@ fn draw_workspace_dock_row(
             glyph: icon::LAYERS,
             danger: false,
         });
+        items.push(DockSpec {
+            id: "modal:pair",
+            label: "Pair".to_owned(),
+            glyph: icon::QR,
+            danger: false,
+        });
     }
     items.push(DockSpec {
         id: "disconnect",
-        label: if rect[2] < 600.0 {
+        label: if narrow {
             "Leave".to_owned()
         } else {
             aura.translator.tl("hub.disconnect")
@@ -2756,11 +3257,33 @@ fn draw_workspace_dock_row(
         glyph: icon::POWER,
         danger: true,
     });
+    items
+}
+
+/// Draws the Workspace Dock row, keeping every tile `>= 48` px wide on touch surfaces.
+fn draw_workspace_dock_row(
+    canvas: &mut Canvas,
+    aura: &AuraCtx<'_>,
+    parent_bg: Color,
+    rect: [f32; 4],
+) {
+    let mut items = build_workspace_dock_items(aura, rect[2] < 600.0);
+    let gap = if rect[2] < 640.0 { TIGHT_GAP } else { GAP };
+    if aura.metrics.touch {
+        let max_tiles = (((rect[2] + gap) / (TOUCH_HIT_PX + gap)).floor() as usize).max(2);
+        if items.len() > max_tiles {
+            let leave = items.pop();
+            items.truncate(max_tiles.saturating_sub(1));
+            if let Some(last) = leave {
+                items.push(last);
+            }
+        }
+    }
 
     let count = items.len().max(1);
-    let tile_w = (rect[2] - GAP * ((count - 1) as f32)) / (count as f32);
+    let tile_w = (rect[2] - gap * ((count - 1) as f32)) / (count as f32);
     for (idx, item) in items.iter().enumerate() {
-        let tx = rect[0] + (idx as f32) * (tile_w + GAP);
+        let tx = rect[0] + (idx as f32) * (tile_w + gap);
         draw_dock_tile(
             canvas,
             aura,
@@ -2771,56 +3294,24 @@ fn draw_workspace_dock_row(
     }
 }
 
-/// Draws a 5-tile compact Workspace Dock row tailored for narrow portrait phones (`350px` wide).
+/// Draws a touch-safe compact Workspace Dock row for portrait phones (`~350` px wide).
 fn draw_compact_dock_row(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
     parent_bg: Color,
     rect: [f32; 4],
 ) {
-    let mut items = vec![
-        DockSpec {
-            id: "modal:files",
-            label: "Files".to_owned(),
-            glyph: icon::FOLDER,
-            danger: false,
-        },
-        DockSpec {
-            id: "modal:apps",
-            label: "Apps".to_owned(),
-            glyph: icon::GRID,
-            danger: false,
-        },
-        DockSpec {
-            id: "modal:pair",
-            label: "Pair".to_owned(),
-            glyph: icon::QR,
-            danger: false,
-        },
-    ];
-    if aura.state.snapshot.capabilities.supports_sealskin_hub {
-        items.push(DockSpec {
-            id: "hub:open",
-            label: "Hub".to_owned(),
-            glyph: icon::LAYERS,
-            danger: false,
-        });
-    } else {
-        items.push(DockSpec {
-            id: "modal:presets",
-            label: "Presets".to_owned(),
-            glyph: icon::SPARKLE,
-            danger: false,
-        });
+    let mut items = build_workspace_dock_items(aura, true);
+    let max_tiles = (((rect[2] + TIGHT_GAP) / (TOUCH_HIT_PX + TIGHT_GAP)).floor() as usize).max(2);
+    if items.len() > max_tiles {
+        let leave = items.pop();
+        items.truncate(max_tiles.saturating_sub(1));
+        if let Some(last) = leave {
+            items.push(last);
+        }
     }
-    items.push(DockSpec {
-        id: "disconnect",
-        label: "Leave".to_owned(),
-        glyph: icon::POWER,
-        danger: true,
-    });
 
-    let count = items.len();
+    let count = items.len().max(1);
     let tile_w = (rect[2] - TIGHT_GAP * ((count - 1) as f32)) / (count as f32);
     for (idx, item) in items.iter().enumerate() {
         let tx = rect[0] + (idx as f32) * (tile_w + TIGHT_GAP);
@@ -2834,7 +3325,7 @@ fn draw_compact_dock_row(
     }
 }
 
-/// Draws one icon-over-label Workspace Dock button tile.
+/// Draws one icon-over-label Workspace Dock button tile with smooth GPU hover bloom.
 fn draw_dock_tile(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
@@ -2843,7 +3334,8 @@ fn draw_dock_tile(
     item: &DockSpec,
 ) {
     let focused = aura.focused_id == Some(item.id);
-    let (top_fill, bot_fill, border_col) = if item.danger {
+    let hover_t = aura.hover_t(canvas, item.id);
+    let (base_top, base_bot, border_col) = if item.danger {
         let base = aura.theme.rose_danger.with_alpha(44);
         (
             base.blend_over(aura.theme.card_top),
@@ -2853,6 +3345,16 @@ fn draw_dock_tile(
     } else {
         (aura.theme.card_top, aura.theme.card_bot, aura.theme.border)
     };
+    let top_fill = ui_kit::lerp_color(
+        base_top,
+        aura.theme.chip_active_top.blend_over(base_top),
+        hover_t * 0.5,
+    );
+    let bot_fill = ui_kit::lerp_color(
+        base_bot,
+        aura.theme.chip_active_bot.blend_over(base_bot),
+        hover_t * 0.5,
+    );
     let bg_solid = top_fill.lerp(bot_fill, 0.5).blend_over(parent_bg);
     let fg = if item.danger && aura.theme.rose_danger.contrast_ratio(bg_solid) >= 4.5 {
         aura.theme.rose_danger
@@ -2860,13 +3362,22 @@ fn draw_dock_tile(
         best_ink(bg_solid, aura.palette)
     };
 
-    if canvas.is_gpu() && focused {
-        canvas.focus_glow(rect, 12.0, 8.0, aura.palette.focus_halo.with_alpha(150));
+    if canvas.is_gpu() {
+        if focused {
+            canvas.focus_glow(rect, 12.0, 8.0, aura.palette.focus_halo.with_alpha(150));
+        } else if hover_t > 0.02 {
+            canvas.focus_glow(
+                rect,
+                12.0,
+                6.0,
+                PEARL_VIOLET.with_alpha(scale_u8(64, hover_t)),
+            );
+        }
     }
     let border = if focused {
         aura.palette.focus_halo
     } else {
-        border_col
+        ui_kit::lerp_color(border_col, aura.theme.active_border, hover_t * 0.7)
     };
     ui_kit::glass_panel(
         canvas,
@@ -2883,7 +3394,7 @@ fn draw_dock_tile(
     }
 
     let ico_h = (rect[3] * 0.44).clamp(16.0, 22.0);
-    let ico_rect = [rect[0], rect[1] + 6.0, rect[2], ico_h];
+    let ico_rect = [rect[0], rect[1] + 5.0, rect[2], ico_h];
     canvas.icon(ico_rect, 16.0, item.glyph, fg);
 
     let lbl_sz = 10.5;
@@ -2911,9 +3422,7 @@ fn draw_dock_tile(
     );
 }
 
-/// Draws the Tier-2 Slide-Over Glass Drawer (`All Controls & Telemetry`) with 4 pill tabs,
-/// categorized `CONTROL_CATALOG` rows using real `ui_kit::toggle_switch` & `slider_bar` widgets,
-/// Viewer Grants, and live telemetry sparkline, pipeline waterfall, and WS/WebRTC tiles.
+/// Draws the Tier-2 Slide-Over Glass Drawer (`Video`, `Display`, `Audio/Pad`, `Stats`).
 fn draw_tier2_drawer(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4], standalone: bool) {
     let touch = aura.metrics.touch;
     let glass_bg = aura.theme.capsule_bg_solid(aura.palette.bg_canvas);
@@ -2937,7 +3446,7 @@ fn draw_tier2_drawer(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4], st
     let chrome_h = pad + hdr_h + 10.0 + tab_h + 10.0;
     canvas.begin_region(
         RegionKind::Chrome,
-        "Aura Drawer Header and Tabs",
+        "Selkies Drawer Header and Tabs",
         [rect[0], rect[1], rect[2], chrome_h.min(rect[3])],
     );
 
@@ -2952,14 +3461,72 @@ fn draw_tier2_drawer(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4], st
     canvas.hairline_h(rect[0] + 1.0, y, rect[2] - 2.0, aura.theme.border);
     y += 8.0;
 
-    // 4 clean pill tabs (tab:0..3).
+    draw_animated_drawer_tabs(canvas, aura, glass_bg, [inner_x, y, inner_w, tab_h]);
+    y += tab_h + 8.0;
+    canvas.hairline_h(rect[0] + 1.0, y, rect[2] - 2.0, aura.theme.border);
+    y += 10.0;
+    canvas.end_region();
+
+    let content_h = (bottom - y).max(0.0);
+    if content_h < 40.0 {
+        return;
+    }
+    let content_rect = [inner_x, y, inner_w, content_h];
+    canvas.begin_region(RegionKind::Content, "Selkies Drawer Content", content_rect);
+
+    match aura.state.active_tab % 4 {
+        0 => draw_drawer_video_tab(canvas, aura, glass_bg, content_rect),
+        1 => draw_drawer_display_tab(canvas, aura, glass_bg, content_rect),
+        2 => draw_drawer_audio_pad_tab(canvas, aura, glass_bg, content_rect),
+        _ => draw_drawer_stats_tab(canvas, aura, glass_bg, content_rect),
+    }
+
+    canvas.end_region();
+}
+
+/// Draws the 4 Tier-2 drawer tabs (`Video`, `Display`, `Audio/Pad`, `Stats`) with a GPU-animated
+/// sliding iridescent indicator driven by `state.motion.tab_spring`.
+fn draw_animated_drawer_tabs(
+    canvas: &mut Canvas,
+    aura: &AuraCtx<'_>,
+    parent_bg: Color,
+    rect: [f32; 4],
+) {
+    let active_tab = aura.state.active_tab % 4;
+    let tab_pos = if canvas.is_gpu() {
+        aura.state.motion.tab_spring.current.clamp(0.0, 3.0)
+    } else {
+        active_tab as f32
+    };
+
     let tab_specs = [
         ("tab:0", "Video", "sections.video.title"),
         ("tab:1", "Display", "sections.screen.title"),
-        ("tab:2", "Input", "category.input"),
+        ("tab:2", "Audio/Pad", "sections.audio.title"),
         ("tab:3", "Stats", "sections.stats.title"),
     ];
-    let active_tab = aura.state.active_tab % 4;
+
+    let gap = TIGHT_GAP;
+    let tab_w = (rect[2] - gap * 3.0) / 4.0;
+
+    // Sliding glowing pill indicator behind the active tab on GPU.
+    if canvas.is_gpu() {
+        let ind_x = rect[0] + tab_pos * (tab_w + gap);
+        let ind_rect = [ind_x, rect[1], tab_w, rect[3]];
+        canvas.focus_glow(ind_rect, 10.0, 7.0, PEARL_VIOLET.with_alpha(86));
+        canvas.grad_h(
+            [
+                ind_x + 6.0,
+                rect[1] + rect[3] - 3.0,
+                (tab_w - 12.0).max(8.0),
+                3.0,
+            ],
+            1.5,
+            PEARL_ROSE,
+            PEARL_AQUA,
+        );
+    }
+
     let tabs: Vec<ChipSpec> = tab_specs
         .iter()
         .enumerate()
@@ -2973,76 +3540,10 @@ fn draw_tier2_drawer(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4], st
             dot_color: None,
         })
         .collect();
-    draw_chip_row(
-        canvas,
-        aura,
-        glass_bg,
-        [inner_x, y, inner_w, tab_h],
-        TIGHT_GAP,
-        &tabs,
-    );
-    y += tab_h + 8.0;
-    canvas.hairline_h(rect[0] + 1.0, y, rect[2] - 2.0, aura.theme.border);
-    y += 10.0;
-    canvas.end_region();
-
-    let content_h = (bottom - y).max(0.0);
-    if content_h < 40.0 {
-        return;
-    }
-    let content_rect = [inner_x, y, inner_w, content_h];
-    canvas.begin_region(RegionKind::Content, "Aura Drawer Content", content_rect);
-
-    match active_tab {
-        0 => {
-            let controls: Vec<&'static ControlSpec> = filter_controls(
-                Some(ControlCategory::Video),
-                "",
-                aura.state.snapshot.transport,
-                aura.state.snapshot.capabilities,
-                false,
-            )
-            .into_iter()
-            .filter(|spec| spec.id != "video.stream_toggle")
-            .collect();
-            draw_drawer_controls_list(
-                canvas,
-                aura,
-                glass_bg,
-                content_rect,
-                "TRANSPORT & VIDEO QUALITY",
-                &controls,
-            );
-        }
-        1 => {
-            let controls: Vec<&'static ControlSpec> = filter_controls(
-                Some(ControlCategory::Display),
-                "",
-                aura.state.snapshot.transport,
-                aura.state.snapshot.capabilities,
-                false,
-            )
-            .into_iter()
-            .filter(|spec| !matches!(spec.id, "display.fullscreen" | "display.seamless_mode"))
-            .collect();
-            draw_drawer_controls_list(
-                canvas,
-                aura,
-                glass_bg,
-                content_rect,
-                "DISPLAY & SCALING",
-                &controls,
-            );
-        }
-        2 => draw_drawer_input_and_grants(canvas, aura, glass_bg, content_rect, standalone),
-        _ => draw_drawer_stats(canvas, aura, glass_bg, content_rect),
-    }
-
-    canvas.end_region();
+    draw_chip_row(canvas, aura, parent_bg, rect, gap, &tabs);
 }
 
-/// Draws the Tier-2 Drawer header (`All Controls & Telemetry` + subtitle + Back/Close when
-/// standalone).
+/// Draws the Tier-2 Drawer header (`Manual Controls & Telemetry`).
 fn draw_drawer_header(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
@@ -3059,7 +3560,7 @@ fn draw_drawer_header(
     let right_w = if standalone {
         let back_w = if touch { 68.0 } else { 62.0 };
         let close_w = if touch { TOUCH_HIT_PX } else { 32.0 };
-        let rec_w = if aura.state.snapshot.capabilities.supports_recording {
+        let rec_w = if aura.r.recording {
             if touch { 62.0 } else { 56.0 }
         } else {
             0.0
@@ -3073,23 +3574,7 @@ fn draw_drawer_header(
                 aura,
                 parent_bg,
                 [bx, btn_y, rec_w, btn_h],
-                &ChipSpec {
-                    id: "recording:toggle",
-                    role: ElementRole::Toggle,
-                    label: if aura.state.recording.active {
-                        "REC".to_owned()
-                    } else {
-                        "Rec".to_owned()
-                    },
-                    icon_glyph: None,
-                    active: aura.state.recording.active,
-                    danger: aura.state.recording.active,
-                    dot_color: Some(if aura.state.recording.active {
-                        aura.theme.rose_danger
-                    } else {
-                        muted
-                    }),
-                },
+                &recording_chip(aura, muted),
             );
             bx += rec_w + TIGHT_GAP;
         }
@@ -3123,7 +3608,7 @@ fn draw_drawer_header(
 
     let title_w = (rect[2] - right_w).max(60.0);
     let title_str = if title_w >= 210.0 {
-        "All Controls & Telemetry"
+        "Manual Controls & Telemetry"
     } else {
         "Controls"
     };
@@ -3140,16 +3625,12 @@ fn draw_drawer_header(
     let sub_y = rect[1] + 22.0;
     let sub_h = (rect[1] + rect[3] - sub_y).max(0.0);
     if sub_h >= 12.0 {
-        let fit_s = canvas.fit_text_face(
-            Face::Regular,
-            10.5,
-            "Every Selkies knob with plain-English guidance",
-            title_w,
-        );
+        let sub_text = session_subtitle(aura.state, title_w >= 200.0);
+        let fit_s = canvas.fit_text_face(Face::Mono, 10.0, &sub_text, title_w);
         let _ = canvas.text_clipped_face(
             [rect[0], sub_y, title_w, sub_h],
-            10.5,
-            Face::Regular,
+            10.0,
+            Face::Mono,
             muted,
             TextAlign::Left,
             &fit_s,
@@ -3157,7 +3638,7 @@ fn draw_drawer_header(
     }
 
     canvas.tag_element(
-        "aura_drawer_title",
+        "selkies_drawer_title",
         ElementRole::Label,
         title_str,
         [rect[0], rect[1], title_w, rect[3]],
@@ -3168,294 +3649,674 @@ fn draw_drawer_header(
     );
 }
 
-/// Draws a categorized list of `CONTROL_CATALOG` rows with real `ui_kit::toggle_switch` and
-/// `ui_kit::slider_bar` widgets plus precedence badges.
-fn draw_drawer_controls_list(
+/// Draws Tab 0 (`Video`): Transport (when `enable_dual_mode`), real `dropdown:open:encoder` +
+/// direct `set:encoder:*` chips from `state.allowed_encoders()`, Rate Control
+/// (`set:rate_control_mode:cbr` / `crf`), draggable framerate/bitrate/CRF sliders, and animated
+/// toggle rows.
+fn draw_drawer_video_tab(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
     parent_bg: Color,
     rect: [f32; 4],
-    kicker_title: &str,
-    specs: &[&'static ControlSpec],
 ) {
     let bottom = rect[1] + rect[3];
     let mut y = rect[1];
     let touch = aura.metrics.touch;
+    let ctx = conditional_ctx(aura.state);
+    let btn_h = if touch { TOUCH_HIT_PX } else { 30.0 };
+    let slider_h = if touch { TOUCH_HIT_PX } else { 42.0 };
+    let row_gap = 6.0;
 
-    let kicker_h = 15.0;
-    if y + kicker_h + 6.0 <= bottom {
+    // 1. Transport selector ONLY when `r.enable_dual_mode`.
+    if aura.r.enable_dual_mode && y + 14.0 + 4.0 + btn_h <= bottom {
         ui_kit::section_kicker(
             canvas,
-            [rect[0], y, rect[2], kicker_h],
-            kicker_title,
+            [rect[0], y, rect[2], 14.0],
+            "TRANSPORT",
             None,
             aura.theme.accent_ink,
         );
-        y += kicker_h + 6.0;
+        y += 18.0;
+        let items = [
+            ChipSpec {
+                id: "set:transport:websockets",
+                role: ElementRole::Chip,
+                label: "WebSockets".to_owned(),
+                icon_glyph: Some(icon::WIFI),
+                active: aura.state.snapshot.transport == TransportKind::WebSockets,
+                danger: false,
+                dot_color: None,
+            },
+            ChipSpec {
+                id: "set:transport:webrtc",
+                role: ElementRole::Chip,
+                label: "WebRTC".to_owned(),
+                icon_glyph: Some(icon::ACTIVITY),
+                active: aura.state.snapshot.transport == TransportKind::WebRtc,
+                danger: false,
+                dot_color: None,
+            },
+        ];
+        draw_chip_row(
+            canvas,
+            aura,
+            parent_bg,
+            [rect[0], y, rect[2], btn_h],
+            TIGHT_GAP,
+            &items,
+        );
+        y += btn_h + row_gap + 2.0;
     }
 
-    let ctx = conditional_ctx(aura.state);
+    // 2. Encoder dropdown + direct `set:encoder:*` chips from `state.allowed_encoders()`.
+    if aura.state.is_setting_visible("encoder") {
+        let cur_enc = aura
+            .state
+            .settings
+            .resolve("encoder", &ctx)
+            .value
+            .as_str()
+            .unwrap_or("h264enc")
+            .to_owned();
+        let encoders = aura.state.allowed_encoders();
+
+        if y + btn_h <= bottom {
+            draw_dropdown_trigger_row(
+                canvas,
+                aura,
+                parent_bg,
+                [rect[0], y, rect[2], btn_h],
+                "dropdown:open:encoder",
+                "Video Encoder",
+                &format_encoder_name(&cur_enc),
+                "encoder",
+            );
+            y += btn_h + row_gap;
+        }
+
+        // Direct encoder chips (`set:encoder:<enc>`), cleanly wrapped so touch targets >= 48px.
+        let per_row = if rect[2] >= 540.0 {
+            encoders.len().clamp(1, 6)
+        } else {
+            3
+        };
+        let chip_h = if touch { TOUCH_HIT_PX } else { 26.0 };
+        for chunk in encoders.chunks(per_row) {
+            if y + chip_h > bottom {
+                break;
+            }
+            let owned_ids: Vec<String> = chunk.iter().map(|e| format!("set:encoder:{e}")).collect();
+            let chips: Vec<ChipSpec> = chunk
+                .iter()
+                .zip(owned_ids.iter())
+                .map(|(enc, id)| ChipSpec {
+                    id: id.as_str(),
+                    role: ElementRole::Chip,
+                    label: format_encoder_short(enc).to_owned(),
+                    icon_glyph: None,
+                    active: *enc == cur_enc,
+                    danger: false,
+                    dot_color: None,
+                })
+                .collect();
+            draw_chip_row(
+                canvas,
+                aura,
+                parent_bg,
+                [rect[0], y, rect[2], chip_h],
+                4.0,
+                &chips,
+            );
+            y += chip_h + row_gap;
+        }
+    }
+
+    // 3. Rate Control (`set:rate_control_mode:cbr` / `crf`) when enabled and visible.
+    if aura.r.enable_rate_control
+        && aura.state.is_setting_visible("rate_control_mode")
+        && y + btn_h <= bottom
+    {
+        let cur_rc = aura
+            .state
+            .settings
+            .resolve("rate_control_mode", &ctx)
+            .value
+            .as_str()
+            .unwrap_or("cbr")
+            .to_ascii_lowercase();
+        let modes = aura.state.allowed_rate_controls();
+        let owned_ids: Vec<String> = modes
+            .iter()
+            .map(|m| format!("set:rate_control_mode:{}", m.to_ascii_lowercase()))
+            .collect();
+        let chips: Vec<ChipSpec> = modes
+            .iter()
+            .zip(owned_ids.iter())
+            .map(|(mode, id)| {
+                let lower = mode.to_ascii_lowercase();
+                let lbl = match lower.as_str() {
+                    "cbr" => "CBR Bitrate",
+                    "crf" => "CRF Quality",
+                    "vbr" => "VBR Adaptive",
+                    _ => mode.as_str(),
+                };
+                ChipSpec {
+                    id: id.as_str(),
+                    role: ElementRole::Chip,
+                    label: lbl.to_owned(),
+                    icon_glyph: None,
+                    active: lower == cur_rc,
+                    danger: false,
+                    dot_color: None,
+                }
+            })
+            .collect();
+        draw_chip_row(
+            canvas,
+            aura,
+            parent_bg,
+            [rect[0], y, rect[2], btn_h],
+            TIGHT_GAP,
+            &chips,
+        );
+        y += btn_h + row_gap;
+    }
+
+    // 4. Draggable Video Sliders (`control:video.framerate`, `control:video.bitrate`,
+    //    `control:video.crf`).
+    let mut sliders: Vec<(&'static str, &'static str, &'static str, String)> = Vec::new();
+    if aura.state.is_setting_visible("framerate") {
+        let fps = setting_f32(aura.state, &ctx, "framerate", 60.0);
+        sliders.push((
+            "control:video.framerate",
+            "framerate",
+            "Frame Rate",
+            format!("{fps:.0} fps"),
+        ));
+    }
+    if aura.state.is_setting_visible("video_bitrate") {
+        let kbps = setting_f32(aura.state, &ctx, "video_bitrate", 8000.0);
+        let label = if kbps >= 1000.0 {
+            format!("{:.1} Mbps", kbps / 1000.0)
+        } else {
+            format!("{kbps:.0} kbps")
+        };
+        sliders.push(("control:video.bitrate", "video_bitrate", "Bitrate", label));
+    }
+    if aura.state.is_setting_visible("video_crf") {
+        let crf = setting_f32(aura.state, &ctx, "video_crf", 25.0);
+        sliders.push((
+            "control:video.crf",
+            "video_crf",
+            "Quality (CRF)",
+            format!("CRF {crf:.0}"),
+        ));
+    }
+
     let cols: usize = if rect[2] >= 560.0 { 2 } else { 1 };
     let col_w = (rect[2] - GAP * ((cols - 1) as f32)) / (cols as f32);
-    let row_h = if touch { TOUCH_HIT_PX } else { 44.0 };
-    let row_gap = 7.0;
-
-    for (idx, spec) in specs.iter().enumerate() {
-        let col = idx % cols;
-        let row = idx / cols;
-        let ry = y + (row as f32) * (row_h + row_gap);
-        if ry + row_h > bottom {
+    for row_chunk in sliders.chunks(cols) {
+        if y + slider_h > bottom {
             break;
         }
-        let rx = rect[0] + (col as f32) * (col_w + GAP);
-        draw_drawer_control_row(canvas, aura, &ctx, parent_bg, [rx, ry, col_w, row_h], spec);
+        for (c_idx, (id, setting_key, title, val_txt)) in row_chunk.iter().enumerate() {
+            let sx = rect[0] + (c_idx as f32) * (col_w + GAP);
+            draw_draggable_slider_row(
+                canvas,
+                aura,
+                parent_bg,
+                [sx, y, col_w, slider_h],
+                id,
+                setting_key,
+                title,
+                val_txt,
+            );
+        }
+        y += slider_h + row_gap;
+    }
+
+    // 5. Conditional animated toggle switches for video features.
+    let toggles: Vec<&'static ControlSpec> = filter_controls(
+        Some(ControlCategory::Video),
+        "",
+        aura.state.snapshot.transport,
+        aura.state.snapshot.capabilities,
+        false,
+    )
+    .into_iter()
+    .filter(|spec| {
+        matches!(spec.widget, ControlWidgetKind::Toggle)
+            && spec.id != "video.stream_toggle"
+            && spec
+                .setting_key
+                .is_none_or(|k| aura.state.is_setting_visible(k))
+    })
+    .collect();
+
+    let toggle_h = if touch { TOUCH_HIT_PX } else { 36.0 };
+    for row_chunk in toggles.chunks(cols) {
+        if y + toggle_h > bottom {
+            break;
+        }
+        for (c_idx, spec) in row_chunk.iter().enumerate() {
+            let rx = rect[0] + (c_idx as f32) * (col_w + GAP);
+            draw_animated_control_toggle_row(
+                canvas,
+                aura,
+                &ctx,
+                parent_bg,
+                [rx, y, col_w, toggle_h],
+                spec,
+            );
+        }
+        y += toggle_h + row_gap;
     }
 }
 
-/// Draws a single `CONTROL_CATALOG` row inside the Tier-2 Drawer.
-fn draw_drawer_control_row(
-    canvas: &mut Canvas,
-    aura: &AuraCtx<'_>,
-    ctx: &ConditionalContext,
-    parent_bg: Color,
-    rect: [f32; 4],
-    spec: &'static ControlSpec,
-) {
-    let id = format!("control:{}", spec.id);
-    let focused = aura.focused_id == Some(id.as_str());
-    let (val_text, prec_tag, active, locked, slider_frac) = control_row_info(aura.state, ctx, spec);
-    let role = control_role(spec.widget);
-    let interactive = !locked && !matches!(spec.widget, ControlWidgetKind::Readout);
-
-    let (top_fill, bot_fill) = if active {
-        (
-            aura.theme.chip_active_top.blend_over(aura.theme.card_top),
-            aura.theme.chip_active_bot.blend_over(aura.theme.card_bot),
-        )
-    } else {
-        (aura.theme.card_top, aura.theme.card_bot)
-    };
-    let bg_solid = top_fill.lerp(bot_fill, 0.5).blend_over(parent_bg);
-    let fg = best_ink(bg_solid, aura.palette);
-    let muted = best_muted_ink(bg_solid, &aura.theme, aura.palette);
-
-    if canvas.is_gpu() && focused {
-        canvas.focus_glow(rect, 11.0, 7.0, aura.palette.focus_halo.with_alpha(150));
-    }
-    let border = if focused {
-        aura.palette.focus_halo
-    } else if active {
-        aura.theme.active_border
-    } else {
-        aura.theme.border
-    };
-    ui_kit::glass_panel(
-        canvas,
-        rect,
-        11.0,
-        top_fill,
-        bot_fill,
-        border,
-        aura.theme.specular_alpha / 3,
-        Color::TRANSPARENT,
-    );
-    if focused {
-        canvas.outline(rect, 11.0, 2.0, border);
-    }
-
-    let raw_lbl = clean_control_label(aura.translator.tl(spec.label_key));
-    let pad_x = 10.0;
-    let prec_w = 38.0;
-    let prec_h = 18.0;
-    let prec_x = rect[0] + rect[2] - pad_x - prec_w;
-
-    match spec.widget {
-        ControlWidgetKind::Toggle => {
-            let sw_w = 40.0;
-            let sw_h = 22.0;
-            let sw_x = prec_x - sw_w - 8.0;
-            let sw_y = rect[1] + (rect[3] - sw_h) * 0.5;
-            ui_kit::toggle_switch(
-                canvas,
-                [sw_x, sw_y, sw_w, sw_h],
-                active,
-                PEARL_ROSE,
-                PEARL_VIOLET,
-                aura.theme.recessed,
-                focused,
-            );
-
-            let lbl_w = (sw_x - (rect[0] + pad_x) - 8.0).max(24.0);
-            let fit_lbl = canvas.fit_text_face(Face::Regular, 12.0, &raw_lbl, lbl_w);
-            let _ = canvas.text_clipped_face(
-                [
-                    rect[0] + pad_x,
-                    rect[1] + (rect[3] - 16.0) * 0.5,
-                    lbl_w,
-                    16.0,
-                ],
-                12.0,
-                Face::Regular,
-                fg,
-                TextAlign::Left,
-                &fit_lbl,
-            );
-            draw_precedence_pill(
-                canvas,
-                aura,
-                bg_solid,
-                [prec_x, rect[1] + (rect[3] - prec_h) * 0.5, prec_w, prec_h],
-                prec_tag,
-                locked,
-            );
-        }
-        ControlWidgetKind::Slider { .. } => {
-            // Top half: label + rose mono value + precedence badge; bottom half: slider bar.
-            let top_y = rect[1] + 5.0;
-            let val_w = 74.0;
-            let val_x = prec_x - val_w - 6.0;
-            let lbl_w = (val_x - (rect[0] + pad_x) - 6.0).max(24.0);
-            let fit_lbl = canvas.fit_text_face(Face::Regular, 11.5, &raw_lbl, lbl_w);
-            let _ = canvas.text_clipped_face(
-                [rect[0] + pad_x, top_y, lbl_w, 15.0],
-                11.5,
-                Face::Regular,
-                fg,
-                TextAlign::Left,
-                &fit_lbl,
-            );
-            let val_col = if aura.theme.accent_ink.contrast_ratio(bg_solid) >= 4.5 {
-                aura.theme.accent_ink
-            } else {
-                fg
-            };
-            let fit_val = canvas.fit_text_face(Face::MonoBold, 11.0, &val_text, val_w);
-            let _ = canvas.text_clipped_face(
-                [val_x, top_y, val_w, 15.0],
-                11.0,
-                Face::MonoBold,
-                val_col,
-                TextAlign::Right,
-                &fit_val,
-            );
-            draw_precedence_pill(
-                canvas,
-                aura,
-                bg_solid,
-                [prec_x, top_y - 1.0, prec_w, 16.0],
-                prec_tag,
-                locked,
-            );
-
-            let bar_y = rect[1] + rect[3] - 18.0;
-            ui_kit::slider_bar(
-                canvas,
-                [
-                    rect[0] + pad_x,
-                    bar_y,
-                    (rect[2] - pad_x * 2.0).max(24.0),
-                    15.0,
-                ],
-                slider_frac.unwrap_or(0.5),
-                PEARL_ROSE,
-                PEARL_VIOLET,
-                aura.theme.recessed,
-                Color::WHITE,
-                focused,
-            );
-        }
-        _ => {
-            let pill_w = 72.0_f32.min(rect[2] * 0.28);
-            let pill_h = 22.0;
-            let pill_x = prec_x - pill_w - 6.0;
-            let pill_y = rect[1] + (rect[3] - pill_h) * 0.5;
-            let pill_bg = aura.theme.recessed.blend_over(bg_solid);
-            let pill_fg = best_ink(pill_bg, aura.palette);
-            canvas.rounded_rect([pill_x, pill_y, pill_w, pill_h], 7.0, aura.theme.recessed);
-            canvas.outline(
-                [pill_x, pill_y, pill_w, pill_h],
-                7.0,
-                1.0,
-                aura.theme.border,
-            );
-            let fit_val = canvas.fit_text_face(Face::Mono, 10.5, &val_text, pill_w - 8.0);
-            let _ = canvas.text_clipped_face(
-                [pill_x + 4.0, pill_y, pill_w - 8.0, pill_h],
-                10.5,
-                Face::Mono,
-                pill_fg,
-                TextAlign::Center,
-                &fit_val,
-            );
-
-            let lbl_w = (pill_x - (rect[0] + pad_x) - 8.0).max(24.0);
-            let fit_lbl = canvas.fit_text_face(Face::Regular, 12.0, &raw_lbl, lbl_w);
-            let _ = canvas.text_clipped_face(
-                [
-                    rect[0] + pad_x,
-                    rect[1] + (rect[3] - 16.0) * 0.5,
-                    lbl_w,
-                    16.0,
-                ],
-                12.0,
-                Face::Regular,
-                if locked { muted } else { fg },
-                TextAlign::Left,
-                &fit_lbl,
-            );
-            draw_precedence_pill(
-                canvas,
-                aura,
-                bg_solid,
-                [prec_x, rect[1] + (rect[3] - prec_h) * 0.5, prec_w, prec_h],
-                prec_tag,
-                locked,
-            );
-        }
-    }
-
-    canvas.tag_element(
-        &id,
-        role,
-        &raw_lbl,
-        rect,
-        focused,
-        interactive,
-        Some(fg),
-        Some(bg_solid),
-    );
-}
-
-/// Draws Tab 2 (`Input`) inside the Tier-2 Drawer: Viewer Grants followed by Input controls.
-fn draw_drawer_input_and_grants(
+/// Draws Tab 1 (`Display`): Add Secondary Display (`display2:open_picker`), real dropdown triggers
+/// (`dropdown:open:scaling_dpi`, `dropdown:open:resolution`), and visible Display & Pointer toggle
+/// switches strictly gated on `is_setting_visible`.
+fn draw_drawer_display_tab(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
     parent_bg: Color,
     rect: [f32; 4],
-    standalone: bool,
 ) {
     let bottom = rect[1] + rect[3];
     let mut y = rect[1];
     let touch = aura.metrics.touch;
-    let row_h = if touch { TOUCH_HIT_PX } else { 38.0 };
+    let ctx = conditional_ctx(aura.state);
+    let btn_h = if touch { TOUCH_HIT_PX } else { 32.0 };
+    let toggle_h = if touch { TOUCH_HIT_PX } else { 38.0 };
+    let row_gap = 6.0;
+    let cols: usize = if rect[2] >= 560.0 { 2 } else { 1 };
+    let col_w = (rect[2] - GAP * ((cols - 1) as f32)) / (cols as f32);
 
-    if !aura.state.viewer_grants.is_empty() && y + 15.0 + 6.0 + row_h <= bottom {
+    // 1. Add Secondary Display button when supported on primary display.
+    if !aura.r.is_secondary_display && aura.r.second_screen && y + btn_h <= bottom {
+        draw_glass_chip(
+            canvas,
+            aura,
+            parent_bg,
+            [rect[0], y, rect[2], btn_h],
+            &ChipSpec {
+                id: "display2:open_picker",
+                role: ElementRole::Button,
+                label: "Add Secondary Display".to_owned(),
+                icon_glyph: Some(icon::MONITOR),
+                active: aura.state.screen_placement.open,
+                danger: false,
+                dot_color: None,
+            },
+        );
+        y += btn_h + row_gap;
+    }
+
+    // 2. Scaling DPI and Resolution dropdown triggers.
+    let mut pickers: Vec<(&'static str, &'static str, String, &'static str)> = Vec::new();
+    if aura.state.is_setting_visible("scaling_dpi") {
+        let dpi = setting_f32(aura.state, &ctx, "scaling_dpi", 96.0);
+        let pct = ((dpi / 96.0) * 100.0).round();
+        pickers.push((
+            "dropdown:open:scaling_dpi",
+            "Desktop Scaling",
+            format!("{pct:.0}% ({dpi:.0} DPI)"),
+            "scaling_dpi",
+        ));
+    }
+    if aura.state.is_setting_visible("manual_resolution") {
+        let manual = setting_bool(aura.state, &ctx, "manual_resolution", false);
+        let res_val = if manual {
+            let mw = setting_f32(aura.state, &ctx, "manual_width", 1920.0);
+            let mh = setting_f32(aura.state, &ctx, "manual_height", 1080.0);
+            format!("{mw:.0}x{mh:.0}")
+        } else {
+            "Match Window".to_owned()
+        };
+        pickers.push((
+            "dropdown:open:resolution",
+            "Resolution",
+            res_val,
+            "resolution",
+        ));
+    }
+
+    for row_chunk in pickers.chunks(cols) {
+        if y + btn_h > bottom {
+            break;
+        }
+        for (c_idx, (id, title, val, key)) in row_chunk.iter().enumerate() {
+            let px = rect[0] + (c_idx as f32) * (col_w + GAP);
+            draw_dropdown_trigger_row(
+                canvas,
+                aura,
+                parent_bg,
+                [px, y, col_w, btn_h],
+                id,
+                title,
+                val,
+                key,
+            );
+        }
+        y += btn_h + row_gap;
+    }
+
+    // 3. Display & Pointer toggles strictly gated on `is_setting_visible`.
+    let mut toggles: Vec<&'static ControlSpec> = filter_controls(
+        Some(ControlCategory::Display),
+        "",
+        aura.state.snapshot.transport,
+        aura.state.snapshot.capabilities,
+        false,
+    )
+    .into_iter()
+    .filter(|spec| {
+        matches!(spec.widget, ControlWidgetKind::Toggle)
+            && !matches!(spec.id, "display.seamless_mode")
+            && spec
+                .setting_key
+                .is_none_or(|k| aura.state.is_setting_visible(k))
+    })
+    .collect();
+
+    let pointer_toggles = filter_controls(
+        Some(ControlCategory::Input),
+        "",
+        aura.state.snapshot.transport,
+        aura.state.snapshot.capabilities,
+        false,
+    )
+    .into_iter()
+    .filter(|spec| {
+        matches!(
+            spec.id,
+            "input.browser_cursors"
+                | "input.raw_pointer_motion"
+                | "input.keyboard_keys_only"
+                | "input.mac_cmd_as_ctrl"
+        ) && spec
+            .setting_key
+            .is_none_or(|k| aura.state.is_setting_visible(k))
+    });
+    toggles.extend(pointer_toggles);
+
+    for row_chunk in toggles.chunks(cols) {
+        if y + toggle_h > bottom {
+            break;
+        }
+        for (c_idx, spec) in row_chunk.iter().enumerate() {
+            let rx = rect[0] + (c_idx as f32) * (col_w + GAP);
+            draw_animated_control_toggle_row(
+                canvas,
+                aura,
+                &ctx,
+                parent_bg,
+                [rx, y, col_w, toggle_h],
+                spec,
+            );
+        }
+        y += toggle_h + row_gap;
+    }
+}
+
+/// Draws Tab 2 (`Audio/Pad`): draggable `control:audio.bitrate` slider, `dropdown:open:audio_input`
+/// / `dropdown:open:audio_output`, `gamepad:touch_toggle`, `gamepad:rumble_toggle`, real
+/// [`ui_kit::live_gamepad_visualizer`] for `state.live_gamepads`, and Viewer Grants.
+fn draw_drawer_audio_pad_tab(
+    canvas: &mut Canvas,
+    aura: &AuraCtx<'_>,
+    parent_bg: Color,
+    rect: [f32; 4],
+) {
+    let bottom = rect[1] + rect[3];
+    let mut y = rect[1];
+    let touch = aura.metrics.touch;
+    let ctx = conditional_ctx(aura.state);
+    let btn_h = if touch { TOUCH_HIT_PX } else { 32.0 };
+    let slider_h = if touch { TOUCH_HIT_PX } else { 42.0 };
+    let toggle_h = if touch { TOUCH_HIT_PX } else { 36.0 };
+    let row_gap = 6.0;
+    let cols: usize = if rect[2] >= 560.0 { 2 } else { 1 };
+    let col_w = (rect[2] - GAP * ((cols - 1) as f32)) / (cols as f32);
+
+    // 1. Audio Bitrate draggable slider.
+    if aura.r.audio_settings
+        && aura.state.is_setting_visible("audio_bitrate")
+        && y + slider_h <= bottom
+    {
+        let raw_bps = setting_f32(aura.state, &ctx, "audio_bitrate", 128_000.0);
+        let kbps = if raw_bps >= 1000.0 {
+            raw_bps / 1000.0
+        } else {
+            raw_bps
+        };
+        draw_draggable_slider_row(
+            canvas,
+            aura,
+            parent_bg,
+            [rect[0], y, rect[2], slider_h],
+            "control:audio.bitrate",
+            "audio_bitrate",
+            "Audio Bitrate",
+            &format!("{kbps:.0} kbps"),
+        );
+        y += slider_h + row_gap;
+    }
+
+    // 2. Audio Input & Output device dropdown triggers.
+    if aura.r.audio_settings && y + btn_h <= bottom {
+        let in_lbl = short_audio_device_label(
+            &aura.state.audio_devices.inputs,
+            &aura.state.audio_devices.selected_input,
+            "System Default",
+        );
+        let out_lbl = short_audio_device_label(
+            &aura.state.audio_devices.outputs,
+            &aura.state.audio_devices.selected_output,
+            "System Default",
+        );
+        if cols == 2 {
+            draw_dropdown_trigger_row(
+                canvas,
+                aura,
+                parent_bg,
+                [rect[0], y, col_w, btn_h],
+                "dropdown:open:audio_input",
+                "Audio Input",
+                &in_lbl,
+                "audio_input",
+            );
+            draw_dropdown_trigger_row(
+                canvas,
+                aura,
+                parent_bg,
+                [rect[0] + col_w + GAP, y, col_w, btn_h],
+                "dropdown:open:audio_output",
+                "Audio Output",
+                &out_lbl,
+                "audio_output",
+            );
+            y += btn_h + row_gap;
+        } else {
+            draw_dropdown_trigger_row(
+                canvas,
+                aura,
+                parent_bg,
+                [rect[0], y, rect[2], btn_h],
+                "dropdown:open:audio_input",
+                "Audio Input",
+                &in_lbl,
+                "audio_input",
+            );
+            y += btn_h + row_gap;
+            if y + btn_h <= bottom {
+                draw_dropdown_trigger_row(
+                    canvas,
+                    aura,
+                    parent_bg,
+                    [rect[0], y, rect[2], btn_h],
+                    "dropdown:open:audio_output",
+                    "Audio Output",
+                    &out_lbl,
+                    "audio_output",
+                );
+                y += btn_h + row_gap;
+            }
+        }
+    }
+
+    // 3. Gamepad Controls (`gamepad:touch_toggle` & `gamepad:rumble_toggle`).
+    if aura.r.gamepads && !aura.r.is_secondary_display {
+        let pad_rows = [
+            (
+                "gamepad:touch_toggle",
+                "touch_gamepad",
+                "On-Screen Touch Gamepad",
+                aura.state.touch_gamepad_open,
+            ),
+            (
+                "gamepad:rumble_toggle",
+                "gamepad_rumble",
+                "Controller Rumble",
+                aura.state.gamepad_rumble,
+            ),
+        ];
+        for row_chunk in pad_rows.chunks(cols) {
+            if y + toggle_h > bottom {
+                break;
+            }
+            for (c_idx, (id, key, label, on)) in row_chunk.iter().enumerate() {
+                let rx = rect[0] + (c_idx as f32) * (col_w + GAP);
+                draw_animated_simple_toggle_row(
+                    canvas,
+                    aura,
+                    parent_bg,
+                    [rx, y, col_w, toggle_h],
+                    id,
+                    key,
+                    label,
+                    *on,
+                );
+            }
+            y += toggle_h + row_gap;
+        }
+
+        // 4. Live Gamepad Visualizer (real `ui_kit::live_gamepad_visualizer` or clean hint).
+        let vis_card_h = if aura.state.live_gamepads.is_empty() {
+            54.0
+        } else {
+            136.0_f32.min((bottom - y).max(0.0))
+        };
+        if vis_card_h >= 50.0 && y + vis_card_h <= bottom {
+            let vis_card = [rect[0], y, rect[2], vis_card_h];
+            let card_bg = aura.theme.card_bg_solid(parent_bg);
+            let fg = best_ink(card_bg, aura.palette);
+            let muted = best_muted_ink(card_bg, &aura.theme, aura.palette);
+            ui_kit::glass_panel(
+                canvas,
+                vis_card,
+                12.0,
+                aura.theme.card_top,
+                aura.theme.card_bot,
+                aura.theme.border,
+                aura.theme.specular_alpha / 3,
+                Color::TRANSPARENT,
+            );
+
+            if let Some(pad) = aura.state.live_gamepads.first() {
+                let name = if pad.name.trim().is_empty() {
+                    format!("Controller {}", pad.index + 1)
+                } else {
+                    pad.name.clone()
+                };
+                let count_tag = format!("{} ACTIVE", aura.state.live_gamepads.len());
+                ui_kit::section_kicker(
+                    canvas,
+                    [
+                        vis_card[0] + 10.0,
+                        vis_card[1] + 6.0,
+                        vis_card[2] - 20.0,
+                        15.0,
+                    ],
+                    &name,
+                    Some((&count_tag, aura.theme.emerald)),
+                    fg,
+                );
+                let pad_rect = [
+                    vis_card[0] + 10.0,
+                    vis_card[1] + 24.0,
+                    (vis_card[2] - 20.0).max(48.0),
+                    (vis_card_h - 30.0).max(28.0),
+                ];
+                ui_kit::live_gamepad_visualizer(canvas, pad_rect, pad, aura.palette);
+                canvas.tag_element(
+                    "selkies_live_gamepad",
+                    ElementRole::Chart,
+                    &name,
+                    vis_card,
+                    false,
+                    false,
+                    Some(fg),
+                    Some(card_bg),
+                );
+            } else {
+                let ico_rect = [
+                    vis_card[0] + 12.0,
+                    vis_card[1] + (vis_card_h - 24.0) * 0.5,
+                    24.0,
+                    24.0,
+                ];
+                canvas.icon(ico_rect, 18.0, icon::GAMEPAD, muted);
+                let hint_x = ico_rect[0] + 32.0;
+                let hint_w = (vis_card[0] + vis_card[2] - hint_x - 10.0).max(40.0);
+                let fit_h1 =
+                    canvas.fit_text_face(Face::Bold, 11.5, "No controller active yet", hint_w);
+                let fit_h2 = canvas.fit_text_face(
+                    Face::Regular,
+                    10.5,
+                    "Press any button on a gamepad to inspect live inputs.",
+                    hint_w,
+                );
+                let _ = canvas.text_clipped_face(
+                    [hint_x, vis_card[1] + 10.0, hint_w, 15.0],
+                    11.5,
+                    Face::Bold,
+                    fg,
+                    TextAlign::Left,
+                    &fit_h1,
+                );
+                let _ = canvas.text_clipped_face(
+                    [hint_x, vis_card[1] + 28.0, hint_w, 15.0],
+                    10.5,
+                    Face::Regular,
+                    muted,
+                    TextAlign::Left,
+                    &fit_h2,
+                );
+            }
+            y += vis_card_h + row_gap;
+        }
+    }
+
+    // 5. Viewer Grants roster when connected viewers are present.
+    let grant_h = if touch { TOUCH_HIT_PX } else { 36.0 };
+    if !aura.state.viewer_grants.is_empty() && y + 18.0 + grant_h <= bottom {
         ui_kit::section_kicker(
             canvas,
-            [rect[0], y, rect[2], 15.0],
+            [rect[0], y, rect[2], 14.0],
             "VIEWER GRANTS",
             None,
             aura.theme.accent_ink,
         );
-        y += 21.0;
+        y += 18.0;
 
         for entry in &aura.state.viewer_grants {
-            if y + row_h > bottom {
+            if y + grant_h > bottom {
                 break;
             }
-            let btn_w = if touch { 68.0 } else { 66.0 };
+            let btn_w = if touch { 68.0 } else { 64.0 };
             let label_w = (rect[2] - btn_w * 2.0 - TIGHT_GAP * 2.0).max(60.0);
-            let row_rect = [rect[0], y, label_w, row_h];
+            let row_rect = [rect[0], y, label_w, grant_h];
             let row_bg = aura.theme.card_bg_solid(parent_bg);
             let fg = best_ink(row_bg, aura.palette);
             ui_kit::glass_panel(
@@ -3472,7 +4333,7 @@ fn draw_drawer_input_and_grants(
             let _ = canvas.text_clipped_face(
                 [
                     row_rect[0] + 8.0,
-                    row_rect[1] + (row_h - 15.0) * 0.5,
+                    row_rect[1] + (grant_h - 15.0) * 0.5,
                     label_w - 16.0,
                     15.0,
                 ],
@@ -3499,7 +4360,7 @@ fn draw_drawer_input_and_grants(
                 canvas,
                 aura,
                 parent_bg,
-                [input_x, y, btn_w, row_h],
+                [input_x, y, btn_w, grant_h],
                 &ChipSpec {
                     id: &input_id,
                     role: ElementRole::Toggle,
@@ -3525,7 +4386,7 @@ fn draw_drawer_input_and_grants(
                 canvas,
                 aura,
                 parent_bg,
-                [pad_x, y, btn_w, row_h],
+                [pad_x, y, btn_w, grant_h],
                 &ChipSpec {
                     id: &pad_id,
                     role: ElementRole::Toggle,
@@ -3544,48 +4405,38 @@ fn draw_drawer_input_and_grants(
                     }),
                 },
             );
-
-            y += row_h + 7.0;
+            y += grant_h + row_gap;
         }
-        y += 4.0;
-    }
-
-    let controls: Vec<&'static ControlSpec> = filter_controls(
-        Some(ControlCategory::Input),
-        "",
-        aura.state.snapshot.transport,
-        aura.state.snapshot.capabilities,
-        false,
-    )
-    .into_iter()
-    .filter(|spec| standalone || !matches!(spec.id, "input.gaming_mode" | "input.soft_keys"))
-    .collect();
-
-    if bottom - y >= 48.0 {
-        draw_drawer_controls_list(
-            canvas,
-            aura,
-            parent_bg,
-            [rect[0], y, rect[2], (bottom - y).max(0.0)],
-            "INPUT & POINTER",
-            &controls,
-        );
     }
 }
 
-/// Draws Tab 3 (`Stats`) inside the Tier-2 Drawer: live [`Canvas::area_sparkline`], 5-stage
-/// pipeline latency waterfall, and dynamic WS/WebRTC telemetry tiles.
-fn draw_drawer_stats(canvas: &mut Canvas, aura: &AuraCtx<'_>, parent_bg: Color, rect: [f32; 4]) {
+/// Draws Tab 3 (`Stats`): Floating Stats Overlay selector (`set:stats_overlay:0..2`), live
+/// [`Canvas::area_sparkline`], [`ui_kit::stacked_waterfall_bar`], real `stream_info` pipeline
+/// audit, and 12 WebSockets / 16 WebRTC telemetry tiles.
+fn draw_drawer_stats_tab(
+    canvas: &mut Canvas,
+    aura: &AuraCtx<'_>,
+    parent_bg: Color,
+    rect: [f32; 4],
+) {
     let bottom = rect[1] + rect[3];
     let mut y = rect[1];
+    let touch = aura.metrics.touch;
+    let gap = 8.0;
 
-    // 1. Live FPS Area Sparkline Card.
-    let chart_h = if rect[3] < 240.0 { 66.0 } else { 90.0 };
+    // 1. Direct Floating Stats Overlay selector (`set:stats_overlay:0..2`).
+    let hud_h = if touch { TOUCH_HIT_PX } else { 28.0 };
+    if y + hud_h <= bottom {
+        draw_stats_overlay_stops_row(canvas, aura, parent_bg, [rect[0], y, rect[2], hud_h], 6.0);
+        y += hud_h + gap;
+    }
+
+    // 2. Live FPS Area Sparkline Card.
+    let chart_h = if rect[3] < 260.0 { 60.0 } else { 82.0 };
     if y + chart_h <= bottom {
         let chart_rect = [rect[0], y, rect[2], chart_h];
         let card_bg = aura.theme.card_bg_solid(parent_bg);
         let fg = best_ink(card_bg, aura.palette);
-        let muted = best_muted_ink(card_bg, &aura.theme, aura.palette);
         ui_kit::glass_panel(
             canvas,
             chart_rect,
@@ -3609,7 +4460,7 @@ fn draw_drawer_stats(canvas: &mut Canvas, aura: &AuraCtx<'_>, parent_bg: Color, 
         let _ = canvas.text_clipped_face(
             [
                 chart_rect[0] + 10.0,
-                chart_rect[1] + 6.0,
+                chart_rect[1] + 5.0,
                 chart_rect[2] - 20.0,
                 15.0,
             ],
@@ -3623,9 +4474,9 @@ fn draw_drawer_stats(canvas: &mut Canvas, aura: &AuraCtx<'_>, parent_bg: Color, 
         let series = aura.state.telemetry.fps_series();
         let spark_rect = [
             chart_rect[0] + 10.0,
-            chart_rect[1] + 24.0,
+            chart_rect[1] + 22.0,
             (chart_rect[2] - 20.0).max(16.0),
-            (chart_h - 32.0).max(14.0),
+            (chart_h - 28.0).max(14.0),
         ];
         let stroke = if aura.theme.dark {
             PEARL_ROSE
@@ -3642,7 +4493,7 @@ fn draw_drawer_stats(canvas: &mut Canvas, aura: &AuraCtx<'_>, parent_bg: Color, 
         }
 
         canvas.tag_element(
-            "aura_stats_sparkline",
+            "selkies_stats_sparkline",
             ElementRole::Chart,
             &hdr,
             chart_rect,
@@ -3651,12 +4502,11 @@ fn draw_drawer_stats(canvas: &mut Canvas, aura: &AuraCtx<'_>, parent_bg: Color, 
             Some(fg),
             Some(card_bg),
         );
-        let _ = muted;
-        y += chart_h + 10.0;
+        y += chart_h + gap;
     }
 
-    // 2. End-to-End Latency Waterfall Bar.
-    let wf_card_h = 46.0;
+    // 3. End-to-End 5-Stage Latency Waterfall Bar.
+    let wf_card_h = 44.0;
     if y + wf_card_h <= bottom {
         let wf_rect = [rect[0], y, rect[2], wf_card_h];
         let card_bg = aura.theme.card_bg_solid(parent_bg);
@@ -3676,8 +4526,8 @@ fn draw_drawer_stats(canvas: &mut Canvas, aura: &AuraCtx<'_>, parent_bg: Color, 
         let total_tag = format!("{total_ms:.1} ms");
         ui_kit::section_kicker(
             canvas,
-            [wf_rect[0] + 10.0, wf_rect[1] + 5.0, wf_rect[2] - 20.0, 14.0],
-            "LATENCY PIPELINE",
+            [wf_rect[0] + 10.0, wf_rect[1] + 4.0, wf_rect[2] - 20.0, 14.0],
+            "LATENCY WATERFALL",
             Some((&total_tag, aura.theme.emerald)),
             aura.theme.kicker,
         );
@@ -3692,7 +4542,7 @@ fn draw_drawer_stats(canvas: &mut Canvas, aura: &AuraCtx<'_>, parent_bg: Color, 
             canvas,
             [
                 wf_rect[0] + 10.0,
-                wf_rect[1] + 24.0,
+                wf_rect[1] + 22.0,
                 (wf_rect[2] - 20.0).max(20.0),
                 12.0,
             ],
@@ -3700,7 +4550,7 @@ fn draw_drawer_stats(canvas: &mut Canvas, aura: &AuraCtx<'_>, parent_bg: Color, 
             6.0,
         );
         canvas.tag_element(
-            "aura_stats_waterfall",
+            "selkies_stats_waterfall",
             ElementRole::Chart,
             &format!("Pipeline {total_tag}"),
             wf_rect,
@@ -3709,10 +4559,88 @@ fn draw_drawer_stats(canvas: &mut Canvas, aura: &AuraCtx<'_>, parent_bg: Color, 
             Some(fg),
             Some(card_bg),
         );
-        y += wf_card_h + 10.0;
+        y += wf_card_h + gap;
     }
 
-    // 3. Dynamic WS (12) or WebRTC (16) Telemetry Tiles Grid.
+    // 4. Real `stream_info` Pipeline Audit card.
+    let audit_h = 46.0;
+    if y + audit_h <= bottom {
+        let audit_rect = [rect[0], y, rect[2], audit_h];
+        let card_bg = aura.theme.card_bg_solid(parent_bg);
+        let fg = best_ink(card_bg, aura.palette);
+        let muted = best_muted_ink(card_bg, &aura.theme, aura.palette);
+        ui_kit::glass_panel(
+            canvas,
+            audit_rect,
+            12.0,
+            aura.theme.card_top,
+            aura.theme.card_bot,
+            aura.theme.border,
+            aura.theme.specular_alpha / 3,
+            Color::TRANSPARENT,
+        );
+
+        let info = &aura.state.stream_info;
+        let cap = if info.capture.is_empty() {
+            "capture"
+        } else {
+            info.capture.as_str()
+        };
+        let enc = if info.encoder_name.is_empty() {
+            "encoder"
+        } else {
+            info.encoder_name.as_str()
+        };
+        let dec = if info.decoder_name.is_empty() {
+            "decoder"
+        } else {
+            info.decoder_name.as_str()
+        };
+        let zc_tag = if info.zero_copy {
+            "ZERO-COPY"
+        } else if info.hardware_encode {
+            "HW ENCODE"
+        } else {
+            "PIPELINE"
+        };
+        ui_kit::section_kicker(
+            canvas,
+            [
+                audit_rect[0] + 10.0,
+                audit_rect[1] + 4.0,
+                audit_rect[2] - 20.0,
+                14.0,
+            ],
+            "PIPELINE AUDIT",
+            Some((
+                zc_tag,
+                if info.zero_copy || info.hardware_encode {
+                    aura.theme.emerald
+                } else {
+                    muted
+                },
+            )),
+            aura.theme.kicker,
+        );
+        let line = format!("{cap} -> {enc} -> {dec}");
+        let fit_line = canvas.fit_text_face(Face::Mono, 10.5, &line, audit_rect[2] - 20.0);
+        let _ = canvas.text_clipped_face(
+            [
+                audit_rect[0] + 10.0,
+                audit_rect[1] + 22.0,
+                audit_rect[2] - 20.0,
+                16.0,
+            ],
+            10.5,
+            Face::Mono,
+            fg,
+            TextAlign::Left,
+            &fit_line,
+        );
+        y += audit_h + gap;
+    }
+
+    // 5. Dynamic 12 WebSockets or 16 WebRTC Telemetry Tiles Grid.
     let tiles = aura
         .state
         .telemetry
@@ -3724,7 +4652,7 @@ fn draw_drawer_stats(canvas: &mut Canvas, aura: &AuraCtx<'_>, parent_bg: Color, 
     } else {
         2
     };
-    let tile_h = if rect[3] < 240.0 { 38.0 } else { 44.0 };
+    let tile_h = if rect[3] < 260.0 { 36.0 } else { 42.0 };
     let tile_w = (rect[2] - TIGHT_GAP * ((cols - 1) as f32)) / (cols as f32);
 
     for (idx, tile) in tiles.iter().enumerate() {
@@ -3792,6 +4720,470 @@ fn draw_drawer_stats(canvas: &mut Canvas, aura: &AuraCtx<'_>, parent_bg: Color, 
     }
 }
 
+/// Draws a full-width dropdown trigger row (`dropdown:open:<key>`) with label, current value pill,
+/// and chevron icon.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper pairs dropdown trigger geometry, semantic id, labels, and active key"
+)]
+fn draw_dropdown_trigger_row(
+    canvas: &mut Canvas,
+    aura: &AuraCtx<'_>,
+    parent_bg: Color,
+    rect: [f32; 4],
+    id: &str,
+    label: &str,
+    value: &str,
+    setting_key: &str,
+) {
+    let focused = aura.focused_id == Some(id);
+    let hover_t = aura.hover_t(canvas, id);
+    let open = aura
+        .state
+        .open_dropdown
+        .as_ref()
+        .is_some_and(|d| d.setting_key == setting_key);
+    let (base_top, base_bot) = if open {
+        (
+            aura.theme.chip_active_top.blend_over(aura.theme.card_top),
+            aura.theme.chip_active_bot.blend_over(aura.theme.card_bot),
+        )
+    } else {
+        (aura.theme.card_top, aura.theme.card_bot)
+    };
+    let top_fill = ui_kit::lerp_color(
+        base_top,
+        aura.theme.chip_active_top.blend_over(base_top),
+        hover_t * 0.5,
+    );
+    let bot_fill = ui_kit::lerp_color(
+        base_bot,
+        aura.theme.chip_active_bot.blend_over(base_bot),
+        hover_t * 0.5,
+    );
+    let bg_solid = top_fill.lerp(bot_fill, 0.5).blend_over(parent_bg);
+    let fg = best_ink(bg_solid, aura.palette);
+    let muted = best_muted_ink(bg_solid, &aura.theme, aura.palette);
+
+    if canvas.is_gpu() && focused {
+        canvas.focus_glow(rect, 10.0, 7.0, aura.palette.focus_halo.with_alpha(150));
+    }
+    let border = if focused {
+        aura.palette.focus_halo
+    } else if open {
+        aura.theme.active_border
+    } else {
+        ui_kit::lerp_color(aura.theme.border, aura.theme.active_border, hover_t * 0.7)
+    };
+    ui_kit::glass_panel(
+        canvas,
+        rect,
+        10.0,
+        top_fill,
+        bot_fill,
+        border,
+        aura.theme.specular_alpha / 3,
+        Color::TRANSPARENT,
+    );
+    if focused {
+        canvas.outline(rect, 10.0, 2.0, border);
+    }
+
+    let pad_x = 10.0;
+    let chev_w = 16.0;
+    let val_w = (rect[2] * 0.44).clamp(64.0, 150.0);
+    let lbl_w = (rect[2] - pad_x * 2.0 - val_w - chev_w - 8.0).max(32.0);
+    let fit_lbl = canvas.fit_text_face(Face::Regular, 11.5, label, lbl_w);
+    let _ = canvas.text_clipped_face(
+        [rect[0] + pad_x, rect[1], lbl_w, rect[3]],
+        11.5,
+        Face::Regular,
+        fg,
+        TextAlign::Left,
+        &fit_lbl,
+    );
+    let val_x = rect[0] + rect[2] - pad_x - chev_w - val_w - 4.0;
+    let fit_val = canvas.fit_text_face(Face::MonoBold, 11.0, value, val_w);
+    let val_col = if aura.theme.accent_ink.contrast_ratio(bg_solid) >= 4.5 {
+        aura.theme.accent_ink
+    } else {
+        muted
+    };
+    let _ = canvas.text_clipped_face(
+        [val_x, rect[1], val_w, rect[3]],
+        11.0,
+        Face::MonoBold,
+        val_col,
+        TextAlign::Right,
+        &fit_val,
+    );
+    canvas.icon(
+        [rect[0] + rect[2] - pad_x - chev_w, rect[1], chev_w, rect[3]],
+        13.0,
+        icon::CHEVRON_DOWN,
+        muted,
+    );
+
+    canvas.tag_element(
+        id,
+        ElementRole::Button,
+        label,
+        rect,
+        focused,
+        true,
+        Some(fg),
+        Some(bg_solid),
+    );
+}
+
+/// Draws a draggable slider row backed by [`widgets::slider_fraction_for_setting`] and tagged with
+/// [`ElementRole::Slider`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper renders labeled draggable slider row with semantic id, setting key, and value readout"
+)]
+fn draw_draggable_slider_row(
+    canvas: &mut Canvas,
+    aura: &AuraCtx<'_>,
+    parent_bg: Color,
+    rect: [f32; 4],
+    id: &str,
+    setting_key: &str,
+    label: &str,
+    val_text: &str,
+) {
+    let focused = aura.focused_id == Some(id);
+    let hover_t = aura.hover_t(canvas, id);
+    let frac = widgets::slider_fraction_for_setting(setting_key, aura.state);
+    let locked = aura
+        .state
+        .settings
+        .server_setting(setting_key)
+        .is_some_and(|s| s.locked);
+
+    let bg_solid = aura.theme.card_bg_solid(parent_bg);
+    let fg = best_ink(bg_solid, aura.palette);
+
+    if canvas.is_gpu() && focused {
+        canvas.focus_glow(rect, 11.0, 7.0, aura.palette.focus_halo.with_alpha(150));
+    }
+    let border = if focused {
+        aura.palette.focus_halo
+    } else {
+        ui_kit::lerp_color(aura.theme.border, aura.theme.active_border, hover_t * 0.7)
+    };
+    ui_kit::glass_panel(
+        canvas,
+        rect,
+        11.0,
+        aura.theme.card_top,
+        aura.theme.card_bot,
+        border,
+        aura.theme.specular_alpha / 3,
+        Color::TRANSPARENT,
+    );
+    if focused {
+        canvas.outline(rect, 11.0, 2.0, border);
+    }
+
+    let pad_x = 10.0;
+    let top_y = rect[1] + 4.0;
+    let val_w = 80.0;
+    let val_x = rect[0] + rect[2] - pad_x - val_w;
+    let lbl_w = (val_x - (rect[0] + pad_x) - 6.0).max(24.0);
+    let fit_lbl = canvas.fit_text_face(Face::Regular, 11.5, label, lbl_w);
+    let _ = canvas.text_clipped_face(
+        [rect[0] + pad_x, top_y, lbl_w, 15.0],
+        11.5,
+        Face::Regular,
+        fg,
+        TextAlign::Left,
+        &fit_lbl,
+    );
+    let val_col = if aura.theme.accent_ink.contrast_ratio(bg_solid) >= 4.5 {
+        aura.theme.accent_ink
+    } else {
+        fg
+    };
+    let fit_val = canvas.fit_text_face(Face::MonoBold, 11.0, val_text, val_w);
+    let _ = canvas.text_clipped_face(
+        [val_x, top_y, val_w, 15.0],
+        11.0,
+        Face::MonoBold,
+        val_col,
+        TextAlign::Right,
+        &fit_val,
+    );
+
+    let bar_y = rect[1] + rect[3] - 18.0;
+    ui_kit::slider_bar(
+        canvas,
+        [
+            rect[0] + pad_x,
+            bar_y,
+            (rect[2] - pad_x * 2.0).max(24.0),
+            15.0,
+        ],
+        frac,
+        PEARL_ROSE,
+        PEARL_VIOLET,
+        aura.theme.recessed,
+        Color::WHITE,
+        focused,
+    );
+
+    canvas.tag_element(
+        id,
+        ElementRole::Slider,
+        label,
+        rect,
+        focused,
+        !locked,
+        Some(fg),
+        Some(bg_solid),
+    );
+}
+
+/// Draws a single `CONTROL_CATALOG` toggle row using [`ui_kit::toggle_switch_animated`] and a
+/// setting precedence pill.
+fn draw_animated_control_toggle_row(
+    canvas: &mut Canvas,
+    aura: &AuraCtx<'_>,
+    ctx: &ConditionalContext,
+    parent_bg: Color,
+    rect: [f32; 4],
+    spec: &'static ControlSpec,
+) {
+    let id = format!("control:{}", spec.id);
+    let key = spec.setting_key.unwrap_or(spec.id);
+    let resolved = aura.state.settings.resolve(key, ctx);
+    let active = resolved.value.as_bool().unwrap_or(false);
+    let locked = resolved.precedence == SettingPrecedence::Locked;
+    let prec_tag = match resolved.precedence {
+        SettingPrecedence::Locked => "LOCK",
+        SettingPrecedence::ExplicitClient => "USR",
+        SettingPrecedence::ServerOverride => "SRV",
+        SettingPrecedence::Conditional => "AUTO",
+        SettingPrecedence::ServerDefault => "DEF",
+    };
+
+    let focused = aura.focused_id == Some(id.as_str());
+    let hovered = aura.state.hovered_id.as_deref() == Some(id.as_str());
+    let hover_t = aura.hover_t(canvas, &id);
+    let slide_t = aura.toggle_t(canvas, key, active);
+
+    let (base_top, base_bot) = if active {
+        (
+            aura.theme.chip_active_top.blend_over(aura.theme.card_top),
+            aura.theme.chip_active_bot.blend_over(aura.theme.card_bot),
+        )
+    } else {
+        (aura.theme.card_top, aura.theme.card_bot)
+    };
+    let top_fill = ui_kit::lerp_color(
+        base_top,
+        aura.theme.chip_active_top.blend_over(base_top),
+        hover_t * 0.45,
+    );
+    let bot_fill = ui_kit::lerp_color(
+        base_bot,
+        aura.theme.chip_active_bot.blend_over(base_bot),
+        hover_t * 0.45,
+    );
+    let bg_solid = top_fill.lerp(bot_fill, 0.5).blend_over(parent_bg);
+    let fg = best_ink(bg_solid, aura.palette);
+
+    if canvas.is_gpu() && focused {
+        canvas.focus_glow(rect, 11.0, 7.0, aura.palette.focus_halo.with_alpha(150));
+    }
+    let border = if focused {
+        aura.palette.focus_halo
+    } else if active {
+        aura.theme.active_border
+    } else {
+        ui_kit::lerp_color(aura.theme.border, aura.theme.active_border, hover_t * 0.6)
+    };
+    ui_kit::glass_panel(
+        canvas,
+        rect,
+        11.0,
+        top_fill,
+        bot_fill,
+        border,
+        aura.theme.specular_alpha / 3,
+        Color::TRANSPARENT,
+    );
+    if focused {
+        canvas.outline(rect, 11.0, 2.0, border);
+    }
+
+    let raw_lbl = clean_control_label(aura.translator.tl(spec.label_key));
+    let pad_x = 10.0;
+    let prec_w = 38.0;
+    let prec_h = 18.0;
+    let prec_x = rect[0] + rect[2] - pad_x - prec_w;
+    let sw_w = 40.0;
+    let sw_h = 22.0;
+    let sw_x = prec_x - sw_w - 8.0;
+    let sw_y = rect[1] + (rect[3] - sw_h) * 0.5;
+
+    ui_kit::toggle_switch_animated(
+        canvas,
+        [sw_x, sw_y, sw_w, sw_h],
+        slide_t,
+        PEARL_ROSE,
+        PEARL_VIOLET,
+        aura.theme.recessed,
+        focused,
+        hovered,
+    );
+
+    let lbl_w = (sw_x - (rect[0] + pad_x) - 8.0).max(24.0);
+    let fit_lbl = canvas.fit_text_face(Face::Regular, 12.0, &raw_lbl, lbl_w);
+    let _ = canvas.text_clipped_face(
+        [
+            rect[0] + pad_x,
+            rect[1] + (rect[3] - 16.0) * 0.5,
+            lbl_w,
+            16.0,
+        ],
+        12.0,
+        Face::Regular,
+        fg,
+        TextAlign::Left,
+        &fit_lbl,
+    );
+    draw_precedence_pill(
+        canvas,
+        aura,
+        bg_solid,
+        [prec_x, rect[1] + (rect[3] - prec_h) * 0.5, prec_w, prec_h],
+        prec_tag,
+        locked,
+    );
+
+    canvas.tag_element(
+        &id,
+        ElementRole::Toggle,
+        &raw_lbl,
+        rect,
+        focused,
+        !locked,
+        Some(fg),
+        Some(bg_solid),
+    );
+}
+
+/// Draws a standalone animated toggle row (such as `gamepad:touch_toggle` or
+/// `gamepad:rumble_toggle`) using [`ui_kit::toggle_switch_animated`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper renders animated toggle row with semantic id, spring key, label, and state"
+)]
+fn draw_animated_simple_toggle_row(
+    canvas: &mut Canvas,
+    aura: &AuraCtx<'_>,
+    parent_bg: Color,
+    rect: [f32; 4],
+    id: &str,
+    spring_key: &str,
+    label: &str,
+    active: bool,
+) {
+    let focused = aura.focused_id == Some(id);
+    let hovered = aura.state.hovered_id.as_deref() == Some(id);
+    let hover_t = aura.hover_t(canvas, id);
+    let slide_t = aura.toggle_t(canvas, spring_key, active);
+
+    let (base_top, base_bot) = if active {
+        (
+            aura.theme.chip_active_top.blend_over(aura.theme.card_top),
+            aura.theme.chip_active_bot.blend_over(aura.theme.card_bot),
+        )
+    } else {
+        (aura.theme.card_top, aura.theme.card_bot)
+    };
+    let top_fill = ui_kit::lerp_color(
+        base_top,
+        aura.theme.chip_active_top.blend_over(base_top),
+        hover_t * 0.45,
+    );
+    let bot_fill = ui_kit::lerp_color(
+        base_bot,
+        aura.theme.chip_active_bot.blend_over(base_bot),
+        hover_t * 0.45,
+    );
+    let bg_solid = top_fill.lerp(bot_fill, 0.5).blend_over(parent_bg);
+    let fg = best_ink(bg_solid, aura.palette);
+
+    if canvas.is_gpu() && focused {
+        canvas.focus_glow(rect, 11.0, 7.0, aura.palette.focus_halo.with_alpha(150));
+    }
+    let border = if focused {
+        aura.palette.focus_halo
+    } else if active {
+        aura.theme.active_border
+    } else {
+        ui_kit::lerp_color(aura.theme.border, aura.theme.active_border, hover_t * 0.6)
+    };
+    ui_kit::glass_panel(
+        canvas,
+        rect,
+        11.0,
+        top_fill,
+        bot_fill,
+        border,
+        aura.theme.specular_alpha / 3,
+        Color::TRANSPARENT,
+    );
+    if focused {
+        canvas.outline(rect, 11.0, 2.0, border);
+    }
+
+    let pad_x = 10.0;
+    let sw_w = 40.0;
+    let sw_h = 22.0;
+    let sw_x = rect[0] + rect[2] - pad_x - sw_w;
+    let sw_y = rect[1] + (rect[3] - sw_h) * 0.5;
+    ui_kit::toggle_switch_animated(
+        canvas,
+        [sw_x, sw_y, sw_w, sw_h],
+        slide_t,
+        PEARL_ROSE,
+        PEARL_VIOLET,
+        aura.theme.recessed,
+        focused,
+        hovered,
+    );
+
+    let lbl_w = (sw_x - (rect[0] + pad_x) - 8.0).max(24.0);
+    let fit_lbl = canvas.fit_text_face(Face::Regular, 12.0, label, lbl_w);
+    let _ = canvas.text_clipped_face(
+        [
+            rect[0] + pad_x,
+            rect[1] + (rect[3] - 16.0) * 0.5,
+            lbl_w,
+            16.0,
+        ],
+        12.0,
+        Face::Regular,
+        fg,
+        TextAlign::Left,
+        &fit_lbl,
+    );
+
+    canvas.tag_element(
+        id,
+        ElementRole::Toggle,
+        label,
+        rect,
+        focused,
+        true,
+        Some(fg),
+        Some(bg_solid),
+    );
+}
+
 /// Draws the iridescent pearl-gradient CTA pill button (`Tune Manually` / `Hide Controls`).
 fn draw_pearl_cta_button(
     canvas: &mut Canvas,
@@ -3802,13 +5194,19 @@ fn draw_pearl_cta_button(
     active: bool,
 ) {
     let focused = aura.focused_id == Some(id);
+    let hover_t = aura.hover_t(canvas, id);
     let radius = if rect[3] >= 44.0 { 12.0 } else { 10.0 };
     if canvas.is_gpu() {
+        let glow_a = if focused {
+            155
+        } else {
+            78 + scale_u8(54, hover_t)
+        };
         canvas.focus_glow(
             rect,
             radius,
-            if focused { 10.0 } else { 6.0 },
-            PEARL_ROSE.with_alpha(if focused { 155 } else { 78 }),
+            if focused { 10.0 } else { 7.0 },
+            PEARL_ROSE.with_alpha(glow_a),
         );
     }
     canvas.grad_h(rect, radius, PEARL_ROSE, PEARL_AQUA);
@@ -3849,7 +5247,7 @@ fn draw_pearl_cta_button(
     );
 }
 
-/// Draws a circular/rounded close (`X`) icon button with crisp Phosphor `CLOSE` glyph.
+/// Draws a rounded close (`X`) icon button with crisp Phosphor `CLOSE` glyph.
 fn draw_icon_close_button(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
@@ -3858,13 +5256,22 @@ fn draw_icon_close_button(
     id: &str,
 ) {
     let focused = aura.focused_id == Some(id);
+    let hover_t = aura.hover_t(canvas, id);
     let radius = (rect[3] * 0.34).clamp(9.0, 14.0);
-    let bg_solid = aura.theme.chip_bg.blend_over(parent_bg);
+    let fill = ui_kit::lerp_color(
+        aura.theme.chip_bg,
+        aura.theme
+            .rose_danger
+            .with_alpha(58)
+            .blend_over(aura.theme.chip_bg),
+        hover_t * 0.65,
+    );
+    let bg_solid = fill.blend_over(parent_bg);
     let fg = best_ink(bg_solid, aura.palette);
     if canvas.is_gpu() && focused {
         canvas.focus_glow(rect, radius, 8.0, aura.palette.focus_halo.with_alpha(150));
     }
-    canvas.rounded_rect(rect, radius, aura.theme.chip_bg);
+    canvas.rounded_rect(rect, radius, fill);
     canvas.outline(
         rect,
         radius,
@@ -3872,7 +5279,7 @@ fn draw_icon_close_button(
         if focused {
             aura.palette.focus_halo
         } else {
-            aura.theme.border
+            ui_kit::lerp_color(aura.theme.border, aura.theme.border_strong, hover_t)
         },
     );
     canvas.icon(rect, 15.0, icon::CLOSE, fg);
@@ -3885,23 +5292,6 @@ fn draw_icon_close_button(
         true,
         Some(fg),
         Some(bg_solid),
-    );
-}
-
-/// Draws a sleek horizontal iridescent gradient bar (`#f3a4cf` -> `#c2b0f8` -> `#89e3e8`).
-fn draw_pearl_gradient_bar(canvas: &mut Canvas, rect: [f32; 4], radius: f32) {
-    let half_w = rect[2] * 0.5;
-    canvas.grad_h(
-        [rect[0], rect[1], half_w + 1.0, rect[3]],
-        radius,
-        PEARL_ROSE,
-        PEARL_VIOLET,
-    );
-    canvas.grad_h(
-        [rect[0] + half_w, rect[1], half_w, rect[3]],
-        radius,
-        PEARL_VIOLET,
-        PEARL_AQUA,
     );
 }
 
@@ -3978,7 +5368,8 @@ fn draw_chip_row(
     }
 }
 
-/// Draws a single frosted glass pill/chip button with optional status dot or Phosphor icon.
+/// Draws a single frosted glass pill/chip button with smooth GPU hover bloom and optional status
+/// dot or Phosphor icon.
 fn draw_glass_chip(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
@@ -3987,12 +5378,13 @@ fn draw_glass_chip(
     spec: &ChipSpec<'_>,
 ) {
     let focused = aura.focused_id == Some(spec.id);
+    let hover_t = aura.hover_t(canvas, spec.id);
     let radius = if spec.dot_color.is_some() && rect[3] <= 34.0 {
         rect[3] * 0.5
     } else {
         10.0
     };
-    let (fill_top, fill_bot) = if spec.danger {
+    let (base_top, base_bot) = if spec.danger {
         let d = aura.theme.rose_danger.with_alpha(52);
         (
             d.blend_over(aura.theme.chip_bg),
@@ -4006,6 +5398,16 @@ fn draw_glass_chip(
     } else {
         (aura.theme.chip_bg, aura.theme.card_bot)
     };
+    let fill_top = ui_kit::lerp_color(
+        base_top,
+        aura.theme.chip_active_top.blend_over(base_top),
+        hover_t * 0.55,
+    );
+    let fill_bot = ui_kit::lerp_color(
+        base_bot,
+        aura.theme.chip_active_bot.blend_over(base_bot),
+        hover_t * 0.55,
+    );
     let bg_solid = fill_top.lerp(fill_bot, 0.5).blend_over(parent_bg);
     let fg = if spec.danger && aura.theme.rose_danger.contrast_ratio(bg_solid) >= 4.5 {
         aura.theme.rose_danger
@@ -4015,8 +5417,17 @@ fn draw_glass_chip(
         best_ink(bg_solid, aura.palette)
     };
 
-    if canvas.is_gpu() && focused {
-        canvas.focus_glow(rect, radius, 8.0, aura.palette.focus_halo.with_alpha(150));
+    if canvas.is_gpu() {
+        if focused {
+            canvas.focus_glow(rect, radius, 8.0, aura.palette.focus_halo.with_alpha(150));
+        } else if hover_t > 0.02 {
+            canvas.focus_glow(
+                rect,
+                radius,
+                5.0,
+                PEARL_VIOLET.with_alpha(scale_u8(62, hover_t)),
+            );
+        }
     }
     let border = if focused {
         aura.palette.focus_halo
@@ -4025,19 +5436,19 @@ fn draw_glass_chip(
     } else if spec.active {
         aura.theme.active_border
     } else {
-        aura.theme.border
+        ui_kit::lerp_color(aura.theme.border, aura.theme.active_border, hover_t * 0.7)
     };
     canvas.grad_v(rect, radius, fill_top, fill_bot);
     canvas.outline(rect, radius, if focused { 2.0 } else { 1.0 }, border);
 
     let font_sz = if rect[3] >= 44.0 {
         11.5
-    } else if rect[3] <= 28.0 {
-        10.5
+    } else if rect[3] <= 27.0 {
+        10.0
     } else {
         11.0
     };
-    let pad_x = 6.0;
+    let pad_x = 5.0;
     let face = if spec.active {
         Face::Bold
     } else {
@@ -4071,14 +5482,14 @@ fn draw_glass_chip(
             TextAlign::Left,
             &fit,
         );
-    } else if let Some(glyph) = spec.icon_glyph.filter(|_| show_deco && rect[2] >= 64.0) {
-        let ico_w = 14.0;
+    } else if let Some(glyph) = spec.icon_glyph.filter(|_| show_deco && rect[2] >= 68.0) {
+        let ico_w = 13.0;
         let max_txt = (rect[2] - pad_x * 2.0 - ico_w - 4.0).max(8.0);
         let fit = canvas.fit_text_face(face, font_sz, &spec.label, max_txt);
         let (tw, _) = canvas.measure_text_face(face, font_sz, &fit);
         let total = ico_w + 4.0 + tw;
         let sx = rect[0] + ((rect[2] - total) * 0.5).max(pad_x);
-        canvas.icon([sx, rect[1], ico_w, rect[3]], 13.0, glyph, fg);
+        canvas.icon([sx, rect[1], ico_w, rect[3]], 12.5, glyph, fg);
         let tx = sx + ico_w + 4.0;
         let _ = canvas.text_clipped_face(
             [
@@ -4118,20 +5529,18 @@ fn draw_glass_chip(
     );
 }
 
-/// Builds the 5 quick stream toggle pill specifications (`stream:video` .. `stream:gamepad`).
+/// Builds the capability-gated quick stream toggle pills (`stream:video` .. `stream:gamepad`).
 fn stream_toggle_specs(
     state: &UiState,
     ctx: &ConditionalContext,
     theme: &AuraTheme,
-) -> [ChipSpec<'static>; 5] {
+    r: RenderableFlags,
+) -> Vec<ChipSpec<'static>> {
     let dot = |on: bool| -> Color { if on { theme.emerald } else { theme.text_muted } };
-    let vid = setting_bool(state, ctx, "video_enabled", true);
-    let aud = setting_bool(state, ctx, "audio_enabled", true);
-    let mic = setting_bool(state, ctx, "microphone_enabled", false);
-    let cam = setting_bool(state, ctx, "webcam_enabled", false);
-    let pad = setting_bool(state, ctx, "gamepad_enabled", true);
-    [
-        ChipSpec {
+    let mut out = Vec::with_capacity(5);
+    if r.video_toggle {
+        let vid = setting_bool(state, ctx, "video_enabled", true);
+        out.push(ChipSpec {
             id: "stream:video",
             role: ElementRole::Toggle,
             label: "Video".to_owned(),
@@ -4139,44 +5548,210 @@ fn stream_toggle_specs(
             active: vid,
             danger: false,
             dot_color: Some(dot(vid)),
-        },
-        ChipSpec {
-            id: "stream:audio",
-            role: ElementRole::Toggle,
-            label: "Audio".to_owned(),
-            icon_glyph: None,
-            active: aud,
-            danger: false,
-            dot_color: Some(dot(aud)),
-        },
-        ChipSpec {
-            id: "stream:microphone",
-            role: ElementRole::Toggle,
-            label: "Mic".to_owned(),
-            icon_glyph: None,
-            active: mic,
-            danger: false,
-            dot_color: Some(dot(mic)),
-        },
-        ChipSpec {
-            id: "stream:webcam",
-            role: ElementRole::Toggle,
-            label: "Cam".to_owned(),
-            icon_glyph: None,
-            active: cam,
-            danger: false,
-            dot_color: Some(dot(cam)),
-        },
-        ChipSpec {
-            id: "stream:gamepad",
-            role: ElementRole::Toggle,
-            label: "Pad".to_owned(),
-            icon_glyph: None,
-            active: pad,
-            danger: false,
-            dot_color: Some(dot(pad)),
-        },
-    ]
+        });
+    }
+    if !r.is_secondary_display {
+        if r.audio_toggle {
+            let aud = setting_bool(state, ctx, "audio_enabled", true);
+            out.push(ChipSpec {
+                id: "stream:audio",
+                role: ElementRole::Toggle,
+                label: "Audio".to_owned(),
+                icon_glyph: None,
+                active: aud,
+                danger: false,
+                dot_color: Some(dot(aud)),
+            });
+        }
+        if r.microphone_toggle {
+            let mic = setting_bool(state, ctx, "microphone_enabled", false);
+            out.push(ChipSpec {
+                id: "stream:microphone",
+                role: ElementRole::Toggle,
+                label: "Mic".to_owned(),
+                icon_glyph: None,
+                active: mic,
+                danger: false,
+                dot_color: Some(dot(mic)),
+            });
+        }
+        if r.webcam_toggle {
+            let cam = setting_bool(state, ctx, "webcam_enabled", false);
+            out.push(ChipSpec {
+                id: "stream:webcam",
+                role: ElementRole::Toggle,
+                label: "Cam".to_owned(),
+                icon_glyph: None,
+                active: cam,
+                danger: false,
+                dot_color: Some(dot(cam)),
+            });
+        }
+        if r.gamepad_toggle {
+            let pad = setting_bool(state, ctx, "gamepad_enabled", true);
+            out.push(ChipSpec {
+                id: "stream:gamepad",
+                role: ElementRole::Toggle,
+                label: "Pad".to_owned(),
+                icon_glyph: None,
+                active: pad,
+                danger: false,
+                dot_color: Some(dot(pad)),
+            });
+        }
+    }
+    out
+}
+
+/// Formats the live session subtitle from `state.stream_info` and active transport.
+fn session_subtitle(state: &UiState, verbose: bool) -> String {
+    let display = if state.is_secondary_display {
+        "Display 2"
+    } else {
+        "Display 1"
+    };
+    let transport = match state.snapshot.transport {
+        TransportKind::WebSockets => "WebSockets",
+        TransportKind::WebRtc => "WebRTC",
+    };
+    let mut parts = vec![display.to_owned()];
+    if !state.stream_info.backend.trim().is_empty() {
+        parts.push(title_case_backend(state.stream_info.backend.trim()));
+    }
+    if verbose && state.stream_info.zero_copy {
+        parts.push("Zero-Copy".to_owned());
+    }
+    parts.push(transport.to_owned());
+    parts.join(" · ")
+}
+
+/// Formats a display backend identifier (`"wayland"` -> `"Wayland"`, `"x11"` -> `"X11"`).
+fn title_case_backend(raw: &str) -> String {
+    if raw.eq_ignore_ascii_case("x11") {
+        "X11".to_owned()
+    } else if raw.eq_ignore_ascii_case("wayland") {
+        "Wayland".to_owned()
+    } else {
+        let mut chars = raw.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => String::new(),
+        }
+    }
+}
+
+/// Builds the active encoder badge from `state.stream_info` or the resolved `encoder` setting.
+fn active_encoder_badge(state: &UiState, ctx: &ConditionalContext) -> String {
+    let base = if !state.stream_info.encoder_name.trim().is_empty() {
+        state.stream_info.encoder_name.trim().to_owned()
+    } else {
+        let resolved = state.settings.resolve("encoder", ctx);
+        let raw = resolved.value.as_str().unwrap_or("h264enc");
+        format_encoder_short(raw).to_owned()
+    };
+    if state.stream_info.hardware_encode {
+        format!("{base} HW")
+    } else {
+        base
+    }
+}
+
+/// Formats a Selkies encoder identifier into a human-readable label.
+fn format_encoder_name(enc: &str) -> String {
+    match enc {
+        "h264enc" | "x264enc" => "H.264".to_owned(),
+        "h265enc" => "H.265 / HEVC".to_owned(),
+        "av1enc" => "AV1".to_owned(),
+        "vp9enc" => "VP9".to_owned(),
+        "vp8enc" => "VP8".to_owned(),
+        "jpeg" => "JPEG Stripes".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Formats a Selkies encoder identifier into a concise chip label.
+fn format_encoder_short(enc: &str) -> &str {
+    match enc {
+        "h264enc" | "x264enc" => "H.264",
+        "h265enc" => "H.265",
+        "av1enc" => "AV1",
+        "vp9enc" => "VP9",
+        "vp8enc" => "VP8",
+        "jpeg" => "JPEG",
+        other => other,
+    }
+}
+
+/// Returns a concise label for the selected audio device or `fallback` when default/unset.
+fn short_audio_device_label(
+    devices: &[crate::state::AudioDeviceEntry],
+    selected_id: &str,
+    fallback: &str,
+) -> String {
+    if selected_id.is_empty() || selected_id == "default" {
+        return fallback.to_owned();
+    }
+    devices
+        .iter()
+        .find(|d| d.id == selected_id)
+        .map(|d| {
+            if d.label.trim().is_empty() {
+                d.id.clone()
+            } else {
+                d.label.trim().to_owned()
+            }
+        })
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// Formats seconds as `m:ss` for live MPRIS playback timelines.
+fn format_mm_ss(secs: f32) -> String {
+    let clamped = if secs.is_finite() && secs > 0.0 {
+        secs.round() as u32
+    } else {
+        0
+    };
+    let mins = clamped / 60;
+    let rem = clamped % 60;
+    format!("{mins}:{rem:02}")
+}
+
+/// Formats the desktop Hero card Stats HUD toggle label.
+const fn stats_hud_label(mode: StatsOverlayMode) -> &'static str {
+    match mode {
+        StatsOverlayMode::Off => "Stats HUD: Off",
+        StatsOverlayMode::CompactStrip => "Stats HUD: Strip",
+        StatsOverlayMode::FullPanel => "Stats HUD: Full",
+    }
+}
+
+/// Formats a compact Stats HUD label for narrow mobile rows.
+const fn stats_hud_short_label(mode: StatsOverlayMode) -> &'static str {
+    match mode {
+        StatsOverlayMode::Off => "HUD: Off",
+        StatsOverlayMode::CompactStrip => "HUD: Strip",
+        StatsOverlayMode::FullPanel => "HUD: Full",
+    }
+}
+
+/// Builds the expanded activator capsule text (`"Selkies · 60 fps"`, never naming the theme).
+fn activator_capsule_label(state: &UiState) -> String {
+    let title = state.app_title();
+    if state.recording.active {
+        return format!("{title} · REC");
+    }
+    let fps = state
+        .telemetry
+        .latest()
+        .map_or(state.snapshot.telemetry.fps, |s| s.fps);
+    match state.snapshot.status {
+        ConnectionStatus::Connected if fps > 0.5 => format!("{title} · {fps:.0} fps"),
+        ConnectionStatus::Connected => format!("{title} · Live"),
+        ConnectionStatus::Connecting => format!("{title} · Linking"),
+        ConnectionStatus::Reconnecting => format!("{title} · Retry"),
+        ConnectionStatus::Failed => format!("{title} · Offline"),
+        ConnectionStatus::Disconnected => title.to_owned(),
+    }
 }
 
 /// Selects a Phosphor icon for `preset` based on its identifier or slot index.
@@ -4196,7 +5771,7 @@ fn preset_icon(preset: &QualityPreset, idx: usize) -> &'static str {
     }
 }
 
-/// Formats a terse monospaced spec footer for `preset` (for example `"12M · CRF 18 · 60fps"`).
+/// Formats a terse monospaced spec footer for `preset`.
 fn preset_spec_footer(preset: &QualityPreset) -> String {
     let mut parts = Vec::new();
     if preset.chroma_444 == Some(true) {
@@ -4208,7 +5783,7 @@ fn preset_spec_footer(preset: &QualityPreset) -> String {
         if kbps >= 1000 {
             let mbps = (kbps as f32) / 1000.0;
             if (mbps - mbps.round()).abs() < 0.05 {
-                parts.push(format!("{:.0}M", mbps));
+                parts.push(format!("{mbps:.0}M"));
             } else {
                 parts.push(format!("{mbps:.1}M"));
             }
@@ -4297,7 +5872,7 @@ fn active_preset_kicker_tag(state: &UiState) -> Option<String> {
     Some(format!("{} ACTIVE", label.to_ascii_uppercase()))
 }
 
-/// Maps connection status and FPS to AURA's calm consumer-facing headline.
+/// Maps connection status and FPS to a calm status headline (never naming the theme).
 fn connection_headline(state: &UiState, fps: f32) -> &'static str {
     match state.snapshot.status {
         ConnectionStatus::Connected => {
@@ -4310,27 +5885,18 @@ fn connection_headline(state: &UiState, fps: f32) -> &'static str {
         ConnectionStatus::Connecting => "Connecting",
         ConnectionStatus::Reconnecting => "Reconnecting",
         ConnectionStatus::Failed => "Connection Lost",
-        ConnectionStatus::Disconnected => "AURA Ready",
+        ConnectionStatus::Disconnected => "Ready",
     }
 }
 
-/// Maps a `0..=100` translucency percentage to one of the four [`Translucency`] tiers.
+/// Maps a `0..=100` translucency percentage aligned with `set:translucency:0..3` (`100`, `88`,
+/// `76`, `64`) to one of the four [`Translucency`] tiers.
 fn translucency_tier(pct: u8) -> Translucency {
     match pct {
-        98..=u8::MAX => Translucency::Opaque,
-        90..=97 => Translucency::Subtle,
-        80..=89 => Translucency::Balanced,
+        94..=u8::MAX => Translucency::Opaque,
+        82..=93 => Translucency::Subtle,
+        70..=81 => Translucency::Balanced,
         _ => Translucency::Airy,
-    }
-}
-
-/// Returns AURA's consumer-facing translucency tier name (`Solid`, `Whisper`, `Frosted`, `Crystal`).
-fn translucency_name(pct: u8) -> &'static str {
-    match translucency_tier(pct) {
-        Translucency::Opaque => "Solid",
-        Translucency::Subtle => "Whisper",
-        Translucency::Balanced => "Frosted",
-        Translucency::Airy => "Crystal",
     }
 }
 
@@ -4344,7 +5910,7 @@ fn shell_button_id(shell: UiShellId) -> &'static str {
     }
 }
 
-/// Returns the localized short name of `shell`.
+/// Returns the localized short name of `shell` for the Theme Switcher.
 fn shell_display_name(shell: UiShellId, translator: &Translator) -> String {
     let key = match shell {
         UiShellId::Tactile => "shell.tactile",
@@ -4355,7 +5921,7 @@ fn shell_display_name(shell: UiShellId, translator: &Translator) -> String {
     translator.tl(key)
 }
 
-/// Returns a concise shell name for tight inline switcher strips.
+/// Returns a concise theme name for compact inline switcher strips.
 fn shell_short_name(shell: UiShellId) -> &'static str {
     match shell {
         UiShellId::Tactile => "Tactile",
@@ -4371,26 +5937,6 @@ fn terse_tab_label(translator: &Translator, en_short: &str, key: &str) -> String
         en_short.to_owned()
     } else {
         translator.tl(key)
-    }
-}
-
-/// Builds a terse connection health string for the top-center Edge Beacon.
-fn idle_beacon_label(state: &UiState) -> String {
-    let fps = state
-        .telemetry
-        .latest()
-        .map_or(state.snapshot.telemetry.fps, |s| s.fps);
-    let rtt = state
-        .telemetry
-        .latest()
-        .map_or(state.snapshot.telemetry.rtt_ms, |s| s.rtt_ms);
-    match state.snapshot.status {
-        ConnectionStatus::Connected if fps > 0.5 => format!("{fps:.0} fps · {rtt:.0} ms"),
-        ConnectionStatus::Connected => "AURA Live".to_owned(),
-        ConnectionStatus::Connecting => "Connecting".to_owned(),
-        ConnectionStatus::Reconnecting => "Reconnecting".to_owned(),
-        ConnectionStatus::Failed => "Offline".to_owned(),
-        ConnectionStatus::Disconnected => "AURA Ready".to_owned(),
     }
 }
 
@@ -4434,83 +5980,7 @@ fn setting_f32(state: &UiState, ctx: &ConditionalContext, key: &str, default: f3
         .map_or(default, |v| v as f32)
 }
 
-/// Maps a [`ControlWidgetKind`] to its semantic [`ElementRole`].
-fn control_role(kind: ControlWidgetKind) -> ElementRole {
-    match kind {
-        ControlWidgetKind::Toggle => ElementRole::Toggle,
-        ControlWidgetKind::Slider { .. } => ElementRole::Slider,
-        ControlWidgetKind::Select { .. } => ElementRole::Chip,
-        ControlWidgetKind::Action => ElementRole::Button,
-        ControlWidgetKind::TextInput => ElementRole::Input,
-        ControlWidgetKind::Readout => ElementRole::Label,
-    }
-}
-
-/// Returns `(value_text, precedence_chip, active, locked, slider_frac)` for a drawer control row.
-fn control_row_info(
-    state: &UiState,
-    ctx: &ConditionalContext,
-    spec: &ControlSpec,
-) -> (String, &'static str, bool, bool, Option<f32>) {
-    let key = spec.setting_key.unwrap_or(spec.id);
-    let resolved = state.settings.resolve(key, ctx);
-    let prec_tag = match resolved.precedence {
-        SettingPrecedence::Locked => "LOCK",
-        SettingPrecedence::ExplicitClient => "USR",
-        SettingPrecedence::ServerOverride => "SRV",
-        SettingPrecedence::Conditional => "AUTO",
-        SettingPrecedence::ServerDefault => "DEF",
-    };
-    let locked = resolved.precedence == SettingPrecedence::Locked;
-    let val = resolved.value;
-
-    match spec.widget {
-        ControlWidgetKind::Toggle => {
-            let on = val.as_bool().unwrap_or(false);
-            (
-                if on { "ON" } else { "OFF" }.to_owned(),
-                prec_tag,
-                on,
-                locked,
-                None,
-            )
-        }
-        ControlWidgetKind::Slider { min, max, unit, .. } => {
-            let num = val.as_f64().unwrap_or(min).clamp(min, max);
-            let frac = if max > min {
-                ((num - min) / (max - min)) as f32
-            } else {
-                0.0
-            };
-            let txt = if unit.is_empty() {
-                format!("{num:.0}")
-            } else {
-                format!("{num:.0} {unit}")
-            };
-            (txt, prec_tag, false, locked, Some(frac))
-        }
-        ControlWidgetKind::Select { options } => {
-            let txt = val
-                .as_str()
-                .or_else(|| options.first().copied())
-                .unwrap_or("auto")
-                .to_owned();
-            (txt, prec_tag, false, locked, None)
-        }
-        ControlWidgetKind::Action => ("Run".to_owned(), prec_tag, false, locked, None),
-        ControlWidgetKind::TextInput => {
-            let txt = val
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| val.as_i64().map(|n| n.to_string()))
-                .unwrap_or_else(|| "auto".to_owned());
-            (txt, prec_tag, false, locked, None)
-        }
-        ControlWidgetKind::Readout => ("-".to_owned(), prec_tag, false, false, None),
-    }
-}
-
-/// Strips `{placeholder}` template segments from i18n slider labels for crisp compact rows.
+/// Strips `{placeholder}` template segments from i18n labels for crisp compact rows.
 fn clean_control_label(raw: String) -> String {
     let Some(idx) = raw.find('(') else {
         return raw;
@@ -4520,6 +5990,13 @@ fn clean_control_label(raw: String) -> String {
     } else {
         raw
     }
+}
+
+/// Scales a `u8` alpha byte by `factor` clamped to `[0.0, 1.0]`.
+fn scale_u8(val: u8, factor: f32) -> u8 {
+    (f32::from(val) * factor.clamp(0.0, 1.0))
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
 /// Selects WCAG AA (`>= 4.5`) primary foreground ink against opaque `bg`.
@@ -4546,11 +6023,273 @@ fn best_muted_ink(bg: Color, theme: &AuraTheme, palette: &ShellPalette) -> Color
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::agent::AgentHost;
-    use crate::contract::ShellPolicy;
+    use crate::contract::{ClientCapabilities, ShellPolicy};
     use crate::input::ViewportPreset;
-    use crate::runtime::SelkiesUi;
+    use crate::runtime::{HitResult, SelkiesUi};
+    use crate::settings::ServerSettingState;
+    use crate::state::{GamepadSnapshot, StreamPipelineInfo};
+
+    fn aura_demo(locked_policy: bool) -> SelkiesUi {
+        let mut ui = SelkiesUi::demo_desktop();
+        ui.state.shell_policy = if locked_policy {
+            ShellPolicy::locked(UiShellId::Aura)
+        } else {
+            ShellPolicy::allow_all(UiShellId::Aura)
+        };
+        ui.state.active_shell = UiShellId::Aura;
+        ui.state.snapshot.active_shell = UiShellId::Aura;
+        ui.state.stream_info = StreamPipelineInfo {
+            backend: "wayland".to_owned(),
+            capture: "pipewire".to_owned(),
+            zero_copy: true,
+            encoder_name: "nvenc_h265".to_owned(),
+            hardware_encode: true,
+            decoder_name: "WebCodecs H.265".to_owned(),
+            hardware_decode: true,
+            gpu_name: "RTX".to_owned(),
+            resolution_label: "1920x1080 @ 60 Hz".to_owned(),
+        };
+        ui
+    }
+
+    #[test]
+    fn aura_brands_as_selkies_and_never_exposes_theme_name_in_header_or_activator() {
+        let mut ui = aura_demo(true);
+        ui.state.dashboard_open = false;
+        ui.state.motion.open_spring.snap(0.0);
+        ui.metrics = ViewportPreset::Desktop1080p.metrics();
+
+        let idle_tree = ui.inspect();
+        let act = idle_tree.find_id("activator").expect("activator element");
+        assert_eq!(act.role, ElementRole::Button);
+        assert_eq!(act.region, Some(RegionKind::Osd));
+        assert!(
+            act.label.contains("Selkies"),
+            "activator must brand as Selkies: {}",
+            act.label
+        );
+        assert!(
+            !act.label.to_ascii_uppercase().contains("AURA"),
+            "activator must never mention AURA: {}",
+            act.label
+        );
+        // Tiny resting 26x26 orb on desktop.
+        assert!((act.rect[2] - 26.0).abs() < 0.5, "width={}", act.rect[2]);
+        assert!((act.rect[3] - 26.0).abs() < 0.5, "height={}", act.rect[3]);
+
+        // Hover blooms orb into ~142x34 capsule.
+        ui.state.hovered_id = Some("activator".to_owned());
+        let hover_tree = ui.inspect();
+        let hover_act = hover_tree.find_id("activator").expect("hovered activator");
+        assert!((hover_act.rect[2] - 142.0).abs() < 0.5);
+        assert!((hover_act.rect[3] - 34.0).abs() < 0.5);
+
+        // Open dashboard: header title uses state.app_title() ("Selkies"), never "AURA", and
+        // locked shell_policy hides all theme switcher chips.
+        ui.state.dashboard_open = true;
+        ui.state.motion.open_spring.snap(1.0);
+        let open_tree = ui.inspect();
+        let title = open_tree.find_id("selkies_title").expect("selkies_title");
+        assert_eq!(title.label, "Selkies");
+        assert!(
+            !open_tree
+                .elements
+                .iter()
+                .any(|el| el.label.eq_ignore_ascii_case("AURA") || el.id == "shell:aura"),
+            "locked shell policy must never render AURA branding or shell switcher"
+        );
+
+        // Outside capsule clicks classify as BackdropDismiss.
+        assert_eq!(ui.hit_test(12.0, 12.0), HitResult::BackdropDismiss);
+    }
+
+    #[test]
+    fn aura_hides_fake_mpris_card_when_idle_and_wires_real_mpris_when_playing() {
+        let mut ui = aura_demo(false);
+        ui.state.dashboard_open = true;
+        ui.state.media_player = None;
+        ui.metrics = ViewportPreset::Desktop1080p.metrics();
+
+        let no_media_tree = ui.inspect();
+        assert!(no_media_tree.find_id("media:play").is_none());
+        assert!(no_media_tree.find_id("media:pause").is_none());
+        assert!(no_media_tree.find_id("media:next").is_none());
+        assert!(no_media_tree.find_id("media:previous").is_none());
+        assert!(
+            !no_media_tree
+                .elements
+                .iter()
+                .any(|el| el.label.contains("Remote MPRIS")),
+            "must never render fake MPRIS text when media_player is None"
+        );
+
+        // Activate real MPRIS media player.
+        ui.state.media_player = Some(MediaPlayerInfo {
+            id: "spotify".to_owned(),
+            state: "playing".to_owned(),
+            title: "Nightcall".to_owned(),
+            artist: "Kavinsky".to_owned(),
+            can_next: true,
+            can_previous: true,
+            can_seek: true,
+            length_secs: 258.0,
+            position_secs: 64.0,
+            ..Default::default()
+        });
+        let live_media_tree = ui.inspect();
+        assert!(live_media_tree.find_id("media:previous").is_some());
+        assert!(live_media_tree.find_id("media:pause").is_some());
+        assert!(live_media_tree.find_id("media:next").is_some());
+        assert!(live_media_tree.find_id("slider:media_seek").is_some());
+        assert!(live_media_tree.lints().is_empty());
+    }
+
+    #[test]
+    fn aura_wires_direct_selkies_controls_and_respects_renderable_flags() {
+        let mut ui = aura_demo(false);
+        ui.state.dashboard_open = true;
+        ui.state.drawer_open = true;
+        ui.state.active_tab = 0;
+        ui.state.settings.set_server_setting(
+            "enable_dual_mode",
+            ServerSettingState {
+                value: json!(true),
+                ..Default::default()
+            },
+        );
+        ui.state.settings.set_server_setting(
+            "second_screen",
+            ServerSettingState {
+                value: json!(true),
+                ..Default::default()
+            },
+        );
+        ui.metrics = ViewportPreset::Desktop1080p.metrics();
+
+        let tree = ui.inspect();
+        // Direct translucency & stats overlay stops (zero blind +1 cycling).
+        for i in 0..4 {
+            assert!(
+                tree.find_id(&format!("set:translucency:{i}")).is_some(),
+                "missing set:translucency:{i}"
+            );
+        }
+        for i in 0..3 {
+            assert!(
+                tree.find_id(&format!("set:stats_overlay:{i}")).is_some(),
+                "missing set:stats_overlay:{i}"
+            );
+        }
+        assert!(tree.find_id("translucency:cycle").is_none());
+
+        // Direct encoder chips + encoder dropdown + transport + sliders in Tab 0.
+        assert!(tree.find_id("dropdown:open:encoder").is_some());
+        assert!(tree.find_id("set:encoder:h264enc").is_some());
+        assert!(tree.find_id("set:transport:websockets").is_some());
+        assert!(tree.find_id("set:transport:webrtc").is_some());
+        assert!(tree.find_id("set:rate_control_mode:cbr").is_some());
+        assert!(tree.find_id("control:video.framerate").is_some());
+        assert!(tree.find_id("control:video.bitrate").is_some());
+        assert!(tree.find_id("control:video.crf").is_some());
+        assert!(tree.find_id("display2:open_picker").is_some());
+        assert!(tree.find_id("files:open").is_some());
+        assert!(tree.find_id("apps:open").is_some());
+        assert!(tree.find_id("clipboard:copy_local").is_some());
+        assert!(tree.find_id("share:copy:shared").is_some());
+        // Recording hidden until server explicitly enables enable_recording.
+        assert!(tree.find_id("recording:toggle").is_none());
+
+        // Web client hides hub:open, modal:pair, and mode:seamless.
+        ui.state.snapshot.capabilities = ClientCapabilities::web();
+        let web_tree = ui.inspect();
+        assert!(web_tree.find_id("hub:open").is_none());
+        assert!(web_tree.find_id("modal:pair").is_none());
+        assert!(web_tree.find_id("mode:seamless").is_none());
+
+        // Tab 1: Display wires add-display, DPI/resolution dropdowns, and visibility-gated toggles.
+        ui.state.active_tab = 1;
+        ui.state.settings.set_server_setting(
+            "anti_aliasing",
+            ServerSettingState {
+                value: json!(true),
+                locked: true,
+                ..Default::default()
+            },
+        );
+        let display_tree = ui.inspect();
+        assert!(display_tree.find_id("display2:open_picker").is_some());
+        assert!(display_tree.find_id("dropdown:open:scaling_dpi").is_some());
+        assert!(display_tree.find_id("dropdown:open:resolution").is_some());
+        assert!(display_tree.find_id("control:display.hidpi").is_some());
+        assert!(
+            display_tree
+                .find_id("control:display.anti_aliasing")
+                .is_none(),
+            "locked anti_aliasing must be hidden via is_setting_visible"
+        );
+
+        // Tab 2: Audio/Pad wires audio bitrate, device dropdowns, gamepad toggles & visualizer.
+        ui.state.active_tab = 2;
+        ui.state.live_gamepads.push(GamepadSnapshot {
+            index: 0,
+            name: "DualSense".to_owned(),
+            ..Default::default()
+        });
+        let pad_tree = ui.inspect();
+        assert!(pad_tree.find_id("control:audio.bitrate").is_some());
+        assert!(pad_tree.find_id("dropdown:open:audio_input").is_some());
+        assert!(pad_tree.find_id("dropdown:open:audio_output").is_some());
+        assert!(pad_tree.find_id("gamepad:touch_toggle").is_some());
+        assert!(pad_tree.find_id("gamepad:rumble_toggle").is_some());
+        assert!(pad_tree.find_id("selkies_live_gamepad").is_some());
+        assert!(pad_tree.lints().is_empty());
+
+        // Tab 3: Stats wires floating HUD stops, sparkline, waterfall, and transport tiles.
+        ui.state.active_tab = 3;
+        ui.state.snapshot.transport = TransportKind::WebSockets;
+        let ws_stats = ui.inspect();
+        assert!(ws_stats.find_id("selkies_stats_sparkline").is_some());
+        assert!(ws_stats.find_id("selkies_stats_waterfall").is_some());
+        let ws_tile_count = ws_stats
+            .elements
+            .iter()
+            .filter(|e| e.id.starts_with("stat:"))
+            .count();
+        assert_eq!(ws_tile_count, 12);
+
+        ui.state.snapshot.transport = TransportKind::WebRtc;
+        let rtc_stats = ui.inspect();
+        let rtc_tile_count = rtc_stats
+            .elements
+            .iter()
+            .filter(|e| e.id.starts_with("stat:"))
+            .count();
+        assert_eq!(rtc_tile_count, 16);
+        assert!(rtc_stats.lints().is_empty());
+    }
+
+    #[test]
+    fn aura_activator_respects_user_position_touch_sizing_and_recording_state() {
+        let mut ui = aura_demo(true);
+        ui.state.dashboard_open = false;
+        ui.state.motion.open_spring.snap(0.0);
+        ui.state.activator.user_positioned = true;
+        ui.state.activator.x_frac = 0.85;
+        ui.state.activator.y_frac = 0.80;
+        ui.state.recording.active = true;
+
+        ui.metrics = ViewportPreset::MobilePortrait.metrics();
+        let tree = ui.inspect();
+        let act = tree.find_id("activator").expect("touch activator");
+        assert!(act.rect[2] >= 48.0 && act.rect[3] >= 48.0);
+        assert!(act.label.contains("REC"));
+        assert!(act.rect[0] > 200.0 && act.rect[1] > 400.0);
+        assert!(tree.lints().is_empty());
+    }
 
     #[test]
     fn aura_produces_zero_lints_across_all_viewports_modes_and_tiers() {
@@ -4564,18 +6303,19 @@ mod tests {
                     (true, true, 2),
                     (true, true, 3),
                 ] {
-                    let mut ui = SelkiesUi::demo_desktop();
-                    ui.state.shell_policy = if locked_policy {
-                        ShellPolicy::locked(UiShellId::Aura)
-                    } else {
-                        ShellPolicy::allow_all(UiShellId::Aura)
-                    };
-                    ui.state.active_shell = UiShellId::Aura;
-                    ui.state.snapshot.active_shell = UiShellId::Aura;
+                    let mut ui = aura_demo(locked_policy);
                     ui.state.theme_dark = dark;
                     ui.state.dashboard_open = dashboard_open;
                     ui.state.drawer_open = drawer_open;
                     ui.state.active_tab = tab;
+                    ui.state.motion.snap_to_flags(
+                        dashboard_open,
+                        drawer_open,
+                        false,
+                        false,
+                        false,
+                        tab,
+                    );
 
                     for preset in ViewportPreset::ALL {
                         ui.metrics = preset.metrics();
@@ -4594,13 +6334,13 @@ mod tests {
     #[test]
     fn aura_maintains_full_four_way_gamepad_reachability_and_zero_dead_ends() {
         for (drawer_open, tab) in [(false, 0), (true, 0), (true, 1), (true, 2), (true, 3)] {
-            let mut ui = SelkiesUi::demo_desktop();
-            ui.state.shell_policy = ShellPolicy::allow_all(UiShellId::Aura);
-            ui.state.active_shell = UiShellId::Aura;
-            ui.state.snapshot.active_shell = UiShellId::Aura;
+            let mut ui = aura_demo(false);
             ui.state.dashboard_open = true;
             ui.state.drawer_open = drawer_open;
             ui.state.active_tab = tab;
+            ui.state
+                .motion
+                .snap_to_flags(true, drawer_open, false, false, false, tab);
 
             for preset in ViewportPreset::ALL {
                 ui.metrics = preset.metrics();
@@ -4623,15 +6363,21 @@ mod tests {
     }
 
     #[test]
-    fn aura_renders_gpu_glows_and_clean_cpu_fallback() {
-        let mut ui = SelkiesUi::demo_desktop();
-        ui.state.active_shell = UiShellId::Aura;
-        ui.state.snapshot.active_shell = UiShellId::Aura;
+    fn aura_animates_gpu_bloom_and_renders_clean_cpu_fallback() {
+        let mut ui = aura_demo(false);
         ui.state.dashboard_open = true;
+        ui.state.motion.open_spring.snap(0.0);
+        ui.state.motion.open_spring.set_target(1.0);
         ui.metrics = ViewportPreset::Desktop720p.metrics();
 
+        // Mid-transition GPU bloom renders smoothly.
+        assert!(ui.tick(16, true));
+        let mid_gpu = ui.draw_gpu();
+        assert!(!mid_gpu.is_empty());
+
+        // Settled GPU frame and CPU software fallback both render cleanly.
+        ui.state.motion.open_spring.snap(1.0);
         let gpu = ui.draw_gpu();
-        assert!(!gpu.is_empty());
         assert!(gpu.commands.len() > 60);
 
         let cpu = ui.draw_cpu();

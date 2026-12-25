@@ -4,23 +4,24 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Shell 01 (`TACTILE`): touch-, tablet-, and handheld-first Selkies UI shell.
+//! Shell 01 (`TACTILE`): warm obsidian & smoked-ceramic Selkies UI shell with GPU spring motion.
 //!
-//! TACTILE renders a Warm Obsidian & Smoked Ceramic dark surface (or Warm Porcelain light
-//! surface) built around generous `>= 48x48` logical-pixel hit targets on touch viewports,
-//! strict safe-area inset compliance, and clean 2D grid rows for 4-way gamepad navigation.
-//! When minimized (`!state.dashboard_open`), TACTILE shows a bottom-center floating Gesture Pill
-//! (`gesture_pill`) and an optional Touch Gamepad indicator pill. When open, it adapts between
-//! a full safe-area Bottom Thumb-Arc Sheet on narrow viewports (`width < 760`) and a floating
-//! bottom-anchored Command Sheet (`min(920, safe_w - 40)`) on wide viewports across five tabs
-//! (`Stream`, `Display`, `Audio`, `Tools`, and `Stats`) driven by a bottom thumb-arc tab bar.
+//! TACTILE pairs Smoked Ceramic dark surfaces (and Warm Porcelain light surfaces) with rose-pink
+//! and amber highlights, touch-safe `>= 48x48` hit targets on touch surfaces, strict safe-area
+//! compliance, and clean 2D rows for 4-way gamepad navigation.
+//!
+//! - **Minimized (`!state.dashboard_open && open_t <= 0.01`)**: renders a tiny, draggable
+//!   smoked-ceramic edge activator (`activator`) placed via
+//!   [`crate::state::ActivatorState::effective_position`]. On desktop it rests as a compact edge
+//!   nub (`44x14px`, or a pulsing crimson recording nub) and springs smoothly on hover into a
+//!   `136x34px` status pill displaying the Selkies mark, application title, status dot, and live
+//!   FPS. On touch viewports it keeps a `>= 48x48` target cleanly inside `metrics.safe_rect()`.
+//! - **Open (`state.dashboard_open || open_t > 0.01`)**: animates smoothly out of the activator
+//!   with a subtle backdrop scrim on GPU (snapping immediately on CPU and Inspect targets) into a
+//!   5-tab command sheet (`Stream`, `Display`, `Audio`, `Tools`, and `Stats`) with a smoothly
+//!   sliding bottom tab pill and animated toggle switches wired directly to Selkies state.
 
-use serde_json::Value;
-
-use crate::contract::{
-    ConnectionStatus, DisplayMode, SessionRole, SettingPrecedence, TransportKind, UiShellId,
-};
-use crate::controls::{ControlCategory, ControlSpec, ControlWidgetKind, filter_controls};
+use crate::contract::{ConnectionStatus, DisplayMode, SessionRole, TransportKind, UiShellId};
 use crate::draw::{Canvas, TextAlign};
 use crate::font::Face;
 use crate::i18n::{Locale, Translator};
@@ -29,22 +30,25 @@ use crate::input::DisplayMetrics;
 use crate::inspect::{ElementRole, RegionKind};
 use crate::presets::QualityPreset;
 use crate::settings::ConditionalContext;
-use crate::state::{TouchGamepadProfile, UiState};
-use crate::theme::{Color, ShellPalette, ThemeMode, Translucency};
+use crate::state::{ActivatorEdge, MediaPlayerInfo, RenderableFlags, StatsOverlayMode, UiState};
+use crate::theme::{Color, ShellPalette, ThemeMode};
 use crate::ui_kit;
+use crate::widgets;
 
-/// Minimum width and height in logical pixels for touch interactive controls in TACTILE.
+/// Minimum width and height in logical pixels for touch interactive controls.
 const MIN_TOUCH_PX: f32 = 48.0;
 /// Standard horizontal gutter between interactive siblings on the same row.
 const GAP: f32 = 8.0;
+/// Compact horizontal gutter inside dense ceramic cards.
+const TIGHT_GAP: f32 = 6.0;
 /// Vertical row gutter sized so horizontal 4-way navigation stays locked to the current row.
 const ROW_GAP: f32 = 10.0;
-/// Standard inner horizontal padding inside the TACTILE sheet.
+/// Standard inner horizontal padding inside the command sheet.
 const SHEET_PAD_X: f32 = 16.0;
 /// Inner card padding for ceramic containers.
-const CARD_PAD: f32 = 12.0;
+const CARD_PAD: f32 = 10.0;
 
-/// Extended Warm Obsidian / Porcelain color tokens layered on top of [`ShellPalette`].
+/// Extended Warm Obsidian / Warm Porcelain color tokens layered on top of [`ShellPalette`].
 #[derive(Clone, Copy, Debug)]
 struct TactileTheme {
     dark: bool,
@@ -80,7 +84,7 @@ impl TactileTheme {
                 sheet_bot: Color::hex(0x151114).with_alpha(ga),
                 card_top: Color::hex(0x262024).with_alpha(card_a),
                 card_bot: Color::hex(0x1d181b).with_alpha(card_a),
-                tray_bg: Color::rgba(14, 11, 13, 180),
+                tray_bg: Color::rgba(14, 11, 13, 188),
                 trough: Color::hex(0x141013),
                 accent_hi: Color::hex(0xe83b77),
                 accent_lo: Color::hex(0xb82257),
@@ -93,7 +97,7 @@ impl TactileTheme {
                 crimson: Color::hex(0xff5263),
                 crimson_soft: Color::rgba(255, 77, 94, 52),
                 specular_alpha: 36,
-                shadow_color: Color::rgba(0, 0, 0, 170),
+                shadow_color: Color::rgba(0, 0, 0, 174),
             }
         } else {
             Self {
@@ -102,7 +106,7 @@ impl TactileTheme {
                 sheet_bot: Color::hex(0xefe8e1).with_alpha(ga),
                 card_top: Color::hex(0xffffff).with_alpha(card_a),
                 card_bot: Color::hex(0xf5efe9).with_alpha(card_a),
-                tray_bg: Color::rgba(229, 221, 212, 220),
+                tray_bg: Color::rgba(229, 221, 212, 224),
                 trough: Color::hex(0xe4dad1),
                 accent_hi: Color::hex(0xd42c67),
                 accent_lo: Color::hex(0xa61d4d),
@@ -121,14 +125,16 @@ impl TactileTheme {
     }
 }
 
-/// Shared per-frame drawing context passed across TACTILE panel helpers.
+/// Shared per-frame drawing context passed across panel helpers.
 struct DrawCtx<'a> {
     state: &'a UiState,
+    renderable: RenderableFlags,
     metrics: &'a DisplayMetrics,
     palette: &'a ShellPalette,
     theme: TactileTheme,
     translator: &'a Translator,
     focused_id: Option<&'a str>,
+    is_gpu: bool,
 }
 
 impl DrawCtx<'_> {
@@ -137,84 +143,221 @@ impl DrawCtx<'_> {
         self.metrics.touch
     }
 
-    /// Returns the standard interactive control height (`48px` on touch, `44px` on pointer).
+    /// Returns the standard interactive control height (`48px` on touch, `40px` on pointer).
     fn control_h(&self) -> f32 {
-        if self.is_touch() { MIN_TOUCH_PX } else { 44.0 }
+        if self.is_touch() { MIN_TOUCH_PX } else { 40.0 }
+    }
+
+    /// Returns the smooth GPU hover intensity (`0.0..=1.0`) for semantic element `id`.
+    fn hover(&self, id: &str) -> f32 {
+        if self.is_gpu {
+            self.state.motion.hover_value(id)
+        } else if self.state.hovered_id.as_deref() == Some(id) {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns the smooth GPU toggle thumb slide (`0.0..=1.0`) for `key` and `checked`.
+    fn toggle_slide(&self, key: &str, checked: bool) -> f32 {
+        if self.is_gpu {
+            self.state.motion.toggle_value(key, checked)
+        } else if checked {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Applies subtle warm ceramic hover brightening and rose-amber GPU glow to `fill`.
+    fn apply_hover_fill(&self, fill: Color, hover_t: f32) -> Color {
+        if hover_t <= 0.01 {
+            return fill;
+        }
+        let target = if self.theme.dark {
+            Color::WHITE
+        } else {
+            self.theme.accent_hi
+        };
+        let amount = if self.theme.dark { 0.09 } else { 0.06 };
+        ui_kit::lerp_color(fill, target, hover_t * amount)
+    }
+
+    /// Emits a subtle rose-amber GPU hover glow around `rect` when `hover_t > 0.02`.
+    fn emit_hover_glow(&self, canvas: &mut Canvas, rect: [f32; 4], radius: f32, hover_t: f32) {
+        if !self.is_gpu || hover_t <= 0.02 {
+            return;
+        }
+        let glow_col = ui_kit::lerp_color(self.theme.accent_hi, self.theme.amber, 0.45);
+        let alpha = (hover_t * 78.0).round().clamp(0.0, 255.0) as u8;
+        if alpha > 0 {
+            canvas.focus_glow(
+                rect,
+                radius,
+                6.0 + hover_t * 3.0,
+                glow_col.with_alpha(alpha),
+            );
+        }
     }
 }
 
 /// Draws one complete TACTILE shell frame onto `canvas`.
 ///
-/// Renders either the minimized idle surface (bottom-center Gesture Pill and optional Touch
-/// Gamepad indicator pill) or the open 5-tab command sheet strictly inside `metrics.safe_rect()`.
+/// Renders either the minimized draggable morphing activator or the GPU-animated 5-tab command
+/// sheet strictly inside `metrics.safe_rect()`.
 pub fn draw(
     canvas: &mut Canvas,
     state: &UiState,
     metrics: &DisplayMetrics,
     focused_id: Option<&str>,
 ) {
-    let mode = if state.theme_dark {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
-    };
-    let tier = translucency_tier(state.translucency);
-    let palette = ShellPalette::for_shell(UiShellId::Tactile, mode, tier);
-    let theme = TactileTheme::from_palette(&palette, state.theme_dark);
-    let translator = state.translator();
     let safe = metrics.safe_rect();
     if safe[2] <= 0.0 || safe[3] <= 0.0 {
         return;
     }
 
+    let mode = if state.theme_dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    let tier = widgets::translucency_from_pct(state.translucency);
+    let palette = ShellPalette::for_shell(UiShellId::Tactile, mode, tier);
+    let theme = TactileTheme::from_palette(&palette, state.theme_dark);
+    let translator = state.translator();
+    let renderable = state.renderable();
+    let is_gpu = canvas.is_gpu();
+
     let ctx = DrawCtx {
         state,
+        renderable,
         metrics,
         palette: &palette,
         theme,
         translator: &translator,
         focused_id,
+        is_gpu,
     };
 
-    if !state.dashboard_open {
-        draw_idle(canvas, &ctx, safe);
+    let open_t = if is_gpu {
+        state.motion.open_spring.current.clamp(0.0, 1.0)
+    } else if state.dashboard_open {
+        1.0
+    } else {
+        0.0
+    };
+
+    if !state.dashboard_open && open_t <= 0.01 {
+        if renderable.chrome || renderable.connection_indicator {
+            draw_activator(canvas, &ctx, safe);
+        }
         return;
     }
 
-    draw_dashboard(canvas, &ctx, safe);
+    draw_dashboard(canvas, &ctx, safe, open_t);
 }
 
-/// Draws the minimized idle overlay: bottom-center Gesture Pill and optional Touch Gamepad pill.
-fn draw_idle(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
-    let pill_h = if ctx.is_touch() { MIN_TOUCH_PX } else { 44.0 };
-    let pill_w = (if ctx.is_touch() { 196.0_f32 } else { 184.0_f32 })
-        .min((safe[2] - 16.0).max(MIN_TOUCH_PX));
-    let pill_x = safe[0] + (safe[2] - pill_w) * 0.5;
-    let pill_y = safe[1] + safe[3] - pill_h - 10.0;
-    let pill_rect = [pill_x, pill_y, pill_w, pill_h];
+/// Computes the draggable activator rectangle anchored by [`UiState::activator`] inside `safe`.
+fn compute_activator_rect(ctx: &DrawCtx<'_>, safe: [f32; 4], hover_t: f32) -> [f32; 4] {
+    let (x_frac, y_frac, edge) = ctx.state.activator.effective_position(UiShellId::Tactile);
+    let (rest_w, rest_h, exp_w, exp_h) = if ctx.is_touch() {
+        let rw = if ctx.state.recording.active {
+            64.0
+        } else {
+            56.0
+        };
+        (rw, MIN_TOUCH_PX, 148.0, MIN_TOUCH_PX)
+    } else {
+        let (rw, rh) = if ctx.state.recording.active {
+            (52.0, 16.0)
+        } else {
+            (44.0, 14.0)
+        };
+        (rw, rh, 136.0, 34.0)
+    };
 
-    if ctx.state.touch_gamepad != TouchGamepadProfile::Off {
-        draw_touch_gamepad_pill(canvas, ctx, safe, pill_y);
+    let max_w = (safe[2] - 12.0).max(MIN_TOUCH_PX.min(safe[2]));
+    let max_h = (safe[3] - 12.0).max(MIN_TOUCH_PX.min(safe[3]));
+    let w = (rest_w + (exp_w - rest_w) * hover_t).min(max_w);
+    let h = (rest_h + (exp_h - rest_h) * hover_t).min(max_h);
+
+    let margin = if ctx.is_touch() { 8.0 } else { 6.0 };
+    let min_x = safe[0] + margin;
+    let max_x = (safe[0] + safe[2] - w - margin).max(min_x);
+    let min_y = safe[1] + margin;
+    let max_y = (safe[1] + safe[3] - h - margin).max(min_y);
+
+    let mut x = (safe[0] + x_frac * safe[2] - w * 0.5).clamp(min_x, max_x);
+    let mut y = (safe[1] + y_frac * safe[3] - h * 0.5).clamp(min_y, max_y);
+    match edge {
+        ActivatorEdge::Top => y = min_y,
+        ActivatorEdge::Bottom => y = max_y,
+        ActivatorEdge::Left => x = min_x,
+        ActivatorEdge::Right => x = max_x,
+        ActivatorEdge::Free => {}
     }
 
-    canvas.begin_region(RegionKind::IdleIndicator, "Gesture Pill", pill_rect);
-    let focused = ctx.focused_id == Some("gesture_pill");
-    let bg_solid = ctx
-        .theme
-        .sheet_top
-        .lerp(ctx.theme.sheet_bot, 0.5)
-        .blend_over(ctx.palette.bg_canvas);
-    let fg = best_ink(bg_solid, ctx.palette);
-    let radius = pill_h * 0.5;
+    [x, y, w, h]
+}
 
-    if canvas.is_gpu() {
-        canvas.shadow(pill_rect, radius, 16.0, 6.0, ctx.theme.shadow_color);
+/// Draws the tiny, draggable smoked-ceramic morphing activator (`"activator"`).
+///
+/// Rests as a compact `44x14px` smoked-ceramic edge nub on desktop (or pulsing crimson dot when
+/// recording) and springs smoothly on hover into a `136x34px` pill showing the Selkies mark,
+/// `state.app_title()`, status dot, and live FPS. Touch viewports stay `>= 48x48`.
+fn draw_activator(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
+    let hover_t = if ctx.is_gpu {
+        ctx.state.motion.activator_hover.current.clamp(0.0, 1.0)
+    } else if ctx.state.hovered_id.as_deref() == Some("activator") {
+        1.0
+    } else {
+        0.0
+    };
+
+    let act_rect = compute_activator_rect(ctx, safe, hover_t);
+    let focused = ctx.focused_id == Some("activator");
+    let radius = (act_rect[3] * 0.5).min(18.0);
+
+    canvas.begin_region(RegionKind::Osd, "Selkies Activator", act_rect);
+
+    let top = ctx.apply_hover_fill(ctx.theme.sheet_top, hover_t);
+    let bot = ctx.apply_hover_fill(ctx.theme.sheet_bot, hover_t);
+    let bg_solid = top.lerp(bot, 0.5).blend_over(ctx.palette.bg_canvas);
+    let fg = best_ink(bg_solid, ctx.palette);
+
+    if ctx.is_gpu {
+        canvas.shadow(
+            act_rect,
+            radius,
+            8.0 + hover_t * 8.0,
+            3.0 + hover_t * 3.0,
+            ctx.theme.shadow_color,
+        );
         if focused {
             canvas.focus_glow(
-                pill_rect,
+                act_rect,
                 radius,
                 10.0,
                 ctx.palette.focus_halo.with_alpha(150),
+            );
+        } else if hover_t > 0.02 {
+            let glow_col = ui_kit::lerp_color(ctx.theme.accent_hi, ctx.theme.amber, 0.45);
+            let alpha = (hover_t * 110.0).round().clamp(0.0, 255.0) as u8;
+            canvas.focus_glow(act_rect, radius, 9.0, glow_col.with_alpha(alpha));
+        }
+    }
+
+    canvas.grad_v(act_rect, radius, top, bot);
+    if ctx.theme.specular_alpha > 0 {
+        let inset = radius.min(act_rect[2] * 0.3);
+        let lw = (act_rect[2] - inset * 2.0).max(0.0);
+        if lw > 1.0 {
+            canvas.hairline_h(
+                act_rect[0] + inset,
+                act_rect[1] + 1.0,
+                lw,
+                Color::rgba(255, 255, 255, ctx.theme.specular_alpha),
             );
         }
     }
@@ -223,63 +366,140 @@ fn draw_idle(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
         ctx.palette.focus_halo
     } else if ctx.state.recording.active {
         ctx.theme.crimson
+    } else if hover_t > 0.1 {
+        ui_kit::lerp_color(
+            ctx.palette.border_strong,
+            ctx.theme.accent_hi,
+            hover_t * 0.65,
+        )
     } else {
         ctx.palette.border_strong
     };
+    canvas.outline(act_rect, radius, if focused { 2.0 } else { 1.0 }, border);
 
-    canvas.grad_v(pill_rect, radius, ctx.theme.sheet_top, ctx.theme.sheet_bot);
-    if ctx.theme.specular_alpha > 0 {
-        let inset = radius.min(pill_w * 0.28);
-        canvas.hairline_h(
-            pill_x + inset,
-            pill_y + 1.0,
-            (pill_w - inset * 2.0).max(0.0),
-            Color::rgba(255, 255, 255, ctx.theme.specular_alpha),
-        );
-    }
-    canvas.outline(pill_rect, radius, if focused { 2.0 } else { 1.0 }, border);
-
-    // Jade/status connection indicator dot with optional GPU glow.
+    let pulse = if ctx.is_gpu && ctx.state.recording.active {
+        0.55 + 0.45 * (ctx.state.motion.pulse_secs * 4.5).sin().abs()
+    } else {
+        1.0
+    };
     let dot_col = if ctx.state.recording.active {
         ctx.theme.crimson
     } else {
         status_color(ctx.state.snapshot.status, ctx.palette)
     };
-    let dot_r = 4.0;
-    let dot_cx = pill_x + 18.0;
-    let dot_cy = pill_y + pill_h * 0.5;
-    if canvas.is_gpu() {
-        canvas.radial_glow([dot_cx, dot_cy], 10.0, dot_col.with_alpha(120));
+    let fps = current_fps(ctx.state);
+    let title = ctx.state.app_title();
+
+    if act_rect[2] >= 108.0 && act_rect[3] >= 26.0 {
+        // Expanded pill: Selkies mark + app title + status dot + live FPS.
+        let mark_sz = (act_rect[3] - 12.0).clamp(18.0, 22.0);
+        let mark_rect = [
+            act_rect[0] + 6.0,
+            act_rect[1] + (act_rect[3] - mark_sz) * 0.5,
+            mark_sz,
+            mark_sz,
+        ];
+        ui_kit::draw_selkies_mark(
+            canvas,
+            mark_rect,
+            ctx.theme.accent_hi,
+            ctx.theme.amber,
+            Color::WHITE,
+        );
+
+        let right_pad = 7.0;
+        let fps_txt = if ctx.state.recording.active {
+            format_elapsed(ctx.state.recording.elapsed_secs)
+        } else {
+            format!("{fps:.0} fps")
+        };
+        let fps_w = canvas
+            .measure_text_face(Face::MonoBold, 9.5, &fps_txt)
+            .0
+            .min(44.0);
+        let fps_x = act_rect[0] + act_rect[2] - right_pad - fps_w;
+        let fps_rect = [fps_x, act_rect[1] + 4.0, fps_w, act_rect[3] - 8.0];
+        let fps_col = if ctx.state.recording.active {
+            wcag_accent_ink(ctx.theme.crimson, bg_solid, ctx.palette)
+        } else {
+            wcag_accent_ink(ctx.theme.amber, bg_solid, ctx.palette)
+        };
+        let fit_fps = canvas.fit_text_face(Face::MonoBold, 9.5, &fps_txt, fps_rect[2]);
+        let _ = canvas.text_clipped_face(
+            fps_rect,
+            9.5,
+            Face::MonoBold,
+            fps_col,
+            TextAlign::Right,
+            &fit_fps,
+        );
+
+        let dot_cx = fps_x - 6.5;
+        let dot_cy = act_rect[1] + act_rect[3] * 0.5;
+        if ctx.is_gpu {
+            let ga = (120.0 * pulse).round().clamp(0.0, 255.0) as u8;
+            canvas.radial_glow([dot_cx, dot_cy], 8.0, dot_col.with_alpha(ga));
+        }
+        canvas.circle([dot_cx, dot_cy], 3.0, dot_col);
+
+        let tx = mark_rect[0] + mark_rect[2] + 5.0;
+        let tw = (dot_cx - 6.0 - tx).max(16.0);
+        let tbox = [tx, act_rect[1] + 4.0, tw, act_rect[3] - 8.0];
+        let fit_title = canvas.fit_text_face(Face::Bold, 11.0, title, tbox[2]);
+        let _ = canvas.text_clipped_face(tbox, 11.0, Face::Bold, fg, TextAlign::Left, &fit_title);
+    } else if ctx.is_touch() {
+        // Resting touch target (>= 48x48): crisp Selkies mark + live status dot.
+        let mark_sz = 26.0;
+        let mark_rect = [
+            act_rect[0] + 10.0,
+            act_rect[1] + (act_rect[3] - mark_sz) * 0.5,
+            mark_sz,
+            mark_sz,
+        ];
+        ui_kit::draw_selkies_mark(
+            canvas,
+            mark_rect,
+            ctx.theme.accent_hi,
+            ctx.theme.amber,
+            Color::WHITE,
+        );
+        let dot_cx = act_rect[0] + act_rect[2] - 11.0;
+        let dot_cy = act_rect[1] + act_rect[3] * 0.5;
+        if ctx.is_gpu {
+            let ga = (120.0 * pulse).round().clamp(0.0, 255.0) as u8;
+            canvas.radial_glow([dot_cx, dot_cy], 9.0, dot_col.with_alpha(ga));
+        }
+        canvas.circle([dot_cx, dot_cy], 4.0, dot_col);
+    } else {
+        // Resting desktop smoked-ceramic edge nub (44x14px): rose-amber hairline + status dot.
+        let cy = act_rect[1] + act_rect[3] * 0.5;
+        let dot_cx = act_rect[0] + 8.5;
+        let dot_r = if ctx.state.recording.active { 3.5 } else { 2.8 };
+        if ctx.is_gpu {
+            let ga = (135.0 * pulse).round().clamp(0.0, 255.0) as u8;
+            canvas.radial_glow([dot_cx, cy], 7.0, dot_col.with_alpha(ga));
+        }
+        canvas.circle([dot_cx, cy], dot_r, dot_col);
+
+        let bar_x = dot_cx + dot_r + 5.0;
+        let bar_w = (act_rect[0] + act_rect[2] - 7.0 - bar_x).max(8.0);
+        let bar_rect = [bar_x, cy - 1.75, bar_w, 3.5];
+        canvas.grad_h(bar_rect, 1.75, ctx.theme.accent_hi, ctx.theme.amber);
     }
-    canvas.circle([dot_cx, dot_cy], dot_r, dot_col);
 
-    // Pink-to-amber signature horizontal gesture bar.
-    let bar_x = dot_cx + dot_r + 10.0;
-    let bar_w = 28.0_f32.min((pill_w * 0.20).max(16.0));
-    let bar_h = 4.0;
-    let bar_rect = [bar_x, dot_cy - bar_h * 0.5, bar_w, bar_h];
-    if canvas.is_gpu() {
-        canvas.focus_glow(bar_rect, 2.0, 5.0, ctx.theme.accent_hi.with_alpha(110));
-    }
-    canvas.grad_h(bar_rect, 2.0, ctx.theme.accent_hi, ctx.theme.amber);
-
-    // Bold TACTILE label (or active recording elapsed timer).
-    let label = idle_pill_label(ctx.state);
-    let text_x = bar_x + bar_w + 10.0;
-    let text_rect = [
-        text_x,
-        pill_y + 4.0,
-        (pill_x + pill_w - 14.0 - text_x).max(16.0),
-        pill_h - 8.0,
-    ];
-    let fitted = canvas.fit_text_face(Face::Bold, 12.0, &label, text_rect[2]);
-    let _ = canvas.text_clipped_face(text_rect, 12.0, Face::Bold, fg, TextAlign::Left, &fitted);
-
+    let accessible = if ctx.state.recording.active {
+        format!(
+            "{title} | REC {}",
+            format_elapsed(ctx.state.recording.elapsed_secs)
+        )
+    } else {
+        format!("{title} | {fps:.0} fps")
+    };
     canvas.tag_element(
-        "gesture_pill",
-        ElementRole::Beacon,
-        &label,
-        pill_rect,
+        "activator",
+        ElementRole::Button,
+        &accessible,
+        act_rect,
         focused,
         true,
         Some(fg),
@@ -288,72 +508,12 @@ fn draw_idle(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
     canvas.end_region();
 }
 
-/// Draws a compact floating Touch Gamepad profile pill above the idle gesture pill.
-fn draw_touch_gamepad_pill(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4], pill_top: f32) {
-    let btn_h = if ctx.is_touch() { MIN_TOUCH_PX } else { 40.0 };
-    let strip_h = btn_h + 12.0;
-    if pill_top - safe[1] < strip_h + 14.0 {
-        return;
-    }
-    let strip_w = (safe[2] - 20.0).min(360.0);
-    let strip_x = safe[0] + (safe[2] - strip_w) * 0.5;
-    let strip_y = pill_top - strip_h - 10.0;
-    let strip_rect = [strip_x, strip_y, strip_w, strip_h];
-
-    canvas.begin_region(RegionKind::Osd, "Touch Gamepad Overlay", strip_rect);
-    if canvas.is_gpu() {
-        canvas.shadow(strip_rect, 16.0, 12.0, 4.0, ctx.theme.shadow_color);
-    }
-    let bg_solid = draw_ceramic_card(canvas, ctx, ctx.palette.bg_canvas, strip_rect, 16.0);
-
-    // Decorative left D-pad cross.
-    let pad_y = strip_y + (strip_h - 22.0) * 0.5;
-    let pad_ink = ctx.palette.surface_3.blend_over(bg_solid);
-    canvas.rounded_rect([strip_x + 14.0, pad_y + 7.0, 22.0, 8.0], 3.0, pad_ink);
-    canvas.rounded_rect([strip_x + 21.0, pad_y, 8.0, 22.0], 3.0, pad_ink);
-
-    // Center interactive profile cycler pill.
-    let btn_w = (strip_w - 104.0).max(MIN_TOUCH_PX);
-    let btn_x = strip_x + (strip_w - btn_w) * 0.5;
-    let btn_y = strip_y + (strip_h - btn_h) * 0.5;
-    let label = format!(
-        "Touch Pad: {}",
-        touch_gamepad_short(ctx.state.touch_gamepad)
-    );
-    draw_ceramic_button(
-        canvas,
-        ctx,
-        bg_solid,
-        CeramicBtn {
-            id: "pad_overlay:cycle",
-            role: ElementRole::Button,
-            icon: Some(icon::GAMEPAD),
-            label: &label,
-            rect: [btn_x, btn_y, btn_w, btn_h],
-            active: true,
-            gradient_active: false,
-            danger: false,
-            focused: ctx.focused_id == Some("pad_overlay:cycle"),
-        },
-    );
-
-    // Decorative right face-button dots.
-    let dots_x = strip_x + strip_w - 38.0;
-    canvas.circle([dots_x + 11.0, pad_y + 4.0], 3.5, ctx.theme.accent_hi);
-    canvas.circle([dots_x + 11.0, pad_y + 18.0], 3.5, ctx.theme.amber);
-    canvas.circle([dots_x + 4.0, pad_y + 11.0], 3.5, pad_ink);
-    canvas.circle([dots_x + 18.0, pad_y + 11.0], 3.5, pad_ink);
-
-    canvas.end_region();
-}
-
-/// Draws the open TACTILE 5-tab command sheet adapting between floating desktop and thumb-arc
-/// mobile layouts.
-fn draw_dashboard(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
+/// Computes the target open command-sheet rectangle and corner radius for `safe`.
+fn compute_sheet_rect(ctx: &DrawCtx<'_>, safe: [f32; 4]) -> ([f32; 4], f32) {
     let narrow = ctx.metrics.width < 760;
     let compact_h = safe[3] < 460.0;
 
-    let (sheet_rect, sheet_radius) = if compact_h {
+    if compact_h {
         let w = (safe[2] - 12.0).max(240.0);
         let h = (safe[3] - 8.0).max(220.0);
         let x = safe[0] + (safe[2] - w) * 0.5;
@@ -366,15 +526,42 @@ fn draw_dashboard(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
         let y = safe[1] + safe[3] - h - 4.0;
         ([x, y, w, h], 24.0)
     } else {
-        let w = (safe[2] - 40.0).clamp(320.0, 920.0);
-        let h = (safe[3] - 28.0).clamp(360.0, 608.0);
+        let w = (safe[2] - 40.0).clamp(320.0, 940.0);
+        let h = (safe[3] - 28.0).clamp(360.0, 636.0);
         let x = safe[0] + (safe[2] - w) * 0.5;
         let y = (safe[1] + safe[3] - h - 14.0).max(safe[1] + 8.0);
         ([x, y, w, h], 24.0)
+    }
+}
+
+/// Draws the open 5-tab command sheet with GPU open/close morph animation and subtle backdrop tint.
+fn draw_dashboard(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4], open_t: f32) {
+    let narrow = ctx.metrics.width < 760;
+    let compact_h = safe[3] < 460.0;
+    let (target_rect, sheet_radius) = compute_sheet_rect(ctx, safe);
+
+    // Subtle dark backdrop tint fading with open_t (visual only, never a region so BackdropDismiss
+    // fires cleanly when clicking outside the sheet).
+    if ctx.is_gpu && open_t > 0.01 {
+        let max_alpha = if ctx.theme.dark { 104.0 } else { 64.0 };
+        let alpha = (open_t * max_alpha).round().clamp(0.0, 255.0) as u8;
+        if alpha > 0 {
+            canvas.fill_rect(ctx.metrics.viewport_rect(), Color::rgba(8, 6, 9, alpha));
+        }
+    }
+
+    // While animating open/closed on GPU, morph smoothly out of the activator rectangle.
+    let animating = ctx.is_gpu && open_t < 0.995;
+    let sheet_rect = if animating {
+        let act_rect = compute_activator_rect(ctx, safe, 0.0);
+        let morphed = ui_kit::lerp_rect(act_rect, target_rect, open_t);
+        let slide_y = (1.0 - open_t) * 18.0;
+        [morphed[0], morphed[1] + slide_y, morphed[2], morphed[3]]
+    } else {
+        target_rect
     };
 
-    // Main elevated ceramic sheet shell with GPU drop shadow and subtle warm ambient radial glows.
-    if canvas.is_gpu() {
+    if ctx.is_gpu {
         ui_kit::glass_panel(
             canvas,
             sheet_rect,
@@ -409,6 +596,26 @@ fn draw_dashboard(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
         canvas.outline(sheet_rect, sheet_radius, 1.0, ctx.palette.border_strong);
     }
 
+    // Skip inner controls during the earliest collapse/expand phase so text never crushes.
+    if animating && (open_t < 0.65 || sheet_rect[2] < 240.0 || sheet_rect[3] < 200.0) {
+        return;
+    }
+
+    let layout_rect = if animating {
+        let dy = (1.0 - open_t) * 24.0;
+        [
+            target_rect[0],
+            target_rect[1] + dy,
+            target_rect[2],
+            target_rect[3],
+        ]
+    } else {
+        target_rect
+    };
+    if animating {
+        canvas.push_clip(sheet_rect);
+    }
+
     let sheet_bg = ctx
         .theme
         .sheet_top
@@ -419,33 +626,31 @@ fn draw_dashboard(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
     } else {
         SHEET_PAD_X
     };
-    let inner_x = sheet_rect[0] + pad_x;
-    let inner_w = (sheet_rect[2] - pad_x * 2.0).max(MIN_TOUCH_PX);
+    let inner_x = layout_rect[0] + pad_x;
+    let inner_w = (layout_rect[2] - pad_x * 2.0).max(MIN_TOUCH_PX);
 
-    let grab_h = if compact_h { 9.0 } else { 14.0 };
-    let header_h = if ctx.is_touch() { MIN_TOUCH_PX } else { 48.0 };
-    let quick_h = if ctx.is_touch() { MIN_TOUCH_PX } else { 46.0 };
-    let tab_btn_h = if ctx.is_touch() { MIN_TOUCH_PX } else { 50.0 };
-    let tab_tray_pad = if compact_h { 5.0 } else { 8.0 };
+    let grab_h = if compact_h { 8.0 } else { 12.0 };
+    let header_h = if ctx.is_touch() { MIN_TOUCH_PX } else { 46.0 };
+    let quick_h = if ctx.is_touch() { MIN_TOUCH_PX } else { 44.0 };
+    let tab_btn_h = if ctx.is_touch() { MIN_TOUCH_PX } else { 48.0 };
+    let tab_tray_pad = if compact_h { 5.0 } else { 7.0 };
     let tab_bar_h = tab_btn_h + tab_tray_pad * 2.0;
 
-    let top_chrome_h = grab_h + header_h + 8.0 + quick_h + 10.0;
+    let top_chrome_h = grab_h + header_h + 8.0 + quick_h + 8.0;
     let top_chrome_rect = [
-        sheet_rect[0],
-        sheet_rect[1],
-        sheet_rect[2],
-        top_chrome_h.min(sheet_rect[3]),
+        layout_rect[0],
+        layout_rect[1],
+        layout_rect[2],
+        top_chrome_h.min(layout_rect[3]),
     ];
 
-    // Top Chrome region: grab pill, brand header bar, and quick action strip.
-    canvas.begin_region(RegionKind::Chrome, "Tactile Header Chrome", top_chrome_rect);
+    canvas.begin_region(RegionKind::Chrome, "Selkies Header Chrome", top_chrome_rect);
 
-    // Top center grab-bar pill.
-    let grab_w = 44.0_f32.min(inner_w * 0.22);
+    let grab_w = 42.0_f32.min(inner_w * 0.22);
     canvas.rounded_rect(
         [
-            sheet_rect[0] + (sheet_rect[2] - grab_w) * 0.5,
-            sheet_rect[1] + if compact_h { 3.0 } else { 6.0 },
+            layout_rect[0] + (layout_rect[2] - grab_w) * 0.5,
+            layout_rect[1] + if compact_h { 2.0 } else { 5.0 },
             grab_w,
             4.0,
         ],
@@ -453,36 +658,34 @@ fn draw_dashboard(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
         ctx.palette.border_strong,
     );
 
-    let mut y = sheet_rect[1] + grab_h;
+    let mut y = layout_rect[1] + grab_h;
     draw_header(canvas, ctx, sheet_bg, [inner_x, y, inner_w, header_h]);
     y += header_h + 4.0;
     canvas.hairline_h(
-        sheet_rect[0] + 1.0,
+        layout_rect[0] + 1.0,
         y,
-        sheet_rect[2] - 2.0,
+        layout_rect[2] - 2.0,
         ctx.palette.border_subtle,
     );
-    y += 6.0;
+    y += 5.0;
 
     draw_quick_rail(canvas, ctx, sheet_bg, [inner_x, y, inner_w, quick_h]);
-    y += quick_h + 6.0;
+    y += quick_h + 5.0;
     canvas.hairline_h(
-        sheet_rect[0] + 1.0,
+        layout_rect[0] + 1.0,
         y,
-        sheet_rect[2] - 2.0,
+        layout_rect[2] - 2.0,
         ctx.palette.border_subtle,
     );
-    y += if compact_h { 6.0 } else { 10.0 };
-
+    y += if compact_h { 5.0 } else { 8.0 };
     canvas.end_region();
 
-    // Active tab Content region strictly bounded between top chrome and bottom tab bar.
-    let tab_bar_y = sheet_rect[1] + sheet_rect[3] - tab_bar_h;
-    let content_bottom = tab_bar_y - if compact_h { 6.0 } else { 10.0 };
+    let tab_bar_y = layout_rect[1] + layout_rect[3] - tab_bar_h;
+    let content_bottom = tab_bar_y - if compact_h { 5.0 } else { 8.0 };
     let content_h = (content_bottom - y).max(0.0);
     if content_h >= MIN_TOUCH_PX {
         let content_rect = [inner_x, y, inner_w, content_h];
-        canvas.begin_region(RegionKind::Content, "Tactile Tab Content", content_rect);
+        canvas.begin_region(RegionKind::Content, "Selkies Tab Content", content_rect);
         match ctx.state.active_tab % 5 {
             0 => draw_tab_stream(canvas, ctx, sheet_bg, content_rect),
             1 => draw_tab_display(canvas, ctx, sheet_bg, content_rect),
@@ -493,18 +696,15 @@ fn draw_dashboard(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
         canvas.end_region();
     }
 
-    // Bottom Chrome region: full-width 5-tab thumb-arc navigation bar.
-    let tab_tray_rect = [sheet_rect[0], tab_bar_y, sheet_rect[2], tab_bar_h];
-    canvas.begin_region(RegionKind::Chrome, "Tactile Bottom Tabs", tab_tray_rect);
+    let tab_tray_rect = [layout_rect[0], tab_bar_y, layout_rect[2], tab_bar_h];
+    canvas.begin_region(RegionKind::Chrome, "Selkies Bottom Tabs", tab_tray_rect);
     let tray_inset = [
-        sheet_rect[0] + 1.0,
+        layout_rect[0] + 1.0,
         tab_bar_y,
-        (sheet_rect[2] - 2.0).max(0.0),
+        (layout_rect[2] - 2.0).max(0.0),
         (tab_bar_h - 1.0).max(0.0),
     ];
     let bottom_r = (sheet_radius - 1.0).max(0.0);
-    // Round the bottom tray corners to match the outer sheet curve cleanly, then square off only
-    // its top seam against the content area.
     canvas.rounded_rect(tray_inset, bottom_r, ctx.theme.tray_bg);
     canvas.fill_rect(
         [
@@ -516,12 +716,12 @@ fn draw_dashboard(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
         ctx.theme.tray_bg,
     );
     canvas.hairline_h(
-        sheet_rect[0] + 1.0,
+        layout_rect[0] + 1.0,
         tab_bar_y,
-        sheet_rect[2] - 2.0,
+        layout_rect[2] - 2.0,
         ctx.palette.border_subtle,
     );
-    canvas.outline(sheet_rect, sheet_radius, 1.0, ctx.palette.border_strong);
+    canvas.outline(layout_rect, sheet_radius, 1.0, ctx.palette.border_strong);
     let tray_solid = ctx.theme.tray_bg.blend_over(sheet_bg);
     draw_bottom_tab_bar(
         canvas,
@@ -530,49 +730,49 @@ fn draw_dashboard(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
         [inner_x, tab_bar_y + tab_tray_pad, inner_w, tab_btn_h],
     );
     canvas.end_region();
+
+    if animating {
+        canvas.pop_clip();
+    }
 }
 
-/// Draws the TACTILE header bar: pink-to-amber brand emblem, title + badges + live mono subtitle,
-/// and right theme/translucency/hide action pills.
+/// Draws the Selkies header bar: Selkies mark, `state.app_title()`, transport and role badges,
+/// live mono stream subtitle, and Search/Hide action pills.
 fn draw_header(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [f32; 4]) {
-    let icon_only = rect[2] < 580.0;
-    let btn_h = if ctx.is_touch() { MIN_TOUCH_PX } else { 38.0 };
+    let icon_only = rect[2] < 540.0;
+    let btn_h = if ctx.is_touch() { MIN_TOUCH_PX } else { 36.0 };
     let btn_y = rect[1] + (rect[3] - btn_h) * 0.5;
-    let gap = 6.0;
+    let gap = TIGHT_GAP;
 
-    let (w_theme, w_glass, w_hide) = if icon_only {
-        let w = if ctx.is_touch() { MIN_TOUCH_PX } else { 40.0 };
-        (w, w, w)
+    let (w_search, w_hide) = if icon_only {
+        let w = if ctx.is_touch() { MIN_TOUCH_PX } else { 38.0 };
+        (w, w)
     } else {
-        (98.0, 92.0, 74.0)
+        (98.0, 76.0)
     };
-    let right_w = w_theme + w_glass + w_hide + gap * 2.0;
+    let right_w = w_search + w_hide + gap;
     let left_w = (rect[2] - right_w - 10.0).max(80.0);
 
-    // Pink-to-amber brand emblem square.
-    let orb_sz = if icon_only { 32.0 } else { 36.0 };
+    let orb_sz = if icon_only { 32.0 } else { 34.0 };
     let orb_y = rect[1] + (rect[3] - orb_sz) * 0.5;
     let orb_rect = [rect[0], orb_y, orb_sz, orb_sz];
-    if canvas.is_gpu() {
-        canvas.focus_glow(orb_rect, 11.0, 8.0, ctx.theme.accent_hi.with_alpha(110));
-    }
-    canvas.grad_h(orb_rect, 11.0, ctx.theme.accent_hi, ctx.theme.amber);
-    canvas.icon(orb_rect, orb_sz * 0.54, icon::LAYERS, Color::WHITE);
+    ui_kit::draw_selkies_mark(
+        canvas,
+        orb_rect,
+        ctx.theme.accent_hi,
+        ctx.theme.amber,
+        Color::WHITE,
+    );
 
-    // Title row: SELKIES TACTILE + WS/WR badge + Controller/Viewer jade badge.
     let tx = rect[0] + orb_sz + 10.0;
     let text_w = (left_w - orb_sz - 10.0).max(40.0);
     let fg = best_ink(parent_bg, ctx.palette);
-    let title_str = if text_w < 140.0 {
-        "TACTILE"
-    } else {
-        "SELKIES TACTILE"
-    };
-    let title_sz = if icon_only { 13.0 } else { 14.5 };
-    let title_meas = canvas.measure_text_face(Face::Bold, title_sz, title_str).0;
+    let app_title = ctx.state.app_title();
+    let title_sz = if icon_only { 13.5 } else { 15.0 };
+    let title_meas = canvas.measure_text_face(Face::Bold, title_sz, app_title).0;
     let title_alloc = title_meas.min(text_w);
-    let title_rect = [tx, rect[1] + 5.0, title_alloc, 18.0];
-    let fitted_title = canvas.fit_text_face(Face::Bold, title_sz, title_str, title_rect[2]);
+    let title_rect = [tx, rect[1] + 4.0, title_alloc, 18.0];
+    let fitted_title = canvas.fit_text_face(Face::Bold, title_sz, app_title, title_rect[2]);
     let _ = canvas.text_clipped_face(
         title_rect,
         title_sz,
@@ -582,10 +782,9 @@ fn draw_header(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [
         &fitted_title,
     );
 
-    // Transport pill (`WS` / `WR`) beside title.
     let mut badge_x = tx + title_alloc + 8.0;
     let badge_y = rect[1] + 4.0;
-    let badge_h = 19.0;
+    let badge_h = 18.0;
     let proto_lbl = match ctx.state.snapshot.transport {
         TransportKind::WebSockets => "WS",
         TransportKind::WebRtc => "WR",
@@ -605,7 +804,6 @@ fn draw_header(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [
         badge_x += proto_w + 6.0;
     }
 
-    // Role pill (`Controller` / `Collab` / `Viewer`) in jade when width allows.
     let role_lbl = match ctx.state.snapshot.role {
         SessionRole::Controller => "Controller",
         SessionRole::Collaborator => "Collab",
@@ -625,9 +823,8 @@ fn draw_header(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [
         );
     }
 
-    // Monospaced live stream subtitle below title.
     let subtitle = header_stream_subtitle(ctx.state);
-    let sub_rect = [tx, rect[1] + 26.0, text_w, 16.0];
+    let sub_rect = [tx, rect[1] + 24.0, text_w, 16.0];
     let sub_fg = secondary_ink(parent_bg, ctx.palette);
     let fitted_sub = canvas.fit_text_face(Face::Mono, 10.5, &subtitle, sub_rect[2]);
     let _ = canvas.text_clipped_face(
@@ -640,9 +837,9 @@ fn draw_header(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [
     );
 
     canvas.tag_element(
-        "tactile_title",
+        "selkies_title",
         ElementRole::Label,
-        &format!("SELKIES TACTILE | {subtitle}"),
+        &format!("{app_title} | {subtitle}"),
         [rect[0], rect[1], left_w, rect[3]],
         false,
         false,
@@ -650,58 +847,21 @@ fn draw_header(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [
         Some(parent_bg),
     );
 
-    // Right header action pills: theme, translucency, hide.
     let mut bx = rect[0] + rect[2] - right_w;
-    let theme_icon = if ctx.state.theme_dark {
-        icon::MOON
-    } else {
-        icon::SUN
-    };
-    let theme_lbl = if icon_only {
-        ""
-    } else if ctx.state.theme_dark {
-        "Obsidian"
-    } else {
-        "Porcelain"
-    };
     draw_header_pill(
         canvas,
         ctx,
         parent_bg,
         HeaderPill {
-            id: "theme:toggle",
-            icon: theme_icon,
-            label: theme_lbl,
-            accessible: if ctx.state.theme_dark {
-                "Theme: Obsidian"
-            } else {
-                "Theme: Porcelain"
-            },
-            rect: [bx, btn_y, w_theme, btn_h],
-            focused: ctx.focused_id == Some("theme:toggle"),
+            id: "modal:palette",
+            icon: icon::SEARCH,
+            label: if icon_only { "" } else { "Search" },
+            accessible: "Open Command Palette",
+            rect: [bx, btn_y, w_search, btn_h],
+            focused: ctx.focused_id == Some("modal:palette"),
         },
     );
-    bx += w_theme + gap;
-
-    let glass_lbl = if icon_only {
-        String::new()
-    } else {
-        translucency_badge(ctx.state.translucency)
-    };
-    draw_header_pill(
-        canvas,
-        ctx,
-        parent_bg,
-        HeaderPill {
-            id: "translucency:cycle",
-            icon: icon::LAYERS,
-            label: &glass_lbl,
-            accessible: "Cycle Glass Translucency",
-            rect: [bx, btn_y, w_glass, btn_h],
-            focused: ctx.focused_id == Some("translucency:cycle"),
-        },
-    );
-    bx += w_glass + gap;
+    bx += w_search + gap;
 
     draw_header_pill(
         canvas,
@@ -711,14 +871,14 @@ fn draw_header(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [
             id: "close_dashboard",
             icon: icon::CHEVRON_DOWN,
             label: if icon_only { "" } else { "Hide" },
-            accessible: "Hide TACTILE Sheet",
+            accessible: "Hide Dashboard",
             rect: [bx, btn_y, w_hide, btn_h],
             focused: ctx.focused_id == Some("close_dashboard"),
         },
     );
 }
 
-/// Quick action descriptor rendered in the horizontal ceramic Quick Action Strip.
+/// Quick action descriptor rendered in the horizontal ceramic Quick Strip.
 struct QuickTile<'a> {
     id: &'a str,
     role: ElementRole,
@@ -729,134 +889,146 @@ struct QuickTile<'a> {
     danger: bool,
 }
 
-/// Draws the single-row Quick Action Strip directly beneath the header bar.
+/// Draws the compact Quick Strip strictly from enabled Selkies capabilities and renderable flags.
 fn draw_quick_rail(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [f32; 4]) {
+    let r = ctx.renderable;
     let cond = conditional_ctx(ctx.state);
-    let trackpad_on = setting_bool(ctx.state, &cond, "input.trackpad_mode", false);
-    let kb_on = setting_bool(ctx.state, &cond, "input.keyboard_button", false);
-    let is_fullscreen = ctx.state.snapshot.display_mode == DisplayMode::Fullscreen;
-    let is_seamless = ctx.state.snapshot.display_mode == DisplayMode::Seamless;
-    let on_display_tab = (ctx.state.active_tab % 5) == 1;
+    let compact = rect[2] < 500.0;
+    let active_tab = ctx.state.active_tab % 5;
 
-    let fs_id = if on_display_tab {
-        "control:display.fullscreen"
-    } else if is_fullscreen {
-        "mode:windowed"
-    } else {
-        "mode:fullscreen"
-    };
-    let seamless_id = if on_display_tab {
-        "control:display.seamless_mode"
-    } else {
-        "mode:seamless"
+    let stats_mode = ctx.state.stats_overlay.mode;
+    let stats_sub = match stats_mode {
+        StatsOverlayMode::Off => "Off",
+        StatsOverlayMode::CompactStrip => "Strip",
+        StatsOverlayMode::FullPanel => "Full",
     };
 
-    let mut tiles: Vec<QuickTile<'_>> = vec![
-        QuickTile {
-            id: "control:input.trackpad_mode",
-            role: ElementRole::Toggle,
-            icon: icon::HAND_TAP,
-            title: if rect[2] < 460.0 {
-                "Touch"
+    let mut tiles: Vec<QuickTile<'_>> = vec![QuickTile {
+        id: "stats_overlay:cycle",
+        role: ElementRole::Button,
+        icon: icon::ACTIVITY,
+        title: if compact { "HUD" } else { "Stats HUD" },
+        sub: stats_sub.to_owned(),
+        active: stats_mode != StatsOverlayMode::Off,
+        danger: false,
+    }];
+
+    if r.fullscreen {
+        let is_fs = ctx.state.snapshot.display_mode == DisplayMode::Fullscreen;
+        tiles.push(QuickTile {
+            id: if is_fs {
+                "mode:windowed"
             } else {
-                "Touch Mode"
+                "mode:fullscreen"
             },
-            sub: if trackpad_on {
-                "Trackpad".to_owned()
-            } else {
-                "Direct".to_owned()
-            },
-            active: trackpad_on,
-            danger: false,
-        },
-        QuickTile {
-            id: "control:input.keyboard_button",
-            role: ElementRole::Toggle,
-            icon: icon::KEYBOARD,
-            title: if rect[2] < 460.0 { "Keys" } else { "Keyboard" },
-            sub: if kb_on {
-                "Shown".to_owned()
-            } else {
-                "Hidden".to_owned()
-            },
-            active: kb_on,
-            danger: false,
-        },
-        QuickTile {
-            id: "pad_overlay:cycle",
             role: ElementRole::Button,
-            icon: icon::GAMEPAD,
-            title: if rect[2] < 460.0 { "Pad" } else { "Touch Pad" },
-            sub: touch_gamepad_short(ctx.state.touch_gamepad).to_owned(),
-            active: ctx.state.touch_gamepad != TouchGamepadProfile::Off,
+            icon: if is_fs {
+                icon::EXIT_FULLSCREEN
+            } else {
+                icon::FULLSCREEN
+            },
+            title: if compact { "Full" } else { "Fullscreen" },
+            sub: if is_fs {
+                "Active".to_owned()
+            } else {
+                "Window".to_owned()
+            },
+            active: is_fs,
             danger: false,
-        },
-    ];
+        });
+    }
 
-    if ctx.state.snapshot.capabilities.supports_recording {
+    if r.gaming_mode && !ctx.is_touch() {
+        let gaming = setting_bool(ctx.state, &cond, "input.gaming_mode", false);
+        tiles.push(QuickTile {
+            id: "control:input.gaming_mode",
+            role: ElementRole::Toggle,
+            icon: icon::SPARKLE,
+            title: "Gaming",
+            sub: if gaming {
+                "Locked".to_owned()
+            } else {
+                "Off".to_owned()
+            },
+            active: gaming,
+            danger: false,
+        });
+    }
+
+    // Display tab renders a prominent Multi-Monitor card with `display2:open_picker`, so keep the
+    // Quick Strip entry on the other tabs to avoid duplicate element IDs on the same frame.
+    if !r.is_secondary_display && r.second_screen && active_tab != 1 {
+        tiles.push(QuickTile {
+            id: "display2:open_picker",
+            role: ElementRole::Button,
+            icon: icon::MONITOR,
+            title: if compact { "+Screen" } else { "Add Display" },
+            sub: "Extend".to_owned(),
+            active: ctx.state.screen_placement.open,
+            danger: false,
+        });
+    }
+
+    if r.recording {
         let rec_sub = if ctx.state.recording.active {
-            let m = ctx.state.recording.elapsed_secs / 60;
-            let s = ctx.state.recording.elapsed_secs % 60;
-            format!("{m:02}:{s:02}")
+            format_elapsed(ctx.state.recording.elapsed_secs)
         } else {
-            "Idle".to_owned()
+            "Ready".to_owned()
         };
         tiles.push(QuickTile {
             id: "recording:toggle",
             role: ElementRole::Toggle,
             icon: icon::RECORD,
-            title: if rect[2] < 460.0 { "Rec" } else { "Record MP4" },
+            title: "Record",
             sub: rec_sub,
             active: ctx.state.recording.active,
             danger: ctx.state.recording.active,
         });
     }
 
-    if rect[2] >= 520.0 {
-        tiles.insert(
-            2,
-            QuickTile {
-                id: "control:input.soft_keys",
-                role: ElementRole::Button,
-                icon: icon::TERMINAL,
-                title: "Soft Keys",
-                sub: "Macros".to_owned(),
-                active: false,
-                danger: false,
-            },
-        );
+    // Tools tab renders `gamepad:touch_toggle` inside its Live Gamepad section.
+    if (ctx.is_touch() || r.gamepads) && active_tab != 3 {
         tiles.push(QuickTile {
-            id: fs_id,
-            role: ElementRole::Button,
-            icon: if is_fullscreen {
-                icon::EXIT_FULLSCREEN
+            id: "gamepad:touch_toggle",
+            role: ElementRole::Toggle,
+            icon: icon::GAMEPAD,
+            title: if compact { "Pad" } else { "Touch Pad" },
+            sub: if ctx.state.touch_gamepad_open {
+                "Shown".to_owned()
             } else {
-                icon::FULLSCREEN
+                "Hidden".to_owned()
             },
-            title: "Fullscreen",
-            sub: if is_fullscreen {
-                "Active".to_owned()
-            } else {
-                "Windowed".to_owned()
-            },
-            active: is_fullscreen,
+            active: ctx.state.touch_gamepad_open,
             danger: false,
         });
-        if ctx.state.snapshot.capabilities.supports_seamless && rect[2] >= 680.0 {
-            tiles.push(QuickTile {
-                id: seamless_id,
-                role: ElementRole::Button,
-                icon: icon::GRID,
-                title: "Seamless",
-                sub: if is_seamless {
-                    "Active".to_owned()
-                } else {
-                    "Off".to_owned()
-                },
-                active: is_seamless,
-                danger: false,
-            });
-        }
+    }
+
+    if ctx.state.snapshot.capabilities.supports_seamless {
+        let is_seamless = ctx.state.snapshot.display_mode == DisplayMode::Seamless;
+        tiles.push(QuickTile {
+            id: if is_seamless {
+                "mode:windowed"
+            } else {
+                "mode:seamless"
+            },
+            role: ElementRole::Button,
+            icon: icon::GRID,
+            title: "Seamless",
+            sub: if is_seamless {
+                "Active".to_owned()
+            } else {
+                "Off".to_owned()
+            },
+            active: is_seamless,
+            danger: false,
+        });
+    }
+
+    // Bound tile count so touch viewports keep >= 48px targets and desktop rows stay readable.
+    let min_tile_w = if ctx.is_touch() { 70.0 } else { 90.0 };
+    let max_fit = (((rect[2] + GAP) / (min_tile_w + GAP)).floor() as usize).max(1);
+    if tiles.len() > max_fit {
+        tiles.truncate(max_fit);
     }
 
     let count = tiles.len().max(1);
@@ -877,7 +1049,7 @@ fn draw_quick_rail(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rec
     }
 }
 
-/// Renders one ceramic quick-action tile with Phosphor icon, bold title, and muted state subtitle.
+/// Renders one ceramic quick-action tile with Phosphor icon, hover glow, bold title, and status.
 fn draw_quick_tile(
     canvas: &mut Canvas,
     ctx: &DrawCtx<'_>,
@@ -887,25 +1059,31 @@ fn draw_quick_tile(
     focused: bool,
 ) {
     let radius = 12.0;
-    let fill = if tile.danger {
+    let hover_t = ctx.hover(tile.id);
+    let base_fill = if tile.danger {
         ctx.theme.crimson_soft.blend_over(ctx.theme.card_top)
     } else if tile.active {
         ctx.palette.accent_soft.blend_over(ctx.theme.card_top)
     } else {
         ctx.theme.card_top
     };
+    let fill = ctx.apply_hover_fill(base_fill, hover_t);
     let bg_solid = fill.blend_over(parent_bg);
     let fg = best_ink(bg_solid, ctx.palette);
 
-    if canvas.is_gpu() && (focused || tile.active || tile.danger) {
-        let glow_col = if focused {
-            ctx.palette.focus_halo.with_alpha(120)
-        } else if tile.danger {
-            ctx.theme.crimson.with_alpha(86)
+    if ctx.is_gpu {
+        if focused || tile.active || tile.danger {
+            let glow_col = if focused {
+                ctx.palette.focus_halo.with_alpha(120)
+            } else if tile.danger {
+                ctx.theme.crimson.with_alpha(92)
+            } else {
+                ctx.theme.accent_hi.with_alpha(72)
+            };
+            canvas.focus_glow(rect, radius, 6.0, glow_col);
         } else {
-            ctx.theme.accent_hi.with_alpha(70)
-        };
-        canvas.focus_glow(rect, radius, 6.0, glow_col);
+            ctx.emit_hover_glow(canvas, rect, radius, hover_t);
+        }
     }
 
     canvas.rounded_rect(rect, radius, fill);
@@ -915,13 +1093,15 @@ fn draw_quick_tile(
         ctx.theme.crimson
     } else if tile.active {
         ctx.palette.accent
+    } else if hover_t > 0.1 {
+        ui_kit::lerp_color(ctx.palette.border_subtle, ctx.theme.amber, hover_t * 0.5)
     } else {
         ctx.palette.border_subtle
     };
     canvas.outline(rect, radius, if focused { 2.0 } else { 1.0 }, border);
 
     let compact = rect[2] < 92.0;
-    let icon_sz = if compact { 15.0 } else { 17.0 };
+    let icon_sz = if compact { 14.5 } else { 16.5 };
     let icon_box = [
         rect[0] + if compact { 6.0 } else { 9.0 },
         rect[1] + (rect[3] - 20.0) * 0.5,
@@ -937,10 +1117,10 @@ fn draw_quick_tile(
     };
     canvas.icon(icon_box, icon_sz, tile.icon, icon_col);
 
-    let tx = icon_box[0] + icon_box[2] + if compact { 4.0 } else { 7.0 };
+    let tx = icon_box[0] + icon_box[2] + if compact { 4.0 } else { 6.0 };
     let tw = (rect[0] + rect[2] - tx - 6.0).max(12.0);
-    let title_rect = [tx, rect[1] + 8.0, tw, 15.0];
-    let sub_rect = [tx, rect[1] + 24.0, tw, 14.0];
+    let title_rect = [tx, rect[1] + 7.0, tw, 15.0];
+    let sub_rect = [tx, rect[1] + rect[3] - 19.0, tw, 13.0];
 
     let title_sz = if compact { 10.5 } else { 11.5 };
     let sub_sz = 9.5;
@@ -984,18 +1164,43 @@ fn draw_quick_tile(
     );
 }
 
-/// Draws the full-width 5-tab thumb-arc navigation bar anchored at the bottom of the sheet.
+/// Draws the 5-tab thumb-arc bottom navigation bar with a GPU-animated sliding rose-pink pill.
 fn draw_bottom_tab_bar(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [f32; 4]) {
     let tabs: [(&str, &str, &str, &str); 5] = [
         ("tab:0", icon::PLAY, "Stream", "sections.video.title"),
         ("tab:1", icon::MONITOR, "Display", "sections.screen.title"),
         ("tab:2", icon::SPEAKER, "Audio", "sections.audio.title"),
-        ("tab:3", icon::FOLDER, "Tools", "category.workspace"),
+        ("tab:3", icon::WRENCH, "Tools", "category.workspace"),
         ("tab:4", icon::ACTIVITY, "Stats", "sections.stats.title"),
     ];
     let active_idx = ctx.state.active_tab % 5;
     let count = tabs.len();
     let tab_w = ((rect[2] - GAP * ((count - 1) as f32)) / (count as f32)).max(MIN_TOUCH_PX);
+    let radius = 14.0;
+    let active_mid = ctx.theme.accent_hi.lerp(ctx.theme.accent_lo, 0.5);
+    let active_fg = contrast_on_accent(active_mid);
+
+    // Draw ONE smoothly sliding rose-pink active pill backed by `state.motion.tab_spring`.
+    let tab_pos = if ctx.is_gpu {
+        ctx.state.motion.tab_spring.current.clamp(0.0, 4.0)
+    } else {
+        active_idx as f32
+    };
+    let pill_x = rect[0] + tab_pos * (tab_w + GAP);
+    let pill_rect = [pill_x, rect[1], tab_w, rect[3]];
+    if ctx.is_gpu {
+        canvas.focus_glow(pill_rect, radius, 10.0, ctx.theme.accent_hi.with_alpha(124));
+    }
+    canvas.grad_h(pill_rect, radius, ctx.theme.accent_hi, ctx.theme.accent_lo);
+    if ctx.theme.specular_alpha > 0 {
+        let inset = radius.min(tab_w * 0.25);
+        canvas.hairline_h(
+            pill_x + inset,
+            rect[1] + 1.0,
+            (tab_w - inset * 2.0).max(0.0),
+            Color::rgba(255, 255, 255, 72),
+        );
+    }
 
     for (idx, &(id, glyph, en_short, i18n_key)) in tabs.iter().enumerate() {
         let x = rect[0] + (idx as f32) * (tab_w + GAP);
@@ -1005,27 +1210,26 @@ fn draw_bottom_tab_bar(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color,
         let tab_rect = [x, rect[1], tab_w, rect[3]];
         let active = idx == active_idx;
         let focused = ctx.focused_id == Some(id);
-        let radius = 14.0;
+        let hover_t = ctx.hover(id);
 
         let (bg_solid, fg) = if active {
-            let mid = ctx.theme.accent_hi.lerp(ctx.theme.accent_lo, 0.5);
-            if canvas.is_gpu() {
-                canvas.focus_glow(tab_rect, radius, 10.0, ctx.theme.accent_hi.with_alpha(120));
-            }
-            canvas.grad_h(tab_rect, radius, ctx.theme.accent_hi, ctx.theme.accent_lo);
             if focused {
                 canvas.outline(tab_rect, radius, 2.0, Color::WHITE);
             }
-            (mid, contrast_on_accent(mid))
+            (active_mid, active_fg)
         } else {
             let fill = if focused {
                 ctx.theme.card_top
+            } else if hover_t > 0.02 {
+                ctx.theme
+                    .card_top
+                    .with_alpha((hover_t * 140.0).round().clamp(0.0, 255.0) as u8)
             } else {
                 Color::TRANSPARENT
             };
             let bg = fill.blend_over(parent_bg);
             if focused {
-                if canvas.is_gpu() {
+                if ctx.is_gpu {
                     canvas.focus_glow(
                         tab_rect,
                         radius,
@@ -1035,19 +1239,29 @@ fn draw_bottom_tab_bar(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color,
                 }
                 canvas.rounded_rect(tab_rect, radius, fill);
                 canvas.outline(tab_rect, radius, 2.0, ctx.palette.focus_halo);
+            } else if hover_t > 0.02 {
+                canvas.rounded_rect(tab_rect, radius, fill);
+                ctx.emit_hover_glow(canvas, tab_rect, radius, hover_t * 0.65);
             }
-            (bg, secondary_ink(bg, ctx.palette))
+            let prox = (1.0 - (tab_pos - idx as f32).abs()).clamp(0.0, 1.0);
+            let idle_fg = secondary_ink(bg, ctx.palette);
+            let fg_col = if ctx.is_gpu && prox > 0.05 {
+                ui_kit::lerp_color(idle_fg, active_fg, prox)
+            } else {
+                idle_fg
+            };
+            (bg, fg_col)
         };
 
-        let icon_rect = [x, rect[1] + 5.0, tab_w, 22.0];
-        canvas.icon(icon_rect, 18.0, glyph, fg);
+        let icon_rect = [x, rect[1] + 5.0, tab_w, 20.0];
+        canvas.icon(icon_rect, 17.5, glyph, fg);
 
         let label = terse_tab_label(ctx.translator, en_short, i18n_key);
         let lbl_rect = [
             x + 4.0,
-            rect[1] + rect[3] - 19.0,
+            rect[1] + rect[3] - 18.0,
             (tab_w - 8.0).max(8.0),
-            15.0,
+            14.0,
         ];
         let face = if active { Face::Bold } else { Face::Regular };
         let fit_lbl = canvas.fit_text_face(face, 10.5, &label, lbl_rect[2]);
@@ -1066,31 +1280,31 @@ fn draw_bottom_tab_bar(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color,
     }
 }
 
-/// Draws Tab 0 (`Stream`): One-Tap Stream Profiles card, Transport & Codec card, Rate & Cadence
-/// Scrubbers card, and Stream Channel pills.
+/// Draws Tab 0 (`Stream`): Quality Presets, Transport & Direct Encoder / Rate Control / Video
+/// Toggles, Draggable Scrubbers, and Real Stream Channel Toggles.
 fn draw_tab_stream(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [f32; 4]) {
     let bottom = rect[1] + rect[3];
     let compact_h = rect[3] < 240.0;
     let wide = rect[2] >= 620.0;
     let mut y = rect[1];
 
-    // 1. One-Tap Stream Profiles ceramic card (file-driven state.presets.presets).
+    // 1. Quality Presets (`preset:<id>`, file-driven from `state.presets.presets`).
     if !ctx.state.presets.presets.is_empty() {
         let presets: Vec<&QualityPreset> = ctx.state.presets.presets.iter().take(4).collect();
-        let cols = if rect[2] >= 520.0 {
+        let cols = if rect[2] >= 500.0 {
             presets.len().max(1)
         } else {
             2
         };
         let rows = presets.len().div_ceil(cols);
-        let preset_h = if compact_h { MIN_TOUCH_PX } else { 54.0 };
+        let preset_h = if compact_h { MIN_TOUCH_PX } else { 50.0 };
         let card_pad = if compact_h { 8.0 } else { CARD_PAD };
-        let head_h = 20.0;
+        let head_h = 18.0;
         let card_h = card_pad * 2.0
             + head_h
             + 6.0
             + (rows as f32) * preset_h
-            + ((rows.saturating_sub(1)) as f32) * GAP;
+            + ((rows.saturating_sub(1)) as f32) * TIGHT_GAP;
 
         if y + card_h <= bottom + 0.5 {
             let card_rect = [rect[0], y, rect[2], card_h];
@@ -1098,7 +1312,6 @@ fn draw_tab_stream(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rec
             let inner_x = card_rect[0] + card_pad;
             let inner_w = card_rect[2] - card_pad * 2.0;
 
-            // Card header: title + active preset amber pill.
             let active_name = ctx
                 .state
                 .active_preset_id
@@ -1114,10 +1327,10 @@ fn draw_tab_stream(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rec
             ];
             let kicker_fg = best_ink(card_bg, ctx.palette);
             let fit_head =
-                canvas.fit_text_face(Face::Bold, 12.5, "One-Tap Stream Profiles", kicker_rect[2]);
+                canvas.fit_text_face(Face::Bold, 12.0, "Quality Presets", kicker_rect[2]);
             let _ = canvas.text_clipped_face(
                 kicker_rect,
-                12.5,
+                12.0,
                 Face::Bold,
                 kicker_fg,
                 TextAlign::Left,
@@ -1145,11 +1358,12 @@ fn draw_tab_stream(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rec
                 let start = row_idx * cols;
                 let end = (start + cols).min(presets.len());
                 let slice = &presets[start..end];
-                let item_w = ((inner_w - GAP * ((slice.len() - 1) as f32)) / (slice.len() as f32))
+                let item_w = ((inner_w - TIGHT_GAP * ((slice.len() - 1) as f32))
+                    / (slice.len() as f32))
                     .max(MIN_TOUCH_PX);
-                let py = grid_y0 + (row_idx as f32) * (preset_h + GAP);
+                let py = grid_y0 + (row_idx as f32) * (preset_h + TIGHT_GAP);
                 for (c_idx, preset) in slice.iter().enumerate() {
-                    let px = inner_x + (c_idx as f32) * (item_w + GAP);
+                    let px = inner_x + (c_idx as f32) * (item_w + TIGHT_GAP);
                     draw_preset_card(canvas, ctx, card_bg, preset, [px, py, item_w, preset_h]);
                 }
             }
@@ -1158,9 +1372,8 @@ fn draw_tab_stream(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rec
         }
     }
 
-    // 2. Bottom section: Transport & Codec + Rate & Cadence Scrubbers.
     let rem_h = (bottom - y).max(0.0);
-    if rem_h < MIN_TOUCH_PX + 20.0 {
+    if rem_h < MIN_TOUCH_PX + 16.0 {
         return;
     }
 
@@ -1168,24 +1381,27 @@ fn draw_tab_stream(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rec
         let col_w = (rect[2] - ROW_GAP) * 0.5;
         let left_rect = [rect[0], y, col_w, rem_h];
         let right_rect = [rect[0] + col_w + ROW_GAP, y, col_w, rem_h];
-        draw_stream_transport_card(canvas, ctx, parent_bg, left_rect, compact_h);
+        draw_stream_codec_card(canvas, ctx, parent_bg, left_rect, compact_h);
         draw_stream_scrubbers_card(canvas, ctx, parent_bg, right_rect, compact_h);
     } else {
-        // Stacked cards on narrow viewports (e.g., MobilePortrait) sized so Transport, 6-codec
-        // strip, and both Framerate + Video Bitrate scrubbers stay visible without clipping.
-        let transport_h = if rem_h >= 348.0 {
-            182.0
+        let codec_h = if rem_h >= 340.0 {
+            196.0
         } else if rem_h >= 240.0 {
-            142.0
+            148.0
         } else {
             rem_h
         };
-        let top_rect = [rect[0], y, rect[2], transport_h];
-        draw_stream_transport_card(canvas, ctx, parent_bg, top_rect, compact_h);
-        y += transport_h + ROW_GAP;
+        draw_stream_codec_card(
+            canvas,
+            ctx,
+            parent_bg,
+            [rect[0], y, rect[2], codec_h],
+            compact_h,
+        );
+        y += codec_h + ROW_GAP;
 
         let scrub_h = (bottom - y).max(0.0);
-        if scrub_h >= 104.0 {
+        if scrub_h >= 96.0 {
             draw_stream_scrubbers_card(
                 canvas,
                 ctx,
@@ -1197,8 +1413,7 @@ fn draw_tab_stream(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rec
     }
 }
 
-/// Draws a single preset profile card (`preset:<id>`) with glowing pink selection state and mono
-/// spec summary.
+/// Draws a single file-driven preset profile card (`preset:<id>`).
 fn draw_preset_card(
     canvas: &mut Canvas,
     ctx: &DrawCtx<'_>,
@@ -1209,26 +1424,35 @@ fn draw_preset_card(
     let id = format!("preset:{}", preset.id);
     let active = ctx.state.active_preset_id.as_deref() == Some(preset.id.as_str());
     let focused = ctx.focused_id == Some(id.as_str());
+    let hover_t = ctx.hover(&id);
     let radius = 12.0;
 
     let (fill_l, fill_r) = if active {
         (
-            ctx.palette.accent_soft.blend_over(ctx.theme.card_top),
-            ctx.theme.amber_soft.blend_over(ctx.theme.card_bot),
+            ctx.apply_hover_fill(
+                ctx.palette.accent_soft.blend_over(ctx.theme.card_top),
+                hover_t,
+            ),
+            ctx.apply_hover_fill(ctx.theme.amber_soft.blend_over(ctx.theme.card_bot), hover_t),
         )
     } else {
-        (ctx.palette.surface_2, ctx.palette.surface_2)
+        let f = ctx.apply_hover_fill(ctx.palette.surface_2, hover_t);
+        (f, f)
     };
     let bg_solid = fill_l.lerp(fill_r, 0.5).blend_over(parent_bg);
     let fg = best_ink(bg_solid, ctx.palette);
 
-    if canvas.is_gpu() && (focused || active) {
-        let glow = if focused {
-            ctx.palette.focus_halo.with_alpha(130)
+    if ctx.is_gpu {
+        if focused || active {
+            let glow = if focused {
+                ctx.palette.focus_halo.with_alpha(130)
+            } else {
+                ctx.theme.accent_hi.with_alpha(80)
+            };
+            canvas.focus_glow(rect, radius, 7.0, glow);
         } else {
-            ctx.theme.accent_hi.with_alpha(80)
-        };
-        canvas.focus_glow(rect, radius, 7.0, glow);
+            ctx.emit_hover_glow(canvas, rect, radius, hover_t);
+        }
     }
 
     if active {
@@ -1240,6 +1464,8 @@ fn draw_preset_card(
         ctx.palette.focus_halo
     } else if active {
         ctx.palette.accent
+    } else if hover_t > 0.1 {
+        ui_kit::lerp_color(ctx.palette.border_subtle, ctx.theme.amber, hover_t * 0.5)
     } else {
         ctx.palette.border_subtle
     };
@@ -1250,19 +1476,19 @@ fn draw_preset_card(
         border,
     );
 
-    let pad_x = 10.0;
+    let pad_x = 9.0;
     let tw = (rect[2] - pad_x * 2.0).max(16.0);
-    let title_rect = [rect[0] + pad_x, rect[1] + 8.0, tw, 16.0];
-    let spec_rect = [rect[0] + pad_x, rect[1] + rect[3] - 20.0, tw, 14.0];
+    let title_rect = [rect[0] + pad_x, rect[1] + 7.0, tw, 16.0];
+    let spec_rect = [rect[0] + pad_x, rect[1] + rect[3] - 19.0, tw, 13.0];
 
     let spec = preset_spec_summary(preset, rect[2] < 185.0);
-    let fit_title = canvas.fit_text_face(Face::Bold, 12.0, &preset.label, title_rect[2]);
+    let fit_title = canvas.fit_text_face(Face::Bold, 11.5, &preset.label, title_rect[2]);
     let fit_spec = canvas.fit_text_face(Face::Mono, 9.5, &spec, spec_rect[2]);
     let sub_fg = secondary_ink(bg_solid, ctx.palette);
 
     let _ = canvas.text_clipped_face(
         title_rect,
-        12.0,
+        11.5,
         Face::Bold,
         fg,
         TextAlign::Left,
@@ -1289,9 +1515,10 @@ fn draw_preset_card(
     );
 }
 
-/// Draws the left Tab 0 ceramic card: Transport & Codec (WebSockets/WebRTC toggle, 6-codec pill
-/// strip, and Full Color / 10-Bit / Paint-Over toggle switches).
-fn draw_stream_transport_card(
+/// Draws the Tab 0 Transport & Codec card: dual-mode transport buttons (ONLY when
+/// `r.enable_dual_mode`), dynamic direct-select `set:encoder:*` chips from
+/// `state.allowed_encoders()`, rate control (`set:rate_control_mode:*`), and conditional toggles.
+fn draw_stream_codec_card(
     canvas: &mut Canvas,
     ctx: &DrawCtx<'_>,
     parent_bg: Color,
@@ -1299,265 +1526,351 @@ fn draw_stream_transport_card(
     compact_h: bool,
 ) {
     let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, rect, 16.0);
-    let tight = compact_h || rect[3] < 200.0;
-    let pad = if tight { 9.0 } else { CARD_PAD };
+    let tight = compact_h || rect[3] < 210.0;
+    let pad = if tight { 8.0 } else { CARD_PAD };
     let x = rect[0] + pad;
     let w = (rect[2] - pad * 2.0).max(MIN_TOUCH_PX);
     let bottom = rect[1] + rect[3] - pad;
     let mut y = rect[1] + pad;
+    let ctl_h = ctx.control_h();
+    let cond = conditional_ctx(ctx.state);
+    let sub_fg = secondary_ink(card_bg, ctx.palette);
 
-    // Header: Transport & Codec + sky Explicit Pick pill.
-    let head_h = 20.0;
-    let pill_w = 110.0_f32.min(w * 0.44);
+    let encoders = ctx.state.allowed_encoders();
+    let active_enc = active_encoder_value(ctx.state, &cond);
+    let active_enc_label = encoder_short_label(&active_enc);
+
+    let head_h = 18.0;
     let fg = best_ink(card_bg, ctx.palette);
+    let pill_w = 72.0_f32.min(w * 0.32);
     let title_box = [x, y, (w - pill_w - 8.0).max(20.0), head_h];
-    let fit_title = canvas.fit_text_face(Face::Bold, 12.5, "Transport & Codec", title_box[2]);
-    let _ = canvas.text_clipped_face(title_box, 12.5, Face::Bold, fg, TextAlign::Left, &fit_title);
+    let head_title = if ctx.renderable.enable_dual_mode {
+        "Transport & Codec"
+    } else {
+        "Codec & Encoding"
+    };
+    let fit_title = canvas.fit_text_face(Face::Bold, 12.0, head_title, title_box[2]);
+    let _ = canvas.text_clipped_face(title_box, 12.0, Face::Bold, fg, TextAlign::Left, &fit_title);
 
     let sky_bg = ctx.theme.sky_soft.blend_over(card_bg);
     let sky_fg = wcag_accent_ink(ctx.theme.sky, sky_bg, ctx.palette);
     ui_kit::badge_pill(
         canvas,
         [x + w - pill_w, y, pill_w, head_h],
-        "Explicit Pick",
+        active_enc_label,
         sky_fg,
         sky_bg,
         ctx.theme.sky.with_alpha(120),
     );
-    y += head_h + if tight { 5.0 } else { 8.0 };
+    y += head_h + if tight { 4.0 } else { 7.0 };
 
-    let ctl_h = ctx.control_h();
-    let cond = conditional_ctx(ctx.state);
-
-    // Compact landscape layout places Transport and Encoder side-by-side on one 48px row.
+    // Compact landscape mode: render top encoder chips directly on one row.
     if compact_h {
         if y + ctl_h <= bottom + 0.5 {
-            let half_w = (w - GAP) * 0.5;
-            draw_transport_segmented(canvas, ctx, card_bg, [x, y, half_w, ctl_h]);
-            draw_codec_pill_strip(
+            draw_encoder_chip_rows(
                 canvas,
                 ctx,
-                &cond,
                 card_bg,
-                [x + half_w + GAP, y, half_w, ctl_h],
+                &encoders,
+                &active_enc,
+                [x, y, w, ctl_h],
+                ctl_h,
             );
         }
         return;
     }
 
-    // Sub-kicker + Dual-mode WebSockets / WebRTC segmented bar.
-    let sub_fg = secondary_ink(card_bg, ctx.palette);
-    let sub_h = if tight { 14.0 } else { 16.0 };
-    let sec_gap = if tight { 6.0 } else { 10.0 };
-    if y + sub_h + ctl_h <= bottom + 0.5 {
-        let lbl = canvas.fit_text_face(Face::Regular, 10.5, "Streaming Transport (Dual-Mode)", w);
+    let lbl_h = 14.0;
+    let sec_gap = if tight { 5.0 } else { 8.0 };
+
+    // 1. Streaming Transport buttons ONLY when `r.enable_dual_mode` is true.
+    if ctx.renderable.enable_dual_mode && y + lbl_h + ctl_h <= bottom + 0.5 {
+        let lbl = canvas.fit_text_face(Face::Regular, 10.0, "Streaming Transport", w);
         let _ = canvas.text_clipped_face(
             [x, y, w, 13.0],
-            10.5,
+            10.0,
             Face::Regular,
             sub_fg,
             TextAlign::Left,
             &lbl,
         );
-        y += sub_h;
-        draw_transport_segmented(canvas, ctx, card_bg, [x, y, w, ctl_h]);
-        y += ctl_h + sec_gap;
-    }
+        y += lbl_h;
 
-    // Sub-kicker + Crisp 6-codec pill row (`H.264`, `H.265`, `VP8`, `VP9`, `AV1`, `JPEG`).
-    if y + sub_h + ctl_h <= bottom + 0.5 {
-        let lbl = canvas.fit_text_face(Face::Regular, 10.5, "Video Encoder", w);
-        let _ = canvas.text_clipped_face(
-            [x, y, w, 13.0],
-            10.5,
-            Face::Regular,
-            sub_fg,
-            TextAlign::Left,
-            &lbl,
+        let half = (w - TIGHT_GAP) * 0.5;
+        let is_ws = ctx.state.snapshot.transport == TransportKind::WebSockets;
+        draw_ceramic_button(
+            canvas,
+            ctx,
+            card_bg,
+            CeramicBtn {
+                id: "set:transport:websockets",
+                role: ElementRole::Chip,
+                icon: None,
+                label: "WebSockets",
+                rect: [x, y, half, ctl_h],
+                active: is_ws,
+                gradient_active: is_ws,
+                danger: false,
+                focused: ctx.focused_id == Some("set:transport:websockets"),
+            },
         );
-        y += sub_h;
-        draw_codec_pill_strip(canvas, ctx, &cond, card_bg, [x, y, w, ctl_h]);
+        draw_ceramic_button(
+            canvas,
+            ctx,
+            card_bg,
+            CeramicBtn {
+                id: "set:transport:webrtc",
+                role: ElementRole::Chip,
+                icon: None,
+                label: "WebRTC",
+                rect: [x + half + TIGHT_GAP, y, half, ctl_h],
+                active: !is_ws,
+                gradient_active: !is_ws,
+                danger: false,
+                focused: ctx.focused_id == Some("set:transport:webrtc"),
+            },
+        );
         y += ctl_h + sec_gap;
     }
 
-    // Bottom row of real ui_kit::toggle_switch toggles (`Full Color`, `10-Bit`, `Paint-Over`).
-    if y + ctl_h <= bottom + 0.5 {
-        let toggles: [(&str, &str, &str); 3] = [
-            ("control:video.chroma_444", "video_fullcolor", "Full Color"),
-            ("control:video.ten_bit", "video_10bit", "10-Bit"),
-            (
-                "control:video.paint_over",
-                "use_paint_over_quality",
-                "Paint-Over",
-            ),
-        ];
-        let tile_w = ((w - GAP * 2.0) / 3.0).max(MIN_TOUCH_PX);
-        for (idx, &(id, key, label)) in toggles.iter().enumerate() {
-            let tx = x + (idx as f32) * (tile_w + GAP);
-            if tx + tile_w > x + w + 0.5 {
-                break;
-            }
-            let on = setting_bool(ctx.state, &cond, key, false);
-            draw_compact_toggle_chip(
+    // 2. Direct-select Video Encoder chips from `state.allowed_encoders()`.
+    if !encoders.is_empty() {
+        let single_row_w = if encoders.len() <= 1 {
+            w
+        } else {
+            (w - TIGHT_GAP * ((encoders.len() - 1) as f32)) / (encoders.len() as f32)
+        };
+        let min_chip_w = if ctx.is_touch() { MIN_TOUCH_PX } else { 52.0 };
+        let enc_rows = if single_row_w < min_chip_w && encoders.len() > 3 {
+            2
+        } else {
+            1
+        };
+        let enc_h = (enc_rows as f32) * ctl_h + ((enc_rows - 1) as f32) * TIGHT_GAP;
+        let show_lbl = y + lbl_h + enc_h <= bottom + 0.5;
+        if show_lbl {
+            let lbl = canvas.fit_text_face(Face::Regular, 10.0, "Video Encoder", w);
+            let _ = canvas.text_clipped_face(
+                [x, y, w, 13.0],
+                10.0,
+                Face::Regular,
+                sub_fg,
+                TextAlign::Left,
+                &lbl,
+            );
+            y += lbl_h;
+        }
+        if y + ctl_h <= bottom + 0.5 {
+            let used_h = draw_encoder_chip_rows(
                 canvas,
                 ctx,
                 card_bg,
-                id,
-                label,
-                on,
-                [tx, y, tile_w, ctl_h],
-                ctx.focused_id == Some(id),
+                &encoders,
+                &active_enc,
+                [x, y, w, (bottom - y).max(ctl_h)],
+                ctl_h,
+            );
+            y += used_h + sec_gap;
+        }
+    }
+
+    // 3. Rate Control direct buttons (`set:rate_control_mode:cbr`, `set:rate_control_mode:crf`).
+    let is_jpeg = active_enc.eq_ignore_ascii_case("jpeg");
+    if ctx.renderable.enable_rate_control && !is_jpeg && y + ctl_h <= bottom + 0.5 {
+        let modes = ctx.state.allowed_rate_controls();
+        let cur_rc = ctx
+            .state
+            .settings
+            .resolve("rate_control_mode", &cond)
+            .value
+            .as_str()
+            .unwrap_or("cbr")
+            .to_ascii_lowercase();
+        let show_lbl = y + lbl_h + ctl_h <= bottom + 0.5;
+        if show_lbl {
+            let lbl = canvas.fit_text_face(Face::Regular, 10.0, "Rate Control", w);
+            let _ = canvas.text_clipped_face(
+                [x, y, w, 13.0],
+                10.0,
+                Face::Regular,
+                sub_fg,
+                TextAlign::Left,
+                &lbl,
+            );
+            y += lbl_h;
+        }
+        let count = modes.len().max(1);
+        let item_w = ((w - TIGHT_GAP * ((count - 1) as f32)) / (count as f32)).max(MIN_TOUCH_PX);
+        for (idx, mode) in modes.iter().enumerate() {
+            let mx = x + (idx as f32) * (item_w + TIGHT_GAP);
+            if mx + item_w > x + w + 0.5 {
+                break;
+            }
+            let lower = mode.to_ascii_lowercase();
+            let id = format!("set:rate_control_mode:{lower}");
+            let label = match lower.as_str() {
+                "cbr" => "CBR Bitrate",
+                "crf" => "CRF Quality",
+                "vbr" => "VBR",
+                _ => mode.as_str(),
+            };
+            let active = cur_rc == lower;
+            draw_ceramic_button(
+                canvas,
+                ctx,
+                card_bg,
+                CeramicBtn {
+                    id: &id,
+                    role: ElementRole::Chip,
+                    icon: None,
+                    label,
+                    rect: [mx, y, item_w, ctl_h],
+                    active,
+                    gradient_active: active,
+                    danger: false,
+                    focused: ctx.focused_id == Some(id.as_str()),
+                },
             );
         }
-    }
-}
-
-/// Draws the glowing dual-mode `WebSockets` vs `WebRTC` segmented selector
-/// (`control:telemetry.transport_switch`).
-fn draw_transport_segmented(
-    canvas: &mut Canvas,
-    ctx: &DrawCtx<'_>,
-    parent_bg: Color,
-    rect: [f32; 4],
-) {
-    let id = "control:telemetry.transport_switch";
-    let focused = ctx.focused_id == Some(id);
-    let is_ws = ctx.state.snapshot.transport == TransportKind::WebSockets;
-    let half = (rect[2] - 6.0) * 0.5;
-    let left_r = [rect[0], rect[1], half, rect[3]];
-    let right_r = [rect[0] + half + 6.0, rect[1], half, rect[3]];
-
-    let active_mid = ctx.theme.accent_hi.lerp(ctx.theme.accent_lo, 0.5);
-    let inactive_fill = ctx.palette.surface_2;
-    let inactive_solid = inactive_fill.blend_over(parent_bg);
-
-    for (seg_rect, label, active) in [(left_r, "WebSockets", is_ws), (right_r, "WebRTC", !is_ws)] {
-        let radius = 12.0;
-        let fg = if active {
-            if canvas.is_gpu() {
-                canvas.focus_glow(seg_rect, radius, 9.0, ctx.theme.accent_hi.with_alpha(120));
-            }
-            canvas.grad_h(seg_rect, radius, ctx.theme.accent_hi, ctx.theme.accent_lo);
-            contrast_on_accent(active_mid)
-        } else {
-            canvas.rounded_rect(seg_rect, radius, inactive_fill);
-            canvas.outline(seg_rect, radius, 1.0, ctx.palette.border_subtle);
-            secondary_ink(inactive_solid, ctx.palette)
-        };
-        let tbox = [
-            seg_rect[0] + 6.0,
-            seg_rect[1] + 6.0,
-            (seg_rect[2] - 12.0).max(8.0),
-            seg_rect[3] - 12.0,
-        ];
-        let fit = canvas.fit_text_face(Face::Bold, 12.0, label, tbox[2]);
-        let _ = canvas.text_clipped_face(tbox, 12.0, Face::Bold, fg, TextAlign::Center, &fit);
+        y += ctl_h + sec_gap;
     }
 
-    if focused {
-        if canvas.is_gpu() {
-            canvas.focus_glow(rect, 13.0, 8.0, ctx.palette.focus_halo.with_alpha(130));
-        }
-        canvas.outline(rect, 13.0, 2.0, ctx.palette.focus_halo);
-    }
-
-    let active_lbl = if is_ws { "WebSockets" } else { "WebRTC" };
-    canvas.tag_element(
-        id,
-        ElementRole::Chip,
-        &format!("Transport: {active_lbl}"),
-        rect,
-        focused,
-        true,
-        Some(contrast_on_accent(active_mid)),
-        Some(active_mid),
-    );
-}
-
-/// Draws the 6-codec pill strip (`H.264`, `H.265`, `VP8`, `VP9`, `AV1`, `JPEG`) bound to
-/// `control:video.encoder`.
-fn draw_codec_pill_strip(
-    canvas: &mut Canvas,
-    ctx: &DrawCtx<'_>,
-    cond: &ConditionalContext,
-    parent_bg: Color,
-    rect: [f32; 4],
-) {
-    let id = "control:video.encoder";
-    let focused = ctx.focused_id == Some(id);
-    let resolved = ctx.state.settings.resolve("encoder", cond);
-    let cur_enc = resolved
-        .value
-        .as_str()
-        .unwrap_or("x264enc")
-        .to_ascii_lowercase();
-
-    let codecs: [(&str, bool); 6] = [
-        ("H.264", cur_enc.contains("264") || cur_enc.is_empty()),
-        ("H.265", cur_enc.contains("265") || cur_enc.contains("hevc")),
-        ("VP8", cur_enc.contains("vp8")),
-        ("VP9", cur_enc.contains("vp9")),
-        ("AV1", cur_enc.contains("av1")),
-        ("JPEG", cur_enc.contains("jpeg")),
+    // 4. Conditional Video Toggles gated on `state.is_setting_visible(...)`.
+    let candidates: [(&str, &str, &str); 4] = [
+        ("control:video.chroma_444", "video_fullcolor", "4:4:4"),
+        ("control:video.ten_bit", "video_10bit", "10-Bit"),
+        (
+            "control:video.paint_over",
+            "use_paint_over_quality",
+            "Paint-Over",
+        ),
+        (
+            "control:video.streaming_mode",
+            "video_streaming_mode",
+            "Stream Mode",
+        ),
     ];
-
-    let pill_gap = 5.0;
-    let count = if rect[2] < 240.0 { 4 } else { codecs.len() };
-    let pill_w = (rect[2] - pill_gap * ((count - 1) as f32)) / (count as f32);
-    let active_mid = ctx.theme.accent_hi.lerp(ctx.theme.accent_lo, 0.5);
-    let inactive_solid = ctx.palette.surface_2.blend_over(parent_bg);
-
-    for (idx, &(name, is_active)) in codecs.iter().take(count).enumerate() {
-        let px = rect[0] + (idx as f32) * (pill_w + pill_gap);
-        let pr = [px, rect[1], pill_w, rect[3]];
-        let radius = 11.0;
-        let fg = if is_active {
-            if canvas.is_gpu() {
-                canvas.focus_glow(pr, radius, 8.0, ctx.theme.accent_hi.with_alpha(120));
-            }
-            canvas.grad_h(pr, radius, ctx.theme.accent_hi, ctx.theme.accent_lo);
-            contrast_on_accent(active_mid)
+    let visible: Vec<(&str, &str, &str)> = candidates
+        .into_iter()
+        .filter(|&(_, key, _)| ctx.state.is_setting_visible(key))
+        .collect();
+    if !visible.is_empty() && y + ctl_h <= bottom + 0.5 {
+        let cols: usize = if visible.len() <= 2 || w < 360.0 {
+            2.min(visible.len())
+        } else if y + ctl_h * 2.0 + TIGHT_GAP <= bottom + 0.5 {
+            2
         } else {
-            canvas.rounded_rect(pr, radius, ctx.palette.surface_2);
-            canvas.outline(pr, radius, 1.0, ctx.palette.border_subtle);
-            secondary_ink(inactive_solid, ctx.palette)
+            visible.len().min(4)
         };
-        let tbox = [
-            px + 3.0,
-            rect[1] + 6.0,
-            (pill_w - 6.0).max(8.0),
-            rect[3] - 12.0,
-        ];
-        let font_sz = if pill_w < 54.0 { 10.0 } else { 11.5 };
-        let fit = canvas.fit_text_face(Face::Bold, font_sz, name, tbox[2]);
-        let _ = canvas.text_clipped_face(tbox, font_sz, Face::Bold, fg, TextAlign::Center, &fit);
-    }
-
-    if focused {
-        if canvas.is_gpu() {
-            canvas.focus_glow(rect, 12.0, 8.0, ctx.palette.focus_halo.with_alpha(130));
+        let rows = visible.len().div_ceil(cols);
+        for row_idx in 0..rows {
+            let ry = y + (row_idx as f32) * (ctl_h + TIGHT_GAP);
+            if ry + ctl_h > bottom + 0.5 {
+                break;
+            }
+            let start = row_idx * cols;
+            let end = (start + cols).min(visible.len());
+            let slice = &visible[start..end];
+            let tile_w = ((w - TIGHT_GAP * ((slice.len() - 1) as f32)) / (slice.len() as f32))
+                .max(MIN_TOUCH_PX);
+            for (c_idx, &(id, key, label)) in slice.iter().enumerate() {
+                let tx = x + (c_idx as f32) * (tile_w + TIGHT_GAP);
+                if tx + tile_w > x + w + 0.5 {
+                    break;
+                }
+                let on = setting_bool(ctx.state, &cond, key, false);
+                draw_compact_toggle_chip(
+                    canvas,
+                    ctx,
+                    card_bg,
+                    ToggleChipSpec {
+                        id,
+                        motion_key: key,
+                        label,
+                        on,
+                        rect: [tx, ry, tile_w, ctl_h],
+                        focused: ctx.focused_id == Some(id),
+                    },
+                );
+            }
         }
-        canvas.outline(rect, 12.0, 2.0, ctx.palette.focus_halo);
     }
-
-    let active_name = codecs
-        .iter()
-        .find(|&&(_, a)| a)
-        .map_or("H.264", |&(n, _)| n);
-    canvas.tag_element(
-        id,
-        ElementRole::Chip,
-        &format!("Video Encoder: {active_name}"),
-        rect,
-        focused,
-        true,
-        Some(contrast_on_accent(active_mid)),
-        Some(active_mid),
-    );
 }
 
-/// Draws the right Tab 0 ceramic card: Rate & Cadence Scrubbers (Framerate and Video Bitrate
-/// horizontal gesture scrubbers) plus Stream Channel quick pills.
+/// Draws dynamic direct-select `set:encoder:<enc>` chips in 1 or 2 clean rows and returns total
+/// consumed height.
+fn draw_encoder_chip_rows(
+    canvas: &mut Canvas,
+    ctx: &DrawCtx<'_>,
+    parent_bg: Color,
+    encoders: &[String],
+    active_enc: &str,
+    rect: [f32; 4],
+    ctl_h: f32,
+) -> f32 {
+    if encoders.is_empty() || rect[3] < ctl_h {
+        return 0.0;
+    }
+    let min_chip_w = if ctx.is_touch() { MIN_TOUCH_PX } else { 52.0 };
+    let max_per_row = (((rect[2] + TIGHT_GAP) / (min_chip_w + TIGHT_GAP)).floor() as usize)
+        .max(1)
+        .min(encoders.len());
+    let cols = if max_per_row >= encoders.len() {
+        encoders.len()
+    } else {
+        encoders.len().div_ceil(2).min(max_per_row).max(1)
+    };
+    let rows = encoders.len().div_ceil(cols);
+    let bottom = rect[1] + rect[3];
+    let mut drawn_rows = 0_usize;
+
+    for row_idx in 0..rows {
+        let ry = rect[1] + (row_idx as f32) * (ctl_h + TIGHT_GAP);
+        if ry + ctl_h > bottom + 0.5 {
+            break;
+        }
+        let start = row_idx * cols;
+        let end = (start + cols).min(encoders.len());
+        let slice = &encoders[start..end];
+        let pill_w = ((rect[2] - TIGHT_GAP * ((slice.len() - 1) as f32)) / (slice.len() as f32))
+            .max(MIN_TOUCH_PX);
+        for (c_idx, enc) in slice.iter().enumerate() {
+            let px = rect[0] + (c_idx as f32) * (pill_w + TIGHT_GAP);
+            if px + pill_w > rect[0] + rect[2] + 0.5 {
+                break;
+            }
+            let id = format!("set:encoder:{enc}");
+            let label = encoder_short_label(enc);
+            let active = encoder_matches(active_enc, enc);
+            draw_ceramic_button(
+                canvas,
+                ctx,
+                parent_bg,
+                CeramicBtn {
+                    id: &id,
+                    role: ElementRole::Chip,
+                    icon: None,
+                    label,
+                    rect: [px, ry, pill_w, ctl_h],
+                    active,
+                    gradient_active: active,
+                    danger: false,
+                    focused: ctx.focused_id == Some(id.as_str()),
+                },
+            );
+        }
+        drawn_rows += 1;
+    }
+
+    if drawn_rows == 0 {
+        0.0
+    } else {
+        (drawn_rows as f32) * ctl_h + ((drawn_rows - 1) as f32) * TIGHT_GAP
+    }
+}
+
+/// Draws the right Tab 0 card: draggable `ElementRole::Slider` scrubbers wired to
+/// [`widgets::slider_fraction_for_setting`] plus real gated stream channel toggles.
 fn draw_stream_scrubbers_card(
     canvas: &mut Canvas,
     ctx: &DrawCtx<'_>,
@@ -1566,20 +1879,19 @@ fn draw_stream_scrubbers_card(
     compact_h: bool,
 ) {
     let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, rect, 16.0);
-    let tight = compact_h || rect[3] < 190.0;
-    let pad = if tight { 9.0 } else { CARD_PAD };
+    let tight = compact_h || rect[3] < 200.0;
+    let pad = if tight { 8.0 } else { CARD_PAD };
     let x = rect[0] + pad;
     let w = (rect[2] - pad * 2.0).max(MIN_TOUCH_PX);
     let bottom = rect[1] + rect[3] - pad;
     let mut y = rect[1] + pad;
 
-    let head_h = 20.0;
+    let head_h = 18.0;
     let fg = best_ink(card_bg, ctx.palette);
-    let pill_w = 84.0_f32.min(w * 0.36);
+    let pill_w = 80.0_f32.min(w * 0.36);
     let title_box = [x, y, (w - pill_w - 8.0).max(20.0), head_h];
-    let fit_title =
-        canvas.fit_text_face(Face::Bold, 12.5, "Rate & Cadence Scrubbers", title_box[2]);
-    let _ = canvas.text_clipped_face(title_box, 12.5, Face::Bold, fg, TextAlign::Left, &fit_title);
+    let fit_title = canvas.fit_text_face(Face::Bold, 12.0, "Rate & Cadence", title_box[2]);
+    let _ = canvas.text_clipped_face(title_box, 12.0, Face::Bold, fg, TextAlign::Left, &fit_title);
 
     let hint_bg = ctx.palette.surface_3.blend_over(card_bg);
     ui_kit::badge_pill(
@@ -1590,63 +1902,108 @@ fn draw_stream_scrubbers_card(
         hint_bg,
         ctx.palette.border_subtle,
     );
-    y += head_h + if tight { 5.0 } else { 10.0 };
+    y += head_h + if tight { 5.0 } else { 8.0 };
 
     let cond = conditional_ctx(ctx.state);
-    let fps_val = setting_f64(ctx.state, &cond, "framerate", 60.0).clamp(8.0, 240.0);
-    let fps_frac = ((fps_val - 8.0) / (144.0 - 8.0)).clamp(0.0, 1.0) as f32;
-    let bitrate_kbps =
-        setting_f64(ctx.state, &cond, "video_bitrate", 8_000.0).clamp(100.0, 50_000.0);
-    let bitrate_frac = ((bitrate_kbps - 100.0) / (40_000.0 - 100.0)).clamp(0.0, 1.0) as f32;
-    let bitrate_str = if bitrate_kbps >= 1_000.0 {
-        format!("{:.1} Mbps", bitrate_kbps / 1_000.0)
+    let fps_val = setting_f64(ctx.state, &cond, "framerate", 60.0);
+    let fps_frac = widgets::slider_fraction_for_setting("framerate", ctx.state);
+
+    let active_enc = active_encoder_value(ctx.state, &cond);
+    let is_jpeg = active_enc.eq_ignore_ascii_case("jpeg");
+    let rc_mode = ctx
+        .state
+        .settings
+        .resolve("rate_control_mode", &cond)
+        .value
+        .as_str()
+        .unwrap_or("cbr")
+        .to_ascii_lowercase();
+
+    let (sec_id, sec_label, sec_readout, sec_frac, sec_stops, sec_visible): (
+        &str,
+        &str,
+        String,
+        f32,
+        &[&str],
+        bool,
+    ) = if is_jpeg {
+        let jq = setting_f64(ctx.state, &cond, "jpeg_quality", 40.0);
+        (
+            "control:video.jpeg_quality",
+            "JPEG Quality",
+            format!("{jq:.0}%"),
+            widgets::slider_fraction_for_setting("jpeg_quality", ctx.state),
+            &["10", "50", "80", "100"],
+            ctx.state.is_setting_visible("jpeg_quality"),
+        )
+    } else if rc_mode == "crf" {
+        let crf = setting_f64(ctx.state, &cond, "video_crf", 25.0);
+        (
+            "control:video.crf",
+            "Constant Quality (CRF)",
+            format!("CRF {crf:.0}"),
+            widgets::slider_fraction_for_setting("video_crf", ctx.state),
+            &["50", "35", "20", "5"],
+            ctx.state.is_setting_visible("video_crf"),
+        )
     } else {
-        format!("{bitrate_kbps:.0} kbps")
+        let kbps = setting_f64(ctx.state, &cond, "video_bitrate", 8_000.0);
+        let readout = if kbps >= 1_000.0 {
+            format!("{:.1} Mbps", kbps / 1_000.0)
+        } else {
+            format!("{kbps:.0} kbps")
+        };
+        (
+            "control:video.bitrate",
+            "Video Bitrate (CBR)",
+            readout,
+            widgets::slider_fraction_for_setting("video_bitrate", ctx.state),
+            &["100k", "8M", "40M", "1G"],
+            ctx.state.is_setting_visible("video_bitrate"),
+        )
     };
 
     if compact_h {
-        let scrub_h = (bottom - y).clamp(MIN_TOUCH_PX, 56.0);
+        let scrub_h = (bottom - y).clamp(MIN_TOUCH_PX, 54.0);
         if y + MIN_TOUCH_PX <= bottom + 0.5 {
             let half = (w - GAP) * 0.5;
-            draw_scrubber_control(
-                canvas,
-                ctx,
-                card_bg,
-                ScrubberSpec {
-                    id: "control:video.framerate",
-                    label: "Framerate",
-                    readout: &format!("{fps_val:.0} fps"),
-                    frac: fps_frac,
-                    stops: &["8", "60", "120", "Disp"],
-                    rect: [x, y, half, scrub_h],
-                },
-            );
-            draw_scrubber_control(
-                canvas,
-                ctx,
-                card_bg,
-                ScrubberSpec {
-                    id: "control:video.bitrate",
-                    label: "Bitrate",
-                    readout: &bitrate_str,
-                    frac: bitrate_frac,
-                    stops: &["100k", "8M", "40M"],
-                    rect: [x + half + GAP, y, half, scrub_h],
-                },
-            );
+            if ctx.state.is_setting_visible("framerate") {
+                draw_scrubber_control(
+                    canvas,
+                    ctx,
+                    card_bg,
+                    ScrubberSpec {
+                        id: "control:video.framerate",
+                        label: "Framerate",
+                        readout: &format!("{fps_val:.0} fps"),
+                        frac: fps_frac,
+                        stops: &["8", "60", "120", "240"],
+                        rect: [x, y, if sec_visible { half } else { w }, scrub_h],
+                    },
+                );
+            }
+            if sec_visible {
+                draw_scrubber_control(
+                    canvas,
+                    ctx,
+                    card_bg,
+                    ScrubberSpec {
+                        id: sec_id,
+                        label: sec_label,
+                        readout: &sec_readout,
+                        frac: sec_frac,
+                        stops: sec_stops,
+                        rect: [x + half + GAP, y, half, scrub_h],
+                    },
+                );
+            }
         }
         return;
     }
 
-    let scrub_h = if bottom - y >= 140.0 {
-        60.0
-    } else if bottom - y >= 118.0 {
-        56.0
-    } else {
-        54.0
-    };
+    let scrub_h = if bottom - y >= 190.0 { 58.0 } else { 52.0 };
     let scrub_gap = if tight { 5.0 } else { 8.0 };
-    if y + scrub_h <= bottom + 0.5 {
+    if ctx.state.is_setting_visible("framerate") && y + scrub_h <= bottom + 0.5 {
         draw_scrubber_control(
             canvas,
             ctx,
@@ -1656,67 +2013,80 @@ fn draw_stream_scrubbers_card(
                 label: "Framerate",
                 readout: &format!("{fps_val:.0} fps"),
                 frac: fps_frac,
-                stops: &["8", "60", "120", "Disp"],
+                stops: &["8", "60", "120", "240"],
                 rect: [x, y, w, scrub_h],
             },
         );
         y += scrub_h + scrub_gap;
     }
 
-    if y + scrub_h <= bottom + 0.5 {
+    if sec_visible && y + scrub_h <= bottom + 0.5 {
         draw_scrubber_control(
             canvas,
             ctx,
             card_bg,
             ScrubberSpec {
-                id: "control:video.bitrate",
-                label: "Video Bitrate (CBR)",
-                readout: &bitrate_str,
-                frac: bitrate_frac,
-                stops: &["100k", "8M", "40M"],
+                id: sec_id,
+                label: sec_label,
+                readout: &sec_readout,
+                frac: sec_frac,
+                stops: sec_stops,
                 rect: [x, y, w, scrub_h],
             },
         );
         y += scrub_h + 10.0;
     }
 
-    // Stream Channels pill row at the bottom of the right card when space permits.
-    let ctl_h = ctx.control_h();
-    if y + ctl_h <= bottom + 0.5 {
-        let streams: [(&str, &str, &str, bool); 5] = [
-            (
-                "stream:video",
-                icon::VIDEO,
-                "Video",
-                setting_bool(ctx.state, &cond, "video_enabled", true),
-            ),
-            (
+    // Real stream channel toggles gated on `r.*_toggle` and `!r.is_secondary_display`.
+    let r = ctx.renderable;
+    let mut streams: Vec<(&str, &str, &str, bool)> = Vec::new();
+    if r.video_toggle {
+        streams.push((
+            "stream:video",
+            icon::VIDEO,
+            "Video",
+            setting_bool(ctx.state, &cond, "video_enabled", true),
+        ));
+    }
+    if !r.is_secondary_display {
+        if r.audio_toggle {
+            streams.push((
                 "stream:audio",
                 icon::SPEAKER,
                 "Audio",
                 setting_bool(ctx.state, &cond, "audio_enabled", true),
-            ),
-            (
+            ));
+        }
+        if r.microphone_toggle {
+            streams.push((
                 "stream:microphone",
                 icon::MIC,
                 "Mic",
                 setting_bool(ctx.state, &cond, "microphone_enabled", false),
-            ),
-            (
+            ));
+        }
+        if r.webcam_toggle {
+            streams.push((
                 "stream:webcam",
                 icon::CAMERA,
                 "Cam",
                 setting_bool(ctx.state, &cond, "webcam_enabled", false),
-            ),
-            (
+            ));
+        }
+        if r.gamepad_toggle {
+            streams.push((
                 "stream:gamepad",
                 icon::GAMEPAD,
                 "Pad",
                 setting_bool(ctx.state, &cond, "gamepad_enabled", true),
-            ),
-        ];
+            ));
+        }
+    }
+
+    let ctl_h = ctx.control_h();
+    if !streams.is_empty() && y + ctl_h <= bottom + 0.5 {
         let count = streams.len();
-        let pill_gap = 6.0;
+        let pill_gap = TIGHT_GAP;
         let item_w = ((w - pill_gap * ((count - 1) as f32)) / (count as f32)).max(MIN_TOUCH_PX);
         for (idx, &(id, glyph, lbl, active)) in streams.iter().enumerate() {
             let sx = x + (idx as f32) * (item_w + pill_gap);
@@ -1730,7 +2100,7 @@ fn draw_stream_scrubbers_card(
                 CeramicBtn {
                     id,
                     role: ElementRole::Toggle,
-                    icon: if item_w >= 64.0 { Some(glyph) } else { None },
+                    icon: if item_w >= 68.0 { Some(glyph) } else { None },
                     label: lbl,
                     rect: [sx, y, item_w, ctl_h],
                     active,
@@ -1753,8 +2123,7 @@ struct ScrubberSpec<'a> {
     rect: [f32; 4],
 }
 
-/// Renders one interactive TACTILE gesture scrubber with bold label, bright amber mono readout,
-/// and `ui_kit::scrubber_bar` inside a recessed trough.
+/// Renders one interactive draggable gesture scrubber (`ElementRole::Slider`).
 fn draw_scrubber_control(
     canvas: &mut Canvas,
     ctx: &DrawCtx<'_>,
@@ -1762,20 +2131,23 @@ fn draw_scrubber_control(
     spec: ScrubberSpec<'_>,
 ) {
     let focused = ctx.focused_id == Some(spec.id);
+    let hover_t = ctx.hover(spec.id);
     let fg = best_ink(parent_bg, ctx.palette);
     let amber_ink = wcag_accent_ink(ctx.theme.amber, parent_bg, ctx.palette);
 
     if focused {
-        if canvas.is_gpu() {
+        if ctx.is_gpu {
             canvas.focus_glow(spec.rect, 10.0, 7.0, ctx.palette.focus_halo.with_alpha(120));
         }
         canvas.outline(spec.rect, 10.0, 2.0, ctx.palette.focus_halo);
+    } else if hover_t > 0.05 {
+        ctx.emit_hover_glow(canvas, spec.rect, 10.0, hover_t * 0.6);
     }
 
     let pad_x = 4.0;
     let inner_x = spec.rect[0] + pad_x;
     let inner_w = (spec.rect[2] - pad_x * 2.0).max(20.0);
-    let val_w = 78.0_f32.min(inner_w * 0.45);
+    let val_w = 82.0_f32.min(inner_w * 0.45);
 
     let lbl_rect = [
         inner_x,
@@ -1786,18 +2158,18 @@ fn draw_scrubber_control(
     let val_rect = [inner_x + inner_w - val_w, spec.rect[1] + 2.0, val_w, 16.0];
 
     let fit_lbl = canvas.fit_text_face(Face::Bold, 11.5, spec.label, lbl_rect[2]);
-    let fit_val = canvas.fit_text_face(Face::MonoBold, 12.0, spec.readout, val_rect[2]);
+    let fit_val = canvas.fit_text_face(Face::MonoBold, 11.5, spec.readout, val_rect[2]);
     let _ = canvas.text_clipped_face(lbl_rect, 11.5, Face::Bold, fg, TextAlign::Left, &fit_lbl);
     let _ = canvas.text_clipped_face(
         val_rect,
-        12.0,
+        11.5,
         Face::MonoBold,
         amber_ink,
         TextAlign::Right,
         &fit_val,
     );
 
-    let bar_y = spec.rect[1] + 21.0;
+    let bar_y = spec.rect[1] + 20.0;
     let bar_h = (spec.rect[1] + spec.rect[3] - bar_y - 2.0).max(26.0);
     let stop_fg = secondary_ink(parent_bg, ctx.palette);
     ui_kit::scrubber_bar(
@@ -1823,128 +2195,252 @@ fn draw_scrubber_control(
     );
 }
 
-/// Draws Tab 1 (`Display`): Display mode selector cards (`Windowed`, `Fullscreen`, capability-gated
-/// `Seamless`) and Display/Input `CONTROL_CATALOG` rows with real `ui_kit::toggle_switch`es.
+/// Draws Tab 1 (`Display`): prominent Multi-Monitor card (when `!is_secondary_display &&
+/// second_screen`), real DPI & Resolution dropdown triggers, and animated Display & Pointer
+/// switches gated on `state.is_setting_visible(...)`.
 fn draw_tab_display(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [f32; 4]) {
     let bottom = rect[1] + rect[3];
     let mut y = rect[1];
     let compact_h = rect[3] < 240.0;
     let pad = if compact_h { 8.0 } else { CARD_PAD };
     let ctl_h = ctx.control_h();
+    let cond = conditional_ctx(ctx.state);
+    let r = ctx.renderable;
 
-    // 1. Display Presentation Mode ceramic card.
-    let mode_card_h = pad * 2.0 + 18.0 + 8.0 + ctl_h;
-    if y + mode_card_h <= bottom + 0.5 {
-        let card_rect = [rect[0], y, rect[2], mode_card_h];
-        let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, card_rect, 16.0);
-        let ix = card_rect[0] + pad;
-        let iw = card_rect[2] - pad * 2.0;
+    // 1. Prominent Multi-Monitor Card when `!r.is_secondary_display && r.second_screen`.
+    if !r.is_secondary_display && r.second_screen {
+        let card_h = pad * 2.0 + ctl_h + if compact_h { 0.0 } else { 18.0 };
+        if y + card_h <= bottom + 0.5 {
+            let card_rect = [rect[0], y, rect[2], card_h];
+            let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, card_rect, 16.0);
+            let ix = card_rect[0] + pad;
+            let iw = card_rect[2] - pad * 2.0;
+            let mut cy = card_rect[1] + pad;
 
-        let res_tag = format!(
-            "{}x{}",
-            ctx.state.snapshot.telemetry.width.max(1280),
-            ctx.state.snapshot.telemetry.height.max(720)
-        );
-        ui_kit::section_kicker(
-            canvas,
-            [ix, card_rect[1] + pad, iw, 16.0],
-            "DISPLAY PRESENTATION",
-            Some((
-                &res_tag,
-                wcag_accent_ink(ctx.theme.amber, card_bg, ctx.palette),
-            )),
-            secondary_ink(card_bg, ctx.palette),
-        );
+            if !compact_h {
+                ui_kit::section_kicker(
+                    canvas,
+                    [ix, cy, iw, 14.0],
+                    "MULTI-MONITOR",
+                    Some((
+                        "SECONDARY DISPLAY",
+                        wcag_accent_ink(ctx.theme.sky, card_bg, ctx.palette),
+                    )),
+                    secondary_ink(card_bg, ctx.palette),
+                );
+                cy += 18.0;
+            }
 
-        let mut modes: Vec<(&str, &str, String, bool)> = vec![
-            (
-                "mode:windowed",
-                icon::MONITOR,
-                ctx.translator.tl("display.windowed"),
-                ctx.state.snapshot.display_mode == DisplayMode::Windowed,
-            ),
-            (
-                "mode:fullscreen",
-                icon::FULLSCREEN,
-                ctx.translator.tl("display.fullscreen"),
-                ctx.state.snapshot.display_mode == DisplayMode::Fullscreen,
-            ),
-        ];
-        if ctx.state.snapshot.capabilities.supports_seamless {
-            modes.push((
-                "mode:seamless",
-                icon::GRID,
-                "Seamless".to_owned(),
-                ctx.state.snapshot.display_mode == DisplayMode::Seamless,
-            ));
-        }
+            let btn_w = if iw >= 420.0 { 220.0 } else { iw };
+            if iw >= 420.0 {
+                let info_w = (iw - btn_w - GAP).max(40.0);
+                let fg = best_ink(card_bg, ctx.palette);
+                let sub = secondary_ink(card_bg, ctx.palette);
+                let fit_t =
+                    canvas.fit_text_face(Face::Bold, 12.0, "Extend Desktop Workspace", info_w);
+                let fit_s = canvas.fit_text_face(
+                    Face::Regular,
+                    10.5,
+                    "Open a directional placement picker for a second display window",
+                    info_w,
+                );
+                let _ = canvas.text_clipped_face(
+                    [ix, cy + 2.0, info_w, 16.0],
+                    12.0,
+                    Face::Bold,
+                    fg,
+                    TextAlign::Left,
+                    &fit_t,
+                );
+                let _ = canvas.text_clipped_face(
+                    [ix, cy + 20.0, info_w, 16.0],
+                    10.5,
+                    Face::Regular,
+                    sub,
+                    TextAlign::Left,
+                    &fit_s,
+                );
+            }
 
-        let my = card_rect[1] + pad + 24.0;
-        let item_w =
-            ((iw - GAP * ((modes.len() - 1) as f32)) / (modes.len() as f32)).max(MIN_TOUCH_PX);
-        for (idx, (id, glyph, label, active)) in modes.iter().enumerate() {
-            let mx = ix + (idx as f32) * (item_w + GAP);
             draw_ceramic_button(
                 canvas,
                 ctx,
                 card_bg,
                 CeramicBtn {
-                    id,
-                    role: ElementRole::Chip,
-                    icon: Some(glyph),
-                    label,
-                    rect: [mx, my, item_w, ctl_h],
-                    active: *active,
-                    gradient_active: *active,
+                    id: "display2:open_picker",
+                    role: ElementRole::Button,
+                    icon: Some(icon::MONITOR),
+                    label: "Add Second Display",
+                    rect: [ix + iw - btn_w, cy, btn_w, ctl_h],
+                    active: true,
+                    gradient_active: true,
                     danger: false,
-                    focused: ctx.focused_id == Some(*id),
+                    focused: ctx.focused_id == Some("display2:open_picker"),
                 },
             );
+            y += card_h + ROW_GAP;
         }
-
-        y += mode_card_h + ROW_GAP;
     }
 
-    // 2. Display & Input CONTROL_CATALOG rows (excluding controls already in Quick Action Strip).
-    let mut controls: Vec<&'static ControlSpec> = filter_controls(
-        Some(ControlCategory::Display),
-        "",
-        ctx.state.snapshot.transport,
-        ctx.state.snapshot.capabilities,
-        false,
-    )
-    .into_iter()
-    .filter(|spec| !matches!(spec.id, "display.fullscreen" | "display.seamless_mode"))
-    .collect();
+    // 2. Real Dropdown Selectors Card (`dropdown:open:scaling_dpi`, `dropdown:open:resolution`).
+    let show_dpi = ctx.state.is_setting_visible("scaling_dpi");
+    let show_res = ctx.state.is_setting_visible("manual_resolution");
+    if show_dpi || show_res {
+        let card_h = pad * 2.0 + ctl_h + if compact_h { 0.0 } else { 20.0 };
+        if y + card_h <= bottom + 0.5 {
+            let card_rect = [rect[0], y, rect[2], card_h];
+            let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, card_rect, 16.0);
+            let ix = card_rect[0] + pad;
+            let iw = card_rect[2] - pad * 2.0;
+            let mut cy = card_rect[1] + pad;
 
-    controls.extend(
-        filter_controls(
-            Some(ControlCategory::Input),
-            "",
-            ctx.state.snapshot.transport,
-            ctx.state.snapshot.capabilities,
+            if !compact_h {
+                let res_tag = format!(
+                    "{}x{}",
+                    ctx.state.snapshot.telemetry.width.max(1280),
+                    ctx.state.snapshot.telemetry.height.max(720)
+                );
+                ui_kit::section_kicker(
+                    canvas,
+                    [ix, cy, iw, 15.0],
+                    "SCALING & RESOLUTION",
+                    Some((
+                        &res_tag,
+                        wcag_accent_ink(ctx.theme.amber, card_bg, ctx.palette),
+                    )),
+                    secondary_ink(card_bg, ctx.palette),
+                );
+                cy += 20.0;
+            }
+
+            let mut dds: Vec<(&str, &str, String)> = Vec::new();
+            if show_dpi {
+                let dpi = setting_f64(ctx.state, &cond, "scaling_dpi", 96.0).round() as u32;
+                let pct = ((f64::from(dpi) / 96.0) * 100.0).round() as u32;
+                dds.push((
+                    "dropdown:open:scaling_dpi",
+                    "Scaling DPI",
+                    format!("{pct}% ({dpi})"),
+                ));
+            }
+            if show_res {
+                let manual = setting_bool(ctx.state, &cond, "manual_resolution", false);
+                let val = if manual {
+                    let mw = setting_f64(ctx.state, &cond, "manual_width", 1920.0).round() as u32;
+                    let mh = setting_f64(ctx.state, &cond, "manual_height", 1080.0).round() as u32;
+                    format!("{mw}x{mh}")
+                } else {
+                    "Auto".to_owned()
+                };
+                dds.push(("dropdown:open:resolution", "Resolution", val));
+            }
+
+            let count = dds.len().max(1);
+            let item_w = ((iw - GAP * ((count - 1) as f32)) / (count as f32)).max(MIN_TOUCH_PX);
+            for (idx, (id, label, val)) in dds.iter().enumerate() {
+                let dx = ix + (idx as f32) * (item_w + GAP);
+                draw_dropdown_trigger(
+                    canvas,
+                    ctx,
+                    card_bg,
+                    DropdownTriggerSpec {
+                        id,
+                        label,
+                        value: val,
+                        rect: [dx, cy, item_w, ctl_h],
+                        focused: ctx.focused_id == Some(*id),
+                    },
+                );
+            }
+            y += card_h + ROW_GAP;
+        }
+    }
+
+    // 3. Display & Pointer Switches Grid gated on `state.is_setting_visible(...)`.
+    let mut switches: Vec<(&str, &str, &str)> = Vec::new();
+    for &(id, key, label, desktop_only) in &[
+        (
+            "control:display.hidpi",
+            "use_css_scaling",
+            "HiDPI Scaling",
             false,
-        )
-        .into_iter()
-        .filter(|spec| {
-            !matches!(
-                spec.id,
-                "input.trackpad_mode" | "input.keyboard_button" | "input.soft_keys"
-            )
-        }),
-    );
+        ),
+        (
+            "control:display.anti_aliasing",
+            "anti_aliasing",
+            "Anti-Aliasing",
+            false,
+        ),
+        (
+            "control:input.browser_cursors",
+            "use_browser_cursors",
+            "Browser Cursors",
+            false,
+        ),
+        (
+            "control:input.raw_pointer_motion",
+            "raw_pointer_motion",
+            "Raw Pointer",
+            true,
+        ),
+        (
+            "control:display.force_aligned_resolution",
+            "force_aligned_resolution",
+            "Force Aligned",
+            false,
+        ),
+        (
+            "control:display.scale_locally",
+            "scaleLocallyManual",
+            "Scale Locally",
+            false,
+        ),
+        (
+            "control:display.hide_on_blur",
+            "hide_on_blur",
+            "Hide on Blur",
+            true,
+        ),
+    ] {
+        if desktop_only && ctx.is_touch() {
+            continue;
+        }
+        if ctx.state.is_setting_visible(key) {
+            switches.push((id, key, label));
+        }
+    }
+    if r.trackpad {
+        switches.push((
+            "control:input.trackpad_mode",
+            "input.trackpad_mode",
+            "Trackpad Mode",
+        ));
+        switches.push((
+            "control:input.touch_scroll",
+            "input.touch_scroll",
+            "Touch Scroll",
+        ));
+    }
+    if r.keyboard_button {
+        switches.push((
+            "control:input.keyboard_button",
+            "input.keyboard_button",
+            "On-Screen Keyboard",
+        ));
+    }
 
-    draw_control_grid(
+    draw_toggle_switch_grid(
         canvas,
         ctx,
         parent_bg,
         [rect[0], y, rect[2], (bottom - y).max(0.0)],
-        &controls,
+        &switches,
     );
 }
 
-/// Draws Tab 2 (`Audio`): Audio/Mic/Webcam pipeline cards, Output Volume `ui_kit::slider_bar`,
-/// and Audio/Media `CONTROL_CATALOG` rows.
+/// Draws Tab 2 (`Audio`): Audio/Mic/Webcam pipeline toggles, draggable Volume & Opus Bitrate
+/// sliders, real Audio Input/Output device dropdowns, and the REAL MPRIS Media card (rendered
+/// ONLY when `r.media && state.media_player.is_some()`).
 fn draw_tab_audio(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [f32; 4]) {
     let bottom = rect[1] + rect[3];
     let mut y = rect[1];
@@ -1952,544 +2448,1283 @@ fn draw_tab_audio(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
     let pad = if compact_h { 8.0 } else { CARD_PAD };
     let ctl_h = ctx.control_h();
     let cond = conditional_ctx(ctx.state);
+    let r = ctx.renderable;
 
-    // 1. Audio / Microphone / Webcam Pipeline Cards.
-    let pipe_h = pad * 2.0 + 18.0 + 8.0 + ctl_h;
-    if y + pipe_h <= bottom + 0.5 {
-        let card_rect = [rect[0], y, rect[2], pipe_h];
-        let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, card_rect, 16.0);
-        let ix = card_rect[0] + pad;
-        let iw = card_rect[2] - pad * 2.0;
-
-        let abps = ctx.state.snapshot.telemetry.audio_bitrate_kbps.max(128);
-        let tag = format!("{abps} kbps");
-        ui_kit::section_kicker(
-            canvas,
-            [ix, card_rect[1] + pad, iw, 16.0],
-            "AUDIO & CAPTURE PIPELINES",
-            Some((&tag, wcag_accent_ink(ctx.theme.jade, card_bg, ctx.palette))),
-            secondary_ink(card_bg, ctx.palette),
-        );
-
-        let audio_on = setting_bool(ctx.state, &cond, "audio_enabled", true);
-        let mic_on = setting_bool(ctx.state, &cond, "microphone_enabled", false);
-        let cam_on = setting_bool(ctx.state, &cond, "webcam_enabled", false);
-
-        let pipes = [
-            (
+    // 1. Audio / Microphone / Webcam Pipeline Toggles.
+    let mut pipes: Vec<(&str, &str, &str, &str, bool)> = Vec::new();
+    if !r.is_secondary_display {
+        if r.audio_toggle {
+            let on = setting_bool(ctx.state, &cond, "audio_enabled", true);
+            pipes.push((
                 "stream:audio",
-                if audio_on {
+                "audio_enabled",
+                if on {
                     icon::SPEAKER
                 } else {
                     icon::SPEAKER_SLASH
                 },
                 "Audio",
-                audio_on,
-            ),
-            (
+                on,
+            ));
+        }
+        if r.microphone_toggle {
+            let on = setting_bool(ctx.state, &cond, "microphone_enabled", false);
+            pipes.push((
                 "stream:microphone",
-                if mic_on { icon::MIC } else { icon::MIC_SLASH },
+                "microphone_enabled",
+                if on { icon::MIC } else { icon::MIC_SLASH },
                 "Microphone",
-                mic_on,
-            ),
-            ("stream:webcam", icon::CAMERA, "Webcam", cam_on),
-        ];
-
-        let py = card_rect[1] + pad + 24.0;
-        let item_w = ((iw - GAP * 2.0) / 3.0).max(MIN_TOUCH_PX);
-        for (idx, (id, glyph, lbl, active)) in pipes.iter().enumerate() {
-            let px = ix + (idx as f32) * (item_w + GAP);
-            draw_pipeline_card(
-                canvas,
-                ctx,
-                card_bg,
-                id,
-                glyph,
-                lbl,
-                *active,
-                [px, py, item_w, ctl_h],
-                ctx.focused_id == Some(*id),
-            );
-        }
-        y += pipe_h + ROW_GAP;
-    }
-
-    // 2. Output Volume Slider card (`control:audio.volume`).
-    let vol_h = if compact_h { 58.0 } else { 66.0 };
-    if y + vol_h <= bottom + 0.5 {
-        let vol_rect = [rect[0], y, rect[2], vol_h];
-        let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, vol_rect, 16.0);
-        let vol_pct = setting_f64(ctx.state, &cond, "audio.volume", 100.0).clamp(0.0, 100.0);
-        let focused = ctx.focused_id == Some("control:audio.volume");
-        if focused {
-            if canvas.is_gpu() {
-                canvas.focus_glow(vol_rect, 16.0, 8.0, ctx.palette.focus_halo.with_alpha(120));
-            }
-            canvas.outline(vol_rect, 16.0, 2.0, ctx.palette.focus_halo);
-        }
-
-        let ix = vol_rect[0] + pad;
-        let iw = vol_rect[2] - pad * 2.0;
-        let fg = best_ink(card_bg, ctx.palette);
-        let amber_ink = wcag_accent_ink(ctx.theme.amber, card_bg, ctx.palette);
-
-        canvas.icon(
-            [ix, vol_rect[1] + pad, 16.0, 16.0],
-            15.0,
-            icon::SPEAKER,
-            amber_ink,
-        );
-        let lbl_box = [ix + 22.0, vol_rect[1] + pad, (iw - 84.0).max(20.0), 16.0];
-        let val_box = [ix + iw - 56.0, vol_rect[1] + pad, 56.0, 16.0];
-        let fit_lbl = canvas.fit_text_face(Face::Bold, 12.0, "Output Volume", lbl_box[2]);
-        let val_str = format!("{vol_pct:.0}%");
-        let _ = canvas.text_clipped_face(lbl_box, 12.0, Face::Bold, fg, TextAlign::Left, &fit_lbl);
-        let _ = canvas.text_clipped_face(
-            val_box,
-            12.0,
-            Face::MonoBold,
-            amber_ink,
-            TextAlign::Right,
-            &val_str,
-        );
-
-        let slider_y = vol_rect[1] + pad + 22.0;
-        let slider_h = (vol_rect[1] + vol_rect[3] - pad - slider_y).max(18.0);
-        ui_kit::slider_bar(
-            canvas,
-            [ix, slider_y, iw, slider_h],
-            (vol_pct / 100.0) as f32,
-            ctx.theme.accent_hi,
-            ctx.theme.amber,
-            ctx.theme.trough,
-            Color::WHITE,
-            focused,
-        );
-
-        canvas.tag_element(
-            "control:audio.volume",
-            ElementRole::Slider,
-            &format!("Output Volume: {val_str}"),
-            vol_rect,
-            focused,
-            true,
-            Some(fg),
-            Some(card_bg),
-        );
-        y += vol_h + ROW_GAP;
-    }
-
-    // 3. Remaining Audio & Media CONTROL_CATALOG rows.
-    let mut controls: Vec<&'static ControlSpec> = filter_controls(
-        Some(ControlCategory::Audio),
-        "",
-        ctx.state.snapshot.transport,
-        ctx.state.snapshot.capabilities,
-        false,
-    )
-    .into_iter()
-    .filter(|spec| {
-        !matches!(
-            spec.id,
-            "audio.stream_toggle" | "audio.microphone_toggle" | "audio.volume"
-        )
-    })
-    .collect();
-
-    controls.extend(
-        filter_controls(
-            Some(ControlCategory::Media),
-            "",
-            ctx.state.snapshot.transport,
-            ctx.state.snapshot.capabilities,
-            false,
-        )
-        .into_iter()
-        .filter(|spec| spec.id != "media.webcam_toggle"),
-    );
-
-    draw_control_grid(
-        canvas,
-        ctx,
-        parent_bg,
-        [rect[0], y, rect[2], (bottom - y).max(0.0)],
-        &controls,
-    );
-}
-
-/// Draws Tab 3 (`Tools`): Workspace modals, Recording Studio + Session Actions (Hub / Disconnect),
-/// policy-gated Live Shell Switcher, and Viewer Collaboration Grants roster.
-fn draw_tab_tools(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [f32; 4]) {
-    let bottom = rect[1] + rect[3];
-    let mut y = rect[1];
-    let compact_h = rect[3] < 240.0;
-    let ctl_h = ctx.control_h();
-
-    // 1. Workspace Modals row (`modal:files`, `modal:apps`, `modal:presets`, `modal:pair`, `modal:pelorus`).
-    let modals: [(&str, &str, String); 5] = [
-        (
-            "modal:files",
-            icon::FOLDER,
-            ctx.translator.tl("sections.files.title"),
-        ),
-        (
-            "modal:apps",
-            icon::GRID,
-            ctx.translator.tl("sections.apps.title"),
-        ),
-        (
-            "modal:presets",
-            icon::SPARKLE,
-            ctx.translator.tl("presets.title"),
-        ),
-        ("modal:pair", icon::QR, "Pair".to_owned()),
-        (
-            "modal:pelorus",
-            icon::TERMINAL,
-            ctx.translator.tl("pelorus.title"),
-        ),
-    ];
-    let modal_cols = if rect[2] >= 460.0 { 5 } else { 3 };
-    let modal_rows = modals.len().div_ceil(modal_cols);
-    for r in 0..modal_rows {
-        if y + ctl_h > bottom + 0.5 {
-            break;
-        }
-        let start = r * modal_cols;
-        let end = (start + modal_cols).min(modals.len());
-        let slice = &modals[start..end];
-        let item_w =
-            ((rect[2] - GAP * ((slice.len() - 1) as f32)) / (slice.len() as f32)).max(MIN_TOUCH_PX);
-        for (idx, (id, glyph, label)) in slice.iter().enumerate() {
-            let x = rect[0] + (idx as f32) * (item_w + GAP);
-            draw_ceramic_button(
-                canvas,
-                ctx,
-                parent_bg,
-                CeramicBtn {
-                    id,
-                    role: ElementRole::Button,
-                    icon: Some(glyph),
-                    label,
-                    rect: [x, y, item_w, ctl_h],
-                    active: false,
-                    gradient_active: false,
-                    danger: false,
-                    focused: ctx.focused_id == Some(*id),
-                },
-            );
-        }
-        y += ctl_h + ROW_GAP;
-    }
-
-    // 2. Recording Studio + Session Actions row (capability-gated Hub + Disconnect).
-    if y + ctl_h <= bottom + 0.5 {
-        let mut actions: Vec<(&str, &str, String, bool, bool)> = Vec::new();
-        if ctx.state.snapshot.capabilities.supports_recording {
-            let rec_lbl = if ctx.state.recording.active {
-                let m = ctx.state.recording.elapsed_secs / 60;
-                let s = ctx.state.recording.elapsed_secs % 60;
-                format!("Recording {m:02}:{s:02}")
-            } else {
-                "Recording Studio".to_owned()
-            };
-            actions.push((
-                "control:collab.recording",
-                icon::RECORD,
-                rec_lbl,
-                ctx.state.recording.active,
-                ctx.state.recording.active,
+                on,
             ));
         }
-        if ctx.state.snapshot.capabilities.supports_sealskin_hub {
-            actions.push((
-                "hub:open",
-                icon::LAYERS,
-                "Session Hub".to_owned(),
-                false,
-                false,
+        if r.webcam_toggle {
+            let on = setting_bool(ctx.state, &cond, "webcam_enabled", false);
+            pipes.push((
+                "stream:webcam",
+                "webcam_enabled",
+                icon::CAMERA,
+                "Webcam",
+                on,
             ));
         }
-        actions.push((
-            "disconnect",
-            icon::POWER,
-            ctx.translator.tl("hub.disconnect"),
-            false,
-            true,
-        ));
-
-        let item_w = ((rect[2] - GAP * ((actions.len() - 1) as f32)) / (actions.len() as f32))
-            .max(MIN_TOUCH_PX);
-        for (idx, (id, glyph, label, active, danger)) in actions.iter().enumerate() {
-            let x = rect[0] + (idx as f32) * (item_w + GAP);
-            draw_ceramic_button(
-                canvas,
-                ctx,
-                parent_bg,
-                CeramicBtn {
-                    id,
-                    role: if *id == "control:collab.recording" {
-                        ElementRole::Toggle
-                    } else {
-                        ElementRole::Button
-                    },
-                    icon: Some(glyph),
-                    label,
-                    rect: [x, y, item_w, ctl_h],
-                    active: *active,
-                    gradient_active: false,
-                    danger: *danger,
-                    focused: ctx.focused_id == Some(*id),
-                },
-            );
-        }
-        y += ctl_h + ROW_GAP;
     }
 
-    // 3. Policy-Gated Live Shell Switcher (ONLY when state.shell_policy.can_switch()).
-    if ctx.state.shell_policy.can_switch() {
-        let pad = if compact_h { 6.0 } else { 10.0 };
-        let show_kicker = !compact_h && (y + pad * 2.0 + 22.0 + ctl_h <= bottom + 0.5);
-        let shell_card_h = if show_kicker {
-            pad * 2.0 + 20.0 + ctl_h
-        } else {
-            ctl_h
-        };
-        if y + shell_card_h <= bottom + 0.5 {
-            let policy = ctx.state.shell_policy.normalized();
-            let (sx, sy, sw, card_bg) = if show_kicker {
-                let card_rect = [rect[0], y, rect[2], shell_card_h];
-                let bg = draw_ceramic_card(canvas, ctx, parent_bg, card_rect, 14.0);
-                let active_name = shell_display_name(ctx.state.active_shell, ctx.translator);
+    if !pipes.is_empty() {
+        let pipe_h = pad * 2.0 + ctl_h + if compact_h { 0.0 } else { 20.0 };
+        if y + pipe_h <= bottom + 0.5 {
+            let card_rect = [rect[0], y, rect[2], pipe_h];
+            let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, card_rect, 16.0);
+            let ix = card_rect[0] + pad;
+            let iw = card_rect[2] - pad * 2.0;
+            let mut cy = card_rect[1] + pad;
+
+            if !compact_h {
+                let abps = ctx.state.snapshot.telemetry.audio_bitrate_kbps.max(128);
+                let tag = format!("{abps} kbps");
                 ui_kit::section_kicker(
                     canvas,
-                    [
-                        card_rect[0] + pad,
-                        card_rect[1] + pad,
-                        card_rect[2] - pad * 2.0,
-                        15.0,
-                    ],
-                    "LIVE SHELL SWITCHER",
-                    Some((
-                        &active_name,
-                        wcag_accent_ink(ctx.theme.amber, bg, ctx.palette),
-                    )),
-                    secondary_ink(bg, ctx.palette),
+                    [ix, cy, iw, 15.0],
+                    "AUDIO & CAPTURE PIPELINES",
+                    Some((&tag, wcag_accent_ink(ctx.theme.jade, card_bg, ctx.palette))),
+                    secondary_ink(card_bg, ctx.palette),
                 );
-                (
-                    card_rect[0] + pad,
-                    card_rect[1] + pad + 20.0,
-                    card_rect[2] - pad * 2.0,
-                    bg,
-                )
-            } else {
-                (rect[0], y, rect[2], parent_bg)
-            };
+                cy += 20.0;
+            }
 
-            let count = policy.allowed.len().max(1);
-            let item_w = ((sw - GAP * ((count - 1) as f32)) / (count as f32)).max(MIN_TOUCH_PX);
-            for (idx, &shell) in policy.allowed.iter().enumerate() {
-                let x = sx + (idx as f32) * (item_w + GAP);
-                if x + item_w > sx + sw + 0.5 {
-                    break;
-                }
-                let id = shell_button_id(shell);
-                let label = shell_display_name(shell, ctx.translator);
-                let active = ctx.state.active_shell == shell;
-                draw_ceramic_button(
+            let count = pipes.len();
+            let item_w = ((iw - GAP * ((count - 1) as f32)) / (count as f32)).max(MIN_TOUCH_PX);
+            for (idx, &(id, key, glyph, lbl, active)) in pipes.iter().enumerate() {
+                let px = ix + (idx as f32) * (item_w + GAP);
+                draw_pipeline_card(
                     canvas,
                     ctx,
                     card_bg,
-                    CeramicBtn {
+                    PipelineCardSpec {
                         id,
-                        role: ElementRole::Chip,
-                        icon: if item_w >= 86.0 {
-                            Some(icon::PALETTE)
-                        } else {
-                            None
-                        },
-                        label: &label,
-                        rect: [x, sy, item_w, ctl_h],
+                        motion_key: key,
+                        glyph,
+                        label: lbl,
                         active,
-                        gradient_active: active,
-                        danger: false,
+                        rect: [px, cy, item_w, ctl_h],
                         focused: ctx.focused_id == Some(id),
                     },
                 );
             }
-            y += shell_card_h + ROW_GAP;
+            y += pipe_h + ROW_GAP;
         }
     }
 
-    // 4. Viewer Collaboration Grants Roster (`grant_input:*`, `grant_pad:*` with toggle switches).
-    if !ctx.state.viewer_grants.is_empty() && y + ctl_h <= bottom + 0.5 {
-        let show_kicker = y + 18.0 + ctl_h <= bottom + 0.5;
-        if show_kicker {
-            let count_tag = format!("{} connected", ctx.state.viewer_grants.len());
+    // 2. Draggable Output Volume & Opus Bitrate sliders (`control:audio.volume`, `control:audio.bitrate`).
+    let show_bitrate = ctx.state.is_setting_visible("audio_bitrate");
+    let vol_frac = widgets::slider_fraction_for_setting("audio_volume", ctx.state);
+    let vol_pct = (vol_frac * 100.0).round();
+    let abps_raw = setting_f64(ctx.state, &cond, "audio_bitrate", 128_000.0);
+    let abps_kbps = if abps_raw >= 1_000.0 {
+        (abps_raw / 1_000.0).round() as u32
+    } else {
+        abps_raw.round() as u32
+    };
+    let abps_frac = widgets::slider_fraction_for_setting("audio_bitrate", ctx.state);
+
+    let side_by_side = rect[2] >= 540.0 && show_bitrate;
+    let slider_card_h = if side_by_side || !show_bitrate {
+        pad * 2.0 + 54.0
+    } else {
+        pad * 2.0 + 54.0 * 2.0 + 8.0
+    };
+    if y + slider_card_h <= bottom + 0.5 {
+        let card_rect = [rect[0], y, rect[2], slider_card_h];
+        let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, card_rect, 16.0);
+        let ix = card_rect[0] + pad;
+        let iw = card_rect[2] - pad * 2.0;
+        let sy = card_rect[1] + pad;
+
+        if side_by_side {
+            let half = (iw - GAP) * 0.5;
+            draw_scrubber_control(
+                canvas,
+                ctx,
+                card_bg,
+                ScrubberSpec {
+                    id: "control:audio.volume",
+                    label: "Output Volume",
+                    readout: &format!("{vol_pct:.0}%"),
+                    frac: vol_frac,
+                    stops: &["0%", "50%", "100%"],
+                    rect: [ix, sy, half, 54.0],
+                },
+            );
+            draw_scrubber_control(
+                canvas,
+                ctx,
+                card_bg,
+                ScrubberSpec {
+                    id: "control:audio.bitrate",
+                    label: "Audio Bitrate",
+                    readout: &format!("{abps_kbps} kbps"),
+                    frac: abps_frac,
+                    stops: &["32k", "128k", "320k", "510k"],
+                    rect: [ix + half + GAP, sy, half, 54.0],
+                },
+            );
+        } else {
+            draw_scrubber_control(
+                canvas,
+                ctx,
+                card_bg,
+                ScrubberSpec {
+                    id: "control:audio.volume",
+                    label: "Output Volume",
+                    readout: &format!("{vol_pct:.0}%"),
+                    frac: vol_frac,
+                    stops: &["0%", "50%", "100%"],
+                    rect: [ix, sy, iw, 54.0],
+                },
+            );
+            if show_bitrate {
+                draw_scrubber_control(
+                    canvas,
+                    ctx,
+                    card_bg,
+                    ScrubberSpec {
+                        id: "control:audio.bitrate",
+                        label: "Audio Bitrate",
+                        readout: &format!("{abps_kbps} kbps"),
+                        frac: abps_frac,
+                        stops: &["32k", "128k", "320k", "510k"],
+                        rect: [ix, sy + 62.0, iw, 54.0],
+                    },
+                );
+            }
+        }
+        y += slider_card_h + ROW_GAP;
+    }
+
+    // 3. Real Audio Input / Output Device Dropdowns (`dropdown:open:audio_output`, `dropdown:open:audio_input`).
+    let dev_card_h = pad * 2.0 + ctl_h + if compact_h { 0.0 } else { 18.0 };
+    if y + dev_card_h <= bottom + 0.5 {
+        let card_rect = [rect[0], y, rect[2], dev_card_h];
+        let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, card_rect, 16.0);
+        let ix = card_rect[0] + pad;
+        let iw = card_rect[2] - pad * 2.0;
+        let mut cy = card_rect[1] + pad;
+
+        if !compact_h {
             ui_kit::section_kicker(
                 canvas,
-                [rect[0], y, rect[2], 15.0],
-                "VIEWER GRANTS",
-                Some((
-                    &count_tag,
-                    wcag_accent_ink(ctx.theme.jade, parent_bg, ctx.palette),
-                )),
-                secondary_ink(parent_bg, ctx.palette),
+                [ix, cy, iw, 14.0],
+                "AUDIO DEVICES",
+                None,
+                secondary_ink(card_bg, ctx.palette),
             );
-            y += 18.0;
+            cy += 18.0;
         }
 
-        for entry in &ctx.state.viewer_grants {
-            if y + ctl_h > bottom + 0.5 {
-                break;
+        let out_label = selected_audio_device_label(
+            &ctx.state.audio_devices.outputs,
+            &ctx.state.audio_devices.selected_output,
+        );
+        let in_label = selected_audio_device_label(
+            &ctx.state.audio_devices.inputs,
+            &ctx.state.audio_devices.selected_input,
+        );
+        let half = (iw - GAP) * 0.5;
+        draw_dropdown_trigger(
+            canvas,
+            ctx,
+            card_bg,
+            DropdownTriggerSpec {
+                id: "dropdown:open:audio_output",
+                label: "Output",
+                value: &out_label,
+                rect: [ix, cy, half, ctl_h],
+                focused: ctx.focused_id == Some("dropdown:open:audio_output"),
+            },
+        );
+        draw_dropdown_trigger(
+            canvas,
+            ctx,
+            card_bg,
+            DropdownTriggerSpec {
+                id: "dropdown:open:audio_input",
+                label: "Input",
+                value: &in_label,
+                rect: [ix + half + GAP, cy, half, ctl_h],
+                focused: ctx.focused_id == Some("dropdown:open:audio_input"),
+            },
+        );
+        y += dev_card_h + ROW_GAP;
+    }
+
+    // 4. REAL MPRIS Media Card: ONLY rendered when `r.media && state.media_player.is_some()`.
+    if r.media
+        && let Some(ref media) = ctx.state.media_player
+    {
+        draw_mpris_media_card(
+            canvas,
+            ctx,
+            parent_bg,
+            media,
+            [rect[0], y, rect[2], (bottom - y).max(0.0)],
+        );
+    }
+}
+
+/// Renders the live remote MPRIS media player card (`media:previous`, `media:play`/`media:pause`,
+/// `media:next`, `media:stop`). Never rendered when `state.media_player` is `None`.
+fn draw_mpris_media_card(
+    canvas: &mut Canvas,
+    ctx: &DrawCtx<'_>,
+    parent_bg: Color,
+    media: &MediaPlayerInfo,
+    rect: [f32; 4],
+) {
+    let ctl_h = ctx.control_h();
+    let pad = CARD_PAD;
+    let min_h = pad * 2.0 + 34.0 + ctl_h;
+    if rect[3] < min_h {
+        return;
+    }
+
+    let card_h = rect[3].min(pad * 2.0 + 40.0 + ctl_h);
+    let card_rect = [rect[0], rect[1], rect[2], card_h];
+    let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, card_rect, 16.0);
+    let ix = card_rect[0] + pad;
+    let iw = card_rect[2] - pad * 2.0;
+    let mut y = card_rect[1] + pad;
+
+    let playing = media.state.eq_ignore_ascii_case("playing");
+    let status_lbl = if playing {
+        "PLAYING"
+    } else if media.state.eq_ignore_ascii_case("paused") {
+        "PAUSED"
+    } else {
+        "STOPPED"
+    };
+    let pill_w = 70.0;
+    let title_w = (iw - pill_w - 8.0).max(40.0);
+    let fg = best_ink(card_bg, ctx.palette);
+    let sub_fg = secondary_ink(card_bg, ctx.palette);
+
+    let track_title = if media.title.trim().is_empty() {
+        "Remote Media"
+    } else {
+        media.title.trim()
+    };
+    let fit_t = canvas.fit_text_face(Face::Bold, 12.5, track_title, title_w);
+    let _ = canvas.text_clipped_face(
+        [ix, y, title_w, 16.0],
+        12.5,
+        Face::Bold,
+        fg,
+        TextAlign::Left,
+        &fit_t,
+    );
+
+    let (st_fg, st_bg, st_border) = if playing {
+        let bg = ctx.theme.jade_soft.blend_over(card_bg);
+        (
+            wcag_accent_ink(ctx.theme.jade, bg, ctx.palette),
+            bg,
+            ctx.theme.jade.with_alpha(120),
+        )
+    } else {
+        let bg = ctx.palette.surface_3.blend_over(card_bg);
+        (
+            secondary_ink(bg, ctx.palette),
+            bg,
+            ctx.palette.border_subtle,
+        )
+    };
+    ui_kit::badge_pill(
+        canvas,
+        [ix + iw - pill_w, y, pill_w, 18.0],
+        status_lbl,
+        st_fg,
+        st_bg,
+        st_border,
+    );
+
+    let subtitle = if !media.artist.trim().is_empty() && !media.album.trim().is_empty() {
+        format!("{} - {}", media.artist.trim(), media.album.trim())
+    } else if !media.artist.trim().is_empty() {
+        media.artist.trim().to_owned()
+    } else {
+        media.id.clone()
+    };
+    let fit_s = canvas.fit_text_face(Face::Regular, 10.5, &subtitle, title_w);
+    let _ = canvas.text_clipped_face(
+        [ix, y + 17.0, title_w, 14.0],
+        10.5,
+        Face::Regular,
+        sub_fg,
+        TextAlign::Left,
+        &fit_s,
+    );
+
+    canvas.tag_element(
+        "media:now_playing",
+        ElementRole::Label,
+        &format!("{track_title} ({status_lbl})"),
+        [ix, y, iw, 32.0],
+        false,
+        false,
+        Some(fg),
+        Some(card_bg),
+    );
+    y += 36.0;
+
+    let play_id = if playing { "media:pause" } else { "media:play" };
+    let play_icon = if playing { icon::PAUSE } else { icon::PLAY };
+    let play_lbl = if playing { "Pause" } else { "Play" };
+    let controls: [(&str, &str, &str, bool); 4] = [
+        ("media:previous", icon::SKIP_BACK, "Prev", false),
+        (play_id, play_icon, play_lbl, true),
+        ("media:next", icon::SKIP_FWD, "Next", false),
+        ("media:stop", icon::STOP, "Stop", false),
+    ];
+    let btn_w = ((iw - TIGHT_GAP * 3.0) / 4.0).max(MIN_TOUCH_PX);
+    for (idx, &(id, glyph, lbl, primary)) in controls.iter().enumerate() {
+        let bx = ix + (idx as f32) * (btn_w + TIGHT_GAP);
+        draw_ceramic_button(
+            canvas,
+            ctx,
+            card_bg,
+            CeramicBtn {
+                id,
+                role: ElementRole::Button,
+                icon: Some(glyph),
+                label: if btn_w >= 88.0 { lbl } else { "" },
+                rect: [bx, y, btn_w, ctl_h],
+                active: primary && playing,
+                gradient_active: primary,
+                danger: false,
+                focused: ctx.focused_id == Some(id),
+            },
+        );
+    }
+}
+
+/// Draws Tab 3 (`Tools`): Appearance & Theme (Dark/Light, 4-stop Translucency, Stats Overlay,
+/// policy-gated Theme Switcher), Live Gamepad section (`live_gamepad_visualizer`), and strictly
+/// capability-gated Workspace Tools.
+fn draw_tab_tools(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [f32; 4]) {
+    let wide = rect[2] >= 620.0;
+    let compact_h = rect[3] < 240.0;
+
+    if wide {
+        let left_w = (rect[2] - ROW_GAP) * 0.54;
+        let right_w = rect[2] - ROW_GAP - left_w;
+        let left_x = rect[0];
+        let right_x = rect[0] + left_w + ROW_GAP;
+        let bottom = rect[1] + rect[3];
+
+        // Left column: Appearance & Theme card + Workspace Tools card.
+        let mut ly = rect[1];
+        let app_h = draw_appearance_card(
+            canvas,
+            ctx,
+            parent_bg,
+            [left_x, ly, left_w, (bottom - ly).max(0.0)],
+            compact_h,
+        );
+        if app_h > 0.0 {
+            ly += app_h + ROW_GAP;
+        }
+        if bottom - ly >= ctx.control_h() + 16.0 {
+            draw_workspace_tools_card(
+                canvas,
+                ctx,
+                parent_bg,
+                [left_x, ly, left_w, (bottom - ly).max(0.0)],
+                compact_h,
+            );
+        }
+
+        // Right column: Live Gamepad section (when `r.gamepads`) + Viewer Grants / Tools overflow.
+        let mut ry = rect[1];
+        if ctx.renderable.gamepads {
+            let gp_h = draw_live_gamepad_card(
+                canvas,
+                ctx,
+                parent_bg,
+                [right_x, ry, right_w, (bottom - ry).max(0.0)],
+                compact_h,
+            );
+            if gp_h > 0.0 {
+                ry += gp_h + ROW_GAP;
             }
-            let btn_w = if rect[2] < 420.0 { 96.0 } else { 118.0 };
-            let label_w = (rect[2] - btn_w * 2.0 - GAP * 2.0).max(60.0);
-            let row_rect = [rect[0], y, label_w, ctl_h];
-            let row_bg = ctx.theme.card_top.blend_over(parent_bg);
-            let fg = best_ink(row_bg, ctx.palette);
-
-            canvas.rounded_rect(row_rect, 12.0, ctx.theme.card_top);
-            canvas.outline(row_rect, 12.0, 1.0, ctx.palette.border_subtle);
-            canvas.icon(
-                [
-                    row_rect[0] + 10.0,
-                    row_rect[1] + (ctl_h - 16.0) * 0.5,
-                    16.0,
-                    16.0,
-                ],
-                15.0,
-                icon::USERS,
-                wcag_accent_ink(ctx.theme.sky, row_bg, ctx.palette),
-            );
-            let tbox = [
-                row_rect[0] + 32.0,
-                row_rect[1] + 8.0,
-                (row_rect[2] - 40.0).max(16.0),
-                ctl_h - 16.0,
-            ];
-            let fit_lbl = canvas.fit_text_face(Face::Bold, 11.5, &entry.label, tbox[2]);
-            let _ = canvas.text_clipped_face(tbox, 11.5, Face::Bold, fg, TextAlign::Left, &fit_lbl);
-            canvas.tag_element(
-                &format!("viewer:{}", entry.client_id),
-                ElementRole::ListItem,
-                &entry.label,
-                row_rect,
-                false,
-                false,
-                Some(fg),
-                Some(row_bg),
-            );
-
-            let input_id = format!("grant_input:{}", entry.client_id);
-            let input_x = rect[0] + label_w + GAP;
-            draw_compact_toggle_chip(
+        }
+        if compact_h
+            && bottom - ry >= ctx.control_h() + 16.0
+            && ly > bottom - ctx.control_h() - 16.0
+        {
+            draw_workspace_tools_card(
                 canvas,
                 ctx,
                 parent_bg,
-                &input_id,
-                "Input",
-                entry.has_input,
-                [input_x, y, btn_w, ctl_h],
-                ctx.focused_id == Some(input_id.as_str()),
+                [right_x, ry, right_w, (bottom - ry).max(0.0)],
+                true,
             );
-
-            let pad_id = format!("grant_pad:{}", entry.client_id);
-            let pad_x = input_x + btn_w + GAP;
-            draw_compact_toggle_chip(
+        } else if !ctx.state.viewer_grants.is_empty() && bottom - ry >= ctx.control_h() + 16.0 {
+            draw_viewer_grants_card(
                 canvas,
                 ctx,
                 parent_bg,
-                &pad_id,
-                "Pad",
-                entry.has_pad,
-                [pad_x, y, btn_w, ctl_h],
-                ctx.focused_id == Some(pad_id.as_str()),
+                [right_x, ry, right_w, (bottom - ry).max(0.0)],
             );
-
-            y += ctl_h + ROW_GAP;
+        }
+    } else {
+        // Narrow portrait layout stacked cleanly top-to-bottom.
+        let bottom = rect[1] + rect[3];
+        let mut y = rect[1];
+        let app_h = draw_appearance_card(
+            canvas,
+            ctx,
+            parent_bg,
+            [rect[0], y, rect[2], (bottom - y).max(0.0)],
+            compact_h,
+        );
+        if app_h > 0.0 {
+            y += app_h + ROW_GAP;
+        }
+        if ctx.renderable.gamepads && bottom - y >= ctx.control_h() + 36.0 {
+            let gp_avail = (bottom - y).min(160.0);
+            let gp_h = draw_live_gamepad_card(
+                canvas,
+                ctx,
+                parent_bg,
+                [rect[0], y, rect[2], gp_avail],
+                compact_h,
+            );
+            if gp_h > 0.0 {
+                y += gp_h + ROW_GAP;
+            }
+        }
+        if bottom - y >= ctx.control_h() + 16.0 {
+            draw_workspace_tools_card(
+                canvas,
+                ctx,
+                parent_bg,
+                [rect[0], y, rect[2], (bottom - y).max(0.0)],
+                compact_h,
+            );
         }
     }
 }
 
-/// Draws Tab 4 (`Stats`): live `canvas.area_sparkline` FPS graph, `ui_kit::gamepad_visualizer`
-/// diagnostic preview, and dynamic 12 WebSockets / 16 WebRTC telemetry metric cards.
+/// Draws the Appearance & Theme card inside Tools: Dark/Light (`theme:toggle`), 4-stop
+/// Translucency (`set:translucency:0..3`), Stats Overlay (`set:stats_overlay:0..2`), and the
+/// policy-gated Theme Switcher (`shell:*`, ONLY when `state.shell_policy.can_switch()`).
+fn draw_appearance_card(
+    canvas: &mut Canvas,
+    ctx: &DrawCtx<'_>,
+    parent_bg: Color,
+    avail: [f32; 4],
+    compact_h: bool,
+) -> f32 {
+    let ctl_h = ctx.control_h();
+    let pad = if compact_h { 7.0 } else { CARD_PAD };
+    let can_switch = ctx.state.shell_policy.can_switch();
+    let head_h = if compact_h { 0.0 } else { 18.0 };
+
+    // Calculate how many rows fit cleanly inside `avail[3]`.
+    let row_step = ctl_h + TIGHT_GAP;
+    let max_rows =
+        (((avail[3] - pad * 2.0 - head_h + TIGHT_GAP) / row_step).floor() as usize).clamp(0, 3);
+    if max_rows == 0 {
+        return 0.0;
+    }
+
+    let wanted_rows = if can_switch { 3 } else { 2 };
+    let rows = wanted_rows.min(max_rows);
+    let card_h =
+        pad * 2.0 + head_h + (rows as f32) * ctl_h + ((rows.saturating_sub(1)) as f32) * TIGHT_GAP;
+    let card_rect = [avail[0], avail[1], avail[2], card_h];
+    let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, card_rect, 16.0);
+    let ix = card_rect[0] + pad;
+    let iw = card_rect[2] - pad * 2.0;
+    let mut y = card_rect[1] + pad;
+
+    if !compact_h {
+        let mode_tag = if ctx.state.theme_dark {
+            "DARK"
+        } else {
+            "LIGHT"
+        };
+        ui_kit::section_kicker(
+            canvas,
+            [ix, y, iw, 14.0],
+            "APPEARANCE & THEME",
+            Some((
+                mode_tag,
+                wcag_accent_ink(ctx.theme.amber, card_bg, ctx.palette),
+            )),
+            secondary_ink(card_bg, ctx.palette),
+        );
+        y += head_h;
+    }
+
+    // Row 1: Dark/Light toggle + direct 4-stop Translucency (`set:translucency:0..3`).
+    let dark_w = if iw >= 390.0 { 82.0 } else { MIN_TOUCH_PX };
+    let trans_x = ix + dark_w + TIGHT_GAP;
+    let trans_w = (iw - dark_w - TIGHT_GAP).max(MIN_TOUCH_PX);
+    draw_ceramic_button(
+        canvas,
+        ctx,
+        card_bg,
+        CeramicBtn {
+            id: "theme:toggle",
+            role: ElementRole::Toggle,
+            icon: Some(if ctx.state.theme_dark {
+                icon::MOON
+            } else {
+                icon::SUN
+            }),
+            label: if dark_w >= 76.0 {
+                if ctx.state.theme_dark {
+                    "Dark"
+                } else {
+                    "Light"
+                }
+            } else {
+                ""
+            },
+            rect: [ix, y, dark_w, ctl_h],
+            active: ctx.state.theme_dark,
+            gradient_active: false,
+            danger: false,
+            focused: ctx.focused_id == Some("theme:toggle"),
+        },
+    );
+
+    let trans_stops: [(&str, &str, bool); 4] = [
+        ("set:translucency:0", "Solid", ctx.state.translucency >= 95),
+        (
+            "set:translucency:1",
+            "Light",
+            (84..95).contains(&ctx.state.translucency),
+        ),
+        (
+            "set:translucency:2",
+            "Med",
+            (72..84).contains(&ctx.state.translucency),
+        ),
+        ("set:translucency:3", "Glass", ctx.state.translucency < 72),
+    ];
+    let t_w = ((trans_w - TIGHT_GAP * 3.0) / 4.0).max(MIN_TOUCH_PX);
+    for (idx, &(id, lbl, active)) in trans_stops.iter().enumerate() {
+        let tx = trans_x + (idx as f32) * (t_w + TIGHT_GAP);
+        if tx + t_w > ix + iw + 0.5 {
+            break;
+        }
+        draw_ceramic_button(
+            canvas,
+            ctx,
+            card_bg,
+            CeramicBtn {
+                id,
+                role: ElementRole::Chip,
+                icon: None,
+                label: lbl,
+                rect: [tx, y, t_w, ctl_h],
+                active,
+                gradient_active: active,
+                danger: false,
+                focused: ctx.focused_id == Some(id),
+            },
+        );
+    }
+    y += ctl_h + TIGHT_GAP;
+
+    if rows >= 2 {
+        // When only 2 rows fit and shell switching is allowed, prioritize the Theme Switcher on row 2.
+        if rows == 2 && can_switch {
+            draw_theme_switcher_row(canvas, ctx, card_bg, [ix, y, iw, ctl_h]);
+            return card_h;
+        }
+
+        // Row 2: Direct Stats Overlay selector (`set:stats_overlay:0..2`: Off | Strip | Full).
+        let mode = ctx.state.stats_overlay.mode;
+        let overlay_opts: [(&str, &str, bool); 3] = [
+            ("set:stats_overlay:0", "Off", mode == StatsOverlayMode::Off),
+            (
+                "set:stats_overlay:1",
+                "Strip",
+                mode == StatsOverlayMode::CompactStrip,
+            ),
+            (
+                "set:stats_overlay:2",
+                "Full",
+                mode == StatsOverlayMode::FullPanel,
+            ),
+        ];
+        let o_w = ((iw - TIGHT_GAP * 2.0) / 3.0).max(MIN_TOUCH_PX);
+        for (idx, &(id, lbl, active)) in overlay_opts.iter().enumerate() {
+            let ox = ix + (idx as f32) * (o_w + TIGHT_GAP);
+            draw_ceramic_button(
+                canvas,
+                ctx,
+                card_bg,
+                CeramicBtn {
+                    id,
+                    role: ElementRole::Chip,
+                    icon: None,
+                    label: lbl,
+                    rect: [ox, y, o_w, ctl_h],
+                    active,
+                    gradient_active: active,
+                    danger: false,
+                    focused: ctx.focused_id == Some(id),
+                },
+            );
+        }
+        y += ctl_h + TIGHT_GAP;
+    }
+
+    if rows >= 3 && can_switch {
+        draw_theme_switcher_row(canvas, ctx, card_bg, [ix, y, iw, ctl_h]);
+    }
+
+    card_h
+}
+
+/// Draws the policy-gated Theme Switcher (`shell:*`, ONLY called when
+/// `state.shell_policy.can_switch()`). This is the only place shell theme names appear.
+fn draw_theme_switcher_row(
+    canvas: &mut Canvas,
+    ctx: &DrawCtx<'_>,
+    parent_bg: Color,
+    rect: [f32; 4],
+) {
+    let policy = ctx.state.shell_policy.normalized();
+    let count = policy.allowed.len().max(1);
+    let item_w = ((rect[2] - TIGHT_GAP * ((count - 1) as f32)) / (count as f32)).max(MIN_TOUCH_PX);
+    for (idx, &shell) in policy.allowed.iter().enumerate() {
+        let sx = rect[0] + (idx as f32) * (item_w + TIGHT_GAP);
+        if sx + item_w > rect[0] + rect[2] + 0.5 {
+            break;
+        }
+        let id = shell_button_id(shell);
+        let label = shell_display_name(shell, ctx.translator);
+        let active = ctx.state.active_shell == shell;
+        draw_ceramic_button(
+            canvas,
+            ctx,
+            parent_bg,
+            CeramicBtn {
+                id,
+                role: ElementRole::Chip,
+                icon: if item_w >= 96.0 {
+                    Some(icon::PALETTE)
+                } else {
+                    None
+                },
+                label: &label,
+                rect: [sx, rect[1], item_w, rect[3]],
+                active,
+                gradient_active: active,
+                danger: false,
+                focused: ctx.focused_id == Some(id),
+            },
+        );
+    }
+}
+
+/// Draws the Live Gamepad section (`gamepad:touch_toggle`, `gamepad:rumble_toggle`, and real
+/// [`ui_kit::live_gamepad_visualizer`] for `state.live_gamepads`).
+fn draw_live_gamepad_card(
+    canvas: &mut Canvas,
+    ctx: &DrawCtx<'_>,
+    parent_bg: Color,
+    avail: [f32; 4],
+    compact_h: bool,
+) -> f32 {
+    let ctl_h = ctx.control_h();
+    let pad = if compact_h { 7.0 } else { CARD_PAD };
+    let head_h = if compact_h { 0.0 } else { 18.0 };
+    let show_vis = !compact_h && avail[3] >= pad * 2.0 + head_h + ctl_h + 72.0;
+    let vis_h = if show_vis {
+        (avail[3] - pad * 2.0 - head_h - ctl_h - 8.0).clamp(64.0, 148.0)
+    } else {
+        0.0
+    };
+    let card_h = pad * 2.0 + head_h + ctl_h + if show_vis { 8.0 + vis_h } else { 0.0 };
+    if card_h > avail[3] + 0.5 {
+        return 0.0;
+    }
+
+    let card_rect = [avail[0], avail[1], avail[2], card_h];
+    let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, card_rect, 16.0);
+    let ix = card_rect[0] + pad;
+    let iw = card_rect[2] - pad * 2.0;
+    let mut y = card_rect[1] + pad;
+
+    if !compact_h {
+        let pad_tag = if ctx.state.live_gamepads.is_empty() {
+            "IDLE".to_owned()
+        } else {
+            format!("{} LIVE", ctx.state.live_gamepads.len())
+        };
+        let tag_col = if ctx.state.live_gamepads.is_empty() {
+            secondary_ink(card_bg, ctx.palette)
+        } else {
+            wcag_accent_ink(ctx.theme.jade, card_bg, ctx.palette)
+        };
+        ui_kit::section_kicker(
+            canvas,
+            [ix, y, iw, 14.0],
+            "LIVE GAMEPADS",
+            Some((&pad_tag, tag_col)),
+            secondary_ink(card_bg, ctx.palette),
+        );
+        y += head_h;
+    }
+
+    let half = (iw - TIGHT_GAP) * 0.5;
+    draw_compact_toggle_chip(
+        canvas,
+        ctx,
+        card_bg,
+        ToggleChipSpec {
+            id: "gamepad:touch_toggle",
+            motion_key: "touch_gamepad",
+            label: "Touch Pad",
+            on: ctx.state.touch_gamepad_open,
+            rect: [ix, y, half, ctl_h],
+            focused: ctx.focused_id == Some("gamepad:touch_toggle"),
+        },
+    );
+    draw_compact_toggle_chip(
+        canvas,
+        ctx,
+        card_bg,
+        ToggleChipSpec {
+            id: "gamepad:rumble_toggle",
+            motion_key: "gamepad_rumble",
+            label: "Rumble",
+            on: ctx.state.gamepad_rumble,
+            rect: [ix + half + TIGHT_GAP, y, half, ctl_h],
+            focused: ctx.focused_id == Some("gamepad:rumble_toggle"),
+        },
+    );
+    y += ctl_h + 8.0;
+
+    if show_vis {
+        let vis_box = [ix, y, iw, vis_h];
+        canvas.rounded_rect(vis_box, 12.0, ctx.theme.trough);
+        canvas.outline(vis_box, 12.0, 1.0, ctx.palette.border_subtle);
+        let trough_bg = ctx.theme.trough.blend_over(card_bg);
+
+        if let Some(pad_snap) = ctx.state.live_gamepads.first() {
+            let name_h = 15.0;
+            let name = if pad_snap.name.trim().is_empty() {
+                format!("Controller {}", pad_snap.index + 1)
+            } else {
+                pad_snap.name.clone()
+            };
+            let fit_name = canvas.fit_text_face(Face::Mono, 9.5, &name, iw - 16.0);
+            let _ = canvas.text_clipped_face(
+                [ix + 8.0, y + 4.0, (iw - 16.0).max(20.0), name_h],
+                9.5,
+                Face::Mono,
+                secondary_ink(trough_bg, ctx.palette),
+                TextAlign::Left,
+                &fit_name,
+            );
+            ui_kit::live_gamepad_visualizer(
+                canvas,
+                [
+                    ix + 8.0,
+                    y + name_h + 4.0,
+                    (iw - 16.0).max(48.0),
+                    (vis_h - name_h - 8.0).max(28.0),
+                ],
+                pad_snap,
+                ctx.palette,
+            );
+            canvas.tag_element(
+                "gamepad_live_visualizer",
+                ElementRole::Chart,
+                &format!("Live Gamepad: {name}"),
+                vis_box,
+                false,
+                false,
+                Some(best_ink(trough_bg, ctx.palette)),
+                Some(trough_bg),
+            );
+        } else {
+            let hint = "Press any button on a connected controller";
+            let fit_h = canvas.fit_text_face(Face::Regular, 11.0, hint, (iw - 20.0).max(20.0));
+            let _ = canvas.text_clipped_face(
+                [
+                    ix + 10.0,
+                    y + (vis_h - 16.0) * 0.5,
+                    (iw - 20.0).max(20.0),
+                    16.0,
+                ],
+                11.0,
+                Face::Regular,
+                secondary_ink(trough_bg, ctx.palette),
+                TextAlign::Center,
+                &fit_h,
+            );
+            canvas.tag_element(
+                "gamepad_empty_hint",
+                ElementRole::Label,
+                hint,
+                vis_box,
+                false,
+                false,
+                Some(secondary_ink(trough_bg, ctx.palette)),
+                Some(trough_bg),
+            );
+        }
+    }
+
+    card_h
+}
+
+/// Draws the Workspace Tools card strictly gated on [`RenderableFlags`] and host capabilities.
+fn draw_workspace_tools_card(
+    canvas: &mut Canvas,
+    ctx: &DrawCtx<'_>,
+    parent_bg: Color,
+    avail: [f32; 4],
+    compact_h: bool,
+) {
+    let ctl_h = ctx.control_h();
+    let pad = if compact_h { 7.0 } else { CARD_PAD };
+    if avail[3] < pad * 2.0 + ctl_h {
+        return;
+    }
+
+    let r = ctx.renderable;
+    let caps = ctx.state.snapshot.capabilities;
+    let mut actions: Vec<(&str, &str, &str, bool)> = Vec::new();
+
+    if r.files {
+        actions.push(("files:open", icon::FOLDER, "Files", false));
+        if r.file_upload {
+            actions.push(("files:upload", icon::CHEVRON_RIGHT, "Upload", false));
+        }
+    }
+    if r.apps {
+        actions.push(("apps:open", icon::GRID, "Apps", false));
+    }
+    if r.clipboard {
+        actions.push(("clipboard:copy_local", icon::CLIPBOARD, "Clipboard", false));
+    }
+    if r.sharing {
+        if r.enable_shared {
+            actions.push(("share:copy:shared", icon::SHARE, "Share", false));
+        }
+        if r.enable_player2 {
+            actions.push(("share:copy:player2", icon::USERS, "P2 Link", false));
+        }
+        if r.enable_player3 {
+            actions.push(("share:copy:player3", icon::USERS, "P3 Link", false));
+        }
+        if r.enable_player4 {
+            actions.push(("share:copy:player4", icon::USERS, "P4 Link", false));
+        }
+    }
+    if r.pelorus {
+        actions.push(("modal:pelorus", icon::TERMINAL, "Pelorus", false));
+    }
+    if caps.supports_sealskin_hub {
+        actions.push(("hub:open", icon::LAYERS, "Hub", false));
+        actions.push(("modal:pair", icon::QR, "Pair QR", false));
+    }
+    actions.push(("disconnect", icon::POWER, "Disconnect", true));
+
+    let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, avail, 16.0);
+    let ix = avail[0] + pad;
+    let iw = avail[2] - pad * 2.0;
+    let bottom = avail[1] + avail[3] - pad;
+    let mut y = avail[1] + pad;
+
+    if !compact_h && y + 18.0 + ctl_h <= bottom + 0.5 {
+        let clip_tag = if r.clipboard {
+            if ctx.state.clipboard.secret {
+                Some((
+                    "SECRET READY",
+                    wcag_accent_ink(ctx.theme.amber, card_bg, ctx.palette),
+                ))
+            } else if !ctx.state.clipboard.text.trim().is_empty() {
+                Some((
+                    "CLIPBOARD LIVE",
+                    wcag_accent_ink(ctx.theme.jade, card_bg, ctx.palette),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        ui_kit::section_kicker(
+            canvas,
+            [ix, y, iw, 14.0],
+            "WORKSPACE TOOLS",
+            clip_tag,
+            secondary_ink(card_bg, ctx.palette),
+        );
+        y += 18.0;
+    }
+
+    // Optional live clipboard preview strip when `r.clipboard` and text/secret is present.
+    if r.clipboard
+        && !compact_h
+        && (ctx.state.clipboard.secret || !ctx.state.clipboard.text.trim().is_empty())
+        && y + 24.0 + ctl_h <= bottom + 0.5
+    {
+        let clip_box = [ix, y, iw, 20.0];
+        canvas.rounded_rect(clip_box, 8.0, ctx.theme.trough);
+        let trough_bg = ctx.theme.trough.blend_over(card_bg);
+        let preview = if ctx.state.clipboard.secret {
+            "Clipboard holds a secret value (click Clipboard to copy)".to_owned()
+        } else if ctx.state.clipboard.truncated {
+            format!("Clipboard: {}...", ctx.state.clipboard.text.trim())
+        } else {
+            format!("Clipboard: {}", ctx.state.clipboard.text.trim())
+        };
+        let fit_c = canvas.fit_text_face(Face::Mono, 9.5, &preview, (iw - 14.0).max(20.0));
+        let _ = canvas.text_clipped_face(
+            [ix + 7.0, y + 3.0, (iw - 14.0).max(20.0), 14.0],
+            9.5,
+            Face::Mono,
+            secondary_ink(trough_bg, ctx.palette),
+            TextAlign::Left,
+            &fit_c,
+        );
+        y += 24.0;
+    }
+
+    let min_btn_w = if ctx.is_touch() { 82.0 } else { 88.0 };
+    let cols = (((iw + TIGHT_GAP) / (min_btn_w + TIGHT_GAP)).floor() as usize).clamp(2, 4);
+    let rows = actions.len().div_ceil(cols);
+
+    for row_idx in 0..rows {
+        let ry = y + (row_idx as f32) * (ctl_h + TIGHT_GAP);
+        if ry + ctl_h > bottom + 0.5 {
+            break;
+        }
+        let start = row_idx * cols;
+        let end = (start + cols).min(actions.len());
+        let slice = &actions[start..end];
+        let item_w = ((iw - TIGHT_GAP * ((slice.len() - 1) as f32)) / (slice.len() as f32))
+            .max(MIN_TOUCH_PX);
+        for (c_idx, &(id, glyph, label, danger)) in slice.iter().enumerate() {
+            let bx = ix + (c_idx as f32) * (item_w + TIGHT_GAP);
+            draw_ceramic_button(
+                canvas,
+                ctx,
+                card_bg,
+                CeramicBtn {
+                    id,
+                    role: ElementRole::Button,
+                    icon: if item_w >= 76.0 { Some(glyph) } else { None },
+                    label,
+                    rect: [bx, ry, item_w, ctl_h],
+                    active: false,
+                    gradient_active: false,
+                    danger,
+                    focused: ctx.focused_id == Some(id),
+                },
+            );
+        }
+    }
+}
+
+/// Draws the Viewer Collaboration Grants card when connected viewers are present.
+fn draw_viewer_grants_card(
+    canvas: &mut Canvas,
+    ctx: &DrawCtx<'_>,
+    parent_bg: Color,
+    avail: [f32; 4],
+) {
+    let ctl_h = ctx.control_h();
+    let pad = CARD_PAD;
+    if avail[3] < pad * 2.0 + 18.0 + ctl_h {
+        return;
+    }
+
+    let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, avail, 16.0);
+    let ix = avail[0] + pad;
+    let iw = avail[2] - pad * 2.0;
+    let bottom = avail[1] + avail[3] - pad;
+    let mut y = avail[1] + pad;
+
+    let count_tag = format!("{} connected", ctx.state.viewer_grants.len());
+    ui_kit::section_kicker(
+        canvas,
+        [ix, y, iw, 14.0],
+        "VIEWER GRANTS",
+        Some((
+            &count_tag,
+            wcag_accent_ink(ctx.theme.jade, card_bg, ctx.palette),
+        )),
+        secondary_ink(card_bg, ctx.palette),
+    );
+    y += 18.0;
+
+    for entry in &ctx.state.viewer_grants {
+        if y + ctl_h > bottom + 0.5 {
+            break;
+        }
+        let btn_w = if iw < 320.0 { 82.0 } else { 98.0 };
+        let label_w = (iw - btn_w * 2.0 - TIGHT_GAP * 2.0).max(52.0);
+        let row_rect = [ix, y, label_w, ctl_h];
+        let row_bg = ctx.palette.surface_2.blend_over(card_bg);
+        let fg = best_ink(row_bg, ctx.palette);
+        canvas.rounded_rect(row_rect, 11.0, ctx.palette.surface_2);
+        canvas.outline(row_rect, 11.0, 1.0, ctx.palette.border_subtle);
+        let tbox = [ix + 8.0, y + 6.0, (label_w - 14.0).max(16.0), ctl_h - 12.0];
+        let fit = canvas.fit_text_face(Face::Bold, 11.0, &entry.label, tbox[2]);
+        let _ = canvas.text_clipped_face(tbox, 11.0, Face::Bold, fg, TextAlign::Left, &fit);
+
+        let input_id = format!("grant_input:{}", entry.client_id);
+        draw_compact_toggle_chip(
+            canvas,
+            ctx,
+            card_bg,
+            ToggleChipSpec {
+                id: &input_id,
+                motion_key: &input_id,
+                label: "In",
+                on: entry.has_input,
+                rect: [ix + label_w + TIGHT_GAP, y, btn_w, ctl_h],
+                focused: ctx.focused_id == Some(input_id.as_str()),
+            },
+        );
+
+        let pad_id = format!("grant_pad:{}", entry.client_id);
+        draw_compact_toggle_chip(
+            canvas,
+            ctx,
+            card_bg,
+            ToggleChipSpec {
+                id: &pad_id,
+                motion_key: &pad_id,
+                label: "Pad",
+                on: entry.has_pad,
+                rect: [ix + label_w + btn_w + TIGHT_GAP * 2.0, y, btn_w, ctl_h],
+                focused: ctx.focused_id == Some(pad_id.as_str()),
+            },
+        );
+        y += ctl_h + TIGHT_GAP;
+    }
+}
+
+/// Draws Tab 4 (`Stats`): direct Floating Stats Overlay selector (`set:stats_overlay:0..2`),
+/// `modal:diagnostics`, live FPS + RTT `area_sparkline`, 5-stage `stacked_waterfall_bar`, real
+/// `stream_info` pipeline rows, and dynamic 12 WS / 16 WebRTC tiles.
 fn draw_tab_stats(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [f32; 4]) {
     let bottom = rect[1] + rect[3];
     let mut y = rect[1];
     let compact_h = rect[3] < 240.0;
     let wide = rect[2] >= 580.0;
+    let ctl_h = ctx.control_h();
 
-    // 1. Top visual band: Live FPS area sparkline + Gamepad Visualizer preview.
-    let chart_h = if compact_h { 74.0 } else { 116.0 };
+    // 1. Direct Floating Stats Overlay selector (`set:stats_overlay:0..2`) + Diagnostics Export.
+    if y + ctl_h <= bottom + 0.5 {
+        let mode = ctx.state.stats_overlay.mode;
+        let items: [(&str, Option<&str>, &str, bool); 4] = [
+            (
+                "set:stats_overlay:0",
+                None,
+                "HUD Off",
+                mode == StatsOverlayMode::Off,
+            ),
+            (
+                "set:stats_overlay:1",
+                None,
+                "Strip",
+                mode == StatsOverlayMode::CompactStrip,
+            ),
+            (
+                "set:stats_overlay:2",
+                None,
+                "Full",
+                mode == StatsOverlayMode::FullPanel,
+            ),
+            ("modal:diagnostics", Some(icon::INFO), "Diagnostics", false),
+        ];
+        let item_w = ((rect[2] - TIGHT_GAP * 3.0) / 4.0).max(MIN_TOUCH_PX);
+        for (idx, &(id, glyph, lbl, active)) in items.iter().enumerate() {
+            let bx = rect[0] + (idx as f32) * (item_w + TIGHT_GAP);
+            draw_ceramic_button(
+                canvas,
+                ctx,
+                parent_bg,
+                CeramicBtn {
+                    id,
+                    role: if id.starts_with("modal:") {
+                        ElementRole::Button
+                    } else {
+                        ElementRole::Chip
+                    },
+                    icon: if item_w >= 86.0 { glyph } else { None },
+                    label: lbl,
+                    rect: [bx, y, item_w, ctl_h],
+                    active,
+                    gradient_active: active,
+                    danger: false,
+                    focused: ctx.focused_id == Some(id),
+                },
+            );
+        }
+        y += ctl_h + ROW_GAP;
+    }
+
+    // 2. Visual Band: Live FPS + RTT Area Sparklines & 5-stage Waterfall + Real `stream_info`.
+    let chart_h = if compact_h { 74.0 } else { 124.0 };
     if y + chart_h <= bottom + 0.5 {
-        let spark_w = if wide { rect[2] * 0.65 } else { rect[2] };
+        let spark_w = if wide { rect[2] * 0.60 } else { rect[2] };
         let chart_rect = [rect[0], y, spark_w, chart_h];
         let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, chart_rect, 16.0);
         let fg = best_ink(card_bg, ctx.palette);
         let amber_ink = wcag_accent_ink(ctx.theme.amber, card_bg, ctx.palette);
+        let sky_ink = wcag_accent_ink(ctx.theme.sky, card_bg, ctx.palette);
 
-        let fps = ctx
-            .state
-            .telemetry
-            .latest()
-            .map_or(ctx.state.snapshot.telemetry.fps, |s| s.fps);
+        let fps = current_fps(ctx.state);
         let rtt = ctx
             .state
             .telemetry
             .latest()
             .map_or(ctx.state.snapshot.telemetry.rtt_ms, |s| s.rtt_ms);
-        let proto = match ctx.state.snapshot.transport {
-            TransportKind::WebSockets => "WS",
-            TransportKind::WebRtc => "WebRTC",
-        };
-        let readout = format!("{fps:.0} FPS | {rtt:.1} ms | {proto}");
+        let stages = ctx.state.telemetry.pipeline_waterfall();
+        let total_ms: f32 = stages.iter().map(|s| s.duration_ms.max(0.0)).sum();
+        let readout = format!("{fps:.0} FPS | {rtt:.1} ms RTT | {total_ms:.1} ms pipeline");
 
-        let pad = 10.0;
-        canvas.icon(
-            [chart_rect[0] + pad, chart_rect[1] + pad, 16.0, 16.0],
-            15.0,
-            icon::ACTIVITY,
-            wcag_accent_ink(ctx.theme.accent_hi, card_bg, ctx.palette),
-        );
-        let head_w = (chart_rect[2] - pad * 2.0 - 22.0).max(20.0);
-        let hbox = [
-            chart_rect[0] + pad + 22.0,
-            chart_rect[1] + pad,
-            head_w,
-            16.0,
-        ];
-        let fit_head = canvas.fit_text_face(Face::MonoBold, 11.5, &readout, hbox[2]);
+        let pad = 9.0;
+        let ix = chart_rect[0] + pad;
+        let iw = (chart_rect[2] - pad * 2.0).max(20.0);
+        let hbox = [ix, chart_rect[1] + pad, iw, 15.0];
+        let fit_head = canvas.fit_text_face(Face::MonoBold, 11.0, &readout, iw);
         let _ = canvas.text_clipped_face(
             hbox,
-            11.5,
+            11.0,
             Face::MonoBold,
             amber_ink,
             TextAlign::Left,
             &fit_head,
         );
 
-        let spark_top = chart_rect[1] + pad + 22.0;
-        let show_waterfall = !compact_h && chart_h >= 104.0;
-        let waterfall_reserve = if show_waterfall { 16.0 } else { 0.0 };
-        let spark_rect = [
-            chart_rect[0] + pad,
-            spark_top,
-            (chart_rect[2] - pad * 2.0).max(16.0),
-            (chart_rect[1] + chart_rect[3] - pad - waterfall_reserve - spark_top).max(18.0),
-        ];
-        let series = ctx.state.telemetry.fps_series();
-        let fill_top = ctx.theme.accent_hi.with_alpha(96);
-        if !series.is_empty() {
-            let max_fps = series.iter().copied().fold(60.0_f32, f32::max).max(30.0);
-            canvas.area_sparkline(spark_rect, &series, max_fps, ctx.theme.accent_hi, fill_top);
+        let spark_top = chart_rect[1] + pad + 19.0;
+        let show_wf = !compact_h && chart_h >= 104.0;
+        let wf_reserve = if show_wf { 22.0 } else { 0.0 };
+        let spark_h = (chart_rect[1] + chart_rect[3] - pad - wf_reserve - spark_top).max(18.0);
+
+        let fps_series = ctx.state.telemetry.fps_series();
+        let rtt_series = ctx.state.telemetry.latency_series();
+
+        if iw >= 240.0 {
+            let half = (iw - GAP) * 0.5;
+            let fps_rect = [ix, spark_top, half, spark_h];
+            let rtt_rect = [ix + half + GAP, spark_top, half, spark_h];
+            if !fps_series.is_empty() {
+                let max_fps = fps_series
+                    .iter()
+                    .copied()
+                    .fold(60.0_f32, f32::max)
+                    .max(30.0);
+                canvas.area_sparkline(
+                    fps_rect,
+                    &fps_series,
+                    max_fps,
+                    ctx.theme.accent_hi,
+                    ctx.theme.accent_hi.with_alpha(92),
+                );
+            } else {
+                canvas.area_sparkline(
+                    fps_rect,
+                    &[fps.max(1.0)],
+                    60.0,
+                    ctx.theme.accent_hi,
+                    ctx.theme.accent_hi.with_alpha(92),
+                );
+            }
+
+            if !rtt_series.is_empty() {
+                let max_rtt = rtt_series
+                    .iter()
+                    .copied()
+                    .fold(25.0_f32, f32::max)
+                    .max(10.0);
+                canvas.area_sparkline(
+                    rtt_rect,
+                    &rtt_series,
+                    max_rtt,
+                    ctx.theme.sky,
+                    ctx.theme.sky.with_alpha(86),
+                );
+            } else {
+                canvas.area_sparkline(
+                    rtt_rect,
+                    &[rtt.max(1.0)],
+                    25.0,
+                    ctx.theme.sky,
+                    ctx.theme.sky.with_alpha(86),
+                );
+            }
+            let rtt_tag = format!("RTT {rtt:.1} ms");
+            let fit_r = canvas.fit_text_face(Face::Mono, 9.0, &rtt_tag, half);
+            let _ = canvas.text_clipped_face(
+                [rtt_rect[0], rtt_rect[1], half, 12.0],
+                9.0,
+                Face::Mono,
+                sky_ink,
+                TextAlign::Right,
+                &fit_r,
+            );
         } else {
-            let fallback = [ctx.state.snapshot.telemetry.fps.max(1.0)];
-            canvas.area_sparkline(spark_rect, &fallback, 60.0, ctx.theme.accent_hi, fill_top);
+            let fps_rect = [ix, spark_top, iw, spark_h];
+            let max_fps = fps_series
+                .iter()
+                .copied()
+                .fold(60.0_f32, f32::max)
+                .max(30.0);
+            if !fps_series.is_empty() {
+                canvas.area_sparkline(
+                    fps_rect,
+                    &fps_series,
+                    max_fps,
+                    ctx.theme.accent_hi,
+                    ctx.theme.accent_hi.with_alpha(92),
+                );
+            } else {
+                canvas.area_sparkline(
+                    fps_rect,
+                    &[fps.max(1.0)],
+                    60.0,
+                    ctx.theme.accent_hi,
+                    ctx.theme.accent_hi.with_alpha(92),
+                );
+            }
         }
 
-        if show_waterfall {
-            let stages = ctx.state.telemetry.pipeline_waterfall();
+        if show_wf {
             let segs = [
                 (stages[0].duration_ms, ctx.theme.sky),
                 (stages[1].duration_ms, ctx.theme.accent_hi),
@@ -2497,17 +3732,24 @@ fn draw_tab_stats(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
                 (stages[3].duration_ms, ctx.theme.jade),
                 (stages[4].duration_ms, ctx.palette.text_secondary),
             ];
-            let wf_y = chart_rect[1] + chart_rect[3] - pad - 8.0;
-            ui_kit::stacked_waterfall_bar(
-                canvas,
-                [
-                    chart_rect[0] + pad,
-                    wf_y,
-                    (chart_rect[2] - pad * 2.0).max(16.0),
-                    8.0,
-                ],
-                &segs,
-                4.0,
+            let wf_y = chart_rect[1] + chart_rect[3] - pad - 18.0;
+            ui_kit::stacked_waterfall_bar(canvas, [ix, wf_y, iw, 7.0], &segs, 3.5);
+            let wf_lbl = format!(
+                "Cap {:.1} | Enc {:.1} | Wire {:.1} | Dec {:.1} | Pres {:.1}",
+                stages[0].duration_ms,
+                stages[1].duration_ms,
+                stages[2].duration_ms,
+                stages[3].duration_ms,
+                stages[4].duration_ms,
+            );
+            let fit_w = canvas.fit_text_face(Face::Mono, 9.0, &wf_lbl, iw);
+            let _ = canvas.text_clipped_face(
+                [ix, wf_y + 9.0, iw, 11.0],
+                9.0,
+                Face::Mono,
+                secondary_ink(card_bg, ctx.palette),
+                TextAlign::Left,
+                &fit_w,
             );
         }
 
@@ -2522,69 +3764,23 @@ fn draw_tab_stats(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
             Some(card_bg),
         );
 
-        // Right-side Gamepad Visualizer card on wide viewports.
+        // Right-side real `state.stream_info` pipeline rows on wide viewports.
         if wide {
-            let gp_x = rect[0] + spark_w + ROW_GAP;
-            let gp_w = (rect[2] - spark_w - ROW_GAP).max(80.0);
-            let gp_rect = [gp_x, y, gp_w, chart_h];
-            let gp_bg = draw_ceramic_card(canvas, ctx, parent_bg, gp_rect, 16.0);
-            let pad_tag = touch_gamepad_short(ctx.state.touch_gamepad);
-            ui_kit::section_kicker(
-                canvas,
-                [gp_x + 10.0, y + 8.0, gp_w - 20.0, 15.0],
-                "GAMEPAD",
-                Some((pad_tag, wcag_accent_ink(ctx.theme.jade, gp_bg, ctx.palette))),
-                secondary_ink(gp_bg, ctx.palette),
-            );
-            let vis_rect = [
-                gp_x + 10.0,
-                y + 24.0,
-                (gp_w - 20.0).max(40.0),
-                (chart_h - 30.0).max(24.0),
-            ];
-            let mask: u16 = if ctx.state.touch_gamepad != TouchGamepadProfile::Off {
-                0b0001_0001_0001
-            } else {
-                0
-            };
-            ui_kit::gamepad_visualizer(canvas, vis_rect, ctx.palette, mask);
-            canvas.tag_element(
-                "stats_gamepad_visualizer",
-                ElementRole::Chart,
-                &format!("Gamepad Preview ({pad_tag})"),
-                gp_rect,
-                false,
-                false,
-                Some(best_ink(gp_bg, ctx.palette)),
-                Some(gp_bg),
-            );
+            let info_x = rect[0] + spark_w + ROW_GAP;
+            let info_w = (rect[2] - spark_w - ROW_GAP).max(80.0);
+            draw_stream_pipeline_card(canvas, ctx, parent_bg, [info_x, y, info_w, chart_h]);
         }
 
         y += chart_h + ROW_GAP;
     }
 
-    // Compact portrait Gamepad Visualizer strip when vertical space allows on narrow viewports.
-    if !wide && !compact_h && y + 84.0 + 110.0 <= bottom {
-        let gp_rect = [rect[0], y, rect[2], 84.0];
-        let gp_bg = draw_ceramic_card(canvas, ctx, parent_bg, gp_rect, 16.0);
-        let pad_tag = touch_gamepad_short(ctx.state.touch_gamepad);
-        ui_kit::section_kicker(
-            canvas,
-            [rect[0] + 10.0, y + 8.0, rect[2] - 20.0, 14.0],
-            "GAMEPAD MONITOR",
-            Some((pad_tag, wcag_accent_ink(ctx.theme.jade, gp_bg, ctx.palette))),
-            secondary_ink(gp_bg, ctx.palette),
-        );
-        ui_kit::gamepad_visualizer(
-            canvas,
-            [rect[0] + 12.0, y + 22.0, rect[2] - 24.0, 56.0],
-            ctx.palette,
-            0,
-        );
-        y += 84.0 + ROW_GAP;
+    // Compact portrait `stream_info` card when vertical room permits.
+    if !wide && !compact_h && y + 92.0 + 110.0 <= bottom {
+        draw_stream_pipeline_card(canvas, ctx, parent_bg, [rect[0], y, rect[2], 92.0]);
+        y += 92.0 + ROW_GAP;
     }
 
-    // 2. Dynamic transport telemetry grid (12 WebSockets / 16 WebRTC tiles).
+    // 3. Dynamic 12 WebSockets / 16 WebRTC Telemetry Tile Grid.
     let tiles = ctx
         .state
         .telemetry
@@ -2596,17 +3792,17 @@ fn draw_tab_stats(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
     } else {
         2
     };
-    let tile_h = if compact_h { 40.0 } else { 48.0 };
-    let tile_w = (rect[2] - GAP * ((cols - 1) as f32)) / (cols as f32);
+    let tile_h = if compact_h { 38.0 } else { 46.0 };
+    let tile_w = (rect[2] - TIGHT_GAP * ((cols - 1) as f32)) / (cols as f32);
 
     for (idx, tile) in tiles.iter().enumerate() {
         let col = idx % cols;
         let row = idx / cols;
-        let ty = y + (row as f32) * (tile_h + GAP);
+        let ty = y + (row as f32) * (tile_h + TIGHT_GAP);
         if ty + tile_h > bottom + 0.5 {
             break;
         }
-        let tx = rect[0] + (col as f32) * (tile_w + GAP);
+        let tx = rect[0] + (col as f32) * (tile_w + TIGHT_GAP);
         let tile_rect = [tx, ty, tile_w, tile_h];
         let tile_bg = ctx.theme.card_top.blend_over(parent_bg);
         let fg = best_ink(tile_bg, ctx.palette);
@@ -2634,15 +3830,15 @@ fn draw_tab_stats(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
         } else {
             format!("{} {}", tile.value, tile.unit)
         };
-        let top_box = [tx + 9.0, ty + 5.0, (tile_w - 18.0).max(12.0), 14.0];
+        let top_box = [tx + 8.0, ty + 4.0, (tile_w - 16.0).max(12.0), 14.0];
         let bot_box = [
-            tx + 9.0,
-            ty + tile_h - 20.0,
-            (tile_w - 18.0).max(12.0),
-            16.0,
+            tx + 8.0,
+            ty + tile_h - 19.0,
+            (tile_w - 16.0).max(12.0),
+            15.0,
         ];
         let fit_lbl = canvas.fit_text_face(Face::Regular, 9.5, &lbl, top_box[2]);
-        let fit_val = canvas.fit_text_face(Face::MonoBold, 12.0, &val, bot_box[2]);
+        let fit_val = canvas.fit_text_face(Face::MonoBold, 11.5, &val, bot_box[2]);
 
         let _ = canvas.text_clipped_face(
             top_box,
@@ -2654,7 +3850,7 @@ fn draw_tab_stats(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
         );
         let _ = canvas.text_clipped_face(
             bot_box,
-            12.0,
+            11.5,
             Face::MonoBold,
             val_fg,
             TextAlign::Left,
@@ -2673,17 +3869,130 @@ fn draw_tab_stats(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
     }
 }
 
-/// Renders a clean 1- or 2-column grid of `CONTROL_CATALOG` rows using real `ui_kit::toggle_switch`
-/// widgets for boolean toggles and ceramic value badges for sliders, selects, and actions.
-fn draw_control_grid(
+/// Renders real `state.stream_info` pipeline rows (Capture/Backend, Encoder, Decoder, GPU/Res).
+fn draw_stream_pipeline_card(
     canvas: &mut Canvas,
     ctx: &DrawCtx<'_>,
     parent_bg: Color,
     rect: [f32; 4],
-    specs: &[&'static ControlSpec],
+) {
+    let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, rect, 16.0);
+    let pad = 9.0;
+    let ix = rect[0] + pad;
+    let iw = (rect[2] - pad * 2.0).max(40.0);
+    let mut y = rect[1] + pad;
+    let info = &ctx.state.stream_info;
+
+    let zc_tag = if info.zero_copy {
+        Some((
+            "ZERO-COPY",
+            wcag_accent_ink(ctx.theme.jade, card_bg, ctx.palette),
+        ))
+    } else {
+        None
+    };
+    ui_kit::section_kicker(
+        canvas,
+        [ix, y, iw, 14.0],
+        "STREAM PIPELINE",
+        zc_tag,
+        secondary_ink(card_bg, ctx.palette),
+    );
+    y += 18.0;
+
+    let capture_val = match (info.backend.trim(), info.capture.trim()) {
+        ("", "") => "Auto".to_owned(),
+        (b, "") => b.to_owned(),
+        ("", c) => c.to_owned(),
+        (b, c) => format!("{b} / {c}"),
+    };
+    let enc_val = if info.encoder_name.trim().is_empty() {
+        let cond = conditional_ctx(ctx.state);
+        encoder_short_label(&active_encoder_value(ctx.state, &cond)).to_owned()
+    } else if info.hardware_encode {
+        format!("{} (HW)", info.encoder_name.trim())
+    } else {
+        format!("{} (SW)", info.encoder_name.trim())
+    };
+    let dec_val = if info.decoder_name.trim().is_empty() {
+        "Auto".to_owned()
+    } else if info.hardware_decode {
+        format!("{} (HW)", info.decoder_name.trim())
+    } else {
+        format!("{} (SW)", info.decoder_name.trim())
+    };
+    let gpu_val = if !info.gpu_name.trim().is_empty() {
+        info.gpu_name.trim().to_owned()
+    } else if !info.resolution_label.trim().is_empty() {
+        info.resolution_label.trim().to_owned()
+    } else {
+        format!(
+            "{}x{}",
+            ctx.state.snapshot.telemetry.width.max(1280),
+            ctx.state.snapshot.telemetry.height.max(720)
+        )
+    };
+
+    let rows = [
+        ("Capture", capture_val),
+        ("Encoder", enc_val),
+        ("Decoder", dec_val),
+        ("Output", gpu_val),
+    ];
+    let avail_h = (rect[1] + rect[3] - pad - y).max(16.0);
+    let row_h = (avail_h / (rows.len() as f32)).clamp(15.0, 22.0);
+    let fg = best_ink(card_bg, ctx.palette);
+    let sub = secondary_ink(card_bg, ctx.palette);
+    let k_w = 56.0_f32.min(iw * 0.35);
+    let v_w = (iw - k_w - 6.0).max(20.0);
+
+    for (key, val) in rows {
+        if y + 14.0 > rect[1] + rect[3] - pad + 0.5 {
+            break;
+        }
+        let fit_k = canvas.fit_text_face(Face::Regular, 10.0, key, k_w);
+        let fit_v = canvas.fit_text_face(Face::MonoBold, 10.0, &val, v_w);
+        let _ = canvas.text_clipped_face(
+            [ix, y, k_w, row_h],
+            10.0,
+            Face::Regular,
+            sub,
+            TextAlign::Left,
+            &fit_k,
+        );
+        let _ = canvas.text_clipped_face(
+            [ix + k_w + 6.0, y, v_w, row_h],
+            10.0,
+            Face::MonoBold,
+            fg,
+            TextAlign::Right,
+            &fit_v,
+        );
+        y += row_h;
+    }
+
+    canvas.tag_element(
+        "stats_pipeline_info",
+        ElementRole::Label,
+        &format!("Pipeline: {}/{}", info.encoder_name, info.decoder_name),
+        rect,
+        false,
+        false,
+        Some(fg),
+        Some(card_bg),
+    );
+}
+
+/// Renders a 1- or 2-column grid of animated boolean toggle switches (`(id, setting_key, label)`).
+fn draw_toggle_switch_grid(
+    canvas: &mut Canvas,
+    ctx: &DrawCtx<'_>,
+    parent_bg: Color,
+    rect: [f32; 4],
+    switches: &[(&str, &str, &str)],
 ) {
     let row_h = ctx.control_h();
-    if rect[3] < row_h || specs.is_empty() {
+    if rect[3] < row_h || switches.is_empty() {
         return;
     }
     let cols: usize = if rect[2] >= 540.0 { 2 } else { 1 };
@@ -2691,7 +4000,7 @@ fn draw_control_grid(
     let bottom = rect[1] + rect[3];
     let cond = conditional_ctx(ctx.state);
 
-    for (idx, spec) in specs.iter().enumerate() {
+    for (idx, &(id, key, label)) in switches.iter().enumerate() {
         let col = idx % cols;
         let row = idx / cols;
         let y = rect[1] + (row as f32) * (row_h + ROW_GAP);
@@ -2699,107 +4008,19 @@ fn draw_control_grid(
             break;
         }
         let x = rect[0] + (col as f32) * (col_w + GAP);
-        let item_rect = [x, y, col_w, row_h];
-        let id = format!("control:{}", spec.id);
-        let focused = ctx.focused_id == Some(id.as_str());
-
-        let (val_text, active, locked) = control_value_summary(ctx.state, &cond, spec);
-        let role = control_role(spec.widget);
-        let interactive = !locked && !matches!(spec.widget, ControlWidgetKind::Readout);
-        let base_fill = if active && matches!(spec.widget, ControlWidgetKind::Toggle) {
-            ctx.palette.accent_soft.blend_over(ctx.theme.card_top)
-        } else {
-            ctx.theme.card_top
-        };
-        let bg_solid = base_fill.blend_over(parent_bg);
-        let fg = best_ink(bg_solid, ctx.palette);
-
-        if canvas.is_gpu() && focused {
-            canvas.focus_glow(item_rect, 12.0, 7.0, ctx.palette.focus_halo.with_alpha(120));
-        }
-        canvas.rounded_rect(item_rect, 12.0, base_fill);
-        let border = if focused {
-            ctx.palette.focus_halo
-        } else if active {
-            ctx.palette.accent.with_alpha(140)
-        } else {
-            ctx.palette.border_subtle
-        };
-        canvas.outline(item_rect, 12.0, if focused { 2.0 } else { 1.0 }, border);
-
-        let raw_lbl = clean_control_label(ctx.translator.tl(spec.label_key));
-        let is_toggle = matches!(spec.widget, ControlWidgetKind::Toggle) && !locked;
-        let right_alloc = if is_toggle {
-            46.0
-        } else {
-            80.0_f32.min(col_w * 0.36)
-        };
-
-        let lbl_box = [
-            x + 12.0,
-            y + 8.0,
-            (col_w - right_alloc - 24.0).max(20.0),
-            row_h - 16.0,
-        ];
-        let fit_lbl = canvas.fit_text_face(Face::Regular, 12.0, &raw_lbl, lbl_box[2]);
-        let _ =
-            canvas.text_clipped_face(lbl_box, 12.0, Face::Regular, fg, TextAlign::Left, &fit_lbl);
-
-        if is_toggle {
-            let sw_w = 38.0;
-            let sw_h = 20.0;
-            let sw_rect = [
-                x + col_w - sw_w - 12.0,
-                y + (row_h - sw_h) * 0.5,
-                sw_w,
-                sw_h,
-            ];
-            ui_kit::toggle_switch(
-                canvas,
-                sw_rect,
-                active,
-                ctx.theme.accent_hi,
-                ctx.theme.amber,
-                ctx.theme.trough,
-                focused && canvas.is_gpu(),
-            );
-        } else {
-            let pill_h = 22.0;
-            let pill_rect = [
-                x + col_w - right_alloc - 10.0,
-                y + (row_h - pill_h) * 0.5,
-                right_alloc,
-                pill_h,
-            ];
-            let (p_bg, p_fg) = if locked {
-                let bg = ctx.palette.surface_3.blend_over(bg_solid);
-                (bg, secondary_ink(bg, ctx.palette))
-            } else if matches!(spec.widget, ControlWidgetKind::Slider { .. }) {
-                let bg = ctx.theme.amber_soft.blend_over(bg_solid);
-                (bg, wcag_accent_ink(ctx.theme.amber, bg, ctx.palette))
-            } else {
-                let bg = ctx.palette.surface_3.blend_over(bg_solid);
-                (bg, best_ink(bg, ctx.palette))
-            };
-            ui_kit::badge_pill(
-                canvas,
-                pill_rect,
-                &val_text,
-                p_fg,
-                p_bg,
-                ctx.palette.border_subtle,
-            );
-        }
-
-        canvas.tag_element(
-            &id,
-            role,
-            &raw_lbl,
-            item_rect,
-            focused,
-            interactive,
-            Some(fg),
-            Some(bg_solid),
+        let on = setting_bool(ctx.state, &cond, key, false);
+        draw_compact_toggle_chip(
+            canvas,
+            ctx,
+            parent_bg,
+            ToggleChipSpec {
+                id,
+                motion_key: key,
+                label,
+                on,
+                rect: [x, y, col_w, row_h],
+                focused: ctx.focused_id == Some(id),
+            },
         );
     }
 }
@@ -2843,7 +4064,7 @@ struct HeaderPill<'a> {
     focused: bool,
 }
 
-/// Draws a compact rounded pill button in the TACTILE header bar.
+/// Draws a compact rounded pill button in the header bar with hover glow.
 fn draw_header_pill(
     canvas: &mut Canvas,
     ctx: &DrawCtx<'_>,
@@ -2851,17 +4072,22 @@ fn draw_header_pill(
     pill: HeaderPill<'_>,
 ) {
     let radius = 12.0;
-    let fill = ctx.theme.card_top;
+    let hover_t = ctx.hover(pill.id);
+    let fill = ctx.apply_hover_fill(ctx.theme.card_top, hover_t);
     let bg_solid = fill.blend_over(parent_bg);
     let fg = best_ink(bg_solid, ctx.palette);
 
-    if canvas.is_gpu() && pill.focused {
-        canvas.focus_glow(
-            pill.rect,
-            radius,
-            7.0,
-            ctx.palette.focus_halo.with_alpha(120),
-        );
+    if ctx.is_gpu {
+        if pill.focused {
+            canvas.focus_glow(
+                pill.rect,
+                radius,
+                7.0,
+                ctx.palette.focus_halo.with_alpha(120),
+            );
+        } else {
+            ctx.emit_hover_glow(canvas, pill.rect, radius, hover_t);
+        }
     }
     canvas.rounded_rect(pill.rect, radius, fill);
     canvas.outline(
@@ -2870,13 +4096,15 @@ fn draw_header_pill(
         if pill.focused { 2.0 } else { 1.0 },
         if pill.focused {
             ctx.palette.focus_halo
+        } else if hover_t > 0.1 {
+            ui_kit::lerp_color(ctx.palette.border_subtle, ctx.theme.amber, hover_t * 0.55)
         } else {
             ctx.palette.border_subtle
         },
     );
 
     if pill.label.is_empty() {
-        canvas.icon(pill.rect, 17.0, pill.icon, fg);
+        canvas.icon(pill.rect, 16.5, pill.icon, fg);
     } else {
         let icon_box = [
             pill.rect[0] + 10.0,
@@ -2888,9 +4116,9 @@ fn draw_header_pill(
         let tx = icon_box[0] + icon_box[2] + 5.0;
         let tbox = [
             tx,
-            pill.rect[1] + 6.0,
+            pill.rect[1] + 5.0,
             (pill.rect[0] + pill.rect[2] - tx - 8.0).max(12.0),
-            pill.rect[3] - 12.0,
+            pill.rect[3] - 10.0,
         ];
         let fit = canvas.fit_text_face(Face::Bold, 11.5, pill.label, tbox[2]);
         let _ = canvas.text_clipped_face(tbox, 11.5, Face::Bold, fg, TextAlign::Left, &fit);
@@ -2908,182 +4136,343 @@ fn draw_header_pill(
     );
 }
 
-/// Draws a compact horizontal toggle chip containing a label and a real [`ui_kit::toggle_switch`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "compact toggle chip helper binds id, label, boolean state, rect, and focus in one pass"
-)]
-fn draw_compact_toggle_chip(
+/// Parameters for a dropdown trigger button (`dropdown:open:<key>`).
+struct DropdownTriggerSpec<'a> {
+    id: &'a str,
+    label: &'a str,
+    value: &'a str,
+    rect: [f32; 4],
+    focused: bool,
+}
+
+/// Draws a ceramic dropdown trigger showing a label, current value badge, and chevron-down icon.
+fn draw_dropdown_trigger(
     canvas: &mut Canvas,
     ctx: &DrawCtx<'_>,
     parent_bg: Color,
-    id: &str,
-    label: &str,
-    on: bool,
-    rect: [f32; 4],
-    focused: bool,
+    spec: DropdownTriggerSpec<'_>,
 ) {
     let radius = 12.0;
-    let fill = if on {
-        ctx.palette.accent_soft.blend_over(ctx.theme.card_top)
-    } else {
-        ctx.palette.surface_2
-    };
+    let hover_t = ctx.hover(spec.id);
+    let fill = ctx.apply_hover_fill(ctx.palette.surface_2, hover_t);
     let bg_solid = fill.blend_over(parent_bg);
     let fg = best_ink(bg_solid, ctx.palette);
+    let amber_ink = wcag_accent_ink(ctx.theme.amber, bg_solid, ctx.palette);
 
-    if canvas.is_gpu() && focused {
-        canvas.focus_glow(rect, radius, 7.0, ctx.palette.focus_halo.with_alpha(120));
+    if ctx.is_gpu {
+        if spec.focused {
+            canvas.focus_glow(
+                spec.rect,
+                radius,
+                7.0,
+                ctx.palette.focus_halo.with_alpha(120),
+            );
+        } else {
+            ctx.emit_hover_glow(canvas, spec.rect, radius, hover_t);
+        }
     }
-    canvas.rounded_rect(rect, radius, fill);
-    let border = if focused {
-        ctx.palette.focus_halo
-    } else if on {
-        ctx.palette.accent
-    } else {
-        ctx.palette.border_subtle
-    };
-    canvas.outline(rect, radius, if focused { 2.0 } else { 1.0 }, border);
-
-    let sw_w = if rect[2] < 104.0 { 30.0 } else { 34.0 };
-    let sw_h = 18.0;
-    let sw_rect = [
-        rect[0] + rect[2] - sw_w - 8.0,
-        rect[1] + (rect[3] - sw_h) * 0.5,
-        sw_w,
-        sw_h,
-    ];
-    let tbox = [
-        rect[0] + 9.0,
-        rect[1] + 8.0,
-        (sw_rect[0] - rect[0] - 13.0).max(16.0),
-        rect[3] - 16.0,
-    ];
-    let font_sz = if rect[2] < 104.0 { 10.5 } else { 11.5 };
-    let fit = canvas.fit_text_face(Face::Bold, font_sz, label, tbox[2]);
-    let _ = canvas.text_clipped_face(tbox, font_sz, Face::Bold, fg, TextAlign::Left, &fit);
-
-    ui_kit::toggle_switch(
-        canvas,
-        sw_rect,
-        on,
-        ctx.theme.accent_hi,
-        ctx.theme.amber,
-        ctx.theme.trough,
-        focused && canvas.is_gpu(),
+    canvas.rounded_rect(spec.rect, radius, fill);
+    canvas.outline(
+        spec.rect,
+        radius,
+        if spec.focused { 2.0 } else { 1.0 },
+        if spec.focused {
+            ctx.palette.focus_halo
+        } else if hover_t > 0.1 {
+            ui_kit::lerp_color(ctx.palette.border_subtle, ctx.theme.amber, hover_t * 0.55)
+        } else {
+            ctx.palette.border_subtle
+        },
     );
 
+    let chev_w = 18.0;
+    let chev_x = spec.rect[0] + spec.rect[2] - chev_w - 6.0;
+    canvas.icon(
+        [
+            chev_x,
+            spec.rect[1] + (spec.rect[3] - 16.0) * 0.5,
+            chev_w,
+            16.0,
+        ],
+        13.0,
+        icon::CHEVRON_DOWN,
+        secondary_ink(bg_solid, ctx.palette),
+    );
+
+    let inner_w = (chev_x - spec.rect[0] - 12.0).max(20.0);
+    if inner_w >= 120.0 {
+        let lbl_w = (inner_w * 0.44).clamp(44.0, 92.0);
+        let val_w = (inner_w - lbl_w - 6.0).max(20.0);
+        let fit_l = canvas.fit_text_face(Face::Regular, 11.0, spec.label, lbl_w);
+        let fit_v = canvas.fit_text_face(Face::MonoBold, 11.0, spec.value, val_w);
+        let _ = canvas.text_clipped_face(
+            [
+                spec.rect[0] + 10.0,
+                spec.rect[1] + 6.0,
+                lbl_w,
+                spec.rect[3] - 12.0,
+            ],
+            11.0,
+            Face::Regular,
+            secondary_ink(bg_solid, ctx.palette),
+            TextAlign::Left,
+            &fit_l,
+        );
+        let _ = canvas.text_clipped_face(
+            [
+                spec.rect[0] + 10.0 + lbl_w + 6.0,
+                spec.rect[1] + 6.0,
+                val_w,
+                spec.rect[3] - 12.0,
+            ],
+            11.0,
+            Face::MonoBold,
+            amber_ink,
+            TextAlign::Right,
+            &fit_v,
+        );
+    } else {
+        let fit_v = canvas.fit_text_face(Face::Bold, 11.0, spec.value, inner_w);
+        let _ = canvas.text_clipped_face(
+            [
+                spec.rect[0] + 9.0,
+                spec.rect[1] + 6.0,
+                inner_w,
+                spec.rect[3] - 12.0,
+            ],
+            11.0,
+            Face::Bold,
+            fg,
+            TextAlign::Left,
+            &fit_v,
+        );
+    }
+
     canvas.tag_element(
-        id,
-        ElementRole::Toggle,
-        &format!("{label}: {}", if on { "ON" } else { "OFF" }),
-        rect,
-        focused,
+        spec.id,
+        ElementRole::Chip,
+        &format!("{}: {}", spec.label, spec.value),
+        spec.rect,
+        spec.focused,
         true,
         Some(fg),
         Some(bg_solid),
     );
 }
 
+/// Parameters for an animated compact toggle chip.
+struct ToggleChipSpec<'a> {
+    id: &'a str,
+    motion_key: &'a str,
+    label: &'a str,
+    on: bool,
+    rect: [f32; 4],
+    focused: bool,
+}
+
+/// Draws a compact horizontal toggle chip containing a label and [`ui_kit::toggle_switch_animated`].
+fn draw_compact_toggle_chip(
+    canvas: &mut Canvas,
+    ctx: &DrawCtx<'_>,
+    parent_bg: Color,
+    spec: ToggleChipSpec<'_>,
+) {
+    let radius = 12.0;
+    let hover_t = ctx.hover(spec.id);
+    let base_fill = if spec.on {
+        ctx.palette.accent_soft.blend_over(ctx.theme.card_top)
+    } else {
+        ctx.palette.surface_2
+    };
+    let fill = ctx.apply_hover_fill(base_fill, hover_t);
+    let bg_solid = fill.blend_over(parent_bg);
+    let fg = best_ink(bg_solid, ctx.palette);
+
+    if ctx.is_gpu {
+        if spec.focused {
+            canvas.focus_glow(
+                spec.rect,
+                radius,
+                7.0,
+                ctx.palette.focus_halo.with_alpha(120),
+            );
+        } else {
+            ctx.emit_hover_glow(canvas, spec.rect, radius, hover_t);
+        }
+    }
+    canvas.rounded_rect(spec.rect, radius, fill);
+    let border = if spec.focused {
+        ctx.palette.focus_halo
+    } else if spec.on {
+        ctx.palette.accent
+    } else if hover_t > 0.1 {
+        ui_kit::lerp_color(ctx.palette.border_subtle, ctx.theme.amber, hover_t * 0.5)
+    } else {
+        ctx.palette.border_subtle
+    };
+    canvas.outline(
+        spec.rect,
+        radius,
+        if spec.focused { 2.0 } else { 1.0 },
+        border,
+    );
+
+    let sw_w = if spec.rect[2] < 104.0 { 28.0 } else { 34.0 };
+    let sw_h = 18.0;
+    let sw_rect = [
+        spec.rect[0] + spec.rect[2] - sw_w - 8.0,
+        spec.rect[1] + (spec.rect[3] - sw_h) * 0.5,
+        sw_w,
+        sw_h,
+    ];
+    let tbox = [
+        spec.rect[0] + 9.0,
+        spec.rect[1] + 6.0,
+        (sw_rect[0] - spec.rect[0] - 12.0).max(16.0),
+        spec.rect[3] - 12.0,
+    ];
+    let font_sz = if spec.rect[2] < 104.0 { 10.5 } else { 11.5 };
+    let fit = canvas.fit_text_face(Face::Bold, font_sz, spec.label, tbox[2]);
+    let _ = canvas.text_clipped_face(tbox, font_sz, Face::Bold, fg, TextAlign::Left, &fit);
+
+    let slide_t = ctx.toggle_slide(spec.motion_key, spec.on);
+    ui_kit::toggle_switch_animated(
+        canvas,
+        sw_rect,
+        slide_t,
+        ctx.theme.accent_hi,
+        ctx.theme.amber,
+        ctx.theme.trough,
+        spec.focused && ctx.is_gpu,
+        hover_t > 0.1,
+    );
+
+    canvas.tag_element(
+        spec.id,
+        ElementRole::Toggle,
+        &format!("{}: {}", spec.label, if spec.on { "ON" } else { "OFF" }),
+        spec.rect,
+        spec.focused,
+        true,
+        Some(fg),
+        Some(bg_solid),
+    );
+}
+
+/// Parameters for a media pipeline toggle card.
+struct PipelineCardSpec<'a> {
+    id: &'a str,
+    motion_key: &'a str,
+    glyph: &'a str,
+    label: &'a str,
+    active: bool,
+    rect: [f32; 4],
+    focused: bool,
+}
+
 /// Draws a media pipeline toggle card (Audio / Microphone / Webcam) with Phosphor icon and
-/// [`ui_kit::toggle_switch`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pipeline card renders icon, label, active switch, and semantic tag together"
-)]
+/// [`ui_kit::toggle_switch_animated`].
 fn draw_pipeline_card(
     canvas: &mut Canvas,
     ctx: &DrawCtx<'_>,
     parent_bg: Color,
-    id: &str,
-    glyph: &str,
-    label: &str,
-    active: bool,
-    rect: [f32; 4],
-    focused: bool,
+    spec: PipelineCardSpec<'_>,
 ) {
     let radius = 12.0;
-    let fill = if active {
+    let hover_t = ctx.hover(spec.id);
+    let base_fill = if spec.active {
         ctx.theme.jade_soft.blend_over(ctx.theme.card_top)
     } else {
         ctx.palette.surface_2
     };
+    let fill = ctx.apply_hover_fill(base_fill, hover_t);
     let bg_solid = fill.blend_over(parent_bg);
     let fg = best_ink(bg_solid, ctx.palette);
 
-    if canvas.is_gpu() && (focused || active) {
-        let glow = if focused {
-            ctx.palette.focus_halo.with_alpha(120)
+    if ctx.is_gpu {
+        if spec.focused || spec.active {
+            let glow = if spec.focused {
+                ctx.palette.focus_halo.with_alpha(120)
+            } else {
+                ctx.theme.jade.with_alpha(70)
+            };
+            canvas.focus_glow(spec.rect, radius, 6.0, glow);
         } else {
-            ctx.theme.jade.with_alpha(70)
-        };
-        canvas.focus_glow(rect, radius, 6.0, glow);
+            ctx.emit_hover_glow(canvas, spec.rect, radius, hover_t);
+        }
     }
-    canvas.rounded_rect(rect, radius, fill);
+    canvas.rounded_rect(spec.rect, radius, fill);
     canvas.outline(
-        rect,
+        spec.rect,
         radius,
-        if focused { 2.0 } else { 1.0 },
-        if focused {
+        if spec.focused { 2.0 } else { 1.0 },
+        if spec.focused {
             ctx.palette.focus_halo
-        } else if active {
+        } else if spec.active {
             ctx.theme.jade
         } else {
             ctx.palette.border_subtle
         },
     );
 
-    let show_switch = rect[2] >= 132.0;
-    let icon_col = if active {
+    let show_switch = spec.rect[2] >= 126.0;
+    let icon_col = if spec.active {
         wcag_accent_ink(ctx.theme.jade, bg_solid, ctx.palette)
     } else {
         secondary_ink(bg_solid, ctx.palette)
     };
-    let icon_box = [rect[0] + 10.0, rect[1] + (rect[3] - 18.0) * 0.5, 18.0, 18.0];
-    canvas.icon(icon_box, 16.0, glyph, icon_col);
+    let icon_box = [
+        spec.rect[0] + 10.0,
+        spec.rect[1] + (spec.rect[3] - 18.0) * 0.5,
+        18.0,
+        18.0,
+    ];
+    canvas.icon(icon_box, 16.0, spec.glyph, icon_col);
 
-    let sw_reserve = if show_switch { 44.0 } else { 8.0 };
+    let sw_reserve = if show_switch { 42.0 } else { 8.0 };
     let tx = icon_box[0] + icon_box[2] + 6.0;
     let tbox = [
         tx,
-        rect[1] + 8.0,
-        (rect[0] + rect[2] - tx - sw_reserve).max(16.0),
-        rect[3] - 16.0,
+        spec.rect[1] + 6.0,
+        (spec.rect[0] + spec.rect[2] - tx - sw_reserve).max(16.0),
+        spec.rect[3] - 12.0,
     ];
-    let fit = canvas.fit_text_face(Face::Bold, 11.5, label, tbox[2]);
+    let fit = canvas.fit_text_face(Face::Bold, 11.5, spec.label, tbox[2]);
     let _ = canvas.text_clipped_face(tbox, 11.5, Face::Bold, fg, TextAlign::Left, &fit);
 
     if show_switch {
         let sw_rect = [
-            rect[0] + rect[2] - 40.0,
-            rect[1] + (rect[3] - 18.0) * 0.5,
-            32.0,
+            spec.rect[0] + spec.rect[2] - 38.0,
+            spec.rect[1] + (spec.rect[3] - 18.0) * 0.5,
+            30.0,
             18.0,
         ];
-        ui_kit::toggle_switch(
+        let slide_t = ctx.toggle_slide(spec.motion_key, spec.active);
+        ui_kit::toggle_switch_animated(
             canvas,
             sw_rect,
-            active,
+            slide_t,
             ctx.theme.jade,
             ctx.theme.sky,
             ctx.theme.trough,
-            focused && canvas.is_gpu(),
+            spec.focused && ctx.is_gpu,
+            hover_t > 0.1,
         );
     }
 
     canvas.tag_element(
-        id,
+        spec.id,
         ElementRole::Toggle,
-        &format!("{label}: {}", if active { "ON" } else { "OFF" }),
-        rect,
-        focused,
+        &format!("{}: {}", spec.label, if spec.active { "ON" } else { "OFF" }),
+        spec.rect,
+        spec.focused,
         true,
         Some(fg),
         Some(bg_solid),
     );
 }
 
-/// Parameters describing one interactive TACTILE ceramic button or chip.
+/// Parameters describing one interactive ceramic button or chip.
 struct CeramicBtn<'a> {
     id: &'a str,
     role: ElementRole,
@@ -3096,8 +4485,8 @@ struct CeramicBtn<'a> {
     focused: bool,
 }
 
-/// Draws a single TACTILE ceramic button/chip with optional Phosphor icon, gradient active state,
-/// WCAG-verified contrast, and GPU focus halo.
+/// Draws a single ceramic button/chip with optional Phosphor icon, gradient active state, hover
+/// glow, WCAG-verified contrast, and GPU focus halo.
 fn draw_ceramic_button(
     canvas: &mut Canvas,
     ctx: &DrawCtx<'_>,
@@ -3105,13 +4494,16 @@ fn draw_ceramic_button(
     btn: CeramicBtn<'_>,
 ) {
     let radius = 12.0;
+    let hover_t = ctx.hover(btn.id);
     let (bg_solid, fg) = if btn.gradient_active && !btn.danger {
-        let mid = ctx.theme.accent_hi.lerp(ctx.theme.accent_lo, 0.5);
-        if canvas.is_gpu() {
+        let hi = ctx.apply_hover_fill(ctx.theme.accent_hi, hover_t);
+        let lo = ctx.apply_hover_fill(ctx.theme.accent_lo, hover_t);
+        let mid = hi.lerp(lo, 0.5);
+        if ctx.is_gpu {
             canvas.focus_glow(
                 btn.rect,
                 radius,
-                9.0,
+                9.0 + hover_t * 3.0,
                 if btn.focused {
                     ctx.palette.focus_halo.with_alpha(140)
                 } else {
@@ -3119,27 +4511,32 @@ fn draw_ceramic_button(
                 },
             );
         }
-        canvas.grad_h(btn.rect, radius, ctx.theme.accent_hi, ctx.theme.accent_lo);
+        canvas.grad_h(btn.rect, radius, hi, lo);
         if btn.focused {
             canvas.outline(btn.rect, radius, 2.0, Color::WHITE);
         }
         (mid, contrast_on_accent(mid))
     } else {
-        let fill = if btn.danger {
+        let base_fill = if btn.danger {
             ctx.theme.crimson_soft.blend_over(ctx.theme.card_top)
         } else if btn.active {
             ctx.palette.accent_soft.blend_over(ctx.theme.card_top)
         } else {
             ctx.theme.card_top
         };
+        let fill = ctx.apply_hover_fill(base_fill, hover_t);
         let solid = fill.blend_over(parent_bg);
-        if canvas.is_gpu() && btn.focused {
-            canvas.focus_glow(
-                btn.rect,
-                radius,
-                7.0,
-                ctx.palette.focus_halo.with_alpha(120),
-            );
+        if ctx.is_gpu {
+            if btn.focused {
+                canvas.focus_glow(
+                    btn.rect,
+                    radius,
+                    7.0,
+                    ctx.palette.focus_halo.with_alpha(120),
+                );
+            } else {
+                ctx.emit_hover_glow(canvas, btn.rect, radius, hover_t);
+            }
         }
         canvas.rounded_rect(btn.rect, radius, fill);
         let border = if btn.focused {
@@ -3148,6 +4545,8 @@ fn draw_ceramic_button(
             ctx.theme.crimson
         } else if btn.active {
             ctx.palette.accent
+        } else if hover_t > 0.1 {
+            ui_kit::lerp_color(ctx.palette.border_subtle, ctx.theme.amber, hover_t * 0.55)
         } else {
             ctx.palette.border_subtle
         };
@@ -3165,21 +4564,25 @@ fn draw_ceramic_button(
         (solid, ink)
     };
 
-    let font_sz = if btn.rect[2] < 80.0 { 10.5 } else { 11.5 };
-    if let Some(glyph) = btn.icon
+    let font_sz = if btn.rect[2] < 76.0 { 10.5 } else { 11.5 };
+    if btn.label.is_empty() {
+        if let Some(glyph) = btn.icon {
+            canvas.icon(btn.rect, 17.0, glyph, fg);
+        }
+    } else if let Some(glyph) = btn.icon
         && btn.rect[2] >= 64.0
     {
-        let icon_w = 16.0;
+        let icon_w = 15.0;
         let gap = 5.0;
         let fit = canvas.fit_text_face(
             Face::Bold,
             font_sz,
             btn.label,
-            (btn.rect[2] - 16.0 - icon_w - gap).max(8.0),
+            (btn.rect[2] - 14.0 - icon_w - gap).max(8.0),
         );
         let text_w = canvas.measure_text_face(Face::Bold, font_sz, &fit).0;
         let total_w = icon_w + gap + text_w;
-        let start_x = btn.rect[0] + ((btn.rect[2] - total_w) * 0.5).max(8.0);
+        let start_x = btn.rect[0] + ((btn.rect[2] - total_w) * 0.5).max(7.0);
         canvas.icon(
             [
                 start_x,
@@ -3187,68 +4590,43 @@ fn draw_ceramic_button(
                 icon_w,
                 18.0,
             ],
-            15.0,
+            14.5,
             glyph,
             fg,
         );
         let tbox = [
             start_x + icon_w + gap,
-            btn.rect[1] + 6.0,
+            btn.rect[1] + 5.0,
             (btn.rect[0] + btn.rect[2] - (start_x + icon_w + gap) - 6.0).max(8.0),
-            btn.rect[3] - 12.0,
+            btn.rect[3] - 10.0,
         ];
         let _ = canvas.text_clipped_face(tbox, font_sz, Face::Bold, fg, TextAlign::Left, &fit);
     } else {
         let tbox = [
             btn.rect[0] + 6.0,
-            btn.rect[1] + 6.0,
+            btn.rect[1] + 5.0,
             (btn.rect[2] - 12.0).max(8.0),
-            btn.rect[3] - 12.0,
+            btn.rect[3] - 10.0,
         ];
         let fit = canvas.fit_text_face(Face::Bold, font_sz, btn.label, tbox[2]);
         let _ = canvas.text_clipped_face(tbox, font_sz, Face::Bold, fg, TextAlign::Center, &fit);
     }
 
+    let accessible = if btn.label.is_empty() {
+        btn.id
+    } else {
+        btn.label
+    };
     canvas.tag_element(
         btn.id,
         btn.role,
-        btn.label,
+        accessible,
         btn.rect,
         btn.focused,
         true,
         Some(fg),
         Some(bg_solid),
     );
-}
-
-/// Maps a `0..=100` translucency percentage to one of the four [`Translucency`] tiers.
-fn translucency_tier(pct: u8) -> Translucency {
-    match pct {
-        98..=u8::MAX => Translucency::Opaque,
-        90..=97 => Translucency::Subtle,
-        80..=89 => Translucency::Balanced,
-        _ => Translucency::Airy,
-    }
-}
-
-/// Returns a crisp header badge label for `pct` translucency.
-fn translucency_badge(pct: u8) -> String {
-    match translucency_tier(pct) {
-        Translucency::Opaque => "Solid 0".to_owned(),
-        Translucency::Subtle => "Glass 1".to_owned(),
-        Translucency::Balanced => "Glass 2".to_owned(),
-        Translucency::Airy => "Airy 3".to_owned(),
-    }
-}
-
-/// Returns a short display label for a [`TouchGamepadProfile`].
-fn touch_gamepad_short(profile: TouchGamepadProfile) -> &'static str {
-    match profile {
-        TouchGamepadProfile::Off => "Off",
-        TouchGamepadProfile::EightBit => "8-Bit",
-        TouchGamepadProfile::SixteenBit => "16-Bit",
-        TouchGamepadProfile::Modern => "Modern",
-    }
 }
 
 /// Returns the semantic element ID for switching to `shell`.
@@ -3261,7 +4639,7 @@ fn shell_button_id(shell: UiShellId) -> &'static str {
     }
 }
 
-/// Returns the localized short name of `shell`.
+/// Returns the localized short name of `shell` for the Appearance Theme Switcher row.
 fn shell_display_name(shell: UiShellId, translator: &Translator) -> String {
     let key = match shell {
         UiShellId::Tactile => "shell.tactile",
@@ -3281,54 +4659,95 @@ fn terse_tab_label(translator: &Translator, en_short: &str, key: &str) -> String
     }
 }
 
-/// Builds a concise label for the idle Gesture Pill.
-fn idle_pill_label(state: &UiState) -> String {
-    if state.recording.active {
-        let m = state.recording.elapsed_secs / 60;
-        let s = state.recording.elapsed_secs % 60;
-        return format!("REC {m:02}:{s:02}");
-    }
-    match state.snapshot.status {
-        ConnectionStatus::Connected | ConnectionStatus::Disconnected => "TACTILE".to_owned(),
-        ConnectionStatus::Connecting => "SYNCING".to_owned(),
-        ConnectionStatus::Reconnecting => "RETRY".to_owned(),
-        ConnectionStatus::Failed => "ERROR".to_owned(),
+/// Formats `secs` as `MM:SS`.
+fn format_elapsed(secs: u32) -> String {
+    let m = secs / 60;
+    let s = secs % 60;
+    format!("{m:02}:{s:02}")
+}
+
+/// Returns the latest observed stream FPS (falling back to snapshot telemetry).
+fn current_fps(state: &UiState) -> f32 {
+    state
+        .telemetry
+        .latest()
+        .map_or(state.snapshot.telemetry.fps, |s| s.fps)
+        .max(0.0)
+}
+
+/// Resolves the active encoder identifier string from `state`.
+fn active_encoder_value(state: &UiState, cond: &ConditionalContext) -> String {
+    state
+        .settings
+        .resolve("encoder", cond)
+        .value
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("h264enc")
+        .to_ascii_lowercase()
+}
+
+/// Maps a canonical Selkies encoder identifier to a concise human-readable chip label.
+fn encoder_short_label(enc: &str) -> &str {
+    let lower = enc.trim();
+    if lower.eq_ignore_ascii_case("h264enc") || lower.eq_ignore_ascii_case("x264enc") {
+        "H.264"
+    } else if lower.eq_ignore_ascii_case("h265enc") || lower.eq_ignore_ascii_case("hevc") {
+        "H.265"
+    } else if lower.eq_ignore_ascii_case("vp8enc") {
+        "VP8"
+    } else if lower.eq_ignore_ascii_case("vp9enc") {
+        "VP9"
+    } else if lower.eq_ignore_ascii_case("av1enc") {
+        "AV1"
+    } else if lower.eq_ignore_ascii_case("jpeg") {
+        "JPEG"
+    } else {
+        lower
     }
 }
 
-/// Builds the live monospaced stream subtitle displayed under `SELKIES TACTILE` in the header.
+/// Returns `true` when resolved encoder `active` corresponds to candidate `enc`.
+fn encoder_matches(active: &str, enc: &str) -> bool {
+    if active.eq_ignore_ascii_case(enc) {
+        return true;
+    }
+    (active.eq_ignore_ascii_case("x264enc") && enc.eq_ignore_ascii_case("h264enc"))
+        || (active.eq_ignore_ascii_case("h264enc") && enc.eq_ignore_ascii_case("x264enc"))
+}
+
+/// Resolves the active audio device display label from enumerated `devices` and `selected_id`.
+fn selected_audio_device_label(
+    devices: &[crate::state::AudioDeviceEntry],
+    selected_id: &str,
+) -> String {
+    if selected_id.is_empty() || selected_id == "default" {
+        return "System Default".to_owned();
+    }
+    devices
+        .iter()
+        .find(|d| d.id == selected_id)
+        .map(|d| {
+            if d.label.trim().is_empty() {
+                d.id.clone()
+            } else {
+                d.label.clone()
+            }
+        })
+        .unwrap_or_else(|| selected_id.to_owned())
+}
+
+/// Builds the live monospaced stream subtitle displayed under `state.app_title()` in the header.
 fn header_stream_subtitle(state: &UiState) -> String {
     let cond = conditional_ctx(state);
-    let enc = state
-        .settings
-        .resolve("encoder", &cond)
-        .value
-        .as_str()
-        .unwrap_or("x264enc")
-        .to_ascii_lowercase();
-    let codec = if enc.contains("265") || enc.contains("hevc") {
-        "H265"
-    } else if enc.contains("av1") {
-        "AV1"
-    } else if enc.contains("vp9") {
-        "VP9"
-    } else if enc.contains("vp8") {
-        "VP8"
-    } else if enc.contains("jpeg") {
-        "JPEG"
-    } else {
-        "H264"
-    };
+    let enc = active_encoder_value(state, &cond);
+    let codec = encoder_short_label(&enc);
     let chroma = if setting_bool(state, &cond, "video_fullcolor", false) {
         "4:4:4"
     } else {
         "4:2:0"
     };
-    let fps = state
-        .telemetry
-        .latest()
-        .map_or(state.snapshot.telemetry.fps, |s| s.fps)
-        .max(1.0);
+    let fps = current_fps(state).max(1.0);
     let kbps = state
         .telemetry
         .latest()
@@ -3410,89 +4829,6 @@ fn setting_f64(state: &UiState, ctx: &ConditionalContext, key: &str, default: f6
         .unwrap_or(default)
 }
 
-/// Maps a [`ControlWidgetKind`] to its semantic [`ElementRole`].
-fn control_role(kind: ControlWidgetKind) -> ElementRole {
-    match kind {
-        ControlWidgetKind::Toggle => ElementRole::Toggle,
-        ControlWidgetKind::Slider { .. } => ElementRole::Slider,
-        ControlWidgetKind::Select { .. } => ElementRole::Chip,
-        ControlWidgetKind::Action => ElementRole::Button,
-        ControlWidgetKind::TextInput => ElementRole::Input,
-        ControlWidgetKind::Readout => ElementRole::Label,
-    }
-}
-
-/// Summarizes a control's effective value, active toggle state, and lock status.
-fn control_value_summary(
-    state: &UiState,
-    ctx: &ConditionalContext,
-    spec: &ControlSpec,
-) -> (String, bool, bool) {
-    let resolved = spec.setting_key.map(|key| state.settings.resolve(key, ctx));
-    let locked = resolved
-        .as_ref()
-        .is_some_and(|r| r.precedence == SettingPrecedence::Locked);
-    let val = resolved.map(|r| r.value).unwrap_or(Value::Null);
-
-    match spec.widget {
-        ControlWidgetKind::Toggle => {
-            let on = val.as_bool().unwrap_or(false);
-            let txt = if locked {
-                "LOCK"
-            } else if on {
-                "ON"
-            } else {
-                "OFF"
-            };
-            (txt.to_owned(), on, locked)
-        }
-        ControlWidgetKind::Slider { min, unit, .. } => {
-            let num = val.as_f64().unwrap_or(min);
-            let txt = if locked {
-                "LOCK".to_owned()
-            } else if unit.is_empty() {
-                format!("{num:.0}")
-            } else {
-                format!("{num:.0}{unit}")
-            };
-            (txt, false, locked)
-        }
-        ControlWidgetKind::Select { options } => {
-            let txt = if locked {
-                "LOCK".to_owned()
-            } else {
-                val.as_str()
-                    .or_else(|| options.first().copied())
-                    .unwrap_or("auto")
-                    .to_owned()
-            };
-            (txt, false, locked)
-        }
-        ControlWidgetKind::Action => ("Run".to_owned(), false, locked),
-        ControlWidgetKind::TextInput => {
-            let txt = val
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| val.as_i64().map(|n| n.to_string()))
-                .unwrap_or_else(|| "auto".to_owned());
-            (txt, false, locked)
-        }
-        ControlWidgetKind::Readout => ("-".to_owned(), false, false),
-    }
-}
-
-/// Strips `{placeholder}` template segments from i18n slider labels for crisp compact rows.
-fn clean_control_label(raw: String) -> String {
-    let Some(idx) = raw.find('(') else {
-        return raw;
-    };
-    if raw[idx..].contains('{') {
-        raw[..idx].trim_end().to_owned()
-    } else {
-        raw
-    }
-}
-
 /// Selects WCAG AA (`>= 4.5`) primary foreground ink against opaque `bg`.
 fn best_ink(bg: Color, palette: &ShellPalette) -> Color {
     if palette.text_primary.contrast_ratio(bg) >= 4.5 {
@@ -3542,6 +4878,9 @@ mod tests {
     use crate::contract::{ClientCapabilities, ShellPolicy};
     use crate::input::ViewportPreset;
     use crate::runtime::SelkiesUi;
+    use crate::settings::ServerSettingState;
+    use crate::state::GamepadSnapshot;
+    use serde_json::json;
 
     #[test]
     fn zero_lints_and_full_reachability_across_all_presets_themes_states_and_tabs() {
@@ -3553,29 +4892,46 @@ mod tests {
                 ui.state.theme_dark = dark;
                 ui.metrics = preset.metrics();
 
-                // Idle state with Touch Gamepad off and on.
+                // Idle state: resting and hovered morphing activator cleanly inside safe_rect.
                 ui.state.dashboard_open = false;
-                for pad in [TouchGamepadProfile::Off, TouchGamepadProfile::Modern] {
-                    ui.state.touch_gamepad = pad;
-                    let tree = ui.inspect();
-                    let lints = tree.lints();
+                ui.state.motion.open_spring.snap(0.0);
+                for hovered in [false, true] {
+                    ui.state.hovered_id = if hovered {
+                        Some("activator".to_owned())
+                    } else {
+                        None
+                    };
+                    ui.state
+                        .motion
+                        .activator_hover
+                        .snap(if hovered { 1.0 } else { 0.0 });
+                    let idle_tree = ui.inspect();
+                    let idle_lints = idle_tree.lints();
                     assert!(
-                        lints.is_empty(),
-                        "tactile idle dark={dark} pad={pad:?} preset={preset:?} lints={lints:?}"
+                        idle_lints.is_empty(),
+                        "tactile idle dark={dark} hovered={hovered} preset={preset:?} lints={idle_lints:?}"
                     );
-                    let nav = ui.audit_nav();
+                    let act = idle_tree
+                        .find_id("activator")
+                        .expect("idle activator element");
+                    assert!(!act.label.to_ascii_uppercase().contains("TACTILE"));
+                    assert!(act.label.contains("Selkies"));
+                    let idle_nav = ui.audit_nav();
                     assert_eq!(
-                        nav.reachable, nav.total_interactive,
-                        "tactile idle nav dark={dark} pad={pad:?} preset={preset:?}: {nav:?}"
+                        idle_nav.reachable, idle_nav.total_interactive,
+                        "tactile idle nav dark={dark} hovered={hovered} preset={preset:?}: {idle_nav:?}"
                     );
-                    assert!(nav.dead_ends.is_empty());
+                    assert!(idle_nav.dead_ends.is_empty());
                 }
+                ui.state.hovered_id = None;
+                ui.state.motion.activator_hover.snap(0.0);
 
                 // Open state across all 5 tabs.
                 ui.state.dashboard_open = true;
-                ui.state.touch_gamepad = TouchGamepadProfile::Modern;
+                ui.state.motion.open_spring.snap(1.0);
                 for tab in 0..5 {
                     ui.state.active_tab = tab;
+                    ui.state.motion.tab_spring.snap(tab as f32);
                     ui.focused_id = None;
                     let tree = ui.inspect();
                     let lints = tree.lints();
@@ -3606,31 +4962,132 @@ mod tests {
     }
 
     #[test]
-    fn respects_shell_policy_and_platform_capability_gates() {
+    fn selkies_branding_direct_encoders_and_no_fake_mpris_card() {
         let mut ui = SelkiesUi::demo_web();
         ui.state.active_shell = UiShellId::Tactile;
         ui.state.snapshot.active_shell = UiShellId::Tactile;
         ui.state.dashboard_open = true;
+        ui.state.motion.open_spring.snap(1.0);
+        ui.state.active_tab = 0;
 
-        // Web capabilities omit Seamless and Hub.
+        let stream_tree = ui.inspect();
+        let title = stream_tree
+            .find_id("selkies_title")
+            .expect("header title element");
+        assert!(title.label.starts_with("Selkies"));
+        assert!(!title.label.to_ascii_uppercase().contains("TACTILE"));
+
+        // Direct encoder chips exist for allowed encoders (no blind +1 cycling).
+        assert!(stream_tree.find_id("set:encoder:h264enc").is_some());
+        assert!(stream_tree.find_id("set:encoder:h265enc").is_some());
+        assert!(stream_tree.find_id("set:encoder:vp9enc").is_some());
+        assert!(stream_tree.find_id("control:video.encoder").is_none());
+
+        // Dual-mode transport buttons are hidden unless enable_dual_mode=true.
+        assert!(stream_tree.find_id("set:transport:websockets").is_none());
+        ui.state.settings.set_server_setting(
+            "enable_dual_mode",
+            ServerSettingState {
+                value: json!(true),
+                ..Default::default()
+            },
+        );
+        let dual_tree = ui.inspect();
+        assert!(dual_tree.find_id("set:transport:websockets").is_some());
+        assert!(dual_tree.find_id("set:transport:webrtc").is_some());
+
+        // Audio tab omits MPRIS card when media_player is None, renders it when present.
+        ui.state.active_tab = 2;
+        ui.state.media_player = None;
+        let audio_no_media = ui.inspect();
+        assert!(audio_no_media.find_id("media:now_playing").is_none());
+        assert!(audio_no_media.find_id("media:play").is_none());
+        assert!(audio_no_media.find_id("media:pause").is_none());
+        assert!(
+            audio_no_media
+                .find_id("dropdown:open:audio_output")
+                .is_some()
+        );
+        assert!(
+            audio_no_media
+                .find_id("dropdown:open:audio_input")
+                .is_some()
+        );
+
+        ui.state.media_player = Some(MediaPlayerInfo {
+            id: "spotify".to_owned(),
+            state: "playing".to_owned(),
+            title: "Nightcall".to_owned(),
+            artist: "Kavinsky".to_owned(),
+            can_next: true,
+            can_previous: true,
+            can_seek: true,
+            length_secs: 258.0,
+            position_secs: 42.0,
+            ..Default::default()
+        });
+        let audio_with_media = ui.inspect();
+        assert!(audio_with_media.find_id("media:now_playing").is_some());
+        assert!(audio_with_media.find_id("media:pause").is_some());
+        assert!(audio_with_media.find_id("media:previous").is_some());
+        assert!(audio_with_media.find_id("media:next").is_some());
+        assert!(audio_with_media.find_id("media:stop").is_some());
+        assert!(audio_with_media.lints().is_empty());
+    }
+
+    #[test]
+    fn respects_shell_policy_renderable_flags_and_platform_capability_gates() {
+        let mut ui = SelkiesUi::demo_web();
+        ui.state.active_shell = UiShellId::Tactile;
+        ui.state.snapshot.active_shell = UiShellId::Tactile;
+        ui.state.dashboard_open = true;
+        ui.state.motion.open_spring.snap(1.0);
+
+        // Web capabilities omit Seamless, Hub, and Pair QR; recording hidden without server enable.
         ui.state.active_tab = 1;
         let display_tree = ui.inspect();
         assert!(display_tree.find_id("mode:seamless").is_none());
+        assert!(display_tree.find_id("recording:toggle").is_none());
+        assert!(display_tree.find_id("display2:open_picker").is_none());
+        assert!(display_tree.find_id("dropdown:open:scaling_dpi").is_some());
+        assert!(display_tree.find_id("dropdown:open:resolution").is_some());
+
+        // Enabling second_screen shows the prominent Multi-Monitor card on Display tab.
+        ui.state.settings.set_server_setting(
+            "second_screen",
+            ServerSettingState {
+                value: json!(true),
+                ..Default::default()
+            },
+        );
+        let multi_tree = ui.inspect();
+        assert!(multi_tree.find_id("display2:open_picker").is_some());
 
         ui.state.active_tab = 3;
         ui.state.shell_policy = ShellPolicy::locked(UiShellId::Tactile);
         let locked_tools = ui.inspect();
         assert!(locked_tools.find_id("hub:open").is_none());
+        assert!(locked_tools.find_id("modal:pair").is_none());
         assert!(locked_tools.find_id("shell:tactile").is_none());
         assert!(locked_tools.find_id("shell:aura").is_none());
+        assert!(locked_tools.find_id("gamepad_empty_hint").is_some());
 
-        // Desktop native with allow_all exposes Seamless, Hub, and Shell Switcher.
+        // Live gamepad snapshot renders the live visualizer instead of the empty hint.
+        ui.state.live_gamepads.push(GamepadSnapshot {
+            index: 0,
+            name: "DualSense".to_owned(),
+            buttons: [0.0; 16],
+            axes: [0.4, -0.3, 0.0, 0.0],
+        });
         ui.state.snapshot.capabilities = ClientCapabilities::desktop_native();
         ui.state.shell_policy = ShellPolicy::allow_all(UiShellId::Tactile);
         let unlocked_tools = ui.inspect();
         assert!(unlocked_tools.find_id("hub:open").is_some());
+        assert!(unlocked_tools.find_id("modal:pair").is_some());
         assert!(unlocked_tools.find_id("shell:tactile").is_some());
         assert!(unlocked_tools.find_id("shell:aura").is_some());
+        assert!(unlocked_tools.find_id("gamepad_live_visualizer").is_some());
+        assert!(unlocked_tools.lints().is_empty());
 
         ui.state.active_tab = 1;
         let desktop_display = ui.inspect();
@@ -3638,12 +5095,19 @@ mod tests {
     }
 
     #[test]
-    fn renders_cleanly_on_gpu_and_cpu_targets() {
+    fn renders_cleanly_on_gpu_and_cpu_targets_including_mid_animation() {
         let mut ui = SelkiesUi::demo_desktop();
         ui.state.active_shell = UiShellId::Tactile;
         ui.state.dashboard_open = true;
         ui.metrics = ViewportPreset::Desktop720p.metrics();
 
+        // Mid-open GPU animation frame renders cleanly without panics.
+        ui.state.motion.open_spring.snap(0.45);
+        let mid_gpu = ui.draw_gpu();
+        assert!(!mid_gpu.is_empty());
+
+        // Settled open GPU and CPU targets render cleanly.
+        ui.state.motion.open_spring.snap(1.0);
         let gpu_frame = ui.draw_gpu();
         assert!(!gpu_frame.is_empty());
 
