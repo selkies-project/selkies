@@ -354,7 +354,9 @@ export PKG_CONFIG_PATH="${BUILD}/dri-pc:${PKG_CONFIG_PATH}"
 
 d="$(fetch https://xorg.freedesktop.org/archive/individual/xserver/xwayland-24.1.15.tar.xz \
     7311b4bcda22cfc19cb99680eb1c35cfc1ea885981310639f0429fe2948c122e)"
-patch -d "${d}" -p1 < "${REPO}/infra/bundle/patches/xwayland-relative-xkb.patch"
+for p in "${REPO}"/infra/bundle/patches/xwayland-*.patch; do
+    patch -d "${d}" -p1 < "${p}"
+done
 # shellcheck disable=SC2086  # XKB_ARGS is a list of options
 CFLAGS="${CFLAGS}${MEMFD_CFLAGS}" LDFLAGS="${RUNPATH_FLAGS}${MEMFD_LDFLAGS}" meson setup "${d}/build" "${d}" \
     --buildtype=release -Dprefer_static=true --wrap-mode=nodownload ${XKB_ARGS} -Dxvfb=false \
