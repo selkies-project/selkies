@@ -2142,7 +2142,8 @@ pub(crate) mod gpu_test_support {
     /// the paint-over at 18 armed or not (`paint_over`): uncapped, and capped at a peak of 300 kbit/s
     /// the scroll overflows and then raised to 100 Mbit/s for the still page. For each, the
     /// PSNR-Y of the last picture shown against the page, the frames sent while still and their
-    /// bytes, and the key frames after the first; `None` where the path declines the host.
+    /// bytes, and the key frames after the first; `None` where the path declines the host or its
+    /// encoder takes no peak under a constant quality, as VA-API's do.
     pub(crate) fn capped_crf_codes_again_what_it_coded_bound(
         capture: Capture,
         paint_over: bool,
@@ -2220,6 +2221,13 @@ pub(crate) mod gpu_test_support {
                 frames.extend(rx.try_iter());
             }
             if thread.is_finished() {
+                assert!(!capped, "the capped capture");
+                return None;
+            }
+            if capped && !controls.report.info().capped {
+                println!("the encoder takes no peak under a constant quality; nothing is bound");
+                controls.stop.store(true, Ordering::Relaxed);
+                thread.join().expect("capture thread");
                 return None;
             }
             for t in 1..=SCROLL {
@@ -2266,7 +2274,7 @@ pub(crate) mod gpu_test_support {
             Some((psnr, sent, bytes, keys))
         };
         let plain = run(false)?;
-        Some([plain, run(true).expect("the capped capture")])
+        Some([plain, run(true)?])
     }
 }
 
