@@ -10,7 +10,8 @@
 // each module script and stylesheet a page names. The first request for one of
 // them fails here as it does then, each in turn on every page the builds make:
 // with nobody touching it the page loads a second time and comes up whole, with
-// its stream and every stylesheet. A page that loses nothing loads once. While
+// its stream and every stylesheet. So does one whose dashboard fails after the
+// core has begun to stream. A page that loses nothing loads once. While
 // the server answers nothing the page stays as it is and asks again, and it
 // loads again at the first answer. A file that is not there at all ends in a
 // notice naming it after three reloads, and the page rests there.
@@ -40,8 +41,9 @@ async function open(browser: Browser, url: string, prepare: (context: BrowserCon
     await prepare(context);
     const page = await context.newPage();
     let loads = 0;
-    page.on('load', () => { loads++; });
-    await page.goto(url, { waitUntil: 'load' });
+    // Not by `load`, which a stream may hold back (`lostBehindStream`)
+    page.on('domcontentloaded', () => { loads++; });
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
     const loaded = async (times: number): Promise<void> => {
         for (const until = Date.now() + 10_000; loads < times && Date.now() < until;) await sleep(100);
     };
@@ -90,11 +92,47 @@ async function lostFiles(res: Checks, browser: Browser, url: string, label: stri
         const what = `${label}, ${file ? `${file} lost` : 'nothing lost'}`;
         const wanted = file ? 2 : 1;
         await loaded(wanted);
+        // Long enough for a reload nothing called for
+        if (!file) await sleep(2000);
         res.check(`${what}: the page comes up`, await isUp(page, files.includes('selkies-core.js')), '');
         res.check(`${what}: with every stylesheet`, (await bare(page)).length === 0, await bare(page));
         res.check(`${what}: the page loaded ${file ? 'twice' : 'once'}`, loads() === wanted, `${loads()} loads`);
         await page.context().close();
     }
+}
+
+/** Opens a page until the server, its first frames out, has none more to send. */
+async function stillScreen(browser: Browser, url: string): Promise<void> {
+    const { page } = await open(browser, url, async () => {});
+    const chunks = (): Promise<number> => within(page.evaluate(() => Number(Reflect.get(window, 'videoChunksReceived')) || 0));
+    await waitWsVideo(page, 15);
+    for (let last = -1, now = await chunks(), until = Date.now() + 20_000; now !== last && Date.now() < until; now = await chunks()) {
+        last = now;
+        await sleep(1500);
+    }
+    await page.context().close();
+}
+
+/**
+ * The dashboard's own script, the last the page names ahead of its stylesheets,
+ * fails once the core streams. The screen is still, so the page is sent one
+ * frame, its `<video>` gets none, and the window's `load` does not come.
+ */
+async function lostBehindStream(res: Checks, browser: Browser, url: string): Promise<void> {
+    const file = (await filesOf(url)).filter((f) => f.endsWith('.js') && f !== 'selkies-core.js').at(-1);
+    let streamed = false;
+    await stillScreen(browser, url);
+    const { page, loads, loaded } = await open(browser, url, async (context) => {
+        await context.route(`**/${file}`, async (route) => {
+            streamed = await waitWsVideo(context.pages()[0], 15) !== null;
+            await route.abort('internetdisconnected');
+        }, { times: 1 });
+    });
+    await loaded(2);
+    const mounted = await page.locator('#dashboard-root > *').first().waitFor({ state: 'attached', timeout: 15_000 }).then(() => true, () => false);
+    res.check(`${file} lost behind the stream: the page streams`, streamed, '');
+    res.check(`${file} lost behind the stream: it loads again and has its dashboard`, mounted && loads() === 2, `${loads()} loads`);
+    await page.context().close();
 }
 
 async function serverAway(res: Checks, browser: Browser, url: string): Promise<void> {
@@ -144,6 +182,7 @@ test('page_reload', async () => {
         await host.stop();
         ({ url } = await host.start({ label: 'dashboard', env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_PELORUS: 'true' } }));
         for (const path of pagesOf(DASHBOARD_DIST)) await lostFiles(res, browser, `${url}/${path}`, `dashboard /${path}`);
+        await lostBehindStream(res, browser, `${url}/`);
         await serverAway(res, browser, `${url}/`);
         await missingFile(res, browser, `${url}/`);
     } finally {

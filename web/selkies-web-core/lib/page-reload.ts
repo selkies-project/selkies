@@ -19,8 +19,12 @@
 /**
  * Loads the page again when a module script or a stylesheet of its own failed.
  *
- * It acts on `load`, when the page's other files have come and the browser's
- * cache holds them, so the next load asks for little more than the lost one.
+ * It acts once every one of them has come or failed, when the browser's cache
+ * holds the others, so the next load asks for little more than the lost one.
+ * The window's `load` may be long after that: the core streams before the
+ * dashboard has come, and Chromium holds `load` back for a `<video>` without a
+ * frame, which on a still screen is until something moves on it.
+ *
  * The page is reloaded only once the server answers for it (502, 503 and 504
  * are a gateway saying that it does not), since the browser's error page would
  * have nothing left to retry. The first wait is a second: a page that lost only
@@ -35,10 +39,13 @@
  */
 export function reloadOnLostFile(): void {
     const MAX_RELOADS = 3;
+    const FILES = 'script[type=module][src], link[rel=stylesheet]';
     const state: unknown = history.state;
     const reloads = typeof state === 'object' && state !== null && 'selkiesReloads' in state ? Number(state.selkiesReloads) : 0;
     const count = (n: number): void => { history.replaceState(Object.assign({}, history.state, { selkiesReloads: n }), ''); };
+    const settled = new Set<EventTarget | null>();
     let lost = '';
+    let acted = false;
 
     const reloadOnceServed = async (wait: number): Promise<void> => {
         for (let served = false; !served; wait = Math.min(2 * wait, 10_000)) {
@@ -53,14 +60,9 @@ export function reloadOnLostFile(): void {
         location.reload();
     };
 
-    addEventListener('error', ({ target }) => {
-        let url = '';
-        if (target instanceof HTMLScriptElement && target.type === 'module') url = target.src;
-        else if (target instanceof HTMLLinkElement && target.rel === 'stylesheet') url = target.href;
-        if (url.startsWith(`${location.origin}/`)) lost ||= url;
-    }, true);
-
-    addEventListener('load', () => {
+    const look = (): void => {
+        if (acted || document.readyState === 'loading' || ![...document.querySelectorAll(FILES)].every((file) => settled.has(file))) return;
+        acted = true;
         if (!lost) {
             if (reloads) count(0);
         } else if (reloads < MAX_RELOADS) {
@@ -72,5 +74,17 @@ export function reloadOnLostFile(): void {
             notice.textContent = `${lost} did not load. Reload the page to try again.`;
             document.body.append(notice);
         }
-    });
+    };
+
+    const settle = ({ type, target }: Event): void => {
+        settled.add(target);
+        let url = '';
+        if (target instanceof HTMLScriptElement && target.type === 'module') url = target.src;
+        else if (target instanceof HTMLLinkElement && target.rel === 'stylesheet') url = target.href;
+        if (type === 'error' && url.startsWith(`${location.origin}/`)) lost ||= url;
+        look();
+    };
+    // An element's `load` reaches the document and not the window
+    for (const type of ['load', 'error']) document.addEventListener(type, settle, true);
+    document.addEventListener('DOMContentLoaded', look);
 }
