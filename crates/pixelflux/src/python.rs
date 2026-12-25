@@ -231,6 +231,11 @@ pub(crate) fn extract_settings(settings: &Bound<'_, PyAny>) -> PyResult<CaptureS
         vnc_password: crate::vnc::Password::new(text("vnc_password")),
         vnc_username: text("vnc_username"),
         vnc_certificate: text("vnc_certificate"),
+        vnc_weak_login: settings
+            .getattr("vnc_weak_login")
+            .ok()
+            .and_then(|v| v.extract::<bool>().ok())
+            .unwrap_or(false),
         video_max_qp: settings
             .getattr("video_max_qp")
             .ok()
@@ -1082,6 +1087,10 @@ struct PyCaptureSettings {
     /// the host's name and the system's roots.
     #[pyo3(get, set)]
     vnc_certificate: String,
+    /// Log in with the user name by Diffie-Hellman or MS-Logon II over a connection in the clear,
+    /// where whoever answers in the server's place gets the password.
+    #[pyo3(get, set)]
+    vnc_weak_login: bool,
     #[pyo3(get, set)]
     auto_adjust_screen_capture_size: bool,
     /// Emit the bare encoded payload without the wire header; with H.264 each frame is one
@@ -1173,6 +1182,7 @@ impl PyCaptureSettings {
             vnc_password: String::new(),
             vnc_username: String::new(),
             vnc_certificate: String::new(),
+            vnc_weak_login: false,
             auto_adjust_screen_capture_size: false,
             omit_stripe_headers: false,
             acknowledge_references: false,

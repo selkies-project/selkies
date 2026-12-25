@@ -209,6 +209,8 @@ Text of any script crosses the clipboard where the server has the Extended Clipb
 
 The connection is encrypted by `wss://`, and on a server that has VeNCrypt with a certificate (its X509 types), which is taken before any other type and may ask for `--vnc-username` beside the password. The certificate has to be for the host in the URL and lead to a root the Selkies host trusts. One that a server signed itself is refused, with its SHA-256 fingerprint in the log: compare that with the server's own and set it as `--vnc-certificate`, and no other certificate is taken from then on, nor anything sent in the clear. Any other server is spoken to unencrypted, VeNCrypt without a certificate included, and its password protects little by itself. Reach such a server past a network others can read through a tunnel.
 
+With `--vnc-username` set, only such an encrypted connection is taken. A Mac with Screen Sharing, or a Windows server with MS-Logon II, asks for a user name without encrypting anything; `--vnc-weak-login=true` (`SELKIES_VNC_WEAK_LOGIN`) gives the user name and the password to such a server all the same. Neither login shows that it is the server that asks, so whoever can answer in its place gets the password, usually that of an account of the machine, and MS-Logon II hides it from nobody who reads the connection. Turn it on only where the connection runs through a tunnel or over a network of your own.
+
 A server that goes away is connected to again, with its last picture shown meanwhile; one that refuses the password is not tried again.
 
 ## Command-Line Options and Environment Variables

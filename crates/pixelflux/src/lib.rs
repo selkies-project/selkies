@@ -362,6 +362,11 @@ pub struct CaptureSettings {
     /// encryption with a certificate for the host that leads to a root the system trusts; empty,
     /// such a one is taken where the server offers it.
     pub vnc_certificate: String,
+    /// Give a VNC server that does not encrypt the user name and the password by a login that hides
+    /// them, but not from whoever answers in the server's place, nor, where it is MS-Logon II, from
+    /// whoever reads the connection. A certificate asked for, or an earlier session that was
+    /// encrypted, still refuses such a server.
+    pub vnc_weak_login: bool,
 }
 
 /// The per-frame decision/quality knobs every encoder re-reads from the settings on each
@@ -479,6 +484,7 @@ impl Default for CaptureSettings {
             vnc_password: vnc::Password::default(),
             vnc_username: String::new(),
             vnc_certificate: String::new(),
+            vnc_weak_login: false,
         }
     }
 }

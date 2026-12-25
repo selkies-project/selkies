@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
-use super::handshake::{self, Failure};
+use super::handshake::{self, Failure, Proof};
 use super::tls::{self, Trust};
 use super::websocket::{self, Masker};
 
@@ -501,11 +501,24 @@ impl handshake::Stream for Both<'_> {
         self.target.tls || self.from.encrypted()
     }
 
-    fn exposes(&self) {
+    fn exposes(&self, how: Proof) {
+        let what = match how {
+            Proof::DiffieHellman => {
+                "is given the user name and the password without showing that it is the server, as \
+                 vnc_weak_login allows"
+            }
+            Proof::MsLogon => {
+                "is given the user name and the password under a key that whoever reads the connection \
+                 can find out, as vnc_weak_login allows"
+            }
+            _ => {
+                "is answered with the password in the clear, whose first eight characters whoever \
+                 reads the connection can find out"
+            }
+        };
         eprintln!(
-            "[VNC] warning: {} is answered with the password in the clear, whose first eight characters \
-             whoever reads the connection can find out; use wss:// or a server with VeNCrypt and a certificate, \
-             or a tunnel, and set vnc_certificate to take nothing less",
+            "[VNC] warning: {} {what}; use wss:// or a server with VeNCrypt and a certificate, or a tunnel, \
+             and set vnc_certificate to take nothing less",
             self.target
         );
     }

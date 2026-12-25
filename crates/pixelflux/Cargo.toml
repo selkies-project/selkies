@@ -60,11 +60,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 cfg-if = "1"
 # The VNC source (src/vnc): the inflate of the zlib streams of ZRLE and Tight, Tight's JPEG by the
-# decoder `image` has, whose own interface takes neither its limits nor its strict mode, the cipher
-# of VNC authentication, and the proof of a WebSocket's handshake.
+# decoder `image` has, whose own interface takes neither its limits nor its strict mode, the ciphers,
+# the digest, the arithmetic, and the randomness of its logins, and the proof of a WebSocket's
+# handshake.
 flate2 = "1"
 zune-jpeg = "0.5"
+aes = "0.9"
 des = "0.9"
+getrandom = "0.4"
+md-5 = "0.11"
+num-bigint = "0.4"
 sha1 = "0.11"
 # Its TLS (the `tls` feature): the roots the system trusts, and a pinned certificate's fingerprint.
 rustls = { version = "0.23", optional = true }

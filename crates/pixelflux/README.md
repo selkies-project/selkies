@@ -161,12 +161,16 @@ clipboard calls exchange text with it: in UTF-8 where the server has the Extende
 Latin-1, as the protocol has no other, with a question mark for the rest. A server with continuous
 updates and fences sends each change as it comes, and any other is asked for the next update once one
 is read. A connection that is lost is made again while the last picture stays. RFB 3.3, 3.7, and 3.8 are spoken, without
-authentication or with VNC authentication; neither encrypts, so such a connection that leaves the
+authentication or with VNC authentication, under Tight's security type too; neither encrypts, so such a connection that leaves the
 machine belongs in a tunnel. A build with the `tls` feature, which the wheels leave off, also speaks
 `wss://` and VeNCrypt with a certificate, checked against the system's roots or pinned by
 `vnc_certificate`, where `vnc_username` goes with the password. With a user name set, with
 `vnc_certificate` naming a fingerprint or `trusted`, and after a session that was encrypted, no
-other connection is taken; the log warns when a password is answered in the clear.
+other connection is taken; the log warns when a password is answered in the clear. `vnc_weak_login`
+lifts that for a user name alone, for the logins of servers without TLS: Diffie-Hellman (type 30, as
+macOS has it), which gives the password to whoever answers in the server's place, and MS-Logon II (type
+113, on Windows), which also gives it to whoever reads the connection. Within `wss://` both are taken
+without it.
 
 ### Host capture (external compositors)
 
@@ -286,6 +290,7 @@ settings.scale = 1.0  # Fractional scaling (Wayland only)
 settings.vnc_url = ""                               # Stream a VNC server's framebuffer instead of a local screen
 settings.vnc_password = ""                          # Its password, where it asks for one
 settings.vnc_username = ""                          # Its user name, where it asks for one over TLS
+settings.vnc_weak_login = False                     # Give the login to a server that does not encrypt, by Diffie-Hellman or MS-Logon II
 settings.vnc_certificate = ""                       # SHA-256 of the one certificate it may show, or "trusted" to require TLS
 settings.wayland_host_display = ""                  # Capture from an EXTERNAL compositor instead of the built-in one (host-capture mode)
 

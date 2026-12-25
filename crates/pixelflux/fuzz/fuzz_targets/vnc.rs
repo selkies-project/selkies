@@ -27,6 +27,7 @@ mod vnc {
     pub mod framebuffer;
     pub mod handshake;
     pub mod inflate;
+    pub mod logins;
     pub mod message;
     pub mod rects;
     pub mod tight;
@@ -185,8 +186,9 @@ fuzz_target!(|data: &[u8]| {
             let credentials = handshake::Credentials {
                 username: if pick & 16 == 0 { "" } else { "user" },
                 password,
-                encrypted: (pick & 32 != 0).then_some(handshake::Demand::Certificate),
+                encrypted: (pick & 32 != 0).then_some(handshake::Demand::Username),
                 vencrypt: pick & 64 == 0,
+                weak_login: true,
             };
             if let Ok(init) = handshake::open(&mut from, &credentials) {
                 session(&mut from, init.width, init.height);

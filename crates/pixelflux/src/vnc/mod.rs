@@ -26,6 +26,7 @@
 //! |--------|---------------|
 //! | `transport` | The server's address and the connection: TCP, or `websocket` over it, `tls` under either |
 //! | `handshake` | Protocol versions 3.3, 3.7, and 3.8, and the security types |
+//! | `logins` | The answers a password is given in outside of TLS |
 //! | `message` | The messages both ways and the pseudo-encodings |
 //! | `rects`, `zrle`, `tight` | The encodings that carry pixels |
 //! | `inflate` | The zlib streams of those that compress them |
@@ -56,6 +57,7 @@ mod encode;
 mod framebuffer;
 mod handshake;
 mod inflate;
+mod logins;
 mod message;
 mod rects;
 mod screen;
@@ -129,6 +131,7 @@ struct Controls {
     finished: AtomicBool,
     username: String,
     password: Password,
+    weak_login: bool,
     trust: Trust,
 
     force_idr: AtomicBool,
@@ -163,6 +166,7 @@ impl Controls {
             finished: AtomicBool::new(false),
             username: settings.vnc_username.clone(),
             password: settings.vnc_password.clone(),
+            weak_login: settings.vnc_weak_login,
             trust,
             force_idr: AtomicBool::new(false),
             still_wanted: AtomicBool::new(false),

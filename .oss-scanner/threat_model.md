@@ -90,6 +90,9 @@
   system's roots, or is the one `SELKIES_VNC_CERTIFICATE` pins, before the login leaves. What a server offers is said in
   the clear and can be stripped on the way, so with a certificate pinned or a trusted one asked for (`trusted`), with a
   user name set, and once a session was encrypted, nothing but the protocol's version goes to a server in the clear.
+  The operator can lift the user name's part of that rule with `SELKIES_VNC_WEAK_LOGIN`, off by default and no
+  client's to set, for the Diffie-Hellman and MS-Logon II logins alone, which have the server prove nothing; the rules
+  for a certificate and for a session that was encrypted hold with it on.
   Otherwise plain VNC is taken, which carries the password weakly and the session in the clear, and the log warns of
   it. pixelflux's own token-gated HTTP server for those requests
   (`crates/pixelflux/src/computer_use/server.rs`, the `computer-use-server` feature) is built into its Python

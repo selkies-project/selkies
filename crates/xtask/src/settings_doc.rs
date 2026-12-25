@@ -150,6 +150,7 @@ const SECTIONS: &[Section] = &[
             "vnc_password",
             "vnc_username",
             "vnc_certificate",
+            "vnc_weak_login",
             "computer_use_bind",
             "computer_use_token",
         ],

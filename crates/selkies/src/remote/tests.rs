@@ -333,6 +333,7 @@ fn only_the_primary_display_shows_the_machine_and_its_password_is_not_said() {
             ("SELKIES_VNC_PASSWORD", "not to be logged"),
             ("SELKIES_VNC_USERNAME", "ann"),
             ("SELKIES_VNC_CERTIFICATE", "AB:CD"),
+            ("SELKIES_VNC_WEAK_LOGIN", "true"),
         ],
     );
     let of = |display: &str| {
@@ -368,6 +369,7 @@ fn only_the_primary_display_shows_the_machine_and_its_password_is_not_said() {
     assert_eq!(primary.vnc_password, Password::new("not to be logged"));
     assert_eq!(primary.vnc_username, "ann");
     assert_eq!(primary.vnc_certificate, "AB:CD");
+    assert!(primary.vnc_weak_login && !parse_settings(&[], &[]).vnc_weak_login());
     assert!(!format!("{primary:?}").contains("not to be logged"));
     assert_eq!(of("display2").vnc_url, "");
     let told = serde_json::to_string(&settings.diagnostics_settings()).unwrap();

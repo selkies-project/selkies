@@ -30,6 +30,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+dependencies = [
+ "cipher 0.5.2",
+ "cpubits",
+ "cpufeatures 0.3.1",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -864,6 +875,12 @@ dependencies = [
  "unicode-script",
  "unicode-segmentation",
 ]
+
+[[package]]
+name = "cpubits"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
 
 [[package]]
 name = "cpufeatures"
@@ -2371,6 +2388,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2914,6 +2941,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 name = "pixelflux"
 version = "0.0.0"
 dependencies = [
+ "aes 0.9.4",
  "base64 0.23.1",
  "bitflags 2.13.2",
  "cfg-if",
@@ -2922,10 +2950,13 @@ dependencies = [
  "des",
  "flate2",
  "gbm",
+ "getrandom 0.4.3",
  "image",
  "libc",
  "libloading 0.9.1",
+ "md-5 0.11.0",
  "memmap2",
+ "num-bigint",
  "nvcodec-sys",
  "openh264",
  "openh264-sys2",
@@ -3722,12 +3753,12 @@ version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4568a9ae8e5330d200ae056caa55236818f973b6f3f7f934da8d7cc5cf35c56"
 dependencies = [
- "aes",
+ "aes 0.8.4",
  "aws-lc-rs",
  "ccm",
  "ctr",
  "hmac",
- "md-5",
+ "md-5 0.10.6",
  "rand 0.10.5",
  "sha1 0.10.7",
  "subtle",

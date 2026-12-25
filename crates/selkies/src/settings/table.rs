@@ -2137,7 +2137,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "vnc_username",
         kind: Kind::Str,
         default: "",
-        help: "User name for the server vnc_url names, where it asks for one beside the password. A server is given the two over TLS alone, once its certificate was checked, so with one set only wss:// or a server with VeNCrypt and a certificate is taken.",
+        help: "User name for the server vnc_url names, where it asks for one beside the password. A server is given the two over TLS alone, once its certificate was checked, so with one set only wss:// or a server with VeNCrypt and a certificate is taken, unless vnc_weak_login is on.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -2152,6 +2152,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         kind: Kind::Str,
         default: "",
         help: "SHA-256 fingerprint of the one certificate the server vnc_url names may show, 64 hexadecimal digits with or without colons, for a server that signed its own: a refused certificate is logged with its fingerprint. With one set, nothing is sent to a server that does not encrypt with it. The word trusted in its place asks for the same encryption with a certificate for the host in vnc_url that leads to a root this host trusts. Empty, such a certificate is taken where the server offers one, and a server without one is spoken to in the clear, with a warning in the log where it is given the password so; a session that was encrypted is not gone on with in the clear.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "vnc_weak_login",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Give vnc_username and vnc_password to a server that does not encrypt the connection, by the login it has for them: Diffie-Hellman (security type 30, as macOS Screen Sharing has it) or MS-Logon II (type 113, on Windows). Neither has the server prove who it is, so whoever answers in its place gets both, and with MS-Logon II so does whoever reads the connection; all that follows is in the clear. For a server that has nothing better, within a tunnel or a network nobody else is on. A server with VeNCrypt and a certificate is still taken that way, and one that was is not gone on with in the clear, but on the first connection someone between can hide that it has it: vnc_certificate rules that out, and this setting with it. Within wss:// both logins are taken without this.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -3703,6 +3717,10 @@ impl Settings {
 
     pub fn vnc_certificate(&self) -> &str {
         self.str_value("vnc_certificate")
+    }
+
+    pub fn vnc_weak_login(&self) -> bool {
+        self.bool_setting("vnc_weak_login").on
     }
 
     pub fn recording_socket(&self) -> &str {

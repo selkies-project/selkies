@@ -17,13 +17,20 @@
 //! password of the settings, which encrypts a challenge with DES under the password's first eight
 //! bytes and protects neither the password from a patient listener nor anything sent after it: it
 //! is what servers have, and a connection that leaves the machine belongs in a tunnel. Each time
-//! the password is answered so the operator is told ([`Stream::exposes`]).
+//! the password is answered so the operator is told ([`Stream::exposes`]). Tight's security type is
+//! a list of these two under other numbers, taken from a server that has them nowhere else.
 //!
 //! What a server offers is said in the clear, so whoever sits between can leave VeNCrypt out of it.
 //! Where the settings or an earlier session show that the server encrypts, only an encrypted
 //! connection is therefore taken ([`Credentials::encrypted`]): with a certificate pinned or a
 //! trusted one asked for, with a user name, which nothing but VeNCrypt takes, and after a session
 //! that was encrypted. Nothing past the version is sent over any other.
+//!
+//! Two more types take a user name, and neither has the server prove who it is (`logins`). Within
+//! `wss://` they are taken as they come. Over a connection in the clear they are taken only where
+//! the settings ask for it ([`Credentials::weak_login`]), since a server that has VeNCrypt cannot be
+//! told from one it was left out of on the way; that lifts the demand of a user name alone, for these
+//! two types alone, and never the one of a certificate or of an earlier session.
 //!
 //! A server says why it refuses, and the reason is what the operator reads. A refusal that asking
 //! again cannot change (a password missing or wrong, no security type in common) is told apart
@@ -32,10 +39,9 @@
 
 use std::io::{Read, Write};
 
-use des::Des;
-use des::cipher::{BlockCipherEncrypt, KeyInit};
+use des::cipher::BlockCipherEncrypt;
 
-use super::wire;
+use super::{logins, wire};
 
 /// The longest reason or name kept, and the longest read past.
 const MAX_LINE: u32 = 1024;
@@ -44,13 +50,26 @@ const MAX_LINE_READ: u32 = 1 << 20;
 /// The security types this client has, by number.
 const NONE: u8 = 1;
 const VNC_AUTHENTICATION: u8 = 2;
+const TIGHT: u8 = 16;
 const VENCRYPT: u8 = 19;
+const DIFFIE_HELLMAN: u8 = 30;
+const MS_LOGON: u8 = 113;
+
+/// Tight's capabilities taken: a tunnel that is none, and two ways to prove who the client is.
+const NO_TUNNEL: Capability = *b"\0\0\0\0TGHTNOTUNNEL";
+const TIGHT_NONE: Capability = *b"\0\0\0\x01STDVNOAUTH__";
+const TIGHT_VNC: Capability = *b"\0\0\0\x02STDVVNCAUTH_";
+/// The most capabilities of a kind a server may list in the handshake.
+const MAX_CAPABILITIES: u32 = 64;
 
 /// VeNCrypt's version spoken here, and its types whose server shows a certificate.
 const VENCRYPT_VERSION: [u8; 2] = [0, 2];
 const X509_NONE: u32 = 260;
 const X509_VNC: u32 = 261;
 const X509_PLAIN: u32 = 262;
+
+/// A code, a vendor, and a name, all three of which make up a capability of Tight's.
+type Capability = [u8; 16];
 
 /// The connection the handshake speaks over.
 pub trait Stream: Read + Write {
@@ -59,8 +78,8 @@ pub trait Stream: Read + Write {
         false
     }
 
-    /// The password is answered next, and the connection is not encrypted.
-    fn exposes(&self) {}
+    /// The password is answered next as `how`, and the connection is not encrypted.
+    fn exposes(&self, _how: Proof) {}
 
     /// Whether [`Self::encrypt`] can encrypt it.
     fn can_encrypt(&self) -> bool {
@@ -84,6 +103,15 @@ pub struct Credentials<'a> {
     pub encrypted: Option<Demand>,
     /// Take VeNCrypt where the server offers it.
     pub vencrypt: bool,
+    /// Take the logins whose server does not prove who it is over a connection in the clear.
+    pub weak_login: bool,
+}
+
+impl Credentials<'_> {
+    /// Whether there is a user name and a password.
+    fn has_login(&self) -> bool {
+        !self.username.is_empty() && !self.password.is_empty()
+    }
 }
 
 /// Why only an encrypted connection is taken.
@@ -99,14 +127,19 @@ pub enum Demand {
 
 impl Demand {
     /// The end of a connection that is not. A setting is the same the next time, while the server
-    /// that did encrypt may be back then, and whoever answered in its place gone.
-    fn unmet(self) -> Failure {
+    /// that did encrypt may be back then, and whoever answered in its place gone. `weak` says that
+    /// the server has a login [`Credentials::weak_login`] is about.
+    fn unmet(self, weak: bool) -> Failure {
         let why = match self {
             Self::Certificate => "vnc_certificate asks for an encrypted connection",
             Self::Username => "a user name goes over an encrypted connection alone",
             Self::Before => "the connection was encrypted before",
         };
-        let why = format!("{why}, and the server does not encrypt with a certificate");
+        let mut why = format!("{why}, and the server does not encrypt with a certificate");
+        if weak && self == Self::Username {
+            why += "; it has a login that gives the password to whoever answers in its place, which \
+                    vnc_weak_login takes";
+        }
         match self {
             Self::Certificate | Self::Username => Failure::Refused(why),
             Self::Before => Failure::Lost(why),
@@ -116,12 +149,16 @@ impl Demand {
 
 /// How the client proves who it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Proof {
+pub enum Proof {
     None,
     /// The answer to a challenge.
     Challenge,
     /// The user name and the password as they are, over TLS.
     Login,
+    /// Both under a key agreed on with whoever answers.
+    DiffieHellman,
+    /// The same with a key that whoever listens finds out.
+    MsLogon,
 }
 
 /// Why a connection did not become a session.
@@ -175,15 +212,20 @@ pub fn open(stream: &mut impl Stream, with: &Credentials) -> Result<Init, Failur
     let proof = match picked {
         VENCRYPT => vencrypt(stream, with)?,
         VNC_AUTHENTICATION => Proof::Challenge,
+        TIGHT => tight(stream, with)?,
+        DIFFIE_HELLMAN => Proof::DiffieHellman,
+        MS_LOGON => Proof::MsLogon,
         _ => Proof::None,
     };
+    if proof != Proof::None && !stream.encrypted() {
+        stream.exposes(proof);
+    }
     match proof {
         Proof::None => {}
+        Proof::DiffieHellman => logins::diffie_hellman(stream, with.username, with.password)?,
+        Proof::MsLogon => logins::ms_logon(stream, with.username, with.password)?,
         Proof::Challenge => {
             let challenge = wire::array(stream)?;
-            if !stream.encrypted() {
-                stream.exposes();
-            }
             send(stream, &response(with.password, challenge))?;
         }
         Proof::Login => {
@@ -192,7 +234,7 @@ pub fn open(stream: &mut impl Stream, with: &Credentials) -> Result<Init, Failur
             send(stream, &[&lengths.concat()[..], name, password].concat())?;
         }
     }
-    if picked != NONE || version == Version::V3_8 {
+    if proof != Proof::None || picked == VENCRYPT || version == Version::V3_8 {
         result(stream, version, proof)?;
     }
     send(stream, &[1])?;
@@ -200,6 +242,14 @@ pub fn open(stream: &mut impl Stream, with: &Credentials) -> Result<Init, Failur
     let _format: [u8; 16] = wire::array(stream)?;
     let length = wire::u32(stream)?;
     let name = wire::line(stream, length, MAX_LINE, MAX_LINE_READ)?;
+    if picked == TIGHT {
+        // The messages and encodings the server has, all of them optional.
+        let [a, b, c, _] = wire::array::<8>(stream).map(|counts| {
+            let counts = counts.as_chunks().0;
+            [0, 1, 2, 3].map(|i| u64::from(u16::from_be_bytes(counts[i])))
+        })?;
+        wire::skip(stream, (a + b + c) * size_of::<Capability>() as u64)?;
+    }
     Ok(Init {
         width,
         height,
@@ -252,24 +302,43 @@ fn security(stream: &mut impl Stream, version: Version, with: &Credentials) -> R
         )));
     }
     let has_vencrypt = with.vencrypt && stream.can_encrypt() && offered.contains(&VENCRYPT);
+    let login = [DIFFIE_HELLMAN, MS_LOGON]
+        .into_iter()
+        .find(|kind| offered.contains(kind));
     let picked = if has_vencrypt && version != Version::V3_3 {
         VENCRYPT
     } else if let Some(demand) = with.encrypted
         && !stream.encrypted()
     {
-        return Err(demand.unmet());
+        match login {
+            Some(_) if demand != Demand::Username || !with.weak_login => {
+                return Err(demand.unmet(true));
+            }
+            Some(_) if !with.has_login() => return Err(no_login()),
+            Some(kind) => kind,
+            None => return Err(demand.unmet(false)),
+        }
     } else if offered.contains(&NONE) {
         NONE
-    } else if !offered.contains(&VNC_AUTHENTICATION) {
+    } else if let Some(kind) = login
+        && with.has_login()
+        && stream.encrypted()
+    {
+        kind
+    } else if offered.contains(&VNC_AUTHENTICATION) && !with.password.is_empty() {
+        VNC_AUTHENTICATION
+    } else if offered.contains(&TIGHT) {
+        TIGHT
+    } else if offered.contains(&VNC_AUTHENTICATION) {
+        return Err(no_password());
+    } else if login.is_some() {
+        return Err(no_login());
+    } else {
         let names: Vec<String> = offered.iter().copied().map(security_name).collect();
         return Err(Failure::Refused(format!(
             "the server offers no security type this client has, only {}",
             names.join(", ")
         )));
-    } else if with.password.is_empty() {
-        return Err(no_password());
-    } else {
-        VNC_AUTHENTICATION
     };
     if version != Version::V3_3 {
         send(stream, &[picked])?;
@@ -294,16 +363,14 @@ fn vencrypt(stream: &mut impl Stream, with: &Credentials) -> Result<Proof, Failu
     let has = |kind| kinds.contains(&kind);
     let (kind, proof) = if has(X509_NONE) {
         (X509_NONE, Proof::None)
-    } else if has(X509_PLAIN) && !with.username.is_empty() && !with.password.is_empty() {
+    } else if has(X509_PLAIN) && with.has_login() {
         (X509_PLAIN, Proof::Login)
     } else if has(X509_VNC) && !with.password.is_empty() {
         (X509_VNC, Proof::Challenge)
     } else if has(X509_VNC) {
         return Err(no_password());
     } else if has(X509_PLAIN) {
-        return Err(Failure::Refused(
-            "the server asks for a user name and a password, and one is not set".to_string(),
-        ));
+        return Err(no_login());
     } else {
         return Err(Failure::Anonymous);
     };
@@ -317,6 +384,58 @@ fn vencrypt(stream: &mut impl Stream, with: &Credentials) -> Result<Proof, Failu
     Ok(proof)
 }
 
+/// Settle Tight's tunnel, of which there is none, and its way to prove who the client is.
+fn tight(stream: &mut impl Stream, with: &Credentials) -> Result<Proof, Failure> {
+    let tunnels = capabilities(stream)?;
+    if !tunnels.is_empty() {
+        if !tunnels.contains(&NO_TUNNEL) {
+            return Err(Failure::Refused(
+                "the server's Tight security asks for a tunnel this client does not have".into(),
+            ));
+        }
+        send(stream, &NO_TUNNEL[..4])?;
+    }
+    let offered = capabilities(stream)?;
+    let (picked, proof) = if offered.is_empty() {
+        return Ok(Proof::None);
+    } else if offered.contains(&TIGHT_NONE) {
+        (TIGHT_NONE, Proof::None)
+    } else if !offered.contains(&TIGHT_VNC) {
+        let names: Vec<String> = offered
+            .iter()
+            .map(|kind| wire::printable(&String::from_utf8_lossy(&kind[4..])))
+            .collect();
+        return Err(Failure::Refused(format!(
+            "the server's Tight security offers nothing this client has, only {}",
+            names.join(", ")
+        )));
+    } else if with.password.is_empty() {
+        return Err(no_password());
+    } else {
+        (TIGHT_VNC, Proof::Challenge)
+    };
+    send(stream, &picked[..4])?;
+    Ok(proof)
+}
+
+/// Read a list of Tight's capabilities.
+fn capabilities(stream: &mut impl Read) -> Result<Vec<Capability>, Failure> {
+    let count = wire::u32(stream)?;
+    if count > MAX_CAPABILITIES {
+        return Err(Failure::Lost(format!(
+            "the server listed {count} capabilities"
+        )));
+    }
+    let list = (0..count).map(|_| wire::array(stream).map_err(Failure::Lost));
+    list.collect()
+}
+
+fn no_login() -> Failure {
+    Failure::Refused(
+        "the server asks for a user name and a password, and one is not set".to_string(),
+    )
+}
+
 fn no_password() -> Failure {
     Failure::Refused("the server asks for a password and none is set".to_string())
 }
@@ -325,11 +444,10 @@ fn no_password() -> Failure {
 fn security_name(number: u8) -> String {
     let name = match number {
         5 | 6 => "RA2",
-        16 => "Tight",
         18 => "TLS",
         19 => "VeNCrypt",
         20 => "SASL",
-        30 | 33 | 35 | 36 => "Apple",
+        33 | 35 | 36 => "Apple",
         _ => return format!("type {number}"),
     };
     format!("{name} ({number})")
@@ -344,7 +462,9 @@ fn result(stream: &mut impl Read, version: Version, proof: Proof) -> Result<(), 
     let mut why = match (proof, status) {
         (_, 2) => "the server takes no more attempts for now",
         (Proof::Challenge, _) => "the server refused the password",
-        (Proof::Login, _) => "the server refused the user name or the password",
+        (Proof::Login | Proof::DiffieHellman | Proof::MsLogon, _) => {
+            "the server refused the user name or the password"
+        }
         (Proof::None, _) => "the server refused the connection",
     }
     .to_string();
@@ -357,7 +477,7 @@ fn result(stream: &mut impl Read, version: Version, proof: Proof) -> Result<(), 
     }
     Err(match proof {
         Proof::None => Failure::Lost(why),
-        Proof::Challenge | Proof::Login => Failure::Refused(why),
+        _ => Failure::Refused(why),
     })
 }
 
@@ -368,14 +488,13 @@ fn reason(stream: &mut impl Read) -> Result<String, String> {
 }
 
 /// The answer to VNC authentication's challenge: its two blocks under DES, the key the password's
-/// first eight bytes, padded with zeros. Every implementation feeds DES each key byte with its
-/// bits in reverse, which the protocol's text leaves out.
+/// first eight bytes, padded with zeros.
 fn response(password: &str, challenge: [u8; 16]) -> [u8; 16] {
     let mut key = [0; 8];
     for (key, byte) in key.iter_mut().zip(password.bytes()) {
-        *key = byte.reverse_bits();
+        *key = byte;
     }
-    let cipher = Des::new(&key.into());
+    let cipher = logins::vnc_des(key);
     let mut answer = challenge;
     for block in answer.as_chunks_mut::<8>().0 {
         cipher.encrypt_block(block.into());
@@ -383,7 +502,7 @@ fn response(password: &str, challenge: [u8; 16]) -> [u8; 16] {
     answer
 }
 
-fn send(stream: &mut impl Write, bytes: &[u8]) -> Result<(), String> {
+pub fn send(stream: &mut impl Write, bytes: &[u8]) -> Result<(), String> {
     stream
         .write_all(bytes)
         .and_then(|()| stream.flush())
@@ -411,7 +530,7 @@ mod tests {
             self.clear.is_some()
         }
 
-        fn exposes(&self) {
+        fn exposes(&self, _: Proof) {
             self.exposed.set(self.exposed.get() + 1);
         }
 
@@ -457,6 +576,7 @@ mod tests {
             password,
             encrypted: None,
             vencrypt: true,
+            weak_login: false,
         }
     }
 
@@ -604,6 +724,231 @@ mod tests {
             assert!(matches!(opened, Err(Failure::Refused(_))), "{opened:?}");
             assert_eq!(heard, [VENCRYPT, 0, 2]);
         }
+    }
+
+    /// The credentials of a user whose settings take a weak login.
+    fn weak() -> Credentials<'static> {
+        Credentials {
+            encrypted: Some(Demand::Username),
+            weak_login: true,
+            ..with("me", "secret")
+        }
+    }
+
+    /// Shake hands with a server of version 3.8 that says `parts` past it: how it went, what was
+    /// heard past the version, and how often the password was about to be answered in the clear.
+    fn shake_as(
+        parts: &[&[u8]],
+        credentials: &Credentials,
+    ) -> (Result<Init, Failure>, Vec<u8>, usize) {
+        let says = [b"RFB 003.008\n", &parts.concat()[..]].concat();
+        let mut script = Script {
+            says: &says,
+            tls: true,
+            ..Script::default()
+        };
+        let opened = open(&mut script, credentials);
+        (opened, script.heard.split_off(12), script.exposed.get())
+    }
+
+    /// The parameters of a type 30 server and of a type 113 one, and the bytes they are answered.
+    fn groups() -> [(u8, Vec<u8>, usize); 2] {
+        let apple = [&[0, 5, 0, 128][..], &[0xfb; 128], &[0x31; 128]].concat();
+        let ms = [5, 0xffff_ffff_ffff_ffc5, 77_u64].map(u64::to_be_bytes);
+        [(DIFFIE_HELLMAN, apple, 256), (MS_LOGON, ms.concat(), 328)]
+    }
+
+    #[test]
+    fn a_login_without_a_proven_server_takes_the_setting_for_it() {
+        let init = init();
+        for (kind, group, answered) in groups() {
+            // Beside types a user name is not for, which are not picked.
+            let parts: [&[u8]; 4] = [&[3, 1, 2, kind], &group, OK, &init];
+            let (opened, heard, exposed) = shake_as(&parts, &weak());
+            assert!(opened.is_ok(), "{opened:?}");
+            assert_eq!((heard[0], heard.len()), (kind, 1 + answered + 1));
+            assert!(!heard.windows(6).any(|part| part == b"secret"));
+            assert_eq!(exposed, 1, "the operator is told");
+
+            let off = Credentials {
+                weak_login: false,
+                ..weak()
+            };
+            let (opened, heard, exposed) = shake_as(&parts, &off);
+            let why = opened.unwrap_err();
+            assert!(matches!(&why, Failure::Refused(why) if why.contains("vnc_weak_login")));
+            assert_eq!((heard.len(), exposed), (0, 0));
+
+            let why = text("no");
+            let parts: [&[u8]; 4] = [&[1, kind], &group, &[0, 0, 0, 1], &why];
+            let refused = "the server refused the user name or the password: no";
+            let opened = shake_as(&parts, &weak()).0;
+            assert_eq!(opened, Err(Failure::Refused(refused.into())));
+        }
+    }
+
+    /// Someone between, who leaves VeNCrypt out of the list.
+    #[test]
+    fn a_weak_login_does_not_stand_in_for_encryption_the_server_is_known_to_have() {
+        let init = init();
+        for (kind, group, _) in groups() {
+            let parts: [&[u8]; 4] = [&[1, kind], &group, OK, &init];
+            for demand in [Demand::Certificate, Demand::Before] {
+                let credentials = Credentials {
+                    encrypted: Some(demand),
+                    ..weak()
+                };
+                let (opened, heard, exposed) = shake_as(&parts, &credentials);
+                assert!(opened.is_err(), "{demand:?}");
+                assert_eq!((heard.len(), exposed), (0, 0), "{demand:?}");
+            }
+            // Beside VeNCrypt it is not picked.
+            let parts: [&[u8]; 3] = [&[2, kind, VENCRYPT], b"\0\x02\0\x01\0\0\x01\x06\x01", OK];
+            let (_, heard, exposed) = shake_as(&parts, &weak());
+            assert_eq!((heard[0], exposed), (VENCRYPT, 0));
+        }
+        // No other type is taken with a user name, weak login or not.
+        for offered in [&[1, 1][..], &[1, 2], &[1, TIGHT], &[2, 1, 2]] {
+            let (opened, heard, _) = shake_as(&[offered, &CHALLENGE, OK, &init], &weak());
+            assert!(matches!(opened, Err(Failure::Refused(_))), "{opened:?}");
+            assert!(heard.is_empty(), "{offered:?}");
+        }
+    }
+
+    #[test]
+    fn a_login_within_an_encrypted_connection_needs_no_setting() {
+        let init = init();
+        for (kind, group, answered) in groups() {
+            let says = [b"RFB 003.008\n\x02\x02", &[kind][..], &group, OK, &init].concat();
+            let mut script = Script {
+                says: &says,
+                clear: Some(0),
+                ..Script::default()
+            };
+            let credentials = Credentials {
+                encrypted: Some(Demand::Username),
+                ..with("me", "secret")
+            };
+            let opened = open(&mut script, &credentials);
+            assert!(opened.is_ok(), "{opened:?}");
+            assert_eq!(script.heard.len(), 12 + 1 + answered + 1);
+            assert_eq!(script.exposed.get(), 0);
+        }
+    }
+
+    #[test]
+    fn a_login_whose_numbers_are_of_no_use_ends_the_connection() {
+        let apple = |size: [u8; 2]| [&[1, DIFFIE_HELLMAN, 0, 5][..], &size, &[0; 2048]].concat();
+        for size in [[0, 0], [0, 8], [0, 127], [2, 1], [0xff, 0xff]] {
+            let (opened, heard, _) = shake_as(&[&apple(size)], &weak());
+            assert!(matches!(opened, Err(Failure::Refused(_))), "{opened:?}");
+            assert_eq!(heard, [DIFFIE_HELLMAN]);
+        }
+        for says in [
+            apple([0, 128]),
+            [&[1, MS_LOGON][..], &[0; 24]].concat(),
+            vec![1, MS_LOGON, 7],
+        ] {
+            let (opened, heard, _) = shake_as(&[&says], &weak());
+            assert!(matches!(opened, Err(Failure::Lost(_))), "{opened:?}");
+            assert_eq!(heard.len(), 1);
+        }
+        let nobody = Credentials {
+            encrypted: None,
+            ..with("", "secret")
+        };
+        let (opened, heard, _) = shake_as(&[&[1, DIFFIE_HELLMAN]], &nobody);
+        assert!(opened.unwrap_err().reason().contains("a user name and"));
+        assert!(heard.is_empty());
+    }
+
+    /// A list of Tight's capabilities.
+    fn list(capabilities: &[&[u8; 16]]) -> Vec<u8> {
+        let count = (capabilities.len() as u32).to_be_bytes();
+        let entries = capabilities.iter().flat_map(|entry| entry.iter());
+        count.iter().chain(entries).copied().collect()
+    }
+
+    /// ServerInit as a server of Tight's security type sends it, naming one message and two
+    /// encodings, with a bell behind it.
+    fn tight_init() -> Vec<u8> {
+        [&init()[..], &[0, 1, 0, 0, 0, 2, 0, 0], &[7; 48], &[2]].concat()
+    }
+
+    #[test]
+    fn tights_security_leads_to_no_authentication_or_to_the_challenge() {
+        let unix = b"\0\0\0\x81TGHTULGNAUTH";
+        let other = b"\0\0\0\x01SICRSCHANNEL";
+        let init = tight_init();
+        // No tunnel and nothing to prove, or both picked from a list.
+        let sessions: [(Vec<u8>, &[u8]); 3] = [
+            ([list(&[]), list(&[])].concat(), &[]),
+            (
+                [list(&[]), list(&[unix, &TIGHT_NONE])].concat(),
+                &[0, 0, 0, 1],
+            ),
+            (
+                [list(&[other, &NO_TUNNEL]), list(&[&TIGHT_VNC, &TIGHT_NONE])].concat(),
+                &[0, 0, 0, 0, 0, 0, 0, 1],
+            ),
+        ];
+        for (lists, answers) in sessions {
+            for version in [b"RFB 003.008\n", b"RFB 003.007\n"] {
+                let result = if version[10] == b'8' { OK } else { &[] };
+                let says = [version, &[1, TIGHT][..], &lists, result, &init].concat();
+                let mut script = Script {
+                    says: &says,
+                    ..Script::default()
+                };
+                let opened = open(&mut script, &with("", "pw"));
+                assert_eq!(opened.unwrap().name, "ab");
+                assert_eq!(script.heard[12..], [&[TIGHT][..], answers, &[1]].concat());
+                assert_eq!((script.says, script.exposed.get()), (&[2][..], 0));
+            }
+        }
+        let lists = [list(&[&NO_TUNNEL]), list(&[unix, &TIGHT_VNC])].concat();
+        let parts: [&[u8]; 5] = [&[1, TIGHT], &lists, &CHALLENGE, OK, &init];
+        let (opened, heard, exposed) = shake_as(&parts, &with("", "pw"));
+        assert!(opened.is_ok(), "{opened:?}");
+        let answer = response("pw", CHALLENGE);
+        assert_eq!(
+            heard,
+            [&[TIGHT, 0, 0, 0, 0, 0, 0, 0, 2][..], &answer, &[1]].concat()
+        );
+        assert_eq!(exposed, 1);
+        assert_eq!(
+            shake_as(&parts, &with("", "")).0,
+            Err(no_password()),
+            "none is made up"
+        );
+        // A server that has the challenge under its own number is asked for that.
+        let parts: [&[u8]; 4] = [&[2, TIGHT, 2], &CHALLENGE, OK, &init];
+        assert_eq!(shake_as(&parts, &with("", "pw")).1[0], VNC_AUTHENTICATION);
+    }
+
+    #[test]
+    fn a_tight_security_of_nothing_known_or_without_end_is_refused() {
+        let forged = b"\0\0\0\x01STDVnoauth__";
+        for (lists, why) in [
+            (list(&[b"\0\0\0\x01SICRSCHANNEL"]), "tunnel"),
+            ([list(&[]), list(&[forged])].concat(), "only STDVnoauth__"),
+            (vec![0xff; 4096], "4294967295 capabilities"),
+            (
+                [vec![0; 4], vec![0, 0, 0, 65], vec![0; 2048]].concat(),
+                "65 cap",
+            ),
+            (list(&[&NO_TUNNEL])[..9].to_vec(), "closed"),
+        ] {
+            let opened = shake_as(&[&[1, TIGHT], &lists], &with("", "pw")).0;
+            let refused = opened.unwrap_err();
+            assert!(refused.reason().contains(why), "{refused:?}");
+        }
+        // The lists behind ServerInit may be as long as they can be said to be, and are not kept.
+        let mut endless = [&init()[..], &[0xff; 8]].concat();
+        endless.resize(4096, 0);
+        let parts: [&[u8]; 4] = [&[1, TIGHT], &[0; 8], OK, &endless];
+        let opened = shake_as(&parts, &with("", "")).0;
+        assert!(opened.unwrap_err().reason().contains("closed"));
     }
 
     const OK: &[u8] = &[0; 4];

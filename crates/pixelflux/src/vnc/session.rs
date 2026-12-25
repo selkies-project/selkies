@@ -52,7 +52,9 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
         let since = std::time::Instant::now();
         let failure = match connect(controls, target, demand) {
             Ok((from, to, name, fb)) => {
-                if demand.is_none() && from.encrypted() {
+                // A weak login is for a server that has nothing better, as this one has.
+                let weak = controls.weak_login && demand == Some(Demand::Username);
+                if from.encrypted() && (demand.is_none() || weak) {
                     demand = Some(Demand::Before);
                 }
                 println!(
@@ -151,6 +153,7 @@ fn open(
             password: controls.password.reveal(),
             encrypted: demand,
             vencrypt,
+            weak_login: controls.weak_login,
         },
     )?;
     from.established();

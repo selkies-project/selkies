@@ -312,6 +312,99 @@ fn a_refused_password_fails_the_start_with_the_reason_and_is_not_tried_again() {
     );
 }
 
+/// What a client's `public` value and the server's own `secret` agree on, as long as `prime`.
+fn agreed(public: &[u8], secret: u32, prime: &[u8]) -> Vec<u8> {
+    let number = num_bigint::BigUint::from_bytes_be;
+    let shared = number(public).modpow(&secret.into(), &number(prime));
+    let shared = shared.to_bytes_be();
+    [vec![0; prime.len() - shared.len()], shared].concat()
+}
+
+/// The user name and the password in the opened `fields`, the first `split` bytes long.
+fn login_in(fields: &[u8], split: usize) -> [String; 2] {
+    let (name, word) = fields.split_at(split);
+    [name, word].map(|field| {
+        let end = field.iter().position(|&byte| byte == 0).unwrap();
+        String::from_utf8(field[..end].to_vec()).unwrap()
+    })
+}
+
+/// Take a type 30 login: the secret agreed on opens it.
+fn take_diffie_hellman(peer: &mut Peer) -> [String; 2] {
+    use aes::cipher::{BlockCipherDecrypt, KeyInit};
+    use md5::Digest;
+    let (prime, secret) = ([0xfb; 128], 0x1234_5677);
+    let ours = agreed(&[2], secret, &prime);
+    peer.send(&[&[0, 2, 0, 128][..], &prime, &ours].concat());
+    let mut fields = peer.take::<128>();
+    let shared = agreed(&peer.take::<128>(), secret, &prime);
+    let cipher = aes::Aes128::new(&md5::Md5::digest(shared));
+    for block in fields.as_chunks_mut::<16>().0 {
+        cipher.decrypt_block(block.into());
+    }
+    login_in(&fields, 64)
+}
+
+/// Take a type 113 login the same way.
+fn take_ms_logon(peer: &mut Peer) -> [String; 2] {
+    use des::cipher::BlockCipherDecrypt;
+    let (prime, secret) = (0xffff_ffff_ffff_ffc5_u64.to_be_bytes(), 0x7654_3211);
+    let ours = agreed(&[5], secret, &prime);
+    peer.send(&[&5_u64.to_be_bytes()[..], &prime, &ours].concat());
+    let shared: [u8; 8] = agreed(&peer.take::<8>(), secret, &prime)
+        .try_into()
+        .unwrap();
+    let cipher = super::logins::vnc_des(shared);
+    let mut fields = peer.take::<320>();
+    for field in fields.chunks_mut(256) {
+        let mut last = shared;
+        for block in field.as_chunks_mut::<8>().0 {
+            let sealed = *block;
+            cipher.decrypt_block(block.into());
+            block.iter_mut().zip(last).for_each(|(b, l)| *b ^= l);
+            last = sealed;
+        }
+    }
+    login_in(&fields, 256)
+}
+
+#[test]
+fn a_server_without_tls_opens_the_login_the_settings_let_it_have() {
+    for (kind, take) in [
+        (30, take_diffie_hellman as fn(&mut Peer) -> _),
+        (113, take_ms_logon),
+    ] {
+        let (listener, mut settings) = listen("tcp");
+        settings.vnc_username = "J\u{fc}rgen".into();
+        settings.vnc_password = Password::new("a long pass phrase");
+        settings.vnc_weak_login = true;
+        let capture = Arc::new(ScreenCapture::new());
+        let (starting, frames) = start(&capture, settings.clone());
+        let mut peer = Peer::connected(&listener);
+        peer.send(&[&b"RFB 003.889\n\x02\x02"[..], &[kind]].concat());
+        assert_eq!(peer.take::<13>()[12], kind);
+        assert_eq!(take(&mut peer), ["J\u{fc}rgen", "a long pass phrase"]);
+        peer.send(&[0; 4]);
+        peer.init((64, 64));
+        starting.join().unwrap().unwrap();
+        // A Tight fill.
+        peer.update([0, 0, 64, 64], 7, &[0x80, 30, 60, 220]);
+        await_color(&frames, 64, [30, 60, 220]);
+        capture.stop_capture().unwrap();
+
+        settings.vnc_weak_login = false;
+        let capture = Arc::new(ScreenCapture::new());
+        let (starting, _frames) = start(&capture, settings);
+        let mut peer = Peer::connected(&listener);
+        peer.send(&[&b"RFB 003.889\n\x02\x02"[..], &[kind]].concat());
+        let mut heard = Vec::new();
+        let _ = peer.0.read_to_end(&mut heard);
+        assert_eq!(heard, b"RFB 003.008\n");
+        let error = starting.join().unwrap().unwrap_err().to_string();
+        assert!(error.contains("vnc_weak_login"), "{error}");
+    }
+}
+
 #[test]
 fn a_stop_ends_a_start_whose_server_says_nothing() {
     let (listener, settings) = listen("tcp");
@@ -790,32 +883,38 @@ mod tls {
             return;
         };
         let (config, _) = certificate_in(Some(std::path::Path::new(&trusted)));
-        let (listener, settings) = listen("tcp");
-        let capture = Arc::new(ScreenCapture::new());
-        let (starting, frames) = start(&capture, settings);
-        let session = |rgb| {
-            let mut peer = Peer::connected(&listener);
-            offer_vencrypt(&mut peer, NONE);
-            let mut peer = secure(peer, &config);
-            peer.send(&[0; 4]);
-            peer.init((64, 64));
-            peer.paint((64, 64), rgb);
-            await_color(&frames, 64, rgb);
-        };
-        session([10, 200, 30]);
-        starting.join().unwrap().unwrap();
-        // The next one is somebody else, who says the server has no encryption.
-        for types in [&[1, 1][..], &[2, 2, 1]] {
-            let mut peer = Peer::connected(&listener);
-            peer.send(b"RFB 003.008\n");
-            assert_eq!(peer.take::<12>(), *b"RFB 003.008\n");
-            peer.send(types);
-            let mut heard = Vec::new();
-            let _ = peer.0.read_to_end(&mut heard);
-            assert!(heard.is_empty(), "nothing is picked: {heard:?}");
+        // With a weak login allowed too, which is for a server that has nothing better.
+        for username in ["", "me"] {
+            let (listener, mut settings) = listen("tcp");
+            settings.vnc_username = username.into();
+            settings.vnc_password = Password::new("secret");
+            settings.vnc_weak_login = true;
+            let capture = Arc::new(ScreenCapture::new());
+            let (starting, frames) = start(&capture, settings);
+            let session = |rgb| {
+                let mut peer = Peer::connected(&listener);
+                offer_vencrypt(&mut peer, NONE);
+                let mut peer = secure(peer, &config);
+                peer.send(&[0; 4]);
+                peer.init((64, 64));
+                peer.paint((64, 64), rgb);
+                await_color(&frames, 64, rgb);
+            };
+            session([10, 200, 30]);
+            starting.join().unwrap().unwrap();
+            // The next one is somebody else, who says the server has no encryption.
+            for types in [&[1, 1][..], &[2, 2, 1], &[2, 30, 113]] {
+                let mut peer = Peer::connected(&listener);
+                peer.send(b"RFB 003.008\n");
+                assert_eq!(peer.take::<12>(), *b"RFB 003.008\n");
+                peer.send(types);
+                let mut heard = Vec::new();
+                let _ = peer.0.read_to_end(&mut heard);
+                assert!(heard.is_empty(), "nothing is picked: {heard:?}");
+            }
+            session([200, 10, 30]);
+            capture.stop_capture().unwrap();
         }
-        session([200, 10, 30]);
-        capture.stop_capture().unwrap();
     }
 
     #[test]
