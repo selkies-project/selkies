@@ -5211,15 +5211,16 @@ mod qp_bound_sweep {
         );
     }
 
-    /// Adaptive UMH motion-range classification handles 10-bit (`> 8`-bit LE luma stride) and
-    /// 4:4:4 sessions at capture resolutions `>= 96x96`, narrowing on still/steady frames and
-    /// widening on a fast jump.
+    /// Adaptive UMH motion-range classification handles 4:4:4 pipeline sessions and 10-bit
+    /// (`> 8`-bit LE `u16` luma with padded byte stride via `box_avg_8x8_high`) at capture
+    /// resolutions `>= 96x96`, narrowing on steady frames and widening on a 96 px jump.
     #[cfg(feature = "gpl")]
     #[test]
     fn x264_adaptive_me_range_handles_10bit_and_444() {
         use super::{
-            X264_ADAPTIVE_ME_NARROW, X264_ME_RANGE, reset_adaptive_me_stats,
-            set_x264_adaptive_me_narrow, set_x264_me_range, take_adaptive_me_stats,
+            AdaptiveMeRange, LumaFrame, X264_ADAPTIVE_ME_NARROW, X264_ME_RANGE,
+            reset_adaptive_me_stats, set_x264_adaptive_me_narrow, set_x264_me_range,
+            take_adaptive_me_stats,
         };
         use crate::fixtures::{Canvas, changed_blocks};
         use crate::pipeline::X11Pipeline;
@@ -5227,66 +5228,129 @@ mod qp_bound_sweep {
         let (w, h) = (320usize, 192usize);
         let canvas = Canvas::new(w, h * 2);
         let window = Canvas::new(128, 80);
+        let mut desktop = vec![0u8; w * h * 4];
+        canvas.frame(&mut desktop, h, 0, false);
 
-        for (label, use_444, bit_depth) in [("10bit_420", false, 10i32), ("8bit_444", true, 8)] {
-            set_x264_me_range(X264_ME_RANGE);
-            set_x264_adaptive_me_narrow(X264_ADAPTIVE_ME_NARROW);
-            reset_adaptive_me_stats();
-            let mut pipeline = X11Pipeline::new(CaptureSettings {
-                width: w as i32,
-                height: h as i32,
-                target_fps: 60.0,
-                codec: Codec::H264,
-                use_cpu: true,
-                cpu_encode_threading: false,
-                video_fullcolor: use_444,
-                video_bit_depth: bit_depth,
-                video_streaming_mode: true,
-                video_cbr_mode: false,
-                video_crf: 25,
-                ..Default::default()
-            });
-            let (mut frame, mut prev) = (vec![0u8; w * h * 4], vec![0u8; w * h * 4]);
-            let mut desktop = vec![0u8; w * h * 4];
-            canvas.frame(&mut desktop, h, 0, false);
-
-            for t in 0..5 {
-                frame.copy_from_slice(&desktop);
-                let top = 48 + t * 2;
-                for (y, row) in window.bgra.as_chunks::<{ 128 * 4 }>().0.iter().enumerate() {
-                    let at = ((top + y) * w + 64) * 4;
-                    frame[at..at + row.len()].copy_from_slice(row);
-                }
-                let changed = changed_blocks(&frame, &prev, w, h);
-                prev.copy_from_slice(&frame);
-                let stripes = pipeline.process_reported(&frame, w * 4, &changed);
-                assert!(!stripes.is_empty(), "{label}: frame {t} produced no output");
-            }
-            let (narrow_steady, wide_steady) = take_adaptive_me_stats();
-            assert!(
-                narrow_steady >= 3,
-                "{label}: steady motion should narrow: narrow={narrow_steady}, wide={wide_steady}"
-            );
-
-            reset_adaptive_me_stats();
+        set_x264_me_range(X264_ME_RANGE);
+        set_x264_adaptive_me_narrow(X264_ADAPTIVE_ME_NARROW);
+        reset_adaptive_me_stats();
+        let mut pipeline = X11Pipeline::new(CaptureSettings {
+            width: w as i32,
+            height: h as i32,
+            target_fps: 60.0,
+            codec: Codec::H264,
+            use_cpu: true,
+            cpu_encode_threading: false,
+            video_fullcolor: true,
+            video_streaming_mode: true,
+            video_cbr_mode: false,
+            video_crf: 25,
+            ..Default::default()
+        });
+        let (mut frame, mut prev) = (vec![0u8; w * h * 4], vec![0u8; w * h * 4]);
+        for t in 0..5 {
             frame.copy_from_slice(&desktop);
+            let top = 48 + t * 2;
             for (y, row) in window.bgra.as_chunks::<{ 128 * 4 }>().0.iter().enumerate() {
-                let at = ((48 + y) * w + 160) * 4;
+                let at = ((top + y) * w + 64) * 4;
                 frame[at..at + row.len()].copy_from_slice(row);
             }
             let changed = changed_blocks(&frame, &prev, w, h);
+            prev.copy_from_slice(&frame);
             let stripes = pipeline.process_reported(&frame, w * 4, &changed);
             assert!(
                 !stripes.is_empty(),
-                "{label}: jump frame produced no output"
-            );
-            let (narrow_jump, wide_jump) = take_adaptive_me_stats();
-            assert_eq!(
-                (narrow_jump, wide_jump),
-                (0, 1),
-                "{label}: 96 px jump must widen to base_range"
+                "8bit_444: frame {t} produced no output"
             );
         }
+        let (narrow_steady, wide_steady) = take_adaptive_me_stats();
+        assert!(
+            narrow_steady >= 3,
+            "8bit_444: steady motion should narrow: narrow={narrow_steady}, wide={wide_steady}"
+        );
+
+        reset_adaptive_me_stats();
+        frame.copy_from_slice(&desktop);
+        for (y, row) in window.bgra.as_chunks::<{ 128 * 4 }>().0.iter().enumerate() {
+            let at = ((48 + y) * w + 160) * 4;
+            frame[at..at + row.len()].copy_from_slice(row);
+        }
+        let changed = changed_blocks(&frame, &prev, w, h);
+        let stripes = pipeline.process_reported(&frame, w * 4, &changed);
+        assert!(
+            !stripes.is_empty(),
+            "8bit_444: jump frame produced no output"
+        );
+        let (narrow_jump, wide_jump) = take_adaptive_me_stats();
+        assert_eq!(
+            (narrow_jump, wide_jump),
+            (0, 1),
+            "8bit_444: 96 px jump must widen to base_range"
+        );
+
+        let stride10 = w * 2 + 16;
+        let to_10bit_luma = |bgra: &[u8]| -> Vec<u8> {
+            let mut y10 = vec![0u8; stride10 * h];
+            for row in 0..h {
+                let src = &bgra[row * w * 4..(row + 1) * w * 4];
+                let dst = &mut y10[row * stride10..row * stride10 + w * 2];
+                for x in 0..w {
+                    let b = u32::from(src[x * 4]);
+                    let g = u32::from(src[x * 4 + 1]);
+                    let r = u32::from(src[x * 4 + 2]);
+                    let y8 = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+                    let sample = ((y8.min(255) << 2) as u16).to_le_bytes();
+                    dst[x * 2] = sample[0];
+                    dst[x * 2 + 1] = sample[1];
+                }
+            }
+            y10
+        };
+        let compose = |left: usize, top: usize| -> Vec<u8> {
+            let mut buf = desktop.clone();
+            for (y, row) in window.bgra.as_chunks::<{ 128 * 4 }>().0.iter().enumerate() {
+                let at = ((top + y) * w + left) * 4;
+                buf[at..at + row.len()].copy_from_slice(row);
+            }
+            to_10bit_luma(&buf)
+        };
+        let mut cls =
+            AdaptiveMeRange::new(w as i32, h as i32, X264_ME_RANGE, X264_ADAPTIVE_ME_NARROW);
+        let f0 = compose(64, 48);
+        assert_eq!(
+            cls.classify(&LumaFrame {
+                y_plane: &f0,
+                stride: stride10,
+                bit_depth: 10,
+                mb_info: &[],
+                is_idr: true,
+            }),
+            X264_ME_RANGE
+        );
+        let f1 = compose(64, 50);
+        assert_eq!(
+            cls.classify(&LumaFrame {
+                y_plane: &f1,
+                stride: stride10,
+                bit_depth: 10,
+                mb_info: &[],
+                is_idr: false,
+            }),
+            X264_ADAPTIVE_ME_NARROW,
+            "10-bit steady 2 px shift must narrow via box_avg_8x8_high"
+        );
+        let f2 = compose(160, 50);
+        assert_eq!(
+            cls.classify(&LumaFrame {
+                y_plane: &f2,
+                stride: stride10,
+                bit_depth: 10,
+                mb_info: &[],
+                is_idr: false,
+            }),
+            X264_ME_RANGE,
+            "10-bit 96 px jump must widen via box_avg_8x8_high"
+        );
     }
 
     /// x264 is opened at the capture's rate as the fraction it names, its SPS declares that

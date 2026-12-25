@@ -6,8 +6,9 @@
 
 //! What a software encode costs a frame, timed for CodSpeed: one frame through the X11
 //! host-frame pipeline a capture runs (`X11Pipeline::process_reported`, the path of a shared
-//! framebuffer, handed the blocks the frame changed), for JPEG stripes, x264 at a UMH motion
-//! search range of 16 and of 64 pixels, and libvpx's VP9.
+//! framebuffer, handed the blocks the frame changed), for JPEG stripes, x264 at fixed UMH
+//! motion search ranges of 16 and 64 pixels plus the default adaptive 24/64 range, and libvpx's
+//! VP9.
 //!
 //! The screens are the cleanup measurements' (`pixelflux::fixtures`): a document scrolling 4,
 //! 40, and 96 rows a frame under a still title bar, coded at a constant quality (CRF 25, JPEG
@@ -21,7 +22,7 @@
 //! (`paint_over_trigger_frames`), each checked to come out coded by a software encoder. The
 //! frames go on from there, drawn outside the timed call, so every timed frame is a new one
 //! predicted from the frame before. x264's range is set for the thread before its session opens
-//! (`set_x264_me_range`), and every benchmark sets its own.
+//! (`set_x264_me_range` and `set_x264_adaptive_me_narrow`), and every benchmark sets its own.
 //!
 //! `cargo bench -p pixelflux --bench encode` runs them under Criterion; CI runs them under
 //! CodSpeed's instruction counting (`cargo codspeed`), which keys its history on the names
