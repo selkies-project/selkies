@@ -82,6 +82,7 @@ export class Queue<T> {
  */
 export const DISPLAY_LABELS: Record<string, string> = {
     websockets: "WebSockets",
+    webtransport: "WebTransport",
     webrtc: "WebRTC",
     h264enc: "H.264",
     h265enc: "H.265",
@@ -497,6 +498,59 @@ export function getStorageAppName(): string {
     return urlForKey.replace(/[^a-zA-Z0-9._-]/g, '_');
 }
 
+/** The display a clean-URL page last selected in this browser tab: `primary` or `displayN`. */
+export type SelectedDisplayId = string;
+
+/** Whether `value` names a display a page may stream (`primary` or `displayN`). */
+export function isDisplayId(value: string): boolean {
+  return value === 'primary' || /^display[2-9]\d*$/.test(value);
+}
+
+/**
+ * Parses the numeric display index of a display id: `primary` is 1, `displayN` is N.
+ * @param displayId A display id.
+ * @returns The one-based display number, or null where the id is not one.
+ */
+export function displayNumber(displayId: string): number | null {
+  if (displayId === 'primary') return 1;
+  const match = /^display([2-9]\d*)$/.exec(displayId);
+  return match ? Number.parseInt(match[1], 10) : null;
+}
+
+/**
+ * The display id of one-based display `number`: 1 is `primary`, N is `displayN`.
+ * @param number The one-based display number.
+ * @returns The display id.
+ */
+export function displayIdForNumber(number: number): string {
+  return number <= 1 ? 'primary' : `display${number}`;
+}
+
+/**
+ * The display this tab last selected on a clean URL, so a reload keeps the
+ * monitor the user switched to without putting a display keyword in the URL.
+ * A fragment naming a display still wins at load.
+ * @returns The stored selection, or null where there is none or storage is unavailable.
+ */
+export function selectedDisplayId(): SelectedDisplayId | null {
+  try {
+    const value = window.sessionStorage.getItem(`${getStorageAppName()}_selected_display`);
+    return typeof value === 'string' && isDisplayId(value) ? value : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * Remembers a display switch for this browser tab's reloads.
+ * @param displayId The display the page now streams.
+ */
+export function rememberSelectedDisplay(displayId: SelectedDisplayId): void {
+  try {
+    window.sessionStorage.setItem(`${getStorageAppName()}_selected_display`, displayId);
+  } catch (e) { /* storage unavailable */ }
+}
+
 /**
  * macOS proper, a narrower question than the Mac family `navigator.platform`
  * names: an iPad in its desktop-class default reports `MacIntel` like a Mac
@@ -768,6 +822,31 @@ export function forgetDecodePace(stream: DecodePaceStream): void {
   const entries = readDecodePaceMap();
   if (!entries.delete(streamKey)) return;
   writeDecodePaceMap(entries, Date.now(), decodePaceUa());
+}
+
+/**
+ * Whether the browser is WebKit: Safari, WebKit's Linux ports, and every
+ * browser on iOS, whichever name it adds.
+ * @param userAgent `navigator.userAgent`.
+ * @returns
+ */
+export function isWebKit(userAgent: string | null | undefined): boolean {
+    return /AppleWebKit\//.test(userAgent || '') && !/Chrom(e|ium)\/|Edg\/|OPR\//.test(userAgent || '');
+}
+
+/**
+ * Why a page like this one can have no WebTransport session, whatever the
+ * server and the network carry: its browser, or its context, which is secure
+ * over HTTPS and on localhost alone. WebKit has the interface and never renews
+ * a connection's flow control: a session stops for good once its streams have
+ * carried 16 MiB (https://bugs.webkit.org/show_bug.cgi?id=319818).
+ * @returns `null` where it can have one.
+ */
+export function webTransportBar(): 'browser' | 'insecure' | null {
+    if (isWebKit(navigator.userAgent)) return 'browser';
+    // Outside a secure context a browser hides the interface.
+    if (!window.isSecureContext) return 'insecure';
+    return typeof WebTransport === 'undefined' ? 'browser' : null;
 }
 
 /**

@@ -625,6 +625,38 @@ async function clipboardImageCheck(page: Page, res: Checks, dashboard: string): 
 const hidePad = (page: Page): Promise<void> => post(page, { type: 'TOUCH_GAMEPAD_VISIBILITY', payload: { visible: false, targetDivId: 'touch-gamepad-host' } });
 
 /**
+ * A host without a gamepad driver (`gamepads_available` in the server's settings, which only a
+ * Windows one says) is said to have none where the pads are set up, and the switches and the touch
+ * gamepad, which would do nothing, are gone. The settings the page holds come back after it.
+ */
+async function hostWithoutGamepadsCheck(page: Page, res: Checks, dashboard: string): Promise<void> {
+    const told = { type: 'serverSettings', payload: await ev<Record<string, unknown>>(page, 'window.__serverSettings') };
+    await post(page, { ...told, payload: { ...told.payload, gamepads_available: { value: false } } });
+    await sleep(500);
+    await post(page, { type: 'toggleTouchGamepad' });
+    await sleep(500);
+    const overlay = await ev<boolean>(page, "(() => { const o = document.getElementById('universal-touch-gamepad-controls-overlay'); return !!o && o.getClientRects().length > 0; })()");
+    let said: boolean;
+    let switches: number;
+    if (dashboard === 'default') {
+        await sidebarSection(page, 'Gamepads', true);
+        said = (await page.getByText('This host has no gamepads yet').count()) === 1;
+        switches = await page.locator('#touchGamepadToggle, #gamepadRumbleToggle, #gamepadInputToggle').count();
+        await sidebarSection(page, 'Gamepads', false);
+    } else {
+        const button = await barTool(page, 'button[aria-label="Gamepads"]');
+        await button?.click();
+        await sleep(600);
+        said = (await page.getByText('This host has no gamepads yet').count()) === 1;
+        switches = await page.locator('#touchGamepadToggle, #gamepadRumbleToggle, #gamepadInputToggle').count();
+        await barClosePanel(page, 'button[aria-label="Gamepads"]');
+    }
+    res.check(`${dashboard}: a host without gamepads is said to have none, and offers no switch for one`, said && switches === 0 && !overlay, { said, switches, overlay });
+    await post(page, told);
+    await sleep(500);
+}
+
+/**
  * The touch gamepad is drawn over the whole viewport, so the dashboard's own
  * panels have to sit above it: two controls stacked on the same pixels compete
  * for the same tap, and the one that wins is the one nobody can see. Only the
@@ -833,11 +865,13 @@ async function dashBlock(host: Host, dashboard: string): Promise<Checks> {
         // keyboard and mouse: the header still has to offer gaming mode there.
         const ctx = await modeContext(browser, 'websockets', { deviceScaleFactor: 1, hasTouch: true });
         // Records the core's clipboard postMessages so a check can tell that a
-        // server push arrived before a panel was opened.
+        // server push arrived before a panel was opened, and the settings the
+        // page was told last.
         await ctx.addInitScript({ content: `
           window.__clipMsgs = [];
           window.addEventListener('message', (e) => {
             if (e.data && e.data.type === 'clipboardContentUpdate') window.__clipMsgs.push(e.data);
+            if (e.data && e.data.type === 'serverSettings') window.__serverSettings = e.data.payload;
           });
         ` });
         await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: url }).catch(() => undefined);
@@ -870,6 +904,7 @@ async function dashBlock(host: Host, dashboard: string): Promise<Checks> {
             await statsOverlayCheck(page, res);
         }
         await touchGamepadLayerCheck(page, res, dashboard);
+        await hostWithoutGamepadsCheck(page, res, dashboard);
         await resizeCheck(page, res, dashboard);
         await clipboardImageCheck(page, res, dashboard);
 

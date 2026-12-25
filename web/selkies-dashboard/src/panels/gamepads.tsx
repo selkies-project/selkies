@@ -114,7 +114,10 @@ interface GamepadControlsProps {
   rumbleButton?: boolean;
 }
 
-/** The gamepad switches and the preview; `ui_sidebar_show_gamepads` hides everything but the input switch. */
+/**
+ * The gamepad switches and the preview; `ui_sidebar_show_gamepads` hides everything but the input
+ * switch. On a host without a gamepad driver, a line that says so in their place.
+ */
 export function GamepadControls({ showInput = false, rumbleButton = false }: GamepadControlsProps) {
   const d = useDashboard();
   const [rumble, setRumble] = React.useState(() => localStorage.getItem(getPrefixedKey("gamepad_rumble")) !== "false");
@@ -123,6 +126,7 @@ export function GamepadControls({ showInput = false, rumbleButton = false }: Gam
     setRumble(next);
     window.postMessage({ type: "setGamepadRumble", value: next }, window.location.origin);
   };
+  if (!d.renderable.hostGamepads) return <p className="text-xs text-muted-foreground">{t('sections.gamepads.unavailable')}</p>;
   return (
     <div className="flex flex-col gap-(--stack-gap)">
       {showInput && d.renderable.coreButtons && d.renderable.gamepadToggle && <SwitchRow id="gamepadInputToggle" label={t('topMenu.gamepadInput')} checked={d.gamepad} onToggle={d.toggleGamepad} />}

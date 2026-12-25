@@ -76,6 +76,8 @@ pub struct DetectedCapabilities {
     pub audio_in: bool,
     pub clipboard: bool,
     pub webcam: bool,
+    /// Whether QEMU's own controls are in reach (`--qmp`).
+    pub qmp: bool,
     pub fixed_resolution: Option<(u32, u32)>,
 }
 
@@ -97,6 +99,7 @@ pub async fn resolve_capabilities(
             audio_in: audio_out && request.microphone,
             clipboard: request.clipboard,
             webcam: false,
+            qmp: false,
             fixed_resolution: request.fixed_resolution,
         });
     };
@@ -163,6 +166,7 @@ pub async fn resolve_capabilities(
         audio_in,
         clipboard,
         webcam: probe.has_webcam,
+        qmp: matches!(transport, Transport::Qmp { .. }),
         fixed_resolution: request.fixed_resolution,
     })
 }
@@ -201,13 +205,16 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
         ("SELKIES_UI_SIDEBAR_SHOW_APPS", "false".to_owned()),
         ("SELKIES_PRINTING_ENABLED", "false".to_owned()),
         // Host desktop scaling and WM theme settings do not apply inside a guest OS.
-        ("SELKIES_SCALING_DPI", "96".to_owned()),
         ("SELKIES_USE_CSS_SCALING", "false|locked".to_owned()),
         ("SELKIES_COLOR_SCHEME", "off".to_owned()),
         // The guest gets keys, not characters.
         ("SELKIES_PHYSICAL_KEYS", "true".to_owned()),
+        // So the browser's input method stays out of the way of the guest's: what it composes
+        // has no key, and the backspaces it corrects itself with do.
+        ("SELKIES_KEYBOARD_KEYS_ONLY", "true|locked".to_owned()),
         // The virtual machine is the session: a desktop of the same user is not part of it.
         ("SELKIES_APP_WAYLAND_DISPLAY", "none".to_owned()),
+        ("SELKIES_MEDIA_PLAYER", "false".to_owned()),
         // Multi-monitor toggle matches attached QEMU graphic heads.
         (
             "SELKIES_SECOND_SCREEN",
@@ -254,6 +261,8 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
     }
     pairs.push(("SELKIES_UI_SIDEBAR_SHOW_WEBCAM", caps.webcam.to_string()));
 
+    pairs.push(("SELKIES_VM_CONTROLS", caps.qmp.to_string()));
+
     if let Some((width, height)) = caps.fixed_resolution {
         pairs.push(("SELKIES_MANUAL_RESOLUTION", "true|locked".to_owned()));
         pairs.push(("SELKIES_MANUAL_WIDTH", width.to_string()));
@@ -266,7 +275,15 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
 /// Formats the generated `SELKIES_*` environment variables in `format`.
 pub fn render_selkies_env(caps: &DetectedCapabilities, format: EnvFormat) -> String {
     let mut output = String::new();
-    for (key, value) in selkies_env_pairs(caps) {
+    // A server in a process of its own cannot pass on the machine's buttons, nor tell the bridge
+    // the client's DPI: it would scale its own screen by it.
+    let caps = DetectedCapabilities {
+        qmp: false,
+        ..caps.clone()
+    };
+    let mut pairs = selkies_env_pairs(&caps);
+    pairs.push(("SELKIES_SCALING_DPI", "96".to_owned()));
+    for (key, value) in pairs {
         match format {
             EnvFormat::Shell => {
                 let _ = writeln!(output, "export {key}='{value}'");
@@ -291,6 +308,7 @@ mod tests {
             audio_in: false,
             clipboard: false,
             webcam: false,
+            qmp: false,
             fixed_resolution: None,
         };
         let rendered = render_selkies_env(&caps, EnvFormat::Dotenv);
@@ -307,7 +325,9 @@ mod tests {
             "SELKIES_USE_CSS_SCALING=false|locked",
             "SELKIES_COLOR_SCHEME=off",
             "SELKIES_PHYSICAL_KEYS=true",
+            "SELKIES_KEYBOARD_KEYS_ONLY=true|locked",
             "SELKIES_APP_WAYLAND_DISPLAY=none",
+            "SELKIES_MEDIA_PLAYER=false",
             "SELKIES_SECOND_SCREEN=false|locked",
             "SELKIES_AUDIO_ENABLED=false|locked",
             "SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS=false",
@@ -322,6 +342,13 @@ mod tests {
             );
         }
         assert!(!rendered.contains("SELKIES_MANUAL_RESOLUTION"));
+
+        // The machine's buttons are pressed through a server in the bridge's own process alone.
+        let caps = DetectedCapabilities { qmp: true, ..caps };
+        let offered = ("SELKIES_VM_CONTROLS", "true".to_owned());
+        assert!(selkies_env_pairs(&caps).contains(&offered));
+        let printed = render_selkies_env(&caps, EnvFormat::Dotenv);
+        assert!(printed.contains("SELKIES_VM_CONTROLS=false\n"));
     }
 
     #[test]
@@ -332,6 +359,7 @@ mod tests {
             audio_in: true,
             clipboard: true,
             webcam: true,
+            qmp: false,
             fixed_resolution: Some((1920, 1080)),
         };
         let rendered = render_selkies_env(&caps, EnvFormat::Shell);

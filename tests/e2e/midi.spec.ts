@@ -6,7 +6,7 @@
 
 // MIDI devices end to end: the browser's MIDI inputs, switched on from the
 // dashboard, must be MIDI inputs of the session that are heard as they were
-// played, over either transport. The browser's Web MIDI is a stand-in the
+// played, over every transport. The browser's Web MIDI is a stand-in the
 // suite plays by hand, since neither a headless browser nor its host has a
 // device. The session's side is a PipeWire daemon of the suite's own, read
 // with PipeWire's tools: `pw-link` lists what the server publishes and links it
@@ -179,7 +179,7 @@ const launch = (url: string, transport: string, hash = ''): Promise<Client> =>
 
 async function open(url: string, transport: string): Promise<Client> {
     const client = await launch(url, transport);
-    await (transport === 'websockets' ? waitWsVideo(client.page) : waitWrVideo(client.page));
+    await (transport === 'webrtc' ? waitWrVideo(client.page) : waitWsVideo(client.page));
     await sidebarOpen(client.page);
     return client;
 }
@@ -340,7 +340,7 @@ async function secureRound(host: Host, graph: Graph, res: Checks, transport: str
     }
 }
 
-for (const transport of ['websockets', 'webrtc']) {
+for (const transport of ['websockets', 'webtransport', 'webrtc']) {
     test(transport, async () => {
         const res = new Checks(`midi-${transport}`);
         const host = new Host(suiteOf(import.meta.filename));

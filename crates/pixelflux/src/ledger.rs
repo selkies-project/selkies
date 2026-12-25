@@ -29,7 +29,7 @@
 //! did the detection, and a source that over-reports (a client damaging its whole surface)
 //! only refines less, never wrongly.
 
-use smithay::utils::{Physical, Rectangle};
+use crate::geometry::{Physical, Rectangle};
 
 /// The side of a block in pixels: an H.264 or VP8 macroblock. An encoder whose quantizer map is
 /// coarser (a 32x32 HEVC tree block, a 64x64 AV1 superblock) reads its unit from the blocks it
@@ -366,13 +366,13 @@ impl BlockLedger {
             let r0 = (r.loc.y.max(0) / BLOCK) as usize;
             let c1 = ((r.loc.x + r.size.w).clamp(0, self.width) + BLOCK - 1) / BLOCK;
             let r1 = ((r.loc.y + r.size.h).clamp(0, self.height) + BLOCK - 1) / BLOCK;
+            let c1 = (c1 as usize).min(self.cols);
+            let c0 = c0.min(c1);
             for row in r0..(r1 as usize).min(self.rows) {
-                for col in c0..(c1 as usize).min(self.cols) {
-                    let i = row * self.cols + col;
-                    self.still[i] = 0;
-                    self.clean[i] = false;
-                    self.refined[i] = false;
-                }
+                let blocks = row * self.cols + c0..row * self.cols + c1;
+                self.still[blocks.clone()].fill(0);
+                self.clean[blocks.clone()].fill(false);
+                self.refined[blocks].fill(false);
             }
         }
     }
@@ -418,6 +418,12 @@ impl BlockLedger {
     /// The frame just coded the whole region at the paint-over quality or finer: every block
     /// that did not change in it is clean, and no longer coarse nor owed its paint-over.
     pub fn cleaned(&mut self) {
+        if self.coarse_count == 0 && self.owed_count == 0 && self.fresh_count == 0 {
+            for (clean, &still) in self.clean.iter_mut().zip(&self.still) {
+                *clean |= still > 0;
+            }
+            return;
+        }
         for i in 0..self.still.len() {
             if self.still[i] == 0 {
                 continue;
@@ -485,6 +491,11 @@ impl BlockLedger {
             return None;
         }
         let trigger = trigger.min(u32::from(u16::MAX)) as u16;
+        // Folded without a branch: a frame that moves whole has none, and is the common one.
+        let due = |(&still, &clean): (&u16, &bool)| still >= trigger && !clean;
+        if !(self.still.iter().zip(&self.clean)).fold(false, |any, block| any | due(block)) {
+            return None;
+        }
         let mut refine = vec![0u64; n.div_ceil(64)];
         let (mut count, mut started) = (0, 0);
         let mut last: Option<usize> = None;
@@ -789,6 +800,19 @@ mod tests {
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
         Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn a_change_past_the_region_marks_the_blocks_inside_it() {
+        let mut l = BlockLedger::new(40, 40);
+        l.frame([]);
+        l.frame([
+            &rect(32, 0, 400, 8),
+            &rect(400, 0, 8, 400),
+            &rect(-9, 32, 25, 400),
+        ]);
+        let changed: Vec<usize> = (0..9).filter(|&i| l.still[i] == 0).collect();
+        assert_eq!(changed, [2, 6]);
     }
 
     #[test]

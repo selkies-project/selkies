@@ -38,7 +38,7 @@ use wayland_server::{
 
 use super::run_session;
 use crate::event::{
-    CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, DisplayEvent, DisplaySender, InputEvent,
+    CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, DisplayEvent, DisplaySender, InputEvent, Screen,
     display_channel,
 };
 
@@ -142,6 +142,7 @@ struct Rig {
     orders: channel::Sender<Order>,
     display: DisplaySender,
     from_guest: mpsc::Sender<ClipboardEvent>,
+    densities: watch::Sender<[u32; 2]>,
     _session: JoinHandle<Result<(), String>>,
     _stop: watch::Sender<bool>,
     input: mpsc::Receiver<InputEvent>,
@@ -178,6 +179,7 @@ impl Rig {
         let (display, mut receiver) = display_channel();
         let (to_qemu, input) = mpsc::channel(256);
         let (from_guest, from_qemu) = mpsc::channel(16);
+        let (densities, told) = watch::channel([0; 2]);
         let (_stop, stopped) = watch::channel(false);
         let _session = tokio::spawn(async move {
             let connection = wayland_client::Connection::from_socket(ours).unwrap();
@@ -187,6 +189,7 @@ impl Rig {
                 &mut receiver,
                 &to_qemu,
                 Some(from_qemu),
+                told,
                 stopped,
             )
             .await
@@ -195,6 +198,7 @@ impl Rig {
             orders,
             display,
             from_guest,
+            densities,
             _session,
             _stop,
             input,
@@ -238,6 +242,69 @@ impl Rig {
         };
         tokio::time::timeout(wait, next).await.ok().flatten()
     }
+}
+
+/// What the guest is told next of its screen, or nothing for longer than a density settles.
+async fn next_screen(rig: &mut Rig) -> Option<Screen> {
+    let next = async {
+        loop {
+            if let InputEvent::Resize { screen, .. } = rig.input.recv().await? {
+                return Some(screen);
+            }
+        }
+    };
+    let wait = Duration::from_millis(1500);
+    tokio::time::timeout(wait, next).await.ok().flatten()
+}
+
+/// The compositor says what the first output is, for a surface of 64 by 64.
+async fn describe(rig: &Rig, (maker, width_mm): (&str, i32), scale: i32, refresh: i32) {
+    let maker = maker.to_owned();
+    rig.on_host(move |stand, _| {
+        let (unknown, normal) = (wl_output::Subpixel::Unknown, wl_output::Transform::Normal);
+        let (output, side) = (&stand.outputs[0], 64 * scale);
+        let model = String::new();
+        output.geometry(0, 0, width_mm, width_mm, unknown, maker, model, normal);
+        output.mode(wl_output::Mode::Current, side, side, refresh);
+        output.scale(scale);
+        output.done();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_follows_the_density_and_rate_of_its_screen() {
+    let mut rig = Rig::start(1);
+    let mut screen = next_screen(&mut rig).await.expect("the first size");
+    assert_eq!((screen.width, screen.height, screen.dpi), (64, 64, 0));
+
+    describe(&rig, ("", 0), 1, 144_000).await;
+    screen.refresh = 144_000;
+    assert_eq!(next_screen(&mut rig).await, Some(screen));
+
+    // 64 pixels on 64 millimetres are 25 to the inch: no screen, but a compositor without one.
+    describe(&rig, ("", 64), 1, 144_000).await;
+    assert_eq!(next_screen(&mut rig).await, None);
+
+    describe(&rig, ("Pixelflux", 8), 1, 144_000).await;
+    assert_eq!(next_screen(&mut rig).await, None);
+
+    describe(&rig, ("", 8), 1, 144_000).await;
+    screen.dpi = 203;
+    assert_eq!(next_screen(&mut rig).await, Some(screen));
+
+    describe(&rig, ("", 0), 2, 144_000).await;
+    (screen.width, screen.height, screen.dpi) = (128, 128, 192);
+    assert_eq!(next_screen(&mut rig).await, Some(screen));
+
+    // What the server knows of the page goes before all of it, once it has settled: a page asks
+    // for the default on its way to its own.
+    rig.densities.send([96, 0]).unwrap();
+    rig.densities.send([120, 0]).unwrap();
+    screen.dpi = 120;
+    assert_eq!(next_screen(&mut rig).await, Some(screen));
+    rig.densities.send([120, 96]).unwrap();
+    assert_eq!(next_screen(&mut rig).await, None);
 }
 
 fn page(console: u32) -> DisplayEvent {

@@ -210,23 +210,37 @@ pub(crate) fn read_fd_to_end(fd: &OwnedFd, idle: Duration) -> Result<Vec<u8>, St
 
 /// Ceiling on an unbounded clipboard source, matching what the selkies clipboard protocol
 /// allows: a hostile or stuck peer could otherwise stream bytes into memory forever.
-const READ_CAP_MAX: usize = 64 * 1024 * 1024;
+pub(crate) const READ_CAP_MAX: usize = 64 * 1024 * 1024;
 
 /// Same as `read_fd_to_end` but refuses a source larger than `cap`.
-///
-/// `cap` is inclusive: a payload of exactly `cap` bytes is accepted. The limit is therefore
-/// tested against the size this chunk *would* produce, before appending — a test on the
-/// already-accumulated length is reached again before EOF can be observed, so it would reject
-/// a payload that exactly fills the cap.
 pub(crate) fn read_fd_to_end_capped(
     fd: &OwnedFd,
     idle: Duration,
     cap: usize,
 ) -> Result<Vec<u8>, String> {
+    read_fd_within(fd, idle, Duration::MAX, cap)
+}
+
+/// Same as [`read_fd_to_end_capped`] but also refuses a source that has not ended `total` after
+/// the call, however steadily it trickles: a source that closes its end on a deadline of its own
+/// would otherwise read as a complete, shorter payload.
+///
+/// `cap` is inclusive: a payload of exactly `cap` bytes is accepted. The limit is therefore
+/// tested against the size this chunk *would* produce, before appending — a test on the
+/// already-accumulated length is reached again before EOF can be observed, so it would reject
+/// a payload that exactly fills the cap.
+pub(crate) fn read_fd_within(
+    fd: &OwnedFd,
+    idle: Duration,
+    total: Duration,
+    cap: usize,
+) -> Result<Vec<u8>, String> {
+    let start = Instant::now();
     let mut out = Vec::new();
     let mut chunk = [0u8; 65536];
     loop {
-        if !wait_readable(fd.as_raw_fd(), idle)? {
+        let left = total.saturating_sub(start.elapsed());
+        if left.is_zero() || !wait_readable(fd.as_raw_fd(), idle.min(left))? {
             return Err("clipboard source stalled".into());
         }
         let n = unsafe {

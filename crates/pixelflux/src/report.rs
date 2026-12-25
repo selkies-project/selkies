@@ -63,9 +63,13 @@ pub struct StreamInfo {
     /// session that has no capped mode, which leaves the peak unread.
     pub capped: bool,
     /// The size a Wayland capture runs at, which under a host compositor is the host's and may
-    /// come late; 0 on X11, whose region the caller sets.
+    /// come late, or the size a Windows one encodes at; 0 on X11, whose region the caller sets.
     pub width: i32,
     pub height: i32,
+    /// The size of the monitor a Windows capture reads, which its stream may be scaled down
+    /// from; 0 elsewhere.
+    pub source_width: i32,
+    pub source_height: i32,
 }
 
 /// Cumulative counters of a capture since it started.
@@ -293,6 +297,11 @@ pub fn invalidation(answer: InvalidationAnswer) {
 /// The size the capture starts at.
 pub fn size(width: i32, height: i32) {
     record(|info| (info.width, info.height) = (width, height));
+}
+
+/// The size of the monitor captured, before the stream is scaled from it.
+pub fn source_dimensions(width: i32, height: i32) {
+    record(|info| (info.source_width, info.source_height) = (width, height));
 }
 
 /// The capture path taken. A zero-copy path needs no reason, so the ones collected from the

@@ -981,7 +981,9 @@ pub(crate) mod testing {
     use std::time::Instant;
 
     use super::super::x11_link::{KernelPenState, LinkEvent, XCursorImage, XLink, XkbPlacement};
-    use super::super::x11_pen::{KernelPen, PenAxes, PenEvent};
+    #[cfg(target_os = "linux")]
+    use super::super::x11_pen::KernelPen;
+    use super::super::x11_pen::{PenAxes, PenEvent};
 
     /// What a fake link records.
     #[derive(Default)]
@@ -997,6 +999,8 @@ pub(crate) mod testing {
         pub flushes: usize,
         pub motions: Vec<(i16, i16, bool)>,
         pub buttons: Vec<(u8, bool)>,
+        /// Every turn of a wheel by less than a notch, as `(horizontal, 120ths)`.
+        pub wheels: Vec<(bool, i32)>,
         /// Every pen event as `(eraser, event, axes)`.
         pub pens: Vec<(bool, PenEvent, PenAxes)>,
         /// Every sample on the kernel's tablet with its position there.
@@ -1008,8 +1012,10 @@ pub(crate) mod testing {
     }
 
     /// A tablet of the kernel's that records its samples beside a [`FakeLink`]'s.
+    #[cfg(target_os = "linux")]
     pub struct FakeKernelPen(pub Arc<Mutex<Recorded>>);
 
+    #[cfg(target_os = "linux")]
     impl KernelPen for FakeKernelPen {
         fn sample(&mut self, sample: &pixelflux::PenSample, x: i32, y: i32) -> Result<(), String> {
             let mut r = self.0.lock().unwrap();
@@ -1027,10 +1033,14 @@ pub(crate) mod testing {
         pub pointer: Mutex<(i16, i16, u16)>,
         /// The screen a pen's tablet spans; None for a server without one.
         pub tablet: Option<(u16, u16)>,
+        /// Whether its wheel turns by less than a notch.
+        pub fine_wheel: bool,
         /// The screen of a server that reads the kernel's devices; None for an Xvfb.
         pub hotplugs: Option<(u16, u16)>,
         /// Whether that server has its devices switched off.
         pub switched_off: AtomicBool,
+        /// Whether a helper takes the input, which carries only the pointer and the keyboard.
+        pub pointer_only: AtomicBool,
         /// The events the server reports, until the sender is gone.
         pub events: Mutex<Option<std::sync::mpsc::Receiver<LinkEvent>>>,
     }
@@ -1049,8 +1059,10 @@ pub(crate) mod testing {
                 start: Mutex::new(Instant::now()),
                 pointer: Mutex::new((0, 0, 0)),
                 tablet: None,
+                fine_wheel: false,
                 hotplugs: None,
                 switched_off: AtomicBool::new(false),
+                pointer_only: AtomicBool::new(false),
                 events: Mutex::new(None),
             }
         }
@@ -1157,6 +1169,15 @@ pub(crate) mod testing {
             self.recorded.lock().unwrap().buttons.push((button, down));
         }
 
+        fn turns_wheel_in_fractions(&self) -> bool {
+            self.fine_wheel
+        }
+
+        fn turn_wheel(&self, horizontal: bool, delta: i32) {
+            let mut r = self.recorded.lock().unwrap();
+            r.wheels.push((horizontal, delta));
+        }
+
         fn flush(&self) {
             self.recorded.lock().unwrap().flushes += 1;
         }
@@ -1178,6 +1199,10 @@ pub(crate) mod testing {
         }
 
         fn xkb_lock_group(&self, _group: u8) {}
+
+        fn pointer_only(&self) -> bool {
+            self.pointer_only.load(Ordering::Relaxed)
+        }
 
         fn has_pen(&self) -> bool {
             self.tablet.is_some()

@@ -38,7 +38,7 @@ docker run --name selkies -it -d --rm --shm-size=2g -p 8080:8080 \
 
 `--shm-size` matters because the browsers inside the desktop crash on Docker's 64 MB default. The image tag chooses the distribution in the image — `ubuntu26.04` or `debiantrixie`, a free choice unrelated to your host — and `main` is the newest commit, `latest` the newest release. `-e SELKIES_BASIC_AUTH_USER=` and `-e SELKIES_BASIC_AUTH_PASSWORD=` replace the default login, TLS is on by default with a per-install self-signed certificate the browser warns once about (`--https-cert`/`--https-key` point at a real one, `-e SELKIES_ENABLE_HTTPS=false` serves plain HTTP behind your own TLS terminator), and `-e SELKIES_WAYLAND=true` runs the same desktop on the headless Wayland backend.
 
-**Only the opt-in WebRTC transport needs more than that.** It uses the embedded TURN server, whose listening and relay ports have to be published as well:
+**The opt-in WebTransport and WebRTC transports need more than that.** WebTransport (experimental; `-e SELKIES_MODE=webtransport`, or chosen from the menu) needs the web port's number for UDP too, `-p 8080:8080/udp`. WebRTC uses the embedded TURN server, whose listening and relay ports have to be published as well:
 
 ```bash
 docker run --name selkies -it -d --rm --shm-size=2g \

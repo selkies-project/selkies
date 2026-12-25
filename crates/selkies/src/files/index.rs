@@ -121,9 +121,14 @@ async fn serve_index(
         return text(StatusCode::NOT_FOUND, "Not Found");
     };
     if pinned.is_file() {
-        let file = match tokio::fs::File::open(pinned.proc_path()).await {
-            Ok(file) => file.into_std().await,
-            Err(e) => {
+        let opened = tokio::task::spawn_blocking(move || {
+            let file = pinned.open()?;
+            Ok::<_, std::io::Error>((pinned, file))
+        })
+        .await;
+        let (pinned, file) = match opened {
+            Ok(Ok(opened)) => opened,
+            Ok(Err(e)) => {
                 return text(
                     if e.kind() == std::io::ErrorKind::PermissionDenied {
                         StatusCode::FORBIDDEN
@@ -133,6 +138,7 @@ async fn serve_index(
                     "Not Found",
                 );
             }
+            Err(_) => return text(StatusCode::INTERNAL_SERVER_ERROR, "file open failed"),
         };
         let download = Download {
             file,
@@ -141,7 +147,7 @@ async fn serve_index(
             download_name: pinned
                 .as_path()
                 .file_name()
-                .map(|n| std::os::unix::ffi::OsStrExt::as_bytes(n).to_vec())
+                .map(|n| n.as_encoded_bytes().to_vec())
                 .unwrap_or_default(),
             fallback: Some(pinned),
         };

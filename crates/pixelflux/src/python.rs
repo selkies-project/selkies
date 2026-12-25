@@ -17,7 +17,11 @@
 //! detached thread checks before it calls a sink, since none may attach to a finalizing
 //! interpreter.
 
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
 use super::*;
+use crate::encoders::software::FrameTiming;
 use crate::sink::Reference;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyModule};
@@ -223,6 +227,15 @@ pub(crate) fn extract_settings(settings: &Bound<'_, PyAny>) -> PyResult<CaptureS
             .ok()
             .and_then(|v| v.extract::<i32>().ok())
             .unwrap_or(0),
+        vnc_url: text("vnc_url"),
+        vnc_password: crate::vnc::Password::new(text("vnc_password")),
+        vnc_username: text("vnc_username"),
+        vnc_certificate: text("vnc_certificate"),
+        vnc_weak_login: settings
+            .getattr("vnc_weak_login")
+            .ok()
+            .and_then(|v| v.extract::<bool>().ok())
+            .unwrap_or(false),
         video_max_qp: settings
             .getattr("video_max_qp")
             .ok()
@@ -1060,6 +1073,24 @@ struct PyCaptureSettings {
     video_min_qp: i32,
     #[pyo3(get, set)]
     video_max_qp: i32,
+    /// VNC server to stream in place of a local screen, `tcp://host:port` or
+    /// `ws://host:port/path`; empty captures the display.
+    #[pyo3(get, set)]
+    vnc_url: String,
+    /// Password of a VNC server that asks for one.
+    #[pyo3(get, set)]
+    vnc_password: String,
+    /// User name for a VNC server that asks for one beside the password, over TLS alone.
+    #[pyo3(get, set)]
+    vnc_username: String,
+    /// SHA-256 fingerprint of the one certificate a VNC server may show; empty checks it against
+    /// the host's name and the system's roots.
+    #[pyo3(get, set)]
+    vnc_certificate: String,
+    /// Log in with the user name by Diffie-Hellman or MS-Logon II over a connection in the clear,
+    /// where whoever answers in the server's place gets the password.
+    #[pyo3(get, set)]
+    vnc_weak_login: bool,
     #[pyo3(get, set)]
     auto_adjust_screen_capture_size: bool,
     /// Emit the bare encoded payload without the wire header; with H.264 each frame is one
@@ -1147,6 +1178,11 @@ impl PyCaptureSettings {
             keyframe_interval_s: 0.0,
             video_min_qp: 0,
             video_max_qp: 0,
+            vnc_url: String::new(),
+            vnc_password: String::new(),
+            vnc_username: String::new(),
+            vnc_certificate: String::new(),
+            vnc_weak_login: false,
             auto_adjust_screen_capture_size: false,
             omit_stripe_headers: false,
             acknowledge_references: false,
@@ -1602,6 +1638,14 @@ impl PyScreenCapture {
             .map_err(PyErr::from)
     }
 
+    /// Whether the app compositor is the captured host and its Mutter session carries its
+    /// clipboard, which then serves the other `clipboard_*_app` calls for it.
+    fn clipboard_session_app(&self, py: Python<'_>, display: String) -> PyResult<bool> {
+        let c = self.0.clone();
+        py.detach(move || c.clipboard_session_app(&display))
+            .map_err(PyErr::from)
+    }
+
     /// Mimes the app compositor's current selection offers (empty = nothing copied).
     fn clipboard_types_app(&self, py: Python<'_>, display: String) -> PyResult<Vec<String>> {
         let c = self.0.clone();
@@ -1611,6 +1655,8 @@ impl PyScreenCapture {
 
     /// The app compositor selection's payload for `mime`, or None when nothing is
     /// copied or the selection does not offer that mime.
+    /// Another selection may take its place between two calls: a caller that judges the payload by
+    /// the mimes, a password by its hint among them, asks for them again afterwards.
     fn clipboard_read_app(
         &self,
         py: Python<'_>,
@@ -1735,6 +1781,26 @@ impl PyScreenCapture {
         let c = self.0.clone();
         py.detach(move || c.set_cursor_rendering(enabled))
             .map_err(PyErr::from)
+    }
+
+    /// Press or release the key typing X `keysym` on the machine a VNC capture shows, `number`
+    /// its XT key number where the caller knows it. False where nothing took it: no VNC capture
+    /// runs here, or its connection is down.
+    #[pyo3(signature = (keysym, down, number=None))]
+    fn vnc_key(&self, keysym: u32, down: bool, number: Option<u32>) -> bool {
+        self.0.remote().is_some_and(|r| r.key(keysym, down, number))
+    }
+
+    /// Put that machine's pointer at `(x, y)` in the picture's pixels, `buttons` held by the
+    /// protocol's mask: bits 0 to 2 left, middle, and right, 3 to 6 the wheel's steps up, down,
+    /// left, and right.
+    fn vnc_pointer(&self, x: u16, y: u16, buttons: u8) -> bool {
+        self.0.remote().is_some_and(|r| r.pointer(x, y, buttons))
+    }
+
+    /// Ask that machine for a screen of this size, which its VNC server may refuse.
+    fn vnc_resize(&self, width: u16, height: u16) -> bool {
+        self.0.remote().is_some_and(|r| r.resize(width, height))
     }
 
     /// `cb(msg_type: str, png: bytes, hot_x: int, hot_y: int)` for whichever backend runs,

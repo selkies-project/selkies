@@ -52,7 +52,7 @@ pub mod mux;
 pub mod rtc_config;
 pub mod stun;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub mod turn;
 
 use std::net::SocketAddr;

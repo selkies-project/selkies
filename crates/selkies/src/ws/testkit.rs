@@ -60,6 +60,8 @@ pub struct FakeCapture {
     pub reselect_backend: Mutex<bool>,
     /// Delay the actual encoder report read.
     pub info_delay: Mutex<Duration>,
+    /// Desktop pixels per stream pixel, for a capture that scales.
+    pub native_scale: Mutex<Option<(f64, f64)>>,
 }
 
 impl Default for FakeCapture {
@@ -77,6 +79,7 @@ impl Default for FakeCapture {
             info: Mutex::new(None),
             reselect_backend: Mutex::new(false),
             info_delay: Mutex::new(Duration::ZERO),
+            native_scale: Mutex::new(None),
         }
     }
 }
@@ -149,6 +152,10 @@ impl StreamSource for FakeCapture {
 }
 
 impl CaptureHandle for FakeCapture {
+    fn video_to_native_scale(&self) -> Option<(f64, f64)> {
+        *self.native_scale.lock()
+    }
+
     fn start(&self, settings: CaptureSettings) -> Result<(), String> {
         if *self.fail_start.lock() {
             return Err("no encoder".into());
@@ -295,6 +302,14 @@ pub struct FakeDisplay {
     pub hold_layout: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Whether the desktop refuses a density.
     pub refuses_dpi: Mutex<bool>,
+    /// The host's monitors, how many, where the displays are those; the first keeps the size
+    /// `root` names.
+    pub monitors: Mutex<Option<usize>>,
+    /// Whether the root takes the size of each layout, as an X server's does, rather than keeping
+    /// `root`.
+    pub root_follows: Mutex<bool>,
+    /// Whether the host was arranged for clients (`ensure_virtual_primary`) and not put back.
+    pub arranged: Mutex<bool>,
 }
 
 #[async_trait]
@@ -303,6 +318,23 @@ impl Display for FakeDisplay {
 
     async fn retire_displays(&self) {
         self.calls.lock().push("retire".into());
+    }
+
+    fn host_monitors(&self) -> bool {
+        self.monitors.lock().is_some()
+    }
+
+    async fn host_monitor_count(&self) -> Option<usize> {
+        *self.monitors.lock()
+    }
+
+    async fn ensure_virtual_primary(&self) {
+        *self.arranged.lock() = true;
+    }
+
+    async fn restore_virtual_primary(&self) {
+        *self.arranged.lock() = false;
+        self.calls.lock().push("put back".into());
     }
 
     async fn current_root_size(&self) -> Option<(i32, i32)> {
@@ -322,7 +354,16 @@ impl Display for FakeDisplay {
         if self.shown.lock().replace((w, h)) != Some((w, h)) {
             *self.refresh.lock() = Some(fps);
         }
+        if *self.root_follows.lock() {
+            *self.root.lock() = Some((w, h));
+        }
         let root = *self.root.lock();
+        if self.host_monitors()
+            && let Some((w, h)) = root
+            && let Some(primary) = layouts.get_mut(crate::core::PRIMARY_DISPLAY)
+        {
+            (primary.w, primary.h) = (w, h);
+        }
         if *self.fits.lock()
             && let Some((rw, rh)) = root
         {
@@ -332,6 +373,9 @@ impl Display for FakeDisplay {
     }
 
     async fn read_realized_root(&self, fallback: (i32, i32)) -> (i32, i32) {
+        if self.host_monitors() {
+            return fallback;
+        }
         self.root.lock().unwrap_or(fallback)
     }
 
@@ -559,6 +603,8 @@ pub struct FakeInput {
     pub lost_midi: Mutex<Vec<ClientId>>,
     /// Every color scheme handed to the desktop, in order.
     pub color_schemes: Mutex<Vec<String>>,
+    /// Whether the host lacks a gamepad driver.
+    pub without_gamepads: Mutex<bool>,
 }
 
 #[async_trait]
@@ -589,6 +635,12 @@ impl Input for FakeInput {
     }
     fn pen_available(&self) -> bool {
         false
+    }
+    fn touch_available(&self) -> bool {
+        false
+    }
+    fn gamepads_available(&self) -> bool {
+        !*self.without_gamepads.lock()
     }
     fn gamepad_motion_available(&self) -> bool {
         false
@@ -740,6 +792,16 @@ impl Rig {
     }
 
     pub fn with_timings(timings: Timings) -> Rig {
+        Rig::with(timings, |_| {}, |_, fake| fake)
+    }
+
+    /// A rig whose service is wired with what `edit` leaves of the stand-ins and fed the input
+    /// `stack` builds over it, or the stand-in it is handed.
+    pub fn with(
+        timings: Timings,
+        edit: impl FnOnce(&mut WsDeps),
+        stack: impl FnOnce(&Arc<WsService>, Arc<dyn Input>) -> Arc<dyn Input>,
+    ) -> Rig {
         settings_installed();
         let captures = Arc::new(FakeCaptures::default());
         let display = Arc::new(FakeDisplay::default());
@@ -748,7 +810,7 @@ impl Rig {
         let input = Arc::new(FakeInput::default());
         let metrics = Arc::new(FakeMetrics::default());
         let supervisor = Arc::new(FakeSupervisor::default());
-        let deps = WsDeps {
+        let mut deps = WsDeps {
             tokens: tokens.clone(),
             clipboard: Arc::new(FakeClipboard),
             display: display.clone(),
@@ -759,8 +821,9 @@ impl Rig {
             supervisor: supervisor.clone(),
             metrics: Some(metrics.clone()),
         };
+        edit(&mut deps);
         let service = WsService::with_timings(deps, timings);
-        service.attach_input(input.clone());
+        service.attach_input(stack(&service, input.clone()));
         Rig {
             service,
             captures,

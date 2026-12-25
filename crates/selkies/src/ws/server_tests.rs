@@ -117,6 +117,25 @@ async fn a_second_connection_from_one_address_is_debounced() {
     reset_clock();
 }
 
+/// A switch of the link sends every page to connect anew: each passes once, whatever their number
+/// behind one address, and none after them or once the time for it is over.
+#[tokio::test]
+async fn pages_a_switch_moves_are_not_debounced() {
+    let rig = Rig::new();
+    let (_owner, _viewer) = (rig.owner("a").await, rig.viewer().await);
+    rig.service.expect_back();
+    for _ in 0..2 {
+        assert!(rig.connect("", "", None).await.is_some());
+    }
+    assert!(rig.connect("", "", None).await.is_none(), "one too many");
+    rig.service.expect_back();
+    advance(0.04);
+    assert!(rig.connect("", "", None).await.is_some(), "in time");
+    advance(0.02);
+    assert!(rig.connect("", "", None).await.is_none(), "too late");
+    reset_clock();
+}
+
 #[tokio::test]
 async fn gz_is_echoed_and_a_gzip_frame_dispatches_as_text() {
     let rig = Rig::new();
@@ -638,6 +657,7 @@ async fn a_train_is_read_by_the_pongs_around_it() {
         queue_s: 0.0,
         padded: false,
         back_s: 0.0,
+        arrivals: false,
         least: 1200,
         most: 11_584,
         now: 1.0,
@@ -1745,6 +1765,32 @@ async fn a_page_back_within_the_grace_claims_the_display_warm() {
         starts,
         "on the capture it left running"
     );
+}
+
+/// A network's blink takes every page at once: a viewer that went last ends nothing the owner may
+/// come back to, its sound and its rate control among it, and all of it ends where neither does.
+#[tokio::test]
+async fn a_viewer_gone_after_the_owner_leaves_the_grace_to_run() {
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    let mut viewer = rig.viewer().await;
+    settle().await;
+    *rig.audio.capturing.lock() = true;
+    let paced = || {
+        let st = rig.service.st.lock();
+        st.backpressure_tasks.contains_key(PRIMARY_DISPLAY)
+    };
+    assert!(paced());
+    for page in [&mut owner, &mut viewer] {
+        page.client().set_closed(Some(1006));
+        page.conn.teardown().await;
+    }
+    assert!(rig.primary_capture().is_capturing_now());
+    assert!(*rig.audio.capturing.lock(), "the sound runs on");
+    assert!(paced(), "and the control of its rate");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!rig.primary_capture().is_capturing_now(), "nobody came");
+    assert!(!*rig.audio.capturing.lock() && !paced());
 }
 
 #[tokio::test]
@@ -3088,6 +3134,530 @@ async fn a_second_display_extends_the_layout() {
     assert_eq!(rig.service.st.lock().displays["display2"].position, "left");
 }
 
+/// The primary's reset is every page's to hear, a second display's own page among them, but not a
+/// viewer's shown another display, which would take it for its own picture's.
+#[tokio::test]
+async fn a_primarys_reset_goes_to_every_page_but_another_displays_viewers() {
+    let rig = Rig::new();
+    let owner = rig.owner("a").await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    let mut viewer = rig.viewer().await;
+    viewer.say(&viewer_settings("display2")).await;
+    settle().await;
+    for page in [&owner, &second, &viewer] {
+        page.clear().await;
+    }
+    rig.service
+        .reset_frame_ids_and_notify(PRIMARY_DISPLAY)
+        .await;
+    let reset = "PIPELINE_RESETTING primary";
+    assert!(owner.has(reset).await && second.has(reset).await);
+    assert!(!viewer.has(reset).await);
+    second.clear().await;
+    owner.clear().await;
+    rig.service.reset_frame_ids_and_notify("display2").await;
+    let reset = "PIPELINE_RESETTING display2";
+    assert!(second.has(reset).await && viewer.has(reset).await);
+    assert!(!owner.has(reset).await);
+}
+
+/// Of the displays a page may name, a new page ends the one before on the primary, on `display2`,
+/// and on every monitor of a host that has them.
+#[tokio::test]
+async fn a_third_displays_page_is_superseded_on_a_hosts_monitors_alone() {
+    for (rig, killed) in [(Rig::new(), false), (monitors(3), true)] {
+        rig.service.refresh_second_screen_capacity().await;
+        let _owner = rig.owner("a").await;
+        let mut first = rig.controller().await;
+        first.say(&secondary_settings("display3", "right")).await;
+        let mut next = rig.controller().await;
+        next.say(&secondary_settings("display3", "right")).await;
+        settle().await;
+        assert!(rig.service.reg.lock().owns(next.id(), "display3"));
+        let told = first.texts().await;
+        assert_eq!(
+            told.iter().any(|t| t.starts_with("KILL ")),
+            killed,
+            "{told:?}"
+        );
+    }
+}
+
+/// The second display's page can stand alone: it is laid out beside the primary as that one was
+/// left, whatever the root has grown to since, so that a pass adds nothing to the screen.
+#[tokio::test]
+async fn a_second_display_outlives_the_primarys_page() {
+    let rig = Rig::new();
+    *rig.display.root_follows.lock() = true;
+    let mut owner = rig.owner("a").await;
+    settle().await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    assert_eq!(*rig.display.root.lock(), Some((2080, 720)));
+    owner.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !rig.service.st.lock().displays.contains_key(PRIMARY_DISPLAY),
+        "the primary's page is given up"
+    );
+    for pass in 0..3 {
+        rig.service.reconfigure_displays().await;
+        assert_eq!(
+            *rig.display.root.lock(),
+            Some((2080, 720)),
+            "pass {pass} leaves the screen as it is"
+        );
+        assert_eq!(
+            rig.layout("display2"),
+            Some(crate::display::Layout::new(1280, 0, 800, 600))
+        );
+    }
+    assert!(rig.captures.of("display2").unwrap().is_capturing_now());
+    assert!(!second.has("VIDEO_STOPPED").await);
+}
+
+/// A primary whose page left keeps its viewers' capture as it runs, though the page's encoder was
+/// its own fallback, which the session's defaults never take.
+#[tokio::test]
+async fn a_viewer_keeps_the_primary_whose_page_fell_back() {
+    let rig = Rig::new();
+    let mut owner = rig.controller().await;
+    owner
+        .say(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a","encoder":"jpeg","encoderFallback":true}"#)
+        .await;
+    settle().await;
+    let viewer = rig.viewer().await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    let capture = rig.primary_capture();
+    let started = capture.count("start");
+    owner.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !rig.service.st.lock().displays.contains_key(PRIMARY_DISPLAY),
+        "the primary's page is given up"
+    );
+    assert!(capture.is_capturing_now(), "{:?}", capture.calls.lock());
+    assert_eq!(capture.count("start"), started, "it is not started anew");
+    viewer.clear().await;
+    capture.deliver(1, 1, true);
+    settle().await;
+    assert_eq!(viewer.binaries().len(), 1, "the viewer's picture goes on");
+}
+
+/// Where a pass has to stop the capture viewers watch without the primary's page, it starts it
+/// again for them.
+#[tokio::test]
+async fn a_pass_starts_a_watched_primary_without_a_page_again() {
+    let rig = monitors(2);
+    *rig.display.root.lock() = Some((1920, 1080));
+    let mut owner = rig.owner("a").await;
+    settle().await;
+    let _viewer = rig.viewer().await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    owner.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let capture = rig.primary_capture();
+    assert!(capture.is_capturing_now());
+
+    *rig.display.root.lock() = Some((1600, 900));
+    rig.service.reconfigure_displays().await;
+    settle().await;
+    assert!(capture.is_capturing_now(), "{:?}", capture.calls.lock());
+    assert!(capture.has("start 1600x900"), "{:?}", capture.calls.lock());
+}
+
+/// A second display extends a primary somebody opened: its page alone, before one or after the
+/// last page left, lays nothing out and is told that nothing streams.
+#[tokio::test]
+async fn a_lone_second_display_waits_for_a_primary() {
+    let rig = Rig::new();
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    assert!(second.has("VIDEO_STOPPED").await);
+    assert_eq!(rig.layout("display2"), None);
+    assert!(rig.captures.of("display2").is_none());
+    assert!(rig.display.calls.lock().is_empty(), "the screen stays");
+
+    let mut owner = rig.owner("a").await;
+    settle().await;
+    assert_eq!(
+        rig.layout("display2"),
+        Some(crate::display::Layout::new(1280, 0, 800, 600))
+    );
+    assert!(rig.captures.of("display2").unwrap().is_capturing_now());
+    assert!(second.has("VIDEO_STARTED").await);
+
+    second.conn.teardown().await;
+    owner.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    assert!(second.has("VIDEO_STOPPED").await);
+    assert!(!rig.captures.of("display2").unwrap().is_capturing_now());
+}
+
+/// A host's own monitors are there whether or not a page opened the first one.
+#[tokio::test]
+async fn a_lone_page_streams_the_hosts_second_monitor() {
+    let rig = monitors(2);
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    for _ in 0..3 {
+        assert_eq!(
+            rig.layout("display2"),
+            Some(crate::display::Layout::new(1920, 0, 800, 600))
+        );
+        rig.service.reconfigure_displays().await;
+    }
+    assert!(rig.captures.of("display2").unwrap().is_capturing_now());
+}
+
+/// A viewer that asks for a display: `SETTINGS` with its id.
+fn viewer_settings(display: &str) -> String {
+    format!(r#"SETTINGS,{{"displayId":"{display}"}}"#)
+}
+
+/// A view-only link never opens a display. The one it asks for is shown only while a controller
+/// streams it, and the primary at any other time.
+#[tokio::test]
+async fn a_viewer_is_shown_what_a_controller_streams() {
+    let rig = Rig::new();
+    let _owner = rig.owner("a").await;
+    settle().await;
+    let mut viewer = rig.viewer().await;
+    viewer.say(&viewer_settings("display2")).await;
+    settle().await;
+    assert!(viewer.has("PIPELINE_RESETTING primary").await);
+    assert!(!viewer.has("PIPELINE_RESETTING display2").await);
+    assert!(
+        rig.captures.of("display2").is_none(),
+        "asking for a display starts nothing"
+    );
+    let shown = |rig: &Rig, viewer: &RigPage| {
+        let reg = rig.service.reg.lock();
+        (
+            reg.shown_to(viewer.id()).to_string(),
+            reg.streams_to("display2").contains(&viewer.id()),
+            reg.streams_to(PRIMARY_DISPLAY).contains(&viewer.id()),
+        )
+    };
+    assert_eq!(
+        shown(&rig, &viewer),
+        (PRIMARY_DISPLAY.to_string(), false, true)
+    );
+
+    viewer.clear().await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    assert!(viewer.has("PIPELINE_RESETTING display2").await);
+    assert_eq!(shown(&rig, &viewer), ("display2".to_string(), true, false));
+    let texts = viewer.texts().await;
+    let size = typed(&texts, "stream_resolution").expect("the size of what it is shown");
+    assert_eq!(size["displayId"], json!("display2"));
+    assert_eq!(
+        (&size["width"], &size["height"]),
+        (&json!(800), &json!(600))
+    );
+    assert!(
+        rig.service
+            .reg
+            .lock()
+            .audio_listeners(None)
+            .contains(&viewer.id()),
+        "it still hears the session"
+    );
+
+    // The controller hides its page: nothing the viewer does starts the capture again.
+    viewer.clear().await;
+    second.say("STOP_VIDEO").await;
+    settle().await;
+    assert!(viewer.has("PIPELINE_RESETTING primary").await);
+    let capture = rig.captures.of("display2").unwrap();
+    assert!(!capture.is_capturing_now());
+    viewer.say("START_VIDEO").await;
+    viewer.say(&viewer_settings("display2")).await;
+    viewer.say("REQUEST_KEYFRAME").await;
+    settle().await;
+    assert!(!capture.is_capturing_now());
+    assert_eq!(
+        shown(&rig, &viewer),
+        (PRIMARY_DISPLAY.to_string(), false, true)
+    );
+
+    // And comes back with it.
+    viewer.clear().await;
+    second.say("START_VIDEO").await;
+    settle().await;
+    assert!(viewer.has("PIPELINE_RESETTING display2").await);
+    assert_eq!(shown(&rig, &viewer), ("display2".to_string(), true, false));
+
+    viewer.clear().await;
+    second.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(viewer.has("PIPELINE_RESETTING primary").await);
+    assert_eq!(
+        shown(&rig, &viewer),
+        (PRIMARY_DISPLAY.to_string(), false, true)
+    );
+    assert!(rig.primary_capture().is_capturing_now());
+}
+
+/// What a shared page of `display2` sends as it connects, in the two orders its probes leave: the
+/// display it wants before the restart of its video, and after it.
+#[tokio::test]
+async fn a_shared_page_is_shown_the_display_of_its_link() {
+    let rig = Rig::new();
+    let _owner = rig.owner("a").await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    let opening = ["_gz,1", "_ping,1", "_pad,1", "_frag,1"];
+    let wants = viewer_settings("display2");
+    for order in [
+        [wants.as_str(), "cr", "STOP_VIDEO", "START_VIDEO"],
+        ["STOP_VIDEO", wants.as_str(), "cr", "START_VIDEO"],
+        ["STOP_VIDEO", "START_VIDEO", wants.as_str(), "cr"],
+    ] {
+        let mut viewer = rig.viewer().await;
+        for message in opening.into_iter().chain(order) {
+            viewer.say(message).await;
+        }
+        settle().await;
+        assert!(viewer.has("PIPELINE_RESETTING display2").await, "{order:?}");
+        let reg = rig.service.reg.lock();
+        assert_eq!(reg.shown_to(viewer.id()), "display2", "{order:?}");
+        assert!(
+            reg.streams_to("display2").contains(&viewer.id()),
+            "{order:?}"
+        );
+        assert!(
+            !reg.streams_to(PRIMARY_DISPLAY).contains(&viewer.id()),
+            "{order:?}"
+        );
+    }
+}
+
+/// A collaborator's pointer lands on the display it is shown.
+#[tokio::test]
+async fn a_collaborators_input_reaches_the_display_it_is_shown() {
+    let rig = Rig::new();
+    let _owner = rig.owner("a").await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    *rig.tokens.table.lock() = Some(vec![("v".into(), entry("viewer", Json::Null))]);
+    *rig.tokens.mk.lock() = Some("v".into());
+    rig.service.st.lock().last_connections.clear();
+    let mut viewer = rig.connect("v", "", None).await.expect("a viewer's token");
+    let driven = |rig: &Rig| {
+        let messages = rig.input.messages.lock();
+        messages.last().map(|m| (m.0.clone(), m.1.clone()))
+    };
+    viewer.say("m,100,50,0,0").await;
+    assert_eq!(
+        driven(&rig),
+        Some(("m,100,50,0,0".into(), PRIMARY_DISPLAY.into()))
+    );
+    viewer.say(&viewer_settings("display2")).await;
+    viewer.say("m,200,60,0,0").await;
+    assert_eq!(
+        driven(&rig),
+        Some(("m,200,60,0,0".into(), "display2".into()))
+    );
+
+    second.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    viewer.say("m,300,70,0,0").await;
+    assert_eq!(
+        driven(&rig),
+        Some(("m,300,70,0,0".into(), PRIMARY_DISPLAY.into()))
+    );
+}
+
+/// A rig over a host whose displays are its monitors.
+fn monitors(count: usize) -> Rig {
+    let rig = Rig::new();
+    *rig.display.monitors.lock() = Some(count);
+    rig
+}
+
+/// A monitor keeps its own mode: the display takes that size, uncropped, and its page is told.
+#[tokio::test]
+async fn a_monitors_size_is_the_displays() {
+    let rig = monitors(1);
+    *rig.display.root.lock() = Some((1920, 1080));
+    let owner = rig.owner("a").await;
+    settle().await;
+    let laid_out = rig.layout(PRIMARY_DISPLAY).unwrap();
+    assert_eq!((laid_out.w, laid_out.h), (1920, 1080));
+    let capture = rig.primary_capture();
+    assert!(capture.has("start 1920x1080"), "{:?}", capture.calls.lock());
+    let told = typed(&owner.texts().await, "stream_resolution").unwrap();
+    assert_eq!(
+        (&told["width"], &told["height"]),
+        (&json!(1920), &json!(1080))
+    );
+
+    owner.clear().await;
+    rig.service
+        .publish_stream_info(
+            PRIMARY_DISPLAY,
+            serde_json::from_value(json!({"width": 1000, "height": 624})).unwrap(),
+        )
+        .await;
+    let told = typed(&owner.texts().await, "stream_resolution").expect("the size it is scaled to");
+    assert_eq!(
+        (&told["width"], &told["height"]),
+        (&json!(1000), &json!(624))
+    );
+}
+
+/// A host arranged for its clients, its monitors black among it, is put back as the transport shuts
+/// down under a page, which nothing counts as leaving any more.
+#[tokio::test]
+async fn a_host_is_put_back_at_a_shutdown_under_a_page() {
+    let rig = monitors(1);
+    let _owner = rig.owner("a").await;
+    settle().await;
+    assert!(*rig.display.arranged.lock());
+    rig.service.shutdown().await;
+    settle().await;
+    assert!(!*rig.display.arranged.lock());
+}
+
+/// A duplicate is laid over the primary and captures the primary's monitor.
+#[tokio::test]
+async fn a_duplicate_mirrors_the_primary() {
+    let rig = monitors(2);
+    let _owner = rig.owner("a").await;
+    settle().await;
+    let mut second = rig.controller().await;
+    second
+        .say(&secondary_settings("display2", "duplicate"))
+        .await;
+    settle().await;
+    assert_eq!(rig.layout("display2"), rig.layout(PRIMARY_DISPLAY));
+    let capture = rig.captures.of("display2").expect("a capture of its own");
+    let monitor = capture.starts.lock().last().map(|start| start.display_id);
+    assert_eq!(monitor, Some(0));
+}
+
+/// Three monitors stream at once, each beside the one before, and the pages are told how many
+/// there are to choose from.
+#[tokio::test]
+async fn three_monitors_stream_at_once() {
+    let rig = monitors(3);
+    rig.service.refresh_second_screen_capacity().await;
+    let _owner = rig.owner("a").await;
+    let mut pages = Vec::new();
+    for display in ["display2", "display3"] {
+        let mut page = rig.controller().await;
+        page.say(&secondary_settings(display, "right")).await;
+        settle().await;
+        pages.push(page);
+    }
+    assert!(!pages[0].has("VIDEO_STOPPED").await);
+    for (display, x) in [("display2", 1280), ("display3", 2080)] {
+        assert!(rig.captures.of(display).unwrap().is_capturing_now());
+        assert_eq!(
+            rig.layout(display),
+            Some(crate::display::Layout::new(x, 0, 800, 600))
+        );
+    }
+    let payload = rig.service.settings_payload_for_display(PRIMARY_DISPLAY);
+    assert_eq!(payload["display_count"]["value"], json!(3));
+
+    // The last monitor goes, and its page with it.
+    *rig.display.monitors.lock() = Some(2);
+    rig.service.refresh_after_display_change().await;
+    assert!(
+        pages[1]
+            .texts()
+            .await
+            .iter()
+            .any(|t| t.starts_with("KILL "))
+    );
+    assert_eq!(rig.layout("display3"), None);
+    assert!(rig.captures.of("display2").unwrap().is_capturing_now());
+}
+
+/// A page goes on to another monitor and back on the same socket. The one it left stays laid out,
+/// so that nothing moves on the desktop, until no page comes back to it.
+#[tokio::test]
+async fn a_page_goes_from_one_monitor_to_another() {
+    let rig = monitors(2);
+    let mut page = rig.owner("a").await;
+    settle().await;
+    let id = page.id();
+    page.clear().await;
+    let there = secondary_settings("display2", "right");
+    page.say(&there).await;
+    settle().await;
+    assert!(page.has("DISPLAY_SWITCHED display2").await);
+    assert!(rig.service.reg.lock().owns(id, "display2"));
+    assert!(!rig.service.reg.lock().owns(id, PRIMARY_DISPLAY));
+    assert!(!rig.primary_capture().is_capturing_now());
+    assert!(rig.captures.of("display2").unwrap().is_capturing_now());
+    let (primary, second) = (rig.layout(PRIMARY_DISPLAY), rig.layout("display2"));
+    assert_eq!(primary, Some(crate::display::Layout::new(0, 0, 1280, 720)));
+    assert_eq!(second, Some(crate::display::Layout::new(1280, 0, 800, 600)));
+
+    page.clear().await;
+    page.say(r#"SETTINGS,{"displayId":"primary","initialClientWidth":1280,"initialClientHeight":720,"tabId":"a"}"#)
+        .await;
+    settle().await;
+    assert!(page.has("DISPLAY_SWITCHED primary").await);
+    assert!(rig.service.reg.lock().owns(id, PRIMARY_DISPLAY));
+    assert!(rig.primary_capture().is_capturing_now());
+    assert!(!rig.captures.of("display2").unwrap().is_capturing_now());
+    assert_eq!(rig.layout("display2"), second);
+    rig.service.drop_left_displays();
+    assert_eq!(rig.layout("display2"), None);
+}
+
+/// Off a host's monitors a page that names another display on its socket keeps the one it has
+/// beside it, and is told of no switch.
+#[tokio::test]
+async fn an_x11_page_is_not_switched_in_place() {
+    let rig = Rig::new();
+    let mut page = rig.owner("a").await;
+    settle().await;
+    page.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    assert!(!page.has("DISPLAY_SWITCHED display2").await);
+    for display in [PRIMARY_DISPLAY, "display2"] {
+        assert!(rig.service.reg.lock().owns(page.id(), display), "{display}");
+        assert!(rig.captures.of(display).unwrap().is_capturing_now());
+    }
+    let payload = rig.service.settings_payload_for_display(PRIMARY_DISPLAY);
+    assert!(!payload.contains_key("server_os") && !payload.contains_key("display_count"));
+}
+
+#[tokio::test]
+async fn a_page_is_told_of_a_host_without_gamepads() {
+    let rig = Rig::new();
+    let told = || {
+        rig.service
+            .settings_payload_for_display(PRIMARY_DISPLAY)
+            .get("gamepads_available")
+            .cloned()
+    };
+    assert_eq!(told(), None);
+    *rig.input.without_gamepads.lock() = true;
+    assert_eq!(told(), Some(json!({"value": false})));
+}
+
 #[tokio::test]
 async fn a_new_secondary_deactivates_the_old_one() {
     let rig = Rig::new();
@@ -3931,6 +4501,7 @@ async fn the_ping_for_a_key_frames_arrival_is_written_behind_it() {
 // --- A single-display Wayland resize -------------------------------------------------------------
 
 /// What the screens were asked since the last call, the capture compositor's and the session's.
+#[cfg(target_os = "linux")]
 fn sized(rig: &Rig) -> Vec<String> {
     std::mem::take(&mut *rig.display.calls.lock())
         .into_iter()
@@ -3939,7 +4510,8 @@ fn sized(rig: &Rig) -> Vec<String> {
 }
 
 /// A density the desktop refused is asked of it again by the next settings that carry it, and one
-/// it took is not.
+/// it took is not. On Windows none is asked for (`display::dpi_fixed`).
+#[cfg(not(windows))]
 #[tokio::test]
 async fn a_density_the_desktop_refused_is_tried_again() {
     let rig = Rig::new();
@@ -3968,6 +4540,7 @@ async fn a_density_the_desktop_refused_is_tried_again() {
 
 /// A nested session's screen is its own compositor's, so the in-place resize carries it along;
 /// the Wayland setting is read once per process.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "run by a_lone_wayland_resize_carries_the_session_screen, in a process of its own"]
 async fn a_lone_wayland_resize_in_its_process() {
@@ -4038,6 +4611,7 @@ async fn a_lone_wayland_resize_in_its_process() {
 }
 
 /// A pass that laid the display out at its old size is in flight when the resize arrives.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "run by a_lone_wayland_resize_during_a_pass_is_the_size_kept, in a process of its own"]
 async fn a_lone_wayland_resize_during_a_pass_in_its_process() {
@@ -4081,6 +4655,7 @@ async fn a_lone_wayland_resize_during_a_pass_in_its_process() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_lone_wayland_resize_during_a_pass_is_the_size_kept() {
     crate::session_screens::testing::run_isolated(
@@ -4089,6 +4664,7 @@ fn a_lone_wayland_resize_during_a_pass_is_the_size_kept() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_lone_wayland_resize_carries_the_session_screen() {
     crate::session_screens::testing::run_isolated(
@@ -4099,6 +4675,7 @@ fn a_lone_wayland_resize_carries_the_session_screen() {
 
 /// A realized-geometry read folds in what the compositor made of the size a pass laid out, and
 /// leaves a size the page asked for during the pass to the pass that lays it out.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "run by a_request_during_a_pass_outlives_its_realized_read, in a process of its own"]
 async fn a_request_during_a_pass_in_its_process() {
@@ -4154,6 +4731,7 @@ async fn a_request_during_a_pass_in_its_process() {
     assert_eq!(size(&rig), (1600, 832));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_request_during_a_pass_outlives_its_realized_read() {
     crate::session_screens::testing::run_isolated(
@@ -4166,6 +4744,7 @@ fn a_request_during_a_pass_outlives_its_realized_read() {
 /// virtual monitor, leaves the display asking for the page's size: a later `SETTINGS` without a
 /// size neither aligns what was realized again nor keeps the alignment it turns off, and the
 /// page asking for its size again is no new request.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "run by a_cut_the_compositor_makes_is_not_asked_for_again, in a process of its own"]
 async fn a_cut_the_compositor_makes_in_its_process() {
@@ -4222,6 +4801,7 @@ async fn a_cut_the_compositor_makes_in_its_process() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_cut_the_compositor_makes_is_not_asked_for_again() {
     crate::session_screens::testing::run_isolated(
@@ -4233,6 +4813,7 @@ fn a_cut_the_compositor_makes_is_not_asked_for_again() {
 /// A primary page that reports the whole extended screen is clamped to its own place in the
 /// layout, and the clamp ends its request: a later density change sizes the screen as it was laid
 /// out, never at the size the clamp refused.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "run by a_density_change_keeps_a_clamped_primary_clamped, in a process of its own"]
 async fn a_density_change_keeps_a_clamped_primary_clamped_in_its_process() {
@@ -4268,6 +4849,7 @@ async fn a_density_change_keeps_a_clamped_primary_clamped_in_its_process() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_density_change_keeps_a_clamped_primary_clamped() {
     crate::session_screens::testing::run_isolated(
@@ -4278,6 +4860,7 @@ fn a_density_change_keeps_a_clamped_primary_clamped() {
 
 /// Where the desktop keeps its own geometry no page asks for a size, so a density change sizes
 /// the screen at the size last read back from the desktop, not at the one it had at the start.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "run by a_desktop_keeping_its_size_is_sized_as_read_back, in a process of its own"]
 async fn a_desktop_keeping_its_size_is_sized_as_read_back_in_its_process() {
@@ -4310,6 +4893,7 @@ async fn a_desktop_keeping_its_size_is_sized_as_read_back_in_its_process() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_desktop_keeping_its_size_is_sized_as_read_back() {
     crate::session_screens::testing::run_isolated(
@@ -4375,6 +4959,7 @@ async fn the_color_scheme_is_the_primary_pages_alone() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "run by an_operators_color_scheme_is_locked, in a process of its own"]
 async fn an_operators_color_scheme_is_locked_in_its_process() {
@@ -4399,6 +4984,7 @@ async fn an_operators_color_scheme_is_locked_in_its_process() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_operators_color_scheme_is_locked() {
     crate::session_screens::testing::run_isolated(
@@ -4656,4 +5242,84 @@ async fn an_application_resize_before_any_page_tells_nobody_and_refuses_no_size(
     let page = rig.owner("a").await;
     settle().await;
     assert!(typed(&page.texts().await, "stream_resolution").is_some());
+}
+
+#[tokio::test]
+async fn a_viewer_alone_arranges_the_host() {
+    let rig = monitors(1);
+    let mut viewer = rig.viewer().await;
+    viewer.say(&viewer_settings(PRIMARY_DISPLAY)).await;
+    settle().await;
+    assert!(
+        rig.primary_capture().is_capturing_now(),
+        "the viewer streams"
+    );
+    assert!(*rig.display.arranged.lock(), "a page streams");
+}
+
+#[tokio::test]
+async fn a_viewer_left_behind_keeps_the_host_arranged() {
+    let rig = monitors(1);
+    let mut owner = rig.owner("a").await;
+    let mut viewer = rig.viewer().await;
+    viewer.say(&viewer_settings(PRIMARY_DISPLAY)).await;
+    settle().await;
+    assert!(*rig.display.arranged.lock());
+    owner.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    viewer.say("START_VIDEO").await;
+    settle().await;
+    assert!(
+        rig.primary_capture().is_capturing_now(),
+        "the viewer streams"
+    );
+    assert!(*rig.display.arranged.lock(), "a page streams");
+}
+
+#[tokio::test]
+async fn the_last_viewer_leaving_puts_the_host_back() {
+    let rig = monitors(1);
+    let mut viewer = rig.viewer().await;
+    viewer.say(&viewer_settings(PRIMARY_DISPLAY)).await;
+    settle().await;
+    assert!(*rig.display.arranged.lock());
+    viewer.conn.teardown().await;
+    settle().await;
+    assert!(!rig.primary_capture().is_capturing_now());
+    assert!(!*rig.display.arranged.lock(), "nobody is there");
+}
+
+/// The controller's page leaves, the viewer's stays and has not asked again yet, which its page does
+/// once it saw nothing for some seconds.
+#[tokio::test]
+async fn the_host_stays_arranged_as_a_controller_leaves_a_viewer() {
+    let rig = monitors(1);
+    let mut owner = rig.owner("a").await;
+    let mut viewer = rig.viewer().await;
+    viewer.say(&viewer_settings(PRIMARY_DISPLAY)).await;
+    settle().await;
+    rig.display.calls.lock().clear();
+    owner.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let calls = rig.display.calls.lock().clone();
+    assert!(!calls.iter().any(|c| c == "put back"), "{calls:?}");
+    assert!(*rig.display.arranged.lock());
+    viewer.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!*rig.display.arranged.lock(), "nobody is there");
+}
+
+/// The same with a viewer that hides its page, then leaves.
+#[tokio::test]
+async fn a_viewer_left_behind_that_stops_its_video_puts_the_host_back() {
+    let rig = monitors(1);
+    let mut owner = rig.owner("a").await;
+    let mut viewer = rig.viewer().await;
+    viewer.say(&viewer_settings(PRIMARY_DISPLAY)).await;
+    settle().await;
+    owner.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    viewer.say("STOP_VIDEO").await;
+    settle().await;
+    assert!(!*rig.display.arranged.lock(), "nobody watches");
 }

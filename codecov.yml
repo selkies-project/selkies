@@ -49,6 +49,9 @@ component_management:
     - component_id: tools
       name: Other crates
       paths:
+        - crates/selkies-confine/**
+        - crates/selkies-pads/**
+        - crates/selkies-winsec/**
         - crates/selkies-desktop/**
         - crates/selkies-draw/**
         - crates/selkies-image-site/**

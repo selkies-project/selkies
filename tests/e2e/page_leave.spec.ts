@@ -14,7 +14,8 @@
 // `pagehide` ends it at the server and nothing reconnects it; and a `pageshow`
 // from the back/forward cache reloads the page into a new one.
 //
-// Tests: ws-chromium, ws-firefox, ws-webkit, wr-chromium, wr-firefox, wr-webkit.
+// Tests: ws-chromium, ws-firefox, ws-webkit, wt-chromium, wr-chromium, wr-firefox,
+// wr-webkit.
 import type { Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -42,8 +43,10 @@ const dispatch = (page: Page, type: string, persisted: boolean): Promise<unknown
     window.dispatchEvent(t === 'beforeunload' ? new Event(t, { cancelable: true }) : new PageTransitionEvent(String(t), { persisted: Boolean(p) }));
 }, [type, persisted]));
 
-for (const mode of ['websockets', 'webrtc'] as const) for (const engine of ['chromium', 'firefox', 'webkit'] as const satisfies readonly Engine[]) {
-    const name = `${mode === 'webrtc' ? 'wr' : 'ws'}-${engine}`;
+for (const mode of ['websockets', 'webtransport', 'webrtc'] as const) for (const engine of ['chromium', 'firefox', 'webkit'] as const satisfies readonly Engine[]) {
+    // One engine for WebTransport: how a page leaves is the core's, which WebSockets runs in all three.
+    if (mode === 'webtransport' && engine !== 'chromium') continue;
+    const name = `${{ websockets: 'ws', webtransport: 'wt', webrtc: 'wr' }[mode]}-${engine}`;
     test(name, async () => {
         const res = new Checks(`page-leave-${name}`);
         const host = new Host(suiteOf(import.meta.filename));

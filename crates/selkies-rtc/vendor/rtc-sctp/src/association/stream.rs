@@ -281,7 +281,9 @@ impl Stream<'_> {
     }
 
     /// stop closes the read-direction of the stream.
-    /// Future calls to read are not permitted after calling stop.
+    /// Future calls to read are not permitted after calling stop. Messages not
+    /// read yet are dropped, and DATA that arrives later is acknowledged
+    /// without being delivered.
     ///
     /// `now` is the instant the caller is acting at: resetting the stream queues an outgoing
     /// chunk, so it is on the same write path as [`write_sctp`](Self::write_sctp).
@@ -290,12 +292,7 @@ impl Stream<'_> {
             .association
             .streams
             .get(&self.stream_identifier)
-            .is_some_and(|s| {
-                matches!(
-                    s.state,
-                    RecvSendState::Readable | RecvSendState::ReadWritable
-                )
-            });
+            .is_some_and(StreamState::is_read_open);
         if reset {
             // Reset the outgoing stream
             // https://tools.ietf.org/html/rfc6525
@@ -304,7 +301,13 @@ impl Stream<'_> {
         }
         if let Some(s) = self.association.streams.get_mut(&self.stream_identifier) {
             s.state = ((s.state as u8) & 0x2).into();
+            // Nothing can read these messages any more. Keeping them would
+            // hold receive window and an incoming reset waiting for a drain.
+            s.reassembly_queue = ReassemblyQueue::new(self.stream_identifier);
         }
+        // A peer reset already deferred for those messages can complete now.
+        self.association
+            .retry_deferred_resets(self.stream_identifier);
 
         Ok(())
     }
@@ -507,25 +510,29 @@ impl StreamState {
         }
     }
 
+    /// Whether the application may still read, i.e. `stop()` has not closed the read half.
+    pub(crate) fn is_read_open(&self) -> bool {
+        matches!(
+            self.state,
+            RecvSendState::Readable | RecvSendState::ReadWritable
+        )
+    }
+
     pub(crate) fn handle_data(&mut self, pd: &ChunkPayloadData) -> bool {
         self.reassembly_queue.push(pd.clone())
     }
 
-    pub(crate) fn handle_forward_tsn_for_ordered(&mut self, ssn: u16) {
-        if self.unordered {
-            return; // unordered chunks are handled by handleForwardUnordered method
-        }
+    // The peer chooses ordered or unordered delivery per message (RFC 9260
+    // section 6.6), so `self.unordered`, which only sets how this side sends,
+    // must not select what FORWARD TSN skips (RFC 3758 section 3.6).
 
+    pub(crate) fn handle_forward_tsn_for_ordered(&mut self, ssn: u16) {
         // Remove all chunks older than or equal to the new TSN from
         // the reassembly_queue.
         self.reassembly_queue.forward_tsn_for_ordered(ssn);
     }
 
     pub(crate) fn handle_forward_tsn_for_unordered(&mut self, new_cumulative_tsn: u32) {
-        if !self.unordered {
-            return; // ordered chunks are handled by handleForwardTSNOrdered method
-        }
-
         // Remove all chunks older than or equal to the new TSN from
         // the reassembly_queue.
         self.reassembly_queue

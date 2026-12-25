@@ -1780,4 +1780,96 @@ for (const rest of [1200, 100]) {
           x1 === x0 && y1 === y0, `before ${x0},${y0} after ${x1},${y1} right ${clicks(sent).right}`);
 }
 
+// --- a session with a touchscreen takes the fingers themselves --------------
+/** The messages as sent, without the number each ends with. */
+const wire = (sent: Sent): string[] => sent.map(([, m]) => m.slice(0, m.lastIndexOf(',')));
+/** An Input in direct touch on a session with a touchscreen, recording what it sends. */
+function onTouchscreen(): { input: Input; sent: Sent } {
+    const made = makeInput(false);
+    made.input.setTouch(true);
+    made.sent.length = 0;
+    return made;
+}
+/** Two fingers that land, move, and lift one after the other. */
+function twoFingers(input: Input): void {
+    const a = touch(1, 400, 300), b = touch(2, 600, 300);
+    fire(input, 'touchstart', [a], [a]);
+    fire(input, 'touchstart', [b], [a, b]);
+    const moved = [touch(1, 390, 300), touch(2, 610, 300)];
+    fire(input, 'touchmove', moved, moved);
+    fire(input, 'touchend', [moved[0]], [moved[1]]);
+    fire(input, 'touchend', [moved[1]], []);
+    advance(1000);
+}
+{
+    const { input, sent } = onTouchscreen();
+    twoFingers(input);
+    const got = wire(sent).join(' ');
+    check('touchscreen: every message names every finger that is down, and no button is pressed',
+          got === 'tc,0,1,400,300 tc,0,1,400,300,2,600,300 tc,0,1,390,300,2,610,300 tc,0,2,610,300 tc,0', got);
+}
+{
+    const { input, sent } = onTouchscreen();
+    const a = touch(5, 100, 100);
+    fire(input, 'touchstart', [a], [a]);
+    advance(1700);
+    const held = wire(sent);
+    check('touchscreen: a finger held still is said again often enough for the server to keep it',
+          held.length === 4 && held.every((m) => m === 'tc,0,5,100,100'), held);
+    sent.length = 0;
+    fire(input, 'touchcancel', [a], []);
+    advance(2000);
+    check('touchscreen: a finger the browser took is canceled, and said no more',
+          wire(sent).join(' ') === 'tc,1', wire(sent));
+}
+for (const [what, leave] of [
+    ['a hidden tab', (input: Input): void => {
+        Object.assign(document, { visibilityState: 'hidden' });
+        input._onVisibilityChange();
+        Object.assign(document, { visibilityState: 'visible' });
+    }],
+    ['a page that lost the focus', (input: Input): void => input.releaseInput()],
+    ['a page whose input is detached', (input: Input): void => input.detach_context()],
+    ['a session that has no touchscreen any more', (input: Input): void => input.setTouch(false)],
+    ['trackpad mode', (input: Input): void => input.setTrackpadMode(true)],
+    ['one-finger scrolling', (input: Input): void => input.setTouchScrollMode(true)],
+] as const) {
+    const { input, sent } = onTouchscreen();
+    const a = touch(1, 400, 300);
+    fire(input, 'touchstart', [a], [a]);
+    sent.length = 0;
+    leave(input);
+    const moved = touch(1, 420, 300);
+    fire(input, 'touchmove', [moved], [moved]);
+    advance(2000);
+    const got = wire(sent).filter((m) => m.startsWith('tc,'));
+    check(`touchscreen: ${what} takes the fingers away, and the one still on the glass sends nothing`,
+          got.join(' ') === 'tc,1', got);
+}
+{
+    // A finger whose end went elsewhere is not down when the next one lands
+    const { input, sent } = onTouchscreen();
+    const a = touch(1, 400, 300), b = touch(2, 600, 300);
+    fire(input, 'touchstart', [a], [a]);
+    fire(input, 'touchstart', [b], [b]);
+    check('touchscreen: a finger whose lift the page never saw goes as the next one lands',
+          wire(sent).join(' ') === 'tc,0,1,400,300 tc,1 tc,0,2,600,300', wire(sent));
+}
+for (const [mode, choose] of [
+    ['trackpad mode', (input: Input): void => input.setTrackpadMode(true)],
+    ['one-finger scrolling', (input: Input): void => input.setTouchScrollMode(true)],
+    ['a session without a touchscreen', (input: Input): void => input.setTouch(false)],
+] as const) {
+    const { input, sent } = onTouchscreen();
+    choose(input);
+    twoFingers(input);
+    const a = touch(1, 400, 300);
+    fire(input, 'touchstart', [a], [a]);
+    advance(50);
+    fire(input, 'touchend', [a], []);
+    advance(1000);
+    check(`${mode}: the fingers are the pointer`,
+          !wire(sent).some((m) => m.startsWith('tc,')) && leftTransitions(sent).length === 2, wire(sent));
+}
+
 process.exit(failed === 0 ? 0 : 1);

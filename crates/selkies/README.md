@@ -4,13 +4,14 @@ This document outlines the fundamental responsibilities and architecture of this
 
 ## Overview
 
-This server provides the backend infrastructure for establishing and managing interactive streaming sessions. It is engineered with a dual-mode architecture to cater to different client requirements and network environments, offering both WebRTC-based peer-to-peer connections and direct WebSocket-based streaming.
+This server provides the backend infrastructure for establishing and managing interactive streaming sessions. It caters to different client requirements and network environments with three streaming modes: direct streaming over WebSockets, the same over WebTransport (experimental), and WebRTC-based peer-to-peer connections.
 
 ## Core Responsibilities
 
-1.  **Dual-Mode Streaming Architecture:**
+1.  **Streaming Modes:**
     *   **WebRTC Mode:** Facilitates full peer-to-peer (P2P) interactive streaming. This mode manages the complete WebRTC lifecycle, including signaling, media transport negotiation (SRTP), and data channel communication for low-latency interaction.
     *   **WebSockets Streaming Mode:** Offers an alternative, server-relayed streaming approach. Media is streamed directly over WebSockets, supporting specialized, efficient protocols such as striped JPEG (akin to the `pixelflux` methodology). This mode is advantageous in scenarios where P2P WebRTC is constrained or a simpler, direct stream is preferred.
+    *   **WebTransport Streaming Mode (experimental):** Carries the WebSockets session over QUIC, where a lost packet holds up one frame rather than everything sent after it. Pages whose browser or network does not carry it use the WebSocket.
 
 2.  **WebRTC Connection Management (WebRTC Mode):**
     *   Handles Session Description Protocol (SDP) offer/answer exchanges.
@@ -20,7 +21,7 @@ This server provides the backend infrastructure for establishing and managing in
 3.  **Audio/Video Processing and Delivery:**
     *   Captures, encodes, and streams audio and video from the server.
     *   Captures and encodes media through the in-tree `pixelflux` (video) and `pcmflux` (audio) modules, supporting multiple encoders selected by name (e.g., `h264enc`).
-    *   Delivers media via SRTP in WebRTC mode or custom WebSocket protocols (full-frame video, striped JPEG) in WebSockets mode.
+    *   Delivers media via SRTP in WebRTC mode or custom WebSocket protocols (full-frame video, striped JPEG) in WebSockets and WebTransport modes.
     *   Supports dynamic adjustments to streaming parameters such as bitrate and framerate.
 
 4.  **Remote Input Handling:**
@@ -107,6 +108,7 @@ curl -X POST http://localhost:8080/api/tokens \
 *   **Communication Protocols:**
     *   WebRTC (SDP, ICE, SRTP, Data Channels) for P2P mode.
     *   WebSockets for signaling (WebRTC mode) and as a direct media transport (WebSockets streaming mode with custom protocols).
+    *   WebTransport (QUIC, HTTP/3) as the same transport over UDP.
     *   HTTP/HTTPS for asset delivery and signaling endpoint.
 
 ## Server Settings

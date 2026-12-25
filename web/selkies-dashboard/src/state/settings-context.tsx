@@ -31,7 +31,7 @@ export function useSettings(): StreamSettings {
 /** Which settings panels have anything to show, and which halves of the video panel do. */
 export function useSettingsPanels() {
   const s = useSettings();
-  const format = s.show.streamMode || s.show.encoder || s.show.webcamEncoder || s.show.fullColor || s.show.tenBit;
+  const format = s.show.streamMode || s.webTransportMissing !== null || s.show.encoder || s.show.webcamEncoder || s.show.fullColor || s.show.tenBit;
   const performance = s.show.framerate || s.show.rateControl || s.show.bitrate || s.show.crf || s.show.turbo || s.show.jpegQuality
     || s.show.paintOver || s.show.paintoverCrf || s.show.paintoverBurst || s.show.paintOverJpeg || s.show.cpu || s.show.cpuThreading;
   return {

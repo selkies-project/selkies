@@ -14,11 +14,13 @@ Before interacting with the client via `postMessage`, it must first connect to t
 *   **URL Format:** `https://<server>/#<mode>` (e.g., `/#shared`, `/#player2`, `/#display2-right`)
 *   **Behavior:** Used if the page carries no token. 
     *   `#shared` or `#playerX`: Assigns a specific controller slot or viewer role.
-    *   `#display2-<position>`: Configures the client to act as a secondary monitor extending the primary display.
+    *   `#display2-<position>`: Configures the client to act as a secondary monitor placed on `<position>` (or `duplicate` to mirror the primary display on Windows).
 
 ### URL Query Parameters
 
 *   **`token`** — Access token for Token Authentication Mode (see above); a `token=` item in the fragment takes precedence.
+*   **`display`** — The display the page streams, by number (`2`) or name (`display2`). A viewer is shown it while a controller streams it, and the primary otherwise.
+*   **`view`** — `1` opens the page as a viewer.
 *   **`offscreen_worker`** — `false` disables the worker video sink (see *Video Rendering* below), forcing main-thread rendering. Defaults to `true`, and only takes effect on browsers without a main-thread track generator (i.e. non-Chromium).
 
 ---
@@ -47,6 +49,9 @@ All messages sent to the client must be JavaScript objects with a `type` propert
 
 ### Display & Resolution Controls
 
+*   **`switchDisplay`**
+    *   **Payload:** `{ type: 'switchDisplay', displayId: <string>, position?: <string> }` (`primary`, `display2`, ...; `left`, `right`, `up`, `down`, or `duplicate`)
+    *   **Description:** Moves a controller's page to another display of a Windows host without leaving the page. The WebSocket client answers with `{ type: 'displayChanged', displayId: <string> }` once the server has moved it; the WebRTC client loads the page again.
 *   **`setManualResolution`**
     *   **Payload:** `{ type: 'setManualResolution', width: <number>, height: <number> }`
     *   **Description:** Switches the client to manual resolution mode. Sends the new resolution to the server. *(Note: Ignored in shared/viewer mode).*

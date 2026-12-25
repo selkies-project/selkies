@@ -179,6 +179,13 @@ pub const FEC_RESERVE: f64 = 0.5;
 pub const KEY_ASK_S: f64 = 0.3;
 pub const KEY_FLOOR_BPS: f64 = 100_000.0;
 pub const KEY_MARGIN_S: f64 = 0.1;
+/// A request within `KEY_WIPED_S` of the one a key frame on its way answers, on a path that
+/// delivers `KEY_WIPED_BPS`, says that key frame was lost in the peer (`key_wiped`). libwebrtc
+/// holds 2048 packets it cannot decode and empties that buffer whole once it is full, the key
+/// frame arriving with it, and asks at once, where a decoder with nothing to decode repeats itself
+/// no sooner than after 200 ms. A path that takes a second or more to fill it is left to that.
+pub const KEY_WIPED_S: f64 = 0.2;
+pub const KEY_WIPED_BPS: f64 = 2048.0 * 1200.0 * 8.0;
 const UNHELD_MAX: usize = 1024;
 const IN_FLIGHT_MAX: usize = 64;
 /// Padding resends the newest of the stream's packets carrying this much or more.
@@ -340,6 +347,13 @@ pub trait SenderTransport {
     /// Seconds until a packet handed over now is on the wire.
     fn send_delay(&mut self) -> f64 {
         self.pacer().map_or(0.0, |p| p.drain_s())
+    }
+
+    /// The newest sequence number of `ssrc` that went to the wire or waits in the pacer to: the
+    /// packets after it were dropped, and none of their numbers has protected anything. `None`
+    /// where the transport does not say.
+    fn newest_number(&self, _ssrc: u32) -> Option<u16> {
+        None
     }
 
     /// Whether a padding packet of `size` bytes before protection goes out now; never without
@@ -714,6 +728,9 @@ pub struct RtpSender {
     /// Request history must roll only once, the first actual H264 IDR that answers it.
     response_history_pending: bool,
     key_wire: Option<(u16, f64, usize)>,
+    /// Whether the peer lost the key frame on its way as it arrived (`KEY_WIPED_S`): another is
+    /// asked for once that one is acknowledged, into a buffer just emptied.
+    key_wiped: bool,
     started: bool,
     sequence_number: u16,
     timestamp_origin: u32,
@@ -797,6 +814,7 @@ impl RtpSender {
             key_requested: None,
             response_history_pending: false,
             key_wire: None,
+            key_wiped: false,
             started: false,
             sequence_number: random_sequence_number(),
             timestamp_origin: random32(),
@@ -1321,6 +1339,7 @@ impl RtpSender {
             self.key_requested = None;
             self.response_history_pending = false;
             self.key_wire = None;
+            self.key_wiped = false;
             self.key_sent_at = None;
         }
         let Some(first_tag) = first_tag else {
@@ -1621,6 +1640,7 @@ impl RtpSender {
             pacer.expect_keyframe(now);
         }
         self.key_requested = Some(now);
+        self.key_wiped = false;
         self.response_history_pending |= self.kind == Kind::Video
             && transport
                 .pacer()
@@ -1987,6 +2007,17 @@ impl RtpSender {
         {
             self.history.abandon();
         }
+        // The packets a pacer reset dropped took their numbers with them, up to two thousand before
+        // the key frame that answers it. libwebrtc assembles frames in a window of 2048 numbers and
+        // empties it when a packet falls outside: with what the peer held of the frame the reset cut,
+        // the key frame ran past it, was thrown away half received, and left the next one the same
+        // start. The key frame goes on from the last packet that left.
+        if self.kind == Kind::Video
+            && keyframe
+            && let Some(newest) = transport.newest_number(self.ssrc)
+        {
+            self.sequence_number = newest.wrapping_add(1);
+        }
         // Every datagram of the frame is built before the first is sent: building and sending
         // in turn evicts what the other just warmed, and the frame is decodable only once its
         // last packet is in.
@@ -2340,15 +2371,26 @@ impl RtpSender {
                 if !self.unheld.is_empty() {
                     self.confirm(transport, now);
                 }
+                if self.key_wiped
+                    && self.key_requested.is_none()
+                    && self
+                        .key_wire
+                        .is_some_and(|(seq, ..)| transport.twcc().acked(seq))
+                {
+                    self.ask_key_frame(transport, now);
+                }
             }
             RtcpPacket::Psfb(fb) if fb.fmt == RTCP_PSFB_PLI || fb.fmt == RTCP_PSFB_FIR => {
                 // A Full Intra Request (RFC 5104) asks what a PLI does: a key frame.
-                if !self.still_request(transport, now)
-                    && !self.dark_request(transport, now)
-                    && !self.resync_held(transport, now)
-                    && !self.key_on_its_way(transport, now)
-                {
-                    self.ask_key_frame(transport, now);
+                let before = self.key_asked_at;
+                if !self.still_request(transport, now) && !self.dark_request(transport, now) {
+                    let held = self.resync_held(transport, now);
+                    if self.key_on_its_way(transport, now) {
+                        self.key_wiped |= now - before < KEY_WIPED_S
+                            && self.delivery_bps.is_some_and(|bps| bps >= KEY_WIPED_BPS);
+                    } else if !held {
+                        self.ask_key_frame(transport, now);
+                    }
                 }
             }
             RtcpPacket::Psfb(fb) if fb.fmt == RTCP_PSFB_APP => {

@@ -24,8 +24,10 @@ const MASTER_TOKEN_KEY = 'selkies_master_token';
  * Asks the server to swap transports through `/api/switch`, then posts
  * `mode` so the core reloads into it.
  *
- * `window.__selkiesModeSwitching` is set before the request, because the
- * server tears the old peer down before it answers and the core would
+ * Between `websockets` and `webtransport` nothing reloads: one service and one
+ * core carry both, and the server's word moves every page in place. To and from
+ * `webrtc`, `window.__selkiesModeSwitching` is set before the request, because
+ * the server tears the old peer down before it answers and the core would
  * otherwise start recovering the connection the switch replaces. The request
  * carries this client's own session token, which a controller's is enough
  * for; a stored master token overrides it, and where neither is accepted a
@@ -34,11 +36,11 @@ const MASTER_TOKEN_KEY = 'selkies_master_token';
  * viewer is refused 403 and is asked nothing. A failed switch clears the
  * flag again, since no reload follows and a kept flag would hide a real
  * disconnect.
- * @param mode `webrtc` or `websockets`.
+ * @param mode `websockets`, `webtransport`, or `webrtc`.
  * @returns Whether the server switched.
  */
 export async function switchStreamMode(mode: string): Promise<boolean> {
-  window.__selkiesModeSwitching = true;
+  window.__selkiesModeSwitching = (mode === 'webrtc') !== (window.__SELKIES_STREAMING_MODE__ === 'webrtc');
   try {
     const request = (): Promise<Response> => {
       const headers: Record<string, string> = sessionAuthHeaders({ 'Content-Type': 'application/json' });

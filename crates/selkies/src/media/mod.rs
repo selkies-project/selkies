@@ -7,12 +7,11 @@
 //! The session's media players: what the dashboards' media controls show and drive, and what a
 //! page that takes the client machine's media keys (`media_keys`) stands in for (`media_player`).
 //!
-//! Players are read off MPRIS, the interface desktop players (Spotify, VLC, the browsers) put on
-//! the session bus: every `org.mpris.MediaPlayer2.*` name is followed. One that takes no control,
-//! or that is stopped with nothing to play (`CanPlay`), is none. `playerctld` is left out, since it
-//! repeats the others, and so is a browser's own player while Plasma's browser integration tells
-//! of the same browser: the two are one tab, the integration reads the page itself, and it names
-//! the browser's process (`kde:pid`) for the other to be left out by.
+//! Where the players are is a [`Source`]'s to know: the session bus on Linux ([`mpris`]), the media
+//! sessions of Windows there ([`sessions_win`]). One that takes no control, or that is stopped with
+//! nothing to play, is none. A browser's own player is left out while Plasma's browser integration
+//! tells of the same browser: the two are one tab, the integration reads the page itself, and it
+//! names the browser's process (`kde:pid`) for the other to be left out by.
 //!
 //! The current player is the one a page picked last, whenever it is there: the pick outlasts the
 //! player, and is taken up again as the same application comes back, until a page picks another or
@@ -21,9 +20,10 @@
 //! it goes only to a player that plays and is heard, the one that started last, and stays there
 //! through a pause: a player that merely appears, or that is paused, is never gone to, nor is one
 //! without sound, as a page's silent animation makes a browser claim to play. Whether a player is
-//! heard is the sound server's to say ([`Stream`]): it has a stream that is not suspended. Where the
-//! sound server cannot be asked, one that plays counts as heard. With no player to go to there is
-//! no current one, and a page stands in for nothing, though it may still pick one.
+//! heard is the sound server's to say ([`Stream`]): it has a stream that is not suspended. Where
+//! the sound server cannot be asked, as on Windows, one that plays counts as heard. With no player
+//! to go to there is no current one, and a page stands in for nothing, though it may still pick
+//! one.
 //!
 //! The controller pages of the primary display are told of each change as a `media_player`
 //! announcement, the same over both transports, and a page that joins is told the latest
@@ -48,10 +48,15 @@
 //! never starts a player that stopped in the meantime.
 
 pub mod artwork;
+#[cfg(target_os = "linux")]
+pub mod mpris;
+#[cfg(windows)]
+pub mod sessions_win;
+#[cfg(any(windows, test))]
+mod timeline;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -63,30 +68,17 @@ use http::{StatusCode, header};
 use log::{debug, info, warn};
 use parking_lot::Mutex;
 use serde_json::{Value as Json, json};
-use zbus::message::Type as MessageType;
-use zbus::{Connection, MatchRule, Message, MessageStream, OwnedVariant, Variant};
 
-use crate::audio::{AudioControl, PulseNode};
+#[cfg(target_os = "linux")]
+use crate::audio::PulseNode;
 use crate::http::access::{Access, Refusal, Routes};
 use crate::http::auth::Grant;
 
+/// What every name on the session bus of a player starts with, which a page is not shown.
 const PREFIX: &str = "org.mpris.MediaPlayer2.";
-const NAMESPACE: &str = "org.mpris.MediaPlayer2";
-const PLAYERCTLD: &str = "org.mpris.MediaPlayer2.playerctld";
-const PATH: &str = "/org/mpris/MediaPlayer2";
-const ROOT: &str = "org.mpris.MediaPlayer2";
-const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
-const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
-const DBUS: &str = "org.freedesktop.DBus";
-const DBUS_PATH: &str = "/org/freedesktop/DBus";
 
 /// The announcement's kind.
 const KIND: &str = "media_player";
-
-/// How long one call to a player may take. The listener waits for it, so a player that hangs
-/// holds the others back by as much for each call, and is forgotten until it signals again where
-/// it does not say what it plays.
-const CALL_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// How long after a bus that was not there, or went away, it is looked for again.
 const RETRY: Duration = Duration::from_secs(5);
@@ -100,25 +92,14 @@ const LISTEN_SLOW: Duration = Duration::from_secs(2);
 /// that it plays before its stream runs.
 const SILENT_AFTER: Duration = Duration::from_secs(3);
 
-/// How long a change waits for the ones a track's change brings with it, so they are read and
-/// told as one.
-const SETTLE: Duration = Duration::from_millis(50);
-
 /// How long a page that joins may take until its transport counts it.
 const JOINING: Duration = Duration::from_secs(5);
-
-/// How many signals wait to be read.
-const QUEUE: usize = 256;
 
 /// How many actions wait for the bus; more are dropped, since a late one would surprise.
 const PRESSES: usize = 32;
 
 /// The players a page is offered to pick from.
 const OFFERED: usize = 16;
-
-/// The longest address of a picture followed: one that holds the picture itself is as long as
-/// [`artwork`] reads, in base64.
-const ADDRESS_BYTES: usize = 14 * 1024 * 1024;
 
 /// How far, in seconds, a position may be from where the last one told leads before it is told
 /// again; reading it off the bus is off by less.
@@ -144,15 +125,6 @@ impl Repeat {
             Self::None => "none",
             Self::Track => "track",
             Self::Playlist => "playlist",
-        }
-    }
-
-    /// The name MPRIS uses.
-    fn status(self) -> &'static str {
-        match self {
-            Self::None => "None",
-            Self::Track => "Track",
-            Self::Playlist => "Playlist",
         }
     }
 }
@@ -215,7 +187,6 @@ impl Action {
     }
 }
 
-/// `PlaybackStatus`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Status {
     Playing,
@@ -226,7 +197,7 @@ enum Status {
 
 /// What a page is told of a player.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Playback {
+pub struct Playback {
     status: Status,
     title: String,
     artist: String,
@@ -252,10 +223,61 @@ struct Playback {
     stands_for: Option<u32>,
 }
 
-/// One player on the bus.
+/// Who a player is.
+#[derive(Debug, Default)]
+pub struct Introduction {
+    /// The name people know it by, where it has one.
+    title: Option<String>,
+    /// Its desktop entry, where it has one.
+    entry: Option<String>,
+    /// Its process, where the source says.
+    pid: Option<u32>,
+}
+
+/// What became of a player, by its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// It is there, or says something else of itself than before.
+    Says(String),
+    /// Its position jumped.
+    Jumped(String),
+    Gone(String),
+}
+
+/// Where the players are. An error is text, for the log alone.
+pub trait Source {
+    /// Run a listener on this source to its end.
+    fn run<T>(listener: impl Future<Output = T>) -> T;
+
+    /// The players there are now.
+    fn names(&self) -> Vec<String>;
+
+    /// The next changes, once there are any; `None` at the source's end. A future dropped before
+    /// it is done loses none.
+    fn changes(&mut self) -> impl Future<Output = Option<Result<Vec<Change>, String>>>;
+
+    /// What a player plays.
+    fn playback(&self, name: &str) -> impl Future<Output = Result<Playback, String>>;
+
+    fn introduction(&self, name: &str) -> impl Future<Output = Introduction>;
+
+    /// Have a player do an action, one for a player. It is asked with what it said last, so that a
+    /// seek stays in the track it was meant for.
+    fn call(
+        &self,
+        name: &str,
+        playback: &Playback,
+        action: &Action,
+    ) -> impl Future<Output = Result<(), String>>;
+
+    /// The picture at an address a player of this source gave.
+    fn picture(&self, address: &str) -> BoxFuture<'static, Result<artwork::Picture, String>>;
+}
+
+/// One player there is.
 #[derive(Debug)]
 struct Player {
-    /// The well-known name calls go to, whichever connection holds it.
+    /// The name calls go to: on the session bus the well-known one, whichever connection holds it.
     name: String,
     /// The name people know it by.
     title: String,
@@ -302,31 +324,24 @@ impl Player {
     }
 }
 
-/// The players on the bus and which of them is current.
+/// The players there are and which of them is current.
 #[derive(Default)]
 struct Players {
     players: Vec<Player>,
     starts: u64,
-    /// The bus name of the player a page picked last, there or not; None for the automatic choice.
+    /// The name of the player a page picked last, there or not; None for the automatic choice.
     picked: Option<String>,
     /// The player the automatic choice stands at.
     chosen: Option<String>,
 }
 
 impl Players {
-    /// Say who a player is: the name people know it by and its desktop entry, where it has them,
-    /// and its process.
-    fn introduce(
-        &mut self,
-        name: &str,
-        title: Option<String>,
-        entry: Option<String>,
-        pid: Option<u32>,
-    ) {
+    /// Say who a player is.
+    fn introduce(&mut self, name: &str, who: Introduction) {
         if let Some(player) = self.players.iter_mut().find(|p| p.name == name) {
-            player.pid = pid;
-            player.entry = entry.unwrap_or_default();
-            if let Some(title) = title {
+            player.pid = who.pid;
+            player.entry = who.entry.unwrap_or_default();
+            if let Some(title) = who.title {
                 player.title = title;
             }
         }
@@ -404,7 +419,7 @@ impl Players {
         self.choose();
     }
 
-    /// Forget the players of a bus that closed, though not which was picked.
+    /// Forget the players of a source that ended, though not which was picked.
     fn clear(&mut self) {
         *self = Self {
             picked: self.picked.take(),
@@ -542,6 +557,7 @@ pub struct Stream {
 
 impl Stream {
     /// Read a stream off the sound server's description of it.
+    #[cfg(target_os = "linux")]
     fn of(node: &PulseNode) -> Self {
         let property = |name: &str| node.proplist.get(name).filter(|v| !v.is_empty());
         let names = [
@@ -599,8 +615,10 @@ fn descends(mut pid: u32, ancestor: u32) -> bool {
 pub type Listen = Arc<dyn Fn() -> BoxFuture<'static, Option<Vec<Stream>>> + Send + Sync>;
 
 /// [`Listen`] on the session's sound server.
+#[cfg(target_os = "linux")]
 pub fn sound_server() -> Listen {
-    let control = Arc::new(tokio::sync::Mutex::new(AudioControl::new("selkies-media")));
+    let control = crate::audio::AudioControl::new("selkies-media");
+    let control = Arc::new(tokio::sync::Mutex::new(control));
     Arc::new(move || {
         let control = control.clone();
         Box::pin(async move {
@@ -615,8 +633,8 @@ fn short_name(name: &str) -> &str {
     name.strip_prefix(PREFIX).unwrap_or(name)
 }
 
-/// The part of a player's bus name that is its application's: MPRIS has one that may run more than
-/// once end its name in `.instance` and what tells them apart.
+/// The part of a player's name that is its application's: MPRIS has one that may run more than once
+/// end its name in `.instance` and what tells them apart, and [`sessions_win`] does the same.
 fn application(name: &str) -> &str {
     name.split_once(".instance").map_or(name, |(own, _)| own)
 }
@@ -741,20 +759,18 @@ async fn handle_artwork(
         .into_response()
 }
 
-/// Follow the session's players for as long as the server runs. `session_bus` finds the
-/// session bus, asked again on each attempt, since a desktop starts one after the server;
-/// `announce` tells the controller pages a kind and its payload, `pages` is how many there are,
-/// and `sounds` says what is heard.
-/// Returns at once; the listening runs on a thread of its own, as zbus runs its own executor.
-pub fn watch<F>(
+/// Follow the session's players for as long as the server runs. `connect` finds where they are,
+/// asked again on each attempt, since a desktop starts its bus after the server; `announce` tells
+/// the controller pages a kind and its payload, `pages` is how many there are, and `sounds` says
+/// what is heard.
+/// Returns at once; the listening runs on a thread of its own, as a source may run its own executor.
+pub fn watch<S: Source>(
     runtime: tokio::runtime::Handle,
-    session_bus: impl Fn() -> F + Send + 'static,
+    connect: impl Fn(&tokio::runtime::Handle) -> Option<S> + Send + 'static,
     sounds: Listen,
     pages: impl Fn() -> usize + Send + 'static,
     announce: impl Fn(&str, Json) + Send + 'static,
-) where
-    F: Future<Output = Option<String>>,
-{
+) {
     let (presses, mut pressed) = mpsc::channel(PRESSES);
     let (joins, joining) = mpsc::channel(0);
     let mut audience = Audience {
@@ -785,18 +801,20 @@ pub fn watch<F>(
             };
             let mut players = Players::default();
             loop {
-                if let Some(address) = runtime.block_on(session_bus()) {
-                    match zbus::block_on(listen(
+                if let Some(mut source) = connect(&runtime) {
+                    match S::run(listen(
                         &runtime,
                         &sounds,
-                        &address,
+                        &mut source,
                         &mut players,
                         &mut audience,
                         &mut pressed,
                         &mut tell,
                     )) {
-                        Ok(()) => debug!(target: "media", "The session bus closed"),
-                        Err(e) => debug!(target: "media", "The session bus failed: {e}"),
+                        Ok(()) => debug!(target: "media", "The session's media players ended"),
+                        Err(e) => {
+                            debug!(target: "media", "The session's media players failed: {e}")
+                        }
                     }
                     players.clear();
                     SHARED.lock().picture = None;
@@ -836,10 +854,10 @@ enum Wake {
     Look,
     /// A page joined.
     Joined,
-    Signal(zbus::Result<Message>),
+    Changed(Result<Vec<Change>, String>),
     Press(Action),
     /// What reading the picture at this address came to.
-    Artwork(Source, Artwork),
+    Artwork(Picked, Artwork),
     /// The streams that play, or None where nobody can say.
     Heard(Option<Vec<Stream>>),
 }
@@ -847,12 +865,12 @@ enum Wake {
 /// Where a picture is read from. A file's goes with the track too, since a player may write the
 /// next track's over it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Source {
+struct Picked {
     address: Arc<str>,
     track: String,
 }
 
-impl Source {
+impl Picked {
     fn of(playback: &Playback) -> Self {
         let file = playback.artwork.starts_with("file:");
         Self {
@@ -866,62 +884,17 @@ impl Source {
     }
 }
 
-/// Follow the players on the bus at `address`, of which `players` knows none yet, until it goes
-/// away.
-async fn listen(
+/// Follow the players of `source`, of which `players` knows none yet, until it ends.
+async fn listen<S: Source>(
     runtime: &tokio::runtime::Handle,
     sounds: &Listen,
-    address: &str,
+    source: &mut S,
     players: &mut Players,
     audience: &mut Audience,
     pressed: &mut mpsc::Receiver<Action>,
     tell: &mut impl FnMut(Json),
-) -> zbus::Result<()> {
-    let conn = zbus::connection::Builder::address(address)
-        .method_timeout(CALL_TIMEOUT)
-        .build()
-        .await?;
-    let queue = NonZeroUsize::new(QUEUE);
-    // Listened for before the names are read, so a player that starts meanwhile is not missed.
-    let names = MatchRule::builder()
-        .msg_type(MessageType::Signal)
-        .sender(DBUS)
-        .interface(DBUS)
-        .member("NameOwnerChanged")
-        .arg0ns(NAMESPACE)
-        .build()?;
-    let changes = MatchRule::builder()
-        .msg_type(MessageType::Signal)
-        .interface(PROPERTIES)
-        .member("PropertiesChanged")
-        .path(PATH)
-        .arg(0, PLAYER)
-        .build()?;
-    let names = MessageStream::for_match_rule(names, &conn, queue).await?;
-    let changes = MessageStream::for_match_rule(changes, &conn, queue).await?;
-    let seeks = MatchRule::builder()
-        .msg_type(MessageType::Signal)
-        .interface(PLAYER)
-        .member("Seeked")
-        .path(PATH)
-        .build()?;
-    let seeks = MessageStream::for_match_rule(seeks, &conn, queue).await?;
-    let mut signals = futures::stream::select(names, futures::stream::select(changes, seeks));
-
-    let mut owners: HashMap<String, String> = HashMap::new();
-    let reply = conn
-        .call_method(Some(DBUS), DBUS_PATH, Some(DBUS), "ListNames", &())
-        .await?;
-    let listed: Vec<String> = reply.body().deserialize()?;
-    for name in listed.into_iter().filter(|n| followed(n)) {
-        if let Ok(reply) = conn
-            .call_method(Some(DBUS), DBUS_PATH, Some(DBUS), "GetNameOwner", &(&name,))
-            .await
-        {
-            owners.insert(name, reply.body().deserialize()?);
-        }
-    }
-    let mut stale: HashSet<String> = owners.keys().cloned().collect();
+) -> Result<(), String> {
+    let mut stale: HashSet<String> = source.names().into_iter().collect();
     info!(target: "media", "Following the session's media players");
     let (reads, mut read_pictures) = mpsc::unbounded();
     let (hears, mut heard) = mpsc::unbounded();
@@ -929,20 +902,15 @@ async fn listen(
     let mut asked: Option<Instant> = None;
     // Whether a page waits to be told what is heard.
     let mut at_once = false;
-    let mut source = Source::default();
+    let mut picked = Picked::default();
     let mut artwork = Artwork::None;
     let mut reading: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         for name in stale.drain() {
-            if !owners.contains_key(&name) {
-                continue;
-            }
-            match playback(&conn, &name).await {
+            match source.playback(&name).await {
                 Ok(playback) => {
                     if players.update(&name, playback) {
-                        let title = root_text(&conn, &name, "Identity").await;
-                        let entry = root_text(&conn, &name, "DesktopEntry").await;
-                        players.introduce(&name, title, entry, process(&conn, &name).await);
+                        players.introduce(&name, source.introduction(&name).await);
                     }
                 }
                 Err(e) => {
@@ -989,14 +957,14 @@ async fn listen(
         futures::pin_mut!(look);
         let wanted = players
             .current()
-            .map(|player| Source::of(&player.playback))
+            .map(|player| Picked::of(&player.playback))
             .unwrap_or_default();
-        if wanted != source {
+        if wanted != picked {
             if let Some(task) = reading.take() {
                 task.abort();
             }
-            source = wanted;
-            artwork = if source.address.is_empty() {
+            picked = wanted;
+            artwork = if picked.address.is_empty() {
                 Artwork::None
             } else {
                 Artwork::Unread
@@ -1010,28 +978,32 @@ async fn listen(
         }
         tell(players.payload(&artwork));
 
-        let wake = futures::select_biased! {
-            action = pressed.next() => match action {
-                Some(action) => Wake::Press(action),
-                None => return Ok(()),
-            },
-            read = read_pictures.next() => match read {
-                Some((from, read)) => Wake::Artwork(from, read),
-                None => return Ok(()),
-            },
-            streams = heard.next() => match streams {
-                Some(streams) => Wake::Heard(streams),
-                None => return Ok(()),
-            },
-            () = look => Wake::Look,
-            joined = audience.joining.next() => match joined {
-                Some(()) => Wake::Joined,
-                None => return Ok(()),
-            },
-            signal = signals.next() => match signal {
-                Some(signal) => Wake::Signal(signal),
-                None => return Ok(()),
-            },
+        let wake = {
+            let changes = source.changes().fuse();
+            futures::pin_mut!(changes);
+            futures::select_biased! {
+                action = pressed.next() => match action {
+                    Some(action) => Wake::Press(action),
+                    None => return Ok(()),
+                },
+                read = read_pictures.next() => match read {
+                    Some((from, read)) => Wake::Artwork(from, read),
+                    None => return Ok(()),
+                },
+                streams = heard.next() => match streams {
+                    Some(streams) => Wake::Heard(streams),
+                    None => return Ok(()),
+                },
+                () = look => Wake::Look,
+                joined = audience.joining.next() => match joined {
+                    Some(()) => Wake::Joined,
+                    None => return Ok(()),
+                },
+                changed = changes => match changed {
+                    Some(changed) => Wake::Changed(changed),
+                    None => return Ok(()),
+                },
+            }
         };
         match wake {
             Wake::Look => {}
@@ -1040,7 +1012,7 @@ async fn listen(
                 at_once = true;
             }
             Wake::Artwork(from, read) => {
-                if from == source {
+                if from == picked {
                     artwork = read;
                 }
             }
@@ -1061,9 +1033,10 @@ async fn listen(
                     if action == Action::Artwork {
                         if matches!(artwork, Artwork::Unread) {
                             artwork = Artwork::Reading;
-                            let (from, reads) = (source.clone(), reads.clone());
+                            let (from, reads) = (picked.clone(), reads.clone());
+                            let picture = source.picture(&from.address);
                             reading = Some(runtime.spawn(async move {
-                                let read = match artwork::load(&from.address).await {
+                                let read = match picture.await {
                                     Ok(picture) => Artwork::Read(Arc::new(picture)),
                                     Err(e) => {
                                         debug!(target: "media", "No artwork for the track: {e}");
@@ -1079,17 +1052,27 @@ async fn listen(
                         continue;
                     };
                     debug!(target: "media", "{action:?} for {}", player.name);
-                    if let Err(e) = call(&conn, player, &action).await {
+                    let done = source.call(&player.name, &player.playback, &action);
+                    if let Err(e) = done.await {
                         debug!(target: "media", "{} did not take {action:?}: {e}", player.name);
                     }
                 }
             }
-            Wake::Signal(signal) => {
-                take(&signal?, &mut owners, players, &mut stale);
-                // This thread serves the listener alone, and zbus reads on its own.
-                std::thread::sleep(SETTLE);
-                while let Some(Some(signal)) = signals.next().now_or_never() {
-                    take(&signal?, &mut owners, players, &mut stale);
+            Wake::Changed(changes) => {
+                for change in changes? {
+                    match change {
+                        Change::Says(name) => {
+                            stale.insert(name);
+                        }
+                        Change::Jumped(name) => {
+                            players.jumped(&name);
+                            stale.insert(name);
+                        }
+                        Change::Gone(name) => {
+                            stale.remove(&name);
+                            players.remove(&name);
+                        }
+                    }
                 }
             }
         }
@@ -1109,208 +1092,6 @@ fn without_overtaken(actions: Vec<Action>) -> Vec<Action> {
         .filter(|(index, action)| kept(*index, action))
         .map(|(_, action)| action)
         .collect()
-}
-
-/// Call an action on a player. A seek names the track last read, so one the player gets after it
-/// went to another moves nothing, and stays within its length, past which a player ignores it.
-async fn call(conn: &Connection, player: &Player, action: &Action) -> zbus::Result<()> {
-    let name = Some(player.name.as_str());
-    let method = |method: &'static str| conn.call_method(name, PATH, Some(PLAYER), method, &());
-    let set = async |property: &str, value: Variant<'_>| {
-        let body = (PLAYER, property, value);
-        conn.call_method(name, PATH, Some(PROPERTIES), "Set", &body)
-            .await
-    };
-    match action {
-        Action::Play => method("Play").await?,
-        Action::Pause => method("Pause").await?,
-        Action::Stop => method("Stop").await?,
-        Action::Next => method("Next").await?,
-        Action::Previous => method("Previous").await?,
-        Action::Seek(place) => {
-            let playback = &player.playback;
-            let track = zbus::ObjectPath::try_from(playback.track.as_str())?;
-            let place = if playback.length > 0.0 {
-                (*place).min(Duration::from_secs_f64(playback.length))
-            } else {
-                *place
-            };
-            let micros = i64::try_from(place.as_micros()).unwrap_or(i64::MAX);
-            conn.call_method(name, PATH, Some(PLAYER), "SetPosition", &(track, micros))
-                .await?
-        }
-        Action::Shuffle(on) => set("Shuffle", (*on).into()).await?,
-        Action::Repeat(repeat) => set("LoopStatus", repeat.status().into()).await?,
-        Action::Volume(volume) => set("Volume", (*volume).into()).await?,
-        Action::Pick(_) | Action::Artwork => return Ok(()),
-    };
-    Ok(())
-}
-
-/// The process that holds a name on the bus.
-async fn process(conn: &Connection, name: &str) -> Option<u32> {
-    let method = "GetConnectionUnixProcessID";
-    let reply = conn
-        .call_method(Some(DBUS), DBUS_PATH, Some(DBUS), method, &(name,))
-        .await
-        .ok()?;
-    reply.body().deserialize().ok()
-}
-
-/// A text a player says of itself, where it does: its `Identity`, or its `DesktopEntry`.
-async fn root_text(conn: &Connection, name: &str, property: &str) -> Option<String> {
-    let body = (ROOT, property);
-    let reply = conn
-        .call_method(Some(name), PATH, Some(PROPERTIES), "Get", &body)
-        .await
-        .ok()?;
-    let value: OwnedVariant = reply.body().deserialize().ok()?;
-    Some(words(&value)).filter(|text| !text.is_empty())
-}
-
-/// Whether a bus name is a player to follow.
-fn followed(name: &str) -> bool {
-    name.starts_with(PREFIX) && name != PLAYERCTLD
-}
-
-/// Take one signal: a player's name changing hands, or a player's properties changing or its
-/// position jumping, which marks it for reading again.
-fn take(
-    message: &Message,
-    owners: &mut HashMap<String, String>,
-    players: &mut Players,
-    stale: &mut HashSet<String>,
-) {
-    let header = message.header();
-    if header.member().is_some_and(|m| m == "NameOwnerChanged") {
-        let Ok((name, _old, new)) = message.body().deserialize::<(String, String, String)>() else {
-            return;
-        };
-        if !followed(&name) {
-            return;
-        }
-        if new.is_empty() {
-            owners.remove(&name);
-            players.remove(&name);
-        } else {
-            owners.insert(name.clone(), new);
-            stale.insert(name);
-        }
-    } else if let Some(sender) = header.sender() {
-        let jumped = header.member().is_some_and(|m| m == "Seeked");
-        for (name, _) in owners.iter().filter(|(_, owner)| *owner == sender.as_str()) {
-            if jumped {
-                players.jumped(name);
-            }
-            stale.insert(name.clone());
-        }
-    }
-}
-
-/// Ask a player what it plays.
-async fn playback(conn: &Connection, name: &str) -> zbus::Result<Playback> {
-    let reply = conn
-        .call_method(Some(name), PATH, Some(PROPERTIES), "GetAll", &(PLAYER,))
-        .await?;
-    Ok(read(&reply.body().deserialize()?))
-}
-
-/// Read the player's properties; one it leaves out, or gives another type, counts as unset.
-fn read(properties: &HashMap<String, OwnedVariant>) -> Playback {
-    let flag = |name: &str| {
-        matches!(
-            properties.get(name).map(|v| &**v),
-            Some(Variant::Bool(true))
-        )
-    };
-    let status = match properties.get("PlaybackStatus").map(|v| &**v) {
-        Some(Variant::Str(s)) if s.as_str() == "Playing" => Status::Playing,
-        Some(Variant::Str(s)) if s.as_str() == "Paused" => Status::Paused,
-        _ => Status::Stopped,
-    };
-    let metadata: HashMap<String, OwnedVariant> = properties
-        .get("Metadata")
-        .and_then(|v| v.try_clone().ok())
-        .and_then(|v| v.try_into().ok())
-        .unwrap_or_default();
-    let text = |name: &str| metadata.get(name).map_or_else(String::new, |v| words(v));
-    Playback {
-        status,
-        title: text("xesam:title"),
-        artist: text("xesam:artist"),
-        album: text("xesam:album"),
-        can_next: flag("CanGoNext"),
-        can_previous: flag("CanGoPrevious"),
-        controllable: flag("CanControl") && (status != Status::Stopped || flag("CanPlay")),
-        can_seek: flag("CanSeek"),
-        track: match metadata.get("mpris:trackid").map(|v| &**v) {
-            Some(Variant::ObjectPath(path)) => path.to_string(),
-            // Some players send the path as a string.
-            Some(Variant::Str(path)) => path.to_string(),
-            _ => String::new(),
-        },
-        length: metadata.get("mpris:length").map_or(0.0, |v| seconds(v)),
-        position: properties.get("Position").map_or(0.0, |v| seconds(v)),
-        rate: match properties.get("Rate").map(|v| &**v) {
-            Some(Variant::F64(rate)) if rate.is_finite() && *rate > 0.0 => *rate,
-            _ => 1.0,
-        },
-        shuffle: match properties.get("Shuffle").map(|v| &**v) {
-            Some(Variant::Bool(on)) => Some(*on),
-            _ => None,
-        },
-        repeat: match properties.get("LoopStatus").map(|v| &**v) {
-            Some(Variant::Str(status)) => Repeat::ALL
-                .into_iter()
-                .find(|repeat| repeat.status() == status.as_str()),
-            _ => None,
-        },
-        // A player may go above its full volume; a page's slider does not.
-        volume: match properties.get("Volume").map(|v| &**v) {
-            Some(Variant::F64(volume)) if volume.is_finite() => Some(volume.clamp(0.0, 1.0)),
-            _ => None,
-        },
-        artwork: match metadata.get("mpris:artUrl").map(|v| &**v) {
-            Some(Variant::Str(address)) if address.len() <= ADDRESS_BYTES => {
-                Arc::from(address.as_str())
-            }
-            _ => Arc::default(),
-        },
-        stands_for: match metadata.get("kde:pid").map(|v| &**v) {
-            Some(Variant::U32(pid)) => Some(*pid),
-            Some(Variant::I32(pid)) => u32::try_from(*pid).ok(),
-            Some(Variant::I64(pid)) => u32::try_from(*pid).ok(),
-            _ => None,
-        },
-    }
-}
-
-/// A count of microseconds in seconds, 0 for a negative one or another type; players send it
-/// signed, as MPRIS has it, or unsigned.
-fn seconds(value: &Variant<'_>) -> f64 {
-    let micros = match value {
-        Variant::I64(v) => u64::try_from(*v).unwrap_or(0),
-        Variant::U64(v) => *v,
-        _ => 0,
-    };
-    Duration::from_micros(micros).as_secs_f64()
-}
-
-/// A metadata value as text: a string, or a list of them joined, up to [`TEXT_CHARS`].
-fn words(value: &Variant<'_>) -> String {
-    let text = match value {
-        Variant::Str(s) => s.to_string(),
-        Variant::Array(items) => items
-            .iter()
-            .filter_map(|item| match item {
-                Variant::Str(s) => Some(s.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join(", "),
-        _ => String::new(),
-    };
-    text.chars().take(TEXT_CHARS).collect()
 }
 
 #[cfg(test)]

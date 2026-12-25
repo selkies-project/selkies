@@ -900,26 +900,31 @@ pub fn vp9_base_q_idx(frame: &[u8]) -> Option<u32> {
     bits(8)
 }
 
-/// Whether an AV1 temporal unit opens with a key frame: the first frame header or frame
-/// OBU's `frame_type`, read past any temporal delimiter and sequence header. A show
-/// existing frame, or a unit without a frame, is a delta.
-pub fn av1_is_key(tu: &[u8]) -> bool {
-    let mut pos = 0usize;
-    while pos < tu.len() {
-        let header = tu[pos];
-        let obu_type = (header >> 3) & 0x0f;
-        let has_extension = header & 0x04 != 0;
-        let has_size = header & 0x02 != 0;
-        let mut i = pos + 1 + usize::from(has_extension);
-        let size = if has_size {
+/// One OBU of an AV1 temporal unit.
+pub(crate) struct Obu<'a> {
+    /// Its `obu_type`.
+    pub kind: u8,
+    /// All of it, its header first.
+    pub whole: &'a [u8],
+    /// What lies past its header and its size.
+    pub payload: &'a [u8],
+}
+
+/// The OBUs of an AV1 temporal unit, up to one whose size cannot be read.
+pub(crate) fn av1_units(tu: &[u8]) -> impl Iterator<Item = Obu<'_>> {
+    let mut rest = tu;
+    std::iter::from_fn(move || {
+        let &header = rest.first()?;
+        let mut start = 1 + usize::from(header & 0x04 != 0);
+        let size = if header & 0x02 != 0 {
             let mut value = 0u64;
             let mut shift = 0u32;
             loop {
-                if i >= tu.len() || shift > 56 {
-                    return false;
+                if shift > 56 {
+                    return None;
                 }
-                let byte = tu[i];
-                i += 1;
+                let byte = *rest.get(start)?;
+                start += 1;
                 value |= u64::from(byte & 0x7f) << shift;
                 if byte & 0x80 == 0 {
                     break;
@@ -928,19 +933,44 @@ pub fn av1_is_key(tu: &[u8]) -> bool {
             }
             value as usize
         } else {
-            tu.len().saturating_sub(i)
+            rest.len().saturating_sub(start)
         };
-        if matches!(obu_type, 3 | 6) {
-            let Some(&first) = tu.get(i) else {
-                return false;
-            };
+        let end = start.saturating_add(size).min(rest.len());
+        let payload = rest.get(start..end)?;
+        let (whole, next) = rest.split_at(end);
+        rest = next;
+        Some(Obu {
+            kind: (header >> 3) & 0x0f,
+            whole,
+            payload,
+        })
+    })
+}
+
+/// Whether an AV1 temporal unit opens with a key frame: the first frame header or frame
+/// OBU's `frame_type`, read past any temporal delimiter and sequence header. A show
+/// existing frame, or a unit without a frame, is a delta.
+pub fn av1_is_key(tu: &[u8]) -> bool {
+    av1_units(tu)
+        .find(|obu| matches!(obu.kind, 3 | 6))
+        .and_then(|obu| obu.payload.first())
+        .is_some_and(|first| {
             let show_existing_frame = first & 0x80 != 0;
             let frame_type = (first >> 5) & 0x03;
-            return !show_existing_frame && frame_type == 0;
-        }
-        pos = i.saturating_add(size);
+            !show_existing_frame && frame_type == 0
+        })
+}
+
+/// The wire frame kind of one unit of `codec`, read with the codec's own syntax: an H.265 NAL
+/// header is two bytes where H.264's is one, and VP8, VP9, and AV1 carry no NAL units at all.
+pub fn unit_frame_type(codec: Codec, unit: &[u8]) -> u8 {
+    match codec {
+        Codec::H265 => h265_frame_type(unit),
+        Codec::Vp8 => frame_type_from_key(vp8_is_key(unit)),
+        Codec::Vp9 => frame_type_from_key(vp9_is_key(unit)),
+        Codec::Av1 => frame_type_from_key(av1_is_key(unit)),
+        _ => h264_frame_type(unit),
     }
-    false
 }
 
 pub(crate) use super::bits::annexb_nals;

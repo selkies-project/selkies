@@ -19,7 +19,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::ptr;
 
-use super::Message;
+use super::{Message, NAME_LEN};
 
 const DEVICE: &str = "/dev/snd/seq";
 
@@ -76,9 +76,6 @@ const EVENT_DATA: usize = 16;
 /// The pieces a SysEx goes out in, which its readers join until its end: the kernel's own driver
 /// sends them this size, and a longer event may not fit in a reader's queue.
 const SYSEX_PIECE: usize = 256;
-
-/// What the kernel keeps a name in, the zero that ends it included.
-pub(super) const NAME_LEN: usize = 64;
 
 /// `struct snd_seq_client_info`.
 #[repr(C)]

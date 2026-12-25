@@ -6,6 +6,8 @@
     "start",
     "native",
     "platforms",
+    "windows",
+    "windows-drivers",
     "usage",
     "settings",
     "faq",

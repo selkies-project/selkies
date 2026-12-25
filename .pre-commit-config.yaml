@@ -55,6 +55,13 @@ repos:
         language: system
         types: [rust]
         pass_filenames: false
+      - id: clippy-gamepad-driver
+        name: clippy (Selkies' gamepad driver)
+        # The feature is in no release, so nothing else compiles what it adds
+        entry: cargo clippy -p selkies -p selkies-pads --all-targets --features selkies/gamepad-driver -- -D warnings
+        language: system
+        types: [rust]
+        pass_filenames: false
       - id: clippy-fuzz
         name: clippy (fuzz targets)
         entry: scripts/ci/clippy-fuzz.sh

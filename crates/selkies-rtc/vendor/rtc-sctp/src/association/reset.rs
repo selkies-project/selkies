@@ -1,8 +1,19 @@
 //! Reset requests retain their wire identity until the result is known.
 //! Receipt (RFC 6525 E1) does not commit a new SSN space (H4), and duplicate
 //! queries must not reset a reused SID or repeat a partially completed request.
+//!
+//! A request numbered past the next expected one is held, not refused, so that a
+//! peer with more than one request in flight (against RFC 6525 section 5.1.1, as
+//! pion and rtc 0.21.1 do) loses nothing when an earlier request is lost or
+//! overtaken. Such a peer drops a request on any response, so answering "Bad
+//! Sequence Number" would lose it for good, and every later request with it.
+//! Held requests are processed, in order, once the missing one arrives.
 
 use super::*;
+
+/// How far past the next expected Re-configuration Request Sequence Number a
+/// request is held rather than refused.
+pub(super) const MAX_EARLY_RESETS: u32 = 16;
 
 #[derive(Debug, Clone)]
 pub(super) struct IncomingReset {
@@ -20,6 +31,9 @@ pub(super) struct CompletedReset {
 pub(super) enum ReceiveResetAction {
     Apply,
     Reply(ReconfigResult),
+    /// Ahead of the next expected request: kept, unanswered, until the requests
+    /// before it are processed.
+    Hold,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -70,8 +84,21 @@ impl Association {
                 ReconfigResult::ErrorBadSequenceNumber
             });
         }
-        if sequence != self.peer_last_rsn.wrapping_add(1) {
-            return ReceiveResetAction::Reply(ReconfigResult::ErrorBadSequenceNumber);
+        let ahead = sequence.wrapping_sub(self.peer_last_rsn.wrapping_add(1));
+        if ahead != 0 {
+            if ahead > MAX_EARLY_RESETS {
+                return ReceiveResetAction::Reply(ReconfigResult::ErrorBadSequenceNumber);
+            }
+            return match self.early_resets.get(&sequence) {
+                Some(held) if held != request => {
+                    ReceiveResetAction::Reply(ReconfigResult::ErrorBadSequenceNumber)
+                }
+                Some(_) => ReceiveResetAction::Hold,
+                None => {
+                    self.early_resets.insert(sequence, request.clone());
+                    ReceiveResetAction::Hold
+                }
+            };
         }
         self.peer_last_rsn = sequence;
         self.reconfig_requests.insert(
@@ -82,6 +109,12 @@ impl Association {
             },
         );
         ReceiveResetAction::Apply
+    }
+
+    /// The held request that is now the next expected one, if any.
+    pub(super) fn take_next_early_reset(&mut self) -> Option<ParamOutgoingResetRequest> {
+        self.early_resets
+            .remove(&self.peer_last_rsn.wrapping_add(1))
     }
 
     pub(super) fn complete_incoming_reset(&mut self, sequence: u32) {

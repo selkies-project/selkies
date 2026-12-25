@@ -30,6 +30,7 @@
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
+#[cfg(target_os = "linux")]
 pub mod app;
 pub mod audio;
 pub mod client;
@@ -52,12 +53,15 @@ pub mod wiring;
 mod policy_tests;
 #[cfg(test)]
 mod server_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod socket_tests;
 #[cfg(test)]
 pub(crate) mod testkit;
 
-pub use handler::{PeerInfo, PeerSocket, routes, websocket_handler};
+/// The accepted socket's descriptor extension, where the kernel's socket counters exist.
+#[cfg(target_os = "linux")]
+pub use handler::PeerSocket;
+pub use handler::{PeerInfo, routes, websocket_handler};
 pub use host::WsDeps;
 pub use server::{Timings, WsService};
 

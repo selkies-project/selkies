@@ -1828,3 +1828,17 @@ async fn a_pad_with_motion_has_sensors_beside_it_and_is_replugged_for_them() {
         "kernel pads take no motion"
     );
 }
+
+/// A host without a driver has no slots to drive: a page's messages change nothing, and its pads'
+/// motion is not asked for.
+#[test]
+fn a_host_without_gamepads_takes_no_pad() {
+    let slots = GamepadSlots::new(&scratch("no-driver"), false);
+    assert!(slots.available() && slots.motion_available());
+    slots.available.store(false, Ordering::Relaxed);
+    assert!(slots.handle_message(7, "js,c,0,UFJPQkU=,6,17"));
+    slots.handle_message(7, "js,b,0,0,1");
+    assert!(slots.associations().is_empty());
+    assert_eq!(slots.pad(0).unwrap().held_count(), 0);
+    assert!(!slots.motion_available());
+}

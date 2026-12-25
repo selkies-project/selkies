@@ -729,6 +729,20 @@ mod tests {
         assert_eq!(calls.take(), ["[90, 3c, 64] Keys"]);
     }
 
+    /// Windows has none of the sinks yet, so a page hears there what one hears in a session of
+    /// Linux without them.
+    #[cfg(windows)]
+    #[test]
+    fn a_page_is_told_there_is_nowhere_for_an_input_on_windows() {
+        let inputs = MidiInputs::with(Box::new(publish));
+        let (answer, answers) = std::sync::mpsc::channel();
+        let answer = move |action: &str| answer.send(action.to_string()).unwrap();
+        inputs.handle(1, "midi,c,0,S2V5cw==,tab", answer).unwrap();
+        let told = answers.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(told.as_deref(), Ok(UNAVAILABLE));
+        assert!(inputs.table.lock().sources.is_empty());
+    }
+
     #[test]
     fn devices_of_one_name_are_told_apart() {
         let (inputs, calls) = table();

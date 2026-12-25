@@ -117,6 +117,27 @@ const BACKSPACE = 0xff08;
     check('a composition in the assist field is left alone', input.isComposing && input._assistComposing && keys.length === 0,
           `${input.isComposing} ${keys.join(',')}`);
 }
+{
+    const { input, keys } = composing('', true);
+    Input.keysOnly = true;
+    input._chordEchoPending = (): boolean => false;
+    input._releaseZoomControl = (): void => {};
+    input._resetAssist = (): void => { input._assistTyped = ''; };
+    input._assistTyped = '';
+    const assist = (value: string): HTMLInputElement => standIn<HTMLInputElement>({ tagName: 'INPUT', value });
+    /** The soft keyboard changes the assist field to `value`. */
+    const field = (value: string): void =>
+        input._handleMobileInput(standIn<InputEvent>({ target: assist(value) }));
+    for (const preedit of ['\u314e', '\ud558', '\ud55c']) field(preedit);
+    check('a syllable composed in the assist field sends nothing until it is finished', keys.length === 0, keys.join(','));
+    input._assistCompositionEnd(standIn<CompositionEvent>({ target: assist('\ud55c') }));
+    check('and then the syllable without a backspace', keys.join(',') === String(0x0100d55c), keys.join(','));
+    keys.length = 0;
+    input._resetAssist();
+    input.isComposing = true;
+    field('he');
+    check('Latin letters a soft keyboard composes are sent as they come', keys.join(',') === '104,101', keys.join(','));
+}
 Input.keysOnly = false;
 
 process.exit(failed ? 1 : 0);

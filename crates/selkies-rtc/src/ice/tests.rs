@@ -1268,7 +1268,13 @@ async fn srflx_through_the_mux() {
         servers: vec![IceServer::new(&format!("stun:127.0.0.1:{stun_port}"))],
         ..mux_config(&mux, false)
     };
+    let started = Instant::now();
     let server = Harness::new(config).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "the first query leaves, though the socket is new: {:?}",
+        started.elapsed()
+    );
     let srflx: Vec<_> = server
         .conn
         .local_candidates()
@@ -1940,8 +1946,16 @@ async fn held_ports_are_retried_past_in_every_order() {
         let server = Harness::new(config).await;
         landed.extend(server.host_candidates().iter().map(|c| c.port));
         drop(server);
-        // The socket closes as its reader task ends, which takes a turn of the runtime.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // The socket closes as its reader task ends, which takes a turn of the runtime and on
+        // Windows some more.
+        let released = async {
+            while std::net::UdpSocket::bind((LOOPBACK, free)).is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), released)
+            .await
+            .expect("a dropped connection gives its port back");
     }
     assert_eq!(
         landed,
@@ -2112,17 +2126,15 @@ async fn the_topology_binds_every_host_address_once_and_hands_it_to_every_peer()
 async fn an_ignored_interface_gets_no_mux_socket_and_no_host_candidate() {
     let _no_fork = FORK.read().await;
     let every = host_addresses(true, true, &[]);
-    let interfaces = rtc_shared::ifaces::ifaces().unwrap();
-    let name = interfaces
+    let interfaces = super::gather::interfaces();
+    let (name, _) = interfaces
         .iter()
-        .find(|i| i.addr.is_some_and(|a| every.first() == Some(&a.ip())))
-        .expect("the sandbox has a non-loopback interface")
-        .name
-        .clone();
+        .find(|(_, addr)| every.first() == Some(&addr.ip()))
+        .expect("the sandbox has a non-loopback interface");
     let left_out: Vec<IpAddr> = interfaces
         .iter()
-        .filter(|i| i.name == name)
-        .filter_map(|i| i.addr.map(|a| a.ip()))
+        .filter(|(listed, _)| listed == name)
+        .map(|(_, addr)| addr.ip())
         .collect();
     let topology = IceTopology {
         udp_mux_port: free_udp_port(),
@@ -2159,6 +2171,86 @@ async fn an_ignored_interface_gets_no_mux_socket_and_no_host_candidate() {
     muxes.close().await;
 }
 
+/// A STUN server on loopback that answers the requests `answers` says yes to.
+pub(crate) fn stun_server(answers: impl Fn(SocketAddr) -> bool + Send + 'static) -> u16 {
+    let socket = std::net::UdpSocket::bind((LOOPBACK, 0)).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let socket = UdpSocket::from_std(socket).unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            let Ok(request) = stun::parse(&buf[..n]) else {
+                continue;
+            };
+            if !answers(from) {
+                continue;
+            }
+            let mut answer = rtc_stun::message::Message::new();
+            answer
+                .build(&[
+                    Box::new(request.transaction_id),
+                    Box::new(rtc_stun::message::BINDING_SUCCESS),
+                    Box::new(rtc_stun::xoraddr::XorMappedAddress {
+                        ip: from.ip(),
+                        port: from.port(),
+                    }),
+                ])
+                .unwrap();
+            let _ = socket.send_to(&answer.raw, from).await;
+        }
+    });
+    port
+}
+
+/// An address the STUN server cannot answer, as an isolated network's or a host-only bridge's
+/// is, holds the gathering no longer than the offer waits for any answer.
+#[tokio::test]
+async fn an_address_without_an_answer_does_not_hold_the_gathering() {
+    let bridge: IpAddr = "127.0.0.2".parse().unwrap();
+    let port = stun_server(move |from| from.ip() != bridge);
+    let config = IceConfig {
+        servers: vec![IceServer::new(&format!("stun:127.0.0.1:{port}"))],
+        addresses: Some(vec![bridge, LOOPBACK]),
+        ..loopback_config(true, false)
+    };
+    let started = Instant::now();
+    let harness = Harness::new(config).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "gathered in {:?}",
+        started.elapsed()
+    );
+    let reflexive = harness.conn.local_candidates().iter();
+    assert_eq!(
+        reflexive.filter(|c| c.kind == CandidateType::Srflx).count(),
+        1,
+        "with the address that was answered"
+    );
+}
+
+/// A STUN server no packet reaches holds the gathering for the offer's wait alone, and is given
+/// up in the end.
+#[tokio::test]
+async fn a_silent_stun_server_does_not_hold_the_gathering() {
+    let port = stun_server(|_| false);
+    let config = IceConfig {
+        servers: vec![IceServer::new(&format!("stun:127.0.0.1:{port}"))],
+        ..loopback_config(true, false)
+    };
+    let started = Instant::now();
+    let mut harness = Harness::new(config).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "gathered in {:?}",
+        started.elapsed()
+    );
+    assert!(harness.conn.gathering() && harness.host_candidates().len() == 1);
+    let given_up = tokio::time::timeout(Duration::from_secs(7), harness.conn.late_candidate());
+    assert_eq!(given_up.await.expect("the queries end"), None);
+    assert!(!harness.conn.gathering());
+}
+
 /// A TURN server that answers nothing does not hold the gathering: the host candidates come
 /// back at once and the allocation is left running.
 #[tokio::test]
@@ -2181,7 +2273,7 @@ async fn a_silent_turn_server_does_not_hold_the_gathering() {
         started.elapsed()
     );
     assert!(!harness.host_candidates().is_empty());
-    assert!(harness.conn.relay_pending());
+    assert!(harness.conn.gathering());
 }
 
 // --- a real TURN server ---------------------------------------------------------------------
@@ -2429,7 +2521,7 @@ async fn a_relay_trickled_after_the_checks_began_carries_the_pair() {
     };
     let mut server = Harness::new(config).await;
     assert!(
-        server.conn.relay_pending(),
+        server.conn.gathering(),
         "the allocation outlasts the gathering"
     );
     assert!(server.conn.local_candidates().is_empty());
@@ -2447,7 +2539,7 @@ async fn a_relay_trickled_after_the_checks_began_carries_the_pair() {
         .set_remote_parameters(server.conn.local_parameters());
     server.start();
     client.start();
-    let relay = server.conn.late_relay().await.expect("the relay lands");
+    let relay = server.conn.late_candidate().await.expect("the relay lands");
     assert_eq!(relay.kind, CandidateType::Relay);
     client
         .conn
@@ -2492,9 +2584,9 @@ async fn ice_completes_over_a_relay_candidate() {
             ..loopback_config(true, false)
         };
         let mut server = Harness::new(config).await;
-        if server.conn.relay_pending() {
+        if server.conn.gathering() {
             assert!(
-                server.conn.late_relay().await.is_some(),
+                server.conn.late_candidate().await.is_some(),
                 "{label}: the relay lands"
             );
         }

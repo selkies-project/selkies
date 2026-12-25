@@ -136,6 +136,7 @@ impl Principal {
     /// no token policy (`!tokens_secure`) the embedding is a server with no credentials, so
     /// everyone it lets through is the operator; with one, the handshake is anonymous and its
     /// token decides its role, as on this server's own socket.
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn of_embedding(tokens_secure: bool) -> Principal {
         if tokens_secure {
             Principal::Anonymous

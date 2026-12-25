@@ -48,9 +48,40 @@ pub(crate) enum TransactionType {
         nonce: TextAttribute,
         allocation: TransactionId,
     },
-    CreatePermissionRequest(RelayedAddr, Option<SocketAddr>),
-    RefreshRequest(RelayedAddr),
-    ChannelBindRequest(RelayedAddr, SocketAddr),
+    CreatePermissionRequest(RelayedAddr, Option<SocketAddr>, StaleNonceRetry),
+    /// The allocation, and the lifetime the request asked for: zero when it is a `close()`.
+    RefreshRequest(RelayedAddr, Duration, StaleNonceRetry),
+    ChannelBindRequest(RelayedAddr, SocketAddr, StaleNonceRetry),
+}
+
+/// What a request sent again after a 438 (Stale Nonce) carries over from the first one.
+///
+/// RFC 8489 §9.2.5 has the client retry a request rejected with 438 using the nonce in the
+/// rejection. The retry is a new transaction with a new id, but it is still the request the
+/// caller made: anything reported about it names `first_id`, the id the caller was handed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StaleNonceRetry {
+    pub(crate) first_id: TransactionId,
+    /// How many times this request has already been rejected with 438.
+    pub(crate) rejections: u16,
+}
+
+impl StaleNonceRetry {
+    /// A request on its first attempt, sent under `id`.
+    pub(crate) fn first(id: TransactionId) -> Self {
+        Self {
+            first_id: id,
+            rejections: 0,
+        }
+    }
+
+    /// The same request, sent again after one more 438.
+    pub(crate) fn rejected(self) -> Self {
+        Self {
+            first_id: self.first_id,
+            rejections: self.rejections + 1,
+        }
+    }
 }
 
 impl TransactionType {
@@ -62,7 +93,7 @@ impl TransactionType {
                 METHOD_ALLOCATE
             }
             TransactionType::CreatePermissionRequest(..) => METHOD_CREATE_PERMISSION,
-            TransactionType::RefreshRequest(_) => METHOD_REFRESH,
+            TransactionType::RefreshRequest(..) => METHOD_REFRESH,
             TransactionType::ChannelBindRequest(..) => METHOD_CHANNEL_BIND,
         }
     }
@@ -225,7 +256,9 @@ impl TransactionMap {
         eto
     }
 
-    pub(crate) fn handle_timeout(&mut self, now: Instant) {
+    /// Retransmits what is due, and removes and returns the transactions that ran out of
+    /// retransmissions, so the client can undo the state that was waiting on their answers.
+    pub(crate) fn handle_timeout(&mut self, now: Instant) -> Vec<Transaction> {
         let mut keys = vec![];
         for (key, tr) in self.tr_map.iter_mut() {
             tr.handle_timeout(now);
@@ -234,16 +267,24 @@ impl TransactionMap {
             }
         }
 
+        let mut timed_out = vec![];
         for key in keys {
-            let exhausted = self.tr_map.remove(&key);
-            // The authenticated Allocate retry is the one request whose caller knows it by
-            // another id than the one on the wire.
-            let timed_out = match exhausted.as_ref().map(|tr| &tr.transaction_type) {
-                Some(TransactionType::AllocateRequest { allocation, .. }) => *allocation,
+            let Some(tr) = self.tr_map.remove(&key) else {
+                continue;
+            };
+            // Where the request on the wire and the one its caller knows have different ids:
+            // the authenticated Allocate retry, and a request sent again after a 438 (Stale Nonce).
+            let id = match &tr.transaction_type {
+                TransactionType::AllocateRequest { allocation, .. } => *allocation,
+                TransactionType::CreatePermissionRequest(_, _, retry)
+                | TransactionType::RefreshRequest(_, _, retry)
+                | TransactionType::ChannelBindRequest(_, _, retry) => retry.first_id,
                 _ => key,
             };
-            self.events.push_back(Event::TransactionTimeout(timed_out));
+            self.events.push_back(Event::TransactionTimeout(id));
+            timed_out.push(tr);
         }
+        timed_out
     }
 
     pub(crate) fn poll_transmit(&mut self) -> Option<TransportMessage<BytesMut>> {

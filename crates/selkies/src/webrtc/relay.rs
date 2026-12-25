@@ -273,6 +273,8 @@ mod tests {
         got
     }
 
+    /// Windows sleeps no shorter than its timer's 16 ms, under which neither side is the slower.
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn slower_consumer_gets_recent_frames_not_a_backlog() {
         let source = latest();

@@ -21,12 +21,15 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+/// The descriptor the kernel socket counters probe; the kernel's own, where it has one.
+#[cfg(target_os = "linux")]
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use futures::{Sink, SinkExt};
 use log::{debug, error, warn};
 use parking_lot::{Mutex, RwLock};
@@ -225,14 +228,38 @@ pub trait SocketLink: Send + Sync {
     /// (`TCP_INFO.tcpi_bytes_acked`), which the socket's other writers cannot move; `None`
     /// where the kernel reports none.
     fn bytes_acked(&self) -> Option<i64>;
+
+    /// The mode this link is of, as an operator reads it of a session.
+    fn mode(&self) -> &'static str {
+        "websockets"
+    }
+
+    /// Whether audio passes bulk frames on the way: it needs no pieces to go between, and may be
+    /// lost without the page counting it (`Flight::wrote`).
+    fn sends_apart(&self) -> bool {
+        false
+    }
+
+    /// Whether the link takes another bulk frame now; the writer holds one back until it does.
+    fn takes_bulk(&self) -> bool {
+        true
+    }
+
+    /// Resolves as the link may take a bulk frame again, for one that ever does not.
+    fn bulk_taken(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
 }
 
 /// A TCP socket's kernel view, by its descriptor. The descriptor stays valid for as long as
 /// the connection it belongs to, which outlives every send that probes it.
+/// Linux alone: the socket counters it reads are the kernel's own.
+#[cfg(target_os = "linux")]
 pub struct TcpLink {
     fd: RawFd,
 }
 
+#[cfg(target_os = "linux")]
 impl TcpLink {
     pub fn new(fd: RawFd) -> TcpLink {
         TcpLink { fd }
@@ -240,9 +267,11 @@ impl TcpLink {
 }
 
 /// Offset of `tcpi_bytes_acked` in Linux's `struct tcp_info`.
+#[cfg(target_os = "linux")]
 const TCPI_BYTES_ACKED: usize = 120;
 /// Hold a WebSocket's kernel send buffer to `NOTSENT_LOWAT_BYTES` unsent; a socket that refuses
 /// keeps the kernel's default, which only moves where a backlog waits.
+#[cfg(target_os = "linux")]
 pub fn bound_unsent(fd: RawFd) {
     let lowat = NOTSENT_LOWAT_BYTES;
     // SAFETY: `fd` is the socket's own descriptor for the call, and the option is an int.
@@ -261,8 +290,10 @@ pub fn bound_unsent(fd: RawFd) {
 }
 
 /// Linux `SIOCOUTQNSD`.
+#[cfg(target_os = "linux")]
 const SIOCOUTQNSD: libc::c_ulong = 0x894B;
 
+#[cfg(target_os = "linux")]
 impl SocketLink for TcpLink {
     fn unsent_bytes(&self) -> Option<i64> {
         let mut unsent: libc::c_int = 0;
@@ -475,6 +506,11 @@ impl SessionPing for ClientPing {
 }
 
 impl Client {
+    /// The mode this page's link is of ([`SocketLink::mode`]).
+    pub fn mode(&self) -> &'static str {
+        self.link.mode()
+    }
+
     /// A client with its outbox and abort signal, which the connection's writer and reader
     /// tasks take.
     pub fn new(
@@ -1313,7 +1349,7 @@ impl Pieces {
     /// `out` cut into pieces, where it is a video frame toward a page that joins them and would
     /// hold a narrowed path past `PIECE_S` in one write; `None` to write it whole.
     fn cut(client: &Client, out: &Outgoing) -> Option<Pieces> {
-        if out.bulk.is_none() || !client.frag() {
+        if out.bulk.is_none() || !client.frag() || client.link.sends_apart() {
             return None;
         }
         let Frame::Binary(data) = &out.frame else {
@@ -1511,7 +1547,7 @@ pub async fn run_writer<S>(
         let held = rest
             .front()
             .and_then(|out| out.bulk.as_ref())
-            .is_some_and(|waiting| !client.bulk_clear(waiting))
+            .is_some_and(|waiting| !client.bulk_clear(waiting) || !client.link.takes_bulk())
             && !rest
                 .iter()
                 .skip(1)
@@ -1542,6 +1578,7 @@ pub async fn run_writer<S>(
                 }
                 // An ack says more arrived; the tick ends a wait that ran too long.
                 _ = client.flight_wake.notified(), if held => {}
+                () = client.link.bulk_taken(), if held => {}
                 _ = tokio::time::sleep(FLIGHT_HELD_TICK), if held => {}
             }
             continue;
@@ -1584,7 +1621,7 @@ pub async fn run_writer<S>(
         let bulk = out.bulk.is_some();
         // What the page counts of it: the bytes of a binary message, and the frame it will
         // name once it has it.
-        let (counted, frame, key, opens) = match &out.frame {
+        let (len, frame, key, opens) = match &out.frame {
             Frame::Binary(data) => (
                 data.len(),
                 frame_id(data).filter(|_| bulk),
@@ -1593,6 +1630,12 @@ pub async fn run_writer<S>(
             ),
             _ => (0, None, false, false),
         };
+        // Sent apart, what is not a bulk frame may be lost, and the page leaves it uncounted.
+        let counted = if bulk || !client.link.sends_apart() {
+            len
+        } else {
+            0
+        };
         let began = now();
         let message = client.ping_message(out.frame);
         let result = write_message(&mut sink, &mut abort, &client, message).await;
@@ -1600,7 +1643,7 @@ pub async fn run_writer<S>(
             if out.stale_at.is_some() {
                 client
                     .audio_written
-                    .fetch_add(counted as u64, Ordering::Relaxed);
+                    .fetch_add(len as u64, Ordering::Relaxed);
             }
             let at = now();
             // What goes between two pieces crosses the path ahead of the next.
@@ -1790,9 +1833,10 @@ pub(crate) mod testing {
                     let link = task_link.clone();
                     tokio::spawn(async move {
                         loop {
+                            let tick = std::time::Instant::now();
                             tokio::time::sleep(Duration::from_millis(10)).await;
                             let pending = link.pending.load(Ordering::Relaxed);
-                            let take = pending.min((rate * 0.01) as i64);
+                            let take = pending.min((rate * tick.elapsed().as_secs_f64()) as i64);
                             link.pending.fetch_sub(take, Ordering::Relaxed);
                             link.acked.fetch_add(take, Ordering::Relaxed);
                         }
@@ -1994,7 +2038,7 @@ pub(crate) mod testing {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::testing::*;
     use super::*;

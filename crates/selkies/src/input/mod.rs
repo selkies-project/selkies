@@ -51,9 +51,17 @@
 //! is its own (`START_VIDEO`, `STOP_VIDEO`, a viewer's `SETTINGS`, and the other verbs of its
 //! data plane), and hands the rest to [`Dispatcher::on_message`], which holds it to the
 //! authority again before any handler runs.
+//!
+//! On Windows there is neither display server: [`windows_link`] stands in for the X server's
+//! connection behind [`x11_link::XLink`], over `SendInput`, so the keyboard shim and the worker keep
+//! their ordering and their overlay behavior. `windows_queue` carries the events across the
+//! desktops of a session, and `windows_keys` names the keys. A pen is Windows' own synthetic one
+//! (`windows_pointer`), whose frames `windows_pen` makes of a browser's samples, and so are the
+//! contacts of a page's fingers ([`touch`]).
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
+#[cfg(target_os = "linux")]
 pub mod atspi_caret;
 pub mod authority;
 pub mod command;
@@ -63,14 +71,31 @@ pub mod handler;
 pub mod keysym_names;
 pub mod keysyms;
 pub mod pointer;
+#[cfg_attr(windows, path = "process_win.rs")]
+mod process;
 pub mod seat;
+pub mod touch;
+#[cfg_attr(windows, path = "wayland_keymap_win.rs")]
 pub mod wayland_keymap;
+#[cfg(any(windows, test))]
+pub mod windows_keys;
+#[cfg(windows)]
+pub mod windows_link;
+#[cfg(any(windows, test))]
+pub mod windows_pen;
+#[cfg(windows)]
+pub mod windows_pointer;
+#[cfg(any(windows, test))]
+pub mod windows_queue;
 pub mod x11_keyboard;
+#[cfg(target_os = "linux")]
 pub mod x11_link;
+#[cfg(windows)]
+pub use windows_link as x11_link;
 pub mod x11_pen;
 pub mod x11_worker;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 use std::sync::Arc;
@@ -105,6 +130,11 @@ pub trait InputHost: Send + Sync {
     fn send_cursor(&self, cursor: &CursorMessage);
     /// The displays' rectangles in the combined desktop layout.
     fn display_layouts(&self) -> Layouts;
+    /// Desktop pixels per stream pixel on each axis of a display, where its capture scales what it
+    /// streams.
+    fn video_to_native_scale(&self, _display_id: &str) -> Option<(f64, f64)> {
+        None
+    }
     /// `r,<w>x<h>`: a resize request for a display, passed through verbatim.
     async fn resize(&self, resolution: &str, display_id: &DisplayId);
     /// `s,<scale>`: a DPI scale for a display.
@@ -150,8 +180,8 @@ pub trait InputHost: Send + Sync {
     /// The session behind the displays changed after they connected (a rootful Xwayland came
     /// up): the pages are told again what a second display can do.
     fn session_screens_changed(&self);
-    /// What the backend takes of a page's input changed (`Dispatcher::pen_available`): the pages
-    /// are sent the display config again.
+    /// What the backend takes of a page's input changed (`Dispatcher::pen_available`,
+    /// `touch_available`): the pages are sent the display config again.
     async fn input_capabilities_changed(&self);
 }
 
@@ -169,6 +199,10 @@ pub trait GamepadSink: Send + Sync {
     fn release_conn(&self, conn: ConnId);
     /// Disassociate the one-based `slots` the connection's pads drive.
     fn release_slots(&self, conn: ConnId, slots: &[u8]);
+    /// Whether the host has gamepads at all.
+    fn available(&self) -> bool {
+        true
+    }
     /// Whether a slot takes a pad's motion (`js,m`).
     fn motion_available(&self) -> bool {
         false
@@ -186,6 +220,10 @@ impl GamepadSink for GamepadSlots {
 
     fn release_slots(&self, conn: ConnId, slots: &[u8]) {
         self.release_slots_for_conn(conn, slots);
+    }
+
+    fn available(&self) -> bool {
+        GamepadSlots::available(self)
     }
 
     fn motion_available(&self) -> bool {

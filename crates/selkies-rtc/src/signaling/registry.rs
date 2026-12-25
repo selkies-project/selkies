@@ -22,9 +22,9 @@
 //! a second display never supersedes the primary. Two live auto-reconnecting pages would
 //! trade a session forever, so past `eviction_storm_limit` takeovers inside
 //! `eviction_storm_window` the newest claimant is refused with 4000 and the holder stays. A
-//! viewer never supersedes a live controller; it reaps a dead one, and a secondary display's
-//! viewer without a controller is refused, since that display exists only through its
-//! controller's layout.
+//! viewer never supersedes a live controller; it reaps a dead one. A viewer of a secondary
+//! display is let in whether or not that display has a controller: the server peer shows it
+//! another while it has none.
 //!
 //! A client whose socket was cut with no close frame keeps its session for `session_hold`
 //! when its hello named a resume key: a hello naming that key takes the session over under
@@ -316,7 +316,8 @@ impl PeerRegistry {
         })
     }
 
-    /// A fatal verdict on one peer's socket, as a refused secondary display gets.
+    /// End one peer's socket from here: with the fatal verdict a refused secondary display gets, or
+    /// with a code its page signs in again from.
     pub fn close_peer(&self, peer_id: &str, code: u16, reason: &str) {
         if let Some(peer) = self.state().peers.get(peer_id) {
             peer.socket.close(code, reason);
@@ -897,23 +898,16 @@ impl PeerRegistry {
                 info!(target: "signaling", "Evicting controller {pid} for reconnect from {raddr}");
             }
         }
-        if client_type == Some(ClientType::Viewer) {
-            if let Some(pid) = controller.clone() {
-                let dead = state
-                    .peers
-                    .get(&pid)
-                    .is_some_and(|peer| peer.socket.is_closed());
-                if dead && !state.holds.contains_key(&pid) {
-                    Self::evict_dead_peer(state, &pid);
-                    controller = None;
-                    info!(target: "signaling", "Evicting dead controller {pid} ahead of viewer from {raddr}");
-                }
-            }
-            if controller.is_none() && display != "primary" {
-                return Err(verdict(
-                    "No controller detected. A secondary display's viewer requires that display's controller.",
-                    format!("No controller for display {display}; rejecting viewer from {raddr}"),
-                ));
+        if client_type == Some(ClientType::Viewer)
+            && let Some(pid) = controller
+        {
+            let dead = state
+                .peers
+                .get(&pid)
+                .is_some_and(|peer| peer.socket.is_closed());
+            if dead && !state.holds.contains_key(&pid) {
+                Self::evict_dead_peer(state, &pid);
+                info!(target: "signaling", "Evicting dead controller {pid} ahead of viewer from {raddr}");
             }
         }
         Ok(())

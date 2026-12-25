@@ -18,6 +18,8 @@
 # libglvnd release pinned here, and where the image's libdrm headers predate the
 # formats it lists (CentOS 7's 2.4.97), those of the libdrm release pinned here,
 # still linking the image's libdrm, whose functions it calls are all older.
+# The two Present flags it asks a server about that the image's libxcb headers
+# (1.13 in both) predate are named to the compiler, as the protocol numbers them.
 #
 # Runs in the bundle's glibc build image after infra/bundle/deps.sh, once into
 # the toolchain image (infra/bundle/Dockerfile); a <prefix> holding a finished
@@ -30,8 +32,8 @@ set -eux
 PREFIX="$(mkdir -p "${1:?usage: egl-x11.sh <prefix>}" && readlink -f "$1")"
 [ ! -f "${PREFIX}/.complete" ] || exit 0
 REPO="$(dirname "$(readlink -f "$0")")/../.."
-EGL_X11_TAG="v1.0.6"
-EGL_X11_SHA256="370870b0dea12dde0ddac0b77594ff94215cf2694ac0a5ded98f5d2f9864f6e0"
+EGL_X11_TAG="v1.0.7"
+EGL_X11_SHA256="eea8a2ecac5fc6b4b45fef37680b6087a87ea9b8a6a3b43f31d81dc5e9ce46ea"
 PLATFORM_TAG="1.2.1"
 PLATFORM_SHA256="5089ceb054ca50c85837f015756a3d0f2f75cf2a98c9e5fbcbcfb8206137f76e"
 GLVND_TAG="v1.7.0"
@@ -81,7 +83,13 @@ ninja -C "${WORK}/platform-build" install
 
 fetch "https://github.com/NVIDIA/egl-x11/archive/refs/tags/${EGL_X11_TAG}.tar.gz" \
     "${EGL_X11_SHA256}" "${WORK}/egl-x11"
-meson setup "${WORK}/egl-x11/build" "${WORK}/egl-x11" --prefix=/usr --libdir=lib --buildtype=release
+present_flags=""
+if ! printf '#include <xcb/present.h>\nint option = XCB_PRESENT_OPTION_ASYNC_MAY_TEAR;\n' \
+        | cc -x c -c -o /dev/null - 2> /dev/null; then
+    present_flags="-DXCB_PRESENT_OPTION_ASYNC_MAY_TEAR=16 -DXCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR=8"
+fi
+CFLAGS="${CFLAGS:-} ${present_flags}" meson setup "${WORK}/egl-x11/build" "${WORK}/egl-x11" \
+    --prefix=/usr --libdir=lib --buildtype=release
 DESTDIR="${WORK}/stage" ninja -C "${WORK}/egl-x11/build" install
 mkdir -p "${PREFIX}/lib" "${PREFIX}/share/egl/egl_external_platform.d"
 for platform in xcb xlib; do

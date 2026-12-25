@@ -465,6 +465,16 @@ pub struct CaptureInstance {
     pub settings: CaptureSettings,
 }
 
+/// The place of a viewer that asked for a display other than the primary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewerPlace {
+    /// The display its page asked for.
+    pub asked: DisplayId,
+    /// The display it is shown: `asked` while a controller streams that one, the primary
+    /// otherwise.
+    pub shown: DisplayId,
+}
+
 /// The table every frame reads (module docs).
 #[derive(Default)]
 pub struct Registry {
@@ -472,6 +482,8 @@ pub struct Registry {
     pub clients: BTreeMap<ClientId, Arc<Client>>,
     /// Each display's owning socket, which may have just gone (the reconnect grace).
     pub owners: HashMap<DisplayId, ClientId>,
+    /// Viewers that asked for a secondary display ([`Registry::settle_viewers`]).
+    pub viewers: HashMap<ClientId, ViewerPlace>,
     pub links: HashMap<DisplayId, Arc<Mutex<DisplayLink>>>,
     /// Controllers beside the primary's owner, oldest first, with their tab.
     pub co_controllers: Vec<(ClientId, Option<String>)>,
@@ -507,15 +519,73 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// The clients a display streams to, sorted: for the primary every client but the secondary
-    /// owners and the paused, for a secondary its owner alone.
+    /// The display a socket is shown: the secondary it owns, or the one a viewer was given,
+    /// else the primary.
+    pub fn shown_to(&self, client: ClientId) -> &str {
+        self.viewers
+            .get(&client)
+            .map(|place| place.shown.as_str())
+            .or_else(|| {
+                self.owners
+                    .iter()
+                    .find(|(d, o)| **o == client && d.as_str() != PRIMARY_DISPLAY)
+                    .map(|(d, _)| d.as_str())
+            })
+            .unwrap_or(PRIMARY_DISPLAY)
+    }
+
+    /// The display a viewer that asked for `asked` gets: that one while a connected controller
+    /// streams it, the primary otherwise. A view-only link never opens a display.
+    fn given<'a>(&self, asked: &'a str) -> &'a str {
+        let streamed = self.running.contains(asked)
+            && self
+                .owners
+                .get(asked)
+                .is_some_and(|owner| self.clients.contains_key(owner));
+        if streamed { asked } else { PRIMARY_DISPLAY }
+    }
+
+    /// Seat a viewer that asks for `asked`; the display it is shown.
+    pub fn seat_viewer(&mut self, client: ClientId, asked: &str) -> DisplayId {
+        if asked == PRIMARY_DISPLAY {
+            self.viewers.remove(&client);
+            return PRIMARY_DISPLAY.to_string();
+        }
+        let shown = self.given(asked).to_string();
+        let place = ViewerPlace {
+            asked: asked.to_string(),
+            shown: shown.clone(),
+        };
+        self.viewers.insert(client, place);
+        shown
+    }
+
+    /// Follow the controllers with every viewer ([`Self::given`]). The viewers moved, each with
+    /// the display it is on now.
+    pub fn settle_viewers(&mut self) -> Vec<(ClientId, DisplayId)> {
+        let moved: Vec<(ClientId, DisplayId)> = self
+            .viewers
+            .iter()
+            .map(|(client, place)| (*client, place, self.given(&place.asked)))
+            .filter(|(_, place, given)| place.shown != *given)
+            .map(|(client, _, given)| (client, given.to_string()))
+            .collect();
+        for (client, shown) in &moved {
+            if let Some(place) = self.viewers.get_mut(client) {
+                place.shown.clone_from(shown);
+            }
+        }
+        moved
+    }
+
+    /// The clients a display streams to, sorted: for the primary every client but the paused and
+    /// those shown a secondary, for a secondary its owner and the unpaused viewers shown it.
     pub fn streams_to(&self, display_id: &str) -> Vec<ClientId> {
         let mut clients: Vec<ClientId> = if display_id == PRIMARY_DISPLAY {
-            let secondary = self.secondary_owners();
             self.clients
                 .keys()
                 .copied()
-                .filter(|c| !secondary.contains(c) && !self.video_paused.contains(c))
+                .filter(|c| !self.on_secondary(*c) && !self.video_paused.contains(c))
                 .collect()
         } else {
             self.owners
@@ -523,10 +593,29 @@ impl Registry {
                 .copied()
                 .into_iter()
                 .filter(|o| self.clients.contains_key(o))
+                .chain(self.viewers_shown(display_id))
                 .collect()
         };
         clients.sort_unstable();
         clients
+    }
+
+    /// Whether a socket is shown a display other than the primary, as its owner or a viewer.
+    pub fn on_secondary(&self, client: ClientId) -> bool {
+        self.shown_to(client) != PRIMARY_DISPLAY
+    }
+
+    /// The connected, unpaused viewers shown the secondary `display_id`.
+    pub fn viewers_shown<'a>(&'a self, display_id: &'a str) -> impl Iterator<Item = ClientId> + 'a {
+        self.viewers
+            .iter()
+            .filter(move |(c, place)| {
+                place.shown == display_id
+                    && display_id != PRIMARY_DISPLAY
+                    && self.clients.contains_key(c)
+                    && !self.video_paused.contains(c)
+            })
+            .map(|(c, _)| *c)
     }
 
     /// The sockets owning a display other than the primary.
@@ -566,16 +655,15 @@ impl Registry {
             .collect()
     }
 
-    /// Sockets still consuming the primary broadcast: every client but the secondary owners
+    /// Sockets still consuming the primary broadcast: every client but those shown a secondary
     /// and the paused, a paused one with a rejoin pending counting as active, since it keeps
     /// the capture alive under a waking viewer.
     pub fn active_primary_consumers(&self, exclude: Option<ClientId>) -> Vec<ClientId> {
-        let secondary = self.secondary_owners();
         self.clients
             .keys()
             .copied()
             .filter(|c| {
-                !secondary.contains(c)
+                !self.on_secondary(*c)
                     && (!self.video_paused.contains(c) || self.waking.contains(c))
                     && Some(*c) != exclude
             })
@@ -612,10 +700,19 @@ pub struct ServerState {
     pub last_keyframe_request: HashMap<DisplayId, f64>,
     pub last_keyframe_log: HashMap<DisplayId, f64>,
     pub keyframe_log_suppressed: HashMap<DisplayId, u64>,
-    /// The reconnect debounce: each address's last connection, oldest first.
+    /// The reconnect debounce: each address's last connection of each kind of link, oldest first.
     pub last_connections: VecDeque<(String, f64)>,
+    /// The pages a switch of the link sends to connect anew, by address, and until when: each
+    /// passes the debounce once, or those behind one address would come back one by one.
+    pub moving: (HashMap<std::net::IpAddr, usize>, f64),
     pub last_cursor: Option<Json>,
     pub host_output_capacity: Option<i64>,
+    /// The monitors of the host, where the displays are those ([`super::host::Display`]).
+    pub host_monitor_count: Option<usize>,
+    /// The scale the last page of the primary left it at, read while the primary has none: with a
+    /// second display's page still there, the primary stands as it was laid out. `None` until a
+    /// page had it, and again once no display has a page.
+    pub primary_left: Option<f64>,
     pub audio_started: bool,
     pub monitor_started: bool,
 }
@@ -644,11 +741,21 @@ impl ServerState {
             last_keyframe_log: HashMap::new(),
             keyframe_log_suppressed: HashMap::new(),
             last_connections: VecDeque::new(),
+            moving: Default::default(),
             last_cursor: None,
             host_output_capacity: None,
+            host_monitor_count: None,
+            primary_left: None,
             audio_started: false,
             monitor_started: false,
         }
+    }
+
+    /// Whether a page of `ip` is awaited at `at` after a switch of the link, one page each time.
+    pub fn comes_back(&mut self, ip: std::net::IpAddr, at: f64) -> bool {
+        let (pages, until) = &mut self.moving;
+        let left = pages.get_mut(&ip).filter(|left| **left > 0 && at < *until);
+        left.map(|left| *left -= 1).is_some()
     }
 
     /// The stream settings of one display for its page: the display's, where it has an entry.
@@ -675,7 +782,7 @@ pub fn sanitize(name: &str, value: Option<&Json>) -> Option<Json> {
     settings::settings().sanitize_client_setting(name, value, "ws")
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::ws::testkit::settings_installed;

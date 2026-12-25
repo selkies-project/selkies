@@ -40,6 +40,7 @@ pub struct ConsoleState {
     absolute: [AtomicBool; 2],
     keyboard: [AtomicBool; 2],
     multitouch: [AtomicBool; 2],
+    ui_info: [AtomicBool; 2],
     caps_lock: [AtomicBool; 2],
 }
 
@@ -52,6 +53,7 @@ impl Default for ConsoleState {
             absolute: [AtomicBool::new(true), AtomicBool::new(true)],
             keyboard: [AtomicBool::new(true), AtomicBool::new(false)],
             multitouch: [AtomicBool::new(false), AtomicBool::new(false)],
+            ui_info: [AtomicBool::new(false), AtomicBool::new(false)],
             caps_lock: [AtomicBool::new(false), AtomicBool::new(false)],
         }
     }
@@ -122,6 +124,18 @@ impl ConsoleState {
         if let Some(slot) = slot(console) {
             self.multitouch[slot].store(available, Ordering::Release);
         }
+    }
+
+    /// Records whether an attached console exports `org.qemu.Display1.UIInfo`.
+    pub fn set_ui_info(&self, console: u32, available: bool) {
+        if let Some(slot) = slot(console) {
+            self.ui_info[slot].store(available, Ordering::Release);
+        }
+    }
+
+    /// Whether the console takes its screen's refresh rate, which `SetUIInfo` has no room for.
+    pub fn has_ui_info(&self, console: u32) -> bool {
+        slot(console).is_some_and(|slot| self.ui_info[slot].load(Ordering::Acquire))
     }
 
     /// Records whether the guest's Caps Lock light is on, from `Keyboard.Modifiers`.

@@ -1671,6 +1671,9 @@ mod timer_deadline_test;
 #[path = "retransmission_review_test.rs"]
 mod retransmission_review_test;
 
+#[path = "forward_tsn_receive_test.rs"]
+mod forward_tsn_receive_test;
+
 #[test]
 fn test_reconfig_backoff_must_double_once() -> Result<()> {
     let mut a = timed_test_association();
@@ -1832,6 +1835,9 @@ mod stream_scheduler_test;
 
 #[path = "transmit_reset_test.rs"]
 mod transmit_reset_test;
+
+#[path = "stopped_receive_test.rs"]
+mod stopped_receive_test;
 
 /// DATA that is `ahead` of what was received in sequence.
 fn data_ahead(a: &Association, ahead: u32, stream_identifier: StreamId) -> ChunkPayloadData {

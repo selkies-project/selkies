@@ -2431,7 +2431,7 @@ fn the_walk_stops_where_libwebrtcs_parser_stops() {
 /// A frame the H.264 packer cuts into `packets` fragments.
 fn fragmented(packets: usize) -> Bytes {
     let mut data = vec![0, 0, 0, 1, 0x65];
-    data.extend((0..packets * 1198 - 100).map(|i| (i % 251) as u8 + 1));
+    data.extend((0..packets * (codecs::PACKET_MAX - 2) - 100).map(|i| (i % 251) as u8 + 1));
     Bytes::from(data)
 }
 
@@ -2982,6 +2982,112 @@ fn the_paced_transport_lets_a_frame_out_at_the_pace_and_reports_it_on_the_wire()
     assert_eq!(tr.pacer().unwrap().bytes_queued(), 0);
 }
 
+/// A video sender behind the real pacer at 8 Mbit/s, and the clock its frames are pushed by.
+struct Paced {
+    s: RtpSender,
+    tr: super::super::transport::PacedTransport<Sink>,
+    now: f64,
+}
+
+impl Paced {
+    fn new() -> Self {
+        let mut s = RtpSender::new(Kind::Video, Box::new(Recorder::default()));
+        s.start(&parameters("video/H264", true)).unwrap();
+        let now = 1000.0;
+        let tr =
+            super::super::transport::PacedTransport::new(Sink::default(), Some(8_000_000), now);
+        Self { s, tr, now }
+    }
+
+    fn frame(&mut self, packets: usize, keyframe: bool) {
+        self.now += 0.01;
+        self.s.push_frame(
+            EncodedFrame {
+                data: fragmented(packets),
+                keyframe,
+                timestamp: (self.now * 90_000.0) as u32,
+                ..Default::default()
+            },
+            &mut self.tr,
+            self.now,
+        );
+    }
+
+    fn drain(&mut self, seconds: f64) {
+        let end = self.now + seconds;
+        while self.now < end {
+            self.now += 0.002;
+            self.tr.drain(self.now);
+            let events = self.tr.pacer().unwrap().take_events();
+            self.s.apply_pacer_events(events, &mut self.tr.twcc);
+        }
+    }
+
+    fn dead(&mut self) -> bool {
+        self.tr.pacer().unwrap().gop_dead()
+    }
+
+    /// The numbers the video took on the wire, in the order it went out.
+    fn numbers(&self) -> Vec<u16> {
+        let ssrc = self.s.ssrc().to_be_bytes();
+        let video = self.tr.sink().rtp.iter().filter(|d| d[8..12] == ssrc);
+        video.map(|d| u16::from_be_bytes([d[2], d[3]])).collect()
+    }
+}
+
+/// What a pacer reset drops leaves no gap in the numbers the peer receives: 1500 to 1960 of them
+/// ahead of a key frame of 350 to 600 packets ran it past libwebrtc's window of 2048.
+#[test]
+fn a_key_frame_after_a_reset_goes_on_from_the_last_packet_that_left() {
+    let mut h = Paced::new();
+    h.frame(20, true);
+    h.drain(0.1);
+    while !h.dead() {
+        h.frame(100, false);
+    }
+    // The frames until the key frame comes are refused, and take numbers as well.
+    for _ in 0..10 {
+        h.frame(100, false);
+    }
+    let left = h.numbers().len();
+    h.frame(300, true);
+    assert!(!h.dead());
+    h.drain(2.0);
+    let numbers = h.numbers();
+    assert_eq!(numbers.len(), left + 300, "the key frame leaves whole");
+    assert!(
+        numbers.windows(2).all(|w| w[1] == w[0].wrapping_add(1)),
+        "no gap and no number twice: {:?}",
+        numbers.windows(2).find(|w| w[1] != w[0].wrapping_add(1))
+    );
+}
+
+/// A number SRTP has used is not given out again, though its write failed; and what still waits in
+/// the pacer keeps its own.
+#[test]
+fn a_key_frame_takes_no_number_that_was_protected_or_waits() {
+    let mut h = Paced::new();
+    h.frame(5, true);
+    h.drain(0.1);
+    let sent = *h.numbers().last().unwrap();
+    h.tr.sink_mut().fail = true;
+    h.frame(1, false);
+    h.drain(0.01);
+    assert!(h.dead(), "a write that fails abandons the GOP");
+    h.tr.sink_mut().fail = false;
+    h.frame(1, true);
+    h.drain(0.1);
+    assert_eq!(*h.numbers().last().unwrap(), sent.wrapping_add(2));
+
+    let mut h = Paced::new();
+    h.frame(200, true);
+    h.frame(200, true);
+    h.drain(2.0);
+    let numbers = h.numbers();
+    assert_eq!(numbers.len(), 400);
+    assert!(numbers.windows(2).all(|w| w[1] == w[0].wrapping_add(1)));
+}
+
 // ---- transport-cc feedback: the route, and a frame end with nothing pacing
 
 #[test]
@@ -3044,6 +3150,59 @@ fn a_transport_that_paces_nothing_reports_the_frame_once_written() {
 }
 
 // ---- what a peer can send
+
+/// Every datagram of a frame fits a 1280-byte IPv6 path, SRTP's tag and a TURN channel's header
+/// on it: a key frame's packets, their retransmissions, and the FlexFEC repairs over them, with
+/// every extension the offer carries.
+#[test]
+fn no_datagram_outgrows_a_1280_byte_path() {
+    let mut h = Harness::selective();
+    h.s = RtpSender::new(Kind::Video, Box::new(h.rec.clone()));
+    let mut parameters = parameters("video/H264", true);
+    parameters.codecs = codecs::default_video_codecs();
+    parameters.header_extensions = codecs::default_header_extensions("video");
+    parameters.mux_id = Some("12".into());
+    h.s.start(&parameters).unwrap();
+    h.s.steer_fec(0.1, false);
+    // The slice's length varies, so some last packet is a full one and carries every extension.
+    for (id, extra) in (0..1200usize).step_by(7).enumerate() {
+        let mut data = h264::START_CODE.to_vec();
+        data.extend_from_slice(&[0x67, 0x42, 0xE0, 0x1F]);
+        data.extend_from_slice(h264::START_CODE);
+        data.push(0x65);
+        data.resize(data.len() + 6000 + extra, 7);
+        h.clock += 1.0;
+        h.tr.heard_at = h.clock;
+        let frame = EncodedFrame {
+            data: Bytes::from(data),
+            timestamp: 90_000 * id as u32,
+            keyframe: true,
+            dependency: Some((id as u16, None)),
+            ..EncodedFrame::default()
+        };
+        h.s.push_frame(frame, &mut h.tr, h.clock);
+        let first = h.s.sequence_number.wrapping_sub(5);
+        let nack = RtcpPacket::Rtpfb(RtpfbPacket::nack(
+            1,
+            h.s.ssrc(),
+            (0..5).map(|i| first.wrapping_add(i)).collect(),
+        ));
+        h.s.handle_rtcp(&nack, &mut h.tr, h.clock);
+    }
+    let largest = |ssrc: u32| {
+        let of = |d: &&Vec<u8>| d[8..12] == ssrc.to_be_bytes();
+        h.tr.rtp.iter().filter(of).map(|d| d.len() + 16).max()
+    };
+    let (media, rtx) = (
+        largest(h.s.ssrc()).unwrap(),
+        largest(h.s.rtx_ssrc()).unwrap(),
+    );
+    let fec = largest(h.s.fec_ssrc()).expect("repairs");
+    assert!(media.max(rtx) <= 1200, "media {media}, retransmitted {rtx}");
+    assert!(media.max(rtx) > 1100, "and no smaller than it must be");
+    // IPv6 40, UDP 8, a TURN channel 4.
+    assert!(fec + 52 <= 1280, "repair {fec}");
+}
 
 /// Random and mutated bytes against everything that parses what a peer sends: the crate's
 /// fuzz targets (`crates/selkies-rtc/fuzz`) run these same paths under coverage, this keeps
@@ -3334,6 +3493,54 @@ fn pli(h: &mut Harness) {
         fci: vec![],
     });
     h.s.handle_rtcp(&packet, &mut h.tr, h.clock);
+}
+
+/// The peer's feedback: `fci`, or one that names nothing new where it is empty.
+fn feedback(h: &mut Harness, fci: &[u8]) {
+    let packet = RtcpPacket::Rtpfb(RtpfbPacket {
+        fmt: RTCP_RTPFB_TWCC,
+        ssrc: 1,
+        media_ssrc: 2,
+        lost: vec![],
+        fci: fci.to_vec(),
+    });
+    h.s.handle_rtcp(&packet, &mut h.tr, h.clock);
+}
+
+#[test]
+fn a_key_frame_the_peer_wiped_with_its_full_buffer_is_followed_by_another() {
+    // Packet 40 alone, received: its number, a count of one, the reference time and the feedback
+    // count, a run of one small delta, the delta and the padding.
+    const ARRIVED: [u8; 12] = [0, 40, 0, 1, 0, 0, 1, 0, 0x20, 1, 4, 0];
+    // What the path delivers, how long after the first request the second came, whether the key
+    // frame had left by then, and whether a second key frame follows the first.
+    for (bps, after, left, again) in [
+        (60_000_000.0, 0.073, false, true),
+        (60_000_000.0, 0.073, true, true),
+        (60_000_000.0, 0.25, false, false),
+        (10_000_000.0, 0.073, false, false),
+    ] {
+        let case = format!("{bps} bps, {after} s after, left {left}");
+        let mut h = Harness::new(true, None, true, "video/H264");
+        h.s.rtt = Some(0.04);
+        h.s.set_repair_budget(Some(bps), Some(bps));
+        pli(&mut h);
+        assert_eq!(plis(&h), 1, "the first request asks: {case}");
+        if left {
+            key_on_wire(&mut h, 40, 270_000, false);
+        }
+        h.clock += after;
+        pli(&mut h);
+        assert_eq!(plis(&h), 1, "the second waits on the key frame: {case}");
+        if !left {
+            key_on_wire(&mut h, 40, 270_000, false);
+        }
+        feedback(&mut h, &[]);
+        assert_eq!(plis(&h), 1, "until it arrives: {case}");
+        feedback(&mut h, &ARRIVED);
+        feedback(&mut h, &[]);
+        assert_eq!(plis(&h), 1 + usize::from(again), "{case}");
+    }
 }
 
 #[test]

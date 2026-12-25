@@ -1171,40 +1171,7 @@ fn encode_loop<F>(
                 drop(pipeline.take());
                 pipeline = Some(X11Pipeline::new(psettings.clone()));
                 if let Some(pl) = &pipeline {
-                    let mut log_msg = format!(
-                        "[X11] Stream settings active -> Res: {}x{} | FPS: {:.1} | Encoder: {}",
-                        psettings.width,
-                        psettings.height,
-                        psettings.target_fps,
-                        pl.encoder_name()
-                    );
-                    let fixed = pl.fixed_rate_control();
-                    let paint_over =
-                        crate::encoders::paint_over_desc(&psettings, fixed, pl.holds_quantizer());
-                    if !pl.codec().is_video() {
-                        log_msg.push_str(&format!(
-                            " | Mode: JPEG | Quality: {}",
-                            psettings.jpeg_quality
-                        ));
-                        if let Some(paint_over) = paint_over {
-                            log_msg.push_str(&format!(" | {paint_over}"));
-                        }
-                    } else {
-                        log_msg.push_str(&format!(
-                            " | Mode: {} | {}",
-                            pl.codec().display(),
-                            crate::encoders::rate_desc(&psettings, fixed, pl.capped())
-                        ));
-                        if let Some(paint_over) = paint_over {
-                            log_msg.push_str(&format!(" | {paint_over}"));
-                        }
-                        log_msg.push_str(&format!(" | Colorspace: {}", pl.colorspace_desc()));
-                    }
-                    log_msg.push_str(&format!(
-                        " | Damage Thresh: {}f | Damage Dur: {}f",
-                        psettings.damage_block_threshold, psettings.damage_block_duration
-                    ));
-                    println!("{}", log_msg);
+                    println!("{}", pl.settings_line(&psettings));
                 }
             }
             pw = fw;
@@ -1250,7 +1217,7 @@ fn encode_loop<F>(
         // SAFETY: the frame's surface maps `len` bytes at `ptr`, held for this frame as its
         // planes are below.
         let buf = unsafe { std::slice::from_raw_parts(frame.ptr, frame.len) };
-        let encode_start_ns = crate::wayland::host::now_ns();
+        let encode_start_ns = crate::clock::now_ns();
         pl.set_link_rate(controls.link_kbps.load(Ordering::Relaxed));
         // SAFETY: the planes belong to the surface this frame holds, which the capture does not
         // touch again until `settle` below returns it, or a later one once the session stops
@@ -2056,7 +2023,7 @@ where
                     height: cap_h,
                     stride,
                     generation: pool.generation(),
-                    captured_ns: crate::wayland::host::now_ns(),
+                    captured_ns: crate::clock::now_ns(),
                     changed,
                     complete: shared.is_some(),
                     planes: use_planes.then(|| &planes_pool[idx] as *const HostPlanes),
@@ -2104,8 +2071,8 @@ pub(crate) mod gpu_test_support {
             target_fps: 60.0,
             video_crf: 25,
             video_streaming_mode: true,
-            encode_node_index: crate::auto_render_node("true")
-                .and_then(|node| crate::render_node_index(&node))
+            encode_node_index: crate::render_node::auto_render_node("true")
+                .and_then(|node| crate::render_node::render_node_index(&node))
                 .unwrap_or(0),
             ..Default::default()
         }
@@ -3332,8 +3299,8 @@ mod damage_tests {
             encode_node_index: if use_cpu {
                 -1
             } else {
-                crate::auto_render_node("true")
-                    .and_then(|node| crate::render_node_index(&node))
+                crate::render_node::auto_render_node("true")
+                    .and_then(|node| crate::render_node::render_node_index(&node))
                     .unwrap_or(0)
             },
             video_streaming_mode: false,

@@ -21,6 +21,9 @@
 //
 // policy: `printing_enabled=false` starts no queue, announces nothing, and
 // refuses the route; a shared viewer page is never told of a document.
+//
+// late: every document that waited is listed by a dashboard that loads well
+// behind the core, which fetches each out of the spool as soon as it is told.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -195,8 +198,8 @@ async function blobBytes(page: Page, url: unknown): Promise<Buffer> {
     }
 }
 
-/** A page on the dashboard with the print recorder installed; the installed Chrome on the test display when `headed`. */
-async function newPage(url: string, mode: string, hash = '', headed = false): Promise<[Browser, Page]> {
+/** A page on the dashboard with the print recorder installed; the installed Chrome on the test display when `headed`. The dashboard's own script comes `late` ms late. */
+async function newPage(url: string, mode: string, hash = '', headed = false, late = 0): Promise<[Browser, Page]> {
     const browser = headed
         ? await chromium.launch({ headless: false, executablePath: onPath('google-chrome') ?? undefined, args: [...BROWSER_ARGS], env: { ...process.env, DISPLAY: process.env.E2E_DISPLAY ?? '' } })
         : await launchChromium();
@@ -204,6 +207,7 @@ async function newPage(url: string, mode: string, hash = '', headed = false): Pr
     await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';` });
     await ctx.addInitScript({ content: PRINT_JS });
     if (!headed) await ctx.addInitScript({ content: HEADLESS_PRINT_JS });
+    if (late) await ctx.route('**/assets/main-*.js', async (route) => { await sleep(late); await route.continue(); });
     const page = await ctx.newPage();
     await page.goto(`${url}/${hash}`, { waitUntil: 'load' });
     return [browser, page];
@@ -393,12 +397,30 @@ async function policyBlock(host: Host, res: Checks): Promise<void> {
     }
 }
 
-for (const which of ['websockets', 'webrtc', 'policy']) {
+async function lateBlock(host: Host, res: Checks): Promise<void> {
+    freshSpool();
+    spool('First.pdf');
+    spool('Second.pdf');
+    const { url } = await host.start({ label: 'late', mode: 'websockets', env: dash('default') });
+    const [browser, page] = await newPage(url, 'websockets', '', false, 4000);
+    try {
+        res.check('the page streams', (await waitVideo(page, 'websockets')) !== null);
+        const got = await waitPrinted(page, 2);
+        res.check('both waiting documents reach it', r(names(got).sort()) === r(['First.pdf', 'Second.pdf']), names(got));
+        res.check('the printing section opens', await openPrintingUi(page, 'default'));
+        res.check('and lists both', (await rows(page, 'default')) === 2, await rows(page, 'default'));
+    } finally {
+        await browser.close();
+    }
+}
+
+for (const which of ['websockets', 'webrtc', 'policy', 'late']) {
     test(which, async () => {
         const res = new Checks(`printing-${which}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
             if (which === 'policy') await policyBlock(host, res);
+            else if (which === 'late') await lateBlock(host, res);
             else await transportBlock(host, res, which);
         } finally {
             await host.close();

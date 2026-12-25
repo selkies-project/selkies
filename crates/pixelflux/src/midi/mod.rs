@@ -19,13 +19,20 @@
 //! says that a program made it, so that such a program plays every key once. Where no daemon
 //! answers, the port says it is a device's, as which a daemon that starts later lists it.
 //!
+//! Both sinks are Linux's. Another system has none yet, and an input there finds nowhere to go, as
+//! in a session that lacks both.
+//!
 //! Each input has a thread of its own, which owns its sinks. Opening a node waits for the daemon,
 //! and the sequencer is given a message when it is due, where PipeWire is given it ahead of time
 //! and places it within its cycle itself. The thread also follows what the messages leave a
 //! listener holding ([`Held`]), and lets go of it when the device or its page is gone.
 
 mod message;
+#[cfg(not(target_os = "linux"))]
+mod no_sinks;
+#[cfg(target_os = "linux")]
 pub mod pipewire;
+#[cfg(target_os = "linux")]
 pub mod sequencer;
 
 use std::collections::VecDeque;
@@ -37,18 +44,24 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::wayland::host::now_ns;
+use crate::clock::now_ns;
 use message::Held;
 pub use message::{MAX_MESSAGE, Message};
+#[cfg(not(target_os = "linux"))]
+use no_sinks::{Node, Port};
+#[cfg(target_os = "linux")]
 use pipewire::Node;
+#[cfg(target_os = "linux")]
 use sequencer::Port;
 
 /// What every input's name in the session begins with. A colon would end the client's name where
 /// ALSA's and JACK's programs read an address, and find them another input.
 pub const NAME_PREFIX: &str = "Selkies MIDI ";
+/// What the sequencer keeps a name in, the zero that ends it included.
+const NAME_LEN: usize = 64;
 /// The longest name [`MidiInput::open`] publishes whole, in bytes: what the sequencer has room for
 /// after [`NAME_PREFIX`].
-pub const NAME_MAX: usize = sequencer::NAME_LEN - 1 - NAME_PREFIX.len();
+pub const NAME_MAX: usize = NAME_LEN - 1 - NAME_PREFIX.len();
 /// The most inputs there are at a time, those still being withdrawn included: twice what a session
 /// has, so that it can change all of them at once.
 const MAX_INPUTS: usize = 64;

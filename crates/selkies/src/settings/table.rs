@@ -146,7 +146,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "midi_enabled",
         kind: Kind::Bool,
         default: "False",
-        help: "Play the MIDI devices of the client's machine in the session. Each becomes a PipeWire MIDI source, \"Selkies MIDI <device>\", which applications reach through PipeWire's JACK interface and patchbays, and an ALSA sequencer port of the same name where the session can open /dev/snd/seq. The browser asks its user first; Safari has no Web MIDI and is not offered the switch. Clients may override per user unless the value is locked.",
+        help: "Play the MIDI devices of the client's machine in the session. Each becomes a PipeWire MIDI source, \"Selkies MIDI <device>\", which applications reach through PipeWire's JACK interface and patchbays, and an ALSA sequencer port of the same name where the session can open /dev/snd/seq. The browser asks its user first; Safari has no Web MIDI and is not offered the switch, and a Windows host has nowhere to publish them yet, so there it turns itself off again. Clients may override per user unless the value is locked.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -230,7 +230,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "enable_clipboard",
         kind: Kind::Str,
         default: "true",
-        help: "Clipboard policy for both transports: \"true\" (both directions), \"in\" (client-to-server only), \"out\" (server-to-client only), \"false\" (disabled). \"out\" is what stops the page reading the local clipboard at all, which is the read Firefox and Safari raise their paste prompt for; the dashboard's clipboard box still sends.",
+        help: "Clipboard policy in every streaming mode: \"true\" (both directions), \"in\" (client-to-server only), \"out\" (server-to-client only), \"false\" (disabled). \"out\" is what stops the page reading the local clipboard at all, which is the read Firefox and Safari raise their paste prompt for; the dashboard's clipboard box still sends.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -342,7 +342,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "print_spool_path",
         kind: Kind::Str,
         default: "",
-        help: "Directory the session's print queue writes finished jobs into as PDFs, watched for documents to hand to the browser and created at startup when missing; a document is removed once a page has taken it. Empty (default) uses selkies/print under $XDG_STATE_HOME, or under ~/.local/state when that is unset.",
+        help: "Directory the session's print queue writes finished jobs into as PDFs, watched for documents to hand to the browser and created at startup when missing; a document is removed once a page has taken it. Empty (default) uses selkies/print under $XDG_STATE_HOME, or under ~/.local/state when that is unset; on Windows, %LOCALAPPDATA%\\Selkies\\print.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -468,7 +468,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "rate_control_mode",
         kind: Kind::Enum,
         default: "cbr",
-        help: "Rate control mode for the video encoders on both transports (cbr = constant bitrate, crf = constant quality/QP). Honored by every video encoder when enable_rate_control is true (the default), except the two that run at the bitrate whatever the mode: a V4L2 memory-to-memory device at a variable one, Tegra's encoder at a constant one. With congestion_control on, a crf display is steered to what its path carries as a cbr one is, its encoder capped at that rate rather than held to it, where the encoder takes a cap (congestion_control names which).",
+        help: "Rate control mode for the video encoders in every streaming mode (cbr = constant bitrate, crf = constant quality/QP). Honored by every video encoder when enable_rate_control is true (the default), except the two that run at the bitrate whatever the mode: a V4L2 memory-to-memory device at a variable one, Tegra's encoder at a constant one, as does a Media Foundation encoder of Windows that has no constant quality. With congestion_control on, a crf display is steered to what its path carries as a cbr one is, its encoder capped at that rate rather than held to it, where the encoder takes a cap (congestion_control names which).",
         env_vars: &[],
         allowed: &["cbr", "crf"],
         value_range: None,
@@ -863,7 +863,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "media_player",
         kind: Kind::Bool,
         default: "True",
-        help: "Follow the session's media players and offer a Media Player panel for them: what plays, with its artwork, and play, pause, next, previous, seeking, shuffle, repeat, and the player's own volume, as far as the player takes them. Players are read off the session bus (MPRIS), which Spotify, VLC, and the browsers among others take part in. Only the primary display's controller pages are told what plays. Off, the session bus is not followed, and media_artwork and media_keys have nothing to act on.",
+        help: "Follow the session's media players and offer a Media Player panel for them: what plays, with its artwork, and play, pause, next, previous, seeking, shuffle, repeat, and the player's own volume, as far as the player takes them. Players are read off the session bus (MPRIS), which Spotify, VLC, and the browsers among others take part in, and on Windows from its media sessions, which have no volume. Only the primary display's controller pages are told what plays. Off, no player is followed, and media_artwork and media_keys have nothing to act on.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -1381,7 +1381,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "mode",
         kind: Kind::Str,
         default: "websockets",
-        help: "Specify the mode: 'webrtc' or 'websockets'; defaults to websockets",
+        help: "Streaming mode to start with: 'websockets' (default), 'webtransport' (experimental), or 'webrtc'. Unless --enable-dual-mode=false, the dashboard switches between them. 'webtransport' carries the session of 'websockets' over QUIC, so a lost packet holds up one frame rather than everything sent after it: pages take it over HTTPS or on localhost, its UDP port has to reach them (a reverse proxy for HTTP does not carry it), and a page that gets no session uses the WebSocket.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -1395,7 +1395,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "enable_dual_mode",
         kind: Kind::Bool,
         default: "True",
-        help: "Enable switching Streaming modes from UI",
+        help: "Enable switching Streaming modes (WebSockets, WebTransport, WebRTC) from UI",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -1437,7 +1437,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "tokens_file",
         kind: Kind::Str,
         default: "",
-        help: "JSON file holding the session token table in the body format of POST /api/tokens, provisioned at start and again whenever it changes, in secure mode. Root or the server's user must own it, and no one else may write to it.",
+        help: "JSON file holding the session token table in the body format of POST /api/tokens, provisioned at start and again whenever it changes, in secure mode. Root or the server's user must own it, and no one else may write to it. On Windows no other account may read it either.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -1476,10 +1476,24 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: true,
     },
     SettingDef {
+        name: "webtransport_port",
+        kind: Kind::Int,
+        default: "0",
+        help: "UDP port of the webtransport mode, on the addresses --addr or --public names, which pages connect to on the host they were opened from. 0 (default) takes the number of the HTTPS port, or of the HTTP one where there is no other, and pages connect to the port they were opened from.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: Some(0.0),
+        max: Some(65535.0),
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "https_cert",
         kind: Kind::Str,
         default: "/etc/ssl/certs/ssl-cert-snakeoil.pem",
-        help: "Path to the TLS server certificate file when HTTPS is enabled",
+        help: "Path to the TLS server certificate file when HTTPS is enabled. Unset by default on Windows, where a self-signed certificate is made in %LOCALAPPDATA%\\Selkies.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -1493,7 +1507,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "https_key",
         kind: Kind::Str,
         default: "/etc/ssl/private/ssl-cert-snakeoil.key",
-        help: "Path to the TLS server private key file when HTTPS is enabled, set to an empty value if the private key is included in the certificate",
+        help: "Path to the TLS server private key file when HTTPS is enabled, set to an empty value if the private key is included in the certificate, as it is by default on Windows. There a key that an account other than the user, SYSTEM, and the Administrators may read is refused.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -1563,7 +1577,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "basic_auth_password_file",
         kind: Kind::Str,
         default: "",
-        help: "File holding the basic-authentication password, read once at startup with its trailing newline dropped, so the password is in neither the environment nor the command line (a container secret, a systemd credential, a file of the user's own mode 0600). A password given directly through --basic-auth-password or its variables takes precedence; a file that cannot be read leaves the password unset, so the server will not start with basic authentication enabled.",
+        help: "File holding the basic-authentication password, read once at startup with its trailing newline dropped, so the password is in neither the environment nor the command line (a container secret, a systemd credential, a file of the user's own mode 0600). On Windows a file another account may read is refused. A password given directly through --basic-auth-password or its variables takes precedence; a file that cannot be read leaves the password unset, so the server will not start with basic authentication enabled.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -2050,10 +2064,24 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: true,
     },
     SettingDef {
+        name: "vm_controls",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Offer the primary display's page a Virtual Machine panel with Ctrl+Alt+Del, which a browser's own system keeps, and the machine's reset and power button, both behind a question. selkies qemu turns it on where it has QEMU's QMP socket (--qmp), and --vm-controls=false takes it away again; no other session has a machine to press them on. A viewer's page and a second display's are refused.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
         name: "physical_keys",
         kind: Kind::Bool,
         default: "False",
-        help: "On a Wayland session, type with the keys the keyboard layout has and never bind a character to a spare one, for a program that passes on the key it gets and not the character: the display of a virtual machine, which selkies qemu sets this for. A character without a key of its own is typed with a dead key (ê), or on the key it has on a US keyboard, and is left out where neither spells it.",
+        help: "On a Wayland session, type with the keys the keyboard layout has and never bind a character to a spare one, for a program that passes on the key it gets and not the character: the display of a virtual machine, which selkies qemu sets this for. A character without a key of its own is typed with a dead key (ê), a Hangul syllable with the keys it is made of on a Korean keyboard, or on the key it has on a US keyboard, and is left out where none spells it.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -2106,6 +2134,76 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: true,
     },
     SettingDef {
+        name: "vnc_url",
+        kind: Kind::Str,
+        default: "",
+        help: "VNC server whose screen the primary display streams in place of this host's desktop, as a virtual machine's console before its system runs: tcp://host[:port] or vnc://host[:port], port 5900 where none is given, or ws://host[:port]/path for one behind a WebSocket, wss:// for one over TLS. The keyboard, the pointer, the clipboard's text, and the display's size then go to it and never to this host's desktop, on WebSockets and WebRTC alike; there is one display, and gamepads, MIDI devices, audio, and files stay this host's. Only wss:// and a server with VeNCrypt and a certificate encrypt the connection, so any other past a network someone else reads belongs behind a tunnel. Empty streams this host's desktop.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "vnc_password",
+        kind: Kind::Str,
+        default: "",
+        help: "Password for the server vnc_url names, where it asks for one.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: true,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "vnc_username",
+        kind: Kind::Str,
+        default: "",
+        help: "User name for the server vnc_url names, where it asks for one beside the password. A server is given the two over TLS alone, once its certificate was checked, so with one set only wss:// or a server with VeNCrypt and a certificate is taken, unless vnc_weak_login is on.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "vnc_certificate",
+        kind: Kind::Str,
+        default: "",
+        help: "SHA-256 fingerprint of the one certificate the server vnc_url names may show, 64 hexadecimal digits with or without colons, for a server that signed its own: a refused certificate is logged with its fingerprint. With one set, nothing is sent to a server that does not encrypt with it. The word trusted in its place asks for the same encryption with a certificate for the host in vnc_url that leads to a root this host trusts. Empty, such a certificate is taken where the server offers one, and a server without one is spoken to in the clear, with a warning in the log where it is given the password so; a session that was encrypted is not gone on with in the clear.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "vnc_weak_login",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Give vnc_username and vnc_password to a server that does not encrypt the connection, by the login it has for them: Diffie-Hellman (security type 30, as macOS Screen Sharing has it) or MS-Logon II (type 113, on Windows). Neither has the server prove who it is, so whoever answers in its place gets both, and with MS-Logon II so does whoever reads the connection; all that follows is in the clear. For a server that has nothing better, within a tunnel or a network nobody else is on. A server with VeNCrypt and a certificate is still taken that way, and one that was is not gone on with in the clear, but on the first connection someone between can hide that it has it: vnc_certificate rules that out, and this setting with it. Within wss:// both logins are taken without this.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "recording_socket",
         kind: Kind::Str,
         default: "",
@@ -2123,7 +2221,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "file_manager_path",
         kind: Kind::Str,
         default: "~/Desktop",
-        help: "Directory for client file transfers on both transports: uploads land here and the file-browser/download API serves it (created at startup if missing).",
+        help: "Directory for client file transfers in every streaming mode: uploads land here and the file-browser/download API serves it (created at startup if missing).",
         env_vars: &["FILE_MANAGER_PATH"],
         allowed: &[],
         value_range: None,
@@ -2179,7 +2277,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "rtc_config_json",
         kind: Kind::Str,
         default: "/tmp/rtc.json",
-        help: "JSON file with WebRTC configuration to use, checked periodically, overriding all other STUN/TURN settings",
+        help: "JSON file with WebRTC configuration to use, checked periodically, overriding all other STUN/TURN settings. On Windows the default is rtc.json in %LOCALAPPDATA%\\Selkies.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -2417,7 +2515,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "webrtc_ignore_interfaces",
         kind: Kind::Str,
         default: "docker0, br-*",
-        help: "Network interfaces whose addresses WebRTC leaves out of its host ICE candidates and binds no mux port on, comma- or space-separated; an entry ending in an asterisk names every interface whose name begins with the rest. The default leaves out Docker's bridges, docker0 and the br- bridge of each network created beside it: the host reaches its other networks from such a bridge only through the NAT Docker installs, which rewrites the source address and port of every check the server sends from the bridge address, so a client paired with it meets the server at an address and port it was never offered, outside webrtc_port_range or the mux port. Another runtime's NAT bridge, such as libvirt's virbr0, is added the same way. A container's own interface is not among them. A client that reaches the server only through such a bridge, as on a Docker internal network, and a host whose own network rides a bridge of one of these names need a list without it; \"none\" gathers on every interface.",
+        help: "Network interfaces whose addresses WebRTC leaves out of its host ICE candidates and binds no mux port on, comma- or space-separated; an entry ending in an asterisk names every interface whose name begins with the rest. The default leaves out Docker's bridges, docker0 and the br- bridge of each network created beside it: the host reaches its other networks from such a bridge only through the NAT Docker installs, which rewrites the source address and port of every check the server sends from the bridge address, so a client paired with it meets the server at an address and port it was never offered, outside webrtc_port_range or the mux port. Another runtime's NAT bridge, such as libvirt's virbr0, is added the same way. A container's own interface is not among them. A client that reaches the server only through such a bridge, as on a Docker internal network, and a host whose own network rides a bridge of one of these names need a list without it; \"none\" gathers on every interface. On Windows an interface is named as the network connections show it, the list is comma-separated alone, and the default leaves out \"vEthernet (Default Switch)\", \"vEthernet (WSL*\", and \"vEthernet (nat)\".",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -2543,7 +2641,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "app_ready_file",
         kind: Kind::Str,
         default: "/tmp/selkies-appready",
-        help: "File set by sidecar used to indicate that app is initialized and ready",
+        help: "File set by sidecar used to indicate that app is initialized and ready. On Windows the default is appready in %LOCALAPPDATA%\\Selkies.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -2693,6 +2791,23 @@ pub static DEFINITIONS: &[SettingDef] = &[
         sensitive: false,
         client_excluded: false,
     },
+    #[cfg(not(feature = "gamepad-driver"))]
+    SettingDef {
+        name: "gamepad_driver",
+        kind: Kind::Enum,
+        default: "none",
+        help: "The driver that makes the gamepads on Windows, which has none of its own for it: \"none\" leaves the host without gamepads, which the page says, and \"vigembus\" uses ViGEmBus where it is installed, a kernel driver nobody maintains any more, so a defect in it is one of the whole machine. Selkies neither brings it nor uses it unasked where it is installed. No effect elsewhere.",
+        env_vars: &[],
+        allowed: &["none", "vigembus"],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    #[cfg(feature = "gamepad-driver")]
+    super::OWN_GAMEPAD_DRIVER,
     SettingDef {
         name: "publish_input_devices",
         kind: Kind::Bool,
@@ -2706,6 +2821,34 @@ pub static DEFINITIONS: &[SettingDef] = &[
         default_value: None,
         sensitive: false,
         client_excluded: false,
+    },
+    SettingDef {
+        name: "secure_desktop",
+        kind: Kind::Bool,
+        default: "False",
+        help: "On Windows, show the lock screen and the prompts for administrator rights and let those who drive the session answer them, and let a controller press Ctrl+Alt+Del. It takes the service (selkies service install) and counts only among its arguments: the service then starts a helper that runs as SYSTEM beside the server, which keeps the user's rights. Who controls the session can then approve a prompt as the person at the keyboard can, and so can any program that runs as the signed-in user, by way of the server: with an administrator signed in, prompts then hold back no program of theirs. No effect elsewhere.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "privacy_screen",
+        kind: Kind::Bool,
+        default: "False",
+        help: "On Windows, while a page streams, keep the host's monitors black and leave its own keyboard and mouse without effect, so that nobody beside it reads or disturbs the session. Ctrl+Alt+Del always gets through there, and all of it ends with the last page or the server. A touchscreen or a pen of the host's still works, and what Windows puts above every window is shown: the lock screen, prompts for administrator rights, the Start menu, and notifications. It takes Windows 10 version 2004 or later; where Windows refuses, the log says so and the session is streamed in sight. No effect elsewhere.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
     },
     SettingDef {
         name: "gpu_id",
@@ -2823,7 +2966,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "webrtc_statistics_dir",
         kind: Kind::Str,
         default: "/tmp",
-        help: "Directory to save WebRTC Statistics CSV from client with filenames selkies-stats-video-[timestamp].csv and selkies-stats-audio-[timestamp].csv",
+        help: "Directory to save WebRTC Statistics CSV from client with filenames selkies-stats-video-[timestamp].csv and selkies-stats-audio-[timestamp].csv. On Windows the default is statistics in %LOCALAPPDATA%\\Selkies.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -2979,7 +3122,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "backpressure_queue_size",
         kind: Kind::Int,
         default: "120",
-        help: "Audio capture broadcast queue depth in packets, clamped to 1-65536 and rounded up to a power of two; lagging receivers lose overwritten packets. Applies to WebSockets and WebRTC audio, not video. Higher values tolerate longer consumer stalls at the cost of latency.",
+        help: "Audio capture broadcast queue depth in packets, clamped to 1-65536 and rounded up to a power of two; lagging receivers lose overwritten packets. Applies to audio in every streaming mode, not to video. Higher values tolerate longer consumer stalls at the cost of latency.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -3261,6 +3404,10 @@ impl Settings {
         self.bool_setting("media_keys")
     }
 
+    pub fn vm_controls(&self) -> BoolSetting {
+        self.bool_setting("vm_controls")
+    }
+
     pub fn physical_keys(&self) -> BoolSetting {
         self.bool_setting("physical_keys")
     }
@@ -3427,6 +3574,11 @@ impl Settings {
 
     pub fn https_port(&self) -> i64 {
         self.int_value("https_port")
+    }
+
+    /// `0` takes the HTTP listener's port.
+    pub fn webtransport_port(&self) -> i64 {
+        self.int_value("webtransport_port")
     }
 
     pub fn https_cert(&self) -> &str {
@@ -3603,6 +3755,26 @@ impl Settings {
 
     pub fn wayland_host_display(&self) -> &str {
         self.str_value("wayland_host_display")
+    }
+
+    pub fn vnc_url(&self) -> &str {
+        self.str_value("vnc_url").trim()
+    }
+
+    pub fn vnc_password(&self) -> &str {
+        self.str_value("vnc_password")
+    }
+
+    pub fn vnc_username(&self) -> &str {
+        self.str_value("vnc_username")
+    }
+
+    pub fn vnc_certificate(&self) -> &str {
+        self.str_value("vnc_certificate")
+    }
+
+    pub fn vnc_weak_login(&self) -> bool {
+        self.bool_setting("vnc_weak_login").on
     }
 
     pub fn recording_socket(&self) -> &str {
@@ -3783,8 +3955,20 @@ impl Settings {
         self.str_value("uinput_gamepad")
     }
 
+    pub fn gamepad_driver(&self) -> &str {
+        self.str_value("gamepad_driver")
+    }
+
     pub fn publish_input_devices(&self) -> BoolSetting {
         self.bool_setting("publish_input_devices")
+    }
+
+    pub fn secure_desktop(&self) -> BoolSetting {
+        self.bool_setting("secure_desktop")
+    }
+
+    pub fn privacy_screen(&self) -> BoolSetting {
+        self.bool_setting("privacy_screen")
     }
 
     pub fn gpu_id(&self) -> &str {

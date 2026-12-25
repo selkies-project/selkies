@@ -475,17 +475,7 @@ fn uninstall(state: &mut AppState) {
         state.send_cursor_image(&image);
     }
     crate::wayland::workspace::set_desktops(state, 1, 0);
-    if let Some(keyboard) = state.seat.get_keyboard() {
-        let kept = match keyboard.current_focus() {
-            Some(FocusTarget::Window(window)) => state.space.elements().any(|w| *w == window),
-            Some(_) => true,
-            None => false,
-        };
-        if !kept {
-            let top = state.space.elements().last().cloned();
-            keyboard.set_focus(state, top.map(FocusTarget::Window), next_serial());
-        }
-    }
+    state.refocus_keyboard();
     state.refocus_pointer();
 }
 
