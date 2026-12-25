@@ -11,10 +11,12 @@
  * network change (a laptop waking up, a Wi-Fi reconnecting) drops the requests
  * under way, and the page then stays blank, without a stream, or without its
  * dashboard until something loads it again. Any of its scripts may be the one
- * lost, so none of them can be what notices: the builds (`vite.config.ts`) write
- * `reloadOnLostFile` into the head of every page, ahead of the files it watches.
+ * lost, so none of them can be what notices: every page the builds make carries
+ * `reloadOnLostFile` in its head, ahead of the files it watches, where
+ * `pageReload` puts it.
  * @module
  */
+import type { Plugin } from 'vite';
 
 /**
  * Loads the page again when a module script or a stylesheet of its own failed.
@@ -40,7 +42,7 @@
  *
  * The pages carry this function's source, so it uses nothing outside itself.
  */
-export function reloadOnLostFile(): void {
+function reloadOnLostFile(): void {
     const MAX_RELOADS = 3;
     const FILES = 'script[type=module][src], link[rel=stylesheet]';
     const state: unknown = history.state;
@@ -91,4 +93,22 @@ export function reloadOnLostFile(): void {
     // An element's `load` reaches the document and not the window
     for (const type of ['load', 'error']) document.addEventListener(type, settle, true);
     document.addEventListener('DOMContentLoaded', look);
+}
+
+/**
+ * The Vite plugin both builds name: it writes `reloadOnLostFile` into the head
+ * of each page, where the tags of a `pre` hook stand ahead of the files Vite
+ * adds. The development server goes without it, since a compile error has to
+ * stay on the screen there.
+ * @returns The plugin.
+ */
+export function pageReload(): Plugin {
+    return {
+        name: 'selkies-page-reload',
+        apply: 'build',
+        transformIndexHtml: {
+            order: 'pre',
+            handler: () => [{ tag: 'script', children: `(${reloadOnLostFile.toString()})()`, injectTo: 'head' }],
+        },
+    };
 }
