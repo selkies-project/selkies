@@ -29,6 +29,9 @@
 //!
 //! `wire` and `guard` call nothing of Windows, so they are tested on every platform.
 
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
+
 #[cfg(windows)]
 pub mod client;
 pub mod guard;
@@ -45,6 +48,34 @@ pub fn is_attention(msg: &str, held: impl Fn(u32) -> bool) -> bool {
         && [CONTROL, ALT]
             .iter()
             .all(|keys| keys.iter().any(|key| held(*key)))
+}
+
+/// Whose turn it is to ask for Ctrl+Alt+Del: one request is out at a time, and the next comes no
+/// sooner than the helper would take it ([`guard::PAUSE`]), whatever became of the one before. A key
+/// held down repeats, and each request waits on a thread.
+#[derive(Default)]
+pub struct Turn(Mutex<(bool, Option<Instant>)>);
+
+impl Turn {
+    pub const fn new() -> Self {
+        Turn(Mutex::new((false, None)))
+    }
+
+    /// Take the turn at `now`; whether it was free. [`Turn::give_back`] ends it.
+    pub fn take(&self, now: Instant) -> bool {
+        let mut turn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let soon = |last| now.saturating_duration_since(last) < guard::PAUSE;
+        if turn.0 || turn.1.is_some_and(soon) {
+            return false;
+        }
+        *turn = (true, Some(now));
+        true
+    }
+
+    /// The request is answered.
+    pub fn give_back(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).0 = false;
+    }
 }
 
 /// The pipe of the helper in `session`.
@@ -66,5 +97,15 @@ mod tests {
         assert!(!is_attention("kd,65535", with(&[0xffe9])));
         assert!(!is_attention("ku,65535", with(&[0xffe3, 0xffe9])));
         assert!(!is_attention("kd,97", with(&[0xffe3, 0xffe9])));
+    }
+
+    #[test]
+    fn one_request_is_out_at_a_time_and_the_next_waits() {
+        let (turn, start) = (Turn::new(), Instant::now());
+        assert!(turn.take(start));
+        assert!(!turn.take(start + guard::PAUSE * 2), "one is out");
+        turn.give_back();
+        assert!(!turn.take(start + guard::PAUSE / 2), "too soon");
+        assert!(turn.take(start + guard::PAUSE));
     }
 }

@@ -26,8 +26,8 @@ use crate::input::windows_queue::{Event, note};
 
 /// The most monitors shown at once.
 pub const SHOWN: usize = 8;
-/// The shortest time from one Ctrl+Alt+Del to the next.
-const PAUSE: Duration = Duration::from_secs(2);
+/// The shortest time from one Ctrl+Alt+Del to the next, pressed or not.
+pub const PAUSE: Duration = Duration::from_secs(2);
 
 /// Windows, or a test's stand-in.
 pub trait Desk {
@@ -175,11 +175,10 @@ impl<D: Desk> Guard<D> {
         {
             return Outcome::Refused(Refusal::TooSoon);
         }
+        // One that is refused costs the service and its log as much as one that is not.
+        self.attention = Some(now);
         match self.desk.attention() {
-            Ok(()) => {
-                self.attention = Some(now);
-                Outcome::Done
-            }
+            Ok(()) => Outcome::Done,
             Err(refusal) => Outcome::Refused(refusal),
         }
     }
@@ -209,6 +208,8 @@ mod tests {
         injected: Vec<(Place, Event)>,
         shown: Vec<u32>,
         pressed: usize,
+        /// Whether the service presses nothing.
+        refuses: bool,
     }
 
     impl Desk for Script {
@@ -239,7 +240,11 @@ mod tests {
 
         fn attention(&mut self) -> Result<(), Refusal> {
             self.pressed += 1;
-            Ok(())
+            if self.refuses {
+                Err(Refusal::Policy)
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -436,6 +441,21 @@ mod tests {
         assert_eq!(at(Duration::ZERO), Outcome::Done);
         assert_eq!(at(PAUSE / 2), Outcome::Refused(Refusal::TooSoon));
         assert_eq!(at(PAUSE), Outcome::Done);
+        assert_eq!(guard.desk.pressed, 2);
+    }
+
+    #[test]
+    fn ctrl_alt_del_that_is_refused_is_asked_for_as_seldom() {
+        let mut guard = guard(&[]);
+        guard.desk.refuses = true;
+        let start = Instant::now();
+        let press = Request::Attention.write();
+        let mut at = |after| guard.serve(&press, start + after).unwrap().outcome;
+        assert_eq!(at(Duration::ZERO), Outcome::Refused(Refusal::Policy));
+        for _ in 0..1000 {
+            assert_eq!(at(PAUSE / 2), Outcome::Refused(Refusal::TooSoon));
+        }
+        assert_eq!(at(PAUSE), Outcome::Refused(Refusal::Policy));
         assert_eq!(guard.desk.pressed, 2);
     }
 

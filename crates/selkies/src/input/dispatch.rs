@@ -156,10 +156,12 @@ impl Dispatcher {
     }
 
     /// Whether `msg` is a controller's Ctrl+Alt+Del that the service's helper is to press, which it
-    /// is then asked for. Anyone else's stays the keys it is made of, which Windows makes nothing of.
+    /// is then asked for, one that comes too soon after another ([`Turn`](crate::secure_desktop::Turn))
+    /// left out. Anyone else's stays the keys it is made of, which Windows makes nothing of.
     #[cfg(windows)]
     fn pressed_attention(&self, msg: &str, sender: &Sender, conn: Option<ConnId>) -> bool {
-        use crate::secure_desktop::{client, is_attention};
+        use crate::secure_desktop::{Turn, client, is_attention};
+        static TURN: Turn = Turn::new();
         let held = |keysym| self.state.lock().pressed_keys.contains_key(&keysym);
         if sender.role != Some(Role::Controller)
             || self.cfg.remote.is_some()
@@ -168,11 +170,20 @@ impl Dispatcher {
         {
             return false;
         }
+        if !TURN.take(Instant::now()) {
+            return true;
+        }
         // The answer waits for the service.
-        tokio::task::spawn_blocking(move || match client::attention() {
-            Ok(()) => info!(target: "input", "Ctrl+Alt+Del was pressed for connection {conn:?}."),
-            Err(error) => {
-                warn!(target: "input", "Ctrl+Alt+Del of connection {conn:?} was not pressed: {error}.");
+        tokio::task::spawn_blocking(move || {
+            let pressed = client::attention();
+            TURN.give_back();
+            match pressed {
+                Ok(()) => {
+                    info!(target: "input", "Ctrl+Alt+Del was pressed for connection {conn:?}.");
+                }
+                Err(error) => {
+                    warn!(target: "input", "Ctrl+Alt+Del of connection {conn:?} was not pressed: {error}.");
+                }
             }
         });
         true
