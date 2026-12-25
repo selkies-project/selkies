@@ -46,10 +46,10 @@ use crate::clipboard::outbound::ClipboardHost;
 use crate::core::{PRIMARY_DISPLAY, Role};
 use crate::display::capture::{CommonFrames, DisplayCapture as CaptureParams, FIRST_FRAME_WAIT_S};
 use crate::display::{
-    Layout, Layouts, align_dims_16, clamp_primary_feedback, compute_dual_layout,
-    cursor_size_for_dpi, format_cursor, no_first_frame, parse_resize_dims,
-    populate_capture_settings, realized_line, reconcile_realized_layout, structurally_same,
-    wayland_output_id,
+    Layout, Layouts, align_dims_16, captured_monitor, clamp_primary_feedback, compute_dual_layout,
+    cursor_size_for_dpi, displays_without_monitor, format_cursor, no_first_frame,
+    parse_resize_dims, populate_capture_settings, realized_line, reconcile_realized_layout,
+    structurally_same, wayland_output_id,
 };
 use crate::files::pacing::TransferPacer;
 use crate::http::audit::rfc3339;
@@ -1529,11 +1529,12 @@ impl WsService {
                 info!(target: "ws", "Ignoring DPI {dpi} from '{display_id}': the desktop DPI follows the primary display.");
                 return;
             }
-            if !self.deps.display.set_dpi(dpi).await {
+            if self.deps.display.set_dpi(dpi).await {
+                info!(target: "ws", "Successfully set DPI to {dpi}");
+            } else if !self.deps.display.remote() {
                 error!(target: "ws", "Failed to set DPI to {dpi}");
                 return;
             }
-            info!(target: "ws", "Successfully set DPI to {dpi}");
             self.update_cursor_cap(f64::from(dpi));
         } else {
             if display_id == PRIMARY_DISPLAY {
@@ -2183,19 +2184,10 @@ impl WsService {
     /// anew, and every page is told how many there are.
     pub async fn refresh_after_display_change(&self) {
         self.refresh_second_screen_capacity().await;
-        let count = self.st.lock().host_monitor_count.unwrap_or(0);
-        let gone: Vec<String> = self
-            .st
-            .lock()
-            .displays
-            .keys()
-            .filter(|id| {
-                id.as_str() != PRIMARY_DISPLAY
-                    && usize::try_from(crate::display::monitor_index(id))
-                        .is_ok_and(|index| index >= count)
-            })
-            .cloned()
-            .collect();
+        let gone = {
+            let st = self.st.lock();
+            displays_without_monitor(st.displays.keys(), st.host_monitor_count.unwrap_or(0))
+        };
         for display_id in gone {
             self.drop_display(
                 &display_id,
@@ -3041,14 +3033,11 @@ impl WsService {
         let params = CaptureParams {
             display_id: display_id.to_string(),
             is_wayland: Self::is_wayland(),
-            monitor: self.deps.display.host_monitors().then(|| {
-                // A duplicate has no picture of its own: the host shows one desktop on both.
-                if d.position == "duplicate" {
-                    0
-                } else {
-                    crate::display::monitor_index(display_id)
-                }
-            }),
+            monitor: self
+                .deps
+                .display
+                .host_monitors()
+                .then(|| captured_monitor(display_id, &d.position)),
             scale: d.scale,
             framerate: d.capture_fps(),
             display_fps: d.framerate,

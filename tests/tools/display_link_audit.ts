@@ -8,7 +8,8 @@
  * What a view-only page says as its socket opens: the display its link names,
  * which the server cannot know otherwise, and nothing where that is the
  * primary. The WebSockets core's own open handler runs over stand-ins, and so
- * does its rule for which page plays the session's audio.
+ * do its rule for which page plays the session's audio and its switch from one
+ * display to another in place, which only a host's own monitors have.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -72,6 +73,26 @@ for (const [who, displayId, isSharedMode, plays] of [
     const got = run(`return (${literal(source, 'playsAudio')})();`, { displayId, isSharedMode });
     check(`${who} ${plays ? 'plays' : 'leaves'} the audio`, got === plays, String(got));
 }
+
+/** Where a page ends that is asked for `display2` in place on a server of `os`, and what it told it. */
+function switched(os: string | undefined): unknown {
+    const nothing = (): void => {};
+    const told: string[] = [];
+    const at = run(`${declaration(source, 'switchDisplayInPlace')}; switchDisplayInPlace('display2'); return displayId;`, {
+        console: { log: nothing, warn: nothing }, isSharedMode: false, clientRole: 'controller', displayId: 'primary',
+        displayPosition: 'right', sameWindowSecondary: false, isDisplayId: (): boolean => true,
+        lastServerSettings: os ? { server_os: { value: os } } : {}, initialSettingsSent: true,
+        websocket: { readyState: 1 }, WebSocket: { OPEN: 1 }, rememberSelectedDisplay: nothing,
+        urlFragmentKeyword: (): string => '', window: { location: { search: '' } }, reloadDisplayScopedSettings: nothing,
+        performServerInitiatedVideoReset: nothing, document: { querySelector: (): null => null }, setTimeout: nothing,
+        latestDisplayLayouts: null, isAudioPipelineActive: false, audioPausedForSecondary: false,
+        sendFullSettingsUpdateToServer: (reason: string): void => { told.push(reason); },
+        applyEffectiveCursorSetting: nothing, followStreamDensity: nothing,
+    });
+    return [at, told.length];
+}
+check('a page of a host\'s monitors goes to another in place', String(switched('windows')) === 'display2,1', switched('windows'));
+check('any other page stays where it is', String(switched(undefined)) === 'primary,0', switched(undefined));
 
 console.log(`\n[display-link] ${failed ? 'FAILED' : 'OK'}`);
 process.exit(failed ? 1 : 0);

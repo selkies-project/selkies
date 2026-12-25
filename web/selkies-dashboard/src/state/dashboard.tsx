@@ -550,13 +550,6 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     return true;
   }, []);
 
-  /**
-   * Adds a secondary display. With the Window Management API a single adjacent
-   * screen is used directly; anything else offers the placement arrows. Asking
-   * beats guessing: the API answers nothing without the window-management
-   * permission, and a display silently opened to the right of a monitor that
-   * sits above or left of this one is what the arrows exist to avoid.
-   */
   /** Switches this window's stream to another remote display in place, keeping
    * the URL and the browser window, via the core's `switchDisplay` command. */
   const switchDisplay = React.useCallback((displayId: string) => {
@@ -597,6 +590,13 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     setGridView(true);
   }, [gridView, isViewer, renderable.secondScreen, secondaryDisplay]);
 
+  /**
+   * Adds a secondary display. With the Window Management API a single adjacent
+   * screen is used directly; anything else offers the placement arrows. Asking
+   * beats guessing: the API answers nothing without the window-management
+   * permission, and a display silently opened to the right of a monitor that
+   * sits above or left of this one is what the arrows exist to avoid.
+   */
   const addScreen = React.useCallback(async () => {
     if (!("getScreenDetails" in window)) {
       setPlacements(ANY_SIDE);

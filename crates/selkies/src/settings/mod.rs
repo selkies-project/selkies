@@ -1963,8 +1963,6 @@ mod tests {
         }
     }
 
-    /// A thread that holds the settings reads them again while a writer waits for the first read
-    /// to end, as the encoder probe's answer does when it lands inside such a read at start.
     /// A path of Unix would land at the root of whatever drive the server was started on, which every
     /// account may write.
     #[cfg(windows)]
@@ -1983,6 +1981,8 @@ mod tests {
         assert_eq!(Settings::parse(&[], &|_| None).rtc_config_json(), "");
     }
 
+    /// A thread that holds the settings reads them again while a writer waits for the first read
+    /// to end, as the encoder probe's answer does when it lands inside such a read at start.
     #[test]
     fn a_nested_read_passes_a_waiting_writer() {
         if rerun_alone("settings::tests::a_nested_read_passes_a_waiting_writer") {

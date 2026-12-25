@@ -1939,7 +1939,13 @@ unsafe impl Send for NvencEncoder {}
 
 /// An NVENC encoder on whichever device its frames lie on, driven alike as the [`NvencSession`]
 /// it is.
-#[allow(clippy::large_enum_variant)]
+#[cfg_attr(
+    windows,
+    expect(
+        clippy::large_enum_variant,
+        reason = "a capture has one, made once and never moved on the frame path"
+    )
+)]
 pub enum Nvenc {
     /// Frames of the CPU's, uploaded, and dmabufs, imported.
     Cuda(NvencEncoder),

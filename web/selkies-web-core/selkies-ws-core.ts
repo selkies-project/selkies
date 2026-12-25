@@ -4274,13 +4274,16 @@ function reloadDisplayScopedSettings(): void {
  * Switches this page's stream to another display on the live session socket,
  * without navigating or adding a display keyword to the URL. The socket keeps
  * its connection; the server moves its display seat, rebuilds the desktop
- * layout, and streams the new display from its next keyframe.
+ * layout, and streams the new display from its next keyframe. Only the
+ * displays of a host's own monitors change hands so: elsewhere the server
+ * gives a second display to a page of its own, and this one keeps what it has.
  * @param target The display to render.
  * @param position The second display's placement, where asked for.
  */
 function switchDisplayInPlace(target: string, position?: string): void {
   if (isSharedMode || clientRole === 'viewer' || target === displayId || !isDisplayId(target)) return;
-  if (target !== 'primary' && lastServerSettings?.second_screen?.value === false) return;
+  if (lastServerSettings?.server_os?.value !== 'windows') return;
+  if (target !== 'primary' && lastServerSettings.second_screen?.value === false) return;
   if (!initialSettingsSent || !websocket || websocket.readyState !== WebSocket.OPEN) {
     console.warn('[websockets] Cannot switch display: the session socket is not open yet.');
     return;
@@ -8805,17 +8808,10 @@ class WorkerWebSocket {
   };
 
   /**
-   * Sends the initial SETTINGS payload (every stored user pick, the client
-   * geometry or manual resolution, the `scaling_dpi` the desktop is asked for
-   * seeded into this very first payload so the desktop comes up at the right
-   * density without a second capture restart, the display identity, the
-   * keyboard layout, and the audio-RED capability; a secondary sends only its
-   * own suffixed per-display keys, never the primary's), advertises gzip,
-   * requests the cache-only clipboard, and starts the metrics and ack timers.
-   * That `scaling_dpi` is `effectiveScalingDpi`, the value a live change
-   * sends, never the stored pick as it stands: under CSS scaling with an
-   * automatic resolution the pick already divides the requested resolution,
-   * so the desktop is asked for 96 rather than scaled a second time.
+   * Starts the session's sound on a page that came back from a second display
+   * (`switchDisplayInPlace`), once the server's settings are here: the pipeline
+   * is built where the page never had one, and its decoder started over where
+   * it did.
    */
   resumeAudioForPrimaryDisplay = (): void => {
     void initializeAudio().then((kept: true | undefined): void => {
@@ -8831,6 +8827,19 @@ class WorkerWebSocket {
     });
   };
 
+  /**
+   * Sends the initial SETTINGS payload (every stored user pick, the client
+   * geometry or manual resolution, the `scaling_dpi` the desktop is asked for
+   * seeded into this very first payload so the desktop comes up at the right
+   * density without a second capture restart, the display identity, the
+   * keyboard layout, and the audio-RED capability; a secondary sends only its
+   * own suffixed per-display keys, never the primary's), advertises gzip,
+   * requests the cache-only clipboard, and starts the metrics and ack timers.
+   * That `scaling_dpi` is `effectiveScalingDpi`, the value a live change
+   * sends, never the stored pick as it stands: under CSS scaling with an
+   * automatic resolution the pick already divides the requested resolution,
+   * so the desktop is asked for 96 rather than scaled a second time.
+   */
   const onSocketOpen = async (): Promise<void> => {
     console.log('[websockets] Connection opened!');
     socketOpenedAt = performance.now();

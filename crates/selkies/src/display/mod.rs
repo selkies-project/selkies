@@ -128,6 +128,28 @@ pub fn monitor_index(display_id: &str) -> u32 {
     wayland_output_id(Some(display_id)).saturating_sub(1)
 }
 
+/// The host monitor the capture of a display at `position` takes. A duplicate has no picture of its
+/// own: the host shows one desktop on both.
+pub fn captured_monitor(display_id: &str, position: &str) -> u32 {
+    if position == "duplicate" {
+        0
+    } else {
+        monitor_index(display_id)
+    }
+}
+
+/// The displays among `ids` whose monitor a host with `count` of them no longer has; the primary
+/// is never one.
+pub fn displays_without_monitor<'a>(
+    ids: impl Iterator<Item = &'a String>,
+    count: usize,
+) -> Vec<String> {
+    ids.filter(|id| *id != crate::core::PRIMARY_DISPLAY)
+        .filter(|id| usize::try_from(monitor_index(id)).is_ok_and(|at| at >= count))
+        .cloned()
+        .collect()
+}
+
 /// The log's line for the size a display's running capture came to, one text on both transports:
 /// the e2e suites wait for it on Wayland, and read the scale out of it. A capture that says its
 /// size off Wayland is another machine's screen.
@@ -253,6 +275,19 @@ impl From<tokio::task::JoinError> for DisplayError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_display_captures_its_monitor_while_the_host_has_it() {
+        assert_eq!(captured_monitor("primary", "right"), 0);
+        assert_eq!(captured_monitor("display3", "right"), 2);
+        assert_eq!(captured_monitor("display3", "duplicate"), 0);
+        let ids = ["primary", "display2", "display3"].map(String::from);
+        assert_eq!(displays_without_monitor(ids.iter(), 2), ["display3"]);
+        assert_eq!(
+            displays_without_monitor(ids.iter(), 0),
+            ["display2", "display3"]
+        );
+    }
 
     #[test]
     fn a_suite_finds_the_size_realized_in_the_log() {

@@ -49,7 +49,9 @@ use tokio::task::JoinHandle;
 
 use crate::display::capture::format_cursor;
 use crate::display::geometry::cursor_size_for_dpi;
-use crate::display::{Layouts, realized_line, wayland_output_id};
+use crate::display::{
+    Layouts, captured_monitor, displays_without_monitor, realized_line, wayland_output_id,
+};
 use crate::settings::{STREAM_SETTINGS, settings};
 use crate::stats::described_size;
 use crate::webrtc::channel::ChannelTx;
@@ -417,14 +419,9 @@ impl WebRtcService {
         };
         PipelineConfig {
             display_id: display.to_string(),
-            monitor: st.host_monitors.then(|| {
-                // A duplicate has no picture of its own: the host shows one desktop on both.
-                if d.is_some_and(|d| d.position == "duplicate") {
-                    0
-                } else {
-                    crate::display::monitor_index(display)
-                }
-            }),
+            monitor: st
+                .host_monitors
+                .then(|| captured_monitor(display, d.map_or("", |d| d.position.as_str()))),
             encoder: d.map_or_else(|| seeds.encoder.clone(), |d| d.encoder.clone()),
             framerate: d.map_or(seeds.framerate, |d| d.framerate),
             video_bitrate,
@@ -1045,16 +1042,9 @@ impl WebRtcService {
     /// anew, and every page is told how many there are.
     pub async fn refresh_after_display_change(&self) {
         self.refresh_second_screen_capacity().await;
-        let gone: Vec<String> = {
+        let gone = {
             let st = self.st.lock();
-            let count = st.host_monitor_count.unwrap_or(0);
-            let past = |id: &str| {
-                usize::try_from(crate::display::monitor_index(id)).is_ok_and(|at| at >= count)
-            };
-            let ids = st.displays.keys();
-            ids.filter(|id| *id != "primary" && past(id))
-                .cloned()
-                .collect()
+            displays_without_monitor(st.displays.keys(), st.host_monitor_count.unwrap_or(0))
         };
         if !gone.is_empty() {
             let _guard = self.display_lock.lock().await;
@@ -1545,12 +1535,13 @@ impl WebRtcService {
             return;
         }
         if !wayland {
-            if !self.deps.display.set_dpi(dpi).await {
+            if self.deps.display.set_dpi(dpi).await {
+                info!(target: "webrtc", "Successfully set DPI to {dpi}");
+            } else if !self.deps.display.remote() {
                 error!(target: "webrtc", "Failed to set DPI to {dpi}");
                 return;
             }
             self.st.lock().last_applied_dpi = Some(dpi);
-            info!(target: "webrtc", "Successfully set DPI to {dpi}");
         }
         self.update_cursor_cap(f64::from(dpi));
         let configured = settings().cursor_size();

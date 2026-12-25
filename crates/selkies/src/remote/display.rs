@@ -96,11 +96,11 @@ impl Display for RemoteDisplay {
         _h: i32,
         _fps: f64,
     ) -> bool {
-        let size = layouts.get(PRIMARY_DISPLAY).map(|l| (l.w, l.h));
-        if let Some(size) = size {
-            self.resize(size).await;
-        }
-        true
+        let Some(size) = layouts.get(PRIMARY_DISPLAY).map(|l| (l.w, l.h)) else {
+            return true;
+        };
+        // While nothing shows the machine, the capture asks it as it starts.
+        self.resize(size).await.is_none_or(|has| has == size)
     }
 
     async fn read_realized_root(&self, fallback: (i32, i32)) -> (i32, i32) {
@@ -112,11 +112,11 @@ impl Display for RemoteDisplay {
     /// The machine's density is its own, and nothing here says what it is: the page's sizes the
     /// pointer alone.
     async fn set_dpi(&self, _dpi: i32) -> bool {
-        true
+        false
     }
 
     async fn set_cursor_size(&self, _size: i32) -> bool {
-        true
+        false
     }
 
     fn applied_dpi(&self) -> Option<i32> {

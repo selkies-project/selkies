@@ -194,6 +194,10 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     tokio::task::spawn_blocking(platform::prepare)
         .await
         .map_err(|e| e.to_string())?;
+    #[cfg(not(windows))]
+    if settings().secure_desktop().on {
+        warn!(target: "main", "secure_desktop has no effect here: only Windows has a lock screen and prompts of its own to show.");
+    }
     if !wait_for_app_ready(run_hooks.shutdown.clone()).await {
         info!(target: "main", "Shutdown requested while waiting for app ready file");
         return Ok(());

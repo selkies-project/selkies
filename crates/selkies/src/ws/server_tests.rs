@@ -3551,7 +3551,8 @@ async fn a_page_goes_from_one_monitor_to_another() {
     assert_eq!(rig.layout("display2"), None);
 }
 
-/// Off a host's monitors a page that names another display on its socket goes nowhere in place.
+/// Off a host's monitors a page that names another display on its socket keeps the one it has
+/// beside it, and is told of no switch.
 #[tokio::test]
 async fn an_x11_page_is_not_switched_in_place() {
     let rig = Rig::new();
@@ -3560,6 +3561,10 @@ async fn an_x11_page_is_not_switched_in_place() {
     page.say(&secondary_settings("display2", "right")).await;
     settle().await;
     assert!(!page.has("DISPLAY_SWITCHED display2").await);
+    for display in [PRIMARY_DISPLAY, "display2"] {
+        assert!(rig.service.reg.lock().owns(page.id(), display), "{display}");
+        assert!(rig.captures.of(display).unwrap().is_capturing_now());
+    }
     let payload = rig.service.settings_payload_for_display(PRIMARY_DISPLAY);
     assert!(!payload.contains_key("server_os") && !payload.contains_key("display_count"));
 }
