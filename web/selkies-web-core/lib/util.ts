@@ -16,7 +16,7 @@
 import { H264_ANNEXB_SAMPLE, PROBE_CODEC_STRINGS, PROBE_FULLCOLOR_STRINGS, TEN_BIT_SAMPLES, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor } from './wire-codecs.ts';
 import { CAP_CEILING, CAP_FLOOR } from './decode-pace.ts';
 import { isRecord } from "./narrow.ts";
-import { outlastsPage } from './page-storage.ts';
+import { keepForReload, outlastsPage } from './page-storage.ts';
 export { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit };
 
 /** A FIFO queue over an array. */
@@ -558,13 +558,12 @@ export function selectedDisplayId(): SelectedDisplayId | null {
 }
 
 /**
- * Remembers a display switch for this browser tab's reloads.
+ * Remembers a display switch for this browser tab's reloads, also where the
+ * browser keeps nothing for the page (`keepForReload`).
  * @param displayId The display the page now streams.
  */
 export function rememberSelectedDisplay(displayId: SelectedDisplayId): void {
-  try {
-    window.sessionStorage.setItem(`${getStorageAppName()}_selected_display`, displayId);
-  } catch (e) { /* storage unavailable */ }
+  keepForReload('sessionStorage', `${getStorageAppName()}_selected_display`, displayId);
 }
 
 /**
