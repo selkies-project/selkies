@@ -3108,9 +3108,9 @@ export class Input {
      *
      * Hotkeys come before the native-input class, which exempts plain typing,
      * not the chords. CapsLock is swallowed: case is already resolved into
-     * `event.key`, and forwarding it would toggle the server's Lock modifier
-     * and invert every letter (an OS-level remap reports a different key and
-     * passes through).
+     * `event.key` (on Blink on Linux, with `_capsLockCapital`), and
+     * forwarding it would toggle the server's Lock modifier and invert every
+     * letter (an OS-level remap reports a different key and passes through).
      *
      * With an IME active (composing, or keyCode 229) a modifier chord is a
      * shortcut the IME will not compose, resolved from the physical code.
@@ -3228,6 +3228,8 @@ export class Input {
 
         const code = KeyboardUtil.getKeyCode(event);
         let keysym = KeyboardUtil.getKeysym(event);
+        const capital = this._capsLockCapital(event);
+        if (capital !== null) keysym = capital;
 
         // Gecko reports a macOS Option dead key outside the IME guard (keyCode 0,
         // isComposing false) with key === 'Dead', and an Option key a layout gives
@@ -6288,6 +6290,37 @@ export class Input {
             if (Math.abs(ratio - Math.round(ratio)) > 0.15) { return false; }
         }
         return true;
+    }
+
+    /**
+     * The capital Caps Lock makes of a key that Blink on a Linux desktop
+     * reports in lower case, or null. Blink's keydown leaves Caps Lock out
+     * of the keys whose capital xkb makes by case conversion rather than
+     * from the key's own levels: with Caps Lock on, the French e-acute key's
+     * `key` is `é`, while its keypress and the text Chrome types are `É`
+     * (Chrome 159). Gecko reports `É`, so the capital is what the remote
+     * desktop gets from either engine.
+     *
+     * Shift with Caps Lock types lower case on Linux, so a Shifted key is
+     * left as reported. So is a character whose capital does not convert
+     * back to it, which is not one xkb converts: µ is typed as µ, never as
+     * Greek Mu. A Ctrl, Alt, or Meta chord takes its keysym from the
+     * physical key, whatever this returns. ChromeOS is left out: its
+     * keyboard has not been measured.
+     */
+    _capsLockCapital(event: KeyboardEvent): number | null {
+        if (!this._isLinuxBlink() || /CrOS/.test(navigator.userAgent) || event.shiftKey ||
+            typeof event.getModifierState !== 'function' || !event.getModifierState('CapsLock')) {
+            return null;
+        }
+        const key = KeyboardUtil.getKey(event);
+        const upper = key.toUpperCase();
+        const codepoint = upper.codePointAt(0);
+        if ([...key].length !== 1 || [...upper].length !== 1 || upper === key ||
+            upper.toLowerCase() !== key || codepoint === undefined) {
+            return null;
+        }
+        return Keysyms.lookup(codepoint);
     }
 
     /** Whether the engine is Blink on a Linux desktop. */
