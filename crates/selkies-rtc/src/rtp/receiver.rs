@@ -248,6 +248,7 @@ impl TimestampMapper {
 struct Buffered {
     sequence_number: u16,
     timestamp: u32,
+    marker: bool,
     data: Bytes,
     codec: Codec,
 }
@@ -259,9 +260,10 @@ pub struct JitterFrame {
     pub timestamp: u32,
 }
 
-/// Holds packets by sequence number until a frame is whole: a frame is complete when every
-/// packet of it is in and a packet of the next has arrived, and `prefetch` frames beyond it
-/// have too.
+/// Holds packets by sequence number until a frame is whole: every packet of it is in, the last
+/// told by its marker bit on a video track (RFC 6184 5.1, RFC 7741 4.1) or by a packet of the
+/// next frame. An audio track holds `prefetch` frames back beyond it, and its marker bit opens a
+/// talkspurt.
 pub struct JitterBuffer {
     capacity: u16,
     origin: Option<u16>,
@@ -283,8 +285,9 @@ impl JitterBuffer {
         }
     }
 
-    /// Take a packet; whether a PLI is due, and the frame it completed.
-    fn add(&mut self, packet: Buffered) -> (bool, Option<JitterFrame>) {
+    /// Take a packet; whether a PLI is due, and the frames let out, oldest first: on a video
+    /// track every one that is whole, on an audio track one a packet.
+    fn add(&mut self, packet: Buffered) -> (bool, Vec<JitterFrame>) {
         let mut pli = false;
         let seq = packet.sequence_number;
         let (mut delta, misorder) = match self.origin {
@@ -301,7 +304,7 @@ impl JitterBuffer {
                 delta = 0;
                 pli = self.is_video;
             } else {
-                return (pli, None);
+                return (pli, Vec::new());
             }
         }
         if delta >= self.capacity {
@@ -314,48 +317,61 @@ impl JitterBuffer {
         }
         let pos = (seq % self.capacity) as usize;
         self.packets[pos] = Some(packet);
-        (pli, self.remove_frame())
+        (pli, self.remove_frames())
+    }
+
+    fn remove_frames(&mut self) -> Vec<JitterFrame> {
+        let mut frames = Vec::new();
+        while let Some(frame) = self.remove_frame() {
+            // Padding sent after a frame's marked packet makes a frame of nothing.
+            if !frame.data.is_empty() {
+                frames.push(frame);
+            }
+            if !self.is_video {
+                break;
+            }
+        }
+        frames
     }
 
     fn remove_frame(&mut self) -> Option<JitterFrame> {
         let origin = self.origin?;
-        let mut frame = None;
-        let mut frames = 0;
-        let mut parts: Vec<Bytes> = Vec::new();
-        let mut codec = None;
-        let mut remove = 0;
-        let mut timestamp = None;
+        let wanted = self.prefetch.max(1);
+        let (mut end, mut frames, mut timestamp) = (None, 0, None);
         for count in 0..self.capacity {
-            let pos = (origin.wrapping_add(count) % self.capacity) as usize;
-            let Some(packet) = &self.packets[pos] else {
+            let Some(packet) = self.slot(origin.wrapping_add(count)) else {
                 break;
             };
-            match timestamp {
-                None => timestamp = Some(packet.timestamp),
-                Some(ts) if packet.timestamp != ts => {
-                    // A complete frame: only the first is stored.
-                    if frame.is_none() {
-                        frame = Some(JitterFrame {
-                            data: codecs::assemble(codec.unwrap_or(packet.codec), &parts),
-                            timestamp: ts,
-                        });
-                        remove = count;
-                    }
-                    frames += 1;
-                    if frames >= self.prefetch {
-                        self.remove(remove);
-                        return frame;
-                    }
-                    parts.clear();
-                    codec = None;
-                    timestamp = Some(packet.timestamp);
-                }
-                Some(_) => {}
+            if timestamp.is_some_and(|ts| ts != packet.timestamp) {
+                end.get_or_insert(count);
+                frames += 1;
             }
-            codec = codec.or(Some(packet.codec));
-            parts.push(packet.data.clone());
+            timestamp = Some(packet.timestamp);
+            if frames < wanted && self.is_video && packet.marker {
+                end.get_or_insert(count + 1);
+                frames += 1;
+            }
+            if frames >= wanted {
+                break;
+            }
         }
-        None
+        let end = end.filter(|_| frames >= wanted)?;
+        let first = self.slot(origin)?;
+        let (codec, timestamp) = (first.codec, first.timestamp);
+        let parts: Vec<Bytes> = (0..end)
+            .filter_map(|count| Some(self.slot(origin.wrapping_add(count))?.data.clone()))
+            .collect();
+        let data = if parts.iter().all(Bytes::is_empty) {
+            Bytes::new()
+        } else {
+            codecs::assemble(codec, &parts)
+        };
+        self.remove(end);
+        Some(JitterFrame { data, timestamp })
+    }
+
+    fn slot(&self, sequence_number: u16) -> Option<&Buffered> {
+        self.packets[(sequence_number % self.capacity) as usize].as_ref()
     }
 
     fn remove(&mut self, count: u16) {
@@ -522,34 +538,18 @@ impl RtpReceiver {
         now: f64,
         twcc: &mut TwccReceiver,
     ) -> Vec<ReceivedFrame> {
-        let Some(first) = self.receive(packet, arrival_ms, now, twcc) else {
-            return Vec::new();
-        };
-        let (codec, ssrc) = (first.codec, first.ssrc);
-        let mut frames = vec![first];
-        if self.is_audio {
-            return frames;
-        }
-        while let Some(frame) = self.jitter.remove_frame() {
-            frames.push(ReceivedFrame {
-                codec,
-                timestamp: self.mapper.map(frame.timestamp),
-                rtp_timestamp: frame.timestamp,
-                data: frame.data,
-                ssrc,
-            });
-        }
-        frames
+        self.receive(packet, arrival_ms, now, twcc)
+            .unwrap_or_default()
     }
 
-    /// `handle_rtp` up to the first frame the packet completed.
+    /// `handle_rtp`; `None` for a packet that reaches no buffer.
     fn receive(
         &mut self,
         packet: RtpPacket,
         arrival_ms: i64,
         now: f64,
         twcc: &mut TwccReceiver,
-    ) -> Option<ReceivedFrame> {
+    ) -> Option<Vec<ReceivedFrame>> {
         if !self.enabled {
             return None;
         }
@@ -631,23 +631,28 @@ impl RtpReceiver {
                 }
             }
         };
-        let (pli, frame) = self.jitter.add(Buffered {
+        let (pli, frames) = self.jitter.add(Buffered {
             sequence_number: packet.sequence_number,
             timestamp: packet.timestamp,
+            marker: packet.marker,
             data,
             codec: kind,
         });
         if pli {
             self.send_pli(packet.ssrc);
         }
-        let frame = frame?;
-        Some(ReceivedFrame {
-            codec: kind,
-            timestamp: self.mapper.map(frame.timestamp),
-            rtp_timestamp: frame.timestamp,
-            data: frame.data,
-            ssrc: packet.ssrc,
-        })
+        Some(
+            frames
+                .into_iter()
+                .map(|frame| ReceivedFrame {
+                    codec: kind,
+                    timestamp: self.mapper.map(frame.timestamp),
+                    rtp_timestamp: frame.timestamp,
+                    data: frame.data,
+                    ssrc: packet.ssrc,
+                })
+                .collect(),
+        )
     }
 
     /// Handle one RTCP packet routed to this receiver: a sender report's time is echoed in
@@ -971,6 +976,25 @@ mod tests {
             (2..9u32).map(|frame| 3000 * frame).collect::<Vec<_>>(),
             "frames 2 to 8 at once, frame 9 waiting for the next frame's packet"
         );
+    }
+
+    #[test]
+    fn a_marked_packet_completes_its_frame_and_padding_after_it_makes_none() {
+        let mut r = receiver("video/VP8", 96, 90000, "video");
+        let mut twcc = TwccReceiver::new();
+        let mut send = |seq: u16, ts, marker, payload: &'static [u8]| {
+            let mut p = packet(96, seq, ts, Bytes::from_static(payload));
+            p.marker = marker;
+            r.handle_rtp(p, 0, 0.0, &mut twcc)
+        };
+        assert!(send(1, 0, false, &[0x90, 0, 1, 2]).is_empty());
+        let frame = send(2, 0, true, &[0x80, 0, 3]);
+        assert_eq!(frame.len(), 1, "whole without a packet of the next frame");
+        assert_eq!(&frame[0].data[..], &[1, 2, 3]);
+        assert!(send(3, 0, false, &[]).is_empty(), "padding on the stream");
+        let next = send(4, 3000, true, &[0x90, 0, 4]);
+        assert_eq!(next.len(), 1);
+        assert_eq!((next[0].rtp_timestamp, &next[0].data[..]), (3000, &[4][..]));
     }
 
     #[test]
