@@ -7,25 +7,29 @@
 /**
  * Entry point of the dashboard.
  *
- * Probes `/api/status` for the server's streaming mode, dual-mode flag, and
- * layout, publishes them as `window.__SELKIES_STREAMING_MODE__`,
- * `window.__SELKIES_DUAL_MODE__`, `window.__SELKIES_UI_LAYOUT__`,
- * `window.__SELKIES_UI_LAYOUT_ALLOWED__`, and `window.__SELKIES_PELORUS__`
+ * Probes `/api/status` for the server's streaming mode, dual-mode flag,
+ * layout, and opt-in pure-Rust UI policy, publishes them as
+ * `window.__SELKIES_STREAMING_MODE__`, `window.__SELKIES_DUAL_MODE__`,
+ * `window.__SELKIES_UI_LAYOUT__`, `window.__SELKIES_UI_LAYOUT_ALLOWED__`,
+ * `window.__SELKIES_UI_RUST__`, `window.__SELKIES_UI_RUST_SHELL__`,
+ * `window.__SELKIES_UI_RUST_SHELL_ALLOWED__`, and `window.__SELKIES_PELORUS__`
  * (whether the server serves Pelorus, which decides whether its panel is offered), waits
  * for the runtime-served core script to expose `window.selkiesCoreInitialize`
- * and starts it, then mounts the dashboard: the full `App` under `#root` for
- * the primary display and for any page holding a session token, whose role
- * and grants the server's verdict decides; without a token, only the floating
- * gamepad button for the `#player2` to `#player4` hashes, and nothing for
- * `#shared`, which holds no slot. The touch gamepad is bundled straight from the
- * universal-touch-gamepad addon, so a fresh checkout builds without a
- * vendored copy.
+ * and starts it, then mounts the dashboard: either the opt-in pure-Rust
+ * WebAssembly overlay inside `#dashboard-root` when `window.__SELKIES_UI_RUST__`
+ * is true, or the legacy React `App` under `#root` for the primary display and
+ * for any page holding a session token, whose role and grants the server's
+ * verdict decides; without a token, only the floating gamepad button for the
+ * `#player2` to `#player4` hashes, and nothing for `#shared`, which holds no
+ * slot. The touch gamepad is bundled straight from the universal-touch-gamepad
+ * addon, so a fresh checkout builds without a vendored copy.
  * @module
  */
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import PlayerGamepadButton from './panels/player-gamepad-button';
+import { mountRustUi } from './rust-ui/mount';
 import './index.css';
 import { getRoutePrefix } from './utils';
 import { urlFragmentKeyword } from '../../selkies-web-core/lib/page-url.ts';
@@ -39,6 +43,9 @@ declare global {
     __SELKIES_DUAL_MODE__?: boolean;
     __SELKIES_UI_LAYOUT__?: string;
     __SELKIES_UI_LAYOUT_ALLOWED__?: string[];
+    __SELKIES_UI_RUST__?: boolean;
+    __SELKIES_UI_RUST_SHELL__?: string;
+    __SELKIES_UI_RUST_SHELL_ALLOWED__?: string[];
     __SELKIES_PELORUS__?: boolean;
     selkiesCoreInitialize?: () => void;
   }
@@ -63,6 +70,11 @@ async function detectInitialMode(): Promise<void> {
     if (typeof data.ui_layout === 'string') window.__SELKIES_UI_LAYOUT__ = data.ui_layout;
     if (Array.isArray(data.ui_layout_allowed)) {
       window.__SELKIES_UI_LAYOUT_ALLOWED__ = data.ui_layout_allowed.filter((l): l is string => typeof l === 'string');
+    }
+    if (typeof data.ui_rust === 'boolean') window.__SELKIES_UI_RUST__ = data.ui_rust;
+    if (typeof data.ui_rust_shell === 'string') window.__SELKIES_UI_RUST_SHELL__ = data.ui_rust_shell;
+    if (Array.isArray(data.ui_rust_shell_allowed)) {
+      window.__SELKIES_UI_RUST_SHELL_ALLOWED__ = data.ui_rust_shell_allowed.filter((s): s is string => typeof s === 'string');
     }
     window.__SELKIES_PELORUS__ = data.pelorus === true;
   } catch (err) {
@@ -105,6 +117,12 @@ void (async () => {
     // under an allow-native-input ancestor.
     dashboardRoot.classList.add('allow-native-input');
     document.body.appendChild(dashboardRoot);
+    if (window.__SELKIES_UI_RUST__ === true) {
+      void mountRustUi(dashboardRoot).catch((err: unknown) => {
+        console.error('Failed to mount pure-Rust UI overlay:', err);
+      });
+      return;
+    }
     const mount = document.getElementById('root');
     if (!mount) {
       console.error("CRITICAL: Dashboard mount point #root not found. Primary dashboard will not render.");
