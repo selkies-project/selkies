@@ -50,6 +50,11 @@ http-body-util = "0.1"
 rustls = "0.23"
 tokio-rustls = "0.26"
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "aws-lc-rs", "native-tokio"] }
+# WebTransport (`wt`): QUIC, on the one crypto provider the server links, and moq-dev/web-transport's
+# HTTP/3 and CONNECT. Its `web-transport-quinn` would link a second provider for two keys.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+quinn-proto = { version = "0.11.15", default-features = false }
+web-transport-proto = "0.7"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 flate2 = "1"
 base64 = "0.23"

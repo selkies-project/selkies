@@ -88,7 +88,7 @@ pub enum TlsError {
 }
 
 /// The crypto provider every context here is built with.
-fn provider() -> Arc<CryptoProvider> {
+pub(crate) fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
@@ -334,7 +334,7 @@ pub fn make_self_signed_cert(cfg: &TlsConfig) -> Result<(PathBuf, PathBuf), TlsE
 }
 
 /// The calendar date of `when`, as rcgen's `date_time_ymd` takes it.
-fn ymd(when: jiff::Timestamp) -> (i32, u8, u8) {
+pub(crate) fn ymd(when: jiff::Timestamp) -> (i32, u8, u8) {
     let date = when.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
     (
         i32::from(date.year()),
@@ -401,6 +401,12 @@ impl CertResolver {
     /// Serve `key` from the next handshake on.
     pub fn swap(&self, key: CertifiedKey) {
         *self.current.write() = Arc::new(key);
+    }
+
+    /// The certificate the next handshake meets.
+    #[cfg(test)]
+    pub(crate) fn current(&self) -> Arc<CertifiedKey> {
+        self.current.read().clone()
     }
 }
 
