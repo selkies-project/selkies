@@ -32,8 +32,9 @@
 //! Where the arguments turn `secure_desktop` on, the service starts a helper beside the server that
 //! shows it (`secure_desktop`): this program with the service's own token, in the server's session.
 //! Only the arguments decide, which only an administrator sets; the user's environment and settings
-//! do not. Of the helper the service reads one byte, which says that Ctrl+Alt+Del was asked for, and
-//! presses it, since Windows lets a service do so and no program of a session.
+//! do not. Of the helper the service reads one byte ([`helper::PRESS`]), which says that Ctrl+Alt+Del
+//! was asked for, and presses it, since Windows lets a service do so and no program of a session. A
+//! helper that says anything else is ended.
 
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -84,6 +85,7 @@ use windows::core::{Error, HSTRING, PCWSTR, PWSTR, w};
 
 use selkies_winsec::files::{Others, check_for_one_user};
 
+use crate::secure_desktop::helper;
 use crate::server::SUPERVISED;
 use crate::server::job::Job;
 use crate::settings::{DEFINITIONS, SECRET_FILES, Settings, scan_args};
@@ -98,7 +100,8 @@ const LOOK: Duration = Duration::from_secs(30);
 const ORDERLY: Duration = Duration::from_secs(10);
 /// How long a helper has.
 const HELPER_ORDERLY: Duration = Duration::from_secs(3);
-/// What the service starts the helper with, before the number of the server's process.
+/// What the service starts the helper with, before the numbers of the server's process and of the
+/// handle the helper asks through.
 const HELPER: &str = "secure-desktop";
 /// What the service needs of LocalSystem's privileges, everything else being taken from it: reading a
 /// session's token, and starting a process with it.
@@ -122,14 +125,20 @@ pub fn main(args: &[String], prog: &str) -> i32 {
         Some((verb, rest)) if verb == "install" => install(rest),
         Some((verb, rest)) if verb == "uninstall" && rest.is_empty() => uninstall(),
         Some((verb, rest)) if verb == "run" => run(rest),
-        Some((verb, [server])) if verb == HELPER => match server.parse() {
-            Ok(server) => crate::secure_desktop::helper::run(server)
-                .inspect_err(|error| {
+        // It prints nothing, however it ends.
+        Some((verb, [server, asks])) if verb == HELPER => {
+            let ended = match (server.parse(), asks.parse()) {
+                (Ok(server), Ok(asks)) => helper::run(server, asks),
+                _ => Err("only the service starts this".to_string()),
+            };
+            return match ended {
+                Ok(()) => 0,
+                Err(error) => {
                     note_warning(&format!("The secure-desktop helper ended: {error}"));
-                })
-                .map(|()| "ended".to_string()),
-            Err(_) => Err("only the service starts this".to_string()),
-        },
+                    1
+                }
+            };
+        }
         Some((verb, _)) if verb == "--help" || verb == "-h" => {
             println!("{USAGE}");
             return 0;
@@ -647,9 +656,10 @@ struct Start<'a> {
     environment: Option<&'a [u16]>,
     /// The folder to start in, or the service's own.
     folder: Option<&'a HSTRING>,
-    /// What it reads, and where it writes to.
+    /// What it reads. It has no output: what it prints goes nowhere.
     input: &'a io::PipeReader,
-    output: Option<&'a io::PipeWriter>,
+    /// Another pipe it inherits, whose handle its arguments name.
+    asks: Option<&'a io::PipeWriter>,
 }
 
 /// A process of the service's, in a job of its own.
@@ -657,6 +667,22 @@ struct Started {
     process: OwnedHandle,
     number: u32,
     job: Job,
+}
+
+/// Do `press` for each request in `asked`, until that ends or `press` finds nobody to answer. A byte
+/// that is none ends it too, and comes back: whoever wrote it is not a helper that works, and what
+/// follows is no more of a request.
+fn hear(asked: &mut impl Read, mut press: impl FnMut() -> bool) -> Option<u8> {
+    let mut said = [0];
+    while asked.read_exact(&mut said).is_ok() {
+        if said[0] != helper::PRESS {
+            return Some(said[0]);
+        }
+        if !press() {
+            break;
+        }
+    }
+    None
 }
 
 impl Windows {
@@ -742,13 +768,12 @@ impl Windows {
             .collect();
         let mut desktop: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
         let job = Job::new().map_err(|error| format!("no job object: {error}"))?;
-        let output = start.output.map(|output| HANDLE(output.as_raw_handle()));
+        let asks = start.asks.map(|asks| HANDLE(asks.as_raw_handle()));
         let startup = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
             lpDesktop: PWSTR(desktop.as_mut_ptr()),
             dwFlags: STARTF_USESTDHANDLES,
             hStdInput: HANDLE(start.input.as_raw_handle()),
-            hStdOutput: output.unwrap_or_default(),
             ..Default::default()
         };
         let inherit = |handle| {
@@ -762,7 +787,7 @@ impl Windows {
         // process at a time and lets those ends go before the next.
         unsafe {
             inherit(startup.hStdInput)
-                .and_then(|()| output.map_or(Ok(()), inherit))
+                .and_then(|()| asks.map_or(Ok(()), inherit))
                 .and_then(|()| {
                     CreateProcessAsUserW(
                         Some(start.token),
@@ -808,20 +833,20 @@ impl Windows {
         let (reads, answers) = io::pipe().map_err(no_pipe)?;
         let (mut asked, writes) = io::pipe().map_err(no_pipe)?;
         let number = server.to_string();
+        let handle = writes.as_raw_handle().addr().to_string();
         let started = self.launch(&Start {
             token: HANDLE(token.as_raw_handle()),
-            args: &["service", HELPER, &number],
+            args: &["service", HELPER, &number, &handle],
             environment: None,
             folder: None,
             input: &reads,
-            output: Some(&writes),
+            asks: Some(&writes),
         })?;
         drop((reads, writes));
         let input = Arc::new(Mutex::new(Some(answers)));
         let answers = input.clone();
         std::thread::spawn(move || {
-            let mut said = [0];
-            while asked.read_exact(&mut said).is_ok() {
+            let heard = hear(&mut asked, || {
                 let done = attention::press(HANDLE(token.as_raw_handle()));
                 let (kind, outcome) = match done {
                     Ok(()) => (EVENTLOG_INFORMATION_TYPE, "was pressed".to_string()),
@@ -836,12 +861,15 @@ impl Windows {
                 );
                 let answer = done.map_or_else(|refusal| refusal as u8, |()| 0);
                 let mut input = answers.lock().unwrap_or_else(|e| e.into_inner());
-                if input
+                input
                     .as_mut()
-                    .is_none_or(|input| input.write_all(&[answer]).is_err())
-                {
-                    break;
-                }
+                    .is_some_and(|input| input.write_all(&[answer]).is_ok())
+            });
+            if let Some(said) = heard {
+                note_warning(&format!(
+                    "The secure-desktop helper was ended: it said {said}, which asks for nothing."
+                ));
+                drop(answers.lock().unwrap_or_else(|e| e.into_inner()).take());
             }
         });
         Ok(Helper {
@@ -878,7 +906,7 @@ impl Host for Windows {
             environment: Some(&block),
             folder: (!home.is_empty()).then_some(&home),
             input: &output,
-            output: None,
+            asks: None,
         })?;
         let process = Arc::new(started.process);
         let (awaited, events) = (process.clone(), self.events.clone());
@@ -1238,6 +1266,70 @@ mod tests {
     fn a_server_that_ended_is_started_again() {
         let did = supervised(&[Some(1); 6], 1);
         assert_eq!(did, ["start 1", "start 1", "stop 1"]);
+    }
+
+    #[test]
+    fn one_byte_presses_ctrl_alt_del_and_any_other_ends_the_helper() {
+        let heard = |mut said: &[u8]| {
+            let mut pressed = 0;
+            let ended = hear(&mut said, || {
+                pressed += 1;
+                true
+            });
+            (pressed, ended)
+        };
+        assert_eq!(heard(&[helper::PRESS; 3]), (3, None));
+        assert_eq!(heard(b"selkies service: ended\r\n"), (0, Some(b's')));
+        assert_eq!(heard(&[helper::PRESS, 0, helper::PRESS]), (1, Some(0)));
+        assert_eq!(hear(&mut &[helper::PRESS; 2][..], || false), None);
+    }
+
+    /// The helper of a test, which this program is when the test starts itself with the number of the
+    /// handle it may ask through.
+    const ASKS: &str = "SELKIES_TEST_HELPER_ASKS";
+
+    #[test]
+    fn a_helper_that_prints_asks_for_nothing() {
+        if let Ok(asks) = std::env::var(ASKS) {
+            println!("a line");
+            eprintln!("another");
+            // SAFETY: the parent has this process inherit the pipe and names it alone.
+            let mut asks =
+                unsafe { std::fs::File::from_raw_handle(asks.parse::<usize>().unwrap() as *mut _) };
+            asks.write_all(&[helper::PRESS]).unwrap();
+            std::process::exit(0);
+        }
+        let mut token = HANDLE::default();
+        // SAFETY: the token of this process, which is this test's to close.
+        let token = unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut token).unwrap();
+            OwnedHandle::from_raw_handle(token.0)
+        };
+        let host = Windows {
+            program: std::env::current_exe().unwrap(),
+            args: Vec::new(),
+            helped: true,
+            events: channel().0,
+        };
+        let (reads, _answers) = io::pipe().unwrap();
+        let (mut asked, writes) = io::pipe().unwrap();
+        let handle = writes.as_raw_handle().addr().to_string();
+        let own = std::env::vars().map(|(name, value)| format!("{name}={value}"));
+        let started = host
+            .launch(&Start {
+                token: HANDLE(token.as_raw_handle()),
+                args: &["a_helper_that_prints_asks_for_nothing", "--nocapture"],
+                environment: Some(&environment(own.collect(), ASKS, &handle)),
+                folder: None,
+                input: &reads,
+                asks: Some(&writes),
+            })
+            .unwrap();
+        drop(writes);
+        let mut said = Vec::new();
+        asked.read_to_end(&mut said).unwrap();
+        assert_eq!(said, [helper::PRESS]);
+        drop(started);
     }
 
     #[test]
