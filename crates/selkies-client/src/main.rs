@@ -9,22 +9,46 @@
 //! Phase 0 skeleton: parses basic `--help` and `--version` flags and exits cleanly until the
 //! native application shell, streaming core, and Sealskin launcher are wired together.
 
+use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 
 use selkies_app::app_info;
 use selkies_client_core::ClientConfig;
 use selkies_sealskin::ServerProfile;
+use selkies_ui::agent::{dispatch_line, format_reply_line};
 use selkies_ui::contract::UI_ABI_VERSION;
+use selkies_ui::runtime::SelkiesUi;
 
 /// Formats the CLI usage banner for the native client executable.
 fn usage_text() -> String {
     let info = app_info();
     format!(
         "{name} {version} (ui abi v{UI_ABI_VERSION})\n\
-         Usage: {name} [--help | --version | --connect <url> | --sealskin <url>]",
+         Usage: {name} [--help | --version | --agent | --connect <url> | --sealskin <url>]",
         name = info.name,
         version = info.version,
     )
+}
+
+/// Runs the headless NDJSON `--agent` loop against `SelkiesUi` over `input` and `output`.
+fn run_agent_loop(
+    mut ui: SelkiesUi,
+    input: impl BufRead,
+    mut output: impl Write,
+) -> io::Result<()> {
+    for line in input.lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let reply = dispatch_line(&mut ui, trimmed);
+        let serialized = format_reply_line(&reply)
+            .unwrap_or_else(|err| format!(r#"{{"ok":false,"error":"{err}"}}"#));
+        writeln!(output, "{serialized}")?;
+        output.flush()?;
+    }
+    Ok(())
 }
 
 /// Formats the `--version` line for the native client executable.
@@ -33,7 +57,7 @@ fn version_text() -> String {
     format!("{} {} (ui abi v{UI_ABI_VERSION})", info.name, info.version)
 }
 
-/// Dispatches CLI arguments and returns the text to print alongside the exit code.
+/// Dispatches non-interactive CLI arguments and returns the text to print alongside the exit code.
 fn run_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> (String, ExitCode) {
     match args.next() {
         None | Some("-h" | "--help") => (usage_text(), ExitCode::SUCCESS),
@@ -79,6 +103,17 @@ fn run_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> (String, ExitCode) {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--agent")) {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        return match run_agent_loop(SelkiesUi::demo_desktop(), stdin.lock(), stdout.lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("agent loop error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let (message, code) = run_cli(args.iter().map(String::as_str));
     if code == ExitCode::SUCCESS {
         println!("{message}");

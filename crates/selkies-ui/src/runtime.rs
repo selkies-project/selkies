@@ -1,0 +1,1371 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! Top-level pure-Rust UI runtime, unified input router, zero-poll lifecycle clock, and
+//! [`AgentHost`] automation adapter.
+//!
+//! [`SelkiesUi`] owns the unified [`UiState`], viewport [`DisplayMetrics`], [`AnimClock`], focus
+//! cursor, and most recent [`InspectTree`]. Both WebAssembly and native hosts drive a single
+//! `SelkiesUi` instance through [`SelkiesUi::handle_input`], [`SelkiesUi::tick`],
+//! [`SelkiesUi::draw_gpu`], and [`SelkiesUi::draw_cpu`], while headless verification harnesses
+//! drive the same instance through `impl AgentHost for SelkiesUi`.
+
+use std::collections::{HashSet, VecDeque};
+#[cfg(not(target_family = "wasm"))]
+use std::path::Path;
+
+use crate::agent::{AGENT_PROTOCOL_VERSION, AgentHost, AgentReply};
+use crate::anim::{AnimClock, Fade, Spring};
+use crate::batch::UiFrame;
+use crate::contract::{
+    ClientCapabilities, ConnectionStatus, DisplayMode, InputOwnership, SessionRole,
+    SessionSnapshot, ShellPolicy, TelemetrySnapshot, TransportKind, UI_ABI_VERSION, UiCommand,
+    UiShellId,
+};
+use crate::draw::{Canvas, CpuSurface};
+use crate::input::{
+    DirectionMatch, DisplayMetrics, FocusCandidate, FocusDelta, InputSource, KeyCode, MouseButton,
+    NavDir, PadButton, UiInput, ViewportPreset, evaluate_focus_delta, find_next_focus,
+};
+use crate::inspect::{AuditMatrixRow, AuditNavReport, InspectElement, InspectTree, RegionKind};
+use crate::state::{
+    HubTab, LaunchProgress, ModalKind, PerfOsdLevel, RunningSessionCard, SavedHost,
+    SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace, TelemetrySample, UiState,
+    ViewerGrantEntry,
+};
+use crate::widgets;
+
+/// Default number of primary dashboard tabs cycled by shoulder bumpers (`L1` / `R1`).
+const DASHBOARD_TAB_COUNT: usize = 5;
+
+/// Complete platform-agnostic UI runtime shared by web, native, and headless `--agent` hosts.
+#[derive(Clone, Debug)]
+pub struct SelkiesUi {
+    /// Unified session, settings, telemetry, hub, modal, and toast state.
+    pub state: UiState,
+    /// Current logical viewport geometry, safe-area insets, and pointer flags.
+    pub metrics: DisplayMetrics,
+    /// Zero-poll animation scheduler for GPU springs and fades.
+    pub clock: AnimClock,
+    /// Semantic identifier of the currently focused interactive element, if any.
+    pub focused_id: Option<String>,
+    /// Most recent input modality (mouse, keyboard, touch, or gamepad).
+    pub last_input_source: InputSource,
+    dirty: bool,
+    last_tree: InspectTree,
+    dashboard_spring: Spring,
+    drawer_spring: Spring,
+    modal_fade: Fade,
+}
+
+impl SelkiesUi {
+    /// Creates a new [`SelkiesUi`] runtime with settled animations for `state` and `metrics`.
+    pub fn new(state: UiState, metrics: DisplayMetrics) -> Self {
+        let dashboard_val = if state.dashboard_open { 1.0 } else { 0.0 };
+        let drawer_val = if state.drawer_open { 1.0 } else { 0.0 };
+        let modal_val = if state.modal != ModalKind::None {
+            1.0
+        } else {
+            0.0
+        };
+        let mut ui = Self {
+            state,
+            metrics,
+            clock: AnimClock::new(true),
+            focused_id: None,
+            last_input_source: InputSource::Mouse,
+            dirty: true,
+            last_tree: InspectTree::default(),
+            dashboard_spring: Spring::new(dashboard_val),
+            drawer_spring: Spring::new(drawer_val),
+            modal_fade: Fade::new(modal_val, 160),
+        };
+        let _ = ui.inspect();
+        ui
+    }
+
+    /// Constructs a pre-populated desktop native runtime for headless testing and `--agent`.
+    pub fn demo_desktop() -> Self {
+        let mut state = UiState::new();
+        state.shell_policy = ShellPolicy::allow_all(UiShellId::Tactile);
+        state.active_shell = UiShellId::Tactile;
+        state.dashboard_open = true;
+        state.snapshot = SessionSnapshot {
+            abi_version: UI_ABI_VERSION,
+            status: ConnectionStatus::Connected,
+            transport: TransportKind::WebRtc,
+            role: SessionRole::Controller,
+            active_shell: UiShellId::Tactile,
+            shell_policy: state.shell_policy.clone(),
+            display_mode: DisplayMode::Windowed,
+            input_ownership: InputOwnership::OsdCaptured,
+            capabilities: ClientCapabilities::desktop_native(),
+            viewer_grants: Default::default(),
+            recording_active: false,
+            active_preset: Some("placeholder_balanced".to_owned()),
+            telemetry: TelemetrySnapshot {
+                rtt_ms: 11.4,
+                jitter_ms: 1.1,
+                decode_ms: 2.4,
+                fps: 60.0,
+                video_bitrate_kbps: 8_400,
+                audio_bitrate_kbps: 128,
+                packet_loss_pct: 0.05,
+                width: 1920,
+                height: 1080,
+            },
+        };
+        state.active_preset_id = Some("placeholder_balanced".to_owned());
+        state.recording.available = true;
+        seed_demo_settings(&mut state);
+        seed_demo_telemetry(&mut state);
+        seed_demo_grants(&mut state);
+        seed_demo_hub(&mut state);
+
+        Self::new(state, ViewportPreset::Desktop1080p.metrics())
+    }
+
+    /// Constructs a pre-populated browser WebAssembly runtime for headless testing and `--agent`.
+    pub fn demo_web() -> Self {
+        let mut state = UiState::new();
+        state.shell_policy = ShellPolicy::allow_all(UiShellId::Tactile);
+        state.active_shell = UiShellId::Tactile;
+        state.dashboard_open = true;
+        state.snapshot = SessionSnapshot {
+            abi_version: UI_ABI_VERSION,
+            status: ConnectionStatus::Connected,
+            transport: TransportKind::WebSockets,
+            role: SessionRole::Controller,
+            active_shell: UiShellId::Tactile,
+            shell_policy: state.shell_policy.clone(),
+            display_mode: DisplayMode::Windowed,
+            input_ownership: InputOwnership::OsdCaptured,
+            capabilities: ClientCapabilities::web(),
+            viewer_grants: Default::default(),
+            recording_active: false,
+            active_preset: Some("placeholder_balanced".to_owned()),
+            telemetry: TelemetrySnapshot {
+                rtt_ms: 14.2,
+                jitter_ms: 1.8,
+                decode_ms: 3.1,
+                fps: 60.0,
+                video_bitrate_kbps: 8_000,
+                audio_bitrate_kbps: 128,
+                packet_loss_pct: 0.0,
+                width: 1920,
+                height: 1080,
+            },
+        };
+        state.active_preset_id = Some("placeholder_balanced".to_owned());
+        state.recording.available = true;
+        seed_demo_settings(&mut state);
+        seed_demo_telemetry(&mut state);
+        seed_demo_grants(&mut state);
+
+        Self::new(state, ViewportPreset::Desktop1080p.metrics())
+    }
+
+    /// Marks the runtime dirty so the next frame redraws.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Returns the most recently captured [`InspectTree`].
+    pub fn last_tree(&self) -> &InspectTree {
+        &self.last_tree
+    }
+
+    /// Returns `true` when the UI needs to render (dirty state or active GPU animation).
+    pub fn changed(&self) -> bool {
+        self.dirty || self.clock.is_active()
+    }
+
+    /// Returns the next wake delay in milliseconds, or `None` when completely settled with no
+    /// expiring toasts (zero-poll idle invariant).
+    pub fn next_wake_ms(&self) -> Option<u32> {
+        if let Some(ms) = self.clock.next_wake_ms() {
+            return Some(ms);
+        }
+        self.state
+            .toasts
+            .iter()
+            .map(|toast| toast.ttl_ms)
+            .min()
+            .map(|ms| ms.max(1))
+    }
+
+    /// Advances UI animations and toast lifetimes by `dt_ms`, returning `true` when a repaint is
+    /// required.
+    pub fn tick(&mut self, dt_ms: u32, is_gpu: bool) -> bool {
+        self.clock.set_gpu(is_gpu);
+        self.clock.begin_frame();
+
+        self.dashboard_spring
+            .set_target(if self.state.dashboard_open { 1.0 } else { 0.0 });
+        self.drawer_spring
+            .set_target(if self.state.drawer_open { 1.0 } else { 0.0 });
+        self.modal_fade
+            .set_target(if self.state.modal != ModalKind::None {
+                1.0
+            } else {
+                0.0
+            });
+
+        let prev_dash = self.dashboard_spring.current;
+        let prev_drawer = self.drawer_spring.current;
+        let prev_modal = self.modal_fade.alpha;
+
+        let dt_f32 = dt_ms as f32;
+        self.clock.track_spring(&mut self.dashboard_spring, dt_f32);
+        self.clock.track_spring(&mut self.drawer_spring, dt_f32);
+        self.clock.track_fade(&mut self.modal_fade, dt_f32);
+
+        let moved = (self.dashboard_spring.current - prev_dash).abs() > f32::EPSILON
+            || (self.drawer_spring.current - prev_drawer).abs() > f32::EPSILON
+            || (self.modal_fade.alpha - prev_modal).abs() > f32::EPSILON
+            || self.clock.is_active();
+
+        let prev_toasts = self.state.toasts.len();
+        self.state.tick_toasts(dt_ms);
+        let toasts_changed = self.state.toasts.len() != prev_toasts;
+
+        if moved || toasts_changed {
+            self.dirty = true;
+        }
+        self.changed()
+    }
+
+    /// Renders a GPU display list, refreshes [`Self::last_tree`], and clears the dirty flag once
+    /// all animations have settled.
+    pub fn draw_gpu(&mut self) -> UiFrame {
+        let mut canvas = Canvas::new_gpu(self.metrics);
+        self.draw_into(&mut canvas);
+        let (frame, _, tree) = canvas.finish();
+        self.last_tree = tree;
+        if !self.clock.is_active() {
+            self.dirty = false;
+        }
+        frame.unwrap_or_default()
+    }
+
+    /// Rasterizes a CPU software framebuffer, refreshes [`Self::last_tree`], and clears the dirty
+    /// flag once all animations have settled.
+    pub fn draw_cpu(&mut self) -> CpuSurface {
+        let mut canvas = Canvas::new_cpu(self.metrics);
+        self.draw_into(&mut canvas);
+        let (_, surface, tree) = canvas.finish();
+        self.last_tree = tree;
+        if !self.clock.is_active() {
+            self.dirty = false;
+        }
+        surface.unwrap_or_else(|| CpuSurface::new(self.metrics.width, self.metrics.height))
+    }
+
+    /// Runs a zero-rasterization inspection pass and returns the updated [`InspectTree`].
+    pub fn inspect(&mut self) -> InspectTree {
+        let mut canvas = Canvas::new_inspect(self.metrics);
+        self.draw_into(&mut canvas);
+        let tree = canvas.into_inspect_tree();
+        self.last_tree.clone_from(&tree);
+        tree
+    }
+
+    /// Returns `true` when every overlay, OSD, toast, and idle indicator is suppressed so the
+    /// renderer can emit a zero-draw-call [`UiFrame`].
+    fn is_completely_hidden(&self) -> bool {
+        !self.state.is_in_hub()
+            && !self.state.dashboard_open
+            && !self.state.drawer_open
+            && self.state.modal == ModalKind::None
+            && self.state.perf_osd == PerfOsdLevel::Off
+            && self.state.toasts.is_empty()
+            && !self.state.settings.policy_flag("ui_show_sidebar", true)
+            && !self
+                .state
+                .settings
+                .policy_flag("ui_show_connection_indicator", true)
+    }
+
+    /// Draws the active Hub or shell plus any open modal and toast stack into `canvas`.
+    fn draw_into(&self, canvas: &mut Canvas) {
+        if self.is_completely_hidden() {
+            return;
+        }
+
+        let modal_open = self.state.modal != ModalKind::None;
+        // Suppress underlying focus highlight while a modal is active so FocusOccluded never fires.
+        let base_focus = if modal_open {
+            None
+        } else {
+            self.focused_id.as_deref()
+        };
+
+        if self.state.is_in_hub() {
+            crate::hub::draw(canvas, &self.state, &self.metrics, base_focus);
+        } else {
+            crate::shells::draw_active_shell(canvas, &self.state, &self.metrics, base_focus);
+        }
+
+        if modal_open {
+            widgets::draw_modal(
+                canvas,
+                &self.state,
+                &self.metrics,
+                self.focused_id.as_deref(),
+            );
+        }
+
+        if !self.state.toasts.is_empty() {
+            widgets::draw_toasts(canvas, &self.state, &self.metrics);
+        }
+    }
+
+    /// Handles a normalized [`UiInput`] event, updating focus and state and returning outbound
+    /// [`UiCommand`] intents.
+    pub fn handle_input(&mut self, input: &UiInput) -> Vec<UiCommand> {
+        if self.last_tree.elements.is_empty() && !self.is_completely_hidden() {
+            let _ = self.inspect();
+        }
+        if let Some(src) = input.source() {
+            self.last_input_source = src;
+        }
+
+        match input {
+            UiInput::Resize(metrics) => {
+                self.metrics = *metrics;
+                self.dirty = true;
+                let _ = self.inspect();
+                Vec::new()
+            }
+            UiInput::PointerMove { .. } | UiInput::Scroll { .. } => Vec::new(),
+            UiInput::PointerDown {
+                x,
+                y,
+                button: MouseButton::Left,
+            } => {
+                if let Some(hit_id) = self.hit_test_active(*x, *y).map(|el| el.id.clone()) {
+                    self.focused_id = Some(hit_id);
+                    self.dirty = true;
+                }
+                Vec::new()
+            }
+            UiInput::PointerDown { .. } => Vec::new(),
+            UiInput::PointerUp {
+                x,
+                y,
+                button: MouseButton::Left,
+            }
+            | UiInput::TouchTap { x, y } => self.activate_at(*x, *y),
+            UiInput::PointerUp { .. } => Vec::new(),
+            UiInput::TouchSwipe { from, to } => self.handle_swipe(*from, *to),
+            UiInput::TextInput(text) => {
+                if self.state.modal == ModalKind::CommandPalette {
+                    self.state.palette_query.push_str(text);
+                    self.dirty = true;
+                }
+                Vec::new()
+            }
+            UiInput::KeyPress { key, mods } => self.handle_key(*key, *mods),
+            UiInput::PadPress(button) => self.handle_pad(*button),
+        }
+    }
+
+    /// Finds the topmost interactive element at `(x, y)`, respecting modal capture.
+    fn hit_test_active(&self, x: f32, y: f32) -> Option<&InspectElement> {
+        let modal_open = self.state.modal != ModalKind::None;
+        let hit = self.last_tree.hit_test(x, y)?;
+        if modal_open && hit.region != Some(RegionKind::Modal) {
+            return None;
+        }
+        Some(hit)
+    }
+
+    /// Focuses and activates the interactive element under `(x, y)`.
+    fn activate_at(&mut self, x: f32, y: f32) -> Vec<UiCommand> {
+        let Some(hit_id) = self.hit_test_active(x, y).map(|el| el.id.clone()) else {
+            return Vec::new();
+        };
+        self.focused_id = Some(hit_id.clone());
+        let cmds = widgets::dispatch_action(&hit_id, &mut self.state);
+        self.dirty = true;
+        self.sync_focus_after_transition();
+        cmds
+    }
+
+    /// Handles touch swipe gestures for opening/closing overlays and switching tabs.
+    fn handle_swipe(&mut self, from: (f32, f32), to: (f32, f32)) -> Vec<UiCommand> {
+        let dx = to.0 - from.0;
+        let dy = to.1 - from.1;
+        let mut cmds = Vec::new();
+
+        if !self.state.is_in_hub()
+            && !self.state.dashboard_open
+            && from.1 <= self.metrics.insets[0] + 64.0
+            && dy > 40.0
+            && dy.abs() > dx.abs()
+        {
+            self.state.dashboard_open = true;
+            self.state.snapshot.input_ownership = InputOwnership::OsdCaptured;
+            cmds.push(UiCommand::SetInputOwnership(InputOwnership::OsdCaptured));
+            self.dirty = true;
+            self.sync_focus_after_transition();
+            return cmds;
+        }
+
+        if dx.abs() > 60.0 && dx.abs() > dy.abs() * 1.4 {
+            let delta = if dx < 0.0 { 1 } else { -1 };
+            self.cycle_tab(delta);
+            self.dirty = true;
+            self.sync_focus_after_transition();
+            return cmds;
+        }
+
+        if self.state.dashboard_open && dy > 80.0 && dy.abs() > dx.abs() * 1.4 {
+            if self.state.modal != ModalKind::None {
+                self.state.modal = ModalKind::None;
+            } else if self.state.drawer_open {
+                self.state.drawer_open = false;
+            } else {
+                self.state.dashboard_open = false;
+                self.state.snapshot.input_ownership = InputOwnership::Streaming;
+                cmds.push(UiCommand::SetInputOwnership(InputOwnership::Streaming));
+            }
+            self.dirty = true;
+            self.sync_focus_after_transition();
+        }
+
+        cmds
+    }
+
+    /// Handles normalized keyboard shortcuts, spatial navigation, activation, and palette typing.
+    fn handle_key(&mut self, key: KeyCode, mods: crate::input::Modifiers) -> Vec<UiCommand> {
+        // Ctrl+Shift+M toggles the main dashboard overlay.
+        if mods.ctrl && mods.shift && matches!(key, KeyCode::Char('m' | 'M')) {
+            if !self.state.is_in_hub() {
+                self.state.dashboard_open = !self.state.dashboard_open;
+                if !self.state.dashboard_open {
+                    self.state.drawer_open = false;
+                    self.state.modal = ModalKind::None;
+                }
+                let ownership = if self.state.dashboard_open {
+                    InputOwnership::OsdCaptured
+                } else {
+                    InputOwnership::Streaming
+                };
+                self.state.snapshot.input_ownership = ownership;
+                self.dirty = true;
+                self.sync_focus_after_transition();
+                return vec![UiCommand::SetInputOwnership(ownership)];
+            }
+            return Vec::new();
+        }
+
+        // Ctrl+Shift+P opens the Command Palette.
+        if mods.ctrl && mods.shift && matches!(key, KeyCode::Char('p' | 'P')) {
+            if !self.state.is_in_hub() {
+                self.state.dashboard_open = true;
+            }
+            self.state.modal = ModalKind::CommandPalette;
+            self.state.palette_query.clear();
+            self.dirty = true;
+            self.sync_focus_after_transition();
+            return Vec::new();
+        }
+
+        match key {
+            KeyCode::Escape => self.back_out(),
+            KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight => {
+                if let Some(dir) = key.to_nav_dir() {
+                    self.move_focus_dir(dir);
+                }
+                Vec::new()
+            }
+            KeyCode::Tab => {
+                self.cycle_focus_linear(!mods.shift);
+                Vec::new()
+            }
+            KeyCode::Backspace => {
+                if self.state.modal == ModalKind::CommandPalette {
+                    self.state.palette_query.pop();
+                    self.dirty = true;
+                }
+                Vec::new()
+            }
+            KeyCode::Space
+                if self.state.modal == ModalKind::CommandPalette
+                    && self.focused_id.as_deref() == Some("modal:palette_query") =>
+            {
+                self.state.palette_query.push(' ');
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Enter | KeyCode::Space => self.activate_focused(),
+            KeyCode::Char(ch)
+                if self.state.modal == ModalKind::CommandPalette
+                    && !mods.ctrl
+                    && !mods.alt
+                    && !mods.meta =>
+            {
+                self.state.palette_query.push(ch);
+                self.dirty = true;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Handles console gamepad buttons (`Guide`, `East`, D-pad, `South`, `L1`/`R1`).
+    fn handle_pad(&mut self, button: PadButton) -> Vec<UiCommand> {
+        match button {
+            PadButton::Guide => {
+                if !self.state.is_in_hub() {
+                    self.state.dashboard_open = !self.state.dashboard_open;
+                    if !self.state.dashboard_open {
+                        self.state.drawer_open = false;
+                        self.state.modal = ModalKind::None;
+                    }
+                    let ownership = if self.state.dashboard_open {
+                        InputOwnership::OsdCaptured
+                    } else {
+                        InputOwnership::Streaming
+                    };
+                    self.state.snapshot.input_ownership = ownership;
+                    self.dirty = true;
+                    self.sync_focus_after_transition();
+                    return vec![UiCommand::SetInputOwnership(ownership)];
+                }
+                Vec::new()
+            }
+            PadButton::East => self.back_out(),
+            PadButton::Up | PadButton::Down | PadButton::Left | PadButton::Right => {
+                if let Some(dir) = button.to_nav_dir() {
+                    self.move_focus_dir(dir);
+                }
+                Vec::new()
+            }
+            PadButton::South => self.activate_focused(),
+            PadButton::L1 => {
+                self.cycle_tab(-1);
+                self.dirty = true;
+                self.sync_focus_after_transition();
+                Vec::new()
+            }
+            PadButton::R1 => {
+                self.cycle_tab(1);
+                self.dirty = true;
+                self.sync_focus_after_transition();
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Backs out one overlay layer (`modal` -> `drawer` -> `dashboard`).
+    fn back_out(&mut self) -> Vec<UiCommand> {
+        if self.state.modal != ModalKind::None {
+            self.state.modal = ModalKind::None;
+            self.dirty = true;
+            self.sync_focus_after_transition();
+            return Vec::new();
+        }
+        if self.state.drawer_open {
+            self.state.drawer_open = false;
+            self.dirty = true;
+            self.sync_focus_after_transition();
+            return Vec::new();
+        }
+        if !self.state.is_in_hub() && self.state.dashboard_open {
+            self.state.dashboard_open = false;
+            self.state.snapshot.input_ownership = InputOwnership::Streaming;
+            self.dirty = true;
+            self.sync_focus_after_transition();
+            return vec![UiCommand::SetInputOwnership(InputOwnership::Streaming)];
+        }
+        Vec::new()
+    }
+
+    /// Cycles the active Hub tab or dashboard category tab by `delta` (`-1` or `+1`).
+    fn cycle_tab(&mut self, delta: i32) {
+        if self.state.is_in_hub() {
+            let order = [
+                HubTab::DirectHosts,
+                HubTab::SealSkinApps,
+                HubTab::RunningSessions,
+                HubTab::PairConnect,
+            ];
+            let cur = order
+                .iter()
+                .position(|&t| t == self.state.hub.active_tab)
+                .unwrap_or(0);
+            let next = if delta >= 0 {
+                (cur + 1) % order.len()
+            } else {
+                (cur + order.len() - 1) % order.len()
+            };
+            self.state.hub.active_tab = order[next];
+            self.state.hub.selected_index = 0;
+        } else {
+            let cur = self.state.active_tab % DASHBOARD_TAB_COUNT;
+            self.state.active_tab = if delta >= 0 {
+                (cur + 1) % DASHBOARD_TAB_COUNT
+            } else {
+                (cur + DASHBOARD_TAB_COUNT - 1) % DASHBOARD_TAB_COUNT
+            };
+        }
+    }
+
+    /// Returns the interactive [`FocusCandidate`] list for the currently active focus layer.
+    fn active_candidates(&self) -> Vec<FocusCandidate> {
+        let modal_open = self.state.modal != ModalKind::None;
+        self.last_tree
+            .elements
+            .iter()
+            .filter(|el| el.interactive && (!modal_open || el.region == Some(RegionKind::Modal)))
+            .map(|el| FocusCandidate {
+                id: el.id.clone(),
+                rect: el.rect,
+            })
+            .collect()
+    }
+
+    /// Moves focus along `dir` via [`find_next_focus`], falling back to sequential cycling when
+    /// no geometric neighbor exists in `dir`.
+    fn move_focus_dir(&mut self, dir: NavDir) {
+        let candidates = self.active_candidates();
+        if candidates.is_empty() {
+            self.focused_id = None;
+            return;
+        }
+
+        let current_idx = self
+            .focused_id
+            .as_deref()
+            .and_then(|id| candidates.iter().position(|c| c.id == id));
+
+        let next_idx = match current_idx {
+            None => 0,
+            Some(idx) => {
+                if let Some(found) = find_next_focus(candidates[idx].rect, dir, &candidates) {
+                    found
+                } else if candidates.len() > 1 {
+                    match dir {
+                        NavDir::Down | NavDir::Right => (idx + 1) % candidates.len(),
+                        NavDir::Up | NavDir::Left => {
+                            (idx + candidates.len() - 1) % candidates.len()
+                        }
+                    }
+                } else {
+                    idx
+                }
+            }
+        };
+
+        self.focused_id = Some(candidates[next_idx].id.clone());
+        self.dirty = true;
+    }
+
+    /// Cycles focus linearly forward (`forward == true`) or backward across active elements.
+    fn cycle_focus_linear(&mut self, forward: bool) {
+        let candidates = self.active_candidates();
+        if candidates.is_empty() {
+            self.focused_id = None;
+            return;
+        }
+        let next_idx = match self
+            .focused_id
+            .as_deref()
+            .and_then(|id| candidates.iter().position(|c| c.id == id))
+        {
+            None => 0,
+            Some(idx) if forward => (idx + 1) % candidates.len(),
+            Some(idx) => (idx + candidates.len() - 1) % candidates.len(),
+        };
+        self.focused_id = Some(candidates[next_idx].id.clone());
+        self.dirty = true;
+    }
+
+    /// Activates the currently focused interactive element, or focuses the first element if none.
+    fn activate_focused(&mut self) -> Vec<UiCommand> {
+        let candidates = self.active_candidates();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let target_id = match self
+            .focused_id
+            .as_deref()
+            .filter(|id| candidates.iter().any(|c| c.id == *id))
+        {
+            Some(id) => id.to_owned(),
+            None => {
+                let first = candidates[0].id.clone();
+                self.focused_id = Some(first);
+                self.dirty = true;
+                return Vec::new();
+            }
+        };
+        let cmds = widgets::dispatch_action(&target_id, &mut self.state);
+        self.dirty = true;
+        self.sync_focus_after_transition();
+        cmds
+    }
+
+    /// Re-inspects the layout after a state transition and ensures `focused_id` points inside the
+    /// active layer (for example, inside an open modal) so focus is never occluded or stale.
+    fn sync_focus_after_transition(&mut self) {
+        let _ = self.inspect();
+        let candidates = self.active_candidates();
+        if candidates.is_empty() {
+            self.focused_id = None;
+            return;
+        }
+        let still_valid = self
+            .focused_id
+            .as_deref()
+            .is_some_and(|id| candidates.iter().any(|c| c.id == id));
+        if !still_valid {
+            self.focused_id = Some(candidates[0].id.clone());
+        }
+    }
+}
+
+impl AgentHost for SelkiesUi {
+    fn current_metrics(&self) -> DisplayMetrics {
+        self.metrics
+    }
+
+    fn hello(&self) -> AgentReply {
+        AgentReply::Hello {
+            protocol_version: AGENT_PROTOCOL_VERSION,
+            abi_version: UI_ABI_VERSION,
+            active_shell: self.state.active_shell,
+            metrics: self.metrics,
+            shells: self.state.shell_policy.normalized().allowed,
+        }
+    }
+
+    fn layout(&mut self, cols: usize, rows: usize) -> AgentReply {
+        let tree = self.inspect();
+        let budget = tree.layout_budget();
+        let lints = tree.lints();
+        let ascii = tree.ascii_grid(cols, rows);
+        AgentReply::Layout {
+            tree,
+            budget,
+            lints,
+            ascii,
+        }
+    }
+
+    fn snapshot(&self) -> SessionSnapshot {
+        self.state.snapshot.clone()
+    }
+
+    fn resize(&mut self, metrics: DisplayMetrics) -> AgentReply {
+        self.metrics = metrics;
+        self.dirty = true;
+        let tree = self.inspect();
+        AgentReply::Action {
+            ok: true,
+            detail: None,
+            focus_delta: None,
+            commands: Vec::new(),
+            tree: Some(tree),
+        }
+    }
+
+    fn send_input(&mut self, input: UiInput) -> AgentReply {
+        if self.last_tree.elements.is_empty() && !self.is_completely_hidden() {
+            let _ = self.inspect();
+        }
+        let nav_dir = match &input {
+            UiInput::KeyPress { key, .. } => key.to_nav_dir(),
+            UiInput::PadPress(button) => button.to_nav_dir(),
+            _ => None,
+        };
+        let before_candidates = self.active_candidates();
+        let before_rect = self.focused_id.as_deref().and_then(|id| {
+            before_candidates
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| c.rect)
+        });
+
+        let commands = self.handle_input(&input);
+        let tree = self.inspect();
+
+        let focus_delta: Option<FocusDelta> = nav_dir.and_then(|dir| {
+            let from = before_rect?;
+            let to = self
+                .focused_id
+                .as_deref()
+                .and_then(|id| tree.find_id(id))
+                .map(|el| el.rect)?;
+            Some(evaluate_focus_delta(from, to, dir, &before_candidates))
+        });
+
+        AgentReply::Action {
+            ok: true,
+            detail: None,
+            focus_delta,
+            commands,
+            tree: Some(tree),
+        }
+    }
+
+    fn click_ref(&mut self, ref_id: &str) -> AgentReply {
+        if self.last_tree.elements.is_empty() && !self.is_completely_hidden() {
+            let _ = self.inspect();
+        }
+        let Some((cx, cy, id)) = self.last_tree.find_ref(ref_id).map(|el| {
+            (
+                el.rect[0] + el.rect[2] * 0.5,
+                el.rect[1] + el.rect[3] * 0.5,
+                el.id.clone(),
+            )
+        }) else {
+            return AgentReply::Error {
+                message: format!("element reference '{ref_id}' not found"),
+            };
+        };
+
+        let _ = self.handle_input(&UiInput::PointerDown {
+            x: cx,
+            y: cy,
+            button: MouseButton::Left,
+        });
+        let commands = self.handle_input(&UiInput::PointerUp {
+            x: cx,
+            y: cy,
+            button: MouseButton::Left,
+        });
+        let tree = self.inspect();
+        AgentReply::Action {
+            ok: true,
+            detail: Some(format!("clicked {ref_id} ({id})")),
+            focus_delta: None,
+            commands,
+            tree: Some(tree),
+        }
+    }
+
+    fn tap_ref(&mut self, ref_id: &str) -> AgentReply {
+        if self.last_tree.elements.is_empty() && !self.is_completely_hidden() {
+            let _ = self.inspect();
+        }
+        let Some((cx, cy, id)) = self.last_tree.find_ref(ref_id).map(|el| {
+            (
+                el.rect[0] + el.rect[2] * 0.5,
+                el.rect[1] + el.rect[3] * 0.5,
+                el.id.clone(),
+            )
+        }) else {
+            return AgentReply::Error {
+                message: format!("element reference '{ref_id}' not found"),
+            };
+        };
+
+        let commands = self.handle_input(&UiInput::TouchTap { x: cx, y: cy });
+        let tree = self.inspect();
+        AgentReply::Action {
+            ok: true,
+            detail: Some(format!("tapped {ref_id} ({id})")),
+            focus_delta: None,
+            commands,
+            tree: Some(tree),
+        }
+    }
+
+    fn switch_shell(&mut self, shell: UiShellId) -> AgentReply {
+        if self.state.switch_shell(shell) {
+            self.dirty = true;
+            self.sync_focus_after_transition();
+            let tree = self.inspect();
+            AgentReply::Action {
+                ok: true,
+                detail: Some(format!("switched to {}", shell.as_str())),
+                focus_delta: None,
+                commands: vec![UiCommand::SwitchShell(shell)],
+                tree: Some(tree),
+            }
+        } else {
+            AgentReply::Action {
+                ok: false,
+                detail: Some(format!("shell '{}' denied by shell policy", shell.as_str())),
+                focus_delta: None,
+                commands: Vec::new(),
+                tree: Some(self.inspect()),
+            }
+        }
+    }
+
+    fn audit_nav(&mut self) -> AuditNavReport {
+        let _ = self.inspect();
+        let candidates = self.active_candidates();
+        let total_interactive = candidates.len();
+        if total_interactive == 0 {
+            return AuditNavReport::default();
+        }
+
+        let start = self
+            .focused_id
+            .as_deref()
+            .and_then(|id| candidates.iter().position(|c| c.id == id))
+            .unwrap_or(0);
+
+        let dirs = [NavDir::Up, NavDir::Down, NavDir::Left, NavDir::Right];
+        let mut dead_ends = Vec::new();
+        let mut direction_mismatches = 0_usize;
+        let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); total_interactive];
+
+        for (idx, cand) in candidates.iter().enumerate() {
+            let mut outgoing = 0_usize;
+            for dir in dirs {
+                if let Some(next_idx) = find_next_focus(cand.rect, dir, &candidates) {
+                    outgoing += 1;
+                    adjacency[idx].push(next_idx);
+                    let delta = evaluate_focus_delta(
+                        cand.rect,
+                        candidates[next_idx].rect,
+                        dir,
+                        &candidates,
+                    );
+                    let contradicted = matches!(
+                        delta.direction_match,
+                        DirectionMatch::Wrapped | DirectionMatch::NoMove
+                    ) || match dir {
+                        NavDir::Up => delta.dy >= 0.0,
+                        NavDir::Down => delta.dy <= 0.0,
+                        NavDir::Left => delta.dx >= 0.0,
+                        NavDir::Right => delta.dx <= 0.0,
+                    };
+                    if contradicted {
+                        direction_mismatches += 1;
+                    }
+                }
+            }
+            if total_interactive > 1 && outgoing == 0 {
+                dead_ends.push(cand.id.clone());
+            }
+        }
+
+        // BFS from the initial focused element over real 4-way transitions.
+        let mut visited = HashSet::with_capacity(total_interactive);
+        let mut queue = VecDeque::new();
+        visited.insert(start);
+        queue.push_back(start);
+
+        while let Some(cur) = queue.pop_front() {
+            for &next in &adjacency[cur] {
+                if visited.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+
+        let mut mouse_only = Vec::new();
+        for (idx, cand) in candidates.iter().enumerate() {
+            if !visited.contains(&idx) {
+                mouse_only.push(cand.id.clone());
+            }
+        }
+
+        AuditNavReport {
+            reachable: visited.len(),
+            total_interactive,
+            dead_ends,
+            mouse_only,
+            direction_mismatches,
+        }
+    }
+
+    fn audit_matrix(
+        &mut self,
+        shells: &[UiShellId],
+        presets: &[ViewportPreset],
+    ) -> Vec<AuditMatrixRow> {
+        let orig_metrics = self.metrics;
+        let orig_shell = self.state.active_shell;
+        let orig_snap_shell = self.state.snapshot.active_shell;
+        let orig_focus = self.focused_id.clone();
+
+        let mut rows = Vec::with_capacity(shells.len().saturating_mul(presets.len()));
+        for &shell in shells {
+            for &preset in presets {
+                self.state.active_shell = shell;
+                self.state.snapshot.active_shell = shell;
+                self.metrics = preset.metrics();
+                self.focused_id = None;
+
+                let tree = self.inspect();
+                let budget = tree.layout_budget();
+                let lints = tree.lints();
+                let interactive_count = tree.elements.iter().filter(|e| e.interactive).count();
+                rows.push(AuditMatrixRow {
+                    shell,
+                    preset,
+                    width: self.metrics.width,
+                    height: self.metrics.height,
+                    element_count: tree.elements.len(),
+                    interactive_count,
+                    lint_count: lints.len(),
+                    lints,
+                    budget,
+                });
+            }
+        }
+
+        self.metrics = orig_metrics;
+        self.state.active_shell = orig_shell;
+        self.state.snapshot.active_shell = orig_snap_shell;
+        self.focused_id = orig_focus;
+        let _ = self.inspect();
+        rows
+    }
+
+    fn render_png(&mut self, path: &str, annotate: bool) -> AgentReply {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let surface = self.draw_cpu();
+            let tree = self.last_tree.clone();
+            match crate::inspect::render_png(&surface, Some(&tree), annotate, Path::new(path)) {
+                Ok(()) => AgentReply::RenderPng {
+                    path: path.to_owned(),
+                    width: surface.width,
+                    height: surface.height,
+                    annotated: annotate,
+                },
+                Err(message) => AgentReply::Error { message },
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (path, annotate);
+            AgentReply::Error {
+                message: "render_png is not supported on wasm targets".to_owned(),
+            }
+        }
+    }
+}
+
+/// Populates realistic default server settings for demo and headless audit constructors.
+fn seed_demo_settings(state: &mut UiState) {
+    use crate::settings::ServerSettingState;
+    for (key, value) in [
+        ("video_bitrate", serde_json::json!(8_000)),
+        ("framerate", serde_json::json!(60)),
+        ("video_crf", serde_json::json!(25)),
+        ("video_paintover_crf", serde_json::json!(20)),
+        ("audio_bitrate", serde_json::json!(128_000)),
+    ] {
+        state.settings.set_server_setting(
+            key,
+            ServerSettingState {
+                value,
+                locked: false,
+                overridden: false,
+                allowed: None,
+                min: None,
+                max: None,
+            },
+        );
+    }
+}
+
+/// Populates realistic 12-second telemetry history for demo and headless audit constructors.
+fn seed_demo_telemetry(state: &mut UiState) {
+    for step in 0_u64..12 {
+        let wave = (step % 4) as f32;
+        state.telemetry.push(TelemetrySample {
+            timestamp_ms: 1_700_000_000_000 + step * 1000,
+            fps: 59.0 + (step % 2) as f32,
+            rtt_ms: 10.5 + wave * 0.6,
+            video_bitrate_kbps: 8_000 + u32::try_from(step % 3).unwrap_or(0) * 350,
+            audio_bitrate_kbps: 128,
+            capture_ms: 1.4,
+            encode_ms: 2.9 + wave * 0.2,
+            wire_ms: 5.5 + wave * 0.3,
+            decode_ms: 2.2,
+            present_ms: 1.6,
+            packet_loss_pct: 0.05,
+            jitter_ms: 1.1,
+            lost_frames: 0,
+            frames_dropped: 0,
+            freezes: 0,
+            nacks: 1,
+            gpu_pct: 36.0 + wave * 2.0,
+            cpu_pct: 22.0 + wave,
+            mem_pct: 48.0,
+        });
+    }
+}
+
+/// Populates sample viewer grant entries for demo and headless audit constructors.
+fn seed_demo_grants(state: &mut UiState) {
+    state.viewer_grants = vec![
+        ViewerGrantEntry {
+            client_id: "viewer-1".to_owned(),
+            label: "Alex (Browser)".to_owned(),
+            has_input: true,
+            has_pad: false,
+            pad_slot: None,
+        },
+        ViewerGrantEntry {
+            client_id: "viewer-2".to_owned(),
+            label: "Sam (Handheld)".to_owned(),
+            has_input: false,
+            has_pad: true,
+            pad_slot: Some(1),
+        },
+    ];
+}
+
+/// Populates saved direct hosts and a SealSkin catalog for native desktop demo constructors.
+fn seed_demo_hub(state: &mut UiState) {
+    state.hub.saved_hosts = vec![
+        SavedHost {
+            id: "workstation".to_owned(),
+            name: "Linux Workstation".to_owned(),
+            url: "https://workstation.lan:8080".to_owned(),
+            transport: TransportKind::WebRtc,
+            tls_fingerprint: Some("sha256:9f86d081884c7d659a2feaa0c55ad015".to_owned()),
+            last_connected_ms: Some(1_700_000_010_000),
+        },
+        SavedHost {
+            id: "render-node".to_owned(),
+            name: "Studio Render Node".to_owned(),
+            url: "https://render.lan:8443".to_owned(),
+            transport: TransportKind::WebSockets,
+            tls_fingerprint: Some("sha256:4b227777d4dd1fc61c6f884f48641d02".to_owned()),
+            last_connected_ms: Some(1_699_999_000_000),
+        },
+        SavedHost {
+            id: "cloud-gpu".to_owned(),
+            name: "Cloud GPU Rig".to_owned(),
+            url: "https://gpu.example.net".to_owned(),
+            transport: TransportKind::WebRtc,
+            tls_fingerprint: None,
+            last_connected_ms: None,
+        },
+    ];
+    state.hub.sealskin = Some(SealSkinWorkspace {
+        server_url: "https://sealskin.example.net".to_owned(),
+        auth_kind: SealSkinAuthKind::KeyFileE2eeV2,
+        connected: true,
+        apps: vec![
+            SealSkinAppCard {
+                id: "firefox".to_owned(),
+                name: "Firefox".to_owned(),
+                category: "Browser".to_owned(),
+                running_count: 1,
+            },
+            SealSkinAppCard {
+                id: "vscode".to_owned(),
+                name: "VS Code".to_owned(),
+                category: "Development".to_owned(),
+                running_count: 1,
+            },
+            SealSkinAppCard {
+                id: "blender".to_owned(),
+                name: "Blender".to_owned(),
+                category: "3D Studio".to_owned(),
+                running_count: 0,
+            },
+            SealSkinAppCard {
+                id: "steam".to_owned(),
+                name: "Steam Big Picture".to_owned(),
+                category: "Gaming".to_owned(),
+                running_count: 0,
+            },
+        ],
+        running: vec![
+            RunningSessionCard {
+                session_id: "sess-ff-01".to_owned(),
+                app_id: "firefox".to_owned(),
+                app_name: "Firefox".to_owned(),
+                status: "running".to_owned(),
+                can_reattach: true,
+            },
+            RunningSessionCard {
+                session_id: "sess-code-02".to_owned(),
+                app_id: "vscode".to_owned(),
+                app_name: "VS Code".to_owned(),
+                status: "running".to_owned(),
+                can_reattach: true,
+            },
+        ],
+        active_launch: Some(LaunchProgress {
+            launch_id: "launch-demo".to_owned(),
+            app_name: "Blender".to_owned(),
+            stage: "Preparing GPU".to_owned(),
+            pct: 65,
+            error: None,
+        }),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::dispatch_line;
+    use crate::input::Modifiers;
+    use crate::settings::ServerSettingState;
+    use crate::state::ToastLevel;
+
+    #[test]
+    fn zero_poll_idle_and_completely_hidden_zero_draw_call_invariants_hold() {
+        let mut ui = SelkiesUi::demo_web();
+        ui.state.dashboard_open = false;
+        ui.state.drawer_open = false;
+        ui.state.modal = ModalKind::None;
+        ui.state.perf_osd = PerfOsdLevel::Off;
+        ui.state.toasts.clear();
+        ui.state.settings.set_server_setting(
+            "ui_show_sidebar",
+            ServerSettingState {
+                value: serde_json::json!(false),
+                ..Default::default()
+            },
+        );
+        ui.state.settings.set_server_setting(
+            "ui_show_connection_indicator",
+            ServerSettingState {
+                value: serde_json::json!(false),
+                ..Default::default()
+            },
+        );
+
+        // Snap animations on CPU tick and render once to clear dirty state.
+        let _ = ui.tick(16, false);
+        let frame = ui.draw_gpu();
+        assert!(frame.is_empty(), "hidden idle frame must emit 0 draw calls");
+        assert!(!ui.changed());
+        assert_eq!(ui.next_wake_ms(), None);
+
+        // Pushing a toast schedules a single targeted wake delay without 60 Hz polling.
+        ui.state.push_toast(ToastLevel::Info, "Ready", 1200);
+        assert_eq!(ui.next_wake_ms(), Some(1200));
+        let _ = ui.tick(1200, false);
+        assert!(ui.state.toasts.is_empty());
+        assert_eq!(ui.next_wake_ms(), None);
+    }
+
+    #[test]
+    fn keyboard_and_gamepad_shortcuts_control_dashboard_palette_and_tabs() {
+        let mut ui = SelkiesUi::demo_desktop();
+        ui.state.dashboard_open = false;
+        ui.state.snapshot.input_ownership = InputOwnership::Streaming;
+
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            alt: false,
+            meta: false,
+        };
+        let cmds = ui.handle_input(&UiInput::KeyPress {
+            key: KeyCode::Char('m'),
+            mods: ctrl_shift,
+        });
+        assert!(ui.state.dashboard_open);
+        assert!(cmds.contains(&UiCommand::SetInputOwnership(InputOwnership::OsdCaptured)));
+
+        let _ = ui.handle_input(&UiInput::KeyPress {
+            key: KeyCode::Char('p'),
+            mods: ctrl_shift,
+        });
+        assert_eq!(ui.state.modal, ModalKind::CommandPalette);
+
+        let _ = ui.handle_input(&UiInput::TextInput("bitrate".to_owned()));
+        assert_eq!(ui.state.palette_query, "bitrate");
+        let _ = ui.handle_input(&UiInput::KeyPress {
+            key: KeyCode::Backspace,
+            mods: Modifiers::NONE,
+        });
+        assert_eq!(ui.state.palette_query, "bitrat");
+
+        // Escape closes modal first, then dashboard.
+        let _ = ui.handle_input(&UiInput::KeyPress {
+            key: KeyCode::Escape,
+            mods: Modifiers::NONE,
+        });
+        assert_eq!(ui.state.modal, ModalKind::None);
+        assert!(ui.state.dashboard_open);
+
+        // Gamepad L1/R1 cycles tabs and Guide closes dashboard.
+        let initial_tab = ui.state.active_tab;
+        let _ = ui.handle_input(&UiInput::PadPress(PadButton::R1));
+        assert_eq!(ui.state.active_tab, (initial_tab + 1) % DASHBOARD_TAB_COUNT);
+        let _ = ui.handle_input(&UiInput::PadPress(PadButton::L1));
+        assert_eq!(ui.state.active_tab, initial_tab);
+
+        let _ = ui.handle_input(&UiInput::PadPress(PadButton::Guide));
+        assert!(!ui.state.dashboard_open);
+    }
+
+    #[test]
+    fn session_hub_supports_full_four_way_gamepad_reachability() {
+        let mut ui = SelkiesUi::demo_desktop();
+        ui.state.snapshot.input_ownership = InputOwnership::Hub;
+        for preset in ViewportPreset::ALL {
+            ui.metrics = preset.metrics();
+            let report = ui.audit_nav();
+            assert!(report.total_interactive > 0);
+            assert_eq!(
+                report.reachable, report.total_interactive,
+                "hub unreachable on {preset:?}: {report:?}"
+            );
+            assert!(
+                report.dead_ends.is_empty(),
+                "hub dead ends on {preset:?}: {report:?}"
+            );
+            assert_eq!(
+                report.direction_mismatches, 0,
+                "hub direction mismatches on {preset:?}: {report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_host_executes_all_sixteen_commands_cleanly() {
+        let mut ui = SelkiesUi::demo_desktop();
+        ui.state.snapshot.input_ownership = InputOwnership::Hub;
+        let tree = ui.inspect();
+        let first_ref = tree.elements[0].ref_id.clone();
+        let png_path = std::env::temp_dir().join("selkies_ui_runtime_agent_test.png");
+        let png_str = png_path.to_string_lossy().into_owned();
+
+        let commands = [
+            r#"{"cmd":"hello"}"#.to_owned(),
+            r#"{"cmd":"layout","cols":60,"rows":20}"#.to_owned(),
+            r#"{"cmd":"snapshot"}"#.to_owned(),
+            r#"{"cmd":"resize","preset":"desktop_720p"}"#.to_owned(),
+            r#"{"cmd":"pad_press","button":"right"}"#.to_owned(),
+            r#"{"cmd":"key_press","key":"ArrowDown"}"#.to_owned(),
+            r#"{"cmd":"type_text","text":"fps"}"#.to_owned(),
+            r#"{"cmd":"click","x":120.0,"y":120.0}"#.to_owned(),
+            format!(r#"{{"cmd":"click_ref","ref":"{first_ref}"}}"#),
+            r#"{"cmd":"tap","x":120.0,"y":120.0}"#.to_owned(),
+            format!(r#"{{"cmd":"tap_ref","ref":"{first_ref}"}}"#),
+            r#"{"cmd":"swipe","from":[400.0,200.0],"to":[100.0,200.0]}"#.to_owned(),
+            r#"{"cmd":"switch_shell","shell":"aura"}"#.to_owned(),
+            r#"{"cmd":"audit_nav"}"#.to_owned(),
+            r#"{"cmd":"audit_matrix","shells":["tactile","aura"],"presets":["desktop_720p","mobile_portrait"]}"#
+                .to_owned(),
+            format!(r#"{{"cmd":"render_png","path":"{png_str}","annotate":true}}"#),
+        ];
+
+        for line in commands {
+            let reply = dispatch_line(&mut ui, &line);
+            assert!(
+                !matches!(reply, AgentReply::Error { .. }),
+                "command failed: {line} -> {reply:?}"
+            );
+        }
+
+        assert_eq!(ui.metrics.width, 1280);
+        assert_eq!(ui.metrics.height, 720);
+        let _ = std::fs::remove_file(&png_path);
+    }
+}
