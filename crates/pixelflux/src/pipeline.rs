@@ -278,8 +278,10 @@ impl StripeState {
     /// low frame rate's frames back on a long path, the anchor, seconds old, whose picture shows
     /// through the recovery as a ghost. A region that was clean is due its cleanup again, of the
     /// kind it lost (a key frame clears what the anchor left), or the picture would stay as the
-    /// loss left it until the region next changes.
+    /// loss left it until the region next changes. The blocks refined beside motion are due again
+    /// as well: no cleanup comes for them while the motion runs.
     pub fn lost_frame(&mut self) {
+        self.ledger.coarsened();
         if self.paint_over_sent {
             self.paint_over_sent = false;
             self.settled = false;
@@ -3459,6 +3461,49 @@ mod tests {
         decide_hw_fullframe(&mut moving, &s, 0, Damage::Area(1.0), false, false, HOLDS);
         moving.lost_frame();
         assert!(!moving.paint_over_sent);
+    }
+
+    /// The blocks refined beside motion are refined again after a loss, while the motion still
+    /// runs: the frame that predicts past it codes them at the stream's own quality.
+    #[test]
+    fn blocks_refined_beside_motion_are_refined_again_after_a_loss() {
+        use crate::encoders::reference::ReferenceReport;
+        let s = CaptureSettings {
+            width: 64,
+            height: 32,
+            ..crf_settings()
+        };
+        let refiner = crate::ledger::Refiner {
+            finer: 3,
+            reach: 10,
+            runs: usize::MAX,
+        };
+        let moving = [Rectangle::new((0, 0).into(), (16, 16).into())];
+        let refined = |st: &mut StripeState, frames: std::ops::Range<u16>| -> usize {
+            frames
+                .map(|i| {
+                    let damage = Damage::Area(0.125);
+                    let mut d = decide_hw_fullframe(st, &s, i, damage, false, false, HOLDS);
+                    plan_refinement(
+                        st,
+                        &s,
+                        &mut d,
+                        damage,
+                        Some(&moving),
+                        Some(refiner),
+                        None,
+                        false,
+                    );
+                    refinement_coded(st, &s, &d, HOLDS, 100, false, false);
+                    d.refine.map_or(0, |r| r.plan.count)
+                })
+                .sum()
+        };
+        let mut st = StripeState::default();
+        assert_eq!(refined(&mut st, 0..10), 7, "every block but the moving one");
+        assert_eq!(refined(&mut st, 10..20), 0, "once");
+        st.take_report(ReferenceReport::Lost(19));
+        assert_eq!(refined(&mut st, 20..30), 7, "and again after the loss");
     }
 
     /// A still screen the rate control codes finer than the paint-over quantizer owes no cleanup,
