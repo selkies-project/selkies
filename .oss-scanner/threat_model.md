@@ -1,14 +1,16 @@
 # Threat model
 
 ## What this project does and where untrusted input enters
-- Selkies streams a Linux desktop to a browser: a Rust server on the tokio runtime (`crates/selkies`, the `selkies`
-  executable, with its WebRTC stack in `crates/selkies-rtc`) with a JavaScript web client compiled into it
-  (`web/selkies-web-core`, dashboards in `web/selkies-dashboard*`). One desktop user runs it; it injects
-  keyboard, mouse, touch and gamepad input, syncs the clipboard both ways, serves files under a configured root, and
-  plays audio, microphone and webcam through LD_PRELOAD interposers (`addons/*-interposer`, `addons/fake-udev`).
-  Screen capture, video encode, virtual-webcam decode, and Computer Use live in `crates/pixelflux`; audio capture,
-  Opus encode/decode, RFC 2198 RED, and Ogg output live in `crates/pcmflux`. Both are Rust libraries by default,
-  with optional PyO3 bridges used only by their standalone wheels.
+- Selkies streams a Linux desktop to a browser or native client: a Rust server on the tokio runtime (`crates/selkies`,
+  the `selkies` executable, with its WebRTC stack in `crates/selkies-rtc`) with a TypeScript web client compiled into
+  it (`web/selkies-web-core`, default dashboard in `web/selkies-dashboard*`), an opt-in pure-Rust WebAssembly UI
+  (`crates/selkies-ui`, `crates/selkies-ui-wasm`) over `web/selkies-web-core`, and a native multi-platform client stack
+  (`crates/selkies-client-core`, `crates/selkies-sealskin`, `crates/selkies-app`, `crates/selkies-client`). One desktop
+  user runs the server; it injects keyboard, mouse, touch, and gamepad input, syncs the clipboard both ways, serves
+  files under a configured root, and plays audio, microphone, and webcam through LD_PRELOAD interposers
+  (`addons/*-interposer`, `addons/fake-udev`). Screen capture, video encode, virtual-webcam decode, and Computer Use
+  live in `crates/pixelflux`; audio capture, Opus encode/decode, RFC 2198 RED, and Ogg output live in `crates/pcmflux`.
+  Both are Rust libraries by default, with optional PyO3 bridges used only by their standalone wheels.
 - Network input, weakest principal first: any peer that reaches a listener (`port`, the HTTPS `https_port`, and
   `unix_socket`, whichever are set, all serving the same router behind the same gate; HTTP, the data WebSocket, WebRTC
   signaling, ICE/STUN/TURN, DTLS, SCTP, RTP/RTCP); a viewer token (watch only); a gamepad slot token; a read-write
@@ -42,9 +44,9 @@
   every request it passes to a principal: anonymous where no credential was checked, a viewer, or a controller
   holding a grant nothing else makes; the access every route declares where it is registered in `access.rs`, which
   the gate reads a path's credentials from and every route checks the principal against again behind it; the token
-  endpoint and table in `tokens.rs`, the operator routes in `routes.rs` — including `GET /api/diagnostics`, which is
+  endpoint and table in `tokens.rs`, the operator routes in `routes.rs` -- including `GET /api/diagnostics`, which is
   controller-only (`Access::Controller`), redacts all tokens, passwords, TURN credentials, and TURN/STUN addresses,
-  and gates the bounded server-log tail to the operator/master token when secure mode is active — the web client in `static_files.rs`: a
+  and gates the bounded server-log tail to the operator/master token when secure mode is active -- the web client in `static_files.rs`: a
   `web_root` directory no path or link leaves, or the table `embedded.rs` serves, which a request names by key,
   with the manifest built from the settings and the entry page's `<title>` set, escaped, to the name they give, the
   one file `ui_icon` names served under the client's three fixed icon names alone, and the one file
@@ -190,22 +192,82 @@
   segment any local account could read and write, and shares its framebuffer (`SELKIES-FRAMEBUFFER`) only with a
   local X client that may read the root, read-only.
 
+## Unified Pure-Rust UI, Native Clients, and Seamless WM Boundaries
+
+These rules extend and harden the threat model across the pure-Rust UI, native multi-platform clients, file-driven
+presets, OS integration handlers, and Seamless window-management protocol. None of them loosens any server principal,
+route, verb, or confinement boundary above.
+
+- **Web UI coexistence and WASM frontend (`crates/selkies-ui`, `crates/selkies-ui-wasm`)**:
+  - The opt-in Rust WASM UI runs over `web/selkies-web-core` inside the same browser origin, authentication, and token
+    boundaries as `web/selkies-dashboard`.
+  - Selection between legacy `web/selkies-dashboard` and opt-in `crates/selkies-ui-wasm`, the default Rust shell
+    (`tactile`, `aura`, `vector01`, `pulse`), and the allowed shells list are operator-controlled server settings. There
+    is no client-triggered runtime hot-swap between legacy and Rust frontends, and a single allowed shell disables
+    shell switching.
+- **Native client and `selkies-sealskin` (`crates/selkies-client-core`, `crates/selkies-sealskin`, `crates/selkies-app`,
+  `crates/selkies-client`)**:
+  - Every remote or external input entering the native client (video, audio, and control frames from a Selkies server;
+    WebRTC signaling and media packets; SealSkin JSON responses and catalog icons; and QR pairing payloads) is untrusted
+    and must be strictly bounds-checked (byte lengths, image dimensions, allocation caps, and schema/UTF-8 validation)
+    before decoding, rasterizing, or acting on it.
+  - SealSkin Key-File E2EE v2 (RSA-OAEP and ML-KEM-768) enforces cryptographic downgrade pinning: once a server or
+    identity is pinned to E2EE v2, any attempt to silently fall back to v1 or unencrypted transport is rejected.
+  - TLS verification defaults to WebPKI roots. Self-signed or private certificates are accepted only through explicit
+    user-confirmed Trust-On-First-Use (TOFU) certificate fingerprint pinning; silent insecure verification skips are
+    forbidden.
+  - Secrets, Application Keys, E2EE private keys, session tokens, and TOFU pin material are stored solely in the
+    platform OS keychain or confined user configuration files (mode 0600 on Unix) and are never written to logs at any
+    level.
+  - SealSkin administrative capabilities stay in the SealSkin web application and are excluded from `selkies-sealskin`
+    and the native client.
+- **File-driven UI presets (`PresetCatalog` and `/api/ui/presets`)**:
+  - Preset catalog files are strictly bounded to `256 KiB` before parsing and validated against a strict schema
+    (allowed preset IDs, bounded numeric parameters, and bounded string lengths). Malformed, unknown, or oversized
+    catalogs fail closed to bounded placeholder defaults.
+  - When served by the Selkies server at `/api/ui/presets`, the route is read-only `Access::Viewer` (declared through
+    `http::access::Routes` and documented in `BELOW_CONTROLLER` in `http/route_tests.rs`). The server reads only the
+    operator-configured preset file path (never a client-supplied path or query override) via confined descriptor I/O.
+- **Opt-in OS URL and MIME handlers**:
+  - Custom URL schemes and file/MIME associations on desktop and mobile operating systems are registered only upon
+    explicit user opt-in, never silently on install or startup.
+  - URLs and file paths delivered by the OS are untrusted inputs: handlers must never execute local shell commands or
+    spawn arbitrary programs from remote URLs or files, and must pass them strictly as validated data arguments to
+    authenticated SealSkin or Selkies APIs.
+- **Seamless WM protocol (`selkies-wm` and desktop native clients)**:
+  - All window mutation verbs (`wm_mode`, `wm_activate`, `wm_geometry`, `wm_state`, `wm_close`, `wm_raise`) must be
+    registered in `input::authority::VERBS` as `Need::Controller` with `drives_session: true`. The pinned
+    `Need::Viewer` and `Need::Collaborator` verb sets are never widened for window management.
+  - Client-supplied `WindowId` values are validated against active session windows (unknown or out-of-session IDs are
+    refused with no side effects), and geometry rectangles (`x`, `y`, `width`, `height`) are checked against arithmetic
+    overflow and strictly clamped to the session display bounds before reaching `selkies-wm` or the compositor.
+  - Cached window icons served to clients are size-bounded in bytes and dimensions and opened exclusively through
+    confined descriptors (`FileRoot::pin` / `Pinned`), never raw path lookups.
+  - On Linux, Windows, and macOS desktops, chromeless local OS windows carved for remote `selkies-wm` windows (and
+    their popups, override-redirect windows, and undecorated notifications) enforce client-side caps on window count,
+    dimensions, and placement so an untrusted server cannot exhaust OS window handles. Mobile targets omit Seamless
+    mode.
+
 ## Components that matter most / least
-- Most: authentication and role checks (a viewer or slot token must never reach input, files, the clipboard or
-  another role; a route takes the credentials its registration declares whatever its path, a request that presents
-  none is anonymous and never a controller, and a handler acting for a controller takes the gate's grant); the parsers of remote bytes in `crates/selkies-rtc` (one packet must not stall a tokio worker or a
+- Most: authentication and role checks (a viewer or slot token must never reach input, files, the clipboard, window
+  mutation verbs, or another role; a route takes the credentials its registration declares whatever its path, a request
+  that presents none is anonymous and never a controller, and a handler acting for a controller takes the gate's grant);
+  the parsers of remote bytes in `crates/selkies-rtc` (one packet must not stall a tokio worker or a
   task every client depends on); native decoder and FFI memory safety, RED bounds, Computer-Use token checks, and
   peer-controlled sizes in pixelflux and pcmflux; the interposers' C code; file upload and download confinement:
-  the paths the file routes take (the file manager's, a recording's, a printed document's, a catalog icon's) resolve
+  the paths the file routes take (the file manager's, a recording's, a printed document's, a catalog icon's, a cached
+  window icon's, or the operator preset file's) resolve
   through `FileRoot` (`files/confine.rs`) to a `Confined` path under their root, what a route serves, lists, takes,
   or records into is opened from it by descriptor (`FileRoot::pin`, `pin_parent`, `open_dir_fd`) and never looked
   up by name again, so a link swapped in after the check cannot lead it out; a recording creates each of its files
   new (`O_EXCL`) there, at the first free name where the one asked for is taken, so it writes over no file, a start
   that then fails included, and a name a request gives it (`/api/recording`, `/record_start`) ends in `.mp4`; a
   recording's audio socket is `PIXELFLUX_RECORD_AUDIO` or the caller's argument, never a request's (`/record_start`
-  ignores an `audio_socket` in its body); and `crates/selkies/clippy.toml`
+  ignores an `audio_socket` in its body); `crates/selkies/clippy.toml`
   refuses a raw path write or a program start in the modules that handle requests unless an `#[expect]` there says
-  why.
+  why; and in the native client stack (`crates/selkies-client-core`, `crates/selkies-sealskin`, `crates/selkies-app`),
+  untrusted remote-input bounds checks, WebPKI/TOFU TLS verification, SealSkin Key-File E2EE v2 downgrade pinning,
+  secret storage isolation, and command-free OS URL/MIME handlers.
 - In scope but lower: the web client (origin checks on `postMessage`, token handling), CI workflows and release
   scripts, and what the images download at build time outside a signed apt repository: the desktop image takes the
   proot-apps release checked against the digest GitHub records for it.
@@ -268,11 +330,14 @@
   preferred.
 
 ## How you rate severity
-- Critical: an unauthenticated peer gains input, files, the clipboard or code execution on a deployment with
-  authentication on; memory corruption in the C interposers that a remote or other local user controls.
-- High: escalation between roles (viewer or slot token to input, files or the clipboard; any token to the master
-  token's powers); one message or packet from an unauthenticated or viewer peer that blocks a tokio worker or a task
-  every client depends on for seconds or more, repeatably; a cross-origin page that injects input or reads the stream or a token.
+- Critical: an unauthenticated peer gains input, files, the clipboard, or code execution on a deployment with
+  authentication on; memory corruption in the C interposers that a remote or other local user controls; local command
+  execution in the native client triggered by a remote URL, MIME payload, QR payload, or server message.
+- High: escalation between roles (viewer or slot token to input, files, the clipboard, or Seamless WM mutation verbs;
+  any token to the master token's powers); one message or packet from an unauthenticated or viewer peer that blocks a
+  tokio worker or a task every client depends on for seconds or more, repeatably; a cross-origin page that injects
+  input or reads the stream or a token; a TLS certificate verification bypass or silent SealSkin Key-File E2EE v2
+  downgrade in the native client.
 - Medium: another local account reaching the session through shared sockets or directories; resource exhaustion
   that needs an authenticated session or is bounded; secrets in logs at INFO or above; mutable unverified fetches in
   release builds.

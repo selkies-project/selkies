@@ -10,11 +10,27 @@ integrated into the `selkies` binary as `selkies qemu`; `crates/selkies-turn-res
 of its own that shares none of the server's code, `crates/selkies-suites` the integration suites that drive a built
 server as a black box and the harness they share, and `crates/xtask` the repository's own tooling (`cargo xtask`: the
 generated pages, fragments, and images, and the license gate); neither of the last two depends on a crate of the
-workspace. The server links both native libraries directly as Rust crates, without Python. Their optional PyO3
+workspace. The unified pure-Rust UI and native multi-platform client stack lives beside them in six crates:
+`crates/selkies-ui` (the shared pure-Rust UI engine, layout, widgets, shells, presets, localization, and headless
+`--agent` audit surface), `crates/selkies-ui-wasm` (the WebAssembly frontend mounting `selkies-ui` over
+`web/selkies-web-core` behind an opt-in server setting), `crates/selkies-client-core` (transport-agnostic native
+client core for WebSockets, native `selkies-rtc` WebRTC, media decode, audio, input, clipboard, gamepad, multi-monitor
+state, QR parsing, and TOFU TLS pinning), `crates/selkies-sealskin` (SealSkin end-user API client with Application
+Keys, Key-File E2EE v2, catalog, session launch, and open-URL handoff), `crates/selkies-app` (the native application
+runtime combining `selkies-ui`, `selkies-client-core`, and `selkies-sealskin` with the Session Hub, native windowing,
+and desktop Seamless mode), and `crates/selkies-client` (the thin native executable entry point across Linux, Windows,
+macOS, Android, and iOS).
+
+Server binary isolation is a hard rule: GUI, windowing, mobile, audio-playback, gamepad, and native-client crates
+(`winit`, `objc2`, `ndk`, `cpal`, `gilrs`, and the six client/UI crates above) must never enter `crates/selkies`'s
+dependency graph. `crates/selkies` may embed compiled static web assets (including the opt-in WASM bundle from
+`crates/selkies-ui-wasm`) without linking any client GUI or platform-windowing runtime into the server binary.
+
+The server links both native libraries directly as Rust crates, without Python. Their optional PyO3
 features are only for standalone wheels: the Python bindings serve outside users, so nothing in this repository drives
 pixelflux or pcmflux through them but their own tests (the `soak` tier's API suites, `tests/soak`) and examples, and
 tools and tests reach the libraries through the Rust API, the server, or its commands. The web client is under `web/`: `selkies-web-core` (the streaming core),
-`selkies-dashboard` (the dashboard built on it), and `universal-touch-gamepad`; `addons/` holds what runs beside
+`selkies-dashboard` (the default dashboard built on it), and `universal-touch-gamepad`; `addons/` holds what runs beside
 Selkies rather than in it: the interposers, `fake-udev`, the images, and the integrations.
 
 Dependencies follow one rule in every language and form the project takes them in (a crate, an npm or PyPI package, a
@@ -34,8 +50,8 @@ rationale live in the docblock of the module that implements them, never here.
 
 The developer reference is generated from the docblocks, so explanation that lives in an inline comment is lost to
 it. Put rationale in the docblock of the function or module it explains, and prefer a clearer name or a small
-helper over a comment. An inline comment is for the line that stays surprising after that — a workaround for a
-specific bug, an ordering or value that looks wrong but is required — and says why the line is that way, not what
+helper over a comment. An inline comment is for the line that stays surprising after that -- a workaround for a
+specific bug, an ordering or value that looks wrong but is required -- and says why the line is that way, not what
 it does. Comments are terse and current: no PR summaries, no issue or task numbers, no narration of what the code
 used to do. Everything is written in American English -- color, behavior, center, initialize, canceled, and the
 serial comma in a list of three or more -- except a name something upstream owns, such as GitHub Actions'
@@ -47,7 +63,7 @@ Every language follows one shape: a docblock on the module, on every type, and o
 trivially self-describing, with the types on the signature. A docblock opens with a summary line, then the
 mechanism and its rationale, then what the parameters, return value, and failures mean only where non-obvious;
 never pad trivial helpers. Contrasting with a rejected design alternative is good rationale; narrating past
-revisions is forbidden. A module's docblock carries the mechanism the module implements — a fallback ladder, a
+revisions is forbidden. A module's docblock carries the mechanism the module implements -- a fallback ladder, a
 wire framing, the `window` contract a streaming core publishes for the dashboards. Docblocks render as Markdown,
 so keep anything shaped like `<name>` or containing braces inside backticks.
 
@@ -70,7 +86,7 @@ so keep anything shaped like `<name>` or containing braces inside backticks.
   Tests sit beside the code they test (`mod tests`, or a `tests.rs` beside a large module) and are named for the
   behavior they hold, as a sentence.
 - TypeScript (`.ts`/`.tsx`): JSDoc blocks with `@param name description`, `@returns`, `@throws`, and no types in
-  the tags — the signature is the type. Props are an `interface` or `type` with a line per field. No `any`: a
+  the tags -- the signature is the type. Props are an `interface` or `type` with a line per field. No `any`: a
   value whose shape is not known is `unknown` and narrowed before use (a wire message once, where it is parsed, by
   the shape its module declares), and an untyped global or a vendor-prefixed API is declared in a `.d.ts`
   augmentation (`web/selkies-web-core/lib/window-globals.d.ts`), never reached through a cast. No `as` that
@@ -153,7 +169,7 @@ constructed and constrained. A suite that skips is a failure in CI; say which ch
 hardware for them was not available.
 
 A defect that predates the change you are making is still in scope: fix it, or say precisely what is broken, what
-you ruled out, and what you would do next. The same applies to a failure you cannot reproduce yet — narrow it until
+you ruled out, and what you would do next. The same applies to a failure you cannot reproduce yet -- narrow it until
 it is fixed or precisely described, and never let a test that fails for an unknown reason pass unremarked.
 
 Nothing is pushed before `pre-commit run --all-files` passes on the exact tree being pushed: CI's Lint job runs the
@@ -321,7 +337,7 @@ what runs where.
   seems to be in the way, say what it is rather than removing it.
 - Compatibility spans the Rust toolchain from the workspace's `rust-version` on and CUDA/NVENC 11 to 13 or higher.
   Gate on capabilities, never on versions: prefer the API that already encapsulates the difference, else probe the
-  feature itself (a symbol resolved at run time, a capability the driver reports, an error the API returns) —
+  feature itself (a symbol resolved at run time, a capability the driver reports, an error the API returns) --
   never compare a version number.
 - pixelflux and pcmflux are built from the workspace's path dependencies, never fetched from a second revision or
   detected through a compatibility probe: every build and release uses the pixelflux and pcmflux sources beside the
@@ -347,8 +363,15 @@ boundary. Everywhere else, they hold.
   `selkies-rtc`: the WebRTC transport. `selkies`: serving and access (HTTP, TLS, tokens, roles), settings,
   sessions, and the orchestration of the others. `selkies-wm`: window policy. `selkies-draw`: rasterization.
   `selkies-desktop`: the shell. `selkies-qemu`: QEMU D-Bus scanouts, input, clipboard, and audio, presented through
-  the session compositor and integrated into the `selkies` executable under `selkies qemu`. A library crate knows no
-  HTTP, authentication, or setting names: the server reads its settings and passes values in.
+  the session compositor and integrated into the `selkies` executable under `selkies qemu`. `selkies-ui`: shared
+  pure-Rust UI state, layout, widgets, shells, presets, localization, and headless `--agent` audits. `selkies-ui-wasm`:
+  browser WASM bindings bridging `selkies-ui` to `web/selkies-web-core`. `selkies-client-core`: native session
+  transports, media decoding, input, audio, clipboard, gamepad, multi-monitor, QR, and TOFU TLS pinning.
+  `selkies-sealskin`: SealSkin end-user API and Key-File E2EE v2 client. `selkies-app`: native application runtime,
+  Session Hub, native rendering/windowing, and desktop Seamless mode. `selkies-client`: native executable entry point.
+  A library crate knows no HTTP, authentication, or setting names (except where a client library speaks its own remote
+  API, such as `selkies-sealskin`): the server reads its settings and passes values in, and the server binary never
+  links GUI or native-client crates.
 - Dependencies point one way: the server depends on the libraries, never the reverse, and no crate reaches into
   another's internals. What a crate exports is what another crate calls; everything else stays private.
 - One interface per axis of variation, with the difference behind it: X11 and Wayland (and host capture), the
@@ -359,6 +382,58 @@ boundary. Everywhere else, they hold.
   defined once and read from there, in Rust and in the web client alike.
 - No abstraction ahead of need: an interface is introduced when a second implementation or a test seam exists,
   and a helper when a second caller does.
+
+## Unified Pure-Rust UI and Native Clients
+
+The pure-Rust UI engine (`crates/selkies-ui`) powers both an opt-in WebAssembly web frontend (`crates/selkies-ui-wasm`)
+and the native multi-platform application (`crates/selkies-client` / `crates/selkies-app`). Changes across the web and
+native client surfaces obey these rules:
+
+- **Web coexistence (no hard cut)**: `web/selkies-dashboard` stays in the repository as the default web UI and the
+  automated end-to-end testing baseline. `crates/selkies-ui-wasm` sits opt-in behind a server setting over untouched
+  `web/selkies-web-core` (WebCodecs, WebRTC, and WebSockets). There is no runtime hot-swapping between legacy
+  `selkies-dashboard` and Rust `selkies-ui`: the server chooses which web frontend is served from its configuration.
+  Within Rust `selkies-ui`, server settings control the default shell (`tactile`, `aura`, `vector01`, `pulse`) and the
+  allowed shells array; when the allowed shells array contains a single shell, shell switching is disabled in the UI.
+- **Native clients and Session Hub**: `selkies-ui` is the sole UI of the native client (`selkies-client`). Beyond
+  streaming sessions, the native app provides a Session Hub supporting direct Selkies hosts (WebSockets and native
+  `selkies-rtc` WebRTC, QR code pairing, explicit user-confirmed TOFU TLS certificate pinning, and multi-monitor native
+  OS windows) and SealSkin end-user API integration (Application Keys, Key-File E2EE v2 using RSA-OAEP and ML-KEM-768
+  with downgrade pinning, application catalog, session launch, and open-URL handoff). SealSkin administrative UI stays
+  in the SealSkin web application and is not duplicated in `selkies-sealskin` or the native client.
+- **Server binary isolation**: Keep the server dependency graph free of GUI, windowing, mobile, audio-playback,
+  gamepad, and native-client crates (`winit`, `objc2`, `ndk`, `cpal`, `gilrs`, `selkies-ui`, `selkies-ui-wasm`,
+  `selkies-client-core`, `selkies-sealskin`, `selkies-app`, `selkies-client`). Verify with `cargo tree -p selkies`
+  whenever workspace dependencies change.
+- **File-driven presets and terse UI copy**: UI quality and experience presets (`PresetCatalog`) load from a
+  configurable file setting (falling back to bounded placeholder defaults when unconfigured) rather than hard-coding
+  operator profiles into widgets. Keep UI copy concise across all 19 locales so controls, status badges, and preset
+  descriptions fit cleanly without clipping or awkward wrapping across shells and viewport sizes.
+- **Virtual-carved Seamless mode (desktops only)**: On Linux, Windows, and macOS desktops, Seamless mode carves remote
+  `selkies-wm` windows (including popups, override-redirect windows, and undecorated notification windows) out of the
+  single full-frame desktop stream into chromeless local OS windows with no native OS title bars or window borders.
+  Mobile targets (Android and iOS) run a focused single-surface client subset that omits Seamless mode and desktop
+  multi-window carving.
+- **UI and rendering invariants**:
+  - **Zero-poll idle**: When no animation, transition, or pending work is active, `next_wake()` returns `None` so the
+    event loop sleeps completely with zero background timers or busy polling.
+  - **O(1) per-frame rendering**: Frame layout and draw cost stay constant per frame regardless of history length or
+    catalog size; never scan unbounded lists or rebuild full trees on every frame.
+  - **Zero disk I/O in `draw()`**: Rendering performs no filesystem reads, writes, asset loads, or blocking calls;
+    fonts, icons, presets, and cached textures load asynchronously or ahead of draw.
+  - **GPU/CPU parity**: GPU-accelerated rendering and CPU rasterization produce visually equivalent output and honor
+    the same clipping, DPI scaling, and damage behavior.
+- **Deterministic headless and cross-platform verification**:
+  - `selkies-ui` exposes a deterministic headless `--agent` NDJSON verification interface supporting `audit_matrix`
+    (viewport, shell, and locale sweeps), `audit_nav` (keyboard focus and action traversal), and annotated `render_png`
+    captures for automated visual and layout checks without requiring a live display.
+  - Linux GPU rendering and windowing tests run against an isolated hidden GPU screen
+    (`weston --backend=headless --renderer=gl`), never against an active desktop session.
+  - Native Windows builds and tests run on the local Windows 11 KVM build/test VM (`win11-build`).
+  - Native macOS ARM64/universal builds, Metal/MoltenVK checks, and bundle verification run on the LAN Apple Silicon
+    host (`alpha@192.168.0.16`).
+  - Mobile targets (Android and iOS) validate builds and the focused single-surface client subset on their respective
+    SDK toolchains and target environments.
 
 ## Cross-cutting invariants
 
