@@ -1819,6 +1819,7 @@ impl CompositorHandler for AppState {
                 }
                 crate::wayland::wm::window_unmapped(self, &window);
                 self.pending_windows.push(window);
+                self.refocus_keyboard();
                 self.refocus_pointer();
                 return;
             }
@@ -2377,6 +2378,32 @@ impl AppState {
         None
     }
 
+    /// Hands the keyboard to the topmost window shown once the window holding it is closed,
+    /// unmapped, or parked, where typing would be lost until the next press on a window. A
+    /// window policy moves the focus itself, and a layer surface keeps the keyboard.
+    pub(crate) fn refocus_keyboard(&mut self) {
+        if crate::wayland::wm::active(self) {
+            return;
+        }
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let shown: Vec<&Window> = self
+            .space
+            .elements()
+            .filter(|w| window_meta(w).is_none_or(|m| !m.parked.load(Ordering::Relaxed)))
+            .collect();
+        let kept = match keyboard.current_focus() {
+            Some(FocusTarget::Window(window)) => shown.contains(&&window),
+            Some(_) => true,
+            None => false,
+        };
+        if !kept {
+            let top = shown.last().map(|w| FocusTarget::Window((*w).clone()));
+            keyboard.set_focus(self, top, next_serial());
+        }
+    }
+
     /// Hands pointer focus to what now lies under a still pointer once a window maps, unmaps,
     /// or moves, and ahead of a button or scroll that comes with no motion (a pointer-locked
     /// one), so input reaches what is shown there. A held grab keeps its focus until it ends.
@@ -2613,6 +2640,7 @@ impl AppState {
             self.output_nodes[idx].output.leave(&surface);
         }
         self.space.map_element(window.clone(), PARKED_POS, false);
+        self.refocus_keyboard();
         self.refocus_pointer();
         if let Some(toplevel) = window.toplevel() {
             let toplevel = toplevel.clone();
@@ -4937,6 +4965,7 @@ impl XdgShellHandler for AppState {
         if let Some(window) = mapped {
             crate::wayland::wm::snapshot(self, &window);
             self.space.unmap_elem(&window);
+            self.refocus_keyboard();
             self.refocus_pointer();
         }
         if let Some(handle) = with_states(surface.wl_surface(), |states| {
