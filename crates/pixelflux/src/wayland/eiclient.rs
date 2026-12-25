@@ -37,9 +37,11 @@
 //! character waits [`SPARE_QUARANTINE`] after its last press, since a keymap change reaches
 //! clients ahead of the keys sent before it.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -384,6 +386,9 @@ struct Cycle {
     stale: bool,
     /// When the change counts as failed, once asked.
     deadline: Option<Instant>,
+    /// Set once the server has taken everything sent before the change ([`Worker::round_trip`]);
+    /// the keymap is asked for only then.
+    taken: Option<Rc<Cell<bool>>>,
 }
 
 /// A wake byte on the pipe; a full pipe already carries the pending signal.
@@ -603,7 +608,12 @@ impl Worker {
     /// else for good (`-1`).
     fn timeout(&self) -> i32 {
         let next = match &self.cycle {
-            Some(c) => c.ask.as_ref().map(|(_, at)| *at).or(c.deadline),
+            Some(c) => c
+                .ask
+                .as_ref()
+                .filter(|_| c.taken.is_none())
+                .map(|(_, at)| *at)
+                .or(c.deadline),
             None => self.standing.then_some(self.last_key + self.idle),
         };
         next.map_or(-1, |at| {
@@ -923,6 +933,22 @@ impl Worker {
         }
     }
 
+    /// Ask the server for a sync round trip; the returned flag is set once it comes back.
+    ///
+    /// The keys go over the EIS socket and a keymap change over D-Bus, and Mutter's main loop may
+    /// take the call ahead of keys already sent, which then reach a removed keyboard and are lost.
+    /// The server answers a sync only after taking every request before it, so a change asked for
+    /// once the flag is set comes after them.
+    fn round_trip(&mut self) -> Rc<Cell<bool>> {
+        let taken = Rc::new(Cell::new(false));
+        let done = taken.clone();
+        let callback = self.converter.connection().connection().sync(1);
+        self.converter
+            .add_callback_handler(callback, move |_| done.set(true));
+        let _ = self.context.flush();
+        taken
+    }
+
     /// Press on keyboard `index`, just resumed, the modifiers the user holds: they were released
     /// on the keyboard it replaces ([`Worker::lift_held`]), or went with it on a switch of the
     /// user's, and their releases come later. Only keys that act while held (Shift, Control,
@@ -988,6 +1014,7 @@ impl Worker {
             ask: Some((None, Instant::now())),
             deadline: None,
             stale: false,
+            taken: None,
         });
     }
 
@@ -1015,15 +1042,25 @@ impl Worker {
         {
             self.give_back_later();
         }
+        if self.link.is_some()
+            && self.cycle.as_ref().is_some_and(|c| {
+                c.taken.is_none() && c.ask.as_ref().is_some_and(|(_, at)| now >= *at)
+            })
+        {
+            self.lift_held();
+            let taken = self.round_trip();
+            if let Some(cycle) = self.cycle.as_mut() {
+                cycle.taken = Some(taken);
+                cycle.deadline = Some(now + KEYMAP_CYCLE_LIMIT);
+            }
+        }
         let Some(cycle) = self.cycle.as_mut() else {
             return;
         };
-        if self.link.is_some()
-            && cycle.ask.as_ref().is_some_and(|(_, at)| now >= *at)
+        if cycle.taken.as_ref().is_some_and(|t| t.get())
             && let Some((keymap, _)) = cycle.ask.take()
         {
             cycle.deadline = Some(now + KEYMAP_CYCLE_LIMIT);
-            self.lift_held();
             if !self
                 .link
                 .as_ref()
@@ -1124,6 +1161,7 @@ impl Worker {
                 ask: Some((Some(keymap.text()), due)),
                 deadline: None,
                 stale: false,
+                taken: None,
             });
             note_untyped(
                 &self.warned,
