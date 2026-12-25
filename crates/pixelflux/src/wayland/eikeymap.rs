@@ -81,7 +81,7 @@ impl TextKeymap {
         for (layout, map) in maps.iter_mut().enumerate() {
             let layout = layout as u32;
             for level in 0..4 {
-                for kc in lo..=hi {
+                for kc in lo..=hi.min(255) {
                     let code = xkb::Keycode::new(kc);
                     let own = keymap.num_layouts_for_key(code);
                     if own == 0 {
@@ -128,7 +128,9 @@ impl TextKeymap {
 
     /// The key (xkb keycode) that types `sym` with `layout` active, and the modifier keys its
     /// level needs: a key of that layout at a level Shift and AltGr reach, else a spare key
-    /// bound to it.
+    /// bound to it. Only keys an X client can receive count, at most 255: every evdev layout
+    /// also has `€` and `$` past that, which would type nothing in an X11 program, so `€` on a
+    /// layout that has it nowhere else is bound like any character the layout lacks.
     pub(crate) fn key(&self, sym: u32, layout: u32) -> Option<(u32, Vec<u32>)> {
         let own = self.layouts.get(layout as usize).and_then(|m| m.get(&sym));
         if let Some(&(kc, level)) = own {
