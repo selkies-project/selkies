@@ -13,12 +13,15 @@
  * (`SwiftShader`, `llvmpipe`, `softpipe`, `Microsoft Basic Render`) drop down
  * to `CpuPicture` instead of paying GPU emulation overhead.
  *
- * `InterfacePicture` consumes the packed 80-byte `UiInstance` layout defined
- * by `crates/selkies-ui/src/batch.rs` (`5 x vec4`: `rect`, `uv`, `color_a`,
- * `color_b`, and `params = [kind, radius, border_width, extra]`) through a
- * single GLSL ES 3.00 instanced program. When a frame emits zero instances and
- * no clear color, no WebGL draw calls are submitted once the transparent
- * overlay is clean.
+ * `InterfacePicture` consumes the packed six-kind 80-byte `UiInstance` layout
+ * defined by `crates/selkies-ui/src/batch.rs` (`5 x vec4`: `rect`, `uv`,
+ * `color0`, `color1`, and `params = [p0, p1, p2, kind]`) through a single GLSL
+ * ES 3.00 instanced program (`KIND_RECT = 0`, `KIND_GLOW = 1`,
+ * `KIND_SHADOW = 2`, `KIND_DOT_GRID = 3`, `KIND_IMAGE = 4`, `KIND_GLYPH = 5`).
+ * Incremental `SubRect` uploads populate the persistent `1024x1024` `R8` glyph
+ * atlas via `texSubImage2D` with `UNPACK_ALIGNMENT = 1`. When a frame emits
+ * zero instances and no clear color, no WebGL draw calls are submitted once
+ * the transparent overlay is clean.
  * @module
  */
 
@@ -46,10 +49,12 @@ layout(location = 3) in vec4 a_p3;
 layout(location = 4) in vec4 a_p4;
 
 out vec2 v_local;
+out vec2 v_pos;
 out vec2 v_size;
 out vec2 v_uv;
-flat out vec4 v_color_a;
-flat out vec4 v_color_b;
+flat out vec4 v_uv_raw;
+flat out vec4 v_color0;
+flat out vec4 v_color1;
 flat out vec4 v_params;
 
 void main() {
@@ -58,10 +63,12 @@ void main() {
   vec2 ndc = (pos / max(u_viewport, vec2(1.0))) * 2.0 - 1.0;
   gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
   v_local = corner;
+  v_pos = pos;
   v_size = a_p0.zw;
   v_uv = mix(a_p1.xy, a_p1.zw, corner);
-  v_color_a = a_p2;
-  v_color_b = a_p3;
+  v_uv_raw = a_p1;
+  v_color0 = a_p2;
+  v_color1 = a_p3;
   v_params = a_p4;
 }
 `;
@@ -72,10 +79,12 @@ precision highp float;
 uniform sampler2D u_tex;
 
 in vec2 v_local;
+in vec2 v_pos;
 in vec2 v_size;
 in vec2 v_uv;
-flat in vec4 v_color_a;
-flat in vec4 v_color_b;
+flat in vec4 v_uv_raw;
+flat in vec4 v_color0;
+flat in vec4 v_color1;
 flat in vec4 v_params;
 
 out vec4 frag_color;
@@ -90,69 +99,124 @@ float sdf_chamfer_box(vec2 p, vec2 half_size, float chamfer) {
   float c = clamp(chamfer, 0.0, min(half_size.x, half_size.y));
   vec2 q = abs(p) - half_size;
   float box_d = max(q.x, q.y);
-  float diag_d = (q.x + q.y + c) * 0.70710678;
+  float diag_d = (abs(p.x) + abs(p.y) - (half_size.x + half_size.y - c)) * 0.70710678;
   return max(box_d, diag_d);
 }
 
-void main() {
-  float kind = v_params.x;
-  float radius = v_params.y;
-  float border_width = v_params.z;
-  float extra = v_params.w;
+vec4 eval_grad(float grad_mode, vec2 local, vec4 c0, vec4 c1) {
+  if (grad_mode > 3.5) {
+    return mix(c0, c1, smoothstep(0.0, 1.0, local.x));
+  }
+  if (grad_mode > 2.5) {
+    return mix(c0, c1, smoothstep(0.0, 1.0, local.y));
+  }
+  if (grad_mode > 1.5) {
+    return mix(c0, c1, local.x);
+  }
+  if (grad_mode > 0.5) {
+    return mix(c0, c1, local.y);
+  }
+  return c0;
+}
 
-  // Alpha8 glyph quad tinted by color_a (KIND_GLYPH = 6.0).
-  if (kind > 5.5) {
+void main() {
+  float kind = v_params.w;
+
+  // KIND_GLYPH = 5.0: single-channel Alpha8 glyph or mask quad tinted by color0.
+  if (kind > 4.5) {
     float cov = texture(u_tex, v_uv).r;
-    float alpha = v_color_a.a * cov;
+    float alpha = v_color0.a * cov;
     if (alpha <= 0.001) discard;
-    frag_color = vec4(v_color_a.rgb * alpha, alpha);
+    frag_color = vec4(v_color0.rgb * alpha, alpha);
     return;
   }
 
-  vec2 half_size = v_size * 0.5;
-  vec2 p = (v_local - 0.5) * v_size;
-  float d = extra > 0.5
-    ? sdf_chamfer_box(p, half_size, radius)
-    : sdf_rounded_box(p, half_size, radius);
-  float aa = max(fwidth(d), 0.75);
-  float fill_cov = clamp(0.5 - d / aa, 0.0, 1.0);
-  if (fill_cov <= 0.001) discard;
-
-  // RGBA8 textured quad multiplied by tint color_a (KIND_IMAGE = 5.0).
-  if (kind > 4.5) {
-    vec4 sampled = texture(u_tex, v_uv) * v_color_a;
-    float alpha = sampled.a * fill_cov;
+  // KIND_IMAGE = 4.0: rounded RGBA8 textured quad with tint (color0) and edge fade (color1).
+  if (kind > 3.5) {
+    float radius = v_params.x;
+    vec2 half_size = v_size * 0.5;
+    vec2 p = (v_local - 0.5) * v_size;
+    float fill_cov = 1.0;
+    if (radius > 0.5) {
+      float d = sdf_rounded_box(p, half_size, radius);
+      float aa = max(fwidth(d), 0.75);
+      fill_cov = clamp(0.5 - d / aa, 0.0, 1.0);
+    }
+    vec4 fade = v_color1;
+    float fade_k = 1.0;
+    if (fade.x > 0.001) fade_k *= smoothstep(0.0, fade.x, v_local.x);
+    if (fade.y > 0.001) fade_k *= smoothstep(0.0, fade.y, v_local.y);
+    if (fade.z > 0.001) fade_k *= smoothstep(0.0, fade.z, 1.0 - v_local.x);
+    if (fade.w > 0.001) fade_k *= smoothstep(0.0, fade.w, 1.0 - v_local.y);
+    vec4 sampled = texture(u_tex, v_uv) * v_color0;
+    float alpha = sampled.a * fill_cov * fade_k;
     if (alpha <= 0.001) discard;
     frag_color = vec4(sampled.rgb * alpha, alpha);
     return;
   }
 
-  // Rounded or chamfered SDF rectangle (KIND_RECT_SOLID..KIND_RECT_SMOOTH_H = 0.0..4.0).
-  vec4 fill = v_color_a;
-  if (border_width <= 0.0) {
-    if (kind > 3.5) {
-      fill = mix(v_color_a, v_color_b, smoothstep(0.0, 1.0, v_local.x));
-    } else if (kind > 2.5) {
-      fill = mix(v_color_a, v_color_b, smoothstep(0.0, 1.0, v_local.y));
-    } else if (kind > 1.5) {
-      fill = mix(v_color_a, v_color_b, v_local.x);
-    } else if (kind > 0.5) {
-      fill = mix(v_color_a, v_color_b, v_local.y);
-    }
-    float alpha = fill.a * fill_cov;
+  // KIND_DOT_GRID = 3.0: procedural anti-aliased regular dot grid.
+  if (kind > 2.5) {
+    float spacing = max(v_params.x, 4.0);
+    vec2 local_px = v_local * v_size;
+    vec2 cell = mod(local_px + spacing * 0.5, spacing) - spacing * 0.5;
+    float dist = length(cell) - 0.85;
+    float aa = max(fwidth(dist), 0.75);
+    float cov = clamp(0.5 - dist / aa, 0.0, 1.0);
+    float alpha = v_color0.a * cov;
     if (alpha <= 0.001) discard;
-    frag_color = vec4(fill.rgb * alpha, alpha);
+    frag_color = vec4(v_color0.rgb * alpha, alpha);
     return;
   }
 
-  float ring_d = max(d, -(d + border_width));
-  float ring_cov = clamp(0.5 - ring_d / aa, 0.0, 1.0);
-  float sa = v_color_b.a * ring_cov;
-  float da = fill.a * fill_cov;
-  float out_a = sa + da * (1.0 - sa);
-  if (out_a <= 0.001) discard;
-  vec3 out_premul = v_color_b.rgb * sa + fill.rgb * da * (1.0 - sa);
-  frag_color = vec4(out_premul, out_a);
+  // KIND_SHADOW = 2.0: analytic rounded-box drop shadow or focus glow.
+  if (kind > 1.5) {
+    float radius = v_params.x;
+    float spread = max(v_params.y, 1.0);
+    vec2 inner_center = v_uv_raw.xy;
+    vec2 inner_half = v_uv_raw.zw;
+    float d = sdf_rounded_box(v_pos - inner_center, inner_half, radius);
+    float pad = spread * 1.35;
+    float t = clamp(d / pad, 0.0, 1.0);
+    float norm_d = max(d, 0.0) / spread;
+    float atten = exp(-2.8 * norm_d * norm_d) * smoothstep(1.0, 0.0, t);
+    float alpha = v_color0.a * atten;
+    if (alpha <= 0.001) discard;
+    frag_color = vec4(v_color0.rgb * alpha, alpha);
+    return;
+  }
+
+  // KIND_GLOW = 1.0: smooth radial ambient glow fading to zero before the quad edge.
+  if (kind > 0.5) {
+    vec2 norm_p = (v_local - 0.5) * 2.0;
+    float dist = length(norm_p);
+    if (dist >= 1.0) discard;
+    float t = clamp(1.0 - dist, 0.0, 1.0);
+    float s = t * t * (3.0 - 2.0 * t);
+    float alpha = v_color0.a * s * s;
+    if (alpha <= 0.001) discard;
+    frag_color = vec4(v_color0.rgb * alpha, alpha);
+    return;
+  }
+
+  // KIND_RECT = 0.0: rounded or chamfered SDF rectangle (solid/gradient fill or outline stroke).
+  float radius = v_params.x;
+  float stroke = v_params.y;
+  float chamfer = v_params.z;
+  vec2 half_size = v_size * 0.5;
+  vec2 p = (v_local - 0.5) * v_size;
+  float d = chamfer > 0.5
+    ? sdf_chamfer_box(p, half_size, chamfer)
+    : sdf_rounded_box(p, half_size, radius);
+  float aa = max(fwidth(d), 0.75);
+  vec4 col = eval_grad(v_uv_raw.x, v_local, v_color0, v_color1);
+
+  float cov = stroke > 0.0
+    ? clamp(0.5 - max(d, -(d + stroke)) / aa, 0.0, 1.0)
+    : clamp(0.5 - d / aa, 0.0, 1.0);
+  float alpha = col.a * cov;
+  if (alpha <= 0.001) discard;
+  frag_color = vec4(col.rgb * alpha, alpha);
 }
 `;
 
@@ -553,6 +617,7 @@ export class InterfacePicture {
       let tex = this.textures.get(texId);
       const created = !tex;
       if (!tex) {
+        if (!isFull) continue;
         const allocated = gl.createTexture();
         if (!allocated) continue;
         tex = allocated;
@@ -562,9 +627,8 @@ export class InterfacePicture {
       gl.bindTexture(gl.TEXTURE_2D, tex);
       const isAlpha = bpp === 1;
       if (created || isFull) {
-        const filter = isAlpha ? gl.NEAREST : gl.LINEAR;
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       }
@@ -572,7 +636,7 @@ export class InterfacePicture {
       const pixels = new Uint8Array(memoryBuffer, pixelsPtr, byteLen);
       const internalFormat = isAlpha ? gl.R8 : gl.RGBA8;
       const format = isAlpha ? gl.RED : gl.RGBA;
-      if (isFull || created) {
+      if (isFull) {
         gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, w, h, 0, format, gl.UNSIGNED_BYTE, pixels);
       } else {
         gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, format, gl.UNSIGNED_BYTE, pixels);

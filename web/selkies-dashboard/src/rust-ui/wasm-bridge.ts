@@ -195,11 +195,12 @@ export type UiCommand =
   | { kind: 'disconnect' };
 
 type WasmFn0 = () => number;
+type WasmFn0Void = () => void;
 type WasmFn1 = (a: number) => number;
 type WasmFn2 = (a: number, b: number) => number;
 type WasmFn2Void = (a: number, b: number) => void;
 type WasmFn5Void = (a: number, b: number, c: number, d: number, e: number) => void;
-type AnyWasmFn = WasmFn0 | WasmFn1 | WasmFn2 | WasmFn2Void | WasmFn5Void;
+type AnyWasmFn = WasmFn0 | WasmFn0Void | WasmFn1 | WasmFn2 | WasmFn2Void | WasmFn5Void;
 
 interface WasmUiExports {
   memory: WebAssembly.Memory;
@@ -216,6 +217,7 @@ interface WasmUiExports {
   selkies_ui_input_captured: WasmFn0;
   selkies_ui_take_commands: WasmFn0;
   selkies_ui_draw_gpu: WasmFn0;
+  selkies_ui_invalidate_gpu: WasmFn0Void;
   selkies_ui_draw_cpu: WasmFn0;
   selkies_ui_cpu_ptr: WasmFn0;
   selkies_ui_out_ptr: WasmFn0;
@@ -271,6 +273,7 @@ function validateExports(exports: WebAssembly.Exports): WasmUiExports {
     selkies_ui_input_captured: requireExport<WasmFn0>(exports, 'selkies_ui_input_captured', 0),
     selkies_ui_take_commands: requireExport<WasmFn0>(exports, 'selkies_ui_take_commands', 0),
     selkies_ui_draw_gpu: requireExport<WasmFn0>(exports, 'selkies_ui_draw_gpu', 0),
+    selkies_ui_invalidate_gpu: requireExport<WasmFn0Void>(exports, 'selkies_ui_invalidate_gpu', 0),
     selkies_ui_draw_cpu: requireExport<WasmFn0>(exports, 'selkies_ui_draw_cpu', 0),
     selkies_ui_cpu_ptr: requireExport<WasmFn0>(exports, 'selkies_ui_cpu_ptr', 0),
     selkies_ui_out_ptr: requireExport<WasmFn0>(exports, 'selkies_ui_out_ptr', 0),
@@ -480,6 +483,14 @@ export class WasmUiBridge {
   drawGpu(picture: InterfacePicture): void {
     const headerPtr = this.api.selkies_ui_draw_gpu();
     picture.render(this.api.memory.buffer, headerPtr);
+  }
+
+  /**
+   * Invalidates GPU-side glyph atlas uploads after WebGL context restoration so
+   * the next `drawGpu` call re-uploads the full `Alpha8` glyph texture.
+   */
+  invalidateGpu(): void {
+    this.api.selkies_ui_invalidate_gpu();
   }
 
   /**

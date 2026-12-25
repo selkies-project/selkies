@@ -322,6 +322,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   onGpuRestored = (): void => {
+    bridge.invalidateGpu();
     syncViewport();
     coreBridge?.scheduleFrame();
   };

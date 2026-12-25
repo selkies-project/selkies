@@ -4321,6 +4321,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "swash",
 ]
 
 [[package]]

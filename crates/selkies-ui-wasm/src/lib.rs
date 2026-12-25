@@ -832,6 +832,20 @@ pub extern "C" fn selkies_ui_draw_gpu() -> *const i32 {
     })
 }
 
+/// Invalidates GPU-resident texture uploads (such as the dynamic `Alpha8` glyph atlas) after a
+/// WebGL context loss and marks the UI dirty so the next [`selkies_ui_draw_gpu`] re-uploads all
+/// required textures.
+#[unsafe(no_mangle)]
+pub extern "C" fn selkies_ui_invalidate_gpu() {
+    selkies_ui::font::invalidate_gpu_atlas();
+    STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some(wasm_ui) = guard.as_mut() {
+            wasm_ui.ui.mark_dirty();
+        }
+    });
+}
+
 /// Renders the current frame to an RGBA8 software framebuffer and returns its byte length
 /// (readable from [`selkies_ui_cpu_ptr`]).
 #[unsafe(no_mangle)]
@@ -1255,6 +1269,19 @@ mod tests {
 
         // Once settled with no active animations, draw_gpu clears the dirty flag.
         assert_eq!(selkies_ui_changed(), 0);
+
+        // Invalidating GPU resources after context loss marks the UI dirty and forces a full
+        // glyph atlas re-upload on the next draw.
+        selkies_ui_invalidate_gpu();
+        assert_eq!(selkies_ui_changed(), 1);
+        let restored_ptr = selkies_ui_draw_gpu();
+        assert!(!restored_ptr.is_null());
+        // SAFETY: `restored_ptr` points to `HEADER_WORDS` valid `i32`s in `STATE`'s batch.
+        let restored_header = unsafe { std::slice::from_raw_parts(restored_ptr, HEADER_WORDS) };
+        assert!(
+            restored_header[7] >= 1,
+            "expected glyph atlas re-upload after GPU invalidation"
+        );
 
         // CPU render produces a tightly packed RGBA8 framebuffer of 640 * 360 * 4 bytes.
         let cpu_len = selkies_ui_draw_cpu();

@@ -8,37 +8,27 @@
 //! and headless semantic inspection trees from one shell `draw()` pass.
 //!
 //! Shells draw with [`Canvas`] using logical pixels. In [`CanvasTarget::Gpu`] mode, primitives
-//! lower into [`UiFrame`] commands (plus a lazy built-in `Alpha8` bitmap font atlas texture so
-//! text renders identically with zero external font files). In [`CanvasTarget::Cpu`] mode,
-//! primitives rasterize directly onto a straight-RGBA8 [`CpuSurface`] with rounded-box and
-//! chamfered-box signed distance fields and an opaque span fast path. In [`CanvasTarget::Inspect`]
-//! mode, zero pixel work runs while [`InspectCollector`] records regions, elements, clipping, and
-//! interior fill colors.
+//! lower into six-kind [`UiFrame`] commands (`KIND_RECT`, `KIND_GLOW`, `KIND_SHADOW`,
+//! `KIND_DOT_GRID`, `KIND_IMAGE`, and `KIND_GLYPH`) backed by a persistent `1024x1024` `Alpha8`
+//! TrueType glyph atlas in [`crate::font`]. In [`CanvasTarget::Cpu`] mode, primitives rasterize
+//! directly onto a straight-RGBA8 [`CpuSurface`] with antialiased rounded/chamfered signed
+//! distance fields and antialiased `swash` glyphs while skipping GPU-only blur/glow passes. In
+//! [`CanvasTarget::Inspect`] mode, zero pixel work runs while [`InspectCollector`] records
+//! regions, elements, clipping, and interior fill colors without pollution from borders, shadows,
+//! glows, hairlines, or decorative dot grids.
 
 use serde::{Deserialize, Serialize};
 
-use crate::batch::{UiFrame, UiGrad, UiTextureFormat, UiTextureId, UiTextureUpload};
+use crate::batch::{UiFrame, UiGrad, UiTextureId};
+use crate::font::{self, Face, GLYPH_ATLAS_TEX_ID};
 use crate::input::DisplayMetrics;
 use crate::inspect::{ElementRole, ElementSpec, InspectCollector, InspectTree, RegionKind};
 use crate::theme::Color;
 
-/// Reserved texture handle for the built-in deterministic 5x7 ASCII bitmap glyph atlas.
-pub const BUILTIN_FONT_ATLAS_ID: UiTextureId = 1;
+/// Reserved texture handle for the shared `1024x1024` `Alpha8` TrueType glyph atlas.
+pub const BUILTIN_FONT_ATLAS_ID: UiTextureId = GLYPH_ATLAS_TEX_ID;
 
-/// Glyph cell pixel width inside the built-in 5x7 bitmap font (5 glyph columns).
-const GLYPH_W: usize = 5;
-/// Glyph cell pixel height inside the built-in 5x7 bitmap font (7 glyph rows).
-const GLYPH_H: usize = 7;
-/// Atlas cell width including 1 px padding on the right.
-const ATLAS_CELL_W: u32 = 6;
-/// Atlas cell height including 1 px padding on the bottom.
-const ATLAS_CELL_H: u32 = 8;
-/// Atlas grid columns (16 x 6 = 96 cells covering ASCII `0x20..=0x7E` plus fallback).
-const ATLAS_COLS: u32 = 16;
-/// Atlas grid rows.
-const ATLAS_ROWS: u32 = 6;
-
-/// Horizontal alignment used by [`Canvas::text_clipped`].
+/// Horizontal alignment used by [`Canvas::text_clipped`] and [`Canvas::text_clipped_face`].
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextAlign {
@@ -124,6 +114,9 @@ impl CpuSurface {
 
     /// Composites `color` directly onto `(x, y)` without re-checking bounds.
     fn blend_pixel_unchecked(&mut self, x: u32, y: u32, color: Color) {
+        if color.a == 0 {
+            return;
+        }
         let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
         if color.a == 255 {
             self.pixels[idx] = color.r;
@@ -229,8 +222,7 @@ impl CpuSurface {
                 let d = sdf_rounded_box(px, py, rect, r);
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    let c = scale_alpha(color, cov);
-                    self.blend_pixel_unchecked(x, y, c);
+                    self.blend_pixel_unchecked(x, y, scale_alpha(color, cov));
                 }
             }
         }
@@ -262,10 +254,87 @@ impl CpuSurface {
                 let d = sdf_chamfer_box(px, py, rect, c);
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    let col = scale_alpha(color, cov);
-                    self.blend_pixel_unchecked(x, y, col);
+                    self.blend_pixel_unchecked(x, y, scale_alpha(color, cov));
                 }
             }
+        }
+    }
+
+    /// Rasterizes an inner chamfered-rectangle border stroke of thickness `width`.
+    pub fn chamfer_outline(
+        &mut self,
+        rect: [f32; 4],
+        chamfer: f32,
+        width: f32,
+        color: Color,
+        clip: Option<[f32; 4]>,
+    ) {
+        if width <= 0.0 || color.a == 0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = self.clipped_bounds(rect, clip) else {
+            return;
+        };
+        let c = chamfer.max(0.0).min(rect[2] * 0.5).min(rect[3] * 0.5);
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let outer_d = sdf_chamfer_box(px, py, rect, c);
+                let inner_d = -(outer_d + width);
+                let ring_d = outer_d.max(inner_d);
+                let cov = (0.5 - ring_d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel_unchecked(x, y, scale_alpha(color, cov));
+                }
+            }
+        }
+    }
+
+    /// Rasterizes a smooth anti-aliased solid circle centered at `center`.
+    pub fn circle(&mut self, center: [f32; 2], radius: f32, color: Color, clip: Option<[f32; 4]>) {
+        if radius <= 0.0 || color.a == 0 {
+            return;
+        }
+        let bbox = [
+            center[0] - radius - 1.0,
+            center[1] - radius - 1.0,
+            (radius + 1.0) * 2.0,
+            (radius + 1.0) * 2.0,
+        ];
+        let Some((x0, y0, x1, y1)) = self.clipped_bounds(bbox, clip) else {
+            return;
+        };
+        for y in y0..y1 {
+            let dy = (y as f32 + 0.5) - center[1];
+            for x in x0..x1 {
+                let dx = (x as f32 + 0.5) - center[0];
+                let d = (dx * dx + dy * dy).sqrt() - radius;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel_unchecked(x, y, scale_alpha(color, cov));
+                }
+            }
+        }
+    }
+
+    /// Rasterizes a crisp regular 1px dot grid across `rect` at `spacing` pixel intervals.
+    pub fn dot_grid(&mut self, rect: [f32; 4], spacing: f32, color: Color, clip: Option<[f32; 4]>) {
+        if color.a == 0 || rect[2] <= 0.0 || rect[3] <= 0.0 {
+            return;
+        }
+        let step = spacing.max(4.0);
+        let mut y = rect[1] + step * 0.5;
+        let y_end = rect[1] + rect[3];
+        let x_end = rect[0] + rect[2];
+        while y < y_end {
+            let iy = y.floor() as i32;
+            let mut x = rect[0] + step * 0.5;
+            while x < x_end {
+                self.set_pixel_blended(x.floor() as i32, iy, color, clip);
+                x += step;
+            }
+            y += step;
         }
     }
 
@@ -370,7 +439,61 @@ impl CpuSurface {
         }
     }
 
-    /// Rasterizes crisp scaled bitmap text at `pos = [x, y]` (top-left of first line).
+    /// Blits a single antialiased `Alpha8` glyph bitmap at integer destination `origin = [x, y]`
+    /// with dimensions `size = [width, height]`.
+    fn blit_alpha_bitmap(
+        &mut self,
+        origin: [i32; 2],
+        size: [u32; 2],
+        alpha: &[u8],
+        color: Color,
+        clip: Option<[f32; 4]>,
+    ) {
+        let [dst_x, dst_y] = origin;
+        let [width, height] = size;
+        if width == 0 || height == 0 || color.a == 0 {
+            return;
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let color_a = u32::from(color.a);
+        for row in 0..h {
+            let py = dst_y + (row as i32);
+            if py < 0 || py >= (self.height as i32) {
+                continue;
+            }
+            if let Some(c) = clip {
+                let fy = (py as f32) + 0.5;
+                if fy < c[1] || fy > c[1] + c[3] {
+                    continue;
+                }
+            }
+            let row_off = row * w;
+            for col in 0..w {
+                let cov = alpha[row_off + col];
+                if cov == 0 {
+                    continue;
+                }
+                let px = dst_x + (col as i32);
+                if px < 0 || px >= (self.width as i32) {
+                    continue;
+                }
+                if let Some(c) = clip {
+                    let fx = (px as f32) + 0.5;
+                    if fx < c[0] || fx > c[0] + c[2] {
+                        continue;
+                    }
+                }
+                let blended_a = ((color_a * u32::from(cov) + 127) / 255) as u8;
+                if blended_a > 0 {
+                    self.blend_pixel_unchecked(px as u32, py as u32, color.with_alpha(blended_a));
+                }
+            }
+        }
+    }
+
+    /// Rasterizes antialiased TrueType text in `Face::Regular` at `pos = [x, y]` (top-left of the
+    /// first line).
     pub fn draw_text(
         &mut self,
         pos: [f32; 2],
@@ -379,47 +502,81 @@ impl CpuSurface {
         text: &str,
         clip: Option<[f32; 4]>,
     ) {
+        self.draw_text_face(pos, size, Face::Regular, color, text, clip);
+    }
+
+    /// Rasterizes antialiased TrueType text in `face` at `pos = [x, y]` (top-left of the first
+    /// line).
+    pub fn draw_text_face(
+        &mut self,
+        pos: [f32; 2],
+        size: f32,
+        face: Face,
+        color: Color,
+        text: &str,
+        clip: Option<[f32; 4]>,
+    ) {
         if color.a == 0 || size <= 0.0 || text.is_empty() {
             return;
         }
-        let scale_x = (size * 0.6) / ((GLYPH_W + 1) as f32);
-        let scale_y = size / (GLYPH_H as f32);
-        let advance = size * 0.6;
-        let line_h = size * 1.25;
-
+        let fm = font::font_metrics(face, size);
         let mut pen_x = pos[0];
-        let mut pen_y = pos[1];
+        let mut baseline_y = pos[1] + (size + fm.cap_height) * 0.5;
 
         for ch in text.chars() {
             if ch == '\n' {
                 pen_x = pos[0];
-                pen_y += line_h;
+                baseline_y += fm.line_height;
                 continue;
             }
-            let bitmap = glyph_bitmap(ch);
-            for (row_idx, &row_bits) in bitmap.iter().enumerate() {
-                if row_bits == 0 {
-                    continue;
-                }
-                let py0 = pen_y + (row_idx as f32) * scale_y;
-                let py1 = pen_y + ((row_idx + 1) as f32) * scale_y;
-                for col_idx in 0..GLYPH_W {
-                    if (row_bits & (1 << (GLYPH_W - 1 - col_idx))) != 0 {
-                        let px0 = pen_x + (col_idx as f32) * scale_x;
-                        let px1 = pen_x + ((col_idx + 1) as f32) * scale_x;
-                        self.fill_rect(
-                            [px0, py0, (px1 - px0).max(1.0), (py1 - py0).max(1.0)],
-                            color,
-                            clip,
-                        );
-                    }
-                }
+            let glyph = font::rasterize_char(face, size, ch);
+            if glyph.width > 0 && glyph.height > 0 {
+                let gx = (pen_x + (glyph.left as f32)).round() as i32;
+                let gy = (baseline_y - (glyph.top as f32)).round() as i32;
+                self.blit_alpha_bitmap(
+                    [gx, gy],
+                    [glyph.width, glyph.height],
+                    &glyph.alpha,
+                    color,
+                    clip,
+                );
             }
-            pen_x += advance;
+            pen_x += glyph.advance;
         }
     }
 
-    /// Rasterizes a thick line segment from `a` to `b` for telemetry sparklines.
+    /// Rasterizes a single optically centered glyph from `face` (icon or prompt) inside `rect`.
+    pub fn draw_centered_glyph(
+        &mut self,
+        rect: [f32; 4],
+        size: f32,
+        face: Face,
+        glyph_str: &str,
+        color: Color,
+        clip: Option<[f32; 4]>,
+    ) {
+        if color.a == 0 || size <= 0.0 {
+            return;
+        }
+        let Some(ch) = glyph_str.chars().next() else {
+            return;
+        };
+        let glyph = font::rasterize_char(face, size, ch);
+        if glyph.width == 0 || glyph.height == 0 {
+            return;
+        }
+        let gx = (rect[0] + (rect[2] - (glyph.width as f32)) * 0.5).round() as i32;
+        let gy = (rect[1] + (rect[3] - (glyph.height as f32)) * 0.5).round() as i32;
+        self.blit_alpha_bitmap(
+            [gx, gy],
+            [glyph.width, glyph.height],
+            &glyph.alpha,
+            color,
+            clip,
+        );
+    }
+
+    /// Rasterizes a thick anti-aliased line segment from `a` to `b` for telemetry sparklines.
     pub fn draw_line(
         &mut self,
         a: [f32; 2],
@@ -466,6 +623,77 @@ impl CpuSurface {
         }
     }
 
+    /// Rasterizes a smooth telemetry sparkline with translucent vertical gradient area fill.
+    pub fn draw_area_sparkline(
+        &mut self,
+        rect: [f32; 4],
+        values: &[f32],
+        max_val: f32,
+        stroke: Color,
+        fill_top: Color,
+        clip: Option<[f32; 4]>,
+    ) {
+        if values.is_empty() || rect[2] <= 0.0 || rect[3] <= 0.0 || max_val <= 0.0 {
+            return;
+        }
+        let count = values.len();
+        if count == 1 {
+            let norm = (values[0] / max_val).clamp(0.0, 1.0);
+            let y = rect[1] + rect[3] * (1.0 - norm);
+            self.grad_v(
+                [rect[0], y, rect[2], rect[1] + rect[3] - y],
+                0.0,
+                fill_top,
+                fill_top.with_alpha(0),
+                clip,
+            );
+            self.draw_line([rect[0], y], [rect[0] + rect[2], y], 2.0, stroke, clip);
+            return;
+        }
+
+        // Fill vertical gradient area under the piecewise-linear curve.
+        if fill_top.a > 0
+            && let Some((x0, y0, x1, y1)) = self.clipped_bounds(rect, clip)
+        {
+            let bottom = rect[1] + rect[3];
+            let span = (count - 1) as f32;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let u = ((px - rect[0]) / rect[2]).clamp(0.0, 1.0) * span;
+                let idx = (u.floor() as usize).min(count - 2);
+                let frac = u - (idx as f32);
+                let v = values[idx] * (1.0 - frac) + values[idx + 1] * frac;
+                let norm = (v / max_val).clamp(0.0, 1.0);
+                let curve_y = bottom - norm * rect[3];
+                let fill_h = (bottom - curve_y).max(1.0);
+                let start_y = (curve_y.floor().max(y0 as f32) as u32).min(y1);
+                for y in start_y..y1 {
+                    let py = y as f32 + 0.5;
+                    let t = ((py - curve_y) / fill_h).clamp(0.0, 1.0);
+                    let col = fill_top.lerp(fill_top.with_alpha(0), t);
+                    if col.a > 0 {
+                        self.blend_pixel_unchecked(x, y, col);
+                    }
+                }
+            }
+        }
+
+        // Stroke the crisp anti-aliased top line.
+        let step_x = rect[2] / ((count - 1) as f32);
+        let mut prev = [
+            rect[0],
+            rect[1] + rect[3] * (1.0 - (values[0] / max_val).clamp(0.0, 1.0)),
+        ];
+        for (idx, &v) in values.iter().enumerate().skip(1) {
+            let cur = [
+                rect[0] + (idx as f32) * step_x,
+                rect[1] + rect[3] * (1.0 - (v / max_val).clamp(0.0, 1.0)),
+            ];
+            self.draw_line(prev, cur, 2.0, stroke, clip);
+            prev = cur;
+        }
+    }
+
     /// Rasterizes an anti-aliased circular progress ring starting at 12 o'clock clockwise.
     ///
     /// `colors` holds `(track, fill)`.
@@ -478,7 +706,28 @@ impl CpuSurface {
         colors: (Color, Color),
         clip: Option<[f32; 4]>,
     ) {
-        let (track, fill) = colors;
+        self.arc_ring(
+            center, radius, thickness, frac, colors.0, colors.1, colors.1, clip,
+        );
+    }
+
+    /// Rasterizes an anti-aliased circular gauge sweeping clockwise from 12 o'clock with a smooth
+    /// angular gradient from `fill_start` to `fill_end`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches public Canvas::arc_ring parameters plus software clip rect"
+    )]
+    pub fn arc_ring(
+        &mut self,
+        center: [f32; 2],
+        radius: f32,
+        thickness: f32,
+        frac: f32,
+        track: Color,
+        fill_start: Color,
+        fill_end: Color,
+        clip: Option<[f32; 4]>,
+    ) {
         if radius <= 0.5 || thickness <= 0.0 {
             return;
         }
@@ -493,7 +742,8 @@ impl CpuSurface {
         let Some((x0, y0, x1, y1)) = self.clipped_bounds(bbox, clip) else {
             return;
         };
-        let sweep = frac.clamp(0.0, 1.0) * std::f32::consts::TAU;
+        let clamped_frac = frac.clamp(0.0, 1.0);
+        let sweep = clamped_frac * std::f32::consts::TAU;
 
         for y in y0..y1 {
             let py = y as f32 + 0.5;
@@ -507,13 +757,13 @@ impl CpuSurface {
                 if cov <= 0.0 {
                     continue;
                 }
-                // Angle clockwise from 12 o'clock in [0, TAU).
                 let mut angle = dy.atan2(dx) + std::f32::consts::FRAC_PI_2;
                 if angle < 0.0 {
                     angle += std::f32::consts::TAU;
                 }
                 let color = if sweep > 0.0 && angle <= sweep {
-                    fill
+                    let t = (angle / sweep).clamp(0.0, 1.0);
+                    fill_start.lerp(fill_end, t)
                 } else {
                     track
                 };
@@ -543,18 +793,18 @@ pub struct Canvas {
     metrics: DisplayMetrics,
     clip_stack: Vec<[f32; 4]>,
     inspect: InspectCollector,
-    gpu_atlas_uploaded: bool,
 }
 
 impl Canvas {
     /// Creates a GPU display-list canvas sized to `metrics`.
     pub fn new_gpu(metrics: DisplayMetrics) -> Self {
+        let mut frame = UiFrame::new();
+        frame.epoch = font::atlas_epoch();
         Self {
-            target: CanvasTarget::Gpu(UiFrame::new()),
+            target: CanvasTarget::Gpu(frame),
             metrics,
             clip_stack: Vec::new(),
             inspect: InspectCollector::new(metrics),
-            gpu_atlas_uploaded: false,
         }
     }
 
@@ -565,7 +815,6 @@ impl Canvas {
             metrics,
             clip_stack: Vec::new(),
             inspect: InspectCollector::new(metrics),
-            gpu_atlas_uploaded: false,
         }
     }
 
@@ -576,7 +825,6 @@ impl Canvas {
             metrics,
             clip_stack: Vec::new(),
             inspect: InspectCollector::new(metrics),
-            gpu_atlas_uploaded: false,
         }
     }
 
@@ -600,7 +848,7 @@ impl Canvas {
         self.inspect.record_clear(color);
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
-                frame.clear_color = Some(color.to_f32_array());
+                frame.clear = rgba_bytes(color);
             }
             CanvasTarget::Cpu(surface) => surface.clear(color),
             CanvasTarget::Inspect => {}
@@ -615,7 +863,7 @@ impl Canvas {
         };
         self.clip_stack.push(effective);
         if let CanvasTarget::Gpu(frame) = &mut self.target {
-            frame.push_clip(effective[0], effective[1], effective[2], effective[3]);
+            frame.push_clip(effective);
         }
     }
 
@@ -634,13 +882,8 @@ impl Canvas {
         let clip = self.current_clip();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
-                frame.push_rect(
-                    rect,
-                    0.0,
-                    0.0,
-                    UiGrad::Solid(color.to_f32_array()),
-                    [0.0; 4],
-                );
+                let c = rgba_bytes(color);
+                frame.push_rect(rect, 0.0, 0.0, 0.0, UiGrad::Solid, c, c);
             }
             CanvasTarget::Cpu(surface) => surface.fill_rect(rect, color, clip),
             CanvasTarget::Inspect => {}
@@ -653,13 +896,8 @@ impl Canvas {
         let clip = self.current_clip();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
-                frame.push_rect(
-                    rect,
-                    radius,
-                    0.0,
-                    UiGrad::Solid(color.to_f32_array()),
-                    [0.0; 4],
-                );
+                let c = rgba_bytes(color);
+                frame.push_rect(rect, radius, 0.0, 0.0, UiGrad::Solid, c, c);
             }
             CanvasTarget::Cpu(surface) => surface.rounded_rect(rect, radius, color, clip),
             CanvasTarget::Inspect => {}
@@ -672,15 +910,30 @@ impl Canvas {
         let clip = self.current_clip();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
-                frame.push_rect(
-                    rect,
-                    chamfer * 0.5,
-                    0.0,
-                    UiGrad::Solid(color.to_f32_array()),
-                    [0.0; 4],
-                );
+                let c = rgba_bytes(color);
+                frame.push_rect(rect, 0.0, 0.0, chamfer, UiGrad::Solid, c, c);
             }
             CanvasTarget::Cpu(surface) => surface.chamfer_rect(rect, chamfer, color, clip),
+            CanvasTarget::Inspect => {}
+        }
+    }
+
+    /// Draws an inner 45-degree chamfered border stroke.
+    ///
+    /// Never records an interior paint in [`CanvasTarget::Inspect`] mode.
+    pub fn chamfer_outline(&mut self, rect: [f32; 4], chamfer: f32, width: f32, color: Color) {
+        if matches!(self.target, CanvasTarget::Inspect) || width <= 0.0 || color.a == 0 {
+            return;
+        }
+        let clip = self.current_clip();
+        match &mut self.target {
+            CanvasTarget::Gpu(frame) => {
+                let c = rgba_bytes(color);
+                frame.push_rect(rect, 0.0, width, chamfer, UiGrad::Solid, c, c);
+            }
+            CanvasTarget::Cpu(surface) => {
+                surface.chamfer_outline(rect, chamfer, width, color, clip);
+            }
             CanvasTarget::Inspect => {}
         }
     }
@@ -695,8 +948,10 @@ impl Canvas {
                     rect,
                     radius,
                     0.0,
-                    UiGrad::LinearV(top.to_f32_array(), bottom.to_f32_array()),
-                    [0.0; 4],
+                    0.0,
+                    UiGrad::Vertical,
+                    rgba_bytes(top),
+                    rgba_bytes(bottom),
                 );
             }
             CanvasTarget::Cpu(surface) => surface.grad_v(rect, radius, top, bottom, clip),
@@ -714,8 +969,10 @@ impl Canvas {
                     rect,
                     radius,
                     0.0,
-                    UiGrad::LinearH(left.to_f32_array(), right.to_f32_array()),
-                    [0.0; 4],
+                    0.0,
+                    UiGrad::Horizontal,
+                    rgba_bytes(left),
+                    rgba_bytes(right),
                 );
             }
             CanvasTarget::Cpu(surface) => surface.grad_h(rect, radius, left, right, clip),
@@ -728,68 +985,175 @@ impl Canvas {
     /// Returns immediately in [`CanvasTarget::Inspect`] mode and never records an interior fill so
     /// thin borders never pollute `LowContrast` interior surface sampling.
     pub fn outline(&mut self, rect: [f32; 4], radius: f32, width: f32, color: Color) {
-        if matches!(self.target, CanvasTarget::Inspect) {
+        if matches!(self.target, CanvasTarget::Inspect) || width <= 0.0 || color.a == 0 {
             return;
         }
         let clip = self.current_clip();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
-                frame.push_rect(
-                    rect,
-                    radius,
-                    width,
-                    UiGrad::Solid([0.0; 4]),
-                    color.to_f32_array(),
-                );
+                let c = rgba_bytes(color);
+                frame.push_rect(rect, radius, width, 0.0, UiGrad::Solid, c, c);
             }
             CanvasTarget::Cpu(surface) => surface.outline(rect, radius, width, color, clip),
             CanvasTarget::Inspect => {}
         }
     }
 
-    /// Draws a soft outer glow halo behind `rect` on GPU surfaces only.
+    /// Draws an analytic rounded-box drop shadow behind `rect` on GPU surfaces only.
     ///
-    /// This is a strict no-op on CPU software and inspection canvases so software mode avoids
-    /// expensive blur/overdraw passes.
-    pub fn glow_rect(&mut self, rect: [f32; 4], radius: f32, color: Color) {
-        if !self.is_gpu() || color.a == 0 {
+    /// Strict no-op on CPU software and inspection canvases so software mode stays crisp and fast
+    /// and shadow geometry never pollutes `InspectTree` interior paints.
+    pub fn shadow(
+        &mut self,
+        rect: [f32; 4],
+        radius: f32,
+        spread: f32,
+        offset_y: f32,
+        color: Color,
+    ) {
+        if !self.is_gpu() || color.a == 0 || spread <= 0.0 {
             return;
         }
         if let CanvasTarget::Gpu(frame) = &mut self.target {
-            for (spread, factor) in [(8.0_f32, 0.16_f32), (4.0, 0.28), (1.5, 0.45)] {
-                let halo_rect = [
-                    rect[0] - spread,
-                    rect[1] - spread,
-                    rect[2] + spread * 2.0,
-                    rect[3] + spread * 2.0,
-                ];
-                let halo_color = scale_alpha(color, factor).to_f32_array();
-                frame.push_rect(
-                    halo_rect,
-                    radius + spread,
-                    0.0,
-                    UiGrad::Solid(halo_color),
-                    [0.0; 4],
-                );
-            }
+            frame.push_shadow(rect, radius, spread, offset_y, rgba_bytes(color));
         }
     }
 
-    /// Measures the bounding box `(width, height)` in logical pixels for `text` at `size`.
-    pub fn measure_text(&self, size: f32, text: &str) -> (f32, f32) {
-        measure_text_metrics(size, text)
+    /// Draws a smooth radial ambient glow centered at `center` on GPU surfaces only.
+    ///
+    /// Strict no-op on CPU software and inspection canvases.
+    pub fn radial_glow(&mut self, center: [f32; 2], radius: f32, color: Color) {
+        if !self.is_gpu() || color.a == 0 || radius <= 0.0 {
+            return;
+        }
+        if let CanvasTarget::Gpu(frame) = &mut self.target {
+            frame.push_radial_glow(center, radius, rgba_bytes(color));
+        }
     }
 
-    /// Draws `text` starting at `pos = [x, y]` without clipping.
+    /// Draws a symmetric soft outer SDF focus halo behind `rect` on GPU surfaces only.
+    ///
+    /// Strict no-op on CPU software and inspection canvases.
+    pub fn focus_glow(&mut self, rect: [f32; 4], radius: f32, spread: f32, color: Color) {
+        self.shadow(rect, radius, spread, 0.0, color);
+    }
+
+    /// Draws a soft outer glow halo behind `rect` on GPU surfaces only.
+    ///
+    /// Preserves compatibility with existing shell callers by delegating to [`Self::focus_glow`].
+    pub fn glow_rect(&mut self, rect: [f32; 4], radius: f32, color: Color) {
+        self.focus_glow(rect, radius, 10.0, color);
+    }
+
+    /// Draws a subtle procedural dot grid across `rect` at `spacing` pixel steps.
+    ///
+    /// Emits [`crate::batch::UiCmd::DotGrid`] on GPU, crisp 1px dots on CPU, and is a no-op in
+    /// inspection mode.
+    pub fn dot_grid(&mut self, rect: [f32; 4], spacing: f32, color: Color) {
+        if matches!(self.target, CanvasTarget::Inspect) || color.a == 0 {
+            return;
+        }
+        let clip = self.current_clip();
+        match &mut self.target {
+            CanvasTarget::Gpu(frame) => {
+                frame.push_dot_grid(rect, spacing, rgba_bytes(color));
+            }
+            CanvasTarget::Cpu(surface) => surface.dot_grid(rect, spacing, color, clip),
+            CanvasTarget::Inspect => {}
+        }
+    }
+
+    /// Draws a crisp 1px horizontal specular or divider hairline without polluting inspection
+    /// interior fill sampling.
+    pub fn hairline_h(&mut self, x: f32, y: f32, w: f32, color: Color) {
+        if matches!(self.target, CanvasTarget::Inspect) || w <= 0.0 || color.a == 0 {
+            return;
+        }
+        let rect = [x, y, w, 1.0];
+        let clip = self.current_clip();
+        match &mut self.target {
+            CanvasTarget::Gpu(frame) => {
+                let c = rgba_bytes(color);
+                frame.push_rect(rect, 0.0, 0.0, 0.0, UiGrad::Solid, c, c);
+            }
+            CanvasTarget::Cpu(surface) => surface.fill_rect(rect, color, clip),
+            CanvasTarget::Inspect => {}
+        }
+    }
+
+    /// Draws a crisp 1px vertical divider hairline without polluting inspection interior fills.
+    pub fn hairline_v(&mut self, x: f32, y: f32, h: f32, color: Color) {
+        if matches!(self.target, CanvasTarget::Inspect) || h <= 0.0 || color.a == 0 {
+            return;
+        }
+        let rect = [x, y, 1.0, h];
+        let clip = self.current_clip();
+        match &mut self.target {
+            CanvasTarget::Gpu(frame) => {
+                let c = rgba_bytes(color);
+                frame.push_rect(rect, 0.0, 0.0, 0.0, UiGrad::Solid, c, c);
+            }
+            CanvasTarget::Cpu(surface) => surface.fill_rect(rect, color, clip),
+            CanvasTarget::Inspect => {}
+        }
+    }
+
+    /// Draws an anti-aliased filled SDF circle centered at `center`.
+    pub fn circle(&mut self, center: [f32; 2], radius: f32, color: Color) {
+        if radius <= 0.0 || color.a == 0 {
+            return;
+        }
+        let rect = [
+            center[0] - radius,
+            center[1] - radius,
+            radius * 2.0,
+            radius * 2.0,
+        ];
+        self.inspect.record_fill(rect, color);
+        let clip = self.current_clip();
+        match &mut self.target {
+            CanvasTarget::Gpu(frame) => {
+                let c = rgba_bytes(color);
+                frame.push_rect(rect, radius, 0.0, 0.0, UiGrad::Solid, c, c);
+            }
+            CanvasTarget::Cpu(surface) => surface.circle(center, radius, color, clip),
+            CanvasTarget::Inspect => {}
+        }
+    }
+
+    /// Measures the bounding box `(width, height)` in logical pixels for `text` at `size` in
+    /// [`Face::Regular`].
+    pub fn measure_text(&self, size: f32, text: &str) -> (f32, f32) {
+        font::measure_text(Face::Regular, size, text)
+    }
+
+    /// Measures the bounding box `(width, height)` in logical pixels for `text` in `face` at
+    /// `size`.
+    pub fn measure_text_face(&self, face: Face, size: f32, text: &str) -> (f32, f32) {
+        font::measure_text(face, size, text)
+    }
+
+    /// Truncates `text` with `"..."` only when its advance width in `face` at `size` exceeds
+    /// `max_width`.
+    pub fn fit_text_face(&self, face: Face, size: f32, text: &str, max_width: f32) -> String {
+        font::fit_text(face, size, text, max_width)
+    }
+
+    /// Draws `text` in [`Face::Regular`] starting at `pos = [x, y]` without clipping.
     pub fn text(&mut self, pos: [f32; 2], size: f32, color: Color, text: &str) {
-        let (w, h) = measure_text_metrics(size, text);
+        self.text_face(pos, size, Face::Regular, color, text);
+    }
+
+    /// Draws `text` in `face` starting at `pos = [x, y]` without clipping.
+    pub fn text_face(&mut self, pos: [f32; 2], size: f32, face: Face, color: Color, text: &str) {
+        let (w, h) = font::measure_text(face, size, text);
         self.inspect
             .record_text([pos[0], pos[1], w, h], color, false);
-        self.draw_text_raw(pos, size, color, text);
+        self.draw_text_raw(pos, size, face, color, text);
     }
 
-    /// Draws `text` clipped and horizontally aligned inside `rect`, returning `true` when `text`
-    /// overflowed `rect` and recording that overflow in the inspection tree.
+    /// Draws `text` in [`Face::Regular`] clipped and horizontally aligned inside `rect`, returning
+    /// `true` when `text` overflowed `rect` and recording that overflow in the inspection tree.
     pub fn text_clipped(
         &mut self,
         rect: [f32; 4],
@@ -798,7 +1162,21 @@ impl Canvas {
         align: TextAlign,
         text: &str,
     ) -> bool {
-        let (tw, th) = measure_text_metrics(size, text);
+        self.text_clipped_face(rect, size, Face::Regular, color, align, text)
+    }
+
+    /// Draws `text` in `face` clipped and horizontally aligned inside `rect`, returning `true`
+    /// when `text` overflowed `rect` and recording that overflow in the inspection tree.
+    pub fn text_clipped_face(
+        &mut self,
+        rect: [f32; 4],
+        size: f32,
+        face: Face,
+        color: Color,
+        align: TextAlign,
+        text: &str,
+    ) -> bool {
+        let (tw, th) = font::measure_text(face, size, text);
         let clipped = tw > rect[2] + 0.5 || th > rect[3] + 0.5;
         let x = match align {
             TextAlign::Left => rect[0],
@@ -809,63 +1187,119 @@ impl Canvas {
 
         self.inspect.record_text(rect, color, clipped);
         self.push_clip(rect);
-        self.draw_text_raw([x, y], size, color, text);
+        self.draw_text_raw([x, y], size, face, color, text);
         self.pop_clip();
         clipped
     }
 
-    /// Emits glyphs to the active GPU or CPU backend without mutating inspector records.
-    fn draw_text_raw(&mut self, pos: [f32; 2], size: f32, color: Color, text: &str) {
+    /// Draws an optically centered Phosphor Regular vector icon (`Face::Icons`) inside `rect`.
+    pub fn icon(&mut self, rect: [f32; 4], size: f32, glyph: &str, color: Color) {
+        self.draw_centered_glyph_raw(rect, size, Face::Icons, glyph, color);
+    }
+
+    /// Draws an optically centered PromptFont gamepad or keyboard prompt (`Face::Prompts`) inside
+    /// `rect`.
+    pub fn prompt_glyph(&mut self, rect: [f32; 4], size: f32, glyph: &str, color: Color) {
+        self.draw_centered_glyph_raw(rect, size, Face::Prompts, glyph, color);
+    }
+
+    /// Emits a single optically centered glyph to the active GPU or CPU backend without mutating
+    /// inspector text-clipping records.
+    fn draw_centered_glyph_raw(
+        &mut self,
+        rect: [f32; 4],
+        size: f32,
+        face: Face,
+        glyph_str: &str,
+        color: Color,
+    ) {
+        if color.a == 0 || size <= 0.0 || glyph_str.is_empty() {
+            return;
+        }
+        let clip = self.current_clip();
+        match &mut self.target {
+            CanvasTarget::Gpu(frame) => {
+                let Some(ch) = glyph_str.chars().next() else {
+                    return;
+                };
+                let entry = font::gpu_glyph_entry(face, size, ch, &mut frame.uploads);
+                if entry.width == 0 || entry.height == 0 {
+                    return;
+                }
+                let gw = entry.width as f32;
+                let gh = entry.height as f32;
+                let gx = (rect[0] + (rect[2] - gw) * 0.5).round();
+                let gy = (rect[1] + (rect[3] - gh) * 0.5).round();
+                frame.push_glyph(
+                    [gx, gy, gw, gh],
+                    entry.uv,
+                    BUILTIN_FONT_ATLAS_ID,
+                    rgba_bytes(color),
+                );
+            }
+            CanvasTarget::Cpu(surface) => {
+                surface.draw_centered_glyph(rect, size, face, glyph_str, color, clip);
+            }
+            CanvasTarget::Inspect => {}
+        }
+    }
+
+    /// Emits antialiased TrueType glyphs to the active GPU or CPU backend without mutating
+    /// inspector records.
+    fn draw_text_raw(&mut self, pos: [f32; 2], size: f32, face: Face, color: Color, text: &str) {
         if color.a == 0 || size <= 0.0 || text.is_empty() {
             return;
         }
         let clip = self.current_clip();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
-                if !self.gpu_atlas_uploaded {
-                    frame.upload_texture(build_builtin_font_atlas());
-                    self.gpu_atlas_uploaded = true;
-                }
-                let advance = size * 0.6;
-                let glyph_w = advance * (GLYPH_W as f32 / (GLYPH_W + 1) as f32);
-                let line_h = size * 1.25;
-                let atlas_w = (ATLAS_COLS * ATLAS_CELL_W) as f32;
-                let atlas_h = (ATLAS_ROWS * ATLAS_CELL_H) as f32;
-                let rgba = color.to_f32_array();
-
+                let fm = font::font_metrics(face, size);
+                let rgba = rgba_bytes(color);
                 let mut pen_x = pos[0];
-                let mut pen_y = pos[1];
+                let mut baseline_y = pos[1] + (size + fm.cap_height) * 0.5;
+
                 for ch in text.chars() {
                     if ch == '\n' {
                         pen_x = pos[0];
-                        pen_y += line_h;
+                        baseline_y += fm.line_height;
                         continue;
                     }
-                    if ch != ' ' {
-                        let idx = glyph_atlas_index(ch);
-                        let col = idx % ATLAS_COLS;
-                        let row = idx / ATLAS_COLS;
-                        let u0 = ((col * ATLAS_CELL_W) as f32) / atlas_w;
-                        let v0 = ((row * ATLAS_CELL_H) as f32) / atlas_h;
-                        let u1 = ((col * ATLAS_CELL_W + GLYPH_W as u32) as f32) / atlas_w;
-                        let v1 = ((row * ATLAS_CELL_H + GLYPH_H as u32) as f32) / atlas_h;
+                    let entry = font::gpu_glyph_entry(face, size, ch, &mut frame.uploads);
+                    if entry.width > 0 && entry.height > 0 {
+                        let gx = (pen_x + (entry.left as f32)).round();
+                        let gy = (baseline_y - (entry.top as f32)).round();
                         frame.push_glyph(
-                            [pen_x, pen_y, glyph_w, size],
-                            [u0, v0, u1, v1],
+                            [gx, gy, entry.width as f32, entry.height as f32],
+                            entry.uv,
                             BUILTIN_FONT_ATLAS_ID,
                             rgba,
                         );
                     }
-                    pen_x += advance;
+                    pen_x += entry.advance;
                 }
             }
-            CanvasTarget::Cpu(surface) => surface.draw_text(pos, size, color, text, clip),
+            CanvasTarget::Cpu(surface) => {
+                surface.draw_text_face(pos, size, face, color, text, clip);
+            }
             CanvasTarget::Inspect => {}
         }
     }
 
     /// Draws a live telemetry sparkline across `rect` normalized against `max_val`.
     pub fn sparkline(&mut self, rect: [f32; 4], values: &[f32], max_val: f32, color: Color) {
+        self.area_sparkline(rect, values, max_val, color, scale_alpha(color, 0.35));
+    }
+
+    /// Draws a telemetry sparkline with a smooth line stroke and subtle vertical gradient area
+    /// fill underneath.
+    pub fn area_sparkline(
+        &mut self,
+        rect: [f32; 4],
+        values: &[f32],
+        max_val: f32,
+        stroke: Color,
+        fill_top: Color,
+    ) {
         if values.is_empty() || rect[2] <= 0.0 || rect[3] <= 0.0 || max_val <= 0.0 {
             return;
         }
@@ -874,38 +1308,41 @@ impl Canvas {
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
                 let bar_w = (rect[2] / (count as f32)).max(1.0);
-                let fill_col = scale_alpha(color, 0.35).to_f32_array();
-                let cap_col = color.to_f32_array();
+                let top_rgba = rgba_bytes(fill_top);
+                let bot_rgba = rgba_bytes(fill_top.with_alpha(0));
+                let cap_rgba = rgba_bytes(stroke);
                 for (idx, &v) in values.iter().enumerate() {
                     let norm = (v / max_val).clamp(0.0, 1.0);
                     let h = (norm * rect[3]).max(1.0);
                     let x = rect[0] + (idx as f32) * bar_w;
                     let y = rect[1] + rect[3] - h;
-                    let w = (bar_w - 1.0).max(1.0);
-                    frame.push_rect([x, y, w, h], 1.0, 0.0, UiGrad::Solid(fill_col), [0.0; 4]);
-                    frame.push_rect([x, y, w, 2.0], 0.0, 0.0, UiGrad::Solid(cap_col), [0.0; 4]);
+                    let w = if bar_w > 2.5 { bar_w - 0.5 } else { bar_w };
+                    if fill_top.a > 0 {
+                        frame.push_rect(
+                            [x, y, w, h],
+                            1.0,
+                            0.0,
+                            0.0,
+                            UiGrad::Vertical,
+                            top_rgba,
+                            bot_rgba,
+                        );
+                    }
+                    if stroke.a > 0 {
+                        frame.push_rect(
+                            [x, y, w.max(1.5), 2.0],
+                            1.0,
+                            0.0,
+                            0.0,
+                            UiGrad::Solid,
+                            cap_rgba,
+                            cap_rgba,
+                        );
+                    }
                 }
             }
             CanvasTarget::Cpu(surface) => {
-                if count == 1 {
-                    let norm = (values[0] / max_val).clamp(0.0, 1.0);
-                    let y = rect[1] + rect[3] * (1.0 - norm);
-                    surface.draw_line([rect[0], y], [rect[0] + rect[2], y], 2.0, color, clip);
-                    return;
-                }
-                let step_x = rect[2] / ((count - 1) as f32);
-                let mut prev = [
-                    rect[0],
-                    rect[1] + rect[3] * (1.0 - (values[0] / max_val).clamp(0.0, 1.0)),
-                ];
-                for (idx, &v) in values.iter().enumerate().skip(1) {
-                    let cur = [
-                        rect[0] + (idx as f32) * step_x,
-                        rect[1] + rect[3] * (1.0 - (v / max_val).clamp(0.0, 1.0)),
-                    ];
-                    surface.draw_line(prev, cur, 2.0, color, clip);
-                    prev = cur;
-                }
+                surface.draw_area_sparkline(rect, values, max_val, stroke, fill_top, clip);
             }
             CanvasTarget::Inspect => {}
         }
@@ -921,35 +1358,95 @@ impl Canvas {
         track: Color,
         fill: Color,
     ) {
+        self.arc_ring(center, radius, thickness, frac, track, fill, fill);
+    }
+
+    /// Draws a smooth anti-aliased circular gauge sweeping clockwise from 12 o'clock with a color
+    /// gradient from `fill_start` to `fill_end`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public PS5 circular gauge signature takes track and dual gradient endpoints"
+    )]
+    pub fn arc_ring(
+        &mut self,
+        center: [f32; 2],
+        radius: f32,
+        thickness: f32,
+        frac: f32,
+        track: Color,
+        fill_start: Color,
+        fill_end: Color,
+    ) {
         if radius <= 0.5 || thickness <= 0.0 {
             return;
         }
         let clip = self.current_clip();
+        let clamped_frac = frac.clamp(0.0, 1.0);
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
-                let segments: u32 = 32;
-                let filled =
-                    ((frac.clamp(0.0, 1.0) * (segments as f32)).round() as u32).min(segments);
-                let dot_r = thickness * 0.5;
-                for idx in 0..segments {
-                    let angle = (idx as f32) * std::f32::consts::TAU / (segments as f32)
-                        - std::f32::consts::FRAC_PI_2;
-                    let px = center[0] + angle.cos() * radius - dot_r;
-                    let py = center[1] + angle.sin() * radius - dot_r;
-                    let col = if idx < filled { fill } else { track };
-                    if col.a > 0 {
-                        frame.push_rect(
-                            [px, py, thickness, thickness],
-                            dot_r,
-                            0.0,
-                            UiGrad::Solid(col.to_f32_array()),
-                            [0.0; 4],
-                        );
+                // Smooth outer track ring in a single SDF stroke quad.
+                if track.a > 0 {
+                    let outer_r = radius + thickness * 0.5;
+                    let c = rgba_bytes(track);
+                    frame.push_rect(
+                        [
+                            center[0] - outer_r,
+                            center[1] - outer_r,
+                            outer_r * 2.0,
+                            outer_r * 2.0,
+                        ],
+                        outer_r,
+                        thickness,
+                        0.0,
+                        UiGrad::Solid,
+                        c,
+                        c,
+                    );
+                }
+
+                // Dense overlapping rounded dots along the swept arc for smooth angular gradient.
+                if clamped_frac > 0.0 && (fill_start.a > 0 || fill_end.a > 0) {
+                    let segments: u32 = 64;
+                    let filled =
+                        ((clamped_frac * (segments as f32)).round() as u32).clamp(1, segments);
+                    let dot_r = thickness * 0.5;
+                    for idx in 0..filled {
+                        let t = if filled <= 1 {
+                            1.0
+                        } else {
+                            (idx as f32) / ((filled - 1) as f32)
+                        };
+                        let angle = (idx as f32) * std::f32::consts::TAU / (segments as f32)
+                            - std::f32::consts::FRAC_PI_2;
+                        let px = center[0] + angle.cos() * radius - dot_r;
+                        let py = center[1] + angle.sin() * radius - dot_r;
+                        let col = fill_start.lerp(fill_end, t);
+                        if col.a > 0 {
+                            let c = rgba_bytes(col);
+                            frame.push_rect(
+                                [px, py, thickness, thickness],
+                                dot_r,
+                                0.0,
+                                0.0,
+                                UiGrad::Solid,
+                                c,
+                                c,
+                            );
+                        }
                     }
                 }
             }
             CanvasTarget::Cpu(surface) => {
-                surface.progress_ring(center, radius, thickness, frac, (track, fill), clip);
+                surface.arc_ring(
+                    center,
+                    radius,
+                    thickness,
+                    clamped_frac,
+                    track,
+                    fill_start,
+                    fill_end,
+                    clip,
+                );
             }
             CanvasTarget::Inspect => {}
         }
@@ -1025,25 +1522,15 @@ impl Canvas {
     }
 }
 
-/// Deterministic text measurement shared by layout math and [`Canvas::measure_text`].
+/// Deterministic TrueType text measurement shared by layout math and [`Canvas::measure_text`].
 pub fn measure_text_metrics(size: f32, text: &str) -> (f32, f32) {
-    if size <= 0.0 || text.is_empty() {
-        return (0.0, 0.0);
-    }
-    let advance = size * 0.6;
-    let mut max_chars = 0_usize;
-    let mut lines = 0_usize;
-    for line in text.split('\n') {
-        lines += 1;
-        max_chars = max_chars.max(line.chars().count());
-    }
-    let width = (max_chars as f32) * advance;
-    let height = if lines <= 1 {
-        size
-    } else {
-        size + ((lines - 1) as f32) * size * 1.25
-    };
-    (width, height)
+    font::measure_text(Face::Regular, size, text)
+}
+
+/// Converts a [`Color`] into a packed `[u8; 4]` RGBA tuple.
+#[inline]
+const fn rgba_bytes(color: Color) -> [u8; 4] {
+    [color.r, color.g, color.b, color.a]
 }
 
 /// Intersects two `[x, y, w, h]` rectangles, returning a zero-area rectangle when disjoint.
@@ -1090,204 +1577,106 @@ fn sdf_chamfer_box(px: f32, py: f32, rect: [f32; 4], chamfer: f32) -> f32 {
     box_d.max(diag_d)
 }
 
-/// Maps any character into the 96-cell built-in font atlas (`0..95` ASCII, `95` fallback box).
-fn glyph_atlas_index(ch: char) -> u32 {
-    let code = u32::from(ch);
-    if (0x20..=0x7e).contains(&code) {
-        code - 0x20
-    } else {
-        95
-    }
-}
-
-/// Builds the full `Alpha8` texture upload for the deterministic 5x7 ASCII bitmap font atlas.
-fn build_builtin_font_atlas() -> UiTextureUpload {
-    let width = ATLAS_COLS * ATLAS_CELL_W;
-    let height = ATLAS_ROWS * ATLAS_CELL_H;
-    let mut pixels = vec![0_u8; (width as usize) * (height as usize)];
-
-    for idx in 0_u32..96 {
-        let ch = if idx < 95 {
-            char::from_u32(0x20 + idx).unwrap_or('?')
-        } else {
-            '\u{FFFD}'
-        };
-        let bitmap = glyph_bitmap(ch);
-        let col = idx % ATLAS_COLS;
-        let row = idx / ATLAS_COLS;
-        let ox = col * ATLAS_CELL_W;
-        let oy = row * ATLAS_CELL_H;
-
-        for (ry, &bits) in bitmap.iter().enumerate() {
-            for cx in 0..GLYPH_W {
-                if (bits & (1 << (GLYPH_W - 1 - cx))) != 0 {
-                    let px = (ox as usize) + cx;
-                    let py = (oy as usize) + ry;
-                    pixels[py * (width as usize) + px] = 255;
-                }
-            }
-        }
-    }
-
-    UiTextureUpload::Full {
-        id: BUILTIN_FONT_ATLAS_ID,
-        width,
-        height,
-        format: UiTextureFormat::Alpha8,
-        pixels,
-    }
-}
-
-/// Returns the 7-row, 5-bit-wide bitmap pattern for `ch` (ASCII `0x20..=0x7E` plus fallback).
-fn glyph_bitmap(ch: char) -> [u8; GLYPH_H] {
-    match ch {
-        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
-        '"' => [0x0a, 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x00],
-        '#' => [0x0a, 0x0a, 0x1f, 0x0a, 0x1f, 0x0a, 0x0a],
-        '$' => [0x04, 0x0f, 0x14, 0x0e, 0x05, 0x1e, 0x04],
-        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
-        '&' => [0x0c, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0d],
-        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
-        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        '*' => [0x00, 0x04, 0x15, 0x0e, 0x15, 0x04, 0x00],
-        '+' => [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00],
-        ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
-        '-' => [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
-        '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
-        '0' => [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
-        '1' => [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
-        '2' => [0x0e, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1f],
-        '3' => [0x1f, 0x02, 0x04, 0x06, 0x01, 0x11, 0x0e],
-        '4' => [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
-        '5' => [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
-        '6' => [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
-        '7' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
-        '9' => [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
-        ':' => [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00],
-        ';' => [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x04, 0x08],
-        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
-        '=' => [0x00, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x00],
-        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
-        '?' => [0x0e, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
-        '@' => [0x0e, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0e],
-        'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
-        'B' => [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
-        'C' => [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
-        'D' => [0x1c, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1c],
-        'E' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
-        'F' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
-        'G' => [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
-        'H' => [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
-        'I' => [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
-        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0c],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
-        'M' => [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
-        'P' => [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
-        'Q' => [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
-        'R' => [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
-        'S' => [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
-        'T' => [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11],
-        'X' => [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
-        '[' => [0x0e, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0e],
-        '\\' => [0x10, 0x10, 0x08, 0x04, 0x02, 0x01, 0x01],
-        ']' => [0x0e, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0e],
-        '^' => [0x04, 0x0a, 0x11, 0x00, 0x00, 0x00, 0x00],
-        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f],
-        '`' => [0x08, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00],
-        'a' => [0x00, 0x00, 0x0e, 0x01, 0x0f, 0x11, 0x0f],
-        'b' => [0x10, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x1e],
-        'c' => [0x00, 0x00, 0x0e, 0x10, 0x10, 0x11, 0x0e],
-        'd' => [0x01, 0x01, 0x0f, 0x11, 0x11, 0x11, 0x0f],
-        'e' => [0x00, 0x00, 0x0e, 0x11, 0x1f, 0x10, 0x0e],
-        'f' => [0x06, 0x09, 0x08, 0x1c, 0x08, 0x08, 0x08],
-        'g' => [0x00, 0x0f, 0x11, 0x11, 0x0f, 0x01, 0x0e],
-        'h' => [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11],
-        'i' => [0x04, 0x00, 0x0c, 0x04, 0x04, 0x04, 0x0e],
-        'j' => [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0c],
-        'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
-        'l' => [0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
-        'm' => [0x00, 0x00, 0x1a, 0x15, 0x15, 0x15, 0x15],
-        'n' => [0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11],
-        'o' => [0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e],
-        'p' => [0x00, 0x00, 0x1e, 0x11, 0x1e, 0x10, 0x10],
-        'q' => [0x00, 0x00, 0x0f, 0x11, 0x0f, 0x01, 0x01],
-        'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
-        's' => [0x00, 0x00, 0x0f, 0x10, 0x0e, 0x01, 0x1e],
-        't' => [0x08, 0x08, 0x1c, 0x08, 0x08, 0x09, 0x06],
-        'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0d],
-        'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0a, 0x04],
-        'w' => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0a],
-        'x' => [0x00, 0x00, 0x11, 0x0a, 0x04, 0x0a, 0x11],
-        'y' => [0x00, 0x00, 0x11, 0x11, 0x0f, 0x01, 0x0e],
-        'z' => [0x00, 0x00, 0x1f, 0x02, 0x04, 0x08, 0x1f],
-        '{' => [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02],
-        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        '}' => [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08],
-        '~' => [0x00, 0x08, 0x15, 0x02, 0x00, 0x00, 0x00],
-        // Non-ASCII fallback outline box.
-        _ => [0x1f, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1f],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::batch::UiCmd;
+    use crate::batch::{UiCmd, UiTextureUpload};
+    use crate::icons;
     use crate::input::ViewportPreset;
 
     #[test]
-    fn gpu_canvas_emits_commands_glow_and_lazy_glyph_atlas() {
+    fn gpu_canvas_emits_ps5_commands_and_incremental_glyph_atlas() {
         let metrics = DisplayMetrics::preset(ViewportPreset::Desktop720p);
         let mut canvas = Canvas::new_gpu(metrics);
         assert!(canvas.is_gpu());
 
         canvas.clear(Color::hex(0x0a0c10));
-        canvas.glow_rect([20.0, 20.0, 120.0, 44.0], 8.0, Color::hex(0x00e5ff));
-        canvas.rounded_rect([20.0, 20.0, 120.0, 44.0], 8.0, Color::hex(0x161c26));
-        canvas.outline([20.0, 20.0, 120.0, 44.0], 8.0, 1.5, Color::hex(0x00e5ff));
-        canvas.text([32.0, 34.0], 14.0, Color::WHITE, "OK");
-        canvas.sparkline(
-            [20.0, 80.0, 120.0, 30.0],
-            &[10.0, 20.0, 15.0],
+        canvas.radial_glow([100.0, 60.0], 80.0, Color::rgba(0, 229, 255, 64));
+        canvas.shadow(
+            [20.0, 20.0, 140.0, 48.0],
+            10.0,
+            14.0,
+            4.0,
+            Color::rgba(0, 0, 0, 160),
+        );
+        canvas.dot_grid(
+            [0.0, 0.0, 300.0, 140.0],
+            16.0,
+            Color::rgba(255, 255, 255, 20),
+        );
+        canvas.focus_glow([20.0, 20.0, 140.0, 48.0], 10.0, 8.0, Color::hex(0x00e5ff));
+        canvas.rounded_rect([20.0, 20.0, 140.0, 48.0], 10.0, Color::hex(0x161c26));
+        canvas.outline([20.0, 20.0, 140.0, 48.0], 10.0, 1.5, Color::hex(0x00e5ff));
+        canvas.hairline_h(30.0, 21.0, 120.0, Color::rgba(255, 255, 255, 40));
+        canvas.circle([180.0, 44.0], 8.0, Color::hex(0x22e58b));
+        canvas.icon(
+            [28.0, 32.0, 24.0, 24.0],
+            18.0,
+            icons::ui::GAMEPAD,
+            Color::WHITE,
+        );
+        canvas.prompt_glyph(
+            [56.0, 32.0, 24.0, 24.0],
+            18.0,
+            icons::prompt::A,
+            Color::WHITE,
+        );
+        canvas.text_face([84.0, 34.0], 14.0, Face::Bold, Color::WHITE, "OK");
+        canvas.area_sparkline(
+            [20.0, 84.0, 140.0, 32.0],
+            &[10.0, 22.0, 16.0, 28.0],
             30.0,
             Color::hex(0x00e5ff),
+            Color::rgba(0, 229, 255, 72),
         );
-        canvas.progress_ring(
-            [200.0, 60.0],
+        canvas.arc_ring(
+            [220.0, 60.0],
             20.0,
             4.0,
             0.75,
             Color::hex(0x222834),
             Color::hex(0x00e5ff),
+            Color::hex(0x22e58b),
         );
 
         let frame = canvas.into_gpu_frame().expect("gpu frame");
         assert!(!frame.is_empty());
-        assert_eq!(
-            frame.uploads.len(),
-            1,
-            "font atlas should upload once lazily"
+        assert!(frame.uploads.iter().all(|u| match u {
+            UiTextureUpload::Full { id, .. } | UiTextureUpload::SubRect { id, .. } => {
+                *id == BUILTIN_FONT_ATLAS_ID
+            }
+        }));
+        assert!(
+            frame
+                .commands
+                .iter()
+                .any(|c| matches!(c, UiCmd::RadialGlow { .. }))
         );
-        assert!(frame.cmds.iter().any(|c| matches!(c, UiCmd::Glyph { .. })));
+        assert!(
+            frame
+                .commands
+                .iter()
+                .any(|c| matches!(c, UiCmd::Shadow { .. }))
+        );
+        assert!(
+            frame
+                .commands
+                .iter()
+                .any(|c| matches!(c, UiCmd::DotGrid { .. }))
+        );
+        assert!(
+            frame
+                .commands
+                .iter()
+                .any(|c| matches!(c, UiCmd::Glyph { .. }))
+        );
     }
 
     #[test]
-    fn cpu_canvas_skips_glow_and_rasterizes_shapes_and_text() {
+    fn cpu_canvas_skips_gpu_glows_and_rasterizes_antialiased_shapes_and_text() {
         let metrics = DisplayMetrics {
-            width: 120,
-            height: 80,
+            width: 160,
+            height: 100,
             scale: 1.0,
             insets: [0.0; 4],
             touch: false,
@@ -1297,7 +1686,10 @@ mod tests {
         assert!(!canvas.is_gpu());
 
         canvas.clear(Color::BLACK);
-        // Glow must be a complete no-op on CPU mode.
+        // GPU-only effects must be strict no-ops on CPU mode.
+        canvas.shadow([10.0, 10.0, 40.0, 20.0], 4.0, 12.0, 4.0, Color::WHITE);
+        canvas.radial_glow([30.0, 20.0], 25.0, Color::WHITE);
+        canvas.focus_glow([10.0, 10.0, 40.0, 20.0], 4.0, 10.0, Color::WHITE);
         canvas.glow_rect([10.0, 10.0, 40.0, 20.0], 4.0, Color::WHITE);
         let surface_check = canvas.clone().into_cpu_surface().expect("cpu surface");
         assert_eq!(surface_check.pixel(12, 12), Some(Color::BLACK));
@@ -1309,32 +1701,83 @@ mod tests {
             Color::rgb(255, 0, 0),
             Color::rgb(0, 0, 255),
         );
-        canvas.text([18.0, 18.0], 14.0, Color::WHITE, "HI");
-        canvas.progress_ring(
-            [95.0, 40.0],
-            14.0,
+        canvas.text_face([16.0, 16.0], 16.0, Face::Bold, Color::WHITE, "HI");
+        canvas.icon(
+            [80.0, 12.0, 24.0, 24.0],
+            18.0,
+            icons::ui::PLAY,
+            Color::WHITE,
+        );
+        canvas.arc_ring(
+            [124.0, 56.0],
+            16.0,
             4.0,
             0.5,
             Color::rgb(40, 40, 40),
             Color::rgb(0, 229, 255),
+            Color::rgb(34, 229, 139),
         );
 
         let surface = canvas.into_cpu_surface().expect("cpu surface");
-        // Center of chamfer rect is painted.
         assert_ne!(surface.pixel(40, 25), Some(Color::BLACK));
-        // Chamfered top-left corner pixel is cut off (remains black).
         assert_eq!(surface.pixel(10, 10), Some(Color::BLACK));
-        // Horizontal gradient transitions from reddish left to bluish right.
         let left_px = surface.pixel(14, 56).expect("left grad px");
         let right_px = surface.pixel(66, 56).expect("right grad px");
         assert!(left_px.r > left_px.b);
         assert!(right_px.b > right_px.r);
+
+        // Verify the centered icon actually painted white/antialiased pixels inside [80..104, 12..36].
+        let mut icon_lit = 0_u32;
+        for y in 12..36 {
+            for x in 80..104 {
+                if let Some(px) = surface.pixel(x, y)
+                    && px.r > 80
+                {
+                    icon_lit += 1;
+                }
+            }
+        }
+        assert!(icon_lit > 10, "expected antialiased icon pixels on CPU");
+    }
+
+    #[test]
+    fn inspect_mode_ignores_shadows_glows_grids_and_outlines_for_contrast() {
+        let metrics = DisplayMetrics::preset(ViewportPreset::Desktop720p);
+        let mut canvas = Canvas::new_inspect(metrics);
+
+        canvas.clear(Color::hex(0x0a0c10));
+        // Paint dark card interior, then paint white glows/outlines/shadows/grids over the same
+        // rect. None of those decorative passes may pollute the inferred card background!
+        let card = [40.0, 40.0, 200.0, 60.0];
+        canvas.rounded_rect(card, 12.0, Color::hex(0x161c26));
+        canvas.shadow(card, 12.0, 16.0, 4.0, Color::WHITE);
+        canvas.radial_glow([140.0, 70.0], 80.0, Color::WHITE);
+        canvas.focus_glow(card, 12.0, 8.0, Color::WHITE);
+        canvas.dot_grid(card, 12.0, Color::WHITE);
+        canvas.outline(card, 12.0, 2.0, Color::WHITE);
+        canvas.hairline_h(44.0, 41.0, 192.0, Color::WHITE);
+        canvas.text_clipped(card, 14.0, Color::WHITE, TextAlign::Center, "Ready");
+        canvas.tag_element(
+            "card_ready",
+            ElementRole::Card,
+            "Ready",
+            card,
+            false,
+            true,
+            None,
+            None,
+        );
+
+        let tree = canvas.into_inspect_tree();
+        let el = tree.find_id("card_ready").expect("tagged card");
+        assert_eq!(el.bg, Some(Color::hex(0x161c26)));
+        assert!(tree.lints().is_empty(), "lints: {:?}", tree.lints());
     }
 
     #[test]
     fn text_clipping_and_measurement_are_deterministic() {
         let (w, h) = measure_text_metrics(14.0, "Selkies");
-        assert!(w > 50.0);
+        assert!(w > 35.0);
         assert_eq!(h, 14.0);
 
         let metrics = DisplayMetrics::preset(ViewportPreset::Desktop720p);

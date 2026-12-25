@@ -6,10 +6,10 @@
 
 //! Zero-copy linear-memory display-list packer for the WebGL 2 browser renderer.
 //!
-//! [`PackedBatch`] lowers a [`selkies_ui::batch::UiFrame`] into one contiguous `Vec<i32>` word
-//! stream alongside owned [`UiInstance`] records and texture upload byte buffers. A browser host
-//! reads the packed header and tables directly from WebAssembly linear memory without JSON
-//! serialization or intermediate copies:
+//! [`PackedBatch`] lowers a six-kind [`selkies_ui::batch::UiFrame`] into one contiguous `Vec<i32>`
+//! word stream alongside owned 80-byte [`UiInstance`] records and texture upload byte buffers. A
+//! browser host reads the packed header and tables directly from WebAssembly linear memory without
+//! JSON serialization or intermediate copies:
 //!
 //! - Header (`9` `i32` words): `[instances_ptr, instance_count, clear_r, clear_g, clear_b,
 //!   clear_a, call_count, upload_count, release_count]`
@@ -75,31 +75,73 @@ impl PackedBatch {
         let mut clip_stack: Vec<[i32; 4]> = Vec::new();
         let mut calls: Vec<DrawCall> = Vec::new();
 
-        for &cmd in &frame.cmds {
+        for &cmd in &frame.commands {
             match cmd {
-                UiCmd::Clip { x, y, w, h } => {
+                UiCmd::Clip { rect } => {
                     clip_stack.push([
-                        x.round() as i32,
-                        y.round() as i32,
-                        w.max(0.0).round() as i32,
-                        h.max(0.0).round() as i32,
+                        rect[0].round() as i32,
+                        rect[1].round() as i32,
+                        rect[2].max(0.0).round() as i32,
+                        rect[3].max(0.0).round() as i32,
                     ]);
                 }
                 UiCmd::Unclip => {
                     clip_stack.pop();
                 }
                 UiCmd::Rect {
-                    x,
-                    y,
-                    w,
-                    h,
+                    rect,
                     radius,
-                    border_width,
-                    fill,
-                    border_color,
+                    stroke,
+                    chamfer,
+                    grad,
+                    c0,
+                    c1,
                 } => {
-                    let instance =
-                        UiInstance::rect([x, y, w, h], radius, border_width, fill, border_color);
+                    let instance = UiInstance::rect(rect, radius, stroke, chamfer, grad, c0, c1);
+                    push_instance(
+                        &mut self.instances,
+                        &mut calls,
+                        instance,
+                        0,
+                        clip_stack.last().copied(),
+                    );
+                }
+                UiCmd::RadialGlow {
+                    center,
+                    radius,
+                    color,
+                } => {
+                    let instance = UiInstance::radial_glow(center, radius, color);
+                    push_instance(
+                        &mut self.instances,
+                        &mut calls,
+                        instance,
+                        0,
+                        clip_stack.last().copied(),
+                    );
+                }
+                UiCmd::Shadow {
+                    rect,
+                    radius,
+                    spread,
+                    offset_y,
+                    color,
+                } => {
+                    let instance = UiInstance::shadow(rect, radius, spread, offset_y, color);
+                    push_instance(
+                        &mut self.instances,
+                        &mut calls,
+                        instance,
+                        0,
+                        clip_stack.last().copied(),
+                    );
+                }
+                UiCmd::DotGrid {
+                    rect,
+                    spacing,
+                    color,
+                } => {
+                    let instance = UiInstance::dot_grid(rect, spacing, color);
                     push_instance(
                         &mut self.instances,
                         &mut calls,
@@ -109,39 +151,35 @@ impl PackedBatch {
                     );
                 }
                 UiCmd::Image {
-                    x,
-                    y,
-                    w,
-                    h,
+                    rect,
                     uv,
-                    texture,
-                    tint,
                     radius,
+                    tint,
+                    tex_id,
+                    mask,
+                    fade,
                 } => {
-                    let instance = UiInstance::image([x, y, w, h], uv, tint, radius);
+                    let instance = UiInstance::image(rect, uv, radius, tint, mask, fade);
                     push_instance(
                         &mut self.instances,
                         &mut calls,
                         instance,
-                        texture,
+                        tex_id,
                         clip_stack.last().copied(),
                     );
                 }
                 UiCmd::Glyph {
-                    x,
-                    y,
-                    w,
-                    h,
+                    rect,
                     uv,
-                    texture,
+                    tex_id,
                     color,
                 } => {
-                    let instance = UiInstance::glyph([x, y, w, h], uv, color);
+                    let instance = UiInstance::glyph(rect, uv, color);
                     push_instance(
                         &mut self.instances,
                         &mut calls,
                         instance,
-                        texture,
+                        tex_id,
                         clip_stack.last().copied(),
                     );
                 }
@@ -159,11 +197,10 @@ impl PackedBatch {
             self.upload_buffers.push(pixels.clone());
         }
 
-        let clear = frame.clear_color.unwrap_or([0.0; 4]);
-        let clear_r = channel_to_u8_i32(clear[0]);
-        let clear_g = channel_to_u8_i32(clear[1]);
-        let clear_b = channel_to_u8_i32(clear[2]);
-        let clear_a = channel_to_u8_i32(clear[3]);
+        let clear_r = i32::from(frame.clear[0]);
+        let clear_g = i32::from(frame.clear[1]);
+        let clear_b = i32::from(frame.clear[2]);
+        let clear_a = i32::from(frame.clear[3]);
 
         let instances_ptr = if self.instances.is_empty() {
             0
@@ -315,14 +352,6 @@ fn push_instance(
     });
 }
 
-/// Converts a normalized `[0.0, 1.0]` RGBA float channel to a rounded `0..=255` `i32`.
-fn channel_to_u8_i32(channel: f32) -> i32 {
-    if !channel.is_finite() {
-        return 0;
-    }
-    (channel.clamp(0.0, 1.0) * 255.0).round() as i32
-}
-
 /// Returns bytes per pixel (`4` for `Rgba8`, `1` for `Alpha8`) for a [`UiTextureFormat`].
 const fn format_bpp(format: UiTextureFormat) -> i32 {
     match format {
@@ -356,68 +385,73 @@ mod tests {
     }
 
     #[test]
-    fn coalesces_consecutive_matching_state_and_splits_on_clip_or_texture() {
+    fn coalesces_all_six_shader_kinds_and_splits_on_clip_or_texture() {
         let mut frame = UiFrame::new();
-        frame.clear_color = Some([-0.2, 0.5, 1.0, 1.5]);
+        frame.clear = [0, 128, 255, 255];
 
-        // Two untextured unclipped rects -> coalesced into call 0 (count 2).
+        // Untextured unclipped primitives (glow, shadow, dot grid, rect) coalesce into call 0.
+        frame.push_radial_glow([64.0, 64.0], 48.0, [0, 229, 255, 96]);
+        frame.push_shadow([10.0, 10.0, 100.0, 40.0], 8.0, 12.0, 4.0, [0, 0, 0, 160]);
+        frame.push_dot_grid([0.0, 0.0, 120.0, 80.0], 16.0, [255, 255, 255, 24]);
         frame.push_rect(
-            [0.0, 0.0, 100.0, 40.0],
-            4.0,
+            [10.0, 10.0, 100.0, 40.0],
+            8.0,
             0.0,
-            UiGrad::Solid([1.0, 0.0, 0.0, 1.0]),
-            [0.0; 4],
-        );
-        frame.push_rect(
-            [10.0, 50.0, 80.0, 20.0],
-            2.0,
-            1.0,
-            UiGrad::LinearV([0.1, 0.2, 0.3, 1.0], [0.4, 0.5, 0.6, 1.0]),
-            [1.0, 1.0, 1.0, 1.0],
+            0.0,
+            UiGrad::Vertical,
+            [26, 51, 77, 255],
+            [102, 128, 153, 255],
         );
 
         // Clip outer -> two glyphs on texture 1 -> coalesced into call 1 (count 2).
-        frame.push_clip(12.0, 24.0, 200.0, 120.0);
+        frame.push_clip([12.0, 24.0, 200.0, 120.0]);
         frame.push_glyph(
             [20.0, 30.0, 8.0, 12.0],
             [0.0, 0.0, 0.1, 0.1],
             1,
-            [1.0, 1.0, 1.0, 1.0],
+            [255, 255, 255, 255],
         );
         frame.push_glyph(
             [30.0, 30.0, 8.0, 12.0],
             [0.1, 0.0, 0.2, 0.1],
             1,
-            [1.0, 1.0, 1.0, 1.0],
+            [255, 255, 255, 255],
         );
 
         // Nested clip -> image on texture 7 -> call 2 (count 1).
-        frame.push_clip(20.0, 40.0, 64.0, 64.0);
+        frame.push_clip([20.0, 40.0, 64.0, 64.0]);
         frame.push_image(
             [20.0, 40.0, 64.0, 64.0],
             [0.0, 0.0, 1.0, 1.0],
-            7,
-            [1.0, 1.0, 1.0, 1.0],
             6.0,
+            [255, 255, 255, 255],
+            7,
+            false,
+            [0.0; 4],
         );
 
-        // Pop inner clip -> restores outer clip (12, 24, 200, 120) -> glyph on texture 1 -> call 3.
+        // Pop inner clip -> restores outer clip (12, 24, 200, 120) -> mask image on texture 1 -> call 3.
         frame.push_unclip();
-        frame.push_glyph(
+        frame.push_image(
             [40.0, 30.0, 8.0, 12.0],
             [0.2, 0.0, 0.3, 0.1],
+            0.0,
+            [230, 230, 230, 255],
             1,
-            [0.9, 0.9, 0.9, 1.0],
+            true,
+            [0.0; 4],
         );
 
-        // Pop outer clip -> unclipped rect -> call 4.
+        // Pop outer clip -> unclipped chamfer rect -> call 4.
         frame.push_unclip();
         frame.push_rect(
             [0.0, 0.0, 10.0, 10.0],
             0.0,
-            0.0,
-            UiGrad::Solid([0.0, 1.0, 0.0, 1.0]),
-            [0.0; 4],
+            1.0,
+            4.0,
+            UiGrad::Solid,
+            [0, 255, 0, 255],
+            [0, 255, 0, 255],
         );
 
         let mut batch = PackedBatch::new();
@@ -425,33 +459,35 @@ mod tests {
 
         let w = batch.words();
         assert_eq!(w[0], batch.instances().as_ptr() as usize as i32);
-        assert_eq!(w[1], 7);
+        assert_eq!(w[1], 9);
         assert_eq!(&w[2..6], &[0, 128, 255, 255]);
         assert_eq!(w[6], 5);
         assert_eq!(w[7], 0);
         assert_eq!(w[8], 0);
         assert_eq!(w.len(), HEADER_WORDS + 5 * DRAW_CALL_WORDS);
 
-        // Call 0: 2 untextured unclipped rects.
-        assert_eq!(&w[9..17], &[0, 2, 0, 0, 0, 0, 0, 0]);
+        // Call 0: 4 untextured unclipped instances.
+        assert_eq!(&w[9..17], &[0, 4, 0, 0, 0, 0, 0, 0]);
         // Call 1: 2 glyphs on texture 1 with outer clip.
-        assert_eq!(&w[17..25], &[2, 2, 1, 1, 12, 24, 200, 120]);
+        assert_eq!(&w[17..25], &[4, 2, 1, 1, 12, 24, 200, 120]);
         // Call 2: 1 image on texture 7 with nested clip.
-        assert_eq!(&w[25..33], &[4, 1, 7, 1, 20, 40, 64, 64]);
-        // Call 3: 1 glyph on texture 1 with restored outer clip.
-        assert_eq!(&w[33..41], &[5, 1, 1, 1, 12, 24, 200, 120]);
+        assert_eq!(&w[25..33], &[6, 1, 7, 1, 20, 40, 64, 64]);
+        // Call 3: 1 mask image on texture 1 with restored outer clip.
+        assert_eq!(&w[33..41], &[7, 1, 1, 1, 12, 24, 200, 120]);
         // Call 4: 1 untextured unclipped rect.
-        assert_eq!(&w[41..49], &[6, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&w[41..49], &[8, 1, 0, 0, 0, 0, 0, 0]);
 
-        // Verify packed 80-byte instance payloads.
-        assert_eq!(batch.instances()[0].params[0], UiInstance::KIND_RECT_SOLID);
-        assert_eq!(
-            batch.instances()[1].params[0],
-            UiInstance::KIND_RECT_LINEAR_V
-        );
-        assert_eq!(batch.instances()[2].params[0], UiInstance::KIND_GLYPH);
-        assert_eq!(batch.instances()[4].params[0], UiInstance::KIND_IMAGE);
-        assert_eq!(batch.instances()[4].params[1], 6.0);
+        // Verify packed 80-byte instance shader kind codes in params[3].
+        assert_eq!(batch.instances()[0].params[3], UiInstance::KIND_GLOW);
+        assert_eq!(batch.instances()[1].params[3], UiInstance::KIND_SHADOW);
+        assert_eq!(batch.instances()[2].params[3], UiInstance::KIND_DOT_GRID);
+        assert_eq!(batch.instances()[3].params[3], UiInstance::KIND_RECT);
+        assert_eq!(batch.instances()[3].uv[0], 1.0);
+        assert_eq!(batch.instances()[4].params[3], UiInstance::KIND_GLYPH);
+        assert_eq!(batch.instances()[6].params[3], UiInstance::KIND_IMAGE);
+        assert_eq!(batch.instances()[6].params[0], 6.0);
+        assert_eq!(batch.instances()[7].params[3], UiInstance::KIND_GLYPH);
+        assert_eq!(batch.instances()[8].params[2], 4.0);
     }
 
     #[test]
