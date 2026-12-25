@@ -26,6 +26,7 @@ mod vnc {
     pub mod clipboard;
     pub mod framebuffer;
     pub mod handshake;
+    pub mod inflate;
     pub mod message;
     pub mod rects;
     pub mod websocket;

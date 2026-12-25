@@ -28,6 +28,7 @@
 //! | `handshake` | Protocol versions 3.3, 3.7, and 3.8, and the security types |
 //! | `message` | The messages both ways and the pseudo-encodings |
 //! | `rects`, `zrle` | The encodings that carry pixels |
+//! | `inflate` | The zlib streams of those that compress them |
 //! | `framebuffer` | The picture they are decoded into, and what changed |
 //! | `screen` | The picture as published to the encoder, update by update |
 //! | `session` | Connecting, reading, and connecting again |
@@ -54,6 +55,7 @@ mod cursor;
 mod encode;
 mod framebuffer;
 mod handshake;
+mod inflate;
 mod message;
 mod rects;
 mod screen;

@@ -9,22 +9,18 @@
 //!
 //! A tile opens with a byte naming its form: raw pixels, one color, a palette with an index of
 //! 1, 2, or 4 bits a pixel, runs of a color, or runs of a palette index. Its colors are three
-//! bytes ([`Plain::color`]), since the pixel format the client asks for keeps its unused byte
+//! bytes ([`color`]), since the pixel format the client asks for keeps its unused byte
 //! last. The form's own numbers are checked against the tile before they are used: a run may not
 //! pass the tile's end, which also bounds the bytes its length is written in, and an index has to
 //! be one of the palette's.
 //!
-//! Nothing is inflated ahead of the tile that asks for it. The rectangle's compressed length is
-//! held to what its tiles could need, at most [`WINDOW`] bytes of plain data exist at a time, and
-//! a rectangle whose data goes on past its last tile is refused after [`TRAILING`] bytes, so a
-//! few bytes that inflate to gigabytes cost neither memory nor time. The compressed bytes behind
-//! the last tile still go through the stream, which the next rectangle continues.
+//! The rectangle's compressed length is held to what its tiles could need, and `inflate` gives a
+//! tile's bytes as they are asked for, never ahead of them.
 
 use std::io::Read;
 
-use flate2::{Decompress, FlushDecompress};
-
 use super::framebuffer::{Framebuffer, PIXEL, Pixel, Rect};
+use super::inflate::{Buffers, Plain, Stream, room_for};
 use super::wire;
 
 /// The edge of a tile.
@@ -35,27 +31,19 @@ const TILE_PIXELS: usize = 64 * 64;
 const COLOR: usize = 3;
 /// The most colors a palette of runs has.
 const MAX_PALETTE: usize = 127;
-/// The most plain bytes held at once. Every read of a tile fits many times over.
-const WINDOW: usize = 32 * 1024;
-/// The compressed bytes taken from the connection at a time.
-const CHUNK: usize = 16 * 1024;
-/// The plain bytes read past behind a rectangle's last tile before it is refused.
-const TRAILING: usize = 16 * 1024;
 
 /// The connection's zlib stream and the buffers its rectangles are decoded through.
 pub struct Zrle {
-    stream: Decompress,
-    packed: Box<[u8]>,
-    plain: Box<[u8]>,
+    stream: Stream,
+    buffers: Buffers,
     tile: Box<[Pixel]>,
 }
 
 impl Default for Zrle {
     fn default() -> Self {
         Self {
-            stream: Decompress::new(true),
-            packed: vec![0; CHUNK].into(),
-            plain: vec![0; WINDOW].into(),
+            stream: Stream::new("ZRLE"),
+            buffers: Buffers::default(),
             tile: vec![[0; PIXEL]; TILE_PIXELS].into(),
         }
     }
@@ -76,17 +64,7 @@ impl Zrle {
                 rect.w, rect.h
             ));
         }
-        let mut plain = Plain {
-            from,
-            left: length as usize,
-            stream: &mut self.stream,
-            packed: &mut self.packed,
-            packed_at: 0,
-            packed_end: 0,
-            plain: &mut self.plain,
-            at: 0,
-            end: 0,
-        };
+        let mut plain = Plain::new(from, length as usize, &mut self.stream, &mut self.buffers);
         for y in (0..rect.h).step_by(usize::from(TILE)) {
             for x in (0..rect.w).step_by(usize::from(TILE)) {
                 let tile = Rect::new(
@@ -103,12 +81,12 @@ impl Zrle {
 }
 
 /// The most compressed bytes `rect` may take: every pixel a run of its own beside a full palette
-/// in every tile, and room for a compressor that makes such data larger.
+/// in every tile.
 fn most_packed(rect: Rect) -> u64 {
     let tiles = u64::from(rect.w.div_ceil(TILE)) * u64::from(rect.h.div_ceil(TILE));
     let plain =
         u64::from(rect.area()) * (COLOR as u64 + 1) + tiles * (1 + (MAX_PALETTE * COLOR) as u64);
-    plain + plain / 8 + CHUNK as u64
+    room_for(plain)
 }
 
 /// Decode one tile. `scratch` holds the pixels of a tile written as runs, which cross its rows.
@@ -130,7 +108,7 @@ fn decode_tile(
                 }
             }
         }
-        1 => fb.fill(tile, plain.color()?),
+        1 => fb.fill(tile, color(plain)?),
         2..=16 => {
             let palette = Palette::read(plain, usize::from(form))?;
             let bits = match form {
@@ -153,8 +131,8 @@ fn decode_tile(
             let pixels = &mut scratch[..tile.area() as usize];
             let mut at = 0;
             while at < pixels.len() {
-                let color = plain.color()?;
-                let run = plain.run(pixels.len() - at)?;
+                let color = color(plain)?;
+                let run = run(plain, pixels.len() - at)?;
                 pixels[at..at + run].fill(color);
                 at += run;
             }
@@ -170,7 +148,7 @@ fn decode_tile(
                 let run = if entry & 0x80 == 0 {
                     1
                 } else {
-                    plain.run(pixels.len() - at)?
+                    run(plain, pixels.len() - at)?
                 };
                 pixels[at..at + run].fill(color);
                 at += run;
@@ -182,6 +160,29 @@ fn decode_tile(
         }
     }
     Ok(())
+}
+
+/// The next color: blue, green, and red, the three low bytes of a pixel.
+fn color(plain: &mut Plain<'_, impl Read>) -> Result<Pixel, String> {
+    let bytes = plain.bytes(COLOR)?;
+    Ok([bytes[0], bytes[1], bytes[2], 0])
+}
+
+/// The next run's length, one more than the sum of its bytes, the last of which is the first that
+/// is not 255. One that passes `room`, the pixels left in the tile, is refused at the byte that
+/// passes it.
+fn run(plain: &mut Plain<'_, impl Read>, room: usize) -> Result<usize, String> {
+    let mut run = 1;
+    loop {
+        let byte = plain.byte()?;
+        run += usize::from(byte);
+        if run > room {
+            return Err("ZRLE: a run past the end of its tile".to_string());
+        }
+        if byte != 255 {
+            return Ok(run);
+        }
+    }
 }
 
 /// Write the pixels of a tile, row after row, into the framebuffer.
@@ -214,124 +215,6 @@ impl Palette {
             .get(usize::from(index))
             .copied()
             .ok_or_else(|| format!("ZRLE: color {index} of a palette of {}", self.len))
-    }
-}
-
-/// The plain data of one rectangle, inflated as its tiles ask for it.
-struct Plain<'a, R> {
-    from: &'a mut R,
-    /// The rectangle's compressed bytes still on the connection.
-    left: usize,
-    stream: &'a mut Decompress,
-    /// Compressed bytes taken from the connection, unread from `packed_at` to `packed_end`.
-    packed: &'a mut [u8],
-    packed_at: usize,
-    packed_end: usize,
-    /// Plain bytes, unread from `at` to `end`.
-    plain: &'a mut [u8],
-    at: usize,
-    end: usize,
-}
-
-impl<R: Read> Plain<'_, R> {
-    fn byte(&mut self) -> Result<u8, String> {
-        self.bytes(1).map(|bytes| bytes[0])
-    }
-
-    /// The next color: blue, green, and red, the three low bytes of a pixel.
-    fn color(&mut self) -> Result<Pixel, String> {
-        let bytes = self.bytes(COLOR)?;
-        Ok([bytes[0], bytes[1], bytes[2], 0])
-    }
-
-    /// The next run's length, one more than the sum of its bytes, the last of which is the first
-    /// that is not 255. One that passes `room`, the pixels left in the tile, is refused at the
-    /// byte that passes it.
-    fn run(&mut self, room: usize) -> Result<usize, String> {
-        let mut run = 1;
-        loop {
-            let byte = self.byte()?;
-            run += usize::from(byte);
-            if run > room {
-                return Err("ZRLE: a run past the end of its tile".to_string());
-            }
-            if byte != 255 {
-                return Ok(run);
-            }
-        }
-    }
-
-    /// The next `count` bytes, a small part of the window.
-    #[inline]
-    fn bytes(&mut self, count: usize) -> Result<&[u8], String> {
-        if self.end - self.at < count {
-            self.plain.copy_within(self.at..self.end, 0);
-            self.end -= self.at;
-            self.at = 0;
-            while self.end < count {
-                if !self.inflate()? {
-                    return Err("ZRLE: a rectangle's data ends within a tile".to_string());
-                }
-            }
-        }
-        self.at += count;
-        Ok(&self.plain[self.at - count..self.at])
-    }
-
-    /// Inflate more plain bytes behind the ones held, which leave room for some; false once the
-    /// rectangle's data gives no more.
-    fn inflate(&mut self) -> Result<bool, String> {
-        loop {
-            if self.packed_at == self.packed_end && self.left > 0 {
-                let room = self.left.min(self.packed.len());
-                let read = self
-                    .from
-                    .read(&mut self.packed[..room])
-                    .map_err(|e| format!("read: {e}"))?;
-                if read == 0 {
-                    return Err("the server closed the connection".to_string());
-                }
-                self.left -= read;
-                (self.packed_at, self.packed_end) = (0, read);
-            }
-            let (taken, given) = (self.stream.total_in(), self.stream.total_out());
-            self.stream
-                .decompress(
-                    &self.packed[self.packed_at..self.packed_end],
-                    &mut self.plain[self.end..],
-                    FlushDecompress::None,
-                )
-                .map_err(|e| format!("ZRLE: {e}"))?;
-            let taken = (self.stream.total_in() - taken) as usize;
-            let given = (self.stream.total_out() - given) as usize;
-            self.packed_at += taken;
-            self.end += given;
-            if given > 0 {
-                return Ok(true);
-            }
-            if self.packed_at < self.packed_end {
-                if taken == 0 {
-                    return Err("ZRLE: data behind the end of the zlib stream".to_string());
-                }
-            } else if self.left == 0 {
-                return Ok(false);
-            }
-        }
-    }
-
-    /// Take the rest of the rectangle's compressed bytes through the stream.
-    fn finish(mut self) -> Result<(), String> {
-        let mut trailing = self.end - self.at;
-        loop {
-            (self.at, self.end) = (0, 0);
-            if !self.inflate()? {
-                return Ok(());
-            }
-            trailing += self.end;
-            if trailing > TRAILING {
-                return Err("ZRLE: a rectangle's data goes on past its last tile".to_string());
-            }
-        }
     }
 }
 
@@ -624,6 +507,6 @@ mod tests {
         assert!(((wire.len() - 4) as u64) < most_packed(rect));
         let mut zrle = Zrle::default();
         assert!(zrle.decode(&mut &wire[..], &mut fb, rect).is_err());
-        assert!(zrle.stream.total_out() < 512 * 1024);
+        assert!(zrle.stream.given() < 512 * 1024);
     }
 }
