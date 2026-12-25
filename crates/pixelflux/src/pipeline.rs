@@ -6034,6 +6034,58 @@ mod tests {
         );
     }
 
+    /// x264's rate control reaches the paint-over quantizer within frames of motion ending, on frames
+    /// that code what the rate has room for and skip the rest. A region held dirty that long after
+    /// it moved is still owed its cleanup: 1080p text at 40 Mbit/s stood at 40 dB without it.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn a_fine_last_frame_does_not_settle_a_picture_coded_coarser() {
+        let paint = 18;
+        let mut p = X11Pipeline::new(CaptureSettings {
+            width: 640,
+            height: 384,
+            codec: Codec::H264,
+            use_cpu: true,
+            video_cbr_mode: true,
+            video_bitrate_kbps: 8000,
+            video_paintover_crf: paint,
+            paint_over_trigger_frames: 15,
+            use_paint_over_quality: true,
+            damage_block_threshold: 10,
+            damage_block_duration: 20,
+            target_fps: 60.0,
+            ..Default::default()
+        });
+        // `scattered`, since a page of `noise` is skipped whole after its first frame, and x264 as
+        // patched then rests its quantizer coarser than the paint-over one.
+        for i in 0..12u8 {
+            p.process(&scattered(i), 640 * 4);
+        }
+        let mut still = scattered(42);
+        for (i, p) in still.chunks_mut(4).enumerate() {
+            if !(i / 640 / 8).is_multiple_of(3) {
+                p.fill(200);
+            }
+        }
+        let mut held = None;
+        let mut after = 0;
+        for _ in 0..400 {
+            let coded = !p.process(&still, 640 * 4).is_empty();
+            let st = &p.stripes[0];
+            if st.in_damage_block {
+                held = st.h264_encoder.as_ref().unwrap().last_qp();
+            } else {
+                after += u32::from(coded);
+            }
+        }
+        assert!(
+            held.is_some_and(|q| q <= paint as u32),
+            "{held:?} as the hold ends"
+        );
+        assert!(after > 15, "{after} frames of cleanup");
+        assert!(!p.stripes[0].left_coarse, "and it converged");
+    }
+
     /// The probes (`X11Pipeline::hold`) of a Turbo session's first still frame coded at a
     /// cleanup's quality, as a key frame where `key`, and of the same frame in a second session
     /// where the screen moves on it.

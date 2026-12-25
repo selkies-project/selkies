@@ -1475,6 +1475,10 @@ pub struct StripeState {
     pub burst_held: bool,
     pub clean_quality: bool,
     pub rc_bytes: usize,
+    /// Whether a frame since the last cleanup that converged was coded coarser than the paint-over
+    /// quality: a frame after it at a finer quantizer codes only what the rate control has room for
+    /// and skips the rest, so its quantizer is not the picture's.
+    pub left_coarse: bool,
     pub rc_debt: f64,
     pub idle_frames: u32,
     pub over_frames: u32,
@@ -2078,6 +2082,9 @@ pub fn encode_cpu_from(
     } else {
         settings.video_paintover_crf.max(0)
     };
+    // x264's rate control reaches the paint-over quantizer within frames of motion ending, on frames
+    // that skip most of the picture: a picture coded coarser before them is owed its cleanup.
+    let cleanup_owed = |st: &StripeState| converges && settings.cleans_up() && st.left_coarse;
     let paint_over_armed = |st: &StripeState| {
         if !codec.is_video() {
             return settings.use_paint_over_quality
@@ -2129,7 +2136,7 @@ pub fn encode_cpu_from(
                     st,
                     trigger_frames,
                     start_frames,
-                    paint_over_armed(st),
+                    paint_over_armed(st) || cleanup_owed(st),
                     false,
                 )
                 && !refresh_due(st)
@@ -2157,7 +2164,7 @@ pub fn encode_cpu_from(
         };
         if quiescent {
             for st in stripes.iter_mut() {
-                let armed = paint_over_armed(st);
+                let armed = paint_over_armed(st) || cleanup_owed(st);
                 crate::pipeline::cleanup_due(
                     st,
                     trigger_frames,
@@ -2252,7 +2259,7 @@ pub fn encode_cpu_from(
                 st,
                 trigger_frames,
                 start_frames,
-                paint_over_armed(st),
+                paint_over_armed(st) || cleanup_owed(st),
                 false,
             ) {
                 return true;
@@ -2297,7 +2304,7 @@ pub fn encode_cpu_from(
             stripe_state,
             trigger_frames,
             start_frames,
-            armed,
+            armed || cleanup_owed(stripe_state),
             cleanup_allowed[i],
             false,
             if is_dirty {
@@ -2399,6 +2406,7 @@ pub fn encode_cpu_from(
             };
             if stripe_state.fine_frames >= trigger_frames {
                 stripe_state.ledger.cleaned();
+                stripe_state.left_coarse = false;
             }
             if stripe_state.fine_frames >= trigger_frames
                 || f64::from(stripe_state.idle_frames) >= crate::pipeline::EMPTY_S * target_fps
@@ -2814,6 +2822,7 @@ pub fn encode_cpu_from(
                         if hold.is_none() || !video_cbr {
                             stripe_state.rc_bytes = stripe_state.packet_buf.len();
                         }
+                        stripe_state.left_coarse |= enc.last_qp().is_some_and(|q| q > video_po_crf.max(0) as u32);
                         let capped = enc.coded_capped();
                         stripe_state.ledger.coded(capped, force_idr);
                         if let Some((now, _, _, _)) = refresh.as_ref().filter(|_| !capped) {
