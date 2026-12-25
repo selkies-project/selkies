@@ -174,6 +174,16 @@ impl Desk {
         self.lock().calls.clone()
     }
 
+    /// Wait until Mutter's clipboard manager has fetched its copy of this session's selection, a
+    /// paste like any other while it lasts.
+    fn wait_kept(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.lock().kept.is_none() {
+            assert!(Instant::now() < deadline, "the copy was never fetched");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Wait until the session has been called with `call`.
     fn wait_for_call(&self, call: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -793,6 +803,7 @@ fn hung_pasters_hold_up_nothing_and_are_bounded() {
     rig.hub
         .write(owned(&[("image/x-own", &large), (UTF8, b"small")]))
         .unwrap();
+    desk.wait_kept();
     let mut hung: Vec<OwnedFd> = (0..PASTES_MAX - 1)
         .map(|_| desk.paste("image/x-own").recv().unwrap())
         .collect();

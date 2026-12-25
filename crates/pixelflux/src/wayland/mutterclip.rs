@@ -964,16 +964,18 @@ impl<B: Bus> Worker<'_, B> {
 }
 
 /// Write `mime` of `offer` into a paster's pipe and tell Mutter how it went, once the pipe is
-/// closed and the paster has seen the end of the data.
+/// closed and the paster has seen the end of the data. The paste stops counting before the
+/// paster sees that end, so a paster that has its data holds no room.
 fn serve(
     offer: &Offer,
     mime: &str,
     fd: OwnedFd,
     done: Box<dyn FnOnce(bool) + Send>,
-    _serving: Serving,
+    serving: Serving,
 ) {
     let data = offer.get(mime).unwrap_or_default();
     let sent = write_fd_all(&fd, data, IO_TIMEOUT).is_ok();
+    drop(serving);
     drop(fd);
     done(sent);
 }
