@@ -936,7 +936,10 @@ impl Dispatcher {
     /// only the characters its keymap cannot spell pasted via the clipboard in between, which
     /// only a toolkit honoring the paste chord takes; a lone one nothing took rides KWin's
     /// temporary keymap after all. Without the fake input the batch is one
-    /// paste. Never through the keymap overlay.
+    /// paste. Never through the keymap overlay. On a host capture whose host lets its
+    /// keymap be set (Mutter's `SetKeymap`), the batch goes to the host whole after the
+    /// virtual keyboard, typed as keys over its own keymap with spare keys bound to what its
+    /// layout lacks ([`Self::host_type_text`]).
     async fn flush_text_buffer(self: &Arc<Self>, buffer: &mut String) {
         if buffer.is_empty() {
             return;
@@ -945,6 +948,17 @@ impl Dispatcher {
         match self.wl_type_text(&text).await {
             Ok(()) => return,
             Err(e) => debug!(target: "input", "virtual-keyboard batch failed ({e})"),
+        }
+        match self.host_type_text(&text).await {
+            Ok(()) => return,
+            Err(pixelflux::Error::Unavailable(e)) => {
+                debug!(target: "input", "host keymap batch not taken ({e})");
+            }
+            Err(e) => {
+                // The host may still type it: another way would type it twice.
+                warn!(target: "input", "Host keymap batch not confirmed ({e}); {} chars may be lost.", text.chars().count());
+                return;
+            }
         }
         let stretches = self.fake_input_stretches(&text).await;
         // A paste ahead of the first typed stretch would split a batch a missing fake input pastes whole.
@@ -1920,6 +1934,22 @@ impl Dispatcher {
         tokio::task::spawn_blocking(move || seat.type_keysyms_fake_input(Vec::new()))
             .await
             .is_ok_and(|typed| typed.is_ok())
+    }
+
+    /// Type `text` on the host of a host capture through its keymap, in order with the keys
+    /// sent before it; `Error::Unavailable` where the host takes no text that way, and with
+    /// [`InputConfig::physical_keys`], which leaves every keymap as the user set it.
+    async fn host_type_text(&self, text: &str) -> Result<(), pixelflux::Error> {
+        if self.cfg.physical_keys {
+            return Err(pixelflux::Error::Unavailable("physical keys".into()));
+        }
+        let Some(seat) = self.seat.clone() else {
+            return Err(pixelflux::Error::Unavailable("no compositor seat".into()));
+        };
+        let text = text.to_string();
+        tokio::task::spawn_blocking(move || seat.type_text_host(text))
+            .await
+            .unwrap_or_else(|e| Err(pixelflux::Error::Capture(e.to_string())))
     }
 
     /// The fake-input rung: `keysyms` through the app compositor's `org_kde_kwin_fake_input`

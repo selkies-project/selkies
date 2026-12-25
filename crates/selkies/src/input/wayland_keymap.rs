@@ -760,6 +760,8 @@ pub(crate) mod testing {
         /// What KWin's fake input typed, batch by batch (an empty one is no batch); `None` for a
         /// compositor without it.
         pub fake_input: Mutex<Option<Vec<Vec<u32>>>>,
+        /// The texts the host typed, or `None` for a host that takes no text.
+        pub host_text: Mutex<Option<Vec<String>>>,
         /// The keycodes the seat held down as each of those batches was typed.
         pub fake_input_held: Mutex<Vec<Vec<u32>>>,
         pub location: Mutex<Option<(f64, f64, f64, u64)>>,
@@ -902,6 +904,16 @@ pub(crate) mod testing {
                     Ok(())
                 }
                 None => Err(Error::Unavailable("no org_kde_kwin_fake_input".into())),
+            }
+        }
+
+        fn type_text_host(&self, text: String) -> Result<(), Error> {
+            match self.host_text.lock().unwrap().as_mut() {
+                Some(typed) => {
+                    typed.push(text);
+                    Ok(())
+                }
+                None => Err(Error::Unavailable("no host capture".into())),
             }
         }
 

@@ -101,7 +101,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 
 use crate::encoders::vaapi::DmabufReader;
 use crate::wayland::cursor::CursorJob;
-use crate::wayland::eiclient::EiInjector;
+use crate::wayland::eiclient::{EiInjector, KeymapSetter};
 use crate::wayland::mutterclip::{self, ClipboardLink};
 use crate::wayland::portal::{self, PortalSession, PortalStream};
 use crate::wayland::pwcapture::{PwCore, PwStream, StreamConfig};
@@ -2137,6 +2137,24 @@ impl HostSession {
         });
     }
 
+    /// Type `text` as keys over the live EIS keyboard, binding what the host's layout lacks;
+    /// false where the host cannot have its keymap set or the EIS session has just ended, so
+    /// the caller types it another way. A Mutter without `SetKeymap` says so once a session,
+    /// as a warning.
+    pub fn type_text(&self, text: &str) -> bool {
+        let Some(live) = self.portal_ei() else {
+            return false;
+        };
+        let ei = live.ei().unwrap();
+        if ei.types_text() {
+            return ei.type_text(text);
+        }
+        if live.session.on_mutter() {
+            ei.note_unbindable(text.chars().count());
+        }
+        false
+    }
+
     /// Run `f` with the portal session while one is live, once it is known to have no EIS.
     fn with_portal(&self, f: impl FnOnce(&PortalSession)) {
         if let Some(live) = self.portal.as_ref().and_then(|c| c.live())
@@ -2879,6 +2897,13 @@ impl PortalLive {
     }
 }
 
+impl Drop for PortalLive {
+    /// End the injector first, so it gives the user's keymap back before the session stops.
+    fn drop(&mut self) {
+        drop(self.ei.take());
+    }
+}
+
 #[derive(Default)]
 struct PortalInner {
     /// Whether the consumer wants the cursor painted into the frames; none until the first
@@ -3405,7 +3430,10 @@ fn open_eis(session: &PortalSession) -> Option<EiInjector> {
             return None;
         }
     };
-    match EiInjector::spawn(fd) {
+    let setter = session
+        .keymap_setter()
+        .map(|k| Box::new(k) as Box<dyn KeymapSetter>);
+    match EiInjector::spawn(fd, setter) {
         Ok(ei) => Some(ei),
         Err(e) => {
             eprintln!(
