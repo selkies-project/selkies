@@ -11,7 +11,7 @@
 # two are as they will be; Windows installs no package without one.
 #
 # Usage: build.ps1 <output directory> [<version>]
-param([Parameter(Mandatory)][string]$Out, [string]$Version = '0.0.0.dev0')
+param([Parameter(Mandatory)][string]$Out, [string]$Version = '0.0.1.dev0')
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $target = 'x86_64-pc-windows-msvc'
