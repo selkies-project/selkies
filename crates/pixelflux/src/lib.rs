@@ -4237,6 +4237,7 @@ fn start_capture_on_display(
     // screen; the deadline releases an output no client ever draws on.
     node.content_hold_until = Some(Instant::now() + WL_CONTENT_HOLD);
     state.output_nodes.insert(node_idx, node);
+    advertise_refresh(state, display_id);
     state.capture_started = true;
     wayland_alive().lock().unwrap().insert(display_id);
     answer_geometry_waiters(state, display_id, geometry_waiters);
@@ -7138,6 +7139,34 @@ fn configure_windows_for_mode(
     }
 }
 
+/// Has the output `display_id` shows advertise the fastest refresh of the displays shown from it
+/// ([`CaptureSettings::display_rate`]): its own capture's and those of the views over it, which
+/// is how a session's screen is captured. An application, or a virtual machine for its guest's
+/// monitor, reads the rate worth drawing at from there.
+fn advertise_refresh(state: &mut AppState, display_id: u32) {
+    let Some(idx) = state.node_idx_for_id(display_id) else {
+        return;
+    };
+    let owner = state.output_nodes[idx].owner.unwrap_or(display_id);
+    let rate = state
+        .output_nodes
+        .iter()
+        .filter(|n| n.id == owner || n.owner == Some(owner))
+        .filter_map(|n| n.capture.as_ref())
+        .map(|c| c.settings.display_rate())
+        .fold(0.0, f64::max);
+    let refresh = (rate * 1000.0).round() as i32;
+    let output = &state.output_nodes[idx].output;
+    if let Some(current) = output.current_mode()
+        && refresh > 0
+        && refresh != current.refresh
+    {
+        let mode = OutputMode { refresh, ..current };
+        output.change_current_state(Some(mode), None, None, None);
+        output.set_preferred(mode);
+    }
+}
+
 fn resize_output_on(state: &mut AppState, id: u32, width: i32, height: i32, scale: f64) -> bool {
     if width <= 0 || height <= 0 || scale <= 0.0 {
         return false;
@@ -9016,6 +9045,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                         state.settings.display_fps = fps;
                     }
                 }
+                advertise_refresh(state, display_id);
             }
             ThreadCommand::UpdateRate {
                 display_id,
@@ -9063,6 +9093,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                         state.settings.target_fps = cap.settings.target_fps;
                     }
                 }
+                advertise_refresh(state, display_id);
             }
             ThreadCommand::UpdateTunables {
                 display_id,
