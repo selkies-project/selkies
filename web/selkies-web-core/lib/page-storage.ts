@@ -36,6 +36,8 @@ type StoreName = 'localStorage' | 'sessionStorage';
  * module, so the name is one both find.
  */
 const BEHIND = Symbol.for('selkies.storage.behind');
+/** The method of a stand-in that changes an item in the page alone. */
+const LAY = Symbol.for('selkies.storage.lay');
 /** The entry of `history.state` that holds, by store, what `keepForReload` could not store. */
 const KEPT = '__selkiesKept';
 
@@ -48,11 +50,15 @@ function keptInHistory(name: StoreName): Record<string, unknown> {
   }
 }
 
-/** Keeps `value` in `history.state`, or drops the item (null); a state that is not a plain object is its host's and stays. */
-function keepInHistory(name: StoreName, key: string, value: string | null): void {
+/**
+ * Keeps an item in `history.state`: its value, null for one the page finds
+ * removed, or nothing (undefined) for what the store itself has. A state that
+ * is not a plain object is its host's and stays.
+ */
+function keepInHistory(name: StoreName, key: string, value?: string | null): void {
   const kept = { ...keptInHistory(name) };
-  if (value === null && !Object.hasOwn(kept, key)) return;
-  if (value === null) Reflect.deleteProperty(kept, key);
+  if (value === undefined && !Object.hasOwn(kept, key)) return;
+  if (value === undefined) Reflect.deleteProperty(kept, key);
   else kept[key] = value;
   try {
     const state: unknown = window.history.state;
@@ -67,7 +73,8 @@ function keepInHistory(name: StoreName, key: string, value: string | null): void
  * would hide the member. Over a full store it starts from the items there and
  * passes every change on, so what is removed frees room and what fits is kept.
  * What the history keeps of the store goes over those items, and is changed or
- * dropped there as the page changes it.
+ * dropped there as the page changes it; written again as it is, as a core does
+ * with the settings it reads, it stays the tab's alone.
  */
 class PageStorage implements Storage {
   [name: string]: unknown;
@@ -87,7 +94,7 @@ class PageStorage implements Storage {
       if (name !== null) this.#put(name, full.getItem(name) ?? '');
     }
     for (const [name, value] of Object.entries(keptInHistory(store))) {
-      if (typeof value === 'string') this.#put(name, value);
+      if (typeof value === 'string' || value === null) this.#put(name, value);
     }
   }
 
@@ -99,9 +106,20 @@ class PageStorage implements Storage {
     return this.#items.size;
   }
 
-  #put(name: string, value: string): void {
+  /** Changes the item in the page: null removes it. */
+  #put(name: string, value: string | null): void {
+    if (value === null) {
+      this.#items.delete(name);
+      if (Object.hasOwn(this, name)) Reflect.deleteProperty(this, name);
+      return;
+    }
     this.#items.set(name, value);
     if (!(name in PageStorage.prototype)) this[name] = value;
+  }
+
+  [LAY](name: string, value: string | null): void {
+    this.#put(name, value);
+    keepInHistory(this.#store, name, value);
   }
 
   key(index: number): string | null {
@@ -113,19 +131,20 @@ class PageStorage implements Storage {
   }
 
   setItem(name: string, value: string): void {
+    const kept = keptInHistory(this.#store);
+    if (kept[name] === String(value) && this.getItem(name) === String(value)) return;
     this.#put(String(name), String(value));
     try {
       this.#full?.setItem(name, value);
     } catch { /* no room: the item lasts as long as the page */ }
-    if (!Object.hasOwn(keptInHistory(this.#store), name)) return;
-    keepInHistory(this.#store, name, this.#full?.getItem(name) === String(value) ? null : String(value));
+    if (!Object.hasOwn(kept, name)) return;
+    keepInHistory(this.#store, name, this.#full?.getItem(name) === String(value) ? undefined : String(value));
   }
 
   removeItem(name: string): void {
-    this.#items.delete(String(name));
-    if (Object.hasOwn(this, name)) Reflect.deleteProperty(this, name);
+    this.#put(String(name), null);
     this.#full?.removeItem(name);
-    keepInHistory(this.#store, name, null);
+    keepInHistory(this.#store, name);
   }
 
   clear(): void {
@@ -199,7 +218,30 @@ export function outlastsPage(name: StoreName, key: string): boolean {
  */
 export function keepForReload(name: StoreName, key: string, value: string): void {
   write(name, key, value);
-  keepInHistory(name, key, outlastsPage(name, key) ? null : value);
+  keepInHistory(name, key, outlastsPage(name, key) ? undefined : value);
+}
+
+/**
+ * Changes an item for this tab alone, reloads included, whatever the browser's
+ * store has of it staying there for the next visit.
+ * @param name
+ * @param key
+ * @param value Null for an item the tab finds removed.
+ */
+export function keepInTab(name: StoreName, key: string, value: string | null): void {
+  if (!(BEHIND in window[name])) standIn(name, 'full', window[name]);
+  const store: Storage & { [LAY]?: (key: string, value: string | null) => void } = window[name];
+  store[LAY]?.(key, value);
+}
+
+/**
+ * Ends what `keepInTab` keeps of an item, which the page goes on reading as it
+ * is: the next value stored is the browser's to keep, the same one too.
+ * @param name
+ * @param key
+ */
+export function endInTab(name: StoreName, key: string): void {
+  if (BEHIND in window[name]) keepInHistory(name, key);
 }
 
 /**

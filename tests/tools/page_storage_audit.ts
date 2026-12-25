@@ -11,7 +11,9 @@
  * transport the server does not serve turns to the other once, and a tab has
  * an id only where it keeps it. One whose decoder always fails walks the crash
  * ladder of the WebSockets core, its own functions run here, to JPEG and stays
- * there until its user picks an encoder. The store that stands in reads as the
+ * there until its user picks an encoder. What a tab holds in place of its
+ * user's picks never takes their place in a browser with little room left: the
+ * next tab finds the picks. The store that stands in reads as the
  * browser's own, items named like its members too.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
@@ -107,7 +109,7 @@ function giveStores(browser: Browser): void {
 
 const CORE = '../../web/selkies-web-core/lib';
 const importPageStorage = async () => freshModule<typeof import('../../web/selkies-web-core/lib/page-storage.ts')>(
-    await import(`${CORE}/page-storage.ts?load=${load}`), ['storeItem', 'keepForReload', 'keptForReload', 'dropKept', 'outlastsPage']);
+    await import(`${CORE}/page-storage.ts?load=${load}`), ['storeItem', 'keepForReload', 'keptForReload', 'dropKept', 'outlastsPage', 'endInTab']);
 /** The page loads: its stores are the browser's again, and page-storage.ts runs first, as in every entry point. */
 async function loadPage(browser: Browser): Promise<void> {
     load++;
@@ -119,7 +121,7 @@ const importModeSwitch = async () => freshModule<typeof import('../../web/selkie
 const importAuthGuard = async () => freshModule<typeof import('../../web/selkies-web-core/lib/auth-guard.ts')>(
     await import(`${CORE}/auth-guard.ts?load=${load}`), ['installAuthGuard']);
 const importHeldSettings = async () => freshModule<typeof import('../../web/selkies-web-core/lib/held-settings.ts')>(
-    await import(`${CORE}/held-settings.ts?load=${load}`), ['restoreHeldPicks', 'holdKeys']);
+    await import(`${CORE}/held-settings.ts?load=${load}`), ['restoreHeldPicks', 'holdKeys', 'holdDisplaySettings', 'releaseHeldSettings']);
 const importUtil = async () => freshModule<typeof import('../../web/selkies-web-core/lib/util.ts')>(
     await import(`${CORE}/util.ts?load=${load}`), ['pageTabId']);
 
@@ -128,10 +130,16 @@ const keyFor = (name: string): string => `app_${name}`;
 
 /** What the WebSockets core does with its page's storage on this load. */
 interface Ladder {
+    /** The server says what the page's display streams with. */
+    display: (values: Record<string, unknown>) => void;
+    /** The server's settings arrive, on which a core writes each it has stored again. */
+    connect: () => void;
     /** A decoder fails with its software retry spent. */
     crash: () => void;
     /** The user picks an encoder. */
     pick: (encoder: string) => void;
+    /** The user picks a setting in a dashboard, which stores it and tells the core. */
+    choose: (name: string, value: string) => void;
 }
 
 /** The page loads the WebSockets core, whose crash ladder runs over its storage. */
@@ -157,7 +165,22 @@ async function loadLadder(browser: Browser): Promise<Ladder> {
         holdCrashSafeSettings: bind(declaration(wsSource, 'holdCrashSafeSettings'), stored),
     });
     const pick = bind(declaration(wsSource, 'storeEncoderPick'), stored);
-    return { crash: () => { crash(new Error('decode'), 'test'); }, pick: (encoder) => { pick(encoder); } };
+    return {
+        connect: () => {
+            for (const key of Object.keys(PICKS)) {
+                const value = globalThis.localStorage.getItem(key);
+                if (value !== null) storage.storeItem(key, value);
+            }
+        },
+        display: (values) => { held.holdDisplaySettings(keyFor, 'app', values, 'now'); },
+        crash: () => { crash(new Error('decode'), 'test'); },
+        pick: (encoder) => { pick(encoder); },
+        choose: (name, value) => {
+            storage.storeItem(keyFor(name), value);
+            held.releaseHeldSettings(keyFor, [name]);
+            storage.storeItem(keyFor(name), value);
+        },
+    };
 }
 
 for (const browser of ['working', 'refused', 'full'] as const) {
@@ -215,6 +238,89 @@ for (const browser of ['working', 'refused', 'full'] as const) {
     check(`${browser} storage: ${browser === 'working' ? 'a tab keeps its id' : 'a tab says no id, having none to keep'}`,
         browser === 'working' ? ids[0] !== null && new Set(ids).size === 1 : ids.every((id) => id === null), ids);
 }
+
+const PICKS = { app_encoder: 'h265enc', app_video_crf: '18', app_framerate: '120', app_manual_width: '1920' };
+/** The picks a page reads, as text. */
+const picks = (): string => Object.keys(PICKS).map((key) => globalThis.localStorage.getItem(key)).join();
+/** The next tab of the browser, whose storage the last one left as it is. */
+async function nextTab(): Promise<Ladder> {
+    page.state = null;
+    page.session = browserStore();
+    return loadLadder('full');
+}
+const used = Object.entries(PICKS).reduce((n, [k, v]) => n + k.length + v.length, 0);
+const HOLDS: Record<string, [(on: Ladder) => void, string]> = {
+    'the display\'s settings': [(on) => { on.display({ encoder: 'av1enc', video_crf: 40, framerate: 144 }); }, 'av1enc,40,144,1920'],
+    'a crash\'s fallbacks': [(on) => { on.crash(); }, 'h264enc,25,60,'],
+};
+for (const [what, [hold, reads]] of Object.entries(HOLDS)) {
+    const wrong: Record<'page' | 'reload' | 'next' | 'picked', unknown[]> = { page: [], reload: [], next: [], picked: [] };
+    for (let room = 0; room < 300; room += 3) {
+        const visit = async (): Promise<Ladder> => {
+            page.local = browserStore(PICKS, used + room);
+            return nextTab();
+        };
+        hold(await visit());
+        if (picks() !== reads) wrong.page.push([room, picks()]);
+        const reloaded = await loadLadder('full');
+        reloaded.connect();
+        if (picks() !== reads) wrong.reload.push([room, picks()]);
+        reloaded.pick('a-longer-encoder');
+        await nextTab();
+        const encoder = picks().split(',')[0];
+        // One there is no room for is lost with its tab, as any setting is; what the tab held never stands in for it.
+        if (encoder !== 'a-longer-encoder' && encoder !== PICKS.app_encoder) wrong.picked.push([room, picks()]);
+        const tab = await visit();
+        hold(tab);
+        tab.connect();
+        (await loadLadder('full')).connect();
+        await nextTab();
+        if (picks() !== Object.values(PICKS).join()) wrong.next.push([room, picks()]);
+    }
+    const said = (list: unknown[]): unknown => [list.length, list[0]];
+    check(`little room: the page reads ${what} while it holds them`, wrong.page.length === 0, said(wrong.page));
+    check(`little room: and its reload does`, wrong.reload.length === 0, said(wrong.reload));
+    check(`little room: the next tab finds its user's picks`, wrong.next.length === 0, said(wrong.next));
+    check(`little room: an encoder picked over ${what} is never lost to them`, wrong.picked.length === 0, said(wrong.picked));
+}
+
+// The user picks what the tab holds already, over an own pick of the same length or a longer one.
+{
+    const lost: unknown[] = [];
+    for (let room = 0; room < 300; room += 3) {
+        page.local = browserStore(PICKS, used + room);
+        const tab = await nextTab();
+        tab.display({ encoder: 'av1enc', framerate: 144 });
+        tab.choose('framerate', '144');
+        tab.pick('av1enc');
+        await nextTab();
+        if (picks() !== 'av1enc,18,144,1920') lost.push([room, picks()]);
+    }
+    check('little room: a pick equal to what the tab holds is kept as any other', lost.length === 0, [lost.length, lost[0]]);
+}
+
+/** A tab that holds shorter values than its user's picks, after which another app of the origin takes the room left. */
+async function heldAndFull(): Promise<Ladder> {
+    page.local = browserStore(PICKS, 1000);
+    const tab = await nextTab();
+    tab.display({ encoder: 'av1', video_crf: 4 });
+    for (let filler = ''; ; filler += 'x') {
+        try {
+            page.local.setItem('theirs', filler);
+        } catch {
+            return tab;
+        }
+    }
+}
+await heldAndFull();
+await nextTab();
+await nextTab();
+check('no room left since: the next tabs find their user\'s picks', picks() === Object.values(PICKS).join(), picks());
+const picking = await heldAndFull();
+picking.choose('video_crf', '23.456');
+picking.pick('a-longer-encoder');
+await nextTab();
+check('no room left since: and what its user picked over the hold', picks().startsWith('a-longer-encoder,23.456,'), picks());
 
 openTab('refused');
 load++;

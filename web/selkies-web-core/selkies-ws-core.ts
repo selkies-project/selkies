@@ -163,9 +163,9 @@ import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
-import { storeItem, keepForReload } from './lib/page-storage.ts';
-import { flipStreamMode, storeStreamMode, streamModeSettled } from './lib/mode-switch.ts';
-import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, isHeldSetting, releaseHeldSettings, restoreHeldPicks, storedChoice, withoutHeldDerived } from './lib/held-settings.ts';
+import { endInTab, keepForReload, storeItem } from './lib/page-storage.ts';
+import { flipStreamMode, streamModeSettled, storeStreamMode } from './lib/mode-switch.ts';
+import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, isHeldSetting, releaseHeldSettings, restoreHeldPicks, storedChoice, withoutHeldDerived, holdSetting } from './lib/held-settings.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream, selectedDisplayId, rememberSelectedDisplay, isDisplayId, webTransportBar } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import {
@@ -2101,20 +2101,18 @@ function encoderIsFallback(): boolean {
  */
 function storeFallbackEncoder(encoder: string, why: string): void {
   try {
-    if (window.localStorage.getItem(ENCODER_PICK_KEY) === null) {
-      keepForReload('localStorage', ENCODER_PICK_KEY, getStringParam('encoder', ''));
-    }
+    holdSetting(prefixedStorageKey, 'encoder', encoder);
     keepForReload('sessionStorage', FALLBACK_TAB_KEY, fallbackStamp(why));
-    keepForReload('localStorage', prefixedStorageKey('encoder'), encoder);
   } catch (e) { /* storage unavailable */ }
 }
 /** Stores `pick` as the user's own encoder, ending any fallback. */
 function storeEncoderPick(pick: string): void {
-  setStringParam('encoder', pick);
   try {
     window.localStorage.removeItem(ENCODER_PICK_KEY);
     window.sessionStorage.removeItem(FALLBACK_TAB_KEY);
+    endInTab('localStorage', prefixedStorageKey('encoder'));
   } catch (e) { /* storage unavailable */ }
+  setStringParam('encoder', pick);
 }
 /**
  * Stores the crash ladder's safe values (`CRASH_SAFE_SETTINGS`) for this tab,
@@ -2123,14 +2121,7 @@ function storeEncoderPick(pick: string): void {
  */
 function holdCrashSafeSettings(why: string): void {
   try {
-    for (const [name, value] of Object.entries(CRASH_SAFE_SETTINGS)) {
-      const key = prefixedStorageKey(name);
-      if (window.localStorage.getItem(`${key}_pick`) === null) {
-        keepForReload('localStorage', `${key}_pick`, window.localStorage.getItem(key) ?? '');
-      }
-      if (value === null) window.localStorage.removeItem(key);
-      else keepForReload('localStorage', key, value);
-    }
+    for (const [name, value] of Object.entries(CRASH_SAFE_SETTINGS)) holdSetting(prefixedStorageKey, name, value);
     keepForReload('sessionStorage', FALLBACK_TAB_KEY, fallbackStamp(why));
   } catch (e) { /* storage unavailable */ }
 }
