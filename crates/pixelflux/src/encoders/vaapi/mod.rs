@@ -2183,11 +2183,17 @@ impl VaapiEncoder {
 
     /// The regions of interest of `refinement` into `out`: a rectangle a run of its blocks
     /// along a row, each at the quantizer delta from the rate control's last to the target,
-    /// within its reach. The driver reads the rectangles through the parameter's pointer
-    /// when the picture is issued, so they live in the session until then.
+    /// within its reach, and neither end of it under the lowest quantizer a picture is coded at
+    /// (`h264::MIN_QP`): a paint-over quality of 10 or finer has its target there, and a region
+    /// ends at the floor. The driver reads the rectangles through the parameter's pointer when the
+    /// picture is issued, so they live in the session until then.
     fn roi_parameter(&mut self, refinement: &crate::ledger::Refinement, out: &mut Buffers) {
         use crate::ledger::BLOCK;
-        let hw = |index: i32| self.codec.hardware_quantizer(self.device.hardware(), index) as i32;
+        let hw = |index: i32| {
+            self.codec
+                .hardware_quantizer(self.device.hardware(), index)
+                .max(h264::MIN_QP) as i32
+        };
         let reach = refinement.reach.min(i32::MAX as u32) as i32;
         let delta = (hw(refinement.target) - hw(refinement.from)).clamp(-reach, 0) as i8;
         let plan = &refinement.plan;
