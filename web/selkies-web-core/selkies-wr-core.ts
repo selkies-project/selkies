@@ -1002,6 +1002,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let resumeWatchdogAttempts = 0;
 	const RESUME_WATCHDOG_MS = 3000;
 	const RESUME_WATCHDOG_MAX_ATTEMPTS = 3;
+	/**
+	 * The watchdog's step on a connection that healed from `disconnected`, which
+	 * gets one resend: what the server numbered while the path was cut can lie
+	 * so far ahead that this browser never takes the video again, however many
+	 * key frames follow, and only a new session brings the picture back.
+	 */
+	const HEALED_WATCHDOG_MS = 1500;
 
 	/** Cancels the resume watchdog. */
 	function clearResumeWatchdog(): void {
@@ -1021,16 +1028,18 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * no other: the resend's IDR is one. The element's playback clock is the
 	 * signal WebRTC has, so the check is whether it advanced past the mark taken
 	 * here with a picture to show: WebKit's player runs its clock with none.
+	 * @param healed Whether the connection just healed (HEALED_WATCHDOG_MS).
 	 */
-	function armResumeWatchdog(): void {
+	function armResumeWatchdog(healed = false): void {
 		if (resumeWatchdogTimer !== null) clearTimeout(resumeWatchdogTimer);
 		const mark = videoElement ? videoElement.currentTime : 0;
-		resumeWatchdogTimer = setTimeout((): void => checkResumed(mark), RESUME_WATCHDOG_MS);
+		resumeWatchdogTimer = setTimeout((): void => checkResumed(mark, healed), healed ? HEALED_WATCHDOG_MS : RESUME_WATCHDOG_MS);
 	}
 
 	/**
 	 * Watchdog tick: resends START_VIDEO while the playback clock has not moved
-	 * past `mark`, up to RESUME_WATCHDOG_MAX_ATTEMPTS, then reconnects in place
+	 * past `mark`, up to RESUME_WATCHDOG_MAX_ATTEMPTS (once on a connection
+	 * that healed), then reconnects in place
 	 * unless a fatal verdict or a mode switch forbids it. A tab
 	 * hidden again stands the watchdog down, the visibility path owning that
 	 * state, and so does a stream the server declined, which no resend brings
@@ -1039,8 +1048,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * also replays the element, since one the browser paused while the tab was
 	 * away plays nothing however much RTP arrives.
 	 * @param mark Playback time when the watchdog was armed.
+	 * @param healed Whether it was armed on a connection that healed.
 	 */
-	function checkResumed(mark: number): void {
+	function checkResumed(mark: number, healed: boolean): void {
 		resumeWatchdogTimer = null;
 		if (document.hidden || !webrtc || videoDeclined || showStart || !isVideoPipelineActive) {
 			resumeWatchdogAttempts = 0;
@@ -1053,10 +1063,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 		if (videoElement && videoElement.paused) videoElement.play().catch((): void => {});
 		resumeWatchdogAttempts++;
-		if (resumeWatchdogAttempts <= RESUME_WATCHDOG_MAX_ATTEMPTS) {
-			console.warn(`No video after connecting or resuming; resend attempt ${resumeWatchdogAttempts}/${RESUME_WATCHDOG_MAX_ATTEMPTS}.`);
+		const maxAttempts = healed ? 1 : RESUME_WATCHDOG_MAX_ATTEMPTS;
+		if (resumeWatchdogAttempts <= maxAttempts) {
+			console.warn(`No video after connecting or resuming; resend attempt ${resumeWatchdogAttempts}/${maxAttempts}.`);
 			try { webrtc.sendDataChannelMessage('START_VIDEO'); } catch (_) {}
-			armResumeWatchdog();
+			armResumeWatchdog(healed);
 			return;
 		}
 		resumeWatchdogAttempts = 0;
@@ -3596,6 +3607,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			 * not speak.
 			 */
 			webrtc.onconnectionstatechange = (state: string): void => {
+				const healed = videoConnected === "disconnected" && state === "connected";
 				videoConnected = state;
 				if (videoConnected === "connected") {
 					status = state;
@@ -3620,7 +3632,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					}
 					void requestWakeLock();
 					void applyOutputDevice();
-					armResumeWatchdog();
+					armResumeWatchdog(healed);
 				} else if (state === "failed" || state === "disconnected") {
 					if (state === "failed") pagePings.closed();
 					if (input) input.stopRumble();
