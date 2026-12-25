@@ -1748,6 +1748,32 @@ async fn a_page_back_within_the_grace_claims_the_display_warm() {
     );
 }
 
+/// A network's blink takes every page at once: a viewer that went last ends nothing the owner may
+/// come back to, its sound and its rate control among it, and all of it ends where neither does.
+#[tokio::test]
+async fn a_viewer_gone_after_the_owner_leaves_the_grace_to_run() {
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    let mut viewer = rig.viewer().await;
+    settle().await;
+    *rig.audio.capturing.lock() = true;
+    let paced = || {
+        let st = rig.service.st.lock();
+        st.backpressure_tasks.contains_key(PRIMARY_DISPLAY)
+    };
+    assert!(paced());
+    for page in [&mut owner, &mut viewer] {
+        page.client().set_closed(Some(1006));
+        page.conn.teardown().await;
+    }
+    assert!(rig.primary_capture().is_capturing_now());
+    assert!(*rig.audio.capturing.lock(), "the sound runs on");
+    assert!(paced(), "and the control of its rate");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!rig.primary_capture().is_capturing_now(), "nobody came");
+    assert!(!*rig.audio.capturing.lock() && !paced());
+}
+
 #[tokio::test]
 async fn an_owner_gone_for_good_promotes_the_page_beside_it() {
     let rig = Rig::new();

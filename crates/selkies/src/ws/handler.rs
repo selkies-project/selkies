@@ -1696,8 +1696,13 @@ impl Connection {
         if let Some(mut mic) = self.mic.take() {
             mic.close().await;
         }
-        let owned_any = service.reg.lock().owners.values().any(|o| *o == id);
-        if !owned_any && service.reg.lock().clients.is_empty() {
+        // A display still owned by a socket that left waits out its grace, which ends all of this
+        // where nobody comes back, whichever page went last.
+        let nobody = {
+            let reg = service.reg.lock();
+            reg.clients.is_empty() && reg.owners.is_empty()
+        };
+        if nobody {
             info!(target: "ws", "Last client ({}) gone; stopping the capture pipelines.", self.client.remote);
             service.stop_stats_collectors().await;
             service.st.lock().capture_cursor = false;
