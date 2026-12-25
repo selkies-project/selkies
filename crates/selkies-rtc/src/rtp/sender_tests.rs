@@ -3442,6 +3442,54 @@ fn pli(h: &mut Harness) {
     h.s.handle_rtcp(&packet, &mut h.tr, h.clock);
 }
 
+/// The peer's feedback: `fci`, or one that names nothing new where it is empty.
+fn feedback(h: &mut Harness, fci: &[u8]) {
+    let packet = RtcpPacket::Rtpfb(RtpfbPacket {
+        fmt: RTCP_RTPFB_TWCC,
+        ssrc: 1,
+        media_ssrc: 2,
+        lost: vec![],
+        fci: fci.to_vec(),
+    });
+    h.s.handle_rtcp(&packet, &mut h.tr, h.clock);
+}
+
+#[test]
+fn a_key_frame_the_peer_wiped_with_its_full_buffer_is_followed_by_another() {
+    // Packet 40 alone, received: its number, a count of one, the reference time and the feedback
+    // count, a run of one small delta, the delta and the padding.
+    const ARRIVED: [u8; 12] = [0, 40, 0, 1, 0, 0, 1, 0, 0x20, 1, 4, 0];
+    // What the path delivers, how long after the first request the second came, whether the key
+    // frame had left by then, and whether a second key frame follows the first.
+    for (bps, after, left, again) in [
+        (60_000_000.0, 0.073, false, true),
+        (60_000_000.0, 0.073, true, true),
+        (60_000_000.0, 0.25, false, false),
+        (10_000_000.0, 0.073, false, false),
+    ] {
+        let case = format!("{bps} bps, {after} s after, left {left}");
+        let mut h = Harness::new(true, None, true, "video/H264");
+        h.s.rtt = Some(0.04);
+        h.s.set_repair_budget(Some(bps), Some(bps));
+        pli(&mut h);
+        assert_eq!(plis(&h), 1, "the first request asks: {case}");
+        if left {
+            key_on_wire(&mut h, 40, 270_000, false);
+        }
+        h.clock += after;
+        pli(&mut h);
+        assert_eq!(plis(&h), 1, "the second waits on the key frame: {case}");
+        if !left {
+            key_on_wire(&mut h, 40, 270_000, false);
+        }
+        feedback(&mut h, &[]);
+        assert_eq!(plis(&h), 1, "until it arrives: {case}");
+        feedback(&mut h, &ARRIVED);
+        feedback(&mut h, &[]);
+        assert_eq!(plis(&h), 1 + usize::from(again), "{case}");
+    }
+}
+
 #[test]
 fn repairs_and_key_frame_requests_wait_on_a_full_path() {
     const GONE: u16 = 9999;
