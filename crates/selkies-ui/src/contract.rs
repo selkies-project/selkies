@@ -1,0 +1,772 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! Shared, platform-agnostic UI contracts exchanged between Selkies Rust UI shells and their host
+//! runtimes (`selkies-web-core` over WebAssembly or `selkies-client-core` on native targets).
+//!
+//! All types here depend only on `std`, `serde`, and `serde_json` so both native builds and
+//! `wasm32` builds compile the same wire and ABI definitions without pulling in platform APIs.
+//!
+//! Host-to-UI state flows as [`SessionSnapshot`] values carrying connection state, telemetry,
+//! capabilities, viewer grants, and [`ShellPolicy`]. UI-to-host intent flows as typed
+//! [`UiCommand`] messages. Seamless mode exchanges remote window metadata through
+//! [`SeamlessWindowEvent`] and drives remote window actions through [`WmAction`].
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// ABI version shared between Selkies UI shells and their host bridges.
+///
+/// Hosts populate [`SessionSnapshot::abi_version`] with this constant so a version mismatch
+/// between a bundled WebAssembly shell and a host page fails visibly rather than silently
+/// misinterpreting fields.
+pub const UI_ABI_VERSION: u32 = 1;
+
+/// Identifier for one of the built-in pure-Rust UI shells.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiShellId {
+    /// Physical, high-contrast control deck shell.
+    #[default]
+    Tactile,
+    /// Translucent, ambient floating overlay shell.
+    Aura,
+    /// Technical, dense telemetry and vector grid shell.
+    Vector01,
+    /// Minimalist, gaming-oriented quick-action shell.
+    Pulse,
+}
+
+impl UiShellId {
+    /// Every built-in Rust UI shell in canonical display order.
+    pub const ALL: [UiShellId; 4] = [
+        UiShellId::Tactile,
+        UiShellId::Aura,
+        UiShellId::Vector01,
+        UiShellId::Pulse,
+    ];
+
+    /// Canonical lowercase identifier used in configuration and wire messages.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            UiShellId::Tactile => "tactile",
+            UiShellId::Aura => "aura",
+            UiShellId::Vector01 => "vector01",
+            UiShellId::Pulse => "pulse",
+        }
+    }
+
+    /// Parses a shell identifier case-insensitively after trimming surrounding ASCII whitespace.
+    pub fn parse(value: &str) -> Option<Self> {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("tactile") {
+            Some(UiShellId::Tactile)
+        } else if trimmed.eq_ignore_ascii_case("aura") {
+            Some(UiShellId::Aura)
+        } else if trimmed.eq_ignore_ascii_case("vector01") {
+            Some(UiShellId::Vector01)
+        } else if trimmed.eq_ignore_ascii_case("pulse") {
+            Some(UiShellId::Pulse)
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for UiShellId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Deployment policy governing which Rust UI shells a session may activate and switch between.
+///
+/// There is no hot-swapping between the legacy `selkies-dashboard` web client and the Rust
+/// `selkies-ui` engine: a session boots into one engine or the other. `ShellPolicy` governs live
+/// switching solely among allowed Rust shells inside `selkies-ui`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShellPolicy {
+    /// Shell selected when the session starts or when a requested shell is not allowed.
+    pub default_shell: UiShellId,
+    /// Ordered allow-list of Rust shells permitted for this session.
+    pub allowed: Vec<UiShellId>,
+}
+
+impl Default for ShellPolicy {
+    fn default() -> Self {
+        Self::allow_all(UiShellId::default())
+    }
+}
+
+impl ShellPolicy {
+    /// Creates a policy permitting every built-in Rust shell with `default_shell` active first.
+    pub fn allow_all(default_shell: UiShellId) -> Self {
+        Self {
+            default_shell,
+            allowed: UiShellId::ALL.to_vec(),
+        }
+        .normalized()
+    }
+
+    /// Creates a single-shell policy that locks the session to `shell` and disables switching.
+    pub fn locked(shell: UiShellId) -> Self {
+        Self {
+            default_shell: shell,
+            allowed: vec![shell],
+        }
+    }
+
+    /// Returns a normalized copy with duplicate entries removed and `default_shell` guaranteed to
+    /// appear in `allowed`.
+    ///
+    /// When `allowed` is empty, the normalized list falls back to `[default_shell]` so the policy
+    /// stays fail-closed. When `allowed` is non-empty and omits `default_shell`, `default_shell`
+    /// is prepended so the fallback target is always admitted.
+    pub fn normalized(&self) -> Self {
+        let mut deduped = Vec::with_capacity(self.allowed.len().max(1));
+        for &shell in &self.allowed {
+            if !deduped.contains(&shell) {
+                deduped.push(shell);
+            }
+        }
+        if deduped.is_empty() {
+            deduped.push(self.default_shell);
+        } else if !deduped.contains(&self.default_shell) {
+            deduped.insert(0, self.default_shell);
+        }
+        Self {
+            default_shell: self.default_shell,
+            allowed: deduped,
+        }
+    }
+
+    /// Returns `true` only when more than one distinct Rust shell is allowed.
+    ///
+    /// A single allowed shell disables live shell switching in every UI shell and host bridge.
+    pub fn can_switch(&self) -> bool {
+        self.normalized().allowed.len() > 1
+    }
+
+    /// Admits `requested` when it appears in the normalized allow-list, or falls back to
+    /// `default_shell`.
+    pub fn admit(&self, requested: UiShellId) -> UiShellId {
+        let policy = self.normalized();
+        if policy.allowed.contains(&requested) {
+            requested
+        } else {
+            policy.default_shell
+        }
+    }
+}
+
+/// Which subsystem currently owns keyboard, pointer, and gamepad input events.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputOwnership {
+    /// Connection hub or launcher owns input before a stream is active.
+    Hub,
+    /// Remote desktop session receives input normally.
+    #[default]
+    Streaming,
+    /// Pointer lock and raw relative input are active for gaming.
+    GamingLock,
+    /// On-screen UI overlay captures input and suppresses remote forwarding.
+    OsdCaptured,
+}
+
+/// Surface presentation mode for the remote desktop stream.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayMode {
+    /// Single host window showing the full remote desktop frame.
+    #[default]
+    Windowed,
+    /// Fullscreen host surface showing the full remote desktop frame.
+    Fullscreen,
+    /// Virtual-carved multi-window mode presenting remote windows as chromeless local surfaces.
+    Seamless,
+}
+
+/// Active media and control transport between client and server.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub enum TransportKind {
+    /// Single-port WebSocket transport (default Selkies transport).
+    #[default]
+    #[serde(rename = "websockets")]
+    WebSockets,
+    /// Opt-in peer-to-peer or TURN-relayed WebRTC transport.
+    #[serde(rename = "webrtc")]
+    WebRtc,
+}
+
+/// Authorization role assigned to the connected client by the server.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRole {
+    /// Full session control over stream settings, files, recording, and input.
+    #[default]
+    Controller,
+    /// Shared input access without administrative or destructive controls.
+    Collaborator,
+    /// Read-only viewer unless granted explicit input or gamepad permissions.
+    Viewer,
+}
+
+/// Platform capabilities advertised by the host runtime to every UI shell.
+///
+/// Shells hide or disable controls whose backing capability is `false` so one UI codebase works
+/// consistently across web browsers, desktop native clients, and mobile native clients.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClientCapabilities {
+    /// `true` when running inside a native client binary rather than a browser tab.
+    pub is_native: bool,
+    /// `true` when running on a mobile touch platform (Android or iOS).
+    pub is_mobile: bool,
+    /// `true` when the host can present virtual-carved Seamless windows (false on web and mobile).
+    pub supports_seamless: bool,
+    /// `true` when the host can enumerate and span multiple local monitors.
+    pub supports_multi_monitor: bool,
+    /// `true` when the host includes the Sealskin connection hub.
+    pub supports_sealskin_hub: bool,
+    /// `true` when the host can scan pairing or connection QR codes via camera.
+    pub supports_qr_scan: bool,
+    /// `true` when the host exposes server-side or local stream recording controls.
+    pub supports_recording: bool,
+}
+
+impl Default for ClientCapabilities {
+    fn default() -> Self {
+        Self::web()
+    }
+}
+
+impl ClientCapabilities {
+    /// Capability profile for the browser WebAssembly host over `selkies-web-core`.
+    pub const fn web() -> Self {
+        Self {
+            is_native: false,
+            is_mobile: false,
+            supports_seamless: false,
+            supports_multi_monitor: false,
+            supports_sealskin_hub: false,
+            supports_qr_scan: false,
+            supports_recording: true,
+        }
+    }
+
+    /// Capability profile for desktop native clients (Linux, Windows, and macOS).
+    pub const fn desktop_native() -> Self {
+        Self {
+            is_native: true,
+            is_mobile: false,
+            supports_seamless: true,
+            supports_multi_monitor: true,
+            supports_sealskin_hub: true,
+            supports_qr_scan: false,
+            supports_recording: true,
+        }
+    }
+
+    /// Capability profile for mobile native clients (Android and iOS).
+    ///
+    /// Mobile clients always omit Seamless mode (`supports_seamless == false`).
+    pub const fn mobile_native() -> Self {
+        Self {
+            is_native: true,
+            is_mobile: true,
+            supports_seamless: false,
+            supports_multi_monitor: false,
+            supports_sealskin_hub: true,
+            supports_qr_scan: true,
+            supports_recording: true,
+        }
+    }
+
+    /// Returns whether this host can enter `mode`.
+    pub const fn allows_display_mode(self, mode: DisplayMode) -> bool {
+        match mode {
+            DisplayMode::Windowed | DisplayMode::Fullscreen => true,
+            DisplayMode::Seamless => self.supports_seamless,
+        }
+    }
+}
+
+/// Precedence layer that determined a setting's effective value, ordered from highest to lowest.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingPrecedence {
+    /// Locked by server policy; the client cannot override it.
+    Locked,
+    /// Explicitly chosen by the user on the client.
+    ExplicitClient,
+    /// Overridden by a server runtime configuration change.
+    ServerOverride,
+    /// Applied conditionally from a profile, device class, or environment rule.
+    Conditional,
+    /// Baseline server default when no higher layer applies.
+    ServerDefault,
+}
+
+/// High-level lifecycle state of the streaming connection.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionStatus {
+    /// No active connection to a Selkies server.
+    #[default]
+    Disconnected,
+    /// Handshake or initial media negotiation is in progress.
+    Connecting,
+    /// Transport is up and streaming media and control messages.
+    Connected,
+    /// Transport dropped and the host is attempting to recover the session.
+    Reconnecting,
+    /// Connection failed and requires user intervention.
+    Failed,
+}
+
+/// Per-viewer interactive grants issued by the session controller.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ViewerGrants {
+    /// Whether the viewer is currently allowed to send pointer and keyboard input.
+    pub input: bool,
+    /// Whether the viewer is currently allowed to send gamepad input.
+    pub pad: bool,
+}
+
+/// Live stream health metrics rendered by UI shells and HUD overlays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TelemetrySnapshot {
+    /// Round-trip network latency in milliseconds.
+    pub rtt_ms: f32,
+    /// Inter-arrival network jitter in milliseconds.
+    pub jitter_ms: f32,
+    /// Average client video decode time per frame in milliseconds.
+    pub decode_ms: f32,
+    /// Current rendered frames per second.
+    pub fps: f32,
+    /// Current incoming video bitrate in kilobits per second.
+    pub video_bitrate_kbps: u32,
+    /// Current incoming audio bitrate in kilobits per second.
+    pub audio_bitrate_kbps: u32,
+    /// Observed packet loss percentage in `[0.0, 100.0]`.
+    pub packet_loss_pct: f32,
+    /// Current remote stream width in pixels.
+    pub width: u32,
+    /// Current remote stream height in pixels.
+    pub height: u32,
+}
+
+/// Complete, serializable state snapshot published from the host runtime to a UI shell.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    /// Contract ABI version; always [`UI_ABI_VERSION`] for this crate.
+    pub abi_version: u32,
+    /// Current transport connection lifecycle status.
+    pub status: ConnectionStatus,
+    /// Active transport protocol.
+    pub transport: TransportKind,
+    /// Effective authorization role for this client.
+    pub role: SessionRole,
+    /// Currently active Rust UI shell.
+    pub active_shell: UiShellId,
+    /// Shell allow-list and default shell policy.
+    pub shell_policy: ShellPolicy,
+    /// Current surface presentation mode.
+    pub display_mode: DisplayMode,
+    /// Current input routing owner.
+    pub input_ownership: InputOwnership,
+    /// Host platform capabilities.
+    pub capabilities: ClientCapabilities,
+    /// Dynamic input and gamepad grants for viewer sessions.
+    pub viewer_grants: ViewerGrants,
+    /// Whether stream recording is currently active.
+    pub recording_active: bool,
+    /// Identifier of the currently applied quality preset, if any.
+    pub active_preset: Option<String>,
+    /// Latest stream performance metrics.
+    pub telemetry: TelemetrySnapshot,
+}
+
+impl Default for SessionSnapshot {
+    fn default() -> Self {
+        Self {
+            abi_version: UI_ABI_VERSION,
+            status: ConnectionStatus::Disconnected,
+            transport: TransportKind::WebSockets,
+            role: SessionRole::Controller,
+            active_shell: UiShellId::default(),
+            shell_policy: ShellPolicy::default(),
+            display_mode: DisplayMode::Windowed,
+            input_ownership: InputOwnership::Hub,
+            capabilities: ClientCapabilities::web(),
+            viewer_grants: ViewerGrants::default(),
+            recording_active: false,
+            active_preset: None,
+            telemetry: TelemetrySnapshot::default(),
+        }
+    }
+}
+
+/// Media or peripheral stream toggleable from a UI shell.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamKind {
+    /// Remote desktop video stream.
+    Video,
+    /// Remote desktop audio playback stream.
+    Audio,
+    /// Client microphone uplink stream.
+    Microphone,
+    /// Client gamepad input forwarding.
+    Gamepad,
+    /// Bidirectional clipboard synchronization.
+    Clipboard,
+}
+
+/// Typed command emitted by any UI shell back to its host runtime.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum UiCommand {
+    /// Requests switching to another Rust shell permitted by [`ShellPolicy`].
+    SwitchShell(UiShellId),
+    /// Requests changing the display presentation mode.
+    SetDisplayMode(DisplayMode),
+    /// Requests applying a quality preset by its catalog identifier.
+    ApplyPreset(String),
+    /// Updates a named session setting with a JSON value.
+    SetSetting {
+        /// Canonical setting key.
+        key: String,
+        /// New JSON value for the setting.
+        value: serde_json::Value,
+    },
+    /// Enables or disables a media or peripheral stream.
+    ToggleStream {
+        /// Stream to toggle.
+        kind: StreamKind,
+        /// Target enabled state.
+        enabled: bool,
+    },
+    /// Starts (`true`) or stops (`false`) session recording.
+    SetRecording(bool),
+    /// Requests an input ownership transition.
+    SetInputOwnership(InputOwnership),
+    /// Sends a window management action to `selkies-wm` in Seamless mode.
+    WmAction(WmAction),
+    /// Disconnects the current streaming session.
+    Disconnect,
+}
+
+/// Signed integer rectangle in logical remote-desktop coordinates.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct Rect {
+    /// Left coordinate in logical pixels.
+    pub x: i32,
+    /// Top coordinate in logical pixels.
+    pub y: i32,
+    /// Width in logical pixels.
+    pub w: i32,
+    /// Height in logical pixels.
+    pub h: i32,
+}
+
+impl Rect {
+    /// Constructs a rectangle from origin and dimensions.
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    /// Returns `true` when the rectangle has non-positive width or height.
+    pub const fn is_empty(self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+}
+
+/// Surface role of a remote window replicated in Seamless mode.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeamlessWindowKind {
+    /// Standard top-level application window.
+    #[default]
+    Toplevel,
+    /// Transient popup, menu, or tooltip anchored to a parent window.
+    Popup,
+    /// Unmanaged override-redirect surface (for example an X11 dropdown or splash).
+    OverrideRedirect,
+    /// Desktop notification surface.
+    Notification,
+}
+
+/// Metadata describing one remote window in virtual-carved Seamless mode.
+///
+/// Local Seamless host windows have no native OS title bars: each local window is a chromeless
+/// surface that carves its rectangle directly out of the single decoded remote desktop frame so
+/// remote decorations, client-side decorations, popups, and menus stay pixel-accurate.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SeamlessWindowMeta {
+    /// Stable remote window identifier assigned by `selkies-wm`.
+    pub id: u32,
+    /// Parent remote window identifier for popups and transient dialogs, if any.
+    pub parent: Option<u32>,
+    /// Semantic surface role of the remote window.
+    pub kind: SeamlessWindowKind,
+    /// Bounding rectangle in remote desktop coordinates to carve from the stream frame.
+    pub rect: Rect,
+    /// Stacking order index (higher values appear above lower values).
+    pub z_order: u32,
+    /// Window title text for taskbars, switchers, and accessibility labels.
+    pub title: String,
+    /// Application identifier (`app_id` on Wayland or `WM_CLASS` on X11).
+    pub app_id: String,
+    /// Content hash of the window icon asset, when available.
+    pub icon_hash: Option<String>,
+    /// Whether the window currently holds keyboard focus.
+    pub focused: bool,
+    /// Whether the window is minimized on the remote desktop.
+    pub minimized: bool,
+    /// Whether the window is maximized on the remote desktop.
+    pub maximized: bool,
+    /// Whether the window is fullscreen on the remote desktop.
+    pub fullscreen: bool,
+    /// Whether the remote window draws no server-side frame decorations.
+    pub undecorated: bool,
+}
+
+/// Window-tree synchronization message pushed from `selkies-wm` to a Seamless client.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SeamlessWindowEvent {
+    /// Complete authoritative snapshot of every visible and tracked remote window.
+    Full {
+        /// Monotonic frame sequence number associated with this layout.
+        frame_seq: u64,
+        /// Every window currently tracked by `selkies-wm`.
+        windows: Vec<SeamlessWindowMeta>,
+    },
+    /// Incremental update inserting or updating changed windows and removing closed ones.
+    Delta {
+        /// Monotonic frame sequence number associated with this diff.
+        frame_seq: u64,
+        /// Windows created or updated since the previous event.
+        upsert: Vec<SeamlessWindowMeta>,
+        /// Window identifiers removed since the previous event.
+        remove: Vec<u32>,
+    },
+}
+
+/// Window management action sent from a Seamless client back to `selkies-wm`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", content = "data", rename_all = "snake_case")]
+pub enum WmAction {
+    /// Notifies the server of the active display presentation mode.
+    SetMode(DisplayMode),
+    /// Focuses and raises the remote window with the given identifier.
+    Activate(u32),
+    /// Raises the remote window without necessarily changing keyboard focus.
+    Raise(u32),
+    /// Requests moving or resizing a remote window to `rect`.
+    Geometry {
+        /// Target remote window identifier.
+        id: u32,
+        /// Requested rectangle in remote desktop coordinates.
+        rect: Rect,
+    },
+    /// Minimizes the remote window with the given identifier.
+    Minimize(u32),
+    /// Toggles or applies maximize on the remote window with the given identifier.
+    Maximize(u32),
+    /// Requests closing the remote window with the given identifier.
+    Close(u32),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_id_parses_and_formats_all_variants() {
+        for shell in UiShellId::ALL {
+            assert_eq!(UiShellId::parse(shell.as_str()), Some(shell));
+            assert_eq!(
+                UiShellId::parse(&format!("  {}  ", shell.as_str().to_uppercase())),
+                Some(shell)
+            );
+            assert_eq!(shell.to_string(), shell.as_str());
+        }
+        assert_eq!(UiShellId::parse("dashboard"), None);
+        assert_eq!(UiShellId::parse(""), None);
+    }
+
+    #[test]
+    fn shell_policy_single_shell_disables_switching() {
+        let locked = ShellPolicy::locked(UiShellId::Aura);
+        assert!(!locked.can_switch());
+        assert_eq!(locked.admit(UiShellId::Tactile), UiShellId::Aura);
+        assert_eq!(locked.admit(UiShellId::Aura), UiShellId::Aura);
+
+        let duplicated = ShellPolicy {
+            default_shell: UiShellId::Pulse,
+            allowed: vec![UiShellId::Pulse, UiShellId::Pulse],
+        };
+        assert!(!duplicated.can_switch());
+        assert_eq!(duplicated.normalized().allowed, vec![UiShellId::Pulse]);
+    }
+
+    #[test]
+    fn shell_policy_normalization_deduplicates_and_includes_default() {
+        let empty = ShellPolicy {
+            default_shell: UiShellId::Vector01,
+            allowed: Vec::new(),
+        };
+        let norm_empty = empty.normalized();
+        assert_eq!(norm_empty.allowed, vec![UiShellId::Vector01]);
+        assert!(!norm_empty.can_switch());
+        assert_eq!(empty.admit(UiShellId::Tactile), UiShellId::Vector01);
+
+        let missing_default = ShellPolicy {
+            default_shell: UiShellId::Tactile,
+            allowed: vec![UiShellId::Aura, UiShellId::Pulse, UiShellId::Aura],
+        };
+        let norm = missing_default.normalized();
+        assert_eq!(
+            norm.allowed,
+            vec![UiShellId::Tactile, UiShellId::Aura, UiShellId::Pulse]
+        );
+        assert!(norm.can_switch());
+        assert_eq!(norm.admit(UiShellId::Aura), UiShellId::Aura);
+        assert_eq!(norm.admit(UiShellId::Vector01), UiShellId::Tactile);
+    }
+
+    #[test]
+    fn client_capabilities_omit_seamless_on_web_and_mobile() {
+        let web = ClientCapabilities::web();
+        assert!(!web.is_native);
+        assert!(!web.is_mobile);
+        assert!(!web.supports_seamless);
+        assert!(!web.allows_display_mode(DisplayMode::Seamless));
+        assert!(web.allows_display_mode(DisplayMode::Windowed));
+
+        let mobile = ClientCapabilities::mobile_native();
+        assert!(mobile.is_native);
+        assert!(mobile.is_mobile);
+        assert!(!mobile.supports_seamless);
+        assert!(mobile.supports_qr_scan);
+        assert!(mobile.supports_sealskin_hub);
+        assert!(!mobile.allows_display_mode(DisplayMode::Seamless));
+
+        let desktop = ClientCapabilities::desktop_native();
+        assert!(desktop.is_native);
+        assert!(!desktop.is_mobile);
+        assert!(desktop.supports_seamless);
+        assert!(desktop.supports_multi_monitor);
+        assert!(desktop.allows_display_mode(DisplayMode::Seamless));
+    }
+
+    #[test]
+    fn session_snapshot_and_commands_round_trip_json() {
+        let snapshot = SessionSnapshot {
+            abi_version: UI_ABI_VERSION,
+            status: ConnectionStatus::Connected,
+            transport: TransportKind::WebRtc,
+            role: SessionRole::Viewer,
+            active_shell: UiShellId::Vector01,
+            shell_policy: ShellPolicy {
+                default_shell: UiShellId::Vector01,
+                allowed: vec![UiShellId::Vector01, UiShellId::Pulse],
+            },
+            display_mode: DisplayMode::Fullscreen,
+            input_ownership: InputOwnership::GamingLock,
+            capabilities: ClientCapabilities::desktop_native(),
+            viewer_grants: ViewerGrants {
+                input: true,
+                pad: false,
+            },
+            recording_active: true,
+            active_preset: Some("placeholder_balanced".to_string()),
+            telemetry: TelemetrySnapshot {
+                rtt_ms: 12.5,
+                jitter_ms: 1.2,
+                decode_ms: 2.8,
+                fps: 60.0,
+                video_bitrate_kbps: 8000,
+                audio_bitrate_kbps: 128,
+                packet_loss_pct: 0.0,
+                width: 1920,
+                height: 1080,
+            },
+        };
+        let encoded = serde_json::to_string(&snapshot).expect("serialize snapshot");
+        let decoded: SessionSnapshot =
+            serde_json::from_str(&encoded).expect("deserialize snapshot");
+        assert_eq!(decoded, snapshot);
+
+        let commands = vec![
+            UiCommand::SwitchShell(UiShellId::Pulse),
+            UiCommand::SetDisplayMode(DisplayMode::Seamless),
+            UiCommand::ApplyPreset("placeholder_crisp".to_string()),
+            UiCommand::SetSetting {
+                key: "video_bitrate".to_string(),
+                value: serde_json::json!(12000),
+            },
+            UiCommand::ToggleStream {
+                kind: StreamKind::Microphone,
+                enabled: true,
+            },
+            UiCommand::SetRecording(true),
+            UiCommand::SetInputOwnership(InputOwnership::OsdCaptured),
+            UiCommand::WmAction(WmAction::Geometry {
+                id: 7,
+                rect: Rect::new(40, 60, 1280, 720),
+            }),
+            UiCommand::Disconnect,
+        ];
+        for cmd in commands {
+            let json = serde_json::to_string(&cmd).expect("serialize command");
+            let parsed: UiCommand = serde_json::from_str(&json).expect("deserialize command");
+            assert_eq!(parsed, cmd);
+        }
+    }
+
+    #[test]
+    fn seamless_events_and_setting_precedence_round_trip_json() {
+        let meta = SeamlessWindowMeta {
+            id: 42,
+            parent: Some(10),
+            kind: SeamlessWindowKind::Popup,
+            rect: Rect::new(120, 80, 320, 240),
+            z_order: 5,
+            title: "Menu".to_string(),
+            app_id: "org.example.app".to_string(),
+            icon_hash: Some("sha256:abcd".to_string()),
+            focused: true,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            undecorated: true,
+        };
+        let full = SeamlessWindowEvent::Full {
+            frame_seq: 99,
+            windows: vec![meta.clone()],
+        };
+        let delta = SeamlessWindowEvent::Delta {
+            frame_seq: 100,
+            upsert: vec![meta],
+            remove: vec![1, 2],
+        };
+        for event in [full, delta] {
+            let json = serde_json::to_string(&event).expect("serialize seamless event");
+            let parsed: SeamlessWindowEvent =
+                serde_json::from_str(&json).expect("deserialize seamless event");
+            assert_eq!(parsed, event);
+        }
+
+        assert!(SettingPrecedence::Locked < SettingPrecedence::ExplicitClient);
+        assert!(SettingPrecedence::ExplicitClient < SettingPrecedence::ServerOverride);
+        assert!(SettingPrecedence::ServerOverride < SettingPrecedence::Conditional);
+        assert!(SettingPrecedence::Conditional < SettingPrecedence::ServerDefault);
+    }
+}

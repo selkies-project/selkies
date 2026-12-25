@@ -19,6 +19,12 @@ members = [
     "crates/selkies-suites",
     "crates/selkies-qemu",
     "crates/selkies-image-site",
+    "crates/selkies-ui",
+    "crates/selkies-ui-wasm",
+    "crates/selkies-client-core",
+    "crates/selkies-sealskin",
+    "crates/selkies-app",
+    "crates/selkies-client",
     "crates/xtask",
 ]
 default-members = ["crates/selkies", "crates/selkies-rtc", "crates/selkies-desktop"]

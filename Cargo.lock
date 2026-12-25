@@ -4137,6 +4137,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "selkies-app"
+version = "0.0.0"
+dependencies = [
+ "selkies-ui",
+]
+
+[[package]]
+name = "selkies-client"
+version = "0.0.0"
+dependencies = [
+ "selkies-app",
+ "selkies-client-core",
+ "selkies-sealskin",
+ "selkies-ui",
+]
+
+[[package]]
+name = "selkies-client-core"
+version = "0.0.0"
+dependencies = [
+ "selkies-rtc",
+ "selkies-ui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "selkies-desktop"
 version = "0.0.0"
 dependencies = [
@@ -4237,6 +4264,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "selkies-sealskin"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "selkies-suites"
 version = "0.0.0"
 dependencies = [
@@ -4277,6 +4312,21 @@ dependencies = [
  "socket2",
  "tokio",
  "tower",
+]
+
+[[package]]
+name = "selkies-ui"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "selkies-ui-wasm"
+version = "0.0.0"
+dependencies = [
+ "selkies-ui",
 ]
 
 [[package]]

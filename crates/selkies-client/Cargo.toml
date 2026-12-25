@@ -1,0 +1,26 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+[package]
+name = "selkies-client"
+description = "Standalone native Selkies client executable combining the application shell, streaming core, Sealskin launcher, and pure-Rust UI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "selkies-client"
+path = "src/main.rs"
+
+[dependencies]
+selkies-app = { path = "../selkies-app" }
+selkies-client-core = { path = "../selkies-client-core" }
+selkies-sealskin = { path = "../selkies-sealskin" }
+selkies-ui = { path = "../selkies-ui" }
