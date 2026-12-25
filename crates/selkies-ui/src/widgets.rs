@@ -20,7 +20,9 @@ use crate::contract::{
     UiCommand, UiShellId,
 };
 use crate::controls::{CONTROL_CATALOG, ControlWidgetKind, filter_controls};
-use crate::draw::{Canvas, TextAlign, measure_text_metrics};
+use crate::draw::{Canvas, TextAlign};
+use crate::font::{self, Face};
+use crate::icons;
 use crate::input::DisplayMetrics;
 use crate::inspect::{ElementRole, RegionKind};
 use crate::settings::ConditionalContext;
@@ -28,6 +30,7 @@ use crate::state::{
     HubTab, LaunchProgress, ModalKind, PerfOsdLevel, ToastLevel, TouchGamepadProfile, UiState,
 };
 use crate::theme::{Color, ShellPalette, ThemeMode, Translucency};
+use crate::ui_kit;
 
 /// Maps a [`UiState::translucency`] percentage (`0..=100`) to a [`Translucency`] tier.
 pub const fn translucency_from_pct(pct: u8) -> Translucency {
@@ -71,106 +74,252 @@ pub fn contrast_ink(bg: Color, palette: &ShellPalette) -> Color {
     best
 }
 
-/// Truncates `text` with `".."` when its measured width at `font_size` exceeds `max_width`.
+/// Truncates `text` with `"..."` when its measured proportional width in [`Face::Regular`] at
+/// `font_size` exceeds `max_width`.
 pub fn fit_text(text: &str, max_width: f32, font_size: f32) -> String {
+    fit_text_face(Face::Regular, text, max_width, font_size)
+}
+
+/// Truncates `text` with `"..."` when its measured width in `face` at `font_size` exceeds
+/// `max_width`.
+pub fn fit_text_face(face: Face, text: &str, max_width: f32, font_size: f32) -> String {
     if max_width <= 0.0 || font_size <= 0.0 || text.is_empty() {
         return String::new();
     }
     let single_line = text.split('\n').next().unwrap_or("");
     let limit = (max_width - 1.0).max(0.0);
-    let (w, _) = measure_text_metrics(font_size, single_line);
-    if w <= limit {
-        return single_line.to_owned();
-    }
-    let advance = (font_size * 0.6).max(1.0);
-    let max_chars = (limit / advance).floor() as usize;
-    if max_chars == 0 {
-        return String::new();
-    }
-    if max_chars <= 2 {
-        return single_line.chars().take(max_chars).collect();
-    }
-    let mut out: String = single_line.chars().take(max_chars - 2).collect();
-    out.push_str("..");
-    out
+    font::fit_text(face, font_size, single_line, limit)
 }
 
-/// Draws a surface panel using the active shell's corner style (chamfered on Vector-01, rounded
-/// elsewhere).
-fn draw_shell_panel(
-    canvas: &mut Canvas,
-    shell: UiShellId,
-    rect: [f32; 4],
-    radius: f32,
-    fill: Color,
-) {
-    if shell == UiShellId::Vector01 {
-        canvas.chamfer_rect(rect, radius.min(10.0), fill);
-    } else {
-        canvas.rounded_rect(rect, radius, fill);
-    }
-}
-
-/// Draws a labeled interactive button with WCAG-safe ink, focus outline, and zero text clipping.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal button helper binds semantic tag, styling, and focus state in one place"
-)]
-fn draw_button(
-    canvas: &mut Canvas,
+/// Computes `(fg, bg, border)` for a tinted status pill with guaranteed contrast over `base`.
+pub(crate) fn tinted_badge_colors(
+    tint: Color,
+    base: Color,
     palette: &ShellPalette,
-    shell: UiShellId,
-    id: &str,
+) -> (Color, Color, Color) {
+    let bg = tint.with_alpha(44).blend_over(base);
+    let fg = if tint.contrast_ratio(bg) >= 4.5 {
+        tint
+    } else {
+        contrast_ink(bg, palette)
+    };
+    let border = tint.with_alpha(128);
+    (fg, bg, border)
+}
+
+/// Computes the horizontal width needed to draw a [`ui_kit::badge_pill`] without text truncation.
+pub(crate) fn badge_pill_width(canvas: &Canvas, label: &str, height: f32) -> f32 {
+    let pad_x = (height * 0.28).clamp(4.0, 10.0);
+    let sz = (height * 0.54).clamp(9.0, 12.0).min(height);
+    let text_w = canvas.measure_text_face(Face::MonoBold, sz, label).0;
+    (text_w + pad_x * 2.0 + 4.0).ceil()
+}
+
+/// Visual options for an elevated modal or overlay panel.
+struct PanelStyle {
+    radius: f32,
+    fill_top: Color,
+    fill_bot: Color,
+    border: Color,
+    border_width: f32,
+    specular_alpha: u8,
+    shadow: Color,
+    accent_bar: Option<Color>,
+}
+
+/// Draws an elevated surface panel using [`ui_kit::glass_panel`] on GPU, [`ui_kit::chamfer_panel`]
+/// on Vector-01, and a clean flat fallback on CPU software surfaces.
+fn draw_elevated_panel(canvas: &mut Canvas, shell: UiShellId, rect: [f32; 4], style: PanelStyle) {
+    if shell == UiShellId::Vector01 {
+        let cut = style.radius.min(10.0);
+        if canvas.is_gpu() && style.shadow.a > 0 {
+            canvas.shadow(rect, cut, 14.0, 5.0, style.shadow);
+        }
+        ui_kit::chamfer_panel(
+            canvas,
+            rect,
+            cut,
+            style.fill_bot,
+            style.border,
+            style.accent_bar,
+        );
+        if style.border_width > 1.0 && style.border.a > 0 {
+            canvas.chamfer_outline(rect, cut, style.border_width, style.border);
+        }
+        return;
+    }
+
+    if canvas.is_gpu() {
+        ui_kit::glass_panel(
+            canvas,
+            rect,
+            style.radius,
+            style.fill_top,
+            style.fill_bot,
+            style.border,
+            style.specular_alpha,
+            style.shadow,
+        );
+        if style.border_width > 1.0 && style.border.a > 0 {
+            canvas.outline(rect, style.radius, style.border_width, style.border);
+        }
+    } else {
+        canvas.rounded_rect(rect, style.radius, style.fill_bot);
+        if style.specular_alpha > 0 {
+            let inset = style.radius.clamp(2.0, rect[2] * 0.25);
+            let line_w = (rect[2] - inset * 2.0).max(0.0);
+            if line_w > 1.0 {
+                canvas.hairline_h(
+                    rect[0] + inset,
+                    rect[1] + 1.0,
+                    line_w,
+                    Color::rgba(255, 255, 255, style.specular_alpha / 2),
+                );
+            }
+        }
+        if style.border.a > 0 {
+            canvas.outline(rect, style.radius, style.border_width, style.border);
+        }
+    }
+}
+
+/// Styling parameters for an interactive modal button.
+struct ModalButtonSpec<'a> {
+    id: &'a str,
     role: ElementRole,
-    label: &str,
+    label: &'a str,
+    icon: Option<&'a str>,
     rect: [f32; 4],
     focused: bool,
     active: bool,
     primary: bool,
+}
+
+/// Draws a labeled interactive modal button with optional Phosphor icon, focus halo, and WCAG-safe
+/// contrast.
+fn draw_button(
+    canvas: &mut Canvas,
+    palette: &ShellPalette,
+    shell: UiShellId,
+    theme_dark: bool,
+    spec: ModalButtonSpec<'_>,
 ) {
     let base_surface = palette.surface_2.blend_over(palette.bg_canvas);
-    let fill = if primary {
+    let fill = if spec.primary {
         palette.accent
-    } else if active {
+    } else if spec.active {
         palette.accent_soft.blend_over(base_surface)
     } else {
         base_surface
+    };
+    let fill_top = if spec.primary {
+        fill.lerp(Color::WHITE, 0.14)
+    } else if theme_dark {
+        fill.lerp(Color::WHITE, 0.06)
+    } else {
+        Color::WHITE.lerp(fill, 0.72)
     };
     let ink = contrast_ink(fill, palette);
     let radius = if shell == UiShellId::Vector01 {
         4.0
     } else {
-        8.0
+        9.0
     };
 
-    if focused {
-        canvas.glow_rect(rect, radius, palette.focus_halo);
+    if spec.focused {
+        canvas.focus_glow(spec.rect, radius, 9.0, palette.focus_halo.with_alpha(150));
     }
-    draw_shell_panel(canvas, shell, rect, radius, fill);
-    let border = if focused {
+
+    let border = if spec.focused {
         palette.focus_halo
-    } else if active || primary {
+    } else if spec.active || spec.primary {
         palette.accent
     } else {
         palette.border_subtle
     };
-    let border_w = if focused { 2.0 } else { 1.0 };
-    canvas.outline(rect, radius, border_w, border);
+    let border_width = if spec.focused { 2.0 } else { 1.0 };
+    let shadow = if spec.primary {
+        Color::rgba(0, 0, 0, if theme_dark { 118 } else { 52 })
+    } else {
+        Color::rgba(0, 0, 0, if theme_dark { 72 } else { 32 })
+    };
 
-    let font_size = if rect[3] >= 44.0 { 13.0 } else { 12.0 };
-    let text_rect = [
-        rect[0] + 8.0,
-        rect[1] + 4.0,
-        (rect[2] - 16.0).max(0.0),
-        (rect[3] - 8.0).max(0.0),
-    ];
-    let fitted = fit_text(label, text_rect[2], font_size);
-    canvas.tag_element(id, role, label, rect, focused, true, Some(ink), Some(fill));
-    let _ = canvas.text_clipped(text_rect, font_size, ink, TextAlign::Center, &fitted);
+    draw_elevated_panel(
+        canvas,
+        shell,
+        spec.rect,
+        PanelStyle {
+            radius,
+            fill_top,
+            fill_bot: fill,
+            border,
+            border_width,
+            specular_alpha: if spec.primary { 56 } else { 28 },
+            shadow,
+            accent_bar: None,
+        },
+    );
+
+    let font_size: f32 = if spec.rect[3] >= 44.0 { 13.0 } else { 12.0 };
+    let face = if spec.primary || spec.active || spec.focused {
+        Face::Bold
+    } else {
+        Face::Regular
+    };
+
+    canvas.tag_element(
+        spec.id,
+        spec.role,
+        spec.label,
+        spec.rect,
+        spec.focused,
+        true,
+        Some(ink),
+        Some(fill),
+    );
+
+    let pad_x = 10.0_f32;
+    let inner_w = (spec.rect[2] - pad_x * 2.0).max(0.0);
+    if let Some(glyph) = spec.icon
+        && inner_w >= 54.0
+    {
+        let icon_sz = (font_size + 2.0).min(16.0);
+        let icon_gap = 6.0_f32;
+        let max_text_w = (inner_w - icon_sz - icon_gap).max(0.0);
+        let fitted = fit_text_face(face, spec.label, max_text_w, font_size);
+        let text_w = canvas.measure_text_face(face, font_size, &fitted).0;
+        let group_w = icon_sz + icon_gap + text_w;
+        let start_x = spec.rect[0] + (spec.rect[2] - group_w) * 0.5;
+        let icon_rect = [
+            start_x,
+            spec.rect[1] + (spec.rect[3] - icon_sz) * 0.5,
+            icon_sz,
+            icon_sz,
+        ];
+        canvas.icon(icon_rect, icon_sz, glyph, ink);
+        let text_rect = [
+            start_x + icon_sz + icon_gap,
+            spec.rect[1] + 4.0,
+            text_w.min(max_text_w).max(1.0),
+            (spec.rect[3] - 8.0).max(0.0),
+        ];
+        let _ = canvas.text_clipped_face(text_rect, font_size, face, ink, TextAlign::Left, &fitted);
+    } else {
+        let text_rect = [
+            spec.rect[0] + pad_x,
+            spec.rect[1] + 4.0,
+            inner_w,
+            (spec.rect[3] - 8.0).max(0.0),
+        ];
+        let fitted = fit_text_face(face, spec.label, text_rect[2], font_size);
+        let _ =
+            canvas.text_clipped_face(text_rect, font_size, face, ink, TextAlign::Center, &fitted);
+    }
 }
 
-/// Renders the currently open [`ModalKind`] inside safe-area insets with high contrast, touch-safe
-/// hit targets (`>= 48px` on touch surfaces), and zero text clipping.
+/// Renders the currently open [`ModalKind`] inside safe-area insets with elevated glass styling,
+/// Phosphor icons, antialiased TrueType typography, touch-safe hit targets (`>= 48px` on touch
+/// surfaces), and zero text clipping.
 pub fn draw_modal(
     canvas: &mut Canvas,
     state: &UiState,
@@ -187,63 +336,163 @@ pub fn draw_modal(
     let pad = if metrics.is_compact() { 8.0 } else { 16.0 };
     let avail_w = (safe[2] - pad * 2.0).max(180.0);
     let avail_h = (safe[3] - pad * 2.0).max(160.0);
-    let card_w = avail_w.min(620.0);
-    let card_h = avail_h.min(460.0);
+    let card_w = avail_w.min(640.0);
+    let card_h = avail_h.min(modal_preferred_height(state.modal, metrics.touch));
     let card_x = safe[0] + (safe[2] - card_w) * 0.5;
     let card_y = safe[1] + (safe[3] - card_h) * 0.5;
     let card = [card_x, card_y, card_w, card_h];
 
-    // Dimmed modal backdrop over the underlying shell or hub.
-    canvas.fill_rect(metrics.viewport_rect(), Color::rgba(0, 0, 0, 148));
+    // Dimmed backdrop scrim separating the modal from the underlying shell or hub.
+    let scrim = if state.theme_dark {
+        Color::rgba(4, 6, 14, 174)
+    } else {
+        Color::rgba(10, 14, 26, 128)
+    };
+    canvas.fill_rect(metrics.viewport_rect(), scrim);
+
+    // Subtle GPU-only ambient radial blooms framing the floating modal card.
+    if canvas.is_gpu() {
+        let glow_a = if state.theme_dark { 34 } else { 20 };
+        canvas.radial_glow(
+            [card_x + card_w * 0.22, card_y + card_h * 0.14],
+            card_w * 0.55,
+            palette.accent.with_alpha(glow_a),
+        );
+        canvas.radial_glow(
+            [card_x + card_w * 0.80, card_y + card_h * 0.84],
+            card_w * 0.52,
+            palette.focus_halo.with_alpha(glow_a.saturating_sub(6)),
+        );
+    }
 
     let title = modal_title(state.modal);
     canvas.begin_region(RegionKind::Modal, title, card);
 
-    let panel_bg = palette.surface_1.blend_over(palette.bg_canvas);
-    let radius = if shell == UiShellId::Vector01 {
-        6.0
+    let panel_bot = palette.surface_1.blend_over(palette.bg_canvas);
+    let panel_top = if state.theme_dark {
+        palette
+            .surface_2
+            .blend_over(palette.bg_canvas)
+            .lerp(panel_bot, 0.35)
     } else {
-        14.0
+        Color::WHITE.lerp(panel_bot, 0.65)
     };
-    draw_shell_panel(canvas, shell, card, radius, panel_bg);
-    canvas.outline(card, radius, 1.5, palette.border_strong);
+    let radius = if shell == UiShellId::Vector01 {
+        8.0
+    } else {
+        16.0
+    };
+    draw_elevated_panel(
+        canvas,
+        shell,
+        card,
+        PanelStyle {
+            radius,
+            fill_top: panel_top,
+            fill_bot: panel_bot,
+            border: palette.border_strong,
+            border_width: 1.25,
+            specular_alpha: if state.theme_dark { 44 } else { 96 },
+            shadow: Color::rgba(0, 0, 0, if state.theme_dark { 184 } else { 78 }),
+            accent_bar: None,
+        },
+    );
 
-    let inner = 12.0_f32;
-    let btn_h = if metrics.touch { 48.0 } else { 36.0 };
-    let close_w = if metrics.touch { 88.0 } else { 76.0 };
+    let inner = 14.0_f32;
+    let btn_h: f32 = if metrics.touch { 48.0 } else { 36.0 };
+    let close_w = if metrics.touch { 96.0 } else { 88.0 };
     let header_y = card_y + inner;
 
-    let title_rect = [
-        card_x + inner,
-        header_y,
-        (card_w - inner * 3.0 - close_w).max(40.0),
-        btn_h,
-    ];
-    let fitted_title = fit_text(title, title_rect[2], 16.0);
-    let _ = canvas.text_clipped(
+    // Modal header Phosphor icon medallion.
+    let badge_sz = btn_h.min(34.0);
+    let badge_y = header_y + (btn_h - badge_sz) * 0.5;
+    let badge_rect = [card_x + inner, badge_y, badge_sz, badge_sz];
+    let (icon_fg, icon_bg, icon_border) = tinted_badge_colors(palette.accent, panel_bot, &palette);
+    canvas.rounded_rect(
+        badge_rect,
+        if shell == UiShellId::Vector01 {
+            4.0
+        } else {
+            9.0
+        },
+        icon_bg,
+    );
+    canvas.outline(
+        badge_rect,
+        if shell == UiShellId::Vector01 {
+            4.0
+        } else {
+            9.0
+        },
+        1.0,
+        icon_border,
+    );
+    canvas.icon(badge_rect, 17.0, modal_icon(state.modal), icon_fg);
+
+    let title_x = card_x + inner + badge_sz + 10.0;
+    let close_x = card_x + card_w - inner - close_w;
+    let show_esc_hint = card_w >= 460.0 && !metrics.touch;
+    let esc_hint_w = if show_esc_hint { 54.0 } else { 0.0 };
+    let title_w = (close_x - esc_hint_w - title_x - 10.0).max(40.0);
+    let title_rect = [title_x, header_y, title_w, btn_h];
+    let fitted_title = fit_text_face(Face::Bold, title, title_rect[2], 16.0);
+    let _ = canvas.text_clipped_face(
         title_rect,
         16.0,
+        Face::Bold,
         palette.text_primary,
         TextAlign::Left,
         &fitted_title,
     );
 
-    let close_rect = [card_x + card_w - inner - close_w, header_y, close_w, btn_h];
+    if show_esc_hint {
+        let hint_x = close_x - esc_hint_w - 6.0;
+        let hint_y = header_y + (btn_h - 18.0) * 0.5;
+        canvas.prompt_glyph(
+            [hint_x, hint_y, 18.0, 18.0],
+            14.0,
+            icons::prompt::KEY_ESC,
+            palette.text_muted,
+        );
+        let _ = canvas.text_clipped_face(
+            [hint_x + 20.0, hint_y, 34.0, 18.0],
+            10.0,
+            Face::Mono,
+            palette.text_muted,
+            TextAlign::Left,
+            "BACK",
+        );
+    }
+
+    let close_rect = [close_x, header_y, close_w, btn_h];
     draw_button(
         canvas,
         &palette,
         shell,
-        "modal:close",
-        ElementRole::Button,
-        "Close",
-        close_rect,
-        focused_id == Some("modal:close"),
-        false,
-        false,
+        state.theme_dark,
+        ModalButtonSpec {
+            id: "modal:close",
+            role: ElementRole::Button,
+            label: "Close",
+            icon: Some(icons::ui::CLOSE),
+            rect: close_rect,
+            focused: focused_id == Some("modal:close"),
+            active: false,
+            primary: false,
+        },
+    );
+
+    // Crisp divider separating header from modal body.
+    let divider_y = header_y + btn_h + 8.0;
+    canvas.hairline_h(
+        card_x + inner,
+        divider_y,
+        (card_w - inner * 2.0).max(0.0),
+        palette.border_subtle,
     );
 
     let body_x = card_x + inner;
-    let body_y = header_y + btn_h + 10.0;
+    let body_y = divider_y + 10.0;
     let body_w = (card_w - inner * 2.0).max(40.0);
     let body_h = (card_y + card_h - inner - body_y).max(40.0);
     let body = [body_x, body_y, body_w, body_h];
@@ -265,76 +514,123 @@ pub fn draw_modal(
         ModalKind::Files => {
             draw_action_card_body(
                 canvas,
+                state,
                 metrics,
                 &palette,
-                shell,
                 body,
                 focused_id,
-                "Transfer files between this client and the remote desktop.",
-                "Upload and download queues run over the active session channel.",
-                "modal:action:files_upload",
-                "Upload File",
+                ActionCardContent {
+                    kicker: "FILE TRANSFER",
+                    status_badge: "CHANNEL READY",
+                    status_tint: palette.success,
+                    icon: icons::ui::FOLDER,
+                    line_one: "Transfer files between this client and the remote desktop.",
+                    line_two: "Upload and download queues run over the active session channel.",
+                    action_id: "modal:action:files_upload",
+                    action_label: "Upload File",
+                },
             );
         }
         ModalKind::FileDialog => {
             draw_action_card_body(
                 canvas,
+                state,
                 metrics,
                 &palette,
-                shell,
                 body,
                 focused_id,
-                "Remote application requested a local file portal selection.",
-                "Choose a local file to stream into the remote portal session.",
-                "modal:action:file_pick",
-                "Select File",
+                ActionCardContent {
+                    kicker: "PORTAL REQUEST",
+                    status_badge: "AWAITING FILE",
+                    status_tint: palette.accent,
+                    icon: icons::ui::FOLDER,
+                    line_one: "Remote application requested a local file portal selection.",
+                    line_two: "Choose a local file to stream into the remote portal session.",
+                    action_id: "modal:action:file_pick",
+                    action_label: "Select File",
+                },
             );
         }
         ModalKind::Print => {
             draw_action_card_body(
                 canvas,
+                state,
                 metrics,
                 &palette,
-                shell,
                 body,
                 focused_id,
-                "Remote print jobs arrive here as ready-to-print PDF documents.",
-                "Queue status: idle, ready for incoming print streams.",
-                "modal:action:print_now",
-                "Print Latest",
+                ActionCardContent {
+                    kicker: "PRINT QUEUE",
+                    status_badge: "IDLE",
+                    status_tint: palette.focus_halo,
+                    icon: icons::ui::PRINTER,
+                    line_one: "Remote print jobs arrive here as ready-to-print PDF documents.",
+                    line_two: "Queue status: idle, ready for incoming print streams.",
+                    action_id: "modal:action:print_now",
+                    action_label: "Print Latest",
+                },
             );
         }
         ModalKind::Apps => {
             draw_action_card_body(
                 canvas,
+                state,
                 metrics,
                 &palette,
-                shell,
                 body,
                 focused_id,
-                "Launch desktop applications configured on this Selkies server.",
-                "Applications open inside the active remote desktop workspace.",
-                "modal:action:launch_app",
-                "Launch Terminal",
+                ActionCardContent {
+                    kicker: "REMOTE LAUNCHER",
+                    status_badge: "SERVER APPS",
+                    status_tint: palette.accent,
+                    icon: icons::ui::GRID,
+                    line_one: "Launch desktop applications configured on this Selkies server.",
+                    line_two: "Applications open inside the active remote desktop workspace.",
+                    action_id: "modal:action:launch_app",
+                    action_label: "Launch Terminal",
+                },
             );
         }
         ModalKind::Pelorus => {
             draw_action_card_body(
                 canvas,
+                state,
                 metrics,
                 &palette,
-                shell,
                 body,
                 focused_id,
-                "Pelorus desktop assistant channel for this remote session.",
-                "Status: connected to local session control plane.",
-                "modal:action:pelorus_ping",
-                "Run Check",
+                ActionCardContent {
+                    kicker: "AGENT CHANNEL",
+                    status_badge: "CONNECTED",
+                    status_tint: palette.success,
+                    icon: icons::ui::SPARKLE,
+                    line_one: "Pelorus desktop assistant channel for this remote session.",
+                    line_two: "Status: connected to local session control plane.",
+                    action_id: "modal:action:pelorus_ping",
+                    action_label: "Run Check",
+                },
             );
         }
     }
 
     canvas.end_region();
+}
+
+/// Returns the preferred logical height for `kind` so compact dialogs stay tightly composed.
+const fn modal_preferred_height(kind: ModalKind, touch: bool) -> f32 {
+    let extra = if touch { 28.0 } else { 0.0 };
+    match kind {
+        ModalKind::None => 0.0,
+        ModalKind::CommandPalette => 456.0 + extra,
+        ModalKind::Presets => 340.0 + extra,
+        ModalKind::Diagnostics => 328.0 + extra,
+        ModalKind::PairQr => 272.0 + extra,
+        ModalKind::Files
+        | ModalKind::FileDialog
+        | ModalKind::Print
+        | ModalKind::Apps
+        | ModalKind::Pelorus => 246.0 + extra,
+    }
 }
 
 /// Returns the human-readable modal header title.
@@ -353,6 +649,21 @@ const fn modal_title(kind: ModalKind) -> &'static str {
     }
 }
 
+/// Returns the Phosphor Regular icon glyph paired with `kind`.
+const fn modal_icon(kind: ModalKind) -> &'static str {
+    match kind {
+        ModalKind::None => icons::ui::INFO,
+        ModalKind::Files | ModalKind::FileDialog => icons::ui::FOLDER,
+        ModalKind::Print => icons::ui::PRINTER,
+        ModalKind::Apps => icons::ui::GRID,
+        ModalKind::Pelorus => icons::ui::SPARKLE,
+        ModalKind::CommandPalette => icons::ui::SEARCH,
+        ModalKind::Diagnostics => icons::ui::TERMINAL,
+        ModalKind::PairQr => icons::ui::QR,
+        ModalKind::Presets => icons::ui::SLIDERS,
+    }
+}
+
 /// Renders the Command Palette search input and filtered `CONTROL_CATALOG` action rows.
 fn draw_command_palette_body(
     canvas: &mut Canvas,
@@ -363,42 +674,101 @@ fn draw_command_palette_body(
     focused_id: Option<&str>,
 ) {
     let shell = state.active_shell;
-    let row_h = if metrics.touch { 48.0 } else { 36.0 };
+    let row_h = if metrics.touch { 48.0 } else { 38.0 };
     let gap = 8.0_f32;
     let surface_2 = palette.surface_2.blend_over(palette.bg_canvas);
     let surface_3 = palette.surface_3.blend_over(palette.bg_canvas);
 
-    // Search query readout box.
+    let matches = filter_controls(
+        None,
+        &state.palette_query,
+        state.snapshot.transport,
+        state.snapshot.capabilities,
+        false,
+    );
+
+    // Search query input field with Phosphor search icon and match count badge.
     let query_rect = [body[0], body[1], body[2], row_h];
     let query_focused = focused_id == Some("modal:palette_query");
-    draw_shell_panel(canvas, shell, query_rect, 8.0, surface_3);
-    canvas.outline(
+    let query_radius = if shell == UiShellId::Vector01 {
+        4.0
+    } else {
+        10.0
+    };
+    if query_focused {
+        canvas.focus_glow(
+            query_rect,
+            query_radius,
+            8.0,
+            palette.focus_halo.with_alpha(140),
+        );
+    }
+    draw_elevated_panel(
+        canvas,
+        shell,
         query_rect,
-        8.0,
-        if query_focused { 2.0 } else { 1.0 },
+        PanelStyle {
+            radius: query_radius,
+            fill_top: surface_3,
+            fill_bot: surface_3,
+            border: if query_focused {
+                palette.focus_halo
+            } else {
+                palette.border_strong
+            },
+            border_width: if query_focused { 2.0 } else { 1.0 },
+            specular_alpha: 18,
+            shadow: Color::TRANSPARENT,
+            accent_bar: None,
+        },
+    );
+
+    let icon_sz = 16.0_f32;
+    canvas.icon(
+        [
+            query_rect[0] + 10.0,
+            query_rect[1] + (row_h - icon_sz) * 0.5,
+            icon_sz,
+            icon_sz,
+        ],
+        icon_sz,
+        icons::ui::SEARCH,
         if query_focused {
             palette.focus_halo
         } else {
-            palette.border_strong
+            palette.text_muted
         },
     );
-    let query_text = if state.palette_query.is_empty() {
-        "Search controls (type to filter)...".to_owned()
+
+    let count_label = format!("{} ITEMS", matches.len());
+    let badge_h = 20.0_f32;
+    let badge_w = if body[2] >= 280.0 {
+        badge_pill_width(canvas, &count_label, badge_h).min(96.0)
     } else {
-        format!("> {}", state.palette_query)
+        0.0
     };
-    let query_color = if state.palette_query.is_empty() {
-        palette.text_muted
-    } else {
-        palette.text_primary
-    };
+    let text_x = query_rect[0] + 32.0;
+    let text_w = (query_rect[2] - 42.0 - if badge_w > 0.0 { badge_w + 8.0 } else { 0.0 }).max(0.0);
     let text_box = [
-        query_rect[0] + 10.0,
+        text_x,
         query_rect[1] + 4.0,
-        (query_rect[2] - 20.0).max(0.0),
+        text_w,
         (query_rect[3] - 8.0).max(0.0),
     ];
-    let fitted_query = fit_text(&query_text, text_box[2], 13.0);
+    let (query_face, query_text, query_color) = if state.palette_query.is_empty() {
+        (
+            Face::Regular,
+            "Search controls (type to filter)...".to_owned(),
+            palette.text_muted,
+        )
+    } else {
+        (
+            Face::MonoBold,
+            state.palette_query.clone(),
+            palette.text_primary,
+        )
+    };
+    let fitted_query = fit_text_face(query_face, &query_text, text_box[2], 13.0);
     canvas.tag_element(
         "modal:palette_query",
         ElementRole::Input,
@@ -409,7 +779,27 @@ fn draw_command_palette_body(
         Some(query_color),
         Some(surface_3),
     );
-    let _ = canvas.text_clipped(text_box, 13.0, query_color, TextAlign::Left, &fitted_query);
+    let _ = canvas.text_clipped_face(
+        text_box,
+        13.0,
+        query_face,
+        query_color,
+        TextAlign::Left,
+        &fitted_query,
+    );
+
+    if badge_w > 0.0 {
+        let bx = query_rect[0] + query_rect[2] - badge_w - 8.0;
+        let by = query_rect[1] + (row_h - badge_h) * 0.5;
+        ui_kit::badge_pill(
+            canvas,
+            [bx, by, badge_w, badge_h],
+            &count_label,
+            palette.text_secondary,
+            surface_2,
+            palette.border_subtle,
+        );
+    }
 
     let list_y = body[1] + row_h + gap;
     let list_h = (body[1] + body[3] - list_y).max(0.0);
@@ -418,21 +808,15 @@ fn draw_command_palette_body(
         return;
     }
 
-    let matches = filter_controls(
-        None,
-        &state.palette_query,
-        state.snapshot.transport,
-        state.snapshot.capabilities,
-        false,
-    );
     let translator = state.translator();
 
     if matches.is_empty() {
         let empty_rect = [body[0], list_y, body[2], 24.0_f32.min(list_h)];
         let fitted = fit_text("No matching controls.", empty_rect[2], 13.0);
-        let _ = canvas.text_clipped(
+        let _ = canvas.text_clipped_face(
             empty_rect,
             13.0,
+            Face::Regular,
             palette.text_muted,
             TextAlign::Left,
             &fitted,
@@ -440,6 +824,11 @@ fn draw_command_palette_body(
         return;
     }
 
+    let row_radius = if shell == UiShellId::Vector01 {
+        4.0
+    } else {
+        9.0
+    };
     for (idx, spec) in matches.into_iter().take(max_rows.min(6)).enumerate() {
         let y = list_y + (idx as f32) * (row_h + gap);
         let row_rect = [body[0], y, body[2], row_h];
@@ -450,32 +839,46 @@ fn draw_command_palette_body(
         } else {
             surface_2
         };
+        let fill_top = if state.theme_dark {
+            bg.lerp(Color::WHITE, if is_focused { 0.08 } else { 0.04 })
+        } else {
+            Color::WHITE.lerp(bg, 0.72)
+        };
         let ink = contrast_ink(bg, palette);
 
         if is_focused {
-            canvas.glow_rect(row_rect, 8.0, palette.focus_halo);
+            canvas.focus_glow(
+                row_rect,
+                row_radius,
+                8.0,
+                palette.focus_halo.with_alpha(138),
+            );
         }
-        draw_shell_panel(canvas, shell, row_rect, 8.0, bg);
-        canvas.outline(
+        draw_elevated_panel(
+            canvas,
+            shell,
             row_rect,
-            8.0,
-            if is_focused { 2.0 } else { 1.0 },
-            if is_focused {
-                palette.focus_halo
-            } else {
-                palette.border_subtle
+            PanelStyle {
+                radius: row_radius,
+                fill_top,
+                fill_bot: bg,
+                border: if is_focused {
+                    palette.focus_halo
+                } else {
+                    palette.border_subtle
+                },
+                border_width: if is_focused { 2.0 } else { 1.0 },
+                specular_alpha: if is_focused { 36 } else { 18 },
+                shadow: Color::rgba(0, 0, 0, if state.theme_dark { 64 } else { 24 }),
+                accent_bar: if is_focused {
+                    Some(palette.focus_halo)
+                } else {
+                    None
+                },
             },
         );
 
         let label = translator.tl(spec.label_key);
-        let display = format!("{label} [{}]", spec.id);
-        let inner_rect = [
-            row_rect[0] + 10.0,
-            row_rect[1] + 4.0,
-            (row_rect[2] - 20.0).max(0.0),
-            (row_rect[3] - 8.0).max(0.0),
-        ];
-        let fitted = fit_text(&display, inner_rect[2], 13.0);
         canvas.tag_element(
             &action_id,
             ElementRole::ListItem,
@@ -486,11 +889,65 @@ fn draw_command_palette_body(
             Some(ink),
             Some(bg),
         );
-        let _ = canvas.text_clipped(inner_rect, 13.0, ink, TextAlign::Left, &fitted);
+
+        let show_id_tag = row_rect[2] >= 340.0;
+        let chevron_w = 18.0_f32;
+        let right_edge = row_rect[0] + row_rect[2] - 10.0;
+        canvas.icon(
+            [
+                right_edge - 14.0,
+                row_rect[1] + (row_h - 14.0) * 0.5,
+                14.0,
+                14.0,
+            ],
+            14.0,
+            icons::ui::CHEVRON_RIGHT,
+            if is_focused { ink } else { palette.text_muted },
+        );
+
+        let label_face = if is_focused {
+            Face::Bold
+        } else {
+            Face::Regular
+        };
+        if show_id_tag {
+            let id_w = (row_rect[2] * 0.36).clamp(96.0, 180.0);
+            let id_x = right_edge - chevron_w - id_w - 6.0;
+            let label_w = (id_x - (row_rect[0] + 12.0) - 8.0).max(40.0);
+            let fitted_label = fit_text_face(label_face, &label, label_w, 13.0);
+            let _ = canvas.text_clipped_face(
+                [row_rect[0] + 12.0, row_rect[1] + 4.0, label_w, row_h - 8.0],
+                13.0,
+                label_face,
+                ink,
+                TextAlign::Left,
+                &fitted_label,
+            );
+            let fitted_id = fit_text_face(Face::Mono, spec.id, id_w, 11.0);
+            let _ = canvas.text_clipped_face(
+                [id_x, row_rect[1] + 4.0, id_w, row_h - 8.0],
+                11.0,
+                Face::Mono,
+                palette.text_muted,
+                TextAlign::Right,
+                &fitted_id,
+            );
+        } else {
+            let inner_w = (right_edge - chevron_w - (row_rect[0] + 12.0)).max(24.0);
+            let fitted = fit_text_face(label_face, &label, inner_w, 13.0);
+            let _ = canvas.text_clipped_face(
+                [row_rect[0] + 12.0, row_rect[1] + 4.0, inner_w, row_h - 8.0],
+                13.0,
+                label_face,
+                ink,
+                TextAlign::Left,
+                &fitted,
+            );
+        }
     }
 }
 
-/// Renders the file-driven quality presets modal with override notice and preset buttons.
+/// Renders the file-driven quality presets modal with kicker, preset cards, and monospaced specs.
 fn draw_presets_body(
     canvas: &mut Canvas,
     state: &UiState,
@@ -500,21 +957,25 @@ fn draw_presets_body(
     focused_id: Option<&str>,
 ) {
     let shell = state.active_shell;
-    let note_h = 22.0_f32;
-    let note_rect = [body[0], body[1], body[2], note_h];
-    let note = fit_text(
-        "File-driven catalog (placeholder defaults active; override via config file).",
-        note_rect[2],
-        12.0,
+    let kicker_h = 18.0_f32;
+    ui_kit::section_kicker(
+        canvas,
+        [body[0], body[1], body[2], kicker_h],
+        "FILE-DRIVEN QUALITY PROFILES",
+        if body[2] >= 360.0 {
+            Some(("CONFIG OVERRIDE", palette.text_muted))
+        } else {
+            None
+        },
+        palette.text_muted,
     );
-    let _ = canvas.text_clipped(note_rect, 12.0, palette.text_muted, TextAlign::Left, &note);
 
-    let grid_y = body[1] + note_h + 8.0;
+    let grid_y = body[1] + kicker_h + 8.0;
     let grid_h = (body[1] + body[3] - grid_y).max(0.0);
     let gap = 8.0_f32;
     let cols: usize = if body[2] >= 440.0 { 2 } else { 1 };
     let col_w = (body[2] - gap * ((cols - 1) as f32)) / (cols as f32);
-    let card_h = if metrics.touch { 56.0 } else { 52.0 };
+    let card_h = if metrics.touch { 60.0 } else { 56.0 };
     let max_rows = ((grid_h + gap) / (card_h + gap)).floor().max(0.0) as usize;
     let max_items = max_rows.saturating_mul(cols);
     let surface_2 = palette.surface_2.blend_over(palette.bg_canvas);
@@ -529,51 +990,51 @@ fn draw_presets_body(
         let is_focused = focused_id == Some(action_id.as_str());
         let is_active = state.active_preset_id.as_deref() == Some(preset.id.as_str());
 
-        let bg = if is_active {
+        let bg = if is_active || is_focused {
             palette.accent_soft.blend_over(surface_2)
         } else {
             surface_2
         };
+        let fill_top = if state.theme_dark {
+            bg.lerp(Color::WHITE, if is_active { 0.09 } else { 0.05 })
+        } else {
+            Color::WHITE.lerp(bg, 0.72)
+        };
         let ink = contrast_ink(bg, palette);
         let radius = if shell == UiShellId::Vector01 {
-            4.0
+            5.0
         } else {
-            10.0
+            11.0
         };
 
         if is_focused {
-            canvas.glow_rect(rect, radius, palette.focus_halo);
+            canvas.focus_glow(rect, radius, 9.0, palette.focus_halo.with_alpha(145));
         }
-        draw_shell_panel(canvas, shell, rect, radius, bg);
-        canvas.outline(
+        draw_elevated_panel(
+            canvas,
+            shell,
             rect,
-            radius,
-            if is_focused { 2.0 } else { 1.0 },
-            if is_focused {
-                palette.focus_halo
-            } else if is_active {
-                palette.accent
-            } else {
-                palette.border_subtle
+            PanelStyle {
+                radius,
+                fill_top,
+                fill_bot: bg,
+                border: if is_focused {
+                    palette.focus_halo
+                } else if is_active {
+                    palette.accent
+                } else {
+                    palette.border_subtle
+                },
+                border_width: if is_focused { 2.0 } else { 1.0 },
+                specular_alpha: if is_active { 42 } else { 22 },
+                shadow: Color::rgba(0, 0, 0, if state.theme_dark { 82 } else { 32 }),
+                accent_bar: if is_active {
+                    Some(palette.accent)
+                } else {
+                    None
+                },
             },
         );
-
-        let title_rect = [x + 10.0, y + 6.0, (col_w - 20.0).max(0.0), 18.0];
-        let title_str = if is_active {
-            format!("* {}", preset.label)
-        } else {
-            preset.label.clone()
-        };
-        let fitted_title = fit_text(&title_str, title_rect[2], 13.0);
-
-        let meta = format!(
-            "{} kbps | {} fps | CRF {}",
-            preset.video_bitrate_kbps.unwrap_or(0),
-            preset.framerate.unwrap_or(0),
-            preset.crf.unwrap_or(0)
-        );
-        let meta_rect = [x + 10.0, y + 28.0, (col_w - 20.0).max(0.0), 16.0];
-        let fitted_meta = fit_text(&meta, meta_rect[2], 11.0);
 
         canvas.tag_element(
             &action_id,
@@ -585,10 +1046,73 @@ fn draw_presets_body(
             Some(ink),
             Some(bg),
         );
-        let _ = canvas.text_clipped(title_rect, 13.0, ink, TextAlign::Left, &fitted_title);
-        let _ = canvas.text_clipped(
-            meta_rect,
+
+        let icon_glyph = if is_active {
+            icons::ui::CHECK_CIRCLE
+        } else {
+            icons::ui::SLIDERS
+        };
+        let icon_col = if is_active {
+            palette.accent
+        } else {
+            palette.text_muted
+        };
+        canvas.icon([x + 10.0, y + 9.0, 16.0, 16.0], 15.0, icon_glyph, icon_col);
+
+        let badge_h = 18.0_f32;
+        let active_badge_w = if is_active && col_w >= 210.0 {
+            badge_pill_width(canvas, "ACTIVE", badge_h)
+        } else {
+            0.0
+        };
+        let title_x = x + 32.0;
+        let title_w = (col_w
+            - 42.0
+            - if active_badge_w > 0.0 {
+                active_badge_w + 6.0
+            } else {
+                0.0
+            })
+        .max(0.0);
+        let fitted_title = fit_text_face(Face::Bold, &preset.label, title_w, 13.0);
+        let _ = canvas.text_clipped_face(
+            [title_x, y + 8.0, title_w, 18.0],
+            13.0,
+            Face::Bold,
+            ink,
+            TextAlign::Left,
+            &fitted_title,
+        );
+
+        if active_badge_w > 0.0 {
+            let (bfg, bbg, bborder) = tinted_badge_colors(palette.accent, bg, palette);
+            ui_kit::badge_pill(
+                canvas,
+                [
+                    x + col_w - 10.0 - active_badge_w,
+                    y + 8.0,
+                    active_badge_w,
+                    badge_h,
+                ],
+                "ACTIVE",
+                bfg,
+                bbg,
+                bborder,
+            );
+        }
+
+        let meta = format!(
+            "{} kbps | {} fps | CRF {}",
+            preset.video_bitrate_kbps.unwrap_or(0),
+            preset.framerate.unwrap_or(0),
+            preset.crf.unwrap_or(0)
+        );
+        let meta_w = (col_w - 42.0).max(0.0);
+        let fitted_meta = fit_text_face(Face::Mono, &meta, meta_w, 11.0);
+        let _ = canvas.text_clipped_face(
+            [title_x, y + 32.0, meta_w, 16.0],
             11.0,
+            Face::Mono,
             palette.text_secondary,
             TextAlign::Left,
             &fitted_meta,
@@ -596,7 +1120,7 @@ fn draw_presets_body(
     }
 }
 
-/// Renders the QR pairing placeholder matrix, server URL, and TOFU TLS fingerprint readout.
+/// Renders the QR pairing matrix, server URL, and monospaced TOFU TLS fingerprint card.
 fn draw_pair_qr_body(
     canvas: &mut Canvas,
     state: &UiState,
@@ -606,7 +1130,7 @@ fn draw_pair_qr_body(
     focused_id: Option<&str>,
 ) {
     let shell = state.active_shell;
-    let btn_h = if metrics.touch { 48.0 } else { 36.0 };
+    let btn_h: f32 = if metrics.touch { 48.0 } else { 36.0 };
     let url = state
         .hub
         .sealskin
@@ -622,11 +1146,11 @@ fn draw_pair_qr_body(
         .and_then(|h| h.tls_fingerprint.as_deref())
         .unwrap_or("sha256:9f86d081884c7d659a2feaa0c55ad015");
 
-    let compact = body[2] < 420.0;
+    let compact = body[2] < 430.0;
     let qr_size = if compact {
-        body[3].sub_sat_min(btn_h + 96.0).clamp(84.0, 124.0)
+        body[3].sub_sat_min(btn_h + 114.0).clamp(76.0, 124.0)
     } else {
-        body[3].clamp(96.0, 156.0)
+        body[3].clamp(96.0, 164.0)
     };
     let qr_x = if compact {
         body[0] + (body[2] - qr_size) * 0.5
@@ -634,7 +1158,11 @@ fn draw_pair_qr_body(
         body[0]
     };
     let qr_y = body[1];
-    draw_qr_placeholder(canvas, [qr_x, qr_y, qr_size, qr_size]);
+    let qr_rect = [qr_x, qr_y, qr_size, qr_size];
+    if canvas.is_gpu() {
+        canvas.shadow(qr_rect, 10.0, 12.0, 4.0, Color::rgba(0, 0, 0, 130));
+    }
+    draw_qr_placeholder(canvas, qr_rect);
 
     let (info_x, info_y, info_w) = if compact {
         (body[0], qr_y + qr_size + 10.0, body[2])
@@ -646,58 +1174,109 @@ fn draw_pair_qr_body(
         )
     };
 
-    let url_line = fit_text(&format!("Server: {url}"), info_w, 13.0);
-    let _ = canvas.text_clipped(
-        [info_x, info_y, info_w, 20.0],
-        13.0,
+    let surface_3 = palette.surface_3.blend_over(palette.bg_canvas);
+    let mut y = info_y;
+    let action_y = (body[1] + body[3] - btn_h).max(y);
+
+    if action_y - y >= 84.0 {
+        ui_kit::section_kicker(
+            canvas,
+            [info_x, y, info_w, 16.0],
+            "PAIRING ENDPOINT",
+            None,
+            palette.text_muted,
+        );
+        y += 20.0;
+    }
+
+    canvas.icon(
+        [info_x, y + 2.0, 15.0, 15.0],
+        14.0,
+        icons::ui::PLUG,
+        palette.accent,
+    );
+    let url_w = (info_w - 22.0).max(0.0);
+    let fitted_url = fit_text_face(Face::MonoBold, url, url_w, 12.0);
+    let _ = canvas.text_clipped_face(
+        [info_x + 22.0, y, url_w, 19.0],
+        12.0,
+        Face::MonoBold,
         palette.text_primary,
         TextAlign::Left,
-        &url_line,
+        &fitted_url,
     );
+    y += 24.0;
 
-    let fp_line = fit_text(&format!("TOFU TLS: {fingerprint}"), info_w, 12.0);
-    let _ = canvas.text_clipped(
-        [info_x, info_y + 24.0, info_w, 18.0],
-        12.0,
-        palette.text_secondary,
-        TextAlign::Left,
-        &fp_line,
-    );
+    // Recessed TOFU TLS fingerprint box.
+    if y + 28.0 <= action_y - 4.0 {
+        let fp_rect = [info_x, y, info_w, 28.0];
+        let fp_radius = if shell == UiShellId::Vector01 {
+            4.0
+        } else {
+            7.0
+        };
+        canvas.rounded_rect(fp_rect, fp_radius, surface_3);
+        canvas.outline(fp_rect, fp_radius, 1.0, palette.border_subtle);
+        canvas.icon(
+            [info_x + 8.0, y + 6.0, 15.0, 15.0],
+            14.0,
+            icons::ui::SHIELD,
+            palette.success,
+        );
+        let fp_w = (info_w - 34.0).max(0.0);
+        let fitted_fp = fit_text_face(Face::Mono, fingerprint, fp_w, 11.0);
+        let _ = canvas.text_clipped_face(
+            [info_x + 28.0, y + 5.0, fp_w, 18.0],
+            11.0,
+            Face::Mono,
+            palette.text_secondary,
+            TextAlign::Left,
+            &fitted_fp,
+        );
+        y += 34.0;
+    }
 
-    let hint_line = fit_text(
-        "Scan QR or verify TLS fingerprint before trusting.",
-        info_w,
-        11.0,
-    );
-    let _ = canvas.text_clipped(
-        [info_x, info_y + 46.0, info_w, 18.0],
-        11.0,
-        palette.text_muted,
-        TextAlign::Left,
-        &hint_line,
-    );
+    if y + 18.0 <= action_y - 4.0 {
+        let hint_line = fit_text(
+            "Scan QR or verify TLS fingerprint before trusting.",
+            info_w,
+            11.0,
+        );
+        let _ = canvas.text_clipped_face(
+            [info_x, y, info_w, 18.0],
+            11.0,
+            Face::Regular,
+            palette.text_muted,
+            TextAlign::Left,
+            &hint_line,
+        );
+    }
 
-    let action_y = (body[1] + body[3] - btn_h).max(info_y + 68.0);
     if action_y + btn_h <= body[1] + body[3] + 0.5 {
-        let btn_w = info_w.clamp(120.0, 180.0);
+        let btn_w = info_w.clamp(132.0, 192.0);
         draw_button(
             canvas,
             palette,
             shell,
-            "modal:action:copy_pair",
-            ElementRole::Button,
-            "Copy Pair URI",
-            [info_x, action_y, btn_w, btn_h],
-            focused_id == Some("modal:action:copy_pair"),
-            false,
-            true,
+            state.theme_dark,
+            ModalButtonSpec {
+                id: "modal:action:copy_pair",
+                role: ElementRole::Button,
+                label: "Copy Pair URI",
+                icon: Some(icons::ui::CLIPBOARD),
+                rect: [info_x, action_y, btn_w, btn_h],
+                focused: focused_id == Some("modal:action:copy_pair"),
+                active: false,
+                primary: true,
+            },
         );
     }
 }
 
 /// Draws a deterministic monochrome QR placeholder matrix inside `rect`.
 fn draw_qr_placeholder(canvas: &mut Canvas, rect: [f32; 4]) {
-    canvas.rounded_rect(rect, 6.0, Color::WHITE);
+    canvas.rounded_rect(rect, 8.0, Color::WHITE);
+    canvas.outline(rect, 8.0, 1.0, Color::rgba(0, 0, 0, 36));
     let pad = 8.0_f32;
     let inner = (rect[2].min(rect[3]) - pad * 2.0).max(14.0);
     let cells = 9_usize;
@@ -735,7 +1314,7 @@ fn draw_qr_placeholder(canvas: &mut Canvas, rect: [f32; 4]) {
     }
 }
 
-/// Renders the redacted JSON telemetry diagnostics summary and export button.
+/// Renders the redacted JSON telemetry diagnostics readout in [`Face::Mono`] and export button.
 fn draw_diagnostics_body(
     canvas: &mut Canvas,
     state: &UiState,
@@ -745,14 +1324,46 @@ fn draw_diagnostics_body(
     focused_id: Option<&str>,
 ) {
     let shell = state.active_shell;
-    let btn_h = if metrics.touch { 48.0 } else { 36.0 };
+    let btn_h: f32 = if metrics.touch { 48.0 } else { 36.0 };
     let gap = 10.0_f32;
-    let box_h = (body[3] - btn_h - gap).max(60.0);
-    let code_rect = [body[0], body[1], body[2], box_h];
+    let show_kicker = body[3] >= btn_h + 100.0;
+    let kicker_h = if show_kicker { 18.0 } else { 0.0 };
+    let kicker_gap = if show_kicker { 6.0 } else { 0.0 };
+
+    if show_kicker {
+        ui_kit::section_kicker(
+            canvas,
+            [body[0], body[1], body[2], kicker_h],
+            "SESSION TELEMETRY",
+            Some(("REDACTED JSON", palette.success)),
+            palette.text_muted,
+        );
+    }
+
+    let box_y = body[1] + kicker_h + kicker_gap;
+    let box_h = (body[3] - kicker_h - kicker_gap - btn_h - gap).max(52.0);
+    let code_rect = [body[0], box_y, body[2], box_h];
     let surface_3 = palette.surface_3.blend_over(palette.bg_canvas);
 
-    draw_shell_panel(canvas, shell, code_rect, 8.0, surface_3);
-    canvas.outline(code_rect, 8.0, 1.0, palette.border_subtle);
+    draw_elevated_panel(
+        canvas,
+        shell,
+        code_rect,
+        PanelStyle {
+            radius: if shell == UiShellId::Vector01 {
+                4.0
+            } else {
+                10.0
+            },
+            fill_top: surface_3,
+            fill_bot: surface_3,
+            border: palette.border_subtle,
+            border_width: 1.0,
+            specular_alpha: 16,
+            shadow: Color::TRANSPARENT,
+            accent_bar: Some(palette.accent),
+        },
+    );
 
     let snap = &state.snapshot;
     let transport_str = match snap.transport {
@@ -798,79 +1409,145 @@ fn draw_diagnostics_body(
     let max_lines = ((box_h - 16.0) / line_h).floor().max(1.0) as usize;
     for (idx, line) in lines.iter().take(max_lines).enumerate() {
         let lr = [
-            code_rect[0] + 10.0,
+            code_rect[0] + 12.0,
             code_rect[1] + 8.0 + (idx as f32) * line_h,
-            (code_rect[2] - 20.0).max(0.0),
+            (code_rect[2] - 24.0).max(0.0),
             line_h,
         ];
-        let fitted = fit_text(line, lr[2], 12.0);
-        let _ = canvas.text_clipped(lr, 12.0, palette.text_primary, TextAlign::Left, &fitted);
+        let fitted = fit_text_face(Face::Mono, line, lr[2], 12.0);
+        let _ = canvas.text_clipped_face(
+            lr,
+            12.0,
+            Face::Mono,
+            palette.text_primary,
+            TextAlign::Left,
+            &fitted,
+        );
     }
 
-    let btn_y = body[1] + box_h + gap;
-    let btn_w = body[2].clamp(120.0, 200.0);
+    let btn_y = box_y + box_h + gap;
+    let btn_w = body[2].clamp(132.0, 204.0);
     draw_button(
         canvas,
         palette,
         shell,
-        "modal:action:export_diag",
-        ElementRole::Button,
-        "Export JSON",
-        [body[0], btn_y, btn_w, btn_h],
-        focused_id == Some("modal:action:export_diag"),
-        false,
-        true,
+        state.theme_dark,
+        ModalButtonSpec {
+            id: "modal:action:export_diag",
+            role: ElementRole::Button,
+            label: "Export JSON",
+            icon: Some(icons::ui::TERMINAL),
+            rect: [body[0], btn_y, btn_w, btn_h],
+            focused: focused_id == Some("modal:action:export_diag"),
+            active: false,
+            primary: true,
+        },
     );
 }
 
-/// Renders a clean terse modal card with two summary lines and one primary action button.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared modal card layout helper renders summary lines and primary action"
-)]
+/// Content descriptor for the shared elevated modal action card.
+struct ActionCardContent<'a> {
+    kicker: &'a str,
+    status_badge: &'a str,
+    status_tint: Color,
+    icon: &'a str,
+    line_one: &'a str,
+    line_two: &'a str,
+    action_id: &'a str,
+    action_label: &'a str,
+}
+
+/// Renders an elevated modal summary card with status pill, two summary lines, and one primary
+/// action button.
 fn draw_action_card_body(
     canvas: &mut Canvas,
+    state: &UiState,
     metrics: &DisplayMetrics,
     palette: &ShellPalette,
-    shell: UiShellId,
     body: [f32; 4],
     focused_id: Option<&str>,
-    line_one: &str,
-    line_two: &str,
-    action_id: &str,
-    action_label: &str,
+    content: ActionCardContent<'_>,
 ) {
-    let btn_h = if metrics.touch { 48.0 } else { 36.0 };
+    let shell = state.active_shell;
+    let btn_h: f32 = if metrics.touch { 48.0 } else { 36.0 };
     let surface_2 = palette.surface_2.blend_over(palette.bg_canvas);
+    let fill_top = if state.theme_dark {
+        surface_2.lerp(Color::WHITE, 0.05)
+    } else {
+        Color::WHITE.lerp(surface_2, 0.72)
+    };
     let info_h = (body[3] - btn_h - 12.0).max(52.0);
     let info_rect = [body[0], body[1], body[2], info_h];
-    draw_shell_panel(canvas, shell, info_rect, 8.0, surface_2);
-    canvas.outline(info_rect, 8.0, 1.0, palette.border_subtle);
 
-    let l1 = fit_text(line_one, (body[2] - 20.0).max(0.0), 13.0);
-    let _ = canvas.text_clipped(
-        [
-            body[0] + 10.0,
-            body[1] + 10.0,
-            (body[2] - 20.0).max(0.0),
-            20.0,
-        ],
+    draw_elevated_panel(
+        canvas,
+        shell,
+        info_rect,
+        PanelStyle {
+            radius: if shell == UiShellId::Vector01 {
+                5.0
+            } else {
+                11.0
+            },
+            fill_top,
+            fill_bot: surface_2,
+            border: palette.border_subtle,
+            border_width: 1.0,
+            specular_alpha: 24,
+            shadow: Color::rgba(0, 0, 0, if state.theme_dark { 72 } else { 28 }),
+            accent_bar: Some(content.status_tint),
+        },
+    );
+
+    let mut text_y = body[1] + 10.0;
+    let pad_x = 12.0_f32;
+    let inner_w = (body[2] - pad_x * 2.0).max(0.0);
+
+    if info_h >= 82.0 {
+        let badge_h = 20.0_f32;
+        let badge_w = badge_pill_width(canvas, content.status_badge, badge_h).min(inner_w * 0.45);
+        let kicker_w = (inner_w - badge_w - 8.0).max(40.0);
+        ui_kit::section_kicker(
+            canvas,
+            [body[0] + pad_x, text_y, kicker_w, badge_h],
+            content.kicker,
+            None,
+            palette.text_muted,
+        );
+        let (bfg, bbg, bborder) = tinted_badge_colors(content.status_tint, surface_2, palette);
+        ui_kit::badge_pill(
+            canvas,
+            [
+                body[0] + body[2] - pad_x - badge_w,
+                text_y,
+                badge_w,
+                badge_h,
+            ],
+            content.status_badge,
+            bfg,
+            bbg,
+            bborder,
+        );
+        text_y += badge_h + 10.0;
+    }
+
+    let l1 = fit_text_face(Face::Bold, content.line_one, inner_w, 13.0);
+    let _ = canvas.text_clipped_face(
+        [body[0] + pad_x, text_y, inner_w, 20.0],
         13.0,
+        Face::Bold,
         palette.text_primary,
         TextAlign::Left,
         &l1,
     );
+    text_y += 24.0;
 
-    if info_h >= 54.0 {
-        let l2 = fit_text(line_two, (body[2] - 20.0).max(0.0), 12.0);
-        let _ = canvas.text_clipped(
-            [
-                body[0] + 10.0,
-                body[1] + 34.0,
-                (body[2] - 20.0).max(0.0),
-                18.0,
-            ],
+    if text_y + 18.0 <= body[1] + info_h - 6.0 {
+        let l2 = fit_text(content.line_two, inner_w, 12.0);
+        let _ = canvas.text_clipped_face(
+            [body[0] + pad_x, text_y, inner_w, 18.0],
             12.0,
+            Face::Regular,
             palette.text_secondary,
             TextAlign::Left,
             &l2,
@@ -878,18 +1555,22 @@ fn draw_action_card_body(
     }
 
     let btn_y = body[1] + info_h + 12.0;
-    let btn_w = body[2].clamp(128.0, 200.0);
+    let btn_w = body[2].clamp(136.0, 210.0);
     draw_button(
         canvas,
         palette,
         shell,
-        action_id,
-        ElementRole::Button,
-        action_label,
-        [body[0], btn_y, btn_w, btn_h],
-        focused_id == Some(action_id),
-        false,
-        true,
+        state.theme_dark,
+        ModalButtonSpec {
+            id: content.action_id,
+            role: ElementRole::Button,
+            label: content.action_label,
+            icon: Some(content.icon),
+            rect: [body[0], btn_y, btn_w, btn_h],
+            focused: focused_id == Some(content.action_id),
+            active: false,
+            primary: true,
+        },
     );
 }
 
@@ -904,7 +1585,8 @@ impl SubSatMin for f32 {
     }
 }
 
-/// Draws the transient toast stack inside safe-area insets without overlapping interactive UI.
+/// Draws the transient toast stack inside safe-area insets using elevated glass pills, severity
+/// Phosphor icons, and crisp typography.
 pub fn draw_toasts(canvas: &mut Canvas, state: &UiState, metrics: &DisplayMetrics) {
     if state.toasts.is_empty() {
         return;
@@ -914,8 +1596,8 @@ pub fn draw_toasts(canvas: &mut Canvas, state: &UiState, metrics: &DisplayMetric
     let shell = state.active_shell;
     let safe = metrics.safe_rect();
     let margin = 12.0_f32;
-    let toast_w = (safe[2] - margin * 2.0).clamp(160.0, 320.0);
-    let toast_h = 34.0_f32;
+    let toast_w = (safe[2] - margin * 2.0).clamp(160.0, 340.0);
+    let toast_h = 36.0_f32;
     let gap = 6.0_f32;
     let count = state.toasts.len().min(3);
     let stack_h = (count as f32) * toast_h + ((count.saturating_sub(1)) as f32) * gap;
@@ -927,6 +1609,11 @@ pub fn draw_toasts(canvas: &mut Canvas, state: &UiState, metrics: &DisplayMetric
     };
     let y_start = (safe[1] + safe[3] - margin - stack_h).max(safe[1] + margin);
     let bg = palette.surface_2.blend_over(palette.bg_canvas);
+    let bg_top = if state.theme_dark {
+        bg.lerp(Color::WHITE, 0.06)
+    } else {
+        Color::WHITE.lerp(bg, 0.72)
+    };
 
     canvas.begin_region(RegionKind::Osd, "toasts", [x, y_start, toast_w, stack_h]);
 
@@ -934,22 +1621,43 @@ pub fn draw_toasts(canvas: &mut Canvas, state: &UiState, metrics: &DisplayMetric
     for (slot, toast) in state.toasts[start_idx..].iter().enumerate() {
         let ty = y_start + (slot as f32) * (toast_h + gap);
         let rect = [x, ty, toast_w, toast_h];
-        let accent = match toast.level {
-            ToastLevel::Info => palette.accent,
-            ToastLevel::Success => palette.success,
-            ToastLevel::Warn => palette.warning,
-            ToastLevel::Error => palette.danger,
+        let (accent, glyph) = match toast.level {
+            ToastLevel::Info => (palette.accent, icons::ui::INFO),
+            ToastLevel::Success => (palette.success, icons::ui::CHECK_CIRCLE),
+            ToastLevel::Warn => (palette.warning, icons::ui::WARNING),
+            ToastLevel::Error => (palette.danger, icons::ui::WARNING),
         };
         let radius = if shell == UiShellId::Vector01 {
-            3.0
+            4.0
         } else {
-            8.0
+            10.0
         };
-        draw_shell_panel(canvas, shell, rect, radius, bg);
-        canvas.fill_rect([x, ty + 4.0, 4.0, toast_h - 8.0], accent);
-        canvas.outline(rect, radius, 1.0, palette.border_subtle);
+        draw_elevated_panel(
+            canvas,
+            shell,
+            rect,
+            PanelStyle {
+                radius,
+                fill_top: bg_top,
+                fill_bot: bg,
+                border: accent.with_alpha(110),
+                border_width: 1.0,
+                specular_alpha: if state.theme_dark { 34 } else { 72 },
+                shadow: Color::rgba(0, 0, 0, if state.theme_dark { 132 } else { 52 }),
+                accent_bar: Some(accent),
+            },
+        );
+        if shell != UiShellId::Vector01 {
+            canvas.rounded_rect([x + 3.0, ty + 6.0, 3.0, toast_h - 12.0], 1.5, accent);
+        }
+        canvas.icon(
+            [x + 12.0, ty + (toast_h - 16.0) * 0.5, 16.0, 16.0],
+            15.0,
+            glyph,
+            accent,
+        );
 
-        let text_rect = [x + 12.0, ty + 4.0, (toast_w - 20.0).max(0.0), toast_h - 8.0];
+        let text_rect = [x + 34.0, ty + 4.0, (toast_w - 44.0).max(0.0), toast_h - 8.0];
         let fitted = fit_text(&toast.message, text_rect[2], 12.0);
         let toast_id = format!("toast:{}", toast.id);
         canvas.tag_element(
@@ -962,9 +1670,10 @@ pub fn draw_toasts(canvas: &mut Canvas, state: &UiState, metrics: &DisplayMetric
             Some(palette.text_primary),
             Some(bg),
         );
-        let _ = canvas.text_clipped(
+        let _ = canvas.text_clipped_face(
             text_rect,
             12.0,
+            Face::Regular,
             palette.text_primary,
             TextAlign::Left,
             &fitted,
@@ -1479,7 +2188,10 @@ mod tests {
     use crate::state::ViewerGrantEntry;
 
     #[test]
-    fn all_modals_render_with_zero_lints_across_all_six_viewports() {
+    fn all_modals_render_with_zero_lints_and_full_gamepad_reachability_across_viewports() {
+        use crate::agent::AgentHost;
+        use crate::runtime::SelkiesUi;
+
         let modals = [
             ModalKind::CommandPalette,
             ModalKind::Presets,
@@ -1497,6 +2209,7 @@ mod tests {
             state.snapshot.capabilities = ClientCapabilities::desktop_native();
             state.modal = modal;
             state.push_toast(ToastLevel::Success, "Preset applied", 3000);
+            state.push_toast(ToastLevel::Warn, "Network jitter spike", 3000);
 
             for preset in ViewportPreset::ALL {
                 let metrics = preset.metrics();
@@ -1510,6 +2223,36 @@ mod tests {
                 assert!(
                     lints.is_empty(),
                     "modal {modal:?} on {preset:?} emitted lints: {lints:?}"
+                );
+
+                // Verify GPU path emits real elevated shadow/glass commands.
+                let mut gpu = Canvas::new_gpu(metrics);
+                gpu.clear(palette.bg_canvas);
+                draw_modal(&mut gpu, &state, &metrics, Some("modal:close"));
+                draw_toasts(&mut gpu, &state, &metrics);
+                let frame = gpu.into_gpu_frame().expect("gpu frame");
+                assert!(!frame.is_empty());
+
+                // Verify 100% 4-way gamepad reachability inside every modal.
+                let mut rt = SelkiesUi::new(state.clone(), metrics);
+                let nav = rt.audit_nav();
+                assert_eq!(
+                    nav.reachable, nav.total_interactive,
+                    "modal {modal:?} on {preset:?} unreachable elements: {nav:?}"
+                );
+                assert!(
+                    nav.mouse_only.is_empty(),
+                    "modal {modal:?} on {preset:?} mouse-only: {:?}",
+                    nav.mouse_only
+                );
+                assert!(
+                    nav.dead_ends.is_empty(),
+                    "modal {modal:?} on {preset:?} dead-ends: {:?}",
+                    nav.dead_ends
+                );
+                assert_eq!(
+                    nav.direction_mismatches, 0,
+                    "modal {modal:?} on {preset:?} direction mismatches: {nav:?}"
                 );
             }
         }
