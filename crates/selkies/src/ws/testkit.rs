@@ -207,6 +207,10 @@ impl CaptureHandle for FakeCapture {
         self.note("idr".into());
     }
 
+    fn request_still(&self) {
+        self.note("still".into());
+    }
+
     fn invalidate_reference(&self, frame_id: u16, withheld: bool) {
         self.note(format!("invalidate {frame_id} {withheld}"));
     }
