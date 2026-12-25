@@ -144,6 +144,8 @@ impl Dispatcher {
                     && msg.starts_with("SETTINGS,")
                 {
                     debug!(target: "input", "Ignoring SETTINGS payload from a viewer (display '{display_id}')");
+                } else if self.pressed_attention(msg, &sender, conn) {
+                    // Windows takes it from no keys a program sends.
                 } else {
                     self.dispatch(msg, display_id, conn).await;
                 }
@@ -151,6 +153,35 @@ impl Dispatcher {
             refused => refused.log_refusal("input", &format!("connection {conn:?}"), msg),
         }
         decision
+    }
+
+    /// Whether `msg` is a controller's Ctrl+Alt+Del that the service's helper is to press, which it
+    /// is then asked for. Anyone else's stays the keys it is made of, which Windows makes nothing of.
+    #[cfg(windows)]
+    fn pressed_attention(&self, msg: &str, sender: &Sender, conn: Option<ConnId>) -> bool {
+        use crate::secure_desktop::{client, is_attention};
+        let held = |keysym| self.state.lock().pressed_keys.contains_key(&keysym);
+        if sender.role != Some(Role::Controller)
+            || self.cfg.remote.is_some()
+            || !crate::settings::settings().secure_desktop().on
+            || !is_attention(msg, held)
+        {
+            return false;
+        }
+        // The answer waits for the service.
+        tokio::task::spawn_blocking(move || match client::attention() {
+            Ok(()) => info!(target: "input", "Ctrl+Alt+Del was pressed for connection {conn:?}."),
+            Err(error) => {
+                warn!(target: "input", "Ctrl+Alt+Del of connection {conn:?} was not pressed: {error}.");
+            }
+        });
+        true
+    }
+
+    /// Nothing but Windows keeps Ctrl+Alt+Del for itself.
+    #[cfg(not(windows))]
+    fn pressed_attention(&self, _msg: &str, _sender: &Sender, _conn: Option<ConnId>) -> bool {
+        false
     }
 
     /// Act on one message already admitted, or one the server originates itself. A malformed

@@ -36,8 +36,35 @@ pub mod guard;
 pub mod helper;
 pub mod wire;
 
+/// Whether `msg` presses Delete while Control and Alt are, as `held` knows keys by their keysym.
+pub fn is_attention(msg: &str, held: impl Fn(u32) -> bool) -> bool {
+    const DELETE: [&str; 2] = ["kd,65535", "kd,65439"];
+    const CONTROL: [u32; 2] = [0xffe3, 0xffe4];
+    const ALT: [u32; 2] = [0xffe9, 0xffea];
+    DELETE.contains(&msg.trim_end())
+        && [CONTROL, ALT]
+            .iter()
+            .all(|keys| keys.iter().any(|key| held(*key)))
+}
+
 /// The pipe of the helper in `session`.
 #[cfg(windows)]
 fn pipe(session: u32) -> String {
     format!(r"\\.\pipe\selkies-secure-desktop-{session}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_alt_and_delete_are_all_there() {
+        let with = |held: &'static [u32]| move |key| held.contains(&key);
+        assert!(is_attention("kd,65535", with(&[0xffe3, 0xffe9])));
+        assert!(is_attention("kd,65439", with(&[0x61, 0xffe4, 0xffea])));
+        assert!(!is_attention("kd,65535", with(&[0xffe3, 0xffe4])));
+        assert!(!is_attention("kd,65535", with(&[0xffe9])));
+        assert!(!is_attention("ku,65535", with(&[0xffe3, 0xffe9])));
+        assert!(!is_attention("kd,97", with(&[0xffe3, 0xffe9])));
+    }
 }
