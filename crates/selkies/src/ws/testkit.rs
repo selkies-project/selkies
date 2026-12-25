@@ -334,6 +334,7 @@ impl Display for FakeDisplay {
 
     async fn restore_virtual_primary(&self) {
         *self.arranged.lock() = false;
+        self.calls.lock().push("put back".into());
     }
 
     async fn current_root_size(&self) -> Option<(i32, i32)> {

@@ -4439,11 +4439,11 @@ impl WsService {
     /// Stop the primary capture once nothing decodes it: the last unpaused consumer hid its tab
     /// or disconnected; only a pending reconnect grace keeps the capture warm.
     pub(crate) async fn stop_primary_if_unconsumed(&self, reason: &str) {
+        if !self.reg.lock().running.contains(PRIMARY_DISPLAY) {
+            return self.settle_host(false).await;
+        }
         let consumers = {
             let reg = self.reg.lock();
-            if !reg.running.contains(PRIMARY_DISPLAY) {
-                return;
-            }
             let pending_grace = reg
                 .owners
                 .get(PRIMARY_DISPLAY)
@@ -4473,7 +4473,12 @@ impl WsService {
             return;
         }
         let shown = !self.st.lock().displays.is_empty();
-        if coming || shown || !self.reg.lock().running.is_empty() {
+        let watched = {
+            let reg = self.reg.lock();
+            // A viewer whose controller left asks for the video again only after some seconds.
+            !reg.running.is_empty() || !reg.active_primary_consumers(None).is_empty()
+        };
+        if coming || shown || watched {
             self.deps.display.ensure_virtual_primary().await;
         } else {
             self.deps.display.restore_virtual_primary().await;

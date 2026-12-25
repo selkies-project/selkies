@@ -5226,3 +5226,38 @@ async fn the_last_viewer_leaving_puts_the_host_back() {
     assert!(!rig.primary_capture().is_capturing_now());
     assert!(!*rig.display.arranged.lock(), "nobody is there");
 }
+
+/// The controller's page leaves, the viewer's stays and has not asked again yet, which its page does
+/// once it saw nothing for some seconds.
+#[tokio::test]
+async fn the_host_stays_arranged_as_a_controller_leaves_a_viewer() {
+    let rig = monitors(1);
+    let mut owner = rig.owner("a").await;
+    let mut viewer = rig.viewer().await;
+    viewer.say(&viewer_settings(PRIMARY_DISPLAY)).await;
+    settle().await;
+    rig.display.calls.lock().clear();
+    owner.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let calls = rig.display.calls.lock().clone();
+    assert!(!calls.iter().any(|c| c == "put back"), "{calls:?}");
+    assert!(*rig.display.arranged.lock());
+    viewer.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!*rig.display.arranged.lock(), "nobody is there");
+}
+
+/// The same with a viewer that hides its page, then leaves.
+#[tokio::test]
+async fn a_viewer_left_behind_that_stops_its_video_puts_the_host_back() {
+    let rig = monitors(1);
+    let mut owner = rig.owner("a").await;
+    let mut viewer = rig.viewer().await;
+    viewer.say(&viewer_settings(PRIMARY_DISPLAY)).await;
+    settle().await;
+    owner.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    viewer.say("STOP_VIDEO").await;
+    settle().await;
+    assert!(!*rig.display.arranged.lock(), "nobody watches");
+}
