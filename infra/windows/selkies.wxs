@@ -27,6 +27,12 @@
   SYSTEM. So a repair runs no program: it leaves the service and the rule alone
   and puts back files, keys, and the shortcut from the installer's own tables.
 
+  Removing the product also takes the rules Windows itself made for the program,
+  as it asked about a server started by hand, and has the program remove what it
+  keeps of the user who removes it (`selkies service forget`), as that user and
+  not as SYSTEM, which would follow a link of any user's. Other users run that
+  command themselves; the docs say so.
+
   No password is a property here, since the installer's log holds every property.
   The last dialog and the Start menu run `selkies service password` as the user.
 
@@ -128,7 +134,7 @@
                   ExeCommand="advfirewall firewall delete rule name=&quot;Selkies&quot; program=&quot;[#selkies.exe]&quot;"
                   Execute="rollback" Impersonate="no" Return="ignore" />
     <CustomAction Id="RemoveRule" Property="NetshExe"
-                  ExeCommand="advfirewall firewall delete rule name=&quot;Selkies&quot; program=&quot;[#selkies.exe]&quot;"
+                  ExeCommand="advfirewall firewall delete rule name=all program=&quot;[#selkies.exe]&quot;"
                   Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="AddTcpRule" Property="NetshExe"
                   ExeCommand="advfirewall firewall add rule name=&quot;Selkies&quot; dir=in action=allow program=&quot;[#selkies.exe]&quot; profile=private protocol=TCP"
@@ -136,6 +142,9 @@
     <CustomAction Id="AddUdpRule" Property="NetshExe"
                   ExeCommand="advfirewall firewall add rule name=&quot;Selkies&quot; dir=in action=allow program=&quot;[#selkies.exe]&quot; profile=private protocol=UDP"
                   Execute="deferred" Impersonate="no" Return="check" />
+
+    <CustomAction Id="ForgetUser" FileKey="selkies.exe" ExeCommand="service forget"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
 
     <CustomAction Id="OfferPassword" Property="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT"
                   Value="Set the password of my server now. It does not start without one." />
@@ -151,8 +160,10 @@
       <DeleteServices>NOT UPGRADINGPRODUCTCODE</DeleteServices>
       <Custom Action="NameSc" Sequence="1001" />
       <Custom Action="NameNetsh" Sequence="1002" />
+      <!-- Between StopServices (1900) and RemoveFiles (3500) -->
+      <Custom Action="ForgetUser" Sequence="1950">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="UndoRule" Sequence="6401">&amp;Firewall=3 AND NOT Installed AND NOT REPLACED</Custom>
-      <Custom Action="RemoveRule" Sequence="6402">(&amp;Firewall=3 AND !Firewall&lt;&gt;3) OR (&amp;Firewall=2 AND NOT UPGRADINGPRODUCTCODE)</Custom>
+      <Custom Action="RemoveRule" Sequence="6402">(&amp;Firewall=3 AND !Firewall&lt;&gt;3) OR ((&amp;Firewall=2 OR REMOVE~="ALL") AND NOT UPGRADINGPRODUCTCODE)</Custom>
       <Custom Action="AddTcpRule" Sequence="6403">&amp;Firewall=3 AND !Firewall&lt;&gt;3</Custom>
       <Custom Action="AddUdpRule" Sequence="6404">&amp;Firewall=3 AND !Firewall&lt;&gt;3</Custom>
       <Custom Action="UndoService" Sequence="6405">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND</Custom>
@@ -206,6 +217,8 @@
                  HideCondition="REPLACED" Text="Let private networks reach it (a rule in Windows' firewall)" />
         <Control Id="FirewallText" Type="Text" X="37" Y="163" Width="308" Height="25" NoPrefix="yes" HideCondition="REPLACED"
                  Text="The rule is for this program alone, in networks that Windows has as private." />
+        <Control Id="Changes" Type="Text" X="25" Y="193" Width="320" Height="38" NoPrefix="yes"
+                 Text="It adds no driver, no sound or display device, and no other autostart. While a page streams, the display stays on and a virtual monitor may become the primary one. Remove it under Apps in Windows' settings." />
       </Dialog>
 
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="ChoiceDlg" Order="1" Condition="NOT Installed" />

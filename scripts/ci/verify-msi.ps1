@@ -7,7 +7,7 @@
 # refuses a folder it did not make, puts the programs in without a service or a
 # firewall rule, and is removed; puts them in with both, repairs them, is
 # upgraded with the arguments of the service kept, and is removed with nothing
-# left behind. The programs state one product, version,
+# left behind but the user's own files. The programs state one product, version,
 # and publisher.
 #
 # Usage: verify-msi.ps1 <folder of the program and the installer> <folder of a later installer>
@@ -101,5 +101,15 @@ Assert ($service.State -eq 'Running') 'the service runs after the upgrade'
 Assert ((Get-Rules).Count -eq 2) 'the rules are there once after the upgrade'
 Invoke-Installer "/i `"$first`"" 1603
 Assert ((Get-Installed).State -eq 'Running') 'an older version is refused and changes nothing'
+# What a server started by hand leaves: a rule Windows made as it asked, and what is kept of the user
+$rule = @{ DisplayName = 'selkies.exe'; Program = "$folder\selkies.exe"; Direction = 'Inbound'; Action = 'Block' }
+New-NetFirewallRule @rule | Out-Null
+$kept = Join-Path $env:LOCALAPPDATA 'Selkies'
+'the password' | & "$folder\selkies.exe" service password
+Assert ($LASTEXITCODE -eq 0 -and (Test-Path "$kept\password.txt")) 'a password is kept'
+Set-Content "$kept\rtc.json" '{}'
 Invoke-Installer "/x `"$second`""
 Assert-Gone
+Assert (@(Get-NetFirewallRule -DisplayName selkies.exe -ErrorAction SilentlyContinue).Count -eq 0) 'nor the rule Windows made'
+Assert (-not (Test-Path "$kept\password.txt")) 'the password is gone'
+Assert (Test-Path "$kept\rtc.json") "the user's own file stays"

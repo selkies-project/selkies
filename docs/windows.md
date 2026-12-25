@@ -15,7 +15,7 @@ On Windows the server streams the desktop of the signed-in user through Win32. A
 
 Run the server in the session whose desktop it streams, by hand or through [the service](#as-a-service). A window of a program running as administrator takes input only from a server that runs as administrator too.
 
-## Install
+## Download and install
 
 Download `selkies-<version>-x86_64.msi` from the [release](https://github.com/selkies-project/selkies/releases/latest) and open it. It installs Selkies for every user of the computer, in `C:\Program Files\Selkies`, with the [display agent](windows-drivers.md#virtual-monitors) and the licenses beside it, and asks for two things, both off unless you tick them:
 
@@ -24,7 +24,7 @@ Download `selkies-<version>-x86_64.msi` from the [release](https://github.com/se
 
 The last page offers to set your password. The server does not start without one, and each user who streams has their own: **Selkies password** in the Start menu asks for it again. Within a minute the page is at `http://localhost:8080`. Sign in with the name of your Windows account.
 
-The installer is not signed yet, so Windows warns that its publisher is unknown. Check that the file is the one the project built:
+The files are built from the tagged source by the project's [release workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/release.yaml). The installer is not signed yet, so Windows warns that its publisher is unknown. Check that the file is the one the project built:
 
 ```
 gh attestation verify selkies-<version>-x86_64.msi --repo selkies-project/selkies
@@ -34,7 +34,33 @@ gh attestation verify selkies-<version>-x86_64.msi --repo selkies-project/selkie
 
 Open the installer of a newer version to upgrade. It stops the service, exchanges the programs, and starts the service again; its arguments, the firewall rule, and every user's password and settings stay. A server that was started by hand goes on with the old version until you restart it. An older version is refused while a newer one is installed.
 
-Remove Selkies in Windows' settings under **Apps**. The service goes too, one that `selkies.exe service install` made included, and so does the firewall rule. What each user has in `%LOCALAPPDATA%\Selkies` stays; delete it by hand.
+Remove Selkies in Windows' settings under **Apps**. That takes the programs, the service with its helper, one that `selkies.exe service install` made included, and the firewall rules for the program, those Windows made when it asked about it among them. Of the user who removes it, it also takes the server's certificate and key, the password, the logs, and a saved display layout. Your own files in `%LOCALAPPDATA%\Selkies` stay: `rtc.json`, a tokens file, and printed documents.
+
+What is kept of another user stays too, since the installer does not reach into other profiles. Have each run `"C:\Program Files\Selkies\selkies.exe" service forget` before you remove it, or delete `%LOCALAPPDATA%\Selkies` by hand.
+
+Without the installer, end the server, run `selkies.exe service uninstall` as administrator where the service was installed, then `selkies.exe service forget`, and delete the program.
+
+### What it changes on the computer
+
+The installer adds only this:
+
+| What | When | Gone |
+| --- | --- | --- |
+| `C:\Program Files\Selkies`, **Selkies password** in the Start menu, and the key `HKLM\Software\Selkies` | Always | With its removal |
+| The service `Selkies`, which starts with Windows and starts the server as somebody signs in | Only if you tick it, or name `Service` | With its removal, or `service uninstall` |
+| Two inbound firewall rules for this program, in private networks | Only if you tick it, or name `Firewall` | With its removal |
+
+It installs no driver, no sound or display device, and no certificate into Windows' store. The server, once it runs:
+
+- keeps its own files in `%LOCALAPPDATA%\Selkies` of the user, listed under [Files](#files);
+- keeps the display on while a page streams, and makes a virtual monitor the primary display where a driver for one is installed, until the last page leaves ([Displays](#displays));
+- changes the settings of a Virtual Display Driver only from **Manage displays**, as administrator;
+- turns the host's monitors black and its keyboard and mouse off only with `--privacy-screen`;
+- shows the prompts for administrator rights only with `--secure-desktop`, and then sets a policy of Windows for the moment of each `Ctrl+Alt+Del` ([more](#the-lock-screen-and-prompts-for-administrator-rights)).
+
+### What it contacts
+
+The server has no telemetry and looks for no updates. It answers the browsers that connect to it. With `--mode=webrtc`, which is not the default, it and the browser also ask STUN servers for the address they are seen under, which so learn that address: the public ones of Google and Cloudflare, also behind a TURN or STUN server of your own. An RTC configuration file (`--rtc-config-json`) names yours alone. Any other service is contacted only where you configure it: a TURN server, a webhook of the audit log, another machine over VNC.
 
 ### Without a dialog
 
@@ -67,7 +93,7 @@ The server ends in order on Ctrl-C, when its console closes, and when Windows si
 
 ### Files
 
-What the server keeps is in `%LOCALAPPDATA%\Selkies`, which no account but yours, SYSTEM, and the Administrators may open: the self-signed certificate and its key, the print spool, and the saved display layout. `rtc.json`, the file of `--rtc-config-json`, is looked for there too.
+What the server keeps is in `%LOCALAPPDATA%\Selkies`, which no account but yours, SYSTEM, and the Administrators may open: the self-signed certificate and its key, the password that `selkies service password` asked for (`password.txt`), the logs of a server the service started, the print spool, and the saved display layout. `rtc.json`, the file of `--rtc-config-json`, is looked for there too.
 
 A file with a secret in it that another account may read, change, or owns is refused: the password file, a `--tokens-file`, a TLS key, and an RTC configuration file, which may name the login of a TURN server. So is a certificate that another account may change or owns. Files made at the root of a drive let every signed-in account change them, and files made in Program Files let every account read them. Take the inherited rights away and grant your own:
 
