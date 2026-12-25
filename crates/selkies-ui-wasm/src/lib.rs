@@ -246,6 +246,11 @@ pub enum CoreEvent {
         /// `true` for dark mode, `false` for light mode.
         dark: bool,
     },
+    /// Updates host display presentation mode (`"windowed"`, `"fullscreen"`, or `"seamless"`).
+    DisplayMode {
+        /// Display mode identifier string.
+        mode: String,
+    },
     /// Live capture, encode, and decode pipeline metadata reported by the host.
     StreamInfo {
         /// Server display backend name (for example `"wayland"` or `"x11"`).
@@ -490,8 +495,8 @@ impl WasmUi {
         state.pelorus_enabled = config.pelorus.unwrap_or(false);
 
         let metrics = DisplayMetrics {
-            width: config.width,
-            height: config.height,
+            width: config.width.max(1),
+            height: config.height.max(1),
             scale: sanitize_scale(config.scale),
             insets: [0.0; 4],
             touch: config.touch,
@@ -755,6 +760,20 @@ impl WasmUi {
                 self.ui.mark_dirty();
                 true
             }
+            CoreEvent::DisplayMode { mode } => {
+                let parsed = parse_display_mode(&mode);
+                if self
+                    .ui
+                    .state
+                    .snapshot
+                    .capabilities
+                    .allows_display_mode(parsed)
+                {
+                    self.ui.state.snapshot.display_mode = parsed;
+                    self.ui.mark_dirty();
+                }
+                true
+            }
             CoreEvent::StreamInfo {
                 backend,
                 capture,
@@ -1004,23 +1023,28 @@ pub unsafe extern "C" fn selkies_ui_init(ptr: *const u8, len: usize) -> u32 {
     };
     let instance = WasmUi::from_config(config);
     STATE.with(|cell| {
-        *cell.borrow_mut() = Some(instance);
-    });
-    1
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return 0;
+        };
+        *guard = Some(instance);
+        1
+    })
 }
 
 /// Updates logical viewport dimensions, pixel scale, touch flag, and dark-mode polarity.
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_resize(w: u32, h: u32, scale: f32, touch: u32, dark: u32) {
     STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return;
+        };
         let Some(wasm_ui) = guard.as_mut() else {
             return;
         };
         let is_dark = dark != 0;
         let metrics = DisplayMetrics {
-            width: w,
-            height: h,
+            width: w.max(1),
+            height: h.max(1),
             scale: sanitize_scale(scale),
             insets: wasm_ui.ui.metrics.insets,
             touch: touch != 0,
@@ -1049,7 +1073,9 @@ pub unsafe extern "C" fn selkies_ui_push_event(ptr: *const u8, len: usize) -> u3
         return 0;
     };
     STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return 0;
+        };
         let Some(wasm_ui) = guard.as_mut() else {
             return 0;
         };
@@ -1075,12 +1101,31 @@ pub unsafe extern "C" fn selkies_ui_input(ptr: *const u8, len: usize) -> u32 {
     };
     let input = UiInput::from(dto);
     STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return 0;
+        };
         let Some(wasm_ui) = guard.as_mut() else {
             return 0;
         };
         let prev_translucency = wasm_ui.ui.state.translucency;
         let commands = wasm_ui.ui.handle_input(&input);
+        let opens_host_apps = commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                UiCommand::AppsAction { op, .. } if op == "open_dialog" || op == "refresh"
+            )
+        });
+        let opens_host_files = commands
+            .iter()
+            .any(|cmd| matches!(cmd, UiCommand::BrowseFiles { path } if path == "__open_dialog__"));
+        if opens_host_apps && wasm_ui.ui.state.modal == ModalKind::Apps {
+            wasm_ui.ui.state.modal = ModalKind::None;
+            wasm_ui.ui.state.motion.modal_spring.snap(0.0);
+        }
+        if opens_host_files && wasm_ui.ui.state.modal == ModalKind::Files {
+            wasm_ui.ui.state.modal = ModalKind::None;
+            wasm_ui.ui.state.motion.modal_spring.snap(0.0);
+        }
         wasm_ui.pending_commands.extend(commands);
         if wasm_ui.ui.state.translucency != prev_translucency {
             wasm_ui.pending_commands.push(UiCommand::SetSetting {
@@ -1097,7 +1142,9 @@ pub unsafe extern "C" fn selkies_ui_input(ptr: *const u8, len: usize) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_tick(dt_ms: u32, is_gpu: u32) -> i32 {
     STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return -1;
+        };
         let Some(wasm_ui) = guard.as_mut() else {
             return -1;
         };
@@ -1114,7 +1161,9 @@ pub extern "C" fn selkies_ui_tick(dt_ms: u32, is_gpu: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_changed() -> u32 {
     STATE.with(|cell| {
-        let guard = cell.borrow();
+        let Ok(guard) = cell.try_borrow() else {
+            return 0;
+        };
         let Some(wasm_ui) = guard.as_ref() else {
             return 0;
         };
@@ -1126,8 +1175,13 @@ pub extern "C" fn selkies_ui_changed() -> u32 {
 /// `0 = PassThrough`, `1 = UiControl`, `2 = BackdropDismiss`.
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_hit_test(x: f32, y: f32) -> u32 {
+    if !x.is_finite() || !y.is_finite() {
+        return 0;
+    }
     STATE.with(|cell| {
-        let guard = cell.borrow();
+        let Ok(guard) = cell.try_borrow() else {
+            return 0;
+        };
         let Some(wasm_ui) = guard.as_ref() else {
             return 0;
         };
@@ -1143,7 +1197,9 @@ pub extern "C" fn selkies_ui_hit_test(x: f32, y: f32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_input_captured() -> u32 {
     STATE.with(|cell| {
-        let guard = cell.borrow();
+        let Ok(guard) = cell.try_borrow() else {
+            return 0;
+        };
         let Some(wasm_ui) = guard.as_ref() else {
             return 0;
         };
@@ -1156,7 +1212,9 @@ pub extern "C" fn selkies_ui_input_captured() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_cursor() -> u32 {
     STATE.with(|cell| {
-        let guard = cell.borrow();
+        let Ok(guard) = cell.try_borrow() else {
+            return 0;
+        };
         let Some(wasm_ui) = guard.as_ref() else {
             return 0;
         };
@@ -1175,7 +1233,9 @@ pub extern "C" fn selkies_ui_cursor() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_stats_active() -> u32 {
     STATE.with(|cell| {
-        let guard = cell.borrow();
+        let Ok(guard) = cell.try_borrow() else {
+            return 0;
+        };
         let Some(wasm_ui) = guard.as_ref() else {
             return 0;
         };
@@ -1187,7 +1247,9 @@ pub extern "C" fn selkies_ui_stats_active() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_media_panel_open() -> u32 {
     STATE.with(|cell| {
-        let guard = cell.borrow();
+        let Ok(guard) = cell.try_borrow() else {
+            return 0;
+        };
         let Some(wasm_ui) = guard.as_ref() else {
             return 0;
         };
@@ -1200,7 +1262,9 @@ pub extern "C" fn selkies_ui_media_panel_open() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_take_commands() -> usize {
     STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return 0;
+        };
         let Some(wasm_ui) = guard.as_mut() else {
             return 0;
         };
@@ -1217,7 +1281,9 @@ pub extern "C" fn selkies_ui_take_commands() -> usize {
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_draw_gpu() -> *const i32 {
     STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return ptr::null();
+        };
         let Some(wasm_ui) = guard.as_mut() else {
             return ptr::null();
         };
@@ -1234,8 +1300,9 @@ pub extern "C" fn selkies_ui_draw_gpu() -> *const i32 {
 pub extern "C" fn selkies_ui_invalidate_gpu() {
     selkies_ui::font::invalidate_gpu_atlas();
     STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        if let Some(wasm_ui) = guard.as_mut() {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(wasm_ui) = guard.as_mut()
+        {
             wasm_ui.ui.mark_dirty();
         }
     });
@@ -1246,7 +1313,9 @@ pub extern "C" fn selkies_ui_invalidate_gpu() {
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_draw_cpu() -> usize {
     STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return 0;
+        };
         let Some(wasm_ui) = guard.as_mut() else {
             return 0;
         };
@@ -1261,7 +1330,9 @@ pub extern "C" fn selkies_ui_draw_cpu() -> usize {
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_cpu_ptr() -> *const u8 {
     STATE.with(|cell| {
-        let guard = cell.borrow();
+        let Ok(guard) = cell.try_borrow() else {
+            return ptr::null();
+        };
         let Some(wasm_ui) = guard.as_ref() else {
             return ptr::null();
         };
@@ -1279,7 +1350,9 @@ pub extern "C" fn selkies_ui_cpu_ptr() -> *const u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_out_ptr() -> *const u8 {
     STATE.with(|cell| {
-        let guard = cell.borrow();
+        let Ok(guard) = cell.try_borrow() else {
+            return ptr::null();
+        };
         let Some(wasm_ui) = guard.as_ref() else {
             return ptr::null();
         };
@@ -1302,7 +1375,9 @@ pub unsafe extern "C" fn selkies_ui_agent_dispatch(ptr: *const u8, len: usize) -
     // SAFETY: Caller guarantees `(ptr, len)` is readable for the duration of this call.
     let maybe_line = unsafe { read_host_str(ptr, len) };
     STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return 0;
+        };
         let Some(wasm_ui) = guard.as_mut() else {
             return 0;
         };
@@ -1352,12 +1427,24 @@ fn parse_server_setting(value: Value) -> ServerSettingState {
     }
 }
 
-/// Clamps non-finite or non-positive scale factors to `1.0`.
+/// Clamps non-finite, non-positive, or extreme scale factors to a safe range.
 fn sanitize_scale(scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 {
-        scale
+        scale.clamp(0.5, 8.0)
     } else {
         1.0
+    }
+}
+
+/// Parses a display mode identifier string into [`DisplayMode`].
+fn parse_display_mode(raw: &str) -> DisplayMode {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("fullscreen") {
+        DisplayMode::Fullscreen
+    } else if trimmed.eq_ignore_ascii_case("seamless") {
+        DisplayMode::Seamless
+    } else {
+        DisplayMode::Windowed
     }
 }
 
@@ -1761,10 +1848,23 @@ mod tests {
         assert_eq!(selkies_ui_cursor(), 0);
 
         // Hovering the activator yields Grab (2).
-        assert_eq!(
-            send_input_json(r#"{"kind":"pointer_move","x":640.0,"y":700.0}"#),
-            1
-        );
+        let (act_x, act_y) = STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            let el = wasm_ui
+                .ui
+                .last_tree()
+                .find_id("activator")
+                .expect("idle activator element");
+            (el.rect[0] + el.rect[2] * 0.5, el.rect[1] + el.rect[3] * 0.5)
+        });
+        let hover_json = serde_json::json!({
+            "kind": "pointer_move",
+            "x": act_x,
+            "y": act_y,
+        })
+        .to_string();
+        assert_eq!(send_input_json(&hover_json), 1);
         assert_eq!(selkies_ui_cursor(), 2);
 
         // Open dashboard via ToggleDashboard: GPU tick advances open_spring smoothly,
@@ -1871,6 +1971,80 @@ mod tests {
             let wasm_ui = guard.as_ref().expect("initialized");
             assert_eq!(wasm_ui.ui.state.live_gamepads.len(), 1);
             assert_eq!(wasm_ui.ui.state.live_gamepads[0].index, 2);
+        });
+    }
+
+    #[test]
+    fn resize_and_init_sanitize_zero_dimensions_and_display_mode_updates_snapshot() {
+        let zero_init = r#"{
+            "shell": "tactile",
+            "allowed_shells": ["tactile"],
+            "width": 0,
+            "height": 0,
+            "scale": 0.0,
+            "touch": false,
+            "dark": true
+        }"#;
+        assert_eq!(init_with_json(zero_init), 1);
+
+        STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            assert_eq!(wasm_ui.ui.metrics.width, 1);
+            assert_eq!(wasm_ui.ui.metrics.height, 1);
+            assert_eq!(wasm_ui.ui.metrics.scale, 1.0);
+        });
+
+        selkies_ui_resize(0, 0, f32::NAN, 0, 1);
+        STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            assert_eq!(wasm_ui.ui.metrics.width, 1);
+            assert_eq!(wasm_ui.ui.metrics.height, 1);
+            assert_eq!(wasm_ui.ui.metrics.scale, 1.0);
+        });
+
+        assert_eq!(selkies_ui_hit_test(f32::NAN, 10.0), 0);
+        assert_eq!(selkies_ui_hit_test(10.0, f32::INFINITY), 0);
+
+        assert_eq!(
+            push_event_json(r#"{"type":"display_mode","mode":"fullscreen"}"#),
+            1
+        );
+        STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            assert_eq!(
+                wasm_ui.ui.state.snapshot.display_mode,
+                DisplayMode::Fullscreen
+            );
+        });
+
+        // Seamless is disallowed on web capabilities and must not overwrite display_mode.
+        assert_eq!(
+            push_event_json(r#"{"type":"display_mode","mode":"seamless"}"#),
+            1
+        );
+        STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            assert_eq!(
+                wasm_ui.ui.state.snapshot.display_mode,
+                DisplayMode::Fullscreen
+            );
+        });
+
+        assert_eq!(
+            push_event_json(r#"{"type":"display_mode","mode":"windowed"}"#),
+            1
+        );
+        STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            assert_eq!(
+                wasm_ui.ui.state.snapshot.display_mode,
+                DisplayMode::Windowed
+            );
         });
     }
 }

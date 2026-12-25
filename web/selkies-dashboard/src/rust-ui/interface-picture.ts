@@ -320,6 +320,7 @@ export class InterfacePicture {
   private readonly gl: WebGL2RenderingContext;
   private readonly onContextRestored: () => void;
   private readonly textures = new Map<number, WebGLTexture>();
+  private readonly textureSizes = new Map<number, { width: number; height: number }>();
   private readonly floatScratch = new DataView(new ArrayBuffer(4));
 
   private program: WebGLProgram | null = null;
@@ -330,7 +331,11 @@ export class InterfacePicture {
 
   private logicalWidth = 1;
   private logicalHeight = 1;
-  private scale = 1;
+  private scaleX = 1;
+  private scaleY = 1;
+  private maxFbWidth = 4096;
+  private maxFbHeight = 4096;
+  private maxTexSize = 4096;
   private contextLost = false;
   private hadContent = false;
   private vboCapacityBytes = 0;
@@ -344,6 +349,7 @@ export class InterfacePicture {
     this.viewportLoc = null;
     this.texLoc = null;
     this.textures.clear();
+    this.textureSizes.clear();
     this.vboCapacityBytes = 0;
   };
 
@@ -371,17 +377,22 @@ export class InterfacePicture {
   }
 
   /**
-   * Updates the logical viewport size and physical backing store dimensions.
+   * Updates the logical viewport size and physical backing store dimensions,
+   * clamped to the GPU's `MAX_RENDERBUFFER_SIZE` and `MAX_VIEWPORT_DIMS`.
    * @param logicalWidth Viewport width in CSS pixels.
    * @param logicalHeight Viewport height in CSS pixels.
    * @param scale Device pixel ratio.
    */
   resize(logicalWidth: number, logicalHeight: number, scale: number): void {
-    this.logicalWidth = Math.max(1, Math.round(logicalWidth));
-    this.logicalHeight = Math.max(1, Math.round(logicalHeight));
-    this.scale = Math.max(1, scale);
-    const fbWidth = Math.max(1, Math.round(this.logicalWidth * this.scale));
-    const fbHeight = Math.max(1, Math.round(this.logicalHeight * this.scale));
+    const safeW = Number.isFinite(logicalWidth) ? logicalWidth : 1;
+    const safeH = Number.isFinite(logicalHeight) ? logicalHeight : 1;
+    const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+    this.logicalWidth = Math.max(1, Math.round(safeW));
+    this.logicalHeight = Math.max(1, Math.round(safeH));
+    const fbWidth = Math.max(1, Math.min(Math.round(this.logicalWidth * safeScale), this.maxFbWidth));
+    const fbHeight = Math.max(1, Math.min(Math.round(this.logicalHeight * safeScale), this.maxFbHeight));
+    this.scaleX = fbWidth / this.logicalWidth;
+    this.scaleY = fbHeight / this.logicalHeight;
     if (this.canvas.width !== fbWidth || this.canvas.height !== fbHeight) {
       this.canvas.width = fbWidth;
       this.canvas.height = fbHeight;
@@ -399,7 +410,8 @@ export class InterfacePicture {
     const gl = this.gl;
 
     const basePtr = headerPtr >>> 0;
-    if (basePtr === 0 || basePtr + HEADER_I32_LEN * 4 > memoryBuffer.byteLength) {
+    const memLen = memoryBuffer.byteLength;
+    if (memLen === 0 || basePtr === 0 || basePtr + HEADER_I32_LEN * 4 > memLen) {
       this.clearIfDirty();
       return;
     }
@@ -447,8 +459,16 @@ export class InterfacePicture {
       return;
     }
 
+    const callsByteLen = callCount * CALL_I32_LEN * 4;
     const instanceBytes = instanceCount * UI_INSTANCE_BYTES;
-    if (instancesPtr === 0 || instancesPtr + instanceBytes > memoryBuffer.byteLength) {
+    if (
+      memoryBuffer.byteLength === 0 ||
+      instancesPtr === 0 ||
+      instanceBytes <= 0 ||
+      instancesPtr + instanceBytes > memoryBuffer.byteLength ||
+      callsByteLen <= 0 ||
+      callsByteOffset + callsByteLen > memoryBuffer.byteLength
+    ) {
       this.clearIfDirty();
       return;
     }
@@ -479,7 +499,9 @@ export class InterfacePicture {
       this.vboCapacityBytes = Math.max(instanceBytes, this.vboCapacityBytes * 2);
       gl.bufferData(gl.ARRAY_BUFFER, this.vboCapacityBytes, gl.DYNAMIC_DRAW);
     }
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, instanceData);
+    if (instanceData.byteLength > 0 && instanceData.byteLength <= this.vboCapacityBytes) {
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, instanceData);
+    }
 
     const calls = new Int32Array(memoryBuffer, callsByteOffset, callCount * CALL_I32_LEN);
     let boundBaseInstance = -1;
@@ -500,12 +522,12 @@ export class InterfacePicture {
       if (count <= 0 || firstInstance < 0 || firstInstance + count > instanceCount) continue;
 
       if (hasClip) {
-        const sx = Math.max(0, Math.floor(clipX * this.scale));
-        const sw = Math.max(0, Math.ceil((clipX + clipW) * this.scale) - sx);
-        const topPhys = Math.floor(clipY * this.scale);
-        const bottomPhys = Math.ceil((clipY + clipH) * this.scale);
-        const sh = Math.max(0, bottomPhys - topPhys);
-        const sy = Math.max(0, fbHeight - bottomPhys);
+        const sx = Math.max(0, Math.min(fbWidth, Math.floor(clipX * this.scaleX)));
+        const sw = Math.max(0, Math.min(fbWidth - sx, Math.ceil((clipX + clipW) * this.scaleX) - sx));
+        const topPhys = Math.floor(clipY * this.scaleY);
+        const bottomPhys = Math.ceil((clipY + clipH) * this.scaleY);
+        const sy = Math.max(0, Math.min(fbHeight, fbHeight - bottomPhys));
+        const sh = Math.max(0, Math.min(fbHeight - sy, bottomPhys - topPhys));
         if (!scissorEnabled) {
           gl.enable(gl.SCISSOR_TEST);
           scissorEnabled = true;
@@ -549,6 +571,7 @@ export class InterfacePicture {
     const gl = this.gl;
     for (const tex of this.textures.values()) gl.deleteTexture(tex);
     this.textures.clear();
+    this.textureSizes.clear();
     if (this.instanceVbo) gl.deleteBuffer(this.instanceVbo);
     if (this.vao) gl.deleteVertexArray(this.vao);
     if (this.program) gl.deleteProgram(this.program);
@@ -559,6 +582,21 @@ export class InterfacePicture {
 
   private initPipeline(): void {
     const gl = this.gl;
+    const maxRbRaw: unknown = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE);
+    const maxRb = typeof maxRbRaw === 'number' && Number.isFinite(maxRbRaw) && maxRbRaw > 0 ? maxRbRaw : 4096;
+    const maxTexRaw: unknown = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    this.maxTexSize =
+      typeof maxTexRaw === 'number' && Number.isFinite(maxTexRaw) && maxTexRaw > 0 ? maxTexRaw : 4096;
+    const maxVpRaw: unknown = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
+    let maxVpW = maxRb;
+    let maxVpH = maxRb;
+    if ((maxVpRaw instanceof Int32Array || maxVpRaw instanceof Float32Array) && maxVpRaw.length >= 2) {
+      if (Number.isFinite(maxVpRaw[0]) && maxVpRaw[0] > 0) maxVpW = maxVpRaw[0];
+      if (Number.isFinite(maxVpRaw[1]) && maxVpRaw[1] > 0) maxVpH = maxVpRaw[1];
+    }
+    this.maxFbWidth = Math.max(1, Math.min(maxRb, maxVpW));
+    this.maxFbHeight = Math.max(1, Math.min(maxRb, maxVpH));
+
     this.program = linkProgram(gl);
     this.viewportLoc = gl.getUniformLocation(this.program, 'u_viewport');
     this.texLoc = gl.getUniformLocation(this.program, 'u_tex');
@@ -610,9 +648,28 @@ export class InterfacePicture {
       const bpp = uploads[base + 6];
       const pixelsPtr = uploads[base + 7] >>> 0;
 
-      if (texId <= 0 || w <= 0 || h <= 0 || (bpp !== 1 && bpp !== 4)) continue;
+      if (
+        texId <= 0 ||
+        w <= 0 ||
+        h <= 0 ||
+        x < 0 ||
+        y < 0 ||
+        w > this.maxTexSize ||
+        h > this.maxTexSize ||
+        (bpp !== 1 && bpp !== 4)
+      ) {
+        continue;
+      }
       const byteLen = w * h * bpp;
-      if (pixelsPtr === 0 || pixelsPtr + byteLen > memoryBuffer.byteLength) continue;
+      if (
+        !Number.isSafeInteger(byteLen) ||
+        byteLen <= 0 ||
+        memoryBuffer.byteLength === 0 ||
+        pixelsPtr === 0 ||
+        pixelsPtr + byteLen > memoryBuffer.byteLength
+      ) {
+        continue;
+      }
 
       let tex = this.textures.get(texId);
       const created = !tex;
@@ -622,6 +679,13 @@ export class InterfacePicture {
         if (!allocated) continue;
         tex = allocated;
         this.textures.set(texId, tex);
+      }
+
+      if (!isFull) {
+        const size = this.textureSizes.get(texId);
+        if (!size || x + w > size.width || y + h > size.height) {
+          continue;
+        }
       }
 
       gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -638,6 +702,7 @@ export class InterfacePicture {
       const format = isAlpha ? gl.RED : gl.RGBA;
       if (isFull) {
         gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, w, h, 0, format, gl.UNSIGNED_BYTE, pixels);
+        this.textureSizes.set(texId, { width: w, height: h });
       } else {
         gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, format, gl.UNSIGNED_BYTE, pixels);
       }
@@ -652,6 +717,7 @@ export class InterfacePicture {
       if (tex) {
         gl.deleteTexture(tex);
         this.textures.delete(texId);
+        this.textureSizes.delete(texId);
       }
     }
   }

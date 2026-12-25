@@ -256,6 +256,7 @@ export type WasmEvent =
   | { type: 'toggle_dashboard' }
   | { type: 'toast'; level: 'info' | 'success' | 'warn' | 'error'; message: string }
   | { type: 'theme'; dark: boolean }
+  | { type: 'display_mode'; mode: WasmDisplayMode }
   | {
       type: 'stream_info';
       backend: string;

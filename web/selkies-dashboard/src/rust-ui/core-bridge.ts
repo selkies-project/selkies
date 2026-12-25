@@ -68,6 +68,7 @@ import { sessionAuthHeaders, withSessionToken } from '../../../selkies-web-core/
 import { STATS_EVENT } from '../../../selkies-web-core/lib/stream-stats.ts';
 import { NO_GRANTS, isViewerGrants, type ViewerGrants } from '../../../selkies-web-core/lib/viewer-grants.ts';
 import { showVirtualKeyboard } from '../../../selkies-web-core/lib/virtual-keyboard.ts';
+import type { HostDialogKind, HostDialogsController } from './host-dialogs';
 import type { CpuPicture, InterfacePicture } from './interface-picture';
 import {
   RUST_SHELL_IDS,
@@ -75,6 +76,7 @@ import {
   type UiCommand,
   type WasmAppEntry,
   type WasmAudioDeviceEntry,
+  type WasmDisplayMode,
   type WasmEvent,
   type WasmFileEntry,
   type WasmTransportKind,
@@ -154,6 +156,7 @@ export interface CoreBridgeOptions {
   bridge: WasmUiBridge;
   dashboardRoot: HTMLElement;
   canvas: HTMLCanvasElement;
+  hostDialogs: HostDialogsController;
   gpuPicture: InterfacePicture | null;
   cpuPicture: CpuPicture | null;
   allowedShells: readonly RustShellId[];
@@ -316,6 +319,7 @@ export class CoreBridge {
   private readonly bridge: WasmUiBridge;
   private readonly dashboardRoot: HTMLElement;
   private readonly canvas: HTMLCanvasElement;
+  private readonly hostDialogs: HostDialogsController;
   private readonly gpuPicture: InterfacePicture | null;
   private readonly cpuPicture: CpuPicture | null;
   private readonly isGpu: boolean;
@@ -370,6 +374,7 @@ export class CoreBridge {
     this.bridge = options.bridge;
     this.dashboardRoot = options.dashboardRoot;
     this.canvas = options.canvas;
+    this.hostDialogs = options.hostDialogs;
     this.gpuPicture = options.gpuPicture;
     this.cpuPicture = options.cpuPicture;
     this.isGpu = options.gpuPicture !== null;
@@ -393,12 +398,17 @@ export class CoreBridge {
     navigator.mediaDevices?.addEventListener?.('devicechange', this.handleDeviceChange);
 
     window.__selkiesUiAgent = (cmd: string): string => {
-      const reply = this.bridge.agentDispatch(cmd);
-      this.drainCommands();
-      this.syncInputCapture();
-      this.syncOverlaySubscriptions();
-      this.scheduleFrame();
-      return reply;
+      try {
+        const reply = this.bridge.agentDispatch(cmd);
+        this.drainCommands();
+        this.syncInputCapture();
+        this.syncOverlaySubscriptions();
+        this.scheduleFrame();
+        return reply;
+      } catch (err) {
+        console.error('[selkies-ui] runtime error:', err);
+        return JSON.stringify({ reply: 'error', message: errorMessage(err) });
+      }
     };
 
     this.seedInitialState();
@@ -424,12 +434,17 @@ export class CoreBridge {
    */
   dispatchInput(input: WasmUiInput): boolean {
     if (this.disposed) return false;
-    const accepted = this.bridge.sendInput(input) !== 0;
-    this.drainCommands();
-    this.syncInputCapture();
-    this.syncOverlaySubscriptions();
-    this.scheduleFrame();
-    return accepted;
+    try {
+      const accepted = this.bridge.sendInput(input) !== 0;
+      this.drainCommands();
+      this.syncInputCapture();
+      this.syncOverlaySubscriptions();
+      this.scheduleFrame();
+      return accepted;
+    } catch (err) {
+      console.error('[selkies-ui] runtime error:', err);
+      return false;
+    }
   }
 
   /**
@@ -438,8 +453,40 @@ export class CoreBridge {
    */
   notifyTheme(dark: boolean): void {
     if (this.disposed) return;
-    this.bridge.pushEvent({ type: 'theme', dark });
-    this.scheduleFrame();
+    this.hostDialogs.setDark(dark);
+    try {
+      this.bridge.pushEvent({ type: 'theme', dark });
+      this.scheduleFrame();
+    } catch (err) {
+      console.error('[selkies-ui] runtime error:', err);
+    }
+  }
+
+  /**
+   * Pushes a host display-mode transition (such as `fullscreenchange`) into
+   * WASM so the active shell's display mode state stays accurate.
+   * @param mode Active display presentation mode.
+   */
+  notifyDisplayMode(mode: WasmDisplayMode): void {
+    if (this.disposed) return;
+    try {
+      this.bridge.pushEvent({ type: 'display_mode', mode });
+      this.scheduleFrame();
+    } catch (err) {
+      console.error('[selkies-ui] runtime error:', err);
+    }
+  }
+
+  /**
+   * Synchronizes `selkies-web-core` sidebar visibility and focus when a React
+   * host dialog opens or closes.
+   */
+  notifyHostDialogChange(): void {
+    if (this.disposed) return;
+    if (this.hostDialogs.isOpen() && document.activeElement === this.canvas) {
+      this.canvas.blur();
+    }
+    this.syncInputCapture();
   }
 
   /** Schedules a render pass if one is not already queued. */
@@ -563,39 +610,45 @@ export class CoreBridge {
 
   private renderTick(now: number): void {
     if (this.disposed) return;
-    let dtMs = 16;
-    if (this.lastFrameAt !== null) {
-      dtMs = Math.min(MAX_TICK_DT_MS, Math.max(0, Math.round(now - this.lastFrameAt)));
-    } else if (this.wakeScheduledAt !== null) {
-      dtMs = Math.max(1, Math.round(now - this.wakeScheduledAt));
-      this.wakeScheduledAt = null;
-    }
-    this.lastFrameAt = now;
-
-    const nextWake = this.bridge.tick(dtMs, this.isGpu);
-    this.drainCommands();
-    this.syncInputCapture();
-    this.syncOverlaySubscriptions();
-
-    if (this.bridge.changed()) {
-      if (this.gpuPicture) {
-        this.bridge.drawGpu(this.gpuPicture);
-      } else if (this.cpuPicture) {
-        this.bridge.drawCpu(this.cpuPicture);
+    try {
+      let dtMs = 16;
+      if (this.lastFrameAt !== null) {
+        dtMs = Math.min(MAX_TICK_DT_MS, Math.max(0, Math.round(now - this.lastFrameAt)));
+      } else if (this.wakeScheduledAt !== null) {
+        dtMs = Math.max(1, Math.round(now - this.wakeScheduledAt));
+        this.wakeScheduledAt = null;
       }
-    }
+      this.lastFrameAt = now;
 
-    if (this.bridge.changed() || (nextWake >= 0 && nextWake <= RAF_WAKE_THRESHOLD_MS)) {
-      this.scheduleFrame();
-    } else if (nextWake > RAF_WAKE_THRESHOLD_MS) {
-      this.lastFrameAt = null;
-      this.wakeScheduledAt = now;
-      this.wakeTimerId = setTimeout(() => {
-        this.wakeTimerId = null;
+      const nextWake = this.bridge.tick(dtMs, this.isGpu);
+      this.drainCommands();
+      this.syncInputCapture();
+      this.syncOverlaySubscriptions();
+
+      if (this.bridge.changed()) {
+        if (this.gpuPicture) {
+          this.bridge.drawGpu(this.gpuPicture);
+        } else if (this.cpuPicture) {
+          this.bridge.drawCpu(this.cpuPicture);
+        }
+      }
+
+      if (this.bridge.changed() || (nextWake >= 0 && nextWake <= RAF_WAKE_THRESHOLD_MS)) {
         this.scheduleFrame();
-      }, nextWake);
-    } else {
-      // Completely idle: zero pending RAF callbacks and zero timers.
+      } else if (nextWake > RAF_WAKE_THRESHOLD_MS) {
+        this.lastFrameAt = null;
+        this.wakeScheduledAt = now;
+        this.wakeTimerId = setTimeout(() => {
+          this.wakeTimerId = null;
+          this.scheduleFrame();
+        }, nextWake);
+      } else {
+        // Completely idle: zero pending RAF callbacks and zero timers.
+        this.lastFrameAt = null;
+        this.wakeScheduledAt = null;
+      }
+    } catch (err) {
+      console.error('[selkies-ui] runtime error:', err);
       this.lastFrameAt = null;
       this.wakeScheduledAt = null;
     }
@@ -603,6 +656,14 @@ export class CoreBridge {
 
   private handleCoreMessage(message: Record<string, unknown>): void {
     if (this.disposed) return;
+    try {
+      this.handleCoreMessageInner(message);
+    } catch (err) {
+      console.error('[selkies-ui] runtime error:', err);
+    }
+  }
+
+  private handleCoreMessageInner(message: Record<string, unknown>): void {
     const type = stringOr(message.type);
     if (!type) return;
 
@@ -1058,7 +1119,7 @@ export class CoreBridge {
         break;
       }
       case 'set_input_ownership': {
-        const captured = cmd.data === 'osd_captured' || cmd.data === 'hub';
+        const captured = cmd.data === 'osd_captured' || cmd.data === 'hub' || this.hostDialogs.isOpen();
         this.applyInputCapture(captured);
         break;
       }
@@ -1106,7 +1167,11 @@ export class CoreBridge {
         break;
       }
       case 'browse_files': {
-        void this.browseFiles(cmd.data.path);
+        if (cmd.data.path === '__open_dialog__') {
+          this.openHostDialog('files');
+        } else {
+          void this.browseFiles(cmd.data.path);
+        }
         break;
       }
       case 'download_file': {
@@ -1302,6 +1367,7 @@ export class CoreBridge {
                 : null;
         if (scheme) {
           safeSetStorage('theme', scheme);
+          this.hostDialogs.setDark(scheme === 'dark');
         }
         postToCore({ type: 'setColorScheme', value: scheme });
         return;
@@ -1404,7 +1470,7 @@ export class CoreBridge {
   }
 
   private launchSecondDisplay(direction: string): void {
-    const explicit = oneOf(direction, EXPLICIT_DIRECTIONS);
+    const explicit = oneOf(direction.trim().toLowerCase(), EXPLICIT_DIRECTIONS);
     if (explicit) {
       this.openSecondDisplayWindow(explicit);
       return;
@@ -1492,10 +1558,22 @@ export class CoreBridge {
     anchor.remove();
   }
 
+  private openHostDialog(kind: HostDialogKind): void {
+    if (document.activeElement === this.canvas) {
+      this.canvas.blur();
+    }
+    this.hostDialogs.open(kind);
+    this.syncInputCapture();
+  }
+
   private executeAppsAction(op: string, app?: string, jobId?: string): void {
-    if (op === 'refresh' || op === 'list') {
+    if (op === 'open_dialog' || op === 'refresh') {
+      this.openHostDialog('apps');
+      return;
+    }
+    if (op === 'list') {
       sendAppsRequest('list');
-      void this.ensureAppsCatalog(op === 'refresh');
+      void this.ensureAppsCatalog(false);
       return;
     }
     if (op === 'launch' || op === 'install' || op === 'remove' || op === 'update') {
@@ -1712,18 +1790,28 @@ export class CoreBridge {
   }
 
   private syncInputCapture(): void {
-    const captured = this.bridge.inputCaptured();
+    const captured = this.bridge.inputCaptured() || this.hostDialogs.isOpen();
     this.applyInputCapture(captured);
   }
 
   private applyInputCapture(captured: boolean): void {
-    if (captured === this.lastCaptured) return;
+    const hostOpen = this.hostDialogs.isOpen();
+    if (captured === this.lastCaptured) {
+      if (hostOpen && document.activeElement === this.canvas) {
+        this.canvas.blur();
+      }
+      return;
+    }
     this.lastCaptured = captured;
     // Always keep pointerEvents = 'none' so pass-through hits reach the live stream canvas directly.
     this.canvas.style.pointerEvents = 'none';
     this.dashboardRoot.classList.toggle('allow-native-input', true);
     if (captured) {
-      this.canvas.focus({ preventScroll: true });
+      if (!hostOpen) {
+        this.canvas.focus({ preventScroll: true });
+      } else if (document.activeElement === this.canvas) {
+        this.canvas.blur();
+      }
       if (!this.audioDevicesLoaded) {
         void this.enumerateAudioDevices();
       }
