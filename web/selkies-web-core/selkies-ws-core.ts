@@ -10979,9 +10979,9 @@ function buildMultiopusDescription(channels: number): ArrayBuffer | null {
  * surround description), `decode`, `reinitialize`, `reconnected` (a new
  * connection, whichever side holds its socket), `updatePipelineStatus`,
  * and `close`, and posts `decodedAudioData` with interleaved f32 PCM,
- * `decoderInitialized`, `decoderInitFailed`, and `decoderError`; a fatal
- * decoder error is never re-initialized from inside, since a persistent
- * failure would spin, the page drives recovery.
+ * `decoderInitialized`, `decoderInitFailed`, and `decoderError`. A decoder an
+ * error closed is started again by the next packet off the socket's own line,
+ * once in `DECODER_RESTART_MS` at most, and by the next one the page relays.
  *
  * Surround is decoded one elementary stream at a time (`surroundDecoder`):
  * the engines' own multistream decoding either fails outright (WebKit) or
@@ -11007,6 +11007,10 @@ ${opusModuleSource.replace(/^export /gm, '')}
   // can be had, which leaves packets undecoded until the page asks again.
   let opusUrl = null;
   let decoderUnavailable = false;
+  // A decoder closed by an error is started again by the next packet, though no
+  // sooner than this after its last start, so one that always fails cannot spin.
+  const DECODER_RESTART_MS = 5000;
+  let decoderStartedAt = 0;
   // Set once the page hands over the worklet's line; until then decoded packets
   // go back through the page, which is also the path a worklet-less build takes.
   let pcmPort = null;
@@ -11283,17 +11287,14 @@ ${opusModuleSource.replace(/^export /gm, '')}
   }
 
   async function initializeDecoderInWorker() {
-    if (decoderAudio && decoderAudio.state !== 'closed') {
-      try { decoderAudio.close(); } catch (e) { /* ignore */ }
-    }
+    // Whatever its state: a surround one reads closed with one of its streams' decoders, the others open.
+    if (decoderAudio) { try { decoderAudio.close(); } catch (e) { /* closed */ } }
     currentDecodeQueueSize = 0;
     endsSound.length = 0;
     quietAfter = 0;
     decoderUnavailable = false;
+    decoderStartedAt = performance.now();
     const onError = (e) => {
-      // A fatal decoder error is not re-initialized from here: a persistent
-      // failure would spin. The page drives recovery with its 'reinitialize'
-      // message, which also re-checks the codec configuration.
       console.error('[AudioWorker] AudioDecoder error:', e.message, e);
       currentDecodeQueueSize = Math.max(0, currentDecodeQueueSize -1);
       endsSound.shift();
@@ -11407,7 +11408,10 @@ ${opusModuleSource.replace(/^export /gm, '')}
         audioSocketNew = true;
         audioIn.onmessage = (m) => {
           if (m.data.path !== undefined) notePath(m.data.path);
-          if (!decoderAudio || decoderAudio.state !== 'configured') return;
+          if (!decoderAudio || decoderAudio.state !== 'configured') {
+            if (decoderAudio && decoderAudio.state === 'closed' && performance.now() - decoderStartedAt >= DECODER_RESTART_MS) void initializeDecoderInWorker();
+            return;
+          }
           const quiet = (new Uint8Array(m.data.buffer, 1, 1)[0] & ${AUDIO_QUIET}) !== 0;
           if (quiet && m.data.buffer.byteLength <= 2) { forwardQuiet(); return; }
           const frames = extractOpusFrames(m.data.buffer).filter((opus) => opus.byteLength);

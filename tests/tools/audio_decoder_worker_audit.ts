@@ -18,7 +18,8 @@
  * and that every decoder, a stereo
  * stream's and each elementary stream's of a surround one, is configured with
  * the OpusHead of its mono or stereo stream, without which WebKit's GStreamer
- * decoder fails every packet. The page's side runs too: a worker that ends on
+ * decoder fails every packet. A decoder an error closed is started again, once in
+ * five seconds at most. The page's side runs too: a worker that ends on
  * an error it did not catch is followed by another, unless it had run for less
  * than a minute since the one before it did.
  *
@@ -65,6 +66,11 @@ interface StandInFrame {
 }
 
 const toWorklet: ToWorklet[] = [];
+/** Ends the newest decoder with an error. */
+let breakDecoder = (): void => {};
+let decodersMade = 0;
+/** The decoders not closed yet. */
+const open = new Set<object>();
 // The description of each configure, in order.
 const configured: (ArrayBuffer | undefined)[] = [];
 const scope: WorkerScope = { postMessage() {}, onmessage: null, close() {} };
@@ -77,7 +83,13 @@ Object.assign(globalThis, {
   AudioDecoder: class {
     output: (frame: StandInFrame) => void;
     state = 'unconfigured';
-    constructor({ output }: { output: (frame: StandInFrame) => void }) { this.output = output; }
+    constructor({ output, error }: { output: (frame: StandInFrame) => void; error: (e: Error) => void }) {
+      this.output = output;
+      // What WebCodecs does with a packet it cannot decode: the decoder closes and says so.
+      open.add(this);
+      breakDecoder = (): void => { this.state = 'closed'; open.delete(this); error(new Error('injected')); };
+      decodersMade++;
+    }
     static isConfigSupported(): Promise<{ supported: boolean }> { return Promise.resolve({ supported: true }); }
     configure(config: { description?: ArrayBuffer }): void {
       configured.push(config.description);
@@ -91,7 +103,7 @@ Object.assign(globalThis, {
         close() {},
       }), 5);
     }
-    close(): void { this.state = 'closed'; }
+    close(): void { this.state = 'closed'; open.delete(this); }
   },
 });
 vm.runInThisContext(workerSource(readSource(CORE), 'audioDecoderWorkerCode'), { filename: 'audio-decoder-worker.js' });
@@ -176,6 +188,43 @@ surround.set([0, 4, 1, 2, 3, 5], 21);
 await message({ type: 'init', data: { initialPipelineStatus: true, channels: 6, description: surround.buffer } });
 check('each elementary stream of 5.1 is configured with the OpusHead of its stereo or mono stream',
   configured.map(head).join(',') === 'head:2,head:2,head:1,head:1', configured.map(head).join(','));
+
+// A decoder that closes on an error, with audio still coming from the socket.
+{
+  await message({ type: 'init', data: { initialPipelineStatus: true, channels: 2 } });
+  const now = performance.now.bind(performance);
+  let later = 0;
+  performance.now = () => now() + later;
+  toWorklet.length = 0;
+  /** The decoders made and the packets that sound once the decoder fails and `count` more packets come. */
+  const packetsAfterError = async (count: number): Promise<[number, number]> => {
+    const made = decodersMade;
+    toWorklet.length = 0;
+    console.error = (): void => {};
+    breakDecoder();
+    for (let i = 0; i < count; i++) {
+      send([0x01, 0x00, 0xfc, 5]);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return [decodersMade - made, toWorklet.filter((m) => m.audioData).length];
+  };
+  later += 5000;
+  const [made, heard] = await packetsAfterError(4);
+  check('a decoder closed by an error is started again by the next packet, and the ones behind it sound', made === 1 && heard === 3, `${made} ${heard}`);
+  const [again, none] = await packetsAfterError(4);
+  check('one that fails again at once is not', again === 0 && none === 0, `${again} ${none}`);
+  later += 5000;
+  const made2 = decodersMade;
+  send([0x01, 0x00, 0xfc, 5]);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  check('until five seconds after its start', decodersMade - made2 === 1, String(decodersMade - made2));
+}
+
+// A surround decoder one of whose streams' own failed lets go of the others.
+await message({ type: 'init', data: { initialPipelineStatus: true, channels: 6, description: surround.buffer } });
+breakDecoder();
+await message({ type: 'reinitialize' });
+check('a surround decoder started again leaves none of the last one open', open.size === 4, String(open.size));
 
 /** What the page starts for the decoder's worker, as far as the checks drive it. */
 class PageWorker {
