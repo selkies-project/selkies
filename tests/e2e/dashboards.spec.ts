@@ -2508,12 +2508,12 @@ async function layoutToggleBlock(host: Host): Promise<Checks> {
 const tappedSidebar = (host: Host, label: string, run: (page: Page) => Promise<void>): Promise<void> => tapped(host, label, 'default', run);
 
 /** The same in any layout. */
-async function tapped(host: Host, label: string, layout: string, run: (page: Page) => Promise<void>): Promise<void> {
+async function tapped(host: Host, label: string, layout: string, run: (page: Page) => Promise<void>, options: Parameters<Browser['newContext']>[0] = {}): Promise<void> {
     const url = await dashboardServer(host, label, layout);
     try {
         const browser = await launchChromium();
         try {
-            const ctx = await modeContext(browser, 'websockets');
+            const ctx = await modeContext(browser, 'websockets', options);
             await ctx.addInitScript({ content: WIRE_TAP_JS });
             const page = await ctx.newPage();
             await page.goto(url, { waitUntil: 'load' });
@@ -2800,6 +2800,47 @@ async function saidBlock(host: Host, mode: 'websockets' | 'webrtc'): Promise<Che
         }
     } finally {
         if (up) await host.stop();
+    }
+    return res;
+}
+
+/** Collects in `window.__moved` what a transition or an animation moves. */
+const MOVES_JS = `(() => {
+    window.__moved = {};
+    const look = () => {
+        for (const run of document.getAnimations()) {
+            const target = run.effect?.target;
+            if (!target || target.matches('.animate-spin') || !(run.effect.getComputedTiming().duration > 1)) continue;
+            window.__moved[(run.animationName ?? run.transitionProperty) + ' ' + (target.getAttribute('class') ?? target.tagName).slice(0, 40)] = run.effect.getComputedTiming().duration;
+        }
+        requestAnimationFrame(look);
+    };
+    requestAnimationFrame(look);
+})()`;
+
+/** A user who asked the system for less motion: the dashboard opens and shuts without any, and one who did not sees it move. */
+async function lessMotionBlock(host: Host, layout: string): Promise<Checks> {
+    const res = new Checks(`less-motion-${layout}`);
+    for (const asked of ['reduce', 'no-preference'] as const) {
+        await tapped(host, `less-motion-${layout}-${asked}`, layout, async (page) => {
+            await ev(page, MOVES_JS);
+            if (layout === 'default') {
+                await sidebarOpen(page);
+                await sidebarSection(page, 'Shortcuts');
+                await page.locator('#keyboardShortcutsToggle').click();
+                await sidebarClose(page);
+            } else {
+                await openBarSettingsTab(page, 'Video');
+                // What a pseudo-element would move by moves with its element's state, so its time is read, not waited for.
+                const drawn = await ev<string[]>(page, `[...document.querySelectorAll('[role="tab"]')].map((tab) => getComputedStyle(tab, '::after').transitionDuration)`);
+                res.check(asked === 'reduce' ? 'nor does what is drawn after an element' : 'nor is what is drawn after an element still', drawn.length > 0 && drawn.every((time) => (time === '0s') === (asked === 'reduce')), drawn);
+                await barCloseMenus(page);
+                await (await barTool(page, 'button[aria-label="Menu"]'))?.click();
+            }
+            await sleep(500);
+            const moved = Object.keys(await ev<Record<string, number>>(page, 'window.__moved'));
+            res.check(asked === 'reduce' ? 'nothing moves for a user who asked for less motion' : 'and it moves for one who did not', (moved.length === 0) === (asked === 'reduce'), moved.slice(0, 5));
+        }, { reducedMotion: asked });
     }
     return res;
 }
@@ -3507,6 +3548,7 @@ const RUNS: Record<string, Run> = {
     'file-list-keys': async (h) => [await fileListKeysBlock(h)],
     'scroll-keys': async (h) => [await scrollKeysBlock(h)],
     said: async (h) => [await saidBlock(h, 'websockets'), await saidBlock(h, 'webrtc')],
+    'less-motion': async (h) => [await lessMotionBlock(h, 'default'), await lessMotionBlock(h, 'wish')],
     'handle-keys': async (h) => [await handleKeysBlock(h)],
     'second-screen-keys': async (h) => [await secondScreenKeysBlock(h)],
     'toast-keys': async (h) => [await toastKeysBlock(h)],

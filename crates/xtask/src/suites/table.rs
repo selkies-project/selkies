@@ -432,6 +432,7 @@ pub static SUITES: &[Suite] = &[
             "file-list-keys",
             "scroll-keys",
             "said",
+            "less-motion",
         ],
         name: None,
     },
