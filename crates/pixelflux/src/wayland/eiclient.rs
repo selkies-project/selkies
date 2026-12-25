@@ -1674,7 +1674,8 @@ mod tests {
     /// in between reaches nothing. The new keymap starts with no modifier in effect, while the
     /// seat goes on counting the keys each keyboard holds down, a removed one's included: a
     /// press of a key the seat already counts is dropped, and so is a release that leaves it
-    /// counted.
+    /// counted. A keymap change is taken before whatever the socket holds, as the real one's main
+    /// loop may take its D-Bus call ahead of keys sent before it on the EIS connection.
     struct FakeMutter {
         seen: Arc<Mutex<Mutter>>,
         ctl: mpsc::Sender<Ctl>,
@@ -1802,15 +1803,55 @@ mod tests {
             state.update_mask(0, 0, 0, 0, 0, layout);
             (device, state)
         };
-        let mut keyboard = None;
+        let mut keyboard: Option<(reis::request::Device, xkb::State)> = None;
         let mut seat_down: HashMap<u32, u32> = HashMap::new();
         loop {
+            match ctl.recv_timeout(Duration::from_millis(5)) {
+                Ok(Ctl::Set(text, index, reply)) => {
+                    let (delay, switch) = {
+                        let mut out = seen.lock().unwrap();
+                        out.sets.push((text.clone(), index));
+                        (out.delay_ms, out.switch_on_set.take())
+                    };
+                    if let Some(switched) = switch {
+                        if let Some((device, _)) = keyboard.take() {
+                            device.remove();
+                        }
+                        base = switched;
+                        layout = 0;
+                        keyboard = Some(add(&base, layout));
+                        std::thread::sleep(Duration::from_millis(3));
+                    }
+                    std::thread::sleep(Duration::from_millis(delay));
+                    if let Some((device, _)) = keyboard.take() {
+                        device.remove();
+                        let _ = handle.flush();
+                    }
+                    std::thread::sleep(Duration::from_millis(12));
+                    if text.is_some() {
+                        layout = index;
+                    }
+                    keyboard = Some(add(text.as_deref().unwrap_or(&base), layout));
+                    let _ = reply.send(Ok(()));
+                }
+                Ok(Ctl::Switch(text, index)) => {
+                    if let Some((device, _)) = keyboard.take() {
+                        device.remove();
+                        let _ = handle.flush();
+                    }
+                    layout = index;
+                    keyboard = Some(add(&text, layout));
+                    base = text;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
             let mut fds = [libc::pollfd {
                 fd: ctx.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             }];
-            if unsafe { libc::poll(fds.as_mut_ptr(), 1, 5) } > 0 {
+            if unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) } > 0 {
                 if ctx.read().is_err() {
                     return;
                 }
@@ -1819,6 +1860,7 @@ mod tests {
                         let _ = converter.handle_request(req);
                     }
                 }
+                let _ = handle.flush();
             }
             while let Some(req) = converter.next_request() {
                 match req {
@@ -1872,46 +1914,6 @@ mod tests {
                     }
                     _ => {}
                 }
-            }
-            match ctl.try_recv() {
-                Ok(Ctl::Set(text, index, reply)) => {
-                    let (delay, switch) = {
-                        let mut out = seen.lock().unwrap();
-                        out.sets.push((text.clone(), index));
-                        (out.delay_ms, out.switch_on_set.take())
-                    };
-                    if let Some(switched) = switch {
-                        if let Some((device, _)) = keyboard.take() {
-                            device.remove();
-                        }
-                        base = switched;
-                        layout = 0;
-                        keyboard = Some(add(&base, layout));
-                        std::thread::sleep(Duration::from_millis(3));
-                    }
-                    std::thread::sleep(Duration::from_millis(delay));
-                    if let Some((device, _)) = keyboard.take() {
-                        device.remove();
-                        let _ = handle.flush();
-                    }
-                    std::thread::sleep(Duration::from_millis(12));
-                    if text.is_some() {
-                        layout = index;
-                    }
-                    keyboard = Some(add(text.as_deref().unwrap_or(&base), layout));
-                    let _ = reply.send(Ok(()));
-                }
-                Ok(Ctl::Switch(text, index)) => {
-                    if let Some((device, _)) = keyboard.take() {
-                        device.remove();
-                        let _ = handle.flush();
-                    }
-                    layout = index;
-                    keyboard = Some(add(&text, layout));
-                    base = text;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => return,
             }
         }
     }
