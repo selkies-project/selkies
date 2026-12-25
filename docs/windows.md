@@ -21,11 +21,10 @@ Run the server in the session whose desktop it streams, by hand or through [the 
 selkies.exe --port 8080 --basic-auth-password-file "%LOCALAPPDATA%\Selkies\password.txt"
 ```
 
-Write the password into that file first, in a folder only you, SYSTEM, and the Administrators may open:
+Make that file first. This asks for the password, without showing it, and keeps it where only you, SYSTEM, and the Administrators may read it:
 
 ```
-mkdir "%LOCALAPPDATA%\Selkies"
-notepad "%LOCALAPPDATA%\Selkies\password.txt"
+selkies.exe service password
 ```
 
 Every setting and its environment variable are in [Settings](settings.md). As on Linux, the server refuses to start without a password unless authentication is turned off on purpose. The settings of the X11, Wayland, and desktop shell backends, `--unix-socket`, and `--publish-input-devices` have no effect on Windows.
@@ -51,7 +50,7 @@ selkies.exe service install --port 8080 --basic-auth-password-file AppData\Local
 selkies.exe service uninstall
 ```
 
-The arguments after `install` are the server's. Every account may read them, so a password or a token among them is refused, and so are an address with a user or a query in it, the address of a webhook, and an argument no setting takes: name a file, or set the variable of the setting in the environment settings of the user. A path that does not start with a drive starts at the profile of whoever signs in, so each user who streams has a password file of their own, `%LOCALAPPDATA%\Selkies\password.txt` here. The variable `SELKIES_BASIC_AUTH_PASSWORD` in the environment settings of the user does as well.
+The arguments after `install` are the server's. Every account may read them, so a password or a token among them is refused, and so are an address with a user or a query in it, the address of a webhook, and an argument no setting takes: name a file, or set the variable of the setting in the environment settings of the user. A path that does not start with a drive starts at the profile of whoever signs in, so each user who streams has a password file of their own, `%LOCALAPPDATA%\Selkies\password.txt` here, which `selkies.exe service password` makes. The variable `SELKIES_BASIC_AUTH_PASSWORD` in the environment settings of the user does as well.
 
 A file elsewhere may be read by one user beside SYSTEM and the Administrators, and `install` refuses it otherwise. What is made in `C:\Program Files` every account may read, until the inherited rights are taken away as [above](#files).
 

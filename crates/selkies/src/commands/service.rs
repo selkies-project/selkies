@@ -95,6 +95,7 @@ use crate::server::job::Job;
 use crate::settings::{SECRET_FILES, Settings, refuse_open_args, scan_args};
 
 mod attention;
+mod password;
 
 /// The service's name, for the service control manager and the event log.
 const NAME: PCWSTR = w!("Selkies");
@@ -118,16 +119,18 @@ const USAGE: &str = "usage: selkies service <command>
 commands:
   install [server arguments]  keep a server with these arguments running in the session of whoever is signed in
   uninstall                   stop the service and remove it
+  password                    ask for the password of this user's server and keep it in the user's profile
   run [server arguments]      what the service control manager runs
-install and uninstall need a prompt that was started as administrator. A password goes into a file in the profile of the
-user who streams (--basic-auth-password-file AppData\\Local\\Selkies\\password.txt), or into the user's environment
-variables.";
+install and uninstall need a prompt that was started as administrator. `password` puts the password of the user who runs it
+into AppData\\Local\\Selkies\\password.txt in their profile, which --basic-auth-password-file names; the user's
+environment variables may hold it as well.";
 
 /// Run `selkies service` with the arguments after the command's name; its exit status.
 pub fn main(args: &[String], prog: &str) -> i32 {
     let done = match args.split_first() {
         Some((verb, rest)) if verb == "install" => install(rest),
         Some((verb, rest)) if verb == "uninstall" && rest.is_empty() => uninstall(),
+        Some((verb, rest)) if verb == "password" && rest.is_empty() => password::set(),
         Some((verb, rest)) if verb == "run" => run(rest),
         // It prints nothing, however it ends.
         Some((verb, [server, asks])) if verb == HELPER => {
