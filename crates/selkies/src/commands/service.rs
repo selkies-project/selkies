@@ -24,8 +24,8 @@
 //! user; the service writes to the system's event log.
 //!
 //! The service runs the program from where `install` found it, so `install` refuses one that an
-//! account without administrator rights could exchange for its own, and an argument that is a secret,
-//! since every account may read how a service is started.
+//! account without administrator rights could exchange for its own, and an argument that is a secret or
+//! an address that carries one, since every account may read how a service is started.
 //!
 //! The lock screen and the prompt for administrator rights are drawn on a desktop of their own that a
 //! user's program neither sees nor reaches; the server streams the session again once that is gone.
@@ -92,7 +92,7 @@ use selkies_winsec::files::{Others, check_for_one_user};
 use crate::secure_desktop::helper;
 use crate::server::SUPERVISED;
 use crate::server::job::Job;
-use crate::settings::{DEFINITIONS, SECRET_FILES, Settings, scan_args};
+use crate::settings::{SECRET_FILES, Settings, refuse_open_args, scan_args};
 
 mod attention;
 
@@ -217,19 +217,6 @@ fn command_line(program: &Path, args: &[&str]) -> String {
     line
 }
 
-/// The setting of `args` whose value is a secret, which no service's command line may hold. A path
-/// to one is none.
-fn secret(args: &[String]) -> Option<&'static str> {
-    args.iter().find_map(|argument| {
-        let name = argument.strip_prefix("--")?.split('=').next()?;
-        let name = name.replace('-', "_");
-        DEFINITIONS
-            .iter()
-            .find(|def| def.sensitive && def.name == name && !matches!(def.name, "https_key"))
-            .map(|def| def.name)
-    })
-}
-
 /// Refuse a file of `args` with a secret in it that more than one user may read, since no server the
 /// service starts would believe it ([`SECRET_FILES`]). One that is not there yet, and one named from
 /// the profile of whoever is signed in, is left to the server, which looks for itself.
@@ -297,11 +284,12 @@ fn manager(access: u32) -> windows::core::Result<Service> {
 
 /// Install the service, starting the server with `args`, and start it.
 fn install(args: &[String]) -> Result<String, String> {
-    if let Some(name) = secret(args) {
-        return Err(format!(
-            "every account can read how a service is started, so {name} may not be an argument"
-        ));
-    }
+    refuse_open_args(args).map_err(|why| {
+        format!(
+            "every account can read how a service is started, and {why}; set it in the environment variables of the \
+             user who streams"
+        )
+    })?;
     check_files(args)?;
     let program = program()?;
     let manager = manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)
@@ -1153,20 +1141,10 @@ mod tests {
 
     #[test]
     fn a_secret_is_no_argument_of_a_service() {
-        assert_eq!(
-            secret(&texts(&["--port=1", "--basic-auth-password=x"])),
-            Some("basic_auth_password")
-        );
-        assert_eq!(
-            secret(&texts(&["--master_token", "x"])),
-            Some("master_token")
-        );
-        let files = [
-            "--basic-auth-password-file=C:\\p.txt",
-            "--https-key=C:\\k",
-            "--tokens-file=C:\\t",
-        ];
-        assert_eq!(secret(&texts(&files)), None);
+        for secret in ["--master-tok=x", "--vnc-url=wss://h/p?vncticket=x"] {
+            let error = install(&texts(&["--port=1", secret])).unwrap_err();
+            assert!(error.contains("every account can read"), "{error}");
+        }
     }
 
     #[test]

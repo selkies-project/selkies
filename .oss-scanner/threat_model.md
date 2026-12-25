@@ -224,7 +224,8 @@
   LocalSystem, on Windows. The service opens no socket or pipe and reads nothing a client or a user writes: it takes
   the token of the user in the active session, starts the server with it, and ends the server through a job object. Of
   LocalSystem's privileges it keeps the three that takes, and the helper has no others. `service install` refuses a program an account without administrator
-  rights could exchange, and a secret among the arguments, which every account may read. The server's reach is its
+  rights could exchange, and among the arguments, which every account may read, a secret, an address that may carry one,
+  and what no setting takes, the names resolved as the server resolves them. The server's reach is its
   user's, as without the service; code that gives a client's bytes to the service is a defect.
 - The secure-desktop helper (`crates/selkies/src/secure_desktop`) is started by the service beside its server only where
   the service's own arguments turn `secure_desktop` on, which an administrator sets and neither the user's environment

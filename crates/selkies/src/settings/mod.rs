@@ -535,11 +535,55 @@ fn items(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The command line's raw value for each setting: `--name value`, `--name=value`, the
-/// underscore spelling, a unique prefix as argparse takes one, and a bare bool flag as
-/// `true`. Tokens no setting takes are returned for the warning.
+/// The command line's raw value for each setting, the last one given where there are several.
+/// Tokens no setting takes are returned for the warning.
 pub(crate) fn scan_args(args: &[String]) -> (HashMap<&'static str, String>, Vec<String>) {
-    let mut found = HashMap::new();
+    let (found, unknown) = scan_each(args);
+    let found = found.into_iter().map(|(def, value)| (def.name, value));
+    (found.collect(), unknown)
+}
+
+/// Why `args` may not be where every account reads them, as it does the arguments of a service: one
+/// is a secret, or an address that carries one, or no setting takes it, which a misspelled secret
+/// looks like. The names are resolved as the server resolves them, and no value is repeated.
+pub fn refuse_open_args(args: &[String]) -> Result<(), String> {
+    let (found, unknown) = scan_each(args);
+    for (def, value) in found {
+        let name = def.name;
+        // The address of a webhook is often all that a sender needs.
+        if (def.sensitive && !SECRET_FILES.contains(&name)) || name == "audit_webhook_url" {
+            return Err(format!("{name} is a secret"));
+        }
+        if holds_credentials(&value) {
+            return Err(format!(
+                "the address in {name} carries a user or a query, which may be a secret"
+            ));
+        }
+    }
+    match unknown.first() {
+        Some(token) if token.starts_with("--") => {
+            let name = token.split('=').next().unwrap_or_default();
+            Err(format!("no setting is called {name}"))
+        }
+        Some(_) => Err("one of these belongs to no setting".to_string()),
+        None => Ok(()),
+    }
+}
+
+/// Whether a URL in `value` names a user or has something behind its path, where tokens go.
+fn holds_credentials(value: &str) -> bool {
+    value.split("://").skip(1).any(|rest| {
+        let rest = rest.split_whitespace().next().unwrap_or_default();
+        let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+        authority.contains('@') || rest.contains(['?', '#'])
+    })
+}
+
+/// Each setting the command line names with its raw value, in order: `--name value`,
+/// `--name=value`, the underscore spelling, a unique prefix as argparse takes one, and a bare bool
+/// flag as `true`. Tokens no setting takes come back beside them.
+fn scan_each(args: &[String]) -> (Vec<(&'static SettingDef, String)>, Vec<String>) {
+    let mut found = Vec::new();
     let mut unknown = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -586,7 +630,7 @@ pub(crate) fn scan_args(args: &[String]) -> (HashMap<&'static str, String>, Vec<
                 }
             }
         };
-        found.insert(def.name, value);
+        found.push((def, value));
     }
     (found, unknown)
 }
@@ -2242,6 +2286,44 @@ mod tests {
         assert!(!read.was_provided("basic_auth_password"));
         assert_eq!(read.basic_auth_password(), "");
         crate::http::require_configured_credentials(&read).unwrap_err();
+    }
+
+    #[test]
+    fn a_secret_is_refused_where_every_account_reads_the_arguments() {
+        let refused = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            refuse_open_args(&args).err()
+        };
+        for args in [
+            &["--port=1", "--basic-auth-password=hunter2"][..],
+            &["--master_token", "hunter2"],
+            // As the server takes them: a prefix no other setting has, and the last of several.
+            &["--master-tok=hunter2"],
+            &["--turn-sh=hunter2"],
+            &["--vnc-url=wss://h/p?vncticket=hunter2"],
+            &[
+                "--vnc-url=wss://h/p?vncticket=hunter2",
+                "--vnc-url=wss://h/p",
+            ],
+            &["--vnc-url", "ws://u:hunter2@h/p"],
+            &["--turn-rest-uri=https://h/turn?key=hunter2"],
+            &["--audit-webhook-url=https://h/services/hunter2"],
+            &["--run-after-connect=curl https://h/x#hunter2"],
+            &["--master-tokn=hunter2"],
+            &["--port=1", "hunter2"],
+        ] {
+            let why = refused(args).unwrap_or_else(|| panic!("{args:?}"));
+            assert!(!why.contains("hunter2"), "{why}");
+        }
+        let open = [
+            "--basic-auth-password-file=C:\\p.txt",
+            "--https-key=C:\\k",
+            "--tokens-file=C:\\t",
+            "--vnc-url=wss://host:5900/path",
+            "--turn-host=turn.example",
+            "--secure-desktop",
+        ];
+        assert_eq!(refused(&open), None);
     }
 
     /// A new setting that names a file joins [`SECRET_FILES`], or the ones here that hold none.
