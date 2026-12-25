@@ -166,7 +166,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked -p selkies-rtc -p pcmflux -p selkies-confine -p selkies-winsec --all-targets -- -D warnings
       - name: Test
-        run: cargo test --locked -p selkies-rtc -p pcmflux -p selkies-confine -p selkies-winsec --lib
+        run: cargo test --locked -p selkies-rtc -p pcmflux -p selkies-confine -p selkies-winsec --lib --no-fail-fast
 
   native-tests:
     name: Native capture tests (${{ matrix.arch }})
