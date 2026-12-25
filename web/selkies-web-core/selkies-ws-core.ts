@@ -1243,6 +1243,12 @@ let sharedClientState = 'idle';
 let sharedVideoPaused = false;
 let isSharedMode = detectedSharedModeType !== null;
 /**
+ * Whether this page plays the session's audio. The page a controller streams a
+ * second display on leaves it to the primary's page, open in the same browser;
+ * a viewer hears the session whichever display its link names.
+ */
+const playsAudio = (): boolean => displayId === 'primary' || isSharedMode;
+/**
  * Whether the server executes `cmd,` messages, mirroring its `command_enabled`
  * setting; true until a server_settings payload says otherwise, so a server
  * that never advertises the key leaves commands enabled.
@@ -8090,7 +8096,7 @@ class WorkerWebSocket {
    * @returns True where a pipeline kept through a reconnect was rewired.
    */
   async function initializeAudio(): Promise<true | undefined> {
-    if (displayId !== 'primary') {
+    if (!playsAudio()) {
         console.log("Secondary display: Audio pipeline initialization skipped.");
         return;
     }
@@ -8690,7 +8696,7 @@ class WorkerWebSocket {
     try {
       if (!socketWorkerEnabled) throw new Error('socket_worker=false');
       if (workersBlocked()) throw new Error("the page's Content-Security-Policy refuses workers");
-      const candidate: WorkerWebSocket = new WorkerWebSocket(websocketEndpointURL.href, displayId === 'primary', tokenProtocols, (): void => {
+      const candidate: WorkerWebSocket = new WorkerWebSocket(websocketEndpointURL.href, playsAudio(), tokenProtocols, (): void => {
         if (websocket !== candidate) return;
         console.warn("[websockets] the page's Content-Security-Policy refused the socket worker; reading on the page");
         openPageSocket();
@@ -8994,6 +9000,8 @@ class WorkerWebSocket {
         console.error('[websockets] Error constructing or sending initial settings:', e);
       }
     } else {
+        // All a viewer's settings may say. Unasked, it is shown the primary.
+        if (displayId !== 'primary') websocket!.send(`SETTINGS,${JSON.stringify({ displayId })}`);
         console.log("Shared mode: WebSocket opened. Waiting for 'MODE websockets' from server to start identification sequence.");
     }
     taggedClipboardFetch.armLegacyWindow(5000);
@@ -9102,8 +9110,8 @@ class WorkerWebSocket {
       }
 
       if (dataTypeByte === 1) {
-        if (displayId !== 'primary') return;
-        
+        if (!playsAudio()) return;
+
         const audioHeaderLength = 2;
         if (arrayBuffer.byteLength < audioHeaderLength) return;
 
@@ -9192,7 +9200,7 @@ class WorkerWebSocket {
         const referenceFrameId = dataView.getUint16(10, false);
         const h264Payload = arrayBuffer.slice(EXPECTED_HEADER_LENGTH);
 
-        // A shared viewer sends no SETTINGS, so the stream geometry is learned
+        // A shared viewer asks for no size, so the stream geometry is learned
         // from the frame header itself; the canvas box the sinks mirror follows.
         if (isSharedMode && stripeWidth > 0 && stripeHeight > 0 &&
             (manual_width !== stripeWidth || manual_height !== stripeHeight)) {

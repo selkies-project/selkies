@@ -147,6 +147,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/per_display_settings_audit.ts", "unit", 120),
     suite("tools/stream_density_audit.ts", "unit", 120),
     suite("tools/pointer_mapping_audit.ts", "unit", 120),
+    suite("tools/display_link_audit.ts", "unit", 120),
     suite("tools/resolution_alignment_audit.ts", "unit", 120),
     suite("tools/resumed_frame_audit.ts", "unit", 120),
     suite("tools/still_overlay_audit.ts", "unit", 120),
@@ -513,6 +514,13 @@ pub static SUITES: &[Suite] = &[
         tier: "e2e",
         timeout: 1200,
         selectors: &["websockets-x11", "webrtc-x11", "websockets-wl", "webrtc-wl"],
+        name: None,
+    },
+    Suite {
+        path: "e2e/display_links.spec.ts",
+        tier: "e2e",
+        timeout: 1200,
+        selectors: &["websockets-x11", "websockets-wl"],
         name: None,
     },
     Suite {

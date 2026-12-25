@@ -3300,6 +3300,41 @@ async fn a_viewer_is_shown_what_a_controller_streams() {
     assert!(rig.primary_capture().is_capturing_now());
 }
 
+/// What a shared page of `display2` sends as it connects, in the two orders its probes leave: the
+/// display it wants before the restart of its video, and after it.
+#[tokio::test]
+async fn a_shared_page_is_shown_the_display_of_its_link() {
+    let rig = Rig::new();
+    let _owner = rig.owner("a").await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    let opening = ["_gz,1", "_ping,1", "_pad,1", "_frag,1"];
+    let wants = viewer_settings("display2");
+    for order in [
+        [wants.as_str(), "cr", "STOP_VIDEO", "START_VIDEO"],
+        ["STOP_VIDEO", wants.as_str(), "cr", "START_VIDEO"],
+        ["STOP_VIDEO", "START_VIDEO", wants.as_str(), "cr"],
+    ] {
+        let mut viewer = rig.viewer().await;
+        for message in opening.into_iter().chain(order) {
+            viewer.say(message).await;
+        }
+        settle().await;
+        assert!(viewer.has("PIPELINE_RESETTING display2").await, "{order:?}");
+        let reg = rig.service.reg.lock();
+        assert_eq!(reg.shown_to(viewer.id()), "display2", "{order:?}");
+        assert!(
+            reg.streams_to("display2").contains(&viewer.id()),
+            "{order:?}"
+        );
+        assert!(
+            !reg.streams_to(PRIMARY_DISPLAY).contains(&viewer.id()),
+            "{order:?}"
+        );
+    }
+}
+
 /// A collaborator's pointer lands on the display it is shown.
 #[tokio::test]
 async fn a_collaborators_input_reaches_the_display_it_is_shown() {
