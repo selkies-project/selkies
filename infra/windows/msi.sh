@@ -12,6 +12,10 @@
 # that reach the elevated half of an installation, so both are written into the
 # finished tables.
 #
+# The folder `driver` in the directory, where build.sh made one, is the signed
+# package of the gamepad driver, which the installer then offers. Without one, as
+# in every release, the installer has nothing of it.
+#
 # Usage: msi.sh <directory> <version>
 set -eu
 
@@ -23,8 +27,14 @@ NUMBERS="$(printf '%s' "${VERSION}" | sed -nE 's/^([0-9]+\.[0-9]+\.[0-9]+)((a|b|
 [ -n "${NUMBERS}" ] || { echo "msi.sh: ${VERSION} is not a version (1.2.3, 2.0.0rc0)" >&2; exit 1; }
 MSI="${DIR}/selkies-${VERSION}-x86_64.msi"
 
+# wixl passes over the conditions of the WiX language, so the parts are marked
+WITHOUT="gamepads"
+[ ! -d "${DIR}/driver" ] || WITHOUT="no gamepads"
+SOURCE="$(mktemp --suffix=.wxs)"
+trap 'rm -f "${SOURCE}"' EXIT
+sed "/<!-- ${WITHOUT} -->/,/<!-- end of ${WITHOUT} -->/d" "${HERE}/selkies.wxs" > "${SOURCE}"
 wixl --arch x64 --ext ui -D "Version=${NUMBERS}" -D "FullVersion=${VERSION}" -D "Files=${DIR}" \
-    --output "${MSI}" "${HERE}/selkies.wxs"
+    --output "${MSI}" "${SOURCE}"
 # shellcheck disable=SC2016  # the backquotes are the tables' own
 msibuild "${MSI}" -q 'CREATE TABLE `DrLocator` (`Signature_` CHAR(72) NOT NULL, `Parent` CHAR(72), `Path` CHAR(255), `Depth` SHORT PRIMARY KEY `Signature_`, `Parent`, `Path`)' \
     "INSERT INTO \`DrLocator\` (\`Signature_\`, \`Path\`, \`Depth\`) VALUES ('HandMade', '[ProgramFiles64Folder]Selkies', 0)" \

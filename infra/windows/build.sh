@@ -17,12 +17,17 @@
 #   SELKIES_VERSION    the version stamped into the programs (0.0.0.dev0)
 #   SELKIES_BUILD_DIR  where it builds (build/windows)
 #   SELKIES_CARGO_PROFILE  the profile (release)
+#   SELKIES_GAMEPAD_DRIVER_PACKAGE  a folder with the signed package of Selkies' gamepad
+#                      driver (crates/selkies-pads/README.md): the server is built
+#                      to use it, and msi.sh packs it; unset in every release
+#   SELKIES_LINT       set, runs clippy over each program first
 set -eu
 
 REPO="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
 mkdir -p "${1:?usage: build.sh <output directory>}"
 OUT="$(cd "$1" && pwd)"
 VERSION="${SELKIES_VERSION:-0.0.0.dev0}"
+[ -z "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ] || SELKIES_GAMEPAD_DRIVER_PACKAGE="$(cd "${SELKIES_GAMEPAD_DRIVER_PACKAGE}" && pwd)"
 BUILD="${SELKIES_BUILD_DIR:-${REPO}/build/windows}"
 TARGET=x86_64-pc-windows-gnu
 PROFILE="${SELKIES_CARGO_PROFILE:-release}"
@@ -75,8 +80,12 @@ NUMBERS="$(printf '%s' "${VERSION}" | sed -nE 's/^([0-9]+)\.([0-9]+)\.([0-9]+).*
 # The libraries of Windows 10 the programs may need; one that is not here is looked up, then added
 SYSTEM='advapi32|avrt|bcrypt|bcryptprimitives|cfgmgr32|combase|crypt32|d3d11|d3dcompiler_47|dwmapi|dxgi|gdi32|iphlpapi|kernel32|mmdevapi|msvcrt|netapi32|ntdll|ole32|oleaut32|pdh|powrprof|propsys|psapi|secur32|setupapi|shell32|user32|userenv|winmm|ws2_32|wtsapi32'
 for program in selkies selkies-display-agent; do
+    features=""
     case "${program}" in
-        selkies) what="Selkies, streams this desktop to a web browser" ;;
+        selkies)
+            what="Selkies, streams this desktop to a web browser"
+            [ -z "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ] || features="--features gamepad-driver"
+            ;;
         *) what="Selkies display agent" ;;
     esac
     cat > "${BUILD}/${program}.rc" << EOF
@@ -104,7 +113,11 @@ BEGIN
 END
 EOF
     "${CROSS}-windres" --codepage=65001 "${BUILD}/${program}.rc" "${BUILD}/${program}.res.o"
-    cargo rustc --profile "${PROFILE}" --locked --target "${TARGET}" -p "${program}" --bin "${program}" -- \
+    # shellcheck disable=SC2086  # a list
+    [ -z "${SELKIES_LINT:-}" ] ||
+        cargo clippy --profile "${PROFILE}" --locked --target "${TARGET}" -p "${program}" ${features} --all-targets -- -D warnings
+    # shellcheck disable=SC2086  # a list
+    cargo rustc --profile "${PROFILE}" --locked --target "${TARGET}" -p "${program}" --bin "${program}" ${features} -- \
         -C link-arg="${BUILD}/${program}.res.o"
     cp "${CARGO_TARGET_DIR}/${TARGET}/${PROFILE}/${program}.exe" "${OUT}/"
     imports="$("${CROSS}-objdump" -p "${OUT}/${program}.exe" | sed -n 's/^.*DLL Name: //p' | sort -fu)"
@@ -115,6 +128,12 @@ EOF
     fi
 done
 
+if [ -n "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ]; then
+    mkdir -p "${OUT}/driver"
+    for file in inf cat dll; do
+        cp "${SELKIES_GAMEPAD_DRIVER_PACKAGE}/selkies-pads.${file}" "${OUT}/driver/"
+    done
+fi
 cp "${REPO}/docs/assets/logo/favicon.ico" "${OUT}/"
 cp "${REPO}/LICENSE" "${OUT}/LICENSE.txt"
 sh "${REPO}/infra/windows/notices.sh" "${BUILD}/codecs/src" "${TARGET}" > "${OUT}/THIRD-PARTY-NOTICES.txt"
