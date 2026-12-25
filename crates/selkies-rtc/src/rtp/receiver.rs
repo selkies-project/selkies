@@ -73,7 +73,9 @@ pub const SOURCES_MAX: usize = 64;
 /// The audio jitter buffer holds this many packets and prefetches this many frames.
 const AUDIO_CAPACITY: u16 = 16;
 const AUDIO_PREFETCH: usize = 4;
-const VIDEO_CAPACITY: u16 = 128;
+/// The video one holds as many as a NACK reaches back: a frame of more packets than it holds can
+/// never be whole.
+const VIDEO_CAPACITY: u16 = RTP_HISTORY_SIZE;
 
 /// Deduces the packets missing from what arrives.
 #[derive(Default)]
@@ -1021,6 +1023,24 @@ mod tests {
         assert!(r.handle_rtp(rtx, 0, 0.0, &mut twcc).is_empty());
         assert_eq!(r.take_rtcp().count(), 0, "no key frame is asked for");
         assert_eq!(r.handle_rtp(frame(300), 0, 0.0, &mut twcc).len(), 1);
+        assert_eq!(r.take_rtcp().count(), 0);
+    }
+
+    #[test]
+    fn a_key_frame_of_three_hundred_packets_comes_out_whole() {
+        let frame = Bytes::from((0..350_000u32).map(|i| i as u8).collect::<Vec<_>>());
+        let payloads = vp8::packetize(&frame, 5);
+        assert!(payloads.len() > 290);
+        let mut r = receiver("video/VP8", 96, 90000, "video");
+        let mut twcc = TwccReceiver::new();
+        let mut out = Vec::new();
+        for (i, payload) in payloads.iter().enumerate() {
+            let mut p = packet(96, 65400u16.wrapping_add(i as u16), 0, payload.to_bytes());
+            p.marker = i + 1 == payloads.len();
+            out.extend(r.handle_rtp(p, 0, 0.0, &mut twcc));
+        }
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].data, frame);
         assert_eq!(r.take_rtcp().count(), 0);
     }
 
