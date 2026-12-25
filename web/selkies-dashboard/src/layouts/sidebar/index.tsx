@@ -200,7 +200,7 @@ export default function SidebarLayout() {
   return (
     <>
       {(!d.isViewer || viewerShare) && !d.isGamingMode && (
-        <div className="toggle-handle sidebar-skin fixed z-[2010]" style={{ top: handleTop }} role="button" tabIndex={0} aria-expanded={shown} aria-label={handleLabel} title={handleLabel}
+        <div className={`toggle-handle sidebar-skin fixed z-[2010] ${shown ? "folds-on-hotkey" : ""}`} data-hotkey-entry={shown || undefined} style={{ top: handleTop }} role="button" tabIndex={0} aria-expanded={shown} aria-label={handleLabel} title={handleLabel}
           onKeyDown={onHandleKey} onMouseDown={(event) => event.preventDefault()}
           onPointerDown={onHandleDown} onPointerMove={onHandleMove} onPointerUp={onHandleUp} onPointerCancel={() => { drag.current = null; }}>
           <div className="toggle-indicator" />

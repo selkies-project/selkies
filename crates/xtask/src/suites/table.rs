@@ -416,6 +416,7 @@ pub static SUITES: &[Suite] = &[
             "typed-clipboard",
             "handle-keys",
             "second-screen-keys",
+            "hotkey-way",
             "drag-canceled",
             "stats-match-display",
             "dialog-keys",

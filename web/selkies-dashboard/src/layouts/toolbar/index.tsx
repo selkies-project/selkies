@@ -47,7 +47,7 @@ export default function ToolbarLayout() {
         style={barStyle(placement, bar.collapsed)}>
         {/* Tighter on a phone, where the touch buttons join the bar: smaller buttons, and the logo left to the
             menu's footer there. */}
-        <div ref={buttonsRef} className={`flex items-center gap-1 px-1 py-2 max-sm:[--bar-button:1.5rem] sm:gap-1.5 sm:px-2 ${bar.collapsed ? "" : "folds-on-hotkey"}`}>
+        <div ref={buttonsRef} data-hotkey-entry={!bar.collapsed || undefined} className={`flex items-center gap-1 px-1 py-2 max-sm:[--bar-button:1.5rem] sm:gap-1.5 sm:px-2 ${bar.collapsed ? "" : "folds-on-hotkey"}`}>
           <div className="flex min-w-0 flex-wrap items-center gap-1 sm:gap-1.5">
             <BarLogo className="pr-1" />
             <ToolboxMenu open={bar.menuOpen} onOpenChange={bar.onMenuOpenChange} />

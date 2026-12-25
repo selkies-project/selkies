@@ -288,7 +288,7 @@ export function SettingsPopup({ open, onClose, barRef, style, className }: Setti
 
   if (!open) return null;
   return (
-    <div ref={panelRef} className={cn("fixed z-[2020] w-fit animate-in fade-in", className)} style={style}>
+    <div ref={panelRef} data-settings-popup className={cn("folds-on-hotkey fixed z-[2020] w-fit animate-in fade-in", className)} style={style}>
       <SettingsCard />
     </div>
   );

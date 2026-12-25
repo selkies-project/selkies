@@ -29,6 +29,7 @@ import { VirtualKeyboardButton } from "@/panels/gamepads";
 import { ConnectionIndicator, Notices, Toaster } from "@/panels/notices";
 import { ViewerControls } from "@/panels/viewer-controls";
 import { ScreenPlacement } from "@/panels/screen-placement";
+import { StreamHelp } from "@/panels/shortcuts";
 import { SettingsProvider } from "@/state/settings-context";
 import { DashboardProvider, useDashboard } from "@/state/dashboard";
 import { useBarPrefs } from "@/layouts/actions";
@@ -53,6 +54,7 @@ function Chrome() {
     <>
       <Layout />
       {d.isViewer && <ViewerControls />}
+      {(!d.isViewer || d.viewerGrants.input) && <StreamHelp />}
       <ScreenPlacement />
       <VirtualKeyboardButton />
       {d.statsOpen && !d.isSecondaryDisplay && d.renderable.stats && <Stats />}

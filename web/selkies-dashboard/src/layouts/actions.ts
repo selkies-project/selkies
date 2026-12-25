@@ -17,6 +17,7 @@
  * @module
  */
 import * as React from "react";
+import { flushSync } from "react-dom";
 import { Crosshair, Gamepad2, Gauge, Hand, Keyboard, Maximize, Touchpad } from "lucide-react";
 import { STREAMS, type StreamSpec } from "@/panels/catalog";
 import { useDashboard } from "@/state/dashboard";
@@ -114,12 +115,29 @@ export function useActions(): Actions {
 export interface ChromeEvents {
   /** Whether its chrome is open over the stream now, which the core is told. */
   open: boolean;
-  /** Ctrl+Shift+M, owned by the core: show or hide the chrome. */
+  /** Ctrl+Shift+M, owned by the core: show or hide the chrome. With Alt it leads the keyboard in, and shows the chrome only where it is folded. */
   onToggle: () => void;
   /** Gaming mode starting: the chrome steps out of the game's way. */
   onGamingMode?: () => void;
   /** The page entering fullscreen, from any source: the user lands in the session. */
   onFullscreen?: () => void;
+}
+
+/**
+ * Gives the keyboard to the chrome: to the element marked
+ * `data-hotkey-entry`, which it is while the chrome is out, or the first
+ * button in it. The stream takes every key, Tab with them, so the hotkey with
+ * Alt is the way in for a user without a pointer; pressed again it hands the
+ * keyboard back, which the core does (`folds-on-hotkey`). The hotkey alone
+ * leaves the keyboard to the stream, whose user types on beside the open
+ * chrome.
+ * @param show Brings the chrome out where it is folded.
+ */
+function enterFromHotkey(show: () => void): void {
+  const find = () => document.querySelector<HTMLElement>("[data-hotkey-entry]");
+  if (!find()) flushSync(show);
+  const entry = find();
+  (entry?.tabIndex === 0 ? entry : entry?.querySelector("button"))?.focus({ preventScroll: true });
 }
 
 /**
@@ -133,7 +151,10 @@ export function useChromeEvents(events: ChromeEvents): void {
   React.useEffect(() => { latest.current = events; });
   React.useEffect(() => {
     const offMessages = onCoreMessage((message) => {
-      if (message.type === "toggleDashboard") latest.current.onToggle();
+      if (message.type === "toggleDashboard") {
+        if (message.keyboard) enterFromHotkey(() => latest.current.onToggle());
+        else latest.current.onToggle();
+      }
       if (message.type === "gamingModeUpdate" && message.active) latest.current.onGamingMode?.();
     });
     const onFullscreen = () => { if (document.fullscreenElement) latest.current.onFullscreen?.(); };

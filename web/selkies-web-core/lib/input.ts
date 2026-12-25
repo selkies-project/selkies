@@ -1915,7 +1915,8 @@ const _stopEvent = function (e: Event): void {
  * Captures input on the stream element and sends it to the server.
  *
  * One instance is live per page: `attach` detaches any previous one. Hotkeys:
- * Ctrl+Shift+M opens the dashboard menu (`onmenuhotkey`), Ctrl+Shift+F enters
+ * Ctrl+Shift+M opens the dashboard menu (`onmenuhotkey`), with Alt it leads
+ * the keyboard there and back, Ctrl+Shift+F enters
  * plain fullscreen (`onfullscreenhotkey`, `enterFullscreen` by default),
  * Ctrl+Shift+X toggles gaming mode (`ongaminghotkey`, `toggleGamingMode` by
  * default), Ctrl+Shift+G toggles the gamepad overlay (`ongamepadhotkey`), and
@@ -1999,7 +2000,8 @@ export class Input {
     _rawEvents!: PointerEvent[];
     _frameEvents!: PointerEvent[];
     _frameSentTime!: number;
-    onmenuhotkey!: (() => void) | null;
+    /** The menu hotkey was pressed; `keyboard` where Alt with it asks for the keyboard to go to the menu. */
+    onmenuhotkey!: ((keyboard: boolean) => void) | null;
     gamingMode!: boolean;
     _fullscreenKeyboardLock!: boolean;
     shortcutsEnabled!: boolean;
@@ -3213,8 +3215,8 @@ export class Input {
             if (hotkey !== null && this._guac_markEvent(event)) {
                 // call() keeps `this` for the method-style default (enterFullscreen).
                 if (!event.repeat) {
-                    if (hotkey === this.onmenuhotkey) this._takeKeyboardFromFolding();
-                    hotkey.call(this);
+                    const back = hotkey === this.onmenuhotkey && this._takeKeyboardFromFolding();
+                    if (!(back && event.altKey)) hotkey.call(this, event.altKey);
                 }
                 _stopEvent(event);
                 return;
@@ -7400,9 +7402,12 @@ export class Input {
      * Hands the keyboard to the stream where a panel the menu hotkey folds has
      * it. The dashboard folds it some frames later, and a key typed until then
      * would go to a control on its way out rather than to the session.
+     * @returns Whether such a panel had it.
      */
-    _takeKeyboardFromFolding(): void {
-        if (this._targetHasClass(document.activeElement, FOLDS_ON_HOTKEY_CLASS)) this.element.focus({ preventScroll: true });
+    _takeKeyboardFromFolding(): boolean {
+        const held = this._targetHasClass(document.activeElement, FOLDS_ON_HOTKEY_CLASS);
+        if (held) this.element.focus({ preventScroll: true });
+        return held;
     }
 
     /**

@@ -76,7 +76,8 @@
  * `pipelineStatusUpdate`, `effectiveCursorState`, `scalingDpiFollowed`,
  * `screenScalingChanged` (lib/screen-scaling.ts),
  * `serverSettings`, `clipboardContentUpdate`, `fileUpload` warnings, `trackpadModeUpdate`,
- * `clientRoleUpdate`, `displayRefresh` (the same refresh), `toggleDashboard`,
+ * `clientRoleUpdate`, `displayRefresh` (the same refresh), `toggleDashboard`
+ * (with `keyboard` where the keyboard goes to the dashboard),
  * `toggleTouchGamepad`, `transportAdvice`. The frame rate asked for follows the display's refresh
  * where the stored choice is `display` or where there is none
  * (`requestedStreamFramerate`). Flags read:
@@ -99,7 +100,7 @@ import { currentColorScheme, onColorSchemeChange } from './lib/color-scheme.ts';
 import { installAuthGuard } from './lib/auth-guard.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders } from './lib/session-token.ts';
 import { queryDisplayId, queryViewOnly, readUrlFragment, urlFragmentKeyword } from './lib/page-url.ts';
-import { titleFromSettings } from './lib/page-title.ts';
+import { nameStream, titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
@@ -3395,6 +3396,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			overlayInput.setAttribute('autocapitalize', 'off');
 			overlayInput.setAttribute('spellcheck', 'false');
 			overlayInput.id = 'overlayInput';
+			nameStream(overlayInput);
 
 			videoElement = document.createElement('video');
 			videoElement.id = 'stream';
@@ -3861,9 +3863,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			}
 
 			/** The core owns the hotkey chords; dashboards react to the posted messages. */
-			input.onmenuhotkey = (): void => {
+			input.onmenuhotkey = (keyboard: boolean): void => {
 				showDrawer = !showDrawer;
-				window.postMessage({ type: 'toggleDashboard' }, window.location.origin);
+				window.postMessage({ type: 'toggleDashboard', keyboard }, window.location.origin);
 			}
 			input.ongamepadhotkey = (): void => {
 				window.postMessage({ type: 'toggleTouchGamepad' }, window.location.origin);

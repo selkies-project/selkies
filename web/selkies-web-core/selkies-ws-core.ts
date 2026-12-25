@@ -101,7 +101,8 @@
  * `screenScalingChanged` (lib/screen-scaling.ts), `trackpadModeUpdate`,
  * `clipboardContentUpdate`, the clipboard preview of lib/clipboard-sync.ts,
  * `fileUpload`, `displayRefresh` (the display's measured refresh,
- * lib/display-refresh.ts), `toggleDashboard`, and `toggleTouchGamepad`. The
+ * lib/display-refresh.ts), `toggleDashboard` (with `keyboard` where the
+ * keyboard goes to the dashboard), and `toggleTouchGamepad`. The
  * `window` globals it publishes for the dashboards and the tests are
  * `webrtcInput` (the Input handler), `fps`, `displayRefreshRate` (the same
  * refresh, null until measured), `videoChunksReceived`, `videoDivertOn`, `videoStripeRows`
@@ -157,7 +158,7 @@ import { installAuthGuard } from './lib/auth-guard.ts';
 import { workersBlocked } from './lib/worker-block.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders, sessionTokenProtocols } from './lib/session-token.ts';
 import { queryDisplayId, queryViewOnly, readUrlFragment, urlFragmentKeyword } from './lib/page-url.ts';
-import { titleFromSettings } from './lib/page-title.ts';
+import { nameStream, titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, isEncoderBackends, tenBitStream, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
@@ -4989,6 +4990,7 @@ const initializeUI = (): void => {
   overlayInput.setAttribute('autocapitalize', 'off');
   overlayInput.setAttribute('spellcheck', 'false');
   overlayInput.id = 'overlayInput';
+  nameStream(overlayInput);
   videoContainer.appendChild(overlayInput);
 
   canvas = elementByTag('videoCanvas', 'canvas');
@@ -5777,8 +5779,8 @@ const initializeInput = (): void => {
   inputInstance.motionBacklog = (): number => (websocket ? websocket.bufferedAmount : 0);
   inputInstance.setShortcutsEnabled(keyboardShortcuts);
 
-  inputInstance.onmenuhotkey = (): void => {
-    window.postMessage({ type: 'toggleDashboard' }, window.location.origin);
+  inputInstance.onmenuhotkey = (keyboard: boolean): void => {
+    window.postMessage({ type: 'toggleDashboard', keyboard }, window.location.origin);
   };
   inputInstance.ongamepadhotkey = (): void => {
     window.postMessage({ type: 'toggleTouchGamepad' }, window.location.origin);

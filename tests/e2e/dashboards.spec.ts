@@ -3002,6 +3002,96 @@ async function secondScreenKeysBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** Where the keyboard is: the element's name (a control's, or the id of one without), and what holds it. */
+const keyboardAt = (page: Page): Promise<string> => ev<string>(page, `(() => {
+    const e = document.activeElement;
+    const part = [['.toggle-handle', 'handle'], ['.sidebar', 'sidebar'], ['.toolbar', 'toolbar'], ['.edge-button', 'edge button'], ['[data-edge-fan]', 'fan'],
+        ['[role="tablist"]', 'tabs'], ['.stats-overlay', 'stats'], ['[data-drag-handle]', 'panel'], ['#overlayInput', 'stream']].find(([sel]) => e.closest(sel));
+    return part ? part[1] : e.tagName.toLowerCase();
+})()`);
+
+/** The keys that reach the session while `act` runs. */
+async function sentBy(page: Page, act: () => Promise<void>): Promise<string[]> {
+    const mark = (await sentKeys(page)).length;
+    await act();
+    await sleep(400);
+    return (await sentKeys(page)).slice(mark);
+}
+
+/** The way between the stream, which takes every key, and the dashboard: told with the stream, and the hotkey leads in and back with Alt, and leaves the keyboard to the session without. */
+async function hotkeyWayBlock(host: Host, layout: string): Promise<Checks> {
+    const res = new Checks(`hotkey-way-${layout}`);
+    await tapped(host, `hotkey-way-${layout}`, layout, async (page) => {
+        const entry = { default: 'handle', wish: 'toolbar', edge: 'edge button' }[layout];
+        const entries = (): Promise<number> => page.locator('[data-hotkey-entry]').count();
+        const press = async (chord: string): Promise<string> => { await page.keyboard.press(chord); await sleep(700); return keyboardAt(page); };
+        const typed = async (key: string): Promise<string[]> => (await sentBy(page, () => page.keyboard.press(key))).filter((sent) => sent.startsWith('kd'));
+        await ev(page, "document.getElementById('overlayInput').focus()");
+        const cdp = await page.context().newCDPSession(page);
+        const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+        const stream = nodes.find((n) => n.role?.value === 'searchbox');
+        res.check('a screen reader hears the stream by its name', stream?.name?.value === 'Selkies', stream?.name?.value);
+        res.check('and the hotkey that leads out of it', stream?.description?.value === 'Ctrl + Alt + Shift + M: Move the keyboard focus to the dashboard and back', stream?.description?.value);
+        // A bar is out from the start, so its first press folds it.
+        if (layout !== 'default') await press('Control+Shift+M');
+        const [folded, opened] = [await entries(), (await press('Control+Shift+M'), await entries())];
+        const kept = [...await typed('a'), ...await typed('Tab')];
+        res.check('the hotkey opens the dashboard, and what is typed on goes to the session', folded === 0 && opened === 1 && kept.join() === 'kd,97,kd,65289', [folded, opened, kept]);
+        const beside = await press('Control+Alt+Shift+M');
+        res.check('with Alt it leads into the open dashboard', beside === entry && await entries() === 1, beside);
+        const [sent, at] = [await typed('Tab'), await keyboardAt(page)];
+        res.check('where Tab goes on, and not to the session', sent.length === 0 && at !== 'stream' && at !== 'body', [at, sent]);
+        await page.keyboard.press('Shift+Tab');
+        const back = await press('Control+Alt+Shift+M');
+        const after = await typed('a');
+        res.check('pressed again it gives the keyboard back, the dashboard still open', back === 'stream' && await entries() === 1 && after.join() === 'kd,97', [back, after]);
+        await press('Control+Shift+M');
+        const mark = (await sentKeys(page)).length;
+        const into = await press('Control+Alt+Shift+M');
+        res.check('with Alt it opens a folded dashboard too', into === entry && await entries() === 1, into);
+        const chord = (await sentKeys(page)).slice(mark);
+        const down = (kind: string): string[] => chord.filter((key) => key.startsWith(kind)).map((key) => key.slice(3)).sort();
+        res.check('and leaves none of its keys held in the session', down('kd,').join() === down('ku,').join() && !chord.includes('kd,77'), chord);
+        const folding = await press('Control+Shift+M');
+        res.check('the hotkey folds it from inside, back to the session', folding === 'stream' && await entries() === 0, folding);
+    });
+    return res;
+}
+
+/** Which way out of the stream it is told with: on an Apple keyboard the chord VoiceOver leaves alone, which works there; for a viewer none, until it is given the input. */
+async function streamHelpBlock(host: Host): Promise<Checks> {
+    const res = new Checks('stream-help');
+    const url = await dashboardServer(host, 'stream-help', 'default', 'websockets', { SELKIES_ENABLE_SHARING: 'true' });
+    const told = (page: Page): Promise<string | null> => ev<string | null>(page, "document.getElementById(document.getElementById('overlayInput').getAttribute('aria-describedby'))?.textContent ?? null");
+    const open = async (browser: Browser, link: string, script = ''): Promise<Page> => {
+        const ctx = await modeContext(browser, 'websockets');
+        await ctx.addInitScript({ content: script });
+        const page = await ctx.newPage();
+        await page.goto(link, { waitUntil: 'load' });
+        await waitWsVideo(page);
+        await sleep(800);
+        return page;
+    };
+    try {
+        const browser = await launchChromium();
+        try {
+            const controller = await open(browser, url);
+            const viewer = await open(browser, `${url}/?view=1`);
+            const sidebar = await viewer.locator('.toggle-handle').count();
+            res.check('a viewer, whose stream takes no key, is told of no chord', sidebar === 1 && await told(viewer) === null, [sidebar, await told(viewer)]);
+            await post(viewer, { type: 'viewerGrants', pad: false, input: true });
+            await sleep(400);
+            res.check('and is as the input is given to it', !!(await told(viewer))?.startsWith('Ctrl + Alt + Shift + M'), await told(viewer));
+            await controller.context().close();
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
 /** The stats floating over a page of the toolbar layout, whose stream moves: `stored` holds the settings of its last visit. */
 async function floatingStats(host: Host, label: string, stored: Record<string, string>, run: (page: Page, panel: Locator) => Promise<void>): Promise<void> {
     const url = await dashboardServer(host, label, 'wish', 'websockets', { SELKIES_VIDEO_STREAMING_MODE: 'true' });
@@ -3123,6 +3213,7 @@ const RUNS: Record<string, Run> = {
     'folder-loading': async (h) => [await folderLoadingBlock(h)],
     'handle-keys': async (h) => [await handleKeysBlock(h)],
     'second-screen-keys': async (h) => [await secondScreenKeysBlock(h)],
+    'hotkey-way': async (h) => [...await perLayout(hotkeyWayBlock)(h), await streamHelpBlock(h)],
     'drag-canceled': async (h) => [await dragCanceledBlock(h)],
     'stats-match-display': async (h) => [await statsMatchDisplayBlock(h)],
     'app-name': async (h) => {
