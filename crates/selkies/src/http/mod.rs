@@ -302,12 +302,13 @@ pub fn require_one_listen_setting(s: &Settings) -> Result<(), ConfigError> {
 /// the pages connected to the active one.
 #[async_trait]
 pub trait Supervisor: Send + Sync {
-    /// The active mode (`websockets`, `webrtc`), or none between services.
+    /// The active mode (`websockets`, `webtransport`, `webrtc`), or none between services.
     fn current_mode(&self) -> Option<String>;
-    /// Every registered mode, in registration order.
+    /// Every mode that can be chosen, in registration order.
     fn available_modes(&self) -> Vec<String>;
-    /// Stop the active service and start `mode`; the error text is what `/api/switch`
-    /// answers with (`Service <mode> not found` for an unknown one).
+    /// Go over to `mode`: in place where the active service carries it too, else by stopping that
+    /// and starting its own. The error text is what `/api/switch` answers with (`Service <mode>
+    /// not found` for an unknown one).
     async fn switch_to_mode(&self, mode: &str) -> Result<(), String>;
     /// The active transport's pages, each with the keys `id`, `transport`, `role`, `slot`,
     /// `display`, `connected_at`, and `rtt_ms`; empty with no active service.

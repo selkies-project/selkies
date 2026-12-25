@@ -117,6 +117,25 @@ async fn a_second_connection_from_one_address_is_debounced() {
     reset_clock();
 }
 
+/// A switch of the link sends every page to connect anew: each passes once, whatever their number
+/// behind one address, and none after them or once the time for it is over.
+#[tokio::test]
+async fn pages_a_switch_moves_are_not_debounced() {
+    let rig = Rig::new();
+    let (_owner, _viewer) = (rig.owner("a").await, rig.viewer().await);
+    rig.service.expect_back();
+    for _ in 0..2 {
+        assert!(rig.connect("", "", None).await.is_some());
+    }
+    assert!(rig.connect("", "", None).await.is_none(), "one too many");
+    rig.service.expect_back();
+    advance(0.04);
+    assert!(rig.connect("", "", None).await.is_some(), "in time");
+    advance(0.02);
+    assert!(rig.connect("", "", None).await.is_none(), "too late");
+    reset_clock();
+}
+
 #[tokio::test]
 async fn gz_is_echoed_and_a_gzip_frame_dispatches_as_text() {
     let rig = Rig::new();

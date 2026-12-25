@@ -155,7 +155,6 @@ impl Principal {
 
 /// The principal of `role`, for a test serving routes without the gate.
 #[cfg(test)]
-#[cfg_attr(windows, expect(dead_code, reason = "the route suites run on Linux"))]
 pub(crate) fn principal_for_tests(role: Role) -> Principal {
     Principal::of_role(role)
 }

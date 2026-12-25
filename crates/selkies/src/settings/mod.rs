@@ -997,13 +997,12 @@ impl Settings {
             },
         );
 
-        let mode = self.str_value("mode").trim().to_lowercase();
-        if mode != "websockets" && mode != "webrtc" {
+        let mut mode = self.str_value("mode").trim().to_lowercase();
+        if !["websockets", "webtransport", "webrtc"].contains(&mode.as_str()) {
             warn!(target: "settings", "Invalid mode value {:?}; using 'websockets'.", self.str_value("mode"));
-            self.set_str("mode", "websockets".into());
-        } else {
-            self.set_str("mode", mode);
+            mode = "websockets".into();
         }
+        self.set_str("mode", mode);
 
         self.apply_webrtc_encoder_filter();
 
@@ -2374,6 +2373,19 @@ mod tests {
         for name in SECRET_FILES {
             assert!(is_redacted_diagnostic_setting(definition(name).unwrap()));
         }
+    }
+
+    #[test]
+    fn a_mode_is_one_of_three() {
+        for (mode, is) in [
+            ("websockets", "websockets"),
+            ("WebTransport", "webtransport"),
+            (" webrtc ", "webrtc"),
+            ("quic", "websockets"),
+        ] {
+            assert_eq!(parse(&[], &[("SELKIES_MODE", mode)]).mode(), is);
+        }
+        assert_eq!(parse(&[], &[]).mode(), "websockets");
     }
 
     #[test]

@@ -36,6 +36,7 @@ The static web client (`/`, its scripts and assets) is served without credential
 | Route | Credential |
 |---|---|
 | `/api/websockets` (WebSocket data transport) | the `selkies.token.<token, base64url without padding>` subprotocol offered beside `selkies`, which the handshake selects, or `?token=` |
+| `POST /api/webtransport` (in WebTransport mode: a one-time ticket for the page's session over QUIC, which carries the ticket and never the token) | session token; refused to another site's page (403) |
 | `/api/webrtc/signaling` (WebRTC signaling) | `client_token` in the HELLO message; the in-process server peer presents the master token |
 | `/api/tokens` | master token only (`Authorization` Bearer, or the `Selkies-Authorization` fallback) |
 | `/api/switch` | session or master token (either header); viewer tokens are refused (403) |

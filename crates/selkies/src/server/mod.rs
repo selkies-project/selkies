@@ -5,7 +5,8 @@
  */
 
 //! The stream server: the one HTTP application every deployment fronts and the supervisor of the
-//! active streaming service (websockets or webrtc), so only one owns capture at a time.
+//! active streaming service (websockets, which webtransport is a second link of, or webrtc), so
+//! only one owns capture at a time.
 //!
 //! `run` publishes the socket directories the interposers read, waits for the app's ready
 //! file, settles the desktop's density on X11 before any page can compare against it, starts
@@ -149,6 +150,18 @@ pub struct RunHooks {
     pub densities: Option<tokio::sync::watch::Sender<[u32; 2]>>,
 }
 
+/// The addresses of WebTransport beside the listener's `addrs`: on their last port, the HTTPS one
+/// where there are two, or on the port of its own the settings name.
+fn webtransport_addrs(addrs: &[std::net::SocketAddr]) -> Vec<std::net::SocketAddr> {
+    let last = addrs.last().map_or(0, std::net::SocketAddr::port);
+    let port = u16::try_from(settings().webtransport_port())
+        .ok()
+        .filter(|port| *port != 0);
+    let own = addrs.iter().filter(|a| a.port() == last);
+    own.map(|a| std::net::SocketAddr::new(a.ip(), port.unwrap_or(last)))
+        .collect()
+}
+
 /// Build the stream server, register its services, and run until a signal.
 pub async fn run() -> Result<(), String> {
     run_with_hooks(RunHooks::default()).await
@@ -257,11 +270,10 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
 
     let late_ws = Arc::new(stack::LateService::default());
     let late_rtc = Arc::new(stack::LateService::default());
+    let over_sockets: Arc<dyn http::supervisor::StreamingService> = late_ws.clone();
     let modes = Arc::new(http::supervisor::ModeSupervisor::new(vec![
-        (
-            "websockets".to_string(),
-            late_ws.clone() as Arc<dyn http::supervisor::StreamingService>,
-        ),
+        ("websockets".to_string(), over_sockets.clone()),
+        ("webtransport".to_string(), over_sockets),
         (
             "webrtc".to_string(),
             late_rtc.clone() as Arc<dyn http::supervisor::StreamingService>,
@@ -350,8 +362,11 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     let _ = late_clipboard.0.set(clipboard.clone());
     service.attach_input(Arc::new(wiring::DispatcherInput(dispatcher.clone())));
     state.tokens.add_reconcile_hook(service.clone());
+    let webtransport =
+        crate::wt::WebTransport::new(service.clone(), state.config.allowed_origins.clone());
     late_ws.bind(Arc::new(stack::WsStreaming {
         service: service.clone(),
+        webtransport: webtransport.clone(),
         dispatcher: dispatcher.clone(),
         clipboard,
         gamepads: gamepads.clone(),
@@ -496,6 +511,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         ws::routes().with_state(service.clone()),
         crate::webrtc::routes().with_state(rtc_service.clone()),
         crate::media::routes(),
+        crate::wt::routes().with_state(webtransport.clone()),
     ];
     if settings().pelorus().on {
         crate::pelorus::apps::install(apps);
@@ -507,10 +523,19 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     // finds its transport in force and has its first SETTINGS read.
     info!(target: "main", "{}", startup_summary());
     let mode = settings().mode().to_string();
-    crate::http::Supervisor::switch_to_mode(&*modes, &mode).await?;
+    // WebTransport takes the listener's addresses, so its mode follows once those are bound.
+    let over_quic = mode == "webtransport";
+    let first = if over_quic { "websockets" } else { &mode };
+    crate::http::Supervisor::switch_to_mode(&*modes, first).await?;
     let server = Server::start(&state, router)
         .await
         .map_err(|e| e.to_string())?;
+    webtransport.beside(webtransport_addrs(server.local_addrs()));
+    if over_quic
+        && let Err(e) = crate::http::Supervisor::switch_to_mode(&*modes, "webtransport").await
+    {
+        warn!(target: "server", "{e} Pages stay on the WebSocket.");
+    }
     let computer_use = serve_computer_use(&state.config).await;
 
     let mut print_watcher = None;

@@ -216,7 +216,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "enable_clipboard",
         kind: Kind::Str,
         default: "true",
-        help: "Clipboard policy for both transports: \"true\" (both directions), \"in\" (client-to-server only), \"out\" (server-to-client only), \"false\" (disabled). \"out\" is what stops the page reading the local clipboard at all, which is the read Firefox and Safari raise their paste prompt for; the dashboard's clipboard box still sends.",
+        help: "Clipboard policy in every streaming mode: \"true\" (both directions), \"in\" (client-to-server only), \"out\" (server-to-client only), \"false\" (disabled). \"out\" is what stops the page reading the local clipboard at all, which is the read Firefox and Safari raise their paste prompt for; the dashboard's clipboard box still sends.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -454,7 +454,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "rate_control_mode",
         kind: Kind::Enum,
         default: "cbr",
-        help: "Rate control mode for the video encoders on both transports (cbr = constant bitrate, crf = constant quality/QP). Honored by every video encoder when enable_rate_control is true (the default), except the two that run at the bitrate whatever the mode: a V4L2 memory-to-memory device at a variable one, Tegra's encoder at a constant one, as does a Media Foundation encoder of Windows that has no constant quality. With congestion_control on, a crf display is steered to what its path carries as a cbr one is, its encoder capped at that rate rather than held to it, where the encoder takes a cap (congestion_control names which).",
+        help: "Rate control mode for the video encoders in every streaming mode (cbr = constant bitrate, crf = constant quality/QP). Honored by every video encoder when enable_rate_control is true (the default), except the two that run at the bitrate whatever the mode: a V4L2 memory-to-memory device at a variable one, Tegra's encoder at a constant one, as does a Media Foundation encoder of Windows that has no constant quality. With congestion_control on, a crf display is steered to what its path carries as a cbr one is, its encoder capped at that rate rather than held to it, where the encoder takes a cap (congestion_control names which).",
         env_vars: &[],
         allowed: &["cbr", "crf"],
         value_range: None,
@@ -1367,7 +1367,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "mode",
         kind: Kind::Str,
         default: "websockets",
-        help: "Specify the mode: 'webrtc' or 'websockets'; defaults to websockets",
+        help: "Streaming mode to start with: 'websockets' (default), 'webtransport' (experimental), or 'webrtc'. Unless --enable-dual-mode=false, the dashboard switches between them. 'webtransport' carries the session of 'websockets' over QUIC, so a lost packet holds up one frame rather than everything sent after it: pages take it over HTTPS or on localhost, its UDP port has to reach them (a reverse proxy for HTTP does not carry it), and a page that gets no session uses the WebSocket.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -1381,7 +1381,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "enable_dual_mode",
         kind: Kind::Bool,
         default: "True",
-        help: "Enable switching Streaming modes from UI",
+        help: "Enable switching Streaming modes (WebSockets, WebTransport, WebRTC) from UI",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -1452,6 +1452,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         kind: Kind::Int,
         default: "0",
         help: "A port, on the addresses --addr or --public names, that always serves HTTPS, on the certificate --https-cert and --https-key name (a self-signed one when they hold none), whether or not --enable-https is on. Alone, it is the only port: an HTTPS server without a plain HTTP one. Beside --port, one server answers a reverse proxy over plain HTTP on --port and browsers that reach it directly over HTTPS here; beside --unix-socket, the proxy takes the socket. 0 (default) opens none.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: Some(0.0),
+        max: Some(65535.0),
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "webtransport_port",
+        kind: Kind::Int,
+        default: "0",
+        help: "UDP port of the webtransport mode, on the addresses --addr or --public names, which pages connect to on the host they were opened from. 0 (default) takes the number of the HTTPS port, or of the HTTP one where there is no other, and pages connect to the port they were opened from.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -2193,7 +2207,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "file_manager_path",
         kind: Kind::Str,
         default: "~/Desktop",
-        help: "Directory for client file transfers on both transports: uploads land here and the file-browser/download API serves it (created at startup if missing).",
+        help: "Directory for client file transfers in every streaming mode: uploads land here and the file-browser/download API serves it (created at startup if missing).",
         env_vars: &["FILE_MANAGER_PATH"],
         allowed: &[],
         value_range: None,
@@ -3094,7 +3108,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "backpressure_queue_size",
         kind: Kind::Int,
         default: "120",
-        help: "Audio capture broadcast queue depth in packets, clamped to 1-65536 and rounded up to a power of two; lagging receivers lose overwritten packets. Applies to WebSockets and WebRTC audio, not video. Higher values tolerate longer consumer stalls at the cost of latency.",
+        help: "Audio capture broadcast queue depth in packets, clamped to 1-65536 and rounded up to a power of two; lagging receivers lose overwritten packets. Applies to audio in every streaming mode, not to video. Higher values tolerate longer consumer stalls at the cost of latency.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -3542,6 +3556,11 @@ impl Settings {
 
     pub fn https_port(&self) -> i64 {
         self.int_value("https_port")
+    }
+
+    /// `0` takes the HTTP listener's port.
+    pub fn webtransport_port(&self) -> i64 {
+        self.int_value("webtransport_port")
     }
 
     pub fn https_cert(&self) -> &str {

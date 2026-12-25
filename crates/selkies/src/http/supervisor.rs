@@ -8,6 +8,10 @@
 //! a time, and [`ModeSupervisor::switch_to_mode`] serializes transitions under a lock so
 //! capture is never owned twice.
 //!
+//! One service may be registered under two modes, as the WebSockets data plane is, which carries
+//! its pages over TCP or over WebTransport: a switch between those leaves it running, with its
+//! sessions and captures, and has it move its pages ([`StreamingService::enter`]).
+//!
 //! A switch stops the active service, waiting up to [`STOP_GRACE`] for its task before
 //! canceling it (a teardown includes gamepad-close waits of a couple of seconds), then brings
 //! the settings in line with the transport before the next one reads them: the encoder knob
@@ -33,6 +37,17 @@ pub const STOP_GRACE: Duration = Duration::from_secs(15);
 /// One transport as the supervisor drives it.
 #[async_trait]
 pub trait StreamingService: Send + Sync {
+    /// Whether `mode`, one of those the service is registered under, can be chosen now.
+    fn offers(&self, _mode: &str) -> bool {
+        true
+    }
+    /// Make ready for `mode`, one of those the service is registered under, before it starts or
+    /// while it runs in another of them; an error leaves it in the one it had.
+    async fn enter(&self, _mode: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Tell the pages connected of the mode [`StreamingService::enter`] took, once it is in force.
+    async fn entered(&self) {}
     /// Serve until `stop` is called; the future is the service's lifetime, and an error is
     /// the service dying.
     async fn start(&self) -> Result<(), String>;
@@ -119,6 +134,31 @@ impl ModeSupervisor {
         active.task = None;
     }
 
+    /// Start `service` in `mode`, with none running.
+    fn start_service(&self, mode: &str, service: Arc<dyn StreamingService>) {
+        log::info!(target: "server", "Starting service: {mode}");
+        apply_mode_to_settings(mode);
+        let shared = self.active.clone();
+        let name = mode.to_string();
+        // The mode is published before the task can run, so one that dies at once clears it.
+        let mut active = self.active.lock();
+        active.generation += 1;
+        let generation = active.generation;
+        active.mode = Some(mode.to_string());
+        active.task = Some(tokio::spawn(async move {
+            let outcome = service.start().await;
+            if let Err(exc) = &outcome {
+                log::error!(target: "server", "Service '{name}' terminated unexpectedly: {exc:?}");
+                let mut active = shared.lock();
+                if active.generation == generation {
+                    active.mode = None;
+                    active.task = None;
+                }
+            }
+            outcome
+        }));
+    }
+
     /// Stop whatever runs, for shutdown.
     pub async fn stop(&self) {
         let _guard = self.lock.lock().await;
@@ -142,7 +182,8 @@ impl Supervisor for ModeSupervisor {
     }
 
     fn available_modes(&self) -> Vec<String> {
-        self.services.iter().map(|(name, _)| name.clone()).collect()
+        let offered = self.services.iter().filter(|(mode, s)| s.offers(mode));
+        offered.map(|(mode, _)| mode.clone()).collect()
     }
 
     async fn switch_to_mode(&self, mode: &str) -> Result<(), String> {
@@ -150,32 +191,33 @@ impl Supervisor for ModeSupervisor {
             return Err(format!("Service {mode} not found"));
         };
         let _guard = self.lock.lock().await;
-        if self.active.lock().mode.as_deref() == Some(mode) {
+        let before = self.active.lock().mode.clone();
+        if before.as_deref() == Some(mode) {
             log::info!(target: "server", "Mode {mode} is already active.");
             return Ok(());
         }
-        self.stop_service().await;
-        log::info!(target: "server", "Starting service: {mode}");
-        apply_mode_to_settings(mode);
-        let shared = self.active.clone();
-        let name = mode.to_string();
-        // The mode is published before the task can run, so one that dies at once clears it.
-        let mut active = self.active.lock();
-        active.generation += 1;
-        let generation = active.generation;
-        active.mode = Some(mode.to_string());
-        active.task = Some(tokio::spawn(async move {
-            let outcome = service.start().await;
-            if let Err(exc) = &outcome {
-                log::error!(target: "server", "Service '{name}' terminated unexpectedly: {exc:?}");
-                let mut active = shared.lock();
-                if active.generation == generation {
-                    active.mode = None;
-                    active.task = None;
-                }
+        let before = before.and_then(|mode| Some((self.service(&mode)?, mode)));
+        if let Some((running, name)) = &before
+            && Arc::ptr_eq(running, &service)
+        {
+            service.enter(mode).await?;
+            log::info!(target: "server", "Service {name} goes on as {mode}.");
+            // One that died meanwhile stays dead.
+            if let Some(active) = &mut self.active.lock().mode {
+                *active = mode.to_string();
             }
-            outcome
-        }));
+            settings_mut().set_str("mode", mode.to_string());
+            service.entered().await;
+            return Ok(());
+        }
+        self.stop_service().await;
+        if let Err(e) = service.enter(mode).await {
+            if let Some((running, name)) = before {
+                self.start_service(&name, running);
+            }
+            return Err(e);
+        }
+        self.start_service(mode, service);
         Ok(())
     }
 
@@ -276,6 +318,9 @@ mod tests {
         end: Notify,
         running: Mutex<bool>,
         die: bool,
+        /// The modes entered, and one that cannot be.
+        entered: Mutex<Vec<String>>,
+        shut: Mutex<Option<&'static str>>,
     }
 
     impl Fake {
@@ -286,12 +331,31 @@ mod tests {
                 end: Notify::new(),
                 running: Mutex::new(false),
                 die,
+                entered: Mutex::default(),
+                shut: Mutex::default(),
             })
         }
     }
 
     #[async_trait]
     impl StreamingService for Fake {
+        fn offers(&self, mode: &str) -> bool {
+            *self.shut.lock() != Some(mode)
+        }
+
+        async fn enter(&self, mode: &str) -> Result<(), String> {
+            if !self.offers(mode) {
+                return Err(format!("no {mode}"));
+            }
+            self.entered.lock().push(mode.into());
+            Ok(())
+        }
+
+        async fn entered(&self) {
+            let mode = crate::settings::settings().mode().to_string();
+            self.entered.lock().push(format!("told of {mode}"));
+        }
+
         async fn start(&self) -> Result<(), String> {
             self.started.fetch_add(1, Ordering::SeqCst);
             if self.die {
@@ -366,6 +430,80 @@ mod tests {
         );
         sup.stop().await;
         assert_eq!(sup.current_mode(), None);
+    }
+
+    #[tokio::test]
+    async fn a_service_under_two_modes_goes_on_from_one_to_the_other() {
+        if crate::http::testing::rerun_alone(
+            "http::supervisor::tests::a_service_under_two_modes_goes_on_from_one_to_the_other",
+        ) {
+            return;
+        }
+        let (ws, rtc) = (Fake::new(false), Fake::new(false));
+        crate::http::testing::ensure_settings();
+        let shared: Arc<dyn StreamingService> = ws.clone();
+        let sup = ModeSupervisor::new(vec![
+            ("websockets".into(), shared.clone()),
+            ("webtransport".into(), shared),
+            ("webrtc".into(), rtc.clone()),
+        ]);
+        let mode = || sup.current_mode().unwrap_or_default();
+        let counts = || {
+            let of = |s: &Fake| {
+                (
+                    s.started.load(Ordering::SeqCst),
+                    s.stopped.load(Ordering::SeqCst),
+                )
+            };
+            (of(&ws), of(&rtc))
+        };
+        sup.switch_to_mode("websockets").await.unwrap();
+        tokio::task::yield_now().await;
+        for to in ["webtransport", "websockets"] {
+            sup.switch_to_mode(to).await.unwrap();
+            assert_eq!(mode(), to);
+            assert_eq!(crate::settings::settings().mode(), to);
+        }
+        assert_eq!(
+            counts(),
+            ((1, 0), (0, 0)),
+            "the service ran on through both"
+        );
+        assert_eq!(
+            *ws.entered.lock(),
+            [
+                "websockets",
+                "webtransport",
+                "told of webtransport",
+                "websockets",
+                "told of websockets"
+            ],
+            "its pages are told once the settings name the mode"
+        );
+        // One that cannot be entered leaves what ran, in place and from the other service.
+        *ws.shut.lock() = Some("webtransport");
+        assert_eq!(sup.available_modes(), ["websockets", "webrtc"]);
+        assert_eq!(
+            sup.switch_to_mode("webtransport").await,
+            Err("no webtransport".into())
+        );
+        assert_eq!(
+            (mode().as_str(), counts()),
+            ("websockets", ((1, 0), (0, 0)))
+        );
+        sup.switch_to_mode("webrtc").await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(sup.switch_to_mode("webtransport").await.is_err());
+        tokio::task::yield_now().await;
+        assert_eq!((mode().as_str(), counts()), ("webrtc", ((1, 1), (2, 1))));
+        *ws.shut.lock() = None;
+        sup.switch_to_mode("webtransport").await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            (mode().as_str(), counts()),
+            ("webtransport", ((2, 1), (2, 2)))
+        );
+        sup.stop().await;
     }
 
     #[tokio::test]

@@ -4109,6 +4109,7 @@ fn declared_routes(config: &HttpConfig) -> Vec<super::access::Declared> {
         crate::pelorus::routes().declarations(),
         crate::ws::routes().declarations(),
         crate::webrtc::routes().declarations(),
+        crate::wt::routes().declarations(),
         crate::media::routes().declarations(),
         super::computer_use::api_routes().declarations(),
         super::computer_use::routes().declarations(),
@@ -4285,6 +4286,10 @@ const BELOW_CONTROLLER: &[(&str, &str)] = &[
     ("GET /api/websockets Socket", "checks its own token"),
     ("GET /api/websockets/ Socket", "checks its own token"),
     ("GET /api/ws Socket", "checks its own token"),
+    (
+        "POST /api/webtransport Viewer",
+        "a ticket for the page's own role",
+    ),
     ("GET /api/webrtc/signaling Socket", "checks its own token"),
     ("GET /api/webrtc/signaling/ Socket", "checks its own token"),
     ("* /api/computer-use ComputerUse", "its own token"),

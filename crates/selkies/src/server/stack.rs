@@ -44,6 +44,23 @@ impl LateService {
 
 #[async_trait]
 impl StreamingService for LateService {
+    fn offers(&self, mode: &str) -> bool {
+        self.0.get().is_some_and(|service| service.offers(mode))
+    }
+
+    async fn enter(&self, mode: &str) -> Result<(), String> {
+        match self.0.get() {
+            Some(service) => service.enter(mode).await,
+            None => Err("service not built".into()),
+        }
+    }
+
+    async fn entered(&self) {
+        if let Some(service) = self.0.get() {
+            service.entered().await;
+        }
+    }
+
     async fn start(&self) -> Result<(), String> {
         match self.0.get() {
             Some(service) => service.start().await,
@@ -85,10 +102,12 @@ impl StreamingService for LateService {
     }
 }
 
-/// The WebSockets transport as the supervisor drives it: the input stack comes up with the
-/// service and goes down with it, the persistent gamepads and captures staying.
+/// The WebSockets transport as the supervisor drives it, alone and with WebTransport beside it:
+/// the input stack comes up with the service and goes down with it, the persistent gamepads and
+/// captures staying.
 pub struct WsStreaming {
     pub service: Arc<WsService>,
+    pub webtransport: Arc<crate::wt::WebTransport>,
     pub dispatcher: Arc<Dispatcher>,
     pub clipboard: Arc<Clipboard>,
     pub gamepads: Arc<GamepadSlots>,
@@ -99,6 +118,31 @@ pub struct WsStreaming {
 
 #[async_trait]
 impl StreamingService for WsStreaming {
+    /// WebTransport takes the addresses of a TCP listener, and a server on a Unix socket alone has
+    /// none.
+    fn offers(&self, mode: &str) -> bool {
+        mode != "webtransport" || self.webtransport.has_addrs()
+    }
+
+    /// The UDP port is open in the one mode alone. Its sessions end with it as in a cut, after
+    /// which a page comes back over the WebSocket and finds its capture and its keys as they were.
+    async fn enter(&self, mode: &str) -> Result<(), String> {
+        self.service.expect_back();
+        if mode == "webtransport" {
+            let opened = self.webtransport.open().await;
+            return opened.map_err(|e| format!("WebTransport cannot be served: {e}."));
+        }
+        self.webtransport.stop().await;
+        Ok(())
+    }
+
+    /// The settings name the mode, which a page follows.
+    async fn entered(&self) {
+        let service = self.service.clone();
+        // One page that takes nothing must not hold the switch.
+        tokio::spawn(async move { service.tell_settings().await });
+    }
+
     /// Bring the input stack up, realize the configured density on Wayland (X11's was settled
     /// before the listener opened), and serve until asked to stop.
     async fn start(&self) -> Result<(), String> {
@@ -112,6 +156,7 @@ impl StreamingService for WsStreaming {
             self.screens.realize_startup_dpi().await;
         }
         self.stop.notified().await;
+        self.webtransport.stop().await;
         self.service.shutdown().await;
         self.clipboard.stop();
         self.dispatcher.disconnect().await;
