@@ -15,9 +15,12 @@
 //! - Ctrl+Alt+Del is pressed on request, seldom enough that nobody is kept from working.
 //!
 //! The place is looked at again before every batch goes in, never taken from the request. As the
-//! input leaves Windows' desktop, the pictures end, and what the helper pressed is released where
-//! the input went, and as the server goes too: the table of what is down is the helper's own, since
-//! a server that crashed releases nothing.
+//! input leaves Windows' desktop, the pictures end, and what the helper pressed is released there,
+//! before the helper follows, and as the server goes too: the table of what is down is the helper's
+//! own, since a server that crashed releases nothing. On the user's desktop a release is an event
+//! with SYSTEM's rights, which reaches a window of an administrator's program as nothing of the
+//! server's may. So what Windows' desktop no longer takes is left to the server, which releases what
+//! it held where the input went (`input::windows_queue`).
 
 use std::time::{Duration, Instant};
 
@@ -32,8 +35,9 @@ pub const PAUSE: Duration = Duration::from_secs(2);
 /// Windows, or a test's stand-in.
 pub trait Desk {
     /// Follow the input to the desktop that has it, and tell which that is and the keyboard layout
-    /// of the window in front, 0 where none is known.
-    fn look(&mut self) -> (Place, u64);
+    /// of the window in front, 0 where none is known. Where it left the one it was on, the events
+    /// `held` go into that one first.
+    fn look(&mut self, held: &[Event]) -> (Place, u64);
     /// Inject `events` into that desktop; how many were taken.
     fn send(&mut self, events: &[Event]) -> usize;
     /// Have pictures of `monitor` handed over under `number`.
@@ -73,13 +77,13 @@ impl<D: Desk> Guard<D> {
         !self.held.is_empty() || !self.shown.is_empty()
     }
 
-    /// Look where the input is, and where it moved to another desktop, release what is down and end
-    /// the pictures.
+    /// Look where the input is, and where it moved to another desktop, have what is down released on
+    /// the one it left and end the pictures.
     pub fn look(&mut self) {
         let before = self.place;
-        (self.place, self.layout) = self.desk.look();
+        (self.place, self.layout) = self.desk.look(&self.held);
         if before != self.place {
-            self.let_go();
+            self.held.clear();
             self.hide_all();
         }
     }
@@ -90,7 +94,7 @@ impl<D: Desk> Guard<D> {
         }
     }
 
-    /// Release what is down, wherever the input is.
+    /// Release what is down on the desktop it was pressed on, which still has the input.
     fn let_go(&mut self) {
         let held = std::mem::take(&mut self.held);
         if !held.is_empty() {
@@ -213,8 +217,12 @@ mod tests {
     }
 
     impl Desk for Script {
-        fn look(&mut self) -> (Place, u64) {
-            self.at = self.places.pop_front().unwrap_or(self.at);
+        fn look(&mut self, held: &[Event]) -> (Place, u64) {
+            let next = self.places.pop_front().unwrap_or(self.at);
+            if next != self.at {
+                self.injected.extend(held.iter().map(|e| (self.at, *e)));
+            }
+            self.at = next;
             (self.at, 0x409)
         }
 
@@ -342,23 +350,33 @@ mod tests {
             guard.desk.injected,
             [
                 (Place::Secure, key(65, true)),
-                (Place::User, key(65, false))
+                (Place::Secure, key(65, false))
             ]
         );
         assert!(!guard.busy());
     }
 
     #[test]
-    fn what_is_down_is_released_as_the_input_moves_and_as_the_server_goes() {
-        let mut moved = guard(&[Place::Secure, Place::User]);
-        ask(&mut moved, &Request::Input(vec![key(0xa2, true)]));
-        assert!(moved.busy());
+    fn what_is_down_is_released_where_it_was_pressed_as_the_input_moves_and_as_the_server_goes() {
+        let held = || {
+            let mut moved = guard(&[Place::Secure, Place::User]);
+            let button = Event::Button {
+                button: 3,
+                down: true,
+            };
+            ask(&mut moved, &Request::Input(vec![key(0xa2, true), button]));
+            assert!(moved.busy());
+            moved
+        };
+        let released_there = |desk: &Script| {
+            desk.injected.len() == 4 && desk.injected.iter().all(|(at, _)| *at == Place::Secure)
+        };
+        let mut moved = held();
         moved.look();
         assert!(!moved.busy());
-        assert_eq!(
-            moved.desk.injected.last(),
-            Some(&(Place::User, key(0xa2, false)))
-        );
+        assert!(released_there(&moved.desk), "{:?}", moved.desk.injected);
+        let desk = held().end();
+        assert!(released_there(&desk), "{:?}", desk.injected);
 
         let mut left = guard(&[Place::Secure]);
         ask(
@@ -401,7 +419,7 @@ mod tests {
         guard.look();
         assert!(guard.busy());
         assert_eq!((guard.desk.injected.len(), guard.desk.shown.len()), (1, 1));
-        guard.desk.at = Place::User;
+        guard.desk.places = [Place::User].into();
         guard.look();
         assert!(!guard.busy());
         assert_eq!((guard.desk.injected.len(), guard.desk.shown.len()), (2, 0));

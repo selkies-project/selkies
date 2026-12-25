@@ -230,8 +230,8 @@
   list of SYSTEM and the server's user, and closed at once to a process other than the server the service started. It
   takes messages of one fixed size (`wire.rs`, fuzzed), each held to its ranges or the end of the connection, and none
   names a path or a program or carries text of a client's. `guard.rs` lets input in and pictures out only while the
-  input is on the desktop `Winlogon`, looked at before every batch; keys down are released and pictures end as that
-  goes. Pictures lie in memory without a name whose list is SYSTEM's, and the server's handles only read it and signal.
+  input is on the desktop `Winlogon`, looked at before every batch; keys and buttons down are released on that desktop
+  and pictures end as it goes. Pictures lie in memory without a name whose list is SYSTEM's, and the server's handles only read it and signal.
   Ctrl+Alt+Del goes on to the service as one byte, the only one its pipe to the service carries and that pipe not its
   output, any other ending the helper. It goes at most every two seconds, pressed or refused, from a controller alone,
   and is in the Application log; the policy it needs is set for the call only where no administrator configured one. The server

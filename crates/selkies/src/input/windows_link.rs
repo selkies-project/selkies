@@ -190,8 +190,8 @@ fn desktop_name(desktop: HDESK) -> Option<Vec<u16>> {
 
 impl AttachedDesktop {
     /// Attach the thread to the desktop that has the input, closing the handle of the one it
-    /// leaves.
-    fn follow(&mut self) -> Follow {
+    /// leaves, where `leaving` runs last.
+    fn follow(&mut self, leaving: impl FnOnce()) -> Follow {
         // SAFETY: the handle opened here is closed on every path that does not attach the thread to
         // it, and the one it replaces only once the thread has left it. `GetThreadDesktop` hands
         // out a handle that is not to be closed.
@@ -206,6 +206,7 @@ impl AttachedDesktop {
                 let _ = CloseDesktop(input);
                 return Follow::Same;
             }
+            leaving();
             if SetThreadDesktop(input).is_err() {
                 let _ = CloseDesktop(input);
                 return Follow::Closed;
@@ -236,7 +237,7 @@ impl Drop for AttachedDesktop {
 /// on the desktop of their thread, and Windows shows a sign-in, a locked
 /// session, and an elevation prompt on one of their own.
 pub fn follow_input_desktop() -> Follow {
-    ATTACHED.with_borrow_mut(AttachedDesktop::follow)
+    ATTACHED.with_borrow_mut(|desktop| desktop.follow(|| {}))
 }
 
 /// The name of the desktop Windows shows the sign-in, the locked session, and the prompt for
@@ -246,7 +247,13 @@ const SECURE: &str = "Winlogon";
 /// Attach the calling thread to the desktop that has the input, and tell whether that is the one
 /// Windows keeps for itself, which only a thread of SYSTEM's is let on.
 pub fn follow_to_secure_desktop() -> bool {
-    follow_input_desktop() != Follow::Closed
+    follow_to_secure_desktop_after(|| {})
+}
+
+/// [`follow_to_secure_desktop`], `leaving` running on the desktop the thread is attached to before it
+/// is attached to another.
+pub fn follow_to_secure_desktop_after(leaving: impl FnOnce()) -> bool {
+    ATTACHED.with_borrow_mut(|desktop| desktop.follow(leaving)) != Follow::Closed
         // SAFETY: the call hands out the thread's desktop, which is not to be closed.
         && unsafe { GetThreadDesktop(GetCurrentThreadId()) }
             .ok()

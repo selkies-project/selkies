@@ -39,7 +39,8 @@ use super::guard::{Desk, Guard};
 use super::wire::{Monitor, Place, REQUEST, Refusal, Shared, greeting};
 use crate::commands::service::note_warning;
 use crate::input::windows_link::{
-    follow_to_secure_desktop, foreground_layout, prepare_input_thread, send_input,
+    follow_to_secure_desktop, follow_to_secure_desktop_after, foreground_layout,
+    prepare_input_thread, send_input,
 };
 use crate::input::windows_queue::Event;
 
@@ -125,10 +126,18 @@ impl Machine {
 }
 
 impl Desk for Machine {
-    fn look(&mut self) -> (Place, u64) {
-        if follow_to_secure_desktop() {
+    fn look(&mut self, held: &[Event]) -> (Place, u64) {
+        let mut held = Some(held).filter(|held| !held.is_empty());
+        let mut release = || {
+            if let Some(held) = held.take() {
+                send_input(held);
+            }
+        };
+        if follow_to_secure_desktop_after(&mut release) {
             (Place::Secure, foreground_layout().0 as u64)
         } else {
+            // The thread did not leave where the input is on a desktop it may not follow to.
+            release();
             (Place::User, 0)
         }
     }
