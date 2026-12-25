@@ -61,6 +61,8 @@ struct Stand {
     source: Option<(f64, f64, f64, f64)>,
     /// The last damage of a surface, in its buffer's pixels.
     damage: Option<(i32, i32, i32, i32)>,
+    /// Byte offset and width of each shared buffer, including the letterbox backdrop.
+    shm_buffers: Vec<(i32, i32)>,
     buffer_width: i32,
     buffer_scale: i32,
     /// Buffers of `create` requests not answered yet, with the time each arrived.
@@ -295,6 +297,29 @@ async fn a_guest_flipping_faster_than_imports_finish_is_still_shown() {
     }
     let shown = rig.on_host(|stand, _| stand.frames).await;
     assert!(shown >= 10, "{shown} of 50 flips were shown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_packed_frame_starts_at_its_byte_offset_even_between_row_boundaries() {
+    let rig = Rig::start(1);
+    rig.until("the primary is shown", |s| s.fullscreen.len() == 1)
+        .await;
+    let framebuffer = tempfile::tempfile().unwrap();
+    framebuffer.set_len(4096 + 1920 * 4 * 1080).unwrap();
+    let frame = crate::dbus::display::shared_scanout(
+        0,
+        framebuffer.into(),
+        4096,
+        1920,
+        1080,
+        1920 * 4,
+        crate::event::PIXMAN_X8R8G8B8,
+    );
+    rig.display.push(frame.unwrap());
+    rig.until("the packed frame", |s| {
+        s.frames > 0 && s.shm_buffers.contains(&(4096, 1920))
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -767,6 +792,7 @@ requests!(wl_shm_pool::WlShmPool, |state, it, request, init| {
         ..
     } = request
     {
+        state.shm_buffers.push((offset, width));
         state.buffer_width = width;
         // Smithay's own check, which ends the client.
         if offset > state.pool_size - stride * height {

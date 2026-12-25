@@ -51,6 +51,18 @@ pub fn is_native_shm_format(format: u32) -> bool {
     matches!(format, PIXMAN_X8R8G8B8 | PIXMAN_A8R8G8B8)
 }
 
+/// Bytes to the left of the console in a shared framebuffer row.
+///
+/// A packed 32-bit image fills the row, so its byte offset starts the first row even
+/// when a header before the pixels takes up only part of a stride.
+pub(crate) fn scanout_left_bytes(offset: u32, width: u32, stride: u32) -> u32 {
+    if width.checked_mul(4) == Some(stride) {
+        0
+    } else {
+        offset % stride
+    }
+}
+
 /// Whether the inline converter supports this 32-bit pixman format.
 pub fn is_supported_inline_format(format: u32) -> bool {
     matches!(
