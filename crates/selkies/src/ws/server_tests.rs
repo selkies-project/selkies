@@ -3273,6 +3273,43 @@ async fn a_viewer_is_shown_what_a_controller_streams() {
     assert!(rig.primary_capture().is_capturing_now());
 }
 
+/// A collaborator's pointer lands on the display it is shown.
+#[tokio::test]
+async fn a_collaborators_input_reaches_the_display_it_is_shown() {
+    let rig = Rig::new();
+    let _owner = rig.owner("a").await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    *rig.tokens.table.lock() = Some(vec![("v".into(), entry("viewer", Json::Null))]);
+    *rig.tokens.mk.lock() = Some("v".into());
+    rig.service.st.lock().last_connections.clear();
+    let mut viewer = rig.connect("v", "", None).await.expect("a viewer's token");
+    let driven = |rig: &Rig| {
+        let messages = rig.input.messages.lock();
+        messages.last().map(|m| (m.0.clone(), m.1.clone()))
+    };
+    viewer.say("m,100,50,0,0").await;
+    assert_eq!(
+        driven(&rig),
+        Some(("m,100,50,0,0".into(), PRIMARY_DISPLAY.into()))
+    );
+    viewer.say(&viewer_settings("display2")).await;
+    viewer.say("m,200,60,0,0").await;
+    assert_eq!(
+        driven(&rig),
+        Some(("m,200,60,0,0".into(), "display2".into()))
+    );
+
+    second.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    viewer.say("m,300,70,0,0").await;
+    assert_eq!(
+        driven(&rig),
+        Some(("m,300,70,0,0".into(), PRIMARY_DISPLAY.into()))
+    );
+}
+
 /// A rig over a host whose displays are its monitors.
 fn monitors(count: usize) -> Rig {
     let rig = Rig::new();

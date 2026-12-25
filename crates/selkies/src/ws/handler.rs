@@ -42,6 +42,7 @@
 //! state is now unowned: the primary's owner always qualifies, anything else only as the last
 //! input-capable client.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 #[cfg(target_os = "linux")]
@@ -917,10 +918,14 @@ impl Connection {
     }
 
     /// The display this page is shown: its own, or the one a viewer was given.
-    fn shown_display(&self) -> String {
-        self.display_id
-            .clone()
-            .unwrap_or_else(|| self.service.reg.lock().shown_to(self.client.id).to_string())
+    fn shown_display(&self) -> Cow<'_, str> {
+        match &self.display_id {
+            Some(own) => Cow::Borrowed(own),
+            None => {
+                let reg = self.service.reg.lock();
+                Cow::Owned(reg.shown_to(self.client.id).to_string())
+            }
+        }
     }
 
     /// `SETTINGS,{json}`: a viewer's joins the stream, that of the display it asks for while a
@@ -1553,7 +1558,8 @@ impl Connection {
     /// The input dialect's gates, then the input stack: the gamepad slot (read live from the
     /// token table, so a re-slotted token lands on its next message), the secure-input check on
     /// the first comma-separated token, and a page beside the owner's `r,`/`s,`, which are the
-    /// owner's. A page on no display has nothing to resize.
+    /// owner's. A page on no display has nothing to resize; a collaborator, which is on none, acts
+    /// on the display it is shown.
     async fn handle_input(&mut self, message: &str) {
         let service = self.service.clone();
         let sizing = message.starts_with("r,") || message.starts_with("s,");
@@ -1561,8 +1567,8 @@ impl Connection {
             return;
         }
         if let Some(input) = service.input() {
-            let display = self.display_id.as_deref().unwrap_or(PRIMARY_DISPLAY);
-            input.on_message(message, display, self.client.id).await;
+            let display = self.shown_display();
+            input.on_message(message, &display, self.client.id).await;
         }
         if self.display_id.as_deref() == Some(PRIMARY_DISPLAY) && page_put_to_use(message) {
             // After the input, which lands on the layout its page shows.
