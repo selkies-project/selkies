@@ -318,53 +318,73 @@ fn warn_once(warned: &AtomicBool, what: &str) {
     }
 }
 
-/// The thread that makes the [`KeymapSetter`]'s calls, each answered into `replies` and
-/// signaled on a pipe the worker polls, so the worker keeps reading the socket meanwhile.
+/// A keymap to set, `None` for the user's own, on a layout, the call's number, and where to
+/// answer it instead of the replies.
+type KeymapCall = (Option<String>, u32, u64, Option<mpsc::Sender<()>>);
+
+/// The setter's answer to a call, with the call's number.
+type KeymapAnswer = (u64, Result<(), String>);
+
+/// The thread that makes the [`KeymapSetter`]'s calls, each answered into `replies` with the
+/// call's number and signaled on a pipe the worker polls, so the worker keeps reading the socket
+/// meanwhile.
 struct KeymapLink {
-    tx: mpsc::Sender<(Option<String>, u32, Option<mpsc::Sender<()>>)>,
-    replies: Arc<Mutex<VecDeque<Result<(), String>>>>,
+    tx: mpsc::Sender<KeymapCall>,
+    replies: Arc<Mutex<VecDeque<KeymapAnswer>>>,
     wake: OwnedFd,
+    /// The number of the last call asked for.
+    asked: u64,
 }
 
 impl KeymapLink {
     fn spawn(setter: Box<dyn KeymapSetter>) -> Result<Self, String> {
         let (wake, signal) = wake_pipe()?;
-        let (tx, rx) = mpsc::channel::<(Option<String>, u32, Option<mpsc::Sender<()>>)>();
+        let (tx, rx) = mpsc::channel::<KeymapCall>();
         let replies = Arc::new(Mutex::new(VecDeque::new()));
         let answered = replies.clone();
         std::thread::Builder::new()
             .name("pf-host-keymap".into())
             .spawn(move || {
-                for (keymap, layout, done) in rx {
+                for (keymap, layout, call, done) in rx {
                     let result = setter.set(keymap.as_deref(), layout);
                     match done {
                         Some(done) => drop(done.send(())),
                         None => {
-                            answered.lock().unwrap().push_back(result);
+                            answered.lock().unwrap().push_back((call, result));
                             let _ = nix_write(signal.as_raw_fd());
                         }
                     }
                 }
             })
             .map_err(|e| format!("spawn keymap thread: {e}"))?;
-        Ok(Self { tx, replies, wake })
+        Ok(Self {
+            tx,
+            replies,
+            wake,
+            asked: 0,
+        })
     }
 
-    /// Ask for `keymap` on `layout`, the user's own for `None`; whether the thread took it.
-    fn ask(&self, keymap: Option<String>, layout: u32) -> bool {
-        self.tx.send((keymap, layout, None)).is_ok()
+    /// Ask for `keymap` on `layout`, the user's own for `None`; the call's number, where the
+    /// thread took it.
+    fn ask(&mut self, keymap: Option<String>, layout: u32) -> Option<u64> {
+        self.asked += 1;
+        self.tx
+            .send((keymap, layout, self.asked, None))
+            .is_ok()
+            .then_some(self.asked)
     }
 
     /// Give the user's keymap back on `layout` and wait, `limit` at most, for the answer.
     fn give_back(&self, layout: u32, limit: Duration) {
         let (done, answered) = mpsc::channel();
-        if self.tx.send((None, layout, Some(done))).is_ok() {
+        if self.tx.send((None, layout, 0, Some(done))).is_ok() {
             let _ = answered.recv_timeout(limit);
         }
     }
 
-    /// The oldest answer not taken yet.
-    fn answer(&self) -> Option<Result<(), String>> {
+    /// The oldest answer not taken yet, with its call's number.
+    fn answer(&self) -> Option<KeymapAnswer> {
         let mut buf = [0u8; 64];
         while unsafe { libc::read(self.wake.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {
         }
@@ -397,6 +417,9 @@ struct Cycle {
     /// Set once the server has taken everything sent before the change ([`Worker::round_trip`]);
     /// the keymap is asked for only then.
     taken: Option<Rc<Cell<bool>>>,
+    /// The number of the call that asked for it ([`KeymapLink::ask`]): an answer to an earlier
+    /// one, given up on, is not its answer.
+    call: Option<u64>,
 }
 
 /// A wake byte on the pipe; a full pipe already carries the pending signal.
@@ -1041,6 +1064,7 @@ impl Worker {
             deadline: None,
             stale: false,
             taken: None,
+            call: None,
         });
     }
 
@@ -1087,11 +1111,11 @@ impl Worker {
             && let Some((keymap, _)) = cycle.ask.take()
         {
             cycle.deadline = Some(now + self.cycle_limit);
-            if !self
+            cycle.call = self
                 .link
-                .as_ref()
-                .is_some_and(|link| link.ask(keymap, self.layout))
-            {
+                .as_mut()
+                .and_then(|link| link.ask(keymap, self.layout));
+            if cycle.call.is_none() {
                 self.give_up("the keymap thread has ended");
             }
             return;
@@ -1102,11 +1126,12 @@ impl Worker {
         }
     }
 
-    /// Take the setter's answers: a refused change is given up on.
+    /// Take the setter's answers: a refused change is given up on, and the answer to a call
+    /// given up on before is left alone.
     fn answers(&mut self) {
-        while let Some(answer) = self.link.as_ref().and_then(KeymapLink::answer) {
+        while let Some((call, answer)) = self.link.as_ref().and_then(KeymapLink::answer) {
             if let Err(e) = answer
-                && self.cycle.as_ref().is_some_and(|c| c.deadline.is_some())
+                && self.cycle.as_ref().is_some_and(|c| c.call == Some(call))
             {
                 self.give_up(&e);
             }
@@ -1200,6 +1225,7 @@ impl Worker {
                 deadline: None,
                 stale: false,
                 taken: None,
+                call: None,
             });
             note_untyped(
                 &self.warned,
