@@ -1726,26 +1726,27 @@ impl RtpSender {
         transport: &mut dyn SenderTransport,
         now: f64,
     ) -> bool {
+        // On the RTX stream it is a new packet, with a transport-wide sequence number of its own.
+        // Without one it goes out again to the bit: under its old SSRC and sequence number it is
+        // sealed with the nonce of the first copy, which must never cover anything else.
         let media_seq = packet.sequence_number;
-        let mut packet = match self.rtx_payload_type {
+        let (packet, seq) = match self.rtx_payload_type {
             Some(pt) => {
-                let rtx = wrap_rtx(&packet, pt, self.rtx_sequence_number, self.rtx_ssrc);
+                let mut rtx = wrap_rtx(&packet, pt, self.rtx_sequence_number, self.rtx_ssrc);
                 self.rtx_sequence_number = self.rtx_sequence_number.wrapping_add(1);
-                rtx
+                let seq = transport.twcc().next(rtx.payload.len(), now);
+                rtx.extensions.transport_sequence_number = Some(seq);
+                if !self.unheld.is_empty() {
+                    self.rtx_twcc.insert(media_seq, seq);
+                }
+                (rtx, Some(seq))
             }
-            None => packet,
+            None => (packet, None),
         };
-        // A retransmission is a new packet on the wire: give it its own transport-wide
-        // sequence number.
-        let seq = transport.twcc().next(packet.payload.len(), now);
-        packet.extensions.transport_sequence_number = Some(seq);
-        if !self.unheld.is_empty() {
-            self.rtx_twcc.insert(media_seq, seq);
-        }
         let mut header = std::mem::take(&mut self.header_buf);
         header.clear();
         packet.write_header(&self.map, &mut header);
-        let sent = self.send(&header, &packet.payload, Some(seq), transport, now);
+        let sent = self.send(&header, &packet.payload, seq, transport, now);
         self.header_buf = header;
         sent
     }
