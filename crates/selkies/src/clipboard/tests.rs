@@ -1973,6 +1973,7 @@ async fn wait_for_watches(comp: &FakeCompositor, want: usize, within: Duration) 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_configured_app_compositor_answering_late_arms_watch_within_backoff() {
+    let _serial = SERIAL.lock().await;
     let comp = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);
     *comp.dc_error.lock() = Some("connect failed".into());
     let h = nested_handler(controller(), comp.clone(), false);
@@ -1993,6 +1994,7 @@ async fn a_configured_app_compositor_answering_late_arms_watch_within_backoff() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_auto_detected_app_compositor_arms_watch_on_startup_discovery_backoff() {
+    let _serial = SERIAL.lock().await;
     let session = FakeSession::wayland(false, "wayland-0");
     let comp = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);
     let h = Clipboard::new(
@@ -2018,6 +2020,7 @@ async fn an_auto_detected_app_compositor_arms_watch_on_startup_discovery_backoff
 
 #[tokio::test(flavor = "multi_thread")]
 async fn notify_app_compositor_wakes_a_settled_capture_sink_monitor() {
+    let _serial = SERIAL.lock().await;
     let session = FakeSession::wayland(false, "wayland-0");
     let comp = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);
     let h = Clipboard::new(
@@ -2042,6 +2045,7 @@ async fn notify_app_compositor_wakes_a_settled_capture_sink_monitor() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_app_compositor_rearms_watch_on_reset_backoff() {
+    let _serial = SERIAL.lock().await;
     let session = FakeSession::wayland(true, "wayland-0");
     let comp = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);
     let h = Clipboard::new(
@@ -2753,6 +2757,7 @@ async fn a_copy_made_in_the_session_outlasts_the_transfer_in_progress() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_verbs_can_run_on_a_task_of_their_own() {
+    let _serial = SERIAL.lock().await;
     let comp = FakeCompositor::new();
     let h = wayland_handler(controller(), comp.clone(), true);
     let task = tokio::spawn(async move {
