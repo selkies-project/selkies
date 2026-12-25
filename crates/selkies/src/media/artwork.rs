@@ -51,8 +51,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const REDIRECTS: usize = 3;
 const JPEG_QUALITY: u8 = 88;
 
-/// The one file, or application's picture, read and the one picture decoded at a time, apart, so a file system that hangs
-/// keeps no picture from the web from being shown.
+/// The one file, or application's picture, read and the one picture decoded at a time, apart, so
+/// a file system that hangs keeps no picture from the web from being shown.
 pub(super) static READING: Semaphore = Semaphore::const_new(1);
 static DECODING: Semaphore = Semaphore::const_new(1);
 

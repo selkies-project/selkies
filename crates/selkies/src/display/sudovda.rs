@@ -163,8 +163,8 @@ impl Own {
     }
 
     /// Have the primary display show `mode` on a monitor of this server's: the one there is, where
-    /// it offers the size at that rate, or a new one in its place. Its size, which is the one before where no
-    /// new one came to be.
+    /// it offers the size at that rate, or a new one in its place. Its size, which is the one
+    /// before where no new one came to be.
     ///
     /// # Errors
     /// There is no monitor of this server's: the driver made none, or Windows did not take it.

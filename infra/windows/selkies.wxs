@@ -21,10 +21,10 @@
   The service is made by the program's own `service install`, with its checks,
   privileges, and restarts, and only where there is none, so an upgrade keeps the
   arguments of the one that is there. A service that runs a copy from elsewhere is
-  refused: no upgrade would reach what runs there as SYSTEM. Everything else is the installer's own
-  tables, which it can roll back: StopServices ends the service before a file is
-  touched, and DeleteServices removes it with the product, but not with the old
-  product of an upgrade.
+  refused: no upgrade would reach what runs there as SYSTEM. Everything else is the
+  installer's own tables, which it can roll back: StopServices ends the service
+  before a file is touched, and DeleteServices removes it with the product, but not
+  with the old product of an upgrade.
 
   Any user may have an installed product repaired, which Windows Installer does as
   SYSTEM. So a repair runs no program: it leaves the service and the rule alone
