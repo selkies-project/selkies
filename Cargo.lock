@@ -4318,6 +4318,7 @@ dependencies = [
 name = "selkies-ui"
 version = "0.0.0"
 dependencies = [
+ "png",
  "serde",
  "serde_json",
 ]
