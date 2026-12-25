@@ -1773,12 +1773,26 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "video_lossless_still",
         kind: Kind::Bool,
         default: "False",
-        help: "Send the exact pixels of a still screen beside a video stream whose chroma is subsampled (not full color), which the page lays over the video until that part of the screen changes: once the screen holds still for 300 ms, at most every 500 ms, lossless PNG tiles of what changed since, the whole screen first, a refresh past 4 MiB left to the video. Captures told every change their screen makes send them: every Wayland one, whose zero-copy session reads the still picture back from the GPU once, and an X server that shares its framebuffer (the images' Xvfb); an X server read through XShm and XDamage does not.",
+        help: "Send the exact pixels of a still screen beside a video stream whose chroma is subsampled (not full color), which the page lays over the video until that part of the screen changes: once the screen holds still for 300 ms, at most every 500 ms, lossless PNG tiles of what changed since, the whole screen first, a refresh past video_png_still_max_mib left to the video. Captures told every change their screen makes send them: every Wayland one, whose zero-copy session reads the still picture back from the GPU once, and an X server that shares its framebuffer (the images' Xvfb); an X server read through XShm and XDamage does not.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
         min: None,
         max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "video_png_still_max_mib",
+        kind: Kind::Int,
+        default: "4",
+        help: "Maximum combined size of the PNG tiles in one lossless still refresh, in MiB (1 to 8). Larger refreshes stay on video until the next change. Raising this server limit can increase bandwidth, delivery time, and memory use. It does not enable lossless refreshes.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: Some(1.0),
+        max: Some(8.0),
         default_value: None,
         sensitive: false,
         client_excluded: true,
@@ -3487,6 +3501,10 @@ impl Settings {
 
     pub fn video_lossless_still(&self) -> BoolSetting {
         self.bool_setting("video_lossless_still")
+    }
+
+    pub fn video_png_still_max_mib(&self) -> i64 {
+        self.int_value("video_png_still_max_mib")
     }
 
     pub fn second_screen(&self) -> BoolSetting {

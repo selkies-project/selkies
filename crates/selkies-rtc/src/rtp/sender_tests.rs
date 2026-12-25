@@ -2982,6 +2982,112 @@ fn the_paced_transport_lets_a_frame_out_at_the_pace_and_reports_it_on_the_wire()
     assert_eq!(tr.pacer().unwrap().bytes_queued(), 0);
 }
 
+/// A video sender behind the real pacer at 8 Mbit/s, and the clock its frames are pushed by.
+struct Paced {
+    s: RtpSender,
+    tr: super::super::transport::PacedTransport<Sink>,
+    now: f64,
+}
+
+impl Paced {
+    fn new() -> Self {
+        let mut s = RtpSender::new(Kind::Video, Box::new(Recorder::default()));
+        s.start(&parameters("video/H264", true)).unwrap();
+        let now = 1000.0;
+        let tr =
+            super::super::transport::PacedTransport::new(Sink::default(), Some(8_000_000), now);
+        Self { s, tr, now }
+    }
+
+    fn frame(&mut self, packets: usize, keyframe: bool) {
+        self.now += 0.01;
+        self.s.push_frame(
+            EncodedFrame {
+                data: fragmented(packets),
+                keyframe,
+                timestamp: (self.now * 90_000.0) as u32,
+                ..Default::default()
+            },
+            &mut self.tr,
+            self.now,
+        );
+    }
+
+    fn drain(&mut self, seconds: f64) {
+        let end = self.now + seconds;
+        while self.now < end {
+            self.now += 0.002;
+            self.tr.drain(self.now);
+            let events = self.tr.pacer().unwrap().take_events();
+            self.s.apply_pacer_events(events, &mut self.tr.twcc);
+        }
+    }
+
+    fn dead(&mut self) -> bool {
+        self.tr.pacer().unwrap().gop_dead()
+    }
+
+    /// The numbers the video took on the wire, in the order it went out.
+    fn numbers(&self) -> Vec<u16> {
+        let ssrc = self.s.ssrc().to_be_bytes();
+        let video = self.tr.sink().rtp.iter().filter(|d| d[8..12] == ssrc);
+        video.map(|d| u16::from_be_bytes([d[2], d[3]])).collect()
+    }
+}
+
+/// What a pacer reset drops leaves no gap in the numbers the peer receives: 1500 to 1960 of them
+/// ahead of a key frame of 350 to 600 packets ran it past libwebrtc's window of 2048.
+#[test]
+fn a_key_frame_after_a_reset_goes_on_from_the_last_packet_that_left() {
+    let mut h = Paced::new();
+    h.frame(20, true);
+    h.drain(0.1);
+    while !h.dead() {
+        h.frame(100, false);
+    }
+    // The frames until the key frame comes are refused, and take numbers as well.
+    for _ in 0..10 {
+        h.frame(100, false);
+    }
+    let left = h.numbers().len();
+    h.frame(300, true);
+    assert!(!h.dead());
+    h.drain(2.0);
+    let numbers = h.numbers();
+    assert_eq!(numbers.len(), left + 300, "the key frame leaves whole");
+    assert!(
+        numbers.windows(2).all(|w| w[1] == w[0].wrapping_add(1)),
+        "no gap and no number twice: {:?}",
+        numbers.windows(2).find(|w| w[1] != w[0].wrapping_add(1))
+    );
+}
+
+/// A number SRTP has used is not given out again, though its write failed; and what still waits in
+/// the pacer keeps its own.
+#[test]
+fn a_key_frame_takes_no_number_that_was_protected_or_waits() {
+    let mut h = Paced::new();
+    h.frame(5, true);
+    h.drain(0.1);
+    let sent = *h.numbers().last().unwrap();
+    h.tr.sink_mut().fail = true;
+    h.frame(1, false);
+    h.drain(0.01);
+    assert!(h.dead(), "a write that fails abandons the GOP");
+    h.tr.sink_mut().fail = false;
+    h.frame(1, true);
+    h.drain(0.1);
+    assert_eq!(*h.numbers().last().unwrap(), sent.wrapping_add(2));
+
+    let mut h = Paced::new();
+    h.frame(200, true);
+    h.frame(200, true);
+    h.drain(2.0);
+    let numbers = h.numbers();
+    assert_eq!(numbers.len(), 400);
+    assert!(numbers.windows(2).all(|w| w[1] == w[0].wrapping_add(1)));
+}
+
 // ---- transport-cc feedback: the route, and a frame end with nothing pacing
 
 #[test]

@@ -19,16 +19,20 @@
 //! past the train before came in under [`TrainRun::WIDER`] times the capacity, or a queue it
 //! filled dropped some. That train has outrun the allowance by a step or so, which is all the
 //! queue a run stands, and the next run, [`PathTrains::EVERY_S`] on, starts at the length that
-//! stands [`PathTrains::REST_S`] of it.
+//! stands [`PathTrains::REST_S`] of it. A train read at the capacity's rate confirms it
+//! and limits the climb
+//! (`CongestionSteer::read_narrow`).
 //!
 //! A run that spreads no train up to [`TrainRun::MOST_S`] of the capacity, past the allowances
 //! hops are met with, is a path that changed. So is one that ends at the most its transport sends
-//! at once ([`TrainTick::most`]), on a path that spread a shorter one before. On any other such a
+//! at once ([`TrainTick::most`]), on a path that spread a shorter one before, or whose last runs
+//! ended on their first train ([`PathTrains::TOLD`]). On any other such a
 //! run says less, and the capacity is only doubted: a probe may ask past it as past an old one.
 //!
 //! A train stands ahead of what the stream sends next. A screen that has gone still sends nothing
 //! more and is asked for at that pace; beside a stream that sends, each run the path spreads
-//! doubles the wait for the next, until a cut starts it over.
+//! doubles the wait for the next, until a cut starts it over, but for a climb the last reading
+//! holds back.
 //!
 //! The trains only allow the climb: the target still rises on what the path sustains, and the
 //! next run waits [`PathTrains::QUIET_S`], doubling to [`PathProbe::QUIET_MAX_S`] until a target
@@ -107,6 +111,9 @@ pub struct PathTrains {
     /// train it did not spread, as `TrainRun::passed`: once there is one, its allowance is told.
     rest: usize,
     passed: (usize, f64),
+    /// Runs in a row whose first train the path spread, all behind a screen that stood still: a hop
+    /// had their gaps to gather its allowance in, and it covers no train of that length.
+    spread_first: u32,
     /// The run on its way, where this side of the transport keeps it, and how the last ended.
     pub run: Option<TrainRun>,
     pub ended: Option<TrainEnd>,
@@ -127,6 +134,7 @@ impl Default for PathTrains {
         PathTrains {
             rest: 0,
             passed: (0, 0.0),
+            spread_first: 0,
             run: None,
             ended: None,
             next_at: 0.0,
@@ -155,6 +163,10 @@ pub struct TrainTick {
     /// How long the way back holds what the page sends, in s, as its acks tell
     /// (`Client::held_back`), where a run is read by what crosses it (`PathTrains::answered`).
     pub back_s: f64,
+    /// Whether a train is read by its own packets' arrivals, as a peer's is, and not by two pongs.
+    /// Such a reading is told a still screen's path by: it confirms the capacity, and a run waits
+    /// `ARRIVALS_EVERY_S`, a train there standing ahead of nothing but audio, for `REST_S`.
+    pub arrivals: bool,
     /// The least bytes the transport makes a train of, and the most it sends at once.
     pub least: usize,
     pub most: usize,
@@ -165,6 +177,7 @@ pub struct TrainTick {
 impl PathTrains {
     pub const LEAST_S: f64 = 0.02;
     pub const EVERY_S: f64 = 5.0;
+    pub const ARRIVALS_EVERY_S: f64 = 1.0;
     /// The spread a run's first train is cut to: a train stands ahead of whatever comes next.
     pub const REST_S: f64 = 0.015;
     /// How far a ping's pong may be late for the train behind it to be read.
@@ -172,6 +185,8 @@ impl PathTrains {
     /// How long a run is waited for, a train of it lost.
     pub const LOST_S: f64 = 5.0;
     pub const QUIET_S: f64 = 60.0;
+    /// How many first trains a path spreads in a row before one it passes shows it wider.
+    pub const TOLD: u32 = 2;
     /// The share of its target a stream leaves unsent for a train to follow it.
     pub const CONTENT_SHARE: f64 = 0.9;
     /// The share of its target a still screen stays under.
@@ -252,6 +267,7 @@ impl PathTrains {
             queue_s,
             padded,
             back_s,
+            arrivals,
             least,
             most,
             now,
@@ -279,18 +295,38 @@ impl PathTrains {
         let share = content_bps.map_or(1.0, |content| content / (target_kbps * 1_000.0));
         let still = share < Self::STILL_SHARE;
         if let Some(end) = ended {
-            self.next_at = self.next_at.min(now + Self::EVERY_S);
+            let every_s = if arrivals && still {
+                Self::ARRIVALS_EVERY_S
+            } else {
+                Self::EVERY_S
+            };
+            self.next_at = self.next_at.min(now + every_s);
             if end.spread {
+                self.spread_first = if arrivals && still && end.passed.0 == 0 {
+                    self.spread_first + 1
+                } else {
+                    0
+                };
+                if arrivals && end.span_s > 0.0 {
+                    let bytes = end.bytes.saturating_sub(end.passed.0) as f64;
+                    let span_s = (end.span_s - end.passed.1).max(1e-6);
+                    steer.read_narrow(bytes / 125.0 / span_s, target_kbps, now);
+                }
                 if !still {
-                    self.beside_at = now + self.beside_s;
-                    self.beside_s *= 2.0;
+                    // A climb this reading holds back waits on the next one.
+                    if steer.limited {
+                        self.beside_at = now + Self::EVERY_S;
+                    } else {
+                        self.beside_at = now + self.beside_s;
+                        self.beside_s *= 2.0;
+                    }
                 }
                 let rest = end.asked as f64 - (end.span_s - Self::REST_S) * capacity;
                 let least = end.passed.0 as f64 + Self::REST_S * capacity;
                 self.rest = (rest.max(least) as usize).min(end.asked);
                 self.passed = end.passed;
             } else {
-                let sound = self.passed.0 > 0 || end.whole;
+                let sound = self.passed.0 > 0 || end.whole || self.spread_first >= Self::TOLD;
                 let kbps = end.bytes as f64 / 125.0 / end.span_s;
                 debug!(
                     "Path trains: the path widened, {} B crossed it at {kbps:.0} kbps{}",
@@ -411,6 +447,7 @@ mod tests {
                         queue_s: 0.0,
                         padded: false,
                         back_s: self.back_s,
+                        arrivals: self.least_most == PEER,
                         least: self.least_most.0,
                         most: self.least_most.1,
                         now,
@@ -479,7 +516,8 @@ mod tests {
                     "{most} B over {allowance}"
                 );
                 let settled = asked.sent.iter().filter(|s| s.0 >= 60.0).count();
-                let runs = 540.0 / PathTrains::EVERY_S;
+                // Half the time behind a screen that stands still, by ticks half a second apart.
+                let runs = 540.0 / 2.0 / (PathTrains::ARRIVALS_EVERY_S + 0.5);
                 assert!(settled as f64 <= 1.1 * runs, "{settled} in {runs} runs");
             }
         }
@@ -579,6 +617,51 @@ mod tests {
         }
     }
 
+    /// A still screen's trains, read by their arrivals: at the capacity's rate they keep it fresh,
+    /// so that no padding climbs past it, and one passed at once where the path spread two of its
+    /// length shows it wider. One spread behind a stream that sent tells no allowance.
+    #[test]
+    fn a_path_read_as_narrow_stays_read_and_is_found_wide() {
+        let end = |bytes: usize, span_s: f64, spread: bool| TrainEnd {
+            asked: bytes,
+            bytes,
+            span_s,
+            spread,
+            passed: (0, 0.0),
+            whole: false,
+        };
+        let tick = |now: f64, content: f64| TrainTick {
+            target_kbps: 14_700.0,
+            ceiling_kbps: 40_000.0,
+            content_bps: Some(content),
+            queue_s: 0.0,
+            padded: false,
+            back_s: 0.0,
+            arrivals: true,
+            least: PEER.0,
+            most: PEER.1,
+            now,
+        };
+        for (content, sound) in [(0.0, true), (7_000_000.0, false)] {
+            let (mut trains, mut steer) = (PathTrains::default(), CongestionSteer::default());
+            steer.widen(17_300.0, 0.0);
+            for i in 1..=40 {
+                let now = 2.0 * f64::from(i);
+                trains.ended = Some(end(35_689, 0.0142, true));
+                assert_eq!(trains.tick(&mut steer, tick(now, content)).1, None);
+                assert!(steer.holds_padding(16_000.0, now), "at {now} s");
+            }
+            trains.ended = Some(end(38_766, 0.003, false));
+            assert_eq!(trains.tick(&mut steer, tick(82.0, content)).1, Some(sound));
+            assert!(!steer.holds_padding(16_000.0, 82.0));
+        }
+        // A path half again as wide is left to the probe.
+        let mut steer = CongestionSteer::default();
+        steer.widen(17_300.0, 0.0);
+        steer.read_narrow(26_000.0, 16_000.0, 61.0);
+        assert!(!steer.holds_padding(16_000.0, 61.0));
+    }
+
     /// A run that only has the capacity doubted is told from a sound one before it, on whose word
     /// the steer goes on climbing.
     #[test]
@@ -600,6 +683,7 @@ mod tests {
                 queue_s: 0.0,
                 padded: false,
                 back_s: 0.0,
+                arrivals: false,
                 least: PEER.0,
                 most: PEER.1,
                 now,

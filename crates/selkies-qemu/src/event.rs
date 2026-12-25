@@ -253,6 +253,9 @@ pub enum InputEvent {
     },
     ReleasePointerButtons,
     ReleaseAll,
+    /// The host's clipboard changed. It travels among the keys, so that one pressed after a copy
+    /// reaches the guest after it.
+    Clipboard(ClipboardEvent),
 }
 
 #[derive(Default)]

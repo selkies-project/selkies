@@ -46,6 +46,7 @@ Bridge options:
   --pulse-server SERVER     PulseAudio server [PULSE_SERVER]
   --microphone              Enable QEMU AudioInListener in PulseAudio mode
   --no-clipboard            Disable QEMU D-Bus clipboard bridging
+  --webcam-socket PATH      Selkies webcam socket [XDG_RUNTIME_DIR/selkies_webcam0.sock]
   --no-dmabuf               Disable zero-copy DMA-BUF scanouts
   --no-shm                  Disable zero-copy shared-memory scanouts
   --fixed-resolution WxH    Lock Selkies manual resolution in integrated mode or --print-selkies-env
@@ -130,6 +131,7 @@ pub struct Config {
     pub pulse_server: Option<String>,
     pub microphone: bool,
     pub clipboard: bool,
+    pub webcam_socket: Option<PathBuf>,
     pub dmabuf: bool,
     pub shared_map: bool,
     pub fixed_resolution: Option<(u32, u32)>,
@@ -174,6 +176,7 @@ impl Config {
         let mut pulse_server = None;
         let mut microphone = parse_bool(env("QEMU_MICROPHONE").as_deref().unwrap_or("false"))?;
         let mut clipboard = !parse_bool(env("QEMU_NO_CLIPBOARD").as_deref().unwrap_or("false"))?;
+        let mut webcam_socket = nonempty(env("QEMU_WEBCAM_SOCKET")).map(PathBuf::from);
         let mut dmabuf = !parse_bool(env("QEMU_DBUS_NO_DMABUF").as_deref().unwrap_or("false"))?;
         let mut shared_map =
             !parse_bool(env("QEMU_DBUS_NO_SHARED_MAP").as_deref().unwrap_or("false"))?;
@@ -236,6 +239,7 @@ impl Config {
                 "pulse-server" => pulse_server = nonempty(Some(value(name)?)),
                 "microphone" => microphone = parse_optional_bool(inline.as_deref())?,
                 "no-clipboard" => clipboard = !parse_optional_bool(inline.as_deref())?,
+                "webcam-socket" => webcam_socket = nonempty(Some(value(name)?)).map(PathBuf::from),
                 "no-dmabuf" => dmabuf = !parse_optional_bool(inline.as_deref())?,
                 "no-shm" => shared_map = !parse_optional_bool(inline.as_deref())?,
                 "print-selkies-env" => print_selkies_env = parse_optional_bool(inline.as_deref())?,
@@ -317,6 +321,7 @@ impl Config {
             pulse_server,
             microphone,
             clipboard,
+            webcam_socket,
             dmabuf,
             shared_map,
             fixed_resolution,
@@ -381,6 +386,12 @@ impl Config {
             .as_ref()
             .map(|dir| dir.join(display))
             .ok_or_else(|| "XDG_RUNTIME_DIR is required for a named Wayland display".to_owned())
+    }
+
+    /// The webcam socket: the one configured, or where a Selkies server puts its own.
+    pub fn webcam_socket_path(&self) -> Option<PathBuf> {
+        let default = || Some(self.runtime_dir.as_ref()?.join("selkies_webcam0.sock"));
+        self.webcam_socket.clone().or_else(default)
     }
 }
 

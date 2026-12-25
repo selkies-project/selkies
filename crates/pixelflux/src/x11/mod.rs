@@ -1145,7 +1145,7 @@ fn encode_loop<F>(
 
     // The surface whose picture the session reads through its next encode, and that picture.
     let mut held: Option<(usize, *const u8)> = None;
-    let mut still = crate::still::StillRefresh::default();
+    let mut still = crate::still::StillRefresh::with_max_mib(settings.still_max_mib);
     let mut on_still = controls.still_sink.lock().unwrap().take();
 
     while let Some(frame) = pool.take(|| {

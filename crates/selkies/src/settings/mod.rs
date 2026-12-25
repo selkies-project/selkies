@@ -1885,6 +1885,33 @@ mod tests {
         Settings::parse(&args, &|k| env_map.get(k).cloned())
     }
 
+    #[test]
+    fn the_still_limit_preserves_the_lossless_boolean_prefix() {
+        let s = parse(&["--video-l", "--video-png-still-max-mib=8"], &[]);
+        assert!(s.video_lossless_still().on);
+        assert_eq!(s.video_png_still_max_mib(), 8);
+        assert!(s.unknown_args.is_empty());
+    }
+
+    #[test]
+    fn the_still_limit_is_set_by_the_server_and_does_not_enable_refreshes() {
+        let env = [("SELKIES_VIDEO_PNG_STILL_MAX_MIB", "8")];
+        let defaults = parse(&[], &[]);
+        assert_eq!(
+            defaults.video_png_still_max_mib(),
+            i64::from(pixelflux::still::DEFAULT_MAX_MIB)
+        );
+        let larger = parse(&[], &env);
+        assert_eq!(larger.video_png_still_max_mib(), 8);
+        assert!(!larger.video_lossless_still().on);
+        let payload = larger.client_payload();
+        assert!(!payload.contains_key("video_png_still_max_mib"));
+        for (raw, expected) in [("0", 1), ("4", 4), ("6", 6), ("999", 8), ("bad", 4)] {
+            let s = parse(&["--video-png-still-max-mib", raw], &env);
+            assert_eq!(s.video_png_still_max_mib(), expected);
+        }
+    }
+
     /// A thread that holds the settings reads them again while a writer waits for the first read
     /// to end, as the encoder probe's answer does when it lands inside such a read at start.
     #[test]

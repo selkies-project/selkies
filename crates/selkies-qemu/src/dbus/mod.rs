@@ -18,11 +18,13 @@
 
 pub mod audio;
 pub mod auth;
+pub mod chardev;
 pub mod clipboard;
 pub mod display;
 
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,7 +42,7 @@ use crate::keymap::{
     QEMU_BUTTON_WHEEL_DOWN, QEMU_BUTTON_WHEEL_LEFT, QEMU_BUTTON_WHEEL_RIGHT, QEMU_BUTTON_WHEEL_UP,
     evdev_to_qemu, linux_button_to_qemu,
 };
-use crate::qmp;
+use crate::{qmp, usbredir};
 use audio::{AudioInListener, AudioOut, AudioOutListener, Microphone};
 use clipboard::ClipboardBridge;
 use display::{ConsoleState, DisplayListener, Dmabuf2Listener, LISTENER_PATH, MapListener};
@@ -90,6 +92,7 @@ pub struct QemuProbe {
     pub graphic_consoles: u32,
     pub has_audio: bool,
     pub has_clipboard_interface: bool,
+    pub has_webcam: bool,
     pub vdagent: Option<qmp::VdagentStatus>,
 }
 
@@ -131,6 +134,7 @@ pub async fn probe(
         clipboard::CLIPBOARD_INTERFACE,
     )
     .await;
+    let webcam = chardev::find(&control, destination.as_deref(), chardev::WEBCAM_NAME).await;
     let vdagent = match transport {
         Transport::Qmp { socket } => qmp::query_vdagent(socket).await.ok(),
         _ => None,
@@ -140,6 +144,7 @@ pub async fn probe(
         graphic_consoles,
         has_audio,
         has_clipboard_interface,
+        has_webcam: matches!(webcam, Ok(Some(_))),
         vdagent,
     })
 }
@@ -426,21 +431,34 @@ impl QemuClient {
         self.clipboard.is_some()
     }
 
-    /// Runs the input, property-watch, and clipboard-forwarding task until shutdown, channel
-    /// closure, or control-peer disconnect.
+    /// Offers the guest the webcam at `socket` for as long as the future runs, where QEMU has a
+    /// character device for it.
+    pub async fn run_webcam(&self, socket: PathBuf) {
+        let destination = self.destination.as_deref();
+        match chardev::find(&self.control, destination, chardev::WEBCAM_NAME).await {
+            Ok(Some(path)) => {
+                usbredir::run(socket, || chardev::open(&self.control, destination, &path)).await;
+            }
+            Ok(None) => {}
+            Err(error) => debug!(target: "usbredir", "{error}"),
+        }
+    }
+
+    /// Runs the task that passes on input and the host's clipboard and watches properties, until
+    /// shutdown, channel closure, or control-peer disconnect.
     ///
     /// Held keys and buttons are released on every exit path. Pointer bursts are coalesced without
     /// reordering discrete events, and no lock is held across a D-Bus call.
     pub async fn run_input(
         &self,
         mut input: mpsc::Receiver<InputEvent>,
-        mut clipboard_from_wayland: Option<mpsc::Receiver<ClipboardEvent>>,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), String> {
         let mut driver = InputDriver::new(
             self.control.clone(),
             self.destination.clone(),
             Arc::clone(&self.state),
+            self.clipboard.clone(),
         );
         let mut signals = MessageStream::from(&self.control);
         let outcome = 'input: loop {
@@ -451,20 +469,6 @@ impl QemuClient {
                     for event in batch {
                         if let Err(error) = driver.handle(event).await {
                             break 'input Err(error);
-                        }
-                    }
-                }
-                clip = recv_optional(&mut clipboard_from_wayland), if clipboard_from_wayland.is_some() => {
-                    match clip {
-                        Some(event) => {
-                            if let Some(bridge) = self.clipboard.as_ref()
-                                && let Err(error) = bridge.handle_wayland_event(event).await
-                            {
-                                debug!(target: "clipboard", "clipboard send failed: {error}");
-                            }
-                        }
-                        None => {
-                            clipboard_from_wayland = None;
                         }
                     }
                 }
@@ -501,13 +505,6 @@ impl QemuClient {
             _ = self.control.closed() => {}
             _ = listener => {}
         }
-    }
-}
-
-async fn recv_optional<T>(receiver: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
-    match receiver.as_mut() {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
     }
 }
 
@@ -903,10 +900,16 @@ struct InputDriver {
     last_surface_pointer: [Option<(f64, f64)>; 2],
     relative_remainder: [(f64, f64); 2],
     requested_sizes: [(u32, u32); 2],
+    clipboard: Option<ClipboardBridge>,
 }
 
 impl InputDriver {
-    fn new(control: Connection, destination: Option<String>, state: Arc<ConsoleState>) -> Self {
+    fn new(
+        control: Connection,
+        destination: Option<String>,
+        state: Arc<ConsoleState>,
+        clipboard: Option<ClipboardBridge>,
+    ) -> Self {
         Self {
             control,
             destination,
@@ -918,6 +921,7 @@ impl InputDriver {
             last_surface_pointer: [None, None],
             relative_remainder: [(0.0, 0.0); 2],
             requested_sizes: [(0, 0); 2],
+            clipboard,
         }
     }
 
@@ -1097,6 +1101,13 @@ impl InputDriver {
                         )
                         .await?;
                     }
+                }
+            }
+            InputEvent::Clipboard(event) => {
+                if let Some(bridge) = self.clipboard.as_ref()
+                    && let Err(error) = bridge.handle_wayland_event(event).await
+                {
+                    debug!(target: "clipboard", "clipboard send failed: {error}");
                 }
             }
             InputEvent::DisableOutput { console } => {

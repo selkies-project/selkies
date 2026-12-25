@@ -18,8 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use log::debug;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
-use tokio::sync::mpsc;
-use tokio::task::AbortHandle;
+use tokio::task::JoinHandle;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1::{
     self, ExtDataControlDeviceV1,
@@ -34,7 +33,8 @@ use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1
 
 use crate::dbus::clipboard::is_utf8_text_mime;
 use crate::event::{
-    CLIPBOARD_MIME_UTF8, CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, MAX_CLIPBOARD_BYTES,
+    CLIPBOARD_MIME_UTF8, CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, InputEvent,
+    MAX_CLIPBOARD_BYTES,
 };
 use crate::wayland::surface::WaylandState;
 
@@ -67,26 +67,26 @@ pub(crate) struct WaylandClipboard {
     pub(crate) manager: Option<ExtDataControlManagerV1>,
     pub(crate) device: Option<ExtDataControlDeviceV1>,
     active_offer: Option<ExtDataControlOfferV1>,
-    /// Reads the text of `active_offer`.
-    reading: Option<AbortHandle>,
+    /// Reads the text of `active_offer`. Input is held back meanwhile.
+    pub(crate) reading: Option<JoinHandle<Option<String>>>,
     own_source: Option<(ExtDataControlSourceV1, Arc<str>)>,
-    to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
+    enabled: bool,
 }
 
 impl WaylandClipboard {
-    pub(crate) fn new(to_qemu: Option<mpsc::Sender<ClipboardEvent>>) -> Self {
+    pub(crate) fn new(enabled: bool) -> Self {
         Self {
             manager: None,
             device: None,
             active_offer: None,
             reading: None,
             own_source: None,
-            to_qemu,
+            enabled,
         }
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
-        self.to_qemu.is_some()
+        self.enabled
     }
 
     pub(crate) fn apply_from_qemu(
@@ -126,6 +126,9 @@ impl WaylandClipboard {
     }
 
     pub(crate) fn destroy(&mut self) {
+        if let Some(reading) = self.reading.take() {
+            reading.abort();
+        }
         if let Some(offer) = self.active_offer.take() {
             offer.destroy();
         }
@@ -150,6 +153,39 @@ impl WaylandState {
             self.clipboard.device = Some(manager.get_data_device(seat, queue, ()));
         }
     }
+
+    /// Passes on what was copied on the host, ahead of the input since. A copy without readable
+    /// text clears the guest's clipboard, which would paste the one before it.
+    pub(crate) fn copied_on_host(&mut self, text: Option<String>) {
+        self.clipboard.reading = None;
+        let selection = CLIPBOARD_SELECTION_CLIPBOARD;
+        self.input_outbox
+            .release(Some(InputEvent::Clipboard(match text {
+                Some(text) => ClipboardEvent::SetText { selection, text },
+                None => ClipboardEvent::Clear { selection },
+            })));
+    }
+}
+
+/// Starts reading the text of `offer`, where it has any.
+fn read_text(offer: &ExtDataControlOfferV1) -> Option<JoinHandle<Option<String>>> {
+    let mime = offer.data::<OfferMimes>()?.preferred_utf8()?;
+    let (read_end, write_end) = cloexec_pipe().ok()?;
+    offer.receive(mime, write_end.as_fd());
+    let receiver = pipe::Receiver::from_owned_fd(read_end).ok()?;
+    Some(tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        let limit = u64::try_from(MAX_CLIPBOARD_BYTES + 1).unwrap_or(u64::MAX);
+        if let Err(error) = receiver.take(limit).read_to_end(&mut bytes).await {
+            debug!(target: "clipboard", "Wayland clipboard pipe read failed: {error}");
+            return None;
+        }
+        debug!(target: "clipboard", "read {} bytes from the Wayland clipboard", bytes.len());
+        if bytes.len() > MAX_CLIPBOARD_BYTES {
+            return None;
+        }
+        String::from_utf8(bytes).ok()
+    }))
 }
 
 impl Dispatch<ExtDataControlOfferV1, OfferMimes> for WaylandState {
@@ -235,71 +271,19 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                 if let Some(reading) = state.clipboard.reading.take() {
                     reading.abort();
                 }
-                let Some(offer) = id else {
-                    if state.clipboard.own_source.is_none()
-                        && let Some(tx) = state.clipboard.to_qemu.as_ref()
-                    {
-                        let _ = tx.try_send(ClipboardEvent::Clear {
-                            selection: CLIPBOARD_SELECTION_CLIPBOARD,
-                        });
-                    }
-                    return;
-                };
-                // Ignore the selection echo created by our own `set_selection` call.
-                if state.clipboard.own_source.is_some() {
-                    state.clipboard.active_offer = Some(offer);
-                    return;
-                }
-                let Some(mime) = offer
-                    .data::<OfferMimes>()
-                    .and_then(OfferMimes::preferred_utf8)
-                else {
-                    offer.destroy();
-                    if let Some(tx) = state.clipboard.to_qemu.as_ref() {
-                        let _ = tx.try_send(ClipboardEvent::Clear {
-                            selection: CLIPBOARD_SELECTION_CLIPBOARD,
-                        });
-                    }
-                    return;
-                };
-                let Ok((read_end, write_end)) = cloexec_pipe() else {
-                    offer.destroy();
-                    return;
-                };
-                offer.receive(mime, write_end.as_fd());
-                drop(write_end);
-                state.clipboard.active_offer = Some(offer);
-
-                let Some(tx) = state.clipboard.to_qemu.clone() else {
-                    return;
-                };
-                let Ok(receiver) = pipe::Receiver::from_owned_fd(read_end) else {
-                    return;
-                };
-                let reading = tokio::spawn(async move {
-                    let mut bytes = Vec::new();
-                    let limit = u64::try_from(MAX_CLIPBOARD_BYTES + 1).unwrap_or(u64::MAX);
-                    if let Err(error) = receiver.take(limit).read_to_end(&mut bytes).await {
-                        debug!(target: "clipboard", "Wayland clipboard pipe read failed: {error}");
-                        return;
-                    }
-                    if bytes.len() > MAX_CLIPBOARD_BYTES {
-                        return;
-                    }
-                    let Ok(text) = String::from_utf8(bytes) else {
-                        return;
-                    };
-                    debug!(
-                        target: "clipboard",
-                        "forwarding {} bytes from Wayland clipboard to QEMU",
-                        text.len()
-                    );
-                    let _ = tx.try_send(ClipboardEvent::SetText {
-                        selection: CLIPBOARD_SELECTION_CLIPBOARD,
-                        text,
-                    });
+                state.clipboard.reading = id.as_ref().and_then(|offer| {
+                    // The bridge's own selection comes back as an offer too.
+                    let own = state.clipboard.own_source.is_some();
+                    (!own).then(|| read_text(offer)).flatten()
                 });
-                state.clipboard.reading = Some(reading.abort_handle());
+                state.clipboard.active_offer = id;
+                if state.clipboard.reading.is_some() {
+                    state.input_outbox.hold();
+                } else if state.clipboard.own_source.is_some() {
+                    state.input_outbox.release(None);
+                } else {
+                    state.copied_on_host(None);
+                }
             }
             ext_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
                 offer.destroy();
