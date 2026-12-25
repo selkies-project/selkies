@@ -18,7 +18,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
 use crate::agent::{AGENT_PROTOCOL_VERSION, AgentHost, AgentReply};
-use crate::anim::{AnimClock, Fade, Spring};
+use crate::anim::AnimClock;
 use crate::batch::UiFrame;
 use crate::contract::{
     ClientCapabilities, ConnectionStatus, DisplayMode, InputOwnership, SessionRole,
@@ -30,16 +30,81 @@ use crate::input::{
     DirectionMatch, DisplayMetrics, FocusCandidate, FocusDelta, InputSource, KeyCode, MouseButton,
     NavDir, PadButton, UiInput, ViewportPreset, evaluate_focus_delta, find_next_focus,
 };
-use crate::inspect::{AuditMatrixRow, AuditNavReport, InspectElement, InspectTree, RegionKind};
+use crate::inspect::{
+    AuditMatrixRow, AuditNavReport, ElementRole, InspectElement, InspectTree, RegionKind,
+};
 use crate::state::{
-    HubTab, LaunchProgress, ModalKind, PerfOsdLevel, RunningSessionCard, SavedHost,
-    SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace, TelemetrySample, UiState,
-    ViewerGrantEntry,
+    ActivatorEdge, HubTab, LaunchProgress, ModalKind, PerfOsdLevel, RunningSessionCard, SavedHost,
+    SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace, StatsOverlayMode, TelemetrySample,
+    UiState, ViewerGrantEntry,
 };
 use crate::widgets;
 
 /// Default number of primary dashboard tabs cycled by shoulder bumpers (`L1` / `R1`).
 const DASHBOARD_TAB_COUNT: usize = 5;
+
+/// Minimum pointer displacement in logical pixels before an activator press becomes a drag.
+const ACTIVATOR_DRAG_THRESHOLD_PX: f32 = 8.0;
+
+/// Three-state pointer hit-test classification for routing clicks between the UI and remote stream.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[repr(u8)]
+pub enum HitResult {
+    /// Pointer is over transparent desktop space and should pass through to the remote session.
+    #[default]
+    PassThrough = 0,
+    /// Pointer hits an interactive control, panel, overlay, or active drag operation.
+    UiControl = 1,
+    /// Pointer hits the backdrop outside a dismissible sheet, modal, dropdown, or placement picker.
+    BackdropDismiss = 2,
+}
+
+/// Host cursor icon hint derived from current pointer hover and drag interactions.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[repr(u8)]
+pub enum CursorKind {
+    /// Default arrow cursor.
+    #[default]
+    Default = 0,
+    /// Hand pointer cursor over clickable buttons, tabs, chips, and toggles.
+    Pointer = 1,
+    /// Open-hand grab cursor over draggable handles.
+    Grab = 2,
+    /// Closed-hand grabbing cursor while dragging a handle.
+    Grabbing = 3,
+    /// Horizontal resize cursor over or while dragging a range slider.
+    EwResize = 4,
+}
+
+/// Active continuous slider drag tracking.
+#[derive(Clone, Debug)]
+struct SliderDrag {
+    id: String,
+    track: [f32; 4],
+}
+
+/// Returns `true` when `id` identifies a draggable shell activator handle.
+fn is_activator_id(id: &str) -> bool {
+    matches!(
+        id,
+        "activator" | "gesture_pill" | "idle_beacon" | "micro_ticker" | "corner_notch"
+    )
+}
+
+/// Returns `true` when `el` is a continuous or stepped draggable range slider.
+fn is_slider_element(el: &InspectElement) -> bool {
+    el.role == ElementRole::Slider || widgets::is_slider_control(&el.id)
+}
+
+/// Returns `true` when `(x, y)` lies inside rectangle `[rx, ry, rw, rh]`.
+fn rect_contains(rect: [f32; 4], x: f32, y: f32) -> bool {
+    rect[2] > 0.0
+        && rect[3] > 0.0
+        && x >= rect[0]
+        && y >= rect[1]
+        && x <= rect[0] + rect[2]
+        && y <= rect[1] + rect[3]
+}
 
 /// Complete platform-agnostic UI runtime shared by web, native, and headless `--agent` hosts.
 #[derive(Clone, Debug)]
@@ -52,36 +117,47 @@ pub struct SelkiesUi {
     pub clock: AnimClock,
     /// Semantic identifier of the currently focused interactive element, if any.
     pub focused_id: Option<String>,
+    /// Semantic identifier of the currently pointer-hovered interactive element, if any.
+    pub hovered_id: Option<String>,
+    /// Semantic identifier of the currently pointer-pressed interactive element, if any.
+    pub pressed_id: Option<String>,
+    /// Whether keyboard navigation is actively captured by the open overlay.
+    pub keyboard_captured: bool,
     /// Most recent input modality (mouse, keyboard, touch, or gamepad).
     pub last_input_source: InputSource,
     dirty: bool,
     last_tree: InspectTree,
-    dashboard_spring: Spring,
-    drawer_spring: Spring,
-    modal_fade: Fade,
+    active_slider: Option<SliderDrag>,
 }
 
 impl SelkiesUi {
     /// Creates a new [`SelkiesUi`] runtime with settled animations for `state` and `metrics`.
-    pub fn new(state: UiState, metrics: DisplayMetrics) -> Self {
-        let dashboard_val = if state.dashboard_open { 1.0 } else { 0.0 };
-        let drawer_val = if state.drawer_open { 1.0 } else { 0.0 };
-        let modal_val = if state.modal != ModalKind::None {
-            1.0
-        } else {
-            0.0
-        };
+    pub fn new(mut state: UiState, metrics: DisplayMetrics) -> Self {
+        state.motion.snap_to_flags(
+            state.dashboard_open,
+            state.drawer_open,
+            state.modal != ModalKind::None,
+            state.open_dropdown.is_some(),
+            state.stats_overlay.mode != StatsOverlayMode::Off,
+            state.active_tab,
+        );
+        let keyboard_captured = state.dashboard_open
+            || state.modal != ModalKind::None
+            || state.open_dropdown.is_some()
+            || state.screen_placement.open
+            || state.is_in_hub();
         let mut ui = Self {
             state,
             metrics,
             clock: AnimClock::new(true),
             focused_id: None,
+            hovered_id: None,
+            pressed_id: None,
+            keyboard_captured,
             last_input_source: InputSource::Mouse,
             dirty: true,
             last_tree: InspectTree::default(),
-            dashboard_spring: Spring::new(dashboard_val),
-            drawer_spring: Spring::new(drawer_val),
-            modal_fade: Fade::new(modal_val, 160),
+            active_slider: None,
         };
         let _ = ui.inspect();
         ui
@@ -178,6 +254,134 @@ impl SelkiesUi {
         &self.last_tree
     }
 
+    /// Classifies pointer coordinates `(x, y)` as pass-through desktop, active UI control, or
+    /// dismissible overlay backdrop.
+    pub fn hit_test(&self, x: f32, y: f32) -> HitResult {
+        if self.state.activator.dragging
+            || self.state.stats_overlay.dragging
+            || self.active_slider.is_some()
+        {
+            return HitResult::UiControl;
+        }
+
+        if self.state.open_dropdown.is_some() {
+            let in_dropdown = self
+                .last_tree
+                .regions
+                .iter()
+                .any(|r| r.label == "dropdown" && rect_contains(r.rect, x, y))
+                || self
+                    .last_tree
+                    .hit_test_any(x, y)
+                    .is_some_and(|el| el.id.starts_with("dropdown:"));
+            return if in_dropdown {
+                HitResult::UiControl
+            } else {
+                HitResult::BackdropDismiss
+            };
+        }
+
+        if self.state.screen_placement.open {
+            let on_arrow = self
+                .last_tree
+                .hit_test(x, y)
+                .is_some_and(|el| el.id.starts_with("display2:"));
+            return if on_arrow {
+                HitResult::UiControl
+            } else {
+                HitResult::BackdropDismiss
+            };
+        }
+
+        if self.state.modal != ModalKind::None {
+            let in_modal = self
+                .last_tree
+                .regions
+                .iter()
+                .any(|r| r.kind == RegionKind::Modal && rect_contains(r.rect, x, y));
+            return if in_modal {
+                HitResult::UiControl
+            } else {
+                HitResult::BackdropDismiss
+            };
+        }
+
+        if self.last_tree.hit_test_any(x, y).is_some()
+            || self
+                .last_tree
+                .regions
+                .iter()
+                .any(|r| rect_contains(r.rect, x, y))
+        {
+            return HitResult::UiControl;
+        }
+
+        if self.state.dashboard_open
+            && !self.state.is_in_hub()
+            && matches!(
+                self.state.active_shell,
+                UiShellId::Tactile | UiShellId::Aura
+            )
+        {
+            return HitResult::BackdropDismiss;
+        }
+
+        HitResult::PassThrough
+    }
+
+    /// Returns the host cursor icon matching the current hover or drag state.
+    pub fn cursor_kind(&self) -> CursorKind {
+        if self.state.activator.dragging || self.state.stats_overlay.dragging {
+            return CursorKind::Grabbing;
+        }
+        if self.active_slider.is_some() {
+            return CursorKind::EwResize;
+        }
+        if let Some(hid) = self.hovered_id.as_deref() {
+            if is_activator_id(hid) || hid == "stats_overlay:drag" {
+                return CursorKind::Grab;
+            }
+            if let Some(el) = self.last_tree.find_id(hid) {
+                if is_slider_element(el) {
+                    return CursorKind::EwResize;
+                }
+                if el.interactive {
+                    return CursorKind::Pointer;
+                }
+            } else if widgets::is_slider_control(hid) {
+                return CursorKind::EwResize;
+            }
+        }
+        CursorKind::Default
+    }
+
+    /// Returns `true` when the UI overlay currently owns keyboard input instead of forwarding it
+    /// to the remote desktop.
+    pub fn wants_keyboard_capture(&self) -> bool {
+        self.state.modal != ModalKind::None
+            || self.state.open_dropdown.is_some()
+            || self.state.screen_placement.open
+            || self.state.is_in_hub()
+            || (self.state.dashboard_open
+                && matches!(
+                    self.state.active_shell,
+                    UiShellId::Tactile | UiShellId::Aura
+                ))
+            || (self.state.dashboard_open && self.keyboard_captured)
+    }
+
+    /// Returns `true` when telemetry displays are visible and the host should stream live stats.
+    pub fn stats_active(&self) -> bool {
+        self.state.dashboard_open
+            || self.state.stats_overlay.mode != StatsOverlayMode::Off
+            || self.state.perf_osd != PerfOsdLevel::Off
+    }
+
+    /// Returns `true` when the dashboard is open and an active MPRIS media player is present.
+    pub fn media_panel_open(&self) -> bool {
+        self.state.dashboard_open && self.state.media_player.is_some()
+    }
+
     /// Returns `true` when the UI needs to render (dirty state or active GPU animation).
     pub fn changed(&self) -> bool {
         self.dirty || self.clock.is_active()
@@ -203,30 +407,73 @@ impl SelkiesUi {
         self.clock.set_gpu(is_gpu);
         self.clock.begin_frame();
 
-        self.dashboard_spring
+        self.state
+            .motion
+            .open_spring
             .set_target(if self.state.dashboard_open { 1.0 } else { 0.0 });
-        self.drawer_spring
+        self.state
+            .motion
+            .drawer_spring
             .set_target(if self.state.drawer_open { 1.0 } else { 0.0 });
-        self.modal_fade
+        self.state
+            .motion
+            .modal_spring
             .set_target(if self.state.modal != ModalKind::None {
                 1.0
             } else {
                 0.0
             });
+        self.state
+            .motion
+            .dropdown_spring
+            .set_target(if self.state.open_dropdown.is_some() {
+                1.0
+            } else {
+                0.0
+            });
+        self.state.motion.stats_spring.set_target(
+            if self.state.stats_overlay.mode != StatsOverlayMode::Off {
+                1.0
+            } else {
+                0.0
+            },
+        );
+        self.state
+            .motion
+            .tab_spring
+            .set_target(self.state.active_tab as f32);
 
-        let prev_dash = self.dashboard_spring.current;
-        let prev_drawer = self.drawer_spring.current;
-        let prev_modal = self.modal_fade.alpha;
-
-        let dt_f32 = dt_ms as f32;
-        self.clock.track_spring(&mut self.dashboard_spring, dt_f32);
-        self.clock.track_spring(&mut self.drawer_spring, dt_f32);
-        self.clock.track_fade(&mut self.modal_fade, dt_f32);
-
-        let moved = (self.dashboard_spring.current - prev_dash).abs() > f32::EPSILON
-            || (self.drawer_spring.current - prev_drawer).abs() > f32::EPSILON
-            || (self.modal_fade.alpha - prev_modal).abs() > f32::EPSILON
-            || self.clock.is_active();
+        let before = (
+            self.state.motion.open_spring.current,
+            self.state.motion.drawer_spring.current,
+            self.state.motion.modal_spring.current,
+            self.state.motion.dropdown_spring.current,
+            self.state.motion.stats_spring.current,
+            self.state.motion.tab_spring.current,
+            self.state.motion.activator_hover.current,
+        );
+        let recording_pulse = self.state.recording.active && !self.is_completely_hidden();
+        let active = self.state.motion.tick(dt_ms, is_gpu, recording_pulse);
+        if active {
+            self.clock.mark_active();
+        }
+        let after = (
+            self.state.motion.open_spring.current,
+            self.state.motion.drawer_spring.current,
+            self.state.motion.modal_spring.current,
+            self.state.motion.dropdown_spring.current,
+            self.state.motion.stats_spring.current,
+            self.state.motion.tab_spring.current,
+            self.state.motion.activator_hover.current,
+        );
+        let moved = active
+            || (after.0 - before.0).abs() > f32::EPSILON
+            || (after.1 - before.1).abs() > f32::EPSILON
+            || (after.2 - before.2).abs() > f32::EPSILON
+            || (after.3 - before.3).abs() > f32::EPSILON
+            || (after.4 - before.4).abs() > f32::EPSILON
+            || (after.5 - before.5).abs() > f32::EPSILON
+            || (after.6 - before.6).abs() > f32::EPSILON;
 
         let prev_toasts = self.state.toasts.len();
         self.state.tick_toasts(dt_ms);
@@ -238,6 +485,31 @@ impl SelkiesUi {
         self.changed()
     }
 
+    /// Synchronizes cached activator and stats-overlay rects from the latest [`InspectTree`].
+    fn sync_tree_rects(&mut self) {
+        if let Some(region) = self
+            .last_tree
+            .regions
+            .iter()
+            .rev()
+            .find(|r| r.label == "stats_overlay")
+        {
+            self.state.stats_overlay.last_rect = region.rect;
+        }
+        if let Some(header) = self.last_tree.find_id("stats_overlay:drag") {
+            self.state.stats_overlay.last_header_rect = header.rect;
+        }
+        if let Some(act) = self
+            .last_tree
+            .elements
+            .iter()
+            .rev()
+            .find(|el| is_activator_id(&el.id))
+        {
+            self.state.activator.last_rect = act.rect;
+        }
+    }
+
     /// Renders a GPU display list, refreshes [`Self::last_tree`], and clears the dirty flag once
     /// all animations have settled.
     pub fn draw_gpu(&mut self) -> UiFrame {
@@ -245,6 +517,7 @@ impl SelkiesUi {
         self.draw_into(&mut canvas);
         let (frame, _, tree) = canvas.finish();
         self.last_tree = tree;
+        self.sync_tree_rects();
         if !self.clock.is_active() {
             self.dirty = false;
         }
@@ -258,6 +531,7 @@ impl SelkiesUi {
         self.draw_into(&mut canvas);
         let (_, surface, tree) = canvas.finish();
         self.last_tree = tree;
+        self.sync_tree_rects();
         if !self.clock.is_active() {
             self.dirty = false;
         }
@@ -270,6 +544,7 @@ impl SelkiesUi {
         self.draw_into(&mut canvas);
         let tree = canvas.into_inspect_tree();
         self.last_tree.clone_from(&tree);
+        self.sync_tree_rects();
         tree
     }
 
@@ -278,8 +553,12 @@ impl SelkiesUi {
     fn is_completely_hidden(&self) -> bool {
         !self.state.is_in_hub()
             && !self.state.dashboard_open
+            && self.state.motion.open_spring.current <= 0.01
             && !self.state.drawer_open
             && self.state.modal == ModalKind::None
+            && self.state.open_dropdown.is_none()
+            && !self.state.screen_placement.open
+            && self.state.stats_overlay.mode == StatsOverlayMode::Off
             && self.state.perf_osd == PerfOsdLevel::Off
             && self.state.toasts.is_empty()
             && !self.state.settings.policy_flag("ui_show_sidebar", true)
@@ -289,15 +568,20 @@ impl SelkiesUi {
                 .policy_flag("ui_show_connection_indicator", true)
     }
 
-    /// Draws the active Hub or shell plus any open modal and toast stack into `canvas`.
+    /// Draws the active Hub or shell plus shared overlays (floating stats, screen placement,
+    /// modals, dropdown popovers, and toasts) into `canvas`.
     fn draw_into(&self, canvas: &mut Canvas) {
         if self.is_completely_hidden() {
             return;
         }
 
+        let dropdown_open = self.state.open_dropdown.is_some();
+        let placement_open = self.state.screen_placement.open;
         let modal_open = self.state.modal != ModalKind::None;
-        // Suppress underlying focus highlight while a modal is active so FocusOccluded never fires.
-        let base_focus = if modal_open {
+        let top_overlay_open = dropdown_open || placement_open || modal_open;
+
+        // Suppress underlying focus highlight while an overlay captures focus so FocusOccluded never fires.
+        let base_focus = if top_overlay_open {
             None
         } else {
             self.focused_id.as_deref()
@@ -309,8 +593,30 @@ impl SelkiesUi {
             crate::shells::draw_active_shell(canvas, &self.state, &self.metrics, base_focus);
         }
 
+        if self.state.stats_overlay.mode != StatsOverlayMode::Off && !self.state.is_in_hub() {
+            widgets::draw_stats_overlay(canvas, &self.state, &self.metrics, base_focus);
+        }
+
+        if placement_open {
+            let placement_focus = if dropdown_open {
+                None
+            } else {
+                self.focused_id.as_deref()
+            };
+            widgets::draw_screen_placement(canvas, &self.state, &self.metrics, placement_focus);
+        }
+
         if modal_open {
-            widgets::draw_modal(
+            let modal_focus = if dropdown_open || placement_open {
+                None
+            } else {
+                self.focused_id.as_deref()
+            };
+            widgets::draw_modal(canvas, &self.state, &self.metrics, modal_focus);
+        }
+
+        if dropdown_open {
+            widgets::draw_dropdown(
                 canvas,
                 &self.state,
                 &self.metrics,
@@ -323,8 +629,8 @@ impl SelkiesUi {
         }
     }
 
-    /// Handles a normalized [`UiInput`] event, updating focus and state and returning outbound
-    /// [`UiCommand`] intents.
+    /// Handles a normalized [`UiInput`] event, updating focus, hover, drag, and state and
+    /// returning outbound [`UiCommand`] intents.
     pub fn handle_input(&mut self, input: &UiInput) -> Vec<UiCommand> {
         if self.last_tree.elements.is_empty() && !self.is_completely_hidden() {
             let _ = self.inspect();
@@ -340,25 +646,20 @@ impl SelkiesUi {
                 let _ = self.inspect();
                 Vec::new()
             }
-            UiInput::PointerMove { .. } | UiInput::Scroll { .. } => Vec::new(),
+            UiInput::PointerMove { x, y } => self.handle_pointer_move(*x, *y),
+            UiInput::Scroll { .. } => Vec::new(),
             UiInput::PointerDown {
                 x,
                 y,
                 button: MouseButton::Left,
-            } => {
-                if let Some(hit_id) = self.hit_test_active(*x, *y).map(|el| el.id.clone()) {
-                    self.focused_id = Some(hit_id);
-                    self.dirty = true;
-                }
-                Vec::new()
-            }
+            } => self.handle_pointer_down(*x, *y),
             UiInput::PointerDown { .. } => Vec::new(),
             UiInput::PointerUp {
                 x,
                 y,
                 button: MouseButton::Left,
-            }
-            | UiInput::TouchTap { x, y } => self.activate_at(*x, *y),
+            } => self.handle_pointer_up(*x, *y),
+            UiInput::TouchTap { x, y } => self.handle_touch_tap(*x, *y),
             UiInput::PointerUp { .. } => Vec::new(),
             UiInput::TouchSwipe { from, to } => self.handle_swipe(*from, *to),
             UiInput::TextInput(text) => {
@@ -373,23 +674,285 @@ impl SelkiesUi {
         }
     }
 
-    /// Finds the topmost interactive element at `(x, y)`, respecting modal capture.
+    /// Handles pointer motion for active activator/stats/slider drags and hover transitions.
+    fn handle_pointer_move(&mut self, x: f32, y: f32) -> Vec<UiCommand> {
+        if self.state.activator.dragging {
+            let dx = x - self.state.activator.drag_start[0];
+            let dy = y - self.state.activator.drag_start[1];
+            if !self.state.activator.drag_moved && dx.hypot(dy) > ACTIVATOR_DRAG_THRESHOLD_PX {
+                self.state.activator.drag_moved = true;
+            }
+            if self.state.activator.drag_moved {
+                let safe = self.metrics.safe_rect();
+                let safe_w = safe[2].max(1.0);
+                let safe_h = safe[3].max(1.0);
+                let nx = (self.state.activator.drag_origin_px[0] + dx)
+                    .clamp(safe[0] + 12.0, safe[0] + safe_w - 12.0);
+                let ny = (self.state.activator.drag_origin_px[1] + dy)
+                    .clamp(safe[1] + 12.0, safe[1] + safe_h - 12.0);
+                let xf = ((nx - safe[0]) / safe_w).clamp(0.02, 0.98);
+                let yf = ((ny - safe[1]) / safe_h).clamp(0.02, 0.98);
+
+                let d_top = yf;
+                let d_bot = 1.0 - yf;
+                let d_left = xf;
+                let d_right = 1.0 - xf;
+                let min_d = d_top.min(d_bot).min(d_left).min(d_right);
+                let edge = if min_d > 0.14 {
+                    ActivatorEdge::Free
+                } else if (min_d - d_top).abs() <= f32::EPSILON {
+                    ActivatorEdge::Top
+                } else if (min_d - d_bot).abs() <= f32::EPSILON {
+                    ActivatorEdge::Bottom
+                } else if (min_d - d_left).abs() <= f32::EPSILON {
+                    ActivatorEdge::Left
+                } else {
+                    ActivatorEdge::Right
+                };
+
+                self.state.activator.x_frac = xf;
+                self.state.activator.y_frac = yf;
+                self.state.activator.edge = edge;
+                self.state.activator.user_positioned = true;
+                self.dirty = true;
+            }
+            return Vec::new();
+        }
+
+        if self.state.stats_overlay.dragging {
+            let safe = self.metrics.safe_rect();
+            let safe_w = safe[2].max(1.0);
+            let safe_h = safe[3].max(1.0);
+            let ow = self.state.stats_overlay.last_rect[2].max(80.0);
+            let oh = self.state.stats_overlay.last_rect[3].max(32.0);
+            let max_x = (safe[0] + safe_w - ow).max(safe[0]);
+            let max_y = (safe[1] + safe_h - oh).max(safe[1]);
+            let nx = (x - self.state.stats_overlay.drag_offset[0]).clamp(safe[0], max_x);
+            let ny = (y - self.state.stats_overlay.drag_offset[1]).clamp(safe[1], max_y);
+            self.state.stats_overlay.x_frac = ((nx - safe[0]) / safe_w).clamp(0.0, 1.0);
+            self.state.stats_overlay.y_frac = ((ny - safe[1]) / safe_h).clamp(0.0, 1.0);
+            self.dirty = true;
+            return Vec::new();
+        }
+
+        if let Some(slider) = self.active_slider.clone() {
+            let frac = ((x - slider.track[0]) / slider.track[2].max(1.0)).clamp(0.0, 1.0);
+            let cmds = widgets::apply_slider_fraction(&slider.id, frac, &mut self.state);
+            self.dirty = true;
+            return cmds;
+        }
+
+        let next_hover = self.hit_test_active(x, y).map(|el| el.id.clone());
+        if next_hover != self.hovered_id {
+            self.hovered_id.clone_from(&next_hover);
+            self.state.hovered_id.clone_from(&next_hover);
+            let hovering_activator = next_hover.as_deref().is_some_and(is_activator_id);
+            self.state
+                .motion
+                .activator_hover
+                .set_target(if hovering_activator { 1.0 } else { 0.0 });
+            self.state.motion.set_hovered(next_hover.as_deref());
+            self.dirty = true;
+        }
+        Vec::new()
+    }
+
+    /// Dismisses the topmost dismissible overlay layer on backdrop click.
+    fn dismiss_top_backdrop(&mut self) -> Vec<UiCommand> {
+        let mut cmds = Vec::new();
+        if self.state.open_dropdown.is_some() {
+            self.state.open_dropdown = None;
+            self.state.motion.dropdown_spring.set_target(0.0);
+        } else if self.state.screen_placement.open {
+            self.state.screen_placement.open = false;
+        } else if self.state.modal != ModalKind::None {
+            self.state.modal = ModalKind::None;
+            self.state.motion.modal_spring.set_target(0.0);
+        } else if self.state.dashboard_open {
+            self.state.dashboard_open = false;
+            self.state.drawer_open = false;
+            self.state.motion.open_spring.set_target(0.0);
+            self.state.motion.drawer_spring.set_target(0.0);
+            self.keyboard_captured = false;
+            if !self.state.is_in_hub() {
+                self.state.snapshot.input_ownership = InputOwnership::Streaming;
+                cmds.push(UiCommand::SetInputOwnership(InputOwnership::Streaming));
+            }
+        }
+        self.dirty = true;
+        self.sync_focus_after_transition();
+        cmds
+    }
+
+    /// Handles left-button pointer down: backdrop dismiss, pass-through blur, drag start, or press.
+    fn handle_pointer_down(&mut self, x: f32, y: f32) -> Vec<UiCommand> {
+        match self.hit_test(x, y) {
+            HitResult::BackdropDismiss => return self.dismiss_top_backdrop(),
+            HitResult::PassThrough => {
+                self.keyboard_captured = false;
+                self.pressed_id = None;
+                self.state.pressed_id = None;
+                return Vec::new();
+            }
+            HitResult::UiControl => {}
+        }
+
+        let Some(hit) = self.hit_test_active(x, y).cloned() else {
+            return Vec::new();
+        };
+
+        if is_activator_id(&hit.id) {
+            self.state.activator.dragging = true;
+            self.state.activator.drag_moved = false;
+            self.state.activator.drag_start = [x, y];
+            self.state.activator.drag_origin_px = [
+                hit.rect[0] + hit.rect[2] * 0.5,
+                hit.rect[1] + hit.rect[3] * 0.5,
+            ];
+            self.state.activator.last_rect = hit.rect;
+            self.pressed_id = Some(hit.id.clone());
+            self.state.pressed_id = Some(hit.id.clone());
+            self.focused_id = Some(hit.id);
+            self.dirty = true;
+            return Vec::new();
+        }
+
+        if hit.id == "stats_overlay:drag" {
+            self.state.stats_overlay.dragging = true;
+            let base = if self.state.stats_overlay.last_rect[2] > 0.0 {
+                self.state.stats_overlay.last_rect
+            } else {
+                hit.rect
+            };
+            self.state.stats_overlay.drag_offset = [x - base[0], y - base[1]];
+            self.pressed_id = Some(hit.id.clone());
+            self.state.pressed_id = Some(hit.id);
+            self.dirty = true;
+            return Vec::new();
+        }
+
+        if is_slider_element(&hit) {
+            self.active_slider = Some(SliderDrag {
+                id: hit.id.clone(),
+                track: hit.rect,
+            });
+            self.pressed_id = Some(hit.id.clone());
+            self.state.pressed_id = Some(hit.id.clone());
+            self.focused_id = Some(hit.id.clone());
+            let frac = ((x - hit.rect[0]) / hit.rect[2].max(1.0)).clamp(0.0, 1.0);
+            let cmds = widgets::apply_slider_fraction(&hit.id, frac, &mut self.state);
+            self.dirty = true;
+            return cmds;
+        }
+
+        self.pressed_id = Some(hit.id.clone());
+        self.state.pressed_id = Some(hit.id.clone());
+        self.focused_id = Some(hit.id);
+        self.dirty = true;
+        Vec::new()
+    }
+
+    /// Handles left-button pointer up: completes drags or activates clicked controls.
+    fn handle_pointer_up(&mut self, x: f32, y: f32) -> Vec<UiCommand> {
+        let prev_pressed = self.pressed_id.take();
+        self.state.pressed_id = None;
+
+        if self.state.activator.dragging {
+            self.state.activator.dragging = false;
+            if self.state.activator.drag_moved {
+                self.state.activator.drag_moved = false;
+                self.dirty = true;
+                return vec![UiCommand::SaveActivatorPosition {
+                    x_frac: self.state.activator.x_frac,
+                    y_frac: self.state.activator.y_frac,
+                    edge: self.state.activator.edge.as_str().to_owned(),
+                }];
+            }
+            self.state.dashboard_open = true;
+            self.state.motion.open_spring.set_target(1.0);
+            self.state.snapshot.input_ownership = InputOwnership::OsdCaptured;
+            self.dirty = true;
+            self.sync_focus_after_transition();
+            return vec![UiCommand::SetInputOwnership(InputOwnership::OsdCaptured)];
+        }
+
+        if self.state.stats_overlay.dragging {
+            self.state.stats_overlay.dragging = false;
+            self.dirty = true;
+            return vec![UiCommand::SetStatsOverlay {
+                mode: self.state.stats_overlay.mode.as_u8(),
+                x_frac: self.state.stats_overlay.x_frac,
+                y_frac: self.state.stats_overlay.y_frac,
+            }];
+        }
+
+        if self.active_slider.is_some() {
+            self.active_slider = None;
+            self.dirty = true;
+            return Vec::new();
+        }
+
+        let Some(hit) = self.hit_test_active(x, y).cloned() else {
+            return Vec::new();
+        };
+        if prev_pressed.is_some() && prev_pressed.as_deref() != Some(hit.id.as_str()) {
+            return Vec::new();
+        }
+        self.activate_element(&hit)
+    }
+
+    /// Handles a touch tap at `(x, y)`, supporting backdrop dismiss, slider jump, and actions.
+    fn handle_touch_tap(&mut self, x: f32, y: f32) -> Vec<UiCommand> {
+        match self.hit_test(x, y) {
+            HitResult::BackdropDismiss => return self.dismiss_top_backdrop(),
+            HitResult::PassThrough => {
+                self.keyboard_captured = false;
+                return Vec::new();
+            }
+            HitResult::UiControl => {}
+        }
+
+        let Some(hit) = self.hit_test_active(x, y).cloned() else {
+            return Vec::new();
+        };
+        if is_slider_element(&hit) {
+            self.focused_id = Some(hit.id.clone());
+            let frac = ((x - hit.rect[0]) / hit.rect[2].max(1.0)).clamp(0.0, 1.0);
+            let cmds = widgets::apply_slider_fraction(&hit.id, frac, &mut self.state);
+            self.dirty = true;
+            return cmds;
+        }
+        self.activate_element(&hit)
+    }
+
+    /// Finds the topmost interactive element at `(x, y)`, respecting dropdown/placement/modal capture.
     fn hit_test_active(&self, x: f32, y: f32) -> Option<&InspectElement> {
-        let modal_open = self.state.modal != ModalKind::None;
         let hit = self.last_tree.hit_test(x, y)?;
-        if modal_open && hit.region != Some(RegionKind::Modal) {
+        if self.state.open_dropdown.is_some() {
+            if hit.id.starts_with("dropdown:") {
+                return Some(hit);
+            }
+            return None;
+        }
+        if self.state.screen_placement.open {
+            if hit.id.starts_with("display2:") {
+                return Some(hit);
+            }
+            return None;
+        }
+        if self.state.modal != ModalKind::None && hit.region != Some(RegionKind::Modal) {
             return None;
         }
         Some(hit)
     }
 
-    /// Focuses and activates the interactive element under `(x, y)`.
-    fn activate_at(&mut self, x: f32, y: f32) -> Vec<UiCommand> {
-        let Some(hit_id) = self.hit_test_active(x, y).map(|el| el.id.clone()) else {
-            return Vec::new();
-        };
-        self.focused_id = Some(hit_id.clone());
-        let cmds = widgets::dispatch_action(&hit_id, &mut self.state);
+    /// Focuses and dispatches `hit` using its anchor rectangle.
+    fn activate_element(&mut self, hit: &InspectElement) -> Vec<UiCommand> {
+        self.focused_id = Some(hit.id.clone());
+        let cmds = widgets::dispatch_action_with_rect(&hit.id, hit.rect, &mut self.state);
+        if !self.state.dashboard_open {
+            self.keyboard_captured = false;
+        }
         self.dirty = true;
         self.sync_focus_after_transition();
         cmds
@@ -446,9 +1009,12 @@ impl SelkiesUi {
         if mods.ctrl && mods.shift && matches!(key, KeyCode::Char('m' | 'M')) {
             if !self.state.is_in_hub() {
                 self.state.dashboard_open = !self.state.dashboard_open;
+                self.keyboard_captured = self.state.dashboard_open;
                 if !self.state.dashboard_open {
                     self.state.drawer_open = false;
                     self.state.modal = ModalKind::None;
+                    self.state.open_dropdown = None;
+                    self.state.screen_placement.open = false;
                 }
                 let ownership = if self.state.dashboard_open {
                     InputOwnership::OsdCaptured
@@ -468,11 +1034,16 @@ impl SelkiesUi {
             if !self.state.is_in_hub() {
                 self.state.dashboard_open = true;
             }
+            self.keyboard_captured = true;
             self.state.modal = ModalKind::CommandPalette;
             self.state.palette_query.clear();
             self.dirty = true;
             self.sync_focus_after_transition();
             return Vec::new();
+        }
+
+        if self.state.dashboard_open {
+            self.keyboard_captured = true;
         }
 
         match key {
@@ -523,9 +1094,12 @@ impl SelkiesUi {
             PadButton::Guide => {
                 if !self.state.is_in_hub() {
                     self.state.dashboard_open = !self.state.dashboard_open;
+                    self.keyboard_captured = self.state.dashboard_open;
                     if !self.state.dashboard_open {
                         self.state.drawer_open = false;
                         self.state.modal = ModalKind::None;
+                        self.state.open_dropdown = None;
+                        self.state.screen_placement.open = false;
                     }
                     let ownership = if self.state.dashboard_open {
                         InputOwnership::OsdCaptured
@@ -563,22 +1137,40 @@ impl SelkiesUi {
         }
     }
 
-    /// Backs out one overlay layer (`modal` -> `drawer` -> `dashboard`).
+    /// Backs out one overlay layer (`dropdown` -> `placement` -> `modal` -> `drawer` ->
+    /// `dashboard`).
     fn back_out(&mut self) -> Vec<UiCommand> {
+        if self.state.open_dropdown.is_some() {
+            self.state.open_dropdown = None;
+            self.state.motion.dropdown_spring.set_target(0.0);
+            self.dirty = true;
+            self.sync_focus_after_transition();
+            return Vec::new();
+        }
+        if self.state.screen_placement.open {
+            self.state.screen_placement.open = false;
+            self.dirty = true;
+            self.sync_focus_after_transition();
+            return Vec::new();
+        }
         if self.state.modal != ModalKind::None {
             self.state.modal = ModalKind::None;
+            self.state.motion.modal_spring.set_target(0.0);
             self.dirty = true;
             self.sync_focus_after_transition();
             return Vec::new();
         }
         if self.state.drawer_open {
             self.state.drawer_open = false;
+            self.state.motion.drawer_spring.set_target(0.0);
             self.dirty = true;
             self.sync_focus_after_transition();
             return Vec::new();
         }
         if !self.state.is_in_hub() && self.state.dashboard_open {
             self.state.dashboard_open = false;
+            self.state.motion.open_spring.set_target(0.0);
+            self.keyboard_captured = false;
             self.state.snapshot.input_ownership = InputOwnership::Streaming;
             self.dirty = true;
             self.sync_focus_after_transition();
@@ -614,16 +1206,35 @@ impl SelkiesUi {
             } else {
                 (cur + DASHBOARD_TAB_COUNT - 1) % DASHBOARD_TAB_COUNT
             };
+            self.state
+                .motion
+                .tab_spring
+                .set_target(self.state.active_tab as f32);
         }
     }
 
     /// Returns the interactive [`FocusCandidate`] list for the currently active focus layer.
     fn active_candidates(&self) -> Vec<FocusCandidate> {
+        let dropdown_open = self.state.open_dropdown.is_some();
+        let placement_open = self.state.screen_placement.open;
         let modal_open = self.state.modal != ModalKind::None;
         self.last_tree
             .elements
             .iter()
-            .filter(|el| el.interactive && (!modal_open || el.region == Some(RegionKind::Modal)))
+            .filter(|el| {
+                if !el.interactive {
+                    return false;
+                }
+                if dropdown_open {
+                    el.id.starts_with("dropdown:")
+                } else if placement_open {
+                    el.id.starts_with("display2:")
+                } else if modal_open {
+                    el.region == Some(RegionKind::Modal)
+                } else {
+                    true
+                }
+            })
             .map(|el| FocusCandidate {
                 id: el.id.clone(),
                 rect: el.rect,
@@ -706,7 +1317,11 @@ impl SelkiesUi {
                 return Vec::new();
             }
         };
-        let cmds = widgets::dispatch_action(&target_id, &mut self.state);
+        let target_rect = self
+            .last_tree
+            .find_id(&target_id)
+            .map_or([0.0; 4], |el| el.rect);
+        let cmds = widgets::dispatch_action_with_rect(&target_id, target_rect, &mut self.state);
         self.dirty = true;
         self.sync_focus_after_transition();
         cmds
@@ -831,16 +1446,16 @@ impl AgentHost for SelkiesUi {
             };
         };
 
-        let _ = self.handle_input(&UiInput::PointerDown {
+        let mut commands = self.handle_input(&UiInput::PointerDown {
             x: cx,
             y: cy,
             button: MouseButton::Left,
         });
-        let commands = self.handle_input(&UiInput::PointerUp {
+        commands.extend(self.handle_input(&UiInput::PointerUp {
             x: cx,
             y: cy,
             button: MouseButton::Left,
-        });
+        }));
         let tree = self.inspect();
         AgentReply::Action {
             ok: true,
@@ -1367,5 +1982,190 @@ mod tests {
         assert_eq!(ui.metrics.width, 1280);
         assert_eq!(ui.metrics.height, 720);
         let _ = std::fs::remove_file(&png_path);
+    }
+
+    #[test]
+    fn three_state_hit_test_backdrop_dismiss_and_aperture_passthrough_work() {
+        let mut ui = SelkiesUi::demo_web();
+        ui.state.active_shell = UiShellId::Tactile;
+        ui.state.dashboard_open = true;
+        let _ = ui.inspect();
+
+        // Far corner outside Tactile floating sheet is BackdropDismiss and closes dashboard.
+        assert_eq!(ui.hit_test(4.0, 4.0), HitResult::BackdropDismiss);
+        let dismiss_cmds = ui.handle_input(&UiInput::PointerDown {
+            x: 4.0,
+            y: 4.0,
+            button: MouseButton::Left,
+        });
+        assert!(!ui.state.dashboard_open);
+        assert!(dismiss_cmds.contains(&UiCommand::SetInputOwnership(InputOwnership::Streaming)));
+
+        // Vector01 center aperture is PassThrough and releases keyboard capture when clicked.
+        ui.state.active_shell = UiShellId::Vector01;
+        ui.state.dashboard_open = true;
+        ui.keyboard_captured = true;
+        let _ = ui.inspect();
+        assert_eq!(ui.hit_test(960.0, 540.0), HitResult::PassThrough);
+        let _ = ui.handle_input(&UiInput::PointerDown {
+            x: 960.0,
+            y: 540.0,
+            button: MouseButton::Left,
+        });
+        assert!(ui.state.dashboard_open);
+        assert!(!ui.wants_keyboard_capture());
+
+        // Open dropdown classifies outside as BackdropDismiss and dismisses cleanly on click.
+        let _ = widgets::dispatch_action_with_rect(
+            "dropdown:open:encoder",
+            [100.0, 100.0, 200.0, 36.0],
+            &mut ui.state,
+        );
+        let _ = ui.inspect();
+        assert_eq!(ui.hit_test(1800.0, 900.0), HitResult::BackdropDismiss);
+        let _ = ui.handle_input(&UiInput::PointerDown {
+            x: 1800.0,
+            y: 900.0,
+            button: MouseButton::Left,
+        });
+        assert!(ui.state.open_dropdown.is_none());
+    }
+
+    #[test]
+    fn activator_drag_saves_position_while_click_opens_dashboard_and_stats_drags() {
+        let mut ui = SelkiesUi::demo_web();
+        ui.state.active_shell = UiShellId::Tactile;
+        ui.state.dashboard_open = false;
+        let tree = ui.inspect();
+        let pill = tree
+            .elements
+            .iter()
+            .find(|el| is_activator_id(&el.id))
+            .expect("activator element")
+            .clone();
+        let cx = pill.rect[0] + pill.rect[2] * 0.5;
+        let cy = pill.rect[1] + pill.rect[3] * 0.5;
+
+        // Hover over activator sets Grab cursor.
+        let _ = ui.handle_input(&UiInput::PointerMove { x: cx, y: cy });
+        assert_eq!(ui.cursor_kind(), CursorKind::Grab);
+
+        // Dragging > 8px saves new activator position without opening dashboard.
+        let _ = ui.handle_input(&UiInput::PointerDown {
+            x: cx,
+            y: cy,
+            button: MouseButton::Left,
+        });
+        assert_eq!(ui.cursor_kind(), CursorKind::Grabbing);
+        let _ = ui.handle_input(&UiInput::PointerMove {
+            x: cx - 180.0,
+            y: cy - 30.0,
+        });
+        let drag_cmds = ui.handle_input(&UiInput::PointerUp {
+            x: cx - 180.0,
+            y: cy - 30.0,
+            button: MouseButton::Left,
+        });
+        assert!(!ui.state.dashboard_open);
+        assert!(ui.state.activator.user_positioned);
+        assert!(
+            drag_cmds
+                .iter()
+                .any(|c| matches!(c, UiCommand::SaveActivatorPosition { .. })),
+            "expected SaveActivatorPosition, got {drag_cmds:?}"
+        );
+
+        // User-positioned activator persists across shell switches.
+        let saved = ui.state.activator.effective_position(UiShellId::Pulse);
+        assert_eq!(saved.0, ui.state.activator.x_frac);
+
+        // Clicking without moving > 8px opens dashboard and starts GPU spring animation.
+        let _ = ui.handle_input(&UiInput::PointerDown {
+            x: cx,
+            y: cy,
+            button: MouseButton::Left,
+        });
+        let click_cmds = ui.handle_input(&UiInput::PointerUp {
+            x: cx + 2.0,
+            y: cy,
+            button: MouseButton::Left,
+        });
+        assert!(ui.state.dashboard_open);
+        assert!(click_cmds.contains(&UiCommand::SetInputOwnership(InputOwnership::OsdCaptured)));
+        assert!(ui.tick(16, true));
+        assert_eq!(ui.next_wake_ms(), Some(16));
+
+        // Floating stats overlay is active, draggable, and emits SetStatsOverlay.
+        ui.state.stats_overlay.mode = StatsOverlayMode::CompactStrip;
+        assert!(ui.stats_active());
+        let stats_tree = ui.inspect();
+        let drag_handle = stats_tree
+            .find_id("stats_overlay:drag")
+            .expect("stats drag handle")
+            .clone();
+        let sx = drag_handle.rect[0] + 20.0;
+        let sy = drag_handle.rect[1] + drag_handle.rect[3] * 0.5;
+        let _ = ui.handle_input(&UiInput::PointerDown {
+            x: sx,
+            y: sy,
+            button: MouseButton::Left,
+        });
+        let _ = ui.handle_input(&UiInput::PointerMove {
+            x: sx + 140.0,
+            y: sy + 90.0,
+        });
+        let stats_cmds = ui.handle_input(&UiInput::PointerUp {
+            x: sx + 140.0,
+            y: sy + 90.0,
+            button: MouseButton::Left,
+        });
+        assert!(
+            stats_cmds
+                .iter()
+                .any(|c| matches!(c, UiCommand::SetStatsOverlay { mode: 1, .. })),
+            "expected SetStatsOverlay, got {stats_cmds:?}"
+        );
+    }
+
+    #[test]
+    fn slider_pointer_drag_emits_proportional_values_and_ew_resize_cursor() {
+        let mut ui = SelkiesUi::demo_web();
+        ui.state.active_shell = UiShellId::Tactile;
+        ui.state.dashboard_open = true;
+        let tree = ui.inspect();
+        let slider = tree
+            .elements
+            .iter()
+            .find(|el| is_slider_element(el))
+            .expect("slider element in tactile shell")
+            .clone();
+
+        let mid_y = slider.rect[1] + slider.rect[3] * 0.5;
+        let _ = ui.handle_input(&UiInput::PointerMove {
+            x: slider.rect[0] + slider.rect[2] * 0.5,
+            y: mid_y,
+        });
+        assert_eq!(ui.cursor_kind(), CursorKind::EwResize);
+
+        let down_cmds = ui.handle_input(&UiInput::PointerDown {
+            x: slider.rect[0],
+            y: mid_y,
+            button: MouseButton::Left,
+        });
+        assert!(!down_cmds.is_empty());
+        assert_eq!(ui.cursor_kind(), CursorKind::EwResize);
+
+        let drag_cmds = ui.handle_input(&UiInput::PointerMove {
+            x: slider.rect[0] + slider.rect[2],
+            y: mid_y,
+        });
+        assert!(!drag_cmds.is_empty());
+        assert_ne!(down_cmds, drag_cmds);
+
+        let _ = ui.handle_input(&UiInput::PointerUp {
+            x: slider.rect[0] + slider.rect[2],
+            y: mid_y,
+            button: MouseButton::Left,
+        });
     }
 }

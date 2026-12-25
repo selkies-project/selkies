@@ -459,6 +459,80 @@ pub enum UiCommand {
     WmAction(WmAction),
     /// Disconnects the current streaming session.
     Disconnect,
+    /// Sends an MPRIS media-player control action (`play`, `pause`, `next`, `previous`, `stop`,
+    /// `seek`, `shuffle`, `repeat`, or `volume`).
+    MediaControl {
+        /// Media action verb forwarded to the host media bridge.
+        action: String,
+        /// Optional action parameter (such as seek seconds or volume level).
+        value: Option<serde_json::Value>,
+    },
+    /// Launches a secondary display window placed relative to the primary display.
+    LaunchSecondDisplay {
+        /// Placement direction (`"up"`, `"down"`, `"left"`, `"right"`, or `"auto"`).
+        direction: String,
+    },
+    /// Shows (`true`) or hides (`false`) the on-screen touch gamepad overlay.
+    SetTouchGamepad(bool),
+    /// Enables (`true`) or disables (`false`) gamepad haptic rumble forwarding.
+    SetGamepadRumble(bool),
+    /// Requests a directory listing from the server file manager for `path`.
+    BrowseFiles {
+        /// Remote directory path to browse.
+        path: String,
+    },
+    /// Requests downloading the remote file at `path`.
+    DownloadFile {
+        /// Remote file path to download.
+        path: String,
+    },
+    /// Triggers the host file upload flow into the remote session.
+    UploadFile,
+    /// Sends an application catalog operation (`refresh`, `launch`, `install`, `remove`,
+    /// `update`, `cancel`, or `clear`).
+    AppsAction {
+        /// Application lifecycle operation name.
+        op: String,
+        /// Target application identifier, when applicable.
+        app: Option<String>,
+        /// Target background job identifier, when cancelling a running job.
+        job_id: Option<String>,
+    },
+    /// Copies a session sharing link for `slot` (`"shared"`, `"player2"`, `"player3"`,
+    /// `"player4"`).
+    CopyShareLink {
+        /// Sharing slot identifier.
+        slot: String,
+    },
+    /// Selects a client audio input or output device by host device identifier.
+    SelectAudioDevice {
+        /// Device direction (`"input"` or `"output"`).
+        kind: String,
+        /// Host-reported device identifier.
+        device_id: String,
+    },
+    /// Requests copying a redacted secret clipboard entry to the local clipboard.
+    CopyClipboardSecret,
+    /// Updates the remote clipboard with plain text from the UI.
+    SetClipboardText(String),
+    /// Persists the universal floating telemetry overlay mode and normalized position.
+    SetStatsOverlay {
+        /// Overlay mode (`0` off, `1` compact strip, `2` full panel).
+        mode: u8,
+        /// Normalized horizontal position in `[0.0, 1.0]`.
+        x_frac: f32,
+        /// Normalized vertical position in `[0.0, 1.0]`.
+        y_frac: f32,
+    },
+    /// Persists the user-positioned activator handle coordinates and snapped edge.
+    SaveActivatorPosition {
+        /// Normalized horizontal coordinate in `[0.0, 1.0]`.
+        x_frac: f32,
+        /// Normalized vertical coordinate in `[0.0, 1.0]`.
+        y_frac: f32,
+        /// Snapped edge name (`"top"`, `"bottom"`, `"left"`, `"right"`, or `"free"`).
+        edge: String,
+    },
 }
 
 /// Signed integer rectangle in logical remote-desktop coordinates.
@@ -723,6 +797,46 @@ mod tests {
                 rect: Rect::new(40, 60, 1280, 720),
             }),
             UiCommand::Disconnect,
+            UiCommand::MediaControl {
+                action: "seek".to_string(),
+                value: Some(serde_json::json!(42.5)),
+            },
+            UiCommand::LaunchSecondDisplay {
+                direction: "right".to_string(),
+            },
+            UiCommand::SetTouchGamepad(true),
+            UiCommand::SetGamepadRumble(false),
+            UiCommand::BrowseFiles {
+                path: "/home/user".to_string(),
+            },
+            UiCommand::DownloadFile {
+                path: "/home/user/report.pdf".to_string(),
+            },
+            UiCommand::UploadFile,
+            UiCommand::AppsAction {
+                op: "install".to_string(),
+                app: Some("firefox".to_string()),
+                job_id: None,
+            },
+            UiCommand::CopyShareLink {
+                slot: "player2".to_string(),
+            },
+            UiCommand::SelectAudioDevice {
+                kind: "output".to_string(),
+                device_id: "default".to_string(),
+            },
+            UiCommand::CopyClipboardSecret,
+            UiCommand::SetClipboardText("hello selkies".to_string()),
+            UiCommand::SetStatsOverlay {
+                mode: 2,
+                x_frac: 0.04,
+                y_frac: 0.06,
+            },
+            UiCommand::SaveActivatorPosition {
+                x_frac: 0.5,
+                y_frac: 0.985,
+                edge: "bottom".to_string(),
+            },
         ];
         for cmd in commands {
             let json = serde_json::to_string(&cmd).expect("serialize command");

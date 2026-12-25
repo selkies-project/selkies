@@ -12,18 +12,19 @@
 //! modals, toasts, and active [`Locale`]. State transitions enforce deployment invariants such as
 //! [`ShellPolicy`] locking and [`crate::contract::ClientCapabilities::allows_display_mode`].
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
+use crate::anim::Spring;
 use crate::contract::{
     ConnectionStatus, DisplayMode, InputOwnership, SessionSnapshot, ShellPolicy, TransportKind,
     UiCommand, UiShellId,
 };
 use crate::i18n::{Locale, Translator};
 use crate::presets::PresetCatalog;
-use crate::settings::SettingsStore;
+use crate::settings::{DPI_STOPS, ServerSettingState, SettingsStore};
 
 /// Fixed ring-buffer sample capacity (10 minutes at 1 Hz) for [`TelemetryHistory`].
 pub const TELEMETRY_HISTORY_CAPACITY: usize = 600;
@@ -746,6 +747,656 @@ pub enum ModalKind {
     Presets,
 }
 
+/// Default WebSockets encoder list offered before the server advertises its `encoder` allow-list.
+const DEFAULT_WS_ENCODERS: [&str; 6] = ["h264enc", "h265enc", "vp8enc", "vp9enc", "av1enc", "jpeg"];
+
+/// Default WebRTC encoder list offered before the server advertises its `encoder` allow-list.
+const DEFAULT_WEBRTC_ENCODERS: [&str; 5] = ["h264enc", "h265enc", "vp8enc", "vp9enc", "av1enc"];
+
+/// Derived UI visibility and capability flags mirroring Selkies' `computeRenderableSettings`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RenderableFlags {
+    /// Whether the video settings section is shown.
+    pub video_settings: bool,
+    /// Whether the audio settings section is shown.
+    pub audio_settings: bool,
+    /// Whether the display/screen settings section is shown.
+    pub screen_settings: bool,
+    /// Whether the telemetry/stats section is shown.
+    pub stats: bool,
+    /// Whether the clipboard panel is shown.
+    pub clipboard: bool,
+    /// Whether the file manager entry is shown.
+    pub files: bool,
+    /// Whether uploading files to the remote desktop is permitted.
+    pub file_upload: bool,
+    /// Whether downloading files from the remote desktop is permitted.
+    pub file_download: bool,
+    /// Whether the remote applications launcher is shown.
+    pub apps: bool,
+    /// Whether the session sharing controls are shown.
+    pub sharing: bool,
+    /// Whether the shared viewer link slot is enabled.
+    pub enable_shared: bool,
+    /// Whether the player 2 link slot is enabled.
+    pub enable_player2: bool,
+    /// Whether the player 3 link slot is enabled.
+    pub enable_player3: bool,
+    /// Whether the player 4 link slot is enabled.
+    pub enable_player4: bool,
+    /// Whether the fullscreen toggle is shown.
+    pub fullscreen: bool,
+    /// Whether the gaming pointer-lock toggle is shown.
+    pub gaming_mode: bool,
+    /// Whether touch trackpad mode controls are shown.
+    pub trackpad: bool,
+    /// Whether the on-screen keyboard trigger button is shown.
+    pub keyboard_button: bool,
+    /// Whether soft action buttons are shown.
+    pub soft_buttons: bool,
+    /// Whether core media toggle buttons are shown.
+    pub core_buttons: bool,
+    /// Whether keyboard shortcut buttons are shown.
+    pub shortcuts: bool,
+    /// Whether the gamepad diagnostic visualizer is shown.
+    pub gamepads: bool,
+    /// Whether the primary UI chrome and activator are shown.
+    pub chrome: bool,
+    /// Whether the idle connection health indicator is shown.
+    pub connection_indicator: bool,
+    /// Whether remote MPRIS media player controls are enabled.
+    pub media: bool,
+    /// Whether virtual-machine power controls are available.
+    pub machine: bool,
+    /// Whether the Pelorus desktop assistant panel is available.
+    pub pelorus: bool,
+    /// Whether launching a secondary display window is available.
+    pub second_screen: bool,
+    /// Whether switching between WebSockets and WebRTC transports is enabled.
+    pub enable_dual_mode: bool,
+    /// Whether the CBR/CRF rate-control selector is shown.
+    pub enable_rate_control: bool,
+    /// Whether stream recording controls are shown (requires both capability and server enablement).
+    pub recording: bool,
+    /// Whether the video stream toggle is shown.
+    pub video_toggle: bool,
+    /// Whether the audio playback toggle is shown.
+    pub audio_toggle: bool,
+    /// Whether the microphone uplink toggle is shown.
+    pub microphone_toggle: bool,
+    /// Whether the webcam uplink toggle is shown.
+    pub webcam_toggle: bool,
+    /// Whether the gamepad forwarding toggle is shown.
+    pub gamepad_toggle: bool,
+    /// Whether this UI instance serves a secondary display (`#display2`).
+    pub is_secondary_display: bool,
+}
+
+/// Viewport edge to which the draggable shell activator is snapped.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActivatorEdge {
+    /// Snapped along the top viewport edge.
+    Top,
+    /// Snapped along the bottom viewport edge.
+    #[default]
+    Bottom,
+    /// Snapped along the left viewport edge.
+    Left,
+    /// Snapped along the right viewport edge.
+    Right,
+    /// Free-floating anywhere inside the viewport safe area.
+    Free,
+}
+
+impl ActivatorEdge {
+    /// Canonical lowercase edge name persisted to host storage.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ActivatorEdge::Top => "top",
+            ActivatorEdge::Bottom => "bottom",
+            ActivatorEdge::Left => "left",
+            ActivatorEdge::Right => "right",
+            ActivatorEdge::Free => "free",
+        }
+    }
+
+    /// Parses an edge identifier case-insensitively, defaulting to [`ActivatorEdge::Bottom`].
+    pub fn parse(value: &str) -> Self {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("top") {
+            ActivatorEdge::Top
+        } else if trimmed.eq_ignore_ascii_case("left") {
+            ActivatorEdge::Left
+        } else if trimmed.eq_ignore_ascii_case("right") {
+            ActivatorEdge::Right
+        } else if trimmed.eq_ignore_ascii_case("free") {
+            ActivatorEdge::Free
+        } else {
+            ActivatorEdge::Bottom
+        }
+    }
+}
+
+/// Position and live drag tracking for the minimized shell activator handle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActivatorState {
+    /// Normalized horizontal anchor inside the safe viewport (`0.0..=1.0`).
+    pub x_frac: f32,
+    /// Normalized vertical anchor inside the safe viewport (`0.0..=1.0`).
+    pub y_frac: f32,
+    /// Current snapped viewport edge.
+    pub edge: ActivatorEdge,
+    /// `true` once the user has manually dragged the activator away from the shell default.
+    #[serde(default)]
+    pub user_positioned: bool,
+    /// `true` while a pointer drag gesture is active on the activator.
+    #[serde(skip)]
+    pub dragging: bool,
+    /// `true` once the active pointer drag exceeded the click-vs-drag threshold.
+    #[serde(skip)]
+    pub drag_moved: bool,
+    /// Pointer coordinates `[x, y]` where the current drag began.
+    #[serde(skip)]
+    pub drag_start: [f32; 2],
+    /// Activator center coordinates `[x, y]` in logical pixels when the drag began.
+    #[serde(skip)]
+    pub drag_origin_px: [f32; 2],
+    /// Most recently rendered bounding rectangle `[x, y, w, h]` of the activator.
+    #[serde(skip)]
+    pub last_rect: [f32; 4],
+}
+
+impl Default for ActivatorState {
+    fn default() -> Self {
+        Self {
+            x_frac: 0.5,
+            y_frac: 0.985,
+            edge: ActivatorEdge::Bottom,
+            user_positioned: false,
+            dragging: false,
+            drag_moved: false,
+            drag_start: [0.0; 2],
+            drag_origin_px: [0.0; 2],
+            last_rect: [0.0; 4],
+        }
+    }
+}
+
+impl ActivatorState {
+    /// Returns the default `(x_frac, y_frac, edge)` anchor for `shell` before the user drags it.
+    pub const fn anchor_for_shell(shell: UiShellId) -> (f32, f32, ActivatorEdge) {
+        match shell {
+            UiShellId::Tactile => (0.5, 0.985, ActivatorEdge::Bottom),
+            UiShellId::Aura => (0.5, 0.025, ActivatorEdge::Top),
+            UiShellId::Vector01 => (0.975, 0.03, ActivatorEdge::Top),
+            UiShellId::Pulse => (0.97, 0.96, ActivatorEdge::Right),
+        }
+    }
+
+    /// Returns the effective `(x_frac, y_frac, edge)` anchor, preserving user placement across
+    /// shell switches once [`Self::user_positioned`] is `true`.
+    pub const fn effective_position(&self, shell: UiShellId) -> (f32, f32, ActivatorEdge) {
+        if self.user_positioned {
+            (self.x_frac, self.y_frac, self.edge)
+        } else {
+            Self::anchor_for_shell(shell)
+        }
+    }
+}
+
+/// Presentation mode for the universal draggable floating telemetry overlay.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum StatsOverlayMode {
+    /// Floating telemetry overlay hidden.
+    #[default]
+    Off = 0,
+    /// Single-row translucent pill strip (`FPS`, `Mbps`, `RTT`, codec, CPU/GPU).
+    CompactStrip = 1,
+    /// Expanded floating telemetry panel with live sparklines, waterfall, and pipeline details.
+    FullPanel = 2,
+}
+
+impl StatsOverlayMode {
+    /// Converts a persisted numeric mode (`0`, `1`, `2`) into a [`StatsOverlayMode`].
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => StatsOverlayMode::CompactStrip,
+            2 => StatsOverlayMode::FullPanel,
+            _ => StatsOverlayMode::Off,
+        }
+    }
+
+    /// Returns the persisted numeric representation (`0`, `1`, or `2`).
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Advances `Off -> CompactStrip -> FullPanel -> Off`.
+    pub const fn next(self) -> Self {
+        match self {
+            StatsOverlayMode::Off => StatsOverlayMode::CompactStrip,
+            StatsOverlayMode::CompactStrip => StatsOverlayMode::FullPanel,
+            StatsOverlayMode::FullPanel => StatsOverlayMode::Off,
+        }
+    }
+}
+
+/// Position, visibility mode, and drag state for the universal floating telemetry overlay.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StatsOverlayState {
+    /// Active overlay presentation mode.
+    pub mode: StatsOverlayMode,
+    /// Normalized horizontal origin inside the safe viewport (`0.0..=1.0`).
+    pub x_frac: f32,
+    /// Normalized vertical origin inside the safe viewport (`0.0..=1.0`).
+    pub y_frac: f32,
+    /// `true` while the user is dragging the stats overlay header.
+    #[serde(skip)]
+    pub dragging: bool,
+    /// Pointer offset `[dx, dy]` from the overlay origin captured at drag start.
+    #[serde(skip)]
+    pub drag_offset: [f32; 2],
+    /// Most recently rendered drag-handle rectangle `[x, y, w, h]`.
+    #[serde(skip)]
+    pub last_header_rect: [f32; 4],
+    /// Most recently rendered full overlay bounding rectangle `[x, y, w, h]`.
+    #[serde(skip)]
+    pub last_rect: [f32; 4],
+}
+
+impl Default for StatsOverlayState {
+    fn default() -> Self {
+        Self {
+            mode: StatsOverlayMode::Off,
+            x_frac: 0.02,
+            y_frac: 0.03,
+            dragging: false,
+            drag_offset: [0.0; 2],
+            last_header_rect: [0.0; 4],
+            last_rect: [0.0; 4],
+        }
+    }
+}
+
+/// Live capture, encode, and decode pipeline metadata reported by the host and server.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StreamPipelineInfo {
+    /// Server display backend name (for example `"wayland"` or `"x11"`).
+    pub backend: String,
+    /// Capture path name (for example `"pipewire"`, `"dmabuf"`, or `"xshm"`).
+    pub capture: String,
+    /// Whether capture-to-encode runs zero-copy on GPU memory.
+    pub zero_copy: bool,
+    /// Active server encoder name (for example `"nvenc_h264"` or `"vaapi_av1"`).
+    pub encoder_name: String,
+    /// Whether video encoding uses hardware acceleration.
+    pub hardware_encode: bool,
+    /// Active client decoder name (for example `"WebCodecs H.264"` or `"FFmpeg VAAPI"`).
+    pub decoder_name: String,
+    /// Whether video decoding uses hardware acceleration.
+    pub hardware_decode: bool,
+    /// Server GPU adapter name, when reported.
+    pub gpu_name: String,
+    /// Human-readable active resolution and refresh label (for example `"1920x1080 @ 60 Hz"`).
+    pub resolution_label: String,
+}
+
+/// Live remote MPRIS media-player state reported by the host (`None` when no player is active).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MediaPlayerInfo {
+    /// Stable player bus or instance identifier.
+    pub id: String,
+    /// Playback state (`"playing"`, `"paused"`, or `"stopped"`).
+    pub state: String,
+    /// Current track title.
+    pub title: String,
+    /// Current track artist name.
+    pub artist: String,
+    /// Current track album name.
+    pub album: String,
+    /// Whether skipping to the next track is supported.
+    pub can_next: bool,
+    /// Whether skipping to the previous track is supported.
+    pub can_previous: bool,
+    /// Whether scrubbing track playback position is supported.
+    pub can_seek: bool,
+    /// Shuffle toggle state, when supported by the player.
+    pub shuffle: Option<bool>,
+    /// Repeat mode (`"none"`, `"track"`, `"playlist"`), when supported by the player.
+    pub repeat: Option<String>,
+    /// Normalized player volume in `[0.0, 1.0]`, when reported.
+    pub volume: Option<f32>,
+    /// Total track duration in seconds.
+    pub length_secs: f32,
+    /// Current playback position in seconds.
+    pub position_secs: f32,
+}
+
+/// Live snapshot of one connected physical or virtual gamepad's buttons and analog axes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GamepadSnapshot {
+    /// Zero-based host gamepad index.
+    pub index: u32,
+    /// Human-readable controller name reported by the browser or OS.
+    pub name: String,
+    /// Standard gamepad button values (`0.0..=1.0`) for indices `0..16`.
+    pub buttons: [f32; 16],
+    /// Standard analog stick axes (`-1.0..=1.0`) for `[lx, ly, rx, ry]`.
+    pub axes: [f32; 4],
+}
+
+impl Default for GamepadSnapshot {
+    fn default() -> Self {
+        Self {
+            index: 0,
+            name: String::new(),
+            buttons: [0.0; 16],
+            axes: [0.0; 4],
+        }
+    }
+}
+
+/// Single remote file or directory entry returned by the file manager browse API.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FileEntry {
+    /// Base file or directory name.
+    pub name: String,
+    /// Full remote path used for browse or download requests.
+    pub path: String,
+    /// `true` when this entry is a directory.
+    pub is_dir: bool,
+    /// File size in bytes, when known for regular files.
+    pub size: Option<u64>,
+    /// Formatted last-modified timestamp string.
+    pub mtime: String,
+}
+
+/// Live remote file manager directory listing state.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FilesState {
+    /// Currently browsed remote directory path.
+    pub cwd: String,
+    /// Live entries returned for [`Self::cwd`].
+    pub entries: Vec<FileEntry>,
+    /// `true` while a directory browse request is in flight.
+    pub loading: bool,
+    /// Last browse error message, if any.
+    pub error: Option<String>,
+}
+
+/// Single remote desktop application entry advertised by the server apps catalog.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AppEntry {
+    /// Canonical application package or desktop identifier.
+    pub name: String,
+    /// Human-readable display title.
+    pub full_name: String,
+    /// Concise application summary.
+    pub description: String,
+    /// Catalog category name.
+    pub category: String,
+    /// Whether the application is installed on the remote host.
+    pub installed: bool,
+    /// Active install/remove/update job identifier, if one is running.
+    pub running_job: Option<String>,
+}
+
+/// Live remote application catalog state.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AppsState {
+    /// Applications reported by the server.
+    pub entries: Vec<AppEntry>,
+    /// `true` while an application list refresh is in flight.
+    pub loading: bool,
+    /// Whether the server permits launching/installing applications from the UI.
+    pub command_enabled: bool,
+    /// Active category filter string (empty shows all categories).
+    pub category_filter: String,
+}
+
+/// Single audio input or output device advertised by the host.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AudioDeviceEntry {
+    /// Host device identifier.
+    pub id: String,
+    /// Human-readable device label.
+    pub label: String,
+}
+
+/// Enumerated host audio input/output devices and currently selected identifiers.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AudioDevicesState {
+    /// Available microphone / audio input devices.
+    pub inputs: Vec<AudioDeviceEntry>,
+    /// Available speaker / audio output devices.
+    pub outputs: Vec<AudioDeviceEntry>,
+    /// Currently selected audio input device identifier.
+    pub selected_input: String,
+    /// Currently selected audio output device identifier.
+    pub selected_output: String,
+}
+
+/// Synchronized remote clipboard preview state.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClipboardState {
+    /// Latest non-secret clipboard preview text.
+    pub text: String,
+    /// `true` when [`Self::text`] was truncated for display.
+    pub truncated: bool,
+    /// `true` when the remote clipboard holds a secret value hidden from preview text.
+    pub secret: bool,
+}
+
+/// Interactive directional placement picker state for launching `#display2`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScreenPlacementState {
+    /// Whether the four-way secondary display placement overlay is open.
+    pub open: bool,
+    /// Availability mask for `[Up, Down, Left, Right]` placement directions.
+    pub available_sides: [bool; 4],
+}
+
+impl Default for ScreenPlacementState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            available_sides: [true; 4],
+        }
+    }
+}
+
+/// Single selectable option inside an open floating [`DropdownState`] popover.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DropdownOption {
+    /// Wire/setting value emitted when selected.
+    pub value: String,
+    /// Primary human-readable label.
+    pub label: String,
+    /// Optional right-aligned secondary metadata tag.
+    pub detail: Option<String>,
+    /// Whether the option is currently disabled.
+    pub disabled: bool,
+}
+
+/// Open floating dropdown menu anchored to a trigger control.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DropdownState {
+    /// Setting or control key this dropdown updates (for example `"encoder"` or `"scaling_dpi"`).
+    pub setting_key: String,
+    /// Popover header title.
+    pub title: String,
+    /// Anchor trigger rectangle `[x, y, w, h]` in logical viewport pixels.
+    pub anchor: [f32; 4],
+    /// Selectable options shown in the popover list.
+    pub options: Vec<DropdownOption>,
+    /// Currently selected option value.
+    pub selected: String,
+}
+
+/// GPU-animated spring and hover motion state shared across all four shells and shared overlays.
+///
+/// On CPU software surfaces, [`UiMotion::tick`] snaps every spring directly to its target and
+/// returns `false` so software mode strictly obeys the zero-poll idle invariant.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiMotion {
+    /// Dashboard open (`1.0`) / closed (`0.0`) spring (stiffness 240, damping 24).
+    pub open_spring: Spring,
+    /// Activator hover glow (`0.0` resting -> `1.0` hovered; stiffness 320, damping 26).
+    pub activator_hover: Spring,
+    /// Side/bottom drawer expansion (`0.0` -> `1.0`; stiffness 260, damping 26).
+    pub drawer_spring: Spring,
+    /// Modal dialog reveal (`0.0` -> `1.0`; stiffness 300, damping 26).
+    pub modal_spring: Spring,
+    /// Floating dropdown popover reveal (`0.0` -> `1.0`; stiffness 360, damping 28).
+    pub dropdown_spring: Spring,
+    /// Floating stats overlay reveal (`0.0` -> `1.0`; stiffness 260, damping 26).
+    pub stats_spring: Spring,
+    /// Active dashboard tab index (`0.0..4.0`) for sliding tab indicator pills.
+    pub tab_spring: Spring,
+    /// Per-setting toggle thumb slide springs (`0.0` off -> `1.0` on).
+    pub toggle_springs: BTreeMap<String, Spring>,
+    /// Per-element hover glow springs (`0.0` resting -> `1.0` hovered).
+    pub hover_springs: BTreeMap<String, Spring>,
+    /// Monotonic pulse phase in seconds; advances on GPU only while recording or actively moving.
+    pub pulse_secs: f32,
+}
+
+impl Default for UiMotion {
+    fn default() -> Self {
+        Self::new(false, false, false, false, 0)
+    }
+}
+
+impl UiMotion {
+    /// Creates a settled [`UiMotion`] matching the provided initial UI flags.
+    pub fn new(
+        dashboard_open: bool,
+        drawer_open: bool,
+        modal_open: bool,
+        stats_open: bool,
+        active_tab: usize,
+    ) -> Self {
+        Self {
+            open_spring: Spring::with_tuning(if dashboard_open { 1.0 } else { 0.0 }, 240.0, 24.0),
+            activator_hover: Spring::with_tuning(0.0, 320.0, 26.0),
+            drawer_spring: Spring::with_tuning(if drawer_open { 1.0 } else { 0.0 }, 260.0, 26.0),
+            modal_spring: Spring::with_tuning(if modal_open { 1.0 } else { 0.0 }, 300.0, 26.0),
+            dropdown_spring: Spring::with_tuning(0.0, 360.0, 28.0),
+            stats_spring: Spring::with_tuning(if stats_open { 1.0 } else { 0.0 }, 260.0, 26.0),
+            tab_spring: Spring::with_tuning(active_tab as f32, 300.0, 28.0),
+            toggle_springs: BTreeMap::new(),
+            hover_springs: BTreeMap::new(),
+            pulse_secs: 0.0,
+        }
+    }
+
+    /// Snaps every primary spring immediately to match `state` without triggering motion frames.
+    pub fn snap_to_flags(
+        &mut self,
+        dashboard_open: bool,
+        drawer_open: bool,
+        modal_open: bool,
+        dropdown_open: bool,
+        stats_open: bool,
+        active_tab: usize,
+    ) {
+        self.open_spring
+            .snap(if dashboard_open { 1.0 } else { 0.0 });
+        self.drawer_spring.snap(if drawer_open { 1.0 } else { 0.0 });
+        self.modal_spring.snap(if modal_open { 1.0 } else { 0.0 });
+        self.dropdown_spring
+            .snap(if dropdown_open { 1.0 } else { 0.0 });
+        self.stats_spring.snap(if stats_open { 1.0 } else { 0.0 });
+        self.tab_spring.snap(active_tab as f32);
+    }
+
+    /// Returns the smooth thumb slide position (`0.0..=1.0`) for toggle `key`, falling back to
+    /// `target_on` when no spring has been animated yet.
+    pub fn toggle_value(&self, key: &str, target_on: bool) -> f32 {
+        self.toggle_springs
+            .get(key)
+            .map_or(if target_on { 1.0 } else { 0.0 }, |spring| {
+                spring.current.clamp(0.0, 1.0)
+            })
+    }
+
+    /// Starts or redirects a toggle thumb slide spring for `key` toward `target_on`.
+    pub fn set_toggle_target(&mut self, key: &str, target_on: bool) {
+        let target = if target_on { 1.0 } else { 0.0 };
+        let initial = if target_on { 0.0 } else { 1.0 };
+        self.toggle_springs
+            .entry(key.to_owned())
+            .or_insert_with(|| Spring::with_tuning(initial, 340.0, 28.0))
+            .set_target(target);
+    }
+
+    /// Returns the smooth hover glow intensity (`0.0..=1.0`) for element `id`.
+    pub fn hover_value(&self, id: &str) -> f32 {
+        self.hover_springs
+            .get(id)
+            .map_or(0.0, |spring| spring.current.clamp(0.0, 1.0))
+    }
+
+    /// Updates hover spring targets so `hovered_id` animates toward `1.0` and all others decay to
+    /// `0.0`.
+    pub fn set_hovered(&mut self, hovered_id: Option<&str>) {
+        for (id, spring) in &mut self.hover_springs {
+            let target = if hovered_id == Some(id.as_str()) {
+                1.0
+            } else {
+                0.0
+            };
+            spring.set_target(target);
+        }
+        if let Some(id) = hovered_id {
+            self.hover_springs
+                .entry(id.to_owned())
+                .or_insert_with(|| Spring::with_tuning(0.0, 340.0, 28.0))
+                .set_target(1.0);
+        }
+    }
+
+    /// Advances all active springs by `dt_ms` milliseconds and returns `true` iff any spring is
+    /// still moving or a visible GPU recording pulse requires another frame.
+    pub fn tick(&mut self, dt_ms: u32, is_gpu: bool, recording_pulse: bool) -> bool {
+        let dt = dt_ms as f32;
+        let mut moving = false;
+
+        moving |= self.open_spring.tick(dt, is_gpu);
+        moving |= self.activator_hover.tick(dt, is_gpu);
+        moving |= self.drawer_spring.tick(dt, is_gpu);
+        moving |= self.modal_spring.tick(dt, is_gpu);
+        moving |= self.dropdown_spring.tick(dt, is_gpu);
+        moving |= self.stats_spring.tick(dt, is_gpu);
+        moving |= self.tab_spring.tick(dt, is_gpu);
+
+        for spring in self.toggle_springs.values_mut() {
+            moving |= spring.tick(dt, is_gpu);
+        }
+        for spring in self.hover_springs.values_mut() {
+            moving |= spring.tick(dt, is_gpu);
+        }
+
+        // Drop fully settled zeroed hover springs so the table stays bounded.
+        self.hover_springs
+            .retain(|_, spring| !(spring.is_settled() && spring.target == 0.0));
+
+        if is_gpu && (recording_pulse || moving) {
+            self.pulse_secs = (self.pulse_secs + (dt.max(0.0) / 1000.0)) % 3600.0;
+        }
+
+        // Return true strictly while at least one spring is still moving so settled UI never polls.
+        is_gpu && moving
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 /// Root unified UI state shared by TACTILE, AURA, VECTOR-01, PULSE, and the Session Hub.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiState {
@@ -791,6 +1442,60 @@ pub struct UiState {
     pub toasts: Vec<Toast>,
     /// Active display language.
     pub locale: Locale,
+    /// Position and drag tracking for the shell activator handle.
+    #[serde(default)]
+    pub activator: ActivatorState,
+    /// Universal floating telemetry overlay configuration and position.
+    #[serde(default)]
+    pub stats_overlay: StatsOverlayState,
+    /// Live stream pipeline backend, capture, encoder, and decoder metadata.
+    #[serde(default)]
+    pub stream_info: StreamPipelineInfo,
+    /// Active remote MPRIS media player state, or `None` when idle.
+    #[serde(default)]
+    pub media_player: Option<MediaPlayerInfo>,
+    /// Live connected gamepad button and analog axis snapshots.
+    #[serde(default)]
+    pub live_gamepads: Vec<GamepadSnapshot>,
+    /// Whether gamepad haptic rumble forwarding is enabled.
+    #[serde(default = "default_true")]
+    pub gamepad_rumble: bool,
+    /// Whether the host on-screen touch gamepad overlay is open.
+    #[serde(default)]
+    pub touch_gamepad_open: bool,
+    /// Live remote file manager directory listing.
+    #[serde(default)]
+    pub files: FilesState,
+    /// Live remote application catalog.
+    #[serde(default)]
+    pub apps: AppsState,
+    /// Enumerated client audio input and output devices.
+    #[serde(default)]
+    pub audio_devices: AudioDevicesState,
+    /// Latest synchronized remote clipboard preview.
+    #[serde(default)]
+    pub clipboard: ClipboardState,
+    /// Directional placement picker for launching `#display2`.
+    #[serde(default)]
+    pub screen_placement: ScreenPlacementState,
+    /// Active floating dropdown popover, if any.
+    #[serde(default)]
+    pub open_dropdown: Option<DropdownState>,
+    /// Whether the Pelorus desktop assistant is enabled for this session.
+    #[serde(default)]
+    pub pelorus_enabled: bool,
+    /// Whether this UI instance is attached to a secondary display (`#display2`).
+    #[serde(default)]
+    pub is_secondary_display: bool,
+    /// GPU-animated spring and hover motion state (skipped during serialization).
+    #[serde(skip)]
+    pub motion: UiMotion,
+    /// Semantic identifier of the currently pointer-hovered interactive element, if any.
+    #[serde(skip)]
+    pub hovered_id: Option<String>,
+    /// Semantic identifier of the currently pointer-pressed interactive element, if any.
+    #[serde(skip)]
+    pub pressed_id: Option<String>,
 }
 
 impl Default for UiState {
@@ -833,7 +1538,257 @@ impl UiState {
             modal: ModalKind::None,
             toasts: Vec::new(),
             locale: Locale::En,
+            activator: ActivatorState::default(),
+            stats_overlay: StatsOverlayState::default(),
+            stream_info: StreamPipelineInfo::default(),
+            media_player: None,
+            live_gamepads: Vec::new(),
+            gamepad_rumble: true,
+            touch_gamepad_open: false,
+            files: FilesState::default(),
+            apps: AppsState::default(),
+            audio_devices: AudioDevicesState::default(),
+            clipboard: ClipboardState::default(),
+            screen_placement: ScreenPlacementState::default(),
+            open_dropdown: None,
+            pelorus_enabled: false,
+            is_secondary_display: false,
+            motion: UiMotion::default(),
+            hovered_id: None,
+            pressed_id: None,
         }
+    }
+
+    /// Returns the application title advertised by the server's `ui_title` setting, or
+    /// `"Selkies"` when unset or blank.
+    pub fn app_title(&self) -> &str {
+        self.settings
+            .server_setting("ui_title")
+            .and_then(|s| s.value.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Selkies")
+    }
+
+    /// Returns `true` when `key` is unlocked and exposes more than one selectable value.
+    pub fn is_setting_visible(&self, key: &str) -> bool {
+        self.settings
+            .server_setting(key)
+            .is_none_or(ServerSettingState::is_renderable)
+    }
+
+    /// Computes all UI visibility and capability flags mirroring Selkies'
+    /// `computeRenderableSettings`.
+    pub fn renderable(&self) -> RenderableFlags {
+        let shown = |key: &str| {
+            self.settings
+                .server_setting(key)
+                .is_none_or(|s| s.value != Value::Bool(false))
+        };
+        let enabled_explicit = |key: &str| {
+            self.settings
+                .server_setting(key)
+                .is_some_and(|s| s.value == Value::Bool(true))
+        };
+        let setting_ok = |key: &str| self.is_setting_visible(key);
+
+        let transfers = self
+            .settings
+            .server_setting("file_transfers")
+            .and_then(|s| s.value.as_array());
+        let file_upload =
+            transfers.is_none_or(|arr| arr.iter().any(|v| v.as_str() == Some("upload")));
+        let file_download =
+            transfers.is_none_or(|arr| arr.iter().any(|v| v.as_str() == Some("download")));
+
+        RenderableFlags {
+            video_settings: shown("ui_sidebar_show_video_settings"),
+            audio_settings: shown("ui_sidebar_show_audio_settings"),
+            screen_settings: shown("ui_sidebar_show_screen_settings"),
+            stats: shown("ui_sidebar_show_stats"),
+            clipboard: shown("ui_sidebar_show_clipboard")
+                && shown("clipboard_enabled")
+                && shown("enable_clipboard"),
+            files: shown("ui_sidebar_show_files"),
+            file_upload,
+            file_download,
+            apps: shown("ui_sidebar_show_apps"),
+            sharing: shown("ui_sidebar_show_sharing") && shown("enable_sharing"),
+            enable_shared: shown("enable_shared"),
+            enable_player2: shown("enable_player2"),
+            enable_player3: shown("enable_player3"),
+            enable_player4: shown("enable_player4"),
+            fullscreen: shown("ui_sidebar_show_fullscreen"),
+            gaming_mode: shown("ui_sidebar_show_gaming_mode"),
+            trackpad: shown("ui_sidebar_show_trackpad"),
+            keyboard_button: shown("ui_sidebar_show_keyboard_button"),
+            soft_buttons: shown("ui_sidebar_show_soft_buttons"),
+            core_buttons: shown("ui_show_core_buttons"),
+            shortcuts: shown("ui_sidebar_show_shortcuts"),
+            gamepads: shown("ui_sidebar_show_gamepads"),
+            chrome: shown("ui_show_sidebar"),
+            connection_indicator: shown("ui_show_connection_indicator"),
+            media: shown("media_player"),
+            machine: enabled_explicit("vm_controls"),
+            pelorus: self.pelorus_enabled || enabled_explicit("pelorus"),
+            second_screen: enabled_explicit("second_screen"),
+            enable_dual_mode: enabled_explicit("enable_dual_mode"),
+            enable_rate_control: shown("enable_rate_control"),
+            recording: self.snapshot.capabilities.supports_recording
+                && enabled_explicit("enable_recording"),
+            video_toggle: true,
+            audio_toggle: shown("enable_audio") && setting_ok("audio_enabled"),
+            microphone_toggle: shown("enable_mic") && setting_ok("microphone_enabled"),
+            webcam_toggle: shown("enable_webcam")
+                && shown("ui_sidebar_show_webcam")
+                && setting_ok("webcam_enabled"),
+            gamepad_toggle: shown("enable_gamepad") && setting_ok("gamepad_enabled"),
+            is_secondary_display: self.is_secondary_display,
+        }
+    }
+
+    /// Returns the ordered list of allowed encoder identifiers for the active transport.
+    pub fn allowed_encoders(&self) -> Vec<String> {
+        if let Some(allowed) = self
+            .settings
+            .server_setting("encoder")
+            .and_then(|s| s.allowed.as_ref())
+        {
+            let list: Vec<String> = allowed
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            if !list.is_empty() {
+                return list;
+            }
+        }
+        match self.snapshot.transport {
+            TransportKind::WebRtc => DEFAULT_WEBRTC_ENCODERS
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect(),
+            TransportKind::WebSockets => {
+                DEFAULT_WS_ENCODERS.iter().map(|&s| s.to_owned()).collect()
+            }
+        }
+    }
+
+    /// Returns the ordered list of allowed rate-control modes (`cbr`, `crf`, ...).
+    pub fn allowed_rate_controls(&self) -> Vec<String> {
+        if let Some(allowed) = self
+            .settings
+            .server_setting("rate_control_mode")
+            .and_then(|s| s.allowed.as_ref())
+        {
+            let list: Vec<String> = allowed
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            if !list.is_empty() {
+                return list;
+            }
+        }
+        vec!["cbr".to_owned(), "crf".to_owned()]
+    }
+
+    /// Returns the ordered list of allowed desktop DPI scaling stops.
+    pub fn allowed_dpi_stops(&self) -> Vec<u32> {
+        if let Some(allowed) = self
+            .settings
+            .server_setting("scaling_dpi")
+            .and_then(|s| s.allowed.as_ref())
+        {
+            let list: Vec<u32> = allowed
+                .iter()
+                .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                .collect();
+            if !list.is_empty() {
+                return list;
+            }
+        }
+        DPI_STOPS.to_vec()
+    }
+
+    /// Updates the live MPRIS media player state and pushes a `"Now Playing"` toast whenever an
+    /// active playing track changes to a new non-empty title.
+    pub fn update_media_player(&mut self, next: Option<MediaPlayerInfo>) {
+        if let Some(ref info) = next
+            && info.state.eq_ignore_ascii_case("playing")
+            && !info.title.trim().is_empty()
+        {
+            let track_changed = self.media_player.as_ref().is_none_or(|prev| {
+                prev.title != info.title
+                    || prev.artist != info.artist
+                    || !prev.state.eq_ignore_ascii_case("playing")
+            });
+            if track_changed {
+                let message = if info.artist.trim().is_empty() {
+                    format!("Now Playing: {}", info.title.trim())
+                } else {
+                    format!(
+                        "Now Playing: {} - {}",
+                        info.title.trim(),
+                        info.artist.trim()
+                    )
+                };
+                self.push_toast(ToastLevel::Info, message, 4200);
+            }
+        }
+        self.media_player = next;
+    }
+
+    /// Inserts or updates a single button reading (`0.0..=1.0`) on the gamepad with `index`.
+    pub fn upsert_gamepad_button(&mut self, index: u32, button: usize, value: f32) {
+        if button >= 16 {
+            return;
+        }
+        let clamped = if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if let Some(pad) = self.live_gamepads.iter_mut().find(|p| p.index == index) {
+            pad.buttons[button] = clamped;
+        } else {
+            let mut pad = GamepadSnapshot {
+                index,
+                name: format!("Controller {}", index + 1),
+                ..Default::default()
+            };
+            pad.buttons[button] = clamped;
+            self.live_gamepads.push(pad);
+            self.live_gamepads.sort_by_key(|p| p.index);
+        }
+    }
+
+    /// Inserts or updates a single analog axis reading (`-1.0..=1.0`) on the gamepad with `index`.
+    pub fn upsert_gamepad_axis(&mut self, index: u32, axis: usize, value: f32) {
+        if axis >= 4 {
+            return;
+        }
+        let clamped = if value.is_finite() {
+            value.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        if let Some(pad) = self.live_gamepads.iter_mut().find(|p| p.index == index) {
+            pad.axes[axis] = clamped;
+        } else {
+            let mut pad = GamepadSnapshot {
+                index,
+                name: format!("Controller {}", index + 1),
+                ..Default::default()
+            };
+            pad.axes[axis] = clamped;
+            self.live_gamepads.push(pad);
+            self.live_gamepads.sort_by_key(|p| p.index);
+        }
+    }
+
+    /// Replaces the entire live gamepad list, keeping entries sorted by controller index.
+    pub fn replace_gamepads(&mut self, mut pads: Vec<GamepadSnapshot>) {
+        pads.sort_by_key(|p| p.index);
+        self.live_gamepads = pads;
     }
 
     /// Synchronizes this UI state with a fresh host [`SessionSnapshot`].
@@ -1131,5 +2086,161 @@ mod tests {
         assert_eq!(state.toasts.len(), 1);
         state.tick_toasts(2000);
         assert!(state.toasts.is_empty());
+    }
+
+    #[test]
+    fn app_title_renderable_flags_and_allowed_lists_follow_server_settings() {
+        let mut state = UiState::new();
+        assert_eq!(state.app_title(), "Selkies");
+
+        state.settings.set_server_setting(
+            "ui_title",
+            ServerSettingState {
+                value: json!("  Studio Workstation  "),
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.app_title(), "Studio Workstation");
+
+        // Recording must stay false until server explicitly advertises enable_recording=true.
+        state.snapshot.capabilities = ClientCapabilities::web();
+        assert!(!state.renderable().recording);
+        state.settings.set_server_setting(
+            "enable_recording",
+            ServerSettingState {
+                value: json!(true),
+                ..Default::default()
+            },
+        );
+        assert!(state.renderable().recording);
+        state.snapshot.capabilities.supports_recording = false;
+        assert!(!state.renderable().recording);
+
+        // File transfer directions and locked visibility checks.
+        state.settings.set_server_setting(
+            "file_transfers",
+            ServerSettingState {
+                value: json!(["download"]),
+                ..Default::default()
+            },
+        );
+        let flags = state.renderable();
+        assert!(!flags.file_upload);
+        assert!(flags.file_download);
+
+        state.settings.set_server_setting(
+            "video_crf",
+            ServerSettingState {
+                value: json!(25),
+                min: Some(25.0),
+                max: Some(25.0),
+                ..Default::default()
+            },
+        );
+        assert!(!state.is_setting_visible("video_crf"));
+
+        // Transport fallback encoder lists (6 WS, 5 WebRTC) and server allowed override.
+        state.snapshot.transport = TransportKind::WebSockets;
+        assert_eq!(state.allowed_encoders().len(), 6);
+        assert!(state.allowed_encoders().contains(&"jpeg".to_owned()));
+        state.snapshot.transport = TransportKind::WebRtc;
+        assert_eq!(state.allowed_encoders().len(), 5);
+        assert!(!state.allowed_encoders().contains(&"jpeg".to_owned()));
+
+        state.settings.set_server_setting(
+            "encoder",
+            ServerSettingState {
+                value: json!("av1enc"),
+                allowed: Some(vec![json!("h264enc"), json!("av1enc")]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            state.allowed_encoders(),
+            vec!["h264enc".to_owned(), "av1enc".to_owned()]
+        );
+        assert_eq!(state.allowed_rate_controls(), vec!["cbr", "crf"]);
+        assert_eq!(
+            state.allowed_dpi_stops(),
+            vec![96, 120, 144, 168, 192, 216, 240, 264, 288]
+        );
+    }
+
+    #[test]
+    fn mpris_media_updates_push_track_change_toasts_and_live_gamepads_clamp_inputs() {
+        let mut state = UiState::new();
+        assert!(state.media_player.is_none());
+
+        state.update_media_player(Some(MediaPlayerInfo {
+            id: "spotify".to_owned(),
+            state: "playing".to_owned(),
+            title: "Nightcall".to_owned(),
+            artist: "Kavinsky".to_owned(),
+            can_next: true,
+            can_previous: true,
+            can_seek: true,
+            length_secs: 258.0,
+            position_secs: 12.0,
+            ..Default::default()
+        }));
+        assert_eq!(state.toasts.len(), 1);
+        assert_eq!(state.toasts[0].message, "Now Playing: Nightcall - Kavinsky");
+        assert_eq!(state.toasts[0].ttl_ms, 4200);
+
+        // Same track playing again does not spam duplicate toasts.
+        let mut same = state.media_player.clone().expect("media");
+        same.position_secs = 24.0;
+        state.update_media_player(Some(same));
+        assert_eq!(state.toasts.len(), 1);
+
+        // New track triggers a fresh toast.
+        state.update_media_player(Some(MediaPlayerInfo {
+            id: "spotify".to_owned(),
+            state: "playing".to_owned(),
+            title: "Resonance".to_owned(),
+            artist: "Home".to_owned(),
+            ..Default::default()
+        }));
+        assert_eq!(state.toasts.len(), 2);
+        assert_eq!(state.toasts[1].message, "Now Playing: Resonance - Home");
+
+        // Live gamepad updates clamp ranges and stay sorted by index.
+        state.upsert_gamepad_button(1, 0, 1.5);
+        state.upsert_gamepad_axis(0, 0, -2.0);
+        state.upsert_gamepad_axis(0, 1, 0.75);
+        assert_eq!(state.live_gamepads.len(), 2);
+        assert_eq!(state.live_gamepads[0].index, 0);
+        assert_eq!(state.live_gamepads[0].axes[0], -1.0);
+        assert_eq!(state.live_gamepads[0].axes[1], 0.75);
+        assert_eq!(state.live_gamepads[1].index, 1);
+        assert_eq!(state.live_gamepads[1].buttons[0], 1.0);
+    }
+
+    #[test]
+    fn gpu_motion_springs_animate_and_settle_while_cpu_snaps_instantly() {
+        let mut motion = UiMotion::default();
+        motion.open_spring.set_target(1.0);
+        motion.set_toggle_target("audio_enabled", true);
+        motion.set_hovered(Some("btn:test"));
+
+        // GPU mode advances smoothly over multiple frames and settles to zero-poll false.
+        assert!(motion.tick(16, true, false));
+        assert!(motion.open_spring.current > 0.0 && motion.open_spring.current < 1.0);
+        assert!(motion.toggle_value("audio_enabled", true) > 0.0);
+        assert!(motion.hover_value("btn:test") > 0.0);
+
+        let mut steps = 0_u32;
+        while motion.tick(16, true, false) && steps < 240 {
+            steps += 1;
+        }
+        assert!(!motion.tick(16, true, false));
+        assert!((motion.open_spring.current - 1.0).abs() < 0.01);
+
+        // CPU mode snaps instantly on the first tick and never requests another frame.
+        motion.open_spring.set_target(0.0);
+        motion.set_toggle_target("audio_enabled", false);
+        assert!(!motion.tick(16, false, false));
+        assert_eq!(motion.open_spring.current, 0.0);
+        assert_eq!(motion.toggle_value("audio_enabled", false), 0.0);
     }
 }

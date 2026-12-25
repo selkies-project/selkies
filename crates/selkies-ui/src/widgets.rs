@@ -25,12 +25,313 @@ use crate::font::{self, Face};
 use crate::icons;
 use crate::input::DisplayMetrics;
 use crate::inspect::{ElementRole, RegionKind};
-use crate::settings::ConditionalContext;
+use crate::settings::{ConditionalContext, ServerSettingState};
 use crate::state::{
-    HubTab, LaunchProgress, ModalKind, PerfOsdLevel, ToastLevel, TouchGamepadProfile, UiState,
+    DropdownOption, DropdownState, HubTab, LaunchProgress, ModalKind, PerfOsdLevel,
+    StatsOverlayMode, ToastLevel, TouchGamepadProfile, UiState,
 };
 use crate::theme::{Color, ShellPalette, ThemeMode, Translucency};
 use crate::ui_kit;
+
+/// Standard Selkies framerate slider stops matching `selkies-web-core/lib/slider-stops.ts`.
+pub const FRAMERATE_STOPS: &[u32] = &[
+    8, 10, 12, 15, 18, 20, 24, 25, 30, 36, 40, 45, 48, 50, 60, 72, 75, 80, 90, 100, 120, 144, 165,
+    180, 200, 240,
+];
+
+/// Standard Selkies Opus audio bitrate stops in bits per second.
+pub const AUDIO_BITRATE_STOPS: &[u32] = &[
+    32_000, 48_000, 64_000, 96_000, 128_000, 192_000, 256_000, 320_000, 384_000, 510_000,
+];
+
+/// Standard manual resolution presets matching `selkies-dashboard/src/state/settings.ts`.
+pub const RESOLUTION_PRESETS: &[&str] = &[
+    "1920x1080",
+    "1280x720",
+    "1366x768",
+    "1920x1200",
+    "2560x1440",
+    "3840x2160",
+    "1024x768",
+    "800x600",
+    "640x480",
+    "320x240",
+];
+
+/// Standard webcam uplink encoder options.
+pub const WEBCAM_ENCODER_OPTIONS: &[&str] = &["auto", "h264", "h265", "vp8", "vp9", "av1", "mjpeg"];
+
+/// Returns the canonical CBR video bitrate stops in kbps (`100 kbps ..= 1 Gbps`).
+pub fn bitrate_stops() -> Vec<u32> {
+    let mut stops = Vec::with_capacity(111);
+    stops.extend_from_slice(&[100, 250, 500, 750]);
+    for mbps in 1..=100_u32 {
+        stops.push(mbps * 1_000);
+    }
+    stops.extend_from_slice(&[
+        150_000, 200_000, 300_000, 400_000, 500_000, 750_000, 1_000_000,
+    ]);
+    stops
+}
+
+/// Returns the canonical CRF stops descending from `50` (lowest quality) to `5` (highest quality).
+pub fn crf_stops() -> Vec<u32> {
+    (5..=50_u32).rev().collect()
+}
+
+/// Returns `true` when semantic identifier `id` refers to a draggable slider control.
+pub fn is_slider_control(id: &str) -> bool {
+    if id.starts_with("slider:") {
+        return true;
+    }
+    if let Some(control_id) = id.strip_prefix("control:") {
+        return CONTROL_CATALOG.iter().any(|spec| {
+            spec.id == control_id && matches!(spec.widget, ControlWidgetKind::Slider { .. })
+        });
+    }
+    false
+}
+
+/// Filters `stops` to the inclusive `[min, max]` span advertised by `server`, keeping at least one
+/// stop so slider indexing never panics.
+fn bounded_u32_stops(stops: &[u32], server: Option<&ServerSettingState>) -> Vec<u32> {
+    let min = server.and_then(|s| s.min).unwrap_or(0.0);
+    let max = server.and_then(|s| s.max).unwrap_or(f64::INFINITY);
+    let filtered: Vec<u32> = stops
+        .iter()
+        .copied()
+        .filter(|&v| {
+            let fv = f64::from(v);
+            fv >= min && fv <= max
+        })
+        .collect();
+    if filtered.is_empty() {
+        vec![min.max(0.0).round() as u32]
+    } else {
+        filtered
+    }
+}
+
+/// Picks a value from `stops` corresponding to normalized slider fraction `frac` in `[0.0, 1.0]`.
+fn pick_stop_u32(stops: &[u32], frac: f32) -> u32 {
+    if stops.is_empty() {
+        return 0;
+    }
+    let f = frac.clamp(0.0, 1.0);
+    let max_idx = stops.len().saturating_sub(1);
+    let idx = (f * (max_idx as f32)).round() as usize;
+    stops[idx.min(max_idx)]
+}
+
+/// Finds the normalized fraction `[0.0, 1.0]` of the stop nearest `value` inside `stops`.
+fn stop_fraction_u32(stops: &[u32], value: f64) -> f32 {
+    if stops.len() <= 1 {
+        return 0.0;
+    }
+    let mut best_idx = 0_usize;
+    let mut best_dist = (f64::from(stops[0]) - value).abs();
+    for (idx, &stop) in stops.iter().enumerate().skip(1) {
+        let dist = (f64::from(stop) - value).abs();
+        if dist < best_dist {
+            best_idx = idx;
+            best_dist = dist;
+        }
+    }
+    (best_idx as f32) / ((stops.len() - 1) as f32)
+}
+
+/// Returns the current normalized slider position (`0.0..=1.0`) for a setting key in `state`.
+pub fn slider_fraction_for_setting(key: &str, state: &UiState) -> f32 {
+    let ctx = ConditionalContext {
+        transport: state.snapshot.transport,
+        ..ConditionalContext::default()
+    };
+    let server = state.settings.server_setting(key);
+    let resolved_num = state.settings.resolve(key, &ctx).value.as_f64();
+
+    match key {
+        "framerate" => {
+            let stops = bounded_u32_stops(FRAMERATE_STOPS, server);
+            stop_fraction_u32(&stops, resolved_num.unwrap_or(60.0))
+        }
+        "video_bitrate" => {
+            let all = bitrate_stops();
+            let stops = bounded_u32_stops(&all, server);
+            stop_fraction_u32(&stops, resolved_num.unwrap_or(8_000.0))
+        }
+        "video_crf" | "video_paintover_crf" => {
+            let all = crf_stops();
+            let stops = bounded_u32_stops(&all, server);
+            let default_crf = if key == "video_paintover_crf" {
+                20.0
+            } else {
+                25.0
+            };
+            stop_fraction_u32(&stops, resolved_num.unwrap_or(default_crf))
+        }
+        "audio_bitrate" => {
+            let stops = bounded_u32_stops(AUDIO_BITRATE_STOPS, server);
+            stop_fraction_u32(&stops, resolved_num.unwrap_or(128_000.0))
+        }
+        "jpeg_quality" | "paint_over_jpeg_quality" => {
+            let min = server.and_then(|s| s.min).unwrap_or(1.0);
+            let max = server.and_then(|s| s.max).unwrap_or(100.0);
+            let span = (max - min).max(1.0);
+            let cur = resolved_num.unwrap_or(if key == "jpeg_quality" { 40.0 } else { 90.0 });
+            ((cur - min) / span).clamp(0.0, 1.0) as f32
+        }
+        "audio_volume" => {
+            let cur = resolved_num.unwrap_or(100.0);
+            (cur / 100.0).clamp(0.0, 1.0) as f32
+        }
+        "media_seek" => {
+            if let Some(mp) = &state.media_player
+                && mp.length_secs > 0.0
+            {
+                (mp.position_secs / mp.length_secs).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+        "media_volume" => state
+            .media_player
+            .as_ref()
+            .and_then(|mp| mp.volume)
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0),
+        _ => 0.0,
+    }
+}
+
+/// Applies a proportional normalized slider fraction `frac` (`0.0..=1.0`) for `id`, updates
+/// `state`, and returns the outbound [`UiCommand`]s to emit.
+pub fn apply_slider_fraction(id: &str, frac: f32, state: &mut UiState) -> Vec<UiCommand> {
+    let f = frac.clamp(0.0, 1.0);
+
+    // Media sliders operate on the live MPRIS player rather than SettingsStore.
+    if matches!(id, "slider:media_seek" | "control:media.seek") {
+        if let Some(mp) = state.media_player.as_mut()
+            && mp.can_seek
+            && mp.length_secs > 0.0
+        {
+            let secs = (f * mp.length_secs).clamp(0.0, mp.length_secs);
+            mp.position_secs = secs;
+            return vec![UiCommand::MediaControl {
+                action: "seek".to_owned(),
+                value: Some(json!(secs)),
+            }];
+        }
+        return Vec::new();
+    }
+    if matches!(id, "slider:media_volume" | "control:media.volume") {
+        if let Some(mp) = state.media_player.as_mut() {
+            mp.volume = Some(f);
+            return vec![UiCommand::MediaControl {
+                action: "volume".to_owned(),
+                value: Some(json!(f)),
+            }];
+        }
+        return Vec::new();
+    }
+
+    let setting_key: Option<&str> = match id {
+        "slider:framerate" | "control:video.framerate" => Some("framerate"),
+        "slider:video_bitrate" | "control:video.bitrate" => Some("video_bitrate"),
+        "slider:video_crf" | "control:video.crf" => Some("video_crf"),
+        "slider:video_paintover_crf" | "control:video.paintover_crf" => Some("video_paintover_crf"),
+        "slider:audio_bitrate" | "control:audio.bitrate" => Some("audio_bitrate"),
+        "slider:jpeg_quality" | "control:video.jpeg_quality" => Some("jpeg_quality"),
+        "slider:paint_over_jpeg_quality" | "control:video.paint_over_jpeg_quality" => {
+            Some("paint_over_jpeg_quality")
+        }
+        "slider:audio_volume" | "control:audio.volume" => Some("audio_volume"),
+        other => other.strip_prefix("slider:").or_else(|| {
+            let cid = other.strip_prefix("control:")?;
+            CONTROL_CATALOG
+                .iter()
+                .find(|spec| spec.id == cid)
+                .and_then(|spec| spec.setting_key)
+        }),
+    };
+
+    let Some(key) = setting_key else {
+        return Vec::new();
+    };
+    if state.settings.server_setting(key).is_some_and(|s| s.locked) {
+        return Vec::new();
+    }
+
+    let server = state.settings.server_setting(key);
+    let value: Value = match key {
+        "framerate" => {
+            let stops = bounded_u32_stops(FRAMERATE_STOPS, server);
+            json!(pick_stop_u32(&stops, f))
+        }
+        "video_bitrate" => {
+            let all = bitrate_stops();
+            let stops = bounded_u32_stops(&all, server);
+            json!(pick_stop_u32(&stops, f))
+        }
+        "video_crf" | "video_paintover_crf" => {
+            let all = crf_stops();
+            let stops = bounded_u32_stops(&all, server);
+            json!(pick_stop_u32(&stops, f))
+        }
+        "audio_bitrate" => {
+            let allowed_stops: Vec<u32> = server
+                .and_then(|s| s.allowed.as_ref())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let stops = if allowed_stops.is_empty() {
+                bounded_u32_stops(AUDIO_BITRATE_STOPS, server)
+            } else {
+                allowed_stops
+            };
+            json!(pick_stop_u32(&stops, f))
+        }
+        "jpeg_quality" | "paint_over_jpeg_quality" => {
+            let min = server.and_then(|s| s.min).unwrap_or(1.0);
+            let max = server.and_then(|s| s.max).unwrap_or(100.0);
+            let val = (min + (max - min) * f64::from(f)).round().clamp(min, max) as u32;
+            json!(val)
+        }
+        "audio_volume" => {
+            let val = (f * 100.0).round().clamp(0.0, 100.0) as u32;
+            json!(val)
+        }
+        _ => {
+            let spec = id
+                .strip_prefix("control:")
+                .and_then(|cid| CONTROL_CATALOG.iter().find(|spec| spec.id == cid));
+            let (min, max, step) = match spec.map(|s| s.widget) {
+                Some(ControlWidgetKind::Slider { min, max, step, .. }) => (min, max, step.max(1.0)),
+                _ => (
+                    server.and_then(|s| s.min).unwrap_or(0.0),
+                    server.and_then(|s| s.max).unwrap_or(100.0),
+                    1.0,
+                ),
+            };
+            let raw = min + (max - min) * f64::from(f);
+            let snapped = ((raw - min) / step).round() * step + min;
+            let clamped = snapped.clamp(min, max);
+            if (step.fract()).abs() <= f64::EPSILON {
+                json!(clamped.round() as i64)
+            } else {
+                json!(clamped)
+            }
+        }
+    };
+
+    state.settings.set_client_override(key, value.clone(), true);
+    vec![UiCommand::SetSetting {
+        key: key.to_owned(),
+        value,
+    }]
+}
 
 /// Maps a [`UiState::translucency`] percentage (`0..=100`) to a [`Translucency`] tier.
 pub const fn translucency_from_pct(pct: u8) -> Translucency {
@@ -512,24 +813,7 @@ pub fn draw_modal(
             draw_diagnostics_body(canvas, state, metrics, &palette, body, focused_id);
         }
         ModalKind::Files => {
-            draw_action_card_body(
-                canvas,
-                state,
-                metrics,
-                &palette,
-                body,
-                focused_id,
-                ActionCardContent {
-                    kicker: "FILE TRANSFER",
-                    status_badge: "CHANNEL READY",
-                    status_tint: palette.success,
-                    icon: icons::ui::FOLDER,
-                    line_one: "Transfer files between this client and the remote desktop.",
-                    line_two: "Upload and download queues run over the active session channel.",
-                    action_id: "modal:action:files_upload",
-                    action_label: "Upload File",
-                },
-            );
+            draw_files_body(canvas, state, metrics, &palette, body, focused_id);
         }
         ModalKind::FileDialog => {
             draw_action_card_body(
@@ -572,24 +856,7 @@ pub fn draw_modal(
             );
         }
         ModalKind::Apps => {
-            draw_action_card_body(
-                canvas,
-                state,
-                metrics,
-                &palette,
-                body,
-                focused_id,
-                ActionCardContent {
-                    kicker: "REMOTE LAUNCHER",
-                    status_badge: "SERVER APPS",
-                    status_tint: palette.accent,
-                    icon: icons::ui::GRID,
-                    line_one: "Launch desktop applications configured on this Selkies server.",
-                    line_two: "Applications open inside the active remote desktop workspace.",
-                    action_id: "modal:action:launch_app",
-                    action_label: "Launch Terminal",
-                },
-            );
+            draw_apps_body(canvas, state, metrics, &palette, body, focused_id);
         }
         ModalKind::Pelorus => {
             draw_action_card_body(
@@ -623,13 +890,10 @@ const fn modal_preferred_height(kind: ModalKind, touch: bool) -> f32 {
         ModalKind::None => 0.0,
         ModalKind::CommandPalette => 456.0 + extra,
         ModalKind::Presets => 340.0 + extra,
-        ModalKind::Diagnostics => 328.0 + extra,
+        ModalKind::Diagnostics => 352.0 + extra,
+        ModalKind::Files | ModalKind::Apps => 384.0 + extra,
         ModalKind::PairQr => 272.0 + extra,
-        ModalKind::Files
-        | ModalKind::FileDialog
-        | ModalKind::Print
-        | ModalKind::Apps
-        | ModalKind::Pelorus => 246.0 + extra,
+        ModalKind::FileDialog | ModalKind::Print | ModalKind::Pelorus => 246.0 + extra,
     }
 }
 
@@ -1383,12 +1647,41 @@ fn draw_diagnostics_body(
         ConnectionStatus::Failed => "failed",
     };
 
+    let enc = if state.stream_info.encoder_name.is_empty() {
+        "auto"
+    } else {
+        state.stream_info.encoder_name.as_str()
+    };
+    let dec = if state.stream_info.decoder_name.is_empty() {
+        "auto"
+    } else {
+        state.stream_info.decoder_name.as_str()
+    };
+    let cap = if state.stream_info.capture.is_empty() {
+        "default"
+    } else {
+        state.stream_info.capture.as_str()
+    };
+    let clip_status = if state.clipboard.secret {
+        "secret"
+    } else if state.clipboard.text.is_empty() {
+        "empty"
+    } else if state.clipboard.truncated {
+        "truncated"
+    } else {
+        "ready"
+    };
+
     let lines = [
         "{".to_owned(),
         format!("  \"transport\": \"{transport_str}\", \"role\": \"{role_str}\","),
         format!(
             "  \"status\": \"{status_str}\", \"shell\": \"{}\",",
             state.active_shell.as_str()
+        ),
+        format!(
+            "  \"pipeline\": \"{cap} -> {enc} -> {dec}\" (zero_copy={}),",
+            state.stream_info.zero_copy
         ),
         format!(
             "  \"video\": \"{}x{} @ {:.1} fps ({} kbps)\",",
@@ -1401,7 +1694,7 @@ fn draw_diagnostics_body(
             "  \"rtt_ms\": {:.1}, \"decode_ms\": {:.1}, \"loss_pct\": {:.2},",
             snap.telemetry.rtt_ms, snap.telemetry.decode_ms, snap.telemetry.packet_loss_pct
         ),
-        "  \"tokens\": \"[redacted]\"".to_owned(),
+        format!("  \"clipboard\": \"{clip_status}\", \"tokens\": \"[redacted]\""),
         "}".to_owned(),
     ];
 
@@ -1574,6 +1867,1159 @@ fn draw_action_card_body(
     );
 }
 
+/// Formats a byte count into a concise human-readable file size string.
+fn format_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GB {
+        format!("{:.1} GB", (bytes as f64) / (GB as f64))
+    } else if bytes >= MB {
+        format!("{:.1} MB", (bytes as f64) / (MB as f64))
+    } else if bytes >= KB {
+        format!("{:.1} KB", (bytes as f64) / (KB as f64))
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Renders the live remote file manager modal backed by [`UiState::files`].
+fn draw_files_body(
+    canvas: &mut Canvas,
+    state: &UiState,
+    metrics: &DisplayMetrics,
+    palette: &ShellPalette,
+    body: [f32; 4],
+    focused_id: Option<&str>,
+) {
+    let shell = state.active_shell;
+    let flags = state.renderable();
+    let btn_h: f32 = if metrics.touch { 48.0 } else { 36.0 };
+    let gap = 8.0_f32;
+    let surface_2 = palette.surface_2.blend_over(palette.bg_canvas);
+
+    // Current directory path bar.
+    let path_label = if state.files.cwd.is_empty() {
+        "/"
+    } else {
+        state.files.cwd.as_str()
+    };
+    let path_h = 20.0_f32;
+    ui_kit::section_kicker(
+        canvas,
+        [body[0], body[1], body[2], path_h],
+        "REMOTE DIRECTORY",
+        Some((path_label, palette.text_secondary)),
+        palette.text_muted,
+    );
+
+    // Top action row: Parent Dir (when not root), Upload (when permitted), Refresh.
+    let toolbar_y = body[1] + path_h + 6.0;
+    let can_up = !state.files.cwd.is_empty() && state.files.cwd != "/";
+    let mut actions: Vec<(&str, &str, &str, bool)> = Vec::new();
+    if can_up {
+        actions.push(("files:up", "Up", icons::ui::ARROW_LEFT, false));
+    }
+    if flags.file_upload {
+        actions.push(("files:upload", "Upload", icons::ui::FOLDER, true));
+    }
+    actions.push(("files:open", "Refresh", icons::ui::REPEAT, false));
+
+    let count = actions.len().max(1);
+    let action_w = ((body[2] - gap * ((count - 1) as f32)) / (count as f32)).max(60.0);
+    for (idx, (id, label, icon, primary)) in actions.into_iter().enumerate() {
+        let bx = body[0] + (idx as f32) * (action_w + gap);
+        draw_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id,
+                role: ElementRole::Button,
+                label,
+                icon: Some(icon),
+                rect: [bx, toolbar_y, action_w, btn_h],
+                focused: focused_id == Some(id),
+                active: state.hovered_id.as_deref() == Some(id),
+                primary,
+            },
+        );
+    }
+
+    let list_y = toolbar_y + btn_h + gap;
+    let list_h = (body[1] + body[3] - list_y).max(0.0);
+    if list_h < 24.0 {
+        return;
+    }
+
+    if state.files.loading {
+        let msg = fit_text("Loading directory...", body[2], 13.0);
+        let _ = canvas.text_clipped_face(
+            [body[0], list_y + 4.0, body[2], 22.0],
+            13.0,
+            Face::Regular,
+            palette.text_muted,
+            TextAlign::Left,
+            &msg,
+        );
+        return;
+    }
+
+    if let Some(err) = &state.files.error {
+        let msg = fit_text(err, body[2], 13.0);
+        let _ = canvas.text_clipped_face(
+            [body[0], list_y + 4.0, body[2], 22.0],
+            13.0,
+            Face::Bold,
+            palette.danger,
+            TextAlign::Left,
+            &msg,
+        );
+        return;
+    }
+
+    if state.files.entries.is_empty() {
+        let msg = fit_text("No files in this directory.", body[2], 13.0);
+        let _ = canvas.text_clipped_face(
+            [body[0], list_y + 4.0, body[2], 22.0],
+            13.0,
+            Face::Regular,
+            palette.text_muted,
+            TextAlign::Left,
+            &msg,
+        );
+        return;
+    }
+
+    let row_h = if metrics.touch { 48.0 } else { 36.0 };
+    let max_rows = ((list_h + gap) / (row_h + gap)).floor().max(0.0) as usize;
+    let row_radius = if shell == UiShellId::Vector01 {
+        4.0
+    } else {
+        9.0
+    };
+
+    for (idx, entry) in state.files.entries.iter().take(max_rows).enumerate() {
+        let y = list_y + (idx as f32) * (row_h + gap);
+        let rect = [body[0], y, body[2], row_h];
+        let action_id = if entry.is_dir {
+            format!("files:cd:{}", entry.path)
+        } else {
+            format!("files:download:{}", entry.path)
+        };
+        let interactive = entry.is_dir || flags.file_download;
+        let is_focused = focused_id == Some(action_id.as_str());
+        let is_hovered = state.hovered_id.as_deref() == Some(action_id.as_str());
+        let bg = if is_focused || is_hovered {
+            palette.accent_soft.blend_over(surface_2)
+        } else {
+            surface_2
+        };
+        let ink = contrast_ink(bg, palette);
+        if is_focused {
+            canvas.focus_glow(rect, row_radius, 8.0, palette.focus_halo.with_alpha(138));
+        }
+        draw_elevated_panel(
+            canvas,
+            shell,
+            rect,
+            PanelStyle {
+                radius: row_radius,
+                fill_top: bg.lerp(Color::WHITE, if state.theme_dark { 0.05 } else { 0.25 }),
+                fill_bot: bg,
+                border: if is_focused {
+                    palette.focus_halo
+                } else {
+                    palette.border_subtle
+                },
+                border_width: if is_focused { 2.0 } else { 1.0 },
+                specular_alpha: 18,
+                shadow: Color::TRANSPARENT,
+                accent_bar: if entry.is_dir {
+                    Some(palette.accent)
+                } else {
+                    None
+                },
+            },
+        );
+        if interactive {
+            canvas.tag_element(
+                &action_id,
+                ElementRole::ListItem,
+                &entry.name,
+                rect,
+                is_focused,
+                true,
+                Some(ink),
+                Some(bg),
+            );
+        }
+        let icon = if entry.is_dir {
+            icons::ui::FOLDER
+        } else {
+            icons::ui::LIST
+        };
+        canvas.icon(
+            [rect[0] + 10.0, rect[1] + (row_h - 15.0) * 0.5, 15.0, 15.0],
+            15.0,
+            icon,
+            if entry.is_dir { palette.accent } else { ink },
+        );
+
+        let meta = if entry.is_dir {
+            "DIR".to_owned()
+        } else {
+            entry.size.map_or_else(String::new, format_bytes)
+        };
+        let meta_w = if rect[2] >= 260.0 && !meta.is_empty() {
+            72.0
+        } else {
+            0.0
+        };
+        let name_w = (rect[2] - 38.0 - meta_w).max(24.0);
+        let fitted_name = fit_text_face(Face::Regular, &entry.name, name_w, 12.5);
+        let _ = canvas.text_clipped_face(
+            [rect[0] + 32.0, rect[1] + 4.0, name_w, row_h - 8.0],
+            12.5,
+            Face::Regular,
+            ink,
+            TextAlign::Left,
+            &fitted_name,
+        );
+        if meta_w > 0.0 {
+            let fitted_meta = fit_text_face(Face::Mono, &meta, meta_w, 11.0);
+            let _ = canvas.text_clipped_face(
+                [
+                    rect[0] + rect[2] - meta_w - 10.0,
+                    rect[1] + 4.0,
+                    meta_w,
+                    row_h - 8.0,
+                ],
+                11.0,
+                Face::Mono,
+                palette.text_muted,
+                TextAlign::Right,
+                &fitted_meta,
+            );
+        }
+    }
+}
+
+/// Renders the live remote applications catalog modal backed by [`UiState::apps`].
+fn draw_apps_body(
+    canvas: &mut Canvas,
+    state: &UiState,
+    metrics: &DisplayMetrics,
+    palette: &ShellPalette,
+    body: [f32; 4],
+    focused_id: Option<&str>,
+) {
+    let shell = state.active_shell;
+    let btn_h: f32 = if metrics.touch { 48.0 } else { 36.0 };
+    let gap = 8.0_f32;
+    let surface_2 = palette.surface_2.blend_over(palette.bg_canvas);
+
+    let count_tag = format!("{} APPS", state.apps.entries.len());
+    let kicker_h = 20.0_f32;
+    ui_kit::section_kicker(
+        canvas,
+        [body[0], body[1], body[2], kicker_h],
+        "SERVER APPLICATIONS",
+        Some((&count_tag, palette.text_secondary)),
+        palette.text_muted,
+    );
+
+    let toolbar_y = body[1] + kicker_h + 6.0;
+    let refresh_w = body[2].clamp(120.0, 172.0);
+    draw_button(
+        canvas,
+        palette,
+        shell,
+        state.theme_dark,
+        ModalButtonSpec {
+            id: "apps:refresh",
+            role: ElementRole::Button,
+            label: "Refresh Catalog",
+            icon: Some(icons::ui::REPEAT),
+            rect: [body[0], toolbar_y, refresh_w, btn_h],
+            focused: focused_id == Some("apps:refresh"),
+            active: state.hovered_id.as_deref() == Some("apps:refresh"),
+            primary: true,
+        },
+    );
+
+    let list_y = toolbar_y + btn_h + gap;
+    let list_h = (body[1] + body[3] - list_y).max(0.0);
+    if list_h < 24.0 {
+        return;
+    }
+
+    if state.apps.loading {
+        let msg = fit_text("Loading server applications...", body[2], 13.0);
+        let _ = canvas.text_clipped_face(
+            [body[0], list_y + 4.0, body[2], 22.0],
+            13.0,
+            Face::Regular,
+            palette.text_muted,
+            TextAlign::Left,
+            &msg,
+        );
+        return;
+    }
+
+    let visible: Vec<_> = state
+        .apps
+        .entries
+        .iter()
+        .filter(|app| {
+            state.apps.category_filter.is_empty()
+                || app
+                    .category
+                    .eq_ignore_ascii_case(&state.apps.category_filter)
+        })
+        .collect();
+
+    if visible.is_empty() {
+        let msg = fit_text(
+            "No remote applications advertised by server.",
+            body[2],
+            13.0,
+        );
+        let _ = canvas.text_clipped_face(
+            [body[0], list_y + 4.0, body[2], 22.0],
+            13.0,
+            Face::Regular,
+            palette.text_muted,
+            TextAlign::Left,
+            &msg,
+        );
+        return;
+    }
+
+    let row_h = if metrics.touch { 52.0 } else { 46.0 };
+    let max_rows = ((list_h + gap) / (row_h + gap)).floor().max(0.0) as usize;
+    let row_radius = if shell == UiShellId::Vector01 {
+        4.0
+    } else {
+        10.0
+    };
+
+    for (idx, app) in visible.into_iter().take(max_rows).enumerate() {
+        let y = list_y + (idx as f32) * (row_h + gap);
+        let rect = [body[0], y, body[2], row_h];
+        let (action_id, action_label) = if let Some(job_id) = &app.running_job {
+            (format!("apps:cancel:{job_id}"), "Cancel")
+        } else if app.installed {
+            (format!("apps:launch:{}", app.name), "Launch")
+        } else {
+            (format!("apps:install:{}", app.name), "Install")
+        };
+        let is_focused = focused_id == Some(action_id.as_str());
+        let is_hovered = state.hovered_id.as_deref() == Some(action_id.as_str());
+        let bg = if is_focused || is_hovered {
+            palette.accent_soft.blend_over(surface_2)
+        } else {
+            surface_2
+        };
+        let ink = contrast_ink(bg, palette);
+
+        if is_focused {
+            canvas.focus_glow(rect, row_radius, 8.0, palette.focus_halo.with_alpha(140));
+        }
+        draw_elevated_panel(
+            canvas,
+            shell,
+            rect,
+            PanelStyle {
+                radius: row_radius,
+                fill_top: bg.lerp(Color::WHITE, if state.theme_dark { 0.05 } else { 0.25 }),
+                fill_bot: bg,
+                border: if is_focused {
+                    palette.focus_halo
+                } else if app.installed {
+                    palette.border_strong
+                } else {
+                    palette.border_subtle
+                },
+                border_width: if is_focused { 2.0 } else { 1.0 },
+                specular_alpha: 20,
+                shadow: Color::TRANSPARENT,
+                accent_bar: Some(if app.installed {
+                    palette.success
+                } else {
+                    palette.accent
+                }),
+            },
+        );
+        let title = if app.full_name.is_empty() {
+            app.name.as_str()
+        } else {
+            app.full_name.as_str()
+        };
+        canvas.tag_element(
+            &action_id,
+            ElementRole::ListItem,
+            title,
+            rect,
+            is_focused,
+            true,
+            Some(ink),
+            Some(bg),
+        );
+
+        let badge_h = 20.0_f32;
+        let badge_w = badge_pill_width(canvas, action_label, badge_h).clamp(58.0, 96.0);
+        let text_w = (rect[2] - badge_w - 28.0).max(40.0);
+        let fitted_title = fit_text_face(Face::Bold, title, text_w, 13.0);
+        let _ = canvas.text_clipped_face(
+            [rect[0] + 12.0, rect[1] + 5.0, text_w, 18.0],
+            13.0,
+            Face::Bold,
+            ink,
+            TextAlign::Left,
+            &fitted_title,
+        );
+        let desc = if app.description.is_empty() {
+            app.category.as_str()
+        } else {
+            app.description.as_str()
+        };
+        let fitted_desc = fit_text(desc, text_w, 11.0);
+        let _ = canvas.text_clipped_face(
+            [rect[0] + 12.0, rect[1] + 24.0, text_w, 16.0],
+            11.0,
+            Face::Regular,
+            palette.text_secondary,
+            TextAlign::Left,
+            &fitted_desc,
+        );
+        let (bfg, bbg, bborder) = tinted_badge_colors(
+            if app.running_job.is_some() {
+                palette.warning
+            } else if app.installed {
+                palette.success
+            } else {
+                palette.accent
+            },
+            bg,
+            palette,
+        );
+        ui_kit::badge_pill(
+            canvas,
+            [
+                rect[0] + rect[2] - badge_w - 10.0,
+                rect[1] + (row_h - badge_h) * 0.5,
+                badge_w,
+                badge_h,
+            ],
+            action_label,
+            bfg,
+            bbg,
+            bborder,
+        );
+    }
+}
+
+/// Renders the universal draggable floating telemetry overlay across all four shells.
+pub fn draw_stats_overlay(
+    canvas: &mut Canvas,
+    state: &UiState,
+    metrics: &DisplayMetrics,
+    focused_id: Option<&str>,
+) {
+    let mode = state.stats_overlay.mode;
+    if mode == StatsOverlayMode::Off {
+        return;
+    }
+
+    let palette = palette_for_state(state);
+    let shell = state.active_shell;
+    let safe = metrics.safe_rect();
+    let snap = &state.snapshot.telemetry;
+    let latest = state.telemetry.latest().copied().unwrap_or_default();
+
+    let (w, h) = match mode {
+        StatsOverlayMode::Off => return,
+        StatsOverlayMode::CompactStrip => {
+            let strip_h = if metrics.touch { 44.0 } else { 34.0 };
+            let strip_w = (safe[2] - 16.0).clamp(240.0, 480.0);
+            (strip_w, strip_h)
+        }
+        StatsOverlayMode::FullPanel => {
+            let panel_w = (safe[2] - 16.0).clamp(260.0, 396.0);
+            let panel_h = (safe[3] - 16.0).clamp(180.0, 276.0);
+            (panel_w, panel_h)
+        }
+    };
+
+    let max_x = (safe[0] + safe[2] - w).max(safe[0]);
+    let max_y = (safe[1] + safe[3] - h).max(safe[1]);
+    let x = (safe[0] + state.stats_overlay.x_frac.clamp(0.0, 1.0) * safe[2]).clamp(safe[0], max_x);
+    let y = (safe[1] + state.stats_overlay.y_frac.clamp(0.0, 1.0) * safe[3]).clamp(safe[1], max_y);
+    let rect = [x, y, w, h];
+
+    let panel_bot = palette.surface_1.blend_over(palette.bg_canvas);
+    let panel_top = if state.theme_dark {
+        palette
+            .surface_2
+            .blend_over(palette.bg_canvas)
+            .lerp(panel_bot, 0.35)
+    } else {
+        Color::WHITE.lerp(panel_bot, 0.65)
+    };
+    let radius = match (shell, mode) {
+        (UiShellId::Vector01, _) => 6.0,
+        (_, StatsOverlayMode::CompactStrip) => h * 0.5,
+        _ => 14.0,
+    };
+
+    canvas.begin_region(RegionKind::Osd, "stats_overlay", rect);
+    draw_elevated_panel(
+        canvas,
+        shell,
+        rect,
+        PanelStyle {
+            radius,
+            fill_top: panel_top,
+            fill_bot: panel_bot,
+            border: palette.border_strong,
+            border_width: 1.0,
+            specular_alpha: if state.theme_dark { 40 } else { 88 },
+            shadow: Color::rgba(0, 0, 0, if state.theme_dark { 156 } else { 64 }),
+            accent_bar: None,
+        },
+    );
+
+    let ctl_sz = if metrics.touch { 44.0 } else { 26.0 };
+    let pad = if metrics.touch { 0.0 } else { 4.0 };
+    let close_rect = [
+        x + w - pad - ctl_sz,
+        y + (if mode == StatsOverlayMode::CompactStrip {
+            (h - ctl_sz) * 0.5
+        } else {
+            pad
+        }),
+        ctl_sz,
+        ctl_sz,
+    ];
+    let expand_rect = [close_rect[0] - ctl_sz - 4.0, close_rect[1], ctl_sz, ctl_sz];
+    let drag_w = (expand_rect[0] - x - 4.0).max(48.0);
+    let header_h = if mode == StatsOverlayMode::CompactStrip {
+        h
+    } else {
+        ctl_sz + pad * 2.0
+    };
+    let drag_rect = [x, y, drag_w, header_h];
+
+    let drag_focused = focused_id == Some("stats_overlay:drag");
+    canvas.tag_element(
+        "stats_overlay:drag",
+        ElementRole::Button,
+        "Drag telemetry overlay",
+        drag_rect,
+        drag_focused,
+        true,
+        Some(palette.text_primary),
+        Some(panel_bot),
+    );
+
+    let mbps = (snap.video_bitrate_kbps as f32) / 1000.0;
+    let enc_short = if state.stream_info.encoder_name.is_empty() {
+        match state.snapshot.transport {
+            TransportKind::WebRtc => "RTC",
+            TransportKind::WebSockets => "WS",
+        }
+    } else {
+        state.stream_info.encoder_name.as_str()
+    };
+
+    if mode == StatsOverlayMode::CompactStrip {
+        canvas.icon(
+            [x + 10.0, y + (h - 14.0) * 0.5, 14.0, 14.0],
+            14.0,
+            icons::ui::ACTIVITY,
+            palette.accent,
+        );
+        let summary = format!(
+            "{:.0} FPS | {:.1} Mbps | {:.0} ms | {} | CPU {:.0}% GPU {:.0}%",
+            snap.fps, mbps, snap.rtt_ms, enc_short, latest.cpu_pct, latest.gpu_pct
+        );
+        let text_w = (drag_w - 32.0).max(24.0);
+        let fitted = fit_text_face(Face::MonoBold, &summary, text_w, 11.5);
+        let _ = canvas.text_clipped_face(
+            [x + 28.0, y + 4.0, text_w, h - 8.0],
+            11.5,
+            Face::MonoBold,
+            palette.text_primary,
+            TextAlign::Left,
+            &fitted,
+        );
+    } else {
+        canvas.icon(
+            [x + 10.0, y + (header_h - 14.0) * 0.5, 14.0, 14.0],
+            14.0,
+            icons::ui::ACTIVITY,
+            palette.accent,
+        );
+        let title_w = (drag_w - 30.0).max(24.0);
+        let fitted = fit_text_face(Face::MonoBold, "LIVE TELEMETRY", title_w, 11.5);
+        let _ = canvas.text_clipped_face(
+            [x + 28.0, y + 4.0, title_w, header_h - 8.0],
+            11.5,
+            Face::MonoBold,
+            palette.text_primary,
+            TextAlign::Left,
+            &fitted,
+        );
+        canvas.hairline_h(
+            x + 10.0,
+            y + header_h,
+            (w - 20.0).max(0.0),
+            palette.border_subtle,
+        );
+
+        let inner_x = x + 10.0;
+        let inner_w = (w - 20.0).max(40.0);
+        let mut cy = y + header_h + 8.0;
+
+        // Dual sparkline row: FPS + RTT.
+        let chart_h = 56.0_f32.min((y + h - cy - 96.0).max(32.0));
+        let chart_gap = 8.0_f32;
+        let chart_w = (inner_w - chart_gap) * 0.5;
+        let surface_2 = palette.surface_2.blend_over(palette.bg_canvas);
+
+        let fps_box = [inner_x, cy, chart_w, chart_h];
+        let rtt_box = [inner_x + chart_w + chart_gap, cy, chart_w, chart_h];
+        for (cbox, label, val_str, series, max_v, col) in [
+            (
+                fps_box,
+                "FPS",
+                format!("{:.0}", snap.fps),
+                state.telemetry.fps_series(),
+                120.0_f32,
+                palette.success,
+            ),
+            (
+                rtt_box,
+                "RTT",
+                format!("{:.1} ms", snap.rtt_ms),
+                state.telemetry.latency_series(),
+                60.0_f32,
+                palette.accent,
+            ),
+        ] {
+            canvas.rounded_rect(cbox, 8.0, surface_2);
+            canvas.outline(cbox, 8.0, 1.0, palette.border_subtle);
+            let _ = canvas.text_clipped_face(
+                [cbox[0] + 6.0, cbox[1] + 3.0, cbox[2] * 0.45, 14.0],
+                10.0,
+                Face::Mono,
+                palette.text_muted,
+                TextAlign::Left,
+                label,
+            );
+            let _ = canvas.text_clipped_face(
+                [
+                    cbox[0] + cbox[2] * 0.45,
+                    cbox[1] + 3.0,
+                    cbox[2] * 0.55 - 6.0,
+                    14.0,
+                ],
+                10.5,
+                Face::MonoBold,
+                col,
+                TextAlign::Right,
+                &val_str,
+            );
+            let graph_rect = [
+                cbox[0] + 4.0,
+                cbox[1] + 19.0,
+                (cbox[2] - 8.0).max(8.0),
+                (cbox[3] - 23.0).max(8.0),
+            ];
+            let peak = series.iter().copied().fold(max_v, f32::max).max(1.0);
+            canvas.area_sparkline(graph_rect, &series, peak, col, col.with_alpha(90));
+        }
+        cy += chart_h + 8.0;
+
+        // 5-stage pipeline latency waterfall bar.
+        let stages = state.telemetry.pipeline_waterfall();
+        let total_ms: f32 = stages.iter().map(|s| s.duration_ms.max(0.0)).sum();
+        let wf_tag = format!("{total_ms:.1} ms");
+        ui_kit::section_kicker(
+            canvas,
+            [inner_x, cy, inner_w, 15.0],
+            "PIPELINE WATERFALL",
+            Some((&wf_tag, palette.text_secondary)),
+            palette.text_muted,
+        );
+        cy += 17.0;
+        ui_kit::stacked_waterfall_bar(
+            canvas,
+            [inner_x, cy, inner_w, 10.0],
+            &[
+                (stages[0].duration_ms, palette.focus_halo),
+                (stages[1].duration_ms, palette.accent),
+                (stages[2].duration_ms, palette.warning),
+                (stages[3].duration_ms, palette.success),
+                (stages[4].duration_ms, palette.text_secondary),
+            ],
+            5.0,
+        );
+        cy += 16.0;
+
+        // Real pipeline encoder/capture/decoder line.
+        let cap_label = if state.stream_info.capture.is_empty() {
+            "capture"
+        } else {
+            state.stream_info.capture.as_str()
+        };
+        let dec_label = if state.stream_info.decoder_name.is_empty() {
+            "decoder"
+        } else {
+            state.stream_info.decoder_name.as_str()
+        };
+        let pipe_str = format!(
+            "{cap_label} -> {enc_short} -> {dec_label}{}",
+            if state.stream_info.zero_copy {
+                " [0-COPY]"
+            } else {
+                ""
+            }
+        );
+        let fitted_pipe = fit_text_face(Face::Mono, &pipe_str, inner_w, 10.5);
+        let _ = canvas.text_clipped_face(
+            [inner_x, cy, inner_w, 15.0],
+            10.5,
+            Face::Mono,
+            palette.text_secondary,
+            TextAlign::Left,
+            &fitted_pipe,
+        );
+        cy += 18.0;
+
+        // Host CPU / GPU / RAM utilization bars.
+        let bar_gap = 6.0_f32;
+        let bar_w = (inner_w - bar_gap * 2.0) / 3.0;
+        let bar_h = (y + h - cy - 8.0).clamp(24.0, 38.0);
+        for (idx, (lbl, pct, col)) in [
+            ("CPU", latest.cpu_pct, palette.focus_halo),
+            ("GPU", latest.gpu_pct, palette.accent),
+            ("RAM", latest.mem_pct, palette.success),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bx = inner_x + (idx as f32) * (bar_w + bar_gap);
+            canvas.rounded_rect([bx, cy, bar_w, bar_h], 6.0, surface_2);
+            let txt = format!("{lbl} {:.0}%", pct.clamp(0.0, 100.0));
+            let fitted_txt = fit_text_face(Face::MonoBold, &txt, bar_w - 8.0, 10.0);
+            let _ = canvas.text_clipped_face(
+                [bx + 4.0, cy + 3.0, bar_w - 8.0, 14.0],
+                10.0,
+                Face::MonoBold,
+                palette.text_primary,
+                TextAlign::Left,
+                &fitted_txt,
+            );
+            let track = [bx + 4.0, cy + bar_h - 9.0, (bar_w - 8.0).max(4.0), 5.0];
+            canvas.rounded_rect(track, 2.5, palette.surface_3);
+            let fw = (track[2] * (pct / 100.0).clamp(0.0, 1.0)).clamp(0.0, track[2]);
+            if fw > 1.0 {
+                canvas.rounded_rect([track[0], track[1], fw, track[3]], 2.5, col);
+            }
+        }
+    }
+
+    // Expand/collapse and close icon buttons.
+    let expand_icon = if mode == StatsOverlayMode::CompactStrip {
+        icons::ui::FULLSCREEN
+    } else {
+        icons::ui::EXIT_FULLSCREEN
+    };
+    for (id, label, icon, brect) in [
+        (
+            "stats_overlay:expand",
+            "Toggle stats detail",
+            expand_icon,
+            expand_rect,
+        ),
+        (
+            "stats_overlay:close",
+            "Close stats overlay",
+            icons::ui::CLOSE,
+            close_rect,
+        ),
+    ] {
+        let is_focused = focused_id == Some(id);
+        let is_hovered = state.hovered_id.as_deref() == Some(id);
+        let fill = if is_focused || is_hovered {
+            palette.accent_soft.blend_over(panel_bot)
+        } else {
+            palette.surface_2.blend_over(palette.bg_canvas)
+        };
+        let ink = contrast_ink(fill, &palette);
+        let br = if shell == UiShellId::Vector01 {
+            4.0
+        } else {
+            7.0
+        };
+        if is_focused {
+            canvas.focus_glow(brect, br, 6.0, palette.focus_halo.with_alpha(132));
+        }
+        canvas.rounded_rect(brect, br, fill);
+        canvas.outline(
+            brect,
+            br,
+            1.0,
+            if is_focused {
+                palette.focus_halo
+            } else {
+                palette.border_subtle
+            },
+        );
+        canvas.tag_element(
+            id,
+            ElementRole::Button,
+            label,
+            brect,
+            is_focused,
+            true,
+            Some(ink),
+            Some(fill),
+        );
+        canvas.icon(brect, 13.0, icon, ink);
+    }
+
+    canvas.end_region();
+}
+
+/// Renders the open floating dropdown popover anchored inside safe-area insets.
+pub fn draw_dropdown(
+    canvas: &mut Canvas,
+    state: &UiState,
+    metrics: &DisplayMetrics,
+    focused_id: Option<&str>,
+) {
+    let Some(dd) = &state.open_dropdown else {
+        return;
+    };
+
+    let palette = palette_for_state(state);
+    let shell = state.active_shell;
+    let safe = metrics.safe_rect();
+    let row_h = if metrics.touch { 46.0 } else { 34.0 };
+    let header_h = 28.0_f32;
+    let pad = 8.0_f32;
+    let gap = 4.0_f32;
+
+    let max_visible = dd.options.len().clamp(1, 8);
+    let list_h = (max_visible as f32) * row_h + ((max_visible.saturating_sub(1)) as f32) * gap;
+    let pop_w = dd.anchor[2]
+        .clamp(180.0, 280.0)
+        .min((safe[2] - 16.0).max(160.0));
+    let pop_h = (header_h + pad * 2.0 + list_h + 4.0).min((safe[3] - 16.0).max(120.0));
+
+    let slide_offset = (1.0 - state.motion.dropdown_spring.current.clamp(0.0, 1.0)) * 8.0;
+    let mut x = if dd.anchor[2] > 0.0 {
+        dd.anchor[0]
+    } else {
+        safe[0] + (safe[2] - pop_w) * 0.5
+    };
+    let below_y = dd.anchor[1] + dd.anchor[3] + 6.0;
+    let mut y = if dd.anchor[3] > 0.0 && below_y + pop_h <= safe[1] + safe[3] - 4.0 {
+        below_y
+    } else if dd.anchor[3] > 0.0 && dd.anchor[1] - pop_h - 6.0 >= safe[1] + 4.0 {
+        dd.anchor[1] - pop_h - 6.0
+    } else {
+        safe[1] + (safe[3] - pop_h) * 0.5
+    };
+    x = x.clamp(
+        safe[0] + 4.0,
+        (safe[0] + safe[2] - pop_w - 4.0).max(safe[0] + 4.0),
+    );
+    y = (y + slide_offset).clamp(
+        safe[1] + 4.0,
+        (safe[1] + safe[3] - pop_h - 4.0).max(safe[1] + 4.0),
+    );
+    let pop_rect = [x, y, pop_w, pop_h];
+
+    let panel_bot = palette.surface_1.blend_over(palette.bg_canvas);
+    let panel_top = if state.theme_dark {
+        palette
+            .surface_2
+            .blend_over(palette.bg_canvas)
+            .lerp(panel_bot, 0.35)
+    } else {
+        Color::WHITE.lerp(panel_bot, 0.65)
+    };
+    let radius = if shell == UiShellId::Vector01 {
+        6.0
+    } else {
+        12.0
+    };
+
+    canvas.begin_region(RegionKind::Modal, "dropdown", pop_rect);
+    draw_elevated_panel(
+        canvas,
+        shell,
+        pop_rect,
+        PanelStyle {
+            radius,
+            fill_top: panel_top,
+            fill_bot: panel_bot,
+            border: palette.border_strong,
+            border_width: 1.25,
+            specular_alpha: if state.theme_dark { 46 } else { 96 },
+            shadow: Color::rgba(0, 0, 0, if state.theme_dark { 188 } else { 78 }),
+            accent_bar: None,
+        },
+    );
+
+    let title_fitted = fit_text_face(Face::MonoBold, &dd.title, pop_w - pad * 2.0, 11.0);
+    let _ = canvas.text_clipped_face(
+        [x + pad, y + 6.0, pop_w - pad * 2.0, 18.0],
+        11.0,
+        Face::MonoBold,
+        palette.text_muted,
+        TextAlign::Left,
+        &title_fitted,
+    );
+    canvas.hairline_h(
+        x + pad,
+        y + header_h,
+        (pop_w - pad * 2.0).max(0.0),
+        palette.border_subtle,
+    );
+
+    let surface_2 = palette.surface_2.blend_over(palette.bg_canvas);
+    let item_radius = if shell == UiShellId::Vector01 {
+        4.0
+    } else {
+        8.0
+    };
+    let mut cy = y + header_h + 6.0;
+    for opt in dd.options.iter().take(max_visible) {
+        if cy + row_h > y + pop_h - 4.0 {
+            break;
+        }
+        let item_rect = [x + pad, cy, pop_w - pad * 2.0, row_h];
+        let item_id = format!("dropdown:pick:{}:{}", dd.setting_key, opt.value);
+        let is_selected = opt.value == dd.selected;
+        let is_focused = focused_id == Some(item_id.as_str());
+        let is_hovered = state.hovered_id.as_deref() == Some(item_id.as_str());
+
+        let bg = if is_selected || is_focused || is_hovered {
+            palette.accent_soft.blend_over(surface_2)
+        } else {
+            surface_2
+        };
+        let ink = if opt.disabled {
+            palette.text_muted
+        } else {
+            contrast_ink(bg, &palette)
+        };
+
+        if is_focused {
+            canvas.focus_glow(
+                item_rect,
+                item_radius,
+                7.0,
+                palette.focus_halo.with_alpha(138),
+            );
+        }
+        canvas.rounded_rect(item_rect, item_radius, bg);
+        if is_focused || is_selected {
+            canvas.outline(
+                item_rect,
+                item_radius,
+                if is_focused { 1.75 } else { 1.0 },
+                if is_focused {
+                    palette.focus_halo
+                } else {
+                    palette.accent
+                },
+            );
+        }
+        canvas.tag_element(
+            &item_id,
+            ElementRole::ListItem,
+            &opt.label,
+            item_rect,
+            is_focused,
+            !opt.disabled,
+            Some(ink),
+            Some(bg),
+        );
+
+        let check_w = 18.0_f32;
+        if is_selected {
+            canvas.icon(
+                [
+                    item_rect[0] + 8.0,
+                    item_rect[1] + (row_h - 14.0) * 0.5,
+                    14.0,
+                    14.0,
+                ],
+                14.0,
+                icons::ui::CHECK,
+                palette.accent,
+            );
+        }
+        let detail_w = opt.detail.as_ref().map_or(0.0, |_| 58.0);
+        let label_w = (item_rect[2] - check_w - detail_w - 18.0).max(24.0);
+        let face = if is_selected || is_focused {
+            Face::Bold
+        } else {
+            Face::Regular
+        };
+        let fitted_lbl = fit_text_face(face, &opt.label, label_w, 12.5);
+        let _ = canvas.text_clipped_face(
+            [
+                item_rect[0] + 8.0 + check_w,
+                item_rect[1] + 4.0,
+                label_w,
+                row_h - 8.0,
+            ],
+            12.5,
+            face,
+            ink,
+            TextAlign::Left,
+            &fitted_lbl,
+        );
+        if let Some(detail) = &opt.detail {
+            let fitted_det = fit_text_face(Face::Mono, detail, detail_w, 10.5);
+            let _ = canvas.text_clipped_face(
+                [
+                    item_rect[0] + item_rect[2] - detail_w - 8.0,
+                    item_rect[1] + 4.0,
+                    detail_w,
+                    row_h - 8.0,
+                ],
+                10.5,
+                Face::Mono,
+                palette.text_muted,
+                TextAlign::Right,
+                &fitted_det,
+            );
+        }
+        cy += row_h + gap;
+    }
+
+    canvas.end_region();
+}
+
+/// Renders the four-way directional secondary display (`#display2`) placement picker overlay.
+pub fn draw_screen_placement(
+    canvas: &mut Canvas,
+    state: &UiState,
+    metrics: &DisplayMetrics,
+    focused_id: Option<&str>,
+) {
+    if !state.screen_placement.open {
+        return;
+    }
+
+    let palette = palette_for_state(state);
+    let shell = state.active_shell;
+    let safe = metrics.safe_rect();
+    let scrim = if state.theme_dark {
+        Color::rgba(4, 6, 14, 152)
+    } else {
+        Color::rgba(12, 16, 28, 112)
+    };
+    canvas.fill_rect(metrics.viewport_rect(), scrim);
+    canvas.begin_region(RegionKind::Modal, "screen_placement", safe);
+
+    let pad = 16.0_f32;
+    let btn_w = 136.0_f32.min((safe[2] - pad * 2.0) * 0.42).max(88.0);
+    let btn_h = 52.0_f32;
+    let cx = safe[0] + safe[2] * 0.5;
+    let cy = safe[1] + safe[3] * 0.5;
+
+    let dirs = [
+        (
+            0_usize,
+            "display2:launch:up",
+            "Up",
+            [cx - btn_w * 0.5, safe[1] + pad, btn_w, btn_h],
+        ),
+        (
+            1_usize,
+            "display2:launch:down",
+            "Down",
+            [
+                cx - btn_w * 0.5,
+                safe[1] + safe[3] - pad - btn_h,
+                btn_w,
+                btn_h,
+            ],
+        ),
+        (
+            2_usize,
+            "display2:launch:left",
+            "Left",
+            [safe[0] + pad, cy - btn_h * 0.5, btn_w, btn_h],
+        ),
+        (
+            3_usize,
+            "display2:launch:right",
+            "Right",
+            [
+                safe[0] + safe[2] - pad - btn_w,
+                cy - btn_h * 0.5,
+                btn_w,
+                btn_h,
+            ],
+        ),
+    ];
+
+    for (idx, id, label, rect) in dirs {
+        if !state.screen_placement.available_sides[idx] {
+            continue;
+        }
+        draw_button(
+            canvas,
+            &palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id,
+                role: ElementRole::Button,
+                label,
+                icon: Some(icons::ui::MONITOR),
+                rect,
+                focused: focused_id == Some(id),
+                active: state.hovered_id.as_deref() == Some(id),
+                primary: true,
+            },
+        );
+    }
+
+    // Center cancel button inside the placement frame.
+    let cancel_w = 132.0_f32.min((safe[2] - btn_w * 2.0 - pad * 4.0).max(96.0));
+    let cancel_rect = [cx - cancel_w * 0.5, cy - 24.0, cancel_w, 48.0];
+    draw_button(
+        canvas,
+        &palette,
+        shell,
+        state.theme_dark,
+        ModalButtonSpec {
+            id: "display2:close",
+            role: ElementRole::Button,
+            label: "Cancel",
+            icon: Some(icons::ui::CLOSE),
+            rect: cancel_rect,
+            focused: focused_id == Some("display2:close"),
+            active: state.hovered_id.as_deref() == Some("display2:close"),
+            primary: false,
+        },
+    );
+
+    canvas.end_region();
+}
+
 /// Helper trait for clamping subtraction cleanly on `f32`.
 trait SubSatMin {
     fn sub_sat_min(self, rhs: f32) -> f32;
@@ -1683,14 +3129,288 @@ pub fn draw_toasts(canvas: &mut Canvas, state: &UiState, metrics: &DisplayMetric
     canvas.end_region();
 }
 
+/// Builds a live [`DropdownState`] popover for `setting_key` anchored to `anchor_rect`.
+fn build_dropdown(setting_key: &str, anchor_rect: [f32; 4], state: &UiState) -> DropdownState {
+    let ctx = ConditionalContext {
+        transport: state.snapshot.transport,
+        ..ConditionalContext::default()
+    };
+    match setting_key {
+        "encoder" => {
+            let selected = state
+                .settings
+                .resolve("encoder", &ctx)
+                .value
+                .as_str()
+                .unwrap_or("h264enc")
+                .to_owned();
+            let options = state
+                .allowed_encoders()
+                .into_iter()
+                .map(|enc| {
+                    let label = match enc.as_str() {
+                        "h264enc" | "x264enc" => "H.264",
+                        "h265enc" => "H.265 / HEVC",
+                        "av1enc" => "AV1",
+                        "vp9enc" => "VP9",
+                        "vp8enc" => "VP8",
+                        "jpeg" => "JPEG Stripes",
+                        other => other,
+                    }
+                    .to_owned();
+                    DropdownOption {
+                        detail: Some(enc.clone()),
+                        value: enc,
+                        label,
+                        disabled: false,
+                    }
+                })
+                .collect();
+            DropdownState {
+                setting_key: "encoder".to_owned(),
+                title: "VIDEO ENCODER".to_owned(),
+                anchor: anchor_rect,
+                options,
+                selected,
+            }
+        }
+        "rate_control_mode" => {
+            let selected = state
+                .settings
+                .resolve("rate_control_mode", &ctx)
+                .value
+                .as_str()
+                .unwrap_or("cbr")
+                .to_owned();
+            let options = state
+                .allowed_rate_controls()
+                .into_iter()
+                .map(|mode| {
+                    let label = match mode.as_str() {
+                        "cbr" => "CBR (Constant Bitrate)",
+                        "crf" => "CRF (Constant Quality)",
+                        "vbr" => "VBR (Variable Bitrate)",
+                        other => other,
+                    }
+                    .to_owned();
+                    DropdownOption {
+                        value: mode,
+                        label,
+                        detail: None,
+                        disabled: false,
+                    }
+                })
+                .collect();
+            DropdownState {
+                setting_key: "rate_control_mode".to_owned(),
+                title: "RATE CONTROL".to_owned(),
+                anchor: anchor_rect,
+                options,
+                selected,
+            }
+        }
+        "scaling_dpi" => {
+            let selected_dpi = state
+                .settings
+                .resolve("scaling_dpi", &ctx)
+                .value
+                .as_u64()
+                .unwrap_or(96);
+            let options = state
+                .allowed_dpi_stops()
+                .into_iter()
+                .map(|dpi| {
+                    let pct = ((f64::from(dpi) / 96.0) * 100.0).round() as u32;
+                    DropdownOption {
+                        value: dpi.to_string(),
+                        label: format!("{pct}%"),
+                        detail: Some(format!("{dpi} DPI")),
+                        disabled: false,
+                    }
+                })
+                .collect();
+            DropdownState {
+                setting_key: "scaling_dpi".to_owned(),
+                title: "DESKTOP SCALING".to_owned(),
+                anchor: anchor_rect,
+                options,
+                selected: selected_dpi.to_string(),
+            }
+        }
+        "resolution" => {
+            let manual = state
+                .settings
+                .resolve("manual_resolution", &ctx)
+                .value
+                .as_bool()
+                .unwrap_or(false);
+            let selected = if manual {
+                let mw = state
+                    .settings
+                    .resolve("manual_width", &ctx)
+                    .value
+                    .as_u64()
+                    .unwrap_or(1920);
+                let mh = state
+                    .settings
+                    .resolve("manual_height", &ctx)
+                    .value
+                    .as_u64()
+                    .unwrap_or(1080);
+                format!("{mw}x{mh}")
+            } else {
+                "auto".to_owned()
+            };
+            let mut options = vec![DropdownOption {
+                value: "auto".to_owned(),
+                label: "Match Window".to_owned(),
+                detail: Some("AUTO".to_owned()),
+                disabled: false,
+            }];
+            for &preset in RESOLUTION_PRESETS {
+                options.push(DropdownOption {
+                    value: preset.to_owned(),
+                    label: preset.to_owned(),
+                    detail: None,
+                    disabled: false,
+                });
+            }
+            DropdownState {
+                setting_key: "resolution".to_owned(),
+                title: "RESOLUTION".to_owned(),
+                anchor: anchor_rect,
+                options,
+                selected,
+            }
+        }
+        "webcam_encoder" => {
+            let selected = state
+                .settings
+                .resolve("webcam_encoder", &ctx)
+                .value
+                .as_str()
+                .unwrap_or("auto")
+                .to_owned();
+            let options = WEBCAM_ENCODER_OPTIONS
+                .iter()
+                .map(|&enc| DropdownOption {
+                    value: enc.to_owned(),
+                    label: enc.to_uppercase(),
+                    detail: None,
+                    disabled: false,
+                })
+                .collect();
+            DropdownState {
+                setting_key: "webcam_encoder".to_owned(),
+                title: "WEBCAM CODEC".to_owned(),
+                anchor: anchor_rect,
+                options,
+                selected,
+            }
+        }
+        "audio_input" => {
+            let mut options: Vec<DropdownOption> = state
+                .audio_devices
+                .inputs
+                .iter()
+                .map(|dev| DropdownOption {
+                    value: dev.id.clone(),
+                    label: if dev.label.is_empty() {
+                        dev.id.clone()
+                    } else {
+                        dev.label.clone()
+                    },
+                    detail: None,
+                    disabled: false,
+                })
+                .collect();
+            if options.is_empty() {
+                options.push(DropdownOption {
+                    value: "default".to_owned(),
+                    label: "System Default".to_owned(),
+                    detail: None,
+                    disabled: false,
+                });
+            }
+            let selected = if state.audio_devices.selected_input.is_empty() {
+                "default".to_owned()
+            } else {
+                state.audio_devices.selected_input.clone()
+            };
+            DropdownState {
+                setting_key: "audio_input".to_owned(),
+                title: "AUDIO INPUT".to_owned(),
+                anchor: anchor_rect,
+                options,
+                selected,
+            }
+        }
+        "audio_output" => {
+            let mut options: Vec<DropdownOption> = state
+                .audio_devices
+                .outputs
+                .iter()
+                .map(|dev| DropdownOption {
+                    value: dev.id.clone(),
+                    label: if dev.label.is_empty() {
+                        dev.id.clone()
+                    } else {
+                        dev.label.clone()
+                    },
+                    detail: None,
+                    disabled: false,
+                })
+                .collect();
+            if options.is_empty() {
+                options.push(DropdownOption {
+                    value: "default".to_owned(),
+                    label: "System Default".to_owned(),
+                    detail: None,
+                    disabled: false,
+                });
+            }
+            let selected = if state.audio_devices.selected_output.is_empty() {
+                "default".to_owned()
+            } else {
+                state.audio_devices.selected_output.clone()
+            };
+            DropdownState {
+                setting_key: "audio_output".to_owned(),
+                title: "AUDIO OUTPUT".to_owned(),
+                anchor: anchor_rect,
+                options,
+                selected,
+            }
+        }
+        other => DropdownState {
+            setting_key: other.to_owned(),
+            title: other.to_uppercase(),
+            anchor: anchor_rect,
+            options: Vec::new(),
+            selected: String::new(),
+        },
+    }
+}
+
 /// Dispatches a shared semantic UI action identifier against `state` and returns outbound host
 /// [`UiCommand`] intents.
 pub fn dispatch_action(id: &str, state: &mut UiState) -> Vec<UiCommand> {
+    dispatch_action_with_rect(id, [0.0; 4], state)
+}
+
+/// Dispatches a shared semantic UI action identifier with its trigger bounding rectangle
+/// `anchor_rect` (used to anchor floating dropdown popovers) and returns outbound [`UiCommand`]s.
+pub fn dispatch_action_with_rect(
+    id: &str,
+    anchor_rect: [f32; 4],
+    state: &mut UiState,
+) -> Vec<UiCommand> {
     let mut cmds = Vec::new();
 
     match id {
-        "gesture_pill" | "idle_beacon" | "micro_ticker" | "corner_notch" => {
+        "activator" | "gesture_pill" | "idle_beacon" | "micro_ticker" | "corner_notch" => {
             state.dashboard_open = true;
+            state.motion.open_spring.set_target(1.0);
             state.snapshot.input_ownership = InputOwnership::OsdCaptured;
             cmds.push(UiCommand::SetInputOwnership(InputOwnership::OsdCaptured));
             return cmds;
@@ -1699,6 +3419,12 @@ pub fn dispatch_action(id: &str, state: &mut UiState) -> Vec<UiCommand> {
             state.dashboard_open = false;
             state.drawer_open = false;
             state.modal = ModalKind::None;
+            state.open_dropdown = None;
+            state.screen_placement.open = false;
+            state.motion.open_spring.set_target(0.0);
+            state.motion.drawer_spring.set_target(0.0);
+            state.motion.modal_spring.set_target(0.0);
+            state.motion.dropdown_spring.set_target(0.0);
             if !state.is_in_hub() {
                 state.snapshot.input_ownership = InputOwnership::Streaming;
                 cmds.push(UiCommand::SetInputOwnership(InputOwnership::Streaming));
@@ -1713,12 +3439,16 @@ pub fn dispatch_action(id: &str, state: &mut UiState) -> Vec<UiCommand> {
                 if next {
                     state.recording.elapsed_secs = 0;
                 }
+                state.motion.set_toggle_target("recording", next);
                 cmds.push(UiCommand::SetRecording(next));
             }
             return cmds;
         }
         "theme:toggle" => {
             state.theme_dark = !state.theme_dark;
+            state
+                .motion
+                .set_toggle_target("theme_dark", state.theme_dark);
             return cmds;
         }
         "translucency:cycle" => {
@@ -1735,6 +3465,10 @@ pub fn dispatch_action(id: &str, state: &mut UiState) -> Vec<UiCommand> {
         }
         "drawer:toggle" => {
             state.drawer_open = !state.drawer_open;
+            state
+                .motion
+                .drawer_spring
+                .set_target(if state.drawer_open { 1.0 } else { 0.0 });
             return cmds;
         }
         "osd:cycle" => {
@@ -1746,6 +3480,47 @@ pub fn dispatch_action(id: &str, state: &mut UiState) -> Vec<UiCommand> {
             };
             return cmds;
         }
+        "stats_overlay:cycle" => {
+            state.stats_overlay.mode = state.stats_overlay.mode.next();
+            state.motion.stats_spring.set_target(
+                if state.stats_overlay.mode == StatsOverlayMode::Off {
+                    0.0
+                } else {
+                    1.0
+                },
+            );
+            cmds.push(UiCommand::SetStatsOverlay {
+                mode: state.stats_overlay.mode.as_u8(),
+                x_frac: state.stats_overlay.x_frac,
+                y_frac: state.stats_overlay.y_frac,
+            });
+            return cmds;
+        }
+        "stats_overlay:expand" => {
+            state.stats_overlay.mode = match state.stats_overlay.mode {
+                StatsOverlayMode::CompactStrip => StatsOverlayMode::FullPanel,
+                StatsOverlayMode::FullPanel | StatsOverlayMode::Off => {
+                    StatsOverlayMode::CompactStrip
+                }
+            };
+            state.motion.stats_spring.set_target(1.0);
+            cmds.push(UiCommand::SetStatsOverlay {
+                mode: state.stats_overlay.mode.as_u8(),
+                x_frac: state.stats_overlay.x_frac,
+                y_frac: state.stats_overlay.y_frac,
+            });
+            return cmds;
+        }
+        "stats_overlay:close" => {
+            state.stats_overlay.mode = StatsOverlayMode::Off;
+            state.motion.stats_spring.set_target(0.0);
+            cmds.push(UiCommand::SetStatsOverlay {
+                mode: 0,
+                x_frac: state.stats_overlay.x_frac,
+                y_frac: state.stats_overlay.y_frac,
+            });
+            return cmds;
+        }
         "pad_overlay:cycle" => {
             state.touch_gamepad = match state.touch_gamepad {
                 TouchGamepadProfile::Off => TouchGamepadProfile::EightBit,
@@ -1755,45 +3530,148 @@ pub fn dispatch_action(id: &str, state: &mut UiState) -> Vec<UiCommand> {
             };
             return cmds;
         }
+        "gamepad:touch_toggle" => {
+            state.touch_gamepad_open = !state.touch_gamepad_open;
+            state.touch_gamepad = if state.touch_gamepad_open {
+                TouchGamepadProfile::Modern
+            } else {
+                TouchGamepadProfile::Off
+            };
+            state
+                .motion
+                .set_toggle_target("touch_gamepad", state.touch_gamepad_open);
+            cmds.push(UiCommand::SetTouchGamepad(state.touch_gamepad_open));
+            return cmds;
+        }
+        "gamepad:rumble_toggle" => {
+            state.gamepad_rumble = !state.gamepad_rumble;
+            state
+                .motion
+                .set_toggle_target("gamepad_rumble", state.gamepad_rumble);
+            cmds.push(UiCommand::SetGamepadRumble(state.gamepad_rumble));
+            return cmds;
+        }
+        "display2:open_picker" => {
+            state.screen_placement.open = true;
+            return cmds;
+        }
+        "display2:close" => {
+            state.screen_placement.open = false;
+            return cmds;
+        }
+        "dropdown:close" => {
+            state.open_dropdown = None;
+            state.motion.dropdown_spring.set_target(0.0);
+            return cmds;
+        }
+        "files:open" => {
+            state.modal = ModalKind::Files;
+            state.motion.modal_spring.set_target(1.0);
+            state.files.loading = true;
+            state.files.error = None;
+            cmds.push(UiCommand::BrowseFiles {
+                path: state.files.cwd.clone(),
+            });
+            return cmds;
+        }
+        "files:upload" | "modal:action:files_upload" => {
+            cmds.push(UiCommand::UploadFile);
+            return cmds;
+        }
+        "files:up" => {
+            let trimmed = state.files.cwd.trim_end_matches('/');
+            let parent = match trimmed.rfind('/') {
+                Some(0) | None => "/".to_owned(),
+                Some(pos) => trimmed[..pos].to_owned(),
+            };
+            state.files.cwd.clone_from(&parent);
+            state.files.loading = true;
+            state.files.error = None;
+            cmds.push(UiCommand::BrowseFiles { path: parent });
+            return cmds;
+        }
+        "apps:open" => {
+            state.modal = ModalKind::Apps;
+            state.motion.modal_spring.set_target(1.0);
+            state.apps.loading = true;
+            cmds.push(UiCommand::AppsAction {
+                op: "refresh".to_owned(),
+                app: None,
+                job_id: None,
+            });
+            return cmds;
+        }
+        "apps:refresh" => {
+            state.apps.loading = true;
+            cmds.push(UiCommand::AppsAction {
+                op: "refresh".to_owned(),
+                app: None,
+                job_id: None,
+            });
+            return cmds;
+        }
+        "apps:clear" => {
+            cmds.push(UiCommand::AppsAction {
+                op: "clear".to_owned(),
+                app: None,
+                job_id: None,
+            });
+            return cmds;
+        }
+        "clipboard:copy_local" => {
+            cmds.push(UiCommand::CopyClipboardSecret);
+            state.push_toast(ToastLevel::Info, "Copied secret to local clipboard", 2500);
+            return cmds;
+        }
         "modal:palette" => {
             state.modal = ModalKind::CommandPalette;
+            state.motion.modal_spring.set_target(1.0);
             state.palette_query.clear();
             return cmds;
         }
         "modal:diagnostics" => {
             state.modal = ModalKind::Diagnostics;
+            state.motion.modal_spring.set_target(1.0);
             return cmds;
         }
         "modal:pair" => {
             state.modal = ModalKind::PairQr;
+            state.motion.modal_spring.set_target(1.0);
             return cmds;
         }
         "modal:files" => {
             state.modal = ModalKind::Files;
+            state.motion.modal_spring.set_target(1.0);
             return cmds;
         }
         "modal:file_dialog" => {
             state.modal = ModalKind::FileDialog;
+            state.motion.modal_spring.set_target(1.0);
             return cmds;
         }
         "modal:print" => {
             state.modal = ModalKind::Print;
+            state.motion.modal_spring.set_target(1.0);
             return cmds;
         }
         "modal:apps" => {
             state.modal = ModalKind::Apps;
+            state.motion.modal_spring.set_target(1.0);
             return cmds;
         }
         "modal:pelorus" => {
             state.modal = ModalKind::Pelorus;
+            state.motion.modal_spring.set_target(1.0);
             return cmds;
         }
         "modal:presets" => {
             state.modal = ModalKind::Presets;
+            state.motion.modal_spring.set_target(1.0);
             return cmds;
         }
         "modal:close" => {
             state.modal = ModalKind::None;
+            state.motion.modal_spring.set_target(0.0);
             return cmds;
         }
         "hub:open" => {
@@ -1801,6 +3679,7 @@ pub fn dispatch_action(id: &str, state: &mut UiState) -> Vec<UiCommand> {
                 state.dashboard_open = false;
                 state.drawer_open = false;
                 state.modal = ModalKind::None;
+                state.open_dropdown = None;
                 state.snapshot.input_ownership = InputOwnership::Hub;
                 cmds.push(UiCommand::SetInputOwnership(InputOwnership::Hub));
             }
@@ -1812,6 +3691,7 @@ pub fn dispatch_action(id: &str, state: &mut UiState) -> Vec<UiCommand> {
                 ConnectionStatus::Connected | ConnectionStatus::Reconnecting
             ) {
                 state.modal = ModalKind::None;
+                state.open_dropdown = None;
                 state.snapshot.input_ownership = InputOwnership::Streaming;
                 cmds.push(UiCommand::SetInputOwnership(InputOwnership::Streaming));
             }
@@ -1821,6 +3701,8 @@ pub fn dispatch_action(id: &str, state: &mut UiState) -> Vec<UiCommand> {
             state.dashboard_open = false;
             state.drawer_open = false;
             state.modal = ModalKind::None;
+            state.open_dropdown = None;
+            state.screen_placement.open = false;
             state.snapshot.status = ConnectionStatus::Disconnected;
             if state.snapshot.capabilities.supports_sealskin_hub {
                 state.snapshot.input_ownership = InputOwnership::Hub;
@@ -1831,9 +3713,124 @@ pub fn dispatch_action(id: &str, state: &mut UiState) -> Vec<UiCommand> {
         _ => {}
     }
 
+    // Direct-value setters (`set:<key>:<value>`).
+    if let Some(rest) = id.strip_prefix("set:") {
+        return dispatch_direct_set(rest, state);
+    }
+
+    // Dropdown open and pick.
+    if let Some(key) = id.strip_prefix("dropdown:open:") {
+        let already_same = state
+            .open_dropdown
+            .as_ref()
+            .is_some_and(|dd| dd.setting_key == key);
+        if already_same {
+            state.open_dropdown = None;
+            state.motion.dropdown_spring.set_target(0.0);
+        } else {
+            state.open_dropdown = Some(build_dropdown(key, anchor_rect, state));
+            state.motion.dropdown_spring.snap(0.0);
+            state.motion.dropdown_spring.set_target(1.0);
+        }
+        return cmds;
+    }
+
+    if let Some(rest) = id.strip_prefix("dropdown:pick:") {
+        state.open_dropdown = None;
+        state.motion.dropdown_spring.set_target(0.0);
+        return dispatch_direct_set(rest, state);
+    }
+
+    if let Some(dir) = id.strip_prefix("display2:launch:") {
+        state.screen_placement.open = false;
+        cmds.push(UiCommand::LaunchSecondDisplay {
+            direction: dir.to_owned(),
+        });
+        return cmds;
+    }
+
+    if let Some(action) = id.strip_prefix("media:") {
+        cmds.push(UiCommand::MediaControl {
+            action: action.to_owned(),
+            value: None,
+        });
+        return cmds;
+    }
+
+    if let Some(path) = id.strip_prefix("files:cd:") {
+        path.clone_into(&mut state.files.cwd);
+        state.files.loading = true;
+        state.files.error = None;
+        cmds.push(UiCommand::BrowseFiles {
+            path: path.to_owned(),
+        });
+        return cmds;
+    }
+
+    if let Some(path) = id.strip_prefix("files:download:") {
+        cmds.push(UiCommand::DownloadFile {
+            path: path.to_owned(),
+        });
+        return cmds;
+    }
+
+    if let Some(app) = id.strip_prefix("apps:launch:") {
+        cmds.push(UiCommand::AppsAction {
+            op: "launch".to_owned(),
+            app: Some(app.to_owned()),
+            job_id: None,
+        });
+        return cmds;
+    }
+
+    if let Some(app) = id.strip_prefix("apps:install:") {
+        cmds.push(UiCommand::AppsAction {
+            op: "install".to_owned(),
+            app: Some(app.to_owned()),
+            job_id: None,
+        });
+        return cmds;
+    }
+
+    if let Some(app) = id.strip_prefix("apps:remove:") {
+        cmds.push(UiCommand::AppsAction {
+            op: "remove".to_owned(),
+            app: Some(app.to_owned()),
+            job_id: None,
+        });
+        return cmds;
+    }
+
+    if let Some(app) = id.strip_prefix("apps:update:") {
+        cmds.push(UiCommand::AppsAction {
+            op: "update".to_owned(),
+            app: Some(app.to_owned()),
+            job_id: None,
+        });
+        return cmds;
+    }
+
+    if let Some(job_id) = id.strip_prefix("apps:cancel:") {
+        cmds.push(UiCommand::AppsAction {
+            op: "cancel".to_owned(),
+            app: None,
+            job_id: Some(job_id.to_owned()),
+        });
+        return cmds;
+    }
+
+    if let Some(slot) = id.strip_prefix("share:copy:") {
+        cmds.push(UiCommand::CopyShareLink {
+            slot: slot.to_owned(),
+        });
+        state.push_toast(ToastLevel::Success, format!("Copied {slot} link"), 2500);
+        return cmds;
+    }
+
     if let Some(rest) = id.strip_prefix("tab:") {
         if let Ok(tab_idx) = rest.parse::<usize>() {
             state.active_tab = tab_idx;
+            state.motion.tab_spring.set_target(tab_idx as f32);
         }
         return cmds;
     }
@@ -1943,6 +3940,193 @@ pub fn dispatch_action(id: &str, state: &mut UiState) -> Vec<UiCommand> {
     cmds
 }
 
+/// Dispatches direct-value setting mutations (`<key>:<value>`).
+fn dispatch_direct_set(rest: &str, state: &mut UiState) -> Vec<UiCommand> {
+    let Some((key, val)) = rest.split_once(':') else {
+        return Vec::new();
+    };
+    let mut cmds = Vec::new();
+
+    match key {
+        "encoder" => {
+            if state
+                .settings
+                .server_setting("encoder")
+                .is_some_and(|s| s.locked)
+            {
+                return cmds;
+            }
+            let allowed = state.allowed_encoders();
+            if !allowed.iter().any(|enc| enc == val) {
+                return cmds;
+            }
+            state
+                .settings
+                .set_client_override("encoder", json!(val), true);
+            cmds.push(UiCommand::SetSetting {
+                key: "encoder".to_owned(),
+                value: json!(val),
+            });
+        }
+        "transport" => {
+            let next = if val.eq_ignore_ascii_case("webrtc") {
+                Some(TransportKind::WebRtc)
+            } else if val.eq_ignore_ascii_case("websockets") {
+                Some(TransportKind::WebSockets)
+            } else {
+                None
+            };
+            if let Some(transport) = next {
+                state.snapshot.transport = transport;
+                let canonical = match transport {
+                    TransportKind::WebRtc => "webrtc",
+                    TransportKind::WebSockets => "websockets",
+                };
+                state
+                    .settings
+                    .set_client_override("transport", json!(canonical), true);
+                cmds.push(UiCommand::SetSetting {
+                    key: "transport".to_owned(),
+                    value: json!(canonical),
+                });
+            }
+        }
+        "rate_control_mode" => {
+            if state
+                .settings
+                .server_setting("rate_control_mode")
+                .is_some_and(|s| s.locked)
+            {
+                return cmds;
+            }
+            let lower = val.to_ascii_lowercase();
+            if matches!(lower.as_str(), "cbr" | "crf" | "vbr") {
+                state
+                    .settings
+                    .set_client_override("rate_control_mode", json!(lower), true);
+                cmds.push(UiCommand::SetSetting {
+                    key: "rate_control_mode".to_owned(),
+                    value: json!(lower),
+                });
+            }
+        }
+        "translucency" => {
+            state.translucency = match val {
+                "0" => 100,
+                "1" => 88,
+                "2" => 76,
+                "3" => 64,
+                _ => state.translucency,
+            };
+        }
+        "stats_overlay" => {
+            if let Ok(mode_num) = val.parse::<u8>() {
+                state.stats_overlay.mode = StatsOverlayMode::from_u8(mode_num);
+                state.motion.stats_spring.set_target(
+                    if state.stats_overlay.mode == StatsOverlayMode::Off {
+                        0.0
+                    } else {
+                        1.0
+                    },
+                );
+                cmds.push(UiCommand::SetStatsOverlay {
+                    mode: state.stats_overlay.mode.as_u8(),
+                    x_frac: state.stats_overlay.x_frac,
+                    y_frac: state.stats_overlay.y_frac,
+                });
+            }
+        }
+        "scaling_dpi" => {
+            if state
+                .settings
+                .server_setting("scaling_dpi")
+                .is_some_and(|s| s.locked)
+            {
+                return cmds;
+            }
+            if let Ok(dpi) = val.parse::<u32>() {
+                state
+                    .settings
+                    .set_client_override("scaling_dpi", json!(dpi), true);
+                cmds.push(UiCommand::SetSetting {
+                    key: "scaling_dpi".to_owned(),
+                    value: json!(dpi),
+                });
+            }
+        }
+        "resolution" => {
+            if val.eq_ignore_ascii_case("auto") {
+                state
+                    .settings
+                    .set_client_override("manual_resolution", Value::Bool(false), true);
+                cmds.push(UiCommand::SetSetting {
+                    key: "manual_resolution".to_owned(),
+                    value: Value::Bool(false),
+                });
+            } else if let Some((w_str, h_str)) = val.split_once('x')
+                && let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>())
+                && w > 0
+                && h > 0
+            {
+                state
+                    .settings
+                    .set_client_override("manual_width", json!(w), true);
+                state
+                    .settings
+                    .set_client_override("manual_height", json!(h), true);
+                state
+                    .settings
+                    .set_client_override("manual_resolution", Value::Bool(true), true);
+                cmds.push(UiCommand::SetSetting {
+                    key: "manual_width".to_owned(),
+                    value: json!(w),
+                });
+                cmds.push(UiCommand::SetSetting {
+                    key: "manual_height".to_owned(),
+                    value: json!(h),
+                });
+                cmds.push(UiCommand::SetSetting {
+                    key: "manual_resolution".to_owned(),
+                    value: Value::Bool(true),
+                });
+            }
+        }
+        "webcam_encoder" => {
+            if state
+                .settings
+                .server_setting("webcam_encoder")
+                .is_some_and(|s| s.locked)
+            {
+                return cmds;
+            }
+            state
+                .settings
+                .set_client_override("webcam_encoder", json!(val), true);
+            cmds.push(UiCommand::SetSetting {
+                key: "webcam_encoder".to_owned(),
+                value: json!(val),
+            });
+        }
+        "audio_input" => {
+            val.clone_into(&mut state.audio_devices.selected_input);
+            cmds.push(UiCommand::SelectAudioDevice {
+                kind: "input".to_owned(),
+                device_id: val.to_owned(),
+            });
+        }
+        "audio_output" => {
+            val.clone_into(&mut state.audio_devices.selected_output);
+            cmds.push(UiCommand::SelectAudioDevice {
+                kind: "output".to_owned(),
+                device_id: val.to_owned(),
+            });
+        }
+        _ => {}
+    }
+
+    cmds
+}
+
 /// Toggles a named media or peripheral stream and emits the matching [`UiCommand`].
 fn dispatch_stream_toggle(stream_name: &str, state: &mut UiState) -> Vec<UiCommand> {
     let ctx = ConditionalContext {
@@ -1970,6 +4154,7 @@ fn dispatch_stream_toggle(stream_name: &str, state: &mut UiState) -> Vec<UiComma
     state
         .settings
         .set_client_override(setting_key, Value::Bool(next), true);
+    state.motion.set_toggle_target(setting_key, next);
 
     match stream_kind {
         Some(kind) => vec![UiCommand::ToggleStream {
@@ -2148,7 +4333,9 @@ fn dispatch_control(control_id: &str, state: &mut UiState) -> Vec<UiCommand> {
     let next_value = match spec.widget {
         ControlWidgetKind::Toggle => {
             let cur = resolved.value.as_bool().unwrap_or(false);
-            Value::Bool(!cur)
+            let next = !cur;
+            state.motion.set_toggle_target(key, next);
+            Value::Bool(next)
         }
         ControlWidgetKind::Select { options } => {
             if options.is_empty() {
@@ -2298,5 +4485,259 @@ mod tests {
         assert!(!dispatch_action("grant_pad:v1", &mut state).is_empty());
         assert!(state.viewer_grants[0].has_pad);
         assert_eq!(state.viewer_grants[0].pad_slot, Some(1));
+    }
+
+    #[test]
+    fn direct_set_actions_sliders_and_dropdowns_update_exact_values() {
+        let mut state = UiState::new();
+        state.snapshot.transport = TransportKind::WebSockets;
+
+        // Direct encoder selection sets exact encoder (no +1 cycling).
+        let enc_cmds = dispatch_action("set:encoder:av1enc", &mut state);
+        assert_eq!(
+            enc_cmds,
+            vec![UiCommand::SetSetting {
+                key: "encoder".to_owned(),
+                value: json!("av1enc"),
+            }]
+        );
+
+        // Direct transport, rate control, translucency, DPI, resolution, and audio devices.
+        let tr_cmds = dispatch_action("set:transport:webrtc", &mut state);
+        assert_eq!(state.snapshot.transport, TransportKind::WebRtc);
+        assert_eq!(
+            tr_cmds,
+            vec![UiCommand::SetSetting {
+                key: "transport".to_owned(),
+                value: json!("webrtc"),
+            }]
+        );
+
+        let rc_cmds = dispatch_action("set:rate_control_mode:crf", &mut state);
+        assert_eq!(
+            rc_cmds,
+            vec![UiCommand::SetSetting {
+                key: "rate_control_mode".to_owned(),
+                value: json!("crf"),
+            }]
+        );
+
+        let _ = dispatch_action("set:translucency:3", &mut state);
+        assert_eq!(state.translucency, 64);
+
+        let dpi_cmds = dispatch_action("set:scaling_dpi:144", &mut state);
+        assert_eq!(
+            dpi_cmds,
+            vec![UiCommand::SetSetting {
+                key: "scaling_dpi".to_owned(),
+                value: json!(144),
+            }]
+        );
+
+        let res_cmds = dispatch_action("set:resolution:2560x1440", &mut state);
+        assert_eq!(res_cmds.len(), 3);
+
+        let audio_cmds = dispatch_action("set:audio_output:hdmi-1", &mut state);
+        assert_eq!(
+            audio_cmds,
+            vec![UiCommand::SelectAudioDevice {
+                kind: "output".to_owned(),
+                device_id: "hdmi-1".to_owned(),
+            }]
+        );
+
+        // Proportional slider mapping to Selkies stops.
+        let fps_low = apply_slider_fraction("slider:framerate", 0.0, &mut state);
+        assert_eq!(
+            fps_low,
+            vec![UiCommand::SetSetting {
+                key: "framerate".to_owned(),
+                value: json!(FRAMERATE_STOPS[0]),
+            }]
+        );
+        let fps_high = apply_slider_fraction("slider:framerate", 1.0, &mut state);
+        assert_eq!(
+            fps_high,
+            vec![UiCommand::SetSetting {
+                key: "framerate".to_owned(),
+                value: json!(*FRAMERATE_STOPS.last().expect("last fps stop")),
+            }]
+        );
+        let crf_high_quality = apply_slider_fraction("slider:video_crf", 1.0, &mut state);
+        assert_eq!(
+            crf_high_quality,
+            vec![UiCommand::SetSetting {
+                key: "video_crf".to_owned(),
+                value: json!(5),
+            }]
+        );
+
+        // Files, apps, sharing, clipboard, gamepad, media, and second-display commands.
+        assert_eq!(
+            dispatch_action("files:open", &mut state),
+            vec![UiCommand::BrowseFiles {
+                path: String::new()
+            }]
+        );
+        assert_eq!(
+            dispatch_action("files:upload", &mut state),
+            vec![UiCommand::UploadFile]
+        );
+        assert_eq!(
+            dispatch_action("apps:launch:firefox", &mut state),
+            vec![UiCommand::AppsAction {
+                op: "launch".to_owned(),
+                app: Some("firefox".to_owned()),
+                job_id: None,
+            }]
+        );
+        assert_eq!(
+            dispatch_action("share:copy:player2", &mut state),
+            vec![UiCommand::CopyShareLink {
+                slot: "player2".to_owned()
+            }]
+        );
+        assert_eq!(
+            dispatch_action("clipboard:copy_local", &mut state),
+            vec![UiCommand::CopyClipboardSecret]
+        );
+        assert_eq!(
+            dispatch_action("gamepad:touch_toggle", &mut state),
+            vec![UiCommand::SetTouchGamepad(true)]
+        );
+        assert_eq!(
+            dispatch_action("gamepad:rumble_toggle", &mut state),
+            vec![UiCommand::SetGamepadRumble(false)]
+        );
+        assert_eq!(
+            dispatch_action("media:next", &mut state),
+            vec![UiCommand::MediaControl {
+                action: "next".to_owned(),
+                value: None,
+            }]
+        );
+        assert!(dispatch_action("display2:open_picker", &mut state).is_empty());
+        assert!(state.screen_placement.open);
+        assert_eq!(
+            dispatch_action("display2:launch:right", &mut state),
+            vec![UiCommand::LaunchSecondDisplay {
+                direction: "right".to_owned()
+            }]
+        );
+        assert!(!state.screen_placement.open);
+
+        // Dropdown open + pick workflow.
+        let _ = dispatch_action_with_rect(
+            "dropdown:open:encoder",
+            [120.0, 200.0, 200.0, 36.0],
+            &mut state,
+        );
+        let dd = state.open_dropdown.as_ref().expect("dropdown opened");
+        assert_eq!(dd.setting_key, "encoder");
+        assert_eq!(dd.options.len(), 5);
+
+        let pick_cmds = dispatch_action("dropdown:pick:encoder:vp9enc", &mut state);
+        assert!(state.open_dropdown.is_none());
+        assert_eq!(
+            pick_cmds,
+            vec![UiCommand::SetSetting {
+                key: "encoder".to_owned(),
+                value: json!("vp9enc"),
+            }]
+        );
+    }
+
+    #[test]
+    fn floating_stats_overlay_dropdown_and_placement_render_cleanly_in_all_four_shells() {
+        use crate::state::{AppEntry, FileEntry, StreamPipelineInfo};
+
+        let mut state = UiState::new();
+        state.stream_info = StreamPipelineInfo {
+            backend: "wayland".to_owned(),
+            capture: "pipewire".to_owned(),
+            zero_copy: true,
+            encoder_name: "nvenc_h264".to_owned(),
+            hardware_encode: true,
+            decoder_name: "WebCodecs H.264".to_owned(),
+            hardware_decode: true,
+            gpu_name: "RTX 4080".to_owned(),
+            resolution_label: "1920x1080 @ 60 Hz".to_owned(),
+        };
+        state.files.cwd = "/home/user".to_owned();
+        state.files.entries = vec![
+            FileEntry {
+                name: "Documents".to_owned(),
+                path: "/home/user/Documents".to_owned(),
+                is_dir: true,
+                size: None,
+                mtime: "2026-01-01".to_owned(),
+            },
+            FileEntry {
+                name: "notes.txt".to_owned(),
+                path: "/home/user/notes.txt".to_owned(),
+                is_dir: false,
+                size: Some(2048),
+                mtime: "2026-01-02".to_owned(),
+            },
+        ];
+        state.apps.entries = vec![AppEntry {
+            name: "firefox".to_owned(),
+            full_name: "Mozilla Firefox".to_owned(),
+            description: "Web browser".to_owned(),
+            category: "Internet".to_owned(),
+            installed: true,
+            running_job: None,
+        }];
+
+        for shell in UiShellId::ALL {
+            state.active_shell = shell;
+            for mode in [StatsOverlayMode::CompactStrip, StatsOverlayMode::FullPanel] {
+                state.stats_overlay.mode = mode;
+                for preset in [ViewportPreset::Desktop1080p, ViewportPreset::MobilePortrait] {
+                    let metrics = preset.metrics();
+                    let mut canvas = Canvas::new_inspect(metrics);
+                    draw_stats_overlay(&mut canvas, &state, &metrics, None);
+                    let tree = canvas.into_inspect_tree();
+                    assert!(
+                        tree.lints().is_empty(),
+                        "stats overlay {mode:?} in {shell:?} on {preset:?} lints: {:?}",
+                        tree.lints()
+                    );
+                }
+            }
+        }
+
+        // Verify live Files and Apps modals render cleanly.
+        for modal in [ModalKind::Files, ModalKind::Apps] {
+            state.modal = modal;
+            let metrics = ViewportPreset::Desktop1080p.metrics();
+            let mut canvas = Canvas::new_inspect(metrics);
+            draw_modal(&mut canvas, &state, &metrics, Some("modal:close"));
+            let tree = canvas.into_inspect_tree();
+            assert!(
+                tree.lints().is_empty(),
+                "populated {modal:?} modal lints: {:?}",
+                tree.lints()
+            );
+        }
+
+        // Verify dropdown and screen placement overlays render with zero lints.
+        state.modal = ModalKind::None;
+        let _ = dispatch_action_with_rect(
+            "dropdown:open:encoder",
+            [120.0, 120.0, 220.0, 36.0],
+            &mut state,
+        );
+        state.screen_placement.open = true;
+        for preset in [ViewportPreset::Desktop1080p, ViewportPreset::MobilePortrait] {
+            let metrics = preset.metrics();
+            let mut dd_canvas = Canvas::new_inspect(metrics);
+            draw_dropdown(&mut dd_canvas, &state, &metrics, None);
+            assert!(dd_canvas.into_inspect_tree().lints().is_empty());
+
+            let mut pl_canvas = Canvas::new_inspect(metrics);
+            draw_screen_placement(&mut pl_canvas, &state, &metrics, None);
+            assert!(pl_canvas.into_inspect_tree().lints().is_empty());
+        }
     }
 }
