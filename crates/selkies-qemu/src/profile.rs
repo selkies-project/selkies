@@ -214,6 +214,7 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
         ("SELKIES_KEYBOARD_KEYS_ONLY", "true|locked".to_owned()),
             "SELKIES_SECOND_SCREEN",
             if caps.graphic_consoles >= 2 {
+        ("SELKIES_MEDIA_PLAYER", "false".to_owned()),
                 "true".to_owned()
             } else {
                 "false|locked".to_owned()
@@ -326,6 +327,7 @@ mod tests {
                 rendered.lines().any(|line| line == expected),
             "SELKIES_KEYBOARD_KEYS_ONLY=true|locked",
                 "missing {expected} in:\n{rendered}"
+            "SELKIES_MEDIA_PLAYER=false",
             );
         }
         assert!(!rendered.contains("SELKIES_MANUAL_RESOLUTION"));
