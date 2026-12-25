@@ -1471,12 +1471,14 @@ where
             };
             let coded = EncoderQuality::of(gpu.enc());
             let capped = gpu.enc().coded_capped();
+            let reference = gpu.enc().last_reference();
             let bytes = result.as_ref().map_or(0, Vec::len);
             refinement_coded(
                 &mut state,
                 &gpu.settings,
                 &decision,
                 coded,
+                (frame_counter, reference),
                 bytes,
                 bound,
                 capped,
@@ -1495,7 +1497,7 @@ where
                             encode_start_ns,
                             encode_end_ns: crate::clock::now_ns(),
                         },
-                        reference: gpu.enc().last_reference(),
+                        reference,
                     }];
                     if let Some(sink) = &recording_sink {
                         sink.write_frame(&stripes, gpu.settings.width, gpu.settings.height);

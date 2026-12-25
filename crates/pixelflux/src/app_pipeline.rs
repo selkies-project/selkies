@@ -846,6 +846,7 @@ impl AppPipeline {
             &self.settings,
             &d,
             EncoderQuality::of(enc),
+            (self.frame_counter, enc.last_reference()),
             bytes,
             bound,
             enc.coded_capped(),

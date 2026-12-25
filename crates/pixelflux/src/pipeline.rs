@@ -12,6 +12,7 @@
 
 use crate::CaptureSettings;
 use crate::capturer::{Changed, Payload};
+use crate::encoders::reference::Reference;
 use crate::encoders::session::{HostPlanes, PlaneLayout};
 use crate::encoders::software::{
     EncodedStripe, StripeState, acknowledge_reference, encode_cpu_from, held_input,
@@ -279,9 +280,8 @@ impl StripeState {
     /// through the recovery as a ghost. A region that was clean is due its cleanup again, of the
     /// kind it lost (a key frame clears what the anchor left), or the picture would stay as the
     /// loss left it until the region next changes. The blocks refined beside motion are due again
-    /// as well: no cleanup comes for them while the motion runs.
+    /// once a frame does without them (`BlockLedger::predicted`), not with the report.
     pub fn lost_frame(&mut self) {
-        self.ledger.coarsened();
         if self.paint_over_sent {
             self.paint_over_sent = false;
             self.settled = false;
@@ -997,12 +997,14 @@ pub fn plan_refinement(
 }
 
 /// What a full-frame frame decided as `d` left in `st`'s ledger once coded in `bytes`, the
-/// encoder now reporting `quality`: its refined blocks are clean where the rate control's quality index put
-/// them at the target (`BlockLedger::refinement_coded`) and, where a rate binds the session
-/// (`bound`, as `plan_refinement` takes it), the pace follows the rate control
-/// (`RefinePace`); a frame held whole at the paint-over quality, or the region's cleanup having
-/// run its course, cleans the region, and a key frame at the rate control's own leaves it
-/// unclean. A frame coded under a capped constant quality's binding peak (`capped`,
+/// encoder now reporting `quality`, and `coded_as` the frame's id and what it predicted from: the
+/// blocks cleaned since that reference are unclean again (`BlockLedger::predicted`); its refined
+/// blocks are clean where the rate control's quality index put them at the target
+/// (`BlockLedger::refinement_coded`) and, where a rate binds the session (`bound`, as
+/// `plan_refinement` takes it), the pace follows the rate control (`RefinePace`); a frame held
+/// whole at the paint-over quality, or the region's cleanup having run its course, cleans the
+/// region, and a key frame at the rate control's own leaves it unclean. A frame coded under a
+/// capped constant quality's binding peak (`capped`,
 /// `FrameEncoder::coded_capped`) leaves the blocks it coded coarse and cleans nothing; one coded
 /// without it takes the blocks it refreshed (`HwFrameDecision::refresh`) off the coarse ones and
 /// paces the refresh against the peak's frame budget (`ledger::RefreshPace`), where it came out
@@ -1014,6 +1016,7 @@ pub fn refinement_coded(
     settings: &CaptureSettings,
     d: &HwFrameDecision,
     quality: EncoderQuality,
+    coded_as: (u16, Reference),
     bytes: usize,
     bound: bool,
     capped: bool,
@@ -1023,6 +1026,7 @@ pub fn refinement_coded(
     // A frame the encoder refused, or coded to nothing, reached no one: the blocks it would have
     // coded keep what the ledger had for them.
     if d.send && bytes > 0 {
+        st.ledger.predicted(coded_as.0, coded_as.1);
         st.ledger.coded(capped, d.force_idr);
         if let Some(plan) = d.refresh.as_ref().filter(|_| !capped) {
             // The last owed block refreshed, the cleanup the peak spent falls due again: its
@@ -2926,6 +2930,7 @@ impl X11Pipeline {
                     &self.settings,
                     &d,
                     EncoderQuality::of(enc),
+                    (self.frame_counter, enc.last_reference()),
                     bytes,
                     bound,
                     enc.coded_capped(),
@@ -3463,8 +3468,10 @@ mod tests {
         assert!(!moving.paint_over_sent);
     }
 
-    /// The blocks refined beside motion are refined again after a loss, while the motion still
-    /// runs: the frame that predicts past it codes them at the stream's own quality.
+    /// The blocks refined beside motion are refined again once a frame predicts from before that,
+    /// past a loss, while the motion still runs: it codes them at the stream's own quality. A
+    /// report alone refines nothing, nor does a frame predicting past a later loss, whose
+    /// reference holds them refined.
     #[test]
     fn blocks_refined_beside_motion_are_refined_again_after_a_loss() {
         use crate::encoders::reference::ReferenceReport;
@@ -3479,7 +3486,8 @@ mod tests {
             runs: usize::MAX,
         };
         let moving = [Rectangle::new((0, 0).into(), (16, 16).into())];
-        let refined = |st: &mut StripeState, frames: std::ops::Range<u16>| -> usize {
+        // Frame `past` predicts from frame `from`, every other one from the frame before it.
+        let refined = |st: &mut StripeState, frames: std::ops::Range<u16>, past: u16, from: u16| {
             frames
                 .map(|i| {
                     let damage = Damage::Area(0.125);
@@ -3494,16 +3502,21 @@ mod tests {
                         None,
                         false,
                     );
-                    refinement_coded(st, &s, &d, HOLDS, 100, false, false);
+                    let reference = if i == past { from } else { i.wrapping_sub(1) };
+                    let coded_as = (i, Reference::Frame(reference));
+                    refinement_coded(st, &s, &d, HOLDS, coded_as, 100, false, false);
                     d.refine.map_or(0, |r| r.plan.count)
                 })
-                .sum()
+                .sum::<usize>()
         };
         let mut st = StripeState::default();
-        assert_eq!(refined(&mut st, 0..10), 7, "every block but the moving one");
-        assert_eq!(refined(&mut st, 10..20), 0, "once");
-        st.take_report(ReferenceReport::Lost(19));
-        assert_eq!(refined(&mut st, 20..30), 7, "and again after the loss");
+        assert_eq!(refined(&mut st, 0..20, 0, 0), 7, "all but the moving, once");
+        st.take_report(ReferenceReport::Lost(1));
+        assert_eq!(refined(&mut st, 20..30, 20, 0), 7, "predicted from before");
+        st.take_report(ReferenceReport::Lost(2));
+        assert_eq!(refined(&mut st, 30..40, 0, 0), 0, "reported once more");
+        st.take_report(ReferenceReport::Lost(38));
+        assert_eq!(refined(&mut st, 40..50, 40, 37), 0, "a later loss");
     }
 
     /// A still screen the rate control codes finer than the paint-over quantizer owes no cleanup,
@@ -7363,7 +7376,16 @@ mod refresh_tests {
                 video_cbr_mode: cbr,
                 ..settings.clone()
             };
-            refinement_coded(&mut st, &settings, &d, quality, 100, bound, bound && !cbr);
+            refinement_coded(
+                &mut st,
+                &settings,
+                &d,
+                quality,
+                (1, Reference::Frame(0)),
+                100,
+                bound,
+                bound && !cbr,
+            );
             assert_eq!(
                 st.ledger.settled(),
                 clean,
@@ -7423,13 +7445,31 @@ mod refresh_tests {
             finer: 0,
             ends_on_key: false,
         };
-        refinement_coded(&mut st, &settings, &d, quality, 0, false, false);
+        refinement_coded(
+            &mut st,
+            &settings,
+            &d,
+            quality,
+            (1, Reference::Frame(0)),
+            0,
+            false,
+            false,
+        );
         assert!(
             st.ledger.coarse(),
             "a frame of no bytes refreshed its blocks"
         );
         assert_eq!(st.refresh.most(st.ledger.blocks()), most, "the pace moved");
-        refinement_coded(&mut st, &settings, &d, quality, 100, false, false);
+        refinement_coded(
+            &mut st,
+            &settings,
+            &d,
+            quality,
+            (1, Reference::Frame(0)),
+            100,
+            false,
+            false,
+        );
         assert!(!st.ledger.coarse());
     }
 

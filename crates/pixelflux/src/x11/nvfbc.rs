@@ -1333,6 +1333,7 @@ where
                     &gpu.settings,
                     &decision,
                     quality,
+                    (frame_counter, gpu.encoder.last_reference()),
                     outcome.as_ref().map_or(0, Vec::len),
                     bound,
                     gpu.encoder.coded_capped(),

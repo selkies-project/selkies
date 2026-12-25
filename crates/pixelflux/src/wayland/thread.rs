@@ -1013,6 +1013,7 @@ fn wayland_encode_loop<B: WlPayload>(
                     &settings,
                     &decision,
                     crate::pipeline::EncoderQuality::of(encoder),
+                    (f.frame_id, encoder.last_reference()),
                     outcome.as_ref().map_or(0, Vec::len),
                     bound,
                     encoder.coded_capped(),
