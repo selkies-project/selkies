@@ -9,8 +9,9 @@
 //!
 //! The ways are tried in order: Windows.Graphics.Capture, whose frames come to any adapter and
 //! which tells when the monitor is gone; Desktop Duplication, which works where the first is
-//! missing or refused and on the secure desktop; GDI, which reads the screen anywhere.
-//! `PIXELFLUX_WINDOWS_CAPTURE` names the one to use alone, as `wgc`, `dda`, or `gdi`.
+//! missing or refused; GDI, which reads the screen anywhere.
+//! `PIXELFLUX_WINDOWS_CAPTURE` names the one to use alone, as `wgc`, `dda`, or `gdi`. While Windows
+//! shows a desktop of its own, the pictures of who may capture that come first (`secure`).
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
@@ -21,10 +22,11 @@ use super::adapters::{self, Gpu, Listed};
 use super::dda::Dda;
 use super::gdi::Gdi;
 use super::monitors::{self, Monitor};
+use super::secure::{Order, secure};
 use super::stage::{Reads, Stage};
 use super::wgc::Wgc;
 use crate::CaptureSettings;
-use crate::capturer::adapters::{Choice, Wanted, choose};
+use crate::capturer::adapters::{Wanted, choose};
 use crate::capturer::fit::{Geometry, Size, fit};
 use crate::capturer::{Capturer, Lost, Payload};
 use crate::encoders::overlay::Marked;
@@ -71,8 +73,24 @@ pub(super) struct Source {
     pub declined: Vec<(&'static str, String)>,
     stage: Option<Stage>,
     marked: Marked,
-    factory: IDXGIFactory1,
+    /// Goes stale with the adapters; `None` where the system has none and GDI captures.
+    factory: Option<IDXGIFactory1>,
     white: Option<f32>,
+}
+
+/// What a way in is opened with.
+struct Ask<'a> {
+    monitor: &'a Monitor,
+    listed: &'a [Listed],
+    /// The SDR white of an HDR desktop.
+    white: Option<f32>,
+    /// The adapter Windows.Graphics.Capture is to capture on.
+    adapter: Option<i32>,
+    /// A device to go on with, where it is still the one to capture on.
+    kept: Option<&'a Gpu>,
+    cursor: bool,
+    /// The size a picture of a size is streamed at.
+    fit: &'a dyn Fn(Size) -> Geometry,
 }
 
 /// What one way in gave.
@@ -127,6 +145,52 @@ impl Source {
         }
         let white = hdr_white(&listed, &monitor);
         let mut declined = Vec::new();
+        let size = Size {
+            width: monitor.width(),
+            height: monitor.height(),
+        };
+        if let Some(secure) = secure() {
+            let geometry = fit(settings, size);
+            let order = Order {
+                x: monitor.bounds.left,
+                y: monitor.bounds.top,
+                width: size.width,
+                height: size.height,
+                output_width: geometry.output.width,
+                output_height: geometry.output.height,
+                pointer: settings.capture_cursor,
+            };
+            match secure.show(order) {
+                Ok(handed) => {
+                    return Ok(Self {
+                        capturer: Box::new(handed),
+                        geometry,
+                        monitor,
+                        gpu: None,
+                        encode: choice.encode,
+                        carried: Some("another process captures".into()),
+                        declined,
+                        stage: None,
+                        marked: Marked::new(settings),
+                        factory: Some(factory),
+                        white,
+                    });
+                }
+                Err(why) => {
+                    eprintln!("[Windows] The desktop Windows keeps for itself is not shown: {why}");
+                    declined.push(("the secure-desktop helper", why));
+                }
+            }
+        }
+        let ask = Ask {
+            monitor: &monitor,
+            listed: &listed,
+            white,
+            adapter: choice.capture,
+            kept: kept.as_ref(),
+            cursor: settings.capture_cursor,
+            fit: &|size| fit(settings, size),
+        };
         let named = std::env::var("PIXELFLUX_WINDOWS_CAPTURE").unwrap_or_default();
         for way in ways(&named, skipped) {
             let name = match way {
@@ -134,16 +198,7 @@ impl Source {
                 Way::Dda => "Desktop Duplication",
                 Way::Gdi => "GDI",
             };
-            let opened = Self::by(
-                way,
-                settings,
-                &monitor,
-                &listed,
-                &choice,
-                white,
-                kept.as_ref(),
-            );
-            match opened {
+            match Self::by(way, &ask) {
                 Ok(Opened {
                     capturer,
                     stage,
@@ -165,7 +220,7 @@ impl Source {
                         declined,
                         stage,
                         marked: Marked::new(settings),
-                        factory,
+                        factory: Some(factory),
                         white,
                     });
                 }
@@ -182,26 +237,76 @@ impl Source {
             .join("; "))
     }
 
+    /// Open a capture of the monitor on the display `device` whose pictures are read from memory at
+    /// the size `output`, for another process (`secure`), trying the ways that work on every
+    /// desktop from the `skipped`th on: the one that draws the pointer first where `pointer`.
+    ///
+    /// # Errors
+    /// The monitor is not there, or no way captures it.
+    pub fn exact(
+        device: &str,
+        output: Size,
+        pointer: bool,
+        skipped: usize,
+    ) -> Result<Self, String> {
+        let monitor = monitors::on(device).ok_or_else(|| format!("{device} shows no monitor"))?;
+        let factory = adapters::factory().ok();
+        let listed = adapters::list();
+        let white = hdr_white(&listed, &monitor);
+        let mut ways = [Way::Dda, Way::Gdi];
+        if pointer != (skipped % 2 == 1) {
+            ways.reverse();
+        }
+        let ask = Ask {
+            monitor: &monitor,
+            listed: &listed,
+            white,
+            adapter: None,
+            kept: None,
+            cursor: pointer,
+            fit: &|source| Geometry { source, output },
+        };
+        let Opened {
+            capturer,
+            stage,
+            gpu,
+            geometry,
+        } = Self::by(ways[0], &ask).or_else(|first| {
+            Self::by(ways[1], &ask).map_err(|second| format!("{first}; {second}"))
+        })?;
+        Ok(Self {
+            capturer,
+            geometry,
+            monitor,
+            gpu,
+            encode: -1,
+            carried: None,
+            declined: Vec::new(),
+            stage,
+            marked: Marked::new(&CaptureSettings::default()),
+            factory,
+            white,
+        })
+    }
+
     /// Open one way.
-    fn by(
-        way: Way,
-        settings: &CaptureSettings,
-        monitor: &Monitor,
-        listed: &[Listed],
-        choice: &Choice,
-        white: Option<f32>,
-        kept: Option<&Gpu>,
-    ) -> Result<Opened, String> {
-        let on = |index: Option<i32>| match kept {
+    fn by(way: Way, ask: &Ask<'_>) -> Result<Opened, String> {
+        let Ask {
+            monitor,
+            listed,
+            white,
+            cursor,
+            ..
+        } = *ask;
+        let on = |index: Option<i32>| match ask.kept {
             Some(gpu) if Some(gpu.adapter.index) == index && gpu.standing().is_ok() => {
                 Ok(gpu.clone())
             }
             _ => Gpu::open(listed.iter().find(|a| Some(a.adapter.index) == index)),
         };
-        let cursor = settings.capture_cursor;
         let (capturer, gpu): (Box<dyn Capturer>, Gpu) = match way {
             Way::Wgc => {
-                let gpu = on(choice.capture)?;
+                let gpu = on(ask.adapter)?;
                 (Box::new(Wgc::open(&gpu, monitor, white, cursor)?), gpu)
             }
             Way::Dda => {
@@ -215,13 +320,10 @@ impl Source {
                 (Box::new(Dda::open(&gpu, &output, white, cursor)?), gpu)
             }
             Way::Gdi => {
-                let geometry = fit(
-                    settings,
-                    Size {
-                        width: monitor.width(),
-                        height: monitor.height(),
-                    },
-                );
+                let geometry = (ask.fit)(Size {
+                    width: monitor.width(),
+                    height: monitor.height(),
+                });
                 let capturer = Box::new(Gdi::open(monitor, geometry, cursor)?);
                 return Ok(Opened {
                     capturer,
@@ -232,13 +334,10 @@ impl Source {
             }
         };
         let facts = capturer.facts();
-        let geometry = fit(
-            settings,
-            Size {
-                width: facts.width,
-                height: facts.height,
-            },
-        );
+        let geometry = (ask.fit)(Size {
+            width: facts.width,
+            height: facts.height,
+        });
         let stage = Stage::new(&gpu, geometry, facts.hdr_white)?;
         Ok(Opened {
             capturer,
@@ -284,8 +383,10 @@ impl Source {
         }
         // A factory goes stale with the adapters, the outputs, and their color.
         // SAFETY: the call reads the factory's state.
-        if !unsafe { self.factory.IsCurrent() }.as_bool() {
-            self.factory = adapters::factory().map_err(Lost::source)?;
+        if let Some(factory) = &self.factory
+            && !unsafe { factory.IsCurrent() }.as_bool()
+        {
+            self.factory = Some(adapters::factory().map_err(Lost::source)?);
             if self.white.is_some() != hdr_white(&adapters::list(), &self.monitor).is_some() {
                 return Err(Lost::source("the monitor's HDR was switched"));
             }

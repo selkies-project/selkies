@@ -14,6 +14,7 @@
 //! | `run` | The thread of one capture, from its start to its stop |
 //! | `source` | One open capture of a monitor: which way in, on which adapter |
 //! | `wgc`, `dda`, `gdi` | The ways in, each a `capturer::Capturer` |
+//! | `secure` | The desktop Windows keeps for itself, captured by another process |
 //! | `stage`, `draw` | A texture on its way to the encoder: scaled, mapped to 8 bits, read back |
 //! | `adapters`, `monitors` | What the machine has |
 //! | `awake` | The machine kept up while it streams |
@@ -37,6 +38,7 @@ pub(crate) mod gdi;
 pub(crate) mod monitors;
 mod recording;
 mod run;
+pub mod secure;
 mod source;
 mod stage;
 mod urgency;

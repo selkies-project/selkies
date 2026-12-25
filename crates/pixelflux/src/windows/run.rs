@@ -11,7 +11,8 @@
 //! Only an error of the first opening ends a capture. Later on a monitor may change its mode, be
 //! unplugged, or lose its device: the source is then opened again, ever further apart
 //! (`Recovery`), the stream going on where it was, and a capture whose source stays away says
-//! that it captures nothing until it is back.
+//! that it captures nothing until it is back. A source is opened again as well when Windows shows a
+//! desktop of its own, or the user's once more (`secure`), and the client gets a key frame.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use super::adapters::Gpu;
 use super::awake::Awake;
+use super::secure::secure;
 use super::source::{Source, reads};
 use super::urgency::Urgency;
 use super::{Apartment, Physical, monitors};
@@ -142,6 +144,8 @@ struct Run {
     coder: Option<Coder>,
     source: Option<Source>,
     gpu: Option<Gpu>,
+    /// Whether the source was opened while Windows showed a desktop of its own.
+    secure: bool,
     /// The number the next frame goes out under.
     next_frame: u16,
     /// The changes of the picture being coded, in the output's pixels.
@@ -158,6 +162,10 @@ impl Run {
     /// Open the source on the display `device`, and have the encoder follow it.
     fn open(&mut self, device: &str) -> Result<(), String> {
         self.controls.read_rate(&mut self.settings);
+        let secure = secure().is_some();
+        if std::mem::replace(&mut self.secure, secure) != secure {
+            self.controls.force_idr.store(true, Ordering::Release);
+        }
         let source = Source::open(&self.settings, device, self.gpu.take(), self.skipped)?;
         let (facts, output) = (source.capturer.facts().clone(), source.geometry.output);
         let frames = source.frames(self.settings.codec);
@@ -475,6 +483,7 @@ pub(super) fn run(
         coder: None,
         source: None,
         gpu: None,
+        secure: false,
         next_frame: 0,
         changed: Vec::new(),
         awaited: None,
@@ -488,6 +497,11 @@ pub(super) fn run(
     let mut checked = Instant::now();
     while !controls.stopped() {
         let now = Instant::now();
+        if run.source.is_some() && run.secure != secure().is_some() {
+            run.close(&Lost::source("the desktop was switched"));
+            recovery = Recovery::default();
+            recovery.lost(now);
+        }
         let outcome = if run.source.is_none() {
             controls.gone.store(recovery.gone(now), Ordering::Release);
             let left = recovery

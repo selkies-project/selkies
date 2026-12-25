@@ -517,6 +517,7 @@ pub fn screenshot_png(display: u32) -> Result<Vec<u8>, Error> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::secure::{Handed, Order, Painter, SecureDesktop, install_secure_desktop};
     use super::*;
     use crate::webcam::decode::{Decoder, VideoDecoder};
     use std::sync::atomic::{AtomicBool, AtomicU32};
@@ -526,6 +527,8 @@ mod tests {
         CDS_FULLSCREEN, ChangeDisplaySettingsW, CreateSolidBrush, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
         DM_PELSHEIGHT, DM_PELSWIDTH, DeleteObject, FillRect, GetDC, ReleaseDC,
     };
+    use windows::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows::Win32::System::Threading::GetCurrentProcess;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOPMOST, MSG,
         PM_REMOVE, PeekMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
@@ -860,6 +863,86 @@ mod tests {
         client
             .sees(before, |y| y > 150)
             .expect("the desktop as it was");
+        assert!(
+            client.numbers.windows(2).all(|n| n[1] > n[0]),
+            "{:?}",
+            client.numbers
+        );
+        assert!(capture.is_capturing());
+        capture.stop_capture().unwrap();
+    }
+
+    /// This process as the one that may capture Windows' own desktop, up whenever a test says so.
+    struct Helper {
+        up: AtomicBool,
+        shown: Arc<AtomicU32>,
+    }
+
+    impl SecureDesktop for Helper {
+        fn up(&self) -> bool {
+            self.up.load(Ordering::Relaxed)
+        }
+
+        fn show(&self, order: Order) -> Result<Handed, String> {
+            let list = SECURITY_ATTRIBUTES::default();
+            let painter = Painter::start(order, &list, || true, |why| println!("{why}"))?
+                .ok_or("no such monitor")?;
+            self.shown.fetch_add(1, Ordering::Relaxed);
+            let shown = self.shown.clone();
+            // SAFETY: a pseudo-handle, and handles made for this process and handed on whole.
+            unsafe {
+                let handles = painter.hand_to(GetCurrentProcess())?;
+                let end = Box::new(move || {
+                    drop(painter);
+                    shown.fetch_sub(1, Ordering::Relaxed);
+                });
+                Handed::open(order, handles, end)
+            }
+        }
+    }
+
+    /// The stream goes on as Windows shows a desktop of its own and as it returns to the user's: the
+    /// frames keep their size and count on, each switch has a key frame, and the pictures come from
+    /// the helper for as long as that desktop is up.
+    #[test]
+    fn a_switch_to_windows_own_desktop_and_back_is_followed() {
+        let _turn = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+        let helper = Arc::new(Helper {
+            up: AtomicBool::new(false),
+            shown: Arc::default(),
+        });
+        install_secure_desktop(helper.clone());
+        let window = Window::open(200);
+        thread::sleep(Duration::from_millis(300));
+        let (capture, mut client, monitor) = started(&settings(Codec::H264, true));
+        client
+            .sees(monitor, |y| y > 150)
+            .expect("the first picture");
+        let path = || capture.stream_info().unwrap().info.capture;
+        let own = path();
+        let size = |client: &Client| {
+            let picture = client.decoder.frame().unwrap();
+            (picture.width, picture.height)
+        };
+        let before = size(&client);
+        for up in [true, false, true, false] {
+            let keys = client.keys;
+            helper.up.store(up, Ordering::Relaxed);
+            let start = Instant::now();
+            while (path() == "the secure-desktop helper") != up || client.keys == keys {
+                client.gray(monitor);
+                assert!(start.elapsed() < PATIENCE, "the stream stays as it was");
+                thread::sleep(Duration::from_millis(2));
+            }
+            println!("switched within {:?}", start.elapsed());
+            assert_eq!(helper.shown.load(Ordering::Relaxed), u32::from(up));
+            window.show(20);
+            client.sees(monitor, |y| y < 90).expect("the dark window");
+            window.show(200);
+            client.sees(monitor, |y| y > 150).expect("the bright one");
+            assert_eq!(size(&client), before);
+        }
+        assert_eq!(path(), own);
         assert!(
             client.numbers.windows(2).all(|n| n[1] > n[0]),
             "{:?}",
