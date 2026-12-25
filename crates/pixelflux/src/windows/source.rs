@@ -315,7 +315,9 @@ impl Source {
             return Ok(None);
         };
         match (picture.payload, &mut self.stage) {
-            (Payload::Texture(texture), Some(stage)) => stage.payload(texture, reads).map(Some),
+            (Payload::Texture(texture), Some(stage)) => {
+                stage.payload(texture, picture.changed, reads).map(Some)
+            }
             (payload, _) => Ok(Some(payload)),
         }
     }

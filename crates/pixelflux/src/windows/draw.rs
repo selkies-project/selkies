@@ -442,6 +442,7 @@ impl Compose {
 mod tests {
     use super::super::stage::{Reads, Stage};
     use super::*;
+    use crate::capturer::Changed;
     use crate::capturer::duplicate::{Kind, over};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
 
@@ -521,7 +522,7 @@ mod tests {
                         };
                         let mut stage = Stage::new(&gpu, same, white).unwrap();
                         let (rows, _) = stage
-                            .payload(compose.target(), Reads::PinnedMemory)
+                            .payload(compose.target(), Changed::Somewhere, Reads::PinnedMemory)
                             .unwrap()
                             .rows();
                         for y in 0..surface.height as i32 {

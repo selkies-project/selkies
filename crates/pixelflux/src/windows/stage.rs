@@ -6,18 +6,19 @@
 
 //! What becomes of a captured texture on its way to the encoder: drawn to the stream's size and
 //! to 8 bits where it is neither yet (`draw`), and read into memory for a session that takes its
-//! pictures there.
+//! pictures there: where it changed alone, since what lies in memory is the picture before it.
 
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 
 use super::adapters::Gpu;
 use super::draw::Draw;
-use crate::capturer::Payload;
 use crate::capturer::fit::{Geometry, Size};
+use crate::capturer::{Area, Changed, Payload};
+use crate::geometry::{Physical, Rectangle};
 
 /// Where a session reads its pictures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,11 +31,57 @@ pub(super) enum Reads {
     PinnedMemory,
 }
 
+/// What a copy of the picture lacks of the newest one.
+struct Behind(Area);
+
+impl Behind {
+    /// A copy that holds nothing yet.
+    fn all() -> Self {
+        let mut area = Area::default();
+        area.add_unknown();
+        Self(area)
+    }
+
+    /// The parts of a picture of `size` to copy, after which the copy lacks nothing. All of it is
+    /// one part where the places are not known, or cover so much that telling them apart saves
+    /// nothing.
+    fn take(&mut self, size: Size) -> Vec<Rectangle<i32, Physical>> {
+        let (width, height) = (size.width as i32, size.height as i32);
+        let whole = Rectangle::new((0, 0).into(), (width, height).into());
+        let parts = match self.0.changed() {
+            Changed::Nothing => Vec::new(),
+            Changed::Somewhere => vec![whole],
+            Changed::At(rects) => {
+                let inside = |r: &Rectangle<i32, Physical>| {
+                    let (x, y) = (r.loc.x.max(0), r.loc.y.max(0));
+                    let w = (r.loc.x + r.size.w).min(width) - x;
+                    let h = (r.loc.y + r.size.h).min(height) - y;
+                    (w > 0 && h > 0).then(|| Rectangle::new((x, y).into(), (w, h).into()))
+                };
+                let parts: Vec<_> = rects.iter().filter_map(inside).collect();
+                let covered: i64 = parts
+                    .iter()
+                    .map(|r| i64::from(r.size.w) * i64::from(r.size.h))
+                    .sum();
+                if covered * 2 > i64::from(width) * i64::from(height) {
+                    vec![whole]
+                } else {
+                    parts
+                }
+            }
+        };
+        self.0.clear();
+        parts
+    }
+}
+
 /// A texture the CPU reads, and what it holds of the picture.
 struct Staging {
     context: ID3D11DeviceContext,
     texture: ID3D11Texture2D,
     mapped: Option<D3D11_MAPPED_SUBRESOURCE>,
+    size: Size,
+    behind: Behind,
 }
 
 impl Staging {
@@ -61,6 +108,8 @@ impl Staging {
             context: gpu.context.clone(),
             texture: texture.ok_or("the device gave no texture")?,
             mapped: None,
+            size,
+            behind: Behind::all(),
         })
     }
 
@@ -75,9 +124,29 @@ impl Staging {
     fn read(&mut self, picture: &ID3D11Texture2D) -> Result<(), String> {
         self.unmap();
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: the two textures have one size and format, and the copy is read once mapped.
+        // SAFETY: the two textures have one size and format, the parts lie inside it, and the copy
+        // is read once mapped.
         unsafe {
-            self.context.CopyResource(&self.texture, picture);
+            for part in self.behind.take(self.size) {
+                let (left, top) = (part.loc.x as u32, part.loc.y as u32);
+                self.context.CopySubresourceRegion(
+                    &self.texture,
+                    0,
+                    left,
+                    top,
+                    0,
+                    picture,
+                    0,
+                    Some(&D3D11_BOX {
+                        left,
+                        top,
+                        front: 0,
+                        right: left + part.size.w as u32,
+                        bottom: top + part.size.h as u32,
+                        back: 1,
+                    }),
+                );
+            }
             self.context
                 .Map(&self.texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
         }
@@ -96,11 +165,14 @@ impl Drop for Staging {
 /// The way of one capture's textures to its encoder.
 pub(super) struct Stage {
     gpu: Gpu,
-    output: Size,
+    geometry: Geometry,
     draw: Option<Draw>,
     staging: Option<Staging>,
     /// The picture for a device that keeps the address, a row's bytes after another's.
     pinned: Vec<u8>,
+    pinned_behind: Behind,
+    /// The newest picture's changes were counted.
+    noted: bool,
     /// The drawn picture is the newest one, and so is the one in memory.
     drawn: bool,
     read: Option<Reads>,
@@ -114,10 +186,12 @@ impl Stage {
             .transpose()?;
         Ok(Self {
             gpu: gpu.clone(),
-            output: geometry.output,
+            geometry,
             draw,
             staging: None,
             pinned: Vec::new(),
+            pinned_behind: Behind::all(),
+            noted: false,
             drawn: false,
             read: None,
         })
@@ -127,15 +201,38 @@ impl Stage {
     pub fn renew(&mut self) {
         self.drawn = false;
         self.read = None;
+        self.noted = false;
     }
 
-    /// `picture` as a session `reads` it. What was made of it holds until [`Self::renew`], so a
-    /// still screen's picture is drawn and read once.
+    /// Count where the newest picture differs from the one last coded, in the picture's own
+    /// pixels, toward what the copies in memory lack.
+    fn note(&mut self, changed: Changed<'_>) {
+        if std::mem::replace(&mut self.noted, true) {
+            return;
+        }
+        let staging = self.staging.as_mut().map(|staging| &mut staging.behind);
+        for behind in staging.into_iter().chain([&mut self.pinned_behind]) {
+            match changed {
+                Changed::Nothing => {}
+                Changed::Somewhere => behind.0.add_unknown(),
+                Changed::At(rects) => {
+                    for r in rects.iter().map(|r| self.geometry.scaled(r)) {
+                        behind.0.add(r.loc.x, r.loc.y, r.size.w, r.size.h);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `picture`, which `changed` since the last one coded, as a session `reads` it. What was made
+    /// of it holds until [`Self::renew`], so a still screen's picture is drawn and read once.
     pub fn payload<'a>(
         &'a mut self,
         picture: &'a ID3D11Texture2D,
+        changed: Changed<'_>,
         reads: Reads,
     ) -> Result<Payload<'a>, String> {
+        self.note(changed);
         let shown = match &self.draw {
             Some(draw) if self.drawn => draw.target(),
             Some(draw) => {
@@ -150,10 +247,10 @@ impl Stage {
         }
         let staging = match &mut self.staging {
             Some(staging) => staging,
-            none => none.insert(Staging::new(&self.gpu, self.output)?),
+            none => none.insert(Staging::new(&self.gpu, self.geometry.output)?),
         };
-        let row = self.output.width as usize * 4;
-        let height = self.output.height as usize;
+        let Size { width, height } = self.geometry.output;
+        let (row, height) = (width as usize * 4, height as usize);
         if self.read.is_none() {
             staging.read(shown)?;
         }
@@ -171,8 +268,12 @@ impl Stage {
         }
         if self.read != Some(Reads::PinnedMemory) {
             self.pinned.resize(row * height, 0);
-            for (to, from) in self.pinned.chunks_exact_mut(row).zip(rows.chunks(pitch)) {
-                to.copy_from_slice(&from[..row]);
+            for part in self.pinned_behind.take(self.geometry.output) {
+                let across = part.loc.x as usize * 4..(part.loc.x + part.size.w) as usize * 4;
+                for y in part.loc.y as usize..(part.loc.y + part.size.h) as usize {
+                    self.pinned[y * row..][across.clone()]
+                        .copy_from_slice(&rows[y * pitch..][across.clone()]);
+                }
             }
             self.read = Some(Reads::PinnedMemory);
         }
@@ -217,11 +318,14 @@ mod tests {
             let picture = filled(&gpu, size, DXGI_FORMAT_B8G8R8A8_UNORM, &pixels);
             let mut stage = Stage::new(&gpu, same(size), None).unwrap();
             assert!(matches!(
-                stage.payload(&picture, Reads::Texture).unwrap(),
+                stage.payload(&picture, Changed::Somewhere, Reads::Texture).unwrap(),
                 Payload::Texture(t) if *t == picture
             ));
             for reads in [Reads::Memory, Reads::PinnedMemory, Reads::Memory] {
-                let (rows, stride) = stage.payload(&picture, reads).unwrap().rows();
+                let (rows, stride) = stage
+                    .payload(&picture, Changed::Somewhere, reads)
+                    .unwrap()
+                    .rows();
                 assert_eq!(
                     (rows, stride),
                     (&pixels[..], width as usize * 4),
@@ -243,10 +347,92 @@ mod tests {
         let two = filled(&gpu, size, DXGI_FORMAT_B8G8R8A8_UNORM, &[2; 32]);
         let mut stage = Stage::new(&gpu, same(size), None).unwrap();
         let first = |p: Payload<'_>| p.rows().0[0];
-        assert_eq!(first(stage.payload(&one, Reads::Memory).unwrap()), 1);
-        assert_eq!(first(stage.payload(&two, Reads::Memory).unwrap()), 1);
+        assert_eq!(
+            first(
+                stage
+                    .payload(&one, Changed::Somewhere, Reads::Memory)
+                    .unwrap()
+            ),
+            1
+        );
+        assert_eq!(
+            first(
+                stage
+                    .payload(&two, Changed::Somewhere, Reads::Memory)
+                    .unwrap()
+            ),
+            1
+        );
         stage.renew();
-        assert_eq!(first(stage.payload(&two, Reads::Memory).unwrap()), 2);
+        assert_eq!(
+            first(
+                stage
+                    .payload(&two, Changed::Somewhere, Reads::Memory)
+                    .unwrap()
+            ),
+            2
+        );
+    }
+
+    /// Memory takes what changed and nothing else, at the stream's size, whether it was read or
+    /// not for the pictures between, and both of its copies come to the same.
+    #[test]
+    fn only_what_changed_is_read() {
+        let gpu = Gpu::open(None).unwrap();
+        let rect = |x, y, w, h| Rectangle::new((x, y).into(), (w, h).into());
+        for (source, scale) in [((64, 32), 1), ((64, 32), 2)] {
+            let source = Size {
+                width: source.0,
+                height: source.1,
+            };
+            let output = Size {
+                width: source.width / scale,
+                height: source.height / scale,
+            };
+            let filled_with = |v: u8| {
+                let pixels = vec![v; (source.width * source.height * 4) as usize];
+                filled(&gpu, source, DXGI_FORMAT_B8G8R8A8_UNORM, &pixels)
+            };
+            for reads in [Reads::Memory, Reads::PinnedMemory] {
+                let mut stage = Stage::new(&gpu, Geometry { source, output }, None).unwrap();
+                let mut shows = |v, changed: Changed<'_>, reads| {
+                    let picture = filled_with(v);
+                    stage.renew();
+                    let payload = stage.payload(&picture, changed, reads).unwrap();
+                    let row = output.width as usize * 4;
+                    let rows = payload.rows().0.to_vec();
+                    move |x: usize, y: usize| rows[y * row + x * 4]
+                };
+                let s = scale as usize;
+                let at = shows(10, Changed::At(&[]), reads);
+                assert_eq!(
+                    (at(0, 0), at(31 / s, 15 / s)),
+                    (10, 10),
+                    "the first is whole"
+                );
+                let at = shows(20, Changed::At(&[rect(4, 2, 8, 6)]), reads);
+                assert_eq!(at(4 / s, 2 / s), 20);
+                assert_eq!(at(11 / s, 7 / s), 20);
+                assert_eq!((at(0, 0), at(12 / s, 8 / s)), (10, 10));
+                drop(shows(
+                    30,
+                    Changed::At(&[rect(40, 20, 4, 4)]),
+                    Reads::Texture,
+                ));
+                let at = shows(40, Changed::At(&[rect(60, 28, 40, 40)]), reads);
+                assert_eq!(
+                    at(40 / s, 20 / s),
+                    40,
+                    "left out when the GPU alone read it"
+                );
+                assert_eq!(at(63 / s, 31 / s), 40, "cut at the edge");
+                assert_eq!((at(4 / s, 2 / s), at(0, 0)), (20, 10));
+                let at = shows(50, Changed::At(&[rect(0, 0, 64, 17)]), reads);
+                assert_eq!(at(0, 31 / s), 50, "more than half is all");
+                let at = shows(60, Changed::Somewhere, reads);
+                assert_eq!(at(20 / s, 30 / s), 60);
+            }
+        }
     }
 
     /// Each pixel of a smaller picture is the average of the area it covers, at a whole ratio and
@@ -273,7 +459,10 @@ mod tests {
                 .collect();
             let picture = filled(&gpu, source, DXGI_FORMAT_B8G8R8A8_UNORM, &pixels);
             let mut stage = Stage::new(&gpu, Geometry { source, output }, None).unwrap();
-            let (rows, stride) = stage.payload(&picture, Reads::Memory).unwrap().rows();
+            let (rows, stride) = stage
+                .payload(&picture, Changed::Somewhere, Reads::Memory)
+                .unwrap()
+                .rows();
             let (rx, ry) = (
                 f64::from(from.0) / f64::from(to.0),
                 f64::from(from.1) / f64::from(to.1),
@@ -327,7 +516,10 @@ mod tests {
         let picture = filled(&gpu, size, DXGI_FORMAT_R32G32B32A32_FLOAT, &pixels);
         for white in [1.0, 2.5] {
             let mut stage = Stage::new(&gpu, same(size), Some(white)).unwrap();
-            let (rows, _) = stage.payload(&picture, Reads::PinnedMemory).unwrap().rows();
+            let (rows, _) = stage
+                .payload(&picture, Changed::Somewhere, Reads::PinnedMemory)
+                .unwrap()
+                .rows();
             for (got, color) in rows.as_chunks::<4>().0.iter().zip(&colors) {
                 let [r, g, b] = tone::map(*color, white);
                 for (got, want) in [(got[0], b), (got[1], g), (got[2], r)] {
