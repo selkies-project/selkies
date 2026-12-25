@@ -37,9 +37,6 @@ SOFTWARE.
 typedef struct _VIGEM_CLIENT_T
 {
     HANDLE hBusDevice;
-    HANDLE hDS4OutputReportPickupThread;
-    HANDLE hDS4OutputReportPickupThreadAbortEvent;
-    PVIGEM_TARGET pTargetsList[VIGEM_TARGETS_MAX];
 } VIGEM_CLIENT;
 
 //
@@ -66,14 +63,9 @@ typedef struct _VIGEM_TARGET_T
     VIGEM_TARGET_TYPE Type;
     FARPROC Notification;
     LPVOID NotificationUserData;
-    BOOLEAN IsWaitReadyUnsupported;
 	HANDLE CancelNotificationThreadEvent;
 	// Selkies: joined by the unregistration, so no callback outlives it.
 	std::thread* NotificationThread;
-    DS4_OUTPUT_BUFFER Ds4CachedOutputReport;
-    HANDLE Ds4CachedOutputReportUpdateAvailable;
-    CRITICAL_SECTION Ds4CachedOutputReportUpdateLock;
-    BOOLEAN IsDisposing;
 } VIGEM_TARGET;
 
 #define DEVICE_IO_CONTROL_BEGIN	\
