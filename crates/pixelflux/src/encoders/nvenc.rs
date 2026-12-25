@@ -9096,7 +9096,7 @@ pub(crate) mod gpu_tests {
         let bo = gbm
             .create_buffer_object::<()>(w, h, GbmFormat::Argb8888, BufferObjectFlags::RENDERING)
             .expect("GBM buffer");
-        let mut dmabuf = crate::create_dmabuf_from_bo(&bo);
+        let mut dmabuf = crate::wayland::thread::create_dmabuf_from_bo(&bo);
         {
             let mut fb = renderer.bind(&mut dmabuf).expect("bind dmabuf");
             let size: Size<i32, Physical> = (w as i32, h as i32).into();
@@ -9735,7 +9735,8 @@ pub(crate) mod gpu_tests {
         smithay::backend::renderer::gles::GlesRenderer,
     )> {
         gpu_render_on(|| {
-            crate::auto_select_render_node(Some("nvidia")).expect("no NVIDIA render node")
+            crate::render_node::auto_select_render_node(Some("nvidia"))
+                .expect("no NVIDIA render node")
         })
     }
 
@@ -9750,8 +9751,8 @@ pub(crate) mod gpu_tests {
         let node = std::env::var("PIXELFLUX_TEST_RENDER_NODE")
             .ok()
             .unwrap_or_else(fallback);
-        let (gbm, renderer) =
-            crate::gpu_render_init(std::path::Path::new(&node)).expect("GPU render init");
+        let (gbm, renderer) = crate::wayland::thread::gpu_render_init(std::path::Path::new(&node))
+            .expect("GPU render init");
         let bo = gbm.create_buffer_object::<()>(
             64,
             64,
@@ -9797,7 +9798,7 @@ pub(crate) mod gpu_tests {
         let bo = gbm
             .create_buffer_object::<()>(w, h, GbmFormat::Argb8888, BufferObjectFlags::RENDERING)
             .expect("GBM buffer");
-        let mut dmabuf = crate::create_dmabuf_from_bo(&bo);
+        let mut dmabuf = crate::wayland::thread::create_dmabuf_from_bo(&bo);
         paint_dmabuf(renderer, &mut dmabuf, w, h, seed);
         (bo, dmabuf)
     }

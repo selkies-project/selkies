@@ -17,7 +17,11 @@
 //! detached thread checks before it calls a sink, since none may attach to a finalizing
 //! interpreter.
 
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
 use super::*;
+use crate::encoders::software::FrameTiming;
 use crate::sink::Reference;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyModule};

@@ -197,12 +197,12 @@ pub struct WlCapture {
     /// with the same consumer; `None` for a recorder-owned capture.
     pub callback: Option<Arc<dyn crate::sink::FrameSink>>,
     /// Zero-copy GPU session (GLES render + same-GPU dmabuf encode), driven by the encode
-    /// thread on `gpu_pool`'s targets and taken back by a restart (`crate::ZeroCopySession`);
+    /// thread on `gpu_pool`'s targets and taken back by a restart (`crate::wayland::thread::ZeroCopySession`);
     /// `None` whenever a readback path is active for this display.
     pub zero_copy: Option<Arc<Mutex<Option<FrameEncoder>>>>,
     /// The zero-copy session's render targets, handed between the calloop, which composites
     /// into one, and the encode thread, which encodes it in place; `gpu_ring` owns them.
-    pub gpu_pool: Option<Arc<crate::WlFramePool<Dmabuf>>>,
+    pub gpu_pool: Option<Arc<crate::wayland::thread::WlFramePool<Dmabuf>>>,
     pub gpu_ring: Vec<(BufferObject<()>, Dmabuf)>,
     /// A quiet host's GPU frame copied out of the stream's buffer (`detach_retained_gpu`).
     pub host_still: Option<(BufferObject<()>, Dmabuf)>,
@@ -210,7 +210,7 @@ pub struct WlCapture {
     /// each with the count of recycled frames (`WlEncodeStats::recycled`) after which it is
     /// free to go back to the host; `published` counts the frames handed over.
     pub host_inflight: Vec<(u64, crate::wayland::host::HostFrame)>,
-    /// Client buffers encoded as they stood (`crate::scanout_candidate`), each held, so its
+    /// Client buffers encoded as they stood (`crate::wayland::thread::scanout_candidate`), each held, so its
     /// client is not told to draw into it again, until the recycled count passes the frame
     /// that reads it, as `host_inflight` holds host frames.
     pub scanout_inflight: Vec<(u64, smithay::backend::renderer::utils::Buffer)>,
@@ -218,7 +218,7 @@ pub struct WlCapture {
     /// so only a change is logged; `None` before the first frame.
     pub direct: Option<Result<(), &'static str>>,
     /// The ticks in a row whose zero-copy render target the renderer refused to bind
-    /// (`crate::note_target_bind`).
+    /// (`crate::wayland::thread::note_target_bind`).
     pub target_bind_refusals: u32,
     pub published: u64,
     /// The frame count of the last publish that encodes the retained host frame.
@@ -229,10 +229,10 @@ pub struct WlCapture {
     /// Raised at teardown so the deliver thread stops calling the sink and
     /// only drains: its exit is then bounded by the one in-flight call.
     pub deliver_discard: Option<Arc<AtomicBool>>,
-    pub encode_pool: Option<Arc<crate::WlFramePool>>,
+    pub encode_pool: Option<Arc<crate::wayland::thread::WlFramePool>>,
     pub encode_join: Option<std::thread::JoinHandle<Option<FrameEncoder>>>,
-    pub encode_controls: Arc<crate::WlEncodeControls>,
-    pub encode_stats: Arc<crate::WlEncodeStats>,
+    pub encode_controls: Arc<crate::wayland::thread::WlEncodeControls>,
+    pub encode_stats: Arc<crate::wayland::thread::WlEncodeStats>,
     /// What this capture streams and how, for `ScreenCapture::stream_info`.
     pub report: Arc<crate::report::StreamReport>,
     pub pool_last_render: Vec<u64>,
@@ -265,7 +265,7 @@ pub struct WlCapture {
     /// copy its next frame into; the next frame rendered publishes it with that damage, the
     /// hold's end among them.
     pub host_merged: Option<(Vec<Rectangle<i32, smithay::utils::Physical>>, i64)>,
-    /// Until when a quiet host's retained frame goes on being encoded (`crate::HOST_REFINE_S`).
+    /// Until when a quiet host's retained frame goes on being encoded (`crate::wayland::thread::HOST_REFINE_S`).
     pub host_refine_until: Option<Instant>,
     /// The window boundary whose frame callbacks went out (`answer_frame_callbacks`).
     pub callbacks_at: Option<Instant>,
@@ -1217,9 +1217,9 @@ pub struct AppState {
 
     /// Screenshot readback buffers, ahead of the renderer: dropped first, they forget their
     /// mappings while its GL context still holds them.
-    pub(crate) screenshot_readbacks: crate::ScreenshotReadbacks,
+    pub(crate) screenshot_readbacks: crate::wayland::thread::ScreenshotReadbacks,
     /// Those a zero-copy session's still screen is read back into.
-    pub(crate) still_readbacks: crate::ScreenshotReadbacks,
+    pub(crate) still_readbacks: crate::wayland::thread::ScreenshotReadbacks,
     pub gles_renderer: Option<GlesRenderer>,
     pub pixman_renderer: Option<PixmanRenderer>,
 
@@ -1251,7 +1251,7 @@ pub struct AppState {
 
     pub use_gpu: bool,
     /// The GL renderer refused to bind a zero-copy capture's render targets, so every capture
-    /// starts on the readback path (`crate::demote_zero_copy_to_readback`).
+    /// starts on the readback path (`crate::wayland::thread::demote_zero_copy_to_readback`).
     pub zero_copy_targets_refused: bool,
 
     pub cursor_helper: Cursor,

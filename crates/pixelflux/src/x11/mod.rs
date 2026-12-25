@@ -2104,8 +2104,8 @@ pub(crate) mod gpu_test_support {
             target_fps: 60.0,
             video_crf: 25,
             video_streaming_mode: true,
-            encode_node_index: crate::auto_render_node("true")
-                .and_then(|node| crate::render_node_index(&node))
+            encode_node_index: crate::render_node::auto_render_node("true")
+                .and_then(|node| crate::render_node::render_node_index(&node))
                 .unwrap_or(0),
             ..Default::default()
         }
@@ -3332,8 +3332,8 @@ mod damage_tests {
             encode_node_index: if use_cpu {
                 -1
             } else {
-                crate::auto_render_node("true")
-                    .and_then(|node| crate::render_node_index(&node))
+                crate::render_node::auto_render_node("true")
+                    .and_then(|node| crate::render_node::render_node_index(&node))
                     .unwrap_or(0)
             },
             video_streaming_mode: false,

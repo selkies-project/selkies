@@ -536,7 +536,7 @@ impl GpuCapture {
         }
         loop {
             let bo = if self.x.modifiers.is_empty() {
-                crate::alloc_render_target(
+                crate::wayland::thread::alloc_render_target(
                     &self.gbm,
                     u32::from(w),
                     u32::from(h),
@@ -589,7 +589,7 @@ impl GpuCapture {
         let mut fresh = Vec::with_capacity(POOL_N);
         for _ in 0..POOL_N {
             let bo = self.alloc_bo(w, h)?;
-            let dmabuf = crate::create_dmabuf_from_bo(&bo);
+            let dmabuf = crate::wayland::thread::create_dmabuf_from_bo(&bo);
             let server_fd = bo
                 .fd()
                 .map_err(|e| format!("dmabuf fd for the server: {e:?}"))?;
@@ -1032,7 +1032,7 @@ fn open(settings: &CaptureSettings) -> Option<GpuCapture> {
         return declined("software encoding was requested");
     }
     let node = settings.encode_node_index.max(0);
-    let driver = crate::get_gpu_driver(node);
+    let driver = crate::render_node::get_gpu_driver(node);
     if driver.is_empty() {
         return declined(&format!("encode node {node} has no readable render node"));
     }
@@ -1052,10 +1052,10 @@ fn open(settings: &CaptureSettings) -> Option<GpuCapture> {
         Err(e) => return declined(&format!("no GBM device on {}: {e:?}", x.device)),
     };
     // NVENC imports through an EGL display on the same device; VA-API needs none.
-    let wants_egl = crate::driver_selects_nvenc(&driver);
+    let wants_egl = crate::render_node::driver_selects_nvenc(&driver);
     let egl = GbmDevice::new(egl_file)
         .ok()
-        .and_then(|dev| crate::egl_display(dev).ok());
+        .and_then(|dev| crate::wayland::thread::egl_display(dev).ok());
     if wants_egl && egl.is_none() {
         return declined(&format!(
             "no EGL display on {} for the NVENC import",

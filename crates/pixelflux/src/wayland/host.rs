@@ -2432,7 +2432,9 @@ impl HostSession {
         if dx == 0.0 && dy == 0.0 {
             return;
         }
-        let steps = |value: f64| (value * crate::SCROLL_V120_PER_UNIT / 120.0).round() as i32;
+        let steps = |value: f64| {
+            (value * crate::wayland::thread::SCROLL_V120_PER_UNIT / 120.0).round() as i32
+        };
         let scroll =
             |axis: u32, value: f64, cont: &dyn Fn(f64, f64, bool), disc: &dyn Fn(u32, i32)| {
                 match steps(value) {
@@ -3925,7 +3927,7 @@ fn alloc_gpu_slot(
     let qh = queue.handle();
     let format = fourcc_to_gbm(fourcc);
     let bo = if modifiers.is_empty() {
-        crate::alloc_render_target(dev, w as u32, h as u32, format)
+        crate::wayland::thread::alloc_render_target(dev, w as u32, h as u32, format)
     } else {
         // Without the flags argument, which implies the rendering use asked for either
         // way: the entry point taking flags is Mesa 21.1 and later, and an extension
@@ -3936,10 +3938,10 @@ fn alloc_gpu_slot(
             format,
             modifiers.iter().map(|&m| gbm::Modifier::from(m)),
         )
-        .or_else(|_| crate::alloc_render_target(dev, w as u32, h as u32, format))
+        .or_else(|_| crate::wayland::thread::alloc_render_target(dev, w as u32, h as u32, format))
     }
     .map_err(|e| format!("GBM allocation {w}x{h}: {e:?}"))?;
-    let dmabuf = crate::create_dmabuf_from_bo(&bo);
+    let dmabuf = crate::wayland::thread::create_dmabuf_from_bo(&bo);
     let params = dmabuf_global.create_params(&qh, ());
     let modifier: u64 = dmabuf.format().modifier.into();
     for (i, handle) in dmabuf.handles().enumerate() {

@@ -400,7 +400,7 @@ impl Device {
         // NVIDIA's VA driver only decodes, and its constructor calls cuInit under the loader's
         // lock, while a cuInit in another thread loads libraries under CUDA's: each would wait
         // for the other.
-        if crate::get_gpu_driver(encode_node_index.max(0)).contains("nvidia") {
+        if crate::render_node::get_gpu_driver(encode_node_index.max(0)).contains("nvidia") {
             return Err(format!(
                 "{render_node} is NVIDIA's, whose VA driver encodes nothing"
             ));

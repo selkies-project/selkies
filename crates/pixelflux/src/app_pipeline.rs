@@ -42,7 +42,7 @@ use crate::report::StreamReport;
 use crate::{CaptureSettings, LiveTunables, StreamStats};
 
 /// The EGL display NVENC imports an application's dmabufs through, on the GBM device of the
-/// encode node: the same [`crate::egl_display`] the DRI3 capture opens for it, since an
+/// encode node: the same [`crate::wayland::thread::egl_display`] the DRI3 capture opens for it, since an
 /// application that pushes dmabufs owns no compositor or window whose display could serve.
 fn headless_egl(node_index: i32) -> Result<EGLDisplay, String> {
     let path = crate::render_node_path(node_index.max(0));
@@ -52,7 +52,7 @@ fn headless_egl(node_index: i32) -> Result<EGLDisplay, String> {
         .open(&path)
         .map_err(|e| format!("open {path}: {e}"))?;
     let gbm = GbmDevice::new(file).map_err(|e| format!("no GBM device on {path}: {e:?}"))?;
-    crate::egl_display(gbm)
+    crate::wayland::thread::egl_display(gbm)
 }
 
 /// Active input mode of an [`AppPipeline`].
@@ -216,8 +216,8 @@ impl AppPipeline {
 
         if want_dmabuf && !self.settings.use_cpu && self.settings.codec.is_video() {
             let node = self.settings.encode_node_index.max(0);
-            let driver = crate::get_gpu_driver(node);
-            let egl_ptr = if crate::driver_selects_nvenc(&driver) {
+            let driver = crate::render_node::get_gpu_driver(node);
+            let egl_ptr = if crate::render_node::driver_selects_nvenc(&driver) {
                 if self.headless_egl.is_none() {
                     match headless_egl(node) {
                         Ok(egl) => self.headless_egl = Some(egl),
@@ -233,7 +233,7 @@ impl AppPipeline {
                 ptr::null()
             };
 
-            if !crate::driver_selects_nvenc(&driver) || !egl_ptr.is_null() {
+            if !crate::render_node::driver_selects_nvenc(&driver) || !egl_ptr.is_null() {
                 let source = FrameSource::Dmabuf {
                     egl_display: egl_ptr,
                 };
@@ -282,7 +282,7 @@ impl AppPipeline {
     pub fn describe(report: &StreamReport) -> crate::report::StreamInfo {
         let mut info = report.info();
         if info.hardware && info.gpu.is_empty() {
-            info.gpu = crate::node_gpu_name(info.encode_node);
+            info.gpu = crate::wayland::thread::node_gpu_name(info.encode_node);
         }
         info
     }

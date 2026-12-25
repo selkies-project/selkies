@@ -175,8 +175,8 @@ fn probe_node(encode_node_index: i32) -> ProbeAnswer {
         probed.insert(node, Ok(served.clone()));
         return Ok(served);
     }
-    let driver = crate::get_gpu_driver(node);
-    let (backend, codecs) = if crate::driver_selects_nvenc(&driver) {
+    let driver = crate::render_node::get_gpu_driver(node);
+    let (backend, codecs) = if crate::render_node::driver_selects_nvenc(&driver) {
         ("nvenc", nvenc::probe_codecs(node))
     } else {
         ("vaapi", vaapi::probe_codecs(node))
@@ -2139,7 +2139,7 @@ fn select_for_codec(
     }
     if !software_forced {
         let node = settings.encode_node_index.max(0);
-        let driver = crate::get_gpu_driver(node);
+        let driver = crate::render_node::get_gpu_driver(node);
         crate::log::debug!("[{tag}] Encode node {node}, driver {driver}.");
         // What the node's probe settled holds for every capture start: a backend it could not
         // bring up, or a device with no engine for the codec, is not opened again.
@@ -2168,7 +2168,7 @@ fn select_for_codec(
         if let Some(reason) = settled {
             drop(prior);
             crate::report::encoder_reason(&reason);
-        } else if crate::driver_selects_nvenc(&driver) {
+        } else if crate::render_node::driver_selects_nvenc(&driver) {
             if let Some(FrameEncoder::Nvenc(mut enc)) = prior {
                 match enc.reconfigure_resolution(settings) {
                     Ok(resized) => {

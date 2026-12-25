@@ -252,7 +252,7 @@ struct Gpu {
 
 impl Gpu {
     fn open(path: &str) -> Result<Self, String> {
-        let (gbm, renderer) = crate::gpu_render_init(std::path::Path::new(path))?;
+        let (gbm, renderer) = crate::wayland::thread::gpu_render_init(std::path::Path::new(path))?;
         Ok(Self {
             gbm,
             renderer,
@@ -271,14 +271,14 @@ impl Gpu {
             .as_ref()
             .is_some_and(|(bo, _)| (bo.width(), bo.height()) == job.target);
         if !reuse {
-            let bo = crate::alloc_render_target(
+            let bo = crate::wayland::thread::alloc_render_target(
                 &self.gbm,
                 job.target.0,
                 job.target.1,
                 GbmFormat::Argb8888,
             )
             .map_err(|e| format!("allocate a {}x{} target: {e}", out.w, out.h))?;
-            let dmabuf = crate::create_dmabuf_from_bo(&bo);
+            let dmabuf = crate::wayland::thread::create_dmabuf_from_bo(&bo);
             self.target = Some((bo, dmabuf));
         }
         let sync = match &job.source {
@@ -491,7 +491,7 @@ where
 fn wait(sync: &SyncPoint) -> Result<(), String> {
     let reached = match sync.get::<EGLFence>() {
         Some(fence) => fence
-            .client_wait(Some(crate::RENDER_FENCE_TIMEOUT), true)
+            .client_wait(Some(crate::wayland::thread::RENDER_FENCE_TIMEOUT), true)
             .unwrap_or(false),
         None => sync.wait().is_ok(),
     };
@@ -500,7 +500,7 @@ fn wait(sync: &SyncPoint) -> Result<(), String> {
     } else {
         Err(format!(
             "the frame was not drawn within {:?}",
-            crate::RENDER_FENCE_TIMEOUT
+            crate::wayland::thread::RENDER_FENCE_TIMEOUT
         ))
     }
 }

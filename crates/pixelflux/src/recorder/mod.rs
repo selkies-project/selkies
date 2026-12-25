@@ -580,7 +580,11 @@ pub(crate) fn output_resized(id: u32, width: i32, height: i32, scale: f64) {
     settings.width = width;
     settings.height = height;
     settings.scale = scale;
-    if crate::wayland_owners().lock().unwrap().contains_key(&id) {
+    if crate::wayland::compositor::wayland_owners()
+        .lock()
+        .unwrap()
+        .contains_key(&id)
+    {
         return;
     }
     if let Some(tx) = crate::computer_use::wayland_command_sender() {
@@ -1177,7 +1181,7 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
     // display the compositor does not have leaves none.
     let own = match (backend, &wl_tx) {
         (PreferredBackend::Wayland, Some(cmd_tx))
-            if !crate::wayland_alive()
+            if !crate::wayland::compositor::wayland_alive()
                 .lock()
                 .unwrap()
                 .contains(&opts.display_id) =>
@@ -1271,7 +1275,11 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
                     // StartCapture has no reply; liveness shows up in the alive set.
                     let deadline = Instant::now() + Duration::from_secs(3);
                     loop {
-                        if crate::wayland_alive().lock().unwrap().contains(&display_id) {
+                        if crate::wayland::compositor::wayland_alive()
+                            .lock()
+                            .unwrap()
+                            .contains(&display_id)
+                        {
                             break;
                         }
                         if Instant::now() >= deadline {
@@ -1292,7 +1300,7 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
             // The other screens streaming already: a still one sends nothing until asked for
             // the keyframe its file opens on.
             if opts.all_screens {
-                let mut live: Vec<u32> = crate::wayland_alive()
+                let mut live: Vec<u32> = crate::wayland::compositor::wayland_alive()
                     .lock()
                     .unwrap()
                     .iter()
@@ -1310,7 +1318,10 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
         PreferredBackend::X11 => {
             let settings = own_capture_settings(&opts)?;
             let controls = Arc::new(crate::x11::Controls::new(&settings));
-            crate::live_x11().lock().unwrap().push(controls.clone());
+            crate::capture::live_x11()
+                .lock()
+                .unwrap()
+                .push(controls.clone());
             let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let err_slot2 = err_slot.clone();
             let (etid_tx, etid_rx) = mpsc::channel();
@@ -1330,7 +1341,7 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
                 Ok(_) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     let _ = join.join();
-                    crate::live_x11()
+                    crate::capture::live_x11()
                         .lock()
                         .unwrap()
                         .retain(|c| !Arc::ptr_eq(c, &controls));
@@ -1489,7 +1500,7 @@ pub fn stop() -> Result<RecordingStatus, String> {
         RecordingMode::X11Own { controls, join } => {
             controls.stop.store(true, Ordering::Relaxed);
             let _ = join.join();
-            crate::live_x11()
+            crate::capture::live_x11()
                 .lock()
                 .unwrap()
                 .retain(|c| !Arc::ptr_eq(c, &controls));
@@ -1497,7 +1508,7 @@ pub fn stop() -> Result<RecordingStatus, String> {
         RecordingMode::WaylandOwn { display_id } => {
             // A streaming client that reconfigured this display now owns it; the capture
             // must survive the recorder's exit.
-            let client_owns = crate::wayland_owners()
+            let client_owns = crate::wayland::compositor::wayland_owners()
                 .lock()
                 .unwrap()
                 .contains_key(&display_id);

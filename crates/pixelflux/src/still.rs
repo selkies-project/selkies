@@ -663,7 +663,7 @@ fn gather(job: &mut Job, bands: &mpsc::Receiver<GpuReadback>) -> bool {
         let Ok(band) = bands.recv() else {
             return false;
         };
-        let deadline = Instant::now() + crate::RENDER_FENCE_TIMEOUT;
+        let deadline = Instant::now() + crate::wayland::thread::RENDER_FENCE_TIMEOUT;
         if let Err(e) = band.read(deadline, |rows| job.pixels.extend_from_slice(rows)) {
             crate::log::debug!("[Still] {e}.");
             job.cancel.store(true, Ordering::Relaxed);

@@ -1412,7 +1412,9 @@ pub(crate) fn app_wayland_socket_path() -> Option<String> {
         .clone()
         .or_else(|| std::env::var("PIXELFLUX_APP_WAYLAND_DISPLAY").ok())
         .filter(|s| !s.is_empty())?;
-    if crate::wait_socket_name(Duration::from_millis(0)).as_deref() == Some(name.as_str()) {
+    if crate::wayland::compositor::wait_socket_name(Duration::from_millis(0)).as_deref()
+        == Some(name.as_str())
+    {
         return None;
     }
     crate::wayland::wlclient::socket_path(&name)

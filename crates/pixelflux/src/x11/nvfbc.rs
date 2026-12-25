@@ -848,8 +848,8 @@ fn open(settings: &CaptureSettings) -> Option<GpuCapture> {
         return declined("a watermark is composited into the frame");
     }
     let node = settings.encode_node_index.max(0);
-    let driver = crate::get_gpu_driver(node);
-    if !crate::driver_selects_nvenc(&driver) {
+    let driver = crate::render_node::get_gpu_driver(node);
+    if !crate::render_node::driver_selects_nvenc(&driver) {
         return declined(&format!("the encode node's driver is {driver}"));
     }
     if crate::encoders::ten_bit_is_softwares(settings) {
