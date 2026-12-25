@@ -268,6 +268,24 @@ pub fn assemble(codec: Codec, parts: &[Bytes]) -> Bytes {
     Bytes::from(out)
 }
 
+/// Whether an uplink frame decodes without the ones before it, read from its bitstream; an
+/// audio frame always does.
+pub fn is_keyframe(codec: Codec, data: &Bytes) -> bool {
+    match codec {
+        Codec::H264 => h264::split_bitstream(data)
+            .iter()
+            .any(|n| n.first().is_some_and(|b| matches!(b & 0x1F, 5 | 7))),
+        Codec::H265 => h265::is_key(&h264::split_bitstream(data)),
+        // The frame tag's clear lowest bit and the start code after it (RFC 6386 9.1).
+        Codec::Vp8 => {
+            data.first().is_some_and(|b| b & 1 == 0) && data.get(3..6) == Some(&[0x9D, 0x01, 0x2A])
+        }
+        Codec::Vp9 => vp9::is_key(data),
+        Codec::Av1 => av1::obus(data).is_ok_and(|obus| av1::is_key(&obus)),
+        _ => true,
+    }
+}
+
 /// The dynamic payload type of the first video codec the offer carries.
 const FIRST_VIDEO_PT: u8 = 97;
 
