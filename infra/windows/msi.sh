@@ -29,5 +29,5 @@ wixl --arch x64 --ext ui -D "Version=${NUMBERS}" -D "FullVersion=${VERSION}" -D 
 msibuild "${MSI}" -q 'CREATE TABLE `DrLocator` (`Signature_` CHAR(72) NOT NULL, `Parent` CHAR(72), `Path` CHAR(255), `Depth` SHORT PRIMARY KEY `Signature_`, `Parent`, `Path`)' \
     "INSERT INTO \`DrLocator\` (\`Signature_\`, \`Path\`, \`Depth\`) VALUES ('HandMade', '[ProgramFiles64Folder]Selkies', 0)" \
     "INSERT INTO \`AppSearch\` (\`Property\`, \`Signature_\`) VALUES ('HANDMADE', 'HandMade')" \
-    "UPDATE \`Property\` SET \`Value\` = 'NEWER;REPLACED;SERVICEFOUND;HANDMADE' WHERE \`Property\` = 'SecureCustomProperties'"
+    "UPDATE \`Property\` SET \`Value\` = 'NEWER;REPLACED;SERVICEFOUND;SERVICEKEPT;FIREWALLKEPT;HANDMADE' WHERE \`Property\` = 'SecureCustomProperties'"
 echo "${MSI}"

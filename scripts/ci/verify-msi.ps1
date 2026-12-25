@@ -45,12 +45,13 @@ function Assert-Gone {
 $version = & (Get-Item "$Media/*.exe").FullName --version
 Assert ($LASTEXITCODE -eq 0 -and "$version" -match 'selkies .* web client: embedded') "the program runs: $version"
 
-# A signature is held to these fields, so every program states the same
+# A signature is held to these fields, so every program states the same: the version in the files' names
+$expected = (Get-Item "$Media/*.exe").BaseName -replace '^selkies-(.+)-x86_64$', '$1'
 function Assert-Fields([string]$program) {
     $fields = (Get-Item $program).VersionInfo
     Assert ($fields.ProductName -eq 'Selkies' -and $fields.CompanyName -eq 'Selkies Project') "$program names its product and publisher"
-    Assert ("$version" -match [regex]::Escape($fields.ProductVersion) -and $fields.FileVersion -eq $fields.ProductVersion) `
-        "$program is of version $($fields.ProductVersion)"
+    Assert ($fields.ProductVersion -eq $expected -and $fields.FileVersion -eq $expected) `
+        "$program is of version $expected (it says $($fields.ProductVersion) and $($fields.FileVersion))"
 }
 Assert-Fields (Get-Item "$Media/*.exe").FullName
 
@@ -94,15 +95,20 @@ Assert ((Get-Installed).ProcessId -eq $service.ProcessId) 'a repair leaves the s
 & "$folder\selkies.exe" service install --port 8099 --basic-auth-password-file AppData\Local\Selkies\password.txt
 Assert ($LASTEXITCODE -eq 0) 'the service is installed with arguments of our own'
 $path = (Get-Installed).PathName
+Get-Rules | Where-Object { ($_ | Get-NetFirewallPortFilter).Protocol -eq 'TCP' } | Set-NetFirewallRule -RemoteAddress 192.0.2.1
 Invoke-Installer "/i `"$second`""
 $service = Get-Installed
 Assert ($service.PathName -eq $path) "an upgrade keeps the arguments: $path"
 Assert ($service.State -eq 'Running') 'the service runs after the upgrade'
 Assert ((Get-Rules).Count -eq 2) 'the rules are there once after the upgrade'
+Assert ('192.0.2.1' -in (Get-Rules | Get-NetFirewallAddressFilter).RemoteAddress) 'a rule that was narrowed stays narrow'
 Invoke-Installer "/i `"$first`"" 1603
 Assert ((Get-Installed).State -eq 'Running') 'an older version is refused and changes nothing'
-# What a server started by hand leaves: a rule Windows made as it asked, and what is kept of the user
-$rule = @{ DisplayName = 'selkies.exe'; Program = "$folder\selkies.exe"; Direction = 'Inbound'; Action = 'Block' }
+Invoke-Installer "/i `"$second`" REMOVE=Service"
+Assert ($null -eq (Get-Installed)) 'the service alone is removed'
+# What a server started by hand leaves: a rule Windows made as it asked, which has the path in lower
+# case, and what is kept of the user
+$rule = @{ DisplayName = 'selkies.exe'; Program = "$folder\selkies.exe".ToLower(); Direction = 'Inbound'; Action = 'Block' }
 New-NetFirewallRule @rule | Out-Null
 $kept = Join-Path $env:LOCALAPPDATA 'Selkies'
 'the password' | & "$folder\selkies.exe" service password

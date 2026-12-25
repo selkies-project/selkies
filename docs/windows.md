@@ -32,9 +32,11 @@ gh attestation verify selkies-<version>-x86_64.msi --repo selkies-project/selkie
 
 ### Upgrade and remove
 
-Open the installer of a newer version to upgrade. It stops the service, exchanges the programs, and starts the service again; its arguments, the firewall rule, and every user's password and settings stay. A server that was started by hand goes on with the old version until you restart it. An older version is refused while a newer one is installed.
+Open the installer of a newer version to upgrade. It stops the service, exchanges the programs, and starts the service again; its arguments, the firewall rules as they are by then, and every user's password and settings stay. A server that was started by hand goes on with the old version until you restart it. An older version is refused while a newer one is installed, except that a release and its pre-releases replace one another.
 
 Remove Selkies in Windows' settings under **Apps**. That takes the programs, the service with its helper, one that `selkies.exe service install` made included, and the firewall rules for the program, those Windows made when it asked about it among them. Of the user who removes it, it also takes the server's certificate and key, the password, the logs, and a saved display layout. Your own files in `%LOCALAPPDATA%\Selkies` stay: `rtc.json`, a tokens file, and printed documents.
+
+Once a removal has begun to take these, breaking it off does not bring them back.
 
 What is kept of another user stays too, since the installer does not reach into other profiles. Have each run `"C:\Program Files\Selkies\selkies.exe" service forget` before you remove it, or delete `%LOCALAPPDATA%\Selkies` by hand.
 
@@ -72,7 +74,7 @@ msiexec /i selkies-<version>-x86_64.msi ADDLOCAL=Selkies,Service,Firewall /qn
 
 Add `/l*v selkies.log` for a log. Where the service cannot be installed, nothing is, and the Application log of the Event Viewer says why.
 
-An upgrade keeps them and needs no `ADDLOCAL`. For a server with other arguments, leave `Service` out and install the service [with your own](#as-a-service), or change the one that is there: remove it with `service uninstall` and install it again. The installer takes no password, since its log holds what it is given.
+An upgrade keeps them and needs no `ADDLOCAL`; `REMOVE=Service` or `REMOVE=Firewall` takes one back. Where the service runs a copy of the program from another folder, the installer stops and says so. For a server with other arguments, leave `Service` out and install the service [with your own](#as-a-service), or change the one that is there: remove it with `service uninstall` and install it again. The installer takes no password, since its log holds what it is given.
 
 The folder is fixed, because the service runs what is in it as SYSTEM. For the same reason the installer refuses a `C:\Program Files\Selkies` that it did not make itself: remove a service that runs from there, move the folder elsewhere, and start again.
 

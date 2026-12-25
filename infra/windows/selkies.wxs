@@ -8,8 +8,10 @@
 
   It puts the programs into Program Files\Selkies for every user of the machine.
   The service and the firewall rule are features of their own, off unless they
-  are asked for, in the first dialog or with ADDLOCAL on the command line, and an
-  upgrade keeps the choice.
+  are asked for, in the first dialog or with ADDLOCAL on the command line. An
+  upgrade keeps the choice and does not carry it out again: the choices of the
+  version before are read (SERVICEKEPT, FIREWALLKEPT), so a rule an administrator
+  narrowed or a service they removed is left as it is.
 
   The folder has no property to move it by: what the service runs as SYSTEM has
   to be where administrators alone write. A folder of that name that no installer
@@ -18,7 +20,8 @@
 
   The service is made by the program's own `service install`, with its checks,
   privileges, and restarts, and only where there is none, so an upgrade keeps the
-  arguments of the one that is there. Everything else is the installer's own
+  arguments of the one that is there. A service that runs a copy from elsewhere is
+  refused: no upgrade would reach what runs there as SYSTEM. Everything else is the installer's own
   tables, which it can roll back: StopServices ends the service before a file is
   touched, and DeleteServices removes it with the product, but not with the old
   product of an upgrade.
@@ -60,6 +63,13 @@
       <RegistrySearch Id="ServiceFound" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\Selkies"
                       Name="ImagePath" Type="raw" Win64="yes" />
     </Property>
+    <Property Id="SERVICEKEPT" Secure="yes">
+      <RegistrySearch Id="ServiceKept" Root="HKLM" Key="Software\Selkies\Setup" Name="Service" Type="raw" Win64="yes" />
+    </Property>
+    <Property Id="FIREWALLKEPT" Secure="yes">
+      <RegistrySearch Id="FirewallKept" Root="HKLM" Key="Software\Selkies\Setup" Name="Firewall" Type="raw" Win64="yes" />
+    </Property>
+    <Condition Message="The service Selkies runs a copy of the program from another folder. Remove it with that copy (selkies.exe service uninstall, as administrator), and start again.">Installed OR NOT SERVICEFOUND OR SERVICEFOUND ~&gt;&lt; "\Program Files\Selkies\selkies.exe"</Condition>
     <!-- The server has no window that could be asked to close: the service ends its own, and one that
          was started by hand runs on until it ends, its file moved out of the way. -->
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
@@ -126,6 +136,8 @@
     <CustomAction Id="InstallService" FileKey="selkies.exe"
                   ExeCommand="service install --basic-auth-password-file AppData\Local\Selkies\password.txt"
                   Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RemoveService" FileKey="selkies.exe" ExeCommand="service uninstall"
+                  Execute="deferred" Impersonate="no" Return="check" />
     <!-- Not StartServices, which fails where there is no service -->
     <CustomAction Id="StartService" Property="ScExe" ExeCommand="start Selkies"
                   Execute="deferred" Impersonate="no" Return="ignore" />
@@ -160,15 +172,16 @@
       <DeleteServices>NOT UPGRADINGPRODUCTCODE</DeleteServices>
       <Custom Action="NameSc" Sequence="1001" />
       <Custom Action="NameNetsh" Sequence="1002" />
-      <!-- Between StopServices (1900) and RemoveFiles (3500) -->
-      <Custom Action="ForgetUser" Sequence="1950">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
-      <Custom Action="UndoRule" Sequence="6401">&amp;Firewall=3 AND NOT Installed AND NOT REPLACED</Custom>
-      <Custom Action="RemoveRule" Sequence="6402">(&amp;Firewall=3 AND !Firewall&lt;&gt;3) OR ((&amp;Firewall=2 OR REMOVE~="ALL") AND NOT UPGRADINGPRODUCTCODE)</Custom>
-      <Custom Action="AddTcpRule" Sequence="6403">&amp;Firewall=3 AND !Firewall&lt;&gt;3</Custom>
-      <Custom Action="AddUdpRule" Sequence="6404">&amp;Firewall=3 AND !Firewall&lt;&gt;3</Custom>
-      <Custom Action="UndoService" Sequence="6405">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND</Custom>
-      <Custom Action="InstallService" Sequence="6406">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND</Custom>
-      <Custom Action="StartService" Sequence="6407">SERVICEFOUND AND NOT REINSTALL AND NOT REMOVE~="ALL"</Custom>
+      <!-- As late as the program is there, before RemoveFiles (3500): nothing brings back what it takes -->
+      <Custom Action="ForgetUser" Sequence="3499">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="UndoRule" Sequence="6401">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
+      <Custom Action="RemoveRule" Sequence="6402">(&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT) OR ((&amp;Firewall=2 OR REMOVE~="ALL") AND NOT UPGRADINGPRODUCTCODE)</Custom>
+      <Custom Action="AddTcpRule" Sequence="6403">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
+      <Custom Action="AddUdpRule" Sequence="6404">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
+      <Custom Action="UndoService" Sequence="6405">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND AND NOT SERVICEKEPT</Custom>
+      <Custom Action="InstallService" Sequence="6406">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND AND NOT SERVICEKEPT</Custom>
+      <Custom Action="RemoveService" Sequence="6407">&amp;Service=2 AND SERVICEFOUND AND NOT REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="StartService" Sequence="6408">SERVICEFOUND AND NOT &amp;Service=2 AND NOT REINSTALL AND NOT REMOVE~="ALL"</Custom>
     </InstallExecuteSequence>
     <UIRef Id="SetupUI" />
   </Product>

@@ -72,6 +72,8 @@ cd "${SRC}"
 # version in each, and its icon. The strings are UTF-8 to windres.
 NUMBERS="$(printf '%s' "${VERSION}" | sed -nE 's/^([0-9]+)\.([0-9]+)\.([0-9]+).*$/\1,\2,\3,0/p')"
 [ -n "${NUMBERS}" ] || { echo "build.sh: ${VERSION} does not begin with three numbers" >&2; exit 1; }
+# The libraries of Windows 10 the programs may need; one that is not here is looked up, then added
+SYSTEM='advapi32|avrt|bcrypt|bcryptprimitives|cfgmgr32|combase|crypt32|d3d11|d3dcompiler_47|dwmapi|dxgi|gdi32|iphlpapi|kernel32|mmdevapi|msvcrt|netapi32|ntdll|ole32|oleaut32|pdh|powrprof|propsys|psapi|secur32|setupapi|shell32|user32|userenv|winmm|ws2_32|wtsapi32'
 for program in selkies selkies-display-agent; do
     case "${program}" in
         selkies) what="Selkies, streams this desktop to a web browser" ;;
@@ -107,8 +109,8 @@ EOF
     cp "${CARGO_TARGET_DIR}/${TARGET}/${PROFILE}/${program}.exe" "${OUT}/"
     imports="$("${CROSS}-objdump" -p "${OUT}/${program}.exe" | sed -n 's/^.*DLL Name: //p' | sort -fu)"
     [ -n "${imports}" ] || { echo "build.sh: ${program}.exe imports nothing" >&2; exit 1; }
-    if echo "${imports}" | grep -iE '^(lib|vcruntime|msvcp|zlib)'; then
-        echo "build.sh: ${program}.exe needs the libraries above, which Windows does not have" >&2
+    if echo "${imports}" | grep -viE "^(api-ms-win-core-[a-z0-9-]+|${SYSTEM})\.dll\$"; then
+        echo "build.sh: ${program}.exe needs the libraries above, which are not known to be in every Windows 10" >&2
         exit 1
     fi
 done
