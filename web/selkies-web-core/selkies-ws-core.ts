@@ -10055,6 +10055,11 @@ class WorkerWebSocket {
               window.webrtcInput.rumble(slot, strong, weak, ms);
             }
             else if (typeof systemMsg.action === 'string' &&
+                systemMsg.action.startsWith('light,') && window.webrtcInput) {
+              const [slot, ...color] = systemMsg.action.split(',').slice(1).map(Number);
+              window.webrtcInput.gamepadLight(slot, color);
+            }
+            else if (typeof systemMsg.action === 'string' &&
                 systemMsg.action.startsWith('pointer,') && window.webrtcInput) {
               window.webrtcInput.onPointerEcho(systemMsg.action);
             }

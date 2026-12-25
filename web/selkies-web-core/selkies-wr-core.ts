@@ -3839,6 +3839,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					if (input) input.rumble(slot, strong, weak, ms);
 					return;
 				}
+				if (action.startsWith('light,')) {
+					const [slot, ...color] = action.split(',').slice(1).map(Number);
+					if (input) input.gamepadLight(slot, color);
+					return;
+				}
 				if (action.startsWith('pointer,')) {
 					if (input) input.onPointerEcho(action);
 					return;

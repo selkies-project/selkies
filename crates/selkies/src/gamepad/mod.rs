@@ -34,12 +34,16 @@
 //! driving the slot as the system action `rumble,<slot>,<strong>,<weak>,<ms>`, through the
 //! [`GamepadHost`] the transport wires.
 //!
-//! On Windows a slot is an Xbox 360 controller of the ViGEmBus driver (`pad_win.rs`); there is no
-//! interposer and no kernel device beside it.
+//! On Windows a slot is an Xbox 360 controller of the ViGEmBus driver (`pad_win.rs`), or a
+//! DualShock 4 while a client with motion drives it, whose light bar goes to that client as the
+//! system action `light,<slot>,<red>,<green>,<blue>`; there is no interposer and no kernel
+//! device beside it.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 pub mod abi;
+#[cfg(any(windows, test))]
+mod dualshock;
 pub mod ff;
 pub mod mapper;
 pub mod motion;
@@ -198,6 +202,15 @@ impl GamepadSlots {
                         slots.relay_rumble(index, strong, weak_level, ms);
                     }
                 })));
+                #[cfg(windows)]
+                {
+                    let weak = this.clone();
+                    pad.set_on_light(Some(Arc::new(move |[red, green, blue]| {
+                        if let Some(slots) = weak.upgrade() {
+                            slots.relay(index, &format!("light,{index},{red},{green},{blue}"));
+                        }
+                    })));
+                }
             }
             GamepadSlots {
                 socket_dir: socket_dir.to_path_buf(),
@@ -242,7 +255,7 @@ impl GamepadSlots {
 
     /// Whether a slot takes a pad's motion: applications read the slots through the Input
     /// Interposer, which serves their sensors, rather than kernel devices, which nothing would
-    /// pair with sensors.
+    /// pair with sensors. On Windows the slot is given a controller that has them.
     pub fn motion_available(&self) -> bool {
         !self.uinput_enabled
     }
@@ -519,16 +532,21 @@ impl GamepadSlots {
         self.heartbeats.lock().contains_key(&index)
     }
 
-    /// Send a pad's rumble to the one client driving its slot; with no client driving it, to
-    /// nobody.
+    /// Send a pad's rumble to the client driving its slot.
     fn relay_rumble(&self, index: usize, strong: f64, weak: f64, duration_ms: u32) {
+        self.relay(
+            index,
+            &format!("rumble,{index},{strong:.3},{weak:.3},{duration_ms}"),
+        );
+    }
+
+    /// Send a system action to the one client driving slot `index`; with no client driving it,
+    /// to nobody.
+    fn relay(&self, index: usize, action: &str) {
         let conn = self.associations.lock().get(&index).map(|a| a.conn);
         let host = self.host.read().clone();
         if let (Some(conn), Some(host)) = (conn, host) {
-            host.send_system_action(
-                conn,
-                &format!("rumble,{index},{strong:.3},{weak:.3},{duration_ms}"),
-            );
+            host.send_system_action(conn, action);
         }
     }
 

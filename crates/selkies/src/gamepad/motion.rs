@@ -29,7 +29,7 @@ pub const GYRO_RES_PER_DEG_S: i32 = 1024;
 /// The ranges it declares, 4 g and 2048 degrees a second either way.
 const ACCEL_RANGE: i32 = 4 * ACCEL_RES_PER_G;
 const GYRO_RANGE: i32 = 2048 * GYRO_RES_PER_DEG_S;
-const STANDARD_GRAVITY: f64 = 9.80665;
+pub const STANDARD_GRAVITY: f64 = 9.80665;
 
 /// One reading of a client's motion: acceleration including gravity in m/s², rotation in
 /// degrees a second about each axis, and the client's sample time in microseconds, which wraps.

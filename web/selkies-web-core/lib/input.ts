@@ -72,7 +72,8 @@
  * changes, the latter also where trackpad mode gets no pointer echo; `js,c`,
  * `js,d`, `js,b`, `js,a`, and `js,h` for gamepads, whose
  * rumble comes back as the system action `rumble,<slot>,<strong>,<weak>,<ms>`
- * (`rumble`); `_pointer_echo,<0|1>` in trackpad mode, answered by the system
+ * (`rumble`), and the light bar's color as `light,<slot>,<red>,<green>,<blue>`
+ * (`gamepadLight`); `_pointer_echo,<0|1>` in trackpad mode, answered by the system
  * action `pointer,<display>,<x>,<y>,<scale>,<seq>` or `pointer,none`;
  * where the session takes a touchpad's scroll as a finger's, `sf,<dx>,<dy>`
  * in stream pixels and `sfe` at its end (`setFingerScroll`); and, from a
@@ -6976,6 +6977,20 @@ export class Input {
         }
         if (slot !== this._gamepadIndex()) return;
         this.gamepadManager.rumble(strong, weak, durationMs);
+    }
+
+    /**
+     * Shows the color a game gives the light bar of a slot's controller
+     * (`light,<slot>,<red>,<green>,<blue>`), on the on-screen touch gamepad
+     * where its pad drives the slot: a slot has a light bar only while a pad
+     * with motion drives it, and the browser sets none on a physical one.
+     * @param slot Zero-based server slot.
+     * @param color Red, green, and blue, 0 to 255; black for a light that is off.
+     */
+    gamepadLight(slot: number, color: number[]): void {
+        const position = this._touchGamepadPosition();
+        if (position === null || this._gamepadIndex(position) !== slot) return;
+        window.postMessage({ type: 'TOUCH_GAMEPAD_LIGHT', payload: { color } }, window.location.origin);
     }
 
     /**

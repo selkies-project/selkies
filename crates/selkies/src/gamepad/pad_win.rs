@@ -6,8 +6,13 @@
 
 //! Virtual gamepad slots on Windows through the ViGEmClient library, statically linked
 //! from the vendored source in `vendor/vigemclient` (built by `build.rs`). Each slot
-//! presents an Xbox 360 controller to the desktop and drives it from the browser Gamepad API
-//! changes the server receives. The ViGEmBus driver itself is an external prerequisite,
+//! presents an Xbox 360 controller to the desktop, which every game takes, and drives it from
+//! the browser Gamepad API changes the server receives. While a client with motion drives the
+//! slot it is a DualShock 4 instead ([`super::dualshock`]), as an Xbox 360 one has no sensors:
+//! games read its gyroscope and accelerometer, its touchpad is pressed by the button some
+//! browsers report past the standard ones, and the color a game gives its light bar goes to the
+//! client as its rumble does. The one is unplugged for the other, so the games see a
+//! controller leave and another come. The ViGEmBus driver itself is an external prerequisite,
 //! documented in `docs/windows-drivers.md`; without it `start` reports that no device came
 //! up, the same answer a Linux host without a virtual device gives.
 //!
@@ -17,21 +22,42 @@
 
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::dualshock::{DualShock, REPORT_SIZE};
 use super::mapper;
+use super::motion::MotionSample;
 use super::xinput::Report;
 
+/// The client button that is a DualShock's touchpad pressed, past those of the standard mapping.
+const TOUCHPAD_BUTTON: u32 = 17;
 /// ViGEm reports success with this value, not zero.
 const VIGEM_SUCCESS: u32 = 0x2000_0000;
+/// Its word that the driver takes no motion, which it does from version 1.17 on.
+const VIGEM_NOT_SUPPORTED: u32 = 0xe000_0016;
 
 /// What a pad tells the client to play: each motor's level, 0 to 1, and how long in ms.
 pub type RumbleSink = Arc<dyn Fn(f64, f64, u32) + Send + Sync>;
+/// What a pad tells the client of its light bar: the color's red, green, and blue.
+pub type LightSink = Arc<dyn Fn([u8; 3]) + Send + Sync>;
 
 /// How long one ViGEm vibration report plays for. ViGEm reports motor levels with no
 /// duration, so each report is relayed as a one-second effect: the next report renews it,
 /// a zero report cuts it short, and the client clamps it to its own maximum either way.
 const RUMBLE_DURATION_MS: u32 = 1000;
+
+/// ViGEm's `DS4_REPORT_EX`.
+#[repr(C)]
+struct DualShockReport([u8; REPORT_SIZE]);
+
+/// ViGEm's `DS4_LIGHTBAR_COLOR`.
+#[repr(C)]
+struct LightBar {
+    red: u8,
+    green: u8,
+    blue: u8,
+}
 
 unsafe extern "C" {
     fn vigem_alloc() -> *mut c_void;
@@ -50,23 +76,40 @@ unsafe extern "C" {
         user_data: *mut c_void,
     ) -> u32;
     fn vigem_target_x360_unregister_notification(target: *mut c_void);
+    fn vigem_target_ds4_alloc() -> *mut c_void;
+    fn vigem_target_ds4_update_ex(
+        client: *mut c_void,
+        target: *mut c_void,
+        report: DualShockReport,
+    ) -> u32;
+    fn vigem_target_ds4_register_notification(
+        client: *mut c_void,
+        target: *mut c_void,
+        notification: unsafe extern "C" fn(*mut c_void, *mut c_void, u8, u8, LightBar, *mut c_void),
+        user_data: *mut c_void,
+    ) -> u32;
+    fn vigem_target_ds4_unregister_notification(target: *mut c_void);
 }
 
-/// ViGEm's word that a game's vibration level changed: both motors and the LED index,
-/// with the rumble holder the target registered as user data.
-unsafe extern "C" fn on_vibration(
-    _client: *mut c_void,
-    _target: *mut c_void,
-    large_motor: u8,
-    small_motor: u8,
-    _led: u8,
-    user_data: *mut c_void,
-) {
-    // SAFETY: the registering `Client` keeps the holder alive until it unregisters this
-    // callback in its drop, and passes its pointer as the user data.
-    unsafe {
-        let holder = &*user_data.cast::<Mutex<Option<RumbleSink>>>();
-        let sink = holder.lock().ok().and_then(|held| held.clone());
+/// What a game plays on the pad and where it is sent, apart from the pad's state, so that
+/// ViGEm's notification thread reads it without the lock a state update may hold.
+#[derive(Default)]
+struct Outputs {
+    rumble: Mutex<Option<RumbleSink>>,
+    light: Mutex<Light>,
+}
+
+/// The light bar: where its color goes, and the last one a game gave it.
+#[derive(Default)]
+struct Light {
+    sink: Option<LightSink>,
+    color: Option<[u8; 3]>,
+}
+
+impl Outputs {
+    /// Relay both motors' levels.
+    fn rumble(&self, large_motor: u8, small_motor: u8) {
+        let sink = self.rumble.lock().ok().and_then(|held| held.clone());
         if let Some(sink) = sink {
             sink(
                 f64::from(large_motor) / 255.0,
@@ -75,14 +118,78 @@ unsafe extern "C" fn on_vibration(
             );
         }
     }
+
+    /// Relay the light bar's color where it is another than before.
+    fn light(&self, color: Option<[u8; 3]>) {
+        let Ok(mut light) = self.light.lock() else {
+            return;
+        };
+        if light.color == color {
+            return;
+        }
+        light.color = color;
+        let sink = light.sink.clone();
+        drop(light);
+        if let Some(sink) = sink {
+            sink(color.unwrap_or_default());
+        }
+    }
+
+    /// Relay the light bar's color again, if it has one.
+    fn replay_light(&self) {
+        let told = self.light.lock().ok();
+        let told = told.and_then(|light| light.sink.clone().zip(light.color));
+        if let Some((sink, color)) = told {
+            sink(color);
+        }
+    }
 }
 
-/// One connected virtual controller: the client handle, its target, and the rumble holder
+/// ViGEm's word that a game's vibration level changed: both motors and the LED index,
+/// with the outputs the target registered as user data.
+unsafe extern "C" fn on_vibration(
+    _client: *mut c_void,
+    _target: *mut c_void,
+    large_motor: u8,
+    small_motor: u8,
+    _led: u8,
+    user_data: *mut c_void,
+) {
+    // SAFETY: the registering `Client` keeps the outputs alive until it unregisters this
+    // callback in its drop, and passes their pointer as the user data.
+    let outputs = unsafe { &*user_data.cast::<Outputs>() };
+    outputs.rumble(large_motor, small_motor);
+}
+
+/// ViGEm's word that a game set a DualShock's motors and light bar, which come together.
+unsafe extern "C" fn on_dualshock_output(
+    _client: *mut c_void,
+    _target: *mut c_void,
+    large_motor: u8,
+    small_motor: u8,
+    light: LightBar,
+    user_data: *mut c_void,
+) {
+    // SAFETY: as in `on_vibration`.
+    let outputs = unsafe { &*user_data.cast::<Outputs>() };
+    outputs.rumble(large_motor, small_motor);
+    outputs.light(Some([light.red, light.green, light.blue]));
+}
+
+/// The controllers a slot can be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Xbox360,
+    DualShock4,
+}
+
+/// One connected virtual controller: the client handle, its target, and the outputs
 /// the target's notification callback reads, kept alive here until the drop unregisters it.
 struct Client {
     handle: *mut c_void,
     target: *mut c_void,
-    _rumble: Arc<Mutex<Option<RumbleSink>>>,
+    kind: Kind,
+    _outputs: Arc<Outputs>,
 }
 
 // The pointers are used only while the slot's mutex is held, including on drop.
@@ -94,8 +201,11 @@ impl Drop for Client {
         unsafe {
             if !self.target.is_null() {
                 // Ends the notification thread, which reads the target, the client, and the
-                // rumble holder, all freed next.
-                vigem_target_x360_unregister_notification(self.target);
+                // outputs, all freed next.
+                match self.kind {
+                    Kind::Xbox360 => vigem_target_x360_unregister_notification(self.target),
+                    Kind::DualShock4 => vigem_target_ds4_unregister_notification(self.target),
+                }
             }
             if !self.target.is_null() {
                 vigem_target_remove(self.handle, self.target);
@@ -110,7 +220,13 @@ impl Drop for Client {
 }
 
 impl Client {
-    fn open(index: usize, rumble: Arc<Mutex<Option<RumbleSink>>>) -> Result<Self, String> {
+    /// A new controller of `kind` at the state `state`, whose outputs go to `outputs`.
+    fn open(
+        index: usize,
+        kind: Kind,
+        outputs: Arc<Outputs>,
+        state: &State,
+    ) -> Result<Self, String> {
         unsafe {
             let handle = vigem_alloc();
             if handle.is_null() {
@@ -121,11 +237,14 @@ impl Client {
                 vigem_free(handle);
                 return Err(format!("ViGEmBus connect failed: {status:#x}"));
             }
-            let target = vigem_target_x360_alloc();
+            let target = match kind {
+                Kind::Xbox360 => vigem_target_x360_alloc(),
+                Kind::DualShock4 => vigem_target_ds4_alloc(),
+            };
             if target.is_null() {
                 vigem_disconnect(handle);
                 vigem_free(handle);
-                return Err("vigem_target_x360_alloc returned no target".to_string());
+                return Err("ViGEmClient made no target".to_string());
             }
             if vigem_target_add(handle, target) != VIGEM_SUCCESS {
                 vigem_target_free(target);
@@ -133,44 +252,85 @@ impl Client {
                 vigem_free(handle);
                 return Err("ViGEmBus refused a virtual controller".to_string());
             }
-            // SAFETY: `rumble` moves into the client below and outlives the registration,
-            // which the client's drop removes before anything is freed.
-            let status = vigem_target_x360_register_notification(
+            let client = Self {
                 handle,
                 target,
-                on_vibration,
-                Arc::as_ptr(&rumble).cast_mut().cast(),
-            );
+                kind,
+                _outputs: outputs.clone(),
+            };
+            match client.update(state) {
+                VIGEM_SUCCESS => {}
+                VIGEM_NOT_SUPPORTED => {
+                    return Err("this ViGEmBus takes no motion; 1.17 and later do".to_string());
+                }
+                status => return Err(format!("the controller took no state: {status:#x}")),
+            }
+            // The client keeps the outputs alive past the registration, which its drop removes.
+            let outputs = Arc::as_ptr(&outputs).cast_mut().cast();
+            let status = match kind {
+                Kind::Xbox360 => {
+                    vigem_target_x360_register_notification(handle, target, on_vibration, outputs)
+                }
+                Kind::DualShock4 => vigem_target_ds4_register_notification(
+                    handle,
+                    target,
+                    on_dualshock_output,
+                    outputs,
+                ),
+            };
             if status != VIGEM_SUCCESS {
                 log::warn!(target: "gamepad", "slot {index}: rumble notifications unavailable: {status:#x}");
             }
-            Ok(Self {
-                handle,
-                target,
-                _rumble: rumble,
-            })
+            Ok(client)
         }
     }
 
-    fn update(&self, report: Report) -> bool {
-        // SAFETY: both handles are live until this client drops, and `Report` has the layout of
-        // the report the library takes by value.
-        unsafe { vigem_target_x360_update(self.handle, self.target, report) == VIGEM_SUCCESS }
+    /// Give the controller the state `state`; ViGEm's status.
+    fn update(&self, state: &State) -> u32 {
+        // SAFETY: both handles are live until this client drops, and each report has the layout
+        // of the one the library takes by value.
+        unsafe {
+            match self.kind {
+                Kind::Xbox360 => vigem_target_x360_update(self.handle, self.target, state.pad),
+                Kind::DualShock4 => {
+                    let report = DualShockReport(state.shock.report(&state.pad));
+                    vigem_target_ds4_update_ex(self.handle, self.target, report)
+                }
+            }
+        }
     }
 }
 
-/// One virtual Xbox 360 controller.
+/// What the client holds: the controls of every pad, and what a DualShock 4 has beside them.
+#[derive(Clone, Copy, Default)]
+struct State {
+    pad: Report,
+    shock: DualShock,
+}
+
+/// One virtual controller.
 pub struct Pad {
     index: usize,
     inner: Mutex<Inner>,
-    /// The rumble sink apart from `inner`, so ViGEm's notification thread can read it
-    /// without the pad lock a state update may hold.
-    rumble_sink: Arc<Mutex<Option<RumbleSink>>>,
+    outputs: Arc<Outputs>,
+    /// Whether the client driving the slot last asked for motion sensors.
+    motion_wanted: AtomicBool,
+    /// Serializes what plugs a controller in or out.
+    change: tokio::sync::Mutex<()>,
 }
 
 struct Inner {
     client: Option<Client>,
-    state: Report,
+    state: State,
+}
+
+impl Inner {
+    /// Hand the state to the controller, if one is there.
+    fn update(&self) {
+        if let Some(client) = self.client.as_ref() {
+            client.update(&self.state);
+        }
+    }
 }
 
 impl Pad {
@@ -180,9 +340,11 @@ impl Pad {
             index,
             inner: Mutex::new(Inner {
                 client: None,
-                state: Report::default(),
+                state: State::default(),
             }),
-            rumble_sink: Arc::new(Mutex::new(None)),
+            outputs: Arc::default(),
+            motion_wanted: AtomicBool::new(false),
+            change: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -206,97 +368,158 @@ impl Pad {
         self.running()
     }
 
-    /// No motion sensor node publishes on Windows: ViGEmBus carries no accelerometer.
-    pub fn want_motion(&self, _on: bool) {}
+    /// Ask for a controller with motion sensors, or for one without, as the client now driving
+    /// the slot reports; [`Pad::apply_motion`] makes it so.
+    pub fn want_motion(&self, on: bool) {
+        self.motion_wanted.store(on, Ordering::SeqCst);
+    }
 
-    /// No motion sensors are up.
+    /// Whether the slot's controller has motion sensors.
     pub fn has_motion(&self) -> bool {
-        false
+        self.inner.lock().is_ok_and(|inner| {
+            let client = inner.client.as_ref();
+            client.is_some_and(|client| client.kind == Kind::DualShock4)
+        })
     }
 
-    /// Nothing to apply: no sensor node exists to publish or remove.
+    /// Put the controller last asked for in the place of the one that is there; false where
+    /// the slot has none or the driver refuses it, which leaves an Xbox 360 one. Changes asked
+    /// for in quick succession settle on the last whatever order these run in.
     pub async fn apply_motion(&self) -> bool {
-        false
+        let _change = self.change.lock().await;
+        let on = self.motion_wanted.load(Ordering::SeqCst);
+        if on == self.has_motion() {
+            return true;
+        }
+        if !self.unplug().await {
+            return false;
+        }
+        self.outputs.light(None);
+        if on {
+            match self.plug(Kind::DualShock4).await {
+                Ok(()) => {
+                    log::info!(target: "gamepad", "slot {}: a DualShock 4, for its motion", self.index);
+                    return true;
+                }
+                Err(error) => {
+                    log::warn!(target: "gamepad", "slot {}: no gamepad with motion: {error}", self.index);
+                }
+            }
+        }
+        let plain = self.plug(Kind::Xbox360).await;
+        if let Err(error) = &plain {
+            log::warn!(target: "gamepad", "slot {}: virtual gamepad unavailable: {error}", self.index);
+        }
+        plain.is_ok() && !on
     }
 
-    /// A motion sample; no sensor node takes it.
-    pub fn send_motion(&self, _sample: &super::motion::MotionSample) {}
+    /// Hand one motion sample to the slot's controller, if it has sensors.
+    pub fn send_motion(&self, sample: &MotionSample) {
+        if self.has_motion()
+            && let Ok(mut inner) = self.inner.lock()
+        {
+            inner.state.shock.set_motion(sample);
+            inner.update();
+        }
+    }
+
+    /// Make the controller, at the state the client holds by then.
+    async fn plug(&self, kind: Kind) -> Result<(), String> {
+        let (index, outputs) = (self.index, self.outputs.clone());
+        let state = self.inner.lock().map_err(|e| e.to_string())?.state;
+        let client =
+            tokio::task::spawn_blocking(move || Client::open(index, kind, outputs, &state))
+                .await
+                .map_err(|e| e.to_string())??;
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        inner.client = Some(client);
+        inner.update();
+        Ok(())
+    }
+
+    /// Take the controller away; false where there was none.
+    async fn unplug(&self) -> bool {
+        let taken = self.inner.lock().ok().and_then(|mut i| i.client.take());
+        let Some(client) = taken else {
+            return false;
+        };
+        let _ = tokio::task::spawn_blocking(move || drop(client)).await;
+        true
+    }
 
     /// How many client controls are held away from rest.
     pub fn held_count(&self) -> usize {
-        self.inner.lock().map_or(0, |i| i.state.held_count())
+        self.inner.lock().map_or(0, |i| {
+            i.state.pad.held_count() + usize::from(i.state.shock.touchpad())
+        })
     }
 
     /// Where a game's vibration on this pad is sent: ViGEm reports it as the levels
     /// change, and the sink relays each report to the driving client.
     pub fn set_on_rumble(&self, sink: Option<RumbleSink>) {
-        if let Ok(mut held) = self.rumble_sink.lock() {
+        if let Ok(mut held) = self.outputs.rumble.lock() {
             *held = sink;
+        }
+    }
+
+    /// Where the color a game gives the light bar is sent.
+    pub fn set_on_light(&self, sink: Option<LightSink>) {
+        if let Ok(mut light) = self.outputs.light.lock() {
+            light.sink = sink;
         }
     }
 
     /// Create the virtual controller. A missing driver is reported by `false`.
     pub async fn start(&self) -> bool {
-        let index = self.index;
-        let rumble = self.rumble_sink.clone();
-        match tokio::task::spawn_blocking(move || Client::open(index, rumble)).await {
-            Ok(Ok(client)) => {
-                let mut inner = match self.inner.lock() {
-                    Ok(inner) => inner,
-                    Err(_) => return false,
-                };
-                inner.client = Some(client);
-                let state = inner.state;
-                inner.client.as_ref().is_some_and(|c| c.update(state))
-            }
-            Ok(Err(error)) => {
-                log::warn!(target: "gamepad", "slot {index}: virtual gamepad unavailable: {error}");
-                false
-            }
-            Err(_) => false,
+        let _change = self.change.lock().await;
+        if self.running() {
+            return true;
         }
+        let plugged = self.plug(Kind::Xbox360).await;
+        if let Err(error) = &plugged {
+            log::warn!(target: "gamepad", "slot {}: virtual gamepad unavailable: {error}", self.index);
+        }
+        plugged.is_ok()
     }
 
     /// Apply one browser Gamepad control change to the virtual controller.
     pub fn send_event(&self, client_index: u32, client_value: f64, is_button: bool) {
-        let Some(event) = mapper::map_event(client_index, client_value, is_button) else {
-            return;
-        };
+        let touchpad = is_button && client_index == TOUCHPAD_BUTTON;
+        let event = mapper::map_event(client_index, client_value, is_button);
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
-        if !inner.state.apply(&event) {
+        if touchpad {
+            inner.state.shock.set_touchpad(client_value > 0.0);
+        } else if !event.is_some_and(|event| inner.state.pad.apply(&event)) {
             return;
         }
-        if let Some(client) = inner.client.as_ref() {
-            client.update(inner.state);
-        }
+        inner.update();
     }
 
     /// Release everything the client is holding.
     pub fn reset_state(&self) {
         if let Ok(mut inner) = self.inner.lock() {
-            inner.state = Report::default();
-            if let Some(client) = inner.client.as_ref() {
-                client.update(inner.state);
-            }
+            inner.state.pad = Report::default();
+            inner.state.shock.release();
+            inner.update();
         }
     }
 
     /// No kernel device to bring up; the controller is created by `start`.
     pub fn ensure_uinput(&self) {}
 
-    /// ViGEm relays each vibration report as it arrives; there is no effect to replay.
-    pub fn ff_replay(&self) {}
+    /// Tell the client the light bar's color. ViGEm relays each vibration report as it
+    /// arrives; there is no effect to replay.
+    pub fn ff_replay(&self) {
+        self.outputs.replay_light();
+    }
 
     /// Remove the virtual controller.
     pub async fn close(&self) {
-        let index = self.index;
-        let taken = self.inner.lock().ok().and_then(|mut i| i.client.take());
-        if let Some(client) = taken {
-            let _ = tokio::task::spawn_blocking(move || drop(client)).await;
-        } else {
-            log::debug!(target: "gamepad", "slot {index}: no virtual controller to close");
+        let _change = self.change.lock().await;
+        if !self.unplug().await {
+            log::debug!(target: "gamepad", "slot {}: no virtual controller to close", self.index);
         }
     }
 }
@@ -381,5 +604,38 @@ mod tests {
         assert_eq!(ms, RUMBLE_DURATION_MS);
         pad.close().await;
         assert!(!pad.running(), "the controller was removed");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the ViGEmBus driver installed, 1.17 or later"]
+    async fn a_client_with_motion_gets_a_dualshock_and_the_next_an_xbox_pad() {
+        let pad = Pad::new(0, Path::new("."), false);
+        assert!(pad.start().await, "the ViGEmBus driver must be installed");
+        assert!(!pad.has_motion());
+        pad.want_motion(true);
+        assert!(pad.apply_motion().await && pad.has_motion());
+        pad.send_event(TOUCHPAD_BUTTON, 1.0, true);
+        pad.send_motion(&MotionSample::default());
+        assert_eq!(pad.held_count(), 1, "the touchpad is pressed");
+        pad.want_motion(false);
+        assert!(pad.apply_motion().await && !pad.has_motion() && pad.running());
+        pad.close().await;
+    }
+
+    #[test]
+    fn a_light_is_told_once_and_again_to_the_next_client() {
+        let outputs = Outputs::default();
+        let seen: Arc<Mutex<Vec<[u8; 3]>>> = Arc::default();
+        let kept = seen.clone();
+        outputs.replay_light();
+        outputs.light.lock().unwrap().sink =
+            Some(Arc::new(move |color| kept.lock().unwrap().push(color)));
+        outputs.replay_light();
+        outputs.light(Some([1, 2, 3]));
+        outputs.light(Some([1, 2, 3]));
+        outputs.replay_light();
+        outputs.light(None);
+        outputs.replay_light();
+        assert_eq!(*seen.lock().unwrap(), [[1, 2, 3], [1, 2, 3], [0; 3]]);
     }
 }
