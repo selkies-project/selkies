@@ -706,8 +706,10 @@ pub struct ServerState {
     pub host_output_capacity: Option<i64>,
     /// The monitors of the host, where the displays are those ([`super::host::Display`]).
     pub host_monitor_count: Option<usize>,
-    /// The scale of the primary whose page left, which its screen keeps.
-    pub primary_scale: f64,
+    /// The scale the last page of the primary left it at, read while the primary has none: with a
+    /// second display's page still there, the primary stands as it was laid out. `None` until a
+    /// page had it, and again once no display has a page.
+    pub primary_left: Option<f64>,
     pub audio_started: bool,
     pub monitor_started: bool,
 }
@@ -739,7 +741,7 @@ impl ServerState {
             last_cursor: None,
             host_output_capacity: None,
             host_monitor_count: None,
-            primary_scale: 1.0,
+            primary_left: None,
             audio_started: false,
             monitor_started: false,
         }

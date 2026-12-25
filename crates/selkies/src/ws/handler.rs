@@ -1750,7 +1750,7 @@ pub(crate) async fn teardown_if_unclaimed(
         let mut st = service.st.lock();
         let left = st.displays.remove(&display_id);
         if let Some(left) = left.filter(|_| display_id == PRIMARY_DISPLAY) {
-            st.primary_scale = left.scale;
+            st.primary_left = Some(left.scale);
         }
     }
     {

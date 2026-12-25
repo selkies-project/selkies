@@ -4837,6 +4837,7 @@ impl WsService {
             for display_id in running {
                 self.stop_capture_for_display(&display_id).await;
             }
+            self.st.lock().primary_left = None;
             warn!(target: "ws", "No display clients connected. Video pipelines remain stopped.");
             if !wayland {
                 self.deps.display.retire_displays().await;
@@ -4851,17 +4852,16 @@ impl WsService {
             return;
         }
         self.deps.display.ensure_virtual_primary().await;
-        // A second display's page can stand alone, and is laid out beside the primary as the last
-        // pass left it. Only a session that never laid one out asks the root, whose size is the
-        // primary's as long as nothing extended it.
+        // A host's monitors stand whether or not a page streams the first: one no page opened yet
+        // has the size the host says.
         let primary_known = {
             let st = self.st.lock();
             st.displays.contains_key(PRIMARY_DISPLAY) || st.layouts.contains_key(PRIMARY_DISPLAY)
         };
-        let root = if wayland || primary_known {
-            None
-        } else {
+        let root = if self.deps.display.host_monitors() && !primary_known {
             self.deps.display.current_root_size().await
+        } else {
+            None
         };
         debug!(target: "ws", "Calculating new extended desktop layout from ALL clients...");
         let Some((mut layouts, mut total_w, mut total_h, stream_fps)) = self.compute_layouts(root)
@@ -4977,15 +4977,19 @@ impl WsService {
         let st = self.st.lock();
         st.displays
             .get(PRIMARY_DISPLAY)
-            .map_or(st.primary_scale, |d| d.scale)
+            .map(|d| d.scale)
+            .or(st.primary_left)
+            .unwrap_or(1.0)
     }
 
     /// The union layout from all display clients, and the fastest stream: a real display's
     /// refresh caps what a vsynced application shows, so its modes never run slower than that.
     /// Each display's size is marked laid out (`DisplayState::laid_out`), and a primary the
     /// feedback guard clamps no longer stands on its page's request, which asked for the size
-    /// refused. A primary without a page stands as it was last laid out, else as `root`. One
-    /// secondary is laid out, the streaming one, except where the displays are the host's monitors.
+    /// refused. A primary whose page left stands as it was last laid out while a second display's
+    /// page stays; without either there is nothing to extend and no layout, except where the
+    /// displays are the host's monitors, which stand by themselves, the first as `root` where none
+    /// was laid out. There every secondary is laid out, elsewhere one, the streaming one.
     fn compute_layouts(&self, root: Option<(i32, i32)>) -> Option<(Layouts, i32, i32, f64)> {
         let monitors = self.deps.display.host_monitors();
         let mut st = self.st.lock();
@@ -4993,7 +4997,9 @@ impl WsService {
             .displays
             .get(PRIMARY_DISPLAY)
             .map(|p| (p.width, p.height));
+        let stands = monitors || st.primary_left.is_some();
         let stood = st.layouts.get(PRIMARY_DISPLAY).map(|l| (l.w, l.h));
+        let stood = stood.filter(|_| stands);
         let primary = page.or(stood).or(root).filter(|(w, h)| *w > 0 && *h > 0)?;
         let side = |s: &DisplayState| match s.position.as_str() {
             "duplicate" if monitors => "duplicate",

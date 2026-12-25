@@ -3160,19 +3160,46 @@ async fn a_pass_starts_a_watched_primary_without_a_page_again() {
     assert!(capture.has("start 1600x900"), "{:?}", capture.calls.lock());
 }
 
-/// Only a session that never laid a primary out takes the root for it, once.
+/// A second display extends a primary somebody opened: its page alone, before one or after the
+/// last page left, lays nothing out and is told that nothing streams.
 #[tokio::test]
-async fn a_lone_second_display_stands_beside_the_root() {
+async fn a_lone_second_display_waits_for_a_primary() {
     let rig = Rig::new();
-    *rig.display.root_follows.lock() = true;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    assert!(second.has("VIDEO_STOPPED").await);
+    assert_eq!(rig.layout("display2"), None);
+    assert!(rig.captures.of("display2").is_none());
+    assert!(rig.display.calls.lock().is_empty(), "the screen stays");
+
+    let mut owner = rig.owner("a").await;
+    settle().await;
+    assert_eq!(
+        rig.layout("display2"),
+        Some(crate::display::Layout::new(1280, 0, 800, 600))
+    );
+    assert!(rig.captures.of("display2").unwrap().is_capturing_now());
+    assert!(second.has("VIDEO_STARTED").await);
+
+    second.conn.teardown().await;
+    owner.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    assert!(second.has("VIDEO_STOPPED").await);
+    assert!(!rig.captures.of("display2").unwrap().is_capturing_now());
+}
+
+/// A host's own monitors are there whether or not a page opened the first one.
+#[tokio::test]
+async fn a_lone_page_streams_the_hosts_second_monitor() {
+    let rig = monitors(2);
     let mut second = rig.controller().await;
     second.say(&secondary_settings("display2", "right")).await;
     settle().await;
     for _ in 0..3 {
-        assert_eq!(
-            rig.layout(PRIMARY_DISPLAY),
-            Some(crate::display::Layout::new(0, 0, 1920, 1080))
-        );
         assert_eq!(
             rig.layout("display2"),
             Some(crate::display::Layout::new(1920, 0, 800, 600))
