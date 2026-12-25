@@ -3461,6 +3461,19 @@ async fn a_monitors_size_is_the_displays() {
     );
 }
 
+/// A host arranged for its clients, its monitors black among it, is put back as the transport shuts
+/// down under a page, which nothing counts as leaving any more.
+#[tokio::test]
+async fn a_host_is_put_back_at_a_shutdown_under_a_page() {
+    let rig = monitors(1);
+    let _owner = rig.owner("a").await;
+    settle().await;
+    assert!(*rig.display.arranged.lock());
+    rig.service.shutdown().await;
+    settle().await;
+    assert!(!*rig.display.arranged.lock());
+}
+
 /// A duplicate is laid over the primary and captures the primary's monitor.
 #[tokio::test]
 async fn a_duplicate_mirrors_the_primary() {

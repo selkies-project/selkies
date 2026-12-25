@@ -5514,6 +5514,8 @@ impl WsService {
         for capture in persistent {
             capture.set_cursor_sink(None);
         }
+        // The pass above may still have counted a page, whose leaving starts none now.
+        self.deps.display.restore_virtual_primary().await;
         if let Some(task) = self.audio_fanout.lock().take() {
             task.abort();
         }

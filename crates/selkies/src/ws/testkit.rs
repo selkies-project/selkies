@@ -308,6 +308,8 @@ pub struct FakeDisplay {
     /// Whether the root takes the size of each layout, as an X server's does, rather than keeping
     /// `root`.
     pub root_follows: Mutex<bool>,
+    /// Whether the host was arranged for clients (`ensure_virtual_primary`) and not put back.
+    pub arranged: Mutex<bool>,
 }
 
 #[async_trait]
@@ -324,6 +326,14 @@ impl Display for FakeDisplay {
 
     async fn host_monitor_count(&self) -> Option<usize> {
         *self.monitors.lock()
+    }
+
+    async fn ensure_virtual_primary(&self) {
+        *self.arranged.lock() = true;
+    }
+
+    async fn restore_virtual_primary(&self) {
+        *self.arranged.lock() = false;
     }
 
     async fn current_root_size(&self) -> Option<(i32, i32)> {
