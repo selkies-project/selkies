@@ -104,16 +104,12 @@ function decodeTile(png: Uint8Array<ArrayBuffer>, bitmap: boolean): Promise<Imag
     .finally((): void => URL.revokeObjectURL(url));
 }
 
-/** Only consecutive small PNGs within the same refresh may share a decode. */
-interface TileRun {
-  decoded: Promise<ImageBitmap | HTMLImageElement>;
-  users: number;
-}
+/** One decode, shared only by a run of consecutive equal tiles. */
+type TileDecode = Promise<ImageBitmap | HTMLImageElement>;
 
-/** Compare every byte, including the PNG metadata, before reusing a decode. */
-function samePNG(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+/** Compare every byte, including the PNG metadata, against the saved prefix of the same length. */
+function samePNG(saved: Uint8Array, png: Uint8Array): boolean {
+  for (let i = 0; i < png.length; i++) if (saved[i] !== png[i]) return false;
   return true;
 }
 
@@ -127,20 +123,43 @@ function samePNG(a: Uint8Array, b: Uint8Array): boolean {
 export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[], bitmaps: boolean): StillOverlay {
   const isFirefox = navigator.userAgent.includes('Firefox/');
   const reuse = bitmaps && typeof location !== 'undefined' && new URLSearchParams(location.search).get('still_reuse') === 'true';
-  // Draws retain just the shared result and its count, never the comparison key.
-  let last: { png: Uint8Array<ArrayBuffer>; width: number; height: number; run: TileRun } | null = null;
-  /** Remember at most one small tile and forget it when the run or refresh ends. */
-  const share = (png: Uint8Array<ArrayBuffer>, width: number, height: number): TileRun | null => {
-    if (png.length > MAX_SHARED_PNG) {
-      last = null;
-      return null;
+  let last: TileDecode | null = null;
+  let key: Uint8Array | undefined;
+  let length = 0;
+  let keyWidth = 0;
+  let keyHeight = 0;
+  let remaining: WeakMap<TileDecode, number> | undefined;
+  /**
+   * Only a hit needs a count. Reuse one private comparison buffer across misses.
+   * The Blob snapshots the input synchronously, so neither the caller's buffer
+   * nor the comparison key needs to live with a draw. Failed decodes have no
+   * draw to retire their count, so the count holds its key weakly.
+   */
+  const share = (png: Uint8Array<ArrayBuffer>, width: number, height: number, more: boolean): TileDecode => {
+    if (last && key && length === png.length && keyWidth === width && keyHeight === height && samePNG(key, png)) {
+      remaining ??= new WeakMap();
+      remaining.set(last, (remaining.get(last) ?? 1) + 1);
+      return last;
     }
-    if (!last || last.width !== width || last.height !== height || !samePNG(last.png, png)) {
-      const bytes = png.slice();
-      last = { png: bytes, width, height, run: { decoded: decodeTile(bytes, true), users: 0 } };
+    last = null;
+    const decoded = decodeTile(png, true);
+    if (more && png.length <= MAX_SHARED_PNG) {
+      key ??= new Uint8Array(MAX_SHARED_PNG);
+      key.set(png);
+      length = png.length;
+      keyWidth = width;
+      keyHeight = height;
+      last = decoded;
     }
-    last.run.users++;
-    return last.run;
+    return decoded;
+  };
+  /** A shared bitmap stays open through its final draw, including positions invalidated by a clear. */
+  const lastUse = (decoded: TileDecode): boolean => {
+    const count = remaining?.get(decoded);
+    if (count === undefined) return true;
+    if (count === 2) remaining?.delete(decoded);
+    else remaining?.set(decoded, count - 1);
+    return false;
   };
   const canvas = document.createElement('canvas');
   canvas.id = 'stillOverlay';
@@ -318,16 +337,16 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     }
     if (stamp !== refresh) flush();
     refresh = stamp;
-    if (!blocks(x, y, w, h).every((i: number): boolean => clearedAt[i] > stamp)) {
+    if (needed(x, y, w, h, stamp)) {
       const gen = generation;
-      const run = reuse ? share(png, w, h) : null;
-      const decoded = run?.decoded ?? decodeTile(png, bitmaps);
+      const decoded = reuse ? share(png, w, h, more) : decodeTile(png, bitmaps);
+      const candidate = last;
       decoding.push(decoded.then((image: ImageBitmap | HTMLImageElement): () => void => (): void => {
         if (gen === generation && (!reuse || needed(x, y, w, h, stamp))) {
           surface()?.drawImage(image, x, y);
           settle(x, y, w, h, stamp);
         }
-        if ('close' in image && (!run || --run.users === 0)) image.close();
+        if ('close' in image && (!candidate || lastUse(candidate))) image.close();
       }, (): null => null));
     } else last = null;
     if (!more) flush();

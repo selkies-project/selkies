@@ -64,7 +64,7 @@ let contexts = 0;
 Object.assign(canvas, { getContext: () => { contexts++; return context; } });
 
 /** The decodes asked for, settled by hand. */
-const decodes: { tag: string; settle: () => void }[] = [];
+const decodes: { tag: string; settle: () => void; fail: () => void }[] = [];
 let decoded = 0;
 let closed = 0;
 const container = {
@@ -85,7 +85,7 @@ Object.assign(globalThis, {
     getComputedStyle: () => ({ display: sinkShown ? 'block' : 'none', objectFit: 'contain', imageRendering: 'pixelated' }),
     ResizeObserver: class { observe(): void {} disconnect(): void {} },
     MutationObserver: class { observe(): void {} disconnect(): void {} },
-    createImageBitmap: (blob: Blob): Promise<unknown> => new Promise((resolve) => {
+    createImageBitmap: (blob: Blob): Promise<unknown> => new Promise((resolve, reject) => {
         void blob.arrayBuffer().then((bytes) => {
             const [w, h, tag] = new TextDecoder().decode(bytes).split(',');
             decoded++;
@@ -93,7 +93,7 @@ Object.assign(globalThis, {
                 bitmap.width = bitmap.height = 0;
                 closed++;
             } };
-            decodes.push({ tag, settle: () => resolve(bitmap) });
+            decodes.push({ tag, settle: () => resolve(bitmap), fail: () => reject(new Error('decode failed')) });
         });
     }),
 });
@@ -301,7 +301,11 @@ class ImageStandIn {
             if (!blob) { reject(new Error('no such URL')); return; }
             void blob.arrayBuffer().then((bytes) => {
                 const [w, h, tag] = new TextDecoder().decode(bytes).split(',');
-                decodes.push({ tag, settle: () => { Object.assign(this, { tag, width: Number(w), height: Number(h) }); resolve(); } });
+                decodes.push({
+                    tag,
+                    settle: () => { Object.assign(this, { tag, width: Number(w), height: Number(h) }); resolve(); },
+                    fail: () => reject(new Error('decode failed')),
+                });
             });
         });
     }
@@ -372,6 +376,42 @@ inPage.receive(tile(3, 48, 0, 16, 16, 'x'));
 await land();
 check('page reuse ends on a different PNG or a new stamp even without an explicit end',
     decoded === afterLimit + 4 && at(0, 0) === 'x' && at(16, 0) === 'y' && at(32, 0) === 'x' && at(48, 0) === 'x');
+inPage.reset();
+
+const misses = { decoded, closed };
+const mutable = tile(1, 0, 0, 16, 16, 'abc', true);
+inPage.receive(mutable);
+new Uint8Array(mutable).fill(0);
+inPage.receive(tile(1, 16, 0, 16, 16, 'abc', true));
+inPage.receive(tile(1, 32, 0, 16, 16, 'ab', true));
+inPage.receive(tile(1, 48, 0, 16, 16, 'abc'));
+await land();
+check('the comparison key survives changes to the input bytes and ignores its unused tail',
+    decoded === misses.decoded + 3 && closed === misses.closed + 3
+    && at(0, 0) === 'abc' && at(16, 0) === 'abc' && at(32, 0) === 'ab' && at(48, 0) === 'abc');
+
+const runs = { decoded, closed };
+for (const x of [0, 16, 32, 48]) inPage.receive(tile(2, x, 0, 16, 16, 'a', x !== 48));
+for (const x of [0, 16, 32]) inPage.receive(tile(3, x, 16, 16, 16, 'b', x !== 32));
+inPage.receive(clear(4, [16, 0, 16, 16], [32, 16, 16, 16]));
+await new Promise((resolve) => setTimeout(resolve, 0));
+decodes.reverse();
+await land();
+check('overlapping refreshes release each shared bitmap once even when the last position clears',
+    decoded === runs.decoded + 2 && closed === runs.closed + 2
+    && at(0, 0) === 'a' && at(16, 0) === null && at(48, 0) === 'a' && at(16, 16) === 'b' && at(32, 16) === null);
+
+const recovery = { decoded, closed };
+inPage.receive(tile(5, 0, 0, 16, 16, 'retry', true));
+inPage.receive(tile(5, 16, 0, 16, 16, 'retry'));
+await new Promise((resolve) => setTimeout(resolve, 0));
+decodes.shift()?.fail();
+inPage.receive(tile(6, 32, 0, 16, 16, 'retry', true));
+inPage.receive(tile(6, 48, 0, 16, 16, 'retry'));
+await land();
+check('a shared decode failure leaves earlier pixels alone and allows the next refresh to try again',
+    decoded === recovery.decoded + 2 && closed === recovery.closed + 1
+    && at(0, 0) === 'a' && at(16, 0) === null && at(32, 0) === 'retry' && at(48, 0) === 'retry');
 inPage.reset();
 
 Object.assign(globalThis, { location: { search: '?still_reuse=true' } });
