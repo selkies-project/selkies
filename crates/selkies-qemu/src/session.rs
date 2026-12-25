@@ -16,9 +16,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::Config;
 use crate::dbus::QemuClient;
-use crate::dbus::audio::{
-    AudioOut, AudioOutputThread, MICROPHONE_CAPACITY, Microphone, run_microphone,
-};
+use crate::dbus::audio::{AudioOut, MICROPHONE_CAPACITY, Microphone, run_microphone};
 use crate::event::{ClipboardEvent, InputEvent, display_channel};
 use crate::wayland;
 
@@ -101,23 +99,19 @@ async fn run_once(
         (None, None)
     };
 
-    let audio_output = AudioOut::new();
-    let microphone = Microphone::new(MICROPHONE_CAPACITY);
-    let playback = if config.audio_mode.plays_output() {
-        match AudioOutputThread::start(&config, audio_output.clone()) {
-            Ok(playback) => Some(playback),
-            Err(error) => return (false, Err(Ended::Here(error))),
-        }
+    let audio_output = if config.audio_mode.plays_output() {
+        AudioOut::playing(&config)
     } else {
-        None
+        AudioOut::new()
     };
 
     let client = tokio::select! {
         result = QemuClient::connect(
             &config,
             display_sender,
-            audio_output,
+            audio_output.clone(),
             Arc::clone(&microphone),
+    let microphone = Microphone::new(MICROPHONE_CAPACITY);
             clip_to_wayland_tx,
             shutdown.clone(),
         ) => match result {
@@ -126,7 +120,7 @@ async fn run_once(
         },
         () = wait_for_shutdown(&mut shutdown) => {
             let _ = task_shutdown_sender.send(true);
-            drop(playback);
+            audio_output.close();
             return (false, Ok(()));
         }
     };
@@ -200,7 +194,7 @@ async fn run_once(
     };
     let _ = task_shutdown_sender.send(true);
     tasks.stop().await;
-    drop(playback);
+    audio_output.close();
     (true, outcome)
 }
 

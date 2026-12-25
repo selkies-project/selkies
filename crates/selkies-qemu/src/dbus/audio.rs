@@ -9,14 +9,14 @@
 //!
 //! `AudioOutListener.Write` only aligns, applies guest mute/volume, and queues PCM; a dedicated
 //! output thread owns the sink and restarts `pacat` on transient PulseAudio disruptions so
-//! backpressure or server restarts cannot stall QEMU or permanently silence playback.
+//! backpressure or server restarts cannot stall QEMU or permanently silence playback. Every
+//! stream of the guest has a queue and a thread of its own, and the sound server mixes them.
 //! `AudioInListener.Read` never waits: an underrun returns an empty byte array immediately, as
 //! QEMU's synchronous audio timer requires.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -39,6 +39,8 @@ pub const DEFAULT_PCM_FORMAT: PcmFormat = PcmFormat {
 };
 /// Maximum queued microphone bytes, 500 ms at the default format.
 pub const MICROPHONE_CAPACITY: usize = 96_000;
+/// Streams the guest may have open each way, far above what its sound devices have.
+const STREAMS: usize = 16;
 const OUTPUT_CHUNKS: usize = 8;
 const OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_READ_BYTES: usize = 65_536;
@@ -105,6 +107,13 @@ impl PcmFormat {
         })
     }
 
+    /// Whole frames of silence, at most `bytes` long.
+    fn silence(self, bytes: usize) -> Vec<u8> {
+        let frame = usize::try_from(self.frame_bytes).unwrap_or(1).max(1);
+        let level = if self.bits == 8 { 0x80 } else { 0 };
+        vec![level; bytes / frame * frame]
+    }
+
     /// The sample format name understood by PulseAudio utilities.
     pub fn pulse_name(self) -> &'static str {
         match (self.bits, self.signed, self.float, self.big_endian) {
@@ -163,15 +172,15 @@ struct OutputShared {
     ready: Condvar,
 }
 
-/// The non-blocking playback queue shared with `AudioOutListener`.
+/// The non-blocking playback queue of one stream, shared with its output thread.
 #[derive(Debug, Clone, Default)]
-pub struct AudioOut {
+struct PcmQueue {
     shared: Arc<OutputShared>,
 }
 
-impl AudioOut {
+impl PcmQueue {
     /// Creates an empty queue with the default negotiated format.
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self::default()
     }
 
@@ -223,7 +232,7 @@ impl AudioOut {
     }
 
     /// Closes the queue and wakes the output thread.
-    pub fn close(&self) {
+    fn close(&self) {
         let mut state = self.lock();
         state.closed = true;
         state.clear();
@@ -232,12 +241,13 @@ impl AudioOut {
     }
 
     /// Takes the next queued chunk without waiting.
-    pub fn try_pop(&self) -> Option<AudioChunk> {
+    fn try_pop(&self) -> Option<AudioChunk> {
         self.lock().pop()
     }
 
     /// Number of chunks shed to keep playback current.
-    pub fn dropped(&self) -> u64 {
+    #[cfg(test)]
+    fn dropped(&self) -> u64 {
         self.lock().dropped
     }
 
@@ -303,34 +313,132 @@ impl FrameAligner {
     }
 }
 
-#[derive(Debug, Default)]
-struct OutStreamState {
-    active_id: Option<u64>,
+/// One stream of the guest: what it asked for, and the queue of its player.
+struct OutStream {
     format: PcmFormat,
     aligner: FrameAligner,
+    enabled: bool,
     muted: bool,
     volume: Vec<u8>,
+    queue: PcmQueue,
+    player: Option<AudioOutputThread>,
+}
+
+#[derive(Default)]
+struct OutStreams {
+    open: HashMap<u64, OutStream>,
+    closed: bool,
+}
+
+/// The guest's playback streams by QEMU's id for them, shared with [`AudioOutListener`].
+#[derive(Clone, Default)]
+pub struct AudioOut {
+    streams: Arc<Mutex<OutStreams>>,
+    config: Option<Arc<Config>>,
+}
+
+impl AudioOut {
+    /// Streams that nothing plays: their sound waits for [`Self::try_pop`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Streams played through the output `config` selects.
+    pub fn playing(config: &Config) -> Self {
+        Self {
+            config: Some(Arc::new(config.clone())),
+            ..Self::default()
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, OutStreams> {
+        self.streams.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Opens stream `id`, or gives an open one its new format.
+    fn open(&self, id: u64, format: PcmFormat) -> Result<(), String> {
+        let mut streams = self.lock();
+        if streams.closed {
+            return Err("the session ended".to_owned());
+        }
+        if !streams.open.contains_key(&id) {
+            if streams.open.len() >= STREAMS {
+                return Err(format!("{STREAMS} streams are open"));
+            }
+            let queue = PcmQueue::new();
+            let player = match self.config.as_deref() {
+                Some(config) => Some(AudioOutputThread::start(config, queue.clone())?),
+                None => None,
+            };
+            let stream = OutStream {
+                format,
+                aligner: FrameAligner::default(),
+                enabled: true,
+                muted: false,
+                volume: Vec::new(),
+                queue,
+                player,
+            };
+            streams.open.insert(id, stream);
+        }
+        if let Some(stream) = streams.open.get_mut(&id) {
+            stream.format = format;
+            stream.aligner.clear();
+            stream.aligner.set_frame_bytes(format.frame_bytes);
+            stream.enabled = true;
+            stream.muted = false;
+            stream.volume.clear();
+            stream.queue.set_format(format);
+        }
+        Ok(())
+    }
+
+    fn close_stream(&self, id: u64) {
+        let stream = self.lock().open.remove(&id);
+        // Ending a player waits for the sound server, and QEMU's calls do not.
+        if let Some(player) = stream.and_then(|stream| stream.player) {
+            thread::spawn(move || drop(player));
+        }
+    }
+
+    /// Ends every stream and its player; none opens after it.
+    pub fn close(&self) {
+        let mut streams = self.lock();
+        streams.closed = true;
+        let open = std::mem::take(&mut streams.open);
+        drop(streams);
+        for stream in open.values() {
+            stream.queue.close();
+        }
+        let ends: Vec<_> = open
+            .into_values()
+            .filter_map(|stream| stream.player)
+            .map(|player| thread::spawn(move || drop(player)))
+            .collect();
+        for end in ends {
+            let _ = end.join();
+        }
+    }
+
+    /// Takes a chunk queued by any stream without waiting.
+    pub fn try_pop(&self) -> Option<AudioChunk> {
+        let streams = self.lock();
+        streams
+            .open
+            .values()
+            .find_map(|stream| stream.queue.try_pop())
+    }
 }
 
 /// The client-side `org.qemu.Display1.AudioOutListener` service.
 pub struct AudioOutListener {
     output: AudioOut,
-    stream: Mutex<OutStreamState>,
-    enabled: AtomicBool,
 }
 
 impl AudioOutListener {
     /// Creates a listener delivering PCM to `output`.
     pub fn new(output: AudioOut) -> Self {
-        Self {
-            output,
-            stream: Mutex::new(OutStreamState::default()),
-            enabled: AtomicBool::new(true),
-        }
-    }
-
-    fn lock_stream(&self) -> MutexGuard<'_, OutStreamState> {
-        self.stream.lock().unwrap_or_else(PoisonError::into_inner)
+        Self { output }
     }
 }
 
@@ -362,17 +470,10 @@ impl AudioOutListener {
             be,
         )
         .ok_or_else(|| zbus::fdo::Error::InvalidArgs("unsupported PCM format".to_owned()))?;
-        {
-            let mut stream = self.lock_stream();
-            stream.active_id = Some(id);
-            stream.format = format;
-            stream.aligner.clear();
-            stream.aligner.set_frame_bytes(format.frame_bytes);
-            stream.muted = false;
-            stream.volume.clear();
-        }
-        self.output.set_format(format);
-        self.enabled.store(true, Ordering::Release);
+        self.output.open(id, format).map_err(|error| {
+            warn!(target: "audio", "QEMU playback stream {id} is not played: {error}");
+            zbus::fdo::Error::Failed(error)
+        })?;
         info!(
             target: "audio",
             "QEMU playback stream {id} active: {} Hz, {} ch, {}",
@@ -384,63 +485,44 @@ impl AudioOutListener {
     }
 
     fn fini(&self, id: u64) {
-        let mut stream = self.lock_stream();
-        if stream.active_id.is_some_and(|active| active != id) {
-            return;
-        }
-        stream.active_id = None;
-        stream.aligner.clear();
-        drop(stream);
-        self.output.clear();
+        self.output.close_stream(id);
     }
 
     fn set_enabled(&self, id: u64, enabled: bool) {
-        let matches = self
-            .lock_stream()
-            .active_id
-            .is_none_or(|active| active == id);
-        if !matches {
-            return;
-        }
-        self.enabled.store(enabled, Ordering::Release);
-        if !enabled {
-            self.output.clear();
+        if let Some(stream) = self.output.lock().open.get_mut(&id) {
+            stream.enabled = enabled;
+            if !enabled {
+                stream.queue.clear();
+            }
         }
     }
 
     fn set_volume(&self, id: u64, mute: bool, volume: Vec<u8>) {
-        let mut stream = self.lock_stream();
-        if stream.active_id.is_some_and(|active| active != id) {
-            return;
-        }
-        stream.muted = mute;
-        stream.volume = volume;
-        if mute {
-            drop(stream);
-            self.output.clear();
+        if let Some(stream) = self.output.lock().open.get_mut(&id) {
+            stream.muted = mute;
+            stream.volume = volume;
+            if mute {
+                stream.queue.clear();
+            }
         }
     }
 
     fn write(&self, id: u64, data: Vec<u8>) {
-        if !self.enabled.load(Ordering::Acquire) {
+        let mut streams = self.output.lock();
+        let Some(stream) = streams
+            .open
+            .get_mut(&id)
+            .filter(|stream| stream.enabled && !stream.muted)
+        else {
             return;
-        }
-        let mut stream = self.lock_stream();
-        if stream.active_id.is_some_and(|active| active != id) {
-            return;
-        }
-        if stream.muted {
-            return;
-        }
-        let format = stream.format;
+        };
         let Some(mut aligned) = stream.aligner.push(data) else {
             return;
         };
-        if !stream.volume.is_empty() && stream.volume.iter().any(|&v| v != u8::MAX) {
-            apply_volume(format, &stream.volume, &mut aligned);
+        if stream.volume.iter().any(|&v| v != u8::MAX) {
+            apply_volume(stream.format, &stream.volume, &mut aligned);
         }
-        drop(stream);
-        self.output.push(aligned);
+        stream.queue.push(aligned);
     }
 
     #[zbus(property, name = "Interfaces")]
@@ -598,7 +680,8 @@ impl Microphone {
     }
 
     /// Current negotiated capture format.
-    pub fn format(&self) -> PcmFormat {
+    #[cfg(test)]
+    fn format(&self) -> PcmFormat {
         self.lock().format
     }
 
@@ -614,8 +697,10 @@ impl Microphone {
             state.frame_bytes = usize::try_from(format.frame_bytes).unwrap_or(1).max(1);
             state.format = format;
         }
-        // `send_replace` updates the stored value even when `run_microphone` has not subscribed yet.
-        self.format.send_replace(format);
+        // This updates the stored value even when `run_microphone` has not subscribed yet, and
+        // restarts its capture for another format alone.
+        self.format
+            .send_if_modified(|current| std::mem::replace(current, format) != format);
     }
 
     fn clear(&self) {
@@ -623,13 +708,27 @@ impl Microphone {
     }
 }
 
-/// The client-side `org.qemu.Display1.AudioInListener` service.
+/// One recording stream of the guest.
+#[derive(Debug)]
+struct InStream {
+    format: PcmFormat,
+    enabled: bool,
+    muted: bool,
+    volume: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+struct InStreams {
+    open: HashMap<u64, InStream>,
+    /// The stream that has the microphone.
+    recording: Option<u64>,
+}
+
+/// The client-side `org.qemu.Display1.AudioInListener` service. The microphone goes to the
+/// stream that began to record last, and back to another that still does when that one stops.
 pub struct AudioInListener {
     microphone: Arc<Microphone>,
-    active_id: Mutex<Option<u64>>,
-    volume: Mutex<Vec<u8>>,
-    enabled: AtomicBool,
-    muted: AtomicBool,
+    streams: Mutex<InStreams>,
 }
 
 impl AudioInListener {
@@ -637,18 +736,25 @@ impl AudioInListener {
     pub fn new(microphone: Arc<Microphone>) -> Self {
         Self {
             microphone,
-            active_id: Mutex::new(None),
-            volume: Mutex::new(Vec::new()),
-            enabled: AtomicBool::new(true),
-            muted: AtomicBool::new(false),
+            streams: Mutex::default(),
         }
     }
 
-    fn matches_stream(&self, id: u64) -> bool {
-        self.active_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_none_or(|active| active == id)
+    fn lock(&self) -> MutexGuard<'_, InStreams> {
+        self.streams.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hands the microphone to `id` where that stream records, else to any that does. What was
+    /// captured before is dropped.
+    fn hand_over(&self, streams: &mut InStreams, id: u64) {
+        let records = |id: &u64| streams.open.get(id).is_some_and(|stream| stream.enabled);
+        streams.recording = Some(id)
+            .filter(records)
+            .or_else(|| streams.open.keys().copied().find(records));
+        self.microphone.clear();
+        if let Some(stream) = streams.recording.and_then(|id| streams.open.get(&id)) {
+            self.microphone.set_format(stream.format);
+        }
     }
 }
 
@@ -680,17 +786,22 @@ impl AudioInListener {
             be,
         )
         .ok_or_else(|| zbus::fdo::Error::InvalidArgs("unsupported PCM format".to_owned()))?;
-        *self
-            .active_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(id);
-        self.volume
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.microphone.set_format(format);
-        self.enabled.store(true, Ordering::Release);
-        self.muted.store(false, Ordering::Release);
+        let mut streams = self.lock();
+        if streams.open.len() >= STREAMS && !streams.open.contains_key(&id) {
+            return Err(zbus::fdo::Error::Failed(format!(
+                "{STREAMS} streams are open"
+            )));
+        }
+        let stream = InStream {
+            format,
+            enabled: true,
+            muted: false,
+            volume: Vec::new(),
+        };
+        streams.open.insert(id, stream);
+        // QEMU announces the streams the guest has open and then which of them record.
+        let holder = streams.recording.unwrap_or(id);
+        self.hand_over(&mut streams, holder);
         info!(
             target: "audio",
             "QEMU capture stream {id} active: {} Hz, {} ch, {}",
@@ -702,55 +813,46 @@ impl AudioInListener {
     }
 
     fn fini(&self, id: u64) {
-        let mut active = self
-            .active_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if active.is_some_and(|current| current != id) {
-            return;
+        let mut streams = self.lock();
+        streams.open.remove(&id);
+        if streams.recording == Some(id) {
+            self.hand_over(&mut streams, id);
         }
-        *active = None;
-        drop(active);
-        self.microphone.clear();
     }
 
     fn set_enabled(&self, id: u64, enabled: bool) {
-        if !self.matches_stream(id) {
+        let mut streams = self.lock();
+        let Some(stream) = streams.open.get_mut(&id) else {
             return;
-        }
-        if enabled {
-            // Drop any samples buffered while capture was disabled before resuming.
-            self.microphone.clear();
-            self.enabled.store(true, Ordering::Release);
-        } else {
-            self.enabled.store(false, Ordering::Release);
-            self.microphone.clear();
+        };
+        stream.enabled = enabled;
+        if enabled || streams.recording == Some(id) {
+            self.hand_over(&mut streams, id);
         }
     }
 
     fn set_volume(&self, id: u64, mute: bool, volume: Vec<u8>) {
-        if !self.matches_stream(id) {
-            return;
+        if let Some(stream) = self.lock().open.get_mut(&id) {
+            stream.muted = mute;
+            stream.volume = volume;
         }
-        *self.volume.lock().unwrap_or_else(PoisonError::into_inner) = volume;
-        self.muted.store(mute, Ordering::Release);
     }
 
     fn read(&self, id: u64, size: u64) -> Vec<u8> {
-        if !self.enabled.load(Ordering::Acquire)
-            || self.muted.load(Ordering::Acquire)
-            || !self.matches_stream(id)
-        {
+        let streams = self.lock();
+        let Some(stream) = streams.open.get(&id).filter(|stream| stream.enabled) else {
             return Vec::new();
-        }
+        };
         let requested = usize::try_from(size)
             .unwrap_or(MAX_READ_BYTES)
             .min(MAX_READ_BYTES);
+        if streams.recording != Some(id) || stream.muted {
+            // Without any, the guest's sound card stands still and its program fails.
+            return stream.format.silence(requested);
+        }
         let mut data = self.microphone.read(requested);
-        let volume = self.volume.lock().unwrap_or_else(PoisonError::into_inner);
-        if !volume.is_empty() && volume.iter().any(|&v| v != u8::MAX) {
-            let format = self.microphone.format();
-            apply_volume(format, &volume, &mut data);
+        if stream.volume.iter().any(|&v| v != u8::MAX) {
+            apply_volume(stream.format, &stream.volume, &mut data);
         }
         data
     }
@@ -891,19 +993,15 @@ impl Drop for PulseSink {
 }
 
 /// A running playback output thread, stopped and joined on drop.
-pub struct AudioOutputThread {
-    output: AudioOut,
+struct AudioOutputThread {
+    output: PcmQueue,
     child: SharedChild,
     thread: Option<JoinHandle<()>>,
 }
 
 impl AudioOutputThread {
     /// Starts the selected sink on its own blocking-I/O thread.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error only if the OS cannot spawn the playback thread.
-    pub fn start(config: &Config, output: AudioOut) -> Result<Self, String> {
+    fn start(config: &Config, output: PcmQueue) -> Result<Self, String> {
         let sink: Box<dyn PcmSink> = match config.audio_mode {
             AudioMode::Pulse => {
                 let sink = PulseSink::new(config.audio_sink.clone(), config.pulse_server.clone());
@@ -920,7 +1018,7 @@ impl AudioOutputThread {
     fn with_sink(
         child: SharedChild,
         mut sink: Box<dyn PcmSink>,
-        output: AudioOut,
+        output: PcmQueue,
     ) -> Result<Self, String> {
         let thread_output = output.clone();
         let thread = thread::Builder::new()
@@ -1141,7 +1239,7 @@ mod tests {
     fn stopping_playback_does_not_wait_for_a_stalled_sound_server() {
         let mut command = Command::new("sleep");
         command.arg("30").stdin(Stdio::piped());
-        let output = AudioOut::new();
+        let output = PcmQueue::new();
         let sink = PulseSink::with_child(command.spawn().unwrap(), PcmFormat::default());
         let thread =
             AudioOutputThread::with_sink(Arc::clone(&sink.child), Box::new(sink), output.clone())
@@ -1162,7 +1260,7 @@ mod tests {
 
     #[test]
     fn playback_queue_drops_oldest_and_preserves_newest() {
-        let queue = AudioOut::new();
+        let queue = PcmQueue::new();
         for index in 0..12_u8 {
             queue.push(vec![index; 4]);
         }
@@ -1173,7 +1271,7 @@ mod tests {
 
     #[test]
     fn playback_queue_evicts_by_bytes_and_caps_an_oversized_chunk() {
-        let queue = AudioOut::new();
+        let queue = PcmQueue::new();
         queue.push(vec![1; 150 * 1024]);
         queue.push(vec![2; 150 * 1024]);
         assert_eq!(queue.dropped(), 1);
@@ -1188,30 +1286,66 @@ mod tests {
         assert_eq!(&chunk.data[chunk.data.len() - 4..], &[1, 2, 3, 4]);
     }
 
-    #[test]
-    fn stale_stream_fini_does_not_clear_newer_stream_and_mute_silences_output() {
+    /// A listener with open 48 kHz stereo streams of these ids.
+    fn listening(ids: &[u64]) -> (AudioOut, AudioOutListener) {
         let out = AudioOut::new();
         let listener = AudioOutListener::new(out.clone());
-        listener
-            .init(1, 16, true, false, 48_000, 2, 4, 192_000, false)
-            .unwrap();
-        listener
-            .init(2, 16, true, false, 48_000, 2, 4, 192_000, false)
-            .unwrap();
-        listener.write(2, vec![100, 0, 100, 0]);
-        listener.fini(1);
-        assert!(out.try_pop().is_some());
+        for &id in ids {
+            listener
+                .init(id, 16, true, false, 48_000, 2, 4, 192_000, false)
+                .unwrap();
+        }
+        (out, listener)
+    }
 
+    #[test]
+    fn streams_play_side_by_side_whatever_the_others_do() {
+        let (out, listener) = listening(&[1, 2]);
+        // QEMU says so of every voice the guest does not use.
+        listener.set_enabled(2, false);
+        listener.write(1, vec![1; 4]);
+        assert_eq!(out.try_pop().unwrap().data, vec![1; 4]);
+
+        listener.set_enabled(2, true);
         listener.set_volume(2, true, vec![0, 0]);
-        listener.write(2, vec![100, 0, 100, 0]);
-        assert!(out.try_pop().is_none());
+        listener.write(1, vec![1; 4]);
+        listener.write(2, vec![2; 4]);
+        assert_eq!(out.try_pop().unwrap().data, vec![1; 4]);
+        assert!(out.try_pop().is_none(), "stream 2 is muted");
 
-        listener.set_volume(2, false, vec![128, 128]);
+        listener.write(1, vec![1; 4]);
+        listener.fini(2);
+        assert_eq!(out.try_pop().unwrap().data, vec![1; 4]);
+        listener.write(2, vec![2; 4]);
+        assert!(out.try_pop().is_none(), "stream 2 is closed");
+    }
+
+    #[test]
+    fn a_streams_volume_and_format_are_its_own() {
+        let (out, listener) = listening(&[1]);
+        listener
+            .init(2, 8, false, false, 22_050, 1, 1, 22_050, false)
+            .unwrap();
+        listener.set_volume(1, false, vec![128, 128]);
         let sample = 2000_i16.to_le_bytes();
-        listener.write(2, vec![sample[0], sample[1], sample[0], sample[1]]);
+        listener.write(1, [sample, sample].concat());
         let chunk = out.try_pop().unwrap();
         let scaled = i16::from_le_bytes([chunk.data[0], chunk.data[1]]);
         assert!((995..=1010).contains(&scaled));
+        listener.write(2, vec![7]);
+        let chunk = out.try_pop().unwrap();
+        assert_eq!((chunk.format.rate, chunk.data), (22_050, vec![7]));
+    }
+
+    #[test]
+    fn streams_are_bounded_and_none_opens_after_the_end() {
+        let ids: Vec<u64> = (0..STREAMS as u64).collect();
+        let (out, listener) = listening(&ids);
+        let open = |id| listener.init(id, 16, true, false, 48_000, 2, 4, 192_000, false);
+        assert!(open(99).is_err());
+        assert!(open(0).is_ok(), "an open stream may change its format");
+        out.close();
+        assert!(open(0).is_err());
     }
 
     #[test]
@@ -1293,6 +1427,41 @@ mod tests {
         mic.set_format(negotiated);
         let mut rx = mic.subscribe_format();
         assert_eq!(*rx.borrow_and_update(), negotiated);
+    }
+
+    #[test]
+    fn the_microphone_goes_to_the_stream_that_records() {
+        let mic = Microphone::new(64);
+        let listener = AudioInListener::new(Arc::clone(&mic));
+        for (id, rate) in [(1, 48_000), (2, 16_000)] {
+            listener
+                .init(id, 16, true, false, rate, 1, 2, rate * 2, false)
+                .unwrap();
+        }
+        listener.set_enabled(1, true);
+        // QEMU says so of every stream the guest does not use.
+        listener.set_enabled(2, false);
+        assert_eq!(mic.format().rate, 48_000);
+        mic.push(&[1, 2]);
+        assert!(listener.read(2, 2).is_empty(), "stream 2 records nothing");
+        assert_eq!(listener.read(1, 2), vec![1, 2]);
+
+        listener.set_enabled(2, true);
+        assert_eq!(
+            listener.read(1, 5),
+            vec![0; 4],
+            "stream 1 goes on in silence"
+        );
+        assert_eq!(mic.format().rate, 16_000);
+        mic.push(&[3, 4]);
+        assert_eq!(listener.read(2, 2), vec![3, 4]);
+        listener.set_volume(2, true, Vec::new());
+        assert_eq!(listener.read(2, 2), vec![0; 2]);
+
+        listener.fini(2);
+        assert_eq!(mic.format().rate, 48_000);
+        mic.push(&[5, 6]);
+        assert_eq!(listener.read(1, 2), vec![5, 6]);
     }
 
     #[test]
