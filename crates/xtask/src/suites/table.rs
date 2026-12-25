@@ -595,7 +595,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/regressions.spec.ts",
         tier: "e2e",
         timeout: 1800,
-        selectors: &["matrix", "switch", "clipboard", "pacer"],
+        selectors: &["matrix", "switch", "clipboard", "pacer", "size"],
         name: None,
     },
     suite("e2e/auth_refresh.spec.ts", "e2e", 300),

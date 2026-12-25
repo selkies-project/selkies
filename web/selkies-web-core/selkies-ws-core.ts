@@ -9754,6 +9754,7 @@ class WorkerWebSocket {
                      canvasContext.setTransform(1, 0, 0, 1, 0, 0);
                      canvasContext.clearRect(0, 0, canvas!.width, canvas!.height);
                    }
+                   pictureCleared(false);
                  }
                } else {
                  console.warn(`Shared mode: Received invalid stream_resolution dimensions: ${obj.width}x${obj.height}`);
@@ -9774,7 +9775,10 @@ class WorkerWebSocket {
                    bufferWidth === lastRequestedStreamRes[0] && bufferHeight === lastRequestedStreamRes[1];
                if (canvas && bufferWidth > 0 && bufferHeight > 0 &&
                    (canvas.width !== bufferWidth || canvas.height !== bufferHeight)) {
+                 // Frames can come ahead of their size.
+                 const started = Object.keys(vncStripeDecoders).length > 0;
                  clearAllVncStripeDecoders();
+                 pictureCleared(started);
                  if (!window.manual_resolution && window.enable_resize === false && displayId !== 'display2') {
                    setRealizedBuffer(bufferWidth, bufferHeight);
                    fitPinnedCanvas();
@@ -11473,7 +11477,7 @@ function sendLostFrame(id: number): void {
     }
 }
 
-let lastKeyframeRequestTime = 0;
+let lastKeyframeRequestTime = -Infinity;
 /**
  * Asks the server for an IDR when a decoder waits for its first keyframe
  * (a recreated stripe decoder, a shared viewer joining). The GOP is
@@ -11493,6 +11497,20 @@ function requestKeyframe(replaced = false): void {
         websocket.send("REQUEST_KEYFRAME");
         requests.keyframes++;
     }
+}
+
+/**
+ * Sees to it that a picture just cleared comes back, which a still screen
+ * would not send again on its own: asks for it now where `started` frames were
+ * lost with it, and where nothing has been shown a little later, as the server
+ * drops a request close behind another page's.
+ */
+function pictureCleared(started: boolean): void {
+    const at = performance.now();
+    if (started) requestKeyframe(true);
+    setTimeout((): void => {
+        if (lastVideoOutputAt < at && !document.hidden) requestKeyframe();
+    }, 600);
 }
 
 /**
