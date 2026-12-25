@@ -186,11 +186,11 @@ struct CudaFunctions {
         srcHost: *const c_void,
         ByteCount: usize,
     ) -> CUresult,
-    cuMemcpyDtoH_v2: unsafe extern "C" fn(
-        dstHost: *mut c_void,
-        srcDevice: CUdeviceptr,
-        ByteCount: usize,
-    ) -> CUresult,
+    cuMemHostAlloc:
+        unsafe extern "C" fn(pp: *mut *mut c_void, bytesize: usize, flags: u32) -> CUresult,
+    cuMemHostGetDevicePointer_v2:
+        unsafe extern "C" fn(dptr: *mut CUdeviceptr, p: *mut c_void, flags: u32) -> CUresult,
+    cuMemFreeHost: unsafe extern "C" fn(p: *mut c_void) -> CUresult,
     cuMemcpy2D_v2: unsafe extern "C" fn(pCopy: *const CUDA_MEMCPY2D) -> CUresult,
     cuMemcpy2DAsync_v2:
         unsafe extern "C" fn(pCopy: *const CUDA_MEMCPY2D, hStream: CUstream) -> CUresult,
@@ -1623,13 +1623,19 @@ impl ChromaConvert {
 }
 
 /// A hash per band of rows of a packed 32-bit frame in video memory (`band_hash`), computed
-/// where the frame lies and read back as one word a band and column segment.
+/// where the frame lies as one word a band and column segment, which the kernel writes to
+/// page-locked host memory (`sums`, `out` to the device): a copy back would hold the encode
+/// thread, and the device, between two frames.
 struct BandHash {
     module: CUmodule,
     kernel: CUfunction,
-    sums: CUdeviceptr,
+    sums: *mut u64,
+    out: CUdeviceptr,
     capacity: usize,
 }
+
+/// `CU_MEMHOSTALLOC_DEVICEMAP`: the allocation is mapped into the device's address space.
+const HOST_ALLOC_DEVICEMAP: u32 = 2;
 
 /// The threads of a `band_hash` block, as the kernel sizes its reduction, and the blocks a band
 /// is split into across its columns, for a GPU with more multiprocessors than a frame has bands:
@@ -1651,13 +1657,13 @@ impl BandHash {
         Some(Self {
             module,
             kernel,
-            sums: 0,
+            sums: ptr::null_mut(),
+            out: 0,
             capacity: 0,
         })
     }
 
-    /// On the default stream so the hash is ordered behind whatever produced the frame; the copy
-    /// back waits for it.
+    /// On the default stream so the hash is ordered behind whatever produced the frame.
     unsafe fn run(
         &mut self,
         cuda: &CudaFunctions,
@@ -1672,7 +1678,7 @@ impl BandHash {
     }
 
     /// The kernel alone, queued on the default stream behind whatever produced the frame: the
-    /// words `read` copies back, or None where it did not launch.
+    /// words `read` takes, or None where it did not launch.
     unsafe fn launch(
         &mut self,
         cuda: &CudaFunctions,
@@ -1685,17 +1691,22 @@ impl BandHash {
         let bands = height.div_ceil(rows.max(1)) as usize;
         let words = bands * HASH_SEGMENTS as usize;
         if words > self.capacity {
-            if self.sums != 0 {
-                (cuda.cuMemFree_v2)(self.sums);
+            self.free(cuda);
+            let mut sums = ptr::null_mut();
+            if (cuda.cuMemHostAlloc)(&mut sums, words * 8, HOST_ALLOC_DEVICEMAP)
+                != CUresult::CUDA_SUCCESS
+            {
+                return None;
             }
-            self.capacity = 0;
-            if (cuda.cuMemAlloc_v2)(&mut self.sums, words * 8) != CUresult::CUDA_SUCCESS {
-                self.sums = 0;
+            self.sums = sums.cast();
+            if (cuda.cuMemHostGetDevicePointer_v2)(&mut self.out, sums, 0) != CUresult::CUDA_SUCCESS
+            {
+                self.free(cuda);
                 return None;
             }
             self.capacity = words;
         }
-        let (mut src, mut sp, mut out) = (src, pitch as i32, self.sums);
+        let (mut src, mut sp, mut out) = (src, pitch as i32, self.out);
         let (mut w, mut h, mut r) = (width as i32, height as i32, rows.max(1) as i32);
         let mut params: [*mut c_void; 6] = [
             &mut src as *mut _ as *mut c_void,
@@ -1721,22 +1732,28 @@ impl BandHash {
             .then_some(words)
     }
 
-    /// The hashes a `launch` of `words` left, a word a band: the copy back waits for the kernel.
+    /// The hashes a `launch` of `words` left, a word a band, once the kernel has run.
     unsafe fn read(&mut self, cuda: &CudaFunctions, words: usize) -> Option<Vec<u64>> {
-        let mut sums = vec![0u64; words];
-        ((cuda.cuMemcpyDtoH_v2)(sums.as_mut_ptr() as *mut c_void, self.sums, words * 8)
-            == CUresult::CUDA_SUCCESS)
-            .then(|| {
-                sums.chunks(HASH_SEGMENTS as usize)
-                    .map(|band| band.iter().fold(0u64, |a, &b| a.wrapping_add(b)))
-                    .collect()
-            })
+        ((cuda.cuStreamSynchronize)(ptr::null_mut()) == CUresult::CUDA_SUCCESS).then(|| {
+            std::slice::from_raw_parts(self.sums, words)
+                .chunks(HASH_SEGMENTS as usize)
+                .map(|band| band.iter().fold(0u64, |a, &b| a.wrapping_add(b)))
+                .collect()
+        })
     }
 
-    unsafe fn release(self, cuda: &CudaFunctions) {
-        if self.sums != 0 {
-            (cuda.cuMemFree_v2)(self.sums);
+    /// The kernel may still write the words where a frame failed between `launch` and `read`,
+    /// and `cuMemFreeHost` is not documented to wait for it.
+    unsafe fn free(&mut self, cuda: &CudaFunctions) {
+        if !self.sums.is_null() {
+            let _ = (cuda.cuStreamSynchronize)(ptr::null_mut());
+            (cuda.cuMemFreeHost)(self.sums.cast());
         }
+        (self.sums, self.capacity) = (ptr::null_mut(), 0);
+    }
+
+    unsafe fn release(mut self, cuda: &CudaFunctions) {
+        self.free(cuda);
         (cuda.cuModuleUnload)(self.module);
     }
 }
@@ -2234,7 +2251,9 @@ impl NvencEncoder {
                 cuMemAllocPitch_v2: load!(lib, b"cuMemAllocPitch_v2\0"),
                 cuMemFree_v2: load!(lib, b"cuMemFree_v2\0"),
                 cuMemcpyHtoD_v2: load!(lib, b"cuMemcpyHtoD_v2\0"),
-                cuMemcpyDtoH_v2: load!(lib, b"cuMemcpyDtoH_v2\0"),
+                cuMemHostAlloc: load!(lib, b"cuMemHostAlloc\0"),
+                cuMemHostGetDevicePointer_v2: load!(lib, b"cuMemHostGetDevicePointer_v2\0"),
+                cuMemFreeHost: load!(lib, b"cuMemFreeHost\0"),
                 cuMemcpy2D_v2: load!(lib, b"cuMemcpy2D_v2\0"),
                 cuMemcpy2DAsync_v2: load!(lib, b"cuMemcpy2DAsync_v2\0"),
                 cuStreamSynchronize: load!(lib, b"cuStreamSynchronize\0"),

@@ -135,7 +135,7 @@ Every control endpoint lives under `/api`, behind the same credentials as the re
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/sessions` | The pages connected to the active transport: `id`, `transport`, `role`, `slot`, `display`, `connected_at`, and `rtt_ms`, the round trip the page's own reports carry, `null` before the first one |
+| `GET /api/sessions` | The pages connected to the active transport: `id`, `transport` (`websockets`, `webtransport`, or `webrtc`), `role`, `slot`, `display`, `connected_at`, and `rtt_ms`, the round trip the page's own reports carry, `null` before the first one |
 | `DELETE /api/sessions/<id>` | Closes that page's connection |
 | `GET /api/session` | The session's mode under `--wm`: `desktop` (the shell runs), `switchable` (the window manager's menus offer the switch), `server_switch` (this route may switch it), and `application` (whether what the `autostart` file started runs, `null` without one). A 404 where no window manager runs |
 | `POST /api/session` | Switches to the desktop or to the application alone, the body `{"desktop": true}` or `{"desktop": false}`, through the window manager as its menus switch, and answers the mode as `GET` does. The master token switches whatever `--session-switch` says, a controller only where the menus offer the switch; a locked `--desktop` or a missing shell is a 409. The switch is not kept: the next session starts in the image's mode or the user's own kept choice |

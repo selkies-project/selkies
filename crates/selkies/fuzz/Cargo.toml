@@ -1,7 +1,12 @@
-# Fuzz targets for the server's parsers of bytes another account of its machine controls, built with
-# `cargo fuzz` (nightly) and run by ClusterFuzzLite (.clusterfuzzlite/, .github/workflows/fuzz.yaml).
-# A target compiles the modules it fuzzes from ../src on their own, so it needs none of what the
-# crate links.
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Fuzz targets for what a page sends the server and for the server's parsers of bytes another account
+# of its machine controls, built with `cargo fuzz` (nightly) and run by ClusterFuzzLite
+# (.clusterfuzzlite/, .github/workflows/fuzz.yaml). A target compiles the modules it fuzzes from ../src
+# on their own, or takes a crate that depends on nothing (selkies-pads), so it needs none of what the
+# server links.
 [package]
 name = "selkies-fuzz"
 version = "0.0.0"
@@ -12,11 +17,28 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+bytes = "1"
 libfuzzer-sys = "0.4"
+selkies-pads = { path = "../../selkies-pads" }
+thiserror = "2"
 
 [[bin]]
 name = "secure_desktop"
 path = "fuzz_targets/secure_desktop.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gamepad_driver"
+path = "fuzz_targets/gamepad_driver.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webtransport_frame"
+path = "fuzz_targets/webtransport_frame.rs"
 test = false
 doc = false
 bench = false

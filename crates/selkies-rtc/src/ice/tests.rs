@@ -1946,8 +1946,16 @@ async fn held_ports_are_retried_past_in_every_order() {
         let server = Harness::new(config).await;
         landed.extend(server.host_candidates().iter().map(|c| c.port));
         drop(server);
-        // The socket closes as its reader task ends, which takes a turn of the runtime.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // The socket closes as its reader task ends, which takes a turn of the runtime and on
+        // Windows some more.
+        let released = async {
+            while std::net::UdpSocket::bind((LOOPBACK, free)).is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), released)
+            .await
+            .expect("a dropped connection gives its port back");
     }
     assert_eq!(
         landed,

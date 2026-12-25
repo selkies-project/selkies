@@ -11,9 +11,9 @@
   with optional PyO3 bridges used only by their standalone wheels.
 - Network input, weakest principal first: any peer that reaches a listener (`port`, the HTTPS `https_port`, and
   `unix_socket`, whichever are set, all serving the same router behind the same gate; HTTP, the data WebSocket, WebRTC
-  signaling, ICE/STUN/TURN, DTLS, SCTP, RTP/RTCP); a viewer token (watch only); a gamepad slot token; a read-write
-  collaborator; the controller (full token or Basic auth user); the orchestrator holding the master token
-  (`POST /api/tokens`, the signaling server peer). Apart from that ladder, the holder of the Computer Use token
+  signaling, ICE/STUN/TURN, DTLS, SCTP, RTP/RTCP, and in WebTransport mode QUIC and HTTP/3); a viewer token (watch
+  only); a gamepad slot token; a read-write collaborator; the controller (full token or Basic auth user); the
+  orchestrator holding the master token (`POST /api/tokens`, the signaling server peer). Apart from that ladder, the holder of the Computer Use token
   (`computer_use_token`): it reaches `/api/computer-use`, `/api/recording`, and the paths kept from pixelflux's own
   server (`/computer-use`, `/record_start`, `/record_stop`, `/record_status`) and nothing else, and there holds the
   session user's reach (the screen, keyboard and pointer input, and a recording written inside
@@ -27,6 +27,21 @@
   is what keeps those out) and not on the others. A request is refused before its body is read, a body is at
   most 4 MiB, and a handler runs only on the grant the token check makes, so the routes mounted behind no check
   refuse everything.
+- WebTransport (`crates/selkies/src/wt`), in the mode of its name alone: a UDP listener on the addresses of the HTTP
+  one, which any peer reaches and which speaks QUIC and HTTP/3 (`quinn`, `web-transport-proto`) from a certificate made
+  in memory. The server is started in that mode (`mode`) or a controller switches it there (`POST /api/switch`),
+  unless `enable_dual_mode` is off; so a controller can open that UDP port and close it, and no other: its number is
+  the operator's. It opens a session only for a ticket that `POST /api/webtransport` (`Access::Viewer`, refused to another
+  site's page) gave out behind the gate: random, taken once within ten seconds, and only by a CONNECT that names the
+  same `Origin`. One who only asks for tickets spends its own (`wt/ticket.rs`). The ticket stands for the role and the
+  session token the gate found, the token is looked up again as the session opens, and from there the session is the
+  data WebSocket's, behind the same input authority. Before a ticket a peer costs a bounded handshake: 128 at once, 5 s
+  each, 64 KiB of its bytes held, its address proven by a Retry from the 32nd on and answered with three times what it
+  sent until then, and nothing taken as early data. After it, what it sends is parsed by `wt/frame.rs`, a length over
+  its kind's limit refused as its header is read; one stream of the page's is read beside its control stream, 256 KiB
+  or one message ahead of the data plane; what is kept for it to ask for again ends with its word that it has it, with
+  ten seconds, or with 32 MiB; and what it leaves no way for is dropped. Tests that attack each bound are in
+  `wt/hostile_tests.rs`.
 - Embedding (`crates/selkies/src/ws/app.rs`; pixelflux's `AppPipeline` and its GPU surface in `app_pipeline.rs` and
   `app_surface.rs`; pcmflux's `PushAudioEncoder`): an application links the `selkies` crate as a library, pushes its
   own frames and PCM, and mounts `WsService`'s WebSocket on its own router through `app_websocket_handler`. None of
@@ -239,6 +254,16 @@
   is no boundary against one who can restart the machine, unplug it, or attach a touchscreen. What Windows puts above
   every window shows over it (the lock screen, prompts, the Start menu, notifications), and no page can turn it on or
   off. A server that ends and leaves the host dark or deaf is a defect.
+- Selkies' own gamepad driver (`crates/selkies-pads`) is in a build with the feature `gamepad-driver` alone, which no
+  release is. It runs as LocalService in Windows' host for user-mode drivers, where an administrator installed it (`selkies pads install`, `crates/selkies/src/commands/pads.rs`); no code of Selkies runs
+  in the kernel, and no certificate is put into Windows' store. Its one entry point is the device interface
+  `{5b1c6a0e-93d7-4e0b-8f1b-6c2c4d0f7a31}`, whose list, held to every name below the device too, lets in SYSTEM, the
+  driver host, and the one account whose server makes gamepads, since a gamepad reaches the session at the console whoever plugged it in. That account may send four
+  requests of a fixed size: it names one of two gamepads and never a descriptor, so it can make no keyboard, and reaches
+  only the gamepads of the handle it holds, which go with it. Every program of the session may send reports to a gamepad
+  that is there. All of these bytes are read in safe Rust (`src/lib.rs`, `xbox.rs`, `dualshock4.rs`; fuzzed by
+  `gamepad_driver`), and the C code around it (`driver/driver.c`) takes no index or length from them. A pad left behind
+  by a server that ended, another account let in, and a crash of the host are defects.
 - ViGEmBus, which makes the gamepads on Windows where `gamepad_driver` names it, is an unmaintained kernel driver: a
   weakness in it is one of the whole machine, and none will be fixed. So the server is never the reason it is there or
   is used: it brings none, opens it for the operator's setting alone, which no page changes, and a build that uses one
@@ -341,10 +366,11 @@
   VA-API through a pure-Rust mock driver; pcmflux covers RED parsing and Ogg page construction and round trips.
   GPU, render-node, encoder-device, and physical sound-server tests remain `#[ignore]` without their hardware.
   `crates/pixelflux/fuzz` drives the SPS reads, the frame-kind reads the webcam uplink runs on a client's
-  bitstream, and what a VNC server sends (`sps`, `keyframe`, `vnc`), `crates/selkies/fuzz`
-  what the server sends the secure-desktop helper of Windows (`secure_desktop`), and `crates/pcmflux/fuzz` drives RED,
-  beside the WebRTC targets. DTLS and SRTP
-  are parsed by the pinned `rtc-dtls` and `rtc-srtp` crates, not here, so they have no target of their own.
+  bitstream, and what a VNC server sends (`sps`, `keyframe`, `vnc`), `crates/selkies/fuzz` the messages a page sends
+  over WebTransport and what the server sends the secure-desktop helper of Windows (`webtransport_frame`,
+  `secure_desktop`), and `crates/pcmflux/fuzz` drives RED, beside the WebRTC targets. DTLS and SRTP are parsed by the
+  pinned `rtc-dtls` and `rtc-srtp` crates, and QUIC and HTTP/3 by `quinn-proto` and `web-transport-proto`, not here,
+  so they have no target of their own.
 - The full server needs a display, PulseAudio and a GPU or software encoder; reproducers that need no display are
   preferred.
 

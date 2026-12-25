@@ -210,21 +210,21 @@ fn bind_one(addr: &SocketAddr) -> Result<OwnedFd, Errno> {
     Ok(fd)
 }
 
-/// One listening socket on `addr`, non-blocking, IPv6-only where IPv6, and exclusive: Windows lets
-/// another program of the same user bind over a port in use with `SO_REUSEADDR`, and take its
-/// connections, unless the first one asked for the port alone. Until the connections of a server that
-/// has just ended are over, such a port is in use.
+/// One socket bound on `addr`, IPv6-only where IPv6, and exclusive: Windows lets another program of
+/// the same user bind over a port in use with `SO_REUSEADDR`, and take what comes there, unless the
+/// first one asked for the port alone. Until the connections of a server that has just ended are
+/// over, such a TCP port is in use.
 #[cfg(windows)]
-fn bind_one(addr: &SocketAddr) -> Result<std::net::TcpListener, Errno> {
-    use socket2::{Domain, Protocol, Socket, Type};
+pub(crate) fn bind_alone(
+    addr: &SocketAddr,
+    kind: socket2::Type,
+    protocol: socket2::Protocol,
+) -> std::io::Result<socket2::Socket> {
+    use socket2::{Domain, Socket};
     use windows::Win32::Networking::WinSock::{
         SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET, setsockopt,
     };
-    let socket = Socket::new(
-        Domain::for_address(*addr),
-        Type::STREAM,
-        Some(Protocol::TCP),
-    )?;
+    let socket = Socket::new(Domain::for_address(*addr), kind, Some(protocol))?;
     // SAFETY: the socket is open, and the option is the 32-bit number it takes.
     let set = unsafe {
         setsockopt(
@@ -241,6 +241,13 @@ fn bind_one(addr: &SocketAddr) -> Result<std::net::TcpListener, Errno> {
         socket.set_only_v6(true)?;
     }
     socket.bind(&(*addr).into())?;
+    Ok(socket)
+}
+
+/// One listening socket on `addr`, non-blocking.
+#[cfg(windows)]
+fn bind_one(addr: &SocketAddr) -> Result<std::net::TcpListener, Errno> {
+    let socket = bind_alone(addr, socket2::Type::STREAM, socket2::Protocol::TCP)?;
     socket.listen(128)?;
     socket.set_nonblocking(true)?;
     Ok(socket.into())

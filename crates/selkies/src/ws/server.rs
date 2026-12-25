@@ -2106,6 +2106,20 @@ impl WsService {
         }
     }
 
+    /// Let every page connected now come back at once, its link about to be switched.
+    pub fn expect_back(&self) {
+        let mut pages = std::collections::HashMap::new();
+        for client in self.clients() {
+            *pages.entry(client.remote.ip()).or_insert(0) += 1;
+        }
+        self.st.lock().moving = (pages, now() + self.timings.reconnect_grace_s);
+    }
+
+    /// Announce the server's settings to every page, after a change that is no display's own.
+    pub async fn tell_settings(&self) {
+        self.broadcast_live_server_settings(PRIMARY_DISPLAY).await;
+    }
+
     /// Tell pages what `display_id` streams with (`display_settings`): a page beside the owner
     /// holds it for its tab, as does the owner once another page's pick changed it.
     pub(crate) async fn tell_display_settings(&self, display_id: &str, sockets: &[ClientId]) {
@@ -2325,7 +2339,7 @@ impl WsService {
                 let perms = c.perms();
                 let display = shown.get(&c.id).map_or(PRIMARY_DISPLAY, String::as_str);
                 let connected_at = (perms.connected_at > 0.0).then(|| rfc3339(perms.connected_at));
-                json!({"id": perms.id, "transport": "websockets", "role": perms.role, "slot": perms.slot,
+                json!({"id": perms.id, "transport": c.mode(), "role": perms.role, "slot": perms.slot,
                        "display": display, "connected_at": connected_at, "rtt_ms": c.rtt_ms()})
             })
             .collect()
@@ -4386,7 +4400,7 @@ impl WsService {
             .map(|c| format!("{:?}", c.perms().role))
             .collect();
         json!({
-            "transport": "websockets",
+            "transport": self.deps.supervisor.current_mode(),
             "host": host,
             "displays": displays,
             "sessions_count": roles.len(),

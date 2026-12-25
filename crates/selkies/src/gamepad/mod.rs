@@ -48,6 +48,8 @@ mod dualshock;
 pub mod ff;
 pub mod mapper;
 pub mod motion;
+#[cfg(all(windows, feature = "gamepad-driver"))]
+mod own;
 #[cfg_attr(windows, path = "pad_win.rs")]
 pub mod pad;
 #[cfg(all(test, target_os = "linux"))]

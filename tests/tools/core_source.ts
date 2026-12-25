@@ -87,12 +87,14 @@ const IMPORTED: Record<string, (...args: never[]) => unknown> = { createStripeCl
 const RAW_SOURCES: Record<string, () => string> = {
     wireCodecsSource: () => readSource(join(WEB, 'lib', 'wire-codecs.ts')).replace(/^export /gm, ''),
     decodeGateSource: () => readSource(join(WEB, 'lib', 'decode-gate.ts')).replace(/^export /gm, ''),
+    webTransportRepairSource: () => readSource(join(WEB, 'lib', 'webtransport-repair.ts')).replace(/^export /gm, ''),
+    webTransportSocketSource: () => readSource(join(WEB, 'lib', 'webtransport-socket.ts')).replace(/^import .*$/gm, '').replace(/^export /gm, ''),
     decodePaceSource: () => readSource(join(WEB, 'lib', 'decode-pace.ts')).replace(/^export /gm, ''),
 };
 
 /** Resolves one `${...}` the client would have interpolated. */
 function splice(text: string, token: string): string {
-    let m = token.match(/^(\w+)\.replace\(\/\^export \/gm, ''\)$/);
+    let m = token.match(/^(\w+)(?:\.replace\(\/\^import \.\*\$\/gm, ''\))?\.replace\(\/\^export \/gm, ''\)$/);
     if (m && RAW_SOURCES[m[1]]) return RAW_SOURCES[m[1]]();
     m = token.match(/^(\w+)\.toString\(\)$/);
     if (m) {

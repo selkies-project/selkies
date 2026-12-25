@@ -1,0 +1,80 @@
+; This Source Code Form is subject to the terms of the Mozilla Public
+; License, v. 2.0. If a copy of the MPL was not distributed with this
+; file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+; The package of Selkies' virtual gamepads for Windows 11 and Windows Server 2025 on x86_64.
+; build.ps1 stamps the version into DriverVer.
+;
+; The device's function driver is Windows' own vhf.sys, and the driver here sits above it as a
+; filter in Windows' host for user-mode drivers. Both come from Windows' own packages; nothing of
+; ours runs in the kernel.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Selkies%
+CatalogFile = selkies-pads.cat
+DriverVer   =
+PnpLockdown = 1
+
+[Manufacturer]
+%Selkies% = Models,NTamd64.10.0...22000
+
+[Models.NTamd64.10.0...22000]
+%Device% = Pads,ROOT\SelkiesPads
+
+[Pads.NT]
+Include   = wudfrd.inf,hidvhf.inf
+Needs     = WUDFRD_UpperFilter.NT,vhfservice.NT
+CopyFiles = Pads.Files
+
+[Pads.NT.HW]
+Include = wudfrd.inf,hidvhf.inf
+Needs   = WUDFRD_UpperFilter.NT.HW,vhfservice.NT.HW
+AddReg  = Pads.Security
+
+[Pads.NT.Filters]
+Include = wudfrd.inf
+Needs   = WUDFRD_UpperFilter.NT.Filters
+
+[Pads.NT.Services]
+Include = wudfrd.inf,hidvhf.inf
+Needs   = WUDFRD_UpperFilter.NT.Services,vhfservice.NT.Services
+
+[Pads.NT.Wdf]
+UmdfService      = SelkiesPads,Pads.Umdf
+UmdfServiceOrder = SelkiesPads
+; Windows' HID class sends its requests from the kernel, some without a file.
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfFileObjectPolicy       = AllowNullAndUnknownFileObjects
+; In a process of its own: another driver's crash takes no gamepad with it, nor ours another driver.
+UmdfHostProcessSharing     = ProcessSharingDisabled
+
+[Pads.Umdf]
+UmdfLibraryVersion = 2.15.0
+ServiceBinary      = %13%\selkies-pads.dll
+
+; SYSTEM, and the host this driver runs in (UD), which opens the device's own stack to reach
+; vhf.sys. No user: `selkies pads install` adds the one account whose server makes gamepads.
+[Pads.Security]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;UD)"
+; FILE_DEVICE_SECURE_OPEN: names below the device's are held to the same list.
+HKR,,DeviceCharacteristics,0x10001,0x0100
+
+[Pads.Files]
+selkies-pads.dll
+
+[DestinationDirs]
+Pads.Files = 13
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+selkies-pads.dll = 1
+
+[Strings]
+Selkies = "Selkies"
+Device  = "Selkies virtual gamepads"
+Disk    = "Selkies virtual gamepads"

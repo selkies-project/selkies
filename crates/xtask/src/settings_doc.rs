@@ -308,6 +308,7 @@ const SECTIONS: &[Section] = &[
             "https_cert",
             "https_key",
             "cert_reload_interval",
+            "webtransport_port",
             "enable_basic_auth",
             "basic_auth_user",
             "basic_auth_password",

@@ -26,6 +26,14 @@
   before a file is touched, and DeleteServices removes it with the product, but not
   with the old product of an upgrade.
 
+  The gamepad driver is a feature of its own as well, only in an installer that is given
+  one, which no release is (crates/selkies-pads/README.md): msi.sh cuts out what lies
+  between the marks "gamepads", or else what lies between the marks "no gamepads". It
+  carries the files and installs no driver: Windows asks an administrator whether to
+  trust the publisher, and nobody is there to answer while an installer runs as SYSTEM,
+  so `selkies pads install` does it. Removing the feature or the product takes the
+  driver out of Windows, which asks nothing.
+
   Any user may have an installed product repaired, which Windows Installer does as
   SYSTEM. So a repair runs no program: it leaves the service and the rule alone
   and puts back files, keys, and the shortcut from the installer's own tables.
@@ -102,6 +110,15 @@
           <Component Id="FirewallChosen" Guid="d23ea8eb-91e8-4150-8fb5-25f38ca0aad6" Win64="yes">
             <RegistryValue Root="HKLM" Key="Software\Selkies\Setup" Name="Firewall" Type="integer" Value="1" KeyPath="yes" />
           </Component>
+          <!-- gamepads -->
+          <Directory Id="DriverFolder" Name="driver">
+            <Component Id="Gamepads" Guid="db8dc461-bced-4277-acf7-f53ed5716707" Win64="yes">
+              <File Id="pads.inf" Name="selkies-pads.inf" Source="$(var.Files)/driver/selkies-pads.inf" KeyPath="yes" />
+              <File Id="pads.cat" Name="selkies-pads.cat" Source="$(var.Files)/driver/selkies-pads.cat" />
+              <File Id="pads.dll" Name="selkies-pads.dll" Source="$(var.Files)/driver/selkies-pads.dll" />
+            </Component>
+          </Directory>
+          <!-- end of gamepads -->
         </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder">
@@ -125,6 +142,11 @@
       <Feature Id="Firewall" Title="Firewall rule" Level="2" AllowAdvertise="no">
         <ComponentRef Id="FirewallChosen" />
       </Feature>
+      <!-- gamepads -->
+      <Feature Id="Gamepads" Title="Gamepad driver" Level="2" AllowAdvertise="no">
+        <ComponentRef Id="Gamepads" />
+      </Feature>
+      <!-- end of gamepads -->
     </Feature>
 
     <!-- What runs as SYSTEM is named by its full path, in the system's folder or in this one -->
@@ -158,6 +180,10 @@
     <CustomAction Id="ForgetUser" FileKey="selkies.exe" ExeCommand="service forget"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
 
+    <!-- gamepads -->
+    <CustomAction Id="RemovePads" FileKey="selkies.exe" ExeCommand="pads uninstall"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <!-- end of gamepads -->
     <CustomAction Id="OfferPassword" Property="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT"
                   Value="Set the password of my server now. It does not start without one." />
     <CustomAction Id="TickPassword" Property="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
@@ -174,6 +200,9 @@
       <Custom Action="NameNetsh" Sequence="1002" />
       <!-- As late as the program is there, before RemoveFiles (3500): nothing brings back what it takes -->
       <Custom Action="ForgetUser" Sequence="3499">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <!-- gamepads -->
+      <Custom Action="RemovePads" Sequence="3498">!Gamepads=3 AND (&amp;Gamepads=2 OR REMOVE~="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <!-- end of gamepads -->
       <Custom Action="UndoRule" Sequence="6401">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
       <Custom Action="RemoveRule" Sequence="6402">(&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT) OR ((&amp;Firewall=2 OR REMOVE~="ALL") AND NOT UPGRADINGPRODUCTCODE)</Custom>
       <Custom Action="AddTcpRule" Sequence="6403">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
@@ -205,6 +234,10 @@
           <Publish Event="Remove" Value="Service" Condition="NOT WITHSERVICE AND NOT REPLACED" />
           <Publish Event="AddLocal" Value="Firewall" Condition="WITHFIREWALL AND NOT REPLACED" />
           <Publish Event="Remove" Value="Firewall" Condition="NOT WITHFIREWALL AND NOT REPLACED" />
+          <!-- gamepads -->
+          <Publish Event="AddLocal" Value="Gamepads" Condition="WITHGAMEPADS AND NOT REPLACED" />
+          <Publish Event="Remove" Value="Gamepads" Condition="NOT WITHGAMEPADS AND NOT REPLACED" />
+          <!-- end of gamepads -->
           <Publish Event="NewDialog" Value="VerifyReadyDlg" />
         </Control>
         <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
@@ -217,6 +250,7 @@
                  Text="{\WixUI_Font_Title}Selkies $(var.FullVersion)" />
         <Control Id="Description" Type="Text" X="25" Y="23" Width="290" Height="15" Transparent="yes" NoPrefix="yes"
                  Text="Streams this desktop to a web browser. Experimental." />
+        <!-- no gamepads -->
         <Control Id="Where" Type="Text" X="25" Y="60" Width="320" Height="25" NoPrefix="yes"
                  Text="It is installed for every user of this computer, in [InstallFolder]" />
         <Control Id="Kept" Type="Text" X="25" Y="95" Width="320" Height="40" NoPrefix="yes" Hidden="yes"
@@ -232,6 +266,28 @@
                  Text="The rule is for this program alone, in networks that Windows has as private." />
         <Control Id="Changes" Type="Text" X="25" Y="193" Width="320" Height="38" NoPrefix="yes"
                  Text="It adds no driver, no sound or display device, and no other autostart. While a page streams, the display stays on and a virtual monitor may become the primary one. Remove it under Apps in Windows' settings." />
+        <!-- end of no gamepads -->
+        <!-- gamepads -->
+        <Control Id="Where" Type="Text" X="25" Y="54" Width="320" Height="17" NoPrefix="yes"
+                 Text="It is installed for every user of this computer, in [InstallFolder]" />
+        <Control Id="Kept" Type="Text" X="25" Y="76" Width="320" Height="40" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="REPLACED"
+                 Text="The version that is installed is replaced. The service, its arguments, the firewall rule, and every password stay as they are." />
+        <Control Id="Service" Type="CheckBox" X="25" Y="72" Width="320" Height="14" Property="WITHSERVICE" CheckBoxValue="1"
+                 HideCondition="REPLACED" Text="Start it when somebody signs in (a service)" />
+        <Control Id="ServiceText" Type="Text" X="37" Y="87" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"
+                 Text="It streams the desktop of whoever is signed in, once that user has set a password." />
+        <Control Id="Firewall" Type="CheckBox" X="25" Y="112" Width="320" Height="14" Property="WITHFIREWALL" CheckBoxValue="1"
+                 HideCondition="REPLACED" Text="Let private networks reach it (a rule in Windows' firewall)" />
+        <Control Id="FirewallText" Type="Text" X="37" Y="127" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"
+                 Text="The rule is for this program alone, in networks that Windows has as private." />
+        <Control Id="Gamepads" Type="CheckBox" X="25" Y="152" Width="320" Height="14" Property="WITHGAMEPADS" CheckBoxValue="1"
+                 HideCondition="REPLACED" Text="Bring the driver for gamepads" />
+        <Control Id="GamepadsText" Type="Text" X="37" Y="167" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"
+                 Text="Install it afterwards with selkies pads install, as administrator: Windows asks whether to trust its publisher." />
+        <Control Id="Changes" Type="Text" X="25" Y="194" Width="320" Height="38" NoPrefix="yes"
+                 Text="It installs no driver, no sound or display device, and no other autostart. While a page streams, the display stays on and a virtual monitor may become the primary one. Remove it under Apps in Windows' settings." />
+        <!-- end of gamepads -->
       </Dialog>
 
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="ChoiceDlg" Order="1" Condition="NOT Installed" />

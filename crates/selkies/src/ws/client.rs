@@ -29,6 +29,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use futures::{Sink, SinkExt};
 use log::{debug, error, warn};
 use parking_lot::{Mutex, RwLock};
@@ -227,6 +228,27 @@ pub trait SocketLink: Send + Sync {
     /// (`TCP_INFO.tcpi_bytes_acked`), which the socket's other writers cannot move; `None`
     /// where the kernel reports none.
     fn bytes_acked(&self) -> Option<i64>;
+
+    /// The mode this link is of, as an operator reads it of a session.
+    fn mode(&self) -> &'static str {
+        "websockets"
+    }
+
+    /// Whether audio passes bulk frames on the way: it needs no pieces to go between, and may be
+    /// lost without the page counting it (`Flight::wrote`).
+    fn sends_apart(&self) -> bool {
+        false
+    }
+
+    /// Whether the link takes another bulk frame now; the writer holds one back until it does.
+    fn takes_bulk(&self) -> bool {
+        true
+    }
+
+    /// Resolves as the link may take a bulk frame again, for one that ever does not.
+    fn bulk_taken(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
 }
 
 /// A TCP socket's kernel view, by its descriptor. The descriptor stays valid for as long as
@@ -484,6 +506,11 @@ impl SessionPing for ClientPing {
 }
 
 impl Client {
+    /// The mode this page's link is of ([`SocketLink::mode`]).
+    pub fn mode(&self) -> &'static str {
+        self.link.mode()
+    }
+
     /// A client with its outbox and abort signal, which the connection's writer and reader
     /// tasks take.
     pub fn new(
@@ -1322,7 +1349,7 @@ impl Pieces {
     /// `out` cut into pieces, where it is a video frame toward a page that joins them and would
     /// hold a narrowed path past `PIECE_S` in one write; `None` to write it whole.
     fn cut(client: &Client, out: &Outgoing) -> Option<Pieces> {
-        if out.bulk.is_none() || !client.frag() {
+        if out.bulk.is_none() || !client.frag() || client.link.sends_apart() {
             return None;
         }
         let Frame::Binary(data) = &out.frame else {
@@ -1520,7 +1547,7 @@ pub async fn run_writer<S>(
         let held = rest
             .front()
             .and_then(|out| out.bulk.as_ref())
-            .is_some_and(|waiting| !client.bulk_clear(waiting))
+            .is_some_and(|waiting| !client.bulk_clear(waiting) || !client.link.takes_bulk())
             && !rest
                 .iter()
                 .skip(1)
@@ -1551,6 +1578,7 @@ pub async fn run_writer<S>(
                 }
                 // An ack says more arrived; the tick ends a wait that ran too long.
                 _ = client.flight_wake.notified(), if held => {}
+                () = client.link.bulk_taken(), if held => {}
                 _ = tokio::time::sleep(FLIGHT_HELD_TICK), if held => {}
             }
             continue;
@@ -1593,7 +1621,7 @@ pub async fn run_writer<S>(
         let bulk = out.bulk.is_some();
         // What the page counts of it: the bytes of a binary message, and the frame it will
         // name once it has it.
-        let (counted, frame, key, opens) = match &out.frame {
+        let (len, frame, key, opens) = match &out.frame {
             Frame::Binary(data) => (
                 data.len(),
                 frame_id(data).filter(|_| bulk),
@@ -1602,6 +1630,12 @@ pub async fn run_writer<S>(
             ),
             _ => (0, None, false, false),
         };
+        // Sent apart, what is not a bulk frame may be lost, and the page leaves it uncounted.
+        let counted = if bulk || !client.link.sends_apart() {
+            len
+        } else {
+            0
+        };
         let began = now();
         let message = client.ping_message(out.frame);
         let result = write_message(&mut sink, &mut abort, &client, message).await;
@@ -1609,7 +1643,7 @@ pub async fn run_writer<S>(
             if out.stale_at.is_some() {
                 client
                     .audio_written
-                    .fetch_add(counted as u64, Ordering::Relaxed);
+                    .fetch_add(len as u64, Ordering::Relaxed);
             }
             let at = now();
             // What goes between two pieces crosses the path ahead of the next.

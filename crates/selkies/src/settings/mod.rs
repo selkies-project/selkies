@@ -82,6 +82,24 @@ pub struct SettingDef {
     pub client_excluded: bool,
 }
 
+/// `gamepad_driver` in a build that has Selkies' own driver for Windows to offer
+/// (`crates/selkies-pads/README.md`), in place of the table's, which is what a release has.
+#[cfg(feature = "gamepad-driver")]
+const OWN_GAMEPAD_DRIVER: SettingDef = SettingDef {
+    name: "gamepad_driver",
+    kind: Kind::Enum,
+    default: "selkies",
+    help: "The driver that makes the gamepads on Windows, which has none of its own for it: \"selkies\" uses Selkies' user-mode driver where an administrator installed it (selkies pads install), \"none\" leaves the host without gamepads, which the page says, and \"vigembus\" uses ViGEmBus where it is installed, a kernel driver nobody maintains any more, so a defect in it is one of the whole machine. Selkies neither brings it nor uses it unasked where it is installed. No effect elsewhere.",
+    env_vars: &[],
+    allowed: &["selkies", "none", "vigembus"],
+    value_range: None,
+    min: None,
+    max: None,
+    default_value: None,
+    sensitive: false,
+    client_excluded: true,
+};
+
 /// A number that keeps whether it was integral, for a range bound.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Num {
@@ -979,13 +997,12 @@ impl Settings {
             },
         );
 
-        let mode = self.str_value("mode").trim().to_lowercase();
-        if mode != "websockets" && mode != "webrtc" {
+        let mut mode = self.str_value("mode").trim().to_lowercase();
+        if !["websockets", "webtransport", "webrtc"].contains(&mode.as_str()) {
             warn!(target: "settings", "Invalid mode value {:?}; using 'websockets'.", self.str_value("mode"));
-            self.set_str("mode", "websockets".into());
-        } else {
-            self.set_str("mode", mode);
+            mode = "websockets".into();
         }
+        self.set_str("mode", mode);
 
         self.apply_webrtc_encoder_filter();
 
@@ -2135,8 +2152,10 @@ mod tests {
     #[test]
     fn vigembus_is_used_only_where_it_is_named() {
         let driver = |value| parse(&[], value).gamepad_driver().to_string();
-        assert_eq!(driver(&[]), "none");
-        assert_eq!(driver(&[("SELKIES_GAMEPAD_DRIVER", "auto")]), "none");
+        let own = cfg!(feature = "gamepad-driver");
+        let default = if own { "selkies" } else { "none" };
+        assert_eq!(driver(&[]), default);
+        assert_eq!(driver(&[("SELKIES_GAMEPAD_DRIVER", "auto")]), default);
         assert_eq!(
             driver(&[("SELKIES_GAMEPAD_DRIVER", "vigembus")]),
             "vigembus"
@@ -2354,6 +2373,19 @@ mod tests {
         for name in SECRET_FILES {
             assert!(is_redacted_diagnostic_setting(definition(name).unwrap()));
         }
+    }
+
+    #[test]
+    fn a_mode_is_one_of_three() {
+        for (mode, is) in [
+            ("websockets", "websockets"),
+            ("WebTransport", "webtransport"),
+            (" webrtc ", "webrtc"),
+            ("quic", "websockets"),
+        ] {
+            assert_eq!(parse(&[], &[("SELKIES_MODE", mode)]).mode(), is);
+        }
+        assert_eq!(parse(&[], &[]).mode(), "websockets");
     }
 
     #[test]

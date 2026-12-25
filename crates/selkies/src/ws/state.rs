@@ -700,8 +700,11 @@ pub struct ServerState {
     pub last_keyframe_request: HashMap<DisplayId, f64>,
     pub last_keyframe_log: HashMap<DisplayId, f64>,
     pub keyframe_log_suppressed: HashMap<DisplayId, u64>,
-    /// The reconnect debounce: each address's last connection, oldest first.
+    /// The reconnect debounce: each address's last connection of each kind of link, oldest first.
     pub last_connections: VecDeque<(String, f64)>,
+    /// The pages a switch of the link sends to connect anew, by address, and until when: each
+    /// passes the debounce once, or those behind one address would come back one by one.
+    pub moving: (HashMap<std::net::IpAddr, usize>, f64),
     pub last_cursor: Option<Json>,
     pub host_output_capacity: Option<i64>,
     /// The monitors of the host, where the displays are those ([`super::host::Display`]).
@@ -738,6 +741,7 @@ impl ServerState {
             last_keyframe_log: HashMap::new(),
             keyframe_log_suppressed: HashMap::new(),
             last_connections: VecDeque::new(),
+            moving: Default::default(),
             last_cursor: None,
             host_output_capacity: None,
             host_monitor_count: None,
@@ -745,6 +749,13 @@ impl ServerState {
             audio_started: false,
             monitor_started: false,
         }
+    }
+
+    /// Whether a page of `ip` is awaited at `at` after a switch of the link, one page each time.
+    pub fn comes_back(&mut self, ip: std::net::IpAddr, at: f64) -> bool {
+        let (pages, until) = &mut self.moving;
+        let left = pages.get_mut(&ip).filter(|left| **left > 0 && at < *until);
+        left.map(|left| *left -= 1).is_some()
     }
 
     /// The stream settings of one display for its page: the display's, where it has an entry.

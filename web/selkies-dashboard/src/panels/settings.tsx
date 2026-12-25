@@ -22,7 +22,7 @@ import { Input } from "@/components/ui/input";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
 import { ActionButton, Field, NativeSelect, RangeSlider, SwitchRow, Clip } from "@/panels/controls";
 import { useDashboard } from "@/state/dashboard";
-import { RESOLUTION_PRESETS, STREAMING_MODES, WEBCAM_ENCODER_OPTIONS, canPlayEncoder, displayLabel, framerateLabel } from "@/state/settings";
+import { RESOLUTION_PRESETS, WEBCAM_ENCODER_OPTIONS, canPlayEncoder, displayLabel, framerateLabel } from "@/state/settings";
 import { useSettings } from "@/state/settings-context";
 import { setHideOnBlur, useHideOnBlur } from "@/state/hide-on-blur";
 import { t, tl } from "@/i18n";
@@ -38,8 +38,13 @@ export function FormatSettings() {
       {s.show.streamMode && (
         <Field htmlFor="streamModeSelect" label={t('streamingModeTitle')}>
           <NativeSelect id="streamModeSelect" value={s.streamMode} onValueChange={s.setStreamMode}
-            options={STREAMING_MODES.map((mode) => ({ value: mode, label: displayLabel(mode) }))} />
+            options={s.streamModeOptions} />
         </Field>
+      )}
+      {s.webTransportMissing !== null && (
+        <p id="streamModeNote" role="status" className="text-xs text-muted-foreground">
+          {t(`streamingModes.missing.${s.webTransportMissing}`)}
+        </p>
       )}
       {s.show.encoder && (
         <Field htmlFor="encoderSelect" label={tl('sections.video.encoderLabel')}>

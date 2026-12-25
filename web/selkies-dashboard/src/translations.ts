@@ -37,6 +37,17 @@ const en: Dictionary = {
     },
     keyboardButtonToggleTitle: "Keyboard Button",
     streamingModeTitle: "Streaming Mode",
+    streamingModes: {
+        experimental: "experimental",
+        needsHttps: "needs HTTPS",
+        notThisBrowser: "not in this browser",
+        failed: "The streaming mode could not be switched.",
+        missing: {
+            browser: "This page runs over the WebSocket: this browser cannot carry WebTransport.",
+            network: "This page runs over the WebSocket: the network lets no WebTransport (UDP) through.",
+            none: "This page runs over the WebSocket: it was given no WebTransport session.",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "Enable Video Stream",
         videoStreamDisableTitle: "Disable Video Stream",
@@ -544,6 +555,17 @@ const es: Dictionary = {
     },
     keyboardButtonToggleTitle: "Botón de teclado",
     streamingModeTitle: "Modo Streaming",
+    streamingModes: {
+        experimental: "experimental",
+        needsHttps: "requiere HTTPS",
+        notThisBrowser: "no en este navegador",
+        failed: "No se pudo cambiar el modo de streaming.",
+        missing: {
+            browser: "Esta página usa el WebSocket: este navegador no admite WebTransport.",
+            network: "Esta página usa el WebSocket: la red no deja pasar WebTransport (UDP).",
+            none: "Esta página usa el WebSocket: no recibió ninguna sesión de WebTransport.",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "Activar Stream de Vídeo",
         videoStreamDisableTitle: "Desactivar Stream de Vídeo",
@@ -1051,6 +1073,17 @@ const zh_cn: Dictionary = {
     },
     keyboardButtonToggleTitle: "键盘按钮",
     streamingModeTitle: "串流模式",
+    streamingModes: {
+        experimental: "实验性",
+        needsHttps: "需要 HTTPS",
+        notThisBrowser: "此浏览器不支持",
+        failed: "无法切换串流模式。",
+        missing: {
+            browser: "此页面正在使用 WebSocket：此浏览器不支持 WebTransport。",
+            network: "此页面正在使用 WebSocket：网络不允许 WebTransport (UDP) 通过。",
+            none: "此页面正在使用 WebSocket：未获得 WebTransport 会话。",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "启用视频流",
         videoStreamDisableTitle: "禁用视频流",
@@ -1558,6 +1591,17 @@ const zh_tw: Dictionary = {
     },
     keyboardButtonToggleTitle: "鍵盤按鈕開關",
     streamingModeTitle: "串流模式",
+    streamingModes: {
+        experimental: "實驗性",
+        needsHttps: "需要 HTTPS",
+        notThisBrowser: "此瀏覽器不支援",
+        failed: "無法切換串流模式。",
+        missing: {
+            browser: "此頁面正在使用 WebSocket：此瀏覽器不支援 WebTransport。",
+            network: "此頁面正在使用 WebSocket：網路不允許 WebTransport (UDP) 通過。",
+            none: "此頁面正在使用 WebSocket：未取得 WebTransport 工作階段。",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "開啟影片串流",
         videoStreamDisableTitle: "關閉影片串流",
@@ -2065,6 +2109,17 @@ const hi: Dictionary = {
     },
     keyboardButtonToggleTitle: "कीबोर्ड बटन",
     streamingModeTitle: "स्ट्रीमिंग मोड",
+    streamingModes: {
+        experimental: "प्रायोगिक",
+        needsHttps: "HTTPS आवश्यक",
+        notThisBrowser: "इस ब्राउज़र में नहीं",
+        failed: "स्ट्रीमिंग मोड बदला नहीं जा सका।",
+        missing: {
+            browser: "यह पेज WebSocket पर चल रहा है: यह ब्राउज़र WebTransport का समर्थन नहीं करता।",
+            network: "यह पेज WebSocket पर चल रहा है: नेटवर्क WebTransport (UDP) को जाने नहीं देता।",
+            none: "यह पेज WebSocket पर चल रहा है: इसे कोई WebTransport सत्र नहीं मिला।",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "वीडियो स्ट्रीम सक्षम करें",
         videoStreamDisableTitle: "वीडियो स्ट्रीम अक्षम करें",
@@ -2572,6 +2627,17 @@ const pt: Dictionary = {
     },
     keyboardButtonToggleTitle: "Botão do teclado",
     streamingModeTitle: "Modo Streaming",
+    streamingModes: {
+        experimental: "experimental",
+        needsHttps: "requer HTTPS",
+        notThisBrowser: "não neste navegador",
+        failed: "Não foi possível mudar o modo de streaming.",
+        missing: {
+            browser: "Esta página usa o WebSocket: este navegador não suporta WebTransport.",
+            network: "Esta página usa o WebSocket: a rede não deixa passar o WebTransport (UDP).",
+            none: "Esta página usa o WebSocket: ela não recebeu nenhuma sessão WebTransport.",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "Ativar Stream de Vídeo",
         videoStreamDisableTitle: "Desativar Stream de Vídeo",
@@ -3079,6 +3145,17 @@ const fr: Dictionary = {
     },
     keyboardButtonToggleTitle: "Bouton clavier",
     streamingModeTitle: "Mode Streaming",
+    streamingModes: {
+        experimental: "expérimental",
+        needsHttps: "nécessite HTTPS",
+        notThisBrowser: "pas dans ce navigateur",
+        failed: "Impossible de changer le mode de streaming.",
+        missing: {
+            browser: "Cette page utilise le WebSocket : ce navigateur ne prend pas en charge WebTransport.",
+            network: "Cette page utilise le WebSocket : le réseau ne laisse pas passer WebTransport (UDP).",
+            none: "Cette page utilise le WebSocket : elle n'a reçu aucune session WebTransport.",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "Activer le flux vidéo",
         videoStreamDisableTitle: "Désactiver le flux vidéo",
@@ -3586,6 +3663,17 @@ const ru: Dictionary = {
     },
     keyboardButtonToggleTitle: "Кнопка клавиатуры",
     streamingModeTitle: "Режим стриминга",
+    streamingModes: {
+        experimental: "экспериментально",
+        needsHttps: "требуется HTTPS",
+        notThisBrowser: "не в этом браузере",
+        failed: "Не удалось переключить режим стриминга.",
+        missing: {
+            browser: "Эта страница работает через WebSocket: этот браузер не поддерживает WebTransport.",
+            network: "Эта страница работает через WebSocket: сеть не пропускает WebTransport (UDP).",
+            none: "Эта страница работает через WebSocket: сеанс WebTransport ей не предоставлен.",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "Включить видеопоток",
         videoStreamDisableTitle: "Отключить видеопоток",
@@ -4093,6 +4181,17 @@ const de: Dictionary = {
     },
     keyboardButtonToggleTitle: "Tastatur-Schaltfläche",
     streamingModeTitle: "Streaming-Modus",
+    streamingModes: {
+        experimental: "experimentell",
+        needsHttps: "benötigt HTTPS",
+        notThisBrowser: "nicht in diesem Browser",
+        failed: "Der Streaming-Modus konnte nicht gewechselt werden.",
+        missing: {
+            browser: "Diese Seite läuft über den WebSocket: Dieser Browser unterstützt WebTransport nicht.",
+            network: "Diese Seite läuft über den WebSocket: Das Netzwerk lässt WebTransport (UDP) nicht durch.",
+            none: "Diese Seite läuft über den WebSocket: Sie hat keine WebTransport-Sitzung erhalten.",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "Videostream aktivieren",
         videoStreamDisableTitle: "Videostream deaktivieren",
@@ -4600,6 +4699,17 @@ const tr: Dictionary = {
     },
     keyboardButtonToggleTitle: "Klavye Düğmesi",
     streamingModeTitle: "Yayın Modu",
+    streamingModes: {
+        experimental: "deneysel",
+        needsHttps: "HTTPS gerekir",
+        notThisBrowser: "bu tarayıcıda yok",
+        failed: "Yayın modu değiştirilemedi.",
+        missing: {
+            browser: "Bu sayfa WebSocket üzerinden çalışıyor: bu tarayıcı WebTransport'u desteklemiyor.",
+            network: "Bu sayfa WebSocket üzerinden çalışıyor: ağ WebTransport'a (UDP) izin vermiyor.",
+            none: "Bu sayfa WebSocket üzerinden çalışıyor: WebTransport oturumu verilmedi.",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "Video Akışını Etkinleştir",
         videoStreamDisableTitle: "Video Akışını Devre Dışı Bırak",
@@ -5107,6 +5217,17 @@ const it: Dictionary = {
     },
     keyboardButtonToggleTitle: "Pulsante tastiera",
     streamingModeTitle: "Modalità Streaming",
+    streamingModes: {
+        experimental: "sperimentale",
+        needsHttps: "richiede HTTPS",
+        notThisBrowser: "non in questo browser",
+        failed: "Impossibile cambiare la modalità di streaming.",
+        missing: {
+            browser: "Questa pagina usa il WebSocket: questo browser non supporta WebTransport.",
+            network: "Questa pagina usa il WebSocket: la rete non lascia passare WebTransport (UDP).",
+            none: "Questa pagina usa il WebSocket: non ha ricevuto alcuna sessione WebTransport.",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "Abilita Stream Video",
         videoStreamDisableTitle: "Disabilita Stream Video",
@@ -5614,6 +5735,17 @@ const nl: Dictionary = {
     },
     keyboardButtonToggleTitle: "Toetsenbordknop",
     streamingModeTitle: "Streamingmodus",
+    streamingModes: {
+        experimental: "experimenteel",
+        needsHttps: "vereist HTTPS",
+        notThisBrowser: "niet in deze browser",
+        failed: "De streamingmodus kon niet worden gewijzigd.",
+        missing: {
+            browser: "Deze pagina gebruikt de WebSocket: deze browser ondersteunt WebTransport niet.",
+            network: "Deze pagina gebruikt de WebSocket: het netwerk laat WebTransport (UDP) niet door.",
+            none: "Deze pagina gebruikt de WebSocket: ze kreeg geen WebTransport-sessie.",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "Videostream inschakelen",
         videoStreamDisableTitle: "Videostream uitschakelen",
@@ -6121,6 +6253,17 @@ const ar: Dictionary = {
     },
     keyboardButtonToggleTitle: "زر لوحة المفاتيح",
     streamingModeTitle: "وضع البث",
+    streamingModes: {
+        experimental: "تجريبي",
+        needsHttps: "يتطلب HTTPS",
+        notThisBrowser: "غير متاح في هذا المتصفح",
+        failed: "تعذر تبديل وضع البث.",
+        missing: {
+            browser: "تعمل هذه الصفحة عبر WebSocket: هذا المتصفح لا يدعم WebTransport.",
+            network: "تعمل هذه الصفحة عبر WebSocket: الشبكة لا تسمح بمرور WebTransport (UDP).",
+            none: "تعمل هذه الصفحة عبر WebSocket: لم تحصل على جلسة WebTransport.",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "تمكين بث الفيديو",
         videoStreamDisableTitle: "تعطيل بث الفيديو",
@@ -6628,6 +6771,17 @@ const ko: Dictionary = {
     },
     keyboardButtonToggleTitle: "키보드 버튼",
     streamingModeTitle: "스트리밍 모드",
+    streamingModes: {
+        experimental: "실험적",
+        needsHttps: "HTTPS 필요",
+        notThisBrowser: "이 브라우저에서 지원 안 함",
+        failed: "스트리밍 모드를 전환할 수 없습니다.",
+        missing: {
+            browser: "이 페이지는 WebSocket으로 실행 중입니다: 이 브라우저는 WebTransport를 지원하지 않습니다.",
+            network: "이 페이지는 WebSocket으로 실행 중입니다: 네트워크가 WebTransport(UDP)를 통과시키지 않습니다.",
+            none: "이 페이지는 WebSocket으로 실행 중입니다: WebTransport 세션을 받지 못했습니다.",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "비디오 스트림 활성화",
         videoStreamDisableTitle: "비디오 스트림 비활성화",
@@ -7135,6 +7289,17 @@ const ja: Dictionary = {
     },
     keyboardButtonToggleTitle: "キーボードボタン",
     streamingModeTitle: "ストリーミングモード",
+    streamingModes: {
+        experimental: "実験的",
+        needsHttps: "HTTPS が必要",
+        notThisBrowser: "このブラウザーでは不可",
+        failed: "ストリーミングモードを切り替えられませんでした。",
+        missing: {
+            browser: "このページは WebSocket で動作しています: このブラウザーは WebTransport に対応していません。",
+            network: "このページは WebSocket で動作しています: ネットワークが WebTransport (UDP) を通しません。",
+            none: "このページは WebSocket で動作しています: WebTransport セッションを取得できませんでした。",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "ビデオストリームを有効にする",
         videoStreamDisableTitle: "ビデオストリームを無効にする",
@@ -7642,6 +7807,17 @@ const vi: Dictionary = {
     },
     keyboardButtonToggleTitle: "Nút bàn phím",
     streamingModeTitle: "Chế độ Truyền phát",
+    streamingModes: {
+        experimental: "thử nghiệm",
+        needsHttps: "cần HTTPS",
+        notThisBrowser: "không có trong trình duyệt này",
+        failed: "Không thể chuyển chế độ phát trực tuyến.",
+        missing: {
+            browser: "Trang này chạy qua WebSocket: trình duyệt này không hỗ trợ WebTransport.",
+            network: "Trang này chạy qua WebSocket: mạng không cho WebTransport (UDP) đi qua.",
+            none: "Trang này chạy qua WebSocket: trang không nhận được phiên WebTransport nào.",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "Bật Luồng Video",
         videoStreamDisableTitle: "Tắt Luồng Video",
@@ -8149,6 +8325,17 @@ const th: Dictionary = {
     },
     keyboardButtonToggleTitle: "ปุ่มแป้นพิมพ์",
     streamingModeTitle: "โหมดสตรีมมิ่ง",
+    streamingModes: {
+        experimental: "ทดลอง",
+        needsHttps: "ต้องใช้ HTTPS",
+        notThisBrowser: "ไม่มีในเบราว์เซอร์นี้",
+        failed: "ไม่สามารถสลับโหมดสตรีมมิงได้",
+        missing: {
+            browser: "หน้านี้ทำงานผ่าน WebSocket: เบราว์เซอร์นี้ไม่รองรับ WebTransport",
+            network: "หน้านี้ทำงานผ่าน WebSocket: เครือข่ายไม่ให้ WebTransport (UDP) ผ่าน",
+            none: "หน้านี้ทำงานผ่าน WebSocket: ไม่ได้รับเซสชัน WebTransport",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "เปิดใช้งานสตรีมวิดีโอ",
         videoStreamDisableTitle: "ปิดใช้งานสตรีมวิดีโอ",
@@ -8656,6 +8843,17 @@ const fil: Dictionary = {
     },
     keyboardButtonToggleTitle: "Button ng Keyboard",
     streamingModeTitle: "Modo ng Streaming",
+    streamingModes: {
+        experimental: "eksperimental",
+        needsHttps: "kailangan ng HTTPS",
+        notThisBrowser: "wala sa browser na ito",
+        failed: "Hindi mapalitan ang streaming mode.",
+        missing: {
+            browser: "Tumatakbo ang pahinang ito sa WebSocket: hindi sinusuportahan ng browser na ito ang WebTransport.",
+            network: "Tumatakbo ang pahinang ito sa WebSocket: hindi pinapadaan ng network ang WebTransport (UDP).",
+            none: "Tumatakbo ang pahinang ito sa WebSocket: wala itong nakuhang WebTransport session.",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "Paganahin ang Video Stream",
         videoStreamDisableTitle: "Huwag paganahin ang Video Stream",
@@ -9163,6 +9361,17 @@ const da: Dictionary = {
     },
     keyboardButtonToggleTitle: "Tastaturknap",
     streamingModeTitle: "Streaming-tilstand",
+    streamingModes: {
+        experimental: "eksperimentel",
+        needsHttps: "kræver HTTPS",
+        notThisBrowser: "ikke i denne browser",
+        failed: "Streamingtilstanden kunne ikke skiftes.",
+        missing: {
+            browser: "Denne side kører over WebSocket: denne browser understøtter ikke WebTransport.",
+            network: "Denne side kører over WebSocket: netværket lader ikke WebTransport (UDP) komme igennem.",
+            none: "Denne side kører over WebSocket: den fik ingen WebTransport-session.",
+        },
+    },
     buttons: {
         videoStreamEnableTitle: "Aktiver videostream",
         videoStreamDisableTitle: "Deaktiver videostream",
