@@ -2133,6 +2133,17 @@ mod tests {
     }
 
     #[test]
+    fn vigembus_is_used_only_where_it_is_named() {
+        let driver = |value| parse(&[], value).gamepad_driver().to_string();
+        assert_eq!(driver(&[]), "none");
+        assert_eq!(driver(&[("SELKIES_GAMEPAD_DRIVER", "auto")]), "none");
+        assert_eq!(
+            driver(&[("SELKIES_GAMEPAD_DRIVER", "vigembus")]),
+            "vigembus"
+        );
+    }
+
+    #[test]
     fn precedence_cli_over_env_over_fallback() {
         let s = parse(
             &["--port", "9000"],

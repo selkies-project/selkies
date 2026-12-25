@@ -1219,6 +1219,12 @@ impl Dispatcher {
         }
     }
 
+    /// Whether the host has gamepads at all; where it has none, the page's settings say so
+    /// (`gamepads_available`).
+    pub fn gamepads_available(&self) -> bool {
+        self.gamepads.available()
+    }
+
     /// Whether a gamepad slot takes a pad's motion (`js,m`), which none does while
     /// `gamepad_enabled` is off; the display config tells the page (`gamepad_motion`).
     pub fn gamepad_motion_available(&self) -> bool {

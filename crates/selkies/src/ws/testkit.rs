@@ -601,6 +601,8 @@ pub struct FakeInput {
     pub lost_slots: Mutex<Vec<(ClientId, Vec<u32>)>>,
     /// Every color scheme handed to the desktop, in order.
     pub color_schemes: Mutex<Vec<String>>,
+    /// Whether the host lacks a gamepad driver.
+    pub without_gamepads: Mutex<bool>,
 }
 
 #[async_trait]
@@ -631,6 +633,9 @@ impl Input for FakeInput {
     }
     fn touch_available(&self) -> bool {
         false
+    }
+    fn gamepads_available(&self) -> bool {
+        !*self.without_gamepads.lock()
     }
     fn gamepad_motion_available(&self) -> bool {
         false

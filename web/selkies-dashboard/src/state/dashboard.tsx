@@ -288,12 +288,14 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  // A viewer whose slot is taken away loses the overlay with it: its presses would go nowhere.
+  // A viewer whose slot is taken away loses the overlay with it, and every page does on a host without gamepads:
+  // its presses would go nowhere.
   React.useEffect(() => {
-    if (isViewer && !viewerGrants.pad) hideTouchGamepad();
-  }, [isViewer, viewerGrants.pad, hideTouchGamepad]);
+    if ((isViewer && !viewerGrants.pad) || !renderable.hostGamepads) hideTouchGamepad();
+  }, [isViewer, viewerGrants.pad, renderable.hostGamepads, hideTouchGamepad]);
 
   const toggleTouchGamepad = React.useCallback(() => {
+    if (!renderable.hostGamepads) return;
     setTouchGamepad((active) => {
       const next = !active;
       if (next && !touchGamepadSetup.current) {
@@ -304,7 +306,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
       }
       return next;
     });
-  }, []);
+  }, [renderable.hostGamepads]);
 
   React.useEffect(() => {
     const offMessages = onCoreMessage((message) => {

@@ -3583,6 +3583,20 @@ async fn an_x11_page_is_not_switched_in_place() {
 }
 
 #[tokio::test]
+async fn a_page_is_told_of_a_host_without_gamepads() {
+    let rig = Rig::new();
+    let told = || {
+        rig.service
+            .settings_payload_for_display(PRIMARY_DISPLAY)
+            .get("gamepads_available")
+            .cloned()
+    };
+    assert_eq!(told(), None);
+    *rig.input.without_gamepads.lock() = true;
+    assert_eq!(told(), Some(json!({"value": false})));
+}
+
+#[tokio::test]
 async fn a_new_secondary_deactivates_the_old_one() {
     let rig = Rig::new();
     let _owner = rig.owner("a").await;

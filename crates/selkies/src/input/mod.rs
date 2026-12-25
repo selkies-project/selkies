@@ -195,6 +195,10 @@ pub trait GamepadSink: Send + Sync {
     fn release_conn(&self, conn: ConnId);
     /// Disassociate the one-based `slots` the connection's pads drive.
     fn release_slots(&self, conn: ConnId, slots: &[u8]);
+    /// Whether the host has gamepads at all.
+    fn available(&self) -> bool {
+        true
+    }
     /// Whether a slot takes a pad's motion (`js,m`).
     fn motion_available(&self) -> bool {
         false
@@ -212,6 +216,10 @@ impl GamepadSink for GamepadSlots {
 
     fn release_slots(&self, conn: ConnId, slots: &[u8]) {
         self.release_slots_for_conn(conn, slots);
+    }
+
+    fn available(&self) -> bool {
+        GamepadSlots::available(self)
     }
 
     fn motion_available(&self) -> bool {

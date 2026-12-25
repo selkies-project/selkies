@@ -192,8 +192,8 @@ asks.
 
 The tables follow the Linux releases. A build for Windows also compiles in
 [ViGEmClient](https://github.com/nefarius/ViGEmClient) (MIT, permissive), whose
-sources and license are in `crates/selkies/vendor/vigemclient`, to reach the
-gamepad driver, and links the `windows` crates (Apache-2.0 OR MIT). The release's
+sources and license are in `crates/selkies/vendor/vigemclient`, to reach that
+gamepad driver where the operator chooses it, and links the `windows` crates (Apache-2.0 OR MIT). The release's
 program for Windows links the codec libraries above from the same sources, and
 libstdc++, libgcc, and mingw-w64's runtime, all statically. The installer puts a
 file with every license text beside it (`infra/windows/notices.sh`).

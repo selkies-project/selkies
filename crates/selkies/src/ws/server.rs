@@ -2035,7 +2035,7 @@ impl WsService {
     /// The client settings snapshot as it applies to one display: the boot payload patched with
     /// what the display streams with, since clients key their wire-format demux off its encoder,
     /// plus `ws_max_message_bytes`, `second_screen` and `ui_sidebar_show_apps` as effective
-    /// availability.
+    /// availability, and `gamepads_available` where the host has none.
     pub(crate) fn settings_payload_for_display(&self, display_id: &str) -> Map<String, Json> {
         let mut payload = settings().client_payload();
         let mut live = {
@@ -2057,6 +2057,9 @@ impl WsService {
             payload.insert("server_os".into(), json!({"value": "windows"}));
             let count = self.st.lock().host_monitor_count.unwrap_or(1);
             payload.insert("display_count".into(), json!({"value": count}));
+        }
+        if self.input().is_some_and(|i| !i.gamepads_available()) {
+            payload.insert("gamepads_available".into(), json!({"value": false}));
         }
         let (available, _) = self.second_screen_availability();
         if !available

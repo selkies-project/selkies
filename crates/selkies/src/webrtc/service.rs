@@ -969,7 +969,7 @@ impl WebRtcService {
     /// The settings a page is greeted with, in what `display` streams with in place of the boot
     /// values, `second_screen` and `ui_sidebar_show_apps` as effective availability, so dashboards
     /// never offer a second display the server would refuse nor an apps panel whose every button
-    /// would fail.
+    /// would fail, and `gamepads_available` where the host has none.
     pub fn server_settings_payload(&self, display: &str) -> Json {
         let mut payload = settings().client_payload();
         let live: Map<String, Json> = {
@@ -985,6 +985,9 @@ impl WebRtcService {
             && entry.get("value") == Some(&Json::Bool(true))
         {
             entry.insert("value".into(), json!(false));
+        }
+        if self.input().is_some_and(|i| !i.gamepads_available()) {
+            payload.insert("gamepads_available".into(), json!({"value": false}));
         }
         if self.input().is_some_and(|i| !i.apps_available())
             && let Some(Json::Object(entry)) = payload.get_mut("ui_sidebar_show_apps")

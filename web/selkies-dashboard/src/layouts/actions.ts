@@ -49,7 +49,7 @@ export interface Action {
 export interface Actions {
   /** The stream switches this page may use; none on a second display's page. */
   streams: StreamSpec[];
-  /** A touch client's own, once the page has seen a touch: the touch gamepad (on the primary's page). */
+  /** A touch client's own, once the page has seen a touch: the touch gamepad (on the primary's page, where the host has gamepads). */
   touchGamepad: Action | null;
   /** Trackpad mode on a touch client. */
   trackpad: Action | null;
@@ -77,7 +77,7 @@ export function useActions(): Actions {
   const gaming = t("gamingModeTitle");
   return {
     streams: primary && interactive && r.coreButtons ? STREAMS.filter((stream) => stream.allowed(r)) : [],
-    touchGamepad: touch && primary ? {
+    touchGamepad: touch && primary && r.hostGamepads ? {
       className: "touch-gamepad-button", label: t("topMenu.touchGamepad"), title: t("topMenu.touchGamepad"),
       icon: Gamepad2, active: d.touchGamepad, run: d.toggleTouchGamepad,
     } : null,

@@ -193,6 +193,7 @@ const SECTIONS: &[Section] = &[
         names: &[
             "gamepad_enabled",
             "uinput_gamepad",
+            "gamepad_driver",
             "js_socket_path",
             "uinput_mouse_socket",
             "publish_input_devices",

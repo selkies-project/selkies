@@ -238,6 +238,8 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.softButtons = shown('ui_sidebar_show_soft_buttons');
   r.coreButtons = shown('ui_show_core_buttons');
   r.shortcuts = shown('ui_sidebar_show_shortcuts');
+  // A host without a gamepad driver says so, and only then: its pads would do nothing.
+  r.hostGamepads = s.gamepads_available?.value !== false;
   // Hides the gamepad preview only, never the gamepad input toggle.
   r.gamepads = shown('ui_sidebar_show_gamepads');
   r.chrome = shown('ui_show_sidebar');
@@ -300,7 +302,7 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.audioInputDevice = r.microphoneToggle || s.microphone_enabled?.value === true;
   r.webcamToggle = isSettingRenderable(s.webcam_enabled) && shown('ui_sidebar_show_webcam');
   r.webcamEncoder = isSettingRenderable(s.webcam_encoder) && r.webcamToggle;
-  r.gamepadToggle = isSettingRenderable(s.gamepad_enabled);
+  r.gamepadToggle = isSettingRenderable(s.gamepad_enabled) && r.hostGamepads;
 
   r.enableRateControl = shown('enable_rate_control');
   const transferValue = s.file_transfers?.value;

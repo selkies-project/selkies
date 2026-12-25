@@ -238,6 +238,11 @@
   the host's monitors and drops its keyboard and mouse while a page streams. It keeps a bystander from reading along; it
   is no boundary against one who can restart the machine, unplug it, or attach a touchscreen. What Windows puts above
   every window shows over it (the lock screen, prompts, the Start menu, notifications), and no page can turn it on or off. A server that ends and leaves the host dark or deaf is a defect.
+- ViGEmBus, which makes the gamepads on Windows where `gamepad_driver` names it, is an unmaintained kernel driver: a
+  weakness in it is one of the whole machine, and none will be fixed. So the server is never the reason it is there or
+  is used: it brings none, opens it for the operator's setting alone, which no page changes, and a build that uses one
+  because it is installed is defective. What a client sends reaches it as reports of a fixed size
+  (`gamepad/vigem.rs`), and no answer of its is used as an index or a length (`vendor/vigemclient`).
 - The secure-desktop helper (`crates/selkies/src/secure_desktop`) is started by the service beside its server only where
   the service's own arguments turn `secure_desktop` on, which an administrator sets and neither the user's environment
   nor a client does. It runs as SYSTEM in the server's session and reads no network. Its one entry point is the named pipe

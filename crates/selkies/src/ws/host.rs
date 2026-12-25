@@ -99,6 +99,9 @@ pub trait Input: Send + Sync {
     /// Whether the backend takes a page's fingers as contacts (`tc`), for `DISPLAY_CONFIG_UPDATE`.
     fn touch_available(&self) -> bool;
 
+    /// Whether the host has gamepads at all, for the settings a page is told.
+    fn gamepads_available(&self) -> bool;
+
     /// Whether a gamepad slot takes a pad's motion (`js,m`), for `DISPLAY_CONFIG_UPDATE`.
     fn gamepad_motion_available(&self) -> bool;
 

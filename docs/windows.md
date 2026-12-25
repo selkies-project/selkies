@@ -11,7 +11,7 @@ On Windows the server streams the desktop of the signed-in user through Win32. A
 
 - Windows 10 or 11 on x64. The program of a release brings every library it needs. One you build yourself with MSVC may need the [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 - A sound output for the desktop's audio. A machine without sound hardware needs a virtual one; see [Windows drivers](windows-drivers.md).
-- Nothing else for the screen, the keyboard, the pointer, the clipboard, or file transfer. Gamepads, virtual monitors, and printing each need a driver of their own, listed under [Windows drivers](windows-drivers.md).
+- Nothing else for the screen, the keyboard, the pointer, the clipboard, or file transfer. Virtual monitors and printing each need a driver of their own, and gamepads one that you have to choose; see [Windows drivers](windows-drivers.md).
 
 Run the server in the session whose desktop it streams, by hand or through [the service](#as-a-service). A window of a program running as administrator takes input only from a server that runs as administrator too.
 
@@ -154,7 +154,7 @@ It does not hide the lock screen and the prompts for administrator rights, which
 | Pen | A Windows pen with pressure, tilt, twist, barrel button, and eraser, from Windows 10 version 1809 on; the mouse before it |
 | Touch | A touchscreen of ten contacts, from Windows 10 version 1809 on, while the page is in [direct touch](usage.md#touch); the mouse before it |
 | Clipboard | Text, HTML, and images both ways. What the page uploads can be pasted in Explorer, and files copied from the upload folder are offered to the page as downloads |
-| Gamepads | One Xbox 360 controller per slot through ViGEmBus, with rumble; a DualShock 4 with its gyroscope, accelerometer, touchpad button, and light bar while a page with motion (the touch gamepad of a phone or tablet) drives the slot, from ViGEmBus 1.17 on |
+| Gamepads | None by default, which the page says. With the unmaintained kernel driver ViGEmBus, [if you choose it](windows-drivers.md#gamepads), one Xbox 360 controller per slot, with rumble; a DualShock 4 with its gyroscope, accelerometer, touchpad button, and light bar while a page with motion (the touch gamepad of a phone or tablet) drives the slot, from ViGEmBus 1.17 on |
 | Printing | PDF documents a printer writes into the session's spool directory |
 | Commands | With `--command-enabled`, what a controller's page sends runs in `cmd` as the user the server runs as, on the desktop, without a console window; `start` gives a program one. It ends with the server |
 | Media players | What Windows' own media controls show, from Windows 10 version 1809 on: the track, its artwork, play, pause, next, previous, seeking, shuffle, and repeat, as far as the application takes them, without its volume |

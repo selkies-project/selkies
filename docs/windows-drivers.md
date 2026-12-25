@@ -9,7 +9,7 @@ The server installs no driver. Each driver below goes on the machine that hosts 
 
 | Feature | Driver |
 | --- | --- |
-| Gamepads | [ViGEmBus](https://github.com/ViGEm/ViGEmBus/releases) |
+| Gamepads | None the server uses by itself; see [Gamepads](#gamepads) |
 | Sound on a host without sound hardware | A virtual sound device, such as [VB-CABLE](https://vb-audio.com/Cable/) |
 | A virtual monitor of the page's exact size | [SudoVDA](https://github.com/SudoMaker/SudoVDA) |
 | Virtual monitors of the sizes in a list | [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) |
@@ -17,7 +17,11 @@ The server installs no driver. Each driver below goes on the machine that hosts 
 
 ## Gamepads
 
-Install the standard ViGEmBus driver and restart the server. Variants that computer makers ship with their own tools use another interface and do not work. Each client gamepad is an Xbox 360 controller to Windows. Without the driver the server says so in its log and streams without gamepads.
+Windows gives a program no way to make a gamepad without a driver, and the server has none of its own. A Windows host therefore streams without gamepads, and the page says so in place of its gamepad controls.
+
+One alternative is left to you, off by default: [ViGEmBus](https://github.com/ViGEm/ViGEmBus). It is a kernel driver nobody maintains any more, its project closed since 2023, so a weakness found in it stays, and one in the kernel gives whoever uses it the whole machine. The server never installs it and does not touch one that is installed, unless you start the server with `--gamepad-driver=vigembus`.
+
+With it, each client gamepad is an Xbox 360 controller to Windows. Variants of the driver that computer makers ship with their own tools use another interface and do not work. Where the driver is missing or refuses, the log says why, once, and the page says that there are no gamepads. Restart the server after installing it.
 
 ## Sound
 

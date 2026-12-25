@@ -34,10 +34,11 @@
 //! driving the slot as the system action `rumble,<slot>,<strong>,<weak>,<ms>`, through the
 //! [`GamepadHost`] the transport wires.
 //!
-//! On Windows a slot is an Xbox 360 controller of the ViGEmBus driver (`pad_win.rs`), or a
-//! DualShock 4 while a client with motion drives it, whose light bar goes to that client as the
-//! system action `light,<slot>,<red>,<green>,<blue>`; there is no interposer and no kernel
-//! device beside it.
+//! On Windows a slot is an Xbox controller of the driver that `gamepad_driver` names
+//! (`pad_win.rs`), or a DualShock 4 while a client with motion drives it, whose light bar goes to
+//! that client as the system action `light,<slot>,<red>,<green>,<blue>`; there is no interposer
+//! and no kernel device beside it. Without a driver there are no gamepads, which the pages are
+//! told and say ([`GamepadSlots::available`]).
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
@@ -53,6 +54,8 @@ pub mod pad;
 mod tests;
 #[cfg_attr(windows, path = "uinput_win.rs")]
 pub mod uinput;
+#[cfg(windows)]
+mod vigem;
 #[cfg(target_os = "linux")]
 pub mod virtual_device;
 #[cfg(any(windows, test))]
@@ -60,6 +63,7 @@ mod xinput;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -181,6 +185,7 @@ pub struct GamepadSlots {
     socket_dir: PathBuf,
     uinput_enabled: bool,
     pads: Vec<Arc<Pad>>,
+    available: AtomicBool,
     associations: Mutex<HashMap<usize, Association>>,
     heartbeats: Mutex<HashMap<usize, Instant>>,
     host: RwLock<Option<Arc<dyn GamepadHost>>>,
@@ -216,6 +221,7 @@ impl GamepadSlots {
                 socket_dir: socket_dir.to_path_buf(),
                 uinput_enabled,
                 pads,
+                available: AtomicBool::new(true),
                 associations: Mutex::new(HashMap::new()),
                 heartbeats: Mutex::new(HashMap::new()),
                 host: RwLock::new(None),
@@ -257,10 +263,17 @@ impl GamepadSlots {
     /// Interposer, which serves their sensors, rather than kernel devices, which nothing would
     /// pair with sensors. On Windows the slot is given a controller that has them.
     pub fn motion_available(&self) -> bool {
-        !self.uinput_enabled
+        !self.uinput_enabled && self.available()
     }
 
-    /// Bring every slot's servers up. Pads already running (a transport switch) are kept.
+    /// Whether the host has gamepads at all: false only on Windows, from a start on that made none.
+    pub fn available(&self) -> bool {
+        self.available.load(Ordering::Relaxed)
+    }
+
+    /// Bring every slot's servers up. Pads already running (a transport switch) are kept. On
+    /// Windows what refuses the first controller refuses them all, so it is asked, and complained
+    /// about, once.
     pub async fn start(&self) {
         if let Err(e) = pixelflux::runtime_dir::prepare(&self.socket_dir) {
             error!(target: "gamepad", "No directory {} for gamepad sockets: {e}", self.socket_dir.display());
@@ -270,7 +283,15 @@ impl GamepadSlots {
         for pad in &self.pads {
             if pad.running() || pad.start().await {
                 ready += 1;
+            } else if cfg!(windows) {
+                break;
             }
+        }
+        if cfg!(windows) {
+            self.available.store(ready > 0, Ordering::Relaxed);
+            info!(target: "gamepad", "{ready} virtual gamepads ready (gamepad_driver {}).",
+                crate::settings::settings().gamepad_driver());
+            return;
         }
         info!(target: "gamepad", "{ready} virtual gamepads ready ('{}', sockets under {}); kernel uinput {}.",
             mapper::PAD_NAME, self.socket_dir.display(), if self.uinput_enabled { "on" } else { "off" });
@@ -318,11 +339,14 @@ impl GamepadSlots {
     /// Handle one `js,` message from `conn`; false when the message is not one.
     ///
     /// The slot gate runs first, since the index is the client's own claim; a refused
-    /// message is dropped with a warning. Nothing is driven while `gamepad_enabled` is off,
-    /// whatever the client's own UI state.
+    /// message is dropped with a warning. Nothing is driven while `gamepad_enabled` is off or
+    /// the host has no gamepads, whatever the client's own UI state.
     pub fn handle_message(&self, conn: ConnId, msg: &str) -> bool {
         if !msg.starts_with("js,") {
             return false;
+        }
+        if !self.available() {
+            return true;
         }
         let host = self.host.read().clone();
         if let Some(host) = host.as_ref() {

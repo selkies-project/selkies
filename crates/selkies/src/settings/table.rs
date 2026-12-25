@@ -2764,6 +2764,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "gamepad_driver",
+        kind: Kind::Enum,
+        default: "none",
+        help: "The driver that makes the gamepads on Windows, which has none of its own for it: \"none\" leaves the host without gamepads, which the page says, and \"vigembus\" uses ViGEmBus where it is installed, a kernel driver nobody maintains any more, so a defect in it is one of the whole machine. Selkies neither brings it nor uses it unasked where it is installed. No effect elsewhere.",
+        env_vars: &[],
+        allowed: &["none", "vigembus"],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "publish_input_devices",
         kind: Kind::Bool,
         default: "False",
@@ -3899,6 +3913,10 @@ impl Settings {
 
     pub fn uinput_gamepad(&self) -> &str {
         self.str_value("uinput_gamepad")
+    }
+
+    pub fn gamepad_driver(&self) -> &str {
+        self.str_value("gamepad_driver")
     }
 
     pub fn publish_input_devices(&self) -> BoolSetting {

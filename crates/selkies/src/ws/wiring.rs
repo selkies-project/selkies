@@ -599,6 +599,10 @@ impl Input for DispatcherInput {
         self.0.touch_available()
     }
 
+    fn gamepads_available(&self) -> bool {
+        self.0.gamepads_available()
+    }
+
     fn gamepad_motion_available(&self) -> bool {
         self.0.gamepad_motion_available()
     }
