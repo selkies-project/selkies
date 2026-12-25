@@ -2710,6 +2710,15 @@ async fn nested_compositor_routes_text_to_the_virtual_keyboard() {
     h.disconnect().await;
 }
 
+/// Wait, five seconds at most, for `done` to hold; a loaded machine may take longer than any
+/// fixed pause to dispatch.
+async fn until(done: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !done() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// On a host whose keymap can be set, text the seat cannot place goes to the host whole, as
 /// keys in order with the ones around it, ahead of KWin's fake input and the paste; on one
 /// whose keymap cannot, the ladder goes on as before.
@@ -2724,7 +2733,14 @@ async fn text_a_host_types_through_its_keymap_goes_there_before_the_other_ways()
     let (h, _) = wayland(seat.clone(), true);
     h.start_tasks();
     send(&h, &["co,end,äé無🤷"], A).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    until(|| {
+        seat.host_text
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|t| !t.is_empty())
+    })
+    .await;
     assert_eq!(
         *seat.host_text.lock().unwrap(),
         Some(vec!["äé無🤷".to_string()])
@@ -2733,7 +2749,14 @@ async fn text_a_host_types_through_its_keymap_goes_there_before_the_other_ways()
 
     *seat.host_text.lock().unwrap() = None;
     send(&h, &["co,end,äé"], A).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    until(|| {
+        seat.fake_input
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|t| !t.is_empty())
+    })
+    .await;
     assert_eq!(
         *seat.fake_input.lock().unwrap(),
         Some(vec![vec![0xE4, 0xE9]]),
@@ -2761,7 +2784,19 @@ async fn with_physical_keys_text_never_changes_the_hosts_keymap() {
     set_topology(&h, true);
     h.start_tasks();
     send(&h, &["co,end,äé"], A).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    until(|| {
+        seat.fake_input
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|t| !t.is_empty())
+    })
+    .await;
+    assert_eq!(
+        *seat.fake_input.lock().unwrap(),
+        Some(vec![vec![0xE4, 0xE9]]),
+        "the text went the other ways"
+    );
     assert_eq!(*seat.host_text.lock().unwrap(), Some(Vec::new()));
     h.disconnect().await;
 }
