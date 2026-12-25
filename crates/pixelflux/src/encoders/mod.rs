@@ -30,6 +30,9 @@ pub(crate) mod dmabuf_identity;
 pub mod frame_rate;
 /// Software HEVC: x265 with the `gpl` feature, kvazaar without it.
 pub mod hevc;
+/// Per-frame UMH motion-search range adaptation for software x264.
+#[cfg(feature = "gpl")]
+pub(crate) mod me_range;
 /// The hardware encoders of Windows' Media Foundation, on the capture's Direct3D 11 device.
 #[cfg(any(windows, test))]
 pub mod mediafoundation;
