@@ -211,7 +211,7 @@ function StatTiles({ skin, tiles, Mark }: { skin: TilesSkin; tiles: ReturnType<t
     <div className={skin.root}>
       {tiles.map((tile) => (
         <div key={tile.key} className={`${skin.tile} ${tile.warn ? skin.warn : skin.calm ?? ""}`} title={tile.warn ? t("sections.stats.overshoot") : undefined}>
-          <b className={skin.value}>{tile.warn && <Mark status="warn" />}{tile.value}</b>
+          <b className={skin.value}>{tile.warn && <><Mark status="warn" /><span className="sr-only">{t("sections.stats.overshoot")}</span></>}{tile.value}</b>
           {tile.detail && <small className={skin.detail}>{tile.detail}</small>}
           <span className={skin.label}>{t(`sections.stats.tiles.${tile.key}`, tile.label)}</span>
         </div>

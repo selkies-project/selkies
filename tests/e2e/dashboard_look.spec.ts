@@ -30,8 +30,10 @@
 //
 // told: the same views on a desktop and a phone, and the prompts beside them,
 // as the browser's accessibility tree gives them to a screen reader: every
-// control and dialog has a name, no other's, and a dialog that closes gives
-// the keyboard back to something on screen. About two minutes a layout.
+// control and dialog has a name, no other's; a state that is painted is told,
+// a slider's as its label words it, and a toggle's name is not what its next
+// press does; and a dialog that closes gives the keyboard back to something on
+// screen. About two minutes a layout.
 //
 // spacing: the rows of a panel keep one rhythm. A label sits one field gap
 // above its control and a row one stack gap below the last, the sidebar's
@@ -133,12 +135,13 @@ const MUST_TOUCH: Record<string, readonly string[]> = { default: ['soft keys', '
 // The roles whose element a screen reader's user lands on or is sent into, so each has to have a name.
 const NAMED = new Set(['button', 'checkbox', 'combobox', 'dialog', 'alertdialog', 'link', 'listbox', 'menu', 'menuitem', 'menuitemcheckbox', 'option', 'progressbar', 'searchbox', 'slider', 'spinbutton', 'switch', 'tab', 'textbox']);
 
-const TOLD_KEYS = ['name', 'alike', 'back'] as const;
+const TOLD_KEYS = ['name', 'alike', 'back', 'state'] as const;
 type Told = (typeof TOLD_KEYS)[number];
 const TOLD: Record<Told, string> = {
     name: 'every control and dialog has a name',
     alike: 'no two in a view are told alike',
     back: 'a dialog gives the keyboard back',
+    state: 'a state is told, and apart from the name',
 };
 
 type Row = Record<string, unknown>;
@@ -540,11 +543,28 @@ async function toldBadly(page: Page): Promise<[Told, string][]> {
     const met = new Set<string>();
     for (const node of nodes.filter((n) => !n.ignored)) {
         const [role, name] = [String(node.role?.value), String(node.name?.value ?? '').trim()];
+        const property = (key: string): unknown => node.properties?.find((p) => p.name === key)?.value.value;
         if (NAMED.has(role) && !name) bad.push(['name', role]);
+        if (property('pressed') !== undefined && /^(Enable|Disable|Hide) /.test(name)) bad.push(['state', `${name}: pressed ${String(property('pressed'))}`]);
         // Two ways to the same end may share a name: a dialog's corner and its foot, the menu's foot and the fan.
         if (['button', 'link', 'switch'].includes(role) && !['Close', 'Translucent panels'].includes(name) && met.has(`${role} ${name}`)) bad.push(['alike', `${role} ${name}`]);
         met.add(`${role} ${name}`);
     }
+    const untold = await within(page.evaluate(() => {
+        const label = (el: Element): string => (el.getAttribute('aria-label') ?? el.textContent ?? '').trim().slice(0, 30) || el.tagName;
+        const told = (el: Element): string => el.getAttribute('aria-valuetext') ?? (el instanceof HTMLInputElement ? el.value : '');
+        const sliders = [...document.querySelectorAll<HTMLInputElement>('input[type="range"]')].filter((el) => el.checkVisibility() && !(el.labels?.[0]?.textContent ?? told(el)).includes(told(el)))
+            .map((el) => `${el.labels?.[0]?.textContent ?? ''}: told as ${told(el)}`);
+        // Buttons of one size in a row of which one is painted apart are a choice, whose state has to be told as well; a dialog's foot has its main button painted apart.
+        const untold = [...new Set([...document.querySelectorAll('button')].map((button) => button.parentElement))].filter((row) => !row?.closest('[data-slot="dialog-footer"]')).flatMap((row) => {
+            const all = [...row?.children ?? []].filter((el) => el.matches('button') && el.checkVisibility());
+            if (all.length < 3 || new Set(all.map((el) => `${el.clientWidth} ${el.clientHeight}`)).size > 1) return [];
+            const paint = all.map((el) => getComputedStyle(el).backgroundColor);
+            return all.filter((el, i) => paint.filter((other) => other === paint[i]).length === 1 && !el.matches('[aria-pressed], [aria-selected], [aria-current], [aria-checked]')).map(label);
+        });
+        return [...untold.map((what) => `${what}: painted as chosen`), ...sliders];
+    }));
+    untold.forEach((what) => bad.push(['state', what]));
     return bad;
 }
 
@@ -573,7 +593,7 @@ async function toldBlock(host: Host, res: Checks, layout: string): Promise<void>
         try {
             for (const [name, client, touch] of CLIENTS.filter(([kind]) => kind !== 'tablet')) {
                 const page = await pageFor(browser, url, 'light', client);
-                const bad = { name: new Map<string, string>(), alike: new Map<string, string>(), back: new Map<string, string>() } satisfies Record<Told, Map<string, string>>;
+                const bad = { name: new Map<string, string>(), alike: new Map<string, string>(), back: new Map<string, string>(), state: new Map<string, string>() } satisfies Record<Told, Map<string, string>>;
                 const w: Walk = { found: [], views: [], touch, read: async (view) => {
                     for (const [check, what] of await toldBadly(page)) if (!bad[check].has(what)) bad[check].set(what, view.slice(name.length + 1));
                 }, closed: async (view) => {

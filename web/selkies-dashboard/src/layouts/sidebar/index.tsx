@@ -49,10 +49,10 @@ import "./sidebar.css";
 /** Height of the handle in pixels, which its drag keeps inside the window. */
 const HANDLE_HEIGHT = 60;
 
-/** One tile of the stream row: a stream's toggle. */
-function Tile({ active, label, onClick, children }: { active: boolean; label: string; onClick: () => void; children: React.ReactNode }) {
+/** One tile of the stream row: a stream's toggle, named by the stream, as its state is told by `aria-pressed`; what a press does is its hover text. */
+function Tile({ active, label, title, onClick, children }: { active: boolean; label: string; title: string; onClick: () => void; children: React.ReactNode }) {
   return (
-    <button type="button" className="action-button" aria-pressed={active} aria-label={label} title={label} onClick={onClick}>
+    <button type="button" className="action-button" aria-pressed={active} aria-label={label} title={title} onClick={onClick}>
       {children}
     </button>
   );
@@ -220,7 +220,7 @@ export default function SidebarLayout() {
         {actions.streams.length > 0 && (
           <div className="sidebar-action-buttons">
             {actions.streams.map((stream) => (
-              <Tile key={stream.id} active={stream.on(d)} label={t(stream.on(d) ? stream.disable : stream.enable)} onClick={() => stream.toggle(d)}>
+              <Tile key={stream.id} active={stream.on(d)} label={t(stream.input ? "topMenu.gamepadInput" : stream.label)} title={t(stream.on(d) ? stream.disable : stream.enable)} onClick={() => stream.toggle(d)}>
                 <stream.icon />
               </Tile>
             ))}

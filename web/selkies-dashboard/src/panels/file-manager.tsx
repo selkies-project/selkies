@@ -340,12 +340,11 @@ export function FileManager({
               variant="ghost"
               size="icon-sm"
               aria-pressed={showHidden}
+              title={showHidden ? t("files.hideHidden") : t("files.showHidden")}
               onClick={() => setShowHidden((shown) => !shown)}
             >
               {showHidden ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
-              <span className="sr-only">
-                {showHidden ? t("files.hideHidden") : t("files.showHidden")}
-              </span>
+              <span className="sr-only">{t("files.showHidden")}</span>
             </Button>
             <div className="flex rounded-md border bg-background p-0.5">
               {(
@@ -361,6 +360,7 @@ export function FileManager({
                     key={item.value}
                     variant={view === item.value ? "secondary" : "ghost"}
                     size="icon-sm"
+                    aria-pressed={view === item.value}
                     onClick={() => setView(item.value)}
                   >
                     <Icon className="h-4 w-4" />

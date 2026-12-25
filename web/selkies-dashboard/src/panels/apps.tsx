@@ -198,17 +198,18 @@ function AppIcon({ app, src, className }: { app: App; src: string; className?: s
 
 /**
  * The icon of a job's state: a spinner while it runs, a clock while it waits,
- * and how it ended after.
+ * and how it ended after, with the state in words for a screen reader.
  * @param props The job.
- * @returns The icon.
+ * @returns The icon and its words.
  */
 function JobStateIcon({ job }: { job: AppJob }) {
+    const said = (icon: React.ReactNode, key: string) => <>{icon}<span className="sr-only">{t(key)}</span></>;
     switch (job.state) {
-        case 'queued': return <Clock className="size-4 shrink-0 text-muted-foreground" />;
-        case 'running': return <Loader2 className="size-4 shrink-0 animate-spin text-primary" />;
-        case 'done': return <Check className="size-4 shrink-0 text-primary" />;
-        case 'failed': return <CircleAlert className="size-4 shrink-0 text-destructive" />;
-        default: return <Ban className="size-4 shrink-0 text-muted-foreground" />;
+        case 'queued': return said(<Clock className="size-4 shrink-0 text-muted-foreground" />, 'apps.jobQueued');
+        case 'running': return said(<Loader2 className="size-4 shrink-0 animate-spin text-primary" />, 'apps.jobRunning');
+        case 'done': return said(<Check className="size-4 shrink-0 text-primary" />, 'apps.jobDone');
+        case 'failed': return said(<CircleAlert className="size-4 shrink-0 text-destructive" />, 'apps.jobFailed');
+        default: return said(<Ban className="size-4 shrink-0 text-muted-foreground" />, 'apps.jobCanceled');
     }
 }
 
@@ -236,7 +237,7 @@ function JobHeader({ job }: { job: AppJob }) {
     const finished = jobFinished(job);
     return (
         <div className="flex min-w-0 items-center gap-2">
-            <JobStateIcon job={job} />
+            <span aria-live="polite" className="relative shrink-0"><JobStateIcon job={job} /></span>
             <div className="min-w-0 flex-1">
                 <div className="flex min-w-0 items-center gap-2">
                     <Clip className="text-sm font-medium">{jobLabel(job)}</Clip>
@@ -663,14 +664,14 @@ const parsedData = { include: Array.isArray(listed) ? listed.filter(isApp) : [] 
                                                     onClick={() => setSelectedApp(app)}
                                                 >
                                                     {/* What the keyboard and a screen reader press: its click is the tile's own. */}
-                                                    <button type="button" aria-label={app.full_name}
+                                                    <button type="button" aria-label={app.full_name} aria-describedby={`app-state-${app.name}`}
                                                         className="pointer-events-none absolute inset-0 rounded-xl outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring" />
                                                     {pending ? (
-                                                        <span className="absolute top-1.5 right-1.5">
+                                                        <span id={`app-state-${app.name}`} className="absolute top-1.5 right-1.5">
                                                             <JobStateIcon job={pending} />
                                                         </span>
                                                     ) : isAppInstalled(app.name) && (
-                                                        <span className="absolute top-1.5 right-1.5 flex size-4 items-center justify-center rounded-full bg-primary text-primary-foreground">
+                                                        <span id={`app-state-${app.name}`} className="absolute top-1.5 right-1.5 flex size-4 items-center justify-center rounded-full bg-primary text-primary-foreground">
                                                             <Check className="size-2.5" />
                                                             <span className="sr-only">{t('appsModal.installedBadge')}</span>
                                                         </span>

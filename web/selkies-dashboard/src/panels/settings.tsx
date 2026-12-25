@@ -80,12 +80,13 @@ export function FormatSettings() {
 export function PerformanceSettings() {
   const s = useSettings();
   const formatBitrate = (v: number) => `${v / 1000} Mbps`;
+  const framerate = framerateLabel(s.framerateFollows && s.displayFramerate !== null ? s.displayFramerate : s.framerate);
   return (
     <>
       {s.show.framerate && (
         <Field htmlFor="framerateSlider" label={tl(s.framerateFollows ? 'sections.video.framerateDisplayLabel' : 'sections.video.framerateLabel',
-          { framerate: framerateLabel(s.framerateFollows && s.displayFramerate !== null ? s.displayFramerate : s.framerate) })}>
-          <RangeSlider id="framerateSlider" className={TOUCH_RANGE} min={0} max={s.framerateStops.length - 1} step={1}
+          { framerate })}>
+          <RangeSlider id="framerateSlider" className={TOUCH_RANGE} min={0} max={s.framerateStops.length - 1} step={1} aria-valuetext={`${framerate} FPS`}
             value={s.framerateIndex} onValueChange={s.setFramerateIndex} disabled={s.framerateFixed} />
         </Field>
       )}
@@ -98,13 +99,13 @@ export function PerformanceSettings() {
       )}
       {s.show.bitrate && (
         <Field htmlFor="videoBitrateSlider" label={tl('sections.video.bitrateLabel', { bitrate: formatBitrate(s.videoBitRate) })}>
-          <RangeSlider id="videoBitrateSlider" className={TOUCH_RANGE} min={0} max={s.videoBitrateChoices.length - 1} step={1}
+          <RangeSlider id="videoBitrateSlider" className={TOUCH_RANGE} min={0} max={s.videoBitrateChoices.length - 1} step={1} aria-valuetext={formatBitrate(s.videoBitRate)}
             value={s.bitrateIndex} onValueChange={(index) => s.setVideoBitRate(s.videoBitrateChoices[index])} disabled={s.bitrateFixed} />
         </Field>
       )}
       {s.show.crf && (
         <Field htmlFor="videoCRFSlider" label={tl('sections.video.crfLabel', { crf: s.videoCRF })}>
-          <RangeSlider id="videoCRFSlider" className={TOUCH_RANGE} min={0} max={s.videoCRFChoices.length - 1} step={1}
+          <RangeSlider id="videoCRFSlider" className={TOUCH_RANGE} min={0} max={s.videoCRFChoices.length - 1} step={1} aria-valuetext={String(s.videoCRF)}
             value={s.crfIndex} onValueChange={(index) => s.setVideoCRF(s.videoCRFChoices[index])} disabled={s.crfFixed} />
         </Field>
       )}
@@ -128,7 +129,7 @@ export function PerformanceSettings() {
       )}
       {s.show.paintoverCrf && (
         <Field htmlFor="videoPaintoverCRFSlider" label={tl('sections.video.paintoverCrfLabel', { crf: s.videoPaintoverCRF })}>
-          <RangeSlider id="videoPaintoverCRFSlider" className={TOUCH_RANGE} min={0} max={s.videoPaintoverCRFChoices.length - 1} step={1}
+          <RangeSlider id="videoPaintoverCRFSlider" className={TOUCH_RANGE} min={0} max={s.videoPaintoverCRFChoices.length - 1} step={1} aria-valuetext={String(s.videoPaintoverCRF)}
             value={s.paintoverCrfIndex} onValueChange={(index) => s.setVideoPaintoverCRF(s.videoPaintoverCRFChoices[index])} disabled={s.paintoverCrfFixed} />
         </Field>
       )}
@@ -162,7 +163,7 @@ export function AudioQualitySettings() {
     <>
       {s.show.audioBitrate && (
         <Field htmlFor="audioBitrateSlider" label={tl('sections.audio.bitrateLabel', { bitrate: s.audioBitRate / 1000 })}>
-          <RangeSlider id="audioBitrateSlider" className={TOUCH_RANGE} min={0} max={s.audioBitrateChoices.length - 1} step={1}
+          <RangeSlider id="audioBitrateSlider" className={TOUCH_RANGE} min={0} max={s.audioBitrateChoices.length - 1} step={1} aria-valuetext={`${s.audioBitRate / 1000} kbps`}
             value={Math.max(0, s.audioBitrateChoices.indexOf(s.audioBitRate))}
             onValueChange={(index) => s.setAudioBitRate(s.audioBitrateChoices[index])} />
         </Field>

@@ -126,7 +126,10 @@ interface RangeSliderProps extends Omit<React.InputHTMLAttributes<HTMLInputEleme
   onValueChange: (value: number) => void;
 }
 
-/** The browser's own range input, filled to its value in the accent color. */
+/**
+ * The browser's own range input, filled to its value in the accent color. One whose value is a place in a list of
+ * choices names the choice in `aria-valuetext`, or a screen reader reads out the place.
+ */
 export function RangeSlider({ value, onValueChange, min = 0, max = 100, className, ...props }: RangeSliderProps) {
   const span = Number(max) - Number(min);
   const percent = span > 0 ? ((value - Number(min)) / span) * 100 : 0;

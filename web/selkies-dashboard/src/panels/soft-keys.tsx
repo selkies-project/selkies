@@ -25,7 +25,7 @@ import { t } from "@/i18n";
 /** A soft key: a mouse press leaves the stream's focus where it is. */
 function Key({ active, className, ...props }: React.ComponentProps<typeof Button> & { active?: boolean }) {
   return (
-    <Button variant={active ? "default" : "secondary"} size="sm" className={`mobile-key-button h-(--soft-key-h) ${className ?? ""}`}
+    <Button variant={active ? "default" : "secondary"} size="sm" aria-pressed={active} className={`mobile-key-button h-(--soft-key-h) ${className ?? ""}`}
       onMouseDown={(event) => event.preventDefault()} {...props} />
   );
 }

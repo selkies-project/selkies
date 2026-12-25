@@ -165,6 +165,8 @@ async function run(host: Host, mode: string, res: Checks): Promise<void> {
             await sleep(200);
         }
         res.check(`${mode}: what the runner prints streams into the console while it runs`, streamed.includes('Installing e2eapp') && streamed.includes('%'), streamed.slice(-200));
+        const state = console.locator('[aria-live]');
+        res.check(`${mode}: and says in words that it runs`, await state.textContent() === 'In progress', await state.textContent());
         res.check(`${mode}: without the status lines the runner adds for the server`, !streamed.includes('##pa'), streamed.slice(-200));
 
         let settled = false;
@@ -180,6 +182,7 @@ async function run(host: Host, mode: string, res: Checks): Promise<void> {
         const finished = await text();
         res.check(`${mode}: the console stays after the job, at its last state`,
             (await console.getAttribute('data-state')) === 'done' && finished.includes('Adding icon') && finished.includes('100.0%') && !finished.includes('40.0%'), finished.slice(-200));
+        res.check(`${mode}: and says in words that it is done`, await state.textContent() === 'Done', await state.textContent());
         await page.locator('[role="dialog"] .app-job-console .app-job-button.clear').first().click();
         let cleared = false;
         for (const until = Date.now() + 5000; Date.now() < until;) {
