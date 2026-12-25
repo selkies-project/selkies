@@ -213,15 +213,22 @@ pub fn set_mode_transient(
 }
 
 /// Whether `name` is an output of a dynamic virtual-display backend whose mode a browser may
-/// change: an output of the user-installed [Virtual Display Driver], identified by its
-/// adapter hardware id.
+/// change: the monitor SudoVDA made for this server (`sudovda_device`), or one of the
+/// [Virtual Display Driver]'s ([`is_driver_output`]).
 ///
 /// [Virtual Display Driver]: https://github.com/VirtualDrivers/Virtual-Display-Driver
 ///
 /// The driver is never installed or bundled by Selkies; its signed package is the operator's
 /// to install, and only the outputs it already created are claimed. Every browser-driven setter
-/// refuses an output this answers `false` for, physical and other drivers' alike.
+/// refuses an output this answers `false` for, physical and other drivers' alike, a monitor
+/// SudoVDA made for another program among them.
 pub fn is_dynamic_output(name: &str) -> bool {
+    super::sudovda_device::owns(name) || is_driver_output(name)
+}
+
+/// Whether `name` is an output of the user-installed Virtual Display Driver, identified by its
+/// adapter hardware id: one of those its settings list.
+pub fn is_driver_output(name: &str) -> bool {
     adapter_hardware_id(name).is_some_and(|id| is_virtual_display_driver_id(&id))
 }
 
@@ -332,7 +339,7 @@ pub fn default_dynamic_outputs() {
     let outputs = outputs();
     let dynamic: Vec<&Output> = outputs
         .iter()
-        .filter(|output| is_dynamic_output(&output.name))
+        .filter(|output| is_driver_output(&output.name))
         .collect();
     if dynamic.is_empty() {
         return;
@@ -344,7 +351,7 @@ pub fn default_dynamic_outputs() {
     }
     let base_x = outputs
         .iter()
-        .filter(|output| !is_dynamic_output(&output.name))
+        .filter(|output| !is_driver_output(&output.name))
         .map(|output| output.x + output.width)
         .max()
         .unwrap_or(0);
@@ -532,11 +539,15 @@ pub fn output_layout(display_id: &str) -> Option<Layout> {
 /// Apply `layouts` to the Windows monitors their keys name. Each layout's key is a logical
 /// display id (`primary` is the primary monitor, `display2` the second, and `displayN` the
 /// Nth) or a Win32 device name; its rectangle is `(x, y, w, h)` in desktop coordinates.
-/// Dynamic outputs (`Root\MttVDD`) take the fitted advertised mode and position and report
+/// The primary is a monitor of its size where SudoVDA makes one (`sudovda_device`).
+/// Dynamic outputs ([`is_dynamic_output`]) take the fitted advertised mode and position and report
 /// their realized rectangle back in `layouts`; physical outputs are never moved or mode-set
 /// and report the geometry Windows already has them at.
 pub fn apply_layout(layouts: &mut Layouts, refresh: Option<f64>) -> bool {
     leave_clone_topology();
+    if let Some(primary) = layouts.get(crate::core::PRIMARY_DISPLAY) {
+        super::sudovda_device::fit_primary(primary.w, primary.h, refresh);
+    }
     let outputs = outputs();
     if outputs.is_empty() || layouts.is_empty() {
         return false;
@@ -681,7 +692,11 @@ fn layout_saved() -> bool {
 /// with no VDD output, or whose promotion fails, keeps its existing primary untouched. It is
 /// checked on every reconfiguration because a driver reload (for example after a settings save)
 /// can return Windows' primary to the Basic Display; the snapshot is kept across that promotion.
+/// Where SudoVDA makes a monitor of the page's size, that is the primary, once the size is known.
 pub fn ensure_virtual_primary() {
+    if super::sudovda_device::available() {
+        return;
+    }
     if outputs()
         .iter()
         .any(|output| output.primary && is_dynamic_output(&output.name))
@@ -711,9 +726,31 @@ pub fn ensure_virtual_primary() {
     }
 }
 
+/// Make `name`, a monitor made for this server, the primary display, saving the layout first where
+/// `save` says that it is the user's.
+///
+/// # Errors
+/// Windows did not take it.
+pub fn make_primary(name: &str, save: bool) -> Result<(), String> {
+    use selkies_display_agent::win::{default_state_path, make_primary};
+    let state = default_state_path()?;
+    if make_primary(name, save.then_some(state.as_path()))? {
+        info!(target: "display", "Virtual monitor {name} is the primary display.");
+        if save && layout_saved() {
+            VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
+        }
+    }
+    Ok(())
+}
+
 /// Restore the physical layout snapshotted by [`ensure_virtual_primary`] after the last client
-/// leaves.
+/// leaves, and take the monitor made for this server away.
 pub fn restore_virtual_primary() {
+    restore_saved_layout();
+    super::sudovda_device::remove();
+}
+
+fn restore_saved_layout() {
     let owned = VIRTUAL_SNAPSHOT_OWNED.swap(false, Ordering::AcqRel);
     if !owned {
         return;
@@ -738,7 +775,7 @@ pub fn restore_left_layout() {
     if layout_saved() {
         info!(target: "display", "The last server ended without putting the display layout back.");
         VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
-        restore_virtual_primary();
+        restore_saved_layout();
     }
 }
 

@@ -213,6 +213,17 @@ fn source_gdi_name(adapter_id: LUID, id: u32) -> Option<String> {
     )
 }
 
+/// The GDI device name of the display an active path leads to `target` of the adapter `adapter` for,
+/// its identifier's low part and high: a monitor just made is known by those alone.
+pub fn display_of(adapter: (u32, i32), target: u32) -> Option<String> {
+    let config = query_ccd().ok()?;
+    let path = config.paths.iter().find(|path| {
+        let id = path.targetInfo.adapterId;
+        (id.LowPart, id.HighPart, path.targetInfo.id) == (adapter.0, adapter.1, target)
+    })?;
+    source_gdi_name(path.sourceInfo.adapterId, path.sourceInfo.id)
+}
+
 /// Move the named sources to the given desktop positions in one CCD apply.
 fn set_positions(targets: &[(String, i32, i32)]) -> Result<(), String> {
     let mut config = query_ccd()?;
@@ -409,12 +420,30 @@ pub fn use_virtual(state_path: &Path) -> Result<String, String> {
     if virtual_output.primary {
         return Ok(format!("{} is already primary", virtual_output.name));
     }
+    make_primary(&virtual_output.name, Some(state_path))?;
+    Ok(format!("primary is now {}", virtual_output.name))
+}
+
+/// Make the display `name` the primary one, after saving the layout at `state_path` where one is
+/// given and none is saved; whether it was not the primary already. A layout without a primary
+/// display is none to come back to.
+pub fn make_primary(name: &str, state_path: Option<&Path>) -> Result<bool, String> {
+    let outputs = enumerate();
+    if outputs
+        .iter()
+        .any(|output| output.primary && same_device_name(&output.name, name))
+    {
+        return Ok(false);
+    }
     // One that cannot be read would keep the layout of now from being saved, and is of no use.
-    if saved(state_path).is_err() {
+    if let Some(state_path) = state_path
+        && saved(state_path).is_err()
+        && outputs.iter().any(|output| output.primary)
+    {
         save(outputs, state_path)?;
     }
-    promote(&virtual_output.name)?;
-    Ok(format!("primary is now {}", virtual_output.name))
+    promote(name)?;
+    Ok(true)
 }
 
 /// Put the saved layout back: saved primary first, then every dynamic output's

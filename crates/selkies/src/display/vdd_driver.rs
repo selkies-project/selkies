@@ -205,7 +205,7 @@ async fn wait_for_reload(expected_count: u32, timeout: Duration) -> Result<(), S
         let count = tokio::task::spawn_blocking(|| {
             super::win32_display::outputs()
                 .iter()
-                .filter(|output| super::win32_display::is_dynamic_output(&output.name))
+                .filter(|output| super::win32_display::is_driver_output(&output.name))
                 .count() as u32
         })
         .await

@@ -79,7 +79,7 @@ pub fn keep_log() {
 }
 
 /// Before the server serves: have what it starts end with it, however it ends, put back the display
-/// layout a server before it left behind, and turn to the service's helper for the secure desktop.
+/// layout and the virtual monitor a server before it left behind, and turn to the service's helper for the secure desktop.
 pub fn prepare() {
     static JOB: OnceLock<Option<Job>> = OnceLock::new();
     JOB.get_or_init(|| {
@@ -90,6 +90,7 @@ pub fn prepare() {
             .ok()
     });
     crate::display::win32_display::restore_left_layout();
+    crate::display::sudovda_device::serve();
     if crate::settings::settings().secure_desktop().on {
         crate::secure_desktop::client::start(std::env::var_os(SUPERVISED).is_some());
     }

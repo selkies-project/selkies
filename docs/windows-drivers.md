@@ -11,7 +11,8 @@ The server installs no driver. Each driver below goes on the machine that hosts 
 | --- | --- |
 | Gamepads | [ViGEmBus](https://github.com/ViGEm/ViGEmBus/releases) |
 | Sound on a host without sound hardware | A virtual sound device, such as [VB-CABLE](https://vb-audio.com/Cable/) |
-| Virtual monitors, and pages that size their display | [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) |
+| A virtual monitor of the page's exact size | [SudoVDA](https://github.com/SudoMaker/SudoVDA) |
+| Virtual monitors of the sizes in a list | [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) |
 | Printing | A printer that writes PDF files into a directory |
 
 ## Gamepads
@@ -28,7 +29,17 @@ The voice is never sent back to those who listen. From Windows build 20348 on, w
 
 ## Virtual monitors
 
-A host without a monitor needs one to capture, and a virtual one can take the size of the browser window. The server drives the monitors of the Virtual Display Driver, which it knows by the hardware ID `Root\MttVDD`, and only captures those of other drivers.
+A host without a monitor needs one to capture, and a virtual one can take the size of the browser window. The server drives the monitors of two drivers, and only captures those of others.
+
+### SudoVDA
+
+SudoVDA makes a monitor of any size for a program that asks, and any account may. With it installed, the first page to connect gets one of its own size, which is the primary display for as long as a client streams. Another size of the page is another monitor: the new one takes the primary display over before the old one goes, and the windows move with it, so the picture stops for a moment. A second display is one of the host's other monitors, as without the driver.
+
+The driver removes the monitor by itself a few seconds after a server that crashed, unless its `watchdog` setting is 0 or another program keeps it awake; the server then removes it as it next starts. Monitors other programs made are left alone. Where the driver makes none, the log says why, and the displays are used as they are without it.
+
+### Virtual Display Driver
+
+The server knows its monitors by the hardware ID `Root\MttVDD`. Where both drivers are installed, SudoVDA's monitor is the primary display.
 
 The driver reads its settings from `vdd_settings.xml` in the folder its registry value `VDDPATH` under `HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver` names, `C:\VirtualDisplayDriver` without one, and Selkies reads and writes them there. **Manage displays** in the dashboard changes the number of monitors and the list of modes there. A version whose settings have an `<edid_integration>` section can take its modes from the EDID profile in `EDID\monitor_profile.xml` instead. Rewriting the settings and restarting the driver need a server that runs as administrator.
 

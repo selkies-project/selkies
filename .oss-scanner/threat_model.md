@@ -68,7 +68,8 @@
   `$XDG_RUNTIME_DIR/selkies-display-<the compositor's socket name>`, mode 0600, a peer of another uid closed
   unanswered), which takes one `resize WxH` line from `selkies resize` and sizes the primary's screen, fitted
   under the RandR ceiling and never over another display's output: it is the session user's alone, as the X
-  server `selkies resize` reaches on X11 is. On Windows `selkies-display-agent serve`
+  server `selkies resize` reaches on X11 is. Where SudoVDA is installed, the size a page asks for is that of a monitor
+  the server has the driver make, held to numbers a monitor can have (`Mode::of_page` in `display/sudovda.rs`). On Windows `selkies-display-agent serve`
   (`crates/selkies-display-agent`) takes one-line commands on the named pipe `\\.\pipe\selkies-display-agent`, which
   make a virtual monitor the primary display or restore the saved layout, from SYSTEM and the one account it serves:
   the pipe (`crates/selkies-winsec/src/pipe.rs`) has a list of its own, is the first and only instance of its name,

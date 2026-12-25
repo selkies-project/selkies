@@ -7,7 +7,7 @@
 //! The resize and layout names. On Windows they address displays Win32 offers -- including
 //! monitors a virtual display driver created -- through [`super::win32_display`]. Only the
 //! user-installed Virtual Display Driver's outputs may be resized, snapped to an advertised
-//! mode; a browser's primary resize otherwise changes no output's mode, reports the current
+//! mode, and the monitor SudoVDA makes to the page's size; a browser's primary resize otherwise changes no output's mode, reports the current
 //! mode, and the client aspect-fits the complete picture.
 //! Dynamic resizing here owns only that primary-target case;
 //! arbitrary multi-monitor dynamic layouts are not synthesized. Where no display system runs at
@@ -114,13 +114,13 @@ pub async fn refresh_output_mode(refresh: Option<f64>) {
     }
 }
 
-/// Resize a Virtual Display Driver primary to a browser size, returning only geometry
-/// actually realized.
+/// Resize a virtual primary to a browser size, returning only geometry actually realized. Where
+/// SudoVDA is installed, the primary is a monitor made to that size (`sudovda_device`).
 ///
 /// A browser is never allowed to change the physical host's primary mode implicitly. Besides
 /// taking over the operator's desktop, doing so resizes a browser on that desktop and feeds its
 /// new viewport back as another request until the host reaches its smallest advertised mode.
-/// The user-installed Virtual Display Driver's outputs are the only mutable ones: an exact
+/// The user-installed Virtual Display Driver's outputs are otherwise the only mutable ones: an exact
 /// client mode the driver advertises is applied transiently, else the nearest advertised mode
 /// the request fits. Any other primary keeps its mode, which is reported instead for the
 /// client to aspect-fit; this creates no physical-output feedback loop.
@@ -132,6 +132,9 @@ pub async fn resize_display(
     let res_str = res_str.to_string();
     tokio::task::spawn_blocking(move || {
         let (w, h) = super::win32_display::parse_res(&res_str)?;
+        if let Some(size) = super::sudovda_device::fit_primary(w, h, refresh) {
+            return Some(size);
+        }
         let outputs = super::win32_display::outputs();
         let current = outputs.first()?;
         if !super::win32_display::is_dynamic_output(&current.name) {

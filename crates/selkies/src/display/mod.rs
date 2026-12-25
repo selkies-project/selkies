@@ -61,7 +61,8 @@
 //! On Windows the displays are the host's monitors, those a virtual display driver adds among
 //! them (`win32_display`): `dpi_win.rs`, `monitors_win.rs`, and `resize_win.rs` answer the same
 //! calls through Win32, and `manager` lists the monitors and changes the driver's (`vdd`) for
-//! `/api/displays`.
+//! `/api/displays`. Where SudoVDA is installed, the primary display is a monitor made to the size of
+//! the page (`sudovda`).
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
@@ -80,6 +81,10 @@ pub mod modes;
 pub mod monitors;
 #[cfg_attr(windows, path = "resize_win.rs")]
 pub mod resize;
+#[cfg(any(windows, test))]
+pub mod sudovda;
+#[cfg(windows)]
+pub mod sudovda_device;
 #[cfg(any(windows, test))]
 pub mod vdd;
 #[cfg(windows)]
