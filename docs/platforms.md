@@ -102,7 +102,9 @@ Selkies' own desktop shell, over HTTPS behind a login whose password you set
   since KWin's Wayland backend composites with OpenGL alone. A desktop that exits
   is started again, at once after a run that lasted and after a growing wait after
   one that exited right after starting, until five such exits in a row show it
-  cannot start.
+  cannot start. On X11 the applications stay on the display meanwhile; on
+  Wayland they go with the desktop's compositor. What was detached from its
+  terminal (`tmux`, `nohup`) goes on in either case, until the session stops.
 
 ```bash
 selkies session --session=xfce --enable-basic-auth=false            # http://localhost:8080

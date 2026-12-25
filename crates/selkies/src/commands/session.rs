@@ -34,11 +34,16 @@
 //! orphan, a desktop's agents and every application a menu double-forks, the launcher adopts
 //! ([`adopt_orphans`]), collects once it exits, and ends with the session, as it does whatever
 //! carries the session's identifier ([`SESSION_ID_VAR`]).
+//!
+//! A desktop that starts again finds the display as the one before it left it. An X server and
+//! the applications on it stay up. A Wayland compositor cannot be taken over, so the old one
+//! ends first, with the rest of the desktop ([`Session::end_desktop`]); its clients lose their
+//! display with it, and work that needs none, in a `tmux` or under `nohup`, goes on.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -46,8 +51,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
+use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, kill, killpg, sigaction};
+use nix::sys::socket::{
+    AddressFamily, SockFlag, SockType, UnixAddr, connect, getsockopt, socket, sockopt,
+};
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid, waitpid};
 use nix::unistd::{Pid, getpgid, setpgid};
 use rand::Rng;
@@ -131,6 +140,15 @@ pub fn log(message: &str) {
 /// Whether the Unix socket at `path` accepts a connection.
 pub fn answers(path: &Path) -> bool {
     UnixStream::connect(path).is_ok()
+}
+
+/// The process listening on the Unix socket at `path`, without waiting for one that takes no
+/// more connections.
+fn listener(path: &Path) -> nix::Result<i32> {
+    let flags = SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK;
+    let stream = socket(AddressFamily::Unix, SockType::Stream, flags, None)?;
+    connect(stream.as_raw_fd(), &UnixAddr::new(path)?)?;
+    Ok(getsockopt(&stream, sockopt::PeerCredentials)?.pid())
 }
 
 /// Where alsa-lib reads its configuration when `ALSA_CONFIG_DIR` names no other directory.
@@ -451,6 +469,8 @@ pub struct Session {
     selkies: Option<usize>,
     /// Index into `children` of the desktop, while it runs.
     desktop: Option<usize>,
+    /// The process group a Wayland desktop leads, one of [`Session::groups`].
+    desktop_group: Option<i32>,
     /// The Wayland sockets the runtime directory held before Selkies started.
     sockets_before: BTreeSet<String>,
     /// The X display the launcher's environment named, which an X server takes where free.
@@ -704,6 +724,7 @@ impl Session {
             groups: BTreeSet::new(),
             selkies: None,
             desktop: None,
+            desktop_group: None,
             sockets_before: BTreeSet::new(),
             requested_display,
             bundle,
@@ -1241,16 +1262,20 @@ impl Session {
 
     /// The session as a display manager starts one, on a session bus of its own and in the
     /// user's home, so the desktop and every terminal it opens start there rather than wherever
-    /// the launcher was started from (a service manager's directory, under an init).
+    /// the launcher was started from (a service manager's directory, under an init). A Wayland
+    /// desktop leads a process group of its own, for [`Session::end_desktop`].
     pub fn desktop(&mut self, sid: &str, entry: &Entry, wayland: bool) -> Result<(), String> {
+        // Looked for once: a desktop started again would find an old desktop's as well.
+        if wayland && !self.env.contains_key("WAYLAND_DISPLAY") {
+            let socket = self.capture_socket()?;
+            self.env.insert("WAYLAND_DISPLAY".to_string(), socket);
+        }
         let mut env = self.env.clone();
         env.insert(
             "XDG_SESSION_TYPE".to_string(),
             if wayland { "wayland" } else { "x11" }.to_string(),
         );
         if wayland {
-            let socket = self.capture_socket()?;
-            env.insert("WAYLAND_DISPLAY".to_string(), socket);
             x11_socket_dir(Path::new(X11_SOCKET_DIR));
         }
         let names = entry
@@ -1294,10 +1319,18 @@ impl Session {
             .unwrap_or_default();
         let home = env.get("HOME").map(PathBuf::from).filter(|h| h.is_dir());
         let quiet = self.quiet_desktop;
-        let index = self
-            .spawn(&argv, Some(&env), home.as_deref(), None, quiet)
-            .map_err(|e| format!("the desktop did not start: {e}"))?;
-        self.desktop = Some(index);
+        // `spawn` founds a new group where there is none to join.
+        let shared = if wayland {
+            std::mem::take(&mut self.groups)
+        } else {
+            BTreeSet::new()
+        };
+        let started = self.spawn(&argv, Some(&env), home.as_deref(), None, quiet);
+        if wayland {
+            self.desktop_group = self.groups.first().copied();
+            self.groups.extend(shared);
+        }
+        self.desktop = Some(started.map_err(|e| format!("the desktop did not start: {e}"))?);
         log(&format!(
             "desktop {} on {shown}",
             if sid.is_empty() { exec.as_str() } else { sid }
@@ -1389,9 +1422,95 @@ impl Session {
         found
     }
 
+    /// The session's processes that listen on a Wayland socket in the runtime directory, other
+    /// than Selkies: the compositor a desktop left running, in a process group of its own or not.
+    /// A host's runtime directory may hold another session's, which is left alone.
+    fn old_compositors(&self) -> Vec<i32> {
+        let session = self.stragglers();
+        self.other_sockets()
+            .filter_map(|socket| listener(&socket).ok())
+            .filter(|pid| session.contains(pid))
+            .collect()
+    }
+
+    /// The Wayland sockets in the runtime directory other than Selkies' own.
+    fn other_sockets(&self) -> impl Iterator<Item = PathBuf> {
+        Self::wayland_sockets(&self.runtime_dir)
+            .into_iter()
+            .filter(|name| self.env.get("WAYLAND_DISPLAY") != Some(name))
+            .map(|name| self.runtime_dir.join(name))
+    }
+
+    /// End what an exited Wayland desktop left that the next one cannot start beside: its
+    /// process group, which holds what it starts itself, and its compositor
+    /// ([`Session::old_compositors`]). A desktop script that waits for a socket by its name
+    /// would take one the compositor left for the new compositor's, so those go as well.
+    ///
+    /// What left the group and holds no display stays: a terminal's shell goes with the
+    /// terminal, what the user detached from it does not, and what the session bus started
+    /// serves the next desktop. On X11 nothing ends: the server stays up, and the next desktop
+    /// takes over the applications on it.
+    fn end_desktop(&mut self) {
+        let Some(group) = self.desktop_group.take() else {
+            return;
+        };
+        let grouped = self.groups.contains(&group);
+        let compositors = self.old_compositors();
+        let send = |signal: Option<Signal>| {
+            let mut any = grouped && killpg(Pid::from_raw(group), signal).is_ok();
+            for pid in &compositors {
+                any |= kill(Pid::from_raw(*pid), signal).is_ok();
+            }
+            any
+        };
+        for signal in [Signal::SIGTERM, Signal::SIGKILL] {
+            send(Some(signal));
+            if self.wait_until(Duration::from_secs(5), || !send(None)) {
+                break;
+            }
+            if self.ending() {
+                return;
+            }
+            log(&format!("the old desktop still runs 5 s after {signal}"));
+        }
+        if self.host {
+            return;
+        }
+        let dead = |socket: &PathBuf| listener(socket) == Err(Errno::ECONNREFUSED);
+        for socket in self.other_sockets().filter(dead) {
+            let _ = fs::remove_file(socket.with_extension("lock"));
+            let _ = fs::remove_file(socket);
+        }
+    }
+
+    /// Whether the session is to end: a signal asked for it, or Selkies exited.
+    fn ending(&mut self) -> bool {
+        STOPPING.load(Ordering::SeqCst) != 0
+            || (self.selkies.is_some() && self.selkies_exited().is_some())
+    }
+
+    /// Wait up to `limit` for `done`, collecting what exits, and say whether it holds. The wait
+    /// is over at once where the session is to end ([`Session::ending`]).
+    fn wait_until(&mut self, limit: Duration, done: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            self.reap();
+            if done() {
+                return true;
+            }
+            if self.ending() || Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Collect the children that exited: the session's own through their handles, which
-    /// keep their status, and the orphans it adopted.
+    /// keep their status, and the orphans it adopted. A process group that emptied is
+    /// forgotten, as its number may come to name another.
     pub fn reap(&mut self) {
+        self.groups
+            .retain(|pgid| killpg(Pid::from_raw(*pgid), None) != Err(Errno::ESRCH));
         for child in &mut self.children {
             let _ = child.try_wait();
         }
@@ -1859,8 +1978,14 @@ pub fn main(argv: &[String], prog: &str) -> i32 {
                         log(&format!(
                             "the desktop exited with status {code}; starting it again"
                         ));
-                        std::thread::sleep(wait);
+                        // After the wait, for a compositor its script left still starting.
+                        session.wait_until(wait, || false);
+                        session.end_desktop();
+                        if session.ending() {
+                            continue;
+                        }
                         session.desktop(&sid, &entry, wayland)?;
+                        restarts.started = Instant::now();
                     }
                     None => log(&format!(
                         "the desktop exited with status {code} right after starting {} times; \

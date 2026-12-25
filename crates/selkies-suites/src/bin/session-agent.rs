@@ -9,7 +9,8 @@
 //! `session-agent PIDFILE` forks, leaves its parent to exit at once, starts a session of its
 //! own, makes itself undumpable so its environment cannot be read from /proc, writes its pid to
 //! PIDFILE (through a rename, so a reader never sees half of it), and sleeps for an hour. What
-//! ends it is whoever ends the session.
+//! ends it is whoever ends the session. `session-agent PIDFILE SOCKET` listens on SOCKET as
+//! well, as a desktop's compositor does.
 
 use std::process::ExitCode;
 
@@ -31,6 +32,12 @@ fn main() -> ExitCode {
     unsafe {
         libc::setsid();
         libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+    let listener = std::env::args()
+        .nth(2)
+        .map(std::os::unix::net::UnixListener::bind);
+    if matches!(listener, Some(Err(_))) {
+        return ExitCode::FAILURE;
     }
     let staged = format!("{pidfile}.tmp");
     if std::fs::write(&staged, std::process::id().to_string()).is_err()
