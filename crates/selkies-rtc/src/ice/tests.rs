@@ -1203,6 +1203,10 @@ async fn checks_need_credentials() {
             "a check {label} is refused with 400"
         );
         assert!(
+            !message.contains(rtc_stun::attributes::ATTR_MESSAGE_INTEGRITY),
+            "by an answer not signed as the session's"
+        );
+        assert!(
             !mux.learned_peers(LOOPBACK).contains(&stranger_addr),
             "and not learned"
         );

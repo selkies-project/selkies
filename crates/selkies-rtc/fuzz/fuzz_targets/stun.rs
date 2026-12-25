@@ -65,7 +65,8 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(success.transaction_id, message.transaction_id);
     assert!(stun::verify_integrity(&mut success, LOCAL_PWD));
     let (code, reason) = stun::ROLE_CONFLICT;
-    let error = stun::binding_error(&message, code, reason, LOCAL_PWD).expect("an error is built");
+    let error =
+        stun::binding_error(&message, code, reason, Some(LOCAL_PWD)).expect("an error is built");
     let mut error = stun::parse(&error).expect("the error parses");
     assert_eq!(stun::class(&error), Class::Error);
     assert_eq!(stun::error_code(&error), Some(code));

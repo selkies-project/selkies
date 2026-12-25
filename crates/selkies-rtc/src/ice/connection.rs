@@ -931,7 +931,7 @@ impl IceConnection {
             Class::Request => {
                 let point = self.points[local_index].clone();
                 if !stun::is_binding(&message) {
-                    self.answer_error(&point, packet.peer, &message, stun::BAD_REQUEST);
+                    self.answer_error(&point, packet.peer, &message, stun::BAD_REQUEST, None);
                     return None;
                 }
                 let remote_ufrag = self.remote.as_ref().map(|r| r.username_fragment.as_str());
@@ -942,7 +942,7 @@ impl IceConnection {
                     remote_ufrag,
                 ) {
                     debug!(target: "ice.agent", "{} check from {} refused: {e:?}", self.name, packet.peer);
-                    self.answer_error(&point, packet.peer, &message, stun::BAD_REQUEST);
+                    self.answer_error(&point, packet.peer, &message, stun::BAD_REQUEST, None);
                     return None;
                 }
                 self.last_received = packet.now;
@@ -951,7 +951,14 @@ impl IceConnection {
                 if !self.started {
                     if self.agent.is_lite() && stun::has(&message, stun::attrs::ATTR_ICE_CONTROLLED)
                     {
-                        self.answer_error(&point, packet.peer, &message, stun::ROLE_CONFLICT);
+                        let password = Some(self.local_password.as_str());
+                        self.answer_error(
+                            &point,
+                            packet.peer,
+                            &message,
+                            stun::ROLE_CONFLICT,
+                            password,
+                        );
                         return None;
                     }
                     match stun::binding_success(&message, packet.peer, &self.local_password) {
@@ -1009,8 +1016,9 @@ impl IceConnection {
         peer: SocketAddr,
         request: &rtc_stun::message::Message,
         error: (u16, &str),
+        password: Option<&str>,
     ) {
-        if let Ok(data) = stun::binding_error(request, error.0, error.1, &self.local_password) {
+        if let Ok(data) = stun::binding_error(request, error.0, error.1, password) {
             let _ = point.send(peer, &data);
         }
     }
