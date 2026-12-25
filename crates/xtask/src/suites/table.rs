@@ -645,6 +645,7 @@ pub static SUITES: &[Suite] = &[
         name: None,
     },
     suite("e2e/cursor_scaling.spec.ts", "e2e", 300),
+    suite("e2e/geometry.spec.ts", "e2e", 300),
     suite("e2e/pen.spec.ts", "e2e", 300),
     Suite {
         path: "e2e/still_lossless.spec.ts",

@@ -1947,6 +1947,7 @@ export class Input {
     use_browser_cursors!: boolean;
     _latestMouseX!: number;
     _latestMouseY!: number;
+    _mousePointer!: PointerEvent | null;
     displayId!: string;
     _echo!: { display: string; x: number; y: number; scale: number; seq: number; maxX: number; maxY: number; } | null;
     _serverCaret!: { x: number; y: number; w: number; h: number; } | null;
@@ -2140,6 +2141,8 @@ export class Input {
         this.use_browser_cursors = false;
         this._latestMouseX = 0;
         this._latestMouseY = 0;
+        /** The last frame-aligned pointer event that is not a pen's (`_mousePosition`). */
+        this._mousePointer = null;
         /** The display this page renders, which the pointer echo names (`onPointerEcho`). */
         this.displayId = 'primary';
         /**
@@ -4249,8 +4252,7 @@ export class Input {
                 this.cursorDiv.style.display = 'block';
                 this.element.style.setProperty('cursor', 'none', 'important');
             }
-            let visualClientX = event.clientX;
-            let visualClientY = event.clientY;
+            let { clientX: visualClientX, clientY: visualClientY } = this._mousePosition(event);
             if (event.getPredictedEvents && typeof event.getPredictedEvents === 'function') {
                 const predictedEvents = event.getPredictedEvents();
                 if (predictedEvents.length > 0) {
@@ -4321,7 +4323,8 @@ export class Input {
         } else if (event.type === 'mousemove' || event.type === 'pointermove' || raw ||
                    event.type === 'mousedown' || event.type === 'mouseup' ||
                    event.type === 'pointerdown' || event.type === 'pointerup') {
-            if (this._applySinkCoordinates(event.clientX, event.clientY, canvas, videoEle,
+            const { clientX, clientY } = this._mousePosition(event);
+            if (this._applySinkCoordinates(clientX, clientY, canvas, videoEle,
                                            event.screenX, event.screenY)) {
                 // Mapped through the sink; this.x/this.y are set.
             } else {
@@ -4329,8 +4332,8 @@ export class Input {
                     this._windowMath();
                 }
                 if (this.m) {
-                    const rx = this._clientToServerX(event.clientX) * dpr_for_input_coords;
-                    const ry = this._clientToServerY(event.clientY) * dpr_for_input_coords;
+                    const rx = this._clientToServerX(clientX) * dpr_for_input_coords;
+                    const ry = this._clientToServerY(clientY) * dpr_for_input_coords;
                     if (!this._mapToLayout(rx, ry,
                             this.m.mouseMultiX * dpr_for_input_coords,
                             this.m.mouseMultiY * dpr_for_input_coords,
@@ -4385,6 +4388,22 @@ export class Input {
             }
             for (const m of missingMods.reverse()) this.send("ku," + m);
         }
+    }
+
+    /**
+     * Where an event has the pointer. A mouse event names whole CSS pixels,
+     * each several of a dense or zoomed page's device pixels, and in Chromium
+     * the pointer event dispatched just ahead of it the exact position: that
+     * is taken while the two are within the same CSS pixel, so a press lands
+     * on the pixel the pointer is on. At a ratio of 1 a CSS pixel is a device
+     * pixel, and an event's own whole position names it.
+     * @param event
+     * @returns The position, in client coordinates.
+     */
+    _mousePosition(event: ButtonMotionEvent): PointerPosition {
+        const exact = this._mousePointer;
+        return exact && window.devicePixelRatio !== 1 && event.type.startsWith('mouse') &&
+            Math.abs(exact.clientX - event.clientX) < 1 && Math.abs(exact.clientY - event.clientY) < 1 ? exact : event;
     }
 
     /**
@@ -4611,9 +4630,10 @@ export class Input {
         }
     }
 
-    /** Pen pointer events feed the mouse path; other pointer types arrive as mouse events. */
+    /** Pen pointer events feed the mouse path; a mouse arrives as mouse events, at the position noted here (`_mousePosition`). */
     _handlePointerDown(event: PointerEvent): void {
         if (event.pointerType !== 'pen') {
+            this._mousePointer = event;
             return;
         }
         event.preventDefault();
@@ -4628,7 +4648,8 @@ export class Input {
      */
     _handlePointerMove(event: PointerEvent): void {
         if (event.pointerType !== 'pen') {
-           return;
+            this._mousePointer = event;
+            return;
         }
         if (!this._rawMotionSeen) this._sendCoalescedContact(event);
         this._mouseButtonMovement(event);
@@ -4637,6 +4658,7 @@ export class Input {
     /** Pen pointer release and cancel, see `_handlePointerDown`. */
     _handlePointerUp(event: PointerEvent): void {
         if (event.pointerType !== 'pen') {
+            this._mousePointer = event;
             return;
         }
         this._mouseButtonMovement(event);

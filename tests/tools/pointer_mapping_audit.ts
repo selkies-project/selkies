@@ -21,7 +21,7 @@ import vm from 'node:vm';
 import { Input } from '../../web/selkies-web-core/lib/input.ts';
 import { floorStreamSize, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE } from '../../web/selkies-web-core/lib/stream-density.ts';
 import { CORE, WEB, declaration, listener, readSource } from './core_source.ts';
-import { type StandIn, bare } from './stand_in.ts';
+import { type StandIn, bare, standIn } from './stand_in.ts';
 
 let failed = 0;
 
@@ -198,6 +198,17 @@ for (const transport of ['WebSocket', 'WebRTC'] as const) {
     check('WebSocket: the window\'s corners are the stream\'s',
         map(0, 0).join() === '0,0' && map(1280, 720).join() === '1280,720' && map(1281, 721).join() === '1280,720',
         `${map(0, 0).join()} ${map(1280, 720).join()} ${map(1281, 721).join()}`);
+}
+
+{
+    const input = bare<Input>(Input);
+    input._mousePointer = standIn<PointerEvent>({ clientX: 100.6, clientY: 50.6 });
+    const press = standIn<MouseEvent>({ type: 'mousedown', clientX: 100, clientY: 50 });
+    const at = [1, 1.25, 2, 0.8].map((ratio) => {
+        Object.assign(window, { devicePixelRatio: ratio });
+        return input._mousePosition(press).clientX;
+    }).join();
+    check('a press is where the pointer event has it, and at a ratio of 1 at its own whole pixel', at === '100,100.6,100.6,100.6', at);
 }
 
 {
