@@ -146,14 +146,16 @@ impl EiInjector {
         fd: OwnedFd,
         setter: Option<Box<dyn KeymapSetter>>,
     ) -> Result<Self, String> {
-        Self::spawn_tuned(fd, setter, IDLE_RESET)
+        Self::spawn_tuned(fd, setter, IDLE_RESET, KEYMAP_CYCLE_LIMIT)
     }
 
-    /// [`EiInjector::spawn`], giving the user's keymap back after `idle` with no key.
+    /// [`EiInjector::spawn`], giving the user's keymap back after `idle` with no key and
+    /// holding input for a keymap change at most `cycle_limit`.
     fn spawn_tuned(
         fd: OwnedFd,
         setter: Option<Box<dyn KeymapSetter>>,
         idle: Duration,
+        cycle_limit: Duration,
     ) -> Result<Self, String> {
         let texts = setter.is_some();
         let link = setter.map(KeymapLink::spawn).transpose()?;
@@ -173,6 +175,7 @@ impl EiInjector {
         let ends = Ends {
             link,
             idle,
+            cycle_limit,
             warned: warned.clone(),
             finished: finished.clone(),
         };
@@ -370,6 +373,7 @@ impl KeymapLink {
 struct Ends {
     link: Option<KeymapLink>,
     idle: Duration,
+    cycle_limit: Duration,
     warned: Arc<AtomicBool>,
     finished: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -507,6 +511,8 @@ struct Worker {
     last_key: Instant,
     /// How long a keymap with binds stays after the last key.
     idle: Duration,
+    /// How long input is held for a keymap change: [`KEYMAP_CYCLE_LIMIT`].
+    cycle_limit: Duration,
     /// Until when no keymap change is asked for, after one failed.
     retry_at: Option<Instant>,
 }
@@ -523,6 +529,7 @@ impl Worker {
         let Ends {
             link,
             idle,
+            cycle_limit,
             warned,
             finished,
         } = ends;
@@ -557,6 +564,7 @@ impl Worker {
             standing: false,
             last_key: Instant::now(),
             idle,
+            cycle_limit,
             retry_at: None,
         };
         let _ = worker.context.flush();
@@ -1027,7 +1035,7 @@ impl Worker {
         if let Some(link) = &self.link
             && (self.standing || asked)
         {
-            link.give_back(self.layout, KEYMAP_CYCLE_LIMIT);
+            link.give_back(self.layout, self.cycle_limit);
         }
     }
 
@@ -1051,7 +1059,7 @@ impl Worker {
             let taken = self.round_trip();
             if let Some(cycle) = self.cycle.as_mut() {
                 cycle.taken = Some(taken);
-                cycle.deadline = Some(now + KEYMAP_CYCLE_LIMIT);
+                cycle.deadline = Some(now + self.cycle_limit);
             }
         }
         let Some(cycle) = self.cycle.as_mut() else {
@@ -1060,7 +1068,7 @@ impl Worker {
         if cycle.taken.as_ref().is_some_and(|t| t.get())
             && let Some((keymap, _)) = cycle.ask.take()
         {
-            cycle.deadline = Some(now + KEYMAP_CYCLE_LIMIT);
+            cycle.deadline = Some(now + self.cycle_limit);
             if !self
                 .link
                 .as_ref()
@@ -1661,6 +1669,12 @@ mod tests {
         })
     }
 
+    /// How long a test waits for what it expects, and how long its injector holds input for a
+    /// keymap change unless the test is about giving up on one: a loaded machine can starve the
+    /// fake's thread past [`KEYMAP_CYCLE_LIMIT`] (seen at a load of 350), and a wait ends as
+    /// soon as what it waits for comes.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
     /// What a fake Mutter was asked: each `SetKeymap`, its keymap (none for a reset) and
     /// layout index, and what its keyboards typed, read as a client reads keys: through the
     /// keymap of the keyboard each key arrived on, at its layout.
@@ -1680,7 +1694,7 @@ mod tests {
     /// user switching to another keymap and layout.
     enum Ctl {
         Set(Option<String>, u32, mpsc::Sender<Result<(), String>>),
-        Switch(String, u32),
+        Switch(String, u32, mpsc::Sender<()>),
     }
 
     /// The fake Mutter's `SetKeymap`, as an injector calls it.
@@ -1700,8 +1714,7 @@ mod tests {
             self.ctl
                 .send(Ctl::Set(keymap.map(str::to_string), layout, tx))
                 .map_err(|e| e.to_string())?;
-            rx.recv_timeout(Duration::from_secs(2))
-                .map_err(|e| e.to_string())?
+            rx.recv_timeout(PATIENCE).map_err(|e| e.to_string())?
         }
     }
 
@@ -1742,25 +1755,38 @@ mod tests {
 
         /// An injector that gives the keymap back after `idle` with no key.
         fn injector_idle(&mut self, idle: Duration) -> EiInjector {
+            self.injector_tuned(idle, PATIENCE)
+        }
+
+        /// An injector that gives the keymap back after `idle` with no key and gives up on a
+        /// keymap change after `cycle_limit`.
+        fn injector_tuned(&mut self, idle: Duration, cycle_limit: Duration) -> EiInjector {
             let setter = FakeSetter {
                 ctl: self.ctl.clone(),
                 refuse: self.refuse.clone(),
                 seen: self.seen.clone(),
             };
-            EiInjector::spawn_tuned(self.client.take().unwrap(), Some(Box::new(setter)), idle)
+            let (fd, setter) = (self.client.take().unwrap(), Some(Box::new(setter) as _));
+            EiInjector::spawn_tuned(fd, setter, idle, cycle_limit)
                 .expect("injector binds the keyboard")
         }
 
-        /// Switch the keyboard to `keymap` on `layout`, as a user switching layouts does.
+        /// Switch the keyboard to `keymap` on `layout`, as a user switching layouts does, and
+        /// return once the new keyboard is on the socket: the worker reads it before whatever
+        /// it is sent next.
         fn switch(&self, keymap: &str, layout: u32) {
+            let (done, added) = mpsc::channel();
             self.ctl
-                .send(Ctl::Switch(keymap.to_string(), layout))
+                .send(Ctl::Switch(keymap.to_string(), layout, done))
                 .unwrap();
+            added
+                .recv_timeout(PATIENCE)
+                .expect("the fake adds the keyboard");
         }
 
-        /// Wait up to two seconds for the last keymap change to be a reset.
+        /// Wait for the last keymap change to be a reset.
         fn wait_reset(&self) -> Vec<(Option<String>, u32)> {
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let deadline = std::time::Instant::now() + PATIENCE;
             while self.sets().last().is_none_or(|s| s.0.is_some())
                 && std::time::Instant::now() < deadline
             {
@@ -1777,9 +1803,9 @@ mod tests {
             self.seen.lock().unwrap().sets.clone()
         }
 
-        /// Wait up to two seconds for the keyboards to have typed `want`; what they typed.
+        /// Wait for the keyboards to have typed `want`; what they typed.
         fn wait_typed(&self, want: &str) -> String {
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let deadline = std::time::Instant::now() + PATIENCE;
             while self.typed() != want && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1872,7 +1898,7 @@ mod tests {
                     keyboard = Some(add(text.as_deref().unwrap_or(&base), layout));
                     let _ = reply.send(Ok(()));
                 }
-                Ok(Ctl::Switch(text, index)) => {
+                Ok(Ctl::Switch(text, index, done)) => {
                     if let Some((device, _)) = keyboard.take() {
                         device.remove();
                         let _ = handle.flush();
@@ -1880,6 +1906,7 @@ mod tests {
                     layout = index;
                     keyboard = Some(add(&text, layout));
                     base = text;
+                    let _ = done.send(());
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -2024,7 +2051,6 @@ mod tests {
         injector.type_text("é");
         assert_eq!(mutter.wait_typed("é"), "é");
         mutter.switch(&rmlvo("de"), 0);
-        std::thread::sleep(Duration::from_millis(100));
         injector.type_text("éz");
         assert_eq!(mutter.wait_typed("ééz"), "ééz");
         let sets = mutter.sets();
@@ -2092,7 +2118,7 @@ mod tests {
     fn a_keymap_change_carried_out_late_is_still_given_back() {
         let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
         mutter.seen.lock().unwrap().delay_ms = 700;
-        let injector = mutter.injector();
+        let injector = mutter.injector_tuned(IDLE_RESET, KEYMAP_CYCLE_LIMIT);
         injector.type_text("é");
         std::thread::sleep(Duration::from_millis(1200));
         mutter.seen.lock().unwrap().delay_ms = 0;
