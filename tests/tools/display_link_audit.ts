@@ -174,5 +174,24 @@ check('over WebRTC a lost display gives way to the primary too', afterVerdict(GO
 check('and one taken over, or named by the address, does not',
     afterVerdict('superseded', false, 'display3') === 'display3' && afterVerdict(GONE, true, null) === 'display3');
 
+/** Whether a page that opened on `display2` starts the sound as it goes to the primary, under `audio_on_start` and what its user turned on. */
+function soundOnPrimary(onStart: boolean, toggled: string[]): boolean {
+    const nothing = (): void => {};
+    let started = false;
+    run(`${declaration(source, 'applyStartPolicy')}; ${declaration(source, 'switchDisplayInPlace')}; applyStartPolicy(lastServerSettings); switchDisplayInPlace('primary');`, {
+        console: { log: nothing, warn: nothing }, isSharedMode: false, clientRole: 'controller', displayId: 'display2', displayPosition: 'right', sameWindowSecondary: true,
+        isDisplayId: (): boolean => true, lastServerSettings: { server_os: { value: 'windows' }, audio_on_start: { value: onStart } }, initialSettingsSent: true,
+        websocket: { readyState: 1 }, WebSocket: { OPEN: 1 }, rememberSelectedDisplay: nothing, urlFragmentKeyword: (): string => '',
+        window: { location: { search: '', origin: '' }, postMessage: nothing }, reloadDisplayScopedSettings: nothing, performServerInitiatedVideoReset: nothing,
+        document: { querySelector: (): null => null }, setTimeout: nothing, latestDisplayLayouts: null, isAudioPipelineActive: false, audioPausedForSecondary: true, audioEnabled: true,
+        workersBlocked: (): boolean => false, audioDecoderWorker: null, resumeAudioForPrimaryDisplay: (): void => { started = true; }, isGamepadEnabled: true,
+        pipelinesToggledByUser: new Set(toggled), sendFullSettingsUpdateToServer: nothing, applyEffectiveCursorSetting: nothing, followStreamDensity: nothing,
+    });
+    return started;
+}
+check('a page that goes to the primary plays the sound', soundOnPrimary(true, []));
+check('not where the session starts without it', !soundOnPrimary(false, []));
+check('unless its user had turned it on', soundOnPrimary(false, ['audio']));
+
 console.log(`\n[display-link] ${failed ? 'FAILED' : 'OK'}`);
 process.exit(failed ? 1 : 0);

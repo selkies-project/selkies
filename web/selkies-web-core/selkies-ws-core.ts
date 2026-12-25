@@ -6141,7 +6141,8 @@ function applyGamepadPolling(): void {
  * server_settings payload: the `*_on_start` settings say which pipelines
  * this page starts with. Only a session owner's primary display page is
  * governed (a shared viewer cannot switch video or audio on, and a second
- * display page exists to show its display), and a pipeline the user already
+ * display page exists to show its display; where it goes on to the primary,
+ * audio off at the start stays off there), and a pipeline the user already
  * toggled keeps that choice. Video and audio off are applied before anything
  * was requested, and the server starts neither for this page; audio starts
  * off as well where the page's policy refuses workers (`workersBlocked`),
@@ -6153,10 +6154,6 @@ function applyGamepadPolling(): void {
  */
 function applyStartPolicy(serverSettings: Record<string, ServerSettingEntry>): void {
   if (isSharedMode) return;
-  if (displayId !== 'primary') {
-    if (!isGamepadEnabled) postSidebarButtonUpdate();
-    return;
-  }
   const setting = (key: string): ServerSettingEntry | null => (serverSettings && serverSettings[key]) || null;
   const startsOn = (key: string, fallback: boolean): boolean => {
     const s = setting(key);
@@ -6167,6 +6164,11 @@ function applyStartPolicy(serverSettings: Record<string, ServerSettingEntry>): v
     return !!(s && s.value === false && s.locked);
   };
   const untouched = (pipeline: string): boolean => !pipelinesToggledByUser.has(pipeline);
+  if (displayId !== 'primary') {
+    if (untouched('audio') && !startsOn('audio_on_start', true)) audioPausedForSecondary = false;
+    if (!isGamepadEnabled) postSidebarButtonUpdate();
+    return;
+  }
   let sidebarChanged = false;
   if (untouched('video') && !startsOn('video_on_start', true) && isVideoPipelineActive) {
     isVideoPipelineActive = false;
