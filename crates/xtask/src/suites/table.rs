@@ -972,7 +972,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/pelorus_page.spec.ts",
         tier: "e2e",
         timeout: 300,
-        selectors: &["theme", "picture", "draft", "composition", "close"],
+        selectors: &["theme", "picture", "draft", "composition", "close", "told"],
         name: None,
     },
     Suite {
