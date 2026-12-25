@@ -14,7 +14,10 @@ name: Windows
 # sign has one product name and version in its fields; the check holds them
 # to that.
 #
-# The web client is the caller's `bundle-web-client`.
+# The web client is the caller's `bundle-web-client`, which build-wheel.yaml
+# leaves in its run. The callers run this beside what they publish and not in
+# front of it: Windows is experimental, so what fails here fails the check of a
+# pull request and leaves a release without the Windows files, and no more.
 on:
   workflow_call:
     inputs:

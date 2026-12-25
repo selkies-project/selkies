@@ -5,8 +5,7 @@ name: Build wheel
 # platform (infra/bundle/toolchain.sh: manylinux_2_17 on x86_64 and
 # manylinux_2_28 on aarch64 for glibc, musllinux_1_2 for musl), and, where
 # `packages` is set, as its native packages and AppImage, so each target's media
-# follow its own bundle. Nothing past the bundles is compiled, but for
-# Windows' program and its installer, which windows.yaml builds. The wheels are
+# follow its own bundle. Nothing past the bundles is compiled. The wheels are
 # collected with the sdist, written for an index that wants one (a build from it
 # carries the server alone), as the one artifact callers name; the bundles,
 # packages, and AppImages stay in the run under their own names.
@@ -110,13 +109,6 @@ jobs:
       arch: aarch64
       package_version: ${{ inputs.package_version }}
       packages: ${{ inputs.packages }}
-
-  windows-x86_64:
-    name: Windows x86_64
-    needs: web
-    uses: ./.github/workflows/windows.yaml
-    with:
-      package_version: ${{ inputs.package_version }}
 
   wheel:
     name: Collect the wheels and write the sdist
