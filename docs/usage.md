@@ -203,6 +203,8 @@ A session starts with video, audio, and gamepad input on, and the microphone and
 
 On both transports, the keyboard, the pointer, and the clipboard's text then go to that machine, and none of them reaches the desktop of the Selkies host, not even while nothing is captured. The machine is asked for the size of the page where the server allows resizing, and shown at its own size where it keeps it. It is one display, so a second one is not offered, and a pen is the mouse. Gamepads, audio, file transfers, applications, and [Computer Use](#computer-use) stay those of the Selkies host.
 
+Text of any script crosses the clipboard where the server has the Extended Clipboard of the VNC protocol; a server without it takes the characters of Latin-1 alone, and a question mark stands for each other one.
+
 The connection to the VNC server is not encrypted, and its password protects little by itself. Reach a server past a network others can read through a tunnel. A server that goes away is connected to again, with its last picture shown meanwhile; one that refuses the password is not tried again.
 
 ## Command-Line Options and Environment Variables

@@ -36,6 +36,10 @@ enum Heard {
     Pointer(Vec<u8>),
     Text(Vec<u8>),
     Size(u16, u16),
+    /// Updates are wanted as they come, for a framebuffer of this size.
+    Continuous(u16, u16),
+    /// The flags and the payload of a fence.
+    Fence(u32, Vec<u8>),
 }
 
 /// The server's end of one connection.
@@ -124,7 +128,18 @@ impl Peer {
             [5] => Heard::Pointer(self.take_vec(5)),
             [6] => {
                 let [_, _, _, a, b, c, d] = self.take();
-                Heard::Text(self.take_vec(u32::from_be_bytes([a, b, c, d]) as usize))
+                let length = i32::from_be_bytes([a, b, c, d]);
+                Heard::Text(self.take_vec(length.unsigned_abs() as usize))
+            }
+            [150] => {
+                let body = self.take::<9>();
+                assert_eq!(body[..5], [1, 0, 0, 0, 0]);
+                Heard::Continuous(pair(&body, 5), pair(&body, 7))
+            }
+            [248] => {
+                let [_, _, _, a, b, c, d, length] = self.take();
+                let payload = self.take_vec(usize::from(length));
+                Heard::Fence(u32::from_be_bytes([a, b, c, d]), payload)
             }
             [251] => {
                 let head = self.take::<7>();
@@ -481,6 +496,71 @@ fn the_cursor_and_the_clipboard_pass_beside_the_picture() {
     capture.set_cursor_rendering(true).unwrap();
     let (_, encodings) = peer.hear_until(|m| matches!(m, Heard::Encodings { cursor: false }));
     assert_eq!(encodings, Heard::Encodings { cursor: false });
+    capture.stop_capture().unwrap();
+}
+
+/// The server's word that it has fences and continuous updates.
+const UNASKED: &[u8] = b"\xf8\0\0\0\x80\0\0\x01\x02hi\x96";
+
+#[test]
+fn a_server_with_continuous_updates_is_asked_for_none() {
+    let (listener, settings) = listen("tcp");
+    let capture = Arc::new(ScreenCapture::new());
+    let (starting, frames) = start(&capture, settings);
+    let mut peer = Peer::accept(&listener, (64, 64));
+    starting.join().unwrap().unwrap();
+    peer.hear_until(|m| matches!(m, Heard::Request { .. }));
+    peer.send(UNASKED);
+    assert_eq!(peer.hear(), Heard::Fence(1, b"hi".to_vec()));
+    assert_eq!(peer.hear(), Heard::Continuous(64, 64));
+    for color in [[200, 0, 0], [0, 200, 0], [0, 0, 200]] {
+        peer.paint((64, 64), color);
+        await_color(&frames, 64, color);
+    }
+    // Another size asks for all of it and for the updates of it.
+    peer.update([0, 0, 96, 64], -223, &[]);
+    assert_eq!(peer.hear(), Heard::Continuous(96, 64));
+    let request = |incremental, size| Heard::Request { incremental, size };
+    assert_eq!(peer.hear(), request(false, (96, 64)));
+    // Ended by the server, they are asked for as ever.
+    peer.send(&[150]);
+    assert_eq!(peer.hear(), request(true, (96, 64)));
+    peer.paint((96, 64), [90, 90, 90]);
+    assert_eq!(peer.hear(), request(true, (96, 64)));
+    capture.stop_capture().unwrap();
+}
+
+#[test]
+fn a_text_beyond_latin_1_crosses_both_ways() {
+    let (listener, settings) = listen("tcp");
+    let capture = Arc::new(ScreenCapture::new());
+    let (starting, _frames) = start(&capture, settings);
+    let mut peer = Peer::accept(&listener, (64, 64));
+    starting.join().unwrap().unwrap();
+    let (copied_tx, copied) = channel();
+    let copied_tx = Mutex::new(copied_tx);
+    let sink = move |entries: Vec<(String, Vec<u8>)>| {
+        let _ = copied_tx.lock().unwrap().send(entries);
+    };
+    capture.set_clipboard_sink(Arc::new(sink)).unwrap();
+    let text = "\u{d55c}\u{ae00}\n";
+    let paste = vec![("text/plain".to_string(), text.as_bytes().to_vec())];
+    let next_text = |peer: &mut Peer| match peer.hear_until(|m| matches!(m, Heard::Text(_))).1 {
+        Heard::Text(body) => body,
+        other => panic!("{other:?}"),
+    };
+
+    // The server takes text up to 1 KiB unasked, and says so with caps.
+    peer.send(b"\x03\0\0\0\xff\xff\xff\xf8\x1f\0\0\x01\0\0\x04\0");
+    assert_eq!(next_text(&mut peer)[..4], [0x1f, 0, 0, 1]);
+    capture.set_clipboard(paste).unwrap();
+    let given = next_text(&mut peer);
+    assert_eq!(given[..4], [0x10, 0, 0, 1]);
+    // It copies the same bytes, which reach the page as they left it.
+    let length = -(given.len() as i32);
+    peer.send(&[b"\x03\0\0\0", &length.to_be_bytes()[..], &given].concat());
+    let back = copied.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(back[0].1, text.as_bytes());
     capture.stop_capture().unwrap();
 }
 

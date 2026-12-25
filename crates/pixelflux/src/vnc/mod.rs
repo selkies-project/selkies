@@ -32,6 +32,7 @@
 //! | `screen` | The picture as published to the encoder, update by update |
 //! | `session` | Connecting, reading, and connecting again |
 //! | `writer` | The queue to the server, and the watch for updates that stopped |
+//! | `clipboard` | Text both ways, in Latin-1 or by the extension in UTF-8 |
 //! | `encode` | The published picture through the frame pipeline |
 //! | `cursor` | The server's pointer as cursor images |
 //!
@@ -48,6 +49,7 @@
 //! framebuffer's size, the bytes an encoding may take for a rectangle, the length of a text) or
 //! ends the connection, which is then made again with growing waits.
 
+mod clipboard;
 mod cursor;
 mod encode;
 mod framebuffer;

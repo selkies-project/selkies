@@ -19,6 +19,12 @@
 //! for a second, every pixel is asked for once ([`Stall`]); the picture's comparison (`screen`)
 //! keeps that from the encoder where nothing was missed. The same request answered by silence
 //! says the connection is dead, which a socket on a vanished host never does.
+//!
+//! An update that waits for a request costs a round trip whatever the server and the link could
+//! do. A server with continuous updates is therefore told once to send what changes as it
+//! changes ([`Outbound::Continuous`]), and again for each size the framebuffer takes. It has to
+//! have fences as well: without their answers a server cannot tell how much of what it sent is
+//! still under way, and would fill the link's buffers with pictures nobody has seen yet.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -26,7 +32,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::message::{self, Screen};
+use super::clipboard::{Clipboard, Word};
+use super::message::{self, Fence, Screen};
 use super::transport::{Outgoing, Switch};
 
 /// The most messages queued before the connection counts as dead.
@@ -58,8 +65,14 @@ pub enum Outbound {
     Text(String),
     /// A size for the server's framebuffer.
     Size { width: u16, height: u16 },
+    /// The answer to what the server said of its clipboard.
+    Clipboard(Word),
     /// The next update, or every pixel.
     Update { whole: bool },
+    /// Updates as the picture changes, for the framebuffer at its size now.
+    Continuous,
+    /// The answer to a fence.
+    Fence(Fence),
     /// The encodings anew: whether the client draws the pointer changed.
     Encodings,
     /// The answer to a WebSocket's ping.
@@ -73,11 +86,44 @@ pub struct Peer {
     size: AtomicU32,
     /// Whether the server takes key numbers.
     pub key_numbers: AtomicBool,
+    pacing: Mutex<Pacing>,
+    clipboard: Mutex<Clipboard>,
     sizing: Mutex<Sizing>,
     /// When the picture last changed, on the capture clock.
     pub changed_ns: AtomicI64,
     /// The picture changed several times within a second.
     pub busy: AtomicBool,
+}
+
+/// Who starts an update.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Pace {
+    /// The client asks for each.
+    #[default]
+    Requested,
+    /// The server was told to send them as the picture changes.
+    Continuous,
+    /// The server went back to waiting for requests, and is not told again.
+    Reverted,
+}
+
+/// What the server showed of its extensions that let it send updates unasked.
+#[derive(Default)]
+struct Pacing {
+    fences: bool,
+    continuous: bool,
+    pace: Pace,
+}
+
+impl Pacing {
+    /// The server showed one of them: what to tell it once it showed both.
+    fn told(&mut self) -> Option<Outbound> {
+        let ready = self.fences && self.continuous && self.pace == Pace::Requested;
+        ready.then(|| {
+            self.pace = Pace::Continuous;
+            Outbound::Continuous
+        })
+    }
 }
 
 /// What the server's framebuffer may be asked to be.
@@ -101,6 +147,41 @@ impl Peer {
         sizing.screen = Some(screen);
         let (width, height) = sizing.early.take()?;
         Some(Outbound::Size { width, height })
+    }
+
+    /// This client's clipboard, as the server knows it.
+    pub fn clipboard(&self) -> MutexGuard<'_, Clipboard> {
+        self.clipboard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pacing(&self) -> MutexGuard<'_, Pacing> {
+        self.pacing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the server sends updates as the picture changes.
+    pub fn continuous(&self) -> bool {
+        self.pacing().pace == Pace::Continuous
+    }
+
+    /// The server has fences: what to tell it.
+    pub fn has_fences(&self) -> Option<Outbound> {
+        let mut pacing = self.pacing();
+        pacing.fences = true;
+        pacing.told()
+    }
+
+    /// The server said that it sends updates on request alone: what to tell it. It says so once
+    /// to show that it has continuous updates, and later only having ended them.
+    pub fn on_request(&self) -> Option<Outbound> {
+        let mut pacing = self.pacing();
+        if pacing.pace == Pace::Continuous {
+            pacing.pace = Pace::Reverted;
+            return Some(Outbound::Update { whole: false });
+        }
+        pacing.continuous = true;
+        pacing.told()
     }
 
     pub fn set_size(&self, width: u16, height: u16) {
@@ -281,7 +362,11 @@ fn write(
             (*y).min(height.saturating_sub(1)),
             *buttons,
         ),
-        Outbound::Text(text) => message::cut_text(text),
+        Outbound::Text(text) => peer.clipboard().give(text.clone()),
+        Outbound::Clipboard(word) => match peer.clipboard().answer(*word) {
+            Some(answer) => answer,
+            None => return Ok(()),
+        },
         Outbound::Size { width, height } => {
             let mut sizing = peer.sizing();
             match sizing.screen {
@@ -294,7 +379,11 @@ fn write(
                 }
             }
         }
+        // A server that sends them unasked ignores the request for what changed.
+        Outbound::Update { whole: false } if peer.continuous() => return Ok(()),
         Outbound::Update { whole } => message::update_request(!whole, width, height),
+        Outbound::Continuous => message::continuous_updates(width, height),
+        Outbound::Fence(fence) => message::fence(fence),
         Outbound::Encodings => {
             to.write_all(&message::set_encodings(draws_cursor))?;
             // The pointer has to come off the picture, or onto it.
@@ -410,6 +499,29 @@ mod tests {
         let mut stall = watch(false, true);
         assert_eq!(stall.look(0, 0, SECOND), Verdict::Repair);
         assert_ne!(stall.look(0, 2 * SECOND, 31 * SECOND), Verdict::Dead);
+    }
+
+    #[test]
+    fn a_server_with_both_extensions_is_told_once_and_asked_again_once_it_ends_them() {
+        for fences_first in [true, false] {
+            let peer = Peer::default();
+            let show = |fences: bool| {
+                if fences {
+                    peer.has_fences()
+                } else {
+                    peer.on_request()
+                }
+            };
+            assert_eq!(show(fences_first), None);
+            assert!(!peer.continuous());
+            assert_eq!(show(!fences_first), Some(Outbound::Continuous));
+            assert!(peer.continuous());
+            assert_eq!(peer.has_fences(), None, "a later fence");
+            let ended = peer.on_request();
+            assert_eq!(ended, Some(Outbound::Update { whole: false }));
+            assert!(!peer.continuous());
+            assert_eq!((peer.on_request(), peer.has_fences()), (None, None));
+        }
     }
 
     fn opened() -> Outbox {

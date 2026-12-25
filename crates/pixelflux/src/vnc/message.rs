@@ -10,18 +10,23 @@
 //! The server's messages carry no length of their own, so one whose type or encoding is unknown
 //! cannot be read past: it ends the connection. Everything the client asked for or the protocol
 //! lets a server send unasked is read: the bell is dropped, the entries of a color map the
-//! client's pixel format does not use are read past, and text the server copied is handed on up
-//! to [`MAX_TEXT`] bytes, the rest of a longer one read past up to [`MAX_SKIPPED_TEXT`].
+//! client's pixel format does not use are read past, and what the server says of its clipboard is
+//! `clipboard`'s.
 //!
 //! Extensions are used as the protocol wants them, after the server shows it has them: a size is
 //! asked for once an ExtendedDesktopSize rectangle came, keys carry their key number once the
-//! server answered the QEMU key event's pseudo-encoding.
+//! server answered the QEMU key event's pseudo-encoding, and updates come unasked once it named
+//! both continuous updates and fences.
+//!
+//! A fence is the server's question of how far this client has come: it answers with the same
+//! bytes once every message before it was read into the framebuffer, and the server learns from
+//! the time that took how much it may have under way.
 
 use std::io::Read;
 
 use super::framebuffer::{Framebuffer, Rect};
 use super::zrle::Zrle;
-use super::{rects, wire};
+use super::{clipboard, rects, wire};
 
 /// The encodings and pseudo-encodings by number.
 mod encoding {
@@ -35,12 +40,18 @@ mod encoding {
     pub const CURSOR: i32 = -239;
     pub const EXTENDED_KEYS: i32 = -258;
     pub const EXTENDED_DESKTOP_SIZE: i32 = -308;
+    pub const FENCE: i32 = -312;
+    pub const CONTINUOUS_UPDATES: i32 = -313;
+    pub const EXTENDED_CLIPBOARD: i32 = 0xc0a1_e5ce_u32 as i32;
 }
 
-/// The longest text taken from or given to the server's clipboard, in bytes of Latin-1.
-pub const MAX_TEXT: u32 = 1 << 20;
-/// The longest text read past; a longer one ends the connection.
-const MAX_SKIPPED_TEXT: u32 = 1 << 26;
+/// The bits of a fence this client keeps: what is to be done before and after the answer, which
+/// reading one message at a time does whatever they ask.
+const FENCE_KNOWN: u32 = 0b111;
+/// The bit of a fence that is a question rather than an answer.
+const FENCE_REQUEST: u32 = 1 << 31;
+/// The longest payload of a fence.
+const MAX_FENCE: u8 = 64;
 /// The largest edge of a cursor.
 const MAX_CURSOR: u16 = 1024;
 
@@ -80,6 +91,9 @@ pub fn set_encodings(cursor: bool) -> Vec<u8> {
         encoding::DESKTOP_SIZE,
         encoding::LAST_RECT,
         encoding::EXTENDED_KEYS,
+        encoding::FENCE,
+        encoding::CONTINUOUS_UPDATES,
+        encoding::EXTENDED_CLIPBOARD,
     ];
     if cursor {
         encodings.push(encoding::CURSOR);
@@ -96,6 +110,24 @@ pub fn update_request(incremental: bool, width: u16, height: u16) -> Vec<u8> {
     let mut message = vec![3, u8::from(incremental), 0, 0, 0, 0];
     message.extend_from_slice(&width.to_be_bytes());
     message.extend_from_slice(&height.to_be_bytes());
+    message
+}
+
+/// EnableContinuousUpdates for a whole framebuffer: the server sends what changes from here on
+/// without a request.
+pub fn continuous_updates(width: u16, height: u16) -> Vec<u8> {
+    let mut message = vec![150, 1, 0, 0, 0, 0];
+    message.extend_from_slice(&width.to_be_bytes());
+    message.extend_from_slice(&height.to_be_bytes());
+    message
+}
+
+/// ClientFence that answers the server's.
+pub fn fence(fence: &Fence) -> Vec<u8> {
+    let mut message = vec![248, 0, 0, 0];
+    message.extend_from_slice(&fence.flags.to_be_bytes());
+    message.push(fence.payload.len() as u8);
+    message.extend_from_slice(&fence.payload);
     message
 }
 
@@ -116,24 +148,6 @@ pub fn pointer(x: u16, y: u16, buttons: u8) -> Vec<u8> {
     let mut message = vec![5, buttons];
     message.extend_from_slice(&x.to_be_bytes());
     message.extend_from_slice(&y.to_be_bytes());
-    message
-}
-
-/// ClientCutText, which carries Latin-1 with bare newlines: a character outside it goes as a
-/// question mark, and a text past [`MAX_TEXT`] is cut there.
-pub fn cut_text(text: &str) -> Vec<u8> {
-    let latin: Vec<u8> = text
-        .replace("\r\n", "\n")
-        .chars()
-        .take(MAX_TEXT as usize)
-        .map(|c| match c {
-            '\r' => b'\n',
-            _ => u8::try_from(u32::from(c)).unwrap_or(b'?'),
-        })
-        .collect();
-    let mut message = vec![6, 0, 0, 0];
-    message.extend_from_slice(&(latin.len() as u32).to_be_bytes());
-    message.extend(latin);
     message
 }
 
@@ -163,18 +177,30 @@ pub struct Cursor {
     pub mask: Vec<u8>,
 }
 
+/// The answer to a server's fence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fence {
+    flags: u32,
+    payload: Vec<u8>,
+}
+
 /// What a message brought besides pixels, told as it is read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Cursor(Cursor),
-    /// Text the server copied.
-    Text(String),
+    /// What the server said of its clipboard.
+    Clipboard(clipboard::Told),
     /// The server takes requests for a size, and `Screen` is the one to name in them.
     TakesSize(Screen),
     /// The server refused the size asked for, with the protocol's reason.
     SizeRefused(&'static str),
     /// The server takes key numbers beside keysyms.
     TakesKeyNumbers,
+    /// The server has fences; with an answer where it asks for one.
+    Fence(Option<Fence>),
+    /// The server sends updates on request alone from here on; said first to show that it can do
+    /// otherwise.
+    OnRequest,
 }
 
 /// What reading one message leaves to do.
@@ -221,9 +247,28 @@ impl Reader {
             2 => Ok(After::Other),
             3 => {
                 let [_, _, _] = wire::array(from)?;
-                if let Some(text) = text(from)? {
-                    tell(Event::Text(text));
+                if let Some(told) = clipboard::read(from)? {
+                    tell(Event::Clipboard(told));
                 }
+                Ok(After::Other)
+            }
+            150 => {
+                tell(Event::OnRequest);
+                Ok(After::Other)
+            }
+            248 => {
+                let [_, _, _] = wire::array(from)?;
+                let (flags, length) = (wire::u32(from)?, wire::u8(from)?);
+                if length > MAX_FENCE {
+                    return Err(format!("the server sent a fence of {length} bytes"));
+                }
+                let mut payload = vec![0; usize::from(length)];
+                wire::fill(from, &mut payload)?;
+                let answer = (flags & FENCE_REQUEST != 0).then_some(Fence {
+                    flags: flags & FENCE_KNOWN,
+                    payload,
+                });
+                tell(Event::Fence(answer));
                 Ok(After::Other)
             }
             other => Err(format!(
@@ -341,21 +386,6 @@ fn cursor(from: &mut impl Read, rect: Rect) -> Result<Cursor, String> {
     })
 }
 
-/// Read a ServerCutText's text; None for one too long to hand on, which is read past.
-fn text(from: &mut impl Read) -> Result<Option<String>, String> {
-    let length = wire::u32(from)?;
-    if length > MAX_SKIPPED_TEXT {
-        return Err(format!("the server copied a text of {length} bytes"));
-    }
-    if length > MAX_TEXT {
-        wire::skip(from, u64::from(length))?;
-        return Ok(None);
-    }
-    let mut latin = vec![0; length as usize];
-    wire::fill(from, &mut latin)?;
-    Ok(Some(latin.into_iter().map(char::from).collect()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,8 +441,32 @@ mod tests {
                 After::Update { whole: false }
             ]
         );
-        assert_eq!(events, [Event::Text("tab\u{e9}\n".into())]);
+        let told = clipboard::Told::Text("tab\u{e9}\n".into());
+        assert_eq!(events, [Event::Clipboard(told)]);
         assert_eq!(reader.fb.pixels()[0], 9);
+    }
+
+    #[test]
+    fn a_fence_is_answered_with_its_own_bytes_and_an_answer_is_not() {
+        let fence_of = |flags: u32, payload: &[u8]| {
+            let mut wire = vec![248, 0, 0, 0];
+            wire.extend(flags.to_be_bytes());
+            wire.push(payload.len() as u8);
+            wire.extend(payload);
+            wire
+        };
+        let asked = [fence_of(0xffff_ffff, b"at 7"), fence_of(1, b""), vec![150]].concat();
+        let (_, events) = read(&mut reader(), &asked).unwrap();
+        let [
+            Event::Fence(Some(answer)),
+            Event::Fence(None),
+            Event::OnRequest,
+        ] = &events[..]
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!(fence(answer), fence_of(0b111, b"at 7"));
+        assert!(read(&mut reader(), &fence_of(1 << 31, &[0; 65])).is_err());
     }
 
     #[test]
@@ -422,13 +476,16 @@ mod tests {
             wire.extend(length.to_be_bytes());
             wire
         };
-        let mut long = text(MAX_TEXT + 1);
-        long.resize(long.len() + MAX_TEXT as usize + 1, b'a');
+        let mut long = text(clipboard::MAX_TEXT + 1);
+        long.resize(long.len() + clipboard::MAX_TEXT as usize + 1, b'a');
         long.push(2);
         let (after, events) = read(&mut reader(), &long).unwrap();
         assert_eq!((after.len(), events.len()), (2, 0));
         assert!(read(&mut reader(), &text(u32::MAX)).is_err());
-        assert!(read(&mut reader(), &text(MAX_TEXT)).is_err(), "cut short");
+        assert!(
+            read(&mut reader(), &text(clipboard::MAX_TEXT)).is_err(),
+            "cut short"
+        );
     }
 
     #[test]
@@ -543,9 +600,10 @@ mod tests {
     fn the_clients_messages_have_the_protocols_layout() {
         assert_eq!(set_pixel_format().len(), 20);
         let encodings = set_encodings(true);
-        assert_eq!(encodings[..4], [2, 0, 0, 10]);
-        assert_eq!(encodings.len(), 4 + 10 * 4);
-        assert_eq!(set_encodings(false).len(), 4 + 9 * 4);
+        assert_eq!(encodings[..4], [2, 0, 0, 13]);
+        assert_eq!(encodings.len(), 4 + 13 * 4);
+        assert_eq!(set_encodings(false).len(), 4 + 12 * 4);
+        assert_eq!(continuous_updates(258, 3), [150, 1, 0, 0, 0, 0, 1, 2, 0, 3]);
         assert_eq!(
             update_request(false, 258, 3),
             [3, 0, 0, 0, 0, 0, 1, 2, 0, 3]
@@ -561,14 +619,6 @@ mod tests {
             [
                 251, 0, 3, 32, 2, 88, 1, 0, 0, 0, 0, 9, 0, 0, 0, 0, 3, 32, 2, 88, 0, 0, 0, 1
             ]
-        );
-    }
-
-    #[test]
-    fn a_text_goes_out_as_latin_1_with_bare_newlines() {
-        assert_eq!(
-            cut_text("a\r\nb\rc\u{e9}\u{d55c}")[4..],
-            [0, 0, 0, 7, b'a', b'\n', b'b', b'\n', b'c', 0xe9, b'?']
         );
     }
 }

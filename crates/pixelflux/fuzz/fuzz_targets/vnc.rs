@@ -9,8 +9,9 @@
 //! and the frames of a WebSocket under them. Nothing panics or reads past the input, what an
 //! update changed lies in the framebuffer, and no input makes the client hold more than its
 //! bounds. The input's first byte picks where the bytes enter: a whole connection, a running
-//! session, a running session behind a WebSocket, or one ZRLE rectangle whose tiles the target
-//! compresses itself, since a mutated zlib stream rarely gets as far as a tile.
+//! session, a running session behind a WebSocket, one ZRLE rectangle whose tiles the target
+//! compresses itself, since a mutated zlib stream rarely gets as far as a tile, or an extended
+//! clipboard message whose text it compresses for the same reason.
 #![no_main]
 
 use std::io::{Cursor, Read, Write};
@@ -22,6 +23,7 @@ use libfuzzer_sys::fuzz_target;
 #[allow(dead_code)]
 #[path = "../../src/vnc"]
 mod vnc {
+    pub mod clipboard;
     pub mod framebuffer;
     pub mod handshake;
     pub mod message;
@@ -31,6 +33,7 @@ mod vnc {
     pub mod zrle;
 }
 
+use vnc::clipboard::{Clipboard, MAX_TEXT, Told};
 use vnc::framebuffer::{Framebuffer, PIXEL};
 use vnc::message::{self, Reader};
 use vnc::{handshake, websocket};
@@ -58,16 +61,32 @@ impl Write for Script<'_> {
     }
 }
 
+/// `plain` as one zlib stream up to a flush.
+fn packed(plain: &[u8]) -> Vec<u8> {
+    let mut stream = ZlibEncoder::new(Vec::new(), Compression::fast());
+    let _ = stream.write_all(plain).and_then(|()| stream.flush());
+    stream.get_ref().clone()
+}
+
 /// Read messages until the bytes or the client's patience end.
 fn session(from: &mut impl Read, width: u16, height: u16) {
     let Ok(fb) = Framebuffer::bounded(width, height, MOST) else {
         return;
     };
     let mut reader = Reader::new(fb);
-    let mut tell = |event| {
-        if let message::Event::Text(text) = event {
-            assert!(text.chars().count() <= message::MAX_TEXT as usize);
+    let mut ours = Clipboard::default();
+    let mut tell = |event| match event {
+        message::Event::Clipboard(Told::Text(text)) => {
+            assert!(text.chars().count() <= MAX_TEXT as usize);
         }
+        message::Event::Clipboard(Told::Word(word)) => {
+            let _ = ours.answer(word);
+            assert!(ours.give("\u{d55c}\n".into()).len() < 64);
+        }
+        message::Event::Fence(Some(fence)) => {
+            assert!(message::fence(&fence).len() <= 9 + 64);
+        }
+        _ => {}
     };
     while reader.read(from, &mut tell).is_ok() {
         let fb = &mut reader.fb;
@@ -80,10 +99,31 @@ fn session(from: &mut impl Read, width: u16, height: u16) {
     }
 }
 
+/// One extended clipboard message, the first four bytes its flags and the rest its text before it
+/// is compressed: whatever they hold, the message after it is read where it begins.
+fn clipboard(data: &[u8]) {
+    let Some((flags, plain)) = data.split_first_chunk::<4>() else {
+        return;
+    };
+    let body = [&flags[..], &packed(plain)].concat();
+    let mut wire = vec![3, 0, 0, 0];
+    wire.extend((-(body.len() as i32)).to_be_bytes());
+    wire.extend(body);
+    // A bell.
+    wire.push(2);
+    let mut reader = Reader::new(Framebuffer::bounded(1, 1, MOST).expect("a pixel"));
+    let mut from = &wire[..];
+    assert!(reader.read(&mut from, &mut |_| {}).is_ok());
+    assert_eq!(from, [2]);
+}
+
 fuzz_target!(|data: &[u8]| {
     let Some((&pick, data)) = data.split_first() else {
         return;
     };
+    if pick & 8 != 0 {
+        return clipboard(data);
+    }
     let mut from = Script(Cursor::new(data));
     match pick % 4 {
         0 => {
@@ -99,15 +139,7 @@ fuzz_target!(|data: &[u8]| {
                 return;
             };
             let [x, y, w, h] = [x, y, w, h].map(u16::from);
-            let mut packed = ZlibEncoder::new(Vec::new(), Compression::fast());
-            if packed
-                .write_all(tiles)
-                .and_then(|()| packed.flush())
-                .is_err()
-            {
-                return;
-            }
-            let packed = packed.get_ref();
+            let packed = packed(tiles);
             let mut wire = vec![0, 0, 0, 1];
             wire.extend([x, y, w, h].iter().flat_map(|v| v.to_be_bytes()));
             wire.extend(16i32.to_be_bytes());

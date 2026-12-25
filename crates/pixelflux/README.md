@@ -157,8 +157,10 @@ and the other settings of a local screen are not read, the encoder's are.
 
 `ScreenCapture.vnc_key(keysym, down, number)`, `vnc_pointer(x, y, buttons)`, and
 `vnc_resize(width, height)` drive the machine, the cursor callback gets its pointer, and the
-clipboard calls exchange text with it (Latin-1, as the protocol has no other). A connection that is
-lost is made again while the last picture stays. RFB 3.3, 3.7, and 3.8 are spoken, without
+clipboard calls exchange text with it: in UTF-8 where the server has the Extended Clipboard, else in
+Latin-1, as the protocol has no other, with a question mark for the rest. A server with continuous
+updates and fences sends each change as it comes, and any other is asked for the next update once one
+is read. A connection that is lost is made again while the last picture stays. RFB 3.3, 3.7, and 3.8 are spoken, without
 authentication or with VNC authentication; neither encrypts, so a connection that leaves the machine
 belongs in a tunnel.
 

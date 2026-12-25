@@ -21,6 +21,7 @@ use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use super::clipboard::Told;
 use super::framebuffer::Framebuffer;
 use super::handshake::{self, Failure};
 use super::message::{self, After, Event, Reader};
@@ -172,6 +173,9 @@ fn read(controls: &Controls, from: &mut Incoming, peer: &Peer, mut reader: Reade
             );
             size = now_size;
             peer.set_size(size.0, size.1);
+            if peer.continuous() {
+                controls.outbox.push(Outbound::Continuous);
+            }
         }
         // Asked for ahead of the publication, which may wait for the encoder: the server gets
         // to work meanwhile.
@@ -199,7 +203,11 @@ fn tell(controls: &Controls, peer: &Peer, event: Event) {
                 cursor::deliver(controls, &cursor);
             }
         }
-        Event::Text(text) => {
+        Event::Clipboard(Told::Word(word)) => {
+            controls.outbox.push(Outbound::Clipboard(word));
+        }
+        Event::Clipboard(Told::Text(text)) => {
+            peer.clipboard().forget();
             let sink = controls
                 .clipboard
                 .lock()
@@ -219,5 +227,15 @@ fn tell(controls: &Controls, peer: &Peer, event: Event) {
         }
         Event::SizeRefused(why) => println!("[VNC] The server refused the size: {why}"),
         Event::TakesKeyNumbers => peer.key_numbers.store(true, Ordering::Relaxed),
+        Event::Fence(answer) => {
+            for message in [answer.map(Outbound::Fence), peer.has_fences()] {
+                message.map(|message| controls.outbox.push(message));
+            }
+        }
+        Event::OnRequest => {
+            if let Some(answer) = peer.on_request() {
+                controls.outbox.push(answer);
+            }
+        }
     }
 }
