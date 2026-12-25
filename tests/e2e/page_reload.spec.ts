@@ -11,10 +11,10 @@
 // them fails here as it does then, each in turn on every page the builds make:
 // with nobody touching it the page loads a second time and comes up whole, with
 // its stream and every stylesheet. So does one whose dashboard fails after the
-// core has begun to stream. A page that loses nothing loads once. While
-// the server answers nothing the page stays as it is and asks again, and it
-// loads again at the first answer. A file that is not there at all ends in a
-// notice naming it after three reloads, and the page rests there.
+// core has begun to stream. A page that loses nothing loads once. While the
+// server refuses the page or says nothing, the page stays as it is and asks
+// again, and it loads again at the first answer. A file that is not there at all
+// ends in a notice naming it after three reloads, and the page rests there.
 import { readdirSync } from 'node:fs';
 
 import type { Browser, BrowserContext, Page } from '@playwright/test';
@@ -45,7 +45,7 @@ async function open(browser: Browser, url: string, prepare: (context: BrowserCon
     page.on('domcontentloaded', () => { loads++; });
     await page.goto(url, { waitUntil: 'domcontentloaded' });
     const loaded = async (times: number): Promise<void> => {
-        for (const until = Date.now() + 10_000; loads < times && Date.now() < until;) await sleep(100);
+        for (const until = Date.now() + 15_000; loads < times && Date.now() < until;) await sleep(100);
     };
     return { page, loads: () => loads, loaded };
 }
@@ -135,10 +135,17 @@ async function lostBehindStream(res: Checks, browser: Browser, url: string): Pro
     await page.context().close();
 }
 
-async function serverAway(res: Checks, browser: Browser, url: string): Promise<void> {
+/**
+ * The page lost its core and the server leaves its first question open: it
+ * refuses the connection, or takes the request and says nothing, which the page
+ * gives up on also in an engine without `AbortSignal.timeout`.
+ */
+async function serverAway(res: Checks, browser: Browser, url: string, silent: boolean): Promise<void> {
+    const what = silent ? 'server silent' : 'server away';
     let refused = 0;
     let loadsThen = 0;
     const { page, loads, loaded } = await open(browser, url, async (context) => {
+        if (silent) await context.addInitScript(() => { Reflect.deleteProperty(AbortSignal, 'timeout'); });
         await context.route('**/selkies-core.js', (route) => route.abort('internetdisconnected'), { times: 1 });
         await context.route(url, async (route) => {
             if (route.request().method() !== 'HEAD' || refused === 1) {
@@ -147,13 +154,13 @@ async function serverAway(res: Checks, browser: Browser, url: string): Promise<v
             }
             refused++;
             loadsThen = loads();
-            await route.abort('connectionrefused');
+            if (!silent) await route.abort('connectionrefused');
         });
     });
     await loaded(2);
     const info = await waitWsVideo(page, 15);
-    res.check('server away: the page asks for it and stays', refused === 1 && loadsThen === 1, `${refused} asked, ${loadsThen} loads`);
-    res.check('server away: and streams once it answers', info !== null && loads() === 2, `${loads()} loads`);
+    res.check(`${what}: the page asks for it and stays`, refused === 1 && loadsThen === 1, `${refused} asked, ${loadsThen} loads`);
+    res.check(`${what}: and streams once it answers`, info !== null && loads() === 2, `${loads()} loads`);
     await page.context().close();
 }
 
@@ -183,7 +190,7 @@ test('page_reload', async () => {
         ({ url } = await host.start({ label: 'dashboard', env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_PELORUS: 'true' } }));
         for (const path of pagesOf(DASHBOARD_DIST)) await lostFiles(res, browser, `${url}/${path}`, `dashboard /${path}`);
         await lostBehindStream(res, browser, `${url}/`);
-        await serverAway(res, browser, `${url}/`);
+        for (const silent of [false, true]) await serverAway(res, browser, `${url}/`, silent);
         await missingFile(res, browser, `${url}/`);
     } finally {
         await browser.close();

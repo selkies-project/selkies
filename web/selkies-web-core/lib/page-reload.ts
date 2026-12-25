@@ -26,14 +26,17 @@
  * frame, which on a still screen is until something moves on it.
  *
  * The page is reloaded only once the server answers for it (502, 503 and 504
- * are a gateway saying that it does not), since the browser's error page would
- * have nothing left to retry. The first wait is a second: a page that lost only
- * a stylesheet streams by then, and the server refuses one that connects again
- * within half a second (`RECONNECT_DEBOUNCE_MS`). After three reloads in a row
- * the file is taken for missing, and a notice names the first that failed: the
- * scripts importing it fail after it. `history.state` counts the reloads, which
- * outlives them also where storage is refused; a page that loads whole starts
- * the count over.
+ * are a gateway saying that it does not, and five seconds of silence are no
+ * answer either), since the browser's error page would have nothing left to
+ * retry. The first wait is a second, which mostly keeps the new page's
+ * connection more than `RECONNECT_DEBOUNCE_MS` behind that of a page that
+ * streamed without the lost file; closer to it, the server refuses the first
+ * attempt and the client makes another. After three reloads in a row the file
+ * is taken for missing, and a notice names the first that failed: the scripts
+ * importing it fail after it. The notice is in English only, because the
+ * translations are in one of the files that may be lost. `history.state` counts
+ * the reloads, which outlives them also where storage is refused; a page that
+ * loads whole starts the count over.
  *
  * The pages carry this function's source, so it uses nothing outside itself.
  */
@@ -50,9 +53,10 @@ export function reloadOnLostFile(): void {
     const reloadOnceServed = async (wait: number): Promise<void> => {
         for (let served = false; !served; wait = Math.min(2 * wait, 10_000)) {
             await new Promise((done) => { setTimeout(done, wait); });
+            const silence = new AbortController();
+            setTimeout(() => { silence.abort(); }, 5000);
             try {
-                const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(5000) : undefined;
-                const res = await fetch(location.href, { method: 'HEAD', cache: 'no-store', redirect: 'manual', signal });
+                const res = await fetch(location.href, { method: 'HEAD', cache: 'no-store', redirect: 'manual', signal: silence.signal });
                 served = ![502, 503, 504].includes(res.status);
             } catch { /* nothing answers yet */ }
         }
