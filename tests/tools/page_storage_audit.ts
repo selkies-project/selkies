@@ -151,7 +151,7 @@ async function loadLadder(browser: Browser): Promise<Ladder> {
     const keys = held.holdKeys(keyFor, 'app');
     const stored: Record<string, unknown> = {
         ...storage, ...held, window: globalThis, prefixedStorageKey: keyFor, fallbackStamp: (why: string) => why,
-        ENCODER_PICK_KEY: keys.encoderPick, FALLBACK_TAB_KEY: keys.fallbackTab, CRASH_COUNT_KEY: 'app_crash_count',
+        holds: () => keys, CRASH_COUNT_KEY: 'app_crash_count',
         getStringParam: (name: string, fallback: string) => globalThis.localStorage.getItem(keyFor(name)) ?? fallback,
         setStringParam: (name: string, value: string) => { storage.storeItem(keyFor(name), value); },
     };

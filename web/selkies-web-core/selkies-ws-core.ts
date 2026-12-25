@@ -166,7 +166,7 @@ import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
 import { endInTab, keepForReload, storeItem } from './lib/page-storage.ts';
 import { flipStreamMode, streamModeSettled, storeStreamMode } from './lib/mode-switch.ts';
-import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, isHeldSetting, releaseHeldSettings, restoreHeldPicks, storedChoice, withoutHeldDerived, holdSetting } from './lib/held-settings.ts';
+import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, isHeldSetting, releaseHeldSettings, restoreHeldPicks, storedChoice, withoutHeldDerived, holdSetting, type HoldKeys } from './lib/held-settings.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream, selectedDisplayId, rememberSelectedDisplay, isDisplayId, webTransportBar } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import {
@@ -2087,21 +2087,20 @@ const setStringParam = (key: string, value: string | number | null | undefined):
 /**
  * An encoder a fallback chose (the pre-flight's JPEG, a refusal-ladder rung, a
  * crash-ladder step) is stored where a pick is, since the payloads and both
- * dashboards' menus read that key, but the pick it replaced is kept under
- * `ENCODER_PICK_KEY` (empty for none) and the tab that took it is marked in
- * its own sessionStorage. The fallback holds for that tab, whose reloads keep
- * it, the crash ladder's among them; any other tab or later visit puts the
- * pick back and decides afresh, so a fallback taken for a fault that has since
- * cleared never outlives the tab that took it. It is sent beside
+ * dashboards' menus read that key, but the pick it replaced is kept under the
+ * `encoderPick` key of `holds` (empty for none) and the tab that took it is
+ * marked in its own sessionStorage. The fallback holds for that tab, whose
+ * reloads keep it, the crash ladder's among them; any other tab or later visit
+ * puts the pick back and decides afresh, so a fallback taken for a fault that
+ * has since cleared never outlives the tab that took it. It is sent beside
  * `encoderFallback`, so the server keeps it to this display and seeds no later
  * page or session with it. The tab's mark says when and why (`fallbackStamp`).
+ * The keys are those of the display the page is on now.
  */
-const HOLD_KEYS = holdKeys(prefixedStorageKey, storageAppName);
-const ENCODER_PICK_KEY = HOLD_KEYS.encoderPick;
-const FALLBACK_TAB_KEY = HOLD_KEYS.fallbackTab;
+const holds = (): HoldKeys => holdKeys(prefixedStorageKey, storageAppName);
 /** Whether the stored encoder is a fallback rather than the user's pick. */
 function encoderIsFallback(): boolean {
-  try { return window.localStorage.getItem(ENCODER_PICK_KEY) !== null; } catch (e) { return false; }
+  try { return window.localStorage.getItem(holds().encoderPick) !== null; } catch (e) { return false; }
 }
 /**
  * Stores `encoder` as this tab's fallback, keeping the pick it replaces.
@@ -2111,14 +2110,14 @@ function encoderIsFallback(): boolean {
 function storeFallbackEncoder(encoder: string, why: string): void {
   try {
     holdSetting(prefixedStorageKey, 'encoder', encoder);
-    keepForReload('sessionStorage', FALLBACK_TAB_KEY, fallbackStamp(why));
+    keepForReload('sessionStorage', holds().fallbackTab, fallbackStamp(why));
   } catch (e) { /* storage unavailable */ }
 }
 /** Stores `pick` as the user's own encoder, ending any fallback. */
 function storeEncoderPick(pick: string): void {
   try {
-    window.localStorage.removeItem(ENCODER_PICK_KEY);
-    window.sessionStorage.removeItem(FALLBACK_TAB_KEY);
+    window.localStorage.removeItem(holds().encoderPick);
+    window.sessionStorage.removeItem(holds().fallbackTab);
     endInTab('localStorage', prefixedStorageKey('encoder'));
   } catch (e) { /* storage unavailable */ }
   setStringParam('encoder', pick);
@@ -2131,15 +2130,15 @@ function storeEncoderPick(pick: string): void {
 function holdCrashSafeSettings(why: string): void {
   try {
     for (const [name, value] of Object.entries(CRASH_SAFE_SETTINGS)) holdSetting(prefixedStorageKey, name, value);
-    keepForReload('sessionStorage', FALLBACK_TAB_KEY, fallbackStamp(why));
+    keepForReload('sessionStorage', holds().fallbackTab, fallbackStamp(why));
   } catch (e) { /* storage unavailable */ }
 }
 // A tab that holds nothing gets its picks back (lib/held-settings.ts).
 restoreHeldPicks(prefixedStorageKey, storageAppName);
 // A load that inherits its tab's fallback says what it holds and why.
 try {
-  const mark = window.sessionStorage.getItem(FALLBACK_TAB_KEY);
-  const pick = window.localStorage.getItem(ENCODER_PICK_KEY);
+  const mark = window.sessionStorage.getItem(holds().fallbackTab);
+  const pick = window.localStorage.getItem(holds().encoderPick);
   const held = [
     pick !== null ? `the ${getStringParam('encoder', '')} encoder (in place of ${pick || "the server's"})` : '',
     /decoder crash/.test(mark || '') ? "on a decoder crash's safe settings" : '',
@@ -2147,7 +2146,7 @@ try {
   if (mark !== null && held) {
     console.warn(`[fallback] This tab streams ${held} ${readFallbackStamp(mark)}. A new tab or visit puts the picks back.`);
   }
-  const shared = window.sessionStorage.getItem(HOLD_KEYS.displayTab);
+  const shared = window.sessionStorage.getItem(holds().displayTab);
   if (shared !== null) {
     console.warn(`[display] This tab streams with what its display does ${readFallbackStamp(shared)}. A new tab or visit puts the picks back.`);
   }
@@ -4320,8 +4319,11 @@ function sendFullSettingsUpdateToServer(reason: string, picked: string[] | null 
  * Re-reads the per-display settings from storage after this page switches
  * displays on the same socket, so the new display starts with its own stored
  * picks (or fresh defaults) instead of keeping the old display's runtime values.
+ * What another tab held in place of the picks there gives way to them, as it
+ * does on a load.
  */
 function reloadDisplayScopedSettings(): void {
+  restoreHeldPicks(prefixedStorageKey, storageAppName);
   framerate = getFloatParam('framerate', 60);
   video_crf = getIntParam('video_crf', 25);
   video_fullcolor = getBoolParam('video_fullcolor', false);

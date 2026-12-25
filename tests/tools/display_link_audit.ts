@@ -9,12 +9,15 @@
  * which the server cannot know otherwise, and nothing where that is the
  * primary. The WebSockets core's own open handler runs over stand-ins, and so
  * do its rule for which page plays the session's audio and its switch from one
- * display to another in place, which only a host's own monitors have.
+ * display to another in place, which only a host's own monitors have, down to
+ * the encoder it holds there in place of its user's pick.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
  */
 import vm from 'node:vm';
+
+import * as held from '../../web/selkies-web-core/lib/held-settings.ts';
 import { CORE, declaration, literal, readSource } from './core_source.ts';
 
 let failed = 0;
@@ -93,6 +96,39 @@ function switched(os: string | undefined): unknown {
 }
 check('a page of a host\'s monitors goes to another in place', String(switched('windows')) === 'display2,1', switched('windows'));
 check('any other page stays where it is', String(switched(undefined)) === 'primary,0', switched(undefined));
+
+/** The part of the core from the storage keys on to the settings it holds for its tab. */
+const holding = source.slice(source.indexOf('const prefixedStorageKey ='), source.indexOf('// A load that inherits its tab'));
+/**
+ * What a page that opened on the primary and went on to `display2` makes of the encoder it streams there.
+ * @param stored What the browser's storage has.
+ * @param first What happens on the primary: a script over the core's own functions.
+ * @param then What happens on `display2`, one too.
+ */
+function encoderAfterSwitch(stored: Record<string, string>, first: string, then: string): { fallback: unknown; storage: Record<string, string> } {
+    const store = (items: Map<string, string>): Record<string, unknown> => ({
+        getItem: (key: string): string | null => items.get(key) ?? null,
+        setItem: (key: string, value: string): void => { items.set(key, value); },
+        removeItem: (key: string): void => { items.delete(key); },
+    });
+    const local = new Map(Object.entries(stored));
+    Object.assign(globalThis, { window: { localStorage: store(local), sessionStorage: store(new Map()) } });
+    const keep = (name: 'localStorage' | 'sessionStorage', key: string, value: string): void => { window[name].setItem(key, value); };
+    const fallback = run(`${holding}; ${first}; displayId = 'display2'; ${declaration(source, 'reloadDisplayScopedSettings')}; reloadDisplayScopedSettings(); ${then}; return encoderIsFallback();`, {
+        ...held, displayId: 'primary', storageAppName: 'app', PER_DISPLAY_SETTINGS: ['encoder'], screenScopedKey: (_: string, key: string): string => key,
+        keepForReload: keep, storeItem: (key: string, value: string): void => keep('localStorage', key, value), endInTab: (): void => {}, fallbackStamp: (why: string): string => why, autoDeriveDpi: (): number => 96,
+        framerate: 0, video_crf: 0, video_fullcolor: false, video_10bit: false, video_streaming_mode: false, jpeg_quality: 0, paint_over_jpeg_quality: 0, use_cpu: false, cpu_encode_threading: false,
+        video_paintover_crf: 0, video_paintover_burst_frames: 0, use_paint_over_quality: false, currentEncoderMode: '', scaleLocallyManual: false, useCssScaling: false, rateControlMode: '',
+        videoBitrate: 0, use_browser_cursors: false, force_aligned_resolution: false, manual_width: null, manual_height: null, scalingDPI: 96,
+    });
+    return { fallback, storage: Object.fromEntries(local) };
+}
+const fell = encoderAfterSwitch({ app_encoder_display2: 'av1enc' }, '', "storeFallbackEncoder('h264enc', 'test')");
+check('the encoder a page falls back to on the display it went to is no pick there', fell.fallback === true && fell.storage.app_encoder_display2_pick === 'av1enc', fell);
+const primaryFell = encoderAfterSwitch({ app_encoder: 'av1enc', app_encoder_display2: 'h265enc' }, "storeFallbackEncoder('h264enc', 'test')", '');
+check('the encoder picked for that display is one, whatever the primary fell back to', primaryFell.fallback === false, primaryFell);
+const left = encoderAfterSwitch({ app_encoder_display2: 'jpeg', app_encoder_display2_pick: 'h265enc' }, '', '');
+check('and what another tab fell back to there gives way to the pick', left.fallback === false && left.storage.app_encoder_display2 === 'h265enc', left);
 
 console.log(`\n[display-link] ${failed ? 'FAILED' : 'OK'}`);
 process.exit(failed ? 1 : 0);
