@@ -1,0 +1,29 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// The fields Windows shows of the driver under Properties, the ones the programs of a release have.
+// build.ps1 writes version.h with NUMBERS (1,2,3,0) and VERSION ("1.2.3").
+#include "version.h"
+
+1 VERSIONINFO FILEVERSION NUMBERS PRODUCTVERSION NUMBERS FILEOS 0x40004 FILETYPE 2
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "Selkies Project"
+      VALUE "ProductName", "Selkies"
+      VALUE "ProductVersion", VERSION
+      VALUE "FileVersion", VERSION
+      VALUE "FileDescription", "Selkies virtual gamepads"
+      VALUE "InternalName", "selkies-pads"
+      VALUE "OriginalFilename", "selkies-pads.dll"
+      VALUE "LegalCopyright", "The Selkies contributors; Mozilla Public License 2.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

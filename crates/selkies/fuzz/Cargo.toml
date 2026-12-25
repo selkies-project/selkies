@@ -1,7 +1,7 @@
 # Fuzz targets for the server's parsers of bytes another account of its machine controls, built with
 # `cargo fuzz` (nightly) and run by ClusterFuzzLite (.clusterfuzzlite/, .github/workflows/fuzz.yaml).
-# A target compiles the modules it fuzzes from ../src on their own, so it needs none of what the
-# crate links.
+# A target compiles the modules it fuzzes from ../src on their own, or takes a crate that depends on
+# nothing (selkies-pads), so it needs none of what the server links.
 [package]
 name = "selkies-fuzz"
 version = "0.0.0"
@@ -13,10 +13,18 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+selkies-pads = { path = "../../selkies-pads" }
 
 [[bin]]
 name = "secure_desktop"
 path = "fuzz_targets/secure_desktop.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gamepad_driver"
+path = "fuzz_targets/gamepad_driver.rs"
 test = false
 doc = false
 bench = false

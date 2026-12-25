@@ -4277,6 +4277,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "selkies-pads"
+version = "0.0.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "selkies-qemu"
 version = "0.0.0"
 dependencies = [

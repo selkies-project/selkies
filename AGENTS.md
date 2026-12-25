@@ -6,9 +6,10 @@ library, `crates/selkies-wm` the window manager the server runs under `--wm` (th
 compositor on Wayland, an x11rb manager on X11), `crates/selkies-draw` the one rasterizer the window manager's frames
 and menus and the desktop shell draw with, and `crates/selkies-desktop` that shell, its own binary the server starts
 under `--desktop`; `crates/selkies-confine` holds the paths requests name to their roots; `crates/selkies-winsec` holds
-who may reach a file or a pipe on Windows; `crates/selkies-display-agent`
-is the Windows tool that makes a virtual monitor the primary display and puts the layout back, and its library, which
-the server calls; `crates/selkies-qemu` is
+who may reach a file or a pipe on Windows; `crates/selkies-pads` is Selkies' gamepad driver for Windows, which no
+release has until it is signed (its `README.md`), with the messages the server sends it and each gamepad as a HID
+device; `crates/selkies-display-agent` is the Windows tool that makes a virtual monitor the primary display and puts
+the layout back, and its library, which the server calls; `crates/selkies-qemu` is
 the QEMU D-Bus display, input, clipboard, and audio client library
 integrated into the `selkies` binary as `selkies qemu`; `crates/selkies-turn-rest` is the TURN REST credential service the `turn-rest` image runs, a binary
 of its own that shares none of the server's code, `crates/selkies-suites` the integration suites that drive a built
@@ -194,7 +195,8 @@ minutes, every target for an hour a day) and OSS-Fuzz. `build.sh` builds every t
 and zips its seeds from `fuzz/seeds/<target>/`. The targets are `rtp`, `sctp`, `sdp`, and `stun` for the WebRTC
 stack (`datagrams` is the framing `rtp` and `sctp` split their input with), `sps`, `keyframe`, and `vnc` for pixelflux (the sequence parameter set reads and rewrites, the frame-kind reads
 the webcam uplink runs on a client's bitstream before any decoder, and what a VNC server sends its capture source),
-`secure_desktop` for selkies (what the server sends the helper that runs as SYSTEM on Windows), and `red` for pcmflux. DTLS and SRTP have none:
+`secure_desktop` and `gamepad_driver` for selkies (on Windows, what the server sends the helper that runs as SYSTEM,
+and what a client or a game sends the gamepad driver), and `red` for pcmflux. DTLS and SRTP have none:
 the pinned `rtc-dtls` and `rtc-srtp` crates parse them, and a finding there is theirs to fix.
 Code that parses bytes a peer, a client, or another local account controls gets a target, a seed corpus where valid
 inputs are hard to stumble on, and its source among the workflow's `pull_request` paths. Native fuzz targets compile
@@ -352,7 +354,7 @@ boundary. Everywhere else, they hold.
   `selkies-rtc`: the WebRTC transport. `selkies`: serving and access (HTTP, TLS, tokens, roles), settings,
   sessions, and the orchestration of the others. `selkies-wm`: window policy. `selkies-draw`: rasterization.
   `selkies-desktop`: the shell. `selkies-confine`: paths under a root. `selkies-winsec`: who may reach a file or a pipe
-  on Windows. `selkies-qemu`: QEMU D-Bus scanouts, input,
+  on Windows. `selkies-pads`: the virtual gamepads of Windows, their driver and its messages. `selkies-qemu`: QEMU D-Bus scanouts, input,
   clipboard, and audio, presented through
   the session compositor and integrated into the `selkies` executable under `selkies qemu`. A library crate knows no
   HTTP, authentication, or setting names: the server reads its settings and passes values in.

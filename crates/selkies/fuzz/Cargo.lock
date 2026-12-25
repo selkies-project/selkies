@@ -80,7 +80,12 @@ name = "selkies-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "selkies-pads",
 ]
+
+[[package]]
+name = "selkies-pads"
+version = "0.0.0"
 
 [[package]]
 name = "shlex"

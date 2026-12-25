@@ -50,6 +50,7 @@ component_management:
       name: Other crates
       paths:
         - crates/selkies-confine/**
+        - crates/selkies-pads/**
         - crates/selkies-winsec/**
         - crates/selkies-desktop/**
         - crates/selkies-draw/**
