@@ -60,7 +60,14 @@ header.
     relative deltas while the guest is in relative mode (such as BIOS or GRUB).
   - `xdg_toplevel` configure sizes (scaled by `wl_output` scale) become
     `Console.SetUIInfo`, with the second console placed immediately to the right
-    of the primary console.
+    of the primary console. The size in millimetres goes along, from the DPI of
+    the page, so that a guest on a HiDPI client scales its own desktop; an
+    attached bridge takes it from the compositor's output. QEMU 11.2 also takes
+    the page's frame rate as the monitor's refresh rate.
+  - With two consoles the guest needs `spice-vdagent` and QEMU the
+    `qemu-vdagent` device below: a position then names its screen. A plain
+    `usb-tablet` knows none, and the guest stretches it over both, so the
+    pointer is off on either.
   - The guest gets keys, not characters, so it needs the keyboard layout of the
     browser's machine, as with a monitor and keyboard of its own. The profile
     sets `SELKIES_PHYSICAL_KEYS`: a character without a key on that layout is
