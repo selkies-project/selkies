@@ -57,7 +57,20 @@ const { resolveLocale } = freshModule<typeof import("../../web/selkies-dashboard
   await import(pathToFileURL(resolve(`${DASHBOARD}/src/i18n.ts`)).href), ["resolveLocale"]);
 const { translations } = freshModule<typeof import("../../web/selkies-dashboard/src/translations.ts")>(
   await import(pathToFileURL(resolve(`${DASHBOARD}/src/translations.ts`)).href), ["translations"]);
-const dict = Object.fromEntries(LOCALES.map((l) => [l, translations[l]]));
+const { monitorTranslations } = freshModule<typeof import("../../web/selkies-dashboard/src/translations-monitors.ts")>(
+  await import(pathToFileURL(resolve(`${DASHBOARD}/src/translations-monitors.ts`)).href), ["monitorTranslations"]);
+
+/** One dictionary of both, as the translator reads them one after the other. */
+function merged(one: Dictionary, other: Dictionary): Dictionary {
+  const all: Dictionary = { ...one };
+  for (const [key, value] of Object.entries(other)) {
+    const held = all[key];
+    all[key] = isRecord(held) && isRecord(value) ? merged(held, value) : value;
+  }
+  return all;
+}
+
+const dict = Object.fromEntries(LOCALES.map((l) => [l, merged(translations[l], monitorTranslations[l])]));
 
 /** Whether a dotted key names something in a dictionary; a list is walked by its indices like a dictionary. */
 const has = (table: Dictionary, key: string): boolean => {

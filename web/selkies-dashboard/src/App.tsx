@@ -11,7 +11,8 @@
  * every layout shares: the dialogs, the stats over the stream (the layout's
  * own, from its registry entry), the placement
  * arrows, the on-screen keyboard button, the notices, the prompt for the
- * session's file dialogs, and the toaster. The
+ * session's file dialogs, the grid and the manager of a host's own monitors
+ * where the page came with them (`host-monitors.ts`), and the toaster. The
  * chrome is portaled into the dashboard root main.tsx creates over the
  * stream; a viewer, or `ui_show_sidebar` off, gets no layout at all, only
  * the floating touch-gamepad toggle on a touch client.
@@ -32,9 +33,8 @@ import { SettingsProvider } from "@/state/settings-context";
 import { DashboardProvider, useDashboard } from "@/state/dashboard";
 import { useBarPrefs } from "@/layouts/actions";
 import { DesktopColorScheme } from "@/panels/appearance";
-import { DisplayGrid } from "@/panels/display-grid";
-import { DisplayManagerDialog } from "@/panels/display-manager";
 import { HideOnBlur } from "@/panels/hide-on-blur";
+import { hostMonitorPanels } from "@/panels/host-monitors";
 
 /** The layout and what sits beside it, read from the shared state. */
 function Chrome() {
@@ -46,6 +46,7 @@ function Chrome() {
     document.documentElement.dataset.translucency = String(translucency);
   }, [translucency]);
   const { component: Layout, stats: Stats } = d.layout;
+  const monitors = hostMonitorPanels();
   if (d.isViewer && !d.isViewShare) return <ViewerControls />;
   if (!d.renderable.chrome) return null;
   return (
@@ -57,7 +58,7 @@ function Chrome() {
       {d.statsOpen && !d.isSecondaryDisplay && d.renderable.stats && <Stats />}
       {d.dialog === "apps" && <Apps isOpen onClose={d.closeDialog} />}
       {d.dialog === "files" && <FilesDialog open onOpenChange={(open) => { if (!open) d.closeDialog(); }} />}
-      {d.dialog === "displays" && !d.isViewer && !d.isViewShare && <DisplayManagerDialog open onClose={d.closeDialog} />}
+      {monitors && d.dialog === "displays" && !d.isViewer && !d.isViewShare && <monitors.Manager open onClose={d.closeDialog} />}
     </>
   );
 }
@@ -69,6 +70,7 @@ interface AppProps {
 
 /** Wraps the chrome in the providers every panel relies on. */
 export default function App({ dashboardRoot }: AppProps) {
+  const monitors = hostMonitorPanels();
   return (
     <ThemeProvider defaultTheme="system" storageKey="theme">
       <DesktopColorScheme />
@@ -76,7 +78,7 @@ export default function App({ dashboardRoot }: AppProps) {
       <DashboardProvider>
         <SettingsProvider>
           <TooltipProvider>
-            {ReactDOM.createPortal(<><Chrome /><DisplayGrid /></>, dashboardRoot)}
+            {ReactDOM.createPortal(<><Chrome />{monitors && <monitors.Grid />}</>, dashboardRoot)}
             <ConnectionIndicator />
             <Notices />
             <FileDialogPrompt />
