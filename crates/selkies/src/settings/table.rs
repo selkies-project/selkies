@@ -1395,7 +1395,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "audio_device_name",
         kind: Kind::Str,
         default: "output.monitor",
-        help: "Audio device name for pcmflux capture.",
+        help: "Audio device name for pcmflux capture. Unset by default on Windows, which records what every playback device plays; the endpoint ID of one records that one alone.",
         env_vars: &[],
         allowed: &[],
         value_range: None,

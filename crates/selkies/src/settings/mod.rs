@@ -661,11 +661,12 @@ fn default_text(def: &SettingDef, _env: &dyn Fn(&str) -> Option<String>) -> Stri
 
 /// The built-in default of `def` as text. Where the table's is a path of Unix it is one in the state
 /// directory here, as the environment `env` reads places it, or none where that names no place; no
-/// certificate is configured, so one is made; and the interfaces have the names of Windows.
+/// certificate is configured, so one is made; no playback device is named, so what all of them play
+/// is recorded; and the interfaces have the names of Windows.
 #[cfg(windows)]
 fn default_text(def: &SettingDef, env: &dyn Fn(&str) -> Option<String>) -> String {
     let name = match def.name {
-        "https_cert" | "https_key" => return String::new(),
+        "https_cert" | "https_key" | "audio_device_name" => return String::new(),
         "rtc_config_json" => "rtc.json",
         "app_ready_file" => "appready",
         "webrtc_statistics_dir" => "statistics",
@@ -2065,6 +2066,18 @@ mod tests {
         let args = ["--https-cert=/c.pem".to_string()];
         assert_eq!(Settings::parse(&args, &env).https_cert(), "/c.pem");
         assert_eq!(Settings::parse(&[], &|_| None).rtc_config_json(), "");
+    }
+
+    /// The table's is a source of PulseAudio, which WASAPI takes for the ID of an endpoint it does not
+    /// have, so a server nobody named a device to would record nothing.
+    #[cfg(windows)]
+    #[test]
+    fn no_playback_device_is_named_by_default() {
+        let named = |args: &[&str]| parse(args, &[]).audio_device_name().to_string();
+        assert_eq!(named(&[]), "");
+        assert_eq!(named(&["--audio-device-name="]), "");
+        let endpoint = "{0.0.0.00000000}.{5a1cbd3c}";
+        assert_eq!(named(&["--audio-device-name", endpoint]), endpoint);
     }
 
     /// A thread that holds the settings reads them again while a writer waits for the first read
