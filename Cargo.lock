@@ -4281,6 +4281,7 @@ dependencies = [
 name = "selkies-pads"
 version = "0.0.0"
 dependencies = [
+ "selkies-winsec",
  "windows",
 ]
 

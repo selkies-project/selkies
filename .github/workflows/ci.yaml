@@ -141,6 +141,7 @@ jobs:
           pre-commit run --all-files --show-diff-on-failure clippy
           pre-commit run --all-files --show-diff-on-failure clippy-pixelflux-python
           pre-commit run --all-files --show-diff-on-failure clippy-pcmflux-python
+          pre-commit run --all-files --show-diff-on-failure clippy-gamepad-driver
           pre-commit run --all-files --show-diff-on-failure clippy-fuzz
 
   windows:
@@ -164,9 +165,9 @@ jobs:
           rustup toolchain install "${pin}" --profile minimal --component clippy
           rustup default "${pin}"
       - name: Clippy
-        run: cargo clippy --locked -p selkies-rtc -p pcmflux -p selkies-confine -p selkies-winsec --all-targets -- -D warnings
+        run: cargo clippy --locked -p selkies-rtc -p pcmflux -p selkies-confine -p selkies-winsec -p selkies-pads --features selkies-pads/client --all-targets -- -D warnings
       - name: Test
-        run: cargo test --locked -p selkies-rtc -p pcmflux -p selkies-confine -p selkies-winsec --lib --no-fail-fast
+        run: cargo test --locked -p selkies-rtc -p pcmflux -p selkies-confine -p selkies-winsec -p selkies-pads --features selkies-pads/client --lib --no-fail-fast
 
   native-tests:
     name: Native capture tests (${{ matrix.arch }})
