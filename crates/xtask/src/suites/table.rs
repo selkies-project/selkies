@@ -433,6 +433,7 @@ pub static SUITES: &[Suite] = &[
             "scroll-keys",
             "said",
             "less-motion",
+            "high-contrast",
         ],
         name: None,
     },

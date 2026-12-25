@@ -29,6 +29,7 @@ import {
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 import { WIRE_TAP_JS } from '../lib/page.ts';
+import { type Decoded, decodePng, rgbAt } from '../lib/png.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 const ev = <T>(page: Page, script: string): Promise<T> => within(page.evaluate<T>(script));
@@ -2845,6 +2846,57 @@ async function lessMotionBlock(host: Host, layout: string): Promise<Checks> {
     return res;
 }
 
+/** How far two colors are apart, in the channel they differ most. */
+const colorsApart = (one: [number, number, number], other: [number, number, number]): number => Math.max(...one.map((channel, i) => Math.abs(channel - other[i])));
+
+/** Under a system's high contrast, which drops shadows and fills: the focus shows, and so do a switch and a tile that are on, a slider's track and the tab in use. */
+async function highContrastBlock(host: Host, colorScheme: 'light' | 'dark'): Promise<Checks> {
+    const res = new Checks(`high-contrast-${colorScheme}`);
+    const shot = async (what: Locator): Promise<Decoded> => decodePng(await what.screenshot());
+    const inside = (image: Decoded): [number, number, number] => rgbAt(image, Math.round(image.width / 2), 5);
+    await tapped(host, `high-contrast-${colorScheme}`, 'default', async (page) => {
+        await sidebarOpen(page);
+        await sleep(500);
+        const [on, off] = [await shot(page.locator('.action-button[aria-pressed="true"]').first()), await shot(page.locator('.action-button[aria-pressed="false"]').first())];
+        res.check('a stream that is on looks unlike one that is off', colorsApart(inside(on), inside(off)) > 48, [inside(on), inside(off)]);
+        await sidebarSection(page, 'Shortcuts');
+        const toggle = page.locator('#keyboardShortcutsToggle');
+        await toggle.scrollIntoViewIfNeeded();
+        const looks: Decoded[] = [];
+        for (let i = 0; i < 2; i++) {
+            await toggle.click();
+            await page.mouse.move(900, 500);
+            await sleep(500);
+            looks.push(await shot(toggle));
+        }
+        const row = Math.round(looks[0].height / 2);
+        const apart = Array.from({ length: looks[0].width }, (_, x) => colorsApart(rgbAt(looks[0], x, row), rgbAt(looks[1], x, row))).filter((far) => far > 48).length;
+        res.check('a switch that is on looks unlike one that is off', apart > looks[0].width / 4, `${apart} of ${looks[0].width} pixels`);
+        await sidebarSection(page, 'Video Settings');
+        const slider = await shot(page.locator('#framerateSlider'));
+        const middle = Math.round(slider.height / 2);
+        const track = Array.from({ length: slider.width }, (_, x) => colorsApart(rgbAt(slider, x, middle), rgbAt(slider, 0, 0))).filter((far) => far > 48).length;
+        res.check('a slider shows its track', track > slider.width * 0.9, `${track} of ${slider.width} pixels`);
+        await page.locator('.sidebar-menu-button').focus();
+        const bare: string[] = [];
+        for (let i = 0; i < 14; i++) {
+            await page.keyboard.press('Tab');
+            const at = await ev<string>(page, `(() => { const e = document.activeElement, c = getComputedStyle(e); return c.outlineStyle !== 'none' && parseFloat(c.outlineWidth) >= 2 ? '' : (e.getAttribute('aria-label') ?? e.id) || e.className; })()`);
+            if (at) bare.push(at);
+        }
+        res.check('the focus is outlined wherever Tab leads', bare.length === 0, bare);
+        const stream = await ev<string>(page, "(() => { const e = document.getElementById('overlayInput'); e.focus(); return getComputedStyle(e).outlineStyle; })()");
+        res.check('and the stream is not, which has the keyboard most of the time', stream === 'none', stream);
+    }, { forcedColors: 'active', colorScheme });
+    await tapped(host, `high-contrast-tabs-${colorScheme}`, 'wish', async (page) => {
+        await openBarSettingsTab(page, 'Video');
+        await sleep(500);
+        const [used, other] = [await shot(page.locator('[role="tab"][aria-selected="true"]')), await shot(page.locator('[role="tab"][aria-selected="false"]').first())];
+        res.check('the settings tab in use looks unlike the others', colorsApart(inside(used), inside(other)) > 48, [inside(used), inside(other)]);
+    }, { forcedColors: 'active', colorScheme });
+    return res;
+}
+
 /** A folder still on its way reads as loading, not as empty, and a folder named like a member of every object lists as any other. */
 async function folderLoadingBlock(host: Host): Promise<Checks> {
     const res = new Checks('folder-loading');
@@ -3549,6 +3601,7 @@ const RUNS: Record<string, Run> = {
     'scroll-keys': async (h) => [await scrollKeysBlock(h)],
     said: async (h) => [await saidBlock(h, 'websockets'), await saidBlock(h, 'webrtc')],
     'less-motion': async (h) => [await lessMotionBlock(h, 'default'), await lessMotionBlock(h, 'wish')],
+    'high-contrast': async (h) => [await highContrastBlock(h, 'light'), await highContrastBlock(h, 'dark')],
     'handle-keys': async (h) => [await handleKeysBlock(h)],
     'second-screen-keys': async (h) => [await secondScreenKeysBlock(h)],
     'toast-keys': async (h) => [await toastKeysBlock(h)],

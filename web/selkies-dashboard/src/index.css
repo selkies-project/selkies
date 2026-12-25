@@ -729,3 +729,28 @@ html[data-translucency="3"] :where(.edge-glass, .toolbar, .sidebar, .chrome-pane
     animation-iteration-count: 1 !important;
   }
 }
+
+/* A system's high contrast (Windows' contrast themes) draws every surface in
+   its own few colors and drops shadows and fills, which are what marks the
+   focus, a switch that is on, and a slider's track: the focus gets an outline,
+   a choice that is on the system's color for one, and a switch and a slider
+   keep their own. */
+@media (forced-colors: active) {
+  :is(#dashboard-root, [data-base-ui-portal], [data-sonner-toaster]) :focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px;
+  }
+  .range-slider,
+  [data-slot="switch"],
+  [data-slot="menu-checkbox-item"] [data-checked],
+  [data-slot="menu-checkbox-item"] [data-unchecked] {
+    forced-color-adjust: none;
+  }
+  [aria-pressed="true"],
+  [role="tab"][aria-selected="true"],
+  [role="option"][aria-selected="true"] {
+    forced-color-adjust: none;
+    background: Highlight !important;
+    color: HighlightText !important;
+  }
+}
