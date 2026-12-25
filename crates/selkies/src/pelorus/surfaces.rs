@@ -10,7 +10,7 @@
 //! Neither goes through the bus, since both already hold every control's rectangle. The window
 //! manager's menu levels come with the desktop view ([`DesktopView::menus`]). The shell
 //! (`selkies-desktop`) answers `describe` on its control socket with `pelorus::shell`'s
-//! description, read here per request, and the socket's peer credentials name its process, so
+//! description, read per request ([`super::session::read_shell`]), and the socket's peer credentials name its process, so
 //! a window of that process is told apart from an application's window of the same title.
 //!
 //! Whatever listens on that socket is a process of the session user, as the shell is, so its
@@ -22,11 +22,6 @@
 //! so they are listed as windows numbered from [`MENU_WINDOW`] and [`SHELL_SURFACES`], far
 //! above any number a window manager gives, and a look at one reads it without activating
 //! anything, since there is no window to raise and raising another would close a popup.
-
-use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
-use std::time::{Duration, Instant};
 
 use ::pelorus::shell::{self, Description};
 use ::pelorus::{Element, Rect as PxRect};
@@ -40,12 +35,6 @@ pub const MENU_WINDOW: u32 = 0xFFFE_0000;
 /// The first number the shell's surfaces are listed under, each its key past it.
 pub const SHELL_SURFACES: u32 = 0xFFFF_0000;
 
-/// How long the shell may take to answer.
-const SHELL_TIMEOUT: Duration = Duration::from_millis(800);
-
-/// The most bytes of the shell's answer read; a longer one is refused.
-const SHELL_ANSWER_LIMIT: usize = 4 << 20;
-
 /// Whether a number names something listed here rather than a window.
 pub fn is_surface(id: u32) -> bool {
     id >= MENU_WINDOW
@@ -55,58 +44,6 @@ pub fn is_surface(id: u32) -> bool {
 pub struct Shell {
     pub pid: u32,
     pub description: Description,
-}
-
-/// Ask the running shell to describe itself; `None` where no shell answers. The whole exchange
-/// is held to [`SHELL_TIMEOUT`]: the connection is made without blocking, so a shell that has
-/// stopped accepting and left its backlog full is refused at once rather than waited on, and
-/// the answer is read against one deadline rather than a timeout per read, which a peer
-/// trickling bytes could stretch without end.
-pub fn read_shell() -> Option<Shell> {
-    use nix::sys::socket::{self, AddressFamily, SockFlag, SockType, UnixAddr, sockopt};
-
-    let deadline = Instant::now() + SHELL_TIMEOUT;
-    let env = crate::wm::launch_env()?;
-    let path = selkies_draw::style::desktop_socket(|name| env.get(name).cloned()).ok()?;
-    let fd = socket::socket(
-        AddressFamily::Unix,
-        SockType::Stream,
-        SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
-        None,
-    )
-    .ok()?;
-    socket::connect(fd.as_raw_fd(), &UnixAddr::new(&path).ok()?).ok()?;
-    let mut stream = UnixStream::from(fd);
-    stream.set_nonblocking(false).ok()?;
-    let pid = socket::getsockopt(&stream, sockopt::PeerCredentials)
-        .ok()
-        .and_then(|credentials| u32::try_from(credentials.pid()).ok())?;
-    stream.set_write_timeout(Some(SHELL_TIMEOUT)).ok()?;
-    stream
-        .write_all(format!("{}\n", shell::DESCRIBE).as_bytes())
-        .ok()?;
-    stream.shutdown(std::net::Shutdown::Write).ok()?;
-    let mut answer = Vec::new();
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())?;
-        stream.set_read_timeout(Some(left)).ok()?;
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(read) => {
-                answer.extend_from_slice(&chunk[..read]);
-                if answer.len() > SHELL_ANSWER_LIMIT {
-                    return None;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
-    let description = serde_json::from_slice(answer.trim_ascii()).ok()?;
-    Some(Shell { pid, description })
 }
 
 /// Something listed as a window that is not one, described and placed in pixels.

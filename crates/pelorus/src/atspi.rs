@@ -28,7 +28,7 @@ use std::time::Duration;
 use zbus::connection::Builder;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 
-use crate::element::{Element, Placement, Protocol, Rect, States, Toolkit};
+use crate::element::{Element, Miss, Placement, Protocol, Rect, States, Toolkit};
 
 const BUS_NAME: &str = "org.a11y.Bus";
 const BUS_PATH: &str = "/org/a11y/bus";
@@ -234,19 +234,6 @@ fn title_around(name: &str, title: &str) -> bool {
     title.rsplit_once(" - ").is_some_and(|(head, tail)| {
         name.starts_with(&format!("{head} - ")) && name.ends_with(&format!(" - {tail}"))
     })
-}
-
-/// Why a window has no tree.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Miss {
-    /// No application of the window's process is on the bus: its toolkit has no accessibility
-    /// support, or draws everything itself.
-    Absent,
-    /// A Chromium-based application registered its window and nothing inside it: it was not
-    /// started with `--force-renderer-accessibility`.
-    Bare,
-    /// The application is on the bus and none of its windows matches this one.
-    Unmatched,
 }
 
 /// One object on the bus: the connection that owns it and its path there.

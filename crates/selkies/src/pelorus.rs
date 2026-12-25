@@ -9,7 +9,7 @@
 //!
 //! A model without vision, or a script, drives a session from text: which windows are open,
 //! where each one is, and where to click. The window manager is the one source of that
-//! ([`crate::wm::desktop_view`]): it places every window, so its answer is exact where an
+//! ([`session::desktop_view`]): it places every window, so its answer is exact where an
 //! accessibility tree is not, since toolkits disagree on what their coordinates count from.
 //! Without the window manager (`--wm` off) nothing here can say where a window is, and the
 //! answer says so (`"wm": false`), leaving a caller the picture alone.
@@ -18,7 +18,8 @@
 //! placed by the `pelorus` crate; this module joins the two per request and serves the result
 //! as an outline, the text a model reads, or as the tree it was written from. What Selkies draws
 //! itself, the window manager's menus and the desktop shell's bar, popups, and windows, is
-//! described by them directly instead ([`surfaces`]).
+//! described by them directly instead ([`surfaces`]). What asks the window manager, the bus, and the
+//! shell is [`session`] alone; the rest works from their answers.
 //!
 //! Everything is in the pixels the Computer Use actions take: the window manager's logical
 //! layout coordinates multiplied by the output's scale. A caller here holds what the session's
@@ -32,14 +33,13 @@
 mod agent;
 pub mod apps;
 mod configs;
+mod launch;
 mod model;
+mod session;
 mod surfaces;
 mod tools;
 
-use std::sync::Mutex;
-
-use ::pelorus::atspi::{Bus, Miss};
-use ::pelorus::{Element, Placement, Protocol, outline};
+use ::pelorus::{Element, Miss, Placement, Protocol, outline};
 use axum::extract::Path;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -55,10 +55,6 @@ const TREE_BUDGET: usize = 1500;
 
 /// The most lines an outline holds.
 const OUTLINE_LINES: usize = 400;
-
-/// The connection to the session's accessibility bus, made on the first read and again after
-/// one that failed, since the bus comes and goes with the session's applications.
-static BUS: Mutex<Option<Bus>> = Mutex::new(None);
 
 /// Where every API route is mounted, under the subfolder prefix.
 pub const API_PREFIX: &str = "/api/pelorus";
@@ -114,7 +110,7 @@ async fn handle_window(_grant: Grant, Path((id, verb)): Path<(u32, String)>) -> 
     let Some(request) = window_verb(&verb) else {
         return json_error(StatusCode::NOT_FOUND, "unknown window verb");
     };
-    match tokio::task::spawn_blocking(move || crate::wm::window_request(id, request)).await {
+    match tokio::task::spawn_blocking(move || session::window_request(id, request)).await {
         Ok(true) => axum::Json(json!({"status": "ok"})).into_response(),
         Ok(false) => json_error(StatusCode::NOT_FOUND, "no window manager knows that window"),
         Err(_) => json_error(
@@ -128,8 +124,8 @@ async fn handle_window(_grant: Grant, Path((id, verb)): Path<(u32, String)>) -> 
 /// the menu and desktop surfaces Selkies draws itself, top first.
 async fn handle_desktop(_grant: Grant) -> Response {
     let read = tokio::task::spawn_blocking(|| {
-        let view = crate::wm::desktop_view()?;
-        let listed = surfaces::surfaces(&view, surfaces::read_shell().as_ref());
+        let view = session::desktop_view()?;
+        let listed = surfaces::surfaces(&view, session::read_shell().as_ref());
         Some((view, listed))
     });
     match read.await {
@@ -243,8 +239,8 @@ struct WindowRead {
 /// Read the controls of window `id`: the window manager's view for where it is and what lies
 /// over it, then the application's tree placed by that. Blocks; runs on a blocking thread.
 fn read_window(id: u32) -> Result<WindowRead, Unreadable> {
-    let view = crate::wm::desktop_view().ok_or(Unreadable::NoWindowManager)?;
-    let shell = surfaces::read_shell();
+    let view = session::desktop_view().ok_or(Unreadable::NoWindowManager)?;
+    let shell = session::read_shell();
     let mut listed = surfaces::surfaces(&view, shell.as_ref());
     if surfaces::is_surface(id) {
         let index = listed
@@ -290,37 +286,12 @@ fn read_window(id: u32) -> Result<WindowRead, Unreadable> {
             above,
         });
     }
-    let pid = window.info.pid.ok_or(Unreadable::NoProcess)?;
-    let bus = accessibility_bus()?;
-    match bus.window_tree(pid, &window.info.title, &placement, TREE_BUDGET) {
-        Ok(tree) => Ok(WindowRead {
-            title: window.info.title.clone(),
-            tree,
-            clip: placement.rect,
-            above,
-        }),
-        Err(miss) => {
-            if miss == Miss::Absent {
-                *BUS.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            }
-            Err(Unreadable::Miss(miss))
-        }
-    }
-}
-
-/// The session's accessibility bus, connected on the first call and again after a read found
-/// it gone. The lock is held only to take the connection, never across a read: a read makes
-/// D-Bus calls per control, each waiting out its timeout on an application that stopped
-/// answering, and every other read of the desktop would queue behind it.
-fn accessibility_bus() -> Result<Bus, Unreadable> {
-    let mut bus = BUS.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(bus) = bus.as_ref() {
-        return Ok(bus.clone());
-    }
-    let address = crate::wm::session_bus_address();
-    let connected = Bus::connect(address.as_deref()).map_err(Unreadable::NoBus)?;
-    *bus = Some(connected.clone());
-    Ok(connected)
+    Ok(WindowRead {
+        title: window.info.title.clone(),
+        tree: session::window_tree(window, &placement)?,
+        clip: placement.rect,
+        above,
+    })
 }
 
 /// The answer for a window that could not be read.

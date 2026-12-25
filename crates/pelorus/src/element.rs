@@ -152,6 +152,19 @@ impl Element {
     }
 }
 
+/// Why a window has no tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Miss {
+    /// No application of the window's process is on the bus: its toolkit has no accessibility
+    /// support, or draws everything itself.
+    Absent,
+    /// A Chromium-based application registered its window and nothing inside it: it was not
+    /// started with `--force-renderer-accessibility`.
+    Bare,
+    /// The application is on the bus and none of its windows matches this one.
+    Unmatched,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

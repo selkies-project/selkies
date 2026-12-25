@@ -23,6 +23,7 @@
 //! The Selkies desktop shell draws its own interface, so it describes it itself rather than
 //! over the bus: [`shell`] is the description it gives and how a reader places it.
 
+#[cfg(target_os = "linux")]
 pub mod atspi;
 pub mod element;
 pub mod outline;
@@ -30,4 +31,4 @@ pub mod shell;
 pub mod summary;
 pub mod tools;
 
-pub use element::{Element, Placement, Protocol, Rect, States, Toolkit};
+pub use element::{Element, Miss, Placement, Protocol, Rect, States, Toolkit};
