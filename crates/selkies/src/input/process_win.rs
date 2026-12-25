@@ -14,13 +14,17 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::process::Stdio;
 
 use futures::FutureExt;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows::Win32::Globalization::{CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 /// What `cmd` exits with where a batch file names a program that is not there, and what a Unix
@@ -49,13 +53,23 @@ pub fn exit_code(status: std::process::ExitStatus) -> i32 {
     }
 }
 
+/// `cmd` where Windows has it. By its bare name a file beside the server, or on the path, would be
+/// run in its place.
+fn cmd() -> PathBuf {
+    let mut dir = [0; 260];
+    // SAFETY: the buffer is a slice, and its length goes with it.
+    let length = unsafe { GetSystemDirectoryW(Some(&mut dir)) };
+    let dir = dir.get(..length as usize).unwrap_or_default();
+    PathBuf::from(OsString::from_wide(dir)).join("cmd.exe")
+}
+
 /// `command` in the shell a client's command line is written for, its quoting left to `cmd`.
 #[expect(
     clippy::disallowed_methods,
     reason = "the controller's command line, run where command_enabled allows it"
 )]
 pub fn shell(command: &str) -> tokio::process::Command {
-    let mut shell = tokio::process::Command::new("cmd");
+    let mut shell = tokio::process::Command::new(cmd());
     shell
         .args(["/D", "/S", "/C"])
         .raw_arg(format!("\"{command}\""));
@@ -134,6 +148,13 @@ mod tests {
         })
         .await;
         rx.await.expect("the watch reports")
+    }
+
+    #[test]
+    fn the_shell_is_the_one_of_windows() {
+        let shell = shell("exit 0");
+        let program = std::path::Path::new(shell.as_std().get_program());
+        assert!(program.is_absolute() && program.is_file(), "{program:?}");
     }
 
     #[tokio::test]
