@@ -95,6 +95,7 @@ use crate::server::job::Job;
 use crate::settings::{SECRET_FILES, Settings, refuse_open_args, scan_args};
 
 mod attention;
+mod forget;
 mod password;
 
 /// The service's name, for the service control manager and the event log.
@@ -120,6 +121,7 @@ commands:
   install [server arguments]  keep a server with these arguments running in the session of whoever is signed in
   uninstall                   stop the service and remove it
   password                    ask for the password of this user's server and keep it in the user's profile
+  forget                      remove the certificate, the password, the logs, and the saved display layout of this user
   run [server arguments]      what the service control manager runs
 install and uninstall need a prompt that was started as administrator. `password` puts the password of the user who runs it
 into AppData\\Local\\Selkies\\password.txt in their profile, which --basic-auth-password-file names; the user's
@@ -131,6 +133,7 @@ pub fn main(args: &[String], prog: &str) -> i32 {
         Some((verb, rest)) if verb == "install" => install(rest),
         Some((verb, rest)) if verb == "uninstall" && rest.is_empty() => uninstall(),
         Some((verb, rest)) if verb == "password" && rest.is_empty() => password::set(),
+        Some((verb, rest)) if verb == "forget" && rest.is_empty() => forget::forget(),
         Some((verb, rest)) if verb == "run" => run(rest),
         // It prints nothing, however it ends.
         Some((verb, [server, asks])) if verb == HELPER => {

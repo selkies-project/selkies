@@ -26,7 +26,7 @@ use selkies_winsec::files::{create_private, state_dir};
 use crate::settings::Settings;
 
 /// The name of the file in the state directory.
-const FILE: &str = "password.txt";
+pub(super) const FILE: &str = "password.txt";
 
 /// Ask for the password and keep it.
 pub(super) fn set() -> Result<String, String> {

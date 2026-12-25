@@ -1,0 +1,112 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! `selkies service forget`: removes what the server keeps of this user, which the installer has it do
+//! for the user who removes Selkies. What the user made or received stays: an RTC configuration, a
+//! file of tokens, and the documents printed to the page.
+//!
+//! It runs with the rights of the user it is for, in a folder that is that user's, so a link put
+//! there leads it nowhere the user could not go.
+
+use std::io::{self, ErrorKind};
+use std::path::Path;
+
+use selkies_winsec::files::state_dir_in;
+
+/// The files the server and its commands make in the state directory.
+const MADE: [&str; 7] = [
+    "selkies.pem",
+    "selkies.key",
+    super::password::FILE,
+    "server.log",
+    "server.old.log",
+    "display-layout.txt",
+    "display-layout.lock",
+];
+/// The print spool, which goes where no document waits in it.
+const SPOOL: &str = "print";
+
+/// Remove what is kept of this user.
+pub(super) fn forget() -> Result<String, String> {
+    let dir =
+        state_dir_in(|name| std::env::var_os(name)).ok_or("the environment has no profile")?;
+    if !dir.is_dir() {
+        return Ok("nothing is kept of this user".to_string());
+    }
+    // A layout a server left behind is put back while it is known.
+    crate::display::win32_display::restore_left_layout();
+    let kept =
+        remove(&dir).map_err(|error| format!("{} could not be cleared: {error}", dir.display()))?;
+    Ok(if kept {
+        format!(
+            "what the server made is removed; {} keeps your own files",
+            dir.display()
+        )
+    } else {
+        format!("{} is removed", dir.display())
+    })
+}
+
+/// Remove what the server made in `dir`, and `dir` where nothing else is in it; whether something
+/// else is.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "files of fixed names in the state directory"
+)]
+fn remove(dir: &Path) -> io::Result<bool> {
+    let gone = |done: io::Result<()>| match done {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        done => done,
+    };
+    // One that cannot go, as the log of a server that still runs, does not keep the others.
+    let mut failed = None;
+    for name in MADE {
+        if let Err(error) = gone(std::fs::remove_file(dir.join(name))) {
+            failed = Some(error);
+        }
+    }
+    let emptied = |dir: &Path| match gone(std::fs::remove_dir(dir)) {
+        Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => Ok(false),
+        done => done.map(|()| true),
+    };
+    emptied(&dir.join(SPOOL))?;
+    match failed {
+        Some(error) => Err(error),
+        None => emptied(dir).map(|emptied| !emptied),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_server_made_goes_and_what_the_user_made_stays() {
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path().join("Selkies");
+        let fill = |names: &[&str]| {
+            std::fs::create_dir_all(dir.join(SPOOL)).unwrap();
+            for name in names {
+                std::fs::write(dir.join(name), "x").unwrap();
+            }
+        };
+        fill(&MADE);
+        assert!(!remove(&dir).unwrap());
+        assert!(!dir.exists(), "nothing of the user's was there");
+        assert!(!remove(&dir).unwrap(), "a second time finds nothing");
+
+        fill(&MADE);
+        fill(&["rtc.json", "print/letter.pdf"]);
+        assert!(remove(&dir).unwrap());
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["print", "rtc.json"]);
+        assert!(dir.join("print/letter.pdf").is_file());
+    }
+}
