@@ -513,6 +513,34 @@ async fn a_still_tile_goes_in_parts_to_a_page_that_joins_them() {
     assert_eq!(whole, still_message(&tile));
 }
 
+/// A page's relay asks for its key frame at the first delta after the page connected, which can be
+/// before the page's `_still,1`: the tiles that start over with that key frame pass the page by, so
+/// they are asked for again as it joins the display, or the next page's would clear its own.
+#[tokio::test]
+async fn a_page_joining_behind_its_relays_key_frame_is_sent_the_still_tiles_again() {
+    let rig = Rig::new();
+    let _owner = rig.owner("a").await;
+    let capture = rig.primary_capture();
+    capture.deliver(1, 1, true);
+    settle().await;
+    let mut page = rig.controller().await;
+    capture.deliver(2, 1, false);
+    settle().await;
+    let key_frames = capture.count("idr");
+    page.say("_still,1").await;
+    assert_eq!(capture.count("still"), 0);
+    page.say(
+        r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"b","encoder":"h264enc"}"#,
+    )
+    .await;
+    settle().await;
+    assert_eq!(
+        (capture.count("idr"), capture.count("still")),
+        (key_frames, 1),
+        "the relay's key frame serves the page, and its tiles come behind it"
+    );
+}
+
 /// The bytes of the binary messages a page was sent: its count, having got them all.
 fn counted(page: &RigPage) -> u64 {
     page.binaries().iter().map(|b| b.len() as u64).sum()
