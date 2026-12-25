@@ -7584,9 +7584,8 @@ export class Input {
                 this.cursorDiv.style.display = 'block';
                 this._drawAndScaleCursor();
             } else if (this._cursorBase64Data) {
-                this._cursorBitmapFromBase64(this._cursorBase64Data).then((bitmap: ImageBitmap): void => {
-                    this._cursorImageBitmap = bitmap;
-                    if (this.inputAttached && !this.use_browser_cursors && !this._trackpadMode) {
+                this._loadCursorBitmap(this._cursorBase64Data).then((loaded: boolean): void => {
+                    if (loaded && this.inputAttached && !this.use_browser_cursors && !this._trackpadMode) {
                         this.cursorDiv.style.display = 'block';
                         this._drawAndScaleCursor();
                     }
