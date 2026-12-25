@@ -24,6 +24,8 @@
 //! per process, so the test is a binary of its own and ignored where cargo runs every test at
 //! once: `cargo test -p pixelflux --test wire_header -- --include-ignored`.
 
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};

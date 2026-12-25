@@ -25,8 +25,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
 dependencies = [
  "cfg-if",
- "cipher",
+ "cipher 0.4.4",
  "cpufeatures 0.2.17",
+]
+
+[[package]]
+name = "aes"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+dependencies = [
+ "cipher 0.5.2",
+ "cpubits",
+ "cpufeatures 0.3.1",
 ]
 
 [[package]]
@@ -570,7 +581,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ae3c82e4355234767756212c570e29833699ab63e6ffd161887314cc5b43847"
 dependencies = [
  "aead",
- "cipher",
+ "cipher 0.4.4",
  "ctr",
  "subtle",
 ]
@@ -641,7 +652,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
 dependencies = [
  "crypto-common 0.1.7",
- "inout",
+ "inout 0.1.4",
+]
+
+[[package]]
+name = "cipher"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
+dependencies = [
+ "crypto-common 0.2.2",
+ "inout 0.2.6",
 ]
 
 [[package]]
@@ -856,6 +877,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpubits"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -973,7 +1000,7 @@ version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0369ee1ad671834580515889b80f2ea915f23b8be8d0daa4bbaf2ac5c7590835"
 dependencies = [
- "cipher",
+ "cipher 0.4.4",
 ]
 
 [[package]]
@@ -1062,6 +1089,15 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
+
+[[package]]
+name = "des"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "916a94e407b54f9034d71dd748234cd1e516ced6284009906ae246f177eafe5a"
+dependencies = [
+ "cipher 0.5.2",
+]
 
 [[package]]
 name = "digest"
@@ -2000,6 +2036,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inout"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "input"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2340,6 +2385,16 @@ checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
 dependencies = [
  "cfg-if",
  "digest 0.10.7",
+]
+
+[[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -2830,6 +2885,8 @@ dependencies = [
  "opusic-sys",
  "pyo3",
  "tempfile",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
@@ -2884,25 +2941,36 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 name = "pixelflux"
 version = "0.0.0"
 dependencies = [
+ "aes 0.9.4",
  "base64 0.23.1",
  "bitflags 2.13.2",
  "cfg-if",
  "codec-sys",
  "codspeed-criterion-compat",
+ "des",
+ "flate2",
  "gbm",
+ "getrandom 0.4.3",
  "image",
  "libc",
  "libloading 0.9.1",
+ "md-5 0.11.0",
  "memmap2",
+ "num-bigint",
  "nvcodec-sys",
  "openh264",
  "openh264-sys2",
  "proptest",
  "pyo3",
  "rayon",
+ "rcgen",
  "reis",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
+ "sha2",
  "smithay",
  "tempfile",
  "turbojpeg",
@@ -2914,11 +2982,15 @@ dependencies = [
  "wayland-protocols-wlr",
  "wayland-scanner",
  "wayland-server",
+ "windows",
+ "windows-core",
  "x11rb 0.14.0",
  "xcursor",
+ "xkeysym",
  "xxhash-rust",
  "yuv",
  "zbus",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3681,12 +3753,12 @@ version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4568a9ae8e5330d200ae056caa55236818f973b6f3f7f934da8d7cc5cf35c56"
 dependencies = [
- "aes",
+ "aes 0.8.4",
  "aws-lc-rs",
  "ccm",
  "ctr",
  "hmac",
- "md-5",
+ "md-5 0.10.6",
  "rand 0.10.5",
  "sha1 0.10.7",
  "subtle",
@@ -4083,6 +4155,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bytes",
+ "cc",
  "codspeed-criterion-compat",
  "flate2",
  "futures",
@@ -4111,14 +4184,18 @@ dependencies = [
  "regex",
  "rmp-serde",
  "rustls",
+ "selkies-confine",
+ "selkies-display-agent",
  "selkies-draw",
  "selkies-qemu",
  "selkies-rtc",
+ "selkies-winsec",
  "selkies-wm",
  "serde",
  "serde-saphyr",
  "serde_json",
  "shlex",
+ "socket2",
  "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
@@ -4129,11 +4206,23 @@ dependencies = [
  "tower",
  "tower-http",
  "url",
+ "windows",
  "x11rb 0.14.0",
  "xkbcommon",
  "xxhash-rust",
  "zbus",
  "zip",
+]
+
+[[package]]
+name = "selkies-confine"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "log",
+ "nix 0.32.0",
+ "tempfile",
+ "windows",
 ]
 
 [[package]]
@@ -4156,6 +4245,15 @@ dependencies = [
  "x11rb 0.14.0",
  "xkeysym",
  "zbus",
+]
+
+[[package]]
+name = "selkies-display-agent"
+version = "0.0.0"
+dependencies = [
+ "selkies-winsec",
+ "tempfile",
+ "windows",
 ]
 
 [[package]]
@@ -4227,6 +4325,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "sansio",
+ "selkies-winsec",
  "serde",
  "serde_json",
  "socket2",
@@ -4234,6 +4333,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "windows",
 ]
 
 [[package]]
@@ -4277,6 +4377,14 @@ dependencies = [
  "socket2",
  "tokio",
  "tower",
+]
+
+[[package]]
+name = "selkies-winsec"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+ "windows",
 ]
 
 [[package]]

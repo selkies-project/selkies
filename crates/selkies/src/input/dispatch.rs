@@ -27,9 +27,7 @@ use log::{debug, error, info, warn};
 
 use super::ConnId;
 use super::authority::{Admission, Sender, admit};
-use super::handler::{
-    Dispatcher, KeyItem, MAX_PRESSED_KEYS, PASTE_CHORDS, run_xdotool, xdotool_type_args,
-};
+use super::handler::{Dispatcher, KeyItem, MAX_PRESSED_KEYS, PASTE_CHORDS, xdotool_type_args};
 use super::keysyms::{
     KEYSYM_ALT_L, KEYSYM_LEFT_ARROW, KEYSYM_RIGHT_ARROW, is_modifier, is_printable,
     printable_codepoint,
@@ -40,6 +38,7 @@ use super::pointer::{
     MOUSE_MASK_BIT_ERASER, MOUSE_MASK_BIT_PRIMARY, MOUSE_MASK_SCROLL_BITS, PointerEcho, display_at,
     echo_message, g_rounded, one_decimal,
 };
+use super::touch::{CONTACTS, TouchSample};
 use super::x11_link::XPointerReader;
 use super::x11_worker::XState;
 use crate::core::Role;
@@ -111,6 +110,11 @@ impl PointerReader for XPointerReader {
     }
 }
 
+/// A distance in stream pixels as desktop pixels, held to what the pointer logic computes in.
+fn scaled(pixels: i32, by: f64) -> i32 {
+    saturate_i32((f64::from(pixels) * by).round() as i64)
+}
+
 /// A coordinate a peer named, held to what the pointer logic computes in.
 fn saturate_i32(value: i64) -> i32 {
     value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
@@ -141,6 +145,8 @@ impl Dispatcher {
                     && msg.starts_with("SETTINGS,")
                 {
                     debug!(target: "input", "Ignoring SETTINGS payload from a viewer (display '{display_id}')");
+                } else if self.pressed_attention(msg, &sender, conn) {
+                    // Windows takes it from no keys a program sends.
                 } else {
                     self.dispatch(msg, display_id, conn).await;
                 }
@@ -148,6 +154,46 @@ impl Dispatcher {
             refused => refused.log_refusal("input", &format!("connection {conn:?}"), msg),
         }
         decision
+    }
+
+    /// Whether `msg` is a controller's Ctrl+Alt+Del that the service's helper is to press, which it
+    /// is then asked for, one that comes too soon after another ([`Turn`](crate::secure_desktop::Turn))
+    /// left out. Anyone else's stays the keys it is made of, which Windows makes nothing of.
+    #[cfg(windows)]
+    fn pressed_attention(&self, msg: &str, sender: &Sender, conn: Option<ConnId>) -> bool {
+        use crate::secure_desktop::{Turn, client, is_attention};
+        static TURN: Turn = Turn::new();
+        let held = |keysym| self.state.lock().pressed_keys.contains_key(&keysym);
+        if sender.role != Some(Role::Controller)
+            || self.cfg.remote.is_some()
+            || !crate::settings::settings().secure_desktop().on
+            || !is_attention(msg, held)
+        {
+            return false;
+        }
+        if !TURN.take(Instant::now()) {
+            return true;
+        }
+        // The answer waits for the service.
+        tokio::task::spawn_blocking(move || {
+            let pressed = client::attention();
+            TURN.give_back();
+            match pressed {
+                Ok(()) => {
+                    info!(target: "input", "Ctrl+Alt+Del was pressed for connection {conn:?}.");
+                }
+                Err(error) => {
+                    warn!(target: "input", "Ctrl+Alt+Del of connection {conn:?} was not pressed: {error}.");
+                }
+            }
+        });
+        true
+    }
+
+    /// Nothing but Windows keeps Ctrl+Alt+Del for itself.
+    #[cfg(not(windows))]
+    fn pressed_attention(&self, _msg: &str, _sender: &Sender, _conn: Option<ConnId>) -> bool {
+        false
     }
 
     /// Act on one message already admitted, or one the server originates itself. A malformed
@@ -410,6 +456,34 @@ impl Dispatcher {
                 self.send_pen(saturate_i32(x), saturate_i32(y), sample, &display)
                     .await;
             }
+            "tc" => {
+                // Every finger of the page: flags (1 the fingers gone since were canceled), the
+                // number and stream position of each, and the pointer messages' number. A message
+                // that is not whole says nothing sure about any finger.
+                let number = toks.last().and_then(|t| t.trim().parse::<u64>().ok());
+                let values: Option<Vec<i64>> = toks[1..toks.len().max(2) - 1]
+                    .iter()
+                    .map(|t| t.trim().parse().ok())
+                    .collect();
+                let (Some(number), Some(values)) = (number, values) else {
+                    return Ok(());
+                };
+                let Some((flags, fingers)) = values.split_first() else {
+                    return Ok(());
+                };
+                let (fingers, []) = fingers.as_chunks::<3>() else {
+                    return Ok(());
+                };
+                {
+                    let mut st = self.state.lock();
+                    let last = st.pointer_seq.entry(conn.unwrap_or_default()).or_default();
+                    if number <= *last {
+                        return Ok(());
+                    }
+                    *last = number;
+                }
+                self.send_touch(conn, flags & 1 != 0, fingers, &display);
+            }
             "sf" | "sfe" => {
                 // A touchpad's scroll in stream pixels and the finger's lift, sent only where
                 // `finger_scroll_available`.
@@ -417,7 +491,7 @@ impl Dispatcher {
                     return Ok(());
                 }
                 if toks[0] == "sfe" {
-                    self.wl_finger_scroll(None);
+                    self.finger_scroll(None);
                     return Ok(());
                 }
                 let (Some(dx), Some(dy)) = (
@@ -429,7 +503,7 @@ impl Dispatcher {
                 if !(dx.is_finite() && dy.is_finite()) {
                     return Ok(());
                 }
-                self.wl_finger_scroll(Some((
+                self.finger_scroll(Some((
                     dx.clamp(-FINGER_SCROLL_MAX_PX, FINGER_SCROLL_MAX_PX),
                     dy.clamp(-FINGER_SCROLL_MAX_PX, FINGER_SCROLL_MAX_PX),
                 )));
@@ -571,7 +645,7 @@ impl Dispatcher {
                     if !self.type_text_xtest(text, neutralize).await {
                         let args = xdotool_type_args(text);
                         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                        run_xdotool(&args, Duration::from_millis(500)).await;
+                        self.xdotool(&args, Duration::from_millis(500)).await;
                     }
                 }
             }
@@ -618,12 +692,13 @@ impl Dispatcher {
     }
 
     /// Disassociate every gamepad slot this transport connection associated, forget its pointer
-    /// message count and echo, and take its pen out of the tablet's range: the ungraceful path,
-    /// since a tab that dies mid-press never sends `js,d`, and only the transport knows the
-    /// connection is gone.
+    /// message count and echo, and take its pen out of the tablet's range and its fingers off the
+    /// touchscreen: the ungraceful path, since a tab that dies mid-press never sends `js,d`, and only
+    /// the transport knows the connection is gone.
     pub fn release_conn(&self, conn: ConnId) {
         self.state.lock().pointer_seq.remove(&conn);
         self.release_pen(Some(conn));
+        self.release_touch(Some(conn));
         self.drop_pointer_echo(conn);
         self.gamepads.release_conn(conn);
     }
@@ -696,6 +771,7 @@ impl Dispatcher {
             }
             return;
         }
+        let (x, y) = self.desktop_pixels(x, y, display_id);
         let Some((x, y)) =
             super::pointer::layout_point(x, y, display_id, &self.host.display_layouts())
         else {
@@ -703,6 +779,54 @@ impl Dispatcher {
         };
         (sample.x, sample.y) = (f64::from(x), f64::from(y));
         self.inject_pen(sample);
+    }
+
+    /// A page's fingers on the host's touchscreen (`touch_available`): each a number and a stream
+    /// position, of which as many count as the screen has contacts.
+    fn send_touch(
+        &self,
+        conn: Option<ConnId>,
+        canceled: bool,
+        fingers: &[[i64; 3]],
+        display_id: &str,
+    ) {
+        let Some(x) = self.x().filter(|x| x.has_touch()) else {
+            return;
+        };
+        let layouts = self.host.display_layouts();
+        let mut sample = TouchSample {
+            page: conn.unwrap_or_default(),
+            canceled,
+            ..TouchSample::default()
+        };
+        for finger in fingers.iter().take(CONTACTS) {
+            let (x, y) = (saturate_i32(finger[1]), saturate_i32(finger[2]));
+            let (x, y) = self.desktop_pixels(x, y, display_id);
+            let Some(at) = super::pointer::layout_point(x, y, display_id, &layouts) else {
+                return;
+            };
+            sample.fingers.push((finger[0], at));
+        }
+        x.send(move |s| s.touch_sample(&sample));
+        // A finger moves the pointer, so the next position of the mouse warps it.
+        self.state.lock().pointer.stale = true;
+    }
+
+    /// Take the fingers of `conn`, or of every page, off the touchscreen.
+    pub(crate) fn release_touch(&self, conn: Option<ConnId>) {
+        if let Some(x) = self.x().filter(|x| x.has_touch()) {
+            x.send(move |s| s.cancel_touch(conn));
+        }
+    }
+
+    /// A point or a distance of a display's stream in the desktop's pixels, for a display whose
+    /// capture scales what it streams. The display's origin, which is the desktop's already, is
+    /// added after.
+    fn desktop_pixels(&self, x: i32, y: i32, display_id: &str) -> (i32, i32) {
+        match self.host.video_to_native_scale(display_id) {
+            Some((by_x, by_y)) => (scaled(x, by_x), scaled(y, by_y)),
+            None => (x, y),
+        }
     }
 
     /// Apply one client pointer message on whichever backend this session uses: move the pointer
@@ -730,6 +854,7 @@ impl Dispatcher {
             button_mask
         };
         let layouts = self.host.display_layouts();
+        let (x, y) = self.desktop_pixels(x, y, display_id);
         let (mv, previous_mask) = {
             let mut st = self.state.lock();
             let Some(mv) = st.pointer.resolve(x, y, relative, display_id, &layouts) else {
@@ -948,6 +1073,7 @@ impl Dispatcher {
 
     /// Forward one pointer action to the uinput helper socket as the msgpack
     /// `{"args": [[type, code], value], "kwargs": {...}}` it reads.
+    #[cfg(target_os = "linux")]
     fn uinput_mouse_emit(&self, action: MouseAction) {
         #[derive(serde::Serialize)]
         struct Cmd {
@@ -984,6 +1110,10 @@ impl Dispatcher {
             }
         }
     }
+
+    /// No helper socket on Windows.
+    #[cfg(windows)]
+    fn uinput_mouse_emit(&self, _action: MouseAction) {}
 
     /// Start or stop echoing the pointer to a trackpad page, which draws it from the echo:
     /// `pointer,<display>,<x>,<y>,<scale>,<seq>`, the position in that display's server pixels,
@@ -1147,9 +1277,10 @@ impl Dispatcher {
     /// `pointer_at` for a pointer at rest, which on X11 asks the server on a worker thread, so a
     /// warp of an application's own shows; the answer comes after every move sent before it, and
     /// the tracking goes on from it unless the pointer moved while it was asked. None where the
-    /// session cannot say where its pointer is.
+    /// session cannot say where its pointer is. Another machine does not say where its is, so that
+    /// is where it was put last.
     async fn pointer_at_rest(&self) -> Option<PointerAt> {
-        if self.cfg.is_wayland {
+        if self.cfg.is_wayland || self.cfg.remote.is_some() {
             return self.pointer_at();
         }
         self.x()?;

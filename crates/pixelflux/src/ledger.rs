@@ -29,7 +29,7 @@
 //! did the detection, and a source that over-reports (a client damaging its whole surface)
 //! only refines less, never wrongly.
 
-use smithay::utils::{Physical, Rectangle};
+use crate::geometry::{Physical, Rectangle};
 
 /// The side of a block in pixels: an H.264 or VP8 macroblock. An encoder whose quantizer map is
 /// coarser (a 32x32 HEVC tree block, a 64x64 AV1 superblock) reads its unit from the blocks it

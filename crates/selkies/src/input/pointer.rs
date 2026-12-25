@@ -20,6 +20,36 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::core::DisplayId;
 
+/// What a wheel's notch counts for a backend that takes fractions of one.
+pub const WHEEL_NOTCH: i32 = 120;
+
+/// The page pixels of a touchpad's scroll that go to one notch: what a browser scrolls at one, and
+/// so what a remote program that scrolls as far as a browser gives back.
+const NOTCH_PX: f64 = 100.0;
+
+/// A touchpad's scroll on its way to a wheel that takes fractions of a notch, with what was too
+/// little to be a whole 120th of one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WheelTravel {
+    x: f64,
+    y: f64,
+}
+
+impl WheelTravel {
+    /// Add a travel in desktop pixels, positive right and down, on a desktop drawn at `scale`; the
+    /// turn of the wheels it makes, [`WHEEL_NOTCH`] to a notch, in the same directions.
+    pub fn add(&mut self, dx: f64, dy: f64, scale: f64) -> (i32, i32) {
+        let per_px = f64::from(WHEEL_NOTCH) / (NOTCH_PX * scale);
+        let whole = |left: &mut f64, travel: f64| {
+            *left += travel * per_px;
+            let whole = left.trunc();
+            *left -= whole;
+            whole as i32
+        };
+        (whole(&mut self.x, dx), whole(&mut self.y, dy))
+    }
+}
+
 /// A display's rectangle in the combined desktop layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {

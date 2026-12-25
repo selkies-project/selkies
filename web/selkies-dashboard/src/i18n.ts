@@ -5,7 +5,8 @@
  */
 
 /**
- * The translator: one dictionary per locale (`translations.ts`), the locale
+ * The translator: one dictionary per locale (`translations.ts`), to which a
+ * page with panels of its own adds theirs (`addTranslations`), the locale
  * resolved once at module load from `navigator.language`, and English as the
  * fallback for a key the locale lacks. A key no dictionary has is returned as
  * written, or as the literal a caller passes in place of its variables, so a
@@ -36,7 +37,8 @@ export function resolveLocale(langCode: string = "en"): string {
 
 const tag = (typeof navigator !== "undefined" && navigator.language) || "en";
 const locale = resolveLocale(tag);
-const dict: Dictionary = translations[locale] || translations.en;
+/** The dictionaries a key is looked up in, in order. */
+const tables: Record<string, Dictionary>[] = [translations];
 if (typeof document !== "undefined") document.documentElement.lang = translations[locale] ? tag : "en";
 
 /** Resolves a dotted key against a dictionary, a string or nothing. */
@@ -47,6 +49,23 @@ function lookup(table: Dictionary, key: string): string | undefined {
         node = node[part];
     }
     return typeof node === "string" ? node : undefined;
+}
+
+/** What a dotted key holds in a locale, a string or nothing. */
+function find(name: string, key: string): string | undefined {
+    for (const table of tables) {
+        const hit = table[name] && lookup(table[name], key);
+        if (hit !== undefined) return hit;
+    }
+    return undefined;
+}
+
+/**
+ * Adds the dictionaries of panels that come with one page alone.
+ * @param more One dictionary per locale, by the keys of `translations`.
+ */
+export function addTranslations(more: Record<string, Dictionary>): void {
+    tables.push(more);
 }
 
 /** Substitutes `{name}` placeholders from `vars`, leaving unknown ones intact. */
@@ -65,7 +84,7 @@ function interpolate(text: string, vars?: Record<string, unknown>): string {
 export function t(key: string, vars?: Record<string, unknown> | string): string {
     const literal = typeof vars === "string" ? vars : null;
     const values = typeof vars === "string" ? undefined : vars;
-    const hit = lookup(dict, key) ?? lookup(translations.en, key);
+    const hit = find(locale, key) ?? find("en", key);
     if (hit !== undefined) return interpolate(hit, values);
     console.warn(`Translation key not found: ${key}`);
     return literal ?? key;

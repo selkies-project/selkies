@@ -57,18 +57,19 @@
 
 pub mod app_jobs;
 pub mod apps;
+#[cfg_attr(windows, path = "compositor_win.rs")]
+mod compositor;
 pub mod layout;
 pub mod verdict;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod entrypoint_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod testing;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -77,15 +78,13 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use log::{debug, info, warn};
 use parking_lot::{Mutex, RwLock};
-use pixelflux::ScreenCapture;
-pub use pixelflux::wayland::AppScreen;
 use serde_json::Value as Json;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
 use crate::core::PRIMARY_DISPLAY;
 use crate::display::{Layouts, wayland_output_id};
 use crate::settings::settings;
+
+pub use compositor::AppScreen;
 
 pub use apps::{APP_RUNNER, AppsRunner, JobHost};
 
@@ -95,12 +94,6 @@ pub const SESSION_IPC_SOCKET: &str = "labwc.sock";
 /// that is shown, large enough for a compositor to lay out.
 pub const SPARE_SCREEN_SIZE: (i32, i32) = (320, 240);
 
-/// How long a probe of the control socket waits on the connect.
-const IPC_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long a command waits on the connect.
-const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long a command waits on the compositor's reply.
-const IPC_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a grown screen's host window gets to park, so the output created next adopts it.
 const SCREEN_PARK_WAIT: Duration = Duration::from_secs(5);
 /// How often the parked host windows are counted during that wait.
@@ -155,95 +148,6 @@ pub trait AppScreens: Send + Sync + 'static {
     fn parked_windows(&self) -> Result<usize, String>;
     /// The capture compositor's outputs, by id.
     fn capture_output_ids(&self) -> Result<Vec<u32>, String>;
-}
-
-fn text<T>(result: Result<T, pixelflux::Error>) -> Result<T, String> {
-    result.map_err(|e| e.to_string())
-}
-
-impl AppScreens for ScreenCapture {
-    fn set_app_output_scale(
-        &self,
-        display: &str,
-        scale: f64,
-        index: usize,
-    ) -> Result<bool, String> {
-        text(ScreenCapture::set_app_output_scale(
-            self, display, scale, index,
-        ))
-    }
-
-    fn set_app_screen_geometry(
-        &self,
-        display: &str,
-        width: i32,
-        height: i32,
-        scale: f64,
-        index: usize,
-    ) -> Result<bool, String> {
-        text(ScreenCapture::set_app_screen_geometry(
-            self, display, width, height, scale, index,
-        ))
-    }
-
-    fn set_app_screen_layout(
-        &self,
-        display: &str,
-        rects: Vec<(i32, i32, i32, i32)>,
-    ) -> Result<usize, String> {
-        text(ScreenCapture::set_app_screen_layout(self, display, rects))
-    }
-
-    fn list_app_screens(&self, display: &str) -> Result<Vec<AppScreen>, String> {
-        text(ScreenCapture::list_app_screens(self, display))
-    }
-
-    fn app_screen_control_offered(&self, display: &str) -> Result<bool, String> {
-        text(ScreenCapture::app_screen_control_offered(self, display))
-    }
-
-    fn add_app_screen(
-        &self,
-        display: &str,
-        name: &str,
-        width: i32,
-        height: i32,
-        scale: f64,
-    ) -> Result<(), String> {
-        text(ScreenCapture::add_app_screen(
-            self, display, name, width, height, scale,
-        ))
-    }
-
-    fn remove_app_screen(&self, name: &str) -> Result<bool, String> {
-        text(ScreenCapture::remove_app_screen(self, name))
-    }
-
-    fn hold_spare_app_screens(
-        &self,
-        display: &str,
-        keep: usize,
-        width: i32,
-        height: i32,
-    ) -> Result<usize, String> {
-        text(ScreenCapture::hold_spare_app_screens(
-            self, display, keep, width, height,
-        ))
-    }
-
-    fn parked_windows(&self) -> Result<usize, String> {
-        Ok(text(ScreenCapture::list_windows(self))?
-            .iter()
-            .filter(|window| window.4)
-            .count())
-    }
-
-    fn capture_output_ids(&self) -> Result<Vec<u32>, String> {
-        Ok(text(ScreenCapture::list_outputs(self))?
-            .iter()
-            .map(|output| output.0)
-            .collect())
-    }
 }
 
 /// What the ladder reads about the session from the input handler, which resolves the compositor
@@ -307,12 +211,11 @@ impl SessionScreens {
     /// do on X11. Reads the installed settings.
     pub fn for_server() -> Arc<SessionScreens> {
         let is_wayland = settings().wayland().on;
-        let backend: Option<Arc<dyn AppScreens>> = if is_wayland {
-            Some(Arc::new(ScreenCapture::new()))
-        } else {
-            None
-        };
-        Self::new(backend, is_wayland, None)
+        Self::new(
+            is_wayland.then(compositor::backend).flatten(),
+            is_wayland,
+            None,
+        )
     }
 
     /// A ladder over `backend`, with the runtime directory the control socket lives in given, or
@@ -427,10 +330,7 @@ impl SessionScreens {
     pub async fn probe_ipc(&self) -> bool {
         let mut ok = false;
         if let Some(path) = self.ipc_path() {
-            ok = matches!(
-                tokio::time::timeout(IPC_PROBE_TIMEOUT, UnixStream::connect(&path)).await,
-                Ok(Ok(_))
-            );
+            ok = compositor::answers(&path).await;
         }
         self.ipc_ok.store(ok, Ordering::Relaxed);
         ok
@@ -444,14 +344,8 @@ impl SessionScreens {
         } else {
             self.runtime_dir().unwrap_or_default().join(display)
         };
-        match std::fs::metadata(&path) {
-            Ok(meta) => {
-                let created =
-                    i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-                (path, meta.ino(), created)
-            }
-            Err(_) => (path, 0, 0),
-        }
+        let (inode, created) = compositor::socket_identity(&path);
+        (path, inode, created)
     }
 
     /// Whether this session can show a second display, from the last probes, with the reason
@@ -538,45 +432,12 @@ impl SessionScreens {
         self.capability()
     }
 
-    /// One command over the control socket: a fresh connection, a newline-terminated command, a
-    /// JSON line back. Bounded; an unreachable or silent compositor yields an empty object.
+    /// One command over the control socket; an unreachable or silent compositor yields an empty
+    /// object.
     async fn ipc_command(&self, command: &str) -> Json {
-        let empty = Json::Object(Default::default());
-        let Some(path) = self.ipc_path() else {
-            return empty;
-        };
-        let stream =
-            match tokio::time::timeout(IPC_CONNECT_TIMEOUT, UnixStream::connect(&path)).await {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(e)) => {
-                    debug!(target: "input", "Session IPC connect failed: {e}");
-                    return empty;
-                }
-                Err(e) => {
-                    debug!(target: "input", "Session IPC connect failed: {e}");
-                    return empty;
-                }
-            };
-        let (reader, mut writer) = stream.into_split();
-        if let Err(e) = writer.write_all(format!("{command}\n").as_bytes()).await {
-            debug!(target: "input", "Session IPC '{command}' failed: {e}");
-            return empty;
-        }
-        let mut line = String::new();
-        let mut reader = BufReader::new(reader);
-        match tokio::time::timeout(IPC_REPLY_TIMEOUT, reader.read_line(&mut line)).await {
-            Ok(Ok(_)) => serde_json::from_str(&line).unwrap_or_else(|e| {
-                debug!(target: "input", "Session IPC '{command}' failed: {e}");
-                empty
-            }),
-            Ok(Err(e)) => {
-                debug!(target: "input", "Session IPC '{command}' failed: {e}");
-                empty
-            }
-            Err(e) => {
-                debug!(target: "input", "Session IPC '{command}' failed: {e}");
-                empty
-            }
+        match self.ipc_path() {
+            Some(path) => compositor::command(&path, command).await,
+            None => Json::Object(Default::default()),
         }
     }
 

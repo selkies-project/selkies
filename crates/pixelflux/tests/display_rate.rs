@@ -18,6 +18,8 @@
 //! A binary of its own, the compositor being one per process, and ignored where cargo runs every
 //! test at once: `cargo test -p pixelflux --test display_rate -- --include-ignored`.
 
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::sync::Arc;

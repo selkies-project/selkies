@@ -2486,7 +2486,7 @@ fn the_walk_stops_where_libwebrtcs_parser_stops() {
 /// A frame the H.264 packer cuts into `packets` fragments.
 fn fragmented(packets: usize) -> Bytes {
     let mut data = vec![0, 0, 0, 1, 0x65];
-    data.extend((0..packets * 1198 - 100).map(|i| (i % 251) as u8 + 1));
+    data.extend((0..packets * (codecs::PACKET_MAX - 2) - 100).map(|i| (i % 251) as u8 + 1));
     Bytes::from(data)
 }
 
@@ -3205,6 +3205,59 @@ fn a_transport_that_paces_nothing_reports_the_frame_once_written() {
 }
 
 // ---- what a peer can send
+
+/// Every datagram of a frame fits a 1280-byte IPv6 path, SRTP's tag and a TURN channel's header
+/// on it: a key frame's packets, their retransmissions, and the FlexFEC repairs over them, with
+/// every extension the offer carries.
+#[test]
+fn no_datagram_outgrows_a_1280_byte_path() {
+    let mut h = Harness::selective();
+    h.s = RtpSender::new(Kind::Video, Box::new(h.rec.clone()));
+    let mut parameters = parameters("video/H264", true);
+    parameters.codecs = codecs::default_video_codecs();
+    parameters.header_extensions = codecs::default_header_extensions("video");
+    parameters.mux_id = Some("12".into());
+    h.s.start(&parameters).unwrap();
+    h.s.steer_fec(0.1, false);
+    // The slice's length varies, so some last packet is a full one and carries every extension.
+    for (id, extra) in (0..1200usize).step_by(7).enumerate() {
+        let mut data = h264::START_CODE.to_vec();
+        data.extend_from_slice(&[0x67, 0x42, 0xE0, 0x1F]);
+        data.extend_from_slice(h264::START_CODE);
+        data.push(0x65);
+        data.resize(data.len() + 6000 + extra, 7);
+        h.clock += 1.0;
+        h.tr.heard_at = h.clock;
+        let frame = EncodedFrame {
+            data: Bytes::from(data),
+            timestamp: 90_000 * id as u32,
+            keyframe: true,
+            dependency: Some((id as u16, None)),
+            ..EncodedFrame::default()
+        };
+        h.s.push_frame(frame, &mut h.tr, h.clock);
+        let first = h.s.sequence_number.wrapping_sub(5);
+        let nack = RtcpPacket::Rtpfb(RtpfbPacket::nack(
+            1,
+            h.s.ssrc(),
+            (0..5).map(|i| first.wrapping_add(i)).collect(),
+        ));
+        h.s.handle_rtcp(&nack, &mut h.tr, h.clock);
+    }
+    let largest = |ssrc: u32| {
+        let of = |d: &&Vec<u8>| d[8..12] == ssrc.to_be_bytes();
+        h.tr.rtp.iter().filter(of).map(|d| d.len() + 16).max()
+    };
+    let (media, rtx) = (
+        largest(h.s.ssrc()).unwrap(),
+        largest(h.s.rtx_ssrc()).unwrap(),
+    );
+    let fec = largest(h.s.fec_ssrc()).expect("repairs");
+    assert!(media.max(rtx) <= 1200, "media {media}, retransmitted {rtx}");
+    assert!(media.max(rtx) > 1100, "and no smaller than it must be");
+    // IPv6 40, UDP 8, a TURN channel 4.
+    assert!(fec + 52 <= 1280, "repair {fec}");
+}
 
 /// Random and mutated bytes against everything that parses what a peer sends: the crate's
 /// fuzz targets (`crates/selkies-rtc/fuzz`) run these same paths under coverage, this keeps

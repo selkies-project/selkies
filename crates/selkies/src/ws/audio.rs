@@ -200,7 +200,7 @@ pub async fn run_fanout<T: AudioTargets>(host: Arc<T>, mut rx: broadcast::Receiv
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::ws::client::Liveness;

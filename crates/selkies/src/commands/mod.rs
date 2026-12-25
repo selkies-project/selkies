@@ -13,15 +13,26 @@
 //! by (`selkies resize`), as a console script of its own would. `session` lives here; the two
 //! display tools are the display and stats modules', which hand them in through
 //! [`install_tool`] at startup, so a build that lacks one says so rather than guessing.
+//! Those two and what a bundle carries for them are Linux's; `service` ([`service`]) is Windows'.
 //! `selkies --help` lists the commands after the server's options ([`help_epilog`]).
 
+#[cfg(target_os = "linux")]
 pub mod bundle;
+#[cfg(target_os = "linux")]
 pub mod carried;
+#[cfg(target_os = "linux")]
 pub mod payload;
+#[cfg(target_os = "linux")]
 pub mod qemu;
+#[cfg(windows)]
+pub mod service;
+#[cfg(target_os = "linux")]
 pub mod session;
+#[cfg(target_os = "linux")]
 pub mod session_gpu;
+#[cfg(target_os = "linux")]
 pub mod sessions;
+#[cfg(target_os = "linux")]
 pub mod standalone;
 
 use std::collections::HashMap;
@@ -36,13 +47,20 @@ pub struct Command {
 
 /// The commands, in the order `--help` lists them.
 pub const COMMANDS: &[Command] = &[
+    #[cfg(target_os = "linux")]
     Command {
         name: "session",
         summary: "start a desktop session and Selkies streaming it",
     },
+    #[cfg(target_os = "linux")]
     Command {
         name: "qemu",
         summary: "stream a running QEMU D-Bus VM through Selkies",
+    },
+    #[cfg(windows)]
+    Command {
+        name: "service",
+        summary: "install or remove the service that runs the server in the session of the signed-in user",
     },
     Command {
         name: "resize",
@@ -68,10 +86,10 @@ pub type ToolFn = fn(prog: &str, args: &[String]) -> i32;
 
 static TOOLS: Mutex<Option<HashMap<&'static str, ToolFn>>> = Mutex::new(None);
 
-/// Hands in the implementation of `name`, one of [`COMMANDS`] other than `session` and `qemu`;
+/// Hands in the implementation of `name`, one of [`COMMANDS`] no module here implements;
 /// false for a name `--help` does not list.
 pub fn install_tool(name: &'static str, tool: ToolFn) -> bool {
-    if matches!(name, "session" | "qemu") || !COMMANDS.iter().any(|c| c.name == name) {
+    if matches!(name, "session" | "qemu" | "service") || !COMMANDS.iter().any(|c| c.name == name) {
         return false;
     }
     TOOLS
@@ -107,11 +125,17 @@ pub fn run(argv: &[String]) -> Option<i32> {
     let command = COMMANDS.iter().find(|c| c.name == name)?;
     let prog = format!("selkies {}", command.name);
     let args = &argv[2..];
+    #[cfg(target_os = "linux")]
     if command.name == "session" {
         return Some(session::main(args, &prog));
     }
+    #[cfg(target_os = "linux")]
     if command.name == "qemu" {
         return Some(qemu::main(args, &prog));
+    }
+    #[cfg(windows)]
+    if command.name == "service" {
+        return Some(service::main(args, &prog));
     }
     match tool(command.name) {
         Some(tool) => Some(tool(&prog, args)),
@@ -151,12 +175,14 @@ mod tests {
         assert_eq!(run(&argv(&["selkies", "resize-me"])), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn session_takes_its_own_arguments_under_its_own_name() {
         assert_eq!(run(&argv(&["selkies", "session", "--help"])), Some(0));
         assert_eq!(run(&argv(&["selkies", "session", "--session"])), Some(2));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn qemu_takes_its_own_arguments_under_its_own_name() {
         assert_eq!(run(&argv(&["selkies", "qemu", "--help"])), Some(0));

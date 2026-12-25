@@ -6,7 +6,7 @@
 
 /**
  * What a touchpad's scroll puts on the wire, on a virtual clock. Where the
- * session takes a finger's scroll (Wayland), a wheel classified as a touchpad
+ * session takes one as it moves (Wayland, Windows), a wheel classified as a touchpad
  * sends its travel in stream pixels and an end once it pauses; a wheel's
  * notches, line deltas, and a session that does not take one keep the notch
  * pulses. A macOS wheel is told from a touchpad there by what each engine was

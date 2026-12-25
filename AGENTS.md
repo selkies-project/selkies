@@ -5,7 +5,11 @@ stack, `crates/pixelflux` its screen-capture and video-encode library, `crates/p
 library, `crates/selkies-wm` the window manager the server runs under `--wm` (the window policy of pixelflux's
 compositor on Wayland, an x11rb manager on X11), `crates/selkies-draw` the one rasterizer the window manager's frames
 and menus and the desktop shell draw with, and `crates/selkies-desktop` that shell, its own binary the server starts
-under `--desktop`; `crates/selkies-qemu` is the QEMU D-Bus display, input, clipboard, and audio client library
+under `--desktop`; `crates/selkies-confine` holds the paths requests name to their roots; `crates/selkies-winsec` holds
+who may reach a file or a pipe on Windows; `crates/selkies-display-agent`
+is the Windows tool that makes a virtual monitor the primary display and puts the layout back, and its library, which
+the server calls; `crates/selkies-qemu` is
+the QEMU D-Bus display, input, clipboard, and audio client library
 integrated into the `selkies` binary as `selkies qemu`; `crates/selkies-turn-rest` is the TURN REST credential service the `turn-rest` image runs, a binary
 of its own that shares none of the server's code, `crates/selkies-suites` the integration suites that drive a built
 server as a black box and the harness they share, and `crates/xtask` the repository's own tooling (`cargo xtask`: the
@@ -184,12 +188,13 @@ credential or role its principals, and a change to what a role may reach its rul
 tier needs (a system package the crates build against, a Makefile under `addons/` or `tests/tools`, a web
 package's lockfile) into `Dockerfile`.
 
-`.clusterfuzzlite/` builds the independent `cargo fuzz` workspaces of `crates/selkies-rtc`, `crates/pixelflux`, and
-`crates/pcmflux` in an OSS-Fuzz builder for ClusterFuzzLite (`.github/workflows/fuzz.yaml`: changed code for five
+`.clusterfuzzlite/` builds the independent `cargo fuzz` workspaces of `crates/selkies-rtc`, `crates/selkies`,
+`crates/pixelflux`, and `crates/pcmflux` in an OSS-Fuzz builder for ClusterFuzzLite (`.github/workflows/fuzz.yaml`: changed code for five
 minutes, every target for an hour a day) and OSS-Fuzz. `build.sh` builds every target each `cargo fuzz list` names
 and zips its seeds from `fuzz/seeds/<target>/`. The targets are `rtp`, `sctp`, `sdp`, and `stun` for the WebRTC
-stack (`datagrams` is the framing `rtp` and `sctp` split their input with), `sps` and `keyframe` for pixelflux (the sequence parameter set reads and rewrites, and the frame-kind reads
-the webcam uplink runs on a client's bitstream before any decoder), and `red` for pcmflux. DTLS and SRTP have none:
+stack (`datagrams` is the framing `rtp` and `sctp` split their input with), `sps`, `keyframe`, and `vnc` for pixelflux (the sequence parameter set reads and rewrites, the frame-kind reads
+the webcam uplink runs on a client's bitstream before any decoder, and what a VNC server sends its capture source),
+`secure_desktop` for selkies (what the server sends the helper that runs as SYSTEM on Windows), and `red` for pcmflux. DTLS and SRTP have none:
 the pinned `rtc-dtls` and `rtc-srtp` crates parse them, and a finding there is theirs to fix.
 Code that parses bytes a peer, a client, or another local account controls gets a target, a seed corpus where valid
 inputs are hard to stumble on, and its source among the workflow's `pull_request` paths. Native fuzz targets compile
@@ -240,8 +245,8 @@ a change that adds a route, a message verb, or a filesystem sink takes the step 
   rule both call, as a display id is to `selkies_rtc::signaling::valid_display_id`. The viewer's and the
   collaborator's sets are pinned by `the_viewer_and_collaborator_sets_are_pinned`; widening them is a maintainer's
   call. Adding a verb: give it an entry, which `every_dispatched_verb_has_an_entry` asks for.
-- Paths. A path a request or message names reaches the filesystem only as a `files::confine::Confined` that a
-  `FileRoot` made, and what a route serves, lists, removes, or records into is opened from it by descriptor
+- Paths. A path a request or message names reaches the filesystem only as a `Confined` that a `FileRoot` made
+  (`crates/selkies-confine`), and what a route serves, lists, removes, or records into is opened from it by descriptor
   (`FileRoot::pin`, `pin_parent`, `open_dir_fd`), never looked up by name again; a file response takes a `Pinned`,
   never a path. A recording writes over no file: pixelflux creates each of its files new (`O_EXCL`) in the pinned
   directory, at the first free name where the one asked for is taken (`Existing::Keep`), and reports the name it
@@ -293,9 +298,9 @@ what runs where.
   substantial quality improvement) >> Overall Bandwidth Efficiency (since encoded frames are only used once, unlike
   .mp4/.mkv)
 - Parity between X11 and Wayland, WebSockets and WebRTC, the dashboard's layouts, and across encoders and
-  codecs (the hardware encoders, NVENC, VA-API, V4L2 M2M and Tegra, and the software ones, x264, OpenH264, x265,
-  kvazaar, libvpx, SVT-AV1 and libjpeg-turbo; H.264, H.265, AV1, VP8, VP9 and JPEG): anything wired up on one side
-  but not the other is a bug, and a fix or a feature made for one encoder or codec is checked against every other
+  codecs (the hardware encoders, NVENC, VA-API, V4L2 M2M, Tegra and Media Foundation, and the software ones, x264,
+  OpenH264, x265, kvazaar, libvpx, SVT-AV1 and libjpeg-turbo; H.264, H.265, AV1, VP8, VP9 and JPEG): anything wired up
+  on one side but not the other is a bug, and a fix or a feature made for one encoder or codec is checked against every other
   its mechanism applies to and carried there, or the reason one cannot take it is stated. Prefer deduplicating code
   that serves the same purpose across modes over keeping parallel copies, when you are confident there is no
   regression or can validate it.
@@ -346,7 +351,9 @@ boundary. Everywhere else, they hold.
   compositor, input injection, screenshots, recording). `pcmflux`: audio capture, encode, and decode.
   `selkies-rtc`: the WebRTC transport. `selkies`: serving and access (HTTP, TLS, tokens, roles), settings,
   sessions, and the orchestration of the others. `selkies-wm`: window policy. `selkies-draw`: rasterization.
-  `selkies-desktop`: the shell. `selkies-qemu`: QEMU D-Bus scanouts, input, clipboard, and audio, presented through
+  `selkies-desktop`: the shell. `selkies-confine`: paths under a root. `selkies-winsec`: who may reach a file or a pipe
+  on Windows. `selkies-qemu`: QEMU D-Bus scanouts, input,
+  clipboard, and audio, presented through
   the session compositor and integrated into the `selkies` executable under `selkies qemu`. A library crate knows no
   HTTP, authentication, or setting names: the server reads its settings and passes values in.
 - Dependencies point one way: the server depends on the libraries, never the reverse, and no crate reaches into

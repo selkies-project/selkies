@@ -6,9 +6,17 @@
 
 //! The choice of player, what is read of one, and the listener against a bus of its own.
 
+#[cfg(target_os = "linux")]
+use super::mpris::{PATH, PLAYERCTLD, followed, read, words};
 use super::*;
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::io::BufRead;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+#[cfg(target_os = "linux")]
+use zbus::Variant;
 
 fn plays(status: Status, title: &str) -> Playback {
     Playback {
@@ -21,6 +29,15 @@ fn plays(status: Status, title: &str) -> Playback {
 
 fn current(players: &Players) -> Option<&str> {
     players.current().map(|p| p.name.as_str())
+}
+
+/// A player by its title, or without one, and its process.
+fn who(title: &str, pid: u32) -> Introduction {
+    Introduction {
+        title: Some(title.to_string()).filter(|title| !title.is_empty()),
+        entry: None,
+        pid: Some(pid),
+    }
 }
 
 /// A stream that gives itself a player's name.
@@ -137,6 +154,7 @@ fn a_player_nobody_listened_for_is_not_silent() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_stream_is_told_by_its_process_or_its_name() {
     let mut child = std::process::Command::new("sleep")
@@ -155,7 +173,7 @@ fn a_stream_is_told_by_its_process_or_its_name() {
     );
     let player = |players: &Players, stream: &Stream| stream.is_of(&players.players[0]);
     let name = "org.mpris.MediaPlayer2.firefox.instance_1_2";
-    players.introduce(name, Some("Mozilla firefox".into()), None, Some(own));
+    players.introduce(name, who("Mozilla firefox", own));
     assert!(player(&players, &of(own)));
     assert!(player(&players, &of(started)), "a process of the player's");
     assert!(!player(&players, &of(1)));
@@ -163,9 +181,10 @@ fn a_stream_is_told_by_its_process_or_its_name() {
     assert!(!player(&players, &stream("Spotify")));
     players.introduce(
         name,
-        Some("Player".into()),
-        Some("org.some.App".into()),
-        Some(started),
+        Introduction {
+            entry: Some("org.some.App".into()),
+            ..who("Player", started)
+        },
     );
     assert!(!player(&players, &of(own)), "the player's parent is not it");
     assert!(
@@ -183,6 +202,7 @@ fn a_stream_is_told_by_its_process_or_its_name() {
     child.wait().unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_stream_is_read_off_the_sound_servers_description() {
     let properties = [
@@ -209,12 +229,12 @@ fn a_browsers_own_player_gives_way_to_the_integration_that_tells_of_it() {
     };
     let mut players = Players::default();
     players.update("other", plays(Status::Paused, "other"));
-    players.introduce("other", None, None, Some(9));
+    players.introduce("other", who("", 9));
     players.update(told, of(7, Status::Playing));
-    players.introduce(told, None, None, Some(8));
+    players.introduce(told, who("", 8));
     players.hear(None);
     players.update(own, plays(Status::Playing, "stale"));
-    players.introduce(own, None, None, Some(7));
+    players.introduce(own, who("", 7));
     players.hear(None);
     assert_eq!(
         current(&players),
@@ -246,6 +266,7 @@ fn a_player_that_takes_no_control_is_never_current() {
     assert_eq!(current(&players), None);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_stopped_player_counts_only_with_something_to_play() {
     let stopped = |can_play: bool| {
@@ -260,6 +281,7 @@ fn a_stopped_player_counts_only_with_something_to_play() {
     assert!(!stopped(false).controllable);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn playerctld_repeats_the_others_and_is_not_followed() {
     assert!(followed("org.mpris.MediaPlayer2.spotify"));
@@ -268,6 +290,7 @@ fn playerctld_repeats_the_others_and_is_not_followed() {
     assert!(!followed("org.freedesktop.Notifications"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_text_is_held_to_its_bound_and_a_list_is_joined() {
     assert_eq!(words(&Variant::from(vec!["A", "B"])), "A, B");
@@ -398,7 +421,7 @@ fn a_player_under_two_names_is_one_player() {
     let mut players = Players::default();
     for name in [instance, own] {
         players.update(name, plays(Status::Playing, "one"));
-        players.introduce(name, Some("VLC media player".into()), None, Some(12));
+        players.introduce(name, who("VLC media player", 12));
     }
     players.hear(None);
     assert_eq!(current(&players), Some(own));
@@ -408,7 +431,7 @@ fn a_player_under_two_names_is_one_player() {
     players.pick(None);
     let beside = "org.mpris.MediaPlayer2.vlc.instance34";
     players.update(beside, plays(Status::Paused, "two"));
-    players.introduce(beside, Some("VLC media player".into()), None, Some(34));
+    players.introduce(beside, who("VLC media player", 34));
     assert_eq!(players.offered().count(), 2, "another process is another");
     players.remove(own);
     assert_eq!(
@@ -421,7 +444,7 @@ fn a_player_under_two_names_is_one_player() {
     let mut players = Players::default();
     for name in ["kdeconnect.mpris_1", "kdeconnect.mpris_2"] {
         players.update(name, plays(Status::Paused, "one"));
-        players.introduce(name, None, None, Some(7));
+        players.introduce(name, who("", 7));
     }
     assert_eq!(players.offered().count(), 2);
 }
@@ -469,6 +492,7 @@ fn a_position_is_told_again_only_where_it_jumped() {
 }
 
 /// A player of one track that records the methods it is called with.
+#[cfg(target_os = "linux")]
 struct Fake {
     status: &'static str,
     calls: Arc<Mutex<Vec<&'static str>>>,
@@ -479,6 +503,7 @@ struct Fake {
     artwork: String,
 }
 
+#[cfg(target_os = "linux")]
 #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
 impl Fake {
     async fn play(&mut self, #[zbus(signal_emitter)] on: zbus::object_server::SignalEmitter<'_>) {
@@ -584,11 +609,13 @@ impl Fake {
 }
 
 /// A session bus of the test's own, ended with it.
+#[cfg(target_os = "linux")]
 struct Bus {
     daemon: std::process::Child,
     address: String,
 }
 
+#[cfg(target_os = "linux")]
 impl Bus {
     fn start() -> Bus {
         let mut daemon = std::process::Command::new("dbus-daemon")
@@ -607,6 +634,7 @@ impl Bus {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Bus {
     fn drop(&mut self) {
         let _ = self.daemon.kill();
@@ -614,6 +642,7 @@ impl Drop for Bus {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for(what: &str, holds: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !holds() {
@@ -622,6 +651,7 @@ fn wait_for(what: &str, holds: impl Fn() -> bool) {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_player_on_the_bus_is_told_and_takes_the_keys() {
     let bus = Bus::start();
@@ -650,10 +680,11 @@ fn a_player_on_the_bus_is_told_and_takes_the_keys() {
     };
     let handle = runtime.handle().clone();
     std::thread::spawn(move || {
+        let mut source = zbus::block_on(mpris::Bus::open(&address)).unwrap();
         zbus::block_on(listen(
             &handle,
             &sounds,
-            &address,
+            &mut source,
             &mut Players::default(),
             &mut audience,
             &mut pressed,

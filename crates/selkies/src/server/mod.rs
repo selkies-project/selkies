@@ -12,9 +12,26 @@
 //! the probe of the encoders this host serves beside the compositor, the window manager, and
 //! the listener (`settings::encoder_probe`), logs the one startup line, switches to the configured mode, opens the Computer Use listener
 //! where a bind names one, and serves until SIGTERM, SIGHUP, or Ctrl-C, when the first signal
-//! wins and the teardown runs once.
+//! wins and the teardown runs once. On Windows the console closing and the session ending are such
+//! signals too.
 
+#[cfg_attr(windows, path = "devices_win.rs")]
+pub mod devices;
+#[cfg(windows)]
+#[path = "job_win.rs"]
+pub mod job;
+#[cfg_attr(windows, path = "platform_win.rs")]
+mod platform;
+#[cfg(windows)]
+#[path = "session_end_win.rs"]
+mod session_end;
 pub mod stack;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub use platform::configure_video_allocations;
+pub use platform::shutdown_signal;
+#[cfg(windows)]
+pub use platform::{SUPERVISED, keep_log};
 
 use log::{info, warn};
 
@@ -25,21 +42,10 @@ use crate::settings::{settings, socket_dir};
 /// on; the facts a log reader needs before any client line makes sense.
 pub fn startup_summary() -> String {
     let s = settings();
-    let backend = if s.wayland().on {
-        let host = s.wayland_host_display();
-        if host.is_empty() {
-            "Wayland".to_string()
-        } else {
-            format!("Wayland (host compositor '{host}')")
-        }
+    let backend = if s.vnc_url().is_empty() {
+        platform::backend(&s)
     } else {
-        format!(
-            "X11 ({})",
-            std::env::var("DISPLAY")
-                .ok()
-                .filter(|d| !d.is_empty())
-                .unwrap_or_else(|| "no DISPLAY".into())
-        )
+        "another machine over VNC".into()
     };
     let (lo, hi) = s.framerate();
     let fps = if lo == hi {
@@ -102,126 +108,6 @@ async fn wait_for_app_ready(mut shutdown: Option<tokio::sync::watch::Receiver<bo
     true
 }
 
-/// Fix glibc's mmap threshold at 1 MiB and its trim threshold at 2 MiB for the streaming server.
-///
-/// Left dynamic, freeing a large video buffer raises both, and later buffers stay on the heap
-/// after disconnect. Per-frame buffers under 1 MiB stay on the heap, and the 2 MiB trim threshold
-/// keeps its top from being returned and faulted back in every frame.
-/// Leave explicit threshold assignments, even empty or malformed ones, to glibc.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub fn configure_video_allocations() {
-    let tunables = std::env::var_os("GLIBC_TUNABLES").unwrap_or_default();
-    for (name, param, bytes) in [
-        ("mmap", libc::M_MMAP_THRESHOLD, 1 << 20),
-        ("trim", libc::M_TRIM_THRESHOLD, 2 << 20),
-    ] {
-        let tunable = format!("glibc.malloc.{name}_threshold=");
-        let explicit = std::env::var_os(format!("MALLOC_{}_THRESHOLD_", name.to_uppercase()))
-            .is_some()
-            || tunables
-                .as_encoded_bytes()
-                .split(|&byte| byte == b':')
-                .any(|entry| entry.starts_with(tunable.as_bytes()));
-        // SAFETY: called during single-threaded startup, before the runtime starts any workers.
-        if !explicit && unsafe { libc::mallopt(param, bytes) } == 0 {
-            warn!(target: "main", "glibc rejected the {bytes}-byte {name} threshold");
-        }
-    }
-}
-
-/// Resolve until the first of SIGTERM, SIGHUP, or Ctrl-C; later signals are absorbed while
-/// the teardown runs.
-pub async fn shutdown_signal() -> &'static str {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut term = signal(SignalKind::terminate()).ok();
-    let mut hup = signal(SignalKind::hangup()).ok();
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => "SIGINT",
-        _ = async { match term.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending::<()>().await } } => "SIGTERM",
-        _ = async { match hup.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending::<()>().await } } => "SIGHUP",
-    }
-}
-
-/// Bring the pixelflux compositor socket up on Wayland before any session app starts, so an
-/// early-launched app finds `WAYLAND_DISPLAY`. The socket is `wayland-<N>` where
-/// `wayland_socket_index` names one, so an image can give its applications the `wayland-0`
-/// they look for. Its own screen starts at the size an X11 session's does
-/// ([`crate::commands::session::start_size`]), so an application started before a client
-/// connects meets the same screen on either backend, and `selkies resize` reaches it through
-/// the display control socket ([`crate::display::control`]). Under the built-in window manager or
-/// desktop, whose applications are this compositor's own clients, it starts at the configured
-/// DPI's scale too; a session compositor an image runs is scaled once the service starts
-/// ([`crate::session_screens::SessionScreens::realize_startup_dpi`]).
-fn bring_up_wayland() -> Option<String> {
-    let ((width, height), render, auto_gpu, cursor, host, socket, scale) = {
-        let s = settings();
-        if !s.wayland().on {
-            return None;
-        }
-        let host = s.wayland_host_display().to_string();
-        let size = if host.is_empty() {
-            let (w, h) = crate::commands::session::start_size(&s);
-            (
-                i32::try_from(w).unwrap_or(i32::MAX),
-                i32::try_from(h).unwrap_or(i32::MAX),
-            )
-        } else {
-            (
-                i32::try_from(s.manual_width()).unwrap_or(i32::MAX),
-                i32::try_from(s.manual_height()).unwrap_or(i32::MAX),
-            )
-        };
-        (
-            size,
-            s.render_dri().to_string(),
-            s.auto_gpu().to_string(),
-            s.cursor_size() as i32,
-            host,
-            s.wayland_socket(),
-            (s.wm().on || s.desktop().on)
-                .then(|| s.scaling_dpi().trim().parse::<f64>().ok())
-                .flatten()
-                .filter(|dpi| dpi.is_finite() && *dpi != 96.0)
-                .map(|dpi| (dpi / 96.0).max(0.1)),
-        )
-    };
-    let own_screen = host.is_empty();
-    match pixelflux::ensure_wayland_display(width, height, render, auto_gpu, cursor, socket) {
-        Ok(name) if !name.is_empty() => {
-            let shown = if host.is_empty() { name.clone() } else { host };
-            // Before any task reads the environment: nothing else runs yet.
-            unsafe { std::env::set_var("WAYLAND_DISPLAY", &shown) };
-            info!(target: "server", "Wayland compositor socket: {name}");
-            if own_screen {
-                if let Some(scale) = scale
-                    && let Some(compositor) = pixelflux::running_compositor()
-                    && !matches!(
-                        compositor.resize_output(
-                            crate::display::WAYLAND_SCREEN_OUTPUT_ID,
-                            width,
-                            height,
-                            scale
-                        ),
-                        Ok(true)
-                    )
-                {
-                    warn!(target: "server", "Wayland screen not scaled to {scale} before the session starts.");
-                }
-                crate::display::control::serve(&name);
-            }
-            Some(name)
-        }
-        Ok(_) => {
-            warn!(target: "server", "Wayland compositor socket did not come up within its startup window; WAYLAND_DISPLAY left unchanged.");
-            None
-        }
-        Err(e) => {
-            warn!(target: "server", "Wayland display not initialized: {e}");
-            None
-        }
-    }
-}
-
 /// Say where Computer Use is served and open the listener a bind names
 /// (`http::computer_use`); a listener that cannot come up is a warning, and the session goes
 /// on without it.
@@ -275,8 +161,10 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     use crate::files::{self, FilesConfig, FilesState, Hooks};
     use crate::gamepad::GamepadSlots;
     use crate::http::{self, AppState, HttpConfig, Server};
-    use crate::input::{Dispatcher, GamepadSink, InputConfig, WaylandSeat};
-    use crate::session_screens::{AppScreens, SessionScreens};
+    use crate::input::{Dispatcher, GamepadSink, InputConfig};
+    use crate::remote::Machine;
+    use crate::remote::display::RemoteDisplay;
+    use crate::session_screens::SessionScreens;
     use crate::webrtc::WebRtcService;
     use crate::webrtc::host::{PixelPipelines, ServerPlane, WebRtcDeps};
     use crate::webrtc::wiring::{
@@ -302,13 +190,23 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
             );
         }
     }
+    #[cfg(windows)]
+    tokio::task::spawn_blocking(platform::prepare)
+        .await
+        .map_err(|e| e.to_string())?;
+    #[cfg(not(windows))]
+    if settings().secure_desktop().on {
+        warn!(target: "main", "secure_desktop has no effect here: only Windows has a lock screen and prompts of its own to show.");
+    }
     if !wait_for_app_ready(run_hooks.shutdown.clone()).await {
         info!(target: "main", "Shutdown requested while waiting for app ready file");
         return Ok(());
     }
 
     let is_wayland = settings().wayland().on;
-    if !is_wayland {
+    // A session that shows another machine leaves this host's desktop as it is.
+    let machine = Machine::from_settings(&settings());
+    if !is_wayland && machine.is_none() {
         let (dpi, locked, cursor) = {
             let s = settings();
             (
@@ -328,7 +226,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     }
 
     crate::settings::encoder_probe::start();
-    let wayland_socket = tokio::task::spawn_blocking(bring_up_wayland)
+    let wayland_socket = tokio::task::spawn_blocking(platform::bring_up_wayland)
         .await
         .map_err(|e| e.to_string())?;
     if let Some(tx) = run_hooks.wayland_ready.take() {
@@ -383,9 +281,9 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         FilesConfig::from_settings(&settings()),
         Hooks::default(),
     ));
-    let screens_backend = Arc::new(pixelflux::ScreenCapture::new());
+    let compositor = platform::Compositor::new(is_wayland);
     let screens = SessionScreens::telling(
-        is_wayland.then(|| screens_backend.clone() as Arc<dyn AppScreens>),
+        compositor.screens(),
         is_wayland,
         std::env::var_os("XDG_RUNTIME_DIR").map(Into::into),
         run_hooks.densities.clone(),
@@ -395,12 +293,25 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         files: files_state.clone(),
         present: AtomicBool::new(false),
     });
+    let display = |screens: Arc<SessionScreens>| -> Arc<dyn ws::host::Display> {
+        match &machine {
+            Some(machine) => Arc::new(RemoteDisplay::new(machine.clone())),
+            None => Arc::new(wiring::ServerDisplay::new(screens)),
+        }
+    };
+    let captures = Arc::new(wiring::Captures {
+        remote: machine.clone(),
+    });
+    let copies = || match &machine {
+        Some(machine) => Some(machine.clone() as Arc<dyn CompositorClipboard>),
+        None => compositor.clipboard(),
+    };
     let late_clipboard = Arc::new(stack::LateClipboard::default());
     let service = WsService::new(WsDeps {
         tokens: Arc::new(state.tokens.clone()),
         clipboard: late_clipboard.clone(),
-        display: Arc::new(wiring::ServerDisplay::new(screens.clone())),
-        captures: Arc::new(wiring::Captures),
+        display: display(screens.clone()),
+        captures: captures.clone(),
         audio: Arc::new(wiring::EngineAudio(crate::audio::AudioEngine::new(
             crate::audio::Framing::Headered,
         ))),
@@ -413,18 +324,18 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     let gamepads = GamepadSlots::from_settings();
     gamepads.start().await;
     gamepads.run_sweeper();
-    let devices = Arc::new(stack::PublishedDevices::default());
+    let devices = Arc::new(devices::PublishedDevices::default());
     let pointer = stack::WsPointerSink(service.clone().into());
     let apps = Arc::new(crate::session_screens::AppsRunner::default());
     let dispatcher = Dispatcher::new(
-        InputConfig::from_settings(),
+        InputConfig::from_settings().driving(machine.clone()),
         Arc::new(wiring::WsInputHost {
             service: service.clone(),
             screens: screens.clone(),
         }),
         gamepads.clone() as Arc<dyn GamepadSink>,
         Arc::new(pointer),
-        is_wayland.then(|| screens_backend.clone() as Arc<dyn WaylandSeat>),
+        compositor.seat(),
         Some(devices.clone()),
         apps.clone(),
     );
@@ -432,7 +343,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     let clipboard = Clipboard::new(
         service.clone(),
         dispatcher.clone(),
-        is_wayland.then(|| screens_backend.clone() as Arc<dyn CompositorClipboard>),
+        copies(),
         Policy::from_settings(),
     );
     dispatcher.set_clipboard(Arc::new(clipboard.clone()));
@@ -452,7 +363,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     // The WebRTC transport has its own input stack and clipboard over the same seat, gamepads, and
     // devices, and a session ladder of its own; only one transport runs at a time.
     let rtc_screens = SessionScreens::telling(
-        is_wayland.then(|| screens_backend.clone() as Arc<dyn AppScreens>),
+        compositor.screens(),
         is_wayland,
         std::env::var_os("XDG_RUNTIME_DIR").map(Into::into),
         run_hooks.densities.clone(),
@@ -462,12 +373,8 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         WebRtcDeps {
             tokens: Arc::new(state.tokens.clone()),
             clipboard: rtc_policy.clone(),
-            display: Arc::new(ServerPlane(Arc::new(wiring::ServerDisplay::new(
-                rtc_screens.clone(),
-            )))),
-            pipelines: Arc::new(PixelPipelines {
-                captures: Arc::new(wiring::Captures),
-            }),
+            display: Arc::new(ServerPlane(display(rtc_screens.clone()))),
+            pipelines: Arc::new(PixelPipelines { captures }),
             audio: Some(Arc::new(crate::audio::AudioEngine::new(
                 crate::audio::Framing::Raw,
             ))),
@@ -482,14 +389,14 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         ice_topology(Vec::new())?,
     )?;
     let rtc_dispatcher = Dispatcher::new(
-        InputConfig::from_settings(),
+        InputConfig::from_settings().driving(machine.clone()),
         Arc::new(RtcInputHost {
             service: rtc_service.clone(),
             screens: rtc_screens.clone(),
         }),
         gamepads.clone() as Arc<dyn GamepadSink>,
         Arc::new(RtcPointerSink(Arc::downgrade(&rtc_service))),
-        is_wayland.then(|| screens_backend.clone() as Arc<dyn WaylandSeat>),
+        compositor.seat(),
         Some(devices.clone()),
         apps.clone(),
     );
@@ -502,7 +409,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     let rtc_clipboard = Clipboard::new(
         RtcClipboardHost::new(rtc_service.engine().clone()),
         rtc_dispatcher.clone(),
-        is_wayland.then(|| screens_backend.clone() as Arc<dyn CompositorClipboard>),
+        copies(),
         Policy::from_settings(),
     );
     rtc_dispatcher.set_clipboard(Arc::new(rtc_clipboard.clone()));
@@ -538,20 +445,37 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
                 .lookup(token)
                 .is_some_and(|entry| entry.role == crate::core::Role::Controller)
         })),
+        #[cfg(windows)]
+        uploaded: machine
+            .is_none()
+            .then(|| files::copied::watch(&files_state)),
+        #[cfg(not(windows))]
+        uploaded: None,
     };
     files_state.set_hooks(hooks);
     files::dialogs::clear_earlier_runs();
     files::dialogs::attach(&files_state);
-    if settings().media_player().on {
-        let input = Arc::downgrade(&dispatcher);
+    // A machine reached over VNC has players of its own, which nothing tells of.
+    if settings().media_player().on && machine.is_none() {
         let (pages, announce) = (files_state.clone(), files_state.clone());
-        crate::media::watch(
-            tokio::runtime::Handle::current(),
-            move || {
+        #[cfg(target_os = "linux")]
+        let (connect, sounds) = {
+            let input = Arc::downgrade(&dispatcher);
+            let connect = crate::media::mpris::connect(move || {
                 let input = input.upgrade();
                 async move { input?.session_bus().await }
-            },
-            crate::media::sound_server(),
+            });
+            (connect, crate::media::sound_server())
+        };
+        #[cfg(windows)]
+        let (connect, sounds): (_, crate::media::Listen) = (
+            crate::media::sessions_win::connect,
+            Arc::new(|| Box::pin(std::future::ready(None))),
+        );
+        crate::media::watch(
+            tokio::runtime::Handle::current(),
+            connect,
+            sounds,
             move || pages.hooks().sessions.map_or(0, |s| s.controller_pages()),
             move |kind, payload| {
                 if let Some(sessions) = announce.hooks().sessions {

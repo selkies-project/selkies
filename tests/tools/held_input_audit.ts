@@ -59,6 +59,8 @@ function makeInput({ locked = false } = {}): AuditedInput {
     input._moveFlushScheduled = false;
     input._pointerSeq = 0;
     input._trackpadReleaseTimer = null;
+    input._fingers = new Map();
+    input._fingersTimer = null;
     input._activeTouches = new Map();
     input._trackpadTouches = new Map();
     input._activeTouchIdentifier = null;
@@ -87,6 +89,17 @@ function makeInput({ locked = false } = {}): AuditedInput {
           input.buttonMask === 0 && input.sent.length === 1 && input.sent[0].startsWith('m,640,360,0,0,'),
           JSON.stringify(input.sent));
     check('and the keys it holds, as before', input.keysReleased === 1, input.keysReleased);
+}
+
+{
+    const input = makeInput();
+    input.use_browser_cursors = true;
+    input._fingers.set(3, [100, 50]);
+    page.visibilityState = 'hidden';
+    input._onVisibilityChange();
+    check('and takes the fingers of a touchscreen away, canceled rather than lifted',
+          input._fingers.size === 0 && input._fingersTimer === null && input.sent.some((sent) => sent.startsWith('tc,1,')),
+          JSON.stringify(input.sent));
 }
 
 {

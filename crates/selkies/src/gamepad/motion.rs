@@ -12,11 +12,15 @@
 //! the uniq the interposer and fake-udev give the slot's pad. The kernel path has no such node:
 //! uinput cannot give a device a uniq, so nothing would pair it with its pad.
 
+#[cfg(target_os = "linux")]
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
 
 use crate::gamepad::abi::*;
+#[cfg(target_os = "linux")]
 use crate::gamepad::mapper::{PAD_NAME, PAD_PRODUCT, PAD_VENDOR};
+#[cfg(target_os = "linux")]
 use crate::gamepad::virtual_device::{Capabilities, VirtualInputDevice};
 
 /// hid-playstation's scales: accelerometer units per g, gyroscope units per degree a second.
@@ -25,7 +29,7 @@ pub const GYRO_RES_PER_DEG_S: i32 = 1024;
 /// The ranges it declares, 4 g and 2048 degrees a second either way.
 const ACCEL_RANGE: i32 = 4 * ACCEL_RES_PER_G;
 const GYRO_RANGE: i32 = 2048 * GYRO_RES_PER_DEG_S;
-const STANDARD_GRAVITY: f64 = 9.80665;
+pub const STANDARD_GRAVITY: f64 = 9.80665;
 
 /// One reading of a client's motion: acceleration including gravity in m/s², rotation in
 /// degrees a second about each axis, and the client's sample time in microseconds, which wraps.
@@ -44,6 +48,7 @@ pub fn pad_uniq(slot: usize) -> String {
 
 /// Slot `slot`'s sensor node, not yet published: the pad's identity, the six axes at
 /// hid-playstation's ranges and resolutions, its sample time, and the accelerometer property.
+#[cfg(target_os = "linux")]
 pub fn motion_device(slot: usize, sock_dir: &Path) -> Arc<VirtualInputDevice> {
     let axis = |range: i32, resolution: i32| AbsInfo {
         minimum: -range,

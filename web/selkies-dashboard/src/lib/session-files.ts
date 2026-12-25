@@ -9,7 +9,7 @@
  * and the file dialogs' prompt alike.
  * @module
  */
-import { sessionAuthHeaders } from "../../../selkies-web-core/lib/session-token.ts"
+import { sessionAuthHeaders, withSessionToken } from "../../../selkies-web-core/lib/session-token.ts"
 import { fields, hasFields, stringOr } from "../../../selkies-web-core/lib/narrow.ts"
 
 /** One entry of a directory listing, as the server's file-manager listing returns it. */
@@ -68,4 +68,27 @@ export async function listSessionFiles(dir: string): Promise<FileManagerItem[]> 
   const url = new URL("api/file-manager/browse", window.location.href)
   if (dir) url.searchParams.set("path", dir)
   return (await request(url.href)).entries || []
+}
+
+/**
+ * Save the entry at `path`, a path under the file-manager root: a file as
+ * itself, a folder, which has no single file to fetch, as an archive.
+ *
+ * A download is a navigation rather than a fetch, so it cannot carry a header;
+ * the query token is what reaches the route in that case. It goes through an
+ * anchor's download attribute: a navigation to the same URL fires beforeunload
+ * before the request leaves, and the core tears the session down on that event
+ * even though the attachment keeps the tab.
+ */
+export function downloadSessionFile(path: string, directory: boolean): void {
+  const segments = path.split("/").map((seg) => encodeURIComponent(seg))
+  const anchor = document.createElement("a")
+  // Page-relative: the browser resolves it against this page.
+  anchor.href = withSessionToken(directory
+    ? `api/file-manager/zip?path=${encodeURIComponent(path)}`
+    : ["api/files", ...segments].join("/"))
+  anchor.download = ""
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
 }

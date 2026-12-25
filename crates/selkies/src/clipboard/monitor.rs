@@ -123,7 +123,7 @@ impl Clipboard {
         match comp.set_clipboard_sink(sink) {
             Ok(()) => {
                 self.state.lock().wl_native_arm_failure = None;
-                info!(target: "input", "Wayland clipboard: native compositor callback active (no polling).");
+                info!(target: "input", "{} clipboard: native compositor callback active (no polling).", comp.name());
                 Some(queue)
             }
             Err(e) => {
@@ -134,7 +134,7 @@ impl Clipboard {
                     repeat
                 };
                 if !repeat {
-                    warn!(target: "input", "Wayland clipboard: native callback failed to arm ({e}); retrying.");
+                    warn!(target: "input", "{} clipboard: native callback failed to arm ({e}); retrying.", comp.name());
                 }
                 None
             }

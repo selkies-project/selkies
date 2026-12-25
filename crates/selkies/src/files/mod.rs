@@ -32,7 +32,10 @@ pub mod allowance;
 pub mod apps;
 pub mod archive;
 pub mod confine;
+#[cfg(any(windows, test))]
+pub mod copied;
 pub mod credit;
+#[cfg_attr(windows, path = "dialogs_win.rs")]
 pub mod dialogs;
 pub mod gauge;
 pub mod index;
@@ -40,12 +43,20 @@ pub mod index_html;
 pub mod manager;
 pub mod pacing;
 pub mod printing;
+#[cfg_attr(windows, path = "recorder_win.rs")]
+mod recorder;
 pub mod recording;
+#[cfg_attr(windows, path = "spool_win.rs")]
+mod spool;
 pub mod transfer;
 pub mod upload;
 pub mod upload_socket;
+#[cfg_attr(windows, path = "window_win.rs")]
+pub(crate) mod window;
 
-#[cfg(test)]
+/// The route suites read the Unix tree the confinement was built around: symlinks, a FIFO,
+/// and the Unix file mode.
+#[cfg(all(test, target_os = "linux"))]
 mod route_tests;
 
 use std::collections::HashMap;
@@ -62,7 +73,7 @@ use serde_json::{Map, Value as Json, json};
 
 pub use confine::{FileRoot, WalkError, file_parts};
 pub use pacing::{
-    SessionPing, TransferPacer, UplinkClock, UplinkGauge, UplinkSession, gauged_chunk_size,
+    RawFd, SessionPing, TransferPacer, UplinkClock, UplinkGauge, UplinkSession, gauged_chunk_size,
     socket_gauge,
 };
 
@@ -147,6 +158,9 @@ pub type OutputIdFn = fn(&str) -> u32;
 /// Whether a session token makes its bearer a controller.
 pub type ControlsFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// Told of an upload that ended, by its name under the root.
+pub type UploadedFn = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// What the routes reach outside this module; the integrator fills it in.
 #[derive(Clone, Default)]
 pub struct Hooks {
@@ -163,6 +177,9 @@ pub struct Hooks {
     /// Whether a session token makes its bearer a controller now, for a route that outlives
     /// the gate's answer; `None` knows no token.
     pub controls: Option<ControlsFn>,
+    /// What an upload into the root is told to besides the page, where the desktop's clipboard
+    /// takes files.
+    pub uploaded: Option<UploadedFn>,
 }
 
 /// What the auth middleware read of a request beside its principal, left in its extensions for
@@ -481,11 +498,18 @@ pub(crate) fn query_param(uri: &axum::http::Uri, key: &str) -> Option<String> {
 }
 
 /// The description of an OS error alone (`strerror`), never a path of the server's.
+#[cfg(target_os = "linux")]
 pub(crate) fn strerror(e: &std::io::Error) -> String {
     match e.raw_os_error() {
         Some(code) => nix::errno::Errno::from_raw(code).desc().to_string(),
         None => e.to_string(),
     }
+}
+
+/// The description of an OS error, which names no path of the server's.
+#[cfg(windows)]
+pub(crate) fn strerror(e: &std::io::Error) -> String {
+    e.to_string()
 }
 
 /// A request body of at most `limit` bytes; the JSON routes read theirs under 1 MiB.
@@ -497,6 +521,7 @@ pub(crate) async fn body_bytes(
 }
 
 #[cfg(test)]
+#[cfg_attr(windows, expect(dead_code, reason = "the route suites run on Linux"))]
 pub(crate) mod testing {
     //! A router under a fixed [`RequestAuth`] and an audit recorder, for the route suites.
 

@@ -1,0 +1,255 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  This Source Code Form is subject to the terms of the Mozilla Public
+  License, v. 2.0. If a copy of the MPL was not distributed with this
+  file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+  The Windows installer, which infra/windows/msi.sh builds with wixl.
+
+  It puts the programs into Program Files\Selkies for every user of the machine.
+  The service and the firewall rule are features of their own, off unless they
+  are asked for, in the first dialog or with ADDLOCAL on the command line. An
+  upgrade keeps the choice and does not carry it out again: the choices of the
+  version before are read (SERVICEKEPT, FIREWALLKEPT), so a rule an administrator
+  narrowed or a service they removed is left as it is.
+
+  The folder has no property to move it by: what the service runs as SYSTEM has
+  to be where administrators alone write. A folder of that name that no installer
+  made is refused (HANDMADE), since the installer would take over its list of
+  rights and whatever lies in it, and SYSTEM loads libraries from there.
+
+  The service is made by the program's own `service install`, with its checks,
+  privileges, and restarts, and only where there is none, so an upgrade keeps the
+  arguments of the one that is there. A service that runs a copy from elsewhere is
+  refused: no upgrade would reach what runs there as SYSTEM. Everything else is the
+  installer's own tables, which it can roll back: StopServices ends the service
+  before a file is touched, and DeleteServices removes it with the product, but not
+  with the old product of an upgrade.
+
+  Any user may have an installed product repaired, which Windows Installer does as
+  SYSTEM. So a repair runs no program: it leaves the service and the rule alone
+  and puts back files, keys, and the shortcut from the installer's own tables.
+
+  Removing the product also takes the rules Windows itself made for the program,
+  as it asked about a server started by hand, and has the program remove what it
+  keeps of the user who removes it (`selkies service forget`), as that user and
+  not as SYSTEM, which would follow a link of any user's. Other users run that
+  command themselves; the docs say so.
+
+  No password is a property here, since the installer's log holds every property.
+  The last dialog and the Start menu run `selkies service password` as the user.
+
+  A pre-release has the version of its release, whose three numbers are all that
+  Windows Installer compares, so one of the same version is replaced too.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Selkies" Manufacturer="Selkies Project" Language="1033" Codepage="1252"
+           Version="$(var.Version)" UpgradeCode="f9054621-ba61-467c-8d98-8e78a62d8009">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
+             Description="Selkies $(var.FullVersion)" Manufacturer="Selkies Project" />
+    <Media Id="1" Cabinet="selkies.cab" EmbedCab="yes" />
+
+    <Upgrade Id="f9054621-ba61-467c-8d98-8e78a62d8009">
+      <UpgradeVersion Property="REPLACED" Minimum="0.0.0" Maximum="$(var.Version)" IncludeMaximum="yes"
+                      MigrateFeatures="yes" />
+      <UpgradeVersion Property="NEWER" Minimum="$(var.Version)" IncludeMinimum="no" OnlyDetect="yes" />
+    </Upgrade>
+    <Condition Message="A newer version of Selkies is installed. Remove it first to go back to this one.">Installed OR NOT NEWER</Condition>
+    <Condition Message="Selkies needs Windows 10 or later.">Installed OR VersionNT64 &gt;= 603</Condition>
+    <!-- msi.sh adds the search for the folder, which wixl has no element for -->
+    <Condition Message="The folder [HANDMADE] was not made by this installer. Remove a service that runs from it (&quot;[HANDMADE]selkies.exe&quot; service uninstall, as administrator), move the folder elsewhere, and start again. Passwords in user profiles stay.">Installed OR REPLACED OR NOT HANDMADE</Condition>
+
+    <Property Id="SERVICEFOUND" Secure="yes">
+      <RegistrySearch Id="ServiceFound" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\Selkies"
+                      Name="ImagePath" Type="raw" Win64="yes" />
+    </Property>
+    <Property Id="SERVICEKEPT" Secure="yes">
+      <RegistrySearch Id="ServiceKept" Root="HKLM" Key="Software\Selkies\Setup" Name="Service" Type="raw" Win64="yes" />
+    </Property>
+    <Property Id="FIREWALLKEPT" Secure="yes">
+      <RegistrySearch Id="FirewallKept" Root="HKLM" Key="Software\Selkies\Setup" Name="Firewall" Type="raw" Win64="yes" />
+    </Property>
+    <Condition Message="The service Selkies runs a copy of the program from another folder. Remove it with that copy (selkies.exe service uninstall, as administrator), and start again.">Installed OR NOT SERVICEFOUND OR SERVICEFOUND ~&gt;&lt; "\Program Files\Selkies\selkies.exe"</Condition>
+    <!-- The server has no window that could be asked to close: the service ends its own, and one that
+         was started by hand runs on until it ends, its file moved out of the way. -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <Property Id="REBOOT" Value="ReallySuppress" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/selkies-project/selkies" />
+    <Property Id="ARPCOMMENTS" Value="Selkies $(var.FullVersion)" />
+    <Icon Id="selkies.ico" SourceFile="$(var.Files)/favicon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="selkies.ico" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="InstallFolder" Name="Selkies">
+          <Component Id="Server" Guid="a27828bb-a006-46a9-a595-61f4fb55ebbe" Win64="yes">
+            <File Id="selkies.exe" Name="selkies.exe" Source="$(var.Files)/selkies.exe" KeyPath="yes" />
+            <ServiceControl Id="Service" Name="Selkies" Stop="both" Remove="uninstall" Wait="yes" />
+          </Component>
+          <Component Id="DisplayAgent" Guid="ce3b6950-3179-45f1-a314-e67081b23784" Win64="yes">
+            <File Id="agent.exe" Name="selkies-display-agent.exe" Source="$(var.Files)/selkies-display-agent.exe" KeyPath="yes" />
+          </Component>
+          <Component Id="License" Guid="d037771b-c7d5-4c9d-b947-611dd7e6febc" Win64="yes">
+            <File Id="LICENSE.txt" Name="LICENSE.txt" Source="$(var.Files)/LICENSE.txt" KeyPath="yes" />
+          </Component>
+          <Component Id="Notices" Guid="00f70659-57ec-4f5c-b114-824eae116ef8" Win64="yes">
+            <File Id="NOTICES.txt" Name="THIRD-PARTY-NOTICES.txt" Source="$(var.Files)/THIRD-PARTY-NOTICES.txt" KeyPath="yes" />
+          </Component>
+          <Component Id="ServiceChosen" Guid="9b75a8ce-c5d5-4043-8e1f-71a4ff2ef61a" Win64="yes">
+            <RegistryValue Root="HKLM" Key="Software\Selkies\Setup" Name="Service" Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+          <Component Id="FirewallChosen" Guid="d23ea8eb-91e8-4150-8fb5-25f38ca0aad6" Win64="yes">
+            <RegistryValue Root="HKLM" Key="Software\Selkies\Setup" Name="Firewall" Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="Shortcut" Guid="faa297a6-7bb8-44fc-a723-38257cc0fb08" Win64="yes">
+          <RegistryValue Root="HKLM" Key="Software\Selkies\Setup" Name="Shortcut" Type="integer" Value="1" KeyPath="yes" />
+          <Shortcut Id="PasswordShortcut" Name="Selkies password" Description="Set the password of your Selkies server"
+                    Target="[#selkies.exe]" Arguments="service password" Icon="selkies.ico" IconIndex="0" />
+        </Component>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Selkies" Title="Selkies" Level="1" Absent="disallow" AllowAdvertise="no">
+      <ComponentRef Id="Server" />
+      <ComponentRef Id="DisplayAgent" />
+      <ComponentRef Id="License" />
+      <ComponentRef Id="Notices" />
+      <ComponentRef Id="Shortcut" />
+      <Feature Id="Service" Title="Service" Level="2" AllowAdvertise="no">
+        <ComponentRef Id="ServiceChosen" />
+      </Feature>
+      <Feature Id="Firewall" Title="Firewall rule" Level="2" AllowAdvertise="no">
+        <ComponentRef Id="FirewallChosen" />
+      </Feature>
+    </Feature>
+
+    <!-- What runs as SYSTEM is named by its full path, in the system's folder or in this one -->
+    <CustomAction Id="NameSc" Property="ScExe" Value="[System64Folder]sc.exe" />
+    <CustomAction Id="NameNetsh" Property="NetshExe" Value="[System64Folder]netsh.exe" />
+
+    <CustomAction Id="UndoService" FileKey="selkies.exe" ExeCommand="service uninstall"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="InstallService" FileKey="selkies.exe"
+                  ExeCommand="service install --basic-auth-password-file AppData\Local\Selkies\password.txt"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RemoveService" FileKey="selkies.exe" ExeCommand="service uninstall"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <!-- Not StartServices, which fails where there is no service -->
+    <CustomAction Id="StartService" Property="ScExe" ExeCommand="start Selkies"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+
+    <CustomAction Id="UndoRule" Property="NetshExe"
+                  ExeCommand="advfirewall firewall delete rule name=&quot;Selkies&quot; program=&quot;[#selkies.exe]&quot;"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RemoveRule" Property="NetshExe"
+                  ExeCommand="advfirewall firewall delete rule name=all program=&quot;[#selkies.exe]&quot;"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="AddTcpRule" Property="NetshExe"
+                  ExeCommand="advfirewall firewall add rule name=&quot;Selkies&quot; dir=in action=allow program=&quot;[#selkies.exe]&quot; profile=private protocol=TCP"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="AddUdpRule" Property="NetshExe"
+                  ExeCommand="advfirewall firewall add rule name=&quot;Selkies&quot; dir=in action=allow program=&quot;[#selkies.exe]&quot; profile=private protocol=UDP"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
+    <CustomAction Id="ForgetUser" FileKey="selkies.exe" ExeCommand="service forget"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+
+    <CustomAction Id="OfferPassword" Property="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT"
+                  Value="Set the password of my server now. It does not start without one." />
+    <CustomAction Id="TickPassword" Property="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <CustomAction Id="AskPassword" FileKey="selkies.exe" ExeCommand="service password" Return="asyncNoWait" />
+
+    <!-- By number: after CostFinalize (1000), InstallInitialize (1500), and PublishProduct (6400), where
+         wixl puts an action that only names the one before it as late as it can -->
+    <InstallExecuteSequence>
+      <!-- The old version goes inside the transaction, and comes back where the new one fails -->
+      <RemoveExistingProducts Sequence="1501" />
+      <StopServices>NOT REINSTALL</StopServices>
+      <DeleteServices>NOT UPGRADINGPRODUCTCODE</DeleteServices>
+      <Custom Action="NameSc" Sequence="1001" />
+      <Custom Action="NameNetsh" Sequence="1002" />
+      <!-- As late as the program is there, before RemoveFiles (3500): nothing brings back what it takes -->
+      <Custom Action="ForgetUser" Sequence="3499">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="UndoRule" Sequence="6401">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
+      <Custom Action="RemoveRule" Sequence="6402">(&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT) OR ((&amp;Firewall=2 OR REMOVE~="ALL") AND NOT UPGRADINGPRODUCTCODE)</Custom>
+      <Custom Action="AddTcpRule" Sequence="6403">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
+      <Custom Action="AddUdpRule" Sequence="6404">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
+      <Custom Action="UndoService" Sequence="6405">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND AND NOT SERVICEKEPT</Custom>
+      <Custom Action="InstallService" Sequence="6406">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND AND NOT SERVICEKEPT</Custom>
+      <Custom Action="RemoveService" Sequence="6407">Installed AND &amp;Service=2 AND SERVICEFOUND AND NOT REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="StartService" Sequence="6408">SERVICEFOUND AND NOT Installed</Custom>
+    </InstallExecuteSequence>
+    <UIRef Id="SetupUI" />
+  </Product>
+
+  <Fragment>
+    <UI Id="SetupUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <Dialog Id="ChoiceDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="Next">
+          <Publish Event="AddLocal" Value="Service" Condition="WITHSERVICE AND NOT REPLACED" />
+          <Publish Event="Remove" Value="Service" Condition="NOT WITHSERVICE AND NOT REPLACED" />
+          <Publish Event="AddLocal" Value="Firewall" Condition="WITHFIREWALL AND NOT REPLACED" />
+          <Publish Event="Remove" Value="Firewall" Condition="NOT WITHFIREWALL AND NOT REPLACED" />
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="300" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Title}Selkies $(var.FullVersion)" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="290" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="Streams this desktop to a web browser. Experimental." />
+        <Control Id="Where" Type="Text" X="25" Y="60" Width="320" Height="25" NoPrefix="yes"
+                 Text="It is installed for every user of this computer, in [InstallFolder]" />
+        <Control Id="Kept" Type="Text" X="25" Y="95" Width="320" Height="40" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="REPLACED"
+                 Text="The version that is installed is replaced. The service, its arguments, the firewall rule, and every password stay as they are." />
+        <Control Id="Service" Type="CheckBox" X="25" Y="95" Width="320" Height="17" Property="WITHSERVICE" CheckBoxValue="1"
+                 HideCondition="REPLACED" Text="Start it when somebody signs in (a service)" />
+        <Control Id="ServiceText" Type="Text" X="37" Y="113" Width="308" Height="25" NoPrefix="yes" HideCondition="REPLACED"
+                 Text="It streams the desktop of whoever is signed in, once that user has set a password." />
+        <Control Id="Firewall" Type="CheckBox" X="25" Y="145" Width="320" Height="17" Property="WITHFIREWALL" CheckBoxValue="1"
+                 HideCondition="REPLACED" Text="Let private networks reach it (a rule in Windows' firewall)" />
+        <Control Id="FirewallText" Type="Text" X="37" Y="163" Width="308" Height="25" NoPrefix="yes" HideCondition="REPLACED"
+                 Text="The rule is for this program alone, in networks that Windows has as private." />
+        <Control Id="Changes" Type="Text" X="25" Y="193" Width="320" Height="38" NoPrefix="yes"
+                 Text="It adds no driver, no sound or display device, and no other autostart. While a page streams, the display stays on and a virtual monitor may become the primary one. Remove it under Apps in Windows' settings." />
+      </Dialog>
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="ChoiceDlg" Order="1" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed" />
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2000" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2000" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2000" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" Order="1" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="AskPassword" Order="1"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX AND WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT AND NOT Installed" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+
+      <InstallUISequence>
+        <Custom Action="OfferPassword" After="CostFinalize">NOT Installed AND NOT REPLACED</Custom>
+        <Custom Action="TickPassword" After="OfferPassword">NOT Installed AND NOT REPLACED</Custom>
+        <Show Dialog="ChoiceDlg" Before="ProgressDlg">NOT Installed AND NOT RESUME</Show>
+      </InstallUISequence>
+    </UI>
+    <UIRef Id="WixUI_Common" />
+  </Fragment>
+</Wix>

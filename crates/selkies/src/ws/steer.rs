@@ -548,8 +548,8 @@ impl CongestionSteer {
             None if !self.congested => current * Self::START_STEP.powf(dt),
             None => current * Self::STEP.powf(dt),
         };
-        let filled = !pacer_dropped
-            && !(probed && pace_bps.is_some_and(|pace| pace < current * 1_000.0))
+        let filled = !(pacer_dropped
+            || (probed && pace_bps.is_some_and(|pace| pace < current * 1_000.0)))
             && offered_bps.is_some_and(|o| o >= current * 1_000.0 * Self::APP_LIMITED);
         if !filled {
             raised = raised.min(current.max(self.capacity_kbps.unwrap_or(current)));

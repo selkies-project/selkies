@@ -1,0 +1,112 @@
+name: Windows
+# The release media of Windows on x86_64: the server as one program,
+# selkies-<version>-x86_64.exe, and the installer selkies-<version>-x86_64.msi
+# with it, the display agent, and the licenses. Both are built on Linux with
+# mingw-w64 (infra/windows/build.sh), on the codec libraries the Linux bundles
+# link, and packed with GNOME's wixl (infra/windows/msi.sh). Then a Windows host
+# with none of the build's tools runs the program, and installs, upgrades, and
+# removes it (scripts/ci/verify-msi.ps1).
+#
+# Nothing here signs. A signing service fits between the two jobs and leaves the
+# build as it is: a job that hands the artifact `windows-x86_64` over, the
+# installer with the programs inside it, and uploads what comes back under the
+# same name (`overwrite: true`), with `check` needing it. All that is ours to
+# sign has one product name and version in its fields; the check holds them
+# to that.
+#
+# The web client is the caller's `bundle-web-client`, which build-wheel.yaml
+# leaves in its run. The callers run this beside what they publish and not in
+# front of it: Windows is experimental, so what fails here fails the check of a
+# pull request and leaves a release without the Windows files, and no more.
+on:
+  workflow_call:
+    inputs:
+      package_version:
+        description: Version string stamped into the programs and the installer
+        type: string
+        default: 0.0.0.dev0
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Programs and installer
+    # The release whose mingw-w64 and msitools infra/windows was written with
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix cmake meson ninja-build nasm \
+            pkg-config clang libclang-dev jq msitools wixl
+          pin="$(sed -n 's/^PIN="\(.*\)"$/\1/p' infra/packaging/rust.sh)"
+          rustup toolchain install "${pin}" --profile minimal --target x86_64-pc-windows-gnu
+          rustup default "${pin}"
+      - name: Cache the codec libraries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/windows/codecs
+          key: windows-codecs-${{ hashFiles('infra/packaging/codecs.sh', 'crates/pixelflux/pyproject.toml', 'crates/pixelflux/patches/**') }}
+      - name: Download the web client
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle-web-client
+      - name: Unpack the web client into dist/web
+        run: mkdir -p dist && tar -C dist -xf selkies-web-client.tar && rm selkies-web-client.tar
+      - name: Build the programs
+        env:
+          SELKIES_VERSION: ${{ inputs.package_version }}
+        run: infra/windows/build.sh out
+      - name: Pack the installer
+        # And one of a later version around the same programs, to upgrade to
+        env:
+          VERSION: ${{ inputs.package_version }}
+        run: |
+          infra/windows/msi.sh out "${VERSION}"
+          mkdir -p media later
+          mv "out/selkies-${VERSION}-x86_64.msi" media/
+          infra/windows/msi.sh out 255.0.0
+          mv out/selkies-255.0.0-x86_64.msi later/
+          cp out/selkies.exe "media/selkies-${VERSION}-x86_64.exe"
+          ls -la media/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x86_64
+          path: media/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: later-windows-installer
+          path: later/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  check:
+    name: Install, upgrade, and remove
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - name: Download the program and the installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x86_64
+          path: media
+      - name: Download the later installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: later-windows-installer
+          path: later
+      - name: Run the program, then install, upgrade, and remove it
+        shell: pwsh
+        run: scripts/ci/verify-msi.ps1 media later

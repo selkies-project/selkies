@@ -44,7 +44,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 use super::packet::RtpPacket;
-use super::rtcp::{RTCP_PSFB_APP, RTCP_RTPFB_TWCC, RtcpPacket, unpack_remb_fci};
+use super::rtcp::{RTCP_PSFB_APP, RTCP_PSFB_FIR, RTCP_RTPFB_TWCC, RtcpPacket, unpack_remb_fci};
 
 /// SSRCs learned at most, per transport.
 const LEARNED_SSRCS_MAX: usize = 256;
@@ -158,6 +158,13 @@ impl<K: Copy + Eq + Hash> RtpRouter<K> {
             }
             RtcpPacket::Psfb(fb) => {
                 to.sender(self.sender_of(fb.media_ssrc));
+                // A FIR's is unused too (RFC 5104 4.3.1.2): each of its entries is an SSRC, a
+                // sequence number, and three reserved bytes.
+                if fb.fmt == RTCP_PSFB_FIR {
+                    for [a, b, c, d, ..] in fb.fci.as_chunks::<8>().0 {
+                        to.sender(self.sender_of(u32::from_be_bytes([*a, *b, *c, *d])));
+                    }
+                }
                 // A REMB's media_ssrc is 0: the SSRCs are in its FCI.
                 if fb.fmt == RTCP_PSFB_APP
                     && let Ok((_, ssrcs)) = unpack_remb_fci(&fb.fci)
@@ -243,6 +250,13 @@ mod tests {
             fci: super::super::rtcp::pack_remb_fci(1000, &[100]),
         });
         assert_eq!(router.route_rtcp(&remb).senders, vec![1]);
+        let fir = RtcpPacket::Psfb(PsfbPacket {
+            fmt: 4,
+            ssrc: 9,
+            media_ssrc: 0,
+            fci: vec![0, 0, 0, 100, 7, 0, 0, 0],
+        });
+        assert_eq!(router.route_rtcp(&fir).senders, vec![1]);
     }
 
     #[test]

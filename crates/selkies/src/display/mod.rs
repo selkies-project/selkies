@@ -57,19 +57,49 @@
 //! processes run with (`dpi::pids_on_display`, `dpi::session_env`), never through whatever
 //! bus Selkies inherited, since another display's session may share the home and would
 //! apply the change live.
+//!
+//! On Windows the displays are the host's monitors, those a virtual display driver adds among
+//! them (`win32_display`): `dpi_win.rs`, `monitors_win.rs`, and `resize_win.rs` answer the same
+//! calls through Win32, and `manager` lists the monitors and changes the driver's (`vdd`) for
+//! `/api/displays`. Where SudoVDA is installed, the primary display is a monitor made to the size of
+//! the page (`sudovda`).
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 pub mod capture;
+#[cfg(target_os = "linux")]
 pub mod control;
+#[cfg(target_os = "linux")]
 pub mod desktops;
+#[cfg_attr(windows, path = "dpi_win.rs")]
 pub mod dpi;
 pub mod geometry;
+#[cfg(windows)]
+pub mod manager;
 pub mod modes;
+#[cfg_attr(windows, path = "monitors_win.rs")]
 pub mod monitors;
+#[cfg(windows)]
+#[path = "privacy_win.rs"]
+pub mod privacy;
+#[cfg_attr(windows, path = "resize_win.rs")]
 pub mod resize;
+#[cfg(any(windows, test))]
+pub mod sudovda;
+#[cfg(windows)]
+pub mod sudovda_device;
+#[cfg(any(windows, test))]
+pub mod vdd;
+#[cfg(windows)]
+mod vdd_device;
+#[cfg(windows)]
+mod vdd_driver;
 pub mod wayland;
+#[cfg(windows)]
+pub mod win32_display;
+#[cfg(target_os = "linux")]
 pub mod x11;
+#[cfg(target_os = "linux")]
 pub mod xrandr;
 
 use std::collections::BTreeMap;
@@ -83,19 +113,58 @@ pub use capture::{
 pub use dpi::{applied_dpi, desktop_dpi, restore_dpi, set_cursor_size, set_dpi};
 pub use geometry::{
     DPI_FOLLOWS_PRIMARY, RealizedFit, accepts_dpi_sync, align_dims_16, clamp_primary_feedback,
-    compute_dual_layout, cursor_size_for_dpi, fit_res, layout_extent, layouts_literal,
-    output_layout_stage, parse_resize_dims, reconcile_realized_layout, window_moves,
+    compute_dual_layout, cursor_size_for_dpi, dpi_fixed, duplicate_layout, fit_res,
+    is_duplicate_layout, layout_extent, layouts_literal, output_layout_stage, parse_resize_dims,
+    reconcile_realized_layout, surrounding_layout, window_moves,
 };
 pub use monitors::{
-    MultiMonitorWindowManager, WindowSnapshot, announce_monitor_change, apply_monitor_layout,
-    clear_selkies_monitors, follow_display_moves, replace_selkies_monitors, window_snapshot,
+    MultiMonitorWindowManager, announce_monitor_change, apply_monitor_layout,
+    clear_selkies_monitors, replace_selkies_monitors,
 };
+#[cfg(target_os = "linux")]
+pub use monitors::{WindowSnapshot, follow_display_moves, window_snapshot};
 pub use resize::{
     ResolutionInfo, apply_extended_layout, apply_output_layout, get_new_res, grow_framebuffer,
     has_pluggable_outputs, read_realized_root, refresh_output_mode, resize_display,
     retire_displays,
 };
 pub use wayland::{WAYLAND_SCREEN_OUTPUT_ID, WaylandOutputs, wayland_output_id};
+
+/// The host monitor a display id names, where the displays are the host's monitors: `primary` is
+/// the first, 0, and `displayN` the one numbered N-1.
+pub fn monitor_index(display_id: &str) -> u32 {
+    wayland_output_id(Some(display_id)).saturating_sub(1)
+}
+
+/// The host monitor the capture of a display at `position` takes. A duplicate has no picture of its
+/// own: the host shows one desktop on both.
+pub fn captured_monitor(display_id: &str, position: &str) -> u32 {
+    if position == "duplicate" {
+        0
+    } else {
+        monitor_index(display_id)
+    }
+}
+
+/// The displays among `ids` whose monitor a host with `count` of them no longer has; the primary
+/// is never one.
+pub fn displays_without_monitor<'a>(
+    ids: impl Iterator<Item = &'a String>,
+    count: usize,
+) -> Vec<String> {
+    ids.filter(|id| *id != crate::core::PRIMARY_DISPLAY)
+        .filter(|id| usize::try_from(monitor_index(id)).is_ok_and(|at| at >= count))
+        .cloned()
+        .collect()
+}
+
+/// The log's line for the size a display's running capture came to, one text on both transports:
+/// the e2e suites wait for it on Wayland, and read the scale out of it. A capture that says its
+/// size off Wayland is another machine's screen.
+pub fn realized_line(wayland: bool, display_id: &str, (w, h, scale): (i32, i32, f64)) -> String {
+    let source = if wayland { "Wayland" } else { "Remote" };
+    format!("{source} realized geometry for '{display_id}': {w}x{h} @ scale {scale}")
+}
 
 /// A display's rectangle, `(x, y, w, h)` in root coordinates.
 pub type Rect = (i32, i32, i32, i32);
@@ -177,6 +246,7 @@ impl fmt::Display for DisplayError {
 
 impl std::error::Error for DisplayError {}
 
+#[cfg(target_os = "linux")]
 impl From<x11rb::errors::ReplyError> for DisplayError {
     fn from(e: x11rb::errors::ReplyError) -> DisplayError {
         match e {
@@ -190,12 +260,14 @@ impl From<x11rb::errors::ReplyError> for DisplayError {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl From<x11rb::errors::ConnectionError> for DisplayError {
     fn from(e: x11rb::errors::ConnectionError) -> DisplayError {
         DisplayError::Connection(e.to_string())
     }
 }
 
+#[cfg(target_os = "linux")]
 impl From<x11rb::errors::ConnectError> for DisplayError {
     fn from(e: x11rb::errors::ConnectError) -> DisplayError {
         DisplayError::Connection(e.to_string())
@@ -205,5 +277,36 @@ impl From<x11rb::errors::ConnectError> for DisplayError {
 impl From<tokio::task::JoinError> for DisplayError {
     fn from(e: tokio::task::JoinError) -> DisplayError {
         DisplayError::Connection(format!("X worker failed: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_display_captures_its_monitor_while_the_host_has_it() {
+        assert_eq!(captured_monitor("primary", "right"), 0);
+        assert_eq!(captured_monitor("display3", "right"), 2);
+        assert_eq!(captured_monitor("display3", "duplicate"), 0);
+        let ids = ["primary", "display2", "display3"].map(String::from);
+        assert_eq!(displays_without_monitor(ids.iter(), 2), ["display3"]);
+        assert_eq!(
+            displays_without_monitor(ids.iter(), 0),
+            ["display2", "display3"]
+        );
+    }
+
+    #[test]
+    fn a_suite_finds_the_size_realized_in_the_log() {
+        assert_eq!(
+            realized_line(true, "primary", (1242, 694, 1.5)),
+            "Wayland realized geometry for 'primary': 1242x694 @ scale 1.5",
+            "tests/e2e/matrix.spec.ts and cross_display_drag.spec.ts read this line"
+        );
+        assert_eq!(
+            realized_line(false, "display2", (800, 600, 1.0)),
+            "Remote realized geometry for 'display2': 800x600 @ scale 1"
+        );
     }
 }

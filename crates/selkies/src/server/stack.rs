@@ -21,11 +21,11 @@ use crate::audio::{AudioControl, VIRTUAL_MIC_SOURCE_NAMES};
 use crate::clipboard::Clipboard;
 use crate::core::Role;
 use crate::files::{CaptureSinkProvisioner, FilesState, SessionDirectory};
-use crate::gamepad::virtual_device::VirtualInputDevice;
 use crate::gamepad::{ConnId, GamepadHost, GamepadSlots, SlotAuthority};
 use crate::http::MetricsSource;
 use crate::http::supervisor::{ModeSupervisor, StreamingService};
-use crate::input::{Dispatcher, PointerSink, VirtualDeviceSink};
+use crate::input::{Dispatcher, PointerSink};
+use crate::server::devices::PublishedDevices;
 use crate::settings::settings;
 use crate::stats::metrics::Metrics as StatsMetrics;
 use crate::webcam::demand::Recorders;
@@ -75,6 +75,12 @@ impl StreamingService for LateService {
         match self.0.get() {
             Some(service) => service.diagnostics().await,
             None => Json::Object(serde_json::Map::new()),
+        }
+    }
+
+    async fn refresh_displays(&self) {
+        if let Some(service) = self.0.get() {
+            service.refresh_displays().await;
         }
     }
 }
@@ -128,6 +134,10 @@ impl StreamingService for WsStreaming {
     async fn diagnostics(&self) -> Json {
         self.service.diagnostics().await
     }
+
+    async fn refresh_displays(&self) {
+        self.service.refresh_after_display_change().await;
+    }
 }
 
 /// A connection's gamepad authority and its rumble, over the WebSockets registry.
@@ -171,64 +181,6 @@ impl PointerSink for WsPointerSink {
     fn pointer_echo(&self, conn: ConnId, action: &str) {
         if let Some(service) = self.0.get() {
             service.send_system_action(action, Some(conn));
-        }
-    }
-}
-
-/// The keyboard and pointer a session publishes (`publish_input_devices`), opened once the
-/// dispatcher can say whether the display reads kernel input.
-#[derive(Default)]
-pub struct PublishedDevices {
-    keyboard: OnceLock<Arc<VirtualInputDevice>>,
-    pointer: OnceLock<Arc<VirtualInputDevice>>,
-}
-
-impl PublishedDevices {
-    /// Open the devices where asked for, once per process, since applications hold them
-    /// across a transport switch.
-    pub async fn open(&self, dispatcher: &Arc<Dispatcher>) {
-        use crate::gamepad::virtual_device::{publish_wanted, published_device_specs};
-        let (wanted, dir) = {
-            let s = settings();
-            (
-                publish_wanted(s.publish_input_devices().on, s.wayland_host_display()),
-                crate::settings::socket_dir(s.js_socket_path()),
-            )
-        };
-        if !wanted || self.keyboard.get().is_some() {
-            return;
-        }
-        let kernel = !dispatcher.display_reads_kernel_input().await;
-        for spec in published_device_specs() {
-            let device = VirtualInputDevice::from_spec(&spec, std::path::Path::new(&dir));
-            if !device.open(kernel).await {
-                warn!(target: "input", "Published device {} could not be opened", spec.name);
-                continue;
-            }
-            let slot = if spec.key == "keyboard" {
-                &self.keyboard
-            } else {
-                &self.pointer
-            };
-            let _ = slot.set(device);
-        }
-    }
-}
-
-impl VirtualDeviceSink for PublishedDevices {
-    fn key(&self, evdev_code: u32, down: bool) {
-        if let Some(device) = self.keyboard.get() {
-            device.emit(
-                crate::gamepad::abi::EV_KEY,
-                evdev_code as u16,
-                i32::from(down),
-            );
-        }
-    }
-
-    fn pointer(&self, ev_type: u16, code: u16, value: i32) {
-        if let Some(device) = self.pointer.get() {
-            device.emit(ev_type, code, value);
         }
     }
 }
@@ -278,9 +230,7 @@ impl host::Supervisor for TransportSupervisor {
             return;
         }
         tokio::spawn(async move {
-            let child = tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(&command)
+            let child = super::platform::hook_command(&command)
                 .kill_on_drop(true)
                 .spawn();
             let mut child = match child {

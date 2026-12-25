@@ -39,7 +39,7 @@ use smithay::utils::{Physical, Rectangle};
 
 use crate::pipewire::*;
 use crate::wayland::cursor::CursorJob;
-use crate::wayland::host::{CursorSprite, FrameSink, HostCpuFrame, HostFrame, now_ns, trace};
+use crate::wayland::host::{CursorSprite, FrameSink, HostCpuFrame, HostFrame, trace};
 
 const FOURCC_XR24: u32 = 0x3432_5258;
 const FOURCC_AR24: u32 = 0x3432_5241;
@@ -247,7 +247,7 @@ pub fn note_host_motion(motion: u64) {
     if sent.len() == HOST_MOTIONS_KEPT {
         sent.pop_front();
     }
-    sent.push_back((motion, now_ns()));
+    sent.push_back((motion, crate::clock::now_ns()));
 }
 
 /// The newest motion number of `sent` handed over at or before `stamp`; 0 before any.
@@ -1084,7 +1084,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
     };
     // Take everything queued: cursor-only buffers go straight back, and of several frames
     // only the newest is worth publishing.
-    let arrival = now_ns();
+    let arrival = crate::clock::now_ns();
     let period_ns = 1_000_000_000_000 / i64::from(shared.cfg.lock().unwrap().fps_milli.max(1000));
     let mut newest: Option<ptr::NonNull<PwBuffer>> = None;
     loop {
@@ -1122,7 +1122,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
     let idx = unsafe { (*newest).user_data } as usize;
     let generation = shared.generation.load(Ordering::Acquire);
     let pts = header_pts(buf);
-    let arrival = now_ns();
+    let arrival = crate::clock::now_ns();
     let (stamp_ns, refusal) = shared
         .stamps
         .lock()

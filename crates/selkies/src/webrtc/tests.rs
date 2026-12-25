@@ -14,6 +14,8 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use selkies_rtc::ice::IceTopology;
@@ -26,22 +28,27 @@ use crate::audio::AudioPacket;
 use crate::clipboard::outbound::ClipboardHost;
 use crate::clipboard::{Clipboard, Payload, Policy as ClipboardPolicy, Session};
 use crate::display::{Layout, Layouts};
+use crate::http::testing::rerun_alone;
+use crate::input::InputHost;
+use crate::remote::display::RemoteDisplay;
+use crate::remote::{ONE_DISPLAY, tests as remote};
 use crate::stats::StreamWatch;
 use crate::webrtc::channel::{ChannelOut, ChannelTx};
 use crate::webrtc::engine::{EngineHost, PeerRequest, RtcEngine};
-use crate::webrtc::host::{DisplayPlane, PipelineFactory, WebRtcDeps};
-use crate::webrtc::peer::ChannelKind;
+use crate::webrtc::host::{DisplayPlane, PipelineFactory, PixelPipelines, ServerPlane, WebRtcDeps};
+use crate::webrtc::peer::{ChannelKind, PeerState};
 use crate::webrtc::pipeline::{
     MediaPipeline, PipelineAudio, PipelineConfig, PipelineHost, PixelPipeline,
 };
 use crate::webrtc::service::{Timings, WebRtcService};
-use crate::webrtc::wiring::RtcClipboardHost;
+use crate::webrtc::wiring::{RtcClipboardHost, RtcInputHost};
 use crate::ws::host::{CaptureHandle, LayoutOutcome};
 use crate::ws::steer::{RateHold, START_KBPS, start_kbps};
 use crate::ws::testkit::{
-    FakeCapture, FakeClipboard, FakeInput, FakeStats, FakeSupervisor, FakeTokens, FakeWebcam,
-    settings_installed,
+    FakeCapture, FakeCaptures, FakeClipboard, FakeInput, FakeStats, FakeSupervisor, FakeTokens,
+    FakeWebcam, settings_installed,
 };
+use crate::ws::wiring::{Captures, DispatcherInput};
 
 type Log = Arc<Mutex<Vec<String>>>;
 type Rect = (i32, i32, i32, i32);
@@ -289,6 +296,12 @@ struct FakePlane {
     /// Holds the next resize, once it is logged as `resizing`, until notified: a mode-set in
     /// flight.
     hold_resize: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// The size every resize comes to, whatever it asked for.
+    refuses: Mutex<Option<(i32, i32)>>,
+    /// Whether the displays are the monitors of a host.
+    monitors: AtomicBool,
+    /// Whether the host was arranged for pages and not put back.
+    arranged: AtomicBool,
 }
 
 impl FakePlane {
@@ -301,12 +314,28 @@ impl FakePlane {
             capability: Mutex::new((true, String::new())),
             refresh: Mutex::new(None),
             hold_resize: Mutex::new(None),
+            refuses: Mutex::new(None),
+            monitors: AtomicBool::new(false),
+            arranged: AtomicBool::new(false),
         })
     }
 }
 
 #[async_trait]
 impl DisplayPlane for FakePlane {
+    fn host_monitors(&self) -> bool {
+        self.monitors.load(Ordering::Relaxed)
+    }
+
+    async fn ensure_virtual_primary(&self) {
+        self.arranged.store(true, Ordering::Relaxed);
+    }
+
+    async fn restore_virtual_primary(&self) {
+        self.log.lock().push("restore".into());
+        self.arranged.store(false, Ordering::Relaxed);
+    }
+
     async fn ensure_window_manager(&self, _display_count: usize) {}
 
     async fn retire_displays(&self) {}
@@ -334,6 +363,7 @@ impl DisplayPlane for FakePlane {
             hold.notified().await;
         }
         *self.refresh.lock() = Some(fps);
+        let (w, h) = self.refuses.lock().unwrap_or((w, h));
         self.log.lock().push(format!("root {w} {h}"));
         *self.root.lock() = (w, h);
         Some((w, h))
@@ -465,6 +495,11 @@ struct Rig {
 
 impl Rig {
     fn new(root: (i32, i32), timings: Timings) -> Rig {
+        Rig::with(root, timings, |_| {})
+    }
+
+    /// A rig whose service is wired with what `edit` leaves of the stand-ins.
+    fn with(root: (i32, i32), timings: Timings, edit: impl FnOnce(&mut WebRtcDeps)) -> Rig {
         settings_installed();
         let log: Log = Log::default();
         let plane = FakePlane::new(&log, root);
@@ -475,23 +510,21 @@ impl Rig {
         let input = Arc::new(FakeInput::default());
         let tokens = Arc::new(FakeTokens::default());
         let supervisor = Arc::new(FakeSupervisor::default());
-        let service = WebRtcService::with_timings(
-            WebRtcDeps {
-                tokens: tokens.clone(),
-                clipboard: Arc::new(FakeClipboard),
-                display: plane.clone(),
-                pipelines: factory.clone(),
-                audio: None,
-                webcam: Arc::new(FakeWebcam),
-                stats: Arc::new(FakeStats),
-                supervisor: supervisor.clone(),
-                metrics: None,
-                rtc_metrics: None,
-            },
-            IceTopology::default(),
-            timings,
-        )
-        .expect("the service builds");
+        let mut deps = WebRtcDeps {
+            tokens: tokens.clone(),
+            clipboard: Arc::new(FakeClipboard),
+            display: plane.clone(),
+            pipelines: factory.clone(),
+            audio: None,
+            webcam: Arc::new(FakeWebcam),
+            stats: Arc::new(FakeStats),
+            supervisor: supervisor.clone(),
+            metrics: None,
+            rtc_metrics: None,
+        };
+        edit(&mut deps);
+        let service = WebRtcService::with_timings(deps, IceTopology::default(), timings)
+            .expect("the service builds");
         service.attach_input(input.clone());
         {
             let mut policy = service.policy.lock();
@@ -893,6 +926,7 @@ impl PipelineHost for FakePipelineHost {
 fn config(display: &str) -> PipelineConfig {
     PipelineConfig {
         display_id: display.to_string(),
+        monitor: None,
         encoder: "h264enc".into(),
         framerate: 30.0,
         video_bitrate: 8000.0,
@@ -980,9 +1014,22 @@ fn session_start(
     }
 }
 
-/// A browser's side of signaling, in process: its hello and its session request.
+/// A controller's side of signaling for `display`.
 async fn signaling_client(
     registry: &Arc<selkies_rtc::signaling::PeerRegistry>,
+    display: &str,
+) -> (
+    tokio::sync::mpsc::Sender<Inbound>,
+    selkies_rtc::signaling::SocketOutbox,
+) {
+    signaling_page(registry, "controller", 1, display).await
+}
+
+/// A browser's side of signaling, in process: its hello and its session request.
+async fn signaling_page(
+    registry: &Arc<selkies_rtc::signaling::PeerRegistry>,
+    client_type: &str,
+    slot: i64,
     display: &str,
 ) -> (
     tokio::sync::mpsc::Sender<Inbound>,
@@ -992,7 +1039,7 @@ async fn signaling_client(
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     let registry = registry.clone();
     tokio::spawn(async move { registry.serve(peer_socket, rx, "test", None, None).await });
-    let hello = json!({"client_type": "controller", "client_slot": 1, "display_id": display});
+    let hello = json!({"client_type": client_type, "client_slot": slot, "display_id": display});
     tx.send(Inbound::Text(format!("HELLO client {hello}")))
         .await
         .unwrap();
@@ -1068,6 +1115,83 @@ async fn secondary_gate_a_started_display_stays_registered() {
         assert_eq!(entry.encoder, st.seeds.encoder, "seeded");
     }
     assert!(rig.service.engine.peers.lock().get("client-3").is_some());
+    rig.service.shutdown().await;
+}
+
+/// Whether the rig's one viewer comes to stream `display`.
+async fn viewer_streams(rig: &Rig, display: &str) -> bool {
+    for _ in 0..200 {
+        let shown: Vec<String> = {
+            let peers = rig.service.engine.peers.lock();
+            let viewers = peers
+                .iter()
+                .filter(|(_, p)| p.client_type == ClientType::Viewer);
+            viewers.map(|(_, p)| p.display_id.clone()).collect()
+        };
+        if shown == [display] {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// A view-only link to a second display shows the primary until a controller streams that one, that
+/// one while it does, and the primary again, each move a session its page starts anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_viewer_is_shown_what_a_controller_streams() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.begin().await.unwrap();
+    let registry = rig.service.peer_registry().expect("running");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (_page, mut outbox) = signaling_page(&registry, "viewer", -1, "display2").await;
+    assert!(viewer_streams(&rig, "primary").await);
+    assert!(
+        !rig.service.st.lock().displays.contains_key("display2"),
+        "asking for a display opens none"
+    );
+
+    let (controller, _verdicts) = signaling_client(&registry, "display2").await;
+    let (code, reason) = wait_close(&mut outbox)
+        .await
+        .expect("sent to sign in again");
+    assert_eq!(code, 1001, "{reason}");
+    let (_page, mut outbox) = signaling_page(&registry, "viewer", -1, "display2").await;
+    assert!(viewer_streams(&rig, "display2").await);
+
+    controller.send(Inbound::CloseFrame).await.unwrap();
+    let (code, reason) = wait_close(&mut outbox)
+        .await
+        .expect("sent to sign in again");
+    assert_eq!(code, 1001, "{reason}");
+    let (_page, _outbox) = signaling_page(&registry, "viewer", -1, "display2").await;
+    assert!(viewer_streams(&rig, "primary").await);
+    rig.service.shutdown().await;
+}
+
+/// A second display the host cannot hold refuses its controller for good; a viewer of it goes on
+/// to the primary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_displays_viewer_signs_in_again() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.begin().await.unwrap();
+    let registry = rig.service.peer_registry().expect("running");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_controller, mut verdicts) = signaling_client(&registry, "display2").await;
+    for _ in 0..200 {
+        if !rig.service.engine.peers.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_page, mut outbox) = signaling_page(&registry, "viewer", -1, "display2").await;
+    assert!(viewer_streams(&rig, "display2").await);
+    rig.service
+        .drop_secondary("display2", "It does not fit.")
+        .await;
+    assert_eq!(wait_close(&mut verdicts).await.map(|c| c.0), Some(4000));
+    assert_eq!(wait_close(&mut outbox).await.map(|c| c.0), Some(1001));
     rig.service.shutdown().await;
 }
 
@@ -1388,7 +1512,6 @@ async fn a_channel_takes_still_updates_once_asked_clears_at_once_and_tiles_as_it
 /// nothing; a repeated one, and a heal through which nothing was sent, do not.
 #[tokio::test]
 async fn a_peer_that_connects_or_heals_asks_its_display_for_a_key_frame() {
-    use crate::webrtc::peer::PeerState;
     let (engine, host) = engine_rig();
     start(&engine, "p", ClientType::Controller, "primary").await;
     engine.on_connection_state("p", PeerState::Connected).await;
@@ -3035,9 +3158,8 @@ async fn owner_an_heir_that_held_no_size_is_told_it_owns_the_display() {
     }
 }
 
-/// A STUN server that never answers, for the peers the engine starts from here on: their
-/// server-reflexive gathering waits out its bound, holding their start. It answers nothing once
-/// dropped either.
+/// A STUN server that never answers, for the peers the engine starts from here on: their start
+/// waits the 300 ms an offer waits for one. It answers nothing once dropped either.
 fn silent_stun(rig: &Rig) -> std::net::UdpSocket {
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = silent.local_addr().unwrap();
@@ -3065,7 +3187,7 @@ async fn a_peer_still_gathering_keeps_its_display_consumed() {
             .start_rtc_connection(PeerRequest::new("b", ClientType::Controller, "primary"))
             .await
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         rig.service.engine.peers.lock().get("b").is_none(),
         "b is still gathering"
@@ -3096,7 +3218,7 @@ async fn an_aborted_start_leaves_its_display_releasable() {
             .start_rtc_connection(PeerRequest::new("b", ClientType::Controller, "primary"))
             .await
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     start.abort();
     assert!(start.await.is_err_and(|e| e.is_cancelled()));
     rig.service
@@ -3110,11 +3232,15 @@ async fn an_aborted_start_leaves_its_display_releasable() {
 }
 
 /// The owner's reload keeps the display while its new connection gathers against a STUN server
-/// that never answers, which outlasts the reconnect grace: its session has started, its peer
-/// connection is not in the engine yet.
+/// that never answers, which outlasts a reconnect grace of 50 ms: its session has started, its
+/// peer connection is not in the engine yet.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_a_reload_still_gathering_keeps_the_display() {
-    let rig = Rig::new((1920, 1080), quick());
+    let timings = Timings {
+        reconnect_grace_s: 0.05,
+        ..Timings::default()
+    };
+    let rig = Rig::new((1920, 1080), timings);
     rig.service.begin().await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     rig.peer("a", ClientType::Controller, "primary").await;
@@ -3142,7 +3268,7 @@ async fn owner_a_reload_still_gathering_keeps_the_display() {
     tx.send(Inbound::Text("SESSION server".into()))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     let reloaded = rig
         .service
         .st
@@ -3490,4 +3616,296 @@ async fn what_waits_is_told_the_primary_displays_controllers_as_they_connect() {
         assert!(waiting.iter().all(|m| m["data"] == player));
     }
     rig.service.shutdown().await;
+}
+
+/// The point a page names is one of the picture it was sent, which a capture may have scaled.
+#[tokio::test]
+async fn a_scaled_captures_points_are_named_in_the_desktops_pixels() {
+    let captures = Arc::new(FakeCaptures::default());
+    let rig = Rig::with((3840, 2160), quick(), |deps| {
+        deps.pipelines = Arc::new(PixelPipelines {
+            captures: captures.clone(),
+        });
+    });
+    let host = RtcInputHost {
+        service: rig.service,
+        screens: remote::screens(),
+    };
+    assert_eq!(host.video_to_native_scale("primary"), None);
+    let capture = captures.of("primary").expect("the primary has a capture");
+    *capture.native_scale.lock() = Some((2.0, 1.5));
+    assert_eq!(host.video_to_native_scale("primary"), Some((2.0, 1.5)));
+    assert_eq!(host.video_to_native_scale("display2"), None);
+}
+
+// Another machine's screen.
+
+/// A page over WebRTC on a session that shows another machine: its size, input, and clipboard are
+/// the machine's, as over WebSockets (`remote::tests`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webrtc_page_shows_and_drives_another_machine() {
+    if rerun_alone("webrtc::tests::a_webrtc_page_shows_and_drives_another_machine") {
+        return;
+    }
+    let peer = remote::Peer::serve((1024, 768), true);
+    remote::settings_for(&peer);
+    let machine = remote::machine();
+    let rig = Rig::with((0, 0), quick(), |deps| {
+        deps.display = Arc::new(ServerPlane(Arc::new(RemoteDisplay::new(machine.clone()))));
+        deps.pipelines = Arc::new(PixelPipelines {
+            captures: Arc::new(Captures {
+                remote: Some(machine.clone()),
+            }),
+        });
+    });
+    let dispatcher = remote::dispatcher(
+        &machine,
+        Arc::new(RtcInputHost {
+            service: rig.service.clone(),
+            screens: remote::screens(),
+        }),
+    );
+    dispatcher.connect().await;
+    let engine = rig.service.engine().clone();
+    let clipboard = Clipboard::new(
+        RtcClipboardHost::new(engine.clone()),
+        dispatcher.clone(),
+        Some(machine.clone()),
+        ClipboardPolicy::from_settings(),
+    );
+    dispatcher.set_clipboard(Arc::new(clipboard.clone()));
+    rig.service
+        .attach_input(Arc::new(DispatcherInput(dispatcher.clone())));
+
+    rig.service.begin().await.unwrap();
+    rig.peer("page", ClientType::Controller, "primary").await;
+    let (channel, mut told) = ChannelTx::recording();
+    {
+        let mut peers = engine.peers.lock();
+        let entry = peers.get_mut("page").unwrap();
+        entry.channel = Some(channel);
+        entry.state = PeerState::Connected;
+    }
+    let say = async |message: &str| {
+        engine
+            .on_input_channel_message(Message::Text(message.into()), ChannelKind::Input, "page")
+            .await;
+    };
+    say("r,1280x720").await;
+    rig.service.start_primary_media().await;
+    remote::shown(&machine, (1280, 720)).await;
+    remote::a_page_drives_the_machine(&peer, &clipboard, &say).await;
+
+    typed(&mut told);
+    say("r,800x600").await;
+    remote::shown(&machine, (800, 600)).await;
+    assert_eq!(peer.hears(), [remote::Said::Size(800, 600)]);
+    let resized = typed(&mut told)
+        .iter()
+        .any(|message| message.to_string().contains("800x600"));
+    assert!(resized, "the page is told the size it got");
+    assert_eq!(
+        rig.service.second_screen_availability(),
+        (false, ONE_DISPLAY.to_string())
+    );
+
+    // What the machine copies reaches the page.
+    clipboard.spawn_monitor();
+    let copied = BASE64.encode("from the machine");
+    let mut arrived = false;
+    for _ in 0..50 {
+        peer.copies("from the machine");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        arrived = typed(&mut told)
+            .iter()
+            .any(|message| message["data"]["content"] == copied.as_str());
+        if arrived {
+            break;
+        }
+    }
+    assert!(arrived);
+    clipboard.stop();
+    engine.stop_all_rtc_connections().await;
+}
+
+/// A host whose displays are its monitors.
+async fn monitors_rig() -> Rig {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.plane.monitors.store(true, Ordering::Relaxed);
+    rig.service.st.lock().host_monitors = true;
+    rig.service.begin().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    rig
+}
+
+async fn page_comes(rig: &Rig, id: &str) {
+    rig.service.apply_hello_size(Some((1280, 720))).await;
+    rig.peer(id, ClientType::Controller, "primary").await;
+    rig.service.start_primary_media().await;
+}
+
+fn arranged(rig: &Rig) -> bool {
+    rig.plane.arranged.load(Ordering::Relaxed)
+}
+
+async fn second_page(rig: &Rig) {
+    {
+        let mut st = rig.service.st.lock();
+        let seeds = st.seeds.clone();
+        let entry = crate::ws::state::DisplayState::new(&seeds, None, true, None);
+        st.displays.insert("display2".into(), entry);
+    }
+    rig.peer("c2", ClientType::Controller, "display2").await;
+    rig.service.on_resize_handler("800x600", "display2").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_page_arranges_the_host() {
+    let rig = monitors_rig().await;
+    page_comes(&rig, "c1").await;
+    rig.service.on_resize_handler("1300x700", "primary").await;
+    assert!(rig.primary().is_running());
+    assert!(arranged(&rig), "{:?}", rig.steps());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_viewer_alone_arranges_the_host() {
+    let rig = monitors_rig().await;
+    rig.peer("v1", ClientType::Viewer, "primary").await;
+    rig.service.start_primary_media().await;
+    assert!(rig.primary().is_running());
+    assert!(arranged(&rig), "{:?}", rig.steps());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_second_page_keeps_the_host_arranged() {
+    let rig = monitors_rig().await;
+    page_comes(&rig, "c1").await;
+    second_page(&rig).await;
+    assert!(arranged(&rig));
+    rig.service
+        .engine
+        .stop_rtc_connection("c1", "controller")
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!rig.service.consumer_flags("display2").is_empty());
+    assert!(arranged(&rig), "display2 still streams: {:?}", rig.steps());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_page_puts_the_host_back() {
+    let rig = monitors_rig().await;
+    page_comes(&rig, "c1").await;
+    second_page(&rig).await;
+    rig.service
+        .engine
+        .stop_rtc_connection("c1", "controller")
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    rig.service
+        .engine
+        .stop_rtc_connection("c2", "controller")
+        .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(rig.service.engine.peers.lock().iter().count(), 0);
+    assert!(!arranged(&rig), "nobody is there: {:?}", rig.steps());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_that_comes_back_is_sized_again() {
+    let rig = monitors_rig().await;
+    page_comes(&rig, "c1").await;
+    rig.service
+        .engine
+        .stop_rtc_connection("c1", "controller")
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(rig.steps().iter().any(|s| s == "restore"));
+    rig.log.lock().clear();
+    page_comes(&rig, "c2").await;
+    rig.service.on_resize_handler("1280x720", "primary").await;
+    assert!(
+        rig.steps().iter().any(|s| s.starts_with("root 1280 720")),
+        "{:?}",
+        rig.steps()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_that_never_connected_puts_the_host_back() {
+    let rig = monitors_rig().await;
+    rig.service.apply_hello_size(Some((1280, 720))).await;
+    rig.peer("c1", ClientType::Controller, "primary").await;
+    assert!(rig.steps().iter().any(|s| s == "root 1280 720"));
+    rig.service
+        .engine
+        .stop_rtc_connection("c1", "controller")
+        .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        rig.steps().iter().any(|s| s == "restore"),
+        "{:?}",
+        rig.steps()
+    );
+}
+
+/// The size an administrator set makes no monitor before there is a page for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manual_size_waits_for_the_first_page() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.plane.monitors.store(true, Ordering::Relaxed);
+    rig.service.st.lock().manual_dims = Some((1600, 900));
+    rig.service.begin().await.unwrap();
+    let sized = || rig.steps().iter().any(|s| s == "root 1600 900");
+    assert!(!sized(), "{:?}", rig.steps());
+    page_comes(&rig, "c1").await;
+    assert!(sized(), "{:?}", rig.steps());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resize_after_the_shutdown_makes_no_monitor() {
+    let rig = monitors_rig().await;
+    page_comes(&rig, "c1").await;
+    rig.service.shutdown().await;
+    rig.log.lock().clear();
+    rig.service.apply_hello_size(Some((1400, 800))).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !rig.steps().iter().any(|s| s.starts_with("root")),
+        "{:?}",
+        rig.steps()
+    );
+}
+
+/// The first page finds the driver resting, a later one finds it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manual_size_the_host_refused_is_asked_for_again() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.plane.monitors.store(true, Ordering::Relaxed);
+    rig.service.st.lock().manual_dims = Some((1600, 900));
+    *rig.plane.refuses.lock() = Some((1920, 1080));
+    rig.service.begin().await.unwrap();
+    page_comes(&rig, "c1").await;
+    rig.service
+        .engine
+        .stop_rtc_connection("c1", "controller")
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    *rig.plane.refuses.lock() = None;
+    rig.log.lock().clear();
+    page_comes(&rig, "c2").await;
+    assert!(
+        rig.steps().iter().any(|s| s == "root 1600 900"),
+        "{:?}",
+        rig.steps()
+    );
+}
+
+/// The size of the hello is for the virtual display, which has to be the primary one by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_is_arranged_before_its_first_resize() {
+    let rig = monitors_rig().await;
+    rig.service.apply_hello_size(Some((1280, 720))).await;
+    assert!(rig.steps().iter().any(|s| s == "root 1280 720"));
+    assert!(arranged(&rig), "{:?}", rig.steps());
 }

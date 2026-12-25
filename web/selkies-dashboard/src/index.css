@@ -194,6 +194,205 @@
   z-index: 2100;
 }
 
+/* The grid overview: the parent page's own stream fills the first cell and
+   each other display's embedded page fills its cell, wrapping into rows. The
+   core's inline canvas box and its container stay at the full window size, so
+   the page never resizes the remote desktop to a cell; only the painted sinks
+   are placed and fitted in the first cell while the grid is shown. */
+html[data-display-grid="true"] .video-container > video,
+html[data-display-grid="true"] .video-container > canvas {
+  object-fit: contain !important;
+}
+.video-container.display-switching > video,
+.video-container.display-switching > canvas {
+  object-fit: contain !important;
+}
+html[data-display-grid="true"] #app .video-container > video,
+html[data-display-grid="true"] #app .video-container > canvas,
+html[data-display-grid="true"] #app .video-container > #overlayInput {
+  position: fixed !important;
+  top: 0 !important;
+  left: 0 !important;
+  width: var(--display-grid-cell-w, 50vw) !important;
+  height: var(--display-grid-cell-h, 100vh) !important;
+  object-fit: contain !important;
+}
+html[data-display-grid="true"] #app .video-container > #overlayInput {
+  pointer-events: none;
+}
+html[data-embed="1"] .status-bar,
+html[data-embed="1"] #playButton {
+  display: none !important;
+}
+.display-grid {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  gap: 2px;
+  pointer-events: none;
+  background: transparent;
+}
+.display-grid-cell {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid color-mix(in oklab, var(--border) 55%, transparent);
+  border-radius: 6px;
+  overflow: hidden;
+  pointer-events: none;
+  background: transparent;
+}
+.display-grid-cell > iframe {
+  position: absolute;
+  border: 0;
+  background: #000;
+  pointer-events: none;
+}
+.display-grid-cell > button {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+  padding: 0;
+}
+.display-grid-label {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: color-mix(in oklab, var(--background) 82%, transparent);
+  padding: 4px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--foreground);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.25);
+  backdrop-filter: blur(6px);
+}
+.display-grid-cell > button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.display-grid-cell > button:hover .display-grid-label {
+  border-color: var(--primary);
+}
+.tool-menu-row { display: flex; align-items: center; gap: 2px; }
+.tool-menu-row > [data-slot="menu-item"]:first-child { flex: 1 1 auto; min-width: 0; }
+.tool-menu-row > .tool-menu-icon-action {
+  flex: 0 0 var(--menu-item-h);
+  width: var(--menu-item-h);
+  height: var(--menu-item-h);
+  min-width: var(--menu-item-h);
+  padding: 0;
+  justify-content: center;
+}
+.display-manager-dialog { font-size: 0.875rem; }
+.display-manager-body { min-height: 0; flex: 1 1 auto; overflow-y: auto; overflow-x: hidden; }
+.display-manager-footer { border-top: 1px solid var(--border); padding-top: 0.5rem; }
+.display-manager-sections { display: flex; flex-direction: column; gap: 0.85rem; }
+.display-manager-section { display: flex; flex-direction: column; gap: 0.4rem; }
+.display-manager-section + .display-manager-section {
+  border-top: 1px solid var(--border);
+  padding-top: 0.75rem;
+}
+.display-manager-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-height: 1.5rem;
+}
+.display-manager-section-title { font-size: 0.82rem; font-weight: 600; color: var(--muted-foreground); }
+.display-manager-pagination { display: flex; align-items: center; justify-content: flex-end; gap: 0.25rem; }
+.display-manager-count-control { display: inline-flex; align-items: center; gap: 0.35rem; }
+.display-manager-label { font-size: 0.75rem; font-weight: 600; color: var(--muted-foreground); white-space: nowrap; }
+.display-manager-count { min-width: 1.25rem; text-align: center; font-size: 0.8rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.display-manager-table-wrap { border: 1px solid var(--border); border-radius: 0.45rem; overflow-x: auto; }
+.display-manager-table { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
+.display-manager-table th {
+  text-align: left;
+  font-weight: 600;
+  font-size: 0.68rem;
+  color: var(--muted-foreground);
+  background: color-mix(in oklab, var(--muted) 55%, transparent);
+  padding: 0.3rem 0.55rem;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+.display-manager-table td { padding: 0.3rem 0.55rem; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.display-manager-table tbody tr:last-child td { border-bottom: 0; }
+.display-manager-table tbody tr:hover td { background: color-mix(in oklab, var(--muted) 32%, transparent); }
+.display-manager-display-row.is-current td { background: color-mix(in oklab, var(--primary) 7%, transparent); }
+.display-manager-display-cell { display: flex; align-items: center; gap: 0.45rem; min-width: 0; }
+.display-manager-display-name { display: flex; flex-direction: column; min-width: 0; line-height: 1.15; }
+.display-manager-device-name {
+  font-size: 0.64rem;
+  color: var(--muted-foreground);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.display-manager-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 0.25rem; white-space: nowrap; }
+.display-manager-adapter { display: inline-block; max-width: 11rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
+.display-manager-mode { display: flex; flex-direction: column; gap: 0.35rem; }
+.display-manager-mode-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }
+.display-manager-mode-buttons { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; }
+.display-manager-status { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.72rem; color: var(--muted-foreground); }
+.display-manager-status-dot { width: 0.45rem; height: 0.45rem; border-radius: 999px; background: var(--muted-foreground); }
+.display-manager-status.is-online { color: var(--color-green-600, #16a34a); }
+.display-manager-status.is-online .display-manager-status-dot { background: var(--color-green-500, #22c55e); }
+.display-manager-resolution-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 0.45rem;
+  background: var(--border);
+}
+.display-manager-resolution-item {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  min-height: 1.7rem;
+  padding: 0.1rem 0.25rem 0.1rem 0.5rem;
+  background: var(--popover);
+  font-size: 0.76rem;
+}
+.display-manager-resolution-item:last-child:nth-child(odd) { grid-column: span 2; }
+.display-manager-resolution-size { font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.display-manager-resolution-rates {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.display-manager-resolution-remove { flex: 0 0 auto; }
+.display-manager-add-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
+.display-manager-restart-note { margin-left: auto; }
+.display-manager-note { font-size: 0.72rem; color: var(--muted-foreground); }
+.display-manager-error { border: 1px solid var(--destructive); border-radius: 0.5rem; padding: 0.4rem 0.65rem; font-size: 0.78rem; color: var(--destructive); }
+@media (max-width: 640px) {
+  .display-manager-resolution-list { grid-template-columns: 1fr; }
+  .display-manager-resolution-item:last-child:nth-child(odd) { grid-column: auto; }
+  .display-manager-restart-note { margin-left: 0; }
+}
+
 /* Base UI portals (menus, tooltips, dialogs) are body children, so the
    dashboard root's stacking context would cover them where they overlap a
    panel; what they position takes the layer above it. Important, as the

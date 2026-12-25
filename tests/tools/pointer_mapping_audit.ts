@@ -20,7 +20,7 @@ import { join } from 'node:path';
 import vm from 'node:vm';
 import { Input } from '../../web/selkies-web-core/lib/input.ts';
 import { floorStreamSize, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE } from '../../web/selkies-web-core/lib/stream-density.ts';
-import { CORE, WEB, declaration, readSource } from './core_source.ts';
+import { CORE, WEB, declaration, listener, readSource } from './core_source.ts';
 import { type StandIn, bare } from './stand_in.ts';
 
 let failed = 0;
@@ -31,16 +31,23 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
     console.log(`${ok ? 'PASS' : 'FAIL'}  [pointer-mapping] ${label}  ${String(detail)}`);
 }
 
-/** The core function `name`, run over `scope` in place of the module's own variables. */
-function coreFunction(file: string, name: string, scope: Record<string, unknown>): (...args: number[]) => void {
-    const decl = declaration(readSource(file), name);
+/** The function that `body`, code of `file`, returns, over `scope` in place of the module's own variables. */
+function overScope(file: string, body: string, scope: Record<string, unknown>): (...args: number[]) => void {
     const build: unknown = vm.runInThisContext(
-        `(function (${Object.keys(scope).join(', ')}) { ${decl}; return ${name}; })`, { filename: file });
-    if (typeof build !== 'function') throw new Error(`${name} is not a function`);
+        `(function (${Object.keys(scope).join(', ')}) { ${body} })`, { filename: file });
+    if (typeof build !== 'function') throw new Error(`${file} does not build`);
     const run: unknown = Reflect.apply(build, undefined, Object.values(scope));
-    if (typeof run !== 'function') throw new Error(`${name} is not a function`);
+    if (typeof run !== 'function') throw new Error(`${file} gives no function`);
     return (...args: number[]): void => { Reflect.apply(run, undefined, args); };
 }
+
+/** The core function `name`, run over `scope` in place of the module's own variables. */
+function coreFunction(file: string, name: string, scope: Record<string, unknown>): (...args: number[]) => void {
+    return overScope(file, `${declaration(readSource(file), name)}; return ${name};`, scope);
+}
+
+/** The WebRTC core. */
+const RTC_CORE = join(WEB, 'selkies-wr-core.ts');
 
 /** A page whose stream is drawn over a box at a density. */
 interface Page {
@@ -110,8 +117,18 @@ function layOut({ transport, density, alignment, css, realized, floor = 0 }: Pag
             isSharedMode: false, updateCanvasImageRendering: nothing, syncSinkToCanvasStyle: nothing,
         })(width, height);
     } else {
-        coreFunction(join(WEB, 'selkies-wr-core.ts'), 'updateStreamDivergence', {
+        // The page is laid out before a frame says its size, and only the element's own event tells it after.
+        const nothing = (): void => {};
+        const frame = { width: sink.videoWidth, height: sink.videoHeight };
+        Object.assign(sink, { videoWidth: 0, videoHeight: 0 });
+        const updateStreamDivergence = coreFunction(RTC_CORE, 'updateStreamDivergence', {
             videoElement: sink, streamDensity: () => density, streamFillsBox, STREAM_FILL_TOLERANCE,
+        });
+        updateStreamDivergence();
+        Object.assign(sink, { videoWidth: frame.width, videoHeight: frame.height });
+        overScope(RTC_CORE, `return ${listener(readSource(RTC_CORE), 'videoElement', 'resize')};`, {
+            isSharedMode: false, input: null, persistentSettingsSent: false,
+            updateStreamDivergence, updateVideoImageRendering: nothing,
         })();
     }
     console.log = log;

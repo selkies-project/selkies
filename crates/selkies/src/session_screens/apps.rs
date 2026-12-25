@@ -45,8 +45,8 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use super::app_jobs::{FLUSH_INTERVAL, JobBoard, JobOp, JobState, Refused};
-use crate::commands::sessions::which;
-use crate::input::command::spawn_merged;
+use crate::core::which;
+use crate::input::command::{exit_code, spawn_merged};
 use crate::settings::{AppsCatalog, settings};
 
 /// The wrapper the apps panel works through.
@@ -355,11 +355,9 @@ impl AppsRunner {
             reason = "the app runner, given a name valid_app_name took"
         )]
         let mut command = Command::new(&runner);
-        command
-            .arg(op.verb())
-            .arg(app)
-            .process_group(0)
-            .kill_on_drop(true);
+        command.arg(op.verb()).arg(app).kill_on_drop(true);
+        #[cfg(target_os = "linux")]
+        command.process_group(0);
         let (mut child, mut reader) = match spawn_merged(command, &env) {
             Ok(pair) => pair,
             Err(e) => {
@@ -396,16 +394,11 @@ impl AppsRunner {
                 }
             }
         }
-        use std::os::unix::process::ExitStatusExt;
         let status = match exited {
             Some(status) => status,
             None => child.wait().await,
         }
         .ok()?;
-        Some(
-            status
-                .code()
-                .unwrap_or_else(|| -status.signal().unwrap_or(1)),
-        )
+        Some(exit_code(status))
     }
 }

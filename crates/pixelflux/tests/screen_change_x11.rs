@@ -6,6 +6,8 @@
 //! The agent's change-driven wait on X11, against an X server of its own. One test, since the
 //! process keeps one watcher of the root, on the display it first saw.
 
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::thread;

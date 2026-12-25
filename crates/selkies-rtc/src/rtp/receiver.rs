@@ -51,13 +51,14 @@
 //! An SSRC is the peer's to invent, so the per-source tables are bounded (`SOURCES_MAX`), and
 //! the NACK generator walks at most its reach for a jump in the numbering, whatever the jump.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use bytes::Bytes;
 
 use super::codecs::{self, Codec};
 use super::packet::{
-    HeaderExtensionsMap, RTP_HISTORY_SIZE, RtpPacket, uint16_add, uint16_gt, unwrap_rtx,
+    HeaderExtensionsMap, RTP_HISTORY_SIZE, RtpPacket, uint16_add, uint16_gt, uint32_add, uint32_gt,
+    unwrap_rtx,
 };
 use super::params::{CodecParameters, ReceiveParameters};
 use super::rate::RemoteBitrateEstimator;
@@ -70,61 +71,89 @@ use super::twcc::TwccReceiver;
 const MAX_MISORDER: u16 = 100;
 /// Sources tracked at most; a packet from another past these is dropped.
 pub const SOURCES_MAX: usize = 64;
-/// The audio jitter buffer holds this many packets and prefetches this many frames.
+/// The audio jitter buffer lets a packet out as the one this many after it arrives.
 const AUDIO_CAPACITY: u16 = 16;
-const AUDIO_PREFETCH: usize = 4;
-const VIDEO_CAPACITY: u16 = 128;
+const AUDIO_PREFETCH: u16 = 4;
+/// The video one holds as many as a NACK reaches back: a frame of more packets than it holds can
+/// never be whole.
+const VIDEO_CAPACITY: u16 = RTP_HISTORY_SIZE;
+/// How long a missing video packet is asked for and waited for, and how often it is asked for:
+/// the NACK or the retransmission can be lost too (RFC 4588 6.3).
+const VIDEO_WAIT_S: f64 = 1.0;
+const NACK_RETRY_S: f64 = 0.1;
+/// The least time between two key-frame requests over lost frames: each answer is large.
+const PLI_INTERVAL_S: f64 = 0.2;
+/// `VIDEO_WAIT_S` on the clock every video codec's RTP timestamps run on.
+const VIDEO_WAIT_TICKS: i64 = 90_000;
 
-/// Deduces the packets missing from what arrives.
+/// Deduces the packets missing from what arrives, and when to ask for each.
 #[derive(Default)]
 pub struct NackGenerator {
     pub max_seq: Option<u16>,
-    pub missing: BTreeSet<u16>,
+    /// The missing packets: when each was found missing, and when it was last asked for.
+    missing: BTreeMap<u16, (f64, Option<f64>)>,
 }
 
 impl NackGenerator {
-    /// Mark a new packet as received; whether it showed a packet missing.
-    pub fn add(&mut self, sequence_number: u16) -> bool {
+    /// Mark a new packet as received at `now`, and those it shows missing.
+    pub fn add(&mut self, sequence_number: u16, now: f64) {
         let Some(max_seq) = self.max_seq else {
             self.max_seq = Some(sequence_number);
-            return false;
+            return;
         };
-        let mut missed = false;
         if uint16_gt(sequence_number, max_seq) {
             // Only the last RTP_HISTORY_SIZE are ever kept, so nothing older is walked.
             let gap = sequence_number.wrapping_sub(max_seq);
-            let first = if gap > RTP_HISTORY_SIZE {
+            let mut seq = if gap > RTP_HISTORY_SIZE {
                 sequence_number.wrapping_sub(RTP_HISTORY_SIZE)
             } else {
                 max_seq.wrapping_add(1)
             };
-            let mut seq = first;
             while seq != sequence_number {
-                self.missing.insert(seq);
-                missed = true;
+                self.missing.insert(seq, (now, None));
                 seq = seq.wrapping_add(1);
             }
             self.max_seq = Some(sequence_number);
         } else {
             self.missing.remove(&sequence_number);
         }
-        self.truncate();
-        missed
     }
 
-    /// Limit the missing packets tracked: otherwise the RTCP feedback grows indefinitely.
-    fn truncate(&mut self) {
+    /// The missing packets to ask for at `now`, oldest first across the sequence wrap: those not
+    /// asked for yet, and those whose answer is `NACK_RETRY_S` late.
+    pub fn due(&mut self, now: f64) -> Vec<u16> {
+        self.truncate(now);
+        let mut due = Vec::new();
+        for (seq, (_, asked)) in &mut self.missing {
+            if asked.is_none_or(|at| now - at >= NACK_RETRY_S) {
+                *asked = Some(now);
+                due.push(*seq);
+            }
+        }
+        self.sort(&mut due);
+        due
+    }
+
+    /// Limit the missing packets tracked, or the RTCP feedback grows indefinitely: to the last
+    /// RTP_HISTORY_SIZE, and to those the jitter buffer still waits for.
+    fn truncate(&mut self, now: f64) {
         if let Some(max_seq) = self.max_seq {
             let min_seq = uint16_add(max_seq, -i32::from(RTP_HISTORY_SIZE));
-            self.missing.retain(|seq| !uint16_gt(min_seq, *seq));
+            self.missing
+                .retain(|seq, (since, _)| !uint16_gt(min_seq, *seq) && now - *since < VIDEO_WAIT_S);
         }
     }
 
-    /// What is missing, oldest first across the sequence wrap.
-    pub fn missing_sorted(&self) -> Vec<u16> {
+    fn sort(&self, seqs: &mut [u16]) {
         let origin = self.max_seq.map_or(0, |m| m.wrapping_sub(RTP_HISTORY_SIZE));
-        let mut lost: Vec<u16> = self.missing.iter().copied().collect();
-        lost.sort_by_key(|seq| seq.wrapping_sub(origin));
+        seqs.sort_by_key(|seq| seq.wrapping_sub(origin));
+    }
+
+    /// What is missing, oldest first across the sequence wrap.
+    #[cfg(test)]
+    fn missing_sorted(&self) -> Vec<u16> {
+        let mut lost: Vec<u16> = self.missing.keys().copied().collect();
+        self.sort(&mut lost);
         lost
     }
 }
@@ -248,31 +277,41 @@ impl TimestampMapper {
 struct Buffered {
     sequence_number: u16,
     timestamp: u32,
+    marker: bool,
     data: Bytes,
     codec: Codec,
+    /// It came on the RTX stream.
+    retransmitted: bool,
 }
 
 /// A frame the jitter buffer completed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JitterFrame {
+    pub codec: Codec,
     pub data: Bytes,
     pub timestamp: u32,
+    /// Frames before it were dropped, so it may predict from one the decoder never saw.
+    after_loss: bool,
 }
 
-/// Holds packets by sequence number until a frame is whole: a frame is complete when every
-/// packet of it is in and a packet of the next has arrived, and `prefetch` frames beyond it
-/// have too.
+/// Holds packets by sequence number until a frame is whole: every packet of it is in, the last
+/// told by its marker bit on a video track (RFC 6184 5.1, RFC 7741 4.1) or by a packet of the
+/// next frame. On an audio track every packet is a frame, let out as the one `prefetch` after it
+/// arrives: a hole is passed over in its turn, since nothing repairs it but the packets behind it
+/// (RED), and waiting on longer would only silence them and leave the track that much later.
 pub struct JitterBuffer {
     capacity: u16,
     origin: Option<u16>,
     packets: Vec<Option<Buffered>>,
-    prefetch: usize,
+    prefetch: u16,
     is_video: bool,
+    /// Frames of a video track were dropped since the last one let out.
+    dropped: bool,
 }
 
 impl JitterBuffer {
     /// `capacity` is a power of two.
-    pub fn new(capacity: u16, prefetch: usize, is_video: bool) -> Self {
+    pub fn new(capacity: u16, prefetch: u16, is_video: bool) -> Self {
         debug_assert!(capacity.is_power_of_two());
         Self {
             capacity,
@@ -280,12 +319,13 @@ impl JitterBuffer {
             packets: vec![None; capacity as usize],
             prefetch,
             is_video,
+            dropped: false,
         }
     }
 
-    /// Take a packet; whether a PLI is due, and the frame it completed.
-    fn add(&mut self, packet: Buffered) -> (bool, Option<JitterFrame>) {
-        let mut pli = false;
+    /// Take a packet; whether it dropped frames, and those let out, oldest first.
+    fn add(&mut self, packet: Buffered) -> (bool, Vec<JitterFrame>) {
+        let mut dropped = false;
         let seq = packet.sequence_number;
         let (mut delta, misorder) = match self.origin {
             None => {
@@ -295,14 +335,21 @@ impl JitterBuffer {
             Some(origin) => (seq.wrapping_sub(origin), origin.wrapping_sub(seq)),
         };
         if misorder < delta {
-            if misorder >= MAX_MISORDER {
+            // One far behind is a sender that restarted its numbering, but on the RTX stream it
+            // is a copy the page probes the path with or that came too late (RFC 4588 4).
+            if misorder >= MAX_MISORDER && !packet.retransmitted {
                 self.remove(self.capacity);
                 self.origin = Some(seq);
                 delta = 0;
-                pli = self.is_video;
+                dropped = self.is_video;
             } else {
-                return (pli, None);
+                return (dropped, Vec::new());
             }
+        }
+        if !self.is_video {
+            let frames = self.play_out((delta + 1).saturating_sub(self.prefetch));
+            self.packets[(seq % self.capacity) as usize] = Some(packet);
+            return (dropped, frames);
         }
         if delta >= self.capacity {
             // Remove just enough frames to fit the received packets.
@@ -310,52 +357,111 @@ impl JitterBuffer {
             if self.smart_remove(excess) {
                 self.origin = Some(seq);
             }
-            pli = pli || self.is_video;
+            dropped = true;
         }
         let pos = (seq % self.capacity) as usize;
+        let newest = packet.timestamp;
         self.packets[pos] = Some(packet);
-        (pli, self.remove_frame())
+        self.dropped |= dropped;
+        let mut frames = self.remove_frames();
+        // A video frame a second behind is not coming whole any more.
+        while let Some(missing) = self.overdue(newest) {
+            self.smart_remove(missing + 1);
+            dropped = true;
+            self.dropped = true;
+            frames.extend(self.remove_frames());
+        }
+        (dropped, frames)
+    }
+
+    /// Where the first packet missing is, counted from the origin, once the oldest packet held
+    /// is `VIDEO_WAIT_TICKS` behind `newest` and one is held behind the hole.
+    fn overdue(&self, newest: u32) -> Option<u16> {
+        let origin = self.origin?;
+        let (mut missing, mut oldest) = (None, None);
+        for count in 0..self.capacity {
+            let Some(packet) = self.slot(origin.wrapping_add(count)) else {
+                missing = missing.or(Some(count));
+                continue;
+            };
+            let oldest = *oldest.get_or_insert(packet.timestamp);
+            if !uint32_gt(newest, uint32_add(oldest, VIDEO_WAIT_TICKS)) {
+                return None;
+            }
+            if missing.is_some() {
+                return missing;
+            }
+        }
+        None
+    }
+
+    /// Let out the packets held in the first `count` places of an audio track.
+    fn play_out(&mut self, count: u16) -> Vec<JitterFrame> {
+        let Some(origin) = self.origin else {
+            return Vec::new();
+        };
+        self.origin = Some(origin.wrapping_add(count));
+        (0..count.min(self.capacity))
+            .filter_map(|i| self.packets[(origin.wrapping_add(i) % self.capacity) as usize].take())
+            .map(|packet| JitterFrame {
+                codec: packet.codec,
+                data: packet.data,
+                timestamp: packet.timestamp,
+                after_loss: false,
+            })
+            .filter(|frame| !frame.data.is_empty())
+            .collect()
+    }
+
+    fn remove_frames(&mut self) -> Vec<JitterFrame> {
+        let mut frames = Vec::new();
+        while let Some(mut frame) = self.remove_frame() {
+            // Padding sent after a frame's marked packet makes a frame of nothing.
+            if !frame.data.is_empty() {
+                frame.after_loss = std::mem::take(&mut self.dropped);
+                frames.push(frame);
+            }
+        }
+        frames
     }
 
     fn remove_frame(&mut self) -> Option<JitterFrame> {
         let origin = self.origin?;
-        let mut frame = None;
-        let mut frames = 0;
-        let mut parts: Vec<Bytes> = Vec::new();
-        let mut codec = None;
-        let mut remove = 0;
-        let mut timestamp = None;
+        let (mut end, mut timestamp) = (None, None);
         for count in 0..self.capacity {
-            let pos = (origin.wrapping_add(count) % self.capacity) as usize;
-            let Some(packet) = &self.packets[pos] else {
+            let packet = self.slot(origin.wrapping_add(count))?;
+            if timestamp.is_some_and(|ts| ts != packet.timestamp) {
+                end = Some(count);
                 break;
-            };
-            match timestamp {
-                None => timestamp = Some(packet.timestamp),
-                Some(ts) if packet.timestamp != ts => {
-                    // A complete frame: only the first is stored.
-                    if frame.is_none() {
-                        frame = Some(JitterFrame {
-                            data: codecs::assemble(codec.unwrap_or(packet.codec), &parts),
-                            timestamp: ts,
-                        });
-                        remove = count;
-                    }
-                    frames += 1;
-                    if frames >= self.prefetch {
-                        self.remove(remove);
-                        return frame;
-                    }
-                    parts.clear();
-                    codec = None;
-                    timestamp = Some(packet.timestamp);
-                }
-                Some(_) => {}
             }
-            codec = codec.or(Some(packet.codec));
-            parts.push(packet.data.clone());
+            timestamp = Some(packet.timestamp);
+            if packet.marker {
+                end = Some(count + 1);
+                break;
+            }
         }
-        None
+        let end = end?;
+        let first = self.slot(origin)?;
+        let (codec, timestamp) = (first.codec, first.timestamp);
+        let parts: Vec<Bytes> = (0..end)
+            .filter_map(|count| Some(self.slot(origin.wrapping_add(count))?.data.clone()))
+            .collect();
+        let data = if parts.iter().all(Bytes::is_empty) {
+            Bytes::new()
+        } else {
+            codecs::assemble(codec, &parts)
+        };
+        self.remove(end);
+        Some(JitterFrame {
+            codec,
+            data,
+            timestamp,
+            after_loss: false,
+        })
+    }
+
+    fn slot(&self, sequence_number: u16) -> Option<&Buffered> {
+        self.packets[(sequence_number % self.capacity) as usize].as_ref()
     }
 
     fn remove(&mut self, count: u16) {
@@ -414,6 +520,10 @@ pub struct RtpReceiver {
     enabled: bool,
     codecs: HashMap<u8, CodecParameters>,
     jitter: JitterBuffer,
+    /// Frames were dropped and no key frame came since: those that come predict from pictures
+    /// the decoder lacks, and would show as smears where they decode at all.
+    needs_key: bool,
+    last_pli: Option<f64>,
     nack: Option<NackGenerator>,
     estimator: Option<RemoteBitrateEstimator>,
     rtx_ssrc: HashMap<u32, u32>,
@@ -439,6 +549,8 @@ impl RtpReceiver {
             } else {
                 JitterBuffer::new(VIDEO_CAPACITY, 0, true)
             },
+            needs_key: false,
+            last_pli: None,
             nack: (!is_audio).then(NackGenerator::default),
             estimator: (!is_audio).then(RemoteBitrateEstimator::new),
             rtx_ssrc: HashMap::new(),
@@ -512,9 +624,7 @@ impl RtpReceiver {
     /// state. Returns the frames it completed, oldest first. On a video track a packet that
     /// fills a hole, or a hole given up on, completes every frame queued behind it at once; one
     /// left queued would keep the buffer that deep for good where a frame is one packet, since
-    /// each packet that arrives lets one frame out. An audio track lets one frame out a packet
-    /// as before: it asks for no retransmission, so its buffer gives a hole up only once full,
-    /// and draining it then would turn each lost packet into a stall of most of the buffer.
+    /// each packet that arrives lets one frame out.
     pub fn handle_rtp(
         &mut self,
         packet: RtpPacket,
@@ -522,34 +632,18 @@ impl RtpReceiver {
         now: f64,
         twcc: &mut TwccReceiver,
     ) -> Vec<ReceivedFrame> {
-        let Some(first) = self.receive(packet, arrival_ms, now, twcc) else {
-            return Vec::new();
-        };
-        let (codec, ssrc) = (first.codec, first.ssrc);
-        let mut frames = vec![first];
-        if self.is_audio {
-            return frames;
-        }
-        while let Some(frame) = self.jitter.remove_frame() {
-            frames.push(ReceivedFrame {
-                codec,
-                timestamp: self.mapper.map(frame.timestamp),
-                rtp_timestamp: frame.timestamp,
-                data: frame.data,
-                ssrc,
-            });
-        }
-        frames
+        self.receive(packet, arrival_ms, now, twcc)
+            .unwrap_or_default()
     }
 
-    /// `handle_rtp` up to the first frame the packet completed.
+    /// `handle_rtp`; `None` for a packet that reaches no buffer.
     fn receive(
         &mut self,
         packet: RtpPacket,
         arrival_ms: i64,
         now: f64,
         twcc: &mut TwccReceiver,
-    ) -> Option<ReceivedFrame> {
+    ) -> Option<Vec<ReceivedFrame>> {
         if !self.enabled {
             return None;
         }
@@ -598,7 +692,8 @@ impl RtpReceiver {
             return None;
         }
         let mut packet = packet;
-        if codec.is_rtx() {
+        let retransmitted = codec.is_rtx();
+        if retransmitted {
             let original_ssrc = *self.rtx_ssrc.get(&packet.ssrc)?;
             let apt = codec.apt()?;
             let media = self.codecs.get(&apt)?.clone();
@@ -608,11 +703,10 @@ impl RtpReceiver {
             packet = unwrap_rtx(&packet, apt, original_ssrc);
             codec = media;
         }
-        if let Some(nack) = self.nack.as_mut()
-            && nack.add(packet.sequence_number)
-        {
-            let lost = nack.missing_sorted();
-            if let Some(ssrc) = self.rtcp_ssrc {
+        if let Some(nack) = self.nack.as_mut() {
+            nack.add(packet.sequence_number, now);
+            let lost = nack.due(now);
+            if let Some(ssrc) = self.rtcp_ssrc.filter(|_| !lost.is_empty()) {
                 self.rtcp.push_back(
                     RtcpPacket::Rtpfb(RtpfbPacket::nack(ssrc, packet.ssrc, lost)).serialize(),
                 );
@@ -620,34 +714,52 @@ impl RtpReceiver {
         }
         let kind = Codec::from_mime(&codec.mime_type)?;
         let payload = packet.payload.to_bytes();
+        // A payload that does not parse adds nothing to its frame, but has come: left out, it would
+        // hold the frames behind it back as a lost packet does, and nothing sends it again.
         let data = if payload.is_empty() {
             Bytes::new()
         } else {
-            match codecs::depayload(kind, &payload) {
-                Ok(data) => data,
-                Err(e) => {
-                    log::debug!(target: "webrtc", "RTP payload parsing failed: {e}");
-                    return None;
-                }
-            }
+            codecs::depayload(kind, &payload).unwrap_or_else(|e| {
+                log::debug!(target: "webrtc", "RTP payload parsing failed: {e}");
+                Bytes::new()
+            })
         };
-        let (pli, frame) = self.jitter.add(Buffered {
+        let (dropped, mut frames) = self.jitter.add(Buffered {
             sequence_number: packet.sequence_number,
             timestamp: packet.timestamp,
+            marker: packet.marker,
             data,
             codec: kind,
+            retransmitted,
         });
-        if pli {
+        let let_out = frames.len();
+        frames.retain(|frame| {
+            self.needs_key |= frame.after_loss;
+            self.needs_key &= !codecs::is_keyframe(frame.codec, &frame.data);
+            !self.needs_key
+        });
+        // Asked for again with each frame that comes without one, as the request can be lost too,
+        // but not while the packets of one long frame come in.
+        let ask = dropped || frames.len() < let_out;
+        if ask
+            && (self.needs_key || self.jitter.dropped)
+            && self.last_pli.is_none_or(|at| now - at >= PLI_INTERVAL_S)
+        {
+            self.last_pli = Some(now);
             self.send_pli(packet.ssrc);
         }
-        let frame = frame?;
-        Some(ReceivedFrame {
-            codec: kind,
-            timestamp: self.mapper.map(frame.timestamp),
-            rtp_timestamp: frame.timestamp,
-            data: frame.data,
-            ssrc: packet.ssrc,
-        })
+        Some(
+            frames
+                .into_iter()
+                .map(|frame| ReceivedFrame {
+                    codec: frame.codec,
+                    timestamp: self.mapper.map(frame.timestamp),
+                    rtp_timestamp: frame.timestamp,
+                    data: frame.data,
+                    ssrc: packet.ssrc,
+                })
+                .collect(),
+        )
     }
 
     /// Handle one RTCP packet routed to this receiver: a sender report's time is echoed in
@@ -890,7 +1002,7 @@ mod tests {
             assert_eq!(out[1].rtp_timestamp, 3000);
             assert_eq!(
                 out.len(),
-                frames.len() - AUDIO_PREFETCH,
+                frames.len() - usize::from(AUDIO_PREFETCH),
                 "the buffer prefetches"
             );
         }
@@ -974,24 +1086,193 @@ mod tests {
     }
 
     #[test]
+    fn a_marked_packet_completes_its_frame_and_padding_after_it_makes_none() {
+        let mut r = receiver("video/VP8", 96, 90000, "video");
+        let mut twcc = TwccReceiver::new();
+        let mut send = |seq: u16, ts, marker, payload: &'static [u8]| {
+            let mut p = packet(96, seq, ts, Bytes::from_static(payload));
+            p.marker = marker;
+            r.handle_rtp(p, 0, 0.0, &mut twcc)
+        };
+        assert!(send(1, 0, false, &[0x90, 0, 1, 2]).is_empty());
+        let frame = send(2, 0, true, &[0x80, 0, 3]);
+        assert_eq!(frame.len(), 1, "whole without a packet of the next frame");
+        assert_eq!(&frame[0].data[..], &[1, 2, 3]);
+        assert!(send(3, 0, false, &[]).is_empty(), "padding on the stream");
+        let next = send(4, 3000, true, &[0x90, 0, 4]);
+        assert_eq!(next.len(), 1);
+        assert_eq!((next[0].rtp_timestamp, &next[0].data[..]), (3000, &[4][..]));
+    }
+
+    #[test]
+    fn a_retransmission_far_behind_does_not_reset_the_buffer() {
+        let mut r = receiver("video/VP8", 96, 90000, "video");
+        let mut twcc = TwccReceiver::new();
+        let frame = |seq: u16| {
+            let payload = Bytes::from_static(&[0x90, 0, 1]);
+            let mut p = packet(96, seq, 3000 * u32::from(seq), payload);
+            p.marker = true;
+            p
+        };
+        for seq in 0..300 {
+            assert_eq!(r.handle_rtp(frame(seq), 0, 0.0, &mut twcc).len(), 1);
+        }
+        let mut rtx = RtpPacket::new(120, 5000, 300, 8);
+        rtx.payload = Payload::one(Bytes::from_static(&[0, 100, 0x90, 0, 1]));
+        assert!(r.handle_rtp(rtx, 0, 0.0, &mut twcc).is_empty());
+        assert_eq!(r.take_rtcp().count(), 0, "no key frame is asked for");
+        assert_eq!(r.handle_rtp(frame(300), 0, 0.0, &mut twcc).len(), 1);
+        assert_eq!(r.take_rtcp().count(), 0);
+    }
+
+    #[test]
+    fn a_key_frame_of_three_hundred_packets_comes_out_whole() {
+        let frame = Bytes::from((0..350_000u32).map(|i| i as u8).collect::<Vec<_>>());
+        let payloads = vp8::packetize(&frame, 5);
+        assert!(payloads.len() > 290);
+        let mut r = receiver("video/VP8", 96, 90000, "video");
+        let mut twcc = TwccReceiver::new();
+        let mut out = Vec::new();
+        for (i, payload) in payloads.iter().enumerate() {
+            let mut p = packet(96, 65400u16.wrapping_add(i as u16), 0, payload.to_bytes());
+            p.marker = i + 1 == payloads.len();
+            out.extend(r.handle_rtp(p, 0, 0.0, &mut twcc));
+        }
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].data, frame);
+        assert_eq!(r.take_rtcp().count(), 0);
+    }
+
+    #[test]
+    fn a_frame_is_named_after_its_own_codec_not_the_one_that_let_it_out() {
+        let mut r = RtpReceiver::new("audio");
+        r.start(&ReceiveParameters {
+            codecs: vec![
+                CodecParameters::new("audio/red", 48000, 62),
+                CodecParameters::new("audio/opus", 48000, 61),
+            ],
+            ..Default::default()
+        });
+        let mut twcc = TwccReceiver::new();
+        let mut out = Vec::new();
+        // A page sends the frames too long for RED as plain Opus.
+        for (seq, pt) in [62, 61, 62, 62, 62, 62, 61].into_iter().enumerate() {
+            let p = packet(pt, seq as u16, 960 * seq as u32, Bytes::from_static(&[1]));
+            out.extend(r.handle_rtp(p, 0, 0.0, &mut twcc));
+        }
+        let codecs: Vec<Codec> = out.iter().map(|f| f.codec).collect();
+        assert_eq!(codecs, [Codec::Red, Codec::Opus, Codec::Red]);
+    }
+
+    #[test]
+    fn a_lost_microphone_packet_delays_none_behind_it() {
+        let mut r = receiver("audio/red", 96, 48000, "audio");
+        let mut twcc = TwccReceiver::new();
+        // The packet that lets each frame out, with 10 and 11 lost, 30 late, and 41 to 80 lost.
+        let mut let_out = Vec::new();
+        for seq in (0..100u16).filter(|s| ![10, 11, 30].contains(s) && !(41..=80).contains(s)) {
+            let mut arrive = |seq: u16| {
+                let start = 65500u16;
+                let payload = Bytes::from_static(&[1]);
+                let p = packet(96, start.wrapping_add(seq), 960 * u32::from(seq), payload);
+                for f in r.handle_rtp(p, 0, 0.0, &mut twcc) {
+                    let_out.push((f.rtp_timestamp / 960, u32::from(seq)));
+                }
+            };
+            arrive(seq);
+            if seq == 32 {
+                arrive(30);
+            }
+        }
+        for (frame, by) in &let_out {
+            let due = match frame + 4 {
+                10 | 11 => 12,
+                30 => 31,
+                41..=80 => 81,
+                seq => seq,
+            };
+            assert_eq!(*by, due, "frame {frame}");
+        }
+        let frames: Vec<u32> = let_out.iter().map(|(frame, _)| *frame).collect();
+        let expect: Vec<u32> = (0..96)
+            .filter(|f| ![10, 11].contains(f) && !(41..=80).contains(f))
+            .collect();
+        assert_eq!(frames, expect, "in order, and none but the lost missing");
+    }
+
+    #[test]
+    fn a_payload_that_does_not_parse_holds_no_frame_back() {
+        let mut r = receiver("video/H264", 96, 90000, "video");
+        let mut twcc = TwccReceiver::new();
+        // A slice, an end of stream NAL unit (its header alone), and the next frame.
+        let payloads: [&[u8]; 3] = [&[0x65, 1, 2], &[0x0B], &[0x41, 3]];
+        let mut out = Vec::new();
+        for (i, payload) in payloads.into_iter().enumerate() {
+            let ts = 3000 * (i as u32 / 2);
+            let mut p = packet(96, i as u16, ts, Bytes::from_static(payload));
+            p.marker = i > 0;
+            out.extend(r.handle_rtp(p, 0, 0.0, &mut twcc));
+        }
+        let data: Vec<&[u8]> = out.iter().map(|f| &f.data[..]).collect();
+        assert_eq!(
+            data,
+            [&[0, 0, 0, 1, 0x65, 1, 2][..], &[0, 0, 0, 1, 0x41, 3]]
+        );
+    }
+
+    #[test]
     fn nack_generator_tracks_its_reach_across_the_wrap() {
         let mut n = NackGenerator::default();
-        assert!(!n.add(65534));
-        assert!(n.add(1));
-        assert_eq!(n.missing_sorted(), vec![65535, 0]);
-        assert!(!n.add(0));
+        n.add(65534, 0.0);
+        assert!(n.due(0.0).is_empty());
+        n.add(1, 0.0);
+        assert_eq!(n.due(0.0), vec![65535, 0]);
+        n.add(0, 0.0);
         assert_eq!(n.missing_sorted(), vec![65535]);
-        assert!(n.add(30000));
+        n.add(30000, 0.0);
+        let lost = n.due(0.0);
         assert_eq!(
-            n.missing.len(),
+            lost.len(),
             RTP_HISTORY_SIZE as usize,
             "a jump keeps the reach only"
         );
-        assert!(
-            n.missing_sorted()
-                .windows(2)
-                .all(|w| w[1] == w[0].wrapping_add(1))
-        );
+        assert!(lost.windows(2).all(|w| w[1] == w[0].wrapping_add(1)));
+    }
+
+    #[test]
+    fn a_packet_that_does_not_come_is_asked_for_again_and_given_up_after_a_second() {
+        // 30 fps, two packets a frame, the second packet of frame 5 lost with its answers, a key
+        // frame at 45.
+        let mut r = receiver("video/VP8", 96, 90000, "video");
+        let mut twcc = TwccReceiver::new();
+        let (mut asked, mut plis, mut frames) = (Vec::new(), Vec::new(), Vec::new());
+        for i in (0..120u16).filter(|i| *i != 11) {
+            let (frame, now) = (u32::from(i / 2), f64::from(i / 2) / 30.0);
+            let payload: &[u8] = match i {
+                90 => &[0x90, 0, 0, 0, 0, 0x9D, 1, 0x2A],
+                _ => &[0x90, 0, 1],
+            };
+            let mut p = packet(96, i, 3000 * frame, Bytes::from_static(payload));
+            p.marker = i % 2 == 1;
+            let out = r.handle_rtp(p, 0, now, &mut twcc);
+            frames.extend(out.iter().map(|f| f.rtp_timestamp / 3000));
+            for c in r.take_rtcp() {
+                match &RtcpPacket::parse(&c).unwrap()[0] {
+                    RtcpPacket::Rtpfb(fb) => {
+                        assert_eq!(fb.lost, vec![11]);
+                        asked.push(now);
+                    }
+                    RtcpPacket::Psfb(_) => plis.push(now),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        assert!((8..=11).contains(&asked.len()), "{asked:?}");
+        assert!(asked.windows(2).all(|w| w[1] - w[0] >= 0.0999), "{asked:?}");
+        assert!((1.1..1.3).contains(&plis[0]), "a second after it: {plis:?}");
+        assert!(plis.len() == 2 && plis[1] - plis[0] >= 0.2, "{plis:?}");
+        let expect: Vec<u32> = (0..5).chain(45..60).collect();
+        assert_eq!(frames, expect, "none between the loss and the key frame");
     }
 
     #[test]
@@ -1025,7 +1306,7 @@ mod tests {
         r.handle_rtp(p(800, 3000), 0, 0.0, &mut twcc);
         let rtcp: Vec<Vec<u8>> = r.take_rtcp().collect();
         assert!(rtcp.iter().any(|c| matches!(&RtcpPacket::parse(c).unwrap()[0], RtcpPacket::Psfb(f) if f.fmt == RTCP_PSFB_PLI)));
-        r.handle_rtp(p(1400, 6000), 0, 0.0, &mut twcc);
+        r.handle_rtp(p(1400, 6000), 0, 1.0, &mut twcc);
         let rtcp: Vec<Vec<u8>> = r.take_rtcp().collect();
         assert!(rtcp.iter().any(|c| matches!(&RtcpPacket::parse(c).unwrap()[0], RtcpPacket::Psfb(f) if f.fmt == RTCP_PSFB_PLI)), "past the capacity too");
     }

@@ -922,18 +922,24 @@ async fn a_controller_of_another_tab_joins_beside_with_sharing_on() {
 }
 
 #[tokio::test]
-async fn a_secondary_displays_viewer_needs_its_controller() {
+async fn a_viewer_joins_whether_or_not_its_display_has_a_controller() {
     let registry = PeerRegistry::new(options(true));
-    let line =
+    let second =
         hello_json(json!({"client_type": "viewer", "client_slot": -1, "display_id": "display2"}));
-    let refused = Sock::join(&registry, None, &[&line]).await;
-    let (code, reason) = refused.close_args().expect("closed");
-    assert_eq!(code, 4000);
-    assert!(reason.contains("controller"), "{reason}");
-    let lone = Sock::join(&registry, None, &[&hello("viewer", -1)]).await;
-    assert!(
-        !lone.closed(),
-        "a viewer of the primary needs no controller"
+    for line in [second, hello("viewer", -1)] {
+        let viewer = Sock::join(&registry, None, &[&line]).await;
+        assert!(!viewer.closed(), "{line}");
+    }
+    let mut asked: Vec<String> = registry
+        .peer_ids()
+        .iter()
+        .filter_map(|id| Some(registry.peer(id)?.display_id))
+        .collect();
+    asked.sort();
+    assert_eq!(
+        asked,
+        ["display2", "primary"],
+        "the server reads what each asked for"
     );
 }
 

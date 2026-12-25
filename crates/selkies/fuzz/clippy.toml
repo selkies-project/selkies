@@ -1,0 +1,2 @@
+# The crate's own table (../clippy.toml) denies raw paths to the modules that handle requests; a fuzz
+# target handles none, and the harness writes its report.

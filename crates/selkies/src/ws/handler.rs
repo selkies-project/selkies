@@ -42,8 +42,10 @@
 //! state is now unowned: the primary's owner always qualifies, anything else only as the last
 //! input-capable client.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
 use std::os::fd::RawFd;
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,9 +71,10 @@ use crate::input::authority::{Admission, may_feed_microphone, page_put_to_use};
 use crate::settings::{WS_MAX_MESSAGE_BYTES, settings};
 use crate::stats::stats_request;
 use crate::ws::client::{
-    BOUNDED_SEND_SECONDS, Client, ClientId, Frame, NoLink, Perms, SocketLink, TcpLink,
-    bound_unsent, run_writer,
+    BOUNDED_SEND_SECONDS, Client, ClientId, Frame, NoLink, Perms, SocketLink, run_writer,
 };
+#[cfg(target_os = "linux")]
+use crate::ws::client::{TcpLink, bound_unsent};
 use crate::ws::flight::Said;
 use crate::ws::host::MicUplink;
 use crate::ws::link::MAX_UINT16_FRAME_ID;
@@ -103,6 +106,7 @@ type Acked = (u16, f64, Option<(f64, u64)>);
 /// The accepted socket's descriptor, as a request extension the listener adds: what the
 /// liveness watch and the frame count ask the kernel about. Without it a socket is judged by
 /// what stands in this process's own queue and by its pings.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
 pub struct PeerSocket(pub RawFd);
 
@@ -110,6 +114,7 @@ pub struct PeerSocket(pub RawFd);
 #[derive(Clone, Copy, Debug)]
 pub struct PeerInfo {
     pub remote: Option<SocketAddr>,
+    #[cfg(target_os = "linux")]
     pub fd: Option<RawFd>,
 }
 
@@ -128,6 +133,7 @@ impl PeerInfo {
             });
         PeerInfo {
             remote,
+            #[cfg(target_os = "linux")]
             fd: parts
                 .extensions
                 .get::<PeerSocket>()
@@ -206,6 +212,7 @@ async fn run_socket(
     query_role: String,
     query_slot: Option<String>,
 ) {
+    #[cfg(target_os = "linux")]
     let link: Box<dyn SocketLink> = match peer.fd {
         Some(fd) => {
             bound_unsent(fd);
@@ -213,6 +220,9 @@ async fn run_socket(
         }
         None => Box::new(NoLink),
     };
+    // Windows tells no count of what waits in a socket.
+    #[cfg(windows)]
+    let link: Box<dyn SocketLink> = Box::new(NoLink);
     let remote = peer
         .remote
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
@@ -786,7 +796,7 @@ impl Connection {
             }
             "REQUEST_KEYFRAME" => {
                 self.service
-                    .request_keyframe(&self.client, self.display_id.as_deref());
+                    .request_keyframe(&self.client, Some(&self.shown_display()));
                 return Flow::Continue(());
             }
             "START_AUDIO" => {
@@ -805,10 +815,7 @@ impl Connection {
         }
         if let Some(rest) = message.strip_prefix("LOST_FRAME ") {
             if let Ok(frame_id) = rest.trim().parse::<i64>() {
-                let target = self
-                    .display_id
-                    .clone()
-                    .unwrap_or_else(|| PRIMARY_DISPLAY.to_string());
+                let target = self.shown_display();
                 self.service.lost_frame(self.client.id, &target, frame_id);
             }
             return Flow::Continue(());
@@ -910,8 +917,20 @@ impl Connection {
         self.service.apply_decode_pace(&target, pace);
     }
 
-    /// `SETTINGS,{json}`: a viewer's joins the stream; a controller's seats it on its display, or
-    /// beside the display's owner, and applies what it changed.
+    /// The display this page is shown: its own, or the one a viewer was given.
+    fn shown_display(&self) -> Cow<'_, str> {
+        match &self.display_id {
+            Some(own) => Cow::Borrowed(own),
+            None => {
+                let reg = self.service.reg.lock();
+                Cow::Owned(reg.shown_to(self.client.id).to_string())
+            }
+        }
+    }
+
+    /// `SETTINGS,{json}`: a viewer's joins the stream, that of the display it asks for while a
+    /// controller streams that one ([`crate::ws::state::Registry::seat_viewer`]); a controller's
+    /// seats it on its display, or beside the display's owner, and applies what it changed.
     async fn handle_settings(&mut self, payload: &str) -> Flow {
         let parsed = match ClientSettings::parse(payload) {
             Ok(parsed) => parsed,
@@ -928,16 +947,18 @@ impl Connection {
             .audio
             .client_settings(id, parsed.audio_redundancy.unwrap_or(false));
         if self.client.is_viewer() {
-            info!(target: "ws", "Viewer {} joins the 'primary' stream.", self.client.remote);
+            let display_id = service.reg.lock().seat_viewer(id, &parsed.display_id);
+            info!(target: "ws", "Viewer {} joins the '{display_id}' stream.", self.client.remote);
             self.initial_settings_processed = true;
-            if !service.reg.lock().running.contains(PRIMARY_DISPLAY) {
+            if !service.reg.lock().running.contains(&display_id) {
                 service.ensure_viewer_capture().await;
             }
             service.broadcast_stream_resolution().await;
             // Only the joining viewer is reset; the IDR opens its key frame gate now, since an
             // infinite GOP schedules none.
-            self.client.reply(Frame::text("PIPELINE_RESETTING primary"));
-            service.schedule_idr_for_page(self.client.id, PRIMARY_DISPLAY);
+            self.client
+                .reply(Frame::text(format!("PIPELINE_RESETTING {display_id}")));
+            service.schedule_idr_for_page(self.client.id, &display_id);
             return Flow::Continue(());
         }
         let display_id = parsed.display_id.clone();
@@ -959,6 +980,17 @@ impl Connection {
                 }
                 return Flow::Break(());
             }
+        }
+        // A page of the host's monitors goes on to another on the same socket, where these are its
+        // first settings.
+        let left = self
+            .display_id
+            .take()
+            .filter(|left| *left != display_id && service.deps.display.host_monitors());
+        if let Some(left) = &left {
+            service.leave_display(left, id);
+            service.promote_co_controller(left).await;
+            self.initial_settings_processed = false;
         }
         self.display_id = Some(display_id.clone());
         self.tab_id.clone_from(&parsed.tab_id);
@@ -1020,6 +1052,15 @@ impl Connection {
             .collect();
         if display_id == PRIMARY_DISPLAY {
             service.tell_display_settings(&display_id, &beside).await;
+        }
+        if let Some(left) = left {
+            info!(target: "ws", "Client {} went from display '{left}' to '{display_id}'.", self.client.remote);
+            service.schedule_idr_for_page(id, &display_id);
+            let settings = json!({"type": "server_settings", "displayId": display_id,
+                "settings": service.settings_payload_for_display(&display_id)});
+            self.client.reply(Frame::text(settings.to_string()));
+            self.client
+                .reply(Frame::text(format!("DISPLAY_SWITCHED {display_id}")));
         }
         if initial {
             self.first_settings_applied(&display_id).await;
@@ -1083,12 +1124,14 @@ impl Connection {
     /// A second controller of the same tab, or of none, takes an owned display over: the old
     /// socket is killed (`supersede`). The entry is
     /// repointed before the close yields, so the superseded handler's teardown finds nothing it
-    /// owns and does not stop the capture being taken over.
+    /// owns and does not stop the capture being taken over. Off a host's own monitors the one second
+    /// display is `display2`, and a page of another takes its entry without a word to the one before.
     async fn kill_superseded(&mut self, display_id: &str) {
-        if display_id != PRIMARY_DISPLAY && display_id != "display2" {
+        let service = self.service.clone();
+        let numbered = display_id != PRIMARY_DISPLAY && display_id != "display2";
+        if numbered && !service.deps.display.host_monitors() {
             return;
         }
-        let service = self.service.clone();
         let id = self.client.id;
         let old = {
             let mut reg = service.reg.lock();
@@ -1127,9 +1170,13 @@ impl Connection {
         supersede(&old, &reason).await;
     }
 
-    /// A new secondary deactivates an existing different one: exactly one secondary at a time.
+    /// A new secondary deactivates an existing different one: exactly one secondary at a time,
+    /// unless the host has the monitors for several.
     async fn deactivate_other_secondary(&mut self, display_id: &str) {
         let service = self.service.clone();
+        if service.allows_parallel_secondaries() {
+            return;
+        }
         let id = self.client.id;
         let other = {
             let reg = service.reg.lock();
@@ -1153,6 +1200,7 @@ impl Connection {
                 .send_bounded(Frame::text("VIDEO_STOPPED"), BOUNDED_SEND_SECONDS)
                 .await;
         }
+        service.settle_viewers().await;
     }
 
     /// Register a new display entry, or take over an existing one: a warm takeover keeps the
@@ -1364,6 +1412,7 @@ impl Connection {
                     .reply(Frame::text(format!("PIPELINE_RESETTING {display_id}")));
             }
             self.client.reply(Frame::text("VIDEO_STARTED"));
+            service.settle_viewers().await;
             // The client clears its cursor canvas on tab hide.
             service.send_current_cursor(&self.client).await;
             return;
@@ -1384,7 +1433,8 @@ impl Connection {
 
     async fn start_shared_video(&mut self) {
         let service = self.service.clone();
-        if service.reg.lock().running.contains(PRIMARY_DISPLAY) {
+        let display_id = service.reg.lock().shown_to(self.client.id).to_string();
+        if service.reg.lock().running.contains(&display_id) {
             debug!(target: "ws", "START_VIDEO from shared client ({}): sending reset + IDR.", self.client.remote);
         } else {
             info!(target: "ws", "START_VIDEO from shared client ({}) with no active capture. Starting primary capture.", self.client.remote);
@@ -1394,8 +1444,9 @@ impl Connection {
                 return;
             }
         }
-        self.client.reply(Frame::text("PIPELINE_RESETTING primary"));
-        service.schedule_idr_for_page(self.client.id, PRIMARY_DISPLAY);
+        self.client
+            .reply(Frame::text(format!("PIPELINE_RESETTING {display_id}")));
+        service.schedule_idr_for_page(self.client.id, &display_id);
         service.send_current_cursor(&self.client).await;
     }
 
@@ -1430,6 +1481,7 @@ impl Connection {
                         d.video_active = false;
                     }
                     service.stop_capture_for_display(&display_id).await;
+                    service.settle_viewers().await;
                 }
             }
             None => {
@@ -1511,7 +1563,8 @@ impl Connection {
     /// The input dialect's gates, then the input stack: the gamepad slot (read live from the
     /// token table, so a re-slotted token lands on its next message), the secure-input check on
     /// the first comma-separated token, and a page beside the owner's `r,`/`s,`, which are the
-    /// owner's. A page on no display has nothing to resize.
+    /// owner's. A page on no display has nothing to resize; a collaborator, which is on none, acts
+    /// on the display it is shown.
     async fn handle_input(&mut self, message: &str) {
         let service = self.service.clone();
         let sizing = message.starts_with("r,") || message.starts_with("s,");
@@ -1519,8 +1572,8 @@ impl Connection {
             return;
         }
         if let Some(input) = service.input() {
-            let display = self.display_id.as_deref().unwrap_or(PRIMARY_DISPLAY);
-            input.on_message(message, display, self.client.id).await;
+            let display = self.shown_display();
+            input.on_message(message, &display, self.client.id).await;
         }
         if self.display_id.as_deref() == Some(PRIMARY_DISPLAY) && page_put_to_use(message) {
             // After the input, which lands on the layout its page shows.
@@ -1544,6 +1597,7 @@ impl Connection {
         let (relays, had_own_audio, owned_display) = {
             let mut reg = service.reg.lock();
             reg.clients.remove(&id);
+            reg.viewers.remove(&id);
             reg.repair_times.remove(&(id, "keyframe"));
             reg.repair_times.remove(&(id, "lost"));
             reg.video_paused.remove(&id);
@@ -1697,12 +1751,19 @@ pub(crate) async fn teardown_if_unclaimed(
     if held && let Some(input) = service.input() {
         input.release_held_input().await;
     }
-    service.st.lock().displays.remove(&display_id);
+    {
+        let mut st = service.st.lock();
+        let left = st.displays.remove(&display_id);
+        if let Some(left) = left.filter(|_| display_id == PRIMARY_DISPLAY) {
+            st.primary_left = Some(left.scale);
+        }
+    }
     {
         let mut reg = service.reg.lock();
         reg.owners.remove(&display_id);
         reg.links.remove(&display_id);
     }
+    service.drop_left_displays();
     service.deps.webcam.demand_sync(service.clone()).await;
     info!(target: "ws", "Client for '{display_id}' did not return within the grace period. Removing and triggering full display reconfiguration.");
     service.reconfigure_displays().await;

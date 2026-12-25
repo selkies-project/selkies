@@ -65,6 +65,21 @@ export function literal(text: string, name: string): string {
     throw new Error(`${name} is unterminated`);
 }
 
+/** The arrow function `target` is given for its `event`, to the brace that closes it, so an
+ *  audit runs what the core wired to it rather than the functions it calls. */
+export function listener(text: string, target: string, event: string): string {
+    const call = `${target}.addEventListener('${event}', `;
+    const at = text.indexOf(call);
+    if (at < 0) throw new Error(`${target} has no ${event} listener`);
+    const from = at + call.length;
+    let depth = 0;
+    for (let i = from; i < text.length; i++) {
+        if (text[i] === '{') depth++;
+        else if (text[i] === '}' && --depth === 0) return text.slice(from, i + 1);
+    }
+    throw new Error(`${target}'s ${event} listener is unterminated`);
+}
+
 /** Helpers a worker source splices in that its own module imports. */
 const IMPORTED: Record<string, (...args: never[]) => unknown> = { createStripeClock, createChunkStamp, createFrameFit, createPresentMeter, isSkiaWebKit };
 

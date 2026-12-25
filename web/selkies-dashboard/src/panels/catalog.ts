@@ -95,21 +95,21 @@ export const PANELS: PanelSpec[] = [
   },
   {
     id: "video", contentId: "settings-content", title: "sections.video.title", tab: "settingsTabs.video", kind: "settings",
-    shown: ({ panels }) => panels.video,
+    shown: ({ d, panels }) => !d.isViewer && !d.isViewShare && panels.video,
     cards: [
       { value: "format", title: "settingsSections.format", shown: ({ panels }) => panels.format, Body: FormatSettings },
       { value: "performance", title: "settingsSections.performance", shown: ({ panels }) => panels.performance, Body: PerformanceSettings },
     ],
   },
   {
-    id: "screen", contentId: "screen-settings-content", title: "sections.screen.title", tab: "settingsTabs.resolution", kind: "settings", shown: ({ panels }) => panels.screen,
+    id: "screen", contentId: "screen-settings-content", title: "sections.screen.title", tab: "settingsTabs.resolution", kind: "settings", shown: ({ d, panels }) => !d.isViewer && !d.isViewShare && panels.screen,
     cards: [
       { value: "display", title: "settingsSections.display", shown: () => true, Body: DisplaySettings },
       { value: "resolution", title: "settingsSections.resolution", shown: () => true, Body: ResolutionSettings },
     ],
   },
   {
-    id: "audio", contentId: "audio-settings-content", title: "sections.audio.title", tab: "settingsTabs.audio", kind: "settings", shown: ({ panels }) => panels.audio,
+    id: "audio", contentId: "audio-settings-content", title: "sections.audio.title", tab: "settingsTabs.audio", kind: "settings", shown: ({ d, panels }) => !d.isViewer && !d.isViewShare && panels.audio,
     cards: [
       { value: "quality", title: "settingsSections.quality", shown: ({ s }) => s.show.audioBitrate, Body: AudioQualitySettings },
       { value: "devices", title: "settingsSections.devices", shown: () => true, Body: AudioDeviceSettings },
@@ -157,14 +157,14 @@ export const PANELS: PanelSpec[] = [
   },
   {
     id: "shortcuts", contentId: "shortcuts-content", title: "sections.shortcuts.title", icon: Keyboard, kind: "panel",
-    shown: ({ d }) => d.renderable.shortcuts, Body: ShortcutsMenu,
+    shown: ({ d }) => !d.isViewer && !d.isViewShare && d.renderable.shortcuts, Body: ShortcutsMenu,
   },
 ];
 
 /** What every panel's `shown` reads, from the shared state. */
 export function usePanelContext(): PanelContext {
   const d = useDashboard();
-  return { d, panels: useSettingsPanels(), s: useSettings(), primary: !d.isSecondaryDisplay };
+  return { d, panels: useSettingsPanels(), s: useSettings(), primary: !d.isSecondaryDisplay && !d.isViewer && !d.isViewShare };
 }
 
 /** The cards of a settings panel the page shows. */

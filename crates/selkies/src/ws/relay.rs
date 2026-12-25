@@ -1439,7 +1439,7 @@ impl VideoRelay {
     }
 
     /// Test hook: the round trip floor the lag is read from, and the settled one in it.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn floors(&self) -> (Option<f64>, Option<f64>) {
         let inner = self.inner.lock();
         (inner.rtt_floor, inner.settled_floor)
@@ -1447,7 +1447,7 @@ impl VideoRelay {
 
     /// Test hook: the drain task hands the oldest `count` queued frames to the socket, which
     /// sends none yet; `unsent` grows by their bytes.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn hand(&self, count: usize, unsent: &std::sync::atomic::AtomicI64) {
         let mut inner = self.inner.lock();
         for _ in 0..count {
@@ -1465,7 +1465,7 @@ impl VideoRelay {
     }
 
     /// Test hook: `count` frames of a thousand bytes each handed to the socket and not sent.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn full(&self, count: usize, unsent: &std::sync::atomic::AtomicI64) {
         let mut inner = self.inner.lock();
         for _ in 0..count {
@@ -1477,7 +1477,7 @@ impl VideoRelay {
     }
 
     /// Test hook: marks standing for frames far behind.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn mark_far(&self, count: usize) {
         let mut inner = self.inner.lock();
         for i in 0..count {
@@ -1486,7 +1486,7 @@ impl VideoRelay {
     }
 
     /// Test hook: empty the backlog as a drain that sent at once would.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn clear_backlog(&self) {
         let mut inner = self.inner.lock();
         inner.backlog.clear();
@@ -1494,7 +1494,7 @@ impl VideoRelay {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::ws::client::Liveness;

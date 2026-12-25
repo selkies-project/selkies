@@ -20,12 +20,16 @@
 //!
 //! Every call blocks on the compositor thread's answer for up to two seconds, so each runs
 //! on a blocking thread of the runtime.
+//!
+//! On Windows no compositor runs, and `running` answers `None`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use log::{error, warn};
-use pixelflux::{Compositor, Error, OutputDesc};
+#[cfg(target_os = "linux")]
+use pixelflux::Compositor;
+use pixelflux::{Error, OutputDesc};
 
 use crate::core::PRIMARY_DISPLAY;
 
@@ -85,6 +89,7 @@ pub trait CompositorOutputs: Send + Sync + 'static {
     fn get_realized_geometry(&self, id: u32) -> Result<Option<(i32, i32, f64)>, Error>;
 }
 
+#[cfg(target_os = "linux")]
 impl CompositorOutputs for Compositor {
     fn list_outputs(&self) -> Result<Vec<OutputDesc>, Error> {
         Compositor::list_outputs(self)
@@ -137,7 +142,11 @@ impl WaylandOutputs {
 
     /// Output management over the running compositor, `None` before one runs.
     pub fn running() -> Option<WaylandOutputs> {
-        pixelflux::running_compositor().map(|c| WaylandOutputs::new(c))
+        #[cfg(target_os = "linux")]
+        let running = pixelflux::running_compositor().map(|c| WaylandOutputs::new(c));
+        #[cfg(windows)]
+        let running = None;
+        running
     }
 
     async fn blocking<T: Send + 'static>(
