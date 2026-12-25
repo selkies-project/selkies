@@ -1682,6 +1682,8 @@ mod tests {
     struct Mutter {
         typed: String,
         sets: Vec<(Option<String>, u32)>,
+        /// How many keymap changes have been carried out, the keyboard asked for added.
+        carried: usize,
         lost: usize,
         refused: usize,
         /// How long the next keymap change waits before it is carried out.
@@ -1896,6 +1898,7 @@ mod tests {
                         layout = index;
                     }
                     keyboard = Some(add(text.as_deref().unwrap_or(&base), layout));
+                    seen.lock().unwrap().carried += 1;
                     let _ = reply.send(Ok(()));
                 }
                 Ok(Ctl::Switch(text, index, done)) => {
@@ -2120,8 +2123,16 @@ mod tests {
         mutter.seen.lock().unwrap().delay_ms = 700;
         let injector = mutter.injector_tuned(IDLE_RESET, KEYMAP_CYCLE_LIMIT);
         injector.type_text("é");
-        std::thread::sleep(Duration::from_millis(1200));
+        let deadline = std::time::Instant::now() + PATIENCE;
+        while mutter.seen.lock().unwrap().carried == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         mutter.seen.lock().unwrap().delay_ms = 0;
+        // The worker reads the socket before it sends a key: once the key is typed, it has
+        // seen the keyboard the late change added.
+        injector.key(53, None, true);
+        injector.key(53, None, false);
+        assert!(mutter.wait_typed("x").ends_with('x'));
         drop(injector);
         assert_eq!(mutter.wait_reset().last(), Some(&(None, 0)));
     }
