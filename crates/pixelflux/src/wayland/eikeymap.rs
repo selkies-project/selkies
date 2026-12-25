@@ -354,6 +354,29 @@ mod tests {
         assert_eq!(keymap.key(E_ACUTE, 1), None, "é has no key on us");
     }
 
+    /// A character is typed on a key an X client can receive, at most 255: every evdev layout
+    /// also has `€` on `<I443>` and `$` on `<I442>`, past that, at the first level. So `€` is
+    /// typed with AltGr on de and fr, `$` with Shift on us, and `€` on us, which has it nowhere
+    /// else, counts as missing and is bound to a spare key.
+    #[test]
+    fn a_character_is_typed_on_a_key_an_x_client_receives() {
+        const EURO: u32 = 0x20ac;
+        const DOLLAR: u32 = 0x24;
+        for names in ["de", "fr"] {
+            let keymap = TextKeymap::new(layouts(names)).expect("layout compiles");
+            let (code, mods) = keymap.key(EURO, 0).expect("€ on the layout");
+            assert!(code <= 255, "€ on {code} on {names}");
+            assert_eq!(mods.len(), 1, "AltGr for € on {names}");
+        }
+        let mut us = TextKeymap::new(layouts("us")).expect("us compiles");
+        let (code, mods) = us.key(DOLLAR, 0).expect("$ on us");
+        assert_eq!((code, mods.len()), (13, 1), "$ on Shift+AE04");
+        assert_eq!(us.key(EURO, 0), None, "€ is past 255 alone on us");
+        let codes = us.bind(&[EURO]);
+        assert_eq!(us.key(EURO, 0).map(|k| k.0), codes.first().copied());
+        assert!(codes.iter().all(|c| (9..=255).contains(c)));
+    }
+
     /// A bound character sits on a spare key of one level, which Caps Lock cannot change, in
     /// the first layout only, which every layout of the keymap wraps to; the layouts keep
     /// their names, which is what GNOME's indicator labels them by.
