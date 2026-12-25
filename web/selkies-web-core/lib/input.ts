@@ -1975,6 +1975,7 @@ export class Input {
     _streamDensity!: number | null;
     m!: PointerMath | null;
     _layout!: DisplayLayout | null;
+    _onPicture!: boolean;
     _anchorX!: number | null;
     _anchorY!: number | null;
     _chromeInsetX!: number | null;
@@ -2178,6 +2179,8 @@ export class Input {
         this._streamDensity = null;
         this.m = null;
         this._layout = null;
+        /** Whether the pointer was on the picture when a button went down, or has been since (`_mapToLayout`). */
+        this._onPicture = false;
         // Viewport origin on the desktop, and the same relative to the browser
         // window; both null until two events have agreed on one.
         this._anchorX = null;
@@ -4340,6 +4343,7 @@ export class Input {
                             event.screenX, event.screenY)) {
                         this.x = Math.round(rx);
                         this.y = Math.round(ry);
+                        this._holdToDisplay();
                     }
                 } else {
                     this.x = 0; this.y = 0;
@@ -5106,6 +5110,7 @@ export class Input {
         }
         this.x = Math.max(0, Math.min(box.sinkW, Math.round(rx)));
         this.y = Math.max(0, Math.min(box.sinkH, Math.round(ry)));
+        this._holdToDisplay();
         return true;
     }
 
@@ -5182,6 +5187,17 @@ export class Input {
                b.originY + 1 < a.originY + a.h / a.scaleY;
     }
 
+    /**
+     * Holds a position that stays on this display to its pixels while it has
+     * a neighbor, whose first column or row is the one after its last.
+     */
+    _holdToDisplay(): void {
+        const L = this._layout;
+        if (!L) return;
+        this.x = Math.max(0, Math.min(L.ownW - 1, this.x));
+        this.y = Math.max(0, Math.min(L.ownH - 1, this.y));
+    }
+
     /** Whether a desktop position sits on the stream box `rect`'s page published. */
     _overNeighbor(rect: LayoutRect, screenX?: number, screenY?: number): boolean {
         if (!rect.crossable || !(rect.scaleX > 0) || !(rect.scaleY > 0) ||
@@ -5212,6 +5228,10 @@ export class Input {
      * its pointer, so an edge with no neighbor still pins and the dead corner
      * beside a shorter display stays unreachable.
      *
+     * Only a drag that has been on the picture leaves it. A pointer that holds
+     * no button past the box is over the bars or the margin beside it, and a
+     * press there stays on this display with the release that follows.
+     *
      * Runs per pointer event; allocation-free.
      * @param rx Own-scale remote X, relative to this display.
      * @param ry Own-scale remote Y.
@@ -5219,14 +5239,16 @@ export class Input {
      * @param syOwn Same for Y.
      * @param [screenX] Desktop position of the same point.
      * @param [screenY]
-     * @returns False inside this display or with no multi-display
-     *     layout, so the caller keeps its single-display behavior.
+     * @returns False where the position stays on this display, or with no
+     *     multi-display layout, so the caller keeps its single-display
+     *     behavior.
      */
     _mapToLayout(rx: number, ry: number, sxOwn: number, syOwn: number, screenX?: number, screenY?: number): boolean {
         const L = this._layout;
-        if (!L || (rx >= 0 && rx <= L.ownW && ry >= 0 && ry <= L.ownH)) {
-            return false;
-        }
+        if (!L) return false;
+        const inside = rx >= 0 && rx <= L.ownW && ry >= 0 && ry <= L.ownH;
+        if (inside || this.buttonMask === 0) this._onPicture = inside;
+        if (inside || !this._onPicture) return false;
         let gx = L.ownX + rx;
         let gy = L.ownY + ry;
         // The display nearest the raw point owns the overshoot's scale.
@@ -5441,6 +5463,7 @@ export class Input {
                         touchPoint.screenX, touchPoint.screenY)) {
                     this.x = Math.round(rx);
                     this.y = Math.round(ry);
+                    this._holdToDisplay();
                 }
             } else {
                 this.x = Math.round(touchPoint.clientX * dpr_for_input_coords);

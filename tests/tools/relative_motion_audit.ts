@@ -205,6 +205,37 @@ for (const dpr of [1, 1.25, 1.5, 2]) {
           input.x === 1920 && input.y === 0, `${input.x},${input.y}`);
 }
 
+// --- a second display beside this one -------------------------------------
+for (const ratio of [1, 2]) {
+    /** Where the wire has the pointer at each device pixel, a button held at those marked. */
+    const at = (input: AuditedInput, points: Array<[number, number, boolean]>): string => points.map(([x, y, held]) => {
+        input._calculateTouchCoordinates({ clientX: x / ratio, clientY: y / ratio });
+        input.buttonMask = held ? 1 : 0;
+        return `${input.x},${input.y}`;
+    }).join(' ');
+    /** An Input whose 1280x720 display has another to its right. */
+    const extended = (o: Parameters<typeof makeInput>[0]): AuditedInput => {
+        const input = makeInput(o);
+        input.cursorDiv = standIn<HTMLCanvasElement>({ style: { display: 'none' } });
+        input._watchScreenGeometry = (): void => {};
+        input.setDisplayLayouts({ primary: { x: 0, y: 0, w: 1280, h: 720, scale: ratio }, display2: { x: 1280, y: 0, w: 800, h: 600, scale: 1 } }, 'primary');
+        return input;
+    };
+    // A 1280x720 stream 7 device pixels into a window of 1295, which the box measures.
+    const sink = { tagName: 'CANVAS', width: 1280, height: 720,
+        getBoundingClientRect: () => ({ left: 7 / ratio, top: 0, width: 1280 / ratio, height: 720 / ratio }) };
+    let input = extended({ dpr: ratio, sink });
+    const click = at(input, [[1294, 100, false], [1294, 100, true], [1294, 100, false]]);
+    check(`a click in the margin at a ratio of ${ratio} stays on the last column`, click === '1279,100 1279,100 1279,100', click);
+    const drag = at(input, [[1287, 100, false], [1287, 100, true], [1000, 100, true], [1290, 100, true], [1290, 100, false], [1290, 100, false]]);
+    check(`a drag at a ratio of ${ratio} crosses from the picture on`,
+        drag.startsWith('1279,100 1279,100 993,100 128') && drag.endsWith(' 1279,100'), drag);
+    // A stream that fills its window goes by the window's own measures.
+    input = extended({ dpr: ratio });
+    const edge = at(input, [[1279.7, 719.7, false], [1279.7, 719.7, true], [1279.7, 719.7, false]]);
+    check(`a position within the last pixel at a ratio of ${ratio} is that pixel`, edge === '1279,719 1279,719 1279,719', edge);
+}
+
 // --- the remainder does not outlive the lock ------------------------------
 {
     const input = makeInput({ dpr: 1.5 });

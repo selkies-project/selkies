@@ -11,8 +11,11 @@
 // very pixel the pointer was on, as the motion before them does. A finger's
 // drag in direct touch is told from a tap only once the finger has moved, and
 // still has to take hold where the finger landed, or it grasps nothing as
-// narrow as a window's border. Both are read back from the X server, over
-// both transports.
+// narrow as a window's border. With a second display beside the first, a
+// pointer in the margin or over the bars around the first's picture has to
+// stay on that display's edge while it drags nothing, and so has a click made
+// there, where the neighbor's first column is the very next pixel. All are read back from the X server,
+// over both transports.
 import type { BrowserContext, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -62,15 +65,57 @@ async function touch(res: Checks, tag: string, page: Page, ctx: BrowserContext, 
         got.join(' ') === `Press ${200 * dpr},${200 * dpr} Release ${260 * dpr},${230 * dpr}`, got);
 }
 
+/** The pointer past the first page's picture, a second display's page beside it. */
+async function beside(res: Checks, tag: string, page: Page, ctx: BrowserContext, host: Host, watch: InputWatch, video: (page: Page) => Promise<unknown>): Promise<void> {
+    const second = await ctx.newPage();
+    await second.goto(`${page.url()}#display2-right`, { waitUntil: 'load' });
+    res.check(`${tag}: the second display streams`, await video(second) !== null, '');
+    await page.bringToFront();
+    /** Waits until the page's own display is `width` wide with the other beside it. */
+    const laid = (width: number): Promise<boolean> => page.waitForFunction((w) => {
+        const input: unknown = Reflect.get(window, 'webrtcInput');
+        const layout: unknown = typeof input === 'object' && input !== null ? Reflect.get(input, '_layout') : null;
+        return typeof layout === 'object' && layout !== null && Reflect.get(layout, 'ownW') === w;
+    }, width, { timeout: 20_000 }).then(() => true, () => false);
+    // A stream is of even size: the window's last column is a margin of one pixel.
+    res.check(`${tag}: the displays are laid out side by side`, await laid(WIDTH), '');
+    await sleep(1000);
+    await page.mouse.move(WIDTH, 100);
+    await sleep(300);
+    const edge = await host.pointer();
+    res.check(`${tag}: at the window's edge the pointer stays on its last column`, edge?.[0] === WIDTH - 1, edge);
+    await page.evaluate((side) => {
+        window.postMessage({ type: 'setScaleLocally', value: true }, window.location.origin);
+        window.postMessage({ type: 'setManualResolution', width: side, height: side }, window.location.origin);
+    }, HEIGHT);
+    res.check(`${tag}: a square resolution is laid out in its place`, await laid(HEIGHT), '');
+    await sleep(1000);
+    await page.mouse.move(WIDTH / 2, 100);
+    await sleep(300);
+    await page.mouse.move(WIDTH - 20, 100);
+    await sleep(300);
+    const bar = await host.pointer();
+    res.check(`${tag}: over the bar beside the picture it stays on the display`, bar !== null && bar[0] < HEIGHT, bar);
+    const from = (await watch.events()).length;
+    await page.mouse.down();
+    await sleep(100);
+    await page.mouse.up();
+    await sleep(300);
+    const click = await buttons(watch, from);
+    // Over WebSockets the page listens over a fitted picture alone, so the click reaches nothing.
+    const want = tag === 'webrtc' ? `Press ${HEIGHT - 1},100 Release ${HEIGHT - 1},100` : '';
+    res.check(`${tag}: a click there ${want ? "is pressed and released on the display's last column" : 'presses nothing'}`, click.join(' ') === want, click);
+}
+
 const WIDTH = 640;
 const HEIGHT = 400;
-/** Each case's display scale. */
-const CASES: Record<string, { dpr: number; hasTouch?: boolean }> = {
-    'press-2': { dpr: 2 }, 'press-1.25': { dpr: 1.25 }, touch: { dpr: 3, hasTouch: true },
+/** Each case's display scale; `margin` is a window a CSS pixel wider than its even stream. */
+const CASES: Record<string, { dpr: number; hasTouch?: boolean; margin?: number }> = {
+    'press-2': { dpr: 2 }, 'press-1.25': { dpr: 1.25 }, touch: { dpr: 3, hasTouch: true }, beside: { dpr: 1, margin: 1 },
 };
 
 for (const mode of ['websockets', 'webrtc']) {
-    for (const [name, { dpr, hasTouch }] of Object.entries(CASES)) {
+    for (const [name, { dpr, hasTouch, margin = 0 }] of Object.entries(CASES)) {
         test(`${mode} ${name}`, async () => {
             const res = new Checks(`geometry-${mode}-${name}`);
             const host = new Host(suiteOf(import.meta.filename));
@@ -79,7 +124,7 @@ for (const mode of ['websockets', 'webrtc']) {
                 const watch = await host.watchInput(true);
                 const browser = await launchChromium();
                 try {
-                    const ctx = await browser.newContext({ viewport: { width: WIDTH, height: HEIGHT }, deviceScaleFactor: dpr, ...(hasTouch ? { hasTouch } : {}) });
+                    const ctx = await browser.newContext({ viewport: { width: WIDTH + margin, height: HEIGHT }, deviceScaleFactor: dpr, ...(hasTouch ? { hasTouch } : {}) });
                     await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';` });
                     const page = await ctx.newPage();
                     await page.goto(url, { waitUntil: 'load' });
@@ -88,6 +133,7 @@ for (const mode of ['websockets', 'webrtc']) {
                     res.check(`${mode}: the page streams`, shown !== null, shown);
                     await sleep(1500);
                     if (hasTouch) await touch(res, `${mode} at ${dpr}`, page, ctx, watch, dpr);
+                    else if (margin) await beside(res, mode, page, ctx, host, watch, video);
                     else await press(res, `${mode} at ${dpr}`, page, watch, dpr);
                 } finally {
                     await browser.close();
