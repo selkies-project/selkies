@@ -608,6 +608,7 @@ pub static SUITES: &[Suite] = &[
     },
     suite("e2e/auth_refresh.spec.ts", "e2e", 300),
     suite("e2e/credentials_in_url.spec.ts", "e2e", 300),
+    suite("e2e/page_reload.spec.ts", "e2e", 300),
     suite("e2e/subfolder.spec.ts", "e2e", 900),
     suite("e2e/frame_ancestors.spec.ts", "e2e", 300),
     Suite {
