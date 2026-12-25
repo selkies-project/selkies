@@ -348,7 +348,7 @@ fn run_attach(config: &Config, prog: &str) -> i32 {
             info!(target: "main", "Received {name}, shutting down");
             let _ = shutdown_tx.send(true);
         });
-        let outcome = selkies_qemu::run(config, shutdown_rx).await;
+        let outcome = selkies_qemu::run(config, watch::channel([0; 2]).1, shutdown_rx).await;
         signal_task.abort();
         outcome
     });
@@ -524,9 +524,11 @@ fn run_integrated(
             wayland_ready: Some(wayland_tx),
             shutdown: Some(shutdown_rx.clone()),
         }));
+        let (densities_tx, densities) = watch::channel([0; 2]);
 
         let mut startup_shutdown_rx = shutdown_rx.clone();
         let wayland_socket = tokio::select! {
+            densities: Some(densities_tx),
             ready = wayland_rx => match ready {
                 Ok(Some(socket)) => socket,
                 Ok(None) | Err(_) => {
@@ -569,7 +571,7 @@ fn run_integrated(
         );
 
         let mut bridge_task =
-            tokio::spawn(async move { selkies_qemu::run(&config, shutdown_rx).await });
+            tokio::spawn(async move { selkies_qemu::run(&config, densities, shutdown_rx).await });
 
         let exit_code = tokio::select! {
             res = &mut bridge_task => {

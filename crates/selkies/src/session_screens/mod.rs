@@ -297,6 +297,9 @@ pub struct SessionScreens {
     kde_ok: AtomicBool,
     screen_count: AtomicUsize,
     kde_probe: Mutex<Option<KdeProbe>>,
+    /// Where the DPI of the primary display and of the second go instead of into a scale, for a
+    /// session that scales itself.
+    densities: Option<tokio::sync::watch::Sender<[u32; 2]>>,
 }
 
 impl SessionScreens {
@@ -319,6 +322,17 @@ impl SessionScreens {
         is_wayland: bool,
         runtime_dir: Option<PathBuf>,
     ) -> Arc<SessionScreens> {
+        Self::telling(backend, is_wayland, runtime_dir, None)
+    }
+
+    /// [`Self::new`] for a session that is told each display's DPI through `densities`, where
+    /// there is one, and scales itself: its screens stay at a scale of 1.
+    pub fn telling(
+        backend: Option<Arc<dyn AppScreens>>,
+        is_wayland: bool,
+        runtime_dir: Option<PathBuf>,
+        densities: Option<tokio::sync::watch::Sender<[u32; 2]>>,
+    ) -> Arc<SessionScreens> {
         Arc::new(SessionScreens {
             backend,
             is_wayland,
@@ -331,6 +345,7 @@ impl SessionScreens {
             kde_ok: AtomicBool::new(false),
             screen_count: AtomicUsize::new(0),
             kde_probe: Mutex::new(None),
+            densities,
         })
     }
 
@@ -807,6 +822,12 @@ impl SessionScreens {
         let Some(value) = dpi.trim().parse::<f64>().ok().filter(|v| v.is_finite()) else {
             return 1.0;
         };
+        if let Some(densities) = &self.densities {
+            let slot = usize::from(!matches!(display_id, "" | PRIMARY_DISPLAY));
+            let dpi = value.clamp(1.0, 1000.0) as u32;
+            densities.send_if_modified(|told| std::mem::replace(&mut told[slot], dpi) != dpi);
+            return 1.0;
+        }
         let scale = (value / 96.0).max(0.1);
         let Some((display, true)) = self.resolve().await else {
             return scale;

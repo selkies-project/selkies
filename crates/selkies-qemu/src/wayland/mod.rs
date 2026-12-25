@@ -22,6 +22,7 @@ mod tests;
 use std::io::ErrorKind;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
+use std::time::Duration;
 
 use log::info;
 use tokio::io::Interest;
@@ -36,6 +37,11 @@ use crate::config::Config;
 use crate::event::{ClipboardEvent, DisplayReceiver, InputEvent};
 use surface::WaylandState;
 
+/// How long a new density is held for the size it comes with. A page that loads asks for the
+/// default first, then for its own, and then for its size, and a guest told of each would scale
+/// its desktop down and up again.
+const DENSITY_SETTLES: Duration = Duration::from_secs(1);
+
 /// Connects to the already-running session compositor and presents QEMU events until shutdown.
 ///
 /// # Errors
@@ -47,6 +53,7 @@ pub async fn run(
     display: &mut DisplayReceiver,
     input: mpsc::Sender<InputEvent>,
     clipboard_from_qemu: Option<mpsc::Receiver<ClipboardEvent>>,
+    densities: watch::Receiver<[u32; 2]>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let path = config.wayland_socket_path()?;
@@ -60,6 +67,7 @@ pub async fn run(
         display,
         &input,
         clipboard_from_qemu,
+        densities,
         shutdown,
     )
     .await;
@@ -73,11 +81,15 @@ async fn run_session(
     display: &mut DisplayReceiver,
     input: &mpsc::Sender<InputEvent>,
     mut clipboard_from_qemu: Option<mpsc::Receiver<ClipboardEvent>>,
+    mut densities: watch::Receiver<[u32; 2]>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut event_queue = connection.new_event_queue::<WaylandState>();
     let queue = event_queue.handle();
     let mut state = WaylandState::new(consoles, input.clone(), clipboard_from_qemu.is_some());
+    state.densities = *densities.borrow_and_update();
+    let mut densities = Some(densities);
+    let mut settled: Option<Instant> = None;
     connection.display().get_registry(&queue, ());
     event_queue
         .roundtrip(&mut state)
@@ -156,6 +168,21 @@ async fn run_session(
                     }
                 }
             }
+            changed = changed(&mut densities), if densities.is_some() => {
+                drop(read_guard);
+                match changed {
+                    Some(now) => {
+                        state.densities = now;
+                        settled = Some(Instant::now() + DENSITY_SETTLES);
+                    }
+                    None => densities = None,
+                }
+            }
+            () = sleep_until(settled.unwrap_or_else(Instant::now)), if settled.is_some() => {
+                drop(read_guard);
+                settled = None;
+                state.announce_screens();
+            }
             text = finished(&mut state.clipboard.reading), if state.clipboard.reading.is_some() => {
                 drop(read_guard);
                 state.copied_on_host(text);
@@ -185,6 +212,13 @@ async fn finished(reading: &mut Option<JoinHandle<Option<String>>>) -> Option<St
         Some(reading) => reading.await.ok().flatten(),
         None => std::future::pending().await,
     }
+}
+
+/// The next value of the screens' densities, or nothing once there is none to come.
+async fn changed(densities: &mut Option<watch::Receiver<[u32; 2]>>) -> Option<[u32; 2]> {
+    let densities = densities.as_mut()?;
+    densities.changed().await.ok()?;
+    Some(*densities.borrow_and_update())
 }
 
 async fn recv_optional<T>(receiver: &mut Option<mpsc::Receiver<T>>) -> Option<T> {

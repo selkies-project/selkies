@@ -201,7 +201,6 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
         ("SELKIES_UI_SIDEBAR_SHOW_APPS", "false".to_owned()),
         ("SELKIES_PRINTING_ENABLED", "false".to_owned()),
         // Host desktop scaling and WM theme settings do not apply inside a guest OS.
-        ("SELKIES_SCALING_DPI", "96".to_owned()),
         ("SELKIES_USE_CSS_SCALING", "false|locked".to_owned()),
         ("SELKIES_COLOR_SCHEME", "off".to_owned()),
         // The guest gets keys, not characters.
@@ -266,7 +265,11 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
 /// Formats the generated `SELKIES_*` environment variables in `format`.
 pub fn render_selkies_env(caps: &DetectedCapabilities, format: EnvFormat) -> String {
     let mut output = String::new();
-    for (key, value) in selkies_env_pairs(caps) {
+    let mut pairs = selkies_env_pairs(caps);
+    // A server in a process of its own cannot tell the bridge the client's DPI: it would scale
+    // its own screen by it.
+    pairs.push(("SELKIES_SCALING_DPI", "96".to_owned()));
+    for (key, value) in pairs {
         match format {
             EnvFormat::Shell => {
                 let _ = writeln!(output, "export {key}='{value}'");

@@ -34,10 +34,10 @@ use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 use zbus::connection::{AuthMechanism, Builder};
 use zbus::message::{Flags, Message, Type as MessageType};
-use zbus::{Connection, DynamicType, MessageStream, OwnedVariant};
+use zbus::{Connection, DynamicType, MessageStream, OwnedVariant, Variant};
 
 use crate::config::{Config, Transport};
-use crate::event::{ClipboardEvent, DisplaySender, InputEvent, TouchKind};
+use crate::event::{ClipboardEvent, DisplaySender, InputEvent, Screen, TouchKind};
 use crate::keymap::{
     QEMU_BUTTON_WHEEL_DOWN, QEMU_BUTTON_WHEEL_LEFT, QEMU_BUTTON_WHEEL_RIGHT, QEMU_BUTTON_WHEEL_UP,
     evdev_to_qemu, linux_button_to_qemu,
@@ -59,6 +59,8 @@ pub const KEYBOARD_INTERFACE: &str = "org.qemu.Display1.Keyboard";
 pub const MOUSE_INTERFACE: &str = "org.qemu.Display1.Mouse";
 /// QEMU's multi-touch interface name.
 pub const MULTITOUCH_INTERFACE: &str = "org.qemu.Display1.MultiTouch";
+/// QEMU's interface for a console's screen, from 11.2 on.
+pub const UI_INFO_INTERFACE: &str = "org.qemu.Display1.UIInfo";
 const AUDIO_INTERFACE: &str = "org.qemu.Display1.Audio";
 const AUDIO_OUT_PATH: &str = "/org/qemu/Display1/AudioOutListener";
 const AUDIO_IN_PATH: &str = "/org/qemu/Display1/AudioInListener";
@@ -287,9 +289,13 @@ impl QemuClient {
             let keyboard = interfaces.as_ref().map_or(slot == 0, |list| {
                 list.iter().any(|iface| iface == KEYBOARD_INTERFACE)
             });
-            let multitouch = interfaces
-                .as_ref()
-                .is_some_and(|list| list.iter().any(|iface| iface == MULTITOUCH_INTERFACE));
+            let exports = |name: &str| {
+                interfaces
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(|iface| iface == name))
+            };
+            let multitouch = exports(MULTITOUCH_INTERFACE);
+            state.set_ui_info(slot, exports(UI_INFO_INTERFACE));
             state.set_keyboard(slot, keyboard);
             if keyboard {
                 let leds = property::<u32>(
@@ -899,7 +905,7 @@ struct InputDriver {
     last_absolute: [(u32, u32); 2],
     last_surface_pointer: [Option<(f64, f64)>; 2],
     relative_remainder: [(f64, f64); 2],
-    requested_sizes: [(u32, u32); 2],
+    requested: [Screen; 2],
     clipboard: Option<ClipboardBridge>,
 }
 
@@ -920,7 +926,7 @@ impl InputDriver {
             last_absolute: [(0, 0); 2],
             last_surface_pointer: [None, None],
             relative_remainder: [(0.0, 0.0); 2],
-            requested_sizes: [(0, 0); 2],
+            requested: [Screen::default(); 2],
             clipboard,
         }
     }
@@ -1057,50 +1063,18 @@ impl InputDriver {
                 )
                 .await?;
             }
-            InputEvent::Resize {
-                console,
-                width,
-                height,
-            } => {
-                if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+            InputEvent::Resize { console, screen } => {
+                let sides = 1..=16_384;
+                if !sides.contains(&screen.width) || !sides.contains(&screen.height) {
                     return Ok(());
                 }
                 if let Some(slot) = console_slot(console) {
-                    self.requested_sizes[slot] = (width, height);
+                    self.requested[slot] = screen;
                 }
-                let primary_width = if self.requested_sizes[0].0 > 0 {
-                    self.requested_sizes[0].0
-                } else {
-                    self.state.size(0).0
-                };
-                let x_offset = if console == 1 {
-                    i32::try_from(primary_width).unwrap_or(0)
-                } else {
-                    0
-                };
-                call_noreply(
-                    &self.control,
-                    self.destination.as_deref(),
-                    &self.path_for(console),
-                    CONSOLE_INTERFACE,
-                    "SetUIInfo",
-                    &(0_u16, 0_u16, x_offset, 0_i32, width, height),
-                )
-                .await?;
-                if console == 0 {
-                    let (secondary_w, secondary_h) = self.requested_sizes[1];
-                    if secondary_w > 0 && secondary_h > 0 {
-                        let secondary_x = i32::try_from(primary_width).unwrap_or(0);
-                        call_noreply(
-                            &self.control,
-                            self.destination.as_deref(),
-                            &self.path_for(1),
-                            CONSOLE_INTERFACE,
-                            "SetUIInfo",
-                            &(0_u16, 0_u16, secondary_x, 0_i32, secondary_w, secondary_h),
-                        )
-                        .await?;
-                    }
+                self.send_screen(console, screen).await?;
+                // The second screen stands to the right of the first.
+                if console == 0 && self.requested[1].width > 0 {
+                    self.send_screen(1, self.requested[1]).await?;
                 }
             }
             InputEvent::Clipboard(event) => {
@@ -1112,24 +1086,60 @@ impl InputDriver {
             }
             InputEvent::DisableOutput { console } => {
                 if let Some(slot) = console_slot(console) {
-                    self.requested_sizes[slot] = (0, 0);
+                    self.requested[slot] = Screen::default();
                 }
                 if console > 0 {
-                    call_noreply(
-                        &self.control,
-                        self.destination.as_deref(),
-                        &self.path_for(console),
-                        CONSOLE_INTERFACE,
-                        "SetUIInfo",
-                        &(0_u16, 0_u16, 0_i32, 0_i32, 0_u32, 0_u32),
-                    )
-                    .await?;
+                    self.send_screen(console, Screen::default()).await?;
                 }
             }
             InputEvent::ReleasePointerButtons => self.release_pointer_buttons().await,
             InputEvent::ReleaseAll => self.release_all().await,
         }
         Ok(())
+    }
+
+    /// Describes a console's screen to the guest, a second one beside the first; one without a
+    /// size is switched off.
+    async fn send_screen(&self, console: u32, screen: Screen) -> Result<(), String> {
+        let Screen { width, height, .. } = screen;
+        let (width_mm, height_mm) = screen.millimetres();
+        let left = match self.requested[0].width {
+            _ if console == 0 || width == 0 => 0,
+            0 => self.state.size(0).0,
+            beside => beside,
+        };
+        let left = i32::try_from(left).unwrap_or(0);
+        let path = self.path_for(console);
+        let destination = self.destination.as_deref();
+        if self.state.has_ui_info(console) && screen.refresh > 0 {
+            let info = HashMap::from([
+                ("width_mm", Variant::from(width_mm)),
+                ("height_mm", Variant::from(height_mm)),
+                ("xoff", Variant::from(left)),
+                ("yoff", Variant::from(0_i32)),
+                ("width", Variant::from(width)),
+                ("height", Variant::from(height)),
+                ("refresh_rate", Variant::from(screen.refresh)),
+            ]);
+            return call_noreply(
+                &self.control,
+                destination,
+                &path,
+                UI_INFO_INTERFACE,
+                "Apply",
+                &(info,),
+            )
+            .await;
+        }
+        call_noreply(
+            &self.control,
+            destination,
+            &path,
+            CONSOLE_INTERFACE,
+            "SetUIInfo",
+            &(width_mm, height_mm, left, 0_i32, width, height),
+        )
+        .await
     }
 
     async fn send_key(&self, console: u32, key: u32, pressed: bool) -> Result<(), String> {

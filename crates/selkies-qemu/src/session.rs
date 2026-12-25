@@ -34,17 +34,23 @@ enum Ended {
 
 /// Runs a QEMU D-Bus ↔ Wayland bridge session until `shutdown` becomes `true`, QEMU ends, or the
 /// Wayland session does. With `config.reconnect` a QEMU that was there and ended is waited for,
-/// and a new session begins.
+/// and a new session begins. `densities` are the pixels per inch of the screens the consoles are
+/// shown on, 0 where only the compositor can say.
 ///
 /// # Errors
 ///
 /// Returns an error if QEMU or Wayland fails to connect or terminates abnormally.
-pub async fn run(config: &Config, shutdown: watch::Receiver<bool>) -> Result<(), String> {
+pub async fn run(
+    config: &Config,
+    densities: watch::Receiver<[u32; 2]>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
     let mut config = config.clone();
     keep(config.reconnect, shutdown.clone(), |again| {
         config.wait_for_qemu |= again;
-        let (config, shutdown) = (config.clone(), shutdown.clone());
-        async move { run_once(config, shutdown).await }
+        let (config, densities) = (config.clone(), densities.clone());
+        let shutdown = shutdown.clone();
+        async move { run_once(config, densities, shutdown).await }
     })
     .await
 }
@@ -84,6 +90,7 @@ where
 /// One session, and whether QEMU took it.
 async fn run_once(
     mut config: Config,
+    densities: watch::Receiver<[u32; 2]>,
     mut shutdown: watch::Receiver<bool>,
 ) -> (bool, Result<(), Ended>) {
     if *shutdown.borrow() {
@@ -104,6 +111,7 @@ async fn run_once(
     } else {
         AudioOut::new()
     };
+    let microphone = Microphone::new(MICROPHONE_CAPACITY);
 
     let client = tokio::select! {
         result = QemuClient::connect(
@@ -111,7 +119,6 @@ async fn run_once(
             display_sender,
             audio_output.clone(),
             Arc::clone(&microphone),
-    let microphone = Microphone::new(MICROPHONE_CAPACITY);
             clip_to_wayland_tx,
             shutdown.clone(),
         ) => match result {
@@ -160,6 +167,7 @@ async fn run_once(
                 &mut display_receiver,
                 input,
                 active_clip_from_qemu_rx,
+                densities,
                 task_shutdown,
             )
             .await
@@ -279,7 +287,8 @@ mod tests {
             panic!("expected Action::Run");
         };
         let (_tx, rx) = watch::channel(true);
-        assert_eq!(run(&config, rx).await, Ok(()));
+        let (_, densities) = watch::channel([0; 2]);
+        assert_eq!(run(&config, densities, rx).await, Ok(()));
     }
 
     fn gone() -> Result<(), Ended> {

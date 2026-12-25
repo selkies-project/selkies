@@ -33,7 +33,7 @@ use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
 use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::protocol::wl_touch::WlTouch;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::{
     self, ZwpLinuxBufferParamsV1,
@@ -50,7 +50,7 @@ use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
-use crate::event::{Damage, DisplayEvent, InputEvent};
+use crate::event::{Damage, DisplayEvent, InputEvent, MAX_DISPLAY_SIDE, Screen};
 use crate::wayland::buffer::{
     BufferBusy, InlineShmBuffer, InlineShmPair, ScanoutBufferKey, ScanoutMapPool, blit_rows,
     clamp_damage, inline_wl_format, native_wl_format, new_buffer_busy, pool_size,
@@ -63,6 +63,23 @@ pub(crate) struct OutputInfo {
     pub(crate) name: u32,
     pub(crate) output: WlOutput,
     pub(crate) scale: i32,
+    /// The current mode: its size and, in millihertz, its refresh rate.
+    mode: Option<(u32, u32, u32)>,
+    /// The width in millimetres, where the compositor gives one.
+    width_mm: u32,
+}
+
+impl OutputInfo {
+    /// The screen's pixels per inch: from its size where that is one a screen has, else from the
+    /// scale the compositor gives its clients; 0 where neither says.
+    fn dpi(&self) -> u32 {
+        let sized = self
+            .mode
+            .and_then(|(width, ..)| (width * 254).checked_div(self.width_mm * 10))
+            .filter(|dpi| (50..=600).contains(dpi));
+        let scale = u32::try_from(self.scale).unwrap_or(1);
+        sized.unwrap_or(if scale > 1 { 96 * scale } else { 0 })
+    }
 }
 
 /// A DMA-BUF scanout as QEMU described it.
@@ -133,6 +150,8 @@ pub(crate) struct WaylandState {
     console_count: u32,
     secondary_output: Option<u32>,
     secondary_closed: bool,
+    /// Pixels per inch of each console's screen as the server knows them, or 0.
+    pub(crate) densities: [u32; 2],
     pub(crate) closed: bool,
     dmabuf_warned: bool,
     cursors: [GuestCursor; 2],
@@ -180,6 +199,7 @@ impl WaylandState {
             console_count,
             secondary_output: None,
             secondary_closed: false,
+            densities: [0; 2],
             closed: false,
             dmabuf_warned: false,
             cursors: Default::default(),
@@ -289,7 +309,7 @@ impl WaylandState {
             pending_height: 0,
             configured_width: 0,
             configured_height: 0,
-            last_resize: None,
+            announced: None,
             needs_commit: false,
             active: None,
         })
@@ -448,6 +468,47 @@ impl WaylandState {
 
     fn surface_mut(&mut self, console: u32) -> Option<&mut DisplaySurface> {
         console_slot(console).and_then(|slot| self.surfaces[slot].as_mut())
+    }
+
+    fn output_of(&self, console: u32) -> Option<&OutputInfo> {
+        match console {
+            0 => self.outputs.first(),
+            _ => {
+                let name = self.secondary_output?;
+                self.outputs.iter().find(|info| info.name == name)
+            }
+        }
+    }
+
+    /// Tells the guest of every screen that is another than it was last told of.
+    pub(crate) fn announce_screens(&mut self) {
+        self.announce_screen(0);
+        self.announce_screen(1);
+    }
+
+    /// Tells the guest of the console's screen where it is another than it was last told of.
+    fn announce_screen(&mut self, console: u32) {
+        let told = console_slot(console).map_or(0, |slot| self.densities[slot]);
+        let output = self.output_of(console);
+        let dpi = match told {
+            0 => output.map_or(0, OutputInfo::dpi),
+            told => told,
+        };
+        let refresh = output.and_then(|info| info.mode).map_or(0, |mode| mode.2);
+        let Some(display) = self.surface_mut(console) else {
+            return;
+        };
+        let (width, height) = display.requested_physical_size();
+        let screen = Screen {
+            width,
+            height,
+            dpi,
+            refresh,
+        };
+        if display.configured && width > 0 && height > 0 && display.announced != Some(screen) {
+            display.announced = Some(screen);
+            self.emit_input(InputEvent::Resize { console, screen });
+        }
     }
 
     pub(crate) fn emit_input(&mut self, event: InputEvent) {
@@ -1262,7 +1323,8 @@ pub(crate) struct DisplaySurface {
     pending_height: u32,
     configured_width: u32,
     configured_height: u32,
-    last_resize: Option<(u32, u32)>,
+    /// The screen the guest was last told of.
+    announced: Option<Screen>,
     needs_commit: bool,
     active: Option<ActiveBuffer>,
 }
@@ -1725,6 +1787,8 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                         name,
                         output,
                         scale: 1,
+                        mode: None,
+                        width_mm: 0,
                     });
                     if let Err(error) = state.maybe_init_secondary(queue) {
                         warn!(
@@ -1786,49 +1850,58 @@ impl Dispatch<WlOutput, u32> for WaylandState {
         _connection: &Connection,
         _queue: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Scale { factor } = event {
-            let scale = factor.max(1);
-            if let Some(info) = state
-                .outputs
-                .iter_mut()
-                .find(|info| info.name == *output_name)
-            {
-                info.scale = scale;
+        let Some(info) = state
+            .outputs
+            .iter_mut()
+            .find(|info| info.name == *output_name)
+        else {
+            return;
+        };
+        match event {
+            wl_output::Event::Scale { factor } => info.scale = factor.max(1),
+            wl_output::Event::Geometry {
+                physical_width,
+                make,
+                ..
+            } => {
+                // Selkies' own compositor has no screen, and gives the pixels its output began with.
+                let width = if make == "Pixelflux" {
+                    0
+                } else {
+                    physical_width
+                };
+                info.width_mm = u32::try_from(width).unwrap_or(0).min(100_000);
             }
-            // Update primary or secondary surface if it tracks this output.
-            let primary_name = state.outputs.first().map(|info| info.name);
-            let target_console = if primary_name == Some(*output_name) {
-                Some(0)
-            } else if state.secondary_output == Some(*output_name) {
-                Some(1)
-            } else {
-                None
-            };
-            if let Some(console) = target_console {
-                let mut resize = None;
-                if let Some(display) = state.surface_mut(console)
-                    && display.output_scale != scale
-                {
-                    display.output_scale = scale;
-                    if display.configured
-                        && display.configured_width > 0
-                        && display.configured_height > 0
-                    {
-                        let requested = display.requested_physical_size();
-                        if display.last_resize != Some(requested) {
-                            display.last_resize = Some(requested);
-                            resize = Some(requested);
-                        }
-                    }
-                }
-                if let Some((width, height)) = resize {
-                    state.emit_input(InputEvent::Resize {
-                        console,
-                        width,
-                        height,
-                    });
+            wl_output::Event::Mode {
+                flags: WEnum::Value(flags),
+                width,
+                height,
+                refresh,
+            } if flags.contains(wl_output::Mode::Current) => {
+                let side = |side: i32| u32::try_from(side).unwrap_or(0).min(MAX_DISPLAY_SIDE);
+                let refresh = u32::try_from(refresh).unwrap_or(0);
+                info.mode = Some((side(width), side(height), refresh));
+            }
+            wl_output::Event::Done => {
+                let (scale, mode) = (info.scale, info.mode);
+                let console = if state.output_of(0).is_some_and(|o| o.name == *output_name) {
+                    0
+                } else if state.secondary_output == Some(*output_name) {
+                    1
+                } else {
+                    return;
+                };
+                let Some(display) = state.surface_mut(console) else {
+                    return;
+                };
+                let scaled = std::mem::replace(&mut display.output_scale, scale) != scale;
+                // A new size comes with the configure that follows, and what else changed too.
+                let (width, height) = display.requested_physical_size();
+                if scaled || mode.is_none_or(|(w, h, _)| (w, h) == (width, height)) {
+                    state.announce_screen(console);
                 }
             }
+            _ => {}
         }
     }
 }
@@ -1885,7 +1958,6 @@ impl Dispatch<XdgSurface, u32> for WaylandState {
         };
         proxy.ack_configure(serial);
         let console = *console;
-        let mut resize = None;
         let mut recommit = None;
         if let Some(display) = state.surface_mut(console) {
             let first = !display.configured;
@@ -1895,11 +1967,6 @@ impl Dispatch<XdgSurface, u32> for WaylandState {
             if display.pending_width > 0 && display.pending_height > 0 {
                 display.configured_width = display.pending_width;
                 display.configured_height = display.pending_height;
-                let requested = display.requested_physical_size();
-                if (changed || (console == 1 && first)) && display.last_resize != Some(requested) {
-                    display.last_resize = Some(requested);
-                    resize = Some(requested);
-                }
             }
             if (first || changed || display.needs_commit)
                 && let Some(active) = display.active.as_ref()
@@ -1912,13 +1979,7 @@ impl Dispatch<XdgSurface, u32> for WaylandState {
         if let Some(damage) = recommit {
             state.commit_console(console, &[damage], queue);
         }
-        if let Some((width, height)) = resize {
-            state.emit_input(InputEvent::Resize {
-                console,
-                width,
-                height,
-            });
-        }
+        state.announce_screen(console);
     }
 }
 

@@ -22,11 +22,11 @@ use selkies_qemu::dbus::clipboard::{CLIPBOARD_INTERFACE, CLIPBOARD_PATH};
 use selkies_qemu::dbus::display::LISTENER_PATH;
 use selkies_qemu::dbus::{
     AUDIO_PATH, KEYBOARD_INTERFACE, MOUSE_INTERFACE, MULTITOUCH_INTERFACE, QemuClient,
-    console_path, probe,
+    UI_INFO_INTERFACE, console_path, probe,
 };
 use selkies_qemu::event::{
     CLIPBOARD_MIME_UTF8, CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, DisplayEvent,
-    DisplayReceiver, InputEvent, PIXMAN_X8R8G8B8, TouchKind, display_channel,
+    DisplayReceiver, InputEvent, PIXMAN_X8R8G8B8, Screen, TouchKind, display_channel,
 };
 use tokio::net::UnixListener;
 use tokio::sync::{Mutex, OnceCell, mpsc, watch};
@@ -76,7 +76,10 @@ enum Observed {
         y: i32,
         width: u32,
         height: u32,
+        millimetres: (u16, u16),
     },
+    /// What `UIInfo.Apply` was given, sorted.
+    Screen(Vec<(String, String)>),
     ClipboardGrab {
         selection: u32,
         serial: u32,
@@ -161,6 +164,7 @@ struct Console {
     state: Arc<MockState>,
     console: u32,
     kind: String,
+    ui_info: bool,
 }
 
 #[zbus::interface(name = "org.qemu.Display1.Console")]
@@ -175,8 +179,8 @@ impl Console {
     #[zbus(name = "SetUIInfo")]
     fn set_ui_info(
         &self,
-        _width_mm: u16,
-        _height_mm: u16,
+        width_mm: u16,
+        height_mm: u16,
         xoff: i32,
         yoff: i32,
         width: u32,
@@ -188,6 +192,7 @@ impl Console {
             y: yoff,
             width,
             height,
+            millimetres: (width_mm, height_mm),
         });
     }
 
@@ -223,11 +228,30 @@ impl Console {
 
     #[zbus(property, name = "Interfaces")]
     fn interfaces(&self) -> Vec<String> {
-        vec![
+        let mut interfaces = vec![
             KEYBOARD_INTERFACE.to_owned(),
             MOUSE_INTERFACE.to_owned(),
             MULTITOUCH_INTERFACE.to_owned(),
-        ]
+        ];
+        interfaces.extend(self.ui_info.then(|| UI_INFO_INTERFACE.to_owned()));
+        interfaces
+    }
+}
+
+/// QEMU's interface for a console's screen, from 11.2 on.
+struct UiInfo {
+    state: Arc<MockState>,
+}
+
+#[zbus::interface(name = "org.qemu.Display1.UIInfo")]
+impl UiInfo {
+    fn apply(&self, info: HashMap<String, zbus::OwnedVariant>) {
+        let mut info: Vec<_> = info
+            .into_iter()
+            .map(|(key, value)| (key, format!("{value:?}")))
+            .collect();
+        info.sort();
+        let _ = self.state.observed_tx.send(Observed::Screen(info));
     }
 }
 
@@ -446,6 +470,8 @@ struct PeerOptions {
     leds: u32,
     /// Whether there is a character device for the webcam, beside one for something else.
     with_webcam: bool,
+    /// Whether the consoles have the interface for their screen that QEMU 11.2 brought.
+    with_ui_info: bool,
 }
 
 struct MockPeer {
@@ -468,6 +494,7 @@ impl MockPeer {
             with_clipboard: true,
             leds: 0,
             with_webcam: false,
+            with_ui_info: false,
         })
     }
 
@@ -511,6 +538,10 @@ impl MockPeer {
             }
             for (console, kind, absolute) in options.consoles {
                 let path = console_path(console);
+                if options.with_ui_info {
+                    let state = Arc::clone(&server_state);
+                    builder = builder.serve_at(path.clone(), UiInfo { state });
+                }
                 builder = builder
                     .serve_at(
                         path.clone(),
@@ -518,6 +549,7 @@ impl MockPeer {
                             state: Arc::clone(&server_state),
                             console,
                             kind: kind.to_owned(),
+                            ui_info: options.with_ui_info,
                         },
                     )
                     .serve_at(
@@ -1115,14 +1147,7 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
                 y: 8.0,
             }
         );
-        input_sender
-            .send(InputEvent::Resize {
-                console: 1,
-                width: 32,
-                height: 16,
-            })
-            .await
-            .unwrap();
+        input_sender.send(resize(1, 32, 16)).await.unwrap();
         assert_eq!(
             peer.next_input().await,
             Observed::Resize {
@@ -1131,6 +1156,7 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
                 y: 0,
                 width: 32,
                 height: 16,
+                millimetres: (0, 0),
             }
         );
 
@@ -1282,6 +1308,7 @@ async fn a_caps_lock_left_on_in_the_guest_is_taken_back() {
             with_clipboard: false,
             leds: 1 << 2,
             with_webcam: false,
+            with_ui_info: false,
         });
         let (display_sender, _display_receiver) = display_channel();
         let (_stop, stopped) = watch::channel(false);
@@ -1394,6 +1421,7 @@ async fn text_consoles_and_missing_audio_are_skipped_gracefully() {
             with_clipboard: false,
             leds: 0,
             with_webcam: false,
+            with_ui_info: false,
         });
         let (display_sender, _display_receiver) = display_channel();
         let (_stop_tx, stop_rx) = watch::channel(false);
@@ -1429,6 +1457,7 @@ async fn the_webcams_character_device_is_found_by_name_and_opened() {
             with_clipboard: false,
             leds: 0,
             with_webcam,
+            with_ui_info: false,
         });
         let transport = Transport::P2p {
             addr: peer.address.clone(),
@@ -1443,6 +1472,7 @@ async fn the_webcams_character_device_is_found_by_name_and_opened() {
         with_clipboard: false,
         leds: 0,
         with_webcam: true,
+        with_ui_info: false,
     });
     let client = Builder::address(peer.address.as_str())
         .p2p()
@@ -1567,6 +1597,80 @@ async fn clipboard_round_trips_bidirectionally_between_wayland_and_qemu() {
     })
     .await
     .expect("clipboard peer test timed out");
+}
+
+/// A console asked to be that large, on a screen nothing is known of.
+fn resize(console: u32, width: u32, height: u32) -> InputEvent {
+    let screen = Screen {
+        width,
+        height,
+        ..Screen::default()
+    };
+    InputEvent::Resize { console, screen }
+}
+
+/// What a guest is told of a 1920x1080 screen at 192 pixels per inch and 144 Hz.
+async fn told_of_a_dense_screen(with_ui_info: bool) -> Observed {
+    let peer = MockPeer::start_with(PeerOptions {
+        consoles: vec![(0, "Graphic", true)],
+        with_audio: false,
+        with_clipboard: false,
+        leds: 0,
+        with_webcam: false,
+        with_ui_info,
+    });
+    let (display_sender, _display_receiver) = display_channel();
+    let (_stop, stopped) = watch::channel(false);
+    let client = QemuClient::connect(
+        &config(&peer, 1, AudioMode::Off, false),
+        display_sender,
+        AudioOut::new(),
+        Microphone::new(MICROPHONE_CAPACITY),
+        None,
+        stopped.clone(),
+    )
+    .await
+    .unwrap();
+    let (input, events) = mpsc::channel(4);
+    let screen = Screen {
+        width: 1920,
+        height: 1080,
+        dpi: 192,
+        refresh: 144_000,
+    };
+    let event = InputEvent::Resize { console: 0, screen };
+    input.send(event).await.unwrap();
+    tokio::select! {
+        told = peer.next_input() => told,
+        ended = client.run_input(events, stopped) => panic!("{ended:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_is_told_how_large_its_screen_is_and_how_fast() {
+    let millimetres = (254, 143);
+    assert_eq!(
+        told_of_a_dense_screen(false).await,
+        Observed::Resize {
+            console: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            millimetres,
+        }
+    );
+    let Observed::Screen(told) = told_of_a_dense_screen(true).await else {
+        panic!("SetUIInfo has no room for the refresh rate");
+    };
+    let has = |key: &str, value: &str| {
+        let found = told.iter().find(|(name, _)| name == key);
+        assert!(found.is_some_and(|(_, v)| v.contains(value)), "{told:?}");
+    };
+    has("width", "1920");
+    has("width_mm", "254");
+    has("height_mm", "143");
+    has("refresh_rate", "144000");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1799,14 +1903,7 @@ async fn pointer_button_cap_loss_and_primary_resize_propagate_cleanly() {
         );
 
         // Configure both heads, then resize primary console 0 -> console 1 x_offset updates too.
-        input_sender
-            .send(InputEvent::Resize {
-                console: 0,
-                width: 1920,
-                height: 1080,
-            })
-            .await
-            .unwrap();
+        input_sender.send(resize(0, 1920, 1080)).await.unwrap();
         assert_eq!(
             peer.next_input().await,
             Observed::Resize {
@@ -1815,16 +1912,10 @@ async fn pointer_button_cap_loss_and_primary_resize_propagate_cleanly() {
                 y: 0,
                 width: 1920,
                 height: 1080,
+                millimetres: (0, 0),
             }
         );
-        input_sender
-            .send(InputEvent::Resize {
-                console: 1,
-                width: 1280,
-                height: 720,
-            })
-            .await
-            .unwrap();
+        input_sender.send(resize(1, 1280, 720)).await.unwrap();
         assert_eq!(
             peer.next_input().await,
             Observed::Resize {
@@ -1833,16 +1924,10 @@ async fn pointer_button_cap_loss_and_primary_resize_propagate_cleanly() {
                 y: 0,
                 width: 1280,
                 height: 720,
+                millimetres: (0, 0),
             }
         );
-        input_sender
-            .send(InputEvent::Resize {
-                console: 0,
-                width: 2560,
-                height: 1440,
-            })
-            .await
-            .unwrap();
+        input_sender.send(resize(0, 2560, 1440)).await.unwrap();
         let resizes = [peer.next_input().await, peer.next_input().await];
         assert!(resizes.contains(&Observed::Resize {
             console: 0,
@@ -1850,6 +1935,7 @@ async fn pointer_button_cap_loss_and_primary_resize_propagate_cleanly() {
             y: 0,
             width: 2560,
             height: 1440,
+            millimetres: (0, 0),
         }));
         assert!(resizes.contains(&Observed::Resize {
             console: 1,
@@ -1857,6 +1943,7 @@ async fn pointer_button_cap_loss_and_primary_resize_propagate_cleanly() {
             y: 0,
             width: 1280,
             height: 720,
+            millimetres: (0, 0),
         }));
 
         let _ = stop_tx.send(true);

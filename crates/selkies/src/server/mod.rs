@@ -258,6 +258,9 @@ pub struct RunHooks {
     /// External shutdown watch; flipping to `true` (or closing the sender) triggers the normal
     /// server teardown without installing a second OS signal handler.
     pub shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Takes the DPI of the primary display and of the second, for a session that scales itself
+    /// by them; the server then leaves its screens at a scale of 1.
+    pub densities: Option<tokio::sync::watch::Sender<[u32; 2]>>,
 }
 
 /// Build the stream server, register its services, and run until a signal.
@@ -381,10 +384,11 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         Hooks::default(),
     ));
     let screens_backend = Arc::new(pixelflux::ScreenCapture::new());
-    let screens = SessionScreens::new(
+    let screens = SessionScreens::telling(
         is_wayland.then(|| screens_backend.clone() as Arc<dyn AppScreens>),
         is_wayland,
         std::env::var_os("XDG_RUNTIME_DIR").map(Into::into),
+        run_hooks.densities.clone(),
     );
     let transport_supervisor = Arc::new(stack::TransportSupervisor {
         modes: modes.clone(),
@@ -447,10 +451,11 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
 
     // The WebRTC transport has its own input stack and clipboard over the same seat, gamepads, and
     // devices, and a session ladder of its own; only one transport runs at a time.
-    let rtc_screens = SessionScreens::new(
+    let rtc_screens = SessionScreens::telling(
         is_wayland.then(|| screens_backend.clone() as Arc<dyn AppScreens>),
         is_wayland,
         std::env::var_os("XDG_RUNTIME_DIR").map(Into::into),
+        run_hooks.densities.clone(),
     );
     let rtc_policy = Arc::new(RtcClipboardPolicy(std::sync::OnceLock::new()));
     let rtc_service = WebRtcService::new(
