@@ -390,6 +390,7 @@ fn released(
         .args(["-e", "-c", step])
         .current_dir(&work)
         .env("VERSION", VERSION)
+        .env("GITHUB_STEP_SUMMARY", work.join("summary.md"))
         .output()
         .map_err(|e| e.to_string())?;
     if !ran.status.success() {
