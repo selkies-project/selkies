@@ -714,16 +714,15 @@ impl RtpReceiver {
         }
         let kind = Codec::from_mime(&codec.mime_type)?;
         let payload = packet.payload.to_bytes();
+        // A payload that does not parse adds nothing to its frame, but has come: left out, it would
+        // hold the frames behind it back as a lost packet does, and nothing sends it again.
         let data = if payload.is_empty() {
             Bytes::new()
         } else {
-            match codecs::depayload(kind, &payload) {
-                Ok(data) => data,
-                Err(e) => {
-                    log::debug!(target: "webrtc", "RTP payload parsing failed: {e}");
-                    return None;
-                }
-            }
+            codecs::depayload(kind, &payload).unwrap_or_else(|e| {
+                log::debug!(target: "webrtc", "RTP payload parsing failed: {e}");
+                Bytes::new()
+            })
         };
         let (dropped, mut frames) = self.jitter.add(Buffered {
             sequence_number: packet.sequence_number,
@@ -1199,6 +1198,26 @@ mod tests {
             .filter(|f| ![10, 11].contains(f) && !(41..=80).contains(f))
             .collect();
         assert_eq!(frames, expect, "in order, and none but the lost missing");
+    }
+
+    #[test]
+    fn a_payload_that_does_not_parse_holds_no_frame_back() {
+        let mut r = receiver("video/H264", 96, 90000, "video");
+        let mut twcc = TwccReceiver::new();
+        // A slice, an end of stream NAL unit (its header alone), and the next frame.
+        let payloads: [&[u8]; 3] = [&[0x65, 1, 2], &[0x0B], &[0x41, 3]];
+        let mut out = Vec::new();
+        for (i, payload) in payloads.into_iter().enumerate() {
+            let ts = 3000 * (i as u32 / 2);
+            let mut p = packet(96, i as u16, ts, Bytes::from_static(payload));
+            p.marker = i > 0;
+            out.extend(r.handle_rtp(p, 0, 0.0, &mut twcc));
+        }
+        let data: Vec<&[u8]> = out.iter().map(|f| &f.data[..]).collect();
+        assert_eq!(
+            data,
+            [&[0, 0, 0, 1, 0x65, 1, 2][..], &[0, 0, 0, 1, 0x41, 3]]
+        );
     }
 
     #[test]
