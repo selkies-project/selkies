@@ -549,8 +549,9 @@ function playbackPaused(): boolean {
 let audioWorkletNode: AudioWorkletNode | null;
 let audioGainNode: GainNode;
 let currentVolume = 1.0;
-/** The highest sample played, after the volume, since `onPageLeave` last took it. */
+/** The highest sample played, after the volume, since `onPageLeave` last took it, and what waits for the worklet's next report of it. */
 let peakPlayed = 0;
+let peakReported: (() => void) | null = null;
 let audioWorkletProcessorPort: MessagePort | null;
 window.currentAudioBufferSize = 0;
 /**
@@ -8638,6 +8639,7 @@ class WorkerWebSocket {
               window.currentAudioLevel = Math.min(100, Math.round(event.data.level * 141));
             }
             peakPlayed = Math.max(peakPlayed, event.data.peak * audioGainNode.gain.value);
+            peakReported?.();
         }
       };
       audioGainNode = audioContext.createGain();
@@ -12036,7 +12038,13 @@ function pinJpegEncoder(): void {
 }
 
 onPageLeave(cleanup, {
-    peak: (): number => {
+    peak: async (): Promise<number> => {
+        // The metrics' last report is a second old or more in a hidden page.
+        await new Promise<void>((resolve) => {
+            peakReported = resolve;
+            setTimeout(resolve, METRICS_INTERVAL_MS);
+            audioWorkletProcessorPort?.postMessage({ type: 'getBufferSize' });
+        });
         const peak = peakPlayed;
         peakPlayed = 0;
         return peak;

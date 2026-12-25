@@ -11,14 +11,15 @@
 // `visibilitychange`. The page's wall clock is set forward by hand, which is
 // also what a page sees that the system froze.
 //
-// websockets, webtransport, webrtc: sound holds a hidden app's session, and
-// less than five minutes of silence leave it; five end it at the server, and
-// neither time nor a sound brings it back before the app is shown. It then
-// reloads into a new session under the tab id it had. One frozen for an hour
-// does as it is shown, and one hidden for less goes on as it was. The
-// microphone and a file on its way up hold a silent session until they are
-// done; sound the page plays muted does not. In the webtransport mode the app
-// streams over the WebSocket, as every page in WebKit does.
+// websockets, webtransport, webrtc: sound holds a hidden app's session, also one
+// that begins as the five minutes are up, and less than five minutes of silence
+// leave it; five end it at the server, and neither time nor a sound brings it
+// back before the app is shown. It then reloads into a new session under the
+// tab id it had. One frozen for an hour does as it is shown, and one hidden for
+// less goes on as it was. The microphone and a file on its way up hold a silent
+// session until they are done; sound the page plays muted does not. In the
+// webtransport mode the app streams over the WebSocket, as every page in WebKit
+// does.
 // others: a tab, an app in view, and an installed app of any other system stay.
 import type { BrowserContext, Page } from '@playwright/test';
 import { test } from '@playwright/test';
@@ -37,6 +38,8 @@ const MINUTE = 60_000;
 const LOOKS_MS = 2500;
 /** How long the server may take to see a session end, in ms. */
 const END_MS = 5000;
+/** How long the page's thread is held while a sound begins, in ms. */
+const HELD_MS = 3000;
 /** How long an ended session is watched for a reconnect, past the longest first retries. */
 const WATCH_MS = 8000;
 
@@ -148,6 +151,20 @@ async function app(host: Host, res: Checks, mode: Mode): Promise<void> {
         await sleep(2000);
         await pass(page, 4 * MINUTE);
         res.check('so it does through four minutes of silence', await sessions(url) === 1);
+        // No look comes between the sound's begin and the end of the five minutes.
+        const held = within(page.evaluate(([ms, t]) => {
+            for (const from = performance.now(); performance.now() - from < Number(ms);) { /* hold the thread */ }
+            window.__pass(Number(t));
+        }, [HELD_MS, MINUTE]));
+        await sleep(300);
+        tone = pulseSine();
+        await held;
+        await sleep(LOOKS_MS);
+        res.check('a sound that begins as the five minutes are up holds it', await sessions(url) === 1);
+        pulseUnload(tone);
+        tone = null;
+        await sleep(2000);
+        await pass(page, 4 * MINUTE);
         await pass(page, MINUTE);
         const took = await gone(url);
         res.check('five minutes of silence end its session', took !== null, `${took} ms`);

@@ -39,7 +39,7 @@ const AUDIBLE_PEAK = 2 ** -11;
 /** What a core tells of its session while the page is hidden. */
 export interface SessionUse {
     /** The peak of the sound played since the last call, after the page's own volume, 1 being full scale. */
-    peak: () => number | Promise<number>;
+    peak: () => Promise<number>;
     /** Whether the session is in use without a sound: the microphone is on, or a file is on its way up. */
     busy: () => boolean;
 }
@@ -65,9 +65,12 @@ export function onPageLeave(leave: () => void, use: SessionUse): void {
  * is shown again.
  *
  * The time is the wall clock's, which goes on while the system holds the page
- * frozen, as it does once WebKit no longer counts it as playing. A page frozen
- * for that long is judged before its last sound is, and before the core hears
- * that it is shown, so nothing of the old session is resumed.
+ * frozen, as it does once WebKit no longer counts it as playing. A look first
+ * hears what was played since the last one and then judges the time, so a sound
+ * that has just begun is not cut off. Where the last look was SILENT_MS ago, the
+ * page was frozen and its last sound is as old, so the time alone counts. A page
+ * that is shown is judged before the core hears of it, so nothing of the old
+ * session is resumed.
  * @param leave Ends the session.
  * @param use What the session is doing.
  */
@@ -75,6 +78,7 @@ function leaveWhenSilent(leave: () => void, { peak, busy }: SessionUse): void {
     /** Since when the page is hidden with nothing heard, null while it is shown. */
     let since = document.hidden ? Date.now() : null;
     let left = false;
+    let looked = Date.now();
     const ended = (): boolean => {
         if (!left && since !== null && Date.now() - since >= SILENT_MS) {
             left = true;
@@ -83,9 +87,12 @@ function leaveWhenSilent(leave: () => void, { peak, busy }: SessionUse): void {
         return left;
     };
     setInterval(async (): Promise<void> => {
-        if (since === null || ended()) return;
         const now = Date.now();
-        if ((busy() || await peak() >= AUDIBLE_PEAK) && since !== null) since = now;
+        const frozen = now - looked >= SILENT_MS;
+        looked = now;
+        if (since === null || left) return;
+        if (frozen || !(busy() || await peak() >= AUDIBLE_PEAK)) ended();
+        else if (since !== null) since = Math.max(since, now);
     }, LOOK_MS);
     window.addEventListener('visibilitychange', (): void => {
         if (!document.hidden && ended()) void startAnew();
