@@ -12,7 +12,8 @@
  * one, else the `stream_mode` the last session persisted, else WebSockets. A
  * dashboard switches it by posting a `{type: "mode", mode}` window message; the
  * choice is persisted and the page reloads two seconds later, since the two
- * cores are not built for an in-place hand-off. A host page that sets
+ * cores are not built for an in-place hand-off. WebSockets and WebTransport
+ * share a core, which goes from one to the other by itself. A host page that sets
  * `window.__SELKIES_DEFER_INITIALIZATION` starts the client itself through
  * `window.selkiesCoreInitialize()`, or leaves its request for `/api/status` in
  * `window.__SELKIES_STATUS__`, on whose answer the client starts in the mode it
@@ -56,6 +57,7 @@ declare global {
 
 const STREAM_MODE_WEBRTC = "webrtc";
 const STREAM_MODE_WEBSOCKETS = "websockets";
+const STREAM_MODE_WEBTRANSPORT = "webtransport";
 
 /** Origin plus pathname, the string the legacy key prefix was derived from. */
 const urlForKey: string = window.location.origin + window.location.pathname;
@@ -134,12 +136,12 @@ let mode: StreamingCore | null | void = null;
 
 /** The transport `value` names, if it names one. */
 const transportNamed = (value: unknown): string | undefined =>
-    [STREAM_MODE_WEBRTC, STREAM_MODE_WEBSOCKETS].find((m) => m === value);
+    [STREAM_MODE_WEBRTC, STREAM_MODE_WEBSOCKETS, STREAM_MODE_WEBTRANSPORT].find((m) => m === value);
 
 /**
  * Resolves the transport to start: the injected runtime mode, else the last
  * session's persisted mode; WebSockets where neither names a transport.
- * @returns `"webrtc"` or `"websockets"`.
+ * @returns `"webrtc"`, `"websockets"`, or `"webtransport"`.
  */
 function determineStreamingMode(): string {
     const runtimeMode = (typeof window !== 'undefined' && window.__SELKIES_STREAMING_MODE__) ? window.__SELKIES_STREAMING_MODE__ : undefined;
@@ -150,9 +152,10 @@ function determineStreamingMode(): string {
 }
 
 /**
- * Persists a dashboard's `{type: "mode", mode}` request and reloads the page.
+ * Persists a dashboard's `{type: "mode", mode}` request and reloads the page
+ * where another core carries the mode; the one running goes over by itself.
  *
- * Only the two real transports are persisted: anything else would make every
+ * Only the real transports are persisted: anything else would make every
  * following load throw until localStorage was repaired by hand. The reload
  * waits two seconds so the server has switched modes before it lands.
  * @param event Same-origin window message.
@@ -164,6 +167,7 @@ function handleMessage(event: MessageEvent<{ type?: string; mode?: string }>): v
     if (mode) {
         console.log(`Switching streaming mode to: ${mode}`);
         safeSetItem(getPrefixedKey('stream_mode'), mode);
+        if ((mode === STREAM_MODE_WEBRTC) === (window.__SELKIES_STREAMING_MODE__ === STREAM_MODE_WEBRTC)) return;
 
         setTimeout(() => {
             window.location.reload();
@@ -173,18 +177,20 @@ function handleMessage(event: MessageEvent<{ type?: string; mode?: string }>): v
 
 /**
  * Persists the mode and starts the matching core.
- * @param newMode `"webrtc"` or `"websockets"`.
+ * @param newMode `"webrtc"`, `"websockets"`, or `"webtransport"`.
  * @throws On any other mode.
  */
 function switchStreamingMode(newMode: string): void {
     safeSetItem(getPrefixedKey('stream_mode'), newMode);
+    window.__SELKIES_STREAMING_MODE__ = newMode;
     switch (newMode) {
         case STREAM_MODE_WEBRTC:
             mode = webrtc();
             (mode as StreamingCore).initialize!();
             break;
         case STREAM_MODE_WEBSOCKETS:
-            mode = websockets();
+        case STREAM_MODE_WEBTRANSPORT:
+            mode = websockets(newMode === STREAM_MODE_WEBTRANSPORT);
             break;
         default:
             throw new Error(`Invalid client mode: ${newMode} received, aborting`);

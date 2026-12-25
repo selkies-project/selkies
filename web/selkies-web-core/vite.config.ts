@@ -41,15 +41,17 @@ function minifyHtml(): Plugin {
   };
 }
 
-// selkies-ws-core.ts inlines three lib modules into Blob workers by source
+// selkies-ws-core.ts inlines five lib modules into Blob workers by source
 // (`?raw`): a bundler rename would leave the stringified copy's bindings
 // unresolved. Vite hands back the raw file, so a TypeScript source would
 // land in the worker verbatim and fail to parse; run it through the OXC
 // transform and hand the worker the emitted JavaScript instead. Only those
-// three are inlined this way.
+// five are inlined this way.
 const RAW_TS_MODULES = new Set([
   'lib/decode-gate.ts',
   'lib/decode-pace.ts',
+  'lib/webtransport-repair.ts',
+  'lib/webtransport-socket.ts',
   'lib/wire-codecs.ts',
 ]);
 function stripRawTs(): Plugin {

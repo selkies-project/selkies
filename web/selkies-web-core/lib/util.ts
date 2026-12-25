@@ -82,6 +82,7 @@ export class Queue<T> {
  */
 export const DISPLAY_LABELS: Record<string, string> = {
     websockets: "WebSockets",
+    webtransport: "WebTransport",
     webrtc: "WebRTC",
     h264enc: "H.264",
     h265enc: "H.265",
@@ -821,6 +822,31 @@ export function forgetDecodePace(stream: DecodePaceStream): void {
   const entries = readDecodePaceMap();
   if (!entries.delete(streamKey)) return;
   writeDecodePaceMap(entries, Date.now(), decodePaceUa());
+}
+
+/**
+ * Whether the browser is WebKit: Safari, WebKit's Linux ports, and every
+ * browser on iOS, whichever name it adds.
+ * @param userAgent `navigator.userAgent`.
+ * @returns
+ */
+export function isWebKit(userAgent: string | null | undefined): boolean {
+    return /AppleWebKit\//.test(userAgent || '') && !/Chrom(e|ium)\/|Edg\/|OPR\//.test(userAgent || '');
+}
+
+/**
+ * Why a page like this one can have no WebTransport session, whatever the
+ * server and the network carry: its browser, or its context, which is secure
+ * over HTTPS and on localhost alone. WebKit has the interface and never renews
+ * a connection's flow control: a session stops for good once its streams have
+ * carried 16 MiB (https://bugs.webkit.org/show_bug.cgi?id=319818).
+ * @returns `null` where it can have one.
+ */
+export function webTransportBar(): 'browser' | 'insecure' | null {
+    if (isWebKit(navigator.userAgent)) return 'browser';
+    // Outside a secure context a browser hides the interface.
+    if (!window.isSecureContext) return 'insecure';
+    return typeof WebTransport === 'undefined' ? 'browser' : null;
 }
 
 /**

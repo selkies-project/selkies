@@ -95,7 +95,7 @@
  * `touchinput:touch`, `sidebarVisibilityChanged`, `statsOpen`, `pagePing`,
  * answered with `pagePong` (lib/page-ping.ts), and
  * `setColorScheme` (lib/color-scheme.ts, which takes it itself), and posts
- * `pipelineStatusUpdate`, `sidebarButtonStatusUpdate`, `serverSettings`,
+ * `pipelineStatusUpdate`, `sidebarButtonStatusUpdate`, `serverSettings`, `streamTransport`,
  * `systemApps`, `stats` (to the parent window), `clientRoleUpdate`,
  * `effectiveCursorState`, `scalingDpiFollowed`,
  * `screenScalingChanged` (lib/screen-scaling.ts), `trackpadModeUpdate`,
@@ -163,7 +163,7 @@ import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, selectedDisplayId, rememberSelectedDisplay, isDisplayId, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, webTransportBar, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, selectedDisplayId, rememberSelectedDisplay, isDisplayId, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import {
   wireCodecName, wireFrameIsKey, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor,
@@ -176,6 +176,11 @@ import { installConsoleDiagnostics } from './lib/diagnostics.ts';
 // The decode gate, likewise by source, for the worker's own copy of it.
 import decodeGateSource from './lib/decode-gate.ts?raw';
 import decodePaceSource from './lib/decode-pace.ts?raw';
+// The session socket over WebTransport, by source, for the socket worker, and
+// the module it imports ahead of it.
+import webTransportRepairSource from './lib/webtransport-repair.ts?raw';
+import webTransportSocketSource from './lib/webtransport-socket.ts?raw';
+import type { WebTransportOutcome } from './lib/webtransport-socket.ts';
 import { createStripeClock } from './lib/stripe-clock.ts';
 import { createChunkStamp } from './lib/chunk-stamp.ts';
 import { createFrameFit } from './lib/fit-frame.ts';
@@ -312,12 +317,12 @@ function extractOpusFrames(arrayBuffer: ArrayBuffer): ArrayBuffer[] {
  * closure state of one session; the public surface is the `window` contract
  * described in the module docblock.
  */
-export default function websockets(): void {
+export default function websockets(overWebTransport: boolean): void {
 installConsoleDiagnostics();
 window.selkiesCollectTransportDiagnostics = (): Promise<Record<string, unknown>> => {
   const latest = window.stream_stats?.latest ?? null;
   return Promise.resolve({
-    transport: 'websockets',
+    transport: webTransportOn ? 'webtransport' : 'websockets',
     fps: window.fps ?? null,
     rtt_ms: latest?.rtt_ms ?? null,
     throttled: latest?.throttled ?? null,
@@ -423,6 +428,7 @@ type SocketWorkerMessage =
   | { type: 'buffered'; amount: number }
   | { type: 'audioTick' | 'open' | 'error' }
   | { type: 'pagePong'; key: number }
+  | { type: 'webtransport'; outcome: WebTransportOutcome }
   | ({ type: 'close' } & SocketClose);
 
 /** A decoded JPEG stripe: a frame or a bitmap, closed once drawn, or an image, which has nothing to close. */
@@ -430,6 +436,42 @@ type StripeImage =
   | (VideoFrame & { width?: undefined; height?: undefined })
   | (ImageBitmap & { displayWidth?: undefined; displayHeight?: undefined })
   | (HTMLImageElement & { displayWidth?: undefined; displayHeight?: undefined; close?: undefined });
+
+/** What the socket worker asks the server for a WebTransport session with (`openWebTransport`). */
+interface WebTransportAsk {
+  /** `/api/webtransport` on the page's own origin, with the query of the socket's URL. */
+  offer: string;
+  headers: Record<string, string>;
+  /** How long the session may take to open, in ms. */
+  patience: number;
+  /** Whether this page has had one: a server not reached is then waited for rather than asked for a WebSocket. */
+  again: boolean;
+}
+
+/**
+ * Whether a session has opened on this page, whether its socket is one now,
+ * and how many attempts in a row came to nothing: an offer whose session did
+ * not open, or one that was cut before it had held for RECONNECT_STABLE_MS, as
+ * a network cuts it that lets a handshake through and little after it.
+ */
+let webTransportOpened = false;
+let webTransportOn = false;
+let webTransportFailed = 0;
+/** Whether the socket opened last asked for a session first. */
+let webTransportAsked = false;
+/**
+ * Whether the server's mode is WebTransport, what the last attempt at a session
+ * came to, and whether the socket was closed here to go from one transport to
+ * the other, whose successor then opens at once.
+ */
+let webTransportWanted = overWebTransport;
+let webTransportOutcome: WebTransportOutcome | null = null;
+let changingTransport = false;
+
+/** How long a WebTransport session may take to open before the WebSocket is opened instead. */
+const WEBTRANSPORT_PATIENCE_MS = 1500;
+/** The longest an attempt at one takes, its offer and twice that patience (`openWebTransport`). */
+const WEBTRANSPORT_ATTEMPT_MS = 6000;
 
 /**
  * The session socket as the client drives it: a `WebSocket`, or the
@@ -1877,6 +1919,7 @@ function describeClient(): void {
   const decodePathConfirmed = !jpeg && (preferSoftwareDecode || decode.hardware === false || decode.format !== undefined);
   if (decodePathConfirmed) reconcileDecodePacePath(verdict.decoder);
   streamStats.setClient(Object.assign({
+    transport: webTransportOn ? 'webtransport' as const : 'websockets' as const,
     codec: codecOfEncoder(currentEncoderMode) || currentEncoderMode,
     resolution: canvas && canvas.width > 0 ? `${canvas.width}x${canvas.height}` : '',
     sink: currentSink.split(/ \u2014 |; /)[0].replace(/\.$/, ''),
@@ -7528,6 +7571,8 @@ function initWebsockets(): void {
  * sends with that thread too; Chromium delivers to the worker directly.
  */
 const SOCKET_WORKER_SRC = `
+${webTransportRepairSource.replace(/^export /gm, '')}
+${webTransportSocketSource.replace(/^import .*$/gm, '').replace(/^export /gm, '')}
 let ws = null, audioPort = null, audioOn = true, primary = true;
 let lastTick = 0;
 // When the last pieces came that the server marked as starving the audio
@@ -7572,6 +7617,10 @@ let busySince = -1;
 let receivedBytes = 0;
 // The pieces (0x09) of the message being joined.
 let pieces = [];
+// Whether the socket is a WebTransport session, whose frames are counted and
+// acked as they arrive (onarrival) rather than in their turn; and whether the
+// page closed the socket while one was still being opened.
+let apart = false, closed = false;
 let sentSeq = 0, probeSeq = 0, probeMark = -1, probeAt = 0;
 const pings = new Map();
 function send(data) {
@@ -7595,6 +7644,9 @@ function send(data) {
 }
 function buffered() {
   if (!ws) return 0;
+  // A session's own count is right, and its probe would speak for the control
+  // stream alone, not for the webcam's.
+  if (apart) return ws.bufferedAmount;
   const raw = ws.bufferedAmount;
   if (raw < gone) gone = raw;
   const now = performance.now();
@@ -7634,6 +7686,15 @@ function reportBuffered() {
     self.postMessage({ type: 'buffered', amount: left });
     if (left === 0) { clearInterval(bufferedTimer); bufferedTimer = null; }
   }, ${BUFFERED_DRAIN_MS});
+}
+
+// The newest frame's id and when it came, for the acks said on receipt.
+function noteVideo(d) {
+  if (videoAckSource !== 'receive' || d.byteLength <= 6) return;
+  const head = new Uint8Array(d, 0, 4);
+  if (head[0] !== 0x03 && (head[0] !== 0x04 || d.byteLength <= 10)) return;
+  videoLastId = (head[2] << 8) | head[3];
+  videoLastIdAt = performance.now();
 }
 
 function syncVideoAckTimer() {
@@ -7712,13 +7773,57 @@ self.onmessage = (e) => {
   }
   if (m.type === 'open') {
     primary = m.primary !== false;
-    try {
-      ws = new WebSocket(m.url, m.protocols || []);
-    } catch (err) {
-      // Uncaught here, the page would wait on a socket that never opens.
+    const connect = () => {
+      try {
+        ws = new WebSocket(m.url, m.protocols || []);
+      } catch (err) {
+        // Uncaught here, the page would wait on a socket that never opens.
+        self.postMessage({ type: 'close', code: 1006, reason: '', wasClean: false });
+        return;
+      }
+      attach();
+    };
+    if (!m.webtransport) { connect(); return; }
+    // The WebSocket is opened once the session is given up, never beside it:
+    // each would claim the display.
+    const { offer, headers, patience, again } = m.webtransport;
+    openWebTransport(offer, headers, patience).then(({ session, outcome }) => {
+      if (closed) { if (session) session.close(); return; }
+      self.postMessage({ type: 'webtransport', outcome });
+      if (outcome === 'unreached' && again) {
+        self.postMessage({ type: 'close', code: 1006, reason: '', wasClean: false });
+        return;
+      }
+      if (!session) { connect(); return; }
+      ws = session;
+      apart = true;
+      attach();
+      ws.onopen();
+      session.listen();
+    });
+    return;
+  }
+  if (!ws) {
+    if (m.type === 'close' && !closed) {
+      closed = true;
       self.postMessage({ type: 'close', code: 1006, reason: '', wasClean: false });
-      return;
     }
+    return;
+  }
+  if (m.type === 'send') {
+    try { send(m.data); } catch (err) { /* a closing socket reports through onclose */ }
+    reportBuffered();
+    return;
+  }
+  if (m.type === 'pagePing') {
+    pings.set(++sentSeq, m.key);
+    try { send('_sent,' + sentSeq); } catch (err) { /* a closing socket reports through onclose */ }
+    reportBuffered();
+    return;
+  }
+  if (m.type === 'close') { try { ws.close(m.code, m.reason); } catch (err) {} return; }
+};
+function attach() {
     ws.binaryType = 'arraybuffer';
     sentBytes = 0; gone = 0; busySince = -1; probeMark = -1; receivedBytes = 0; pieces = [];
     pings.clear();
@@ -7728,10 +7833,14 @@ self.onmessage = (e) => {
       self.postMessage({ type: 'close', code: ev.code, reason: ev.reason, wasClean: ev.wasClean });
       ws = null;
     };
+    if (apart) ws.onarrival = (d, newest) => {
+      receivedBytes += d.byteLength;
+      if (newest) noteVideo(d);
+    };
     ws.onmessage = (ev) => {
       let d = ev.data;
       if (d instanceof ArrayBuffer) {
-        receivedBytes += d.byteLength;
+        if (!apart) receivedBytes += d.byteLength;
         // A 0x09 piece: joined back into the message it cut (joinPiece).
         if (d.byteLength >= 2 && new Uint8Array(d, 0, 1)[0] === 0x09) {
           const flags = new Uint8Array(d, 1, 1)[0];
@@ -7764,11 +7873,7 @@ self.onmessage = (e) => {
       if (videoPort && videoDivert && d instanceof ArrayBuffer && d.byteLength > 6) {
         const t = new Uint8Array(d, 0, 1)[0];
         if (t === 0x03 || (t === 0x04 && d.byteLength > 10)) {
-          if (videoAckSource === 'receive') {
-            const head = new Uint8Array(d, 2, 2);
-            videoLastId = (head[0] << 8) | head[1];
-            videoLastIdAt = performance.now();
-          }
+          if (!apart) noteVideo(d);
           if (at) videoPort.postMessage({ buffer: d, at }, [d]);
           else videoPort.postMessage(d, [d]);
           return;
@@ -7787,22 +7892,7 @@ self.onmessage = (e) => {
         self.postMessage({ type: 'message', data: d, at }, [d]);
       } else self.postMessage({ type: 'message', data: d });
     };
-    return;
-  }
-  if (!ws) return;
-  if (m.type === 'send') {
-    try { send(m.data); } catch (err) { /* a closing socket reports through onclose */ }
-    reportBuffered();
-    return;
-  }
-  if (m.type === 'pagePing') {
-    pings.set(++sentSeq, m.key);
-    try { send('_sent,' + sentSeq); } catch (err) { /* a closing socket reports through onclose */ }
-    reportBuffered();
-    return;
-  }
-  if (m.type === 'close') { try { ws.close(m.code, m.reason); } catch (err) {} return; }
-};
+}
 `;
 
 /**
@@ -7840,8 +7930,10 @@ class WorkerWebSocket {
    * @param [onBlocked] Called, in place of any event of this socket, when
    *     the page's policy refused the worker before it ever reported
    *     (`workersBlocked`); the owner then reads the socket on the page.
+   * @param [webtransport] What to ask for a WebTransport session with before
+   *     the WebSocket is opened, where the server offers one.
    */
-  constructor(url: string, primary: boolean, protocols: string[] = [], onBlocked?: () => void) {
+  constructor(url: string, primary: boolean, protocols: string[] = [], onBlocked?: () => void, webtransport?: WebTransportAsk) {
     this.readyState = WebSocket.CONNECTING;
     this.binaryType = 'arraybuffer';
     this.onopen = this.onmessage = this.onerror = this.onclose = null;
@@ -7864,6 +7956,14 @@ class WorkerWebSocket {
       }
       if (m.type === 'buffered') { this._buffered = m.amount; return; }
       if (m.type === 'pagePong') { pagePings.answered(m.key); return; }
+      if (m.type === 'webtransport') {
+        webTransportOutcome = m.outcome;
+        webTransportOn = m.outcome === 'opened';
+        webTransportOpened ||= webTransportOn;
+        if (m.outcome === 'blocked') webTransportFailed++;
+        console.log(`[websockets] ${m.outcome === 'opened' ? 'Connected over WebTransport' : `No WebTransport session (${m.outcome})`}.`);
+        return;
+      }
       if (m.type === 'audioTick') {
         if (audioContext && audioContext.state !== 'running' && !playbackPaused()) {
           audioContext.resume().catch((): void => {});
@@ -7899,7 +7999,7 @@ class WorkerWebSocket {
         }
       }, 0);
     };
-    this._worker.postMessage({ type: 'open', url, primary, protocols });
+    this._worker.postMessage({ type: 'open', url, primary, protocols, webtransport });
   }
 
   /**
@@ -8676,6 +8776,59 @@ class WorkerWebSocket {
     directReceived = () => received;
     websocket = asSessionSocket(direct);
   };
+  /**
+   * What to ask for a WebTransport session with: nothing in the server's
+   * other mode, on a page that can have none (`webTransportBar`), or once the
+   * network is known not to carry it: an offer came to nothing on a page that
+   * never had a session, or two attempts in a row did on one that had.
+   */
+  const webTransportAsk = (): WebTransportAsk | undefined => {
+    webTransportAsked = false;
+    if (!webTransportWanted || webTransportBar() !== null || webTransportFailed >= (webTransportOpened ? 2 : 1)) return undefined;
+    const offer = new URL(websocketEndpointURL.href);
+    offer.protocol = location.protocol;
+    offer.pathname = offer.pathname.replace(/websockets$/, 'webtransport');
+    offer.searchParams.delete('token');
+    webTransportAsked = true;
+    return { offer: offer.href, headers: sessionAuthHeaders(), patience: WEBTRANSPORT_PATIENCE_MS, again: webTransportOpened };
+  };
+  /**
+   * Tells the dashboard the server's mode and, where that is WebTransport and
+   * this page streams over the WebSocket, why: `browser` (`webTransportBar`;
+   * outside a secure context nothing streams here, `runPreflightChecks`),
+   * `network` where a session did not open or did not hold, else `none`, as of a server that has none for this page, or a page
+   * whose policy keeps the socket out of a worker.
+   */
+  const tellTransport = (): void => {
+    let reason: string | null = null;
+    if (webTransportWanted && !webTransportOn) {
+      const network = webTransportFailed > 0 || webTransportOutcome === 'unreached';
+      reason = webTransportBar() ?? (network ? 'network' : 'none');
+    }
+    describeClient();
+    window.postMessage({ type: 'streamTransport', mode: webTransportWanted ? 'webtransport' : 'websockets', reason }, window.location.origin);
+  };
+  /**
+   * Follows the server's mode, which it names on every connection and again
+   * when somebody switches it. Another transport takes a new socket, opened as
+   * after a drop: the page keeps its picture and sound, and the server the
+   * display and its capture. A page that cannot have a session stays as it is.
+   */
+  const followTransport = (mode: unknown): void => {
+    if (mode !== 'websockets' && mode !== 'webtransport') return;
+    const wanted = mode === 'webtransport';
+    if (wanted === webTransportWanted) { tellTransport(); return; }
+    webTransportWanted = wanted;
+    webTransportFailed = 0;
+    webTransportOutcome = null;
+    window.__SELKIES_STREAMING_MODE__ = mode;
+    safeSetItem(`${storageAppName}_stream_mode`, mode);
+    const moves = wanted ? webTransportBar() === null && websocket instanceof WorkerWebSocket : webTransportOn;
+    if (!moves) { tellTransport(); return; }
+    console.log(`[websockets] The server streams over ${wanted ? 'WebTransport' : 'the WebSocket'} now; going over to it.`);
+    changingTransport = true;
+    websocket!.close();
+  };
   /** Wires the decoders' lines into the socket just opened. */
   const wireSessionSocket = (): void => {
     // The socket itself is in a worker, so this handle is what page-side
@@ -8708,7 +8861,7 @@ class WorkerWebSocket {
         openPageSocket();
         wireSessionSocket();
         bindSessionSocket();
-      });
+      }, webTransportAsk());
       websocket = candidate;
       if (streamStats.open) websocket.setStats!(true);
     } catch (e) {
@@ -8881,7 +9034,8 @@ class WorkerWebSocket {
     }
     // The server's `_ping,<n>` is answered where the socket is read, past proxies that answer
     // a protocol ping themselves.
-    try { websocket!.send('_ping,1'); } catch (e) { /* handshake is best-effort */ }
+    // Over WebTransport none can stand between, and this page's own code answers its pings.
+    if (!webTransportOn) { try { websocket!.send('_ping,1'); } catch (e) { /* handshake is best-effort */ } }
     // Padding frames (0x07) are dropped unread, so the server may probe this path with them.
     try { websocket!.send('_pad,1'); } catch (e) { /* handshake is best-effort */ }
     // Pieces (0x09) of a large message are joined back before anything reads them.
@@ -9570,7 +9724,7 @@ class WorkerWebSocket {
         clientMode = 'websockets';
         console.log('[websockets] Switched to websockets mode.');
         status = 'initializing';
-        loadingText = 'Initializing WebSocket mode...';
+        loadingText = `Initializing ${webTransportOn ? 'WebTransport' : 'WebSocket'} mode...`;
         updateStatusDisplay();
 
         if (!isTokenAuthMode) {
@@ -9807,6 +9961,7 @@ class WorkerWebSocket {
               void maybeSendInitialClipboard();
               titleFromSettings(obj.settings);
               window.postMessage({ type: 'serverSettings', payload: obj.settings }, window.location.origin);
+              followTransport(obj.settings.mode?.value);
               if (Object.keys(changes).length > 0) {
                   console.log('Client settings were sanitized by server rules. Sending updates back to server:', changes);
                   handleSettingsMessage(changes, true);
@@ -10275,7 +10430,7 @@ class WorkerWebSocket {
   const onSocketError = (event: object): void => {
     console.error('[websockets] Error:', event);
     status = 'error';
-    loadingText = 'WebSocket connection error.';
+    loadingText = `${webTransportOn ? 'WebTransport' : 'WebSocket'} connection error.`;
     updateStatusDisplay();
     if (metricsIntervalId) {
       clearInterval(metricsIntervalId);
@@ -10305,6 +10460,12 @@ class WorkerWebSocket {
    */
   const onSocketClose = (event: SocketClose): void => {
     console.log('[websockets] Connection closed', event);
+    const wasOver = webTransportOn ? 'WebTransport' : 'WebSocket';
+    if (webTransportOn) {
+      webTransportOn = false;
+      if (performance.now() - socketOpenedAt >= RECONNECT_STABLE_MS) webTransportFailed = 0;
+      else if (event.code === 1006) webTransportFailed++;
+    }
     pageVisibilityWanted = false;
     stillOverlay.reset();
     pagePings.closed();
@@ -10335,7 +10496,7 @@ class WorkerWebSocket {
     modeSinceOpen = false;
     loadingText = superseded
       ? 'Session opened elsewhere. Reload this page to take over.'
-      : 'WebSocket disconnected. Attempting to reconnect...';
+      : `${wasOver} disconnected. Attempting to reconnect...`;
     updateStatusDisplay();
     if (metricsIntervalId) {
       clearInterval(metricsIntervalId);
@@ -10416,8 +10577,9 @@ class WorkerWebSocket {
       streamStarted = false;
       if (statusDisplayElement && !reconnectingInPlace) statusDisplayElement.classList.remove('hidden');
       if (socketOpenedAt && performance.now() - socketOpenedAt >= RECONNECT_STABLE_MS) reconnectAttempts = 0;
-      scheduleReconnect(event.code === 1006 && reconnectAttempts === 0);
+      scheduleReconnect((event.code === 1006 || changingTransport) && reconnectAttempts === 0);
     }
+    changingTransport = false;
     socketOpenedAt = 0;
   };
 
@@ -10497,10 +10659,11 @@ function reopenInPlace(unasked: boolean = false): void {
   console.log(`[websockets] Reconnecting in place (attempt ${reconnectAttempts}).`);
   reopenSessionSocket!();
   // A path that swallows the handshake holds the socket connecting for minutes.
+  // A WebTransport session asked for first has its own limits ahead of the socket's.
   const sock = websocket;
   setTimeout((): void => {
     if (websocket === sock && sock!.readyState === WebSocket.CONNECTING) sock!.close();
-  }, RECONNECT_OPEN_MS);
+  }, RECONNECT_OPEN_MS + (webTransportAsked ? WEBTRANSPORT_ATTEMPT_MS : 0));
 }
 
 window.addEventListener('online', (): void => {

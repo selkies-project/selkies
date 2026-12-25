@@ -45,7 +45,7 @@ async function opening(displayId: string): Promise<string[]> {
         sessionStorage: store, location: { reload: nothing },
         websocket: { send: (text: string): void => { sent.push(text); } },
         isSharedMode: true, displayId, carriedPipelines: null, pipelinesToggledByUser: null, trackpadMode: false,
-        socketOpenedAt: 0, reconnectUnopened: 0, initialSettingsSent: false, serverSettingsReceived: false,
+        socketOpenedAt: 0, webTransportOn: false, reconnectUnopened: 0, initialSettingsSent: false, serverSettingsReceived: false,
         pendingInitialAudioStart: false, isVideoPipelineActive: true, isAudioPipelineActive: true,
         status: '', loadingText: '', wsEverOpened: false, updateStatusDisplay: nothing,
         settleFullColorSupport: settled, settleTenBitSupport: settled, h264FramingReady: Promise.resolve('annexb'),

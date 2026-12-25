@@ -8,7 +8,7 @@
  * Entry point of the dashboard.
  *
  * Publishes what the server's status says as `window.__SELKIES_STREAMING_MODE__`,
- * `window.__SELKIES_DUAL_MODE__`, `window.__SELKIES_UI_LAYOUT__`,
+ * `window.__SELKIES_MODES__`, `window.__SELKIES_DUAL_MODE__`, `window.__SELKIES_UI_LAYOUT__`,
  * `window.__SELKIES_UI_LAYOUT_ALLOWED__`, and `window.__SELKIES_PELORUS__`
  * (whether the server serves Pelorus, which decides whether its panel is
  * offered), waits for the runtime-served core script to have started, then
@@ -34,6 +34,8 @@ import { fields, stringOr } from '../../selkies-web-core/lib/narrow.ts';
 declare global {
   interface Window {
     __SELKIES_STREAMING_MODE__?: string;
+    /** The streaming modes the server offers. */
+    __SELKIES_MODES__?: string[];
     __SELKIES_DUAL_MODE__?: boolean;
     __SELKIES_UI_LAYOUT__?: string;
     __SELKIES_UI_LAYOUT_ALLOWED__?: string[];
@@ -47,8 +49,8 @@ declare global {
 
 /**
  * Publishes what the server said of itself (`window.__SELKIES_STATUS__`, asked
- * for by the page): the active streaming mode, whether it permits switching
- * transports, so the dashboard can show the WebSocket/WebRTC toggle before
+ * for by the page): the active streaming mode, the modes there are, whether it
+ * permits switching them, so the dashboard can show the choice before
  * `serverSettings` arrive over the stream, and which layout it names and
  * allows, so the first paint is the right one and a locked layout shows no
  * toggle.
@@ -57,6 +59,9 @@ async function publishStatus(): Promise<void> {
   const data = fields(await window.__SELKIES_STATUS__);
   const mode = stringOr(data.current_mode);
   if (mode) window.__SELKIES_STREAMING_MODE__ = mode;
+  if (Array.isArray(data.available_modes)) {
+    window.__SELKIES_MODES__ = data.available_modes.filter((m): m is string => typeof m === 'string');
+  }
   if (data.enable_dual_mode !== undefined) window.__SELKIES_DUAL_MODE__ = !!data.enable_dual_mode;
   if (typeof data.ui_layout === 'string') window.__SELKIES_UI_LAYOUT__ = data.ui_layout;
   if (Array.isArray(data.ui_layout_allowed)) {
