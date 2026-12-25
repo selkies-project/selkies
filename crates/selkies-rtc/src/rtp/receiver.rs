@@ -71,9 +71,9 @@ use super::twcc::TwccReceiver;
 const MAX_MISORDER: u16 = 100;
 /// Sources tracked at most; a packet from another past these is dropped.
 pub const SOURCES_MAX: usize = 64;
-/// The audio jitter buffer holds this many packets and prefetches this many frames.
+/// The audio jitter buffer lets a packet out as the one this many after it arrives.
 const AUDIO_CAPACITY: u16 = 16;
-const AUDIO_PREFETCH: usize = 4;
+const AUDIO_PREFETCH: u16 = 4;
 /// The video one holds as many as a NACK reaches back: a frame of more packets than it holds can
 /// never be whole.
 const VIDEO_CAPACITY: u16 = RTP_HISTORY_SIZE;
@@ -292,19 +292,20 @@ pub struct JitterFrame {
 
 /// Holds packets by sequence number until a frame is whole: every packet of it is in, the last
 /// told by its marker bit on a video track (RFC 6184 5.1, RFC 7741 4.1) or by a packet of the
-/// next frame. An audio track holds `prefetch` frames back beyond it, and its marker bit opens a
-/// talkspurt.
+/// next frame. On an audio track every packet is a frame, let out as the one `prefetch` after it
+/// arrives: a hole is passed over in its turn, since nothing repairs it but the packets behind it
+/// (RED), and waiting on longer would only silence them and leave the track that much later.
 pub struct JitterBuffer {
     capacity: u16,
     origin: Option<u16>,
     packets: Vec<Option<Buffered>>,
-    prefetch: usize,
+    prefetch: u16,
     is_video: bool,
 }
 
 impl JitterBuffer {
     /// `capacity` is a power of two.
-    pub fn new(capacity: u16, prefetch: usize, is_video: bool) -> Self {
+    pub fn new(capacity: u16, prefetch: u16, is_video: bool) -> Self {
         debug_assert!(capacity.is_power_of_two());
         Self {
             capacity,
@@ -315,8 +316,7 @@ impl JitterBuffer {
         }
     }
 
-    /// Take a packet; whether a PLI is due, and the frames let out, oldest first: on a video
-    /// track every one that is whole, on an audio track one a packet.
+    /// Take a packet; whether a PLI is due, and the frames let out, oldest first.
     fn add(&mut self, packet: Buffered) -> (bool, Vec<JitterFrame>) {
         let mut pli = false;
         let seq = packet.sequence_number;
@@ -339,22 +339,25 @@ impl JitterBuffer {
                 return (pli, Vec::new());
             }
         }
+        if !self.is_video {
+            let frames = self.play_out((delta + 1).saturating_sub(self.prefetch));
+            self.packets[(seq % self.capacity) as usize] = Some(packet);
+            return (pli, frames);
+        }
         if delta >= self.capacity {
             // Remove just enough frames to fit the received packets.
             let excess = delta - self.capacity + 1;
             if self.smart_remove(excess) {
                 self.origin = Some(seq);
             }
-            pli = pli || self.is_video;
+            pli = true;
         }
         let pos = (seq % self.capacity) as usize;
         let newest = packet.timestamp;
         self.packets[pos] = Some(packet);
         let mut frames = self.remove_frames();
         // A video frame a second behind is not coming whole any more.
-        while self.is_video
-            && let Some(missing) = self.overdue(newest)
-        {
+        while let Some(missing) = self.overdue(newest) {
             self.smart_remove(missing + 1);
             pli = true;
             frames.extend(self.remove_frames());
@@ -383,6 +386,23 @@ impl JitterBuffer {
         None
     }
 
+    /// Let out the packets held in the first `count` places of an audio track.
+    fn play_out(&mut self, count: u16) -> Vec<JitterFrame> {
+        let Some(origin) = self.origin else {
+            return Vec::new();
+        };
+        self.origin = Some(origin.wrapping_add(count));
+        (0..count.min(self.capacity))
+            .filter_map(|i| self.packets[(origin.wrapping_add(i) % self.capacity) as usize].take())
+            .map(|packet| JitterFrame {
+                codec: packet.codec,
+                data: packet.data,
+                timestamp: packet.timestamp,
+            })
+            .filter(|frame| !frame.data.is_empty())
+            .collect()
+    }
+
     fn remove_frames(&mut self) -> Vec<JitterFrame> {
         let mut frames = Vec::new();
         while let Some(frame) = self.remove_frame() {
@@ -390,35 +410,26 @@ impl JitterBuffer {
             if !frame.data.is_empty() {
                 frames.push(frame);
             }
-            if !self.is_video {
-                break;
-            }
         }
         frames
     }
 
     fn remove_frame(&mut self) -> Option<JitterFrame> {
         let origin = self.origin?;
-        let wanted = self.prefetch.max(1);
-        let (mut end, mut frames, mut timestamp) = (None, 0, None);
+        let (mut end, mut timestamp) = (None, None);
         for count in 0..self.capacity {
-            let Some(packet) = self.slot(origin.wrapping_add(count)) else {
-                break;
-            };
+            let packet = self.slot(origin.wrapping_add(count))?;
             if timestamp.is_some_and(|ts| ts != packet.timestamp) {
-                end.get_or_insert(count);
-                frames += 1;
+                end = Some(count);
+                break;
             }
             timestamp = Some(packet.timestamp);
-            if frames < wanted && self.is_video && packet.marker {
-                end.get_or_insert(count + 1);
-                frames += 1;
-            }
-            if frames >= wanted {
+            if packet.marker {
+                end = Some(count + 1);
                 break;
             }
         }
-        let end = end.filter(|_| frames >= wanted)?;
+        let end = end?;
         let first = self.slot(origin)?;
         let (codec, timestamp) = (first.codec, first.timestamp);
         let parts: Vec<Bytes> = (0..end)
@@ -595,9 +606,7 @@ impl RtpReceiver {
     /// state. Returns the frames it completed, oldest first. On a video track a packet that
     /// fills a hole, or a hole given up on, completes every frame queued behind it at once; one
     /// left queued would keep the buffer that deep for good where a frame is one packet, since
-    /// each packet that arrives lets one frame out. An audio track lets one frame out a packet
-    /// as before: it asks for no retransmission, so its buffer gives a hole up only once full,
-    /// and draining it then would turn each lost packet into a stall of most of the buffer.
+    /// each packet that arrives lets one frame out.
     pub fn handle_rtp(
         &mut self,
         packet: RtpPacket,
@@ -963,7 +972,7 @@ mod tests {
             assert_eq!(out[1].rtp_timestamp, 3000);
             assert_eq!(
                 out.len(),
-                frames.len() - AUDIO_PREFETCH,
+                frames.len() - usize::from(AUDIO_PREFETCH),
                 "the buffer prefetches"
             );
         }
@@ -1123,6 +1132,42 @@ mod tests {
         }
         let codecs: Vec<Codec> = out.iter().map(|f| f.codec).collect();
         assert_eq!(codecs, [Codec::Red, Codec::Opus, Codec::Red]);
+    }
+
+    #[test]
+    fn a_lost_microphone_packet_delays_none_behind_it() {
+        let mut r = receiver("audio/red", 96, 48000, "audio");
+        let mut twcc = TwccReceiver::new();
+        // The packet that lets each frame out, with 10 and 11 lost, 30 late, and 41 to 80 lost.
+        let mut let_out = Vec::new();
+        for seq in (0..100u16).filter(|s| ![10, 11, 30].contains(s) && !(41..=80).contains(s)) {
+            let mut arrive = |seq: u16| {
+                let start = 65500u16;
+                let payload = Bytes::from_static(&[1]);
+                let p = packet(96, start.wrapping_add(seq), 960 * u32::from(seq), payload);
+                for f in r.handle_rtp(p, 0, 0.0, &mut twcc) {
+                    let_out.push((f.rtp_timestamp / 960, u32::from(seq)));
+                }
+            };
+            arrive(seq);
+            if seq == 32 {
+                arrive(30);
+            }
+        }
+        for (frame, by) in &let_out {
+            let due = match frame + 4 {
+                10 | 11 => 12,
+                30 => 31,
+                41..=80 => 81,
+                seq => seq,
+            };
+            assert_eq!(*by, due, "frame {frame}");
+        }
+        let frames: Vec<u32> = let_out.iter().map(|(frame, _)| *frame).collect();
+        let expect: Vec<u32> = (0..96)
+            .filter(|f| ![10, 11].contains(f) && !(41..=80).contains(f))
+            .collect();
+        assert_eq!(frames, expect, "in order, and none but the lost missing");
     }
 
     #[test]
