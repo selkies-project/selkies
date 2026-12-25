@@ -246,9 +246,15 @@ fn check_files(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the service's arguments ask for a helper beside the server.
+/// Whether the service's arguments ask for a helper beside the server. The other settings are left
+/// alone: resolving them all opens the password file, and the service, as SYSTEM, would follow
+/// whatever link the user left at that name.
 fn helped(args: &[String]) -> bool {
-    Settings::parse(args, &|_| None).secure_desktop().on
+    let (given, _) = scan_args(args);
+    given.get("secure_desktop").is_some_and(|value| {
+        let own = [format!("--secure-desktop={value}")];
+        Settings::parse(&own, &|_| None).secure_desktop().on
+    })
 }
 
 /// The program itself, at the path the service is to run it from.
@@ -1171,6 +1177,26 @@ mod tests {
         assert!(!helped(&texts(&["--port=8080", "--secure-desktop=false"])));
         assert!(helped(&texts(&["--port=8080", "--secure-desktop=true"])));
         assert!(helped(&texts(&["--secure-desktop", "true"])));
+        assert!(helped(&texts(&["--secure-d"])));
+    }
+
+    /// One that cannot be read is told where it is opened.
+    #[test]
+    fn the_service_does_not_open_the_password_file_to_know_whether_it_helps() {
+        if crate::http::testing::rerun_alone(
+            "commands::service::tests::the_service_does_not_open_the_password_file_to_know_whether_it_helps",
+        ) {
+            return;
+        }
+        let log = crate::http::testing::Capture::install();
+        let args = [
+            "--secure-desktop=true",
+            r"--basic-auth-password-file=C:\none\p",
+        ];
+        assert!(helped(&texts(&args)));
+        let told = log.lines_for("settings");
+        assert!(!told.iter().any(|line| line.contains("p:")), "{told:?}");
+        log.remove();
     }
 
     #[test]
