@@ -69,6 +69,10 @@ use super::{
 const GATHER_TIMEOUT: Duration = Duration::from_secs(5);
 /// The retransmission schedule of a server-reflexive query, RTO 0.5 s doubling.
 const SRFLX_RTO: Duration = Duration::from_millis(500);
+/// How long the queries still out are waited for once one is answered: the server is there, so
+/// this covers a datagram lost and sent again, and an address with no way to the server (an
+/// isolated network, a host-only bridge) costs no more.
+const SRFLX_GRACE: Duration = Duration::from_secs(1);
 /// Early checks kept for replay at `start`.
 const MAX_EARLY_CHECKS: usize = 64;
 /// The most source addresses a connection holds as authenticated. A peer reaches it from a
@@ -509,7 +513,8 @@ impl IceConnection {
             .unwrap_or(bound)
     }
 
-    /// Server-reflexive queries over the IPv4 host points within `GATHER_TIMEOUT`, and a TURN
+    /// Server-reflexive queries over the IPv4 host points within `GATHER_TIMEOUT`, and
+    /// `SRFLX_GRACE` of the first answer, and a TURN
     /// allocation beside them, kept among the candidates if it is done when they are and left
     /// running for `late_relay` otherwise; datagrams that are not their answers are kept for
     /// later.
@@ -520,14 +525,17 @@ impl IceConnection {
         inbound: &mut mpsc::Receiver<Inbound>,
         component: u16,
     ) {
-        let deadline = tokio::time::Instant::now() + GATHER_TIMEOUT;
+        let mut deadline = tokio::time::Instant::now() + GATHER_TIMEOUT;
         let mut relay: Option<PendingRelay> = servers.turn.as_ref().map(|server| {
             let tx = self.inbound_tx.clone();
             Box::pin(turn::allocate(server.clone(), tx)) as PendingRelay
         });
         let mut queries: Vec<SrflxQuery> = Vec::new();
         if let Some((host, port)) = &servers.stun {
-            match tokio::net::lookup_host((host.as_str(), *port)).await {
+            // A resolver without an answer takes longer than the gathering may.
+            let lookup = tokio::net::lookup_host((host.as_str(), *port));
+            let found = tokio::time::timeout_at(deadline, lookup).await;
+            match found.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) {
                 Ok(mut addrs) => {
                     if let Some(server) = addrs.find(|a| a.is_ipv4()) {
                         for point in host_points.iter().filter(|p| p.bound.is_ipv4()) {
@@ -567,6 +575,7 @@ impl IceConnection {
                             if let Some(index) = self.srflx_answer(&packet, &queries) {
                                 let query = queries.swap_remove(index);
                                 query.point.forget_response(&query.tid);
+                                deadline = deadline.min(tokio::time::Instant::now() + SRFLX_GRACE);
                                 if let Ok(message) = stun::parse(&packet.data)
                                     && let Some(mapped) = stun::mapped_address(&message)
                                 {

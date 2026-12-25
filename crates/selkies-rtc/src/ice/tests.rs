@@ -2159,6 +2159,64 @@ async fn an_ignored_interface_gets_no_mux_socket_and_no_host_candidate() {
     muxes.close().await;
 }
 
+/// A STUN server that `answers`, on loopback.
+fn stun_server(answers: impl Fn(SocketAddr) -> bool + Send + 'static) -> u16 {
+    let socket = std::net::UdpSocket::bind((LOOPBACK, 0)).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let socket = UdpSocket::from_std(socket).unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            let Ok(request) = stun::parse(&buf[..n]) else {
+                continue;
+            };
+            if !answers(from) {
+                continue;
+            }
+            let mut answer = rtc_stun::message::Message::new();
+            answer
+                .build(&[
+                    Box::new(request.transaction_id),
+                    Box::new(rtc_stun::message::BINDING_SUCCESS),
+                    Box::new(rtc_stun::xoraddr::XorMappedAddress {
+                        ip: from.ip(),
+                        port: from.port(),
+                    }),
+                ])
+                .unwrap();
+            let _ = socket.send_to(&answer.raw, from).await;
+        }
+    });
+    port
+}
+
+/// An address the STUN server cannot answer, as an isolated network's or a host-only bridge's
+/// is, holds the gathering no longer than an answer lost on another would.
+#[tokio::test]
+async fn an_address_without_an_answer_does_not_hold_the_gathering() {
+    let bridge: IpAddr = "127.0.0.2".parse().unwrap();
+    let port = stun_server(move |from| from.ip() != bridge);
+    let config = IceConfig {
+        servers: vec![IceServer::new(&format!("stun:127.0.0.1:{port}"))],
+        addresses: Some(vec![bridge, LOOPBACK]),
+        ..loopback_config(true, false)
+    };
+    let started = Instant::now();
+    let harness = Harness::new(config).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "gathered in {:?}",
+        started.elapsed()
+    );
+    let reflexive = harness.conn.local_candidates().iter();
+    assert_eq!(
+        reflexive.filter(|c| c.kind == CandidateType::Srflx).count(),
+        1,
+        "with the address that was answered"
+    );
+}
+
 /// A TURN server that answers nothing does not hold the gathering: the host candidates come
 /// back at once and the allocation is left running.
 #[tokio::test]
