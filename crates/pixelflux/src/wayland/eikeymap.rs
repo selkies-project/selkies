@@ -267,14 +267,14 @@ fn section_close(text: &str, from: usize) -> Option<usize> {
     None
 }
 
-/// Whether keymap `text` types every one of `syms` on some key, as the keymap a compositor
-/// hands back after taking binds does.
+/// Whether keymap `text` types every one of `syms` on some key an X client receives, at most
+/// 255, as the keymap a compositor hands back after taking binds does.
 pub(crate) fn carries(text: &str, syms: &[u32]) -> bool {
     let Some(keymap) = compile_keymap(text) else {
         return false;
     };
     let mut have = HashSet::new();
-    for kc in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
+    for kc in keymap.min_keycode().raw()..=keymap.max_keycode().raw().min(255) {
         let code = xkb::Keycode::new(kc);
         for layout in 0..keymap.num_layouts_for_key(code) {
             for level in 0..keymap.num_levels_for_key(code, layout) {
