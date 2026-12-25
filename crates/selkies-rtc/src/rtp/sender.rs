@@ -126,6 +126,11 @@ pub const RRTR_REPORTERS_MAX: usize = 50;
 /// feedback for whatever it receives and checks consent on its path every few seconds even
 /// while a still screen sends it nothing, so a peer silent this long is gone.
 pub const PEER_SILENCE_S: f64 = 10.0;
+/// How many packets go to a peer that sends nothing before this sender stops, however short the
+/// silence: a receiver reads a sequence number half its range (32768) ahead as an old one, so a
+/// path cut under a fast stream would come back to packets the peer takes for late ones or
+/// cannot decrypt. A quarter of the range leaves as much again for what still leaves the pacer.
+pub const PEER_SILENCE_PACKETS: i16 = 1 << 14;
 /// A libwebrtc receiver with no frame to decode for three times the offer's rtx-time
 /// (375 ms), and a packet in the last five seconds, asks for a key frame, and again each
 /// 375 ms: a still screen sends nothing, so each still was answered with a key frame and the
@@ -667,6 +672,8 @@ pub struct RtpSender {
     fec_ssrc: u32,
     enabled: bool,
     peer_silent: bool,
+    /// When the peer was last heard, and the next sequence number then.
+    heard: (f64, u16),
     packetizer: Option<Packetizer>,
     red_distance: Option<usize>,
     codecs: Vec<CodecParameters>,
@@ -765,6 +772,7 @@ impl RtpSender {
             fec_ssrc: random32(),
             enabled: true,
             peer_silent: false,
+            heard: (f64::NEG_INFINITY, 0),
             packetizer: None,
             red_distance: None,
             codecs: Vec::new(),
@@ -1808,11 +1816,21 @@ impl RtpSender {
         sent
     }
 
-    /// Whether the peer has sent nothing at all for `PEER_SILENCE_S`, so frames are not sent
-    /// to a client that left without a goodbye. Its first packet after the silence asks for a
+    /// Whether the peer has sent nothing at all for `PEER_SILENCE_S` or `PEER_SILENCE_PACKETS`,
+    /// so frames are not sent to a client that left without a goodbye or down a cut path. Its first packet after the silence asks for a
     /// key frame: the frames skipped meanwhile broke the prediction chain.
     fn peer_gone(&mut self, transport: &mut dyn SenderTransport, now: f64) -> bool {
-        let silent = now - transport.peer_heard_at() > PEER_SILENCE_S;
+        let heard_at = transport.peer_heard_at();
+        // The transport works the time out anew each call, so the same moment reads a hair apart.
+        if heard_at > self.heard.0 + 0.001 {
+            self.heard = (heard_at, self.sequence_number);
+        }
+        // Signed: a frame taken back leaves the next number behind the one kept.
+        let unheard = self
+            .sequence_number
+            .wrapping_sub(self.heard.1)
+            .cast_signed();
+        let silent = now - heard_at > PEER_SILENCE_S || unheard >= PEER_SILENCE_PACKETS;
         if silent != self.peer_silent {
             self.peer_silent = silent;
             log::info!(
