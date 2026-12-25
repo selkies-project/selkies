@@ -521,6 +521,9 @@ struct Worker {
     retry_at: Option<Instant>,
     /// How long no keymap change is asked for after one failed: [`KEYMAP_RETRY`].
     retry: Duration,
+    /// The keyboard [`Worker::lift_held`] released the held keys on, until they are pressed
+    /// again.
+    lifted: Option<ei::Device>,
 }
 
 impl Worker {
@@ -574,6 +577,7 @@ impl Worker {
             cycle_limit,
             retry_at: None,
             retry,
+            lifted: None,
         };
         let _ = worker.context.flush();
 
@@ -917,6 +921,7 @@ impl Worker {
             return;
         }
         self.start(i);
+        self.lifted = Some(self.devices[i].device.clone());
         let kbd = self.devices[i].keyboard.clone().unwrap();
         for &key in &keys {
             kbd.key(key, key_state(false));
@@ -975,6 +980,7 @@ impl Worker {
     /// Alt, Super, AltGr) are pressed again; a letter would be typed twice, and a lock key
     /// toggled.
     fn press_held(&mut self, index: usize) {
+        self.lifted = None;
         let Some(state) = self.mirror.as_ref() else {
             return;
         };
@@ -1091,6 +1097,7 @@ impl Worker {
             return;
         }
         if cycle.deadline.is_some_and(|at| now >= at) {
+            self.lifted = None;
             self.give_up("the desktop's keyboard did not come back after a keymap change");
         }
     }
@@ -1106,12 +1113,23 @@ impl Worker {
         }
     }
 
-    /// Stop waiting for the keymap change: the characters it was to bind are not typed.
+    /// Stop waiting for the keymap change: the characters it was to bind are not typed, and the
+    /// keys held are pressed again on the keyboard they were released on, which stays. Not after
+    /// a change that timed out: Mutter may still carry it out, the held keys are pressed again on
+    /// the keyboard it brings, and pressed on both they would stay down on the seat.
     fn give_up(&mut self, why: &str) {
         let Some(cycle) = self.cycle.take() else {
             return;
         };
         crate::log::debug!("[HostCapture] keymap change given up: {why}");
+        if let Some(lifted) = self.lifted.take()
+            && let Some(i) = self
+                .devices
+                .iter()
+                .position(|d| d.resumed && d.device == lifted)
+        {
+            self.press_held(i);
+        }
         self.retry_at = Some(Instant::now() + self.retry);
         if cycle.want.is_empty() {
             self.last_key = Instant::now();
