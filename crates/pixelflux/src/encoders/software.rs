@@ -1509,11 +1509,15 @@ pub struct StripeState {
     pub sweep_held: bool,
     pub cleanup_debt: f64,
     pub cleanup_paced: bool,
-    /// The highest rate the last cleanup through the rate control ran at, the key frame that may
-    /// end it included, 0 where none ran since the region moved, and whether it runs again for a
-    /// rate that rose well past that (`StripeState::rate_rose`).
+    /// The lowest rate the last cleanup through the rate control came to since it had its whole
+    /// time, the key frame that may end it included, 0 where none ran since the region moved, and
+    /// whether it runs again for a rate that rose well past that (`StripeState::rate_rose`).
     pub cleanup_kbps: i32,
     pub rate_rerun: bool,
+    /// What such cleanups had to spend on the picture as it stands, in kbit, and the frames a whole
+    /// one takes at `cleanup_fps`.
+    pub cleanup_kbit: f64,
+    pub cleanup_frames: i32,
     /// The capture rate the frames that cleanup has left are counted at, 1 at least, or 0 where
     /// what is left is the burst behind a key frame, a number of frames at any rate
     /// (`StripeState::capture_rate_rose`).
@@ -2429,9 +2433,8 @@ pub fn encode_cpu_from(
             // Neither encoder has a refresh after its rate control: it refines for as long as it
             // gains, x264 at 0.5 Mbit/s at 8 fps 1.7 dB a second still at 10 s, and OpenH264 at
             // 1080p first waits out seconds of frame skip after the frame that changed the page.
-            stripe_state.h264_burst_frames_remaining = crate::pipeline::refine_frames(settings);
-            stripe_state.cleanup_fps = target_fps.max(1.0);
-            stripe_state.cleanup_kbps = video_bitrate;
+            let frames = crate::pipeline::refine_frames(settings);
+            stripe_state.begin_cleanup(frames, video_bitrate, target_fps, rerun);
             stripe_state.burst_held = false;
             stripe_state.idle_frames = 0;
             stripe_state.fine_frames = 0;
@@ -2442,6 +2445,7 @@ pub fn encode_cpu_from(
                 holds && (cleanup != Cleanup::None || (armed && !settings.video_cbr_mode));
         } else if video && stripe_state.h264_burst_frames_remaining > 0 {
             stripe_state.h264_burst_frames_remaining -= 1;
+            stripe_state.cleanup_frame(video_bitrate, target_fps);
             send_this_stripe = true;
             cleaning = true;
             if stripe_state.burst_held && armed {

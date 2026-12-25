@@ -225,6 +225,7 @@ pub fn cleanup_due(
         if damage.is_motion() {
             st.rate_rerun = false;
             st.cleanup_kbps = 0;
+            st.cleanup_kbit = 0.0;
         }
         st.moved |= damage.is_motion();
         st.change_mass += match damage {
@@ -289,22 +290,58 @@ impl StripeState {
         }
     }
 
+    /// A cleanup through the rate control starts, of `frames` at `kbps` and `fps`, on a picture it
+    /// has not refined yet, or once more on one it has (`again`).
+    pub fn begin_cleanup(&mut self, frames: i32, kbps: i32, fps: f64, again: bool) {
+        self.h264_burst_frames_remaining = frames;
+        self.cleanup_frames = frames;
+        self.cleanup_fps = fps.max(1.0);
+        self.cleanup_kbps = kbps;
+        if !again {
+            self.cleanup_kbit = 0.0;
+        }
+    }
+
+    /// A frame of a cleanup through the rate control went by with the stream at `kbps` and `fps`.
+    pub fn cleanup_frame(&mut self, kbps: i32, fps: f64) {
+        if self.cleanup_fps > 0.0 && self.cleanup_kbps > 0 {
+            self.cleanup_kbps = self.cleanup_kbps.min(kbps.max(1));
+            self.cleanup_kbit += f64::from(kbps) / fps.max(1.0);
+        }
+    }
+
     /// The stream's constant rate rose to `kbps` (`X11Pipeline::update_rate`). A cleanup through
-    /// the rate control still running takes it on; one that ended at a rate `CLEANUP_RATE_RISE`
-    /// times under it runs again on the region's next still frame (`rate_rerun`), through the
-    /// rate control as before and without a key frame: it ended on what the lower rate had made
-    /// of the picture, and a region that holds still arms no other. x264's cleanup of dense text
-    /// at 1080p under a target of 1 Mbit/s ended at 25 dB, and the page held that once the target
-    /// came back to 8. The key frame a cleanup ends on where the rate control cannot refine
-    /// (`EncoderQuality::ends_on_key`) is no better: radeonsi's left a page of text at 720p at 25
-    /// to 34 dB under 1 Mbit/s.
+    /// the rate control has its whole time again at `CLEANUP_RATE_RISE` times the lowest rate it
+    /// came to: one still running goes on for as long, and one that ended runs again on the region's
+    /// next still frame (`rate_rerun`), through the rate control as before and without a key frame.
+    /// It ended on what the lower rate had made of the picture, and a region that holds still arms
+    /// no other. x264's cleanup of dense text at 1080p under a target of 1 Mbit/s ended at 25 dB,
+    /// and the page held that once the target came back to 8. It held 20 where the cleanup had begun
+    /// at 8 for half a second, and 44 to 48 where its time ran out as the target climbed. The key
+    /// frame a cleanup ends on where the rate control cannot refine (`EncoderQuality::ends_on_key`)
+    /// is no better: radeonsi's left a page of text at 720p at 25 to 34 dB under 1 Mbit/s.
+    ///
+    /// A picture that had half of what a whole cleanup spends at `kbps` is left as it is, so a rate
+    /// that comes and goes does not keep a still screen encoding.
     pub fn rate_rose(&mut self, kbps: i32) {
-        if self.cleanup_kbps <= 0 {
+        let running = self.h264_burst_frames_remaining > 0;
+        if self.cleanup_kbps <= 0 || (running && self.cleanup_fps <= 0.0) {
             return;
         }
-        if self.h264_burst_frames_remaining > 0 || self.sweep.is_some() {
+        if self.sweep.is_some() {
             self.cleanup_kbps = self.cleanup_kbps.max(kbps);
-        } else if f64::from(kbps) >= CLEANUP_RATE_RISE * f64::from(self.cleanup_kbps) {
+            return;
+        }
+        let whole = f64::from(kbps) * f64::from(self.cleanup_frames) / self.cleanup_fps.max(1.0);
+        if f64::from(kbps) < CLEANUP_RATE_RISE * f64::from(self.cleanup_kbps)
+            || whole < CLEANUP_RATE_RISE * self.cleanup_kbit
+        {
+            return;
+        }
+        if running {
+            self.h264_burst_frames_remaining = self.cleanup_frames;
+            self.cleanup_kbps = kbps;
+        } else {
             self.rate_rerun = true;
             self.cleanup_kbps = 0;
         }
@@ -321,6 +358,8 @@ impl StripeState {
         {
             let left = f64::from(self.h264_burst_frames_remaining) * fps / self.cleanup_fps;
             self.h264_burst_frames_remaining = left.round() as i32;
+            let whole = f64::from(self.cleanup_frames) * fps / self.cleanup_fps;
+            self.cleanup_frames = whole.round() as i32;
             self.cleanup_fps = fps;
         }
     }
@@ -1402,9 +1441,13 @@ fn decide_constant_rate(
         }
         if converges && (cleanup != Cleanup::None || rerun || (burst > 0 && recovery_idr)) {
             if (st.h264_burst_frames_remaining <= 0 && !st.settled) || recovery_idr || rerun {
-                st.h264_burst_frames_remaining = cleanup_frames(settings, encoder);
-                st.cleanup_fps = settings.target_fps.max(1.0);
-                st.cleanup_kbps = settings.video_bitrate_kbps;
+                let frames = cleanup_frames(settings, encoder);
+                st.begin_cleanup(
+                    frames,
+                    settings.video_bitrate_kbps,
+                    settings.target_fps,
+                    rerun && !recovery_idr,
+                );
                 st.idle_frames = 0;
                 st.over_frames = 0;
                 st.same_frames = 0;
@@ -1475,6 +1518,7 @@ fn decide_constant_rate(
         } else {
             // The burst's last frame is left to end it.
             st.h264_burst_frames_remaining = (st.h264_burst_frames_remaining - 1).max(1);
+            st.cleanup_frame(settings.video_bitrate_kbps, settings.target_fps);
         }
         d.send |= settings.video_streaming_mode || is_animated;
         if d.send {
@@ -1674,6 +1718,9 @@ fn decide_constant_rate(
     }
     if st.h264_burst_frames_remaining > 0 {
         st.h264_burst_frames_remaining -= 1;
+        if converges {
+            st.cleanup_frame(settings.video_bitrate_kbps, settings.target_fps);
+        }
         d.send = true;
         d.hold_qp = (st.burst_held && improves).then_some(refresh_qp);
         let stalled = st.idle_frames >= STALL_TRIGGERS * trigger;
@@ -3803,6 +3850,105 @@ mod tests {
             let again = run(8000, still, false, 100);
             assert!(again > 30, "{what}: {again} frames at the rate back");
         }
+    }
+
+    /// The seconds a still screen is encoded for after a change at the first of `rates`, each a rate
+    /// and the seconds it holds, and whether any of the last was.
+    fn still_seconds(rates: &[(i32, u32)]) -> (f64, bool) {
+        let fps = hw_settings().target_fps;
+        let mut st = StripeState::default();
+        let (mut frame, mut sent, mut last) = (0u16, 0u32, 0);
+        for &(kbps, seconds) in rates {
+            let s = CaptureSettings {
+                video_bitrate_kbps: kbps,
+                ..hw_settings()
+            };
+            st.rate_rose(kbps);
+            last = 0;
+            for n in 0..seconds * fps as u32 {
+                let damage = if frame == 0 {
+                    Damage::Area(1.0)
+                } else {
+                    Damage::None
+                };
+                frame += 1;
+                let d =
+                    decide_hw_fullframe(&mut st, &s, frame, damage, false, false, refining(&s, n));
+                last += u32::from(d.send);
+            }
+            sent += last;
+        }
+        (f64::from(sent) / fps, last > 0)
+    }
+
+    /// A target that climbs back while a cleanup runs gives it its whole time at the rate that came
+    /// back, and so does one that comes back after it ended, whatever rate it had begun at: a page
+    /// that changed just before its path narrowed was left at 20 dB, and one whose cleanup ran out
+    /// as the target climbed at 44 to 48.
+    #[test]
+    fn a_rate_that_comes_back_gives_a_cleanup_its_whole_time() {
+        for (what, rates) in [
+            ("as it runs", &[(1000, 9), (8000, 30)][..]),
+            ("in steps", &[(1000, 7), (1900, 2), (3500, 2), (8000, 30)]),
+            ("begun before the cut", &[(8000, 1), (1000, 20), (8000, 30)]),
+        ] {
+            let spent: u32 = rates[..rates.len() - 1].iter().map(|r| r.1).sum();
+            let (seconds, _) = still_seconds(rates);
+            let cut = f64::from(spent).min(CONVERGE_S);
+            assert!(
+                seconds > cut + CONVERGE_S - 1.0,
+                "{what}: {seconds} s of it, {cut} under the cut"
+            );
+        }
+    }
+
+    /// A rate that comes and goes does not keep a still screen encoding: what its cleanups spent at
+    /// the rate that came back counts, whether they run as it does or ended.
+    #[test]
+    fn a_rate_that_comes_and_goes_does_not_encode_a_still_screen_for_ever() {
+        for (high, low) in [(1, 1), (3, 12), (12, 3), (1, 20)] {
+            let mut rates = [(8000, high), (1000, low)].repeat(40);
+            rates.push((8000, 30));
+            let (seconds, on) = still_seconds(&rates);
+            assert!(!on, "{high} s up, {low} s down: still encoding");
+            assert!(
+                seconds < 8.0 * CONVERGE_S,
+                "{high} s up, {low} s down: {seconds} s of cleanup"
+            );
+        }
+    }
+
+    /// x264's cleanup, which each stripe counts down for itself, has its whole time again too.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn an_x264_cleanup_has_its_whole_time_at_a_rate_that_comes_back() {
+        let fps = 10.0;
+        let mut p = X11Pipeline::new(CaptureSettings {
+            width: 640,
+            height: 384,
+            codec: Codec::H264,
+            use_cpu: true,
+            video_cbr_mode: true,
+            video_bitrate_kbps: 100,
+            use_paint_over_quality: true,
+            paint_over_trigger_frames: 15,
+            target_fps: fps,
+            ..Default::default()
+        });
+        for i in 0..3u8 {
+            p.process(&scattered(i), 640 * 4);
+        }
+        let still = scattered(42);
+        let whole = (REFINE_S * fps) as i32;
+        for _ in 0..whole - 50 {
+            p.process(&still, 640 * 4);
+        }
+        let left = p.stripes[0].h264_burst_frames_remaining;
+        assert!((1..100).contains(&left), "{left} frames left");
+        p.update_rate(800, 1.0, fps);
+        p.process(&still, 640 * 4);
+        let left = p.stripes[0].h264_burst_frames_remaining;
+        assert!(left >= whole - 1, "{left} frames left at the rate back");
     }
 
     /// A cleanup runs for its seconds (`CONVERGE_S`) while the capture rate, which congestion
