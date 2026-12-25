@@ -288,6 +288,7 @@ const en: Dictionary = {
             toggleGamepad: "Toggle the virtual gamepad",
             gamingMode: "Toggle gaming mode",
             pointerLock: "Lock the pointer to the stream",
+            leftClick: "Left Click",
             citeNotice: "Cite our paper academically",
         },
         sharing: {
@@ -819,6 +820,7 @@ const es: Dictionary = {
             toggleGamepad: "Alternar el gamepad virtual",
             gamingMode: "Alternar el modo juego",
             pointerLock: "Bloquear el puntero en la transmisión",
+            leftClick: "Clic izquierdo",
             citeNotice: "Cita nuestro artículo académicamente",
         },
         sharing: {
@@ -1350,6 +1352,7 @@ const zh_cn: Dictionary = {
             toggleGamepad: "切换虚拟手柄",
             gamingMode: "切换游戏模式",
             pointerLock: "将指针锁定到串流",
+            leftClick: "左键单击",
             citeNotice: "学术引用我们的论文",
         },
         sharing: {
@@ -1881,6 +1884,7 @@ const zh_tw: Dictionary = {
             toggleGamepad: "開啟或關閉虛擬觸控手把",
             gamingMode: "切換到遊戲模式",
             pointerLock: "將游標鎖定在遠端連線",
+            leftClick: "按一下左鍵",
             citeNotice: "引用我們的論文",
         },
         sharing: {
@@ -2412,6 +2416,7 @@ const hi: Dictionary = {
             toggleGamepad: "वर्चुअल गेमपैड टॉगल करें",
             gamingMode: "गेमिंग मोड टॉगल करें",
             pointerLock: "पॉइंटर को स्ट्रीम पर लॉक करें",
+            leftClick: "बायाँ क्लिक",
             citeNotice: "हमारे शोधपत्र को अकादमिक रूप से उद्धृत करें",
         },
         sharing: {
@@ -2943,6 +2948,7 @@ const pt: Dictionary = {
             toggleGamepad: "Alternar o gamepad virtual",
             gamingMode: "Alternar o modo de jogo",
             pointerLock: "Bloquear o ponteiro na transmissão",
+            leftClick: "Clique esquerdo",
             citeNotice: "Cite nosso artigo academicamente",
         },
         sharing: {
@@ -3474,6 +3480,7 @@ const fr: Dictionary = {
             toggleGamepad: "Basculer la manette virtuelle",
             gamingMode: "Basculer le mode jeu",
             pointerLock: "Verrouiller le pointeur sur le flux",
+            leftClick: "Clic gauche",
             citeNotice: "Citez notre article académiquement",
         },
         sharing: {
@@ -4005,6 +4012,7 @@ const ru: Dictionary = {
             toggleGamepad: "Переключить виртуальный геймпад",
             gamingMode: "Переключить игровой режим",
             pointerLock: "Зафиксировать указатель в потоке",
+            leftClick: "Левый клик",
             citeNotice: "Цитируйте нашу статью в научных работах",
         },
         sharing: {
@@ -4539,6 +4547,7 @@ const de: Dictionary = {
             toggleGamepad: "Virtuelles Gamepad umschalten",
             gamingMode: "Spielmodus umschalten",
             pointerLock: "Zeiger im Stream sperren",
+            leftClick: "Linksklick",
             citeNotice: "Zitieren Sie unser Paper wissenschaftlich",
         },
         sharing: {
@@ -5070,6 +5079,7 @@ const tr: Dictionary = {
             toggleGamepad: "Sanal oyun kolunu aç/kapat",
             gamingMode: "Oyun modunu aç/kapat",
             pointerLock: "İşaretçiyi yayına kilitle",
+            leftClick: "Sol tıklama",
             citeNotice: "Makalemize akademik atıfta bulunun",
         },
         sharing: {
@@ -5601,6 +5611,7 @@ const it: Dictionary = {
             toggleGamepad: "Attiva/disattiva il gamepad virtuale",
             gamingMode: "Attiva/disattiva la modalità gioco",
             pointerLock: "Blocca il puntatore sullo stream",
+            leftClick: "Clic sinistro",
             citeNotice: "Cita il nostro articolo accademicamente",
         },
         sharing: {
@@ -6132,6 +6143,7 @@ const nl: Dictionary = {
             toggleGamepad: "Virtuele gamepad in-/uitschakelen",
             gamingMode: "Gamemodus in-/uitschakelen",
             pointerLock: "Aanwijzer vergrendelen op de stream",
+            leftClick: "Linksklik",
             citeNotice: "Citeer ons artikel academisch",
         },
         sharing: {
@@ -6663,6 +6675,7 @@ const ar: Dictionary = {
             toggleGamepad: "تبديل ذراع التحكم الافتراضي",
             gamingMode: "تبديل وضع الألعاب",
             pointerLock: "قفل المؤشر على البث",
+            leftClick: "نقرة يسرى",
             citeNotice: "استشهد بورقتنا البحثية أكاديميًا",
         },
         sharing: {
@@ -7202,6 +7215,7 @@ const ko: Dictionary = {
             toggleGamepad: "가상 게임패드 전환",
             gamingMode: "게이밍 모드 전환",
             pointerLock: "포인터를 스트림에 고정",
+            leftClick: "왼쪽 클릭",
             citeNotice: "논문을 학술적으로 인용하기",
         },
         sharing: {
@@ -7733,6 +7747,7 @@ const ja: Dictionary = {
             toggleGamepad: "仮想ゲームパッドを切り替え",
             gamingMode: "ゲーミングモードを切り替え",
             pointerLock: "ポインターをストリームにロック",
+            leftClick: "左クリック",
             citeNotice: "論文の学術的引用はこちら",
         },
         sharing: {
@@ -8264,6 +8279,7 @@ const vi: Dictionary = {
             toggleGamepad: "Bật/tắt tay cầm ảo",
             gamingMode: "Bật/tắt chế độ chơi game",
             pointerLock: "Khóa con trỏ vào luồng",
+            leftClick: "Nhấp chuột trái",
             citeNotice: "Trích dẫn học thuật bài báo của chúng tôi",
         },
         sharing: {
@@ -8795,6 +8811,7 @@ const th: Dictionary = {
             toggleGamepad: "สลับเกมแพดเสมือน",
             gamingMode: "สลับโหมดเกม",
             pointerLock: "ล็อกตัวชี้กับสตรีม",
+            leftClick: "คลิกซ้าย",
             citeNotice: "อ้างอิงบทความของเราเชิงวิชาการ",
         },
         sharing: {
@@ -9326,6 +9343,7 @@ const fil: Dictionary = {
             toggleGamepad: "I-toggle ang virtual na gamepad",
             gamingMode: "I-toggle ang gaming mode",
             pointerLock: "I-lock ang pointer sa stream",
+            leftClick: "Kaliwang click",
             citeNotice: "Banggitin ang aming papel nang akademiko",
         },
         sharing: {
@@ -9857,6 +9875,7 @@ const da: Dictionary = {
             toggleGamepad: "Slå den virtuelle gamepad til/fra",
             gamingMode: "Slå spiltilstand til/fra",
             pointerLock: "Lås markøren til streamen",
+            leftClick: "Venstreklik",
             citeNotice: "Citér vores artikel akademisk",
         },
         sharing: {

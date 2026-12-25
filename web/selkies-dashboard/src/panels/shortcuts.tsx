@@ -29,7 +29,7 @@ const shortcuts = [
 	{ label: t('sections.shortcuts.openMenu'), combo: "Ctrl + Shift + M" },
 	{ label: t('sections.shortcuts.focusDashboard'), combo: FOCUS_COMBO },
 	{ label: t('sections.shortcuts.toggleGamepad'), combo: "Ctrl + Shift + G" },
-	{ label: t('sections.shortcuts.pointerLock'), combo: "Ctrl + Shift + Left Click" },
+	{ label: t('sections.shortcuts.pointerLock'), combo: `Ctrl + Shift + ${t('sections.shortcuts.leftClick')}` },
 ];
 
 /** The link to the paper to cite, for the foot of a layout. */
