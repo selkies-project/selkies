@@ -61,6 +61,11 @@ impl Stream {
         }
     }
 
+    /// Start over, as the server's end does.
+    pub fn reset(&mut self) {
+        self.state.reset(true);
+    }
+
     /// The plain bytes it gave so far.
     #[cfg(test)]
     pub fn given(&self) -> u64 {

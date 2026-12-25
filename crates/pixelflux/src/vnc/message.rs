@@ -25,6 +25,7 @@
 use std::io::Read;
 
 use super::framebuffer::{Framebuffer, Rect};
+use super::tight::Tight;
 use super::zrle::Zrle;
 use super::{clipboard, rects, wire};
 
@@ -34,6 +35,7 @@ mod encoding {
     pub const COPY_RECT: i32 = 1;
     pub const RRE: i32 = 2;
     pub const HEXTILE: i32 = 5;
+    pub const TIGHT: i32 = 7;
     pub const ZRLE: i32 = 16;
     pub const DESKTOP_SIZE: i32 = -223;
     pub const LAST_RECT: i32 = -224;
@@ -43,6 +45,10 @@ mod encoding {
     pub const FENCE: i32 = -312;
     pub const CONTINUOUS_UPDATES: i32 = -313;
     pub const EXTENDED_CLIPBOARD: i32 = 0xc0a1_e5ce_u32 as i32;
+    /// The finest JPEG of Tight's, without which a server sends none.
+    pub const FINEST_JPEG: i32 = -23;
+    /// The lightest compression that is one: a level lower is none.
+    pub const LIGHT_COMPRESSION: i32 = -255;
 }
 
 /// The bits of a fence this client keeps: what is to be done before and after the answer, which
@@ -80,9 +86,16 @@ pub fn set_pixel_format() -> Vec<u8> {
 
 /// SetEncodings: what [`Reader`] reads, the encoding preferred first. Without `cursor` the
 /// server is not told the client draws the pointer, and paints it into the framebuffer itself.
+///
+/// Tight comes before ZRLE, since servers code it in less time. The levels ask for the shortest
+/// wait that leaves the picture whole, the network being anybody's: the picture is coded once more
+/// for the page, where what a coarse JPEG lost is lost and its artifacts are coded as detail, while
+/// the finest is off by a few steps of 255 at most and takes half the time of pixels compressed
+/// without loss, for a third more bytes.
 pub fn set_encodings(cursor: bool) -> Vec<u8> {
     let mut encodings = vec![
         encoding::COPY_RECT,
+        encoding::TIGHT,
         encoding::ZRLE,
         encoding::HEXTILE,
         encoding::RRE,
@@ -94,6 +107,8 @@ pub fn set_encodings(cursor: bool) -> Vec<u8> {
         encoding::FENCE,
         encoding::CONTINUOUS_UPDATES,
         encoding::EXTENDED_CLIPBOARD,
+        encoding::FINEST_JPEG,
+        encoding::LIGHT_COMPRESSION,
     ];
     if cursor {
         encodings.push(encoding::CURSOR);
@@ -217,6 +232,7 @@ pub enum After {
 pub struct Reader {
     pub fb: Framebuffer,
     zrle: Zrle,
+    tight: Tight,
 }
 
 impl Reader {
@@ -225,6 +241,7 @@ impl Reader {
         Self {
             fb,
             zrle: Zrle::default(),
+            tight: Tight::default(),
         }
     }
 
@@ -316,6 +333,7 @@ impl Reader {
             encoding::COPY_RECT => rects::copy(from, &mut self.fb, rect)?,
             encoding::RRE => rects::rre(from, &mut self.fb, rect)?,
             encoding::HEXTILE => rects::hextile(from, &mut self.fb, rect)?,
+            encoding::TIGHT => self.tight.decode(from, &mut self.fb, rect)?,
             encoding::ZRLE => self.zrle.decode(from, &mut self.fb, rect)?,
             other => {
                 return Err(format!(
@@ -489,6 +507,18 @@ mod tests {
     }
 
     #[test]
+    fn tight_rectangles_and_others_share_an_update() {
+        let fill = |x, red| (Rect::new(x, 0, 1, 1), 7, vec![0x80, red, 0, 0]);
+        let raw = (Rect::new(1, 0, 1, 1), 0, pixels(1, 9));
+        let mut reader = reader();
+        read(&mut reader, &update(3, &[fill(0, 5), raw, fill(2, 6)])).unwrap();
+        assert_eq!(
+            reader.fb.pixels()[..12],
+            [0, 0, 5, 0, 9, 0, 0, 0, 0, 0, 6, 0]
+        );
+    }
+
+    #[test]
     fn a_last_rectangle_ends_an_update_of_unknown_length() {
         let wire = update(
             65535,
@@ -568,7 +598,7 @@ mod tests {
 
     #[test]
     fn rectangles_outside_the_framebuffer_are_refused_in_every_encoding() {
-        for encoding in [0, 1, 2, 5, 16] {
+        for encoding in [0, 1, 2, 5, 7, 16] {
             for rect in [
                 Rect::new(0, 0, 65535, 65535),
                 Rect::new(7, 0, 2, 1),
@@ -583,11 +613,11 @@ mod tests {
 
     #[test]
     fn what_was_not_asked_for_ends_the_connection_by_name() {
-        let wire = update(1, &[(Rect::new(0, 0, 1, 1), 7, vec![])]);
+        let wire = update(1, &[(Rect::new(0, 0, 1, 1), 6, vec![])]);
         assert!(
             read(&mut reader(), &wire)
                 .unwrap_err()
-                .contains("encoding 7")
+                .contains("encoding 6")
         );
         assert!(
             read(&mut reader(), &[200])
@@ -600,9 +630,9 @@ mod tests {
     fn the_clients_messages_have_the_protocols_layout() {
         assert_eq!(set_pixel_format().len(), 20);
         let encodings = set_encodings(true);
-        assert_eq!(encodings[..4], [2, 0, 0, 13]);
-        assert_eq!(encodings.len(), 4 + 13 * 4);
-        assert_eq!(set_encodings(false).len(), 4 + 12 * 4);
+        assert_eq!(encodings[..4], [2, 0, 0, 16]);
+        assert_eq!(encodings.len(), 4 + 16 * 4);
+        assert_eq!(set_encodings(false).len(), 4 + 15 * 4);
         assert_eq!(continuous_updates(258, 3), [150, 1, 0, 0, 0, 0, 1, 2, 0, 3]);
         assert_eq!(
             update_request(false, 258, 3),

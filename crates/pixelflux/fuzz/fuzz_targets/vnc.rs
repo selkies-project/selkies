@@ -10,8 +10,8 @@
 //! update changed lies in the framebuffer, and no input makes the client hold more than its
 //! bounds. The input's first byte picks where the bytes enter: a whole connection, a running
 //! session, a running session behind a WebSocket, one ZRLE rectangle whose tiles the target
-//! compresses itself, since a mutated zlib stream rarely gets as far as a tile, or an extended
-//! clipboard message whose text it compresses for the same reason.
+//! compresses itself, since a mutated zlib stream rarely gets as far as a tile, or a Tight rectangle
+//! or an extended clipboard message whose pixels or text it compresses for the same reason.
 #![no_main]
 
 use std::io::{Cursor, Read, Write};
@@ -29,6 +29,7 @@ mod vnc {
     pub mod inflate;
     pub mod message;
     pub mod rects;
+    pub mod tight;
     pub mod websocket;
     pub mod wire;
     pub mod zrle;
@@ -110,6 +111,45 @@ fn session(from: &mut impl Read, width: u16, height: u16) {
     }
 }
 
+/// A session of one rectangle: its position and size, its encoding, and its data.
+fn rectangle(at: [u8; 4], encoding: i32, data: &[u8]) {
+    let mut wire = vec![0, 0, 0, 1];
+    wire.extend(at.iter().flat_map(|&v| u16::from(v).to_be_bytes()));
+    wire.extend(encoding.to_be_bytes());
+    wire.extend(data);
+    session(&mut &wire[..], 511, 511);
+}
+
+/// One Tight rectangle: its position and size, its control byte, what its filter needs, and then
+/// its pixels before they are compressed, or its JPEG.
+fn tight(data: &[u8]) {
+    let Some((&[x, y, w, h, control], rest)) = data.split_first_chunk() else {
+        return;
+    };
+    let form = control >> 4;
+    let head = match (form, rest) {
+        (0b0100..=0b0111, [1, last, ..]) => 2 + (usize::from(*last) + 1) * 3,
+        (0b0100..=0b0111, _) => 1,
+        _ => 0,
+    };
+    let Some((head, plain)) = rest.split_at_checked(head) else {
+        return;
+    };
+    let body = match form {
+        0b1001 => plain.to_vec(),
+        0..=0b0111 if plain.len() >= 12 => packed(plain),
+        _ => return rectangle([x, y, w, h], 7, &[&[control], head, plain].concat()),
+    };
+    let length = body.len();
+    let length = [
+        length as u8 | 0x80,
+        (length >> 7) as u8 | 0x80,
+        (length >> 14) as u8,
+    ];
+    let wire = [&[control], head, &length, &body].concat();
+    rectangle([x, y, w, h], 7, &wire);
+}
+
 /// One extended clipboard message, the first four bytes its flags and the rest its text before it
 /// is compressed: whatever they hold, the message after it is read where it begins.
 fn clipboard(data: &[u8]) {
@@ -135,6 +175,9 @@ fuzz_target!(|data: &[u8]| {
     if pick & 8 != 0 {
         return clipboard(data);
     }
+    if pick & 128 != 0 {
+        return tight(data);
+    }
     let mut from = Script(Cursor::new(data));
     match pick % 4 {
         0 => {
@@ -152,17 +195,12 @@ fuzz_target!(|data: &[u8]| {
         1 => session(&mut from, 200, 150),
         2 => session(&mut websocket::Incoming::new(from, |_| {}), 200, 150),
         _ => {
-            let Some((&[x, y, w, h], tiles)) = data.split_first_chunk() else {
+            let Some((&at, tiles)) = data.split_first_chunk() else {
                 return;
             };
-            let [x, y, w, h] = [x, y, w, h].map(u16::from);
             let packed = packed(tiles);
-            let mut wire = vec![0, 0, 0, 1];
-            wire.extend([x, y, w, h].iter().flat_map(|v| v.to_be_bytes()));
-            wire.extend(16i32.to_be_bytes());
-            wire.extend((packed.len() as u32).to_be_bytes());
-            wire.extend(packed);
-            session(&mut &wire[..], 511, 511);
+            let length = (packed.len() as u32).to_be_bytes();
+            rectangle(at, 16, &[&length[..], &packed].concat());
         }
     }
 });

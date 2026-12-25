@@ -27,7 +27,7 @@
 //! | `transport` | The server's address and the connection: TCP, or `websocket` over it, `tls` under either |
 //! | `handshake` | Protocol versions 3.3, 3.7, and 3.8, and the security types |
 //! | `message` | The messages both ways and the pseudo-encodings |
-//! | `rects`, `zrle` | The encodings that carry pixels |
+//! | `rects`, `zrle`, `tight` | The encodings that carry pixels |
 //! | `inflate` | The zlib streams of those that compress them |
 //! | `framebuffer` | The picture they are decoded into, and what changed |
 //! | `screen` | The picture as published to the encoder, update by update |
@@ -60,6 +60,7 @@ mod message;
 mod rects;
 mod screen;
 mod session;
+mod tight;
 #[cfg_attr(not(feature = "tls"), path = "no_tls.rs")]
 mod tls;
 mod transport;

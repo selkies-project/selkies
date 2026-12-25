@@ -2959,6 +2959,7 @@ dependencies = [
  "xxhash-rust",
  "yuv",
  "zbus",
+ "zune-jpeg",
 ]
 
 [[package]]
