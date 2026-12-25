@@ -27,9 +27,9 @@ use crate::webrtc::peer::{Peer, PeerTick};
 use crate::webrtc::service::{State, WebRtcService, bitrate_range};
 use crate::ws::state::{DisplayState, display_settings, json_f64};
 use crate::ws::steer::{
-    CongestionSteer, LinkAllowance, LinkProbeTick, SteerTick, peak_ceiling_kbps,
+    CongestionSteer, LinkAllowance, LinkProbeTick, PathProbe, SteerTick, peak_ceiling_kbps,
 };
-use crate::ws::trains::{TrainRun, TrainTick};
+use crate::ws::trains::{PathTrains, TrainRun, TrainTick};
 
 /// The least and the most bytes of a train of padding (`ws::trains`): two packets, and what a
 /// bottleneck's buffer of 64 kB takes with a third of it left for the packets beside them. The
@@ -1570,22 +1570,19 @@ impl WebRtcService {
         let pad = probe.rate_bps(target, ceiling, content_bps, Some(queue_s), held, now);
         let asked = st.congestion.get_mut(display).map(|steer| {
             let trains = st.path_trains.entry(display.to_string()).or_default();
-            let (run, read) = trains.tick(
-                steer,
-                TrainTick {
-                    target_kbps: target,
-                    ceiling_kbps: ceiling,
-                    content_bps,
-                    queue_s,
-                    padded: pad > 0.0,
-                    back_s: 0.0,
-                    arrivals: true,
-                    least: TRAIN_LEAST,
-                    most: TRAIN_MOST,
-                    now,
-                },
-            );
-            (run, read == Some(true))
+            let tick = TrainTick {
+                target_kbps: target,
+                ceiling_kbps: ceiling,
+                content_bps,
+                queue_s,
+                padded: pad > 0.0,
+                back_s: 0.0,
+                arrivals: true,
+                least: TRAIN_LEAST,
+                most: TRAIN_MOST,
+                now,
+            };
+            ask_trains(steer, trains, probe, tick)
         });
         let (train, widened) = asked.unwrap_or_default();
         (pad, train, widened)
@@ -1685,6 +1682,24 @@ impl WebRtcService {
         }
         self.pad_display(display, &[], 0.0, 0.0);
     }
+}
+
+/// The run of trains that asks a path whether it widened, and whether the last one read soundly
+/// that it did. The wait of a probe that met a queue (`PathProbe`) ends with that reading: a still
+/// screen's target climbs on padding alone, and stood for up to 24 s on a path that was back.
+fn ask_trains(
+    steer: &mut CongestionSteer,
+    trains: &mut PathTrains,
+    probe: &mut PathProbe,
+    tick: TrainTick,
+) -> (Option<TrainRun>, bool) {
+    let now = tick.now;
+    let (run, read) = trains.tick(steer, tick);
+    let widened = read == Some(true);
+    if widened {
+        probe.carried(now);
+    }
+    (run, widened)
 }
 
 /// Whether `steer`, having set `target` (kbps), holds a still screen's padding back: while it
@@ -1869,8 +1884,8 @@ mod shed_tests {
 #[cfg(test)]
 mod still_page_tests {
     use super::*;
-    use crate::ws::steer::{PathProbe, SteerTick};
-    use crate::ws::trains::{PathTrains, TrainStep};
+    use crate::ws::steer::SteerTick;
+    use crate::ws::trains::TrainStep;
     use selkies_rtc::rtp::pacer::{Class, Pacer, Verdict};
 
     const CEILING: f64 = 40_000.0;
@@ -1950,21 +1965,36 @@ mod still_page_tests {
             let carried = sent.min(path * 1000.0);
             let probed = self.padding > 0.0;
             self.steer(carried, 1.0 - carried / sent, sent, probed);
+            self.ask(path, 250_000.0);
+            self.most = self.most.max(self.target);
+            self.padded_past = self.padded_past.max(sent - path * 1000.0);
+        }
+
+        /// One tick of a page that sends nothing: with no feedback the steer reads none.
+        fn idle(&mut self, path: f64) {
+            self.now += 1.0;
+            self.ask(path, 0.0);
+        }
+
+        /// The padding and the trains that ask a path of `path` kbps beside `content_bps`.
+        fn ask(&mut self, path: f64, content_bps: f64) {
             let held = probe_held(&self.steer, self.target, self.now);
             self.padding = self.probe.rate_bps(
                 self.target,
                 CEILING,
-                Some(250_000.0),
+                Some(content_bps),
                 Some(0.0),
                 held,
                 self.now,
             );
-            let (run, read) = self.trains.tick(
+            let (run, widened) = ask_trains(
                 &mut self.steer,
+                &mut self.trains,
+                &mut self.probe,
                 TrainTick {
                     target_kbps: self.target,
                     ceiling_kbps: CEILING,
-                    content_bps: Some(250_000.0),
+                    content_bps: Some(content_bps),
                     queue_s: 0.0,
                     padded: self.padding > 0.0,
                     back_s: 0.0,
@@ -1974,7 +2004,7 @@ mod still_page_tests {
                     now: self.now,
                 },
             );
-            if read == Some(true) {
+            if widened {
                 let step = self.steer.step_to_reading(self.target, CEILING);
                 self.set(step.round());
             }
@@ -1986,8 +2016,6 @@ mod still_page_tests {
                     }
                 };
             }
-            self.most = self.most.max(self.target);
-            self.padded_past = self.padded_past.max(sent - path * 1000.0);
         }
 
         /// The largest key frame of such a page and two seconds of its cleanup at the target,
@@ -2049,6 +2077,29 @@ mod still_page_tests {
                 page.target >= CEILING
             });
             assert!(took.is_some_and(|s| s <= 3), "{took:?} s after {narrow}");
+        }
+    }
+
+    /// A page that sends nothing climbs by its padding alone, and a probe that met a queue on the
+    /// narrow path has the next one wait. A path the trains read as back ends the wait.
+    #[test]
+    fn a_probe_waits_no_longer_on_a_path_that_widened() {
+        for narrow in 1..10 {
+            let mut page = Page::cut();
+            for _ in 0..30 {
+                page.tick(NARROW);
+            }
+            page.target = 1_000.0;
+            page.probe.ended(page.now);
+            for _ in 0..narrow {
+                page.idle(1_000.0);
+                assert_eq!(page.padding, 0.0, "it waits");
+            }
+            let took = (1..60).find(|_| {
+                page.idle(100_000.0);
+                page.padding > 0.0
+            });
+            assert!(took.is_some_and(|s| s <= 4), "{took:?} s after {narrow}");
         }
     }
 
