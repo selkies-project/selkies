@@ -209,6 +209,9 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
         ("SELKIES_APP_WAYLAND_DISPLAY", "none".to_owned()),
         // Multi-monitor toggle matches attached QEMU graphic heads.
         (
+        // So the browser's input method stays out of the way of the guest's: what it composes
+        // has no key, and the backspaces it corrects itself with do.
+        ("SELKIES_KEYBOARD_KEYS_ONLY", "true|locked".to_owned()),
             "SELKIES_SECOND_SCREEN",
             if caps.graphic_consoles >= 2 {
                 "true".to_owned()
@@ -321,6 +324,7 @@ mod tests {
         ] {
             assert!(
                 rendered.lines().any(|line| line == expected),
+            "SELKIES_KEYBOARD_KEYS_ONLY=true|locked",
                 "missing {expected} in:\n{rendered}"
             );
         }

@@ -64,8 +64,13 @@ header.
   - The guest gets keys, not characters, so it needs the keyboard layout of the
     browser's machine, as with a monitor and keyboard of its own. The profile
     sets `SELKIES_PHYSICAL_KEYS`: a character without a key on that layout is
-    typed with a dead key (ê), and text an input method composed in the browser
-    is left out; the Hangul and Japanese keys switch the guest's own.
+    typed with a dead key (ê). It also takes the keyboard as keys only
+    (`SELKIES_KEYBOARD_KEYS_ONLY`), so the browser's input method stays out of
+    the way: the keys reach the guest's own, which composes. Hangul that
+    arrives composed all the same, from a phone's keyboard for one, is typed
+    with the keys it is made of, and other composed text is left out.
+  - The Hangul, Hanja, and media keys need `-device virtio-keyboard-pci`:
+    QEMU's `usb-kbd` has none of them, and its PS/2 keyboard has no Hangul.
 - **Clipboard:** `org.qemu.Display1.Clipboard` bridges UTF-8 plain text
   bidirectionally with Wayland's `ext_data_control_v1`. Guest clipboard sync
   requires both QEMU's `-chardev qemu-vdagent,id=vdagent0,name=vdagent,clipboard=on`

@@ -2039,7 +2039,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "physical_keys",
         kind: Kind::Bool,
         default: "False",
-        help: "On a Wayland session, type with the keys the keyboard layout has and never bind a character to a spare one, for a program that passes on the key it gets and not the character: the display of a virtual machine, which selkies qemu sets this for. A character without a key of its own is typed with a dead key (ê), or on the key it has on a US keyboard, and is left out where neither spells it.",
+        help: "On a Wayland session, type with the keys the keyboard layout has and never bind a character to a spare one, for a program that passes on the key it gets and not the character: the display of a virtual machine, which selkies qemu sets this for. A character without a key of its own is typed with a dead key (ê), a Hangul syllable with the keys it is made of on a Korean keyboard, or on the key it has on a US keyboard, and is left out where none spells it.",
         env_vars: &[],
         allowed: &[],
         value_range: None,

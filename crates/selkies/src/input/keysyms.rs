@@ -138,6 +138,43 @@ pub fn cyrillic_to_qwerty(keysym: u32) -> Option<u32> {
         .map(|(_, qwerty)| *qwerty)
 }
 
+/// The keys of a Korean two-set keyboard that make up a syllable, by the letters they carry on
+/// QWERTY: its first consonants, vowels, and final consonants in Unicode's order.
+const HANGUL_INITIALS: [&str; 19] = [
+    "r", "R", "s", "e", "E", "f", "a", "q", "Q", "t", "T", "d", "w", "W", "c", "z", "x", "v", "g",
+];
+const HANGUL_VOWELS: [&str; 21] = [
+    "k", "o", "i", "O", "j", "p", "u", "P", "h", "hk", "ho", "hl", "y", "n", "nj", "np", "nl", "b",
+    "m", "ml", "l",
+];
+const HANGUL_FINALS: [&str; 28] = [
+    "", "r", "R", "rt", "s", "sw", "sg", "e", "f", "fr", "fa", "fq", "ft", "fx", "fv", "fg", "a",
+    "q", "qt", "t", "T", "d", "w", "c", "z", "x", "v", "g",
+];
+/// The consonants from `ㄱ` (U+3131) on, which the vowels follow from `ㅏ` (U+314F) on.
+const HANGUL_CONSONANTS: [&str; 30] = [
+    "r", "R", "rt", "s", "sw", "sg", "e", "E", "f", "fr", "fa", "fq", "ft", "fx", "fv", "fg", "a",
+    "q", "Q", "qt", "t", "T", "d", "w", "W", "c", "z", "x", "v", "g",
+];
+
+/// The QWERTY characters on the keys that type a Hangul syllable or letter on a Korean two-set
+/// keyboard, in order (한 is `gks`); `None` for any other character.
+pub fn hangul_to_qwerty(ch: char) -> Option<String> {
+    let code = ch as usize;
+    match code {
+        0xAC00..=0xD7A3 => {
+            let index = code - 0xAC00;
+            let (vowels, finals) = (HANGUL_VOWELS.len(), HANGUL_FINALS.len());
+            let initial = HANGUL_INITIALS[index / (vowels * finals)];
+            let vowel = HANGUL_VOWELS[index / finals % vowels];
+            Some([initial, vowel, HANGUL_FINALS[index % finals]].concat())
+        }
+        0x3131..=0x314E => Some(HANGUL_CONSONANTS[code - 0x3131].to_owned()),
+        0x314F..=0x3163 => Some(HANGUL_VOWELS[code - 0x314F].to_owned()),
+        _ => None,
+    }
+}
+
 /// Whether the keysym is in the Unicode plane (`0x0100_0000 | codepoint`).
 pub fn is_unicode_plane(keysym: u32) -> bool {
     (keysym & 0xFF00_0000) == 0x0100_0000
@@ -501,6 +538,19 @@ mod tests {
         assert_eq!(xkey_name(0x20), Some("space"));
         assert_eq!(xkey_name(0x0100_0000 | 0x1F600), None);
         assert_eq!(cyrillic_to_qwerty(0x06D3), Some(0x63));
+        for (text, keys) in [
+            ("한글", "gksrmf"),
+            ("값", "rkqt"),
+            ("꽉", "Rhkr"),
+            ("의", "dml"),
+            ("가힣", "rkglg"),
+            ("ㅁㄳㅎㅏㅢㅣ", "artgkmll"),
+        ] {
+            let typed: String = text.chars().filter_map(hangul_to_qwerty).collect();
+            assert_eq!(typed, keys, "{text}");
+        }
+        assert_eq!(hangul_to_qwerty('a'), None);
+        assert_eq!(hangul_to_qwerty('日'), None);
         assert_eq!(keysym_name(0xFF08).as_deref(), Some("BackSpace"));
     }
 }

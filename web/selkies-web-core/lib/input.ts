@@ -3940,7 +3940,10 @@ export class Input {
      * then restarts on every key and re-sends the whole preedit. WebKit
      * confirms by emptying and refilling the field in two events, so an
      * empty field mid-composition waits for the next event: the refill is
-     * then a no-op, and a composition end erases what a cancel left.
+     * then a no-op, and a composition end erases what a cancel left. Where
+     * only keys count (`keysOnly`), a preedit past the Latin letters is sent
+     * once it is finished: the session may have no key for it, and the
+     * backspaces that correct it would erase what stood before.
      */
     _handleMobileInput(event: InputEvent): void {
         const field = event.target;
@@ -3950,7 +3953,7 @@ export class Input {
             return;
         }
         const value = field.value || "";
-        if (this.isComposing && !value) return;
+        if (this.isComposing && (!value || (Input.keysOnly && /[^\0-\u024f]/.test(value)))) return;
         this._assistTyped = this._streamTextDiff(this._assistTyped, value);
         if (!this.isComposing) this._resetAssist();
     }
