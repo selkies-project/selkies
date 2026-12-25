@@ -9771,6 +9771,9 @@ class WorkerWebSocket {
       if (event.data.startsWith('KILL ')) {
         const reason = event.data.substring(5);
         console.error(`Received KILL message from server: ${reason}`);
+        // A display the tab went to and the host has no more: its next load opens the primary.
+        // One another page connected to is there to take back.
+        if (sameWindowSecondary && !/ connected\b/.test(reason)) rememberSelectedDisplay('primary');
         endForGood();
         if (websocket) {
             websocket.onclose = (): void => {};
@@ -10039,6 +10042,7 @@ class WorkerWebSocket {
               lastServerSettings = obj.settings;
               if (!isSharedMode && displayId !== 'primary' && obj.settings.second_screen && obj.settings.second_screen.value === false) {
                   console.error("The server reports no second display is available. This client will not function.");
+                  if (sameWindowSecondary) rememberSelectedDisplay('primary');
                   if (statusDisplayElement) {
                       statusDisplayElement.textContent = 'Error: A second display is not available on this server.';
                       statusDisplayElement.classList.remove('hidden');

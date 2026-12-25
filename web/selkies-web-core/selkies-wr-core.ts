@@ -3733,10 +3733,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			 * server going away, a mode switch included, is no verdict: it
 			 * closes as 1001 and takes the reconnect path. The microphone, the
 			 * webcam, and the wake lock are let go before the alert, which holds
-			 * the page until it is answered.
+			 * the page until it is answered. A verdict on a display the tab went
+			 * to, which the host may have no more, has its next load open the primary.
 			 */
-			signaling.onshowalert = (msg: string): void => {
+			signaling.onshowalert = (msg: string, verdict: boolean): void => {
 				fatalConnectionHalt = true;
+				if (verdict && storedDisplay !== null && storageDisplayId === storedDisplay && !queryDisplay) rememberSelectedDisplay('primary');
 				setMicrophone(false);
 				stopWebcamCapture();
 				void releaseWakeLock();

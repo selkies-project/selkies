@@ -10,15 +10,17 @@
  * primary. The WebSockets core's own open handler runs over stand-ins, and so
  * do its rule for which page plays the session's audio and its switch from one
  * display to another in place, which only a host's own monitors have, down to
- * the encoder it holds there in place of its user's pick.
+ * the encoder it holds there in place of its user's pick, and where its tab
+ * goes once the host has that display no more.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
  */
+import { join } from 'node:path';
 import vm from 'node:vm';
 
 import * as held from '../../web/selkies-web-core/lib/held-settings.ts';
-import { CORE, declaration, literal, readSource } from './core_source.ts';
+import { CORE, WEB, declaration, literal, readSource } from './core_source.ts';
 
 let failed = 0;
 
@@ -129,6 +131,48 @@ const primaryFell = encoderAfterSwitch({ app_encoder: 'av1enc', app_encoder_disp
 check('the encoder picked for that display is one, whatever the primary fell back to', primaryFell.fallback === false, primaryFell);
 const left = encoderAfterSwitch({ app_encoder_display2: 'jpeg', app_encoder_display2_pick: 'h265enc' }, '', '');
 check('and what another tab fell back to there gives way to the pick', left.fallback === false && left.storage.app_encoder_display2 === 'h265enc', left);
+
+/** The block or the arrow function that starts at `head`, to the brace that closes it. */
+function block(text: string, head: string): string {
+    const from = text.indexOf(head);
+    if (from < 0) throw new Error(`no ${head}`);
+    let depth = 0;
+    for (let i = text.indexOf('{', from); i < text.length; i++) {
+        if (text[i] === '{') depth++;
+        else if (text[i] === '}' && --depth === 0) return text.slice(from, i + 1);
+    }
+    throw new Error(`${head} does not end`);
+}
+const GONE = 'The host no longer has this display.';
+/** The display a WebSockets page's tab opens next, after the server ended the page with `reason`. */
+function afterKill(reason: string, sameWindowSecondary: boolean): string {
+    let next = 'display3';
+    const nothing = (): void => {};
+    run(`${block(source, "if (event.data.startsWith('KILL ')) {")}`, {
+        event: { data: `KILL ${reason}` }, console: { error: nothing }, endForGood: nothing, websocket: null, statusDisplayElement: null,
+        sameWindowSecondary, rememberSelectedDisplay: (display: string): void => { next = display; },
+    });
+    return next;
+}
+check('a tab whose display the host lost opens the primary next', afterKill(GONE, true) === 'primary', afterKill(GONE, true));
+check('one whose address names the display asks for it again', afterKill(GONE, false) === 'display3', afterKill(GONE, false));
+const TAKEN = 'a new display3 client connected connection killed';
+check('as does one whose display another page took', afterKill(TAKEN, true) === 'display3', afterKill(TAKEN, true));
+
+const wrSource = readSource(join(WEB, 'selkies-wr-core.ts'));
+/** The same for a WebRTC page, whose signaling socket ended with `reason`, a verdict or not. */
+function afterVerdict(reason: string, verdict: boolean, storedDisplay: string | null): string {
+    let next = 'display3';
+    const nothing = (): void => {};
+    run(`${block(wrSource, 'signaling.onshowalert = ')}; signaling.onshowalert(reason, verdict);`, {
+        signaling: {}, reason, verdict, fatalConnectionHalt: false, setMicrophone: nothing, stopWebcamCapture: nothing, releaseWakeLock: nothing, alert: nothing,
+        storageDisplayId: 'display3', storedDisplay, queryDisplay: null, rememberSelectedDisplay: (display: string): void => { next = display; },
+    });
+    return next;
+}
+check('over WebRTC a lost display gives way to the primary too', afterVerdict(GONE, true, 'display3') === 'primary', afterVerdict(GONE, true, 'display3'));
+check('and one taken over, or named by the address, does not',
+    afterVerdict('superseded', false, 'display3') === 'display3' && afterVerdict(GONE, true, null) === 'display3');
 
 console.log(`\n[display-link] ${failed ? 'FAILED' : 'OK'}`);
 process.exit(failed ? 1 : 0);
