@@ -33,7 +33,7 @@ use std::sync::LazyLock;
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use pixelflux::CaptureSettings;
 use pixelflux::encoders::Codec;
-use pixelflux::encoders::software::set_x264_me_range;
+use pixelflux::encoders::software::{set_x264_adaptive_me_narrow, set_x264_me_range};
 use pixelflux::fixtures::{Canvas, changed_blocks, paint_video};
 use pixelflux::pipeline::X11Pipeline;
 use smithay::utils::{Physical, Rectangle};
@@ -126,10 +126,11 @@ fn warmed(
     name: &str,
     codec: Codec,
     content: Content,
-    me_range: Option<i32>,
+    me_range: Option<(i32, i32)>,
 ) -> (X11Pipeline, Scene) {
-    if let Some(range) = me_range {
+    if let Some((range, narrow)) = me_range {
         set_x264_me_range(range);
+        set_x264_adaptive_me_narrow(narrow);
     }
     let mut pipeline = X11Pipeline::new(content.settings(codec));
     assert!(
@@ -158,7 +159,7 @@ fn bench_encode(
     name: &str,
     codec: Codec,
     content: Content,
-    me_range: Option<i32>,
+    me_range: Option<(i32, i32)>,
 ) {
     let mut state = None;
     c.bench_function(name, |b| {
@@ -182,15 +183,15 @@ fn jpeg(c: &mut Criterion) {
 }
 
 fn x264(c: &mut Criterion) {
-    for range in [16, 64] {
+    for (label, range, narrow) in [("umh16", 16, 0), ("umh64", 64, 0), ("adaptive", 64, 24)] {
         for content in [
             Content::Scroll(4),
             Content::Scroll(40),
             Content::Scroll(96),
             Content::Video,
         ] {
-            let name = format!("x264_umh{range}_720p_{}", content.name());
-            bench_encode(c, &name, Codec::H264, content, Some(range));
+            let name = format!("x264_{label}_720p_{}", content.name());
+            bench_encode(c, &name, Codec::H264, content, Some((range, narrow)));
         }
     }
 }

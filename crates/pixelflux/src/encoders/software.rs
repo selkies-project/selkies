@@ -79,13 +79,16 @@ static X264_OPEN_CLOSE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(feature = "gpl")]
 const X264_ME_RANGE: i32 = 64;
 
+/// Narrow UMH search range used when the same-frame motion-innovation classifier confirms
+/// that all changed regions are explained within x264's local/predicted search window.
+#[cfg(feature = "gpl")]
+const X264_ADAPTIVE_ME_NARROW: i32 = 24;
+
 #[cfg(feature = "gpl")]
 thread_local! {
     static ME_RANGE: std::cell::Cell<i32> = const { std::cell::Cell::new(X264_ME_RANGE) };
-    /// Narrow UMH search range used by the same-frame motion-innovation classifier when all
-    /// changed regions are explained within x264's local/predicted search window (`0` disables
-    /// adaptive switching and holds `ME_RANGE` fixed).
-    static ADAPTIVE_ME_NARROW: std::cell::Cell<i32> = const { std::cell::Cell::new(24) };
+    static ADAPTIVE_ME_NARROW: std::cell::Cell<i32> =
+        const { std::cell::Cell::new(X264_ADAPTIVE_ME_NARROW) };
     #[cfg(test)]
     static ADAPTIVE_ME_STATS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -100,27 +103,40 @@ fn take_adaptive_me_stats() -> (u64, u64) {
     ADAPTIVE_ME_STATS.replace((0, 0))
 }
 
-/// Open the x264 sessions this thread opens from now on with a motion search range of `range`
-/// pixels in place of `X264_ME_RANGE`, for a benchmark timing the range against it; a session
-/// already open keeps its own.
+/// Open the x264 sessions this thread opens from now on with a fixed motion search range of
+/// `range` pixels in place of `X264_ME_RANGE` (disabling adaptive range switching so
+/// fixed-range benchmarks and tests keep their documented meaning); a session already open
+/// keeps its own.
 #[cfg(feature = "gpl")]
 #[doc(hidden)]
 pub fn set_x264_me_range(range: i32) {
     ME_RANGE.set(range);
+    ADAPTIVE_ME_NARROW.set(0);
 }
 
 /// Set the narrow UMH search range for adaptive motion-range switching on this thread (`0`
-/// disables adaptive switching for fixed-range A/B baselines).
+/// disables adaptive switching for fixed-range baselines; positive values below `ME_RANGE`
+/// enable adaptive switching).
 #[cfg(feature = "gpl")]
 #[doc(hidden)]
 pub fn set_x264_adaptive_me_narrow(range: i32) {
     ADAPTIVE_ME_NARROW.set(range);
 }
 
+/// Per-frame luma view handed to [`AdaptiveMeRange::classify`] before `x264_encoder_encode`.
+#[cfg(feature = "gpl")]
+struct LumaFrame<'a> {
+    y_plane: &'a [u8],
+    stride: usize,
+    bit_depth: u32,
+    mb_info: &'a [u8],
+    is_idr: bool,
+}
+
 /// Conservative same-frame motion-innovation classifier on a `1/8`-scale box-filtered luma
-/// thumbnail. Defaults to `base_me_range` (64 px) whenever any changed region exhibits
+/// thumbnail. Defaults to `base_range` (64 px) whenever any changed region exhibits
 /// unexplained large motion (such as a sudden fast window drag or direction reversal), and
-/// narrows `i_me_range` to `narrow_me_range` when dirty patches are explained within `±16 px`
+/// narrows `i_me_range` to `narrow_range` when dirty patches are explained within `±16 px`
 /// of zero motion or the previous frame's dominant translation (steady scrolls and video).
 #[cfg(feature = "gpl")]
 struct AdaptiveMeRange {
@@ -128,6 +144,8 @@ struct AdaptiveMeRange {
     height: usize,
     tw: usize,
     th: usize,
+    base_range: i32,
+    narrow_range: i32,
     /// Unblurred 1/8-scale luma thumbnail (updated incrementally on dirty MBs via `mb_info`).
     raw_thumb: Vec<u8>,
     /// 2×2-smoothed (16×16 effective Nyquist-antialiased) thumbnails for phase-invariant matching.
@@ -136,33 +154,45 @@ struct AdaptiveMeRange {
     has_prev: bool,
     /// Previous frame's dominant translation in `1/8`-thumbnail cells `(dx, dy)`.
     prev_motion: (i32, i32),
-    /// Per-session diagnostics for tests/benchmarks.
-    narrow_frames: u64,
-    wide_frames: u64,
 }
 
 #[cfg(feature = "gpl")]
 impl AdaptiveMeRange {
-    fn new(width: usize, height: usize) -> Self {
+    /// Creates a classifier for an `i32` encoder frame size and `(base_range, narrow_range)`
+    /// pair. Non-positive dimensions or invalid ranges disable classification (returning
+    /// `base_range` unconditionally).
+    fn new(width: i32, height: i32, base_range: i32, narrow_range: i32) -> Self {
+        let (width, height) = match (usize::try_from(width), usize::try_from(height)) {
+            (Ok(w), Ok(h)) if w > 0 && h > 0 => (w, h),
+            _ => (0, 0),
+        };
         let tw = width / 8;
         let th = height / 8;
-        let len = tw * th;
+        let len = tw.saturating_mul(th);
         Self {
             width,
             height,
             tw,
             th,
+            base_range,
+            narrow_range,
             raw_thumb: vec![0; len],
             prev_thumb: vec![0; len],
             curr_thumb: vec![0; len],
             has_prev: false,
             prev_motion: (0, 0),
-            narrow_frames: 0,
-            wide_frames: 0,
         }
     }
 
-    /// Build 2×2-smoothed `curr_thumb` from `raw_thumb` so half-cell (4 px) shifts do not
+    /// Returns whether adaptive range switching is active for this session.
+    fn is_enabled(&self) -> bool {
+        self.narrow_range > 0
+            && self.narrow_range < self.base_range
+            && self.tw >= 12
+            && self.th >= 12
+    }
+
+    /// Builds the 2×2-smoothed `curr_thumb` from `raw_thumb` so half-cell (4 px) shifts do not
     /// suffer severe phase aliasing on sharp text edges.
     fn build_smooth_thumb(&mut self) {
         let tw = self.tw;
@@ -183,6 +213,7 @@ impl AdaptiveMeRange {
         self.curr_thumb[last..last + tw].copy_from_slice(&self.raw_thumb[last..last + tw]);
     }
 
+    /// Averages rows 1 and 5 across an 8×8 8-bit luma cell at `(x0, y0)` into one thumbnail byte.
     #[inline]
     fn box_avg_8x8_8bit(y_plane: &[u8], stride: usize, x0: usize, y0: usize) -> u8 {
         let mut sum = 0u32;
@@ -201,6 +232,8 @@ impl AdaptiveMeRange {
         ((sum + 8) >> 4) as u8
     }
 
+    /// Averages rows 1 and 5 across an 8×8 high-bit-depth (`> 8`-bit LE `u16`) luma cell at
+    /// `(x0, y0)`, shifting right by `shift = bit_depth - 8` into one 8-bit thumbnail byte.
     #[inline]
     fn box_avg_8x8_high(y_plane: &[u8], stride: usize, x0: usize, y0: usize, shift: u32) -> u8 {
         let mut sum = 0u32;
@@ -214,6 +247,8 @@ impl AdaptiveMeRange {
         ((sum + 8) >> 4) as u8
     }
 
+    /// Sums horizontal and vertical neighbor differences across a 4×4 thumbnail patch at
+    /// `(px, py)` to measure whether the patch has enough texture for motion matching.
     #[inline]
     fn patch_grad(thumb: &[u8], tw: usize, px: usize, py: usize) -> u32 {
         let mut g = 0u32;
@@ -230,6 +265,8 @@ impl AdaptiveMeRange {
         g
     }
 
+    /// Computes the 4×4 sum of absolute differences between `curr` at `(px, py)` and `prev` at
+    /// `(px - dx, py - dy)` in thumbnail cell coordinates (caller guarantees in-bounds coords).
     #[inline]
     fn patch_sad(
         curr: &[u8],
@@ -256,35 +293,17 @@ impl AdaptiveMeRange {
         sad
     }
 
-    /// Analyses the current luma plane before `x264_encoder_encode` and returns the safe UMH
+    /// Analyzes the current luma plane before `x264_encoder_encode` and returns the safe UMH
     /// `i_me_range` for this frame (`narrow_range` or `base_range`).
-    #[allow(clippy::too_many_arguments)]
-    fn classify(
-        &mut self,
-        y_plane: &[u8],
-        stride: usize,
-        bit_depth: u32,
-        mb_info: &[u8],
-        is_idr: bool,
-        base_range: i32,
-        narrow_range: i32,
-    ) -> i32 {
-        if narrow_range <= 0 || narrow_range >= base_range || self.tw < 12 || self.th < 12 {
-            return base_range;
+    fn classify(&mut self, frame: &LumaFrame<'_>) -> i32 {
+        if !self.is_enabled() {
+            return self.base_range;
         }
-        let range = self.classify_inner(
-            y_plane,
-            stride,
-            bit_depth,
-            mb_info,
-            is_idr,
-            base_range,
-            narrow_range,
-        );
+        let range = self.classify_inner(frame);
         #[cfg(test)]
         {
             let (n, w) = ADAPTIVE_ME_STATS.get();
-            if range == narrow_range {
+            if range == self.narrow_range {
                 ADAPTIVE_ME_STATS.set((n + 1, w));
             } else {
                 ADAPTIVE_ME_STATS.set((n, w + 1));
@@ -293,17 +312,31 @@ impl AdaptiveMeRange {
         range
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn classify_inner(
-        &mut self,
-        y_plane: &[u8],
-        stride: usize,
-        bit_depth: u32,
-        mb_info: &[u8],
-        is_idr: bool,
-        base_range: i32,
-        narrow_range: i32,
-    ) -> i32 {
+    /// Runs the two-stage motion-innovation check over the incremental 1/8-scale thumbnail to
+    /// choose between `narrow_range` and `base_range` with 0-frame widening lag.
+    ///
+    /// Mechanism:
+    /// 1. Incrementally refreshes dirty macroblocks from `mb_info` (still frames exit before
+    ///    smoothing) and builds a 2×2-smoothed thumbnail.
+    /// 2. Selects up to 24 well-spaced textured 4×4 patches (32×32 source pixels) overlapping any
+    ///    dirty macroblock inside the dirty bounding box.
+    /// 3. Stage 1 checks each patch within `±16 px` (`±2` cells) of `{0, prev_motion}` (omitting
+    ///    only out-of-bounds `prev_motion` candidates so fast drags into a scroll border strip
+    ///    still reach Stage 2). If all patches match (`SAD <= 64`), narrows to `narrow_range`.
+    /// 4. Stage 2 probes spatially distributed unexplained patches across `±128 px` (step 1 on the
+    ///    smoothed thumbnail so odd-cell displacements like 120 px = 15 cells match exactly) and
+    ///    widens to `base_range` on frame `t` when partial-screen changes find `>= 2` far hits or
+    ///    full-screen changes find a rigid-body consensus pair (`Δ <= 2` cells). Updating
+    ///    `prev_motion` on consensus lets steady fast scrolls re-narrow on subsequent frames.
+    fn classify_inner(&mut self, frame: &LumaFrame<'_>) -> i32 {
+        let base_range = self.base_range;
+        let narrow_range = self.narrow_range;
+        let y_plane = frame.y_plane;
+        let stride = frame.stride;
+        let bit_depth = frame.bit_depth;
+        let mb_info = frame.mb_info;
+        let is_idr = frame.is_idr;
+
         let needed = (self.th * 8).saturating_sub(1) * stride
             + self.tw * 8 * if bit_depth > 8 { 2 } else { 1 };
         if y_plane.len() < needed {
@@ -323,7 +356,6 @@ impl AdaptiveMeRange {
 
         if use_mb_info {
             if !is_idr && mb_info.iter().all(|&b| b != 0) {
-                self.narrow_frames += 1;
                 return narrow_range;
             }
             for mby in 0..mb_h {
@@ -376,24 +408,19 @@ impl AdaptiveMeRange {
             self.has_prev = true;
             self.prev_motion = (0, 0);
             std::mem::swap(&mut self.prev_thumb, &mut self.curr_thumb);
-            self.wide_frames += 1;
             return base_range;
         }
         if dirty_mbs == 0 {
             std::mem::swap(&mut self.prev_thumb, &mut self.curr_thumb);
-            self.narrow_frames += 1;
             return narrow_range;
         }
 
-        // Select up to 24 well-spaced textured 4x4 thumbnail patches (32x32 source pixels)
-        // across the dirty bounding box.
         let bx0 = min_tx.max(2);
         let by0 = min_ty.max(2);
         let bx1 = max_tx.min(self.tw.saturating_sub(5));
         let by1 = max_ty.min(self.th.saturating_sub(5));
         if bx1 <= bx0 || by1 <= by0 {
             std::mem::swap(&mut self.prev_thumb, &mut self.curr_thumb);
-            self.wide_frames += 1;
             return base_range;
         }
 
@@ -416,11 +443,23 @@ impl AdaptiveMeRange {
                 while py < y_hi {
                     let mut px = x_lo;
                     while px < x_hi {
-                        let dirty = !use_mb_info
-                            || mb_info[(py / 2) * mb_w + (px / 2)] == 0
-                            || mb_info[((py + 3) / 2).min(mb_h - 1) * mb_w
-                                + ((px + 3) / 2).min(mb_w - 1)]
-                                == 0;
+                        let dirty = !use_mb_info || {
+                            let mbx0 = px / 2;
+                            let mbx1 = ((px + 3) / 2).min(mb_w - 1);
+                            let mby0 = py / 2;
+                            let mby1 = ((py + 3) / 2).min(mb_h - 1);
+                            let mut any = false;
+                            'mb: for mby in mby0..=mby1 {
+                                let row = &mb_info[mby * mb_w..];
+                                for &constant in &row[mbx0..=mbx1] {
+                                    if constant == 0 {
+                                        any = true;
+                                        break 'mb;
+                                    }
+                                }
+                            }
+                            any
+                        };
                         if dirty {
                             let g = Self::patch_grad(&self.curr_thumb, self.tw, px, py);
                             if g > best.2 {
@@ -441,18 +480,13 @@ impl AdaptiveMeRange {
         if n_patches < 3 {
             self.prev_motion = (0, 0);
             std::mem::swap(&mut self.prev_thumb, &mut self.curr_thumb);
-            self.wide_frames += 1;
             return base_range;
         }
 
-        // Stage 1: Check each dirty textured patch within ±16 px (±2 thumbnail cells) of
-        // {0, prev_motion}. Any patch with low local SAD is already inside x264's narrow UMH
-        // window; collect unexplained patches for Stage 2 far-motion confirmation.
         let (pdx, pdy) = self.prev_motion;
         let mut local_dx = [0i32; 24];
         let mut local_dy = [0i32; 24];
         let mut n_explained = 0usize;
-        // (px, py, best_local_sad) for patches that did not find a tight local match.
         let mut suspect: [(usize, usize, u32); 24] = [(0, 0, 0); 24];
         let mut n_suspect = 0usize;
         let tw_i = self.tw as i32;
@@ -462,34 +496,30 @@ impl AdaptiveMeRange {
             let mut best_sad = u32::MAX;
             let mut best_mv = (0i32, 0i32);
 
-            // Fast check: previous dominant motion first (1-candidate hit on steady scrolls).
             if pdx != 0 || pdy != 0 {
                 let prx = px as i32 - pdx;
                 let pry = py as i32 - pdy;
-                if prx < 0 || pry < 0 || prx + 4 > tw_i || pry + 4 > th_i {
-                    // Newly scrolled-in border strip: cannot be predicted from prev_thumb at
-                    // any me_range; let interior patches decide.
-                    continue;
-                }
-                for oy in -1..=1 {
-                    for ox in -1..=1 {
-                        let dx = pdx + ox;
-                        let dy = pdy + oy;
-                        let rx = px as i32 - dx;
-                        let ry = py as i32 - dy;
-                        if rx >= 0 && ry >= 0 && rx + 4 <= tw_i && ry + 4 <= th_i {
-                            let sad = Self::patch_sad(
-                                &self.curr_thumb,
-                                &self.prev_thumb,
-                                self.tw,
-                                px,
-                                py,
-                                dx,
-                                dy,
-                            );
-                            if sad < best_sad {
-                                best_sad = sad;
-                                best_mv = (dx, dy);
+                if prx >= 0 && pry >= 0 && prx + 4 <= tw_i && pry + 4 <= th_i {
+                    for oy in -1..=1 {
+                        for ox in -1..=1 {
+                            let dx = pdx + ox;
+                            let dy = pdy + oy;
+                            let rx = px as i32 - dx;
+                            let ry = py as i32 - dy;
+                            if rx >= 0 && ry >= 0 && rx + 4 <= tw_i && ry + 4 <= th_i {
+                                let sad = Self::patch_sad(
+                                    &self.curr_thumb,
+                                    &self.prev_thumb,
+                                    self.tw,
+                                    px,
+                                    py,
+                                    dx,
+                                    dy,
+                                );
+                                if sad < best_sad {
+                                    best_sad = sad;
+                                    best_mv = (dx, dy);
+                                }
                             }
                         }
                     }
@@ -540,16 +570,9 @@ impl AdaptiveMeRange {
                 self.prev_motion = (local_dx[n_explained / 2], local_dy[n_explained / 2]);
             }
             std::mem::swap(&mut self.prev_thumb, &mut self.curr_thumb);
-            self.narrow_frames += 1;
             return narrow_range;
         }
 
-        // Stage 2: Only widen to `base_range` (64 px) when a far search (±128 px, step 1 on the
-        // 2×2 Nyquist-smoothed 1/8 thumbnail so odd cell displacements like 120 px = 15 cells are
-        // exact) finds a consistent rigid-body translation outside the ±16 px local/predicted
-        // window (at least 2 patches agreeing within ±2 cells). Sample evenly across the spatial
-        // `suspect` list rather than sorting by `local_sad`, so newly-uncovered background strips
-        // cannot starve dragged-window patches.
         let partial_dirty = dirty_mbs * 4 < mb_w * mb_h * 3;
         let probe_n = n_suspect.min(if partial_dirty { 12 } else { 6 });
         let mut far_dx = [0i32; 12];
@@ -632,7 +655,6 @@ impl AdaptiveMeRange {
                 self.prev_motion = (0, 0);
             }
             std::mem::swap(&mut self.prev_thumb, &mut self.curr_thumb);
-            self.wide_frames += 1;
             return base_range;
         }
 
@@ -644,7 +666,6 @@ impl AdaptiveMeRange {
             self.prev_motion = (0, 0);
         }
         std::mem::swap(&mut self.prev_thumb, &mut self.curr_thumb);
-        self.narrow_frames += 1;
         narrow_range
     }
 }
@@ -814,11 +835,10 @@ pub struct H264EncoderWrapper {
     /// The pictures x264 has been handed, attempts again included.
     #[cfg(test)]
     encodes: usize,
-    /// Open-time UMH search range ceiling (`ME_RANGE.get()`), live UMH search range, narrow
-    /// target (`ADAPTIVE_ME_NARROW.get()`), and same-frame motion-innovation classifier.
+    /// Open-time UMH search range ceiling (`ME_RANGE.get()`), live UMH search range, and
+    /// same-frame motion-innovation classifier.
     base_me_range: i32,
     current_me_range: i32,
-    adaptive_me_narrow: i32,
     adaptive_me: AdaptiveMeRange,
     /// The quantizer offset of each macroblock of the next frame, empty where it has none
     /// (`refine_blocks`).
@@ -1193,10 +1213,11 @@ impl H264EncoderWrapper {
                     encodes: 0,
                     base_me_range: param.analyse.i_me_range,
                     current_me_range: param.analyse.i_me_range,
-                    adaptive_me_narrow: ADAPTIVE_ME_NARROW.get(),
                     adaptive_me: AdaptiveMeRange::new(
-                        width.max(0) as usize,
-                        height.max(0) as usize,
+                        width,
+                        height,
+                        param.analyse.i_me_range,
+                        ADAPTIVE_ME_NARROW.get(),
                     ),
                     quant_offsets: Vec::new(),
                     mb_info: Vec::new(),
@@ -1887,20 +1908,23 @@ impl H264EncoderWrapper {
             } else {
                 codec_sys::x264::X264_TYPE_AUTO
             } as i32;
-            if self.adaptive_me_narrow > 0 && self.adaptive_me_narrow < self.base_me_range {
-                let (y_plane, y_stride) = match input {
-                    Input::Planar { planes, strides } => (planes[0], strides[0].max(0) as usize),
-                    Input::Nv12(nv12) => (nv12.planes().0, nv12.stride[0]),
+            if self.adaptive_me.is_enabled() {
+                let y_view = match input {
+                    Input::Planar { planes, strides } => {
+                        usize::try_from(strides[0]).ok().map(|s| (planes[0], s))
+                    }
+                    Input::Nv12(nv12) => Some((nv12.planes().0, nv12.stride[0])),
                 };
-                let chosen = self.adaptive_me.classify(
-                    y_plane,
-                    y_stride,
-                    self.bit_depth,
-                    &self.mb_info,
-                    is_idr,
-                    self.base_me_range,
-                    self.adaptive_me_narrow,
-                );
+                let chosen = match y_view {
+                    Some((y_plane, stride)) => self.adaptive_me.classify(&LumaFrame {
+                        y_plane,
+                        stride,
+                        bit_depth: self.bit_depth,
+                        mb_info: &self.mb_info,
+                        is_idr,
+                    }),
+                    None => self.base_me_range,
+                };
                 self.reconfigure_me_range(chosen);
             }
             let held = self.held_qp.take();
@@ -4997,11 +5021,15 @@ mod qp_bound_sweep {
     }
 
     /// Adaptive UMH motion-range switching stays at full 64 px on every sudden fast window drag
-    /// (large, medium, small, and ±124 px reversals), matching fixed 64 px bytes within <= 0.5%.
+    /// (large, medium, small, and ±124 px reversals), matching fixed 64 px bytes within <= 0.5%
+    /// and never narrowing on drag frames.
     #[cfg(feature = "gpl")]
     #[test]
     fn x264_adaptive_me_range_matches_wide_on_fast_drags() {
-        use super::{X264_ME_RANGE, set_x264_adaptive_me_narrow, set_x264_me_range};
+        use super::{
+            X264_ADAPTIVE_ME_NARROW, X264_ME_RANGE, reset_adaptive_me_stats,
+            set_x264_adaptive_me_narrow, set_x264_me_range, take_adaptive_me_stats,
+        };
         use crate::fixtures::{Canvas, changed_blocks, paint_video};
         use crate::pipeline::X11Pipeline;
 
@@ -5017,16 +5045,27 @@ mod qp_bound_sweep {
             (94, -24),
             (-26, -94),
         ];
+        let fast_124_moves: &[(isize, isize)] = &[
+            (0, 0),
+            (120, 40),
+            (-120, -40),
+            (-110, 60),
+            (110, -60),
+            (124, -30),
+            (-124, 30),
+        ];
 
-        for (label, win_w, win_h) in [
-            ("large", 960usize, 648usize),
-            ("medium", 480, 320),
-            ("small", 192, 128),
+        for (label, win_w, win_h, moves) in [
+            ("large", 960usize, 648usize, ehfd_moves),
+            ("medium", 480, 320, ehfd_moves),
+            ("small", 192, 128, ehfd_moves),
+            ("fast124", 960, 648, fast_124_moves),
         ] {
             let window = Canvas::new(win_w, win_h);
-            let run = |narrow: i32| -> usize {
+            let run = |narrow: i32| -> (usize, u64, u64) {
                 set_x264_me_range(X264_ME_RANGE);
                 set_x264_adaptive_me_narrow(narrow);
+                reset_adaptive_me_stats();
                 let mut pipeline = X11Pipeline::new(CaptureSettings {
                     width: w as i32,
                     height: h as i32,
@@ -5042,7 +5081,7 @@ mod qp_bound_sweep {
                 let (mut left, mut top) = ((w - win_w) / 2, (h - win_h) / 2);
                 let (mut frame, mut prev) = (desktop.clone(), vec![0u8; w * h * 4]);
                 let mut bytes = 0usize;
-                for &(dx, dy) in ehfd_moves {
+                for &(dx, dy) in moves {
                     left = left.checked_add_signed(dx).unwrap();
                     top = top.checked_add_signed(dy).unwrap();
                     frame.copy_from_slice(&desktop);
@@ -5057,11 +5096,20 @@ mod qp_bound_sweep {
                         bytes += stripes.iter().map(|s| s.data.len()).sum::<usize>();
                     }
                 }
-                bytes
+                let (n, wi) = take_adaptive_me_stats();
+                (bytes, n, wi)
             };
-            let fixed64 = run(0);
-            let adapt24 = run(24);
-            set_x264_adaptive_me_narrow(24);
+            let (fixed64, _, _) = run(0);
+            let (adapt24, narrow_frames, wide_frames) = run(X264_ADAPTIVE_ME_NARROW);
+            set_x264_adaptive_me_narrow(X264_ADAPTIVE_ME_NARROW);
+            assert_eq!(
+                narrow_frames, 0,
+                "{label} drag narrowed unexpectedly: narrow={narrow_frames}, wide={wide_frames}"
+            );
+            assert!(
+                wide_frames >= moves.len() as u64,
+                "{label} drag did not record wide frames: wide={wide_frames}"
+            );
             assert!(
                 adapt24 * 200 <= fixed64 * 201,
                 "{label} drag regressed: adapt24={adapt24}B vs fixed64={fixed64}B"
@@ -5070,22 +5118,22 @@ mod qp_bound_sweep {
     }
 
     /// Adaptive UMH motion-range switching narrows to 24 px on >= 80% of full-screen video and
-    /// steady scroll frames once motion locks.
+    /// steady scroll frames once motion locks, and immediately widens on a fast window dragged
+    /// into a newly exposed scroll border strip.
     #[cfg(feature = "gpl")]
     #[test]
     fn x264_adaptive_me_range_narrows_on_video_and_scroll() {
         use super::{
-            X264_ME_RANGE, reset_adaptive_me_stats, set_x264_adaptive_me_narrow, set_x264_me_range,
-            take_adaptive_me_stats,
+            X264_ADAPTIVE_ME_NARROW, X264_ME_RANGE, reset_adaptive_me_stats,
+            set_x264_adaptive_me_narrow, set_x264_me_range, take_adaptive_me_stats,
         };
         use crate::fixtures::{Canvas, changed_blocks, paint_video};
         use crate::pipeline::X11Pipeline;
 
         let (w, h) = (1280usize, 720usize);
         set_x264_me_range(X264_ME_RANGE);
-        set_x264_adaptive_me_narrow(24);
+        set_x264_adaptive_me_narrow(X264_ADAPTIVE_ME_NARROW);
 
-        // Full-screen video
         reset_adaptive_me_stats();
         let mut pipeline = X11Pipeline::new(CaptureSettings {
             width: w as i32,
@@ -5113,7 +5161,6 @@ mod qp_bound_sweep {
             "video narrow admission too low: narrow={narrow_v}, wide={wide_v}"
         );
 
-        // Steady 40 px/f scroll
         reset_adaptive_me_stats();
         let canvas = Canvas::new(w, h * 4);
         let mut pipeline = X11Pipeline::new(CaptureSettings {
@@ -5140,6 +5187,106 @@ mod qp_bound_sweep {
             narrow_s * 100 >= (narrow_s + wide_s) * 80,
             "scroll narrow admission too low: narrow={narrow_s}, wide={wide_s}"
         );
+
+        let win = Canvas::new(320, 120);
+        let desktop = frame.clone();
+        let mut composite = |left: usize, top: usize| {
+            frame.copy_from_slice(&desktop);
+            for (y, row) in win.bgra.as_chunks::<{ 320 * 4 }>().0.iter().enumerate() {
+                let at = ((top + y) * w + left) * 4;
+                frame[at..at + row.len()].copy_from_slice(row);
+            }
+            let changed = changed_blocks(&frame, &prev, w, h);
+            prev.copy_from_slice(&frame);
+            let _ = pipeline.process_reported(&frame, w * 4, &changed);
+        };
+        composite(200, 100);
+        reset_adaptive_me_stats();
+        composite(200, 0);
+        let (border_narrow, border_wide) = take_adaptive_me_stats();
+        assert_eq!(
+            (border_narrow, border_wide),
+            (0, 1),
+            "fast drag into scroll border strip must widen on frame t"
+        );
+    }
+
+    /// Adaptive UMH motion-range classification handles 10-bit (`> 8`-bit LE luma stride) and
+    /// 4:4:4 sessions at capture resolutions `>= 96x96`, narrowing on still/steady frames and
+    /// widening on a fast jump.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn x264_adaptive_me_range_handles_10bit_and_444() {
+        use super::{
+            X264_ADAPTIVE_ME_NARROW, X264_ME_RANGE, reset_adaptive_me_stats,
+            set_x264_adaptive_me_narrow, set_x264_me_range, take_adaptive_me_stats,
+        };
+        use crate::fixtures::{Canvas, changed_blocks};
+        use crate::pipeline::X11Pipeline;
+
+        let (w, h) = (320usize, 192usize);
+        let canvas = Canvas::new(w, h * 2);
+        let window = Canvas::new(128, 80);
+
+        for (label, use_444, bit_depth) in [("10bit_420", false, 10i32), ("8bit_444", true, 8)] {
+            set_x264_me_range(X264_ME_RANGE);
+            set_x264_adaptive_me_narrow(X264_ADAPTIVE_ME_NARROW);
+            reset_adaptive_me_stats();
+            let mut pipeline = X11Pipeline::new(CaptureSettings {
+                width: w as i32,
+                height: h as i32,
+                target_fps: 60.0,
+                codec: Codec::H264,
+                use_cpu: true,
+                cpu_encode_threading: false,
+                video_fullcolor: use_444,
+                video_bit_depth: bit_depth,
+                video_streaming_mode: true,
+                video_cbr_mode: false,
+                video_crf: 25,
+                ..Default::default()
+            });
+            let (mut frame, mut prev) = (vec![0u8; w * h * 4], vec![0u8; w * h * 4]);
+            let mut desktop = vec![0u8; w * h * 4];
+            canvas.frame(&mut desktop, h, 0, false);
+
+            for t in 0..5 {
+                frame.copy_from_slice(&desktop);
+                let top = 48 + t * 2;
+                for (y, row) in window.bgra.as_chunks::<{ 128 * 4 }>().0.iter().enumerate() {
+                    let at = ((top + y) * w + 64) * 4;
+                    frame[at..at + row.len()].copy_from_slice(row);
+                }
+                let changed = changed_blocks(&frame, &prev, w, h);
+                prev.copy_from_slice(&frame);
+                let stripes = pipeline.process_reported(&frame, w * 4, &changed);
+                assert!(!stripes.is_empty(), "{label}: frame {t} produced no output");
+            }
+            let (narrow_steady, wide_steady) = take_adaptive_me_stats();
+            assert!(
+                narrow_steady >= 3,
+                "{label}: steady motion should narrow: narrow={narrow_steady}, wide={wide_steady}"
+            );
+
+            reset_adaptive_me_stats();
+            frame.copy_from_slice(&desktop);
+            for (y, row) in window.bgra.as_chunks::<{ 128 * 4 }>().0.iter().enumerate() {
+                let at = ((48 + y) * w + 160) * 4;
+                frame[at..at + row.len()].copy_from_slice(row);
+            }
+            let changed = changed_blocks(&frame, &prev, w, h);
+            let stripes = pipeline.process_reported(&frame, w * 4, &changed);
+            assert!(
+                !stripes.is_empty(),
+                "{label}: jump frame produced no output"
+            );
+            let (narrow_jump, wide_jump) = take_adaptive_me_stats();
+            assert_eq!(
+                (narrow_jump, wide_jump),
+                (0, 1),
+                "{label}: 96 px jump must widen to base_range"
+            );
+        }
     }
 
     /// x264 is opened at the capture's rate as the fraction it names, its SPS declares that
