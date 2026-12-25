@@ -285,6 +285,7 @@ struct Buffered {
 /// A frame the jitter buffer completed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JitterFrame {
+    pub codec: Codec,
     pub data: Bytes,
     pub timestamp: u32,
 }
@@ -429,7 +430,11 @@ impl JitterBuffer {
             codecs::assemble(codec, &parts)
         };
         self.remove(end);
-        Some(JitterFrame { data, timestamp })
+        Some(JitterFrame {
+            codec,
+            data,
+            timestamp,
+        })
     }
 
     fn slot(&self, sequence_number: u16) -> Option<&Buffered> {
@@ -708,7 +713,7 @@ impl RtpReceiver {
             frames
                 .into_iter()
                 .map(|frame| ReceivedFrame {
-                    codec: kind,
+                    codec: frame.codec,
                     timestamp: self.mapper.map(frame.timestamp),
                     rtp_timestamp: frame.timestamp,
                     data: frame.data,
@@ -1097,6 +1102,27 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].data, frame);
         assert_eq!(r.take_rtcp().count(), 0);
+    }
+
+    #[test]
+    fn a_frame_is_named_after_its_own_codec_not_the_one_that_let_it_out() {
+        let mut r = RtpReceiver::new("audio");
+        r.start(&ReceiveParameters {
+            codecs: vec![
+                CodecParameters::new("audio/red", 48000, 62),
+                CodecParameters::new("audio/opus", 48000, 61),
+            ],
+            ..Default::default()
+        });
+        let mut twcc = TwccReceiver::new();
+        let mut out = Vec::new();
+        // A page sends the frames too long for RED as plain Opus.
+        for (seq, pt) in [62, 61, 62, 62, 62, 62, 61].into_iter().enumerate() {
+            let p = packet(pt, seq as u16, 960 * seq as u32, Bytes::from_static(&[1]));
+            out.extend(r.handle_rtp(p, 0, 0.0, &mut twcc));
+        }
+        let codecs: Vec<Codec> = out.iter().map(|f| f.codec).collect();
+        assert_eq!(codecs, [Codec::Red, Codec::Opus, Codec::Red]);
     }
 
     #[test]
