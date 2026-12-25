@@ -7,25 +7,37 @@
 //! Per-frame UMH motion-search range adaptation for software x264.
 //!
 //! Compares a `1/8`-scale smoothed luma thumbnail against the previous frame before
-//! `x264_encoder_encode`. Frames whose changed regions are explained within `±16 px` of zero
-//! motion or the prior dominant translation narrow `i_me_range` to `24`; frames with unexplained
-//! large motion widen to `64` immediately, and partial-screen turning or accelerating drags hold
-//! wide for [`WIDE_HOLD_FRAMES`] frames while steady scrolls remain free to narrow on the next
-//! frame.
+//! `x264_encoder_encode`. A frame whose changed regions moved within a cell (8 pixels) of rest, or
+//! as the frames before did, narrows `i_me_range`. One whose motion is new or changing widens it at
+//! once, and one that turns again holds it wide for [`WIDE_HOLD_FRAMES`] and more.
 
 use std::cell::Cell;
+
+use rayon::prelude::*;
+
+use super::convert::on_band_pool;
 
 /// Default wide UMH search range in pixels. A fast 96 px/frame window drag that turns takes
 /// 1.4–2.8× the bytes at 32 px and 2.4–4.6× at 24 px for the same PSNR.
 pub(crate) const X264_ME_RANGE: i32 = 64;
 
 /// Narrow UMH search range used when changed regions match within x264's local/predicted window.
-pub(crate) const X264_ADAPTIVE_ME_NARROW: i32 = 24;
+/// At 24 a steady scroll takes up to 0.8 percent more bytes, at 28 up to 0.5, in the same time.
+pub(crate) const X264_ADAPTIVE_ME_NARROW: i32 = 28;
 
-/// Frames to remain at `base_range` without running motion search after a partial-screen
-/// turning or accelerating wide classification. The last held frame refreshes the full thumbnail
-/// and clears `prev_motion` so the following frame classifies cleanly.
-const WIDE_HOLD_FRAMES: u8 = 6;
+/// Frames to remain at `base_range` without a look at their motion after one that widened it,
+/// doubled for every one that widens it again up to [`WIDE_HOLD_MOST`]: a drag goes on for a
+/// second or more. The last of them brings the thumbnail up to date and forgets the motion.
+const WIDE_HOLD_FRAMES: u8 = 3;
+const WIDE_HOLD_MOST: u8 = 12;
+
+/// Changed macroblocks up to which a frame keeps the range before it: a caret or a typed letter
+/// has no motion worth a look.
+const FEW_BLOCKS: usize = 8;
+
+/// Changed macroblocks past which the thumbnail is sampled on several threads: a 4K picture's
+/// takes 0.27 ms on one and half of it on four, a 1080p one's little more than waking them.
+const BAND_BLOCKS: usize = 8160;
 
 const MAX_PATCHES: usize = 24;
 const MAX_COMPS: usize = 8;
@@ -88,7 +100,11 @@ pub(crate) struct AdaptiveMeRange {
     th: usize,
     base_range: i32,
     narrow_range: i32,
+    /// The threads the thumbnail is sampled on, those the color conversion runs on.
+    threads: usize,
     raw_thumb: Vec<u8>,
+    /// The macroblocks changed since `raw_thumb` was last brought up to date, 0 as in `mb_info`.
+    held: Vec<u8>,
     prev_thumb: Vec<u8>,
     curr_thumb: Vec<u8>,
     /// Coarse `64×64`-pixel (`8×8` thumbnail-cell) dirty map for multi-region sampling.
@@ -98,11 +114,25 @@ pub(crate) struct AdaptiveMeRange {
     comp_tiles: Vec<u16>,
     has_prev: bool,
     prev_motion: (i32, i32),
+    /// The motion of the frame before `prev_motion`'s.
+    older_motion: (i32, i32),
+    /// Frames in a row that kept their motion.
+    steady_frames: u8,
     wide_hold_left: u8,
+    /// How long the next wide hold lasts.
+    wide_hold: u8,
+    /// The range of the frame before.
+    last: i32,
 }
 
 impl AdaptiveMeRange {
-    pub(crate) fn new(width: i32, height: i32, base_range: i32, narrow_range: i32) -> Self {
+    pub(crate) fn new(
+        width: i32,
+        height: i32,
+        base_range: i32,
+        narrow_range: i32,
+        threads: i32,
+    ) -> Self {
         let (width, height) = match (usize::try_from(width), usize::try_from(height)) {
             (Ok(w), Ok(h)) if w > 0 && h > 0 => (w, h),
             _ => (0, 0),
@@ -120,7 +150,9 @@ impl AdaptiveMeRange {
             th,
             base_range,
             narrow_range,
+            threads: threads.clamp(1, 4) as usize,
             raw_thumb: vec![0; len],
+            held: vec![1; width.div_ceil(16) * height.div_ceil(16)],
             prev_thumb: vec![0; len],
             curr_thumb: vec![0; len],
             coarse_w,
@@ -129,7 +161,11 @@ impl AdaptiveMeRange {
             comp_tiles: Vec::with_capacity(coarse_len),
             has_prev: false,
             prev_motion: (0, 0),
+            older_motion: (0, 0),
+            steady_frames: 0,
             wide_hold_left: 0,
+            wide_hold: WIDE_HOLD_FRAMES,
+            last: base_range,
         }
     }
 
@@ -145,69 +181,103 @@ impl AdaptiveMeRange {
     fn build_smooth_thumb(&mut self) {
         let tw = self.tw;
         let th = self.th;
-        for ty in 0..th.saturating_sub(1) {
-            let r0 = ty * tw;
-            let r1 = r0 + tw;
-            for tx in 0..tw.saturating_sub(1) {
-                let sum = u32::from(self.raw_thumb[r0 + tx])
-                    + u32::from(self.raw_thumb[r0 + tx + 1])
-                    + u32::from(self.raw_thumb[r1 + tx])
-                    + u32::from(self.raw_thumb[r1 + tx + 1]);
-                self.curr_thumb[r0 + tx] = ((sum + 2) >> 2) as u8;
+        let rows = self.raw_thumb.windows(2 * tw).step_by(tw);
+        for (raw, out) in rows.zip(self.curr_thumb.chunks_exact_mut(tw)) {
+            let (r0, r1) = raw.split_at(tw);
+            let pairs = r0.windows(2).zip(r1.windows(2));
+            for (out, (a, b)) in out.iter_mut().zip(pairs) {
+                let sum = u16::from(a[0]) + u16::from(a[1]) + u16::from(b[0]) + u16::from(b[1]);
+                *out = ((sum + 2) >> 2) as u8;
             }
-            self.curr_thumb[r0 + tw - 1] = self.raw_thumb[r0 + tw - 1];
+            out[tw - 1] = r0[tw - 1];
         }
         let last = (th - 1) * tw;
         self.curr_thumb[last..last + tw].copy_from_slice(&self.raw_thumb[last..last + tw]);
     }
 
-    /// Rebuilds the entire `1/8`-scale luma thumbnail from `y_plane`.
-    fn refresh_full_thumb(&mut self, y_plane: &[u8], stride: usize, bit_depth: u32) {
-        let shift = bit_depth.saturating_sub(8);
-        for ty in 0..self.th {
-            let off = ty * self.tw;
-            for tx in 0..self.tw {
-                self.raw_thumb[off + tx] = if bit_depth > 8 {
-                    Self::box_avg_8x8_high(y_plane, stride, tx * 8, ty * 8, shift)
+    /// Samples the cells of the macroblocks `mb_info` marks changed, or all where it is empty, into
+    /// `raw_thumb`, over the session's threads where that is over [`BAND_BLOCKS`]. The picture was
+    /// just written by other cores, so a run is read along its rows, which the prefetcher follows;
+    /// cell by cell the same bytes took four times as long.
+    fn sample_changed(&mut self, mb_info: &[u8], changed: usize, frame: &LumaFrame<'_>) {
+        let tw = self.tw;
+        let mb_w = self.width.div_ceil(16);
+        let bands = if changed > BAND_BLOCKS {
+            self.threads
+        } else {
+            1
+        };
+        let rows = self.th.div_ceil(2 * bands) * 2;
+        let whole = [0u8];
+        let band = |(band, out): (usize, &mut [u8])| {
+            for (row, out) in out.chunks_exact_mut(tw).enumerate() {
+                let ty = band * rows + row;
+                let blocks = if mb_info.is_empty() {
+                    &whole
                 } else {
-                    Self::box_avg_8x8_8bit(y_plane, stride, tx * 8, ty * 8)
+                    &mb_info[ty / 2 * mb_w..][..mb_w]
                 };
+                if !blocks.contains(&0) {
+                    continue;
+                }
+                let mut mbx = 0;
+                for run in blocks.chunk_by(|a, b| (*a == 0) == (*b == 0)) {
+                    let x0 = mbx * 2;
+                    mbx += run.len();
+                    let x1 = if mb_info.is_empty() {
+                        tw
+                    } else {
+                        tw.min(mbx * 2)
+                    };
+                    if run[0] == 0 && x0 < x1 {
+                        Self::sample_run(frame, ty, x0, &mut out[x0..x1]);
+                    }
+                }
             }
+        };
+        let jobs = self.raw_thumb.chunks_mut(rows * tw).enumerate();
+        if bands == 1 {
+            jobs.for_each(band);
+        } else {
+            let jobs: Vec<_> = jobs.collect();
+            on_band_pool(bands, || jobs.into_par_iter().for_each(band));
         }
+    }
+
+    /// Averages two rows of each `8×8` luma block from cell (`x0`, `ty`) on into one 8-bit sample.
+    fn sample_run(frame: &LumaFrame<'_>, ty: usize, x0: usize, out: &mut [u8]) {
+        const LANES: u64 = 0x00ff_00ff_00ff_00ff;
+        let px = if frame.bit_depth > 8 { 2 } else { 1 };
+        let row = |r: usize| {
+            let start = (ty * 8 + r) * frame.stride + x0 * 8 * px;
+            &frame.y_plane[start..start + out.len() * 8 * px]
+        };
+        let (r1, r5) = (row(1), row(5));
+        if frame.bit_depth > 8 {
+            let shift = frame.bit_depth - 8;
+            let cells = r1.as_chunks::<16>().0.iter().zip(r5.as_chunks::<16>().0);
+            for (out, (a, b)) in out.iter_mut().zip(cells) {
+                let sum = |r: &[u8; 16]| -> u32 {
+                    let r = r.as_chunks::<2>().0.iter();
+                    r.map(|&v| u32::from(u16::from_le_bytes(v) >> shift)).sum()
+                };
+                *out = ((sum(a) + sum(b) + 8) >> 4) as u8;
+            }
+            return;
+        }
+        let cells = r1.as_chunks::<8>().0.iter().zip(r5.as_chunks::<8>().0);
+        for (out, (a, b)) in out.iter_mut().zip(cells) {
+            // The bytes add up in the 16-bit lanes of a word.
+            let (a, b) = (u64::from_le_bytes(*a), u64::from_le_bytes(*b));
+            let sums = (a & LANES) + ((a >> 8) & LANES) + (b & LANES) + ((b >> 8) & LANES);
+            *out = (((sums.wrapping_mul(0x0001_0001_0001_0001) >> 48) + 8) >> 4) as u8;
+        }
+    }
+
+    /// Rebuilds the entire `1/8`-scale luma thumbnail from `frame`.
+    fn refresh_full_thumb(&mut self, frame: &LumaFrame<'_>) {
+        self.sample_changed(&[], self.held.len(), frame);
         self.build_smooth_thumb();
-    }
-
-    /// Averages two rows of an 8-bit `8×8` luma block into one thumbnail sample.
-    #[inline]
-    fn box_avg_8x8_8bit(y_plane: &[u8], stride: usize, x0: usize, y0: usize) -> u8 {
-        let mut sum = 0u32;
-        for row in [1usize, 5] {
-            let start = (y0 + row) * stride + x0;
-            let r: [u8; 8] = y_plane[start..start + 8].try_into().unwrap();
-            sum += u32::from(r[0])
-                + u32::from(r[1])
-                + u32::from(r[2])
-                + u32::from(r[3])
-                + u32::from(r[4])
-                + u32::from(r[5])
-                + u32::from(r[6])
-                + u32::from(r[7]);
-        }
-        ((sum + 8) >> 4) as u8
-    }
-
-    /// Averages two rows of a >8-bit little-endian `8×8` luma block into one 8-bit sample.
-    #[inline]
-    fn box_avg_8x8_high(y_plane: &[u8], stride: usize, x0: usize, y0: usize, shift: u32) -> u8 {
-        let mut sum = 0u32;
-        for row in [1usize, 5] {
-            let start = (y0 + row) * stride + x0 * 2;
-            let slice = &y_plane[start..start + 16];
-            for &px in slice.as_chunks::<2>().0 {
-                sum += u32::from(u16::from_le_bytes(px) >> shift);
-            }
-        }
-        ((sum + 8) >> 4) as u8
     }
 
     /// Sums horizontal and vertical luma gradients across a `4×4` thumbnail patch.
@@ -449,6 +519,10 @@ impl AdaptiveMeRange {
             return self.base_range;
         }
         let range = self.classify_inner(frame);
+        self.last = range;
+        if range == self.narrow_range {
+            self.wide_hold = WIDE_HOLD_FRAMES;
+        }
         #[cfg(test)]
         {
             let (n, w) = ADAPTIVE_ME_STATS.get();
@@ -480,27 +554,38 @@ impl AdaptiveMeRange {
 
         if is_idr || !self.has_prev {
             self.wide_hold_left = 0;
-            self.refresh_full_thumb(y_plane, stride, bit_depth);
+            self.refresh_full_thumb(frame);
             self.has_prev = true;
             self.prev_motion = (0, 0);
             std::mem::swap(&mut self.prev_thumb, &mut self.curr_thumb);
             return base_range;
         }
 
+        let mb_w = self.width.div_ceil(16);
+        let mb_h = self.height.div_ceil(16);
+        let use_mb_info = mb_info.len() == mb_w * mb_h;
+
         if self.wide_hold_left > 0 {
             self.wide_hold_left -= 1;
+            if use_mb_info {
+                for (held, &constant) in self.held.iter_mut().zip(mb_info) {
+                    *held = constant.min(*held);
+                }
+            } else {
+                self.held.fill(0);
+            }
             if self.wide_hold_left == 0 {
-                self.refresh_full_thumb(y_plane, stride, bit_depth);
+                let mut held = std::mem::take(&mut self.held);
+                let changed = held.iter().filter(|&&constant| constant == 0).count();
+                self.sample_changed(&held, changed, frame);
+                held.fill(1);
+                self.held = held;
+                self.build_smooth_thumb();
                 self.prev_motion = (0, 0);
                 std::mem::swap(&mut self.prev_thumb, &mut self.curr_thumb);
             }
             return base_range;
         }
-
-        let mb_w = self.width.div_ceil(16);
-        let mb_h = self.height.div_ceil(16);
-        let use_mb_info = mb_info.len() == mb_w * mb_h;
-        let shift = bit_depth.saturating_sub(8);
 
         let mut dirty_mbs = 0usize;
         let mut min_tx = self.tw;
@@ -509,41 +594,35 @@ impl AdaptiveMeRange {
         let mut max_ty = 0usize;
 
         if use_mb_info {
-            if mb_info.iter().all(|&b| b != 0) {
-                return narrow_range;
-            }
             self.coarse.fill(0);
             let cw = self.coarse_w;
-            let ch_max = self.coarse_h - 1;
-            let cw_max = cw - 1;
-            for mby in 0..mb_h {
-                let ty0 = mby * 2;
-                let ty1 = (ty0 + 2).min(self.th);
-                let cy = (mby / 4).min(ch_max);
-                let row_mb = &mb_info[mby * mb_w..(mby + 1) * mb_w];
-                for (mbx, &constant) in row_mb.iter().enumerate() {
-                    if constant != 0 {
+            for (mby, row) in mb_info.chunks_exact(mb_w).enumerate() {
+                if !row.contains(&0) {
+                    continue;
+                }
+                let mut mbx = 0;
+                for run in row.chunk_by(|a, b| (*a == 0) == (*b == 0)) {
+                    let from = mbx;
+                    mbx += run.len();
+                    if run[0] != 0 {
                         continue;
                     }
-                    let tx0 = mbx * 2;
-                    let tx1 = (tx0 + 2).min(self.tw);
-                    dirty_mbs += 1;
-                    min_tx = min_tx.min(tx0);
-                    min_ty = min_ty.min(ty0);
-                    max_tx = max_tx.max(tx1);
-                    max_ty = max_ty.max(ty1);
-                    self.coarse[cy * cw + (mbx / 4).min(cw_max)] = 1;
-                    for ty in ty0..ty1 {
-                        let off = ty * self.tw;
-                        for tx in tx0..tx1 {
-                            self.raw_thumb[off + tx] = if bit_depth > 8 {
-                                Self::box_avg_8x8_high(y_plane, stride, tx * 8, ty * 8, shift)
-                            } else {
-                                Self::box_avg_8x8_8bit(y_plane, stride, tx * 8, ty * 8)
-                            };
-                        }
-                    }
+                    dirty_mbs += run.len();
+                    min_tx = min_tx.min(from * 2);
+                    min_ty = min_ty.min(mby * 2);
+                    max_tx = max_tx.max((mbx * 2).min(self.tw));
+                    max_ty = max_ty.max((mby * 2 + 2).min(self.th));
+                    let cy = (mby / 4).min(self.coarse_h - 1);
+                    let (cx0, cx1) = ((from / 4).min(cw - 1), ((mbx - 1) / 4).min(cw - 1));
+                    self.coarse[cy * cw + cx0..=cy * cw + cx1].fill(1);
                 }
+            }
+            if dirty_mbs == 0 {
+                return self.last;
+            }
+            self.sample_changed(mb_info, dirty_mbs, frame);
+            if dirty_mbs <= FEW_BLOCKS {
+                return self.last;
             }
             self.build_smooth_thumb();
         } else {
@@ -552,12 +631,7 @@ impl AdaptiveMeRange {
             min_ty = 0;
             max_tx = self.tw;
             max_ty = self.th;
-            self.refresh_full_thumb(y_plane, stride, bit_depth);
-        }
-
-        if dirty_mbs == 0 {
-            std::mem::swap(&mut self.prev_thumb, &mut self.curr_thumb);
-            return narrow_range;
+            self.refresh_full_thumb(frame);
         }
 
         let partial_dirty = dirty_mbs * 4 < mb_w * mb_h * 3;
@@ -612,11 +686,15 @@ impl AdaptiveMeRange {
         let tw_i = self.tw as i32;
         let th_i = self.th as i32;
 
-        for &(px, py, _grad) in &patches[..n_patches] {
+        for &(px, py, grad) in &patches[..n_patches] {
+            // Measured against the patch's own contrast: half a cell between two displacements
+            // costs about a quarter of the gradient, a whole one half of it, and noise a little.
+            let explained = grad / 4 + 12;
             let mut best_sad = u32::MAX;
             let mut best_mv = (0i32, 0i32);
 
-            if pdx != 0 || pdy != 0 {
+            // Motion within a cell of rest is looked for below, around rest.
+            if pdx.abs() > 1 || pdy.abs() > 1 {
                 let prx = px as i32 - pdx;
                 let pry = py as i32 - pdy;
                 if prx >= 0 && pry >= 0 && prx + 4 <= tw_i && pry + 4 <= th_i {
@@ -646,9 +724,9 @@ impl AdaptiveMeRange {
                 }
             }
 
-            if best_sad > 48 {
-                'local: for dy in -2..=2 {
-                    for dx in -2..=2 {
+            if best_sad > explained {
+                'local: for dy in -1..=1 {
+                    for dx in -1..=1 {
                         let rx = px as i32 - dx;
                         let ry = py as i32 - dy;
                         if rx >= 0 && ry >= 0 && rx + 4 <= tw_i && ry + 4 <= th_i {
@@ -664,7 +742,7 @@ impl AdaptiveMeRange {
                             if sad < best_sad {
                                 best_sad = sad;
                                 best_mv = (dx, dy);
-                                if best_sad <= 32 {
+                                if best_sad <= explained / 2 {
                                     break 'local;
                                 }
                             }
@@ -673,7 +751,7 @@ impl AdaptiveMeRange {
                 }
             }
 
-            if best_sad <= 64 {
+            if best_sad <= explained {
                 local_dx[n_explained] = best_mv.0;
                 local_dy[n_explained] = best_mv.1;
                 n_explained += 1;
@@ -683,18 +761,31 @@ impl AdaptiveMeRange {
             }
         }
 
+        // What a scroll uncovers matches nothing, so where one region changed, most of it does.
         if n_suspect == 0
-            || (partial_dirty
-                && n_comp == 1
-                && (pdx != 0 || pdy != 0)
-                && n_explained * 2 >= n_patches)
+            || (n_comp == 1
+                && (pdx != 0 || pdy != 0 || !partial_dirty)
+                && n_explained * 8 >= n_patches * 5)
         {
-            if n_explained > 0 {
-                local_dx[..n_explained].sort_unstable();
-                local_dy[..n_explained].sort_unstable();
-                self.prev_motion = (local_dx[n_explained / 2], local_dy[n_explained / 2]);
-            }
+            local_dx[..n_explained].sort_unstable();
+            local_dy[..n_explained].sort_unstable();
+            let (dx, dy) = (local_dx[n_explained / 2], local_dy[n_explained / 2]);
+            self.prev_motion = (dx, dy);
             std::mem::swap(&mut self.prev_thumb, &mut self.curr_thumb);
+            // A cell more or less than the frame before, away from rest, is a scroll gathering or
+            // losing speed, which the narrow range follows worse the farther it gets, until two
+            // frames in a row keep it. A steady one between two cells reads as either in turn.
+            let near_rest = [dx, dy, pdx, pdy].iter().all(|d| d.abs() <= 1);
+            let steady = (dx, dy) == (pdx, pdy) || (dx, dy) == self.older_motion;
+            self.older_motion = (pdx, pdy);
+            self.steady_frames = if steady {
+                self.steady_frames.saturating_add(1)
+            } else {
+                0
+            };
+            if !near_rest && self.steady_frames < 2 {
+                return base_range;
+            }
             return narrow_range;
         }
 
@@ -707,35 +798,34 @@ impl AdaptiveMeRange {
             let (px, py, local_sad) = suspect[i * n_suspect / probe_n];
             let mut best_sad = u32::MAX;
             let mut best_mv = (0i32, 0i32);
+            // The displacements along a row are scored together, over the four rows of the patch.
+            let left = (px as i32 - 16).max(0) as usize;
+            let across = (px + 16).min(self.tw - 4) - left + 1;
             for dy in -16i32..=16 {
                 let ry = py as i32 - dy;
                 if ry < 0 || ry + 4 > th_i {
                     continue;
                 }
-                for dx in -16i32..=16 {
-                    if dx.abs() <= 2 && dy.abs() <= 2 {
-                        continue;
+                let mut sads = [0u16; 33];
+                let sads = &mut sads[..across];
+                for row in 0..4 {
+                    let curr = &self.curr_thumb[(py + row) * self.tw + px..][..4];
+                    let prev = &self.prev_thumb[(ry as usize + row) * self.tw + left..];
+                    for (x, &c) in curr.iter().enumerate() {
+                        for (sad, &p) in sads.iter_mut().zip(&prev[x..x + across]) {
+                            *sad += u16::from(c.abs_diff(p));
+                        }
                     }
-                    let rx = px as i32 - dx;
-                    if rx < 0 || rx + 4 > tw_i {
-                        continue;
-                    }
-                    let sad = Self::patch_sad(
-                        &self.curr_thumb,
-                        &self.prev_thumb,
-                        self.tw,
-                        px,
-                        py,
-                        dx,
-                        dy,
-                    );
-                    if sad < best_sad {
-                        best_sad = sad;
+                }
+                for (x, &sad) in sads.iter().enumerate() {
+                    let dx = px as i32 - (left + x) as i32;
+                    if u32::from(sad) < best_sad && (dx.abs() > 1 || dy.abs() > 1) {
+                        best_sad = u32::from(sad);
                         best_mv = (dx, dy);
                     }
                 }
             }
-            let outside_pred = (best_mv.0 - pdx).abs() > 2 || (best_mv.1 - pdy).abs() > 2;
+            let outside_pred = (best_mv.0 - pdx).abs() > 1 || (best_mv.1 - pdy).abs() > 1;
             if outside_pred
                 && best_sad * 3 < local_sad * 2
                 && local_sad.saturating_sub(best_sad) >= 48
@@ -761,6 +851,8 @@ impl AdaptiveMeRange {
 
         if trigger_wide {
             let prev_before = self.prev_motion;
+            self.older_motion = prev_before;
+            self.steady_frames = 0;
             if far_hits >= 3 {
                 let mut sdx = far_dx;
                 let mut sdy = far_dy;
@@ -779,8 +871,10 @@ impl AdaptiveMeRange {
             } else {
                 self.prev_motion = (0, 0);
             }
-            if partial_dirty && !(prev_before == (0, 0) && self.prev_motion != (0, 0)) {
-                self.wide_hold_left = WIDE_HOLD_FRAMES;
+            // A motion found from rest, or after a hold, may be steady: the next frame tells.
+            if prev_before != (0, 0) || self.prev_motion == (0, 0) {
+                self.wide_hold_left = self.wide_hold;
+                self.wide_hold = (self.wide_hold * 2).min(WIDE_HOLD_MOST);
             }
             std::mem::swap(&mut self.prev_thumb, &mut self.curr_thumb);
             return base_range;
@@ -1081,8 +1175,13 @@ mod tests {
             info
         };
 
-        let mut cls =
-            AdaptiveMeRange::new(w as i32, h as i32, X264_ME_RANGE, X264_ADAPTIVE_ME_NARROW);
+        let mut cls = AdaptiveMeRange::new(
+            w as i32,
+            h as i32,
+            X264_ME_RANGE,
+            X264_ADAPTIVE_ME_NARROW,
+            1,
+        );
         let y0 = to_y(80, 80);
         assert_eq!(
             cls.classify(&LumaFrame {
@@ -1205,6 +1304,56 @@ mod tests {
         assert!(
             narrow_p * 100 >= (narrow_p + wide_p) * 80,
             "partial-window scroll narrow admission too low: narrow={narrow_p}, wide={wide_p}"
+        );
+    }
+
+    /// A wheel turn's scroll gathers and loses up to 14 pixels a frame, each step near the one
+    /// before, and turns back: it takes the wide range, and as many bytes as that range fixed.
+    /// On several threads, since the blocks at the top of each slice have none above to predict
+    /// them; one thread hides a range too narrow.
+    #[test]
+    fn x264_adaptive_me_range_widens_on_an_eased_scroll() {
+        const STEPS: [usize; 12] = [3, 9, 20, 34, 48, 56, 48, 34, 24, 14, 7, 3];
+        let (w, h) = (1920usize, 1080usize);
+        let canvas = Canvas::new(w, h * 4);
+        let run = |narrow: i32| -> usize {
+            set_x264_me_range(X264_ME_RANGE);
+            set_x264_adaptive_me_narrow(narrow);
+            let mut pipeline = X11Pipeline::new(CaptureSettings {
+                width: w as i32,
+                height: h as i32,
+                target_fps: 60.0,
+                codec: Codec::H264,
+                use_cpu: true,
+                cpu_encode_threading: true,
+                video_streaming_mode: true,
+                video_cbr_mode: false,
+                video_crf: 25,
+                ..Default::default()
+            });
+            let (mut frame, mut prev) = (vec![0u8; w * h * 4], vec![0u8; w * h * 4]);
+            let (mut at, mut bytes) = (0usize, 0usize);
+            for t in 0..48 {
+                at += if t > 0 && t % 24 < 12 {
+                    STEPS[t % 24]
+                } else {
+                    0
+                };
+                canvas.frame(&mut frame, h, at, false);
+                let changed = changed_blocks(&frame, &prev, w, h);
+                prev.copy_from_slice(&frame);
+                let stripes = pipeline.process_reported(&frame, w * 4, &changed);
+                if t > 0 {
+                    bytes += stripes.iter().map(|s| s.data.len()).sum::<usize>();
+                }
+            }
+            bytes
+        };
+        let (fixed, adapted) = (run(0), run(X264_ADAPTIVE_ME_NARROW));
+        set_x264_adaptive_me_narrow(X264_ADAPTIVE_ME_NARROW);
+        assert!(
+            adapted * 100 <= fixed * 101,
+            "eased scroll: adapted={adapted}B vs fixed={fixed}B"
         );
     }
 
@@ -1382,8 +1531,13 @@ mod tests {
             }
             to_10bit_luma(&buf)
         };
-        let mut cls =
-            AdaptiveMeRange::new(w as i32, h as i32, X264_ME_RANGE, X264_ADAPTIVE_ME_NARROW);
+        let mut cls = AdaptiveMeRange::new(
+            w as i32,
+            h as i32,
+            X264_ME_RANGE,
+            X264_ADAPTIVE_ME_NARROW,
+            1,
+        );
         let f0 = compose(64, 48);
         assert_eq!(
             cls.classify(&LumaFrame {
@@ -1405,7 +1559,7 @@ mod tests {
                 is_idr: false,
             }),
             X264_ADAPTIVE_ME_NARROW,
-            "10-bit steady 2 px shift must narrow via box_avg_8x8_high"
+            "10-bit steady 2 px shift must narrow via sample_run"
         );
         let f2 = compose(160, 50);
         assert_eq!(
@@ -1417,7 +1571,7 @@ mod tests {
                 is_idr: false,
             }),
             X264_ME_RANGE,
-            "10-bit 96 px jump must widen via box_avg_8x8_high"
+            "10-bit 96 px jump must widen via sample_run"
         );
     }
 }

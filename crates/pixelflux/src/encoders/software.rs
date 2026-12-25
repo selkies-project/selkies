@@ -628,6 +628,7 @@ impl H264EncoderWrapper {
                         height,
                         param.analyse.i_me_range,
                         x264_adaptive_me_narrow(),
+                        threads,
                     ),
                     quant_offsets: Vec::new(),
                     mb_info: Vec::new(),
