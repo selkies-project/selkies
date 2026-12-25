@@ -10,6 +10,10 @@
 //! A name is opened as whatever is there, a link as the link, and only then followed where the
 //! caller follows one. A junction or symbolic link is told by its tag: other reparse points, the
 //! ones deduplication and cloud folders leave, are files like any.
+//!
+//! Following a link is what connects to another machine, and Windows then answers that machine for
+//! the user, before any handle says where it landed. So where a link leads is read from the link
+//! itself, and one that leaves this machine is not followed ([`stays_here`]).
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
@@ -17,7 +21,7 @@ use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix, PrefixComponent};
 use std::time::Duration;
 
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -42,11 +46,12 @@ use windows::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
     FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
     FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo, FileStandardInfo,
-    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS,
+    GETFINALPATHNAMEBYHANDLE_FLAGS, GetDriveTypeW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, SYNCHRONIZE,
+    SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
-use windows::core::{Error, PWSTR};
+use windows::core::{Error, HSTRING, PWSTR};
 
 use crate::FileRoot;
 use crate::dir::{Kind, Listed, Status};
@@ -185,6 +190,11 @@ fn link_refused() -> io::Error {
     io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME.0 as i32)
 }
 
+/// Whether `error` is [`link_refused`].
+fn is_refusal(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_CANT_RESOLVE_FILENAME.0 as i32)
+}
+
 /// The attributes of what a handle holds. FAT answers this class and not the one with the tag.
 fn attributes(handle: &Handle) -> io::Result<u32> {
     let mut info = FILE_BASIC_INFO::default();
@@ -245,6 +255,124 @@ pub(crate) fn landed(handle: &Handle) -> io::Result<PathBuf> {
     }
 }
 
+/// What `GetDriveTypeW` says of a drive that is a share of another machine's (fileapi.h).
+const DRIVE_REMOTE: u32 = 4;
+/// How many links one path may lead through, as many as Windows follows.
+const LINKS: usize = 63;
+
+/// Refuse `path` where a link on it, or one of those it leads to, is on another machine. `base` is
+/// the root, which holds no link and may itself be on another machine: what is on its own share is
+/// where the server is already.
+pub(crate) fn stays_here(base: &Path, path: &Path) -> io::Result<()> {
+    let is_remote = |letter: u8| {
+        let drive = HSTRING::from(format!(r"{}:\", char::from(letter)));
+        // SAFETY: the name outlives the call, which only reads it.
+        unsafe { GetDriveTypeW(&drive) == DRIVE_REMOTE }
+    };
+    leads_here(base, path, &is_remote, &|at| {
+        let found = std::fs::symlink_metadata(at)?;
+        found
+            .file_type()
+            .is_symlink()
+            .then(|| std::fs::read_link(at))
+            .transpose()
+    })
+}
+
+/// The walk of [`stays_here`]: `is_remote` tells a drive that is another machine's, and `link` where a
+/// name leads that is a link.
+fn leads_here(
+    base: &Path,
+    path: &Path,
+    is_remote: &dyn Fn(u8) -> bool,
+    link: &dyn Fn(&Path) -> io::Result<Option<PathBuf>>,
+) -> io::Result<()> {
+    let share = |path: &Path| match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                Some([server.to_ascii_lowercase(), share.to_ascii_lowercase()])
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let drive = |prefix: PrefixComponent<'_>| match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter.to_ascii_uppercase()),
+        _ => None,
+    };
+    let home = match base.components().next() {
+        Some(Component::Prefix(prefix)) => drive(prefix),
+        _ => None,
+    };
+    let is_here = |path: &Path, prefix: PrefixComponent<'_>| match prefix.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
+            let letter = drive(prefix);
+            letter == home || letter.is_some_and(|letter| !is_remote(letter))
+        }
+        // A volume without a letter.
+        Prefix::Verbatim(name) => name.to_string_lossy().starts_with("Volume{"),
+        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => share(path) == share(base),
+        Prefix::DeviceNS(_) => false,
+    };
+    let parts = |path: &Path| -> Vec<OsString> {
+        let parts = path.components().rev();
+        parts.map(|part| part.as_os_str().to_owned()).collect()
+    };
+    let (mut at, mut left) = match path.strip_prefix(base) {
+        Ok(below) => (base.to_path_buf(), parts(below)),
+        Err(_) => (PathBuf::new(), parts(path)),
+    };
+    let mut links = 0;
+    while let Some(part) = left.pop() {
+        match Path::new(&part).components().next() {
+            Some(Component::Prefix(prefix)) => {
+                let whole = Path::new(&part);
+                if !is_here(whole, prefix) {
+                    return Err(link_refused());
+                }
+                at = whole.to_path_buf();
+                continue;
+            }
+            Some(Component::RootDir) => {
+                let prefix = at.components().next();
+                let prefix = prefix.filter(|part| matches!(part, Component::Prefix(_)));
+                at = prefix
+                    .map(|p| PathBuf::from(p.as_os_str()))
+                    .unwrap_or_default();
+                at.push(r"\");
+                continue;
+            }
+            Some(Component::ParentDir) => {
+                at.pop();
+                continue;
+            }
+            Some(Component::CurDir) | None => continue,
+            Some(Component::Normal(name)) => at.push(name),
+        }
+        match link(&at) {
+            Ok(None) => {}
+            Ok(Some(target)) => {
+                links += 1;
+                if links > LINKS {
+                    return Err(link_refused());
+                }
+                at.pop();
+                left.extend(parts(&target));
+            }
+            // Nothing is there, so there is nothing to follow.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Refuse to follow the link `name` in `dir`, a directory at or under `base`, where that leaves this
+/// machine ([`stays_here`]).
+fn may_follow(base: &Path, dir: &Handle, name: &OsStr) -> io::Result<()> {
+    stays_here(base, &landed(dir)?.join(name))
+}
+
 fn root(base: &Path, access: FILE_ACCESS_RIGHTS) -> io::Result<Handle> {
     let handle = OwnedHandle::from(
         OpenOptions::new()
@@ -269,10 +397,10 @@ pub(crate) fn open_root(base: &Path) -> io::Result<Handle> {
     root(base, FILE_GENERIC_READ)
 }
 
-/// The directory `name` in `dir`, following a link, made first where `create` asks and it is
-/// missing. A `name` that is not one name is refused here too, since a leaf reaches this unchecked
+/// The directory `name` in `dir`, following a link that stays on this machine, made first where
+/// `create` asks and it is missing. `base` is the root it is under. A `name` that is not one name is refused here too, since a leaf reaches this unchecked
 /// (`FileRoot::open_resolved_fd`), and `NtCreateFile` would walk `a\b` with no check between.
-pub(crate) fn open_dir(dir: &Handle, name: &str, create: bool) -> io::Result<Handle> {
+pub(crate) fn open_dir(base: &Path, dir: &Handle, name: &str, create: bool) -> io::Result<Handle> {
     if !is_name(name) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -281,6 +409,7 @@ pub(crate) fn open_dir(dir: &Handle, name: &str, create: bool) -> io::Result<Han
     let options = FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT;
     let opened = open_at(dir, name, FILE_GENERIC_READ, disposition, options)?;
     if attributes(&opened)? & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        may_follow(base, dir, name)?;
         return open_at(dir, name, FILE_GENERIC_READ, FILE_OPEN, FILE_DIRECTORY_FILE);
     }
     Ok(opened)
@@ -545,12 +674,18 @@ pub(crate) fn entries(dir: &Handle) -> io::Result<impl Iterator<Item = (OsString
     Entries::of(dir)
 }
 
-/// Every entry of `dir`, a link followed where it stays under `root`.
+/// Every entry of `dir`, a link followed where it stays under `root`; one that leaves this machine is
+/// not looked at.
 pub(crate) fn listing(root: &FileRoot, dir: &Handle) -> io::Result<impl Iterator<Item = Listed>> {
     let entries = Entries::of(dir)?;
     Ok(entries.map(move |(name, own)| {
         if own.kind != Kind::Other {
             return Ok((name, Ok(own)));
+        }
+        match may_follow(root.base(), dir, &name) {
+            Err(error) if is_refusal(&error) => return Ok((name, Ok(own))),
+            Err(error) => return Ok((name, Err(error))),
+            Ok(()) => {}
         }
         let options = NTCREATEFILE_CREATE_OPTIONS(0);
         let followed = open_at(dir, &name, PIN, FILE_OPEN, options);
@@ -756,6 +891,93 @@ mod tests {
         ] {
             assert!(!within(path), "{path:?}");
         }
+    }
+
+    #[test]
+    fn a_link_to_another_machine_is_refused_before_it_is_followed() {
+        let links = [
+            (r"C:\srv\docs", r"C:\srv\real"),
+            (r"C:\srv\up", r"..\other"),
+            (r"C:\srv\rooted", r"\data"),
+            (r"C:\srv\away", r"\\host\share"),
+            (r"C:\srv\verbatim", r"\\?\UNC\host\share\a"),
+            (r"C:\srv\mapped", r"Z:\a"),
+            (r"C:\srv\device", r"\\.\pipe\a"),
+            (r"C:\srv\volume", r"\\?\Volume{0}\a"),
+            // Through a link that is somewhere else on this machine.
+            (r"C:\srv\chain", r"C:\data\next\a"),
+            (r"C:\data\next", r"\\host\share"),
+            (r"C:\srv\ring", r"C:\srv\ring"),
+            (r"\\nas\home\own", r"\\NAS\home\real"),
+            (r"\\nas\home\else", r"\\nas\other"),
+        ];
+        let link = |at: &Path| {
+            let at = at.to_str().unwrap();
+            assert!(!at.contains("host"), "{at} was looked at");
+            if at.ends_with("missing") {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            let to = links.iter().find(|(name, _)| *name == at);
+            Ok(to.map(|(_, target)| PathBuf::from(target)))
+        };
+        let remote = |letter| letter == b'Z';
+        let may = |base: &str, path: &str| {
+            leads_here(Path::new(base), Path::new(path), &remote, &link).is_ok()
+        };
+        let base = r"C:\srv";
+        for path in [
+            "docs",
+            r"docs\a",
+            "up",
+            "rooted",
+            r"volume\b",
+            "missing",
+            r"missing\away",
+        ] {
+            assert!(may(base, &format!(r"{base}\{path}")), "{path}");
+        }
+        for path in [
+            "away",
+            r"away\a",
+            "verbatim",
+            "mapped",
+            "device",
+            "chain",
+            "ring",
+            r"docs\..\away",
+        ] {
+            assert!(!may(base, &format!(r"{base}\{path}")), "{path}");
+        }
+        // A root on a share, and one on a mapped drive, whose machine is spoken to already.
+        assert!(may(r"\\nas\home", r"\\nas\home\own\a"));
+        assert!(!may(r"\\nas\home", r"\\nas\home\else"));
+        assert!(may(r"Z:\srv", r"Z:\srv\a"));
+    }
+
+    /// A link whose machine is not there has a listing say so where it is followed.
+    #[test]
+    #[ignore = "makes a symbolic link, which takes Developer Mode or an administrator, and Wine makes none"]
+    fn a_folder_with_a_link_to_another_machine_is_listed_without_asking_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(scratch.path()).unwrap();
+        std::fs::write(base.join("a.txt"), b"four").unwrap();
+        std::os::windows::fs::symlink_dir(r"\\selkies.invalid\share", base.join("away")).unwrap();
+        let root = FileRoot::new(base);
+        let dir = root.open_dir_fd(&[], false).unwrap();
+        let mut found: Vec<_> = root
+            .listing(&dir)
+            .unwrap()
+            .map(|entry| {
+                let (name, status) = entry.unwrap();
+                (name, status.map(|status| status.kind).ok())
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        let own = |name: &str, kind| (OsString::from(name), Some(kind));
+        assert_eq!(found, [own("a.txt", Kind::File), own("away", Kind::Other)]);
+        let refused = root.open_resolved_fd(&["away".into()]).unwrap_err();
+        assert!(is_refusal(&refused), "{refused}");
+        assert!(root.resolve_file_path(r"away\a").is_none());
     }
 
     #[test]

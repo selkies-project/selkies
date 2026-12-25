@@ -55,6 +55,12 @@ pub(crate) fn within(base: &Path, resolved: &Path) -> bool {
     candidate.starts_with(&prefix)
 }
 
+/// Whether the links on a path may be followed to see where it leads: no link here reaches another
+/// machine by itself.
+pub(crate) fn stays_here(_base: &Path, _path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// Where a descriptor's open really landed.
 pub(crate) fn landed(fd: &Handle) -> io::Result<PathBuf> {
     std::fs::read_link(proc_path(fd))
@@ -70,8 +76,8 @@ pub(crate) fn open_root(base: &Path) -> io::Result<Handle> {
 }
 
 /// The directory `name` in `dir`, following a link, made first where `create` asks and it is
-/// missing.
-pub(crate) fn open_dir(dir: &Handle, name: &str, create: bool) -> io::Result<Handle> {
+/// missing. `_base` is the root it is under, which only Windows asks for.
+pub(crate) fn open_dir(_base: &Path, dir: &Handle, name: &str, create: bool) -> io::Result<Handle> {
     match openat(dir.as_fd(), name, READ_DIR, Mode::empty()) {
         Err(Errno::ENOENT) if create => {
             match mkdirat(dir.as_fd(), name, Mode::from_bits_truncate(0o777)) {

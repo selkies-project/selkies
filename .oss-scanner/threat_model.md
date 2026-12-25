@@ -259,7 +259,9 @@
   the paths the file routes take (the file manager's, a recording's, a printed document's, a catalog icon's) resolve
   through `FileRoot` (`crates/selkies-confine`) to a `Confined` path under their root, what a route serves, lists, takes,
   or records into is opened from it by descriptor (`FileRoot::pin`, `pin_parent`, `open_dir_fd`) and never looked
-  up by name again, so a link swapped in after the check cannot lead it out; a recording creates each of its files
+  up by name again, so a link swapped in after the check cannot lead it out, and on Windows a link that leads to
+  another machine, which following it would log the user in to, is refused by what it says before anything follows it
+  (`stays_here`); a recording creates each of its files
   new (`O_EXCL`) there, at the first free name where the one asked for is taken, so it writes over no file, a start
   that then fails included, and a name a request gives it (`/api/recording`, `/record_start`) ends in `.mp4`; a
   recording's audio socket is `PIXELFLUX_RECORD_AUDIO` or the caller's argument, never a request's (`/record_start`

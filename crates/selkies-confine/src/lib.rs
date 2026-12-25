@@ -243,10 +243,11 @@ impl FileRoot {
     ///
     /// The confinement is the canonicalize-then-prefix comparison the static path checker
     /// recognizes: the parent of the leaf is canonicalized, and both it and the canonical leaf
-    /// must sit at or under the root. The file manager's routes that create, list, and pack
-    /// act on a descriptor instead: they open the directory through [`FileRoot::open_dir_fd`]
-    /// and [`FileRoot::open_resolved_fd`], whose descriptor holds the object this check
-    /// validated.
+    /// must sit at or under the root. Looking a path up follows its links, which on Windows connects
+    /// to another machine where one leads there, so a path with such a link is refused before it is
+    /// looked up. The file manager's routes that create, list, and pack act on a descriptor instead:
+    /// they open the directory through [`FileRoot::open_dir_fd`] and
+    /// [`FileRoot::open_resolved_fd`], whose descriptor holds the object this check validated.
     pub fn resolve_file_path(&self, rel: &str) -> Option<Confined> {
         let parts = file_parts(rel)?;
         if !parts.iter().all(|part| os::is_name(part)) {
@@ -259,6 +260,7 @@ impl FileRoot {
         for dir in dirs {
             parent.push(dir);
         }
+        os::stays_here(&self.base, &parent.join(leaf)).ok()?;
         let parent = realpath(&parent);
         let resolved = realpath(&parent.join(leaf));
         if !self.within(&parent) || !self.within(&resolved) {
@@ -299,7 +301,7 @@ impl FileRoot {
                 )
                 .into());
             }
-            let opened = os::open_dir(&fd, part, create)?;
+            let opened = os::open_dir(&self.base, &fd, part, create)?;
             let resolved = os::landed(&opened).unwrap_or_default();
             if !self.within(&resolved) {
                 return Err(WalkError::Escape(part.clone()));
@@ -331,7 +333,7 @@ impl FileRoot {
         let fd = if leaf.is_empty() {
             fd
         } else {
-            os::open_dir(&fd, leaf, false)?
+            os::open_dir(&self.base, &fd, leaf, false)?
         };
         let Ok(resolved) = os::landed(&fd) else {
             return Ok(None);
