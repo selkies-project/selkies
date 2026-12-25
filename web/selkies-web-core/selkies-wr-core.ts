@@ -3296,6 +3296,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					const capped = capStreamSize(raw[0], raw[1], STREAM_SIDE_CAP / streamDensity());
 					applyAutoVideoStyle(capped[0], capped[1]);
 				}
+				updateStreamDivergence();
 				if (!isSharedMode) updateVideoImageRendering();
 				// The realized buffer just settled. A resize that did not change the
 				// requested density (a window dragged to a screen of another density)
