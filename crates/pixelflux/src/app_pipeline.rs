@@ -1806,7 +1806,8 @@ mod tests {
         }
     }
 
-    /// Ten seconds of one host frame at 60 fps, the last of which sends nothing.
+    /// One host frame at 60 fps for as long as a cleanup through the rate control flows at most
+    /// (`pipeline::converge_frames`) and two seconds more, the last of which sends nothing.
     fn still_host_frames_settle(video_cbr_mode: bool) {
         let settings = CaptureSettings {
             width: 256,
@@ -1818,6 +1819,7 @@ mod tests {
             video_cbr_mode,
             ..Default::default()
         };
+        let frames = crate::pipeline::converge_frames(&settings) + 120;
         let mut pipe = AppPipeline::new(settings, true);
         let frame = test_rgba(256, 240, 3);
         let first = pipe.push_host_scaled(
@@ -1831,7 +1833,7 @@ mod tests {
             Damage::Area(1.0),
         );
         assert_eq!(first.len(), 1, "the first frame goes");
-        let sent: Vec<usize> = (0..600)
+        let sent: Vec<usize> = (0..frames)
             .map(|_| {
                 std::thread::sleep(std::time::Duration::from_micros(16_667));
                 pipe.push_host_scaled(&frame, 256 * 4, 256, 240, 1024, 960, true, Damage::None)
@@ -1844,7 +1846,11 @@ mod tests {
         eprintln!(
             "cbr {video_cbr_mode}: bytes sent each second of a still picture: {per_second:?}"
         );
-        assert_eq!(per_second[9], 0, "a still picture settles to nothing sent");
+        assert_eq!(
+            per_second.last(),
+            Some(&0),
+            "a still picture settles to nothing sent"
+        );
     }
 
     /// A dmabuf the surface could not read has already taken the surface's last target, so the
