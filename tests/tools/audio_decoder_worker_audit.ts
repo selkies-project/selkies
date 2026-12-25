@@ -18,13 +18,15 @@
  * and that every decoder, a stereo
  * stream's and each elementary stream's of a surround one, is configured with
  * the OpusHead of its mono or stereo stream, without which WebKit's GStreamer
- * decoder fails every packet.
+ * decoder fails every packet. The page's side runs too: a worker that ends on
+ * an error it did not catch is followed by another, unless it had run for less
+ * than a minute since the one before it did.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
  */
 import vm from 'node:vm';
-import { CORE, readSource, workerSource } from './core_source.ts';
+import { CORE, declaration, literal, readSource, workerSource } from './core_source.ts';
 
 let passed = 0;
 let failed = 0;
@@ -174,5 +176,44 @@ surround.set([0, 4, 1, 2, 3, 5], 21);
 await message({ type: 'init', data: { initialPipelineStatus: true, channels: 6, description: surround.buffer } });
 check('each elementary stream of 5.1 is configured with the OpusHead of its stereo or mono stream',
   configured.map(head).join(',') === 'head:2,head:2,head:1,head:1', configured.map(head).join(','));
+
+/** What the page starts for the decoder's worker, as far as the checks drive it. */
+class PageWorker {
+  static made: PageWorker[] = [];
+  ended = false;
+  onerror: ((e: { message: string }) => void) | null = null;
+  constructor() { PageWorker.made.push(this); }
+  postMessage(): void {}
+  terminate(): void { this.ended = true; }
+}
+const lines: string[] = [];
+let clock = 0;
+const core = readSource(CORE);
+const page: unknown = vm.runInThisContext(`(function (Worker, performance, console, lines) {
+  let audioDecoderWorker = null, audioDecoderStartedAt = 0, audioDecoderFailures = 0, decoderSaysPath = 'starved', isAudioPipelineActive = true;
+  const audioDecoderWorkerCode = '', audioWorkletProcessorPort = { postMessage: (m) => lines.push('path:' + m.path) };
+  const workersBlocked = () => false, getAudioChannelCount = () => 2, opusWasmUrl = () => '';
+  const wireDecoderToWorklet = () => lines.push('worklet'), wireSocketToDecoder = () => lines.push('socket');
+  const AUDIO_DECODER_PROVEN_MS = ${literal(core, 'AUDIO_DECODER_PROVEN_MS')}, audioDecodable = ${literal(core, 'audioDecodable')};
+  ${declaration(core, 'startAudioDecoder')}
+  startAudioDecoder();
+})`);
+if (typeof page !== 'function') throw new Error('startAudioDecoder is not a script');
+Reflect.apply(page, undefined, [PageWorker, { now: () => clock }, { log() {}, warn() {}, error() {} }, lines]);
+/** The newest worker throws after it ran for `seconds`; the workers made since. */
+const failAfter = (seconds: number): number => {
+  clock += seconds * 1000;
+  const { length } = PageWorker.made;
+  PageWorker.made.at(-1)?.onerror?.({ message: 'injected' });
+  return PageWorker.made.length - length;
+};
+lines.length = 0;
+const first = failAfter(5);
+check('another worker takes the place of one that threw, on both its lines, its path the wide one it starts with',
+  first === 1 && lines.join() === 'path:wide,worklet,socket' && PageWorker.made[0].ended, `${first} [${lines.join()}]`);
+const proven = [failAfter(61), failAfter(61)];
+check('and of one that ran for a minute since', proven.join() === '1,1', proven.join());
+const again = failAfter(59);
+check('and of none that threw sooner', again === 0 && PageWorker.made.every((w) => w.ended), String(again));
 console.log(`[audio-decoder-worker] ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

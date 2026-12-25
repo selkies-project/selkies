@@ -105,11 +105,11 @@ const session = { type: 'auto' };
 const core = readSource(CORE);
 const loadPipeline: unknown = vm.runInThisContext(`(function (AudioContext, AudioWorkletNode, Worker, navigator, setTimeout, console) {
   const window = { AudioContext, isAudioInitializing: false };
-  const playsAudio = () => true, isAudioPipelineActive = true, audioDecoderWorkerCode = '';
+  const playsAudio = () => true, isAudioPipelineActive = true, audioDecodable = () => true;
   let audioContext = null, audioWorkletNode = null, audioWorkletProcessorPort = null, audioDecoderWorker = null, audioGainNode;
   let preferredOutputDeviceId = 'headset', outputRoute = null, playbackMuted = false, playbackSuspended = false, currentVolume = 0.5;
-  const workersBlocked = () => false, workletModuleURL = () => '', opusWasmUrl = () => '', getAudioChannelCount = () => 2, errorName = String;
-  const wireDecoderToWorklet = () => {}, wireSocketToDecoder = () => {};
+  const workersBlocked = () => false, workletModuleURL = () => '', getAudioChannelCount = () => 2, errorName = String;
+  const wireDecoderToWorklet = () => {}, wireSocketToDecoder = () => {}, startAudioDecoder = () => { audioDecoderWorker = new Worker(''); };
   const WORKLET_END_MS = ${literal(core, 'WORKLET_END_MS')};
   const AUDIO_STARVED_CEILING_MS = ${literal(core, 'AUDIO_STARVED_CEILING_MS')};
   ${declaration(core, 'setAudioSessionType')}
@@ -124,7 +124,7 @@ const loadPipeline: unknown = vm.runInThisContext(`(function (AudioContext, Audi
 })`);
 if (typeof loadPipeline !== 'function') throw new Error('initializeAudio is not a script');
 const pipeline: unknown = Reflect.apply(loadPipeline, undefined, [
-  PipelineContext, PipelineNode, class { postMessage(): void {} }, { audioSession: session }, (due: () => void) => timers.push(due), quiet,
+  PipelineContext, PipelineNode, class {}, { audioSession: session }, (due: () => void) => timers.push(due), quiet,
 ]);
 
 /** Calls one of the pipeline's functions. */

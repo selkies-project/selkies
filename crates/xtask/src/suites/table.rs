@@ -441,6 +441,18 @@ pub static SUITES: &[Suite] = &[
         name: None,
     },
     Suite {
+        path: "e2e/audio_decoder.spec.ts",
+        tier: "e2e",
+        timeout: 300,
+        selectors: &[
+            "socket-worker",
+            "page-socket",
+            "socket-worker-always",
+            "page-socket-always",
+        ],
+        name: None,
+    },
+    Suite {
         path: "e2e/ws_cut.spec.ts",
         tier: "e2e",
         timeout: 900,

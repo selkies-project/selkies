@@ -343,6 +343,14 @@ let isSecondaryDisplayConnected = false;
 /** Display rectangles (+ per-page scale) from the last DISPLAY_CONFIG_UPDATE. */
 let latestDisplayLayouts: DisplayLayouts | null = null;
 let audioDecoderWorker: Worker | null = null;
+/** When `audioDecoderWorker` was started, by `performance.now()`. */
+let audioDecoderStartedAt = 0;
+/** How long an audio decoder worker runs before an error in it says nothing of the one before. */
+const AUDIO_DECODER_PROVEN_MS = 60000;
+/** Audio decoder workers of this connection that failed one after another, each within `AUDIO_DECODER_PROVEN_MS` of its start. */
+let audioDecoderFailures = 0;
+/** Whether audio can be decoded here: the page's policy allows the worker, and it did not fail again after its restart on this connection. */
+const audioDecodable = (): boolean => !workersBlocked() && audioDecoderFailures < 2;
 /** Whether the log already says audio stays off under a policy refusing workers. */
 let audioRefusedNoted = false;
 let canvas: HTMLCanvasElement | null = null;
@@ -8310,6 +8318,83 @@ class WorkerWebSocket {
 }
 
   /**
+   * Starts the worker that decodes the audio and connects it to the socket and
+   * to the worklet, which stands already.
+   *
+   * An error nothing in the worker caught ends it, and the worklet, which keeps
+   * its context, is given another one: the socket worker would go on feeding
+   * the line to the one that ended. One that fails again before it has run for
+   * `AUDIO_DECODER_PROVEN_MS` fails on what it is fed, and is not replaced.
+   */
+  function startAudioDecoder(): void {
+    const audioDecoderWorkerBlob = new Blob([audioDecoderWorkerCode], {
+      type: 'application/javascript'
+    });
+    const audioDecoderWorkerURL = URL.createObjectURL(audioDecoderWorkerBlob);
+    const worker = audioDecoderWorker = new Worker(audioDecoderWorkerURL);
+    audioDecoderStartedAt = performance.now();
+    URL.revokeObjectURL(audioDecoderWorkerURL);
+    wireDecoderToWorklet();
+    wireSocketToDecoder();
+    worker.onmessage = (event: MessageEvent<{ type: string; reason?: string; message?: string; wasm?: boolean; pcmBuffer?: ArrayBuffer; quiet?: boolean; path?: AudioPath }>): void => {
+      const {
+        type,
+        reason,
+        message
+      } = event.data;
+      if (type === 'decoderInitFailed') {
+        console.error(`[Main] Audio Decoder Worker failed to initialize: ${reason}`);
+      } else if (type === 'decoderError') {
+        console.error(`[Main] Audio Decoder Worker reported error: ${message}`);
+      } else if (type === 'decoderInitialized') {
+        console.log(event.data.wasm
+          ? '[Main] Audio Decoder Worker decodes on libopus in WASM, the engine having no AudioDecoder.'
+          : '[Main] Audio Decoder Worker confirmed its decoder is initialized.');
+      } else if (type === 'decodedAudioData') {
+        const pcmBufferFromWorker = event.data.pcmBuffer;
+        if (pcmBufferFromWorker && audioWorkletProcessorPort && audioContext && audioContext.state === 'running') {
+          if (window.currentAudioBufferDuration < audioRelayCeiling()) {
+            audioWorkletProcessorPort.postMessage(event.data.quiet
+              ? { audioData: pcmBufferFromWorker, quiet: true }
+              : { audioData: pcmBufferFromWorker }, [pcmBufferFromWorker]);
+          }
+        }
+      } else if (type === 'audioPath') {
+        decoderSaysPath = event.data.path ?? 'wide';
+        if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ path: decoderSaysPath });
+      } else if (type === 'audioQuiet') {
+        if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ quiet: true });
+      }
+    };
+    worker.onerror = (error: ErrorEvent): void => {
+      console.error('[Main] Uncaught error in Audio Decoder Worker:', error.message, error);
+      worker.terminate();
+      if (worker !== audioDecoderWorker) return;
+      audioDecoderWorker = null;
+      audioDecoderFailures = performance.now() - audioDecoderStartedAt < AUDIO_DECODER_PROVEN_MS ? audioDecoderFailures + 1 : 1;
+      if (workersBlocked()) return;
+      if (!audioDecodable()) {
+        console.error('[Main] The Audio Decoder Worker failed again after its restart; audio stays off until the page reconnects or is reloaded.');
+      } else if (audioWorkletProcessorPort) {
+        console.warn('[Main] Starting another Audio Decoder Worker.');
+        audioWorkletProcessorPort.postMessage({ path: decoderSaysPath = 'wide' });
+        startAudioDecoder();
+      }
+    };
+    const channels = getAudioChannelCount();
+    worker.postMessage({
+      type: 'init',
+      data: {
+        initialPipelineStatus: isAudioPipelineActive,
+        channels,
+        description: channels > 2 ? buildMultiopusDescription(channels) : null,
+        opusUrl: opusWasmUrl()
+      }
+    });
+    console.log('[Main] Audio Decoder Worker created and init message sent.');
+  }
+
+  /**
    * Builds the playback pipeline: the context, its worklet, and the decoder
    * worker. Nothing is built where the page's policy refuses workers
    * (`workersBlocked`): the decoder runs nowhere else, and a pipeline whose
@@ -8327,7 +8412,7 @@ class WorkerWebSocket {
       return;
     }
 
-    if (window.isAudioInitializing) return;
+    if (window.isAudioInitializing || !audioDecodable()) return;
     // Kept through a reconnect in place: only the new socket's line to the decoder is new.
     if (audioDecoderWorker && audioContext && audioContext.state !== 'closed' && audioWorkletNode) {
       wireSocketToDecoder();
@@ -8766,66 +8851,8 @@ class WorkerWebSocket {
       console.log('Playback AudioWorkletProcessor initialized and connected through a GainNode for volume control.');
       await applyOutputDevice();
 
-      const audioDecoderWorkerBlob = new Blob([audioDecoderWorkerCode], {
-        type: 'application/javascript'
-      });
-      const audioDecoderWorkerURL = URL.createObjectURL(audioDecoderWorkerBlob);
-      audioDecoderWorker = new Worker(audioDecoderWorkerURL);
-      URL.revokeObjectURL(audioDecoderWorkerURL);
-      wireDecoderToWorklet();
-      wireSocketToDecoder();
-      audioDecoderWorker.onmessage = (event: MessageEvent<{ type: string; reason?: string; message?: string; wasm?: boolean; pcmBuffer?: ArrayBuffer; quiet?: boolean; path?: AudioPath }>): void => {
-        const {
-          type,
-          reason,
-          message
-        } = event.data;
-        if (type === 'decoderInitFailed') {
-          console.error(`[Main] Audio Decoder Worker failed to initialize: ${reason}`);
-        } else if (type === 'decoderError') {
-          console.error(`[Main] Audio Decoder Worker reported error: ${message}`);
-        } else if (type === 'decoderInitialized') {
-          console.log(event.data.wasm
-            ? '[Main] Audio Decoder Worker decodes on libopus in WASM, the engine having no AudioDecoder.'
-            : '[Main] Audio Decoder Worker confirmed its decoder is initialized.');
-        } else if (type === 'decodedAudioData') {
-          const pcmBufferFromWorker = event.data.pcmBuffer;
-          if (pcmBufferFromWorker && audioWorkletProcessorPort && audioContext && audioContext.state === 'running') {
-            if (window.currentAudioBufferDuration < audioRelayCeiling()) {
-              audioWorkletProcessorPort.postMessage(event.data.quiet
-                ? { audioData: pcmBufferFromWorker, quiet: true }
-                : { audioData: pcmBufferFromWorker }, [pcmBufferFromWorker]);
-            }
-          }
-        } else if (type === 'audioPath') {
-          decoderSaysPath = event.data.path ?? 'wide';
-          if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ path: decoderSaysPath });
-        } else if (type === 'audioQuiet') {
-          if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ quiet: true });
-        }
-      };
-      audioDecoderWorker.onerror = (error: ErrorEvent): void => {
-        console.error('[Main] Uncaught error in Audio Decoder Worker:', error.message, error);
-        if (audioDecoderWorker) {
-          audioDecoderWorker.terminate();
-          audioDecoderWorker = null;
-        }
-      };
-      if (audioWorkletProcessorPort) {
-        const initChannels = getAudioChannelCount();
-        audioDecoderWorker.postMessage({
-          type: 'init',
-          data: {
-            initialPipelineStatus: isAudioPipelineActive,
-            channels: initChannels,
-            description: initChannels > 2 ? buildMultiopusDescription(initChannels) : null,
-            opusUrl: opusWasmUrl()
-          }
-        });
-        console.log('[Main] Audio Decoder Worker created and init message sent.');
-      } else {
-        console.error("[Main] audioWorkletProcessorPort is null, cannot initialize audioDecoderWorker correctly.");
-      }
+      // Null where the pipeline was taken down while the output device was set.
+      if (audioWorkletProcessorPort) startAudioDecoder();
     } catch (error) {
       console.error('Error initializing Playback AudioWorklet:', error);
       if (audioContext) void closeWorkletContext(audioContext, audioWorkletNode);
@@ -8841,7 +8868,7 @@ class WorkerWebSocket {
 
   /** Reinitializes the audio decoder in its worker, building the whole pipeline first if it is missing. */
   async function initializeDecoderAudio(): Promise<void> {
-    if (workersBlocked()) return;
+    if (!audioDecodable()) return;
     if (audioDecoderWorker) {
       console.log('[Main] Requesting Audio Decoder Worker to reinitialize its decoder.');
       audioDecoderWorker.postMessage({
@@ -9134,6 +9161,7 @@ class WorkerWebSocket {
     pipelinesToggledByUser = carried ? new Set(carried.toggled) : new Set();
     serverSettingsReceived = false;
     pendingInitialAudioStart = false;
+    audioDecoderFailures = 0;
     isVideoPipelineActive = carried && carried.toggled.has('video') ? carried.video : true;
     isAudioPipelineActive = carried && carried.toggled.has('audio') ? carried.audio : (displayId === 'primary');
     if (!isSharedMode) isMicrophoneActive = false;
@@ -9404,7 +9432,7 @@ class WorkerWebSocket {
         const audioHeaderLength = 2;
         if (arrayBuffer.byteLength < audioHeaderLength) return;
 
-        if ((isAudioPipelineActive || isSharedMode) && !workersBlocked()) {
+        if ((isAudioPipelineActive || isSharedMode) && audioDecodable()) {
           if (audioDecoderWorker) {
             if (audioContext && audioContext.state !== 'running' && !playbackPaused()) {
               audioContext.resume().catch((e: unknown): void => console.error("Error resuming audio context", e));
