@@ -1,0 +1,452 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+// The WebSockets session over WebTransport (the `webtransport` mode), in Chromium.
+//
+// session:  a page of a server that offers it streams over it: picture, sound
+//           with no packet missing, the pointer; a #shared viewer beside it
+//           does too and moves nothing; a dropped session comes back over it; a page whose
+//           browser is killed, which no packet tells of, is let go in seconds.
+// secure:   with a master token and no other credential, the offer takes a
+//           session token and is refused to a request without one and to
+//           another site's page; a controller's page drives the pointer from
+//           its first move on, page after page, since the server speaks before
+//           the page does there; a viewer's does not; a token taken away ends
+//           its page's session for good.
+// https:    over the server's own HTTPS, on a certificate nobody trusts, the
+//           page pins WebTransport's own.
+// fallback: a page whose QUIC goes nowhere streams over the WebSocket in a few
+//           seconds and asks no second time; a page in WebKit, and one of a
+//           server that offers none, ask nothing at all; one that did not know
+//           the server's mode goes over as it learns it.
+// silence:  a still screen's session is left alone; one whose packets stop
+//           coming, which nothing else tells of, is opened anew in a few
+//           seconds, over WebTransport while the network still carries it and
+//           over the WebSocket once it does not.
+// switch:   the third streaming mode, on a server started without it: nothing
+//           is bound on UDP until the dashboard chooses it, and nothing after it
+//           is left; every page goes over in place, both ways, its document, the
+//           capture, and the sound running on; to WebRTC and back a page loads
+//           itself again; a port taken by another program is said to have
+//           failed and leaves the mode as it was.
+// choice:   every layout offers it as experimental; a page that cannot have it
+//           (Safari, no secure context) sees it disabled with the reason; where
+//           the server runs it, Safari and a page whose network loses it say in a
+//           line why they stream over the WebSocket; a server that forbids
+//           changing the mode shows no choice and refuses the switch.
+import { createSocket, type Socket } from 'node:dgram';
+
+import type { BrowserContext, Page } from '@playwright/test';
+import { chromium, test } from '@playwright/test';
+
+import { BROWSER_ARGS, launchBrowser } from '../lib/browsers.ts';
+import { Checks } from '../lib/checks.ts';
+import { openVideoSettings } from '../lib/dashboard.ts';
+import { pulseSine, pulseUnload } from '../lib/desktop.ts';
+import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
+import { Host } from '../lib/host.ts';
+import { closeBrowser, waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
+import { fields } from '../../web/selkies-web-core/lib/narrow.ts';
+
+const MASTER = 'e2e-master-token';
+/** The dashboard's page, which has the server's mode before it connects, in place of the bare client's. */
+const DASHBOARD = { SELKIES_WEB_ROOT: DASHBOARD_DIST };
+const ON = { mode: 'webtransport', env: DASHBOARD };
+const OPENED = '[websockets] Connected over WebTransport.';
+const BLOCKED = '[websockets] No WebTransport session (blocked).';
+const NONE = '[websockets] No WebTransport session (none).';
+const REJECTED = 'Server rejected connection: Invalid token. Disabling reconnect.';
+/** The samples of one 10 ms audio packet: a busy host's scheduling costs a few, a lost packet all. */
+const PACKET = 480;
+/** A viewport under the still screen's own size, so every page's first frame is a whole one. */
+const VIEWPORT = { width: 1280, height: 720 };
+const SAFARI = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Safari/605.1.15';
+
+declare global {
+    interface Window {
+        currentAudioBufferDuration?: number;
+        currentAudioUnderrunSamples?: number;
+        selkiesTransport?: { close: (code?: number, reason?: string) => void } | null;
+    }
+}
+
+/** Cuts the page's session as a lost connection would. */
+const drop = (page: Page): Promise<void> => within(page.evaluate(() => { window.selkiesTransport?.close(3001, 'dropped'); }));
+
+/** Waits for `met`, up to `ms`. */
+async function until(met: () => Promise<boolean>, ms = 5000): Promise<boolean> {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) if (await met()) return true;
+    return false;
+}
+
+/** A relay in front of the server's UDP port, which can lose the flows it has, or every one. */
+class Relay {
+    port = 0;
+    _front: Socket = createSocket('udp4');
+    _flows = new Map<number, { up: Socket; dead: boolean }>();
+    _closed = false;
+
+    async start(server: number): Promise<void> {
+        this._front.on('message', (data, from) => {
+            if (this._closed) return;
+            let flow = this._flows.get(from.port);
+            if (!flow) {
+                const up = createSocket('udp4');
+                const fresh = { up, dead: false };
+                up.on('message', (back) => { if (!fresh.dead && !this._closed) this._front.send(back, from.port, from.address); });
+                this._flows.set(from.port, fresh);
+                flow = fresh;
+            }
+            if (!flow.dead) flow.up.send(data, server, '127.0.0.1');
+        });
+        await new Promise<void>((resolve) => { this._front.bind(0, '127.0.0.1', resolve); });
+        this.port = this._front.address().port;
+    }
+
+    /** Loses every flow there is; a new one goes through. */
+    strand(): void { for (const flow of this._flows.values()) flow.dead = true; }
+
+    /** Lets nothing through any more. */
+    shut(): void { this._closed = true; }
+
+    close(): void {
+        this._front.close();
+        for (const { up } of this._flows.values()) up.close();
+    }
+}
+
+/** Points the page's session at `port`, whatever the server's offer names. */
+const pointAt = (context: BrowserContext, port: number, asked: string[] = []): Promise<unknown> => context.route('**/api/webtransport', async (route) => {
+    asked.push(route.request().url());
+    const answer = await route.fetch();
+    await route.fulfill({ response: answer, body: (await answer.text()).replace(/"port":(\d+|null)/, `"port":${port}`) });
+});
+
+/** A page with what its console said of the transport. */
+interface Watched {
+    page: Page;
+    said: string[];
+    asked: string[];
+}
+
+test.describe('webtransport', () => {
+    let host: Host;
+    let browser: Awaited<ReturnType<typeof launchBrowser>>;
+    test.beforeEach(async () => { host = new Host(suiteOf(import.meta.filename)); browser = await launchBrowser('chromium'); });
+    test.afterEach(async () => { await closeBrowser(browser); await host.close(); });
+
+    /** Opens `url` in a context of its own. */
+    async function open(url: string, userAgent?: string): Promise<Watched> {
+        const context = await browser.newContext({ viewport: VIEWPORT, ignoreHTTPSErrors: true, userAgent });
+        const page = await context.newPage();
+        const watched: Watched = { page, said: [], asked: [] };
+        page.on('console', (m) => { if ([OPENED, BLOCKED, NONE, REJECTED].includes(m.text())) watched.said.push(m.text()); });
+        // The socket worker asks, whose requests a page's own events leave out.
+        await context.route('**/api/webtransport', async (route) => { watched.asked.push(route.request().url()); await route.continue(); });
+        await page.goto(url);
+        return watched;
+    }
+
+    /** Whether the X pointer comes to (x, y) after the page's mouse moved there. */
+    async function moves(page: Page, x: number, y: number, ms = 3000): Promise<boolean> {
+        await page.mouse.move(x, y);
+        return until(async () => (await host.pointer())?.join() === `${x},${y}`, ms);
+    }
+
+    /** Sets the server's session tokens. */
+    async function provision(url: string, tokens: Record<string, { role: string }>): Promise<boolean> {
+        const headers = { Authorization: `Bearer ${MASTER}`, 'Content-Type': 'application/json' };
+        return (await fetch(`${url}/api/tokens`, { method: 'POST', headers, body: JSON.stringify(tokens) })).ok;
+    }
+
+    test('session', async () => {
+        const res = new Checks('webtransport-session');
+        const { url } = await host.start({ label: 'session', ...ON });
+        const tone = pulseSine();
+        try {
+            const { page, said } = await open(url);
+            res.check('a page streams over it', await waitWsVideo(page, 30) !== null && said.join() === OPENED, said);
+            const underrun = (): Promise<number | null> => within(page.evaluate(() => window.currentAudioUnderrunSamples ?? null));
+            await until(async () => await within(page.evaluate(() => window.currentAudioBufferDuration ?? 0)) !== 0);
+            await sleep(2000);
+            const before = await underrun();
+            await sleep(3000);
+            const after = await underrun();
+            res.check('sound plays with no packet missing', before !== null && after !== null && after - before < PACKET, [before, after]);
+            res.check('the pointer follows', await moves(page, 321, 234));
+
+            const viewer = await open(`${url}/#shared`);
+            res.check('a viewer beside it streams over it too', await waitWsVideo(viewer.page, 30) !== null && viewer.said.join() === OPENED, viewer.said);
+            res.check('and moves nothing', !await moves(viewer.page, 60, 70, 700));
+            await viewer.page.context().close();
+
+            await drop(page);
+            res.check('a dropped session comes back over it', await until(() => Promise.resolve(said.length === 2), 10_000) && said[1] === OPENED, said);
+            res.check('with its input', await moves(page, 432, 123, 8000));
+
+            const gone = "Client for 'primary' disconnected";
+            const leaves = await host.mark();
+            await page.context().close();
+            res.check('a closed page is let go', await host.saw(gone, 15, leaves));
+            const doomed = await chromium.launchServer({ headless: true, args: [...BROWSER_ARGS], executablePath: process.env.E2E_CHROME || undefined });
+            const last = await (await (await chromium.connect(doomed.wsEndpoint())).newContext({ viewport: VIEWPORT })).newPage();
+            await last.goto(url);
+            res.check('a page in a browser of its own streams', await waitWsVideo(last, 30) !== null);
+            const killed = await host.mark();
+            await doomed.kill();
+            res.check('and is let go in seconds once that is killed', await host.saw(gone, 15, killed));
+        } finally {
+            pulseUnload(tone);
+        }
+        res.finish();
+    });
+
+    test('secure', async () => {
+        const res = new Checks('webtransport-secure');
+        const { url } = await host.start({ label: 'secure', ...ON, env: { ...DASHBOARD, SELKIES_MASTER_TOKEN: MASTER } });
+        res.check('tokens are provisioned', await provision(url, { ctl: { role: 'controller' }, eye: { role: 'viewer' } }));
+        const status = async (headers: Record<string, string>): Promise<number> => (await fetch(`${url}/api/webtransport`, { method: 'POST', headers })).status;
+        res.check('nobody is offered a session without a token', await status({}) === 401);
+        res.check("nor another site's page with one", await status({ Authorization: 'Bearer ctl', Origin: 'https://elsewhere.example' }) === 403);
+
+        const dead: number[] = [];
+        for (let i = 0; i < 6; i++) {
+            const { page, said } = await open(`${url}/#token=ctl`);
+            if (await waitWsVideo(page, 30) === null || said.join() !== OPENED || !await moves(page, 200 + 10 * i, 111)) dead.push(i);
+            if (i < 5) await page.context().close();
+        }
+        res.check("a controller's page drives the pointer, one page after the other", dead.length === 0, dead);
+        const eye = await open(`${url}/#token=eye`);
+        res.check("a viewer's page streams", await waitWsVideo(eye.page, 30) !== null && eye.said.join() === OPENED, eye.said);
+        res.check('and moves nothing', !await moves(eye.page, 60, 70, 700));
+        res.check('its token never entered a URL', !eye.asked.some((asked) => asked.includes('eye')) && eye.asked.length === 1, eye.asked);
+        res.check('a token taken away', await provision(url, { ctl: { role: 'controller' } }));
+        await sleep(4000);
+        res.check('ends its session for good', eye.said.slice(1).join() === [NONE, REJECTED].join(), eye.said);
+        res.finish();
+    });
+
+    test('https', async () => {
+        const res = new Checks('webtransport-https');
+        const server = await host.start({ label: 'https', ...ON, env: { ...DASHBOARD, SELKIES_HTTPS_PORT: '18926' } });
+        const { page, said } = await open('https://127.0.0.1:18926/');
+        res.check('a page on an untrusted certificate streams over it', await waitWsVideo(page, 30) !== null && said.join() === OPENED, [server.port, said]);
+        res.finish();
+    });
+
+    test('fallback', async () => {
+        const res = new Checks('webtransport-fallback');
+        // The page is reached through the harness's port, and pointed at a UDP port of a listener it cannot reach.
+        const lost = await host.start({ label: 'fallback', ...ON, env: { ...DASHBOARD, SELKIES_WEBTRANSPORT_PORT: '18927' } });
+        const context = await browser.newContext({ viewport: VIEWPORT });
+        const page = await context.newPage();
+        const said: string[] = [];
+        const asked: string[] = [];
+        page.on('console', (m) => { if (m.text() === OPENED || m.text() === BLOCKED) said.push(m.text()); });
+        await pointAt(context, 18928, asked);
+        await page.goto(lost.url);
+        const from = Date.now();
+        const video = await waitWsVideo(page, 30);
+        res.check('a page whose QUIC goes nowhere streams over the WebSocket', video !== null && said.join() === BLOCKED, [said, `${Date.now() - from} ms`]);
+        await drop(page);
+        await sleep(3000);
+        res.check('and asks no second time', asked.length === 1 && await moves(page, 432, 123, 8000), asked);
+        await context.close();
+
+        const webkit = await host.start({ label: 'webkit', ...ON });
+        const safari = await open(webkit.url, SAFARI);
+        res.check('a page in WebKit, which stops a session after 16 MiB on its streams, keeps the WebSocket', await waitWsVideo(safari.page, 30) !== null && safari.asked.length === 0 && safari.said.length === 0, [safari.asked, safari.said]);
+
+        // The bare client's page asks for no status and starts on the WebSocket, where the server names the mode.
+        const bare = await host.start({ label: 'bare', mode: 'webtransport' });
+        const late = await open(bare.url);
+        res.check('a page that did not know the mode goes over to it at once', await until(() => Promise.resolve(late.said.length > 0), 3000) && await waitWsVideo(late.page, 30) !== null && late.said.join() === OPENED && await moves(late.page, 345, 123), late.said);
+
+        const none = await host.start({ label: 'off', env: DASHBOARD });
+        const plain = await open(none.url);
+        res.check('a server that offers none is not asked', await waitWsVideo(plain.page, 30) !== null && plain.asked.length === 0 && plain.said.length === 0, plain.asked);
+        res.finish();
+    });
+
+    test('silence', async () => {
+        const res = new Checks('webtransport-silence');
+        const { url, port } = await host.start({ label: 'silence', ...ON });
+        const relay = new Relay();
+        await relay.start(port);
+        try {
+            const context = await browser.newContext({ viewport: VIEWPORT });
+            await pointAt(context, relay.port);
+            const page = await context.newPage();
+            const said: string[] = [];
+            page.on('console', (m) => { if ([OPENED, BLOCKED, NONE].includes(m.text())) said.push(m.text()); });
+            await page.goto(url);
+            res.check('a page streams through the relay', await waitWsVideo(page, 30) !== null && said.join() === OPENED, said);
+            await sleep(5000);
+            res.check("a still screen's session is left alone", said.length === 1 && await moves(page, 210, 120), said);
+
+            relay.strand();
+            const from = Date.now();
+            res.check('a session gone silent is opened anew', await until(() => Promise.resolve(said.length > 1), 8000) && said[1] === OPENED, [said, `${Date.now() - from} ms`]);
+            res.check('with its input', await moves(page, 432, 123, 8000));
+
+            // One cut sooner would be the second in a row, after which the page asks for none.
+            await sleep(10_500);
+            relay.shut();
+            const cut = Date.now();
+            res.check('and over the WebSocket where UDP ended', await until(() => Promise.resolve(said.length > 2), 12_000) && said[2] === BLOCKED, [said, `${Date.now() - cut} ms`]);
+            res.check('with its input too', await moves(page, 320, 240, 8000));
+            await context.close();
+        } finally {
+            relay.close();
+        }
+        res.finish();
+    });
+
+    test('switch', async () => {
+        const res = new Checks('webtransport-switch');
+        const { url, port } = await host.start({ label: 'switch', env: DASHBOARD });
+        const tone = pulseSine();
+        const holders: Socket[] = [];
+        /** Whether anything holds the server's UDP port. */
+        const bound = async (): Promise<boolean> => {
+            const probe = createSocket('udp4');
+            const taken = await new Promise<boolean>((resolve) => {
+                probe.once('error', () => { resolve(true); });
+                probe.bind({ port, exclusive: true }, () => { resolve(false); });
+            });
+            if (!taken) await new Promise<void>((resolve) => { probe.close(() => { resolve(); }); });
+            return taken;
+        };
+        const mode = async (): Promise<unknown> => fields(await (await fetch(`${url}/api/status`)).json()).current_mode;
+        const transports = async (): Promise<string> => {
+            const { sessions } = fields(await (await fetch(`${url}/api/sessions`)).json());
+            return Array.isArray(sessions) ? sessions.map((s) => String(fields(s).transport)).sort().join() : String(sessions);
+        };
+        try {
+            const { page, said } = await open(url);
+            const viewer = await open(`${url}/#shared`);
+            const pages = [page, viewer.page];
+            res.check('a server nobody asked for it streams over the WebSocket', await waitWsVideo(page, 30) !== null && await waitWsVideo(viewer.page, 30) !== null && said.length === 0 && await mode() === 'websockets', said);
+            res.check('and holds no UDP port', !await bound());
+            await until(async () => await within(page.evaluate(() => window.currentAudioBufferDuration ?? 0)) !== 0);
+            for (const p of pages) await p.evaluate(() => { document.documentElement.dataset.stayed = 'yes'; });
+            await openVideoSettings(page, 'default');
+            const select = page.locator('#streamModeSelect');
+            const began = await host.mark();
+            for (const to of ['webtransport', 'websockets', 'webtransport']) {
+                const [over, count] = [to === 'webtransport', said.length + 1];
+                const underrun = await within(page.evaluate(() => window.currentAudioUnderrunSamples ?? 0));
+                const seen = await Promise.all(pages.map((p) => within(p.evaluate(() => window.videoChunksReceived ?? 0))));
+                const from = Date.now();
+                await select.selectOption(to);
+                res.check(`the dashboard switches to ${to}`, await until(async () => await mode() === to));
+                const want = over ? 'webtransport,webtransport' : 'websockets,websockets';
+                res.check('both pages go over to it', await until(async () => await transports() === want, 10_000), [await transports(), `${Date.now() - from} ms`]);
+                if (over) res.check('as they say', await until(() => Promise.resolve(said.length === count)) && said.at(-1) === OPENED && viewer.said.at(-1) === OPENED, [said, viewer.said]);
+                res.check(over ? 'on the UDP port' : 'and the UDP port is given up', await until(async () => await bound() === over));
+                res.check('their stream goes on', await until(async () => (await Promise.all(pages.map((p, i) => within(p.evaluate((n) => (window.videoChunksReceived ?? 0) > n, seen[i]))))).every(Boolean), 8000));
+                res.check('its input too', await moves(page, over ? 400 : 500, 300, 8000));
+                await sleep(2000);
+                const lost = await within(page.evaluate(() => window.currentAudioUnderrunSamples ?? 0)) - underrun;
+                res.check('with less than a second of sound missing', lost < 48_000, `${lost / 48} ms`);
+                res.check('the choice shows', await select.inputValue() === to && await page.locator('#streamModeNote').count() === 0);
+            }
+            const stayed = await Promise.all(pages.map((p) => within(p.evaluate(() => document.documentElement.dataset.stayed === 'yes'))));
+            res.check('no page was loaded again', stayed.every(Boolean), stayed);
+            const log = await host.log(began);
+            const restarts = log.split('\n').filter((line) => /service: |capture (started|stopped)|(started|starting|stopped|stopping) .*capture/i.test(line));
+            res.check('the service and its capture ran on', restarts.length === 0, restarts);
+            await page.reload();
+            res.check('a page loaded now takes it', await waitWsVideo(page, 30) !== null && await until(async () => (await transports()).startsWith('webtransport,webtransport')), await transports());
+
+            // By way of WebRTC, whose core the page loads itself anew for.
+            await openVideoSettings(page, 'default');
+            await select.selectOption('webrtc');
+            res.check('from it to WebRTC, the UDP port given up', await waitWrVideo(page, 45) !== null && await mode() === 'webrtc' && !await bound());
+            await openVideoSettings(page, 'default');
+            await select.selectOption('webtransport');
+            res.check('and back', await until(async () => await mode() === 'webtransport' && (await transports()).startsWith('webtransport,webtransport'), 20_000) && await waitWsVideo(page, 30) !== null, await transports());
+
+            await openVideoSettings(page, 'default');
+            await select.selectOption('websockets');
+            res.check('the port is free again', await until(async () => !await bound()));
+            const holder = createSocket('udp4');
+            holders.push(holder);
+            await new Promise<void>((resolve) => { holder.bind({ port, exclusive: true }, resolve); });
+            await select.selectOption('webtransport');
+            const failed = page.getByText('The streaming mode could not be switched.');
+            res.check('a port another program holds is a failure said', await until(async () => await failed.count() > 0, 8000));
+            res.check('that leaves the mode as it was', await mode() === 'websockets' && await select.inputValue() === 'websockets' && await moves(page, 600, 333), [await mode(), await select.inputValue()]);
+        } finally {
+            pulseUnload(tone);
+            for (const holder of holders) holder.close();
+        }
+        res.finish();
+    });
+
+    test('choice', async () => {
+        const res = new Checks('webtransport-choice');
+        const option = '#streamModeSelect option[value="webtransport"]';
+        const note = (page: Page): Promise<string[]> => page.locator('#streamModeNote').allTextContents();
+        /** What the option says and whether it can be chosen, and the line under it. */
+        const shown = async (page: Page, layout = 'default'): Promise<[string, boolean, string]> => {
+            await openVideoSettings(page, layout, '#streamModeSelect');
+            const entry = page.locator(option);
+            return [await entry.textContent() ?? '', await entry.isDisabled(), (await note(page)).join()];
+        };
+        for (const layout of ['default', 'wish', 'edge']) {
+            const { url } = await host.start({ label: `choice-${layout}`, env: { ...DASHBOARD, SELKIES_UI_LAYOUT: layout } });
+            const { page } = await open(url);
+            await waitWsVideo(page, 30);
+            const said = await shown(page, layout);
+            res.check(`${layout}: offered as experimental`, said.join('|') === 'WebTransport (experimental)|false|', said);
+            const values = await page.locator('#streamModeSelect option').evaluateAll((all) => all.map((o) => (o instanceof HTMLOptionElement ? o.value : '')));
+            res.check(`${layout}: beside the other two`, values.join() === 'websockets,webtransport,webrtc', values);
+            await page.context().close();
+            if (layout !== 'default') continue;
+            const safari = await open(url, SAFARI);
+            await waitWsVideo(safari.page, 30);
+            const there = await shown(safari.page);
+            res.check('disabled in Safari', there.join('|') === 'WebTransport (experimental, not in this browser)|true|', there);
+            await safari.page.context().close();
+            // Of the three, WebRTC alone streams to such a page.
+            await fetch(`${url}/api/switch`, { method: 'POST', body: JSON.stringify({ mode: 'webrtc' }) });
+            const context = await browser.newContext({ viewport: VIEWPORT });
+            await context.addInitScript({ content: "Object.defineProperty(window, 'isSecureContext', { value: false });" });
+            const http = await context.newPage();
+            await http.goto(url);
+            const plain = await waitWrVideo(http, 45) !== null ? await shown(http) : 'no stream';
+            res.check('and without a secure context', String(plain) === 'WebTransport (experimental, needs HTTPS),true,', plain);
+            await context.close();
+        }
+        const { url } = await host.start({ label: 'choice-on', mode: 'webtransport', env: DASHBOARD });
+        const fallen = async (userAgent?: string): Promise<[string, boolean, string]> => {
+            const context = await browser.newContext({ viewport: VIEWPORT, userAgent });
+            if (!userAgent) await pointAt(context, 18928);
+            const page = await context.newPage();
+            await page.goto(url);
+            const streams = await waitWsVideo(page, 30) !== null;
+            await until(async () => { await openVideoSettings(page, 'default'); return (await note(page)).length > 0; });
+            const said = await shown(page);
+            await context.close();
+            return streams ? said : ['no stream', false, ''];
+        };
+        const safari = await fallen(SAFARI);
+        res.check('in Safari a line says why it streams over the WebSocket', safari.join('|') === 'WebTransport (experimental, not in this browser)|true|This page runs over the WebSocket: this browser cannot carry WebTransport.', safari);
+        const lost = await fallen();
+        res.check('and where the network loses it', lost.join('|') === 'WebTransport (experimental)|false|This page runs over the WebSocket: the network lets no WebTransport (UDP) through.', lost);
+
+        const fixed = await host.start({ label: 'choice-fixed', mode: 'webtransport', env: { ...DASHBOARD, SELKIES_ENABLE_DUAL_MODE: 'false' } });
+        const { page } = await open(fixed.url, SAFARI);
+        await waitWsVideo(page, 30);
+        await openVideoSettings(page, 'default');
+        res.check('a server that forbids changing the mode shows no choice', await page.locator('#encoderSelect').count() === 1 && await page.locator('#streamModeSelect').count() === 0);
+        res.check('and says still why a page does without it', (await note(page)).length === 1);
+        const refused = await fetch(`${fixed.url}/api/switch`, { method: 'POST', body: JSON.stringify({ mode: 'websockets' }), headers: { 'Content-Type': 'application/json' } });
+        res.check('and refuses the switch', refused.status === 403, refused.status);
+        res.finish();
+    });
+});

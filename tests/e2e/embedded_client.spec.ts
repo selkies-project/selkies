@@ -12,7 +12,7 @@
 // at start. The entry page and a content-hashed script it loads come back
 // gzip-encoded with their entity tags and dates, a revalidation is a 304, and
 // a client naming no encoding gets the same bytes inflated. A browser loading
-// the page streams over the transport the block names (websockets, webrtc),
+// the page streams over the transport the block names (websockets, webtransport, webrtc),
 // and a second load takes the hashed assets from its cache without a request,
 // while the entry page and the core it loads under a fixed name are
 // revalidated.
@@ -91,7 +91,7 @@ async function browserBlock(res: Checks, url: string, mode: string): Promise<voi
             res.check(`the page streams over ${mode}`, false, String(e));
             return;
         }
-        const video = mode === 'websockets' ? await waitWsVideo(page, 30) : await waitWrVideo(page, 45);
+        const video = mode === 'webrtc' ? await waitWrVideo(page, 45) : await waitWsVideo(page, 30);
         res.check(`the page streams over ${mode}`, video !== null, video);
         await page.close();
         page = await context.newPage();
@@ -108,7 +108,7 @@ async function browserBlock(res: Checks, url: string, mode: string): Promise<voi
     }
 }
 
-for (const mode of ['websockets', 'webrtc']) {
+for (const mode of ['websockets', 'webtransport', 'webrtc']) {
     test(mode, async () => {
         const res = new Checks(`embedded-client-${mode}`);
         const host = new Host(suiteOf(import.meta.filename));

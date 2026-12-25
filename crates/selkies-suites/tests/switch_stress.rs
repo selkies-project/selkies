@@ -4,7 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! `/api/switch` flipped between the transports six times under an attached page.
+//! `/api/switch` flipped through the three modes twice under an attached page.
 //!
 //! Each flip has to land on the mode it names with the HTTP routes answering. The desktop the
 //! transports share is checked too: logical monitors belong to whichever layout engine defined
@@ -106,7 +106,7 @@ async fn flip_under_a_page(wayland: bool) {
         );
     }
 
-    for (flip, target) in ["webrtc", "websockets"]
+    for (flip, target) in ["webrtc", "webtransport", "websockets"]
         .into_iter()
         .cycle()
         .take(6)

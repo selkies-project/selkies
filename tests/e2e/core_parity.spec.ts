@@ -712,7 +712,7 @@ async function titleBlock(browser: Browser, run: Run): Promise<void> {
     }
 }
 
-for (const mode of ['webrtc', 'websockets']) {
+for (const mode of ['webrtc', 'webtransport', 'websockets']) {
     test(mode, async () => {
         const res = new Checks(`core-parity-${mode}`);
         const host = new Host(suiteOf(import.meta.filename));
