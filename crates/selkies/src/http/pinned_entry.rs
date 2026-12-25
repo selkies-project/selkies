@@ -33,8 +33,12 @@ pub(crate) struct PinnedFile(tokio::fs::File);
 
 type Answer<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send>>;
 
-/// Open what `entry` holds, off the request's own thread.
+/// Open what `entry` holds, off the request's own thread. A directory is not found, which
+/// `ServeDir` answers with a 404: opened again it may be had as a file no byte is read of.
 async fn opened(entry: Arc<Pinned>) -> io::Result<tokio::fs::File> {
+    if !entry.is_file() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     let file = tokio::task::spawn_blocking(move || entry.open()).await;
     Ok(tokio::fs::File::from_std(file.map_err(io::Error::other)??))
 }
@@ -80,15 +84,9 @@ impl Backend for PinnedEntry {
         Box::pin(async move { Ok(PinnedFile(opened(entry).await?)) })
     }
 
-    /// Asked for a directory's 404 too, which cannot be opened as a file.
     fn metadata(&self, _path: PathBuf) -> Self::MetadataFuture {
         let entry = self.0.clone();
-        Box::pin(async move {
-            if !entry.is_file() {
-                return Err(io::ErrorKind::NotFound.into());
-            }
-            opened(entry).await?.metadata().await
-        })
+        Box::pin(async move { opened(entry).await?.metadata().await })
     }
 }
 

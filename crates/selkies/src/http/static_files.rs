@@ -668,8 +668,9 @@ mod tests {
         let (parts, _) = request.body(Body::empty()).unwrap().into_parts();
         let response = serve(service, &parts, rel).await;
         let (status, headers) = (response.status(), response.headers().clone());
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        (status, headers, body.to_vec())
+        let body = response.into_body().collect().await;
+        let body = body.unwrap_or_else(|e| panic!("{method} {rel} {status} {headers:?}: {e}"));
+        (status, headers, body.to_bytes().to_vec())
     }
 
     /// `ServeDir` reading the pinned entry answers as it does looking the name up itself: a
