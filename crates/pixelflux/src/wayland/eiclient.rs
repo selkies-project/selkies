@@ -146,16 +146,18 @@ impl EiInjector {
         fd: OwnedFd,
         setter: Option<Box<dyn KeymapSetter>>,
     ) -> Result<Self, String> {
-        Self::spawn_tuned(fd, setter, IDLE_RESET, KEYMAP_CYCLE_LIMIT)
+        Self::spawn_tuned(fd, setter, IDLE_RESET, KEYMAP_CYCLE_LIMIT, KEYMAP_RETRY)
     }
 
-    /// [`EiInjector::spawn`], giving the user's keymap back after `idle` with no key and
-    /// holding input for a keymap change at most `cycle_limit`.
+    /// [`EiInjector::spawn`], giving the user's keymap back after `idle` with no key, holding
+    /// input for a keymap change at most `cycle_limit`, and asking for none for `retry` after
+    /// one failed.
     fn spawn_tuned(
         fd: OwnedFd,
         setter: Option<Box<dyn KeymapSetter>>,
         idle: Duration,
         cycle_limit: Duration,
+        retry: Duration,
     ) -> Result<Self, String> {
         let texts = setter.is_some();
         let link = setter.map(KeymapLink::spawn).transpose()?;
@@ -176,6 +178,7 @@ impl EiInjector {
             link,
             idle,
             cycle_limit,
+            retry,
             warned: warned.clone(),
             finished: finished.clone(),
         };
@@ -374,6 +377,7 @@ struct Ends {
     link: Option<KeymapLink>,
     idle: Duration,
     cycle_limit: Duration,
+    retry: Duration,
     warned: Arc<AtomicBool>,
     finished: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -515,6 +519,8 @@ struct Worker {
     cycle_limit: Duration,
     /// Until when no keymap change is asked for, after one failed.
     retry_at: Option<Instant>,
+    /// How long no keymap change is asked for after one failed: [`KEYMAP_RETRY`].
+    retry: Duration,
 }
 
 impl Worker {
@@ -530,6 +536,7 @@ impl Worker {
             link,
             idle,
             cycle_limit,
+            retry,
             warned,
             finished,
         } = ends;
@@ -566,6 +573,7 @@ impl Worker {
             idle,
             cycle_limit,
             retry_at: None,
+            retry,
         };
         let _ = worker.context.flush();
 
@@ -1100,7 +1108,7 @@ impl Worker {
             return;
         };
         crate::log::debug!("[HostCapture] keymap change given up: {why}");
-        self.retry_at = Some(Instant::now() + KEYMAP_RETRY);
+        self.retry_at = Some(Instant::now() + self.retry);
         if cycle.want.is_empty() {
             self.last_key = Instant::now();
             return;
@@ -1485,6 +1493,7 @@ mod tests {
     use smithay::input::keyboard::xkb;
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicU64;
     use std::sync::mpsc;
     use std::thread::JoinHandle;
     use std::time::Duration;
@@ -1703,11 +1712,25 @@ mod tests {
     struct FakeSetter {
         ctl: mpsc::Sender<Ctl>,
         refuse: Arc<AtomicBool>,
+        stall_ms: Arc<AtomicU64>,
+        die: Arc<AtomicBool>,
         seen: Arc<Mutex<Mutter>>,
     }
 
     impl KeymapSetter for FakeSetter {
+        /// The call: refused at once while `refuse` is set; the next one after `stall_ms` is
+        /// set refused that late, Mutter never asked; the next one after `die` is set ends the
+        /// thread making it.
         fn set(&self, keymap: Option<&str>, layout: u32) -> Result<(), String> {
+            assert!(
+                !self.die.swap(false, Ordering::Relaxed),
+                "the keymap thread ends"
+            );
+            let stall = self.stall_ms.swap(0, Ordering::Relaxed);
+            if stall > 0 {
+                std::thread::sleep(Duration::from_millis(stall));
+                return Err("timed out".into());
+            }
             if self.refuse.load(Ordering::Relaxed) {
                 self.seen.lock().unwrap().refused += 1;
                 return Err("refused".into());
@@ -1733,6 +1756,8 @@ mod tests {
         seen: Arc<Mutex<Mutter>>,
         ctl: mpsc::Sender<Ctl>,
         refuse: Arc<AtomicBool>,
+        stall_ms: Arc<AtomicU64>,
+        die: Arc<AtomicBool>,
         client: Option<OwnedFd>,
     }
 
@@ -1747,6 +1772,8 @@ mod tests {
                 seen,
                 ctl,
                 refuse: Arc::new(AtomicBool::new(false)),
+                stall_ms: Arc::new(AtomicU64::new(0)),
+                die: Arc::new(AtomicBool::new(false)),
                 client: Some(OwnedFd::from(client)),
             }
         }
@@ -1757,19 +1784,26 @@ mod tests {
 
         /// An injector that gives the keymap back after `idle` with no key.
         fn injector_idle(&mut self, idle: Duration) -> EiInjector {
-            self.injector_tuned(idle, PATIENCE)
+            self.injector_tuned(idle, PATIENCE, KEYMAP_RETRY)
         }
 
-        /// An injector that gives the keymap back after `idle` with no key and gives up on a
-        /// keymap change after `cycle_limit`.
-        fn injector_tuned(&mut self, idle: Duration, cycle_limit: Duration) -> EiInjector {
+        /// An injector that gives the keymap back after `idle` with no key, gives up on a
+        /// keymap change after `cycle_limit`, and asks for none for `retry` after that.
+        fn injector_tuned(
+            &mut self,
+            idle: Duration,
+            cycle_limit: Duration,
+            retry: Duration,
+        ) -> EiInjector {
             let setter = FakeSetter {
                 ctl: self.ctl.clone(),
                 refuse: self.refuse.clone(),
+                stall_ms: self.stall_ms.clone(),
+                die: self.die.clone(),
                 seen: self.seen.clone(),
             };
             let (fd, setter) = (self.client.take().unwrap(), Some(Box::new(setter) as _));
-            EiInjector::spawn_tuned(fd, setter, idle, cycle_limit)
+            EiInjector::spawn_tuned(fd, setter, idle, cycle_limit, retry)
                 .expect("injector binds the keyboard")
         }
 
@@ -2121,7 +2155,7 @@ mod tests {
     fn a_keymap_change_carried_out_late_is_still_given_back() {
         let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
         mutter.seen.lock().unwrap().delay_ms = 700;
-        let injector = mutter.injector_tuned(IDLE_RESET, KEYMAP_CYCLE_LIMIT);
+        let injector = mutter.injector_tuned(IDLE_RESET, KEYMAP_CYCLE_LIMIT, KEYMAP_RETRY);
         injector.type_text("é");
         let deadline = std::time::Instant::now() + PATIENCE;
         while mutter.seen.lock().unwrap().carried == 0 && std::time::Instant::now() < deadline {
@@ -2212,6 +2246,65 @@ mod tests {
         injector.key(29, None, true);
         injector.key(29, None, false);
         assert_eq!(mutter.wait_typed("aéy"), "aéy");
+    }
+
+    /// A layout switch of the user's to one that has the character waited for, landing ahead
+    /// of the keyboard that binds it, does not end the hold: the character goes on that layout's
+    /// own key once the user's keymap is back.
+    #[test]
+    fn a_switch_to_a_layout_with_the_character_does_not_end_the_wait() {
+        let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
+        mutter.seen.lock().unwrap().switch_on_set = Some(rmlvo("fr"));
+        let injector = mutter.injector();
+        injector.type_text("éz");
+        assert_eq!(mutter.wait_typed("éz"), "éz");
+        assert_eq!(mutter.seen.lock().unwrap().lost, 0);
+    }
+
+    /// A Shift held over a keymap change that is refused still raises the letters typed while
+    /// it is held.
+    #[test]
+    fn a_shift_held_over_a_refused_keymap_change_still_raises_letters() {
+        let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
+        mutter.refuse.store(true, Ordering::Relaxed);
+        let injector = mutter.injector();
+        injector.key(50, None, true);
+        injector.type_text("é");
+        injector.key(53, None, true);
+        injector.key(53, None, false);
+        injector.key(50, None, false);
+        injector.key(29, None, true);
+        injector.key(29, None, false);
+        assert_eq!(mutter.wait_typed("Xy"), "Xy");
+    }
+
+    /// The refusal of a keymap change given up on, coming late, does not end the wait for the
+    /// change asked for after it.
+    #[test]
+    fn a_late_refusal_of_a_change_given_up_on_leaves_the_next_one_alone() {
+        let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
+        mutter.stall_ms.store(1000, Ordering::Relaxed);
+        let injector =
+            mutter.injector_tuned(IDLE_RESET, KEYMAP_CYCLE_LIMIT, Duration::from_millis(10));
+        injector.type_text("é");
+        std::thread::sleep(KEYMAP_CYCLE_LIMIT + Duration::from_millis(150));
+        injector.type_text("é");
+        assert_eq!(mutter.wait_typed("é"), "é");
+    }
+
+    /// Once the thread that sets the keymap has ended, keys and the text a layout carries go
+    /// on being typed, and what it lacks is not.
+    #[test]
+    fn input_goes_on_after_the_keymap_thread_ends() {
+        let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
+        mutter.die.store(true, Ordering::Relaxed);
+        let injector = mutter.injector_tuned(IDLE_RESET, PATIENCE, Duration::from_millis(10));
+        injector.type_text("é");
+        std::thread::sleep(Duration::from_millis(200));
+        injector.type_text("éa");
+        injector.key(53, None, true);
+        injector.key(53, None, false);
+        assert_eq!(mutter.wait_typed("ax"), "ax");
     }
 
     /// The injector, run against a minimal in-process EIS server, emits the protocol a
