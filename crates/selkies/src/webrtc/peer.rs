@@ -185,6 +185,7 @@ enum Command {
     AudioFeed(RelayTrack<AudioSample>),
     EncoderBps(u64),
     SteeredBps(Option<u64>),
+    PaceBound(Option<u64>),
     RaiseSteeredBps(u64),
     PathWidened,
     FrameFloor(usize),
@@ -742,6 +743,11 @@ impl Peer {
         let _ = self.commands.send(Command::SteeredBps(bps));
     }
 
+    /// The most the pacer sends at, short of the target (`Pacer::set_pace_bound`).
+    pub fn set_pace_bound(&self, bps: Option<u64>) {
+        let _ = self.commands.send(Command::PaceBound(bps));
+    }
+
     /// The rate a raised bitrate setting starts the display's stream climbing from, its path read
     /// afresh (`Pacer::raise_steered_bps`, `TwccSender::restart_window`).
     pub fn raise_steered_bps(&self, bps: u64) {
@@ -1058,6 +1064,12 @@ impl Media {
                 let now = clock::monotonic();
                 if let Some(pacer) = self.paced.pacer() {
                     pacer.set_steered_bps(bps, now);
+                }
+            }
+            Command::PaceBound(bps) => {
+                let now = clock::monotonic();
+                if let Some(pacer) = self.paced.pacer() {
+                    pacer.set_pace_bound(bps, now);
                 }
             }
             Command::RaiseSteeredBps(bps) => {

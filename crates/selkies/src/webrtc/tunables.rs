@@ -1218,7 +1218,7 @@ impl WebRtcService {
                 .path_probes
                 .get(&did)
                 .is_some_and(|p| p.padding);
-            let (target, restored, queued, hold) = {
+            let (target, restored, queued, hold, bound) = {
                 let mut st = self.st.lock();
                 let steer = st.congestion.entry(did.clone()).or_default();
                 steer.share_path(bucket.raised, goodput / 1000.0, now);
@@ -1258,12 +1258,14 @@ impl WebRtcService {
                 (
                     target,
                     steer.restored,
-                    steer.capacity_kbps.is_some(),
+                    steer.queued_capacity(),
                     steer.holds_to_target(),
+                    steer.pace_bound_kbps(now),
                 )
             };
             for peer in &bucket.peers {
                 peer.set_steered_bps(Some((target * 1000.0) as u64));
+                peer.set_pace_bound(bound.map(|kbps| (kbps * 1000.0) as u64));
             }
             let crowded = self.shed_frames(&did, pipeline.as_ref(), target, ceiling, queued);
             let cut = target < ceiling.round();
@@ -1353,7 +1355,13 @@ impl WebRtcService {
             // A display whose bridge dropped most of the tick's frames for the budget is not a
             // still screen, however little it sent. Nor is one padded while a peer's pacer paces
             // under the target: the padding would leave at the pace and test nothing of the path.
-            let paced_under = least_pace.is_some_and(|pace| pace < target * 1000.0);
+            // A pace bound to the path follows the target a tick behind it.
+            let paced_at = if bound.is_some() {
+                current.min(target)
+            } else {
+                target
+            };
+            let paced_under = least_pace.is_some_and(|pace| pace < paced_at * 1000.0);
             let content =
                 (!crowded && !paced_under).then(|| (bucket.sent_bps - bucket.padding_bps).max(0.0));
             // A capped CRF display's peak a cut has shown its path is padded again only once
@@ -1373,6 +1381,20 @@ impl WebRtcService {
                 (0.0, None, false)
             } else {
                 self.probe_rate(&did, target, ceiling, content, queue_s.unwrap_or(0.0), now)
+            };
+            // The step up a sound reading allows goes with it: a tick later the page would have
+            // waited a second more for a path that is back.
+            let target = if widened && !capped {
+                let stepped = self.st.lock().congestion.get(&did).map_or(target, |steer| {
+                    steer.step_to_reading(target, ceiling).round()
+                });
+                for peer in &bucket.peers {
+                    peer.set_pace_bound(None);
+                    peer.set_steered_bps(Some((stepped * 1000.0) as u64));
+                }
+                stepped
+            } else {
+                target
             };
             self.pad_display(
                 &did,
@@ -1557,6 +1579,7 @@ impl WebRtcService {
                     queue_s,
                     padded: pad > 0.0,
                     back_s: 0.0,
+                    arrivals: true,
                     least: TRAIN_LEAST,
                     most: TRAIN_MOST,
                     now,

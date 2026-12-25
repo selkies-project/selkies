@@ -638,6 +638,7 @@ async fn a_train_is_read_by_the_pongs_around_it() {
         queue_s: 0.0,
         padded: false,
         back_s: 0.0,
+        arrivals: false,
         least: 1200,
         most: 11_584,
         now: 1.0,

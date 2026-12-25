@@ -349,6 +349,7 @@ pub struct Pacer {
     stopped: bool,
     idr_sizes: VecDeque<usize>,
     idr_floor_bytes: usize,
+    pace_bound: Option<u64>,
     frame_floor_bytes: usize,
     gop_dead: bool,
     /// A receiver-requested key does not make already-transmitted RTP history a failed GOP.
@@ -411,6 +412,7 @@ impl Pacer {
             stopped: false,
             idr_sizes: VecDeque::with_capacity(IDR_WINDOW),
             idr_floor_bytes: 0,
+            pace_bound: None,
             frame_floor_bytes: 0,
             gop_dead: false,
             receiver_recovery: false,
@@ -459,6 +461,7 @@ impl Pacer {
         }
         self.steered_bps = bps;
         if bps.is_none() {
+            self.pace_bound = None;
             self.ever_overflowed = false;
             self.last_pace_update_at = now;
             self.path_hold = false;
@@ -467,11 +470,21 @@ impl Pacer {
         self.refresh_windows(now);
     }
 
+    /// Bound the pace to `bps`, what a path that queues little delivered while it lost the rest, or
+    /// let it to `PACE_FACTOR` of the target again.
+    pub fn set_pace_bound(&mut self, bps: Option<u64>, now: f64) {
+        if bps != self.pace_bound {
+            self.pace_bound = bps;
+            self.refresh_windows(now);
+        }
+    }
+
     /// Take a target raised by the setting it follows, at the whole pace: a brake kept from the
     /// old target would hold the new one's frames in the queue until they overflow it, and says
     /// nothing of a path that was asked for less.
     pub fn raise_steered_bps(&mut self, bps: u64, now: f64) {
         self.forget_brake(now);
+        self.pace_bound = None;
         self.steered_bps = Some(bps.max(MIN_PACE_BPS));
         self.refresh_windows(now);
     }
@@ -584,7 +597,7 @@ impl Pacer {
         } else {
             path.max(self.pace_bps as f64)
         };
-        let ceiling = self.pace_factor() * self.target_bps() as f64;
+        let ceiling = self.pace_ceiling();
         self.pace_bps = (pace.min(ceiling) as u64).max(MIN_PACE_BPS);
         self.apply_pace(now);
     }
@@ -622,6 +635,15 @@ impl Pacer {
 
     fn pace_factor(&self) -> f64 {
         if self.path_hold { 1.0 } else { PACE_FACTOR }
+    }
+
+    /// The most the pace is let to: `PACE_FACTOR` of the target, and no more than a path that loses
+    /// what comes past its rate delivers (`set_pace_bound`), short of the target.
+    fn pace_ceiling(&self) -> f64 {
+        let target = self.target_bps() as f64;
+        let ceiling = self.pace_factor() * target;
+        self.pace_bound
+            .map_or(ceiling, |bound| ceiling.min(target.max(bound as f64)))
     }
 
     fn target_bps(&self) -> u64 {
@@ -777,7 +799,7 @@ impl Pacer {
         if dt < 0.25 {
             return;
         }
-        let ceiling = self.pace_factor() * self.target_bps() as f64;
+        let ceiling = self.pace_ceiling();
         self.last_pace_update_at = now;
         if self.link_bps.is_some_and(|l| l > 0.0) && now - self.link_at > LINK_MAX_AGE_S {
             self.link_bps = None;
@@ -843,7 +865,7 @@ impl Pacer {
     }
 
     fn refresh_windows(&mut self, now: f64) {
-        let ceiling = (self.pace_factor() * self.target_bps() as f64) as u64;
+        let ceiling = self.pace_ceiling() as u64;
         // Until the first brake, or a followed path's rate, the active target owns the pace;
         // afterwards it can only clamp it.
         self.pace_bps = if self.ever_overflowed || self.path_bps.is_some() {
@@ -1884,6 +1906,20 @@ mod tests {
             20_000_000,
             "where it forgot the path's rate: a queue that does not show it narrower leaves it"
         );
+    }
+
+    /// What a path that queues little delivered bounds the pace, short of the target.
+    #[test]
+    fn a_bound_holds_the_pace_to_what_the_path_carries() {
+        let mut p = Pacer::new(40_000_000, 10.0);
+        p.set_steered_bps(Some(15_400_000), 10.0);
+        assert_eq!(p.pace_bps(), 38_500_000);
+        p.set_pace_bound(Some(18_100_000), 11.0);
+        assert_eq!(p.pace_bps(), 18_100_000);
+        p.set_steered_bps(Some(20_000_000), 12.0);
+        assert_eq!(p.pace_bps(), 20_000_000, "the target goes first");
+        p.set_pace_bound(None, 13.0);
+        assert_eq!(p.pace_bps(), 50_000_000);
     }
 
     #[test]
