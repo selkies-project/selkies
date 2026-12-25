@@ -833,7 +833,8 @@ impl Worker {
 
     /// A keyboard with keymap `text` was added; whether it is the one the keymap change waited
     /// for asked for, told by what it carries rather than by when it came: the user's own
-    /// keymap for a give-back, our binds for a bind. Any other keymap carrying our marker,
+    /// keymap for a give-back, our marker and the characters bound for a bind, since a layout
+    /// the user switched to may have those characters on keys of its own. Any other keymap carrying our marker,
     /// one a change given up on brought late, means binds of ours stand and are given back in
     /// time; at start, before the user's own keymap is known, it is given back at once. Any
     /// other is the user's own, a layout switch among them, and the binds are made again over
@@ -854,7 +855,10 @@ impl Worker {
                 self.text = TextKeymap::new(text);
                 return true;
             }
-            if !cycle.want.is_empty() && crate::wayland::eikeymap::carries(&text, &cycle.want) {
+            if !cycle.want.is_empty()
+                && marked
+                && crate::wayland::eikeymap::carries(&text, &cycle.want)
+            {
                 return true;
             }
         }
