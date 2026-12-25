@@ -1936,12 +1936,6 @@ impl Dispatcher {
             .is_ok_and(|typed| typed.is_ok())
     }
 
-    /// The fake-input rung: `keysyms` through the app compositor's `org_kde_kwin_fake_input`
-    /// (KWin from version 6), with the Shift and AltGr the client holds released around them,
-    /// since KWin gives each keysym the level it needs and a held Shift would move the lower
-    /// case of a Caps Lock letter onto another level. A Caps Lock the seat holds locked already
-    /// gives that lower case its capital alone. `Error::Unavailable` when nothing was typed
-    /// and the next rung should run.
     /// Type `text` on the host of a host capture through its keymap, in order with the keys
     /// sent before it; `Error::Unavailable` where the host takes no text that way, and with
     /// [`InputConfig::physical_keys`], which leaves every keymap as the user set it.
@@ -1958,6 +1952,12 @@ impl Dispatcher {
             .unwrap_or_else(|e| Err(pixelflux::Error::Capture(e.to_string())))
     }
 
+    /// The fake-input rung: `keysyms` through the app compositor's `org_kde_kwin_fake_input`
+    /// (KWin from version 6), with the Shift and AltGr the client holds released around them,
+    /// since KWin gives each keysym the level it needs and a held Shift would move the lower
+    /// case of a Caps Lock letter onto another level. A Caps Lock the seat holds locked already
+    /// gives that lower case its capital alone. `Error::Unavailable` when nothing was typed
+    /// and the next rung should run.
     async fn fake_input_type(&self, mut keysyms: Vec<u32>) -> Result<(), pixelflux::Error> {
         let Some(seat) = self.seat.clone() else {
             return Err(pixelflux::Error::Unavailable("no compositor seat".into()));
