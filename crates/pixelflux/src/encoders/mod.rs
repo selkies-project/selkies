@@ -28,6 +28,9 @@ pub(crate) mod dmabuf_identity;
 pub mod frame_rate;
 /// Software HEVC: x265 with the `gpl` feature, kvazaar without it.
 pub mod hevc;
+/// Per-frame UMH motion-search range adaptation for software x264.
+#[cfg(feature = "gpl")]
+pub(crate) mod me_range;
 /// NVIDIA NVENC hardware H.264 / HEVC / AV1 encoder loaded via runtime `libcuda` /
 /// `libnvidia-encode`.
 pub mod nvenc;
