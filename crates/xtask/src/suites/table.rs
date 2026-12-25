@@ -520,7 +520,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/display_links.spec.ts",
         tier: "e2e",
         timeout: 1200,
-        selectors: &["websockets-x11", "websockets-wl"],
+        selectors: &["websockets-x11", "webrtc-x11", "websockets-wl", "webrtc-wl"],
         name: None,
     },
     Suite {

@@ -4,7 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-// A view-only link to a second display over WebSockets. Such a page opens
+// A view-only link to a second display, on every transport. Such a page opens
 // no display: it is shown the one its link names while a controller streams
 // that one, and the primary before and after. The displays are told apart by
 // their sizes, which the frames themselves carry.
@@ -39,7 +39,9 @@ async function shows(page: Page, mode: string, width: number): Promise<[boolean,
 
 const BLOCKS: readonly [string, string, boolean][] = [
     ['websockets-x11', 'websockets', false],
+    ['webrtc-x11', 'webrtc', false],
     ['websockets-wl', 'websockets', true],
+    ['webrtc-wl', 'webrtc', true],
 ];
 
 for (const [selector, mode, wayland] of BLOCKS) {

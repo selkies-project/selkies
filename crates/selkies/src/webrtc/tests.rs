@@ -991,9 +991,22 @@ fn session_start(
     }
 }
 
-/// A browser's side of signaling, in process: its hello and its session request.
+/// A controller's side of signaling for `display`.
 async fn signaling_client(
     registry: &Arc<selkies_rtc::signaling::PeerRegistry>,
+    display: &str,
+) -> (
+    tokio::sync::mpsc::Sender<Inbound>,
+    selkies_rtc::signaling::SocketOutbox,
+) {
+    signaling_page(registry, "controller", 1, display).await
+}
+
+/// A browser's side of signaling, in process: its hello and its session request.
+async fn signaling_page(
+    registry: &Arc<selkies_rtc::signaling::PeerRegistry>,
+    client_type: &str,
+    slot: i64,
     display: &str,
 ) -> (
     tokio::sync::mpsc::Sender<Inbound>,
@@ -1003,7 +1016,7 @@ async fn signaling_client(
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     let registry = registry.clone();
     tokio::spawn(async move { registry.serve(peer_socket, rx, "test", None, None).await });
-    let hello = json!({"client_type": "controller", "client_slot": 1, "display_id": display});
+    let hello = json!({"client_type": client_type, "client_slot": slot, "display_id": display});
     tx.send(Inbound::Text(format!("HELLO client {hello}")))
         .await
         .unwrap();
@@ -1079,6 +1092,83 @@ async fn secondary_gate_a_started_display_stays_registered() {
         assert_eq!(entry.encoder, st.seeds.encoder, "seeded");
     }
     assert!(rig.service.engine.peers.lock().get("client-3").is_some());
+    rig.service.shutdown().await;
+}
+
+/// Whether the rig's one viewer comes to stream `display`.
+async fn viewer_streams(rig: &Rig, display: &str) -> bool {
+    for _ in 0..200 {
+        let shown: Vec<String> = {
+            let peers = rig.service.engine.peers.lock();
+            let viewers = peers
+                .iter()
+                .filter(|(_, p)| p.client_type == ClientType::Viewer);
+            viewers.map(|(_, p)| p.display_id.clone()).collect()
+        };
+        if shown == [display] {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// A view-only link to a second display shows the primary until a controller streams that one, that
+/// one while it does, and the primary again, each move a session its page starts anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_viewer_is_shown_what_a_controller_streams() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.begin().await.unwrap();
+    let registry = rig.service.peer_registry().expect("running");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (_page, mut outbox) = signaling_page(&registry, "viewer", -1, "display2").await;
+    assert!(viewer_streams(&rig, "primary").await);
+    assert!(
+        !rig.service.st.lock().displays.contains_key("display2"),
+        "asking for a display opens none"
+    );
+
+    let (controller, _verdicts) = signaling_client(&registry, "display2").await;
+    let (code, reason) = wait_close(&mut outbox)
+        .await
+        .expect("sent to sign in again");
+    assert_eq!(code, 1001, "{reason}");
+    let (_page, mut outbox) = signaling_page(&registry, "viewer", -1, "display2").await;
+    assert!(viewer_streams(&rig, "display2").await);
+
+    controller.send(Inbound::CloseFrame).await.unwrap();
+    let (code, reason) = wait_close(&mut outbox)
+        .await
+        .expect("sent to sign in again");
+    assert_eq!(code, 1001, "{reason}");
+    let (_page, _outbox) = signaling_page(&registry, "viewer", -1, "display2").await;
+    assert!(viewer_streams(&rig, "primary").await);
+    rig.service.shutdown().await;
+}
+
+/// A second display the host cannot hold refuses its controller for good; a viewer of it goes on
+/// to the primary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_displays_viewer_signs_in_again() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.begin().await.unwrap();
+    let registry = rig.service.peer_registry().expect("running");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_controller, mut verdicts) = signaling_client(&registry, "display2").await;
+    for _ in 0..200 {
+        if !rig.service.engine.peers.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_page, mut outbox) = signaling_page(&registry, "viewer", -1, "display2").await;
+    assert!(viewer_streams(&rig, "display2").await);
+    rig.service
+        .drop_secondary("display2", "It does not fit.")
+        .await;
+    assert_eq!(wait_close(&mut verdicts).await.map(|c| c.0), Some(4000));
+    assert_eq!(wait_close(&mut outbox).await.map(|c| c.0), Some(1001));
     rig.service.shutdown().await;
 }
 

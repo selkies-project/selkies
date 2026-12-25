@@ -55,7 +55,7 @@
   `ui_unfocused_image` names under `unfocused.svg` alone),
   `files` (upload, download, recording, screenshot, print, apps routes), `ws` (data plane, binary opcodes in
   `protocol.rs`; a viewer may ask for a display other than the primary and is shown it only while a controller
-  streams it, `Registry::settle_viewers`), WebRTC signaling (`crates/selkies-rtc/src/signaling`, mounted by `webrtc/routes.rs`), the WebRTC
+  streams it, over WebRTC as here, `Registry::settle_viewers` and `WebRtcService::shown_to_viewer`), WebRTC signaling (`crates/selkies-rtc/src/signaling`, mounted by `webrtc/routes.rs`), the WebRTC
   stack (`crates/selkies-rtc`: `ice`, `dtls`, `srtp`, `rtp`, `sctp`, `sdp`, `crypto` (the AWS-LC provider they run on, with its `aws-lc-sys` calls), and the vendored `rtc-dtls`, `rtc-ice`, `rtc-sctp`, `rtc-srtp`, and `rtc-turn` under `vendor/`, edited in tree and in scope),
   `input` (`Dispatcher::on_message`, the input authority in `authority.rs`: one table of every verb and the least
   role that may send it, applied by both transports and again by the dispatcher, a verb it does not name refused;

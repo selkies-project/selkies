@@ -695,7 +695,42 @@ impl WebRtcService {
         }
     }
 
-    /// Start an RTC connection for a joining peer. A secondary's controller is gated on the
+    /// The display a viewer that asked for `asked` is shown, the rule WebSockets viewers are seated
+    /// by too (`ws::state::Registry::seat_viewer`): that one while a controller streams it, the
+    /// primary otherwise. A view-only link never opens a display.
+    fn shown_to_viewer(&self, asked: &str) -> String {
+        let laid_out = self.st.lock().displays.contains_key(asked);
+        let controlled = self
+            .engine
+            .peers
+            .lock()
+            .iter()
+            .any(|(_, p)| p.display_id == asked && p.client_type == ClientType::Controller);
+        if laid_out && controlled {
+            asked
+        } else {
+            "primary"
+        }
+        .to_string()
+    }
+
+    /// Have a viewer's page sign in again where another display is its own now. A peer streams the
+    /// display its media was negotiated for as long as it lives, so a viewer is moved by a new
+    /// session, which the page starts by itself on the close of its signaling socket.
+    fn reseat_viewer(&self, peer_id: &str, shown: &str) {
+        let registry = self.registry.read().clone();
+        let Some(asked) = registry.and_then(|r| r.peer(peer_id)).map(|i| i.display_id) else {
+            return;
+        };
+        let now = self.shown_to_viewer(&asked);
+        if now != shown {
+            info!(target: "webrtc", "Viewer {peer_id} is shown '{now}' now.");
+            self.close_peer_signaling(peer_id, 1001, "Shown another display.");
+        }
+    }
+
+    /// Start an RTC connection for a joining peer, a viewer's on the display it is shown
+    /// ([`Self::shown_to_viewer`]). A secondary's controller is gated on the
     /// effective second-screen availability first: the published setting can lag a host-side change,
     /// so the capacity is re-read and a refusal closes the peer's signaling socket with a fatal
     /// verdict, as a bare return would leave the page on "Connecting..." forever. The registry's
@@ -712,6 +747,10 @@ impl WebRtcService {
             tenbit_codecs,
         } = start;
         let client_type = ClientType::parse(&client_type).unwrap_or(ClientType::Viewer);
+        let display_id = match client_type {
+            ClientType::Viewer => self.shown_to_viewer(&display_id),
+            ClientType::Controller => display_id,
+        };
         let (peer_id, display_id) = (peer_id.as_str(), display_id.as_str());
         if self.deps.display.host_monitors() && self.refresh_second_screen_capacity().await {
             self.broadcast_server_settings();
@@ -793,6 +832,9 @@ impl WebRtcService {
         if client_type == ClientType::Controller {
             self.seed_start_rate(peer_id, display_id, info.and_then(|i| i.cc_start_kbps))
                 .await;
+        } else {
+            // Its display may have left while the start ran, and failed it.
+            self.reseat_viewer(peer_id, display_id);
         }
         if let Some(metrics) = &self.deps.rtc_metrics
             && settings().enable_webrtc_statistics().on
@@ -1936,6 +1978,9 @@ impl EngineHost for WebRtcService {
         self.on_peer_data_message(msg, display, peer).await;
     }
     async fn peer_gone(&self, peer: &str, entry: &PeerSnapshot) {
+        if entry.client_type == ClientType::Viewer {
+            self.reseat_viewer(peer, &entry.display_id);
+        }
         let tab = {
             let mut st = self.st.lock();
             let stale = clock::monotonic() - 3600.0;
@@ -2030,7 +2075,20 @@ impl EngineHost for WebRtcService {
     /// unpaused one must re-open a capture the rule stopped, else a viewer arriving while every
     /// prior consumer is hidden gets a permanently black stream: a paused capture emits no RTP, so
     /// the browser never even sends a PLI.
+    ///
+    /// A controller that came or went may give a viewer another display (`reseat_viewer`).
     async fn consumers_changed(&self, display: &str) {
+        let viewers: Vec<(String, String)> = self
+            .engine
+            .peers
+            .lock()
+            .iter()
+            .filter(|(_, p)| p.client_type == ClientType::Viewer)
+            .map(|(id, p)| (id.clone(), p.display_id.clone()))
+            .collect();
+        for (viewer, shown) in viewers {
+            self.reseat_viewer(&viewer, &shown);
+        }
         let Some(pipeline) = self.pipeline(display) else {
             return;
         };

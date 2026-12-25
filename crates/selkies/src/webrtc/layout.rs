@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use log::{debug, error, info, warn};
+use selkies_rtc::signaling::ClientType;
 
 use crate::display::geometry::{
     align_dims_16, clamp_primary_feedback, compute_dual_layout, duplicate_layout, parse_resize_dims,
@@ -293,8 +294,8 @@ impl WebRtcService {
     }
 
     /// Refuse a secondary display the display server cannot realize: unregister it, stop its
-    /// pipeline, and close its peers with a fatal verdict (4000), so the client does not re-register
-    /// in a loop. Caller holds `display_lock`.
+    /// pipeline, and close its controllers with a fatal verdict (4000), so the client does not
+    /// re-register in a loop; its viewers go on to the primary. Caller holds `display_lock`.
     pub(crate) async fn drop_secondary(&self, display: &str, reason: &str) {
         let pipeline = self.unregister_secondary(display);
         if let Some(primary) = self.st.lock().layouts.get_mut("primary") {
@@ -321,7 +322,7 @@ impl WebRtcService {
             .peers
             .lock()
             .iter()
-            .filter(|(_, p)| p.display_id == display)
+            .filter(|(_, p)| p.display_id == display && p.client_type == ClientType::Controller)
             .map(|(id, _)| id.clone())
             .collect();
         for peer in &doomed {
