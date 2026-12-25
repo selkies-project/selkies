@@ -102,6 +102,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use crate::encoders::vaapi::DmabufReader;
 use crate::wayland::cursor::CursorJob;
 use crate::wayland::eiclient::EiInjector;
+use crate::wayland::mutterclip::{self, ClipboardLink};
 use crate::wayland::portal::{self, PortalSession, PortalStream};
 use crate::wayland::pwcapture::{PwCore, PwStream, StreamConfig};
 use crate::wayland::wlclient::{
@@ -1265,6 +1266,12 @@ pub struct HostSession {
     grown: Option<Arc<PortalCtl>>,
     /// Whether that monitor takes its scale from its stream (`portal::mutter_session_offered`).
     scales_monitor: bool,
+    /// The host's socket, as the app compositor's clipboard calls are matched against it.
+    socket: String,
+    /// The clipboard Mutter's own sessions carry in turn, where they offer one
+    /// (`portal::MutterOffers::carries_clipboard`). It is the host's rather than a session's:
+    /// sessions open and close with the pages, and a write or a watch outlives them.
+    clipboard: Option<Arc<mutterclip::Hub>>,
     /// Output geometry by rank, pairing portal streams with outputs.
     geoms: Vec<OutputGeom>,
     ctrl_tx: Sender<CtrlMsg>,
@@ -1318,17 +1325,20 @@ impl HostSession {
         let native_capture =
             state.has_screencopy || (state.has_ext_capture && state.has_ext_source);
         let direct_only = state.outputs.is_empty();
-        let mut scales_monitor = false;
+        let mut offers = portal::MutterOffers::default();
         if direct_only {
             if native_capture {
                 return Err("host compositor has no wl_output".into());
             }
-            scales_monitor = crate::wayland::mutterclient::available()
+            offers = crate::wayland::mutterclient::available()
                 .then_some(())
                 .ok_or_else(|| "org.gnome.Mutter.DisplayConfig does not answer".to_string())
                 .and_then(|()| portal::mutter_session_offered())
                 .map_err(|why| format!("host compositor has no wl_output ({why})"))?;
         }
+        let clipboard = offers
+            .carries_clipboard
+            .then(Arc::<mutterclip::Hub>::default);
         let portal_devices = if state.vk_mgr.is_none() {
             portal::DEVICE_KEYBOARD
         } else {
@@ -1481,7 +1491,7 @@ impl HostSession {
             let alive = alive.clone();
             let portal_ctl = if grown {
                 let ctl = if direct_only {
-                    PortalCtl::spawn_mutter(portal_devices)
+                    PortalCtl::spawn_mutter(portal_devices, clipboard.clone())
                 } else {
                     PortalCtl::spawn_virtual()
                 };
@@ -1593,7 +1603,9 @@ impl HostSession {
             pen,
             portal,
             grown: grown_ctl,
-            scales_monitor,
+            scales_monitor: offers.scales_monitor,
+            socket: path,
+            clipboard,
             geoms,
             ctrl_tx,
             ctrl_wake,
@@ -1943,6 +1955,11 @@ impl HostSession {
     /// connecting is what finds the Mutter it drives.
     pub fn scales_monitor(&self) -> bool {
         self.scales_monitor
+    }
+
+    /// The host's socket, and the clipboard its Mutter session carries where it carries one.
+    pub(crate) fn clipboard(&self) -> mutterclip::HostClipboard {
+        mutterclip::HostClipboard::new(&self.socket, self.clipboard.clone())
     }
 
     /// Whether the frames come from a portal's stream, whose compositor drives it on buffers of
@@ -2829,6 +2846,9 @@ fn assign_streams(streams: &[PortalStream], geoms: &[OutputGeom]) -> StreamAssig
 /// A live portal session: the D-Bus session, and the PipeWire connection its streams live on
 /// when frames come through it.
 pub(crate) struct PortalLive {
+    /// The clipboard the session carries where it is Mutter's own. Declared first, so it is let
+    /// go of before the session closes.
+    _clipboard: Option<ClipboardLink>,
     pub(crate) session: PortalSession,
     pub(crate) core: Option<Arc<PwCore>>,
     /// Numbers the session so an output thread notices a reopened one.
@@ -2895,26 +2915,34 @@ pub(crate) struct PortalCtl {
     /// The session is Mutter's own, not the portal's (`PortalSession::open_mutter`): it takes
     /// no restore token and every device it is asked for.
     direct: bool,
+    /// The host's clipboard, which each of Mutter's own sessions carries while it is open.
+    clipboard: Option<Arc<mutterclip::Hub>>,
 }
 
 impl PortalCtl {
     fn spawn(capture: bool, devices: u32) -> Arc<Self> {
-        Self::spawn_with(capture, devices, false, false)
+        Self::spawn_with(capture, devices, false, false, None)
     }
 
     /// A controller for a grown display: its session opens on the display's first Start and
     /// closes when the display goes idle, taking its virtual monitor with it.
     fn spawn_virtual() -> Arc<Self> {
-        Self::spawn_with(true, 0, true, false)
+        Self::spawn_with(true, 0, true, false, None)
     }
 
     /// A grown display's controller on a host with no monitor, where Mutter's own session is
-    /// the only one: it carries `devices` as well as the picture.
-    fn spawn_mutter(devices: u32) -> Arc<Self> {
-        Self::spawn_with(true, devices, true, true)
+    /// the only one: it carries `devices` as well as the picture, and `clipboard` where given.
+    fn spawn_mutter(devices: u32, clipboard: Option<Arc<mutterclip::Hub>>) -> Arc<Self> {
+        Self::spawn_with(true, devices, true, true, clipboard)
     }
 
-    fn spawn_with(capture: bool, devices: u32, virtual_src: bool, direct: bool) -> Arc<Self> {
+    fn spawn_with(
+        capture: bool,
+        devices: u32,
+        virtual_src: bool,
+        direct: bool,
+        clipboard: Option<Arc<mutterclip::Hub>>,
+    ) -> Arc<Self> {
         let ctl = Arc::new(PortalCtl {
             inner: Mutex::new(PortalInner {
                 wanted: !virtual_src,
@@ -2925,6 +2953,7 @@ impl PortalCtl {
             devices,
             virtual_src,
             direct,
+            clipboard,
         });
         let worker = ctl.clone();
         let _ = std::thread::Builder::new()
@@ -3286,6 +3315,7 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
                     );
                 }
                 inner.live = Some(Arc::new(PortalLive {
+                    _clipboard: ctl.clipboard.as_ref().and_then(|hub| hub.attach(&session)),
                     session,
                     core,
                     epoch: inner.epoch,
@@ -5696,6 +5726,7 @@ mod tests {
             devices: 0,
             virtual_src: true,
             direct: false,
+            clipboard: None,
         };
         assert!(virtual_ctl.recovery_ended("stream failed".into()));
         let inner = virtual_ctl.inner.lock().unwrap();
@@ -5716,6 +5747,7 @@ mod tests {
             devices: 0,
             virtual_src: false,
             direct: false,
+            clipboard: None,
         };
         assert!(!host_ctl.recovery_ended("stream failed".into()));
         assert!(host_ctl.dead());
@@ -5739,6 +5771,7 @@ mod tests {
             devices: 0,
             virtual_src: false,
             direct: false,
+            clipboard: None,
         };
         assert!(ctl.session_lost(1, "stale".into()));
         ctl.stream_recovered(1);

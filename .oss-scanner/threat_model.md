@@ -294,6 +294,12 @@
   whoever named it (`media/artwork.rs`, under the entry points above).
 - With authentication turned off (no password, no tokens), any connector controls the desktop by design; operators
   front such deployments with their own proxy.
+- On a GNOME host, Mutter keeps a copy of every selection and puts it in place when the program that copied it quits,
+  without the `x-kde-passwordManagerHint` type that marked a password: that password then reads as plain text to every
+  clipboard route over Mutter, a page's included. Over Mutter's own remote-desktop session it reads as nothing in the
+  session that saw the password and in every session of Mutter's the host capture opens after it
+  (`crates/pixelflux/src/wayland/mutterclip.rs`, `Owner`), and a password the page clears does not return; one copied
+  and taken back while no page was connected is read at the next session, which only a fix in Mutter can close.
 - The documented placeholder container password (`mypasswd`), which the base image sets for its operator to
   change, and the turn-rest addon's public openrelay secret are intentional; the `selkies` program itself carries
   no password.

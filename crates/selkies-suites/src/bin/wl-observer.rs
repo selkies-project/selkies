@@ -38,6 +38,10 @@
 //! - `WLOBS_COPY` a text it copies at its first pointer press, as an application does, through
 //!   `wl_data_device` and so with the press's serial. It prints `copied`, and a `selection` with
 //!   the `text` of every plain-text selection it is offered, its own among them.
+//!   `WLOBS_COPY_SECRET=1` marks that copy as a password manager marks one, with the
+//!   `x-kde-passwordManagerHint` type beside the text, and takes it back once the text has been
+//!   fetched, as such a manager clears its copy: it prints `dropped` then, and a `selection` only
+//!   for what is offered after that.
 
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
@@ -83,13 +87,21 @@ struct Clipboard {
     device: wl_data_device::WlDataDevice,
     text: String,
     copied: bool,
+    /// The copy is marked a secret, and taken back once its text has been fetched.
+    secret: bool,
+    /// The source of the copy, until it is taken back.
+    source: Option<wl_data_source::WlDataSource>,
+    /// The secret copy was taken back.
+    dropped: bool,
 }
 
 const TEXT_MIME: &str = "text/plain;charset=utf-8";
+/// The type that marks a copy as a password manager's secret.
+const SECRET_MIME: &str = "x-kde-passwordManagerHint";
 
 impl Dispatch<wl_data_device::WlDataDevice, ()> for Observer {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &wl_data_device::WlDataDevice,
         event: wl_data_device::Event,
         _: &(),
@@ -97,6 +109,13 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for Observer {
         _: &QueueHandle<Self>,
     ) {
         if let wl_data_device::Event::Selection { id: Some(offer) } = event {
+            if state
+                .clipboard
+                .as_ref()
+                .is_some_and(|c| c.secret && !c.dropped)
+            {
+                return;
+            }
             let Ok((mut read, write)) = std::io::pipe() else {
                 return;
             };
@@ -128,9 +147,22 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for Observer {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_data_source::Event::Send { fd, .. } => {
-                if let Some(clipboard) = &state.clipboard {
-                    let _ = std::fs::File::from(fd).write_all(clipboard.text.as_bytes());
+            wl_data_source::Event::Send { mime_type, fd } => {
+                let Some(clipboard) = state.clipboard.as_mut() else {
+                    return;
+                };
+                let data = if mime_type == SECRET_MIME {
+                    "secret"
+                } else {
+                    clipboard.text.as_str()
+                };
+                let _ = std::fs::File::from(fd).write_all(data.as_bytes());
+                if clipboard.secret && !clipboard.dropped && mime_type == TEXT_MIME {
+                    clipboard.dropped = true;
+                    if let Some(source) = clipboard.source.take() {
+                        source.destroy();
+                    }
+                    emit("dropped", &[]);
                 }
             }
             wl_data_source::Event::Cancelled => source.destroy(),
@@ -202,7 +234,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Observer {
         {
             let source = clipboard.manager.create_data_source(qh, ());
             source.offer(TEXT_MIME.into());
+            if clipboard.secret {
+                source.offer(SECRET_MIME.into());
+            }
             clipboard.device.set_selection(Some(&source), serial);
+            clipboard.source = Some(source);
             clipboard.copied = true;
             emit("copied", &[]);
         }
@@ -553,6 +589,9 @@ fn run(socket: &str) -> Result<(), String> {
             device,
             text,
             copied: false,
+            secret: std::env::var("WLOBS_COPY_SECRET").as_deref() == Ok("1"),
+            source: None,
+            dropped: false,
         });
     }
     let compositor: wl_compositor::WlCompositor = globals

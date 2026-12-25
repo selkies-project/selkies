@@ -321,7 +321,12 @@ struct FakeCompositor {
     /// Mimes the app compositor's selection lists and serves nothing for.
     app_refused: Mutex<Vec<String>>,
     app_reads: Mutex<Vec<String>>,
+    /// What takes the app selection's place once a type of it was read.
+    app_next: Mutex<Option<HashMap<String, Vec<u8>>>>,
     dc_error: Mutex<Option<String>>,
+    /// What `clipboard_session_app` answers; no for None. A host whose Mutter session carries the
+    /// clipboard offers no data-control, and serves the app calls all the same.
+    session_app: Mutex<Option<Result<bool, String>>>,
     /// What `clipboard_write_app` offered, per call.
     app_writes: Mutex<Vec<(Vec<Entry>, Instant)>>,
     app_write_ok: Mutex<bool>,
@@ -424,11 +429,18 @@ impl CompositorClipboard for FakeCompositor {
     }
 
     fn clipboard_data_control_app(&self, _display: &str) -> Result<bool, String> {
+        if matches!(*self.session_app.lock(), Some(Ok(true))) {
+            return Ok(false);
+        }
         match self.dc_error.lock().clone() {
             Some(e) if e == NO_DC => Ok(false),
             Some(e) => Err(e),
             None => Ok(true),
         }
+    }
+
+    fn clipboard_session_app(&self, _display: &str) -> Result<bool, String> {
+        self.session_app.lock().clone().unwrap_or(Ok(false))
     }
 
     fn clipboard_types_app(&self, _display: &str) -> Result<Vec<String>, String> {
@@ -446,7 +458,12 @@ impl CompositorClipboard for FakeCompositor {
             return Err(e);
         }
         self.app_reads.lock().push(mime.to_string());
-        Ok(self.app.lock().get(mime).cloned())
+        let mut app = self.app.lock();
+        let data = app.get(mime).cloned();
+        if let Some(next) = self.app_next.lock().take() {
+            *app = next;
+        }
+        Ok(data)
     }
 
     fn clipboard_write_app(&self, _display: &str, entries: Vec<Entry>) -> Result<(), String> {
@@ -2487,6 +2504,98 @@ async fn typing_with_nothing_to_restore_leaves_no_cached_text() {
     );
 }
 
+/// A copy is read one type at a time. A password copied after its markup was read must not reach
+/// the page as that copy's text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_copied_during_a_read_is_not_read_as_text() {
+    let comp = FakeCompositor::new();
+    comp.with_app(&[("text/html", b"<b>copied</b>"), ("text/plain", b"copied")]);
+    let password = [
+        (super::SECRET_HINTS[0], "secret"),
+        ("text/plain", "hunter2"),
+    ];
+    *comp.app_next.lock() = Some(
+        password
+            .map(|(m, d)| (m.to_string(), d.as_bytes().to_vec()))
+            .into(),
+    );
+    let h = Clipboard::new(
+        controller(),
+        FakeSession::wayland(true, "wayland-0"),
+        Some(comp),
+        policy("true", true),
+    );
+    assert!(h.read(true).await.is_none(), "neither copy whole");
+    let read = h
+        .read(true)
+        .await
+        .expect("the next read is of the password");
+    assert!(read.secret);
+    assert_eq!(&*read.bytes, b"hunter2");
+}
+
+/// Mutter's session holds the CLIPBOARD selection alone, and the chord pastes PRIMARY in a VTE
+/// terminal, so typing through that clipboard would paste whatever PRIMARY holds: the route
+/// declines before it writes or presses anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn typing_does_not_paste_through_a_clipboard_that_cannot_hold_primary() {
+    let comp = FakeCompositor::new();
+    *comp.session_app.lock() = Some(Ok(true));
+    comp.with_app(&[("text/plain", b"copied")]);
+    let h = Clipboard::new(
+        controller(),
+        FakeSession::host_wayland(true, "wayland-0"),
+        Some(comp.clone()),
+        policy("true", true),
+    );
+    let keys = FakeKeys::new(&[], None);
+    assert_eq!(
+        h.inject_text_via_clipboard("\u{e9}", &keys).await,
+        Pasted::Failed
+    );
+    assert!(
+        !keys.keys.lock().iter().any(|(k, _)| *k == INSERT),
+        "no chord: {:?}",
+        keys.keys.lock()
+    );
+    assert!(
+        comp.app_writes.lock().is_empty(),
+        "the clipboard is left as it was"
+    );
+}
+
+/// The guard asks where the clipboard goes as it types, not the answer the cooldown holds: at
+/// startup the probe runs before the host connects and is held for the cooldown, while the
+/// clipboard already goes through Mutter's session once the host is up.
+#[tokio::test(flavor = "multi_thread")]
+async fn typing_does_not_paste_through_mutters_session_the_last_probe_missed() {
+    let comp = FakeCompositor::new();
+    *comp.session_app.lock() = Some(Err("no host compositor is connected".into()));
+    comp.with_app(&[("text/plain", b"copied")]);
+    let h = Clipboard::new(
+        controller(),
+        FakeSession::host_wayland(true, "wayland-0"),
+        Some(comp.clone()),
+        policy("true", true),
+    );
+    assert_eq!(h.host_xwayland_bridge().await, None);
+    *comp.session_app.lock() = Some(Ok(true));
+    let keys = FakeKeys::new(&[], None);
+    assert_eq!(
+        h.inject_text_via_clipboard("\u{e9}", &keys).await,
+        Pasted::Failed
+    );
+    assert!(
+        !keys.keys.lock().iter().any(|(k, _)| *k == INSERT),
+        "no chord: {:?}",
+        keys.keys.lock()
+    );
+    assert!(
+        comp.app_writes.lock().is_empty(),
+        "the clipboard is left as it was"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rich_clipboard_is_restored_as_its_flavors() {
     let (h, comp) = typing_handler(None, true);
@@ -3102,6 +3211,62 @@ async fn host_capture_takes_the_xwayland_bridge_only_without_data_control() {
         h.host_xwayland_bridge().await,
         None,
         "a nested compositor without data-control stays off the bridge"
+    );
+}
+
+/// A host with no data-control and no Xwayland whose driving Mutter session carries the
+/// clipboard is served through it, below the bridge, and that answer is asked again on the
+/// cooldown: a later Xwayland takes over, and a host that carries none, or is not connected yet,
+/// is not left on it.
+#[tokio::test]
+async fn host_capture_takes_mutters_session_below_the_xwayland_bridge_and_asks_again() {
+    let host = FakeSession::host_wayland(true, "wayland-0");
+    let comp = FakeCompositor::new();
+    *comp.dc_error.lock() = Some(NO_DC.into());
+    *comp.session_app.lock() = Some(Ok(true));
+    let h = Clipboard::new(
+        controller(),
+        host.clone(),
+        Some(comp.clone()),
+        policy("true", false),
+    );
+    let probe = || async {
+        h.host_clipboard.lock().1 = None;
+        h.host_xwayland_bridge().await
+    };
+    assert_eq!(probe().await, None);
+    assert_eq!(h.host_clipboard.lock().0, HostClipboard::Session);
+
+    *host.x11_session_display.lock() = Some(":0".into());
+    assert_eq!(
+        probe().await.as_deref(),
+        Some(":0"),
+        "an Xwayland the host starts later takes over"
+    );
+    *host.x11_session_display.lock() = None;
+
+    let h = Clipboard::new(
+        controller(),
+        host.clone(),
+        Some(comp.clone()),
+        policy("true", false),
+    );
+    let probe = || async {
+        h.host_clipboard.lock().1 = None;
+        h.host_xwayland_bridge().await
+    };
+    *comp.session_app.lock() = Some(Err("no host compositor is connected".into()));
+    assert_eq!(probe().await, None);
+    assert_eq!(h.host_clipboard.lock().0, HostClipboard::Unknown);
+    *comp.session_app.lock() = Some(Ok(true));
+    assert_eq!(probe().await, None);
+    assert_eq!(h.host_clipboard.lock().0, HostClipboard::Session);
+    *comp.session_app.lock() = Some(Ok(false));
+    assert_eq!(probe().await, None);
+    assert_eq!(
+        h.host_clipboard.lock().0,
+        HostClipboard::NoDataControl,
+        "a session that carries the clipboard is not settled for good"
     );
 }
 

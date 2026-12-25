@@ -1314,6 +1314,9 @@ pub struct AppState {
     pub input_interval: Option<Duration>,
     /// Where the pointer is, published each event-loop pass for the backend's `pointer_location`.
     pub pointer_share: Arc<PointerShare>,
+    /// The captured host's clipboard as the backend's `clipboard_*_app` callers reach it, filled
+    /// while [`Self::host`] is connected.
+    pub(crate) host_clipboard: Arc<crate::wayland::mutterclip::HostSlot>,
     /// The highest motion number among the motion commands applied (`PointerAt::motion`).
     pub motion_applied: u64,
     /// Whether the frame timer is armed at the long idle interval: input
@@ -3033,7 +3036,7 @@ const CLIPBOARD_TEXT_MIMES: &[&str] = &[
 /// `secret`), in KDE's spelling and the prefixed ones a toolkit that validates mime types can
 /// see. It is read with the copy it marks, so the consumer can keep the secret out of every
 /// history it would otherwise enter.
-const CLIPBOARD_SECRET_HINTS: &[&str] = &[
+pub(crate) const CLIPBOARD_SECRET_HINTS: &[&str] = &[
     "x-kde-passwordManagerHint",
     "text/x-kde-passwordManagerHint",
     "application/x-kde-passwordManagerHint",

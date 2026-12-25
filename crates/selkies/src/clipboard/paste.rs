@@ -15,6 +15,10 @@
 //! (Klipper) neither records nor re-offers each typed character. The restore waits for the
 //! paste's fetch, and the app's read of it, where the app compositor's selection reports its
 //! sends, else a fixed margin.
+//!
+//! A VTE terminal pastes PRIMARY on Shift+Insert, so the route declines where the clipboard it
+//! writes cannot hold PRIMARY: the CLIPBOARD selection alone that Mutter's remote-desktop session
+//! sets, which the route asks for as it types ([`CompositorClipboard::clipboard_session_app`]).
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -43,7 +47,8 @@ const INSERT: u32 = 0xFF63;
 /// What became of a text typed by pasting it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pasted {
-    /// Nothing was pasted: an injection was running, the write failed, or a step raised.
+    /// Nothing was pasted: an injection was running, the clipboard cannot hold PRIMARY, the
+    /// write failed, or a step raised.
     Failed,
     /// The chord was sent, and the selection, whose sends are reported, was read by no app.
     Ignored,
@@ -66,6 +71,20 @@ pub trait PasteKeys: Send + Sync {
 }
 
 impl Clipboard {
+    /// Whether the app compositor's clipboard calls go to the host's Mutter session now, which
+    /// holds the CLIPBOARD selection alone. Asked as the route types rather than read from the
+    /// probe [`Self::host_xwayland_bridge`] holds for its cooldown: that probe may have run before
+    /// the host connected, while the calls go to the session as soon as it carries them.
+    async fn app_clipboard_is_a_session(&self) -> bool {
+        let Some(comp) = self.compositor.clone() else {
+            return false;
+        };
+        let display = self.session.app_display();
+        tokio::task::spawn_blocking(move || comp.clipboard_session_app(&display))
+            .await
+            .is_ok_and(|carried| carried.unwrap_or(false))
+    }
+
     /// Type `text` by replacing the clipboard with it, pasting via Shift+Insert, and
     /// restoring what was copied before.
     pub async fn inject_text_via_clipboard(
@@ -98,12 +117,15 @@ impl Clipboard {
         }
     }
 
-    /// Save, write, paste, restore.
+    /// Save, write, paste, restore; nothing where the clipboard cannot hold PRIMARY.
     async fn paste_cycle(
         self: &Arc<Self>,
         text: &str,
         keys: &dyn PasteKeys,
     ) -> Result<Pasted, String> {
+        if self.host_xwayland_bridge().await.is_none() && self.app_clipboard_is_a_session().await {
+            return Ok(Pasted::Failed);
+        }
         let previous = self.read(true).await;
         if !self.write(Payload::concealed(text), None).await {
             return Ok(Pasted::Failed);

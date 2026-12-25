@@ -92,7 +92,8 @@ impl<F: Fn(Vec<(String, Vec<u8>)>) + Send + Sync + 'static> ClipboardSink for F 
 /// A consumer of the selection changes of an application compositor watched over its own
 /// socket (`ScreenCapture::clipboard_watch_app`).
 pub trait SelectionWatch: Send + Sync + 'static {
-    /// The mime types the new selection offers, none for a cleared selection.
+    /// The mime types the new selection offers, none for a cleared selection, or for one that
+    /// may have changed though nobody is known to have copied, which the consumer reads to tell.
     fn mimes(&self, mimes: Vec<String>);
 }
 
