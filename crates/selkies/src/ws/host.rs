@@ -406,8 +406,17 @@ pub trait Stats: Send + Sync {
 
 /// The process supervisor the transport reports to ([`crate::server::stack::TransportSupervisor`]).
 pub trait Supervisor: Send + Sync {
-    /// The transport in force, `websockets` or `webrtc`; `None` between services.
+    /// The transport in force, `websockets`, `webtransport`, or `webrtc`; `None` between services.
     fn current_mode(&self) -> Option<String>;
+
+    /// Whether this data plane is in force: over WebSockets alone, or over WebTransport with the
+    /// WebSocket for a page that gets no session there.
+    fn serves_sockets(&self) -> bool {
+        matches!(
+            self.current_mode().as_deref(),
+            Some("websockets" | "webtransport")
+        )
+    }
 
     /// Whether any client is connected, for the idle shutdown gate.
     fn set_clients_present(&self, present: bool);

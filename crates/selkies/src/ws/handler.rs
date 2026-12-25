@@ -56,7 +56,7 @@ use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use futures::{Sink, Stream, StreamExt};
 use log::{debug, error, info, warn};
 use serde_json::{Map, Value as Json, json};
 use tokio::task::JoinHandle;
@@ -159,7 +159,7 @@ pub async fn websocket_handler(
     parts: Parts,
     upgrade: Result<WebSocketUpgrade, UpgradeRejection>,
 ) -> Response {
-    if service.deps.supervisor.current_mode().as_deref() != Some("websockets") {
+    if !service.deps.supervisor.serves_sockets() {
         return (StatusCode::CONFLICT, "WebSocket mode is inactive").into_response();
     }
     let wants_upgrade = parts
@@ -199,19 +199,25 @@ pub async fn websocket_handler(
         .protocols([SESSION_TOKEN_PROTOCOL])
         .max_message_size(WS_MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
-            run_socket(service, socket, peer, token, query_role, query_slot).await;
+            let who = Handshake {
+                token,
+                role: query_role,
+                slot: query_slot,
+            };
+            run_socket(service, socket, peer, who).await;
         })
 }
 
-/// One upgraded socket: the writer task and the read loop around the handler's connection.
-async fn run_socket(
-    service: Arc<WsService>,
-    socket: WebSocket,
-    peer: PeerInfo,
-    token: String,
-    query_role: String,
-    query_slot: Option<String>,
-) {
+/// Who a page says it is as it connects: its session token, empty outside secure mode, and the
+/// role and player slot it asks for there.
+pub struct Handshake {
+    pub token: String,
+    pub role: String,
+    pub slot: Option<String>,
+}
+
+/// One upgraded socket.
+async fn run_socket(service: Arc<WsService>, socket: WebSocket, peer: PeerInfo, who: Handshake) {
     #[cfg(target_os = "linux")]
     let link: Box<dyn SocketLink> = match peer.fd {
         Some(fd) => {
@@ -226,6 +232,26 @@ async fn run_socket(
     let remote = peer
         .remote
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+    let (sink, stream) = socket.split();
+    run_link(service, sink, stream, link, remote, who).await;
+}
+
+/// One page's connection, whatever carries its messages: the writer task and the read loop around
+/// the handler's connection. Returns once it ended, whether its peer was dropped for dead.
+pub async fn run_link<S, R, E>(
+    service: Arc<WsService>,
+    sink: S,
+    mut stream: R,
+    link: Box<dyn SocketLink>,
+    remote: SocketAddr,
+    who: Handshake,
+) -> bool
+where
+    S: Sink<Message> + Send + Unpin + 'static,
+    S::Error: std::fmt::Display + Send,
+    R: Stream<Item = Result<Message, E>> + Unpin,
+    E: std::fmt::Display,
+{
     let perms = Perms {
         token: None,
         role: "controller".into(),
@@ -240,12 +266,11 @@ async fn run_socket(
         link,
         service.timings.liveness,
     );
-    let (sink, mut stream) = socket.split();
     let writer = tokio::spawn(run_writer(client.clone(), outbox, abort.clone(), sink));
 
     let mut conn = Connection::new(service.clone(), client.clone());
     let mut early = Early::new();
-    let handshake = conn.handshake(&token, &query_role, query_slot.as_deref());
+    let handshake = conn.handshake(&who.token, &who.role, who.slot.as_deref());
     if read_beside(&client, &mut stream, &mut early, handshake).await {
         let mut abort = abort;
         let mut last_heard = now();
@@ -333,9 +358,11 @@ async fn run_socket(
         }
         conn.teardown().await;
     }
+    let dead = client.aborted();
     client.abort();
     let _ = writer.await;
     service.report_presence();
+    dead
 }
 
 /// What the page may send ahead of the opening ping's pong and have read, in bytes: its first
@@ -534,15 +561,18 @@ impl Connection {
         }
 
         let at = now();
-        let ip = self.client.remote.ip().to_string();
+        let ip = self.client.remote.ip();
+        // Of each kind of link its own, or a page that goes from one to the other would wait.
+        let from = format!("{} {ip}", self.client.mode());
         // A peer with no address (a Unix socket) is every local page: the debounce says nothing.
         let debounced = !self.client.remote.ip().is_unspecified()
             && {
                 let mut st = service.st.lock();
+                let awaited = st.comes_back(ip, at);
                 let last = st
                     .last_connections
                     .iter()
-                    .find(|(a, _)| *a == ip)
+                    .find(|(a, _)| *a == from && !awaited)
                     .map(|(_, t)| *t);
                 match last {
                     Some(last) if (at - last) * 1000.0 < RECONNECT_DEBOUNCE_MS => {
@@ -550,8 +580,8 @@ impl Connection {
                         true
                     }
                     _ => {
-                        st.last_connections.retain(|(a, _)| *a != ip);
-                        st.last_connections.push_back((ip, at));
+                        st.last_connections.retain(|(a, _)| *a != from);
+                        st.last_connections.push_back((from, at));
                         while st.last_connections.len() > MAX_RECENT_CLIENTS {
                             st.last_connections.pop_front();
                         }
@@ -576,7 +606,7 @@ impl Connection {
             if secure { "token" } else { "legacy" }, perms.role, perms.slot);
         audit(
             "session.connect",
-            json!({"transport": "websockets", "role": perms.role, "slot": perms.slot}),
+            json!({"transport": self.client.mode(), "role": perms.role, "slot": perms.slot}),
         );
         service.report_presence();
         service.deps.audio.client_joined(self.client.id);
@@ -629,7 +659,7 @@ impl Connection {
         let service = &self.service;
         service.reg.lock().clients.remove(&self.client.id);
         self.registered = false;
-        session_end(&self.client.perms());
+        session_end(self.client.mode(), &self.client.perms());
         false
     }
 
@@ -1617,7 +1647,7 @@ impl Connection {
                 .map(|(d, _)| d.clone());
             (relays, had_own_audio, owned)
         };
-        session_end(&perms);
+        session_end(self.client.mode(), &perms);
         {
             let mut st = service.st.lock();
             st.last_start_video.remove(&id);
@@ -1803,9 +1833,9 @@ fn audit(event: &str, fields: Json) {
 }
 
 /// Record the end of a page's connection.
-fn session_end(perms: &Perms) {
+fn session_end(mode: &str, perms: &Perms) {
     let mut fields = Map::new();
-    fields.insert("transport".into(), json!("websockets"));
+    fields.insert("transport".into(), json!(mode));
     fields.insert("role".into(), json!(perms.role));
     fields.insert("slot".into(), perms.slot.clone());
     fields.insert(
