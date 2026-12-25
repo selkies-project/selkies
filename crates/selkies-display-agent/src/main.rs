@@ -12,6 +12,8 @@
 //! holds the same operations on the agent pipe for one account, `--user`'s, and
 //! SYSTEM. All of it needs Windows; elsewhere every command says so.
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 use std::path::PathBuf;
 
 const USAGE: &str = "usage: selkies-display-agent [--state <path>] [--user <account>] <command>

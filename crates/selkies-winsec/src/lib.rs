@@ -12,6 +12,8 @@
 //! a tokens file, or a configuration file passes before it is believed. [`pipe`] has the two ends of
 //! a named pipe that make sure of each other. The crate is empty on every other system.
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(windows)]
 pub mod acl;
 #[cfg(windows)]

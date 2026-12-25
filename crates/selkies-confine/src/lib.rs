@@ -31,6 +31,8 @@
 //! The rules are written once, here; how a name is opened relative to a directory and how a
 //! descriptor tells where it is are each system's (`linux.rs`, `windows.rs`).
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 pub mod dir;
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(windows, path = "windows.rs")]

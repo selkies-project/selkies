@@ -18,6 +18,8 @@
 //! A serving agent listens on a pipe that lets in SYSTEM and the one account it serves, and takes
 //! one short line of each client within a few seconds (`selkies_winsec::pipe`).
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 /// The agent's Win32 operations, on Windows only.
 #[cfg(target_os = "windows")]
 pub mod win;

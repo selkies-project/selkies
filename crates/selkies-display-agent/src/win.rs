@@ -50,6 +50,7 @@ fn current_devmode(name: &str) -> Option<DEVMODEW> {
         ..Default::default()
     };
     let name_wide = wide(name);
+    // SAFETY: the name ends with its NUL and outlives the call, and the mode says how long it is.
     unsafe {
         EnumDisplaySettingsExW(
             PCWSTR::from_raw(name_wide.as_ptr()),
@@ -70,6 +71,7 @@ pub fn enumerate() -> Vec<OutputRec> {
             cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
             ..Default::default()
         };
+        // SAFETY: the structure says how long it is, and the call fills no more.
         if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &mut device, 0) }.as_bool() {
             break;
         }
@@ -82,6 +84,9 @@ pub fn enumerate() -> Vec<OutputRec> {
         let Some(mode) = current_devmode(&name) else {
             continue;
         };
+        // SAFETY: the mode is a display's, for which the unions hold a position (wingdi.h, DEVMODEW);
+        // every bit pattern of them is one.
+        let position = unsafe { mode.Anonymous1.Anonymous2.dmPosition };
         out.push(OutputRec {
             hardware_id: String::from_utf16_lossy(&device.DeviceID)
                 .trim_end_matches('\0')
@@ -89,8 +94,8 @@ pub fn enumerate() -> Vec<OutputRec> {
             width: mode.dmPelsWidth,
             height: mode.dmPelsHeight,
             refresh_hz: mode.dmDisplayFrequency,
-            x: unsafe { mode.Anonymous1.Anonymous2.dmPosition.x },
-            y: unsafe { mode.Anonymous1.Anonymous2.dmPosition.y },
+            x: position.x,
+            y: position.y,
             primary: device.StateFlags.contains(DISPLAY_DEVICE_PRIMARY_DEVICE),
             name,
         });
@@ -116,6 +121,8 @@ fn set_mode_transient(name: &str, width: u32, height: u32, refresh_hz: u32) -> R
     mode.dmDisplayFrequency = refresh_hz;
     mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
     let name_wide = wide(name);
+    // SAFETY: the name ends with its NUL, it and the mode outlive the call, and no window or
+    // parameter goes with it.
     let status = unsafe {
         ChangeDisplaySettingsExW(
             PCWSTR::from_raw(name_wide.as_ptr()),
@@ -147,6 +154,8 @@ fn query_ccd() -> Result<CcdConfig, String> {
     for _ in 0..4 {
         let mut num_paths = paths.len() as u32;
         let mut num_modes = modes.len() as u32;
+        // SAFETY: each array has as many elements as its count says, and the call writes no more and
+        // the counts.
         let err = unsafe {
             QueryDisplayConfig(
                 QDC_ONLY_ACTIVE_PATHS,
@@ -191,7 +200,9 @@ fn source_gdi_name(adapter_id: LUID, id: u32) -> Option<String> {
         },
         viewGdiDeviceName: [0; 32],
     };
-    let ret = unsafe { DisplayConfigGetDeviceInfo(&mut packet.header as *mut _) };
+    // SAFETY: the pointer is to the whole packet, which starts with its header, and the header names
+    // the packet's kind and length, past which the call does not write.
+    let ret = unsafe { DisplayConfigGetDeviceInfo((&raw mut packet).cast()) };
     if ret != 0 {
         return None;
     }
@@ -226,6 +237,7 @@ fn set_positions(targets: &[(String, i32, i32)]) -> Result<(), String> {
     if !moved {
         return Err("no display paths matched the requested positions".to_string());
     }
+    // SAFETY: the call reads the two arrays, each passed with its length.
     let ret = unsafe {
         SetDisplayConfig(
             Some(&config.paths),
@@ -298,6 +310,7 @@ pub fn clone_topology() -> Result<(), String> {
     if is_cloned() {
         return Ok(());
     }
+    // SAFETY: a topology is named by the flags alone; no array goes with it.
     let ret = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_CLONE) };
     if ret != 0 {
         return Err(format!(
@@ -309,6 +322,7 @@ pub fn clone_topology() -> Result<(), String> {
 
 /// Switch Windows to the extend topology.
 pub fn extend_topology() -> Result<(), String> {
+    // SAFETY: as in `clone_topology`.
     let ret = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
     if ret != 0 {
         return Err(format!(
