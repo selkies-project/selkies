@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { defineConfig, transformWithOxc, type Plugin } from 'vite';
 import { codecovRollupPlugin } from '@codecov/rollup-plugin';
 import { minify } from 'html-minifier-next';
+import { reloadOnLostFile } from './lib/page-reload.ts';
 
 // The build's statistics go to Codecov's bundle analysis where CI hands it the
 // upload token. The plugin is typed for Rollup, whose hooks Vite's bundler runs as they are:
@@ -37,6 +38,19 @@ function minifyHtml(): Plugin {
           minifyJS: true,
           minifyURLs: true,
         }),
+    },
+  };
+}
+
+// The script that loads a page again when it lost a file, inline in each page's
+// head: a `pre` hook's tags stand ahead of the files Vite adds there
+function pageReload(): Plugin {
+  return {
+    name: 'selkies-page-reload',
+    apply: 'build',
+    transformIndexHtml: {
+      order: 'pre',
+      handler: () => [{ tag: 'script', children: `(${reloadOnLostFile.toString()})()`, injectTo: 'head' }],
     },
   };
 }
@@ -136,6 +150,7 @@ export default defineConfig({
     allowedHosts: process.env.SELKIES_VITE_HOST ? true : undefined,
   },
   plugins: [
+    pageReload(),
     minifyHtml(),
     opusWasm(),
     stripRawTs(),
