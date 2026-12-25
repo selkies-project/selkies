@@ -53,7 +53,8 @@
  * Under pointer lock the payload is a relative delta, scaled to server pixels
  * and quantized with a carried remainder. Gaming mode is document fullscreen
  * plus pointer and keyboard lock. Touch is direct (tap, drag, long-press right
- * click, two-finger scroll and pinch) or a trackpad emulation. Wheel events are
+ * click, two-finger scroll and pinch) or a trackpad emulation, and where the
+ * session has a touchscreen, direct touch is its contacts instead. Wheel events are
  * classified as discrete wheel or trackpad and accumulated in fractional
  * notches so no distance is lost; a macOS wheel, whose deltas the system
  * accelerates past any notch size, is one notch a detent (`_isDetentWheel`),
@@ -75,6 +76,8 @@
  * (`rumble`), and the light bar's color as `light,<slot>,<red>,<green>,<blue>`
  * (`gamepadLight`); `_pointer_echo,<0|1>` in trackpad mode, answered by the system
  * action `pointer,<display>,<x>,<y>,<scale>,<seq>` or `pointer,none`;
+ * where the session takes a page's fingers as contacts (`setTouch`),
+ * `tc,<flags>,<finger>,<x>,<y>,...`, every finger that is down each time;
  * where the session takes a touchpad's scroll as a finger's, `sf,<dx>,<dy>`
  * in stream pixels and `sfe` at its end (`setFingerScroll`); and, from a
  * session that knows the focused text field's caret, the system action
@@ -350,6 +353,13 @@ const LONG_PRESS_MAX_MOVEMENT_SQ = 15 * 15;
  * right-click (`Input._armLongPress`).
  */
 const LONG_PRESS_SETTLE_MS = 50;
+
+/**
+ * How often a page with fingers down says them again, in milliseconds: the
+ * server takes away the fingers of a page it has not heard of for 2 s
+ * (`PAGE_STALE` in `crates/selkies/src/input/touch.rs`).
+ */
+const FINGERS_REPEAT_MS = 500;
 
 /**
  * Trackpad pointer acceleration, on the finger's speed in CSS pixels per
@@ -1935,6 +1945,11 @@ export class Input {
     _echoComposited!: boolean;
     fingerScroll!: boolean;
     pen!: boolean;
+    /** Whether the session takes fingers as contacts (`setTouch`). */
+    touch!: boolean;
+    /** The stream position of each finger that is down as a contact, by the touch's identifier. */
+    _fingers!: Map<number, [x: number, y: number]>;
+    _fingersTimer!: ReturnType<typeof setTimeout> | null;
     gamepadMotion!: boolean;
     /** Whether the device has reported motion, which makes the touch gamepad's pad a pad with motion. */
     _motionSeen!: boolean;
@@ -2122,6 +2137,9 @@ export class Input {
         /** Whether the session takes a touchpad's scroll as a finger's (`setFingerScroll`). */
         this.fingerScroll = false;
         this.pen = false;
+        this.touch = false;
+        this._fingers = new Map();
+        this._fingersTimer = null;
         this.gamepadMotion = false;
         this._motionSeen = false;
         this._motionListener = null;
@@ -3012,6 +3030,7 @@ export class Input {
      * release among them, and releases the buttons they or a press held.
      */
     _resetPointerState(): void {
+        this._cancelFingers();
         if (this._activeTouches) this._activeTouches.clear();
         this._activeTouchIdentifier = null;
         this._joinedDrag = null;
@@ -4417,7 +4436,7 @@ export class Input {
      * Sends one pointer message, numbered in order of sending so the server can
      * drop an absolute position that arrives after a later message: motion may
      * travel a channel that keeps no order, buttons and wheel always the ordered one.
-     * @param fields Type, x, y, button mask, wheel magnitude.
+     * @param fields Type and what it carries: x, y, button mask, wheel magnitude; or every finger.
      * @param motion Whether the message is coalesced motion.
      */
     _sendPointer(fields: (string | number)[], motion: boolean): void {
@@ -5293,7 +5312,9 @@ export class Input {
     /**
      * Switches one-finger scrolling in direct touch: a drag scrolls as two
      * fingers do (`_handleTouchEvent`) instead of holding the left button.
-     * Trackpad mode is left as it is. Clears touch state and any held button.
+     * Trackpad mode is left as it is. A session with a touchscreen scrolls by
+     * one finger as it is, and with this on leaves the gestures to the page.
+     * Clears touch state and any held button.
      * @param enabled
      */
     setTouchScrollMode(enabled: boolean): void {
@@ -5632,6 +5653,11 @@ export class Input {
      * touches whose `touchType` is `stylus`, and taking both would click
      * twice. In trackpad mode the pen pointer
      * path sends nothing, so there the stylus is a finger on the trackpad.
+     *
+     * A session with a touchscreen takes the fingers themselves
+     * (`_handleContacts`), short of either mode the user turned on: trackpad
+     * mode, or one-finger scrolling, under which the gestures above stay the
+     * page's.
      */
     _handleTouchEvent(event: TouchEvent): void {
         if (event.type === 'touchstart' || event.touches.length < 2) this._releaseZoomControl();
@@ -5645,6 +5671,10 @@ export class Input {
             return;
         }
         if (!this._guac_markEvent(event)) return;
+        if (this.touch && !this._touchScrollMode) {
+            this._handleContacts(event);
+            return;
+        }
         const type = event.type;
         // When the finger moved, not when the handler runs: a main thread busy decoding the
         // stream runs a lift's handler late, which would time a quick tap past a tap's length
@@ -5879,6 +5909,57 @@ export class Input {
         if (preventDefault && this.element.contains(nodeOr(event.target))) {
             event.preventDefault();
         }
+    }
+
+    /**
+     * Direct touch on a session with a touchscreen: each finger is a contact
+     * where it is, and the session makes the gestures of them, with no pointer
+     * and no button of the page's.
+     */
+    _handleContacts(event: TouchEvent): void {
+        const { type } = event;
+        const down = type === 'touchstart';
+        if (down) this._forgetLiftedTouches(this._fingers, event);
+        let changed = false;
+        for (const touch of event.changedTouches) {
+            if (!down && !this._fingers.has(touch.identifier)) continue;
+            changed = true;
+            if (down || type === 'touchmove') {
+                this._calculateTouchCoordinates(touch);
+                this._fingers.set(touch.identifier, [this.x, this.y]);
+            } else {
+                this._fingers.delete(touch.identifier);
+            }
+        }
+        if (changed) this._sendFingers(type === 'touchmove', type === 'touchcancel');
+        if (this.element.contains(nodeOr(event.target))) event.preventDefault();
+    }
+
+    /**
+     * Sends every finger that is down (`tc`), and again every
+     * `FINGERS_REPEAT_MS` while they rest: the session lifts what is no longer
+     * named, so none stays down behind a message that never arrived.
+     * @param motion Whether fingers only moved.
+     * @param canceled Whether the fingers gone since the last message were
+     *     taken away rather than lifted, which taps nothing.
+     */
+    _sendFingers(motion: boolean, canceled: boolean): void {
+        if (this._fingersTimer !== null) clearTimeout(this._fingersTimer);
+        this._fingersTimer = null;
+        const fingers = Array.from(this._fingers, ([id, [x, y]]: [number, [number, number]]): number[] => [id, x, y]).flat();
+        if (!this.use_browser_cursors) this.cursorDiv.style.visibility = fingers.length > 0 ? 'hidden' : 'visible';
+        this._flushCoalescedMouseMove();
+        this._sendPointer([ "tc", canceled ? 1 : 0, ...fingers ], motion);
+        if (fingers.length > 0) {
+            this._fingersTimer = setTimeout((): void => this._sendFingers(false, false), FINGERS_REPEAT_MS);
+        }
+    }
+
+    /** Takes every finger that is down as a contact away; one still on the glass is a new one once it lands again. */
+    _cancelFingers(): void {
+        if (this._fingers.size === 0) return;
+        this._fingers.clear();
+        this._sendFingers(false, true);
     }
 
     /**
@@ -6546,6 +6627,20 @@ export class Input {
      */
     setPen(enabled: boolean): void {
         this.pen = !!enabled;
+    }
+
+    /**
+     * Sets whether the session takes fingers as contacts of a touchscreen: the
+     * display config's `touch`, a Windows desktop's. There direct touch sends
+     * them (`_handleContacts`); elsewhere, and in the touch modes the user
+     * turns on, it is the pointer.
+     * @param enabled
+     */
+    setTouch(enabled: boolean): void {
+        const want = !!enabled;
+        if (this.touch === want) return;
+        this._resetPointerState();
+        this.touch = want;
     }
 
     /**
@@ -7398,6 +7493,7 @@ export class Input {
         this._pendingChord = null;
         this.send("kr");
         this.resetKeyboard();
+        this._cancelFingers();
         this._activeTouches.clear();
         this._activeTouchIdentifier = null;
         this._joinedDrag = null;

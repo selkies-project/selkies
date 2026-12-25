@@ -1039,6 +1039,8 @@ pub(crate) mod testing {
         pub hotplugs: Option<(u16, u16)>,
         /// Whether that server has its devices switched off.
         pub switched_off: AtomicBool,
+        /// Whether a helper takes the input, which carries only the pointer and the keyboard.
+        pub pointer_only: AtomicBool,
         /// The events the server reports, until the sender is gone.
         pub events: Mutex<Option<std::sync::mpsc::Receiver<LinkEvent>>>,
     }
@@ -1060,6 +1062,7 @@ pub(crate) mod testing {
                 fine_wheel: false,
                 hotplugs: None,
                 switched_off: AtomicBool::new(false),
+                pointer_only: AtomicBool::new(false),
                 events: Mutex::new(None),
             }
         }
@@ -1196,6 +1199,10 @@ pub(crate) mod testing {
         }
 
         fn xkb_lock_group(&self, _group: u8) {}
+
+        fn pointer_only(&self) -> bool {
+            self.pointer_only.load(Ordering::Relaxed)
+        }
 
         fn has_pen(&self) -> bool {
             self.tablet.is_some()

@@ -102,6 +102,11 @@ pub trait XLink: Send + Sync {
     }
     /// Turn a wheel by `delta` 120ths of a notch, positive up or to the right.
     fn turn_wheel(&self, _horizontal: bool, _delta: i32) {}
+    /// Whether only the pointer's and the keyboard's events reach the desktop that has the input, as
+    /// where a helper injects them; a pen and the fingers are the pointer there.
+    fn pointer_only(&self) -> bool {
+        false
+    }
     fn has_pen(&self) -> bool {
         false
     }
@@ -929,8 +934,15 @@ impl XLink for X11Link {
         KernelPenState::Ready
     }
 
-    /// The virtual screen's size.
+    fn pointer_only(&self) -> bool {
+        client::up()
+    }
+
+    /// The virtual screen's size; none where the helper takes the input, which carries no pen.
     fn kernel_pen_screen(&self) -> Option<(u16, u16)> {
+        if self.pointer_only() {
+            return None;
+        }
         // SAFETY: the calls read two numbers of the system.
         let size = unsafe {
             [SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN].map(|metric| GetSystemMetrics(metric))

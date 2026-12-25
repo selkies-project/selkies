@@ -124,6 +124,11 @@ pub trait XLink: Send + Sync {
     }
     /// Turn a wheel by `delta` 120ths of a notch, positive up or to the right.
     fn turn_wheel(&self, _horizontal: bool, _delta: i32) {}
+    /// Whether only the pointer's and the keyboard's events reach the desktop that has the input, as
+    /// where a helper injects them; a pen and the fingers are the pointer there.
+    fn pointer_only(&self) -> bool {
+        false
+    }
     /// Whether the server has the pen and eraser devices.
     fn has_pen(&self) -> bool {
         false

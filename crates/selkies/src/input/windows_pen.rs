@@ -14,17 +14,7 @@
 
 use pixelflux::PenSample;
 
-/// Windows' pointer flags.
-pub mod pointer {
-    pub const NEW: u32 = 0x0000_0001;
-    pub const INRANGE: u32 = 0x0000_0002;
-    pub const INCONTACT: u32 = 0x0000_0004;
-    pub const FIRSTBUTTON: u32 = 0x0000_0010;
-    pub const SECONDBUTTON: u32 = 0x0000_0020;
-    pub const DOWN: u32 = 0x0001_0000;
-    pub const UPDATE: u32 = 0x0002_0000;
-    pub const UP: u32 = 0x0004_0000;
-}
+use super::touch::pointer;
 
 /// Windows' pen flags.
 pub mod pen {

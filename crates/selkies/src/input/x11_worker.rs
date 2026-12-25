@@ -11,9 +11,9 @@
 //! read, a cursor fetch), so the runtime never blocks on the display server. Jobs run in order,
 //! which is what keeps a group lock, the key it serves, and a bind's settle in sequence. Between
 //! jobs the thread restores a lingering group lock when its linger elapses, and gives a pen's state
-//! again where the system would forget it. A second thread
-//! blocks on the connection's event stream and feeds every keymap change back as a job, so the
-//! overlay and the keymap cache stay coherent with zero wakeups while nothing happens.
+//! again where the system would forget it. A second thread blocks on the connection's event stream
+//! and feeds every keymap change back as a job, so the overlay and the keymap cache stay coherent
+//! with zero wakeups while nothing happens.
 //!
 //! A reply the server does not give within `X_REPLY_TIMEOUT` is the handler's cue to abandon
 //! this connection and open another (`Dispatcher::reconnect_x`): a server hung under another
@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use log::debug;
 use tokio::sync::{oneshot, watch};
 
+use super::touch::{Fingers, TouchPanel, TouchSample};
 use super::x11_keyboard::XTestKeyboard;
 use super::x11_link::{KernelPenState, LinkEvent, XLink};
 use super::x11_pen::{self, KernelPen, XPen};
@@ -44,11 +45,12 @@ pub const X_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 const KERNEL_PEN_POLL: Duration = Duration::from_millis(100);
 const KERNEL_PEN_POLLS: u32 = 30;
 
-/// The state the X thread owns: the keyboard shim over the shared connection, and the pen in
-/// range of the server's tablet.
+/// The state the X thread owns: the keyboard shim over the shared connection, the pen in range of
+/// the server's tablet, and the fingers on its touchscreen.
 pub struct XState {
     pub keyboard: XTestKeyboard<Arc<dyn XLink>>,
     pub pen: XPen,
+    pub touch: Fingers,
 }
 
 impl XState {
@@ -60,6 +62,18 @@ impl XState {
     /// Report a pen's sample on the server's tablet.
     pub fn pen_sample(&mut self, sample: &pixelflux::PenSample) {
         self.pen.sample(&**self.keyboard.link(), sample);
+    }
+
+    /// Put a page's fingers on the touchscreen as `sample` says they are.
+    pub fn touch_sample(&mut self, sample: &TouchSample) {
+        let link = &**self.keyboard.link();
+        self.touch.sample(link, sample, Instant::now());
+    }
+
+    /// Take the fingers of `page`, or of every page, off the touchscreen.
+    pub fn cancel_touch(&mut self, page: Option<u64>) {
+        let link = &**self.keyboard.link();
+        self.touch.cancel(link, page, Instant::now());
     }
 }
 
@@ -73,6 +87,8 @@ pub struct XWorker {
     link: Arc<dyn XLink>,
     /// The server reads the uinput tablet the pen is on.
     kernel_pen: Arc<AtomicBool>,
+    /// The host takes fingers as contacts.
+    touch: Arc<AtomicBool>,
     /// Told of input devices the server switched on; gone with the connection.
     devices_on: watch::Receiver<()>,
 }
@@ -114,6 +130,9 @@ impl<T: XLink + ?Sized> XLink for Arc<T> {
     }
     fn turn_wheel(&self, horizontal: bool, delta: i32) {
         (**self).turn_wheel(horizontal, delta)
+    }
+    fn pointer_only(&self) -> bool {
+        (**self).pointer_only()
     }
     fn has_pen(&self) -> bool {
         (**self).has_pen()
@@ -207,11 +226,13 @@ impl XWorker {
                 let mut state = XState {
                     keyboard: XTestKeyboard::new(link),
                     pen: XPen::default(),
+                    touch: Fingers::default(),
                 };
                 loop {
                     let due = [
                         state.keyboard.group_restore_due(),
                         state.pen.keep_alive_due(),
+                        state.touch.due(),
                     ];
                     let wait = due
                         .into_iter()
@@ -226,6 +247,8 @@ impl XWorker {
                     }
                     state.keyboard.restore_group_if_due();
                     state.pen.keep_alive_if_due();
+                    let link = &**state.keyboard.link();
+                    state.touch.keep_alive(link, Instant::now());
                 }
                 state.keyboard.release_group_lock();
                 state.link().close();
@@ -253,6 +276,7 @@ impl XWorker {
             tx,
             link: handle_link,
             kernel_pen: Arc::default(),
+            touch: Arc::default(),
             devices_on,
         })
     }
@@ -270,6 +294,19 @@ impl XWorker {
     /// Whether the server has a tablet to give a pen.
     pub fn has_pen(&self) -> bool {
         self.link.has_pen() || self.kernel_pen.load(Ordering::Relaxed)
+    }
+
+    /// Whether the host takes fingers as contacts.
+    pub fn has_touch(&self) -> bool {
+        self.touch.load(Ordering::Relaxed)
+    }
+
+    /// Put the pages' fingers on `panel`; true once they are.
+    pub async fn adopt_touch<P: TouchPanel + 'static>(&self, panel: P) -> bool {
+        let used = self.call(move |s| s.touch.use_panel(Box::new(panel)));
+        let used = used.await.is_some();
+        self.touch.store(used, Ordering::Relaxed);
+        used
     }
 
     /// Whether the server may take the kernel's tablet: one with a tablet of its own needs none,

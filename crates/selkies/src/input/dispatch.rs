@@ -38,6 +38,7 @@ use super::pointer::{
     MOUSE_MASK_BIT_ERASER, MOUSE_MASK_BIT_PRIMARY, MOUSE_MASK_SCROLL_BITS, PointerEcho, display_at,
     echo_message, g_rounded, one_decimal,
 };
+use super::touch::{CONTACTS, TouchSample};
 use super::x11_link::XPointerReader;
 use super::x11_worker::XState;
 use crate::core::Role;
@@ -455,6 +456,34 @@ impl Dispatcher {
                 self.send_pen(saturate_i32(x), saturate_i32(y), sample, &display)
                     .await;
             }
+            "tc" => {
+                // Every finger of the page: flags (1 the fingers gone since were canceled), the
+                // number and stream position of each, and the pointer messages' number. A message
+                // that is not whole says nothing sure about any finger.
+                let number = toks.last().and_then(|t| t.trim().parse::<u64>().ok());
+                let values: Option<Vec<i64>> = toks[1..toks.len().max(2) - 1]
+                    .iter()
+                    .map(|t| t.trim().parse().ok())
+                    .collect();
+                let (Some(number), Some(values)) = (number, values) else {
+                    return Ok(());
+                };
+                let Some((flags, fingers)) = values.split_first() else {
+                    return Ok(());
+                };
+                let (fingers, []) = fingers.as_chunks::<3>() else {
+                    return Ok(());
+                };
+                {
+                    let mut st = self.state.lock();
+                    let last = st.pointer_seq.entry(conn.unwrap_or_default()).or_default();
+                    if number <= *last {
+                        return Ok(());
+                    }
+                    *last = number;
+                }
+                self.send_touch(conn, flags & 1 != 0, fingers, &display);
+            }
             "sf" | "sfe" => {
                 // A touchpad's scroll in stream pixels and the finger's lift, sent only where
                 // `finger_scroll_available`.
@@ -663,12 +692,13 @@ impl Dispatcher {
     }
 
     /// Disassociate every gamepad slot this transport connection associated, forget its pointer
-    /// message count and echo, and take its pen out of the tablet's range: the ungraceful path,
-    /// since a tab that dies mid-press never sends `js,d`, and only the transport knows the
-    /// connection is gone.
+    /// message count and echo, and take its pen out of the tablet's range and its fingers off the
+    /// touchscreen: the ungraceful path, since a tab that dies mid-press never sends `js,d`, and only
+    /// the transport knows the connection is gone.
     pub fn release_conn(&self, conn: ConnId) {
         self.state.lock().pointer_seq.remove(&conn);
         self.release_pen(Some(conn));
+        self.release_touch(Some(conn));
         self.drop_pointer_echo(conn);
         self.gamepads.release_conn(conn);
     }
@@ -749,6 +779,44 @@ impl Dispatcher {
         };
         (sample.x, sample.y) = (f64::from(x), f64::from(y));
         self.inject_pen(sample);
+    }
+
+    /// A page's fingers on the host's touchscreen (`touch_available`): each a number and a stream
+    /// position, of which as many count as the screen has contacts.
+    fn send_touch(
+        &self,
+        conn: Option<ConnId>,
+        canceled: bool,
+        fingers: &[[i64; 3]],
+        display_id: &str,
+    ) {
+        let Some(x) = self.x().filter(|x| x.has_touch()) else {
+            return;
+        };
+        let layouts = self.host.display_layouts();
+        let mut sample = TouchSample {
+            page: conn.unwrap_or_default(),
+            canceled,
+            ..TouchSample::default()
+        };
+        for finger in fingers.iter().take(CONTACTS) {
+            let (x, y) = (saturate_i32(finger[1]), saturate_i32(finger[2]));
+            let (x, y) = self.desktop_pixels(x, y, display_id);
+            let Some(at) = super::pointer::layout_point(x, y, display_id, &layouts) else {
+                return;
+            };
+            sample.fingers.push((finger[0], at));
+        }
+        x.send(move |s| s.touch_sample(&sample));
+        // A finger moves the pointer, so the next position of the mouse warps it.
+        self.state.lock().pointer.stale = true;
+    }
+
+    /// Take the fingers of `conn`, or of every page, off the touchscreen.
+    pub(crate) fn release_touch(&self, conn: Option<ConnId>) {
+        if let Some(x) = self.x().filter(|x| x.has_touch()) {
+            x.send(move |s| s.cancel_touch(conn));
+        }
     }
 
     /// A point or a distance of a display's stream in the desktop's pixels, for a display whose

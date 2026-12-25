@@ -918,6 +918,9 @@ impl Input for NoopInput {
     fn pen_available(&self) -> bool {
         false
     }
+    fn touch_available(&self) -> bool {
+        false
+    }
     fn gamepad_motion_available(&self) -> bool {
         false
     }

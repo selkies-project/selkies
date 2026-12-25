@@ -709,15 +709,22 @@ impl Dispatcher {
         }
     }
 
-    /// Give a pen a tablet the X server reads, beside whatever else input waits for:
-    /// `pen_available` once it does. A server that takes none has its input devices switched off,
-    /// or takes no new ones, so it is offered one again as it switches one on.
+    /// Give a pen a tablet the X server reads, and on Windows fingers a touchscreen, beside
+    /// whatever else input waits for: `pen_available` and `touch_available` once it does. A server
+    /// that takes none has its input devices switched off, or takes no new ones, so it is offered
+    /// one again as it switches one on.
     fn find_kernel_pen(&self) {
         if let Some(x) = self.x() {
             let (host, sock_dir) = (self.host.clone(), self.cfg.interposer_dir.clone());
             tokio::spawn(async move {
                 if !x.may_adopt_kernel_pen().await {
                     return;
+                }
+                #[cfg(windows)]
+                if let Some(screen) = super::windows_pointer::WindowsTouch::open()
+                    && x.adopt_touch(screen).await
+                {
+                    host.input_capabilities_changed().await;
                 }
                 while !offer_kernel_pen(&x, sock_dir.as_deref()).await {
                     if !x.device_switched_on().await {
@@ -1228,6 +1235,13 @@ impl Dispatcher {
         } else {
             self.x().is_some_and(|x| x.has_pen())
         }
+    }
+
+    /// Whether this session takes a page's fingers as contacts of their own (`tc`): a Windows
+    /// desktop does. The display config tells the page (`touch`); elsewhere, and where the page's
+    /// user chose a touch mode, the page makes the pointer's gestures of them.
+    pub fn touch_available(&self) -> bool {
+        self.x().is_some_and(|x| x.has_touch())
     }
 
     /// A touchpad's scroll, or its end with None, where [`Self::finger_scroll_available`].
@@ -2473,12 +2487,14 @@ impl Dispatcher {
     }
 
     /// Release every pointer button still held server-side, and take a pen out of the tablet's
-    /// range: a client that dies mid-drag never sends the mask with the button cleared, so the
-    /// desktop would keep the drag alive until some future client happens to diff the bit away.
-    /// The releases ride the normal mask-diff loop, so X11 and Wayland both heal; the zero-delta
-    /// relative move leaves the pointer where it is and injects no motion.
+    /// range and the fingers off the touchscreen: a client that dies mid-drag never sends the mask
+    /// with the button cleared, so the desktop would keep the drag alive until some future client
+    /// happens to diff the bit away. The releases ride the normal mask-diff loop, so X11 and
+    /// Wayland both heal; the zero-delta relative move leaves the pointer where it is and injects
+    /// no motion.
     pub async fn release_mouse_buttons(self: &Arc<Self>) {
         self.release_pen(None);
+        self.release_touch(None);
         if self.state.lock().pointer.button_mask == 0 {
             return;
         }

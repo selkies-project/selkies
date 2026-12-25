@@ -45,6 +45,7 @@ struct Rec {
     calls: Mutex<Vec<String>>,
     layouts: Mutex<Layouts>,
     sender: Mutex<Sender>,
+    native_scale: Mutex<Option<(f64, f64)>>,
 }
 
 impl Rec {
@@ -79,6 +80,9 @@ impl InputHost for Rec {
     fn send_cursor(&self, _cursor: &CursorMessage) {}
     fn display_layouts(&self) -> Layouts {
         self.layouts.lock().unwrap().clone()
+    }
+    fn video_to_native_scale(&self, _display_id: &str) -> Option<(f64, f64)> {
+        *self.native_scale.lock().unwrap()
     }
     async fn resize(&self, resolution: &str, display_id: &DisplayId) {
         self.call(format!("resize {resolution} {display_id}"));
@@ -2060,6 +2064,120 @@ async fn pen_on_a_kernel_tablet() {
         !h.x().unwrap().may_adopt_kernel_pen().await,
         "an Xvfb is offered no tablet"
     );
+}
+
+/// A page's fingers on a host that takes contacts: every finger in one message, each where its
+/// display is on the desktop whatever size its stream has, and gone with the page.
+#[tokio::test]
+async fn fingers() {
+    use super::touch::{Contact, TouchPanel, pointer};
+
+    #[derive(Clone, Default)]
+    struct Screen(Arc<Mutex<Vec<Vec<Contact>>>>);
+    impl TouchPanel for Screen {
+        fn inject(&mut self, frame: &[Contact]) -> Result<(), String> {
+            self.0.lock().unwrap().push(frame.to_vec());
+            Ok(())
+        }
+    }
+    const DOWN: u32 = pointer::INRANGE | pointer::INCONTACT | pointer::DOWN;
+    const UPDATE: u32 = pointer::INRANGE | pointer::INCONTACT | pointer::UPDATE;
+
+    let link = Arc::new(FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]));
+    let (h, rec) = x11(link.clone());
+    assert!(!h.touch_available(), "an X server has no such screen");
+    send(&h, &["tc,0,0,5,5,1"], A).await;
+    let screen = Screen::default();
+    assert!(h.x().unwrap().adopt_touch(screen.clone()).await);
+    assert!(h.touch_available());
+    /// Contacts as their number, flags, and position.
+    type Frame = Vec<(u32, u32, (i32, i32))>;
+    // The keep-alive's frames, which come when they are due, are left out.
+    let seen = || -> Vec<Frame> {
+        let frames = std::mem::take(&mut *screen.0.lock().unwrap());
+        let mut seen: Vec<Vec<_>> = Vec::new();
+        for frame in frames {
+            let frame: Vec<_> = frame
+                .iter()
+                .map(|c| (c.id, c.pointer_flags, c.at))
+                .collect();
+            let still = frame.iter().all(|c| c.1 == UPDATE);
+            let before = seen
+                .last()
+                .map(|f: &Vec<_>| f.iter().map(|c: &(u32, u32, _)| c.2));
+            if !(still && before.is_some_and(|b| b.eq(frame.iter().map(|c| c.2)))) {
+                seen.push(frame);
+            }
+        }
+        seen
+    };
+
+    send(&h, &["tc,0,0,100,50,-7,300,60,2"], A).await;
+    assert_eq!(seen(), [[(0, DOWN, (100, 50)), (1, DOWN, (300, 60))]]);
+    let broken = [
+        "tc",
+        "tc,",
+        "tc,0",
+        "tc,x,0,1,1,3",
+        "tc,0,0,1,3",
+        "tc,0,0,1,1,",
+        "tc,0,0,nan,1,3",
+    ];
+    send(&h, &broken, A).await;
+    send(&h, &["tc,0,1"], A).await;
+    assert!(
+        seen().iter().flatten().all(|c| c.1 == UPDATE),
+        "a message that is not whole, or that a later one overtook, lifts nothing"
+    );
+    send(&h, &["tc,1,0,101,50,4"], A).await;
+    let end = pointer::UP | pointer::CANCELED;
+    assert_eq!(
+        seen().last().unwrap(),
+        &[(0, UPDATE, (101, 50)), (1, end, (300, 60))]
+    );
+    h.release_conn(A.unwrap());
+    settle(&h).await;
+    assert_eq!(seen().last().unwrap(), &[(0, end, (101, 50))]);
+
+    rec.layouts.lock().unwrap().extend([
+        (
+            "primary".to_string(),
+            Rect {
+                x: 0,
+                y: 0,
+                w: 2560,
+                h: 1440,
+            },
+        ),
+        (
+            "display2".to_string(),
+            Rect {
+                x: -1920,
+                y: 200,
+                w: 1920,
+                h: 1080,
+            },
+        ),
+    ]);
+    *rec.native_scale.lock().unwrap() = Some((1.5, 1.5));
+    h.on_message("tc,0,0,100,50,1", "display2", Some(2)).await;
+    settle(&h).await;
+    assert_eq!(
+        seen(),
+        [[(0, DOWN, (-1770, 275))]],
+        "a stream of 1280x720 of a monitor of 1920x1080 left of the primary"
+    );
+    h.release_mouse_buttons().await;
+    settle(&h).await;
+    assert_eq!(seen().last().unwrap(), &[(0, end, (-1770, 275))]);
+
+    let viewer = Sender {
+        role: Some(Role::Viewer),
+        ..Default::default()
+    };
+    *rec.sender.lock().unwrap() = viewer;
+    send(&h, &["tc,0,0,1,1,1"], Some(3)).await;
+    assert!(seen().is_empty(), "a viewer has no fingers here");
 }
 
 /// A touchpad's scroll as a finger's.

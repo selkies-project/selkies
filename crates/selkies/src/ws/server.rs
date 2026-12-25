@@ -1886,13 +1886,14 @@ impl WsService {
         self.tell(&clients, text).await;
     }
 
-    /// The `DISPLAY_CONFIG_UPDATE` body: the roster, the backend and whether it takes a
-    /// touchpad's scroll as a finger's, a pen's pressure, tilt and eraser, or a gamepad's
-    /// motion, and each laid-out display's rectangle, its client's CSS-to-remote scale, and the
-    /// desktop box that client draws it in.
+    /// The `DISPLAY_CONFIG_UPDATE` body: the roster, the backend and whether it takes a touchpad's
+    /// scroll as a finger's, a pen's pressure, tilt and eraser, fingers, or a gamepad's motion, and
+    /// each laid-out display's rectangle, its client's CSS-to-remote scale, and the desktop box
+    /// that client draws it in.
     pub(crate) fn display_config_payload(&self) -> Json {
         let finger_scroll = self.input().is_some_and(|i| i.finger_scroll_available());
         let pen = self.input().is_some_and(|i| i.pen_available());
+        let touch = self.input().is_some_and(|i| i.touch_available());
         let gamepad_motion = self.input().is_some_and(|i| i.gamepad_motion_available());
         let st = self.st.lock();
         let mut layouts = Map::new();
@@ -1921,6 +1922,7 @@ impl WsService {
             "wayland": Self::is_wayland(),
             "finger_scroll": finger_scroll,
             "pen": pen,
+            "touch": touch,
             "gamepad_motion": gamepad_motion,
         });
         if !layouts.is_empty() {

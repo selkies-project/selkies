@@ -73,7 +73,7 @@ Whoever drives the session, a collaborator included, can then approve a prompt f
 
 The same goes for every program the signed-in user runs. The server has that user's rights and no more, so any program of the user can take it over, and through it ask for administrator rights and approve the prompt by itself, without a client, a click, or a password where the user is an administrator. With the setting on, User Account Control no longer keeps a program of an administrator from administrator rights. The service lets no program of the user open the server's process to write in it, which makes this harder and does not prevent it. Turn the setting on where you trust what the user runs as you trust an administrator, or let the user who streams be none, so that a prompt asks for the password of one.
 
-The window of a program that runs as administrator still takes no input from the server, and neither a pen nor the clipboard reaches that desktop. The setting has no effect in the environment of the user or on a server started by hand, whose log says so.
+The window of a program that runs as administrator still takes no input from the server, and the clipboard does not reach that desktop. A pen and the first finger on a touch screen are the pointer there. The setting has no effect in the environment of the user or on a server started by hand, whose log says so.
 
 ## What works
 
@@ -85,6 +85,7 @@ The window of a program that runs as administrator still takes no input from the
 | Microphone | Played into a virtual cable, which applications record |
 | Keyboard and pointer | `SendInput`, with Unicode input for characters the layout lacks |
 | Pen | A Windows pen with pressure, tilt, twist, barrel button, and eraser, from Windows 10 version 1809 on; the mouse before it |
+| Touch | A touchscreen of ten contacts, from Windows 10 version 1809 on, while the page is in [direct touch](usage.md#touch); the mouse before it |
 | Clipboard | Text, HTML, and images both ways. What the page uploads can be pasted in Explorer, and files copied from the upload folder are offered to the page as downloads |
 | Gamepads | One Xbox 360 controller per slot through ViGEmBus, with rumble; a DualShock 4 with its gyroscope, accelerometer, touchpad button, and light bar while a page with motion (the touch gamepad of a phone or tablet) drives the slot, from ViGEmBus 1.17 on |
 | Printing | PDF documents a printer writes into the session's spool directory |

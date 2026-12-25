@@ -59,7 +59,8 @@
   streams it, over WebRTC as here, `Registry::settle_viewers` and `WebRtcService::shown_to_viewer`), WebRTC signaling (`crates/selkies-rtc/src/signaling`, mounted by `webrtc/routes.rs`), the WebRTC
   stack (`crates/selkies-rtc`: `ice`, `dtls`, `srtp`, `rtp`, `sctp`, `sdp`, `crypto` (the AWS-LC provider they run on, with its `aws-lc-sys` calls), and the vendored `rtc-dtls`, `rtc-ice`, `rtc-sctp`, `rtc-srtp`, and `rtc-turn` under `vendor/`, edited in tree and in scope),
   `input` (`Dispatcher::on_message`, the input authority in `authority.rs`: one table of every verb and the least
-  role that may send it, applied by both transports and again by the dispatcher, a verb it does not name refused;
+  role that may send it, applied by both transports and again by the dispatcher, a verb it does not name refused, a page's fingers on a
+  Windows host's touchscreen, `tc`, taking the pointer's role;
   ahead of it each transport echoes `_sent,<n>` to any role, and the data WebSocket takes from any role its own
   socket's framing capabilities, `_gz,1`, `_pad,1`, `_ping,1` (the server's pings as text the page
   answers `_pong,<n>`), `_frag,1` (video cut into `0x09` pieces the page joins) and `_still,1`, which change only how that socket is sent to),

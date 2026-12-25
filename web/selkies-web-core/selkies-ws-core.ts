@@ -881,6 +881,8 @@ let serverWayland = false;
 let serverFingerScroll = false;
 /** Whether the session takes a pen's pressure, tilt and eraser (the display config's `pen`). */
 let serverPen = false;
+/** Whether the session takes fingers as a touchscreen's contacts (the display config's `touch`). */
+let serverTouch = false;
 /** Whether the session's gamepad slots take a pad's motion (the display config's `gamepad_motion`). */
 let serverGamepadMotion = false;
 /** Stream pixels per CSS pixel this page requests and draws at (lib/stream-density.ts). */
@@ -5632,6 +5634,7 @@ const initializeInput = (): void => {
   inputInstance.displayId = displayId;
   inputInstance.setFingerScroll(serverFingerScroll);
   inputInstance.setPen(serverPen);
+  inputInstance.setTouch(serverTouch);
   inputInstance.setGamepadMotion(gamepadMotionWanted());
   inputInstance.motionBacklog = (): number => (websocket ? websocket.bufferedAmount : 0);
   inputInstance.setShortcutsEnabled(keyboardShortcuts);
@@ -10128,6 +10131,8 @@ class WorkerWebSocket {
                 }
                 serverPen = !!payload.pen;
                 if (window.webrtcInput) window.webrtcInput.setPen(serverPen);
+                serverTouch = !!payload.touch;
+                if (window.webrtcInput) window.webrtcInput.setTouch(serverTouch);
                 serverGamepadMotion = !!payload.gamepad_motion;
                 if (window.webrtcInput) window.webrtcInput.setGamepadMotion(gamepadMotionWanted());
                 if (window.webrtcInput && window.webrtcInput.setDisplayLayouts) {
