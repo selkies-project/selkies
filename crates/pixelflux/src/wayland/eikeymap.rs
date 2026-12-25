@@ -66,7 +66,7 @@ impl TextKeymap {
     pub(crate) fn new(base: String) -> Option<Self> {
         let keymap = compile_keymap(&base)?;
         let layouts = keymap.num_layouts();
-        let mut maps = vec![HashMap::new(); layouts as usize];
+        let mut maps = vec![HashMap::new(); usize::try_from(layouts).ok()?];
         let mut spares = Vec::new();
         let (lo, hi) = (keymap.min_keycode().raw(), keymap.max_keycode().raw());
         for kc in lo..=hi {
@@ -78,8 +78,7 @@ impl TextKeymap {
                 spares.push((name.to_string(), kc));
             }
         }
-        for (layout, map) in maps.iter_mut().enumerate() {
-            let layout = layout as u32;
+        for (map, layout) in maps.iter_mut().zip(0u32..) {
             for level in 0..4 {
                 for kc in lo..=hi.min(255) {
                     let code = xkb::Keycode::new(kc);
@@ -132,7 +131,10 @@ impl TextKeymap {
     /// also has `€` and `$` past that, which would type nothing in an X11 program, so `€` on a
     /// layout that has it nowhere else is bound like any character the layout lacks.
     pub(crate) fn key(&self, sym: u32, layout: u32) -> Option<(u32, Vec<u32>)> {
-        let own = self.layouts.get(layout as usize).and_then(|m| m.get(&sym));
+        let own = usize::try_from(layout)
+            .ok()
+            .and_then(|l| self.layouts.get(l))
+            .and_then(|m| m.get(&sym));
         if let Some(&(kc, level)) = own {
             let mods = match level {
                 0 => Some(Vec::new()),
