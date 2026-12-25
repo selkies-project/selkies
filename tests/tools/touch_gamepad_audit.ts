@@ -178,6 +178,8 @@ function advance(ms: number): void {
 const ORIGIN = 'https://selkies.test';
 const HOST = 'touch-gamepad-host';
 const PROFILE_KEY = 'universalTouchGamepad_currentProfile';
+/** Whether the page's store takes no more. */
+let storeFull = false;
 const PAD_ID = 'Universal Touch Gamepad';
 
 const body = new PageElement('body');
@@ -225,7 +227,10 @@ Object.defineProperty(globalThis, 'localStorage', {
     configurable: true,
     value: {
         getItem: (key: string) => stored[key] ?? null,
-        setItem: (key: string, value: string) => { stored[key] = value; },
+        setItem: (key: string, value: string) => {
+            if (storeFull) throw new Error('QuotaExceededError');
+            stored[key] = value;
+        },
     },
 });
 Object.assign(navigator, {
@@ -378,6 +383,12 @@ const manager = new GamepadManager(null,
     check('the persisted pick wins over the profile a later setup names', controls('touch-button').length === 8,
           controls('touch-button').length);
 
+    storeFull = true;
+    const boxes = body.children.length;
+    openPicker().sixteenBit.fire('click', {});
+    storeFull = false;
+    check('a pick a full store does not take is drawn all the same, and shuts the picker',
+          controls('touch-button').length === 12 && body.children.length === boxes, controls('touch-button').length);
     openPicker().modern.fire('click', {});
     check('modern has thirteen buttons, two sticks, two triggers, and five clusters',
           controls('touch-button').length === 13 && controls('touch-joystick-base').length === 2 &&

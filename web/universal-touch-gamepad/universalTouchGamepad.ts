@@ -1065,7 +1065,9 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
 
             previewBox.addEventListener('click', () => {
                 currentProfileName = profileKey;
-                localStorage.setItem('universalTouchGamepad_currentProfile', currentProfileName);
+                try {
+                    localStorage.setItem('universalTouchGamepad_currentProfile', currentProfileName);
+                } catch { /* a full store: the pick lasts as long as the page */ }
                 hideProfileSelector();
                 if (isGamepadVisible) {
                     renderMainGamepadUI();
