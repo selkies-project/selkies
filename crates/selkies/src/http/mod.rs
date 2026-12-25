@@ -113,6 +113,14 @@ pub struct HttpConfig {
     pub enable_dual_mode: bool,
     pub ui_layout: String,
     pub ui_layout_allowed: Vec<String>,
+    /// Whether to serve the opt-in pure-Rust WebAssembly UI shell instead of the React dashboard.
+    pub ui_rust: bool,
+    /// Initial pure-Rust UI shell name when `ui_rust` is enabled.
+    pub ui_rust_shell: String,
+    /// Allowed pure-Rust UI shell names; a single entry locks the shell.
+    pub ui_rust_shell_allowed: Vec<String>,
+    /// Operator-configured JSON quality preset catalog file path for `/api/ui/presets`.
+    pub ui_presets_file: String,
     /// `ui_title` where the operator set it, else empty; [`HttpConfig::app_name`] reads it.
     pub ui_title: String,
     /// `ui_app_name`, empty where it was left unset or blank.
@@ -159,6 +167,10 @@ impl HttpConfig {
             enable_dual_mode: s.enable_dual_mode().on,
             ui_layout: s.ui_layout().to_string(),
             ui_layout_allowed: s.enum_allowed("ui_layout"),
+            ui_rust: s.ui_rust().on,
+            ui_rust_shell: s.ui_rust_shell().to_string(),
+            ui_rust_shell_allowed: s.enum_allowed("ui_rust_shell"),
+            ui_presets_file: s.ui_presets_file().trim().to_string(),
             ui_title: if s.was_provided("ui_title") {
                 s.ui_title().to_string()
             } else {
@@ -231,6 +243,15 @@ impl Default for HttpConfig {
             enable_dual_mode: false,
             ui_layout: "default".into(),
             ui_layout_allowed: vec!["default".into(), "wish".into(), "edge".into()],
+            ui_rust: false,
+            ui_rust_shell: "aura".into(),
+            ui_rust_shell_allowed: vec![
+                "tactile".into(),
+                "aura".into(),
+                "vector01".into(),
+                "pulse".into(),
+            ],
+            ui_presets_file: String::new(),
             ui_title: String::new(),
             ui_app_name: String::new(),
             ui_icon: String::new(),

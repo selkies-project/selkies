@@ -6,17 +6,23 @@
 
 //! The supervisor's own routes: liveness and status, the mode switch, the desktop or
 //! application session mode, the session listing and disconnect, the token table, the metrics
-//! exposition, and the TURN configuration.
+//! exposition, the UI quality preset catalog, and the TURN configuration.
 //!
 //! Every route is written as `/api/<name>`; [`super::build`] nests them under the subfolder
 //! prefix. JSON bodies are capped at 1 MiB.
 //! Every route that changes host or session state is declared a controller's, and a view-only
 //! credential may read everything the session shows anyway.
 
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path as FsPath;
+
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
 use super::access::{Access, Refusal, Routes};
@@ -25,6 +31,51 @@ use super::{AppState, HttpConfig, TurnVerdict, tokens};
 
 /// The most a JSON request body may hold.
 const JSON_BODY_LIMIT: usize = 1 << 20;
+
+/// Schema version required for `/api/ui/presets` catalog files.
+const PRESET_CATALOG_VERSION: u32 = 1;
+
+/// Maximum byte size read from an operator-configured preset catalog file (256 KiB).
+const MAX_PRESET_FILE_BYTES: usize = 256 * 1024;
+
+/// Maximum number of presets permitted in a catalog served by `/api/ui/presets`.
+const MAX_PRESETS: usize = 32;
+
+/// Maximum length in bytes of a preset identifier.
+const MAX_PRESET_ID_LEN: usize = 64;
+
+/// Maximum length in Unicode scalar values of a preset display label.
+const MAX_PRESET_LABEL_LEN: usize = 64;
+
+/// Single quality preset entry validated and served by `/api/ui/presets`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct UiQualityPreset {
+    id: String,
+    label: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    video_bitrate_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    framerate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crf: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    encoder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    use_paint_over_quality: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ten_bit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chroma_444: Option<bool>,
+}
+
+/// Versioned quality preset catalog served by `/api/ui/presets`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct UiPresetCatalog {
+    version: u32,
+    presets: Vec<UiQualityPreset>,
+}
 
 /// The supervisor's routes, relative to the prefix, with their body limit.
 pub fn api_routes(config: &HttpConfig) -> Routes<AppState> {
@@ -56,6 +107,7 @@ pub fn api_routes(config: &HttpConfig) -> Routes<AppState> {
             handle_session_delete,
         )
         .get("/api/turn", Access::Viewer, handle_turn)
+        .get("/api/ui/presets", Access::Viewer, handle_ui_presets)
         .get(
             "/api/diagnostics",
             Access::Controller(Refusal::Json(
@@ -88,8 +140,9 @@ pub fn json_error(status: StatusCode, message: &str) -> Response {
 }
 
 /// `GET /api/status`: the active mode, the modes available, and what the dashboard paints
-/// before any stream connects (the dual-mode toggle, the layout and the layouts allowed, and
-/// whether Pelorus is served, which decides whether its panel is offered).
+/// before any stream connects (the dual-mode toggle, the layout and the layouts allowed, the
+/// pure-Rust UI shell flags, and whether Pelorus is served, which decides whether its panel is
+/// offered).
 async fn handle_status(State(state): State<AppState>) -> Response {
     let body = json!({
         "current_mode": state.supervisor.current_mode(),
@@ -97,9 +150,164 @@ async fn handle_status(State(state): State<AppState>) -> Response {
         "enable_dual_mode": state.config.enable_dual_mode,
         "ui_layout": state.config.ui_layout,
         "ui_layout_allowed": state.config.ui_layout_allowed,
+        "ui_rust": state.config.ui_rust,
+        "ui_rust_shell": state.config.ui_rust_shell,
+        "ui_rust_shell_allowed": state.config.ui_rust_shell_allowed,
         "pelorus": state.config.pelorus,
     });
     axum::Json(body).into_response()
+}
+
+/// Built-in placeholder quality preset catalog matching `selkies-ui`'s defaults, served when
+/// `ui_presets_file` is unset, unreadable, oversized, or invalid.
+fn placeholder_preset_catalog() -> UiPresetCatalog {
+    UiPresetCatalog {
+        version: PRESET_CATALOG_VERSION,
+        presets: vec![
+            UiQualityPreset {
+                id: "placeholder_crisp".to_string(),
+                label: "Crisp".to_string(),
+                summary: "Placeholder default: sharp text with paint-over refinement.".to_string(),
+                video_bitrate_kbps: Some(12_000),
+                framerate: Some(60),
+                crf: Some(18),
+                encoder: None,
+                use_paint_over_quality: Some(true),
+                ten_bit: Some(false),
+                chroma_444: Some(true),
+            },
+            UiQualityPreset {
+                id: "placeholder_balanced".to_string(),
+                label: "Balanced".to_string(),
+                summary: "Placeholder default: general desktop and interactive use.".to_string(),
+                video_bitrate_kbps: Some(8_000),
+                framerate: Some(60),
+                crf: Some(25),
+                encoder: None,
+                use_paint_over_quality: Some(false),
+                ten_bit: Some(false),
+                chroma_444: Some(false),
+            },
+            UiQualityPreset {
+                id: "placeholder_low_bandwidth".to_string(),
+                label: "Low Bandwidth".to_string(),
+                summary: "Placeholder default: reduced bitrate for constrained links.".to_string(),
+                video_bitrate_kbps: Some(2_500),
+                framerate: Some(30),
+                crf: Some(32),
+                encoder: None,
+                use_paint_over_quality: Some(false),
+                ten_bit: Some(false),
+                chroma_444: Some(false),
+            },
+            UiQualityPreset {
+                id: "placeholder_cinema".to_string(),
+                label: "Cinema".to_string(),
+                summary: "Placeholder default: high-bitrate 10-bit motion quality.".to_string(),
+                video_bitrate_kbps: Some(20_000),
+                framerate: Some(60),
+                crf: Some(16),
+                encoder: None,
+                use_paint_over_quality: Some(false),
+                ten_bit: Some(true),
+                chroma_444: Some(false),
+            },
+        ],
+    }
+}
+
+/// Validate a parsed quality preset catalog against schema, count, ID, and label bounds.
+fn validate_preset_catalog(catalog: &UiPresetCatalog) -> Result<(), String> {
+    if catalog.version != PRESET_CATALOG_VERSION {
+        return Err(format!(
+            "unsupported preset catalog version {} (expected {PRESET_CATALOG_VERSION})",
+            catalog.version
+        ));
+    }
+    if catalog.presets.is_empty() || catalog.presets.len() > MAX_PRESETS {
+        return Err(format!(
+            "preset catalog must contain 1..={MAX_PRESETS} entries (found {})",
+            catalog.presets.len()
+        ));
+    }
+    let mut seen = HashSet::with_capacity(catalog.presets.len());
+    for preset in &catalog.presets {
+        let valid_id = !preset.id.is_empty()
+            && preset.id.len() <= MAX_PRESET_ID_LEN
+            && preset
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !valid_id {
+            return Err(format!("invalid preset id {:?}", preset.id));
+        }
+        if !seen.insert(preset.id.as_str()) {
+            return Err(format!("duplicate preset id {:?}", preset.id));
+        }
+        let trimmed_label = preset.label.trim();
+        if trimmed_label.is_empty() || trimmed_label.chars().count() > MAX_PRESET_LABEL_LEN {
+            return Err(format!("invalid label for preset {:?}", preset.id));
+        }
+    }
+    Ok(())
+}
+
+/// Read and validate an operator-configured preset catalog file with a hard 256 KiB cap.
+fn load_preset_catalog(path: &FsPath) -> Result<UiPresetCatalog, String> {
+    let limit_u64 = u64::try_from(MAX_PRESET_FILE_BYTES).unwrap_or(u64::MAX);
+    let file = File::open(path).map_err(|e| format!("failed to open preset file: {e}"))?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > limit_u64
+    {
+        return Err(format!(
+            "preset file exceeds {MAX_PRESET_FILE_BYTES} byte limit"
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(limit_u64.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read preset file: {e}"))?;
+    if buf.len() > MAX_PRESET_FILE_BYTES {
+        return Err(format!(
+            "preset file exceeds {MAX_PRESET_FILE_BYTES} byte limit"
+        ));
+    }
+    let catalog: UiPresetCatalog =
+        serde_json::from_slice(&buf).map_err(|e| format!("invalid preset JSON: {e}"))?;
+    validate_preset_catalog(&catalog)?;
+    Ok(catalog)
+}
+
+/// `GET /api/ui/presets`: quality preset catalog for the pure-Rust UI.
+///
+/// Reads the operator-configured `ui_presets_file` on a blocking thread with a strict 256 KiB
+/// cap and schema validation. When unset, unreadable, oversized, or invalid, falls back cleanly
+/// to the built-in placeholder presets without ever disclosing the server filesystem path.
+async fn handle_ui_presets(State(state): State<AppState>) -> Response {
+    let configured = state.config.ui_presets_file.trim();
+    let catalog = if configured.is_empty() {
+        placeholder_preset_catalog()
+    } else {
+        let path = crate::core::expand_user(configured);
+        match tokio::task::spawn_blocking(move || load_preset_catalog(&path)).await {
+            Ok(Ok(catalog)) => catalog,
+            Ok(Err(reason)) => {
+                log::warn!(
+                    target: "server",
+                    "Failed to load ui_presets_file ({reason}); falling back to built-in placeholder presets"
+                );
+                placeholder_preset_catalog()
+            }
+            Err(err) => {
+                log::warn!(
+                    target: "server",
+                    "Preset catalog loader task failed ({err}); falling back to built-in placeholder presets"
+                );
+                placeholder_preset_catalog()
+            }
+        }
+    };
+    ([(header::CACHE_CONTROL, "no-cache")], axum::Json(catalog)).into_response()
 }
 
 /// `GET /api/health`: liveness probe, always 200.

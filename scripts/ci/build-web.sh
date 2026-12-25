@@ -5,7 +5,7 @@
 #
 # Bundle the web client into dist/web, the directory every build of the server
 # compiles it in from (crates/selkies/build.rs). Run from the repository root;
-# requires npm.
+# requires npm and cargo with the wasm32-unknown-unknown target.
 #
 # Every image and package builds the bundle through this script, so the browser
 # payload is identical in every distribution channel.
@@ -28,10 +28,20 @@ npm_install() {
 
 (cd web/selkies-dashboard && npm_install && SELKIES_INJECT=1 npm run build)
 
+# Build the opt-in pure-Rust WebAssembly UI module alongside the legacy dashboard.
+cargo build --release -p selkies-ui-wasm --target wasm32-unknown-unknown
+
 # .gitignore keeps dist out of git; it is generated here
 rm -rf dist/web
 mkdir -p dist
 cp -ar web/selkies-dashboard/dist dist/web
+
+wasm_src="${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/selkies_ui_wasm.wasm"
+if command -v wasm-opt >/dev/null 2>&1; then
+    wasm-opt -Oz -o dist/web/selkies_ui_wasm.wasm "$wasm_src"
+else
+    cp "$wasm_src" dist/web/selkies_ui_wasm.wasm
+fi
 
 # start_url is relative so an installed client launches back into the subfolder
 # it was served from, which an absolute "/" would discard.
@@ -43,3 +53,4 @@ cp docs/assets/logo/icon-512x512.png dist/web/icon-512.png
 cp docs/assets/logo/favicon.ico dist/web/favicon.ico
 
 test -f dist/web/index.html
+test -f dist/web/selkies_ui_wasm.wasm

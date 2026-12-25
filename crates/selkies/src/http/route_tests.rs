@@ -1594,9 +1594,18 @@ async fn operator_routes() {
     let r = app.call("GET", "/api/status", &[]).await;
     assert_eq!(
         r.json(),
-        json!({"current_mode": null, "available_modes": ["fake"], "enable_dual_mode": true,
-                                "ui_layout": "default", "ui_layout_allowed": ["default"], "pelorus": false}),
-        "the status names the mode, the layouts, and whether Pelorus is served"
+        json!({
+            "current_mode": null,
+            "available_modes": ["fake"],
+            "enable_dual_mode": true,
+            "ui_layout": "default",
+            "ui_layout_allowed": ["default"],
+            "ui_rust": false,
+            "ui_rust_shell": "aura",
+            "ui_rust_shell_allowed": ["tactile", "aura", "vector01", "pulse"],
+            "pelorus": false,
+        }),
+        "the status names the mode, the layouts, the pure-Rust UI shell flags, and whether Pelorus is served"
     );
     assert!(
         r.header("content-security-policy") == Some("frame-ancestors 'self'"),
@@ -4277,6 +4286,10 @@ const BELOW_CONTROLLER: &[(&str, &str)] = &[
     ("POST /api/tokens Master", "the operator's token table"),
     ("GET /api/sessions Viewer", "the pages the dashboards list"),
     ("GET /api/turn Viewer", "the relay pages connect through"),
+    (
+        "GET /api/ui/presets Viewer",
+        "read-only UI quality preset catalog configured by the operator, containing no secrets or session controls",
+    ),
     ("GET /api/metrics Viewer", "counters, read only"),
     ("GET /api/apps/metadata.yml Viewer", "the page's catalog"),
     ("GET /api/apps/img/{name} Viewer", "the catalog's icons"),
@@ -4544,4 +4557,209 @@ async fn diagnostics_route_enforces_controller_access_and_gates_server_log_in_se
         "outside secure mode the log comes along"
     );
     app.stop().await;
+}
+
+#[tokio::test]
+async fn status_reports_rust_ui_defaults_and_single_shell_lock() {
+    let default_settings = crate::settings::Settings::parse(&[], &|_| None);
+    assert!(!default_settings.ui_rust().on);
+    assert_eq!(default_settings.ui_rust_shell(), "aura");
+    assert_eq!(
+        default_settings.enum_allowed("ui_rust_shell"),
+        vec!["tactile", "aura", "vector01", "pulse"]
+    );
+    assert_eq!(default_settings.ui_presets_file(), "");
+    assert!(
+        !default_settings
+            .client_payload()
+            .contains_key("ui_presets_file"),
+        "ui_presets_file is operator-only and must not leak in serverSettings"
+    );
+
+    let default_state = AppState::new(
+        HttpConfig::from_settings(&default_settings),
+        FixedSupervisor::new(Some("websockets"), &["websockets"]),
+    );
+    let default_app = TestServer::start(build(default_state, Vec::new())).await;
+    let r = default_app.call("GET", "/api/status", &[]).await;
+    assert_eq!(r.status, 200);
+    let body = r.json();
+    assert_eq!(body["ui_rust"], json!(false));
+    assert_eq!(body["ui_rust_shell"], json!("aura"));
+    assert_eq!(
+        body["ui_rust_shell_allowed"],
+        json!(["tactile", "aura", "vector01", "pulse"])
+    );
+    default_app.stop().await;
+
+    let locked_args = vec![
+        "--ui-rust=true".to_string(),
+        "--ui-rust-shell=vector01".to_string(),
+    ];
+    let locked_settings = crate::settings::Settings::parse(&locked_args, &|_| None);
+    let locked_config = HttpConfig::from_settings(&locked_settings);
+    assert!(locked_config.ui_rust);
+    assert_eq!(locked_config.ui_rust_shell, "vector01");
+    assert_eq!(locked_config.ui_rust_shell_allowed, vec!["vector01"]);
+
+    let locked_state = AppState::new(
+        locked_config,
+        FixedSupervisor::new(Some("websockets"), &["websockets"]),
+    );
+    let locked_app = TestServer::start(build(locked_state, Vec::new())).await;
+    let r = locked_app.call("GET", "/api/status", &[]).await;
+    assert_eq!(r.status, 200);
+    let body = r.json();
+    assert_eq!(body["ui_rust"], json!(true));
+    assert_eq!(body["ui_rust_shell"], json!("vector01"));
+    assert_eq!(body["ui_rust_shell_allowed"], json!(["vector01"]));
+    locked_app.stop().await;
+}
+
+#[tokio::test]
+async fn ui_presets_serves_placeholders_custom_file_and_safe_fallbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let expected_placeholder_ids = json!([
+        "placeholder_crisp",
+        "placeholder_balanced",
+        "placeholder_low_bandwidth",
+        "placeholder_cinema",
+    ]);
+
+    // Unset ui_presets_file serves built-in placeholders; viewer token allowed in secure mode.
+    let state = AppState::new(
+        secure_config(),
+        FixedSupervisor::new(Some("websockets"), &["websockets"]),
+    );
+    state.tokens.provision(
+        json!({VIEW: {"role": "viewer", "slot": null}})
+            .as_object()
+            .unwrap(),
+    );
+    let app = TestServer::start(build(state, Vec::new())).await;
+    assert_eq!(app.call("GET", "/api/ui/presets", &[]).await.status, 401);
+    let r = app
+        .call(
+            "GET",
+            "/api/ui/presets",
+            &[("authorization", &bearer(VIEW))],
+        )
+        .await;
+    assert_eq!(r.status, 200);
+    let body = r.json();
+    assert_eq!(body["version"], json!(1));
+    let ids: Vec<serde_json::Value> = body["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].clone())
+        .collect();
+    assert_eq!(json!(ids), expected_placeholder_ids);
+    app.stop().await;
+
+    // Valid custom JSON file is served cleanly without leaking the filesystem path.
+    let valid_path = dir.path().join("custom-presets.json");
+    std::fs::write(
+        &valid_path,
+        br#"{
+            "version": 1,
+            "presets": [
+                {
+                    "id": "studio_hdr",
+                    "label": "Studio HDR",
+                    "summary": "Custom operator profile.",
+                    "video_bitrate_kbps": 18000,
+                    "framerate": 60,
+                    "crf": 18,
+                    "encoder": "nvenc",
+                    "use_paint_over_quality": false,
+                    "ten_bit": true,
+                    "chroma_444": false
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let valid_path_str = valid_path.to_string_lossy().into_owned();
+    let state = AppState::new(
+        HttpConfig {
+            ui_presets_file: valid_path_str.clone(),
+            ..HttpConfig::default()
+        },
+        FixedSupervisor::new(Some("websockets"), &["websockets"]),
+    );
+    let app = TestServer::start(build(state, Vec::new())).await;
+    let r = app.call("GET", "/api/ui/presets", &[]).await;
+    assert_eq!(r.status, 200);
+    assert!(!r.body.contains(&valid_path_str));
+    let body = r.json();
+    assert_eq!(body["version"], json!(1));
+    assert_eq!(body["presets"].as_array().unwrap().len(), 1);
+    assert_eq!(body["presets"][0]["id"], json!("studio_hdr"));
+    assert_eq!(body["presets"][0]["encoder"], json!("nvenc"));
+    assert_eq!(body["presets"][0]["ten_bit"], json!(true));
+    app.stop().await;
+
+    // Oversized file (> 256 KiB) falls back safely to placeholders without leaking the path.
+    let oversized_path = dir.path().join("oversized-presets.json");
+    let oversized_bytes = vec![b' '; (256 * 1024) + 1];
+    std::fs::write(&oversized_path, &oversized_bytes).unwrap();
+    let oversized_path_str = oversized_path.to_string_lossy().into_owned();
+    let state = AppState::new(
+        HttpConfig {
+            ui_presets_file: oversized_path_str.clone(),
+            ..HttpConfig::default()
+        },
+        FixedSupervisor::new(Some("websockets"), &["websockets"]),
+    );
+    let app = TestServer::start(build(state, Vec::new())).await;
+    let r = app.call("GET", "/api/ui/presets", &[]).await;
+    assert_eq!(r.status, 200);
+    assert!(!r.body.contains(&oversized_path_str));
+    let ids: Vec<serde_json::Value> = r.json()["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].clone())
+        .collect();
+    assert_eq!(json!(ids), expected_placeholder_ids);
+    app.stop().await;
+
+    // Invalid JSON and invalid schemas (empty presets, duplicate IDs) fall back to placeholders.
+    for (name, content) in [
+        ("invalid.json", br#"{not valid json"#.as_slice()),
+        ("empty.json", br#"{"version": 1, "presets": []}"#.as_slice()),
+        (
+            "duplicate.json",
+            br#"{"version": 1, "presets": [{"id": "dup", "label": "A"}, {"id": "dup", "label": "B"}]}"#
+                .as_slice(),
+        ),
+        (
+            "bad-id.json",
+            br#"{"version": 1, "presets": [{"id": "bad id!", "label": "A"}]}"#.as_slice(),
+        ),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, content).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let state = AppState::new(
+            HttpConfig {
+                ui_presets_file: path_str.clone(),
+                ..HttpConfig::default()
+            },
+            FixedSupervisor::new(Some("websockets"), &["websockets"]),
+        );
+        let app = TestServer::start(build(state, Vec::new())).await;
+        let r = app.call("GET", "/api/ui/presets", &[]).await;
+        assert_eq!(r.status, 200, "{name}");
+        assert!(!r.body.contains(&path_str), "{name}: must not leak path");
+        let ids: Vec<serde_json::Value> = r.json()["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].clone())
+            .collect();
+        assert_eq!(json!(ids), expected_placeholder_ids, "{name}");
+        app.stop().await;
+    }
 }
