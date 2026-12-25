@@ -9,29 +9,38 @@
 //!
 //! The duplication hands out the desktop's own surface and has no other until it is given back,
 //! so each frame is copied on the GPU and given back at once: composition never waits for an
-//! encode. It works on the monitor's own adapter alone, ends with every mode change and desktop
-//! switch, and leaves the pointer out of the picture.
+//! encode. It works on the monitor's own adapter alone, and ends with every mode change and
+//! desktop switch.
+//!
+//! The surface comes as the monitor scans it and without the pointer, whose place and shape come
+//! beside it. A turned monitor's is drawn upright, and the pointer over it where the picture is to
+//! have one ([`Compose`]), as the picture is asked for: a pointer moves more often than frames are
+//! coded.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY,
-    DXGI_MODE_ROTATION_UNSPECIFIED,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION,
+    DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, IDXGIOutput,
-    IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
+    IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication,
 };
 use windows::core::Interface;
 
 use super::adapters::Gpu;
-use super::draw::texture;
+use super::draw::{Compose, texture};
 use super::wait::Alarm;
+use crate::capturer::duplicate::{Kind, Shape, Turn};
 use crate::capturer::fit::Size;
 use crate::capturer::{Area, Capturer, Facts, Lost, Payload, Picture};
 
@@ -40,12 +49,54 @@ pub(super) struct Dda {
     gpu: Gpu,
     facts: Facts,
     duplication: IDXGIOutputDuplication,
-    /// The newest picture, the capture's own copy.
+    /// The newest desktop as the monitor scans it, the capture's own copy.
     copy: ID3D11Texture2D,
+    /// The size of `copy`, and how it is turned.
+    surface: Size,
+    turn: Turn,
+    pointer: Pointer,
+    /// Draws the picture from `copy`, made the first time it takes that.
+    compose: Option<Compose>,
+    /// What `compose` drew is older than the desktop or the pointer.
+    stale: Cell<bool>,
     /// When the desktop showed it; `None` before the first.
     captured_ns: Option<i64>,
+    /// The picture changed without a frame of the desktop's.
+    changed: bool,
     area: Area,
     alarm: Alarm,
+}
+
+/// The pointer on this monitor.
+#[derive(Default)]
+struct Pointer {
+    /// The picture is to have it.
+    drawn: bool,
+    /// The system shows it here.
+    visible: bool,
+    /// Its top left, in the upright picture.
+    place: (i32, i32),
+    /// Its size; `None` before the system told its shape.
+    size: Option<Size>,
+}
+
+impl Pointer {
+    /// Where the picture has it, if it does.
+    fn shown(&self) -> Option<((i32, i32), Size)> {
+        self.size
+            .filter(|_| self.drawn && self.visible)
+            .map(|size| (self.place, size))
+    }
+}
+
+/// How far a surface scanned at `rotation` is turned to stand upright.
+fn turn_of(rotation: DXGI_MODE_ROTATION) -> Turn {
+    match rotation {
+        r if r == DXGI_MODE_ROTATION_ROTATE90 => Turn::Quarter,
+        r if r == DXGI_MODE_ROTATION_ROTATE180 => Turn::Half,
+        r if r == DXGI_MODE_ROTATION_ROTATE270 => Turn::ThreeQuarters,
+        _ => Turn::None,
+    }
 }
 
 /// Why a call to the duplication ends it.
@@ -71,9 +122,14 @@ fn shows_desktop(first: bool, presented: i64) -> bool {
 
 impl Dda {
     /// Duplicate `output`, whose adapter `gpu` is on, in linear floats where `white` tells an HDR
-    /// desktop's SDR white. Where the system gives floats to no one, it maps the picture to 8
-    /// bits itself.
-    pub fn open(gpu: &Gpu, output: &IDXGIOutput, white: Option<f32>) -> Result<Self, String> {
+    /// desktop's SDR white, the pointer in the picture where `cursor`. Where the system gives
+    /// floats to no one, it maps the picture to 8 bits itself.
+    pub fn open(
+        gpu: &Gpu,
+        output: &IDXGIOutput,
+        white: Option<f32>,
+        cursor: bool,
+    ) -> Result<Self, String> {
         let refused = |e: windows::core::Error| format!("the output cannot be duplicated: {e}");
         let formats: &[_] = if white.is_some() {
             &[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM]
@@ -94,36 +150,56 @@ impl Dda {
             let desc = duplication.GetDesc();
             (duplication, desc)
         };
-        if !matches!(
-            desc.Rotation,
-            DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
-        ) {
-            return Err("the monitor is rotated, and the duplication is not".into());
-        }
-        let size = Size {
-            width: desc.ModeDesc.Width,
-            height: desc.ModeDesc.Height,
+        let turn = turn_of(desc.Rotation);
+        let upright = if turn == Turn::None {
+            Size {
+                width: desc.ModeDesc.Width,
+                height: desc.ModeDesc.Height,
+            }
+        } else {
+            // SAFETY: the call fills the description it returns.
+            let place = unsafe { output.GetDesc() }
+                .map_err(refused)?
+                .DesktopCoordinates;
+            Size {
+                width: (place.right - place.left).max(0) as u32,
+                height: (place.bottom - place.top).max(0) as u32,
+            }
         };
+        let surface = turn.upright(upright);
         let copy = texture(
             &gpu.device,
-            size,
+            surface,
             desc.ModeDesc.Format,
             D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
         )?;
-        Ok(Self {
+        let mut dda = Self {
             gpu: gpu.clone(),
             facts: Facts {
                 path: "Desktop Duplication",
-                width: size.width,
-                height: size.height,
+                width: upright.width,
+                height: upright.height,
                 hdr_white: white.filter(|_| desc.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT),
             },
             duplication,
             copy,
+            surface,
+            turn,
+            pointer: Pointer {
+                drawn: cursor,
+                ..Default::default()
+            },
+            compose: None,
+            stale: Cell::new(true),
             captured_ns: None,
+            changed: false,
             area: Area::default(),
             alarm: Alarm::new()?,
-        })
+        };
+        if turn != Turn::None {
+            dda.compose()?;
+        }
+        Ok(dda)
     }
 
     /// Note where the acquired frame differs from the one before it.
@@ -160,28 +236,157 @@ impl Dda {
         moved.truncate(moved_bytes as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>());
         dirty.truncate(dirty_bytes as usize / size_of::<RECT>());
         for r in moved.iter().map(|m| &m.DestinationRect).chain(&dirty) {
-            self.area
-                .add(r.left, r.top, r.right - r.left, r.bottom - r.top);
+            let place = (r.left, r.top, r.right - r.left, r.bottom - r.top);
+            let (x, y, width, height) = self.turn.place(self.surface, place);
+            self.area.add(x, y, width, height);
         }
     }
 
+    /// The picture changes where it has the pointer now.
+    fn note_pointer(&mut self) {
+        let Some(((x, y), size)) = self.pointer.shown() else {
+            return;
+        };
+        let (right, bottom) = (
+            (x + size.width as i32).min(self.facts.width as i32),
+            (y + size.height as i32).min(self.facts.height as i32),
+        );
+        let (x, y) = (x.max(0), y.max(0));
+        self.area.add(x, y, right - x, bottom - y);
+        self.stale.set(true);
+        self.changed = true;
+    }
+
+    /// Follow the pointer to where the acquired frame has it, and to what it looks like there.
+    fn follow_pointer(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO) -> Result<(), String> {
+        if info.LastMouseUpdateTime == 0 {
+            return Ok(());
+        }
+        let (visible, at) = (
+            info.PointerPosition.Visible.as_bool(),
+            info.PointerPosition.Position,
+        );
+        let moved = (visible, (at.x, at.y)) != (self.pointer.visible, self.pointer.place);
+        if !moved && info.PointerShapeBufferSize == 0 {
+            return Ok(());
+        }
+        self.note_pointer();
+        (self.pointer.visible, self.pointer.place) = (visible, (at.x, at.y));
+        let read = if info.PointerShapeBufferSize == 0 {
+            Ok(())
+        } else {
+            self.read_shape(info.PointerShapeBufferSize)
+        };
+        self.note_pointer();
+        read
+    }
+
+    /// Take the pointer's new shape, `bytes` long, from the acquired frame.
+    fn read_shape(&mut self, bytes: u32) -> Result<(), String> {
+        self.pointer.size = None;
+        let mut data = vec![0u8; bytes as usize];
+        let (mut told, mut info) = (0, DXGI_OUTDUPL_POINTER_SHAPE_INFO::default());
+        // SAFETY: the call writes no more than the bytes it is told there is room for.
+        unsafe {
+            self.duplication.GetFramePointerShape(
+                bytes,
+                data.as_mut_ptr().cast(),
+                &mut told,
+                &mut info,
+            )
+        }
+        .map_err(|e| format!("the pointer's shape cannot be read: {e}"))?;
+        let is = |kind: i32| info.Type == kind as u32;
+        let (kind, rows) = if is(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0) {
+            (Kind::Monochrome, info.Height / 2)
+        } else if is(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0) {
+            (Kind::Color, info.Height)
+        } else if is(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0) {
+            (Kind::Masked, info.Height)
+        } else {
+            return Err(format!("the pointer's shape is of kind {}", info.Type));
+        };
+        let shape = Shape::read(kind, (info.Width, rows), info.Pitch as usize, &data)
+            .ok_or("the pointer's shape is shorter than it says")?;
+        self.compose()?.shape(&shape)?;
+        self.pointer.size = Some(shape.size);
+        Ok(())
+    }
+
+    /// What draws the picture.
+    fn compose(&mut self) -> Result<&mut Compose, String> {
+        if self.compose.is_none() {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: the call fills the description.
+            unsafe { self.copy.GetDesc(&mut desc) };
+            self.compose = Some(Compose::new(
+                &self.gpu,
+                Size {
+                    width: self.facts.width,
+                    height: self.facts.height,
+                },
+                self.turn,
+                desc.Format,
+                self.facts.hdr_white,
+            )?);
+        }
+        self.compose
+            .as_mut()
+            .ok_or_else(|| "nothing draws the picture".into())
+    }
+
+    /// The newest picture: the desktop's copy where that is one, else what is drawn from it.
+    fn shown(&self) -> &ID3D11Texture2D {
+        let pointer = self.pointer.shown().map(|(place, _)| place);
+        let Some(compose) = &self.compose else {
+            return &self.copy;
+        };
+        if self.turn == Turn::None && pointer.is_none() {
+            return &self.copy;
+        }
+        if self.stale.replace(false)
+            && let Err(e) = compose.draw(&self.copy, pointer)
+        {
+            crate::log::debug!("[Windows] The duplicated desktop is not drawn: {e}.");
+        }
+        compose.target()
+    }
+
     /// Copy the acquired frame, unless only the pointer moved in it.
-    fn take(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO, desktop: Option<ID3D11Texture2D>) -> bool {
+    ///
+    /// # Errors
+    /// It has another size than the duplication said.
+    fn take(
+        &mut self,
+        info: &DXGI_OUTDUPL_FRAME_INFO,
+        desktop: Option<ID3D11Texture2D>,
+    ) -> Result<bool, String> {
         let shows = shows_desktop(self.captured_ns.is_none(), info.LastPresentTime);
         let Some(desktop) = desktop.filter(|_| shows) else {
-            return false;
+            return Ok(false);
         };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: the call fills the description.
+        unsafe { desktop.GetDesc(&mut desc) };
+        let Size { width, height } = self.surface;
+        if (desc.Width, desc.Height) != (width, height) {
+            return Err(format!(
+                "the desktop came at {}x{}, not {width}x{height}",
+                desc.Width, desc.Height
+            ));
+        }
         if self.captured_ns.is_none() {
             self.area.add_unknown();
         }
         self.note(info);
-        // SAFETY: the two textures have the duplication's size and format.
+        self.stale.set(true);
+        // SAFETY: the two textures have one size and the duplication's format.
         unsafe { self.gpu.context.CopyResource(&self.copy, &desktop) };
         self.captured_ns = Some(match info.LastPresentTime {
             0 => crate::clock::now_ns(),
             shown => crate::clock::from_counter(shown),
         });
-        true
+        Ok(true)
     }
 }
 
@@ -191,6 +396,9 @@ impl Capturer for Dda {
     }
 
     fn poll(&mut self, wait: Duration) -> Result<bool, Lost> {
+        if std::mem::take(&mut self.changed) && self.captured_ns.is_some() {
+            return Ok(true);
+        }
         let until = Instant::now() + wait;
         loop {
             let left = until.saturating_duration_since(Instant::now());
@@ -204,9 +412,19 @@ impl Capturer for Dda {
             match acquired {
                 Ok(()) => {
                     let taken = self.take(&info, resource.and_then(|r| r.cast().ok()));
+                    let followed = self.follow_pointer(&info);
                     // SAFETY: the frame acquired above, whose copy is on its way.
                     unsafe { self.duplication.ReleaseFrame() }
                         .map_err(|e| lost(&self.gpu, "ReleaseFrame", &e))?;
+                    let taken = taken.map_err(Lost::source)?;
+                    if let Err(e) = followed {
+                        crate::log::debug!("[Windows] {e}.");
+                    }
+                    if std::mem::take(&mut self.changed) && !taken && self.captured_ns.is_some() {
+                        self.captured_ns =
+                            Some(crate::clock::from_counter(info.LastMouseUpdateTime));
+                        return Ok(true);
+                    }
                     if taken {
                         return Ok(true);
                     }
@@ -231,7 +449,7 @@ impl Capturer for Dda {
 
     fn picture(&self) -> Option<Picture<'_>> {
         Some(Picture {
-            payload: Payload::Texture(&self.copy),
+            payload: Payload::Texture(self.shown()),
             changed: self.area.changed(),
             captured_ns: self.captured_ns?,
         })
@@ -242,9 +460,9 @@ impl Capturer for Dda {
     }
 
     fn show_cursor(&mut self, shown: bool) {
-        if shown {
-            eprintln!("[Windows] Desktop Duplication leaves the pointer out of the picture.");
-        }
+        self.note_pointer();
+        self.pointer.drawn = shown;
+        self.note_pointer();
     }
 }
 

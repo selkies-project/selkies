@@ -15,7 +15,8 @@
 //! What a capture decides without asking its system sits beside the contract, so that every
 //! system tests it: when a frame is due and when a lost source is opened again (`cadence`), which
 //! adapter captures and which encodes (`adapters`), the size a monitor is streamed at (`fit`),
-//! how an HDR picture is shown at 8 bits (`tone`), and the pointer's own picture (`pointer`).
+//! how an HDR picture is shown at 8 bits (`tone`), how a duplicated desktop becomes the picture
+//! its user sees (`duplicate`), and the pointer's own picture (`pointer`).
 
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ use crate::geometry::{Physical, Rectangle};
 
 pub mod adapters;
 pub mod cadence;
+pub mod duplicate;
 pub mod fit;
 pub mod pointer;
 pub mod tone;

@@ -208,7 +208,7 @@ impl Source {
                     .map_err(|e| format!("the output has no adapter: {e}"))?;
                 let index = adapters::index_of(listed, parent);
                 let gpu = on(index)?;
-                (Box::new(Dda::open(&gpu, &output, white)?), gpu)
+                (Box::new(Dda::open(&gpu, &output, white, cursor)?), gpu)
             }
             Way::Gdi => {
                 let geometry = fit(
