@@ -5,6 +5,8 @@ description: Streaming a Windows desktop from the Selkies server, its displays, 
 
 # Windows streaming
 
+Streaming a Windows desktop is experimental.
+
 On Windows the server streams the desktop of the signed-in user through Win32. A browser opens the usual Selkies URL, and nothing is installed on the client. The screen comes from Windows.Graphics.Capture, the sound from WASAPI, and the keyboard and pointer go in through `SendInput`.
 
 ## Requirements

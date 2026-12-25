@@ -216,7 +216,7 @@
         <Control Id="Title" Type="Text" X="15" Y="6" Width="300" Height="15" Transparent="yes" NoPrefix="yes"
                  Text="{\WixUI_Font_Title}Selkies $(var.FullVersion)" />
         <Control Id="Description" Type="Text" X="25" Y="23" Width="290" Height="15" Transparent="yes" NoPrefix="yes"
-                 Text="Streams this desktop to a web browser." />
+                 Text="Streams this desktop to a web browser. Experimental." />
         <Control Id="Where" Type="Text" X="25" Y="60" Width="320" Height="25" NoPrefix="yes"
                  Text="It is installed for every user of this computer, in [InstallFolder]" />
         <Control Id="Kept" Type="Text" X="25" Y="95" Width="320" Height="40" NoPrefix="yes" Hidden="yes"
