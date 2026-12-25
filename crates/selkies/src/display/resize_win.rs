@@ -92,10 +92,17 @@ pub async fn ensure_mode(res_str: &str, refresh: Option<f64>) -> bool {
 }
 
 /// Keep every compatible dynamic output at the stream's refresh where one is named; physical
-/// outputs are left at their existing refresh.
+/// outputs are left at their existing refresh. SudoVDA's monitor has no rate above the one it was
+/// made with, so a faster stream is given a new one.
 pub async fn refresh_output_mode(refresh: Option<f64>) {
     let result = tokio::task::spawn_blocking(move || {
         if let Some(hz) = refresh {
+            let outputs = super::win32_display::outputs();
+            let own =
+                |output: &&super::win32_display::Output| super::sudovda_device::owns(&output.name);
+            if let Some(own) = outputs.iter().find(own) {
+                super::sudovda_device::fit_primary(own.width, own.height, refresh);
+            }
             for output in super::win32_display::outputs() {
                 super::win32_display::set_mode(
                     &output.name,

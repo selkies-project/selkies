@@ -466,10 +466,10 @@ pub(super) fn run(
     crate::boost_thread_priority(-15);
     let _awake = Awake::display();
     let id = settings.display_id;
-    let device = monitors::at(id)
+    let mut device = monitors::at(id)
         .ok_or_else(|| format!("there is no monitor {id}"))?
         .device;
-    let _claim = monitors::Claim::new(&device);
+    let mut _claim = monitors::Claim::new(&device);
     let mut run = Run {
         controls: controls.clone(),
         still: StillRefresh::with_max_mib(settings.still_max_mib),
@@ -510,6 +510,14 @@ pub(super) fn run(
             if !left.is_zero() {
                 thread::sleep(left.min(LONGEST_WAIT));
                 continue;
+            }
+            // Another monitor may be the primary in place of one that was taken away.
+            if id == 0
+                && monitors::on(&device).is_none()
+                && let Some(primary) = monitors::at(id)
+            {
+                device = primary.device;
+                _claim = monitors::Claim::new(&device);
             }
             run.open(&device).map_err(Lost::source).inspect(|()| {
                 recovery.up(Instant::now());
