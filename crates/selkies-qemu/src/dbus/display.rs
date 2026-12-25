@@ -18,7 +18,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::event::{
-    DisplayEvent, DisplaySender, MAX_DISPLAY_SIDE, is_native_shm_format, is_supported_inline_format,
+    DisplayEvent, DisplaySender, MAX_DISPLAY_SIDE, is_native_shm_format,
+    is_supported_inline_format, scanout_left_bytes,
 };
 
 /// `org.qemu.Display1.Listener` object path on the callback connection.
@@ -519,14 +520,13 @@ pub fn shared_scanout(
     // within a row. Its rows must not run into the next ones, and the last of them ends with the
     // framebuffer's own row. Refused, QEMU sends the pixels inline instead, and reads the whole
     // last row from the offset on, past the framebuffer's end.
-    if u64::from(offset % stride) + u64::from(width) * 4 > u64::from(stride)
-        || !offset.is_multiple_of(4)
-    {
+    let left = scanout_left_bytes(offset, width, stride);
+    if u64::from(left) + u64::from(width) * 4 > u64::from(stride) || !offset.is_multiple_of(4) {
         return Err(format!(
             "{width} pixels at offset {offset} do not fit rows of {stride} bytes"
         ));
     }
-    let end = (u64::from(offset / stride) + u64::from(height)) * u64::from(stride);
+    let end = u64::from(offset - left) + u64::from(height) * u64::from(stride);
     if end > metadata.len() || end > u64::try_from(i32::MAX).expect("positive i32 fits u64") {
         return Err(format!(
             "scanout needs {end} bytes, backing has {}",
@@ -690,6 +690,27 @@ mod tests {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&vec![0; 8192]).unwrap();
         assert!(shared_scanout(0, file.into(), 0, 16, 16, 64, 0).is_err());
+    }
+
+    #[test]
+    fn a_packed_scanout_needs_aligned_pixels_and_room_for_the_last_row() {
+        let scanout = |offset, size| {
+            let file = tempfile::tempfile().unwrap();
+            file.set_len(size).unwrap();
+            shared_scanout(
+                0,
+                file.into(),
+                offset,
+                1920,
+                1080,
+                1920 * 4,
+                PIXMAN_X8R8G8B8,
+            )
+        };
+        let end = 4096 + 1920 * 4 * 1080;
+        assert!(scanout(4096, end).is_ok());
+        assert!(scanout(4096, end - 1).is_err());
+        assert!(scanout(4095, end).is_err());
     }
 
     /// A guest with its two screens side by side in one framebuffer: the second one starts within
