@@ -68,8 +68,15 @@ use super::packet::{
 };
 use super::params::{CodecParameters, HeaderExtensionParameters};
 
-/// The most a payload carries, leaving the RTP and SRTP headers room under the MTU.
-pub const PACKET_MAX: usize = 1200;
+/// The largest SRTP datagram a frame is cut into: with IPv6 and UDP headers, a TURN channel's, and
+/// what a FlexFEC repair adds, it stays within the 1280 bytes every IPv6 path takes and tunnels
+/// (WireGuard, a relay over QUIC) commonly offer.
+pub const DATAGRAM_MAX: usize = 1200;
+/// What a datagram carries beside its payload at most: the fixed RTP header, every header
+/// extension offered on one packet, a retransmission's original sequence number, and the SRTP tag.
+const OVERHEAD_MAX: usize = 12 + 56 + 2 + 16;
+/// The most a payload carries.
+pub const PACKET_MAX: usize = DATAGRAM_MAX - OVERHEAD_MAX;
 
 /// A frame its packetizer cannot read.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

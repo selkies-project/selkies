@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn a_nal_just_under_the_mtu_goes_alone() {
         let big: Vec<u8> = std::iter::once(0x41)
-            .chain((0..1198).map(|i| i as u8))
+            .chain((0..PACKET_MAX - 2).map(|i| i as u8))
             .collect();
         let small = [0x41, 1, 2];
         let nals = split_bitstream(&annex_b(&[&big, &small]));
