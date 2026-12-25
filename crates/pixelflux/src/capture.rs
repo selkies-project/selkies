@@ -106,6 +106,15 @@ impl ScState {
     }
 }
 
+/// [`ScreenCapture::live`]'s reading: the VNC capture, the backend, the X11 controls, and the
+/// Wayland display.
+type Live = (
+    Option<Arc<VncCapture>>,
+    u8,
+    Option<Arc<crate::x11::Controls>>,
+    u32,
+);
+
 /// Unified capture handle, the one a consumer holds. Drives the X11 capture directly or delegates to the
 /// shared Wayland backend, chosen at `start_capture` time. Exposes start_capture / stop_capture /
 /// request_idr_frame / update_* / is_capturing, plus the Wayland input-injection methods.
@@ -157,14 +166,11 @@ impl ScreenCapture {
     /// next encode, or the shared Wayland backend.
     fn hand_report(&self, report: encoders::reference::ReferenceReport) {
         use encoders::reference::ReferenceReport;
-        if let Some(vnc) = self.vnc() {
+        let (vnc, backend, controls, did) = self.live();
+        if let Some(vnc) = vnc {
             vnc.hand_report(report);
             return;
         }
-        let (backend, controls, did) = {
-            let st = self.inner.lock().unwrap();
-            (st.backend, st.x11_controls(), st.wl_display)
-        };
         match backend {
             0 | 1 => {
                 if let Some(c) = controls {
@@ -282,12 +288,12 @@ impl ScreenCapture {
             } else {
                 {
                     if let Some(h) = handle {
-                        join_within(h, "capture");
+                        join_within(h, "X11", "capture");
                     }
                     // The capture thread's end drops the delivery sender, so the deliver
                     // thread drains its one queued frame and exits behind it.
                     if let Some(h) = deliver_handle {
-                        join_within(h, "delivery");
+                        join_within(h, "X11", "delivery");
                     }
                 };
             }
@@ -299,10 +305,10 @@ impl ScreenCapture {
 impl ScreenCapture {
     /// The report of the capture this handle runs, whichever backend it is on.
     fn report(&self) -> Option<Arc<report::StreamReport>> {
-        if let Some(vnc) = self.vnc() {
+        let st = self.inner.lock().unwrap();
+        if let Some(vnc) = &st.vnc {
             return Some(vnc.report());
         }
-        let st = self.inner.lock().unwrap();
         match st.backend {
             1 => st.controls.as_ref().map(|c| c.report.clone()),
             2 => report::wayland_reports()
@@ -317,6 +323,14 @@ impl ScreenCapture {
     /// The VNC capture this handle runs or is connecting.
     fn vnc(&self) -> Option<Arc<VncCapture>> {
         self.inner.lock().unwrap().vnc.clone()
+    }
+
+    /// What a live request reaches, read under one lock, since these come with every
+    /// acknowledgment: the VNC capture, else the backend with its X11 controls or its Wayland
+    /// display.
+    fn live(&self) -> Live {
+        let st = self.inner.lock().unwrap();
+        (st.vnc.clone(), st.backend, st.x11_controls(), st.wl_display)
     }
 }
 
@@ -346,11 +360,11 @@ impl ScreenCapture {
     /// requested one, or the one the selection ladder demoted it to when no encoder could
     /// serve the request. None before the first frame or after a stop.
     pub fn active_codec(&self) -> Result<Option<String>, Error> {
-        if let Some(vnc) = self.vnc() {
-            return Ok(Codec::from_id(vnc.codec()).map(|c| c.name().to_string()));
-        }
         let (backend, controls, wl_display) = {
             let st = self.inner.lock().unwrap();
+            if let Some(vnc) = &st.vnc {
+                return Ok(Codec::from_id(vnc.codec()).map(|c| c.name().to_string()));
+            }
             (st.backend, st.controls.clone(), st.wl_display)
         };
         let id = match backend {
@@ -417,14 +431,11 @@ impl ScreenCapture {
     }
 
     pub fn request_idr_frame(&self) -> Result<(), Error> {
-        if let Some(vnc) = self.vnc() {
+        let (vnc, backend, controls, did) = self.live();
+        if let Some(vnc) = vnc {
             vnc.request_idr();
             return Ok(());
         }
-        let (backend, controls, did) = {
-            let st = self.inner.lock().unwrap();
-            (st.backend, st.x11_controls(), st.wl_display)
-        };
         match backend {
             0 | 1 => {
                 if let Some(c) = controls {
@@ -447,14 +458,11 @@ impl ScreenCapture {
     /// client that asked for them after the key frame it joined on. Nothing where the capture
     /// sends none (`CaptureSettings::still_lossless`).
     pub fn request_still(&self) -> Result<(), Error> {
-        if let Some(vnc) = self.vnc() {
+        let (vnc, backend, controls, did) = self.live();
+        if let Some(vnc) = vnc {
             vnc.request_still();
             return Ok(());
         }
-        let (backend, controls, did) = {
-            let st = self.inner.lock().unwrap();
-            (st.backend, st.x11_controls(), st.wl_display)
-        };
         match backend {
             0 | 1 => {
                 if let Some(c) = controls {
@@ -508,14 +516,11 @@ impl ScreenCapture {
     /// On the X11 path the dirty flag is Release-published after the payload store, so the encode
     /// thread's Acquire read can never observe the flag set against a stale bitrate.
     pub fn update_video_bitrate(&self, kbps: i32) -> Result<(), Error> {
-        if let Some(vnc) = self.vnc() {
+        let (vnc, backend, controls, did) = self.live();
+        if let Some(vnc) = vnc {
             vnc.update_bitrate(kbps);
             return Ok(());
         }
-        let (backend, controls, did) = {
-            let st = self.inner.lock().unwrap();
-            (st.backend, st.x11_controls(), st.wl_display)
-        };
         match backend {
             0 | 1 => {
                 if let Some(c) = &controls {
@@ -533,14 +538,11 @@ impl ScreenCapture {
     /// a still screen's constant-rate cleanup may run at; 0 where the transport has no measure,
     /// which keeps the cleanup to the stream's rate.
     pub fn update_link_rate(&self, kbps: i32) -> Result<(), Error> {
-        if let Some(vnc) = self.vnc() {
+        let (vnc, backend, controls, did) = self.live();
+        if let Some(vnc) = vnc {
             vnc.update_link_rate(kbps);
             return Ok(());
         }
-        let (backend, controls, did) = {
-            let st = self.inner.lock().unwrap();
-            (st.backend, st.x11_controls(), st.wl_display)
-        };
         match backend {
             0 | 1 => {
                 if let Some(c) = &controls {
@@ -554,14 +556,11 @@ impl ScreenCapture {
     }
 
     pub fn update_framerate(&self, fps: f64) -> Result<(), Error> {
-        if let Some(vnc) = self.vnc() {
+        let (vnc, backend, controls, did) = self.live();
+        if let Some(vnc) = vnc {
             vnc.update_framerate(fps);
             return Ok(());
         }
-        let (backend, controls, did) = {
-            let st = self.inner.lock().unwrap();
-            (st.backend, st.x11_controls(), st.wl_display)
-        };
         match backend {
             0 | 1 => {
                 if let Some(c) = &controls {
@@ -610,14 +609,11 @@ impl ScreenCapture {
 
     /// Live CBR VBV change, as a multiple of one frame's bit budget (<= 0 = policy default).
     pub fn update_vbv_multiplier(&self, multiplier: f64) -> Result<(), Error> {
-        if let Some(vnc) = self.vnc() {
+        let (vnc, backend, controls, did) = self.live();
+        if let Some(vnc) = vnc {
             vnc.update_vbv_multiplier(multiplier);
             return Ok(());
         }
-        let (backend, controls, did) = {
-            let st = self.inner.lock().unwrap();
-            (st.backend, st.x11_controls(), st.wl_display)
-        };
         match backend {
             0 | 1 => {
                 if let Some(c) = &controls {
@@ -644,14 +640,14 @@ impl ScreenCapture {
         width: i32,
         height: i32,
     ) -> Result<(), Error> {
-        if self.vnc().is_some() {
-            return Err(Error::Capture(
-                "a VNC capture has the server's whole framebuffer; ask for a size through remote()"
-                    .into(),
-            ));
-        }
         let controls = {
             let st = self.inner.lock().unwrap();
+            if st.vnc.is_some() {
+                return Err(Error::Capture(
+                    "a VNC capture has the server's whole framebuffer; ask for a size through remote()"
+                        .into(),
+                ));
+            }
             if st.backend == 2 {
                 return Err(Error::Capture("update_capture_region is X11-only; on Wayland restart the capture with new dimensions".into()));
             }
@@ -671,10 +667,10 @@ impl ScreenCapture {
     }
 
     pub fn is_capturing(&self) -> bool {
-        if let Some(vnc) = self.vnc() {
+        let st = self.inner.lock().unwrap();
+        if let Some(vnc) = &st.vnc {
             return vnc.is_running();
         }
-        let st = self.inner.lock().unwrap();
         match st.backend {
             1 => st
                 .controls
@@ -1073,11 +1069,11 @@ impl ScreenCapture {
     /// out-of-band cursor callback): the X11 grab re-reads the flag per frame, Wayland
     /// forwards to the compositor.
     pub fn set_cursor_rendering(&self, enabled: bool) -> Result<(), Error> {
-        if let Some(vnc) = self.vnc() {
+        let (vnc, _, controls, _) = self.live();
+        if let Some(vnc) = vnc {
             vnc.set_cursor_rendering(enabled);
             return Ok(());
         }
-        let controls = self.inner.lock().unwrap().x11_controls();
         if let Some(c) = &controls {
             c.capture_cursor.store(enabled, Ordering::Relaxed);
             return Ok(());
@@ -1447,8 +1443,8 @@ impl ScreenCapture {
                 .unwrap()
                 .retain(|x| !Arc::ptr_eq(x, &controls));
             {
-                join_within(handle, "capture");
-                join_within(deliver_handle, "delivery");
+                join_within(handle, "X11", "capture");
+                join_within(deliver_handle, "X11", "delivery");
             };
             return Ok(());
         }
@@ -1496,14 +1492,11 @@ impl ScreenCapture {
     pub fn update_tunables(&self, settings: &CaptureSettings) -> Result<(), Error> {
         let rs = settings;
         let t = LiveTunables::from_settings(rs);
-        if let Some(vnc) = self.vnc() {
+        let (vnc, backend, controls, did) = self.live();
+        if let Some(vnc) = vnc {
             vnc.update_tunables(t);
             return Ok(());
         }
-        let (backend, controls, did) = {
-            let st = self.inner.lock().unwrap();
-            (st.backend, st.x11_controls(), st.wl_display)
-        };
         match backend {
             0 | 1 => {
                 if let Some(c) = &controls {

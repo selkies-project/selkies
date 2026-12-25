@@ -114,7 +114,7 @@ impl ScreenCapture {
         }
         for (handle, what) in threads {
             if let Some(handle) = handle {
-                join_within(handle, what);
+                join_within(handle, "Windows", what);
             }
         }
         Ok(())
@@ -471,8 +471,8 @@ impl ScreenCapture {
         }
         drop(state);
         controls.stop.store(true, Ordering::Relaxed);
-        join_within(handle, "capture");
-        join_within(deliver_handle, "delivery");
+        join_within(handle, "Windows", "capture");
+        join_within(deliver_handle, "Windows", "delivery");
         // A stop or a newer start took this one's place, and its outcome is theirs.
         match failure {
             Some(why) if ours => Err(Error::Capture(why)),

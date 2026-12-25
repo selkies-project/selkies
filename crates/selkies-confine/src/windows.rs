@@ -49,7 +49,7 @@ use windows::Win32::System::IO::IO_STATUS_BLOCK;
 use windows::core::{Error, PWSTR};
 
 use crate::FileRoot;
-use crate::dir::{Kind, Status};
+use crate::dir::{Kind, Listed, Status};
 
 /// An open directory or entry.
 pub type Handle = OwnedHandle;
@@ -546,14 +546,11 @@ pub(crate) fn entries(dir: &Handle) -> io::Result<impl Iterator<Item = (OsString
 }
 
 /// Every entry of `dir`, a link followed where it stays under `root`.
-pub(crate) fn listing(
-    root: &FileRoot,
-    dir: &Handle,
-) -> io::Result<impl Iterator<Item = (OsString, io::Result<Status>)>> {
+pub(crate) fn listing(root: &FileRoot, dir: &Handle) -> io::Result<impl Iterator<Item = Listed>> {
     let entries = Entries::of(dir)?;
     Ok(entries.map(move |(name, own)| {
         if own.kind != Kind::Other {
-            return (name, Ok(own));
+            return Ok((name, Ok(own)));
         }
         let options = NTCREATEFILE_CREATE_OPTIONS(0);
         let followed = open_at(dir, &name, PIN, FILE_OPEN, options);
@@ -562,7 +559,7 @@ pub(crate) fn listing(
             Ok(_) => Ok(own),
             Err(e) => Err(e),
         };
-        (name, status)
+        Ok((name, status))
     }))
 }
 

@@ -3557,8 +3557,9 @@ impl WsService {
     }
 
     /// Reset a display's frame-id state and send `PIPELINE_RESETTING` to every client shown it, its
-    /// owner and the viewers that decode the same stream. A stale stamp matched by a new id of the
-    /// same value would manufacture a giant round trip.
+    /// owner and the viewers that decode the same stream; the primary's to every client but the
+    /// viewers shown another display, which take any reset for their own. A stale stamp matched by
+    /// a new id of the same value would manufacture a giant round trip.
     pub(crate) async fn reset_frame_ids_and_notify(&self, display_id: &str) {
         let Some(link) = self.link(display_id) else {
             return;
@@ -3566,18 +3567,21 @@ impl WsService {
         debug!(target: "ws", "Resetting frame IDs for display '{display_id}'.");
         link.lock().reset_frame_ids(now());
         let message = format!("PIPELINE_RESETTING {display_id}");
-        let clients: Vec<Arc<Client>> = {
+        let mut clients: Vec<Arc<Client>> = Vec::new();
+        {
             let reg = self.reg.lock();
-            reg.clients
-                .values()
-                .filter(|c| reg.shown_to(c.id) == display_id)
-                .cloned()
-                .collect()
-        };
-        // Each took the frames that were numbered before, its owner or a viewer that may own the
-        // display by the time its old acks arrive.
-        for client in &clients {
-            client.renumbered();
+            for client in reg.clients.values() {
+                let shown = reg.shown_to(client.id) == display_id;
+                if shown {
+                    // It took the frames that were numbered before, the owner or a viewer that may
+                    // own the display by the time its old acks arrive.
+                    client.renumbered();
+                }
+                let every = display_id == PRIMARY_DISPLAY && !reg.viewers.contains_key(&client.id);
+                if shown || every {
+                    clients.push(client.clone());
+                }
+            }
         }
         if display_id == PRIMARY_DISPLAY {
             self.tell(&clients, &message).await;

@@ -49,7 +49,14 @@ pub fn scan_directory(
         });
     }
     let mut entries = Vec::new();
-    for (name, status) in root.pinned_listing(dir)? {
+    for entry in root.pinned_listing(dir)? {
+        let (name, status) = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                log::warn!(target: "server", "Skipping unreadable directory entry: {e}");
+                continue;
+            }
+        };
         let status = match status {
             Ok(status) => status,
             Err(e) => {
@@ -140,7 +147,7 @@ pub fn browse_dir(
         return Ok(None);
     };
     let mut entries = Vec::new();
-    for (name, status) in root.listing(&dir_fd)? {
+    for (name, status) in root.listing(&dir_fd)?.flatten() {
         if entries.len() >= max_entries {
             return Err(BrowseError::TooLarge);
         }

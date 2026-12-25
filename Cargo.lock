@@ -4187,6 +4187,7 @@ name = "selkies-confine"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "log",
  "nix 0.32.0",
  "tempfile",
  "windows",

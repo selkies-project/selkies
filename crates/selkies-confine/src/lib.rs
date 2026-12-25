@@ -869,6 +869,7 @@ mod everywhere {
         assert_eq!(sorted(own.collect()), all);
         let pinned = root.pin(&root.resolve_file_path("").unwrap()).unwrap();
         let shown = root.pinned_listing(&pinned).unwrap();
+        let shown = shown.map(Result::unwrap);
         let shown = shown.map(|(name, s)| (name, s.unwrap().kind == Kind::Directory));
         assert_eq!(sorted(shown.collect()), all);
         let sub = dir::open_directory(&held, OsStr::new("sub")).unwrap();

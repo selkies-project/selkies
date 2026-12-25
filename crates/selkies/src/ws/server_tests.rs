@@ -3072,6 +3072,57 @@ async fn a_second_display_extends_the_layout() {
     assert_eq!(rig.service.st.lock().displays["display2"].position, "left");
 }
 
+/// The primary's reset is every page's to hear, a second display's own page among them, but not a
+/// viewer's shown another display, which would take it for its own picture's.
+#[tokio::test]
+async fn a_primarys_reset_goes_to_every_page_but_another_displays_viewers() {
+    let rig = Rig::new();
+    let owner = rig.owner("a").await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    let mut viewer = rig.viewer().await;
+    viewer.say(&viewer_settings("display2")).await;
+    settle().await;
+    for page in [&owner, &second, &viewer] {
+        page.clear().await;
+    }
+    rig.service
+        .reset_frame_ids_and_notify(PRIMARY_DISPLAY)
+        .await;
+    let reset = "PIPELINE_RESETTING primary";
+    assert!(owner.has(reset).await && second.has(reset).await);
+    assert!(!viewer.has(reset).await);
+    second.clear().await;
+    owner.clear().await;
+    rig.service.reset_frame_ids_and_notify("display2").await;
+    let reset = "PIPELINE_RESETTING display2";
+    assert!(second.has(reset).await && viewer.has(reset).await);
+    assert!(!owner.has(reset).await);
+}
+
+/// Of the displays a page may name, a new page ends the one before on the primary, on `display2`,
+/// and on every monitor of a host that has them.
+#[tokio::test]
+async fn a_third_displays_page_is_superseded_on_a_hosts_monitors_alone() {
+    for (rig, killed) in [(Rig::new(), false), (monitors(3), true)] {
+        rig.service.refresh_second_screen_capacity().await;
+        let _owner = rig.owner("a").await;
+        let mut first = rig.controller().await;
+        first.say(&secondary_settings("display3", "right")).await;
+        let mut next = rig.controller().await;
+        next.say(&secondary_settings("display3", "right")).await;
+        settle().await;
+        assert!(rig.service.reg.lock().owns(next.id(), "display3"));
+        let told = first.texts().await;
+        assert_eq!(
+            told.iter().any(|t| t.starts_with("KILL ")),
+            killed,
+            "{told:?}"
+        );
+    }
+}
+
 /// The second display's page can stand alone: it is laid out beside the primary as that one was
 /// left, whatever the root has grown to since, so that a pass adds nothing to the screen.
 #[tokio::test]

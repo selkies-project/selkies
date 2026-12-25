@@ -20,7 +20,7 @@ use nix::fcntl::{AtFlags, OFlag, open, openat, renameat};
 use nix::sys::stat::{FchmodatFlags, FileStat, Mode, SFlag, fchmodat, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, geteuid, unlinkat};
 
-use crate::dir::{Kind, Status};
+use crate::dir::{Kind, Listed, Status};
 use crate::{FileRoot, realpath};
 
 /// An open directory or entry.
@@ -174,12 +174,10 @@ pub(crate) fn entries(dir: &Handle) -> io::Result<impl Iterator<Item = (OsString
 }
 
 /// Every entry of `dir`, a link followed where it stays under `root`.
-pub(crate) fn listing(
-    root: &FileRoot,
-    dir: &Handle,
-) -> io::Result<impl Iterator<Item = (OsString, io::Result<Status>)>> {
+pub(crate) fn listing(root: &FileRoot, dir: &Handle) -> io::Result<impl Iterator<Item = Listed>> {
     let listing = std::fs::read_dir(proc_path(dir))?;
-    Ok(listing.flatten().map(move |entry| {
+    Ok(listing.map(move |entry| {
+        let entry = entry?;
         let path = entry.path();
         let status = std::fs::symlink_metadata(&path).and_then(|own| {
             if own.file_type().is_symlink() && !root.within(&realpath(&path)) {
@@ -187,7 +185,7 @@ pub(crate) fn listing(
             }
             Ok(status_of_metadata(&std::fs::metadata(&path)?))
         });
-        (entry.file_name(), status)
+        Ok((entry.file_name(), status))
     }))
 }
 
@@ -243,7 +241,9 @@ fn carry_mode(dir: &Handle, staged: &str, dest: &str, euid: u32) {
     };
     if kind(&st) == SFlag::S_IFREG && st.st_uid == euid {
         let mode = Mode::from_bits_truncate(st.st_mode & 0o777);
-        let _ = fchmodat(dir.as_fd(), staged, mode, FchmodatFlags::FollowSymlink);
+        if let Err(e) = fchmodat(dir.as_fd(), staged, mode, FchmodatFlags::FollowSymlink) {
+            log::debug!(target: "server", "Could not carry the mode of {dest} onto the staged upload: {e}");
+        }
     }
 }
 

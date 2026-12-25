@@ -354,8 +354,8 @@ impl VncCapture {
         };
         let here: ThreadId = thread::current().id();
         if encode.thread().id() != here && deliver.thread().id() != here {
-            join_within(encode, "VNC encode");
-            join_within(deliver, "VNC delivery");
+            join_within(encode, "VNC", "encode");
+            join_within(deliver, "VNC", "delivery");
         }
     }
 

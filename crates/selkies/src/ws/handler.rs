@@ -1124,9 +1124,14 @@ impl Connection {
     /// A second controller of the same tab, or of none, takes an owned display over: the old
     /// socket is killed (`supersede`). The entry is
     /// repointed before the close yields, so the superseded handler's teardown finds nothing it
-    /// owns and does not stop the capture being taken over.
+    /// owns and does not stop the capture being taken over. Off a host's own monitors the one second
+    /// display is `display2`, and a page of another takes its entry without a word to the one before.
     async fn kill_superseded(&mut self, display_id: &str) {
         let service = self.service.clone();
+        let numbered = display_id != PRIMARY_DISPLAY && display_id != "display2";
+        if numbered && !service.deps.display.host_monitors() {
+            return;
+        }
         let id = self.client.id;
         let old = {
             let mut reg = service.reg.lock();

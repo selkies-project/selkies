@@ -235,6 +235,8 @@ impl InputHost for RtcInputHost {
         }
     }
 
+    /// Windows alone has captures that scale; elsewhere a pointer event is answered without a lookup.
+    #[cfg(any(windows, test))]
     fn video_to_native_scale(&self, display_id: &str) -> Option<(f64, f64)> {
         self.service.pipeline(display_id)?.video_to_native_scale()
     }

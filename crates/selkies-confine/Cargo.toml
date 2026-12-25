@@ -19,6 +19,7 @@ workspace = true
 seam = []
 
 [target.'cfg(target_os = "linux")'.dependencies]
+log = "0.4"
 nix = { version = "0.32", features = ["fs", "user"] }
 
 [target.'cfg(windows)'.dependencies]

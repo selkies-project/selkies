@@ -33,6 +33,10 @@ pub struct Status {
     pub mode: u32,
 }
 
+/// An entry of [`FileRoot::listing`] with its status or why it cannot be asked for it, or why the
+/// directory did not give the entry.
+pub type Listed = io::Result<(OsString, io::Result<Status>)>;
+
 /// Every entry of `dir` with its status, a link's its own. An entry gone before it is asked for is
 /// left out.
 pub fn entries(dir: &Handle) -> io::Result<impl Iterator<Item = (OsString, Status)>> {
@@ -42,20 +46,13 @@ pub fn entries(dir: &Handle) -> io::Result<impl Iterator<Item = (OsString, Statu
 impl FileRoot {
     /// Every entry of `dir`, a directory under this root, as a listing shows it: a link has the
     /// status of what it leads to where that is at or under the root, and its own where it leads
-    /// out, so no listing tells the kind, size, or date of a file no route would serve. An entry
-    /// that cannot be asked is its error.
-    pub fn listing(
-        &self,
-        dir: &Handle,
-    ) -> io::Result<impl Iterator<Item = (OsString, io::Result<Status>)>> {
+    /// out, so no listing tells the kind, size, or date of a file no route would serve.
+    pub fn listing(&self, dir: &Handle) -> io::Result<impl Iterator<Item = Listed>> {
         os::listing(self, dir)
     }
 
     /// [`FileRoot::listing`] of a pinned directory.
-    pub fn pinned_listing(
-        &self,
-        dir: &Pinned,
-    ) -> io::Result<impl Iterator<Item = (OsString, io::Result<Status>)>> {
+    pub fn pinned_listing(&self, dir: &Pinned) -> io::Result<impl Iterator<Item = Listed>> {
         self.listing(&dir.fd)
     }
 }

@@ -108,7 +108,7 @@ impl Drop for Watched {
         stop.store(true, Ordering::Relaxed);
         // A stop from inside the sink runs on the thread itself.
         if handle.thread().id() != thread::current().id() {
-            join_within(handle, "pointer");
+            join_within(handle, "Windows", "pointer");
         }
     }
 }
