@@ -718,6 +718,9 @@ impl Worker {
         if fds[2].revents & broken != 0 {
             self.link = None;
             self.give_up("the keymap thread has ended", false);
+            // Nobody is left to give the user's keymap back, and a change never asked for would
+            // hold all input behind it.
+            self.standing = false;
         }
         if fds[1].revents & libc::POLLIN != 0 {
             let mut buf = [0u8; 64];
@@ -2417,6 +2420,22 @@ mod tests {
         injector.key(53, None, true);
         injector.key(53, None, false);
         assert_eq!(mutter.wait_typed("ax"), "ax");
+    }
+
+    /// Binds left in place by a keymap thread that has ended are not given back after the idle
+    /// time, and input goes on past it.
+    #[test]
+    fn input_goes_on_past_the_idle_time_after_the_keymap_thread_ends() {
+        let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
+        let idle = Duration::from_millis(150);
+        let injector = mutter.injector_tuned(idle, PATIENCE, Duration::from_millis(10));
+        injector.type_text("é");
+        assert_eq!(mutter.wait_typed("é"), "é");
+        mutter.die.store(true, Ordering::Relaxed);
+        injector.type_text("ñ");
+        std::thread::sleep(3 * idle);
+        injector.type_text("a");
+        assert_eq!(mutter.wait_typed("éa"), "éa");
     }
 
     /// Text handed over once the EIS session has ended is not taken, so the caller types it
