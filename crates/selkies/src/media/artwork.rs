@@ -40,7 +40,7 @@ use url::Url;
 /// The longest side of the picture served: what the system's media controls ask for.
 const SIDE: u32 = 512;
 /// The most bytes read of a picture.
-const MAX_BYTES: usize = 10 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 10 * 1024 * 1024;
 /// The longest side of a picture that is decoded, and the most memory that may take: a square of
 /// that side with transparency.
 const MAX_DIMENSION: u32 = 4096;
@@ -69,12 +69,17 @@ pub struct Picture {
 pub async fn load(address: &str) -> Result<Picture, String> {
     tokio::time::timeout(TIMEOUT, async {
         let data = read(address).await?;
-        one_at_a_time(&DECODING, move || render(&data))
-            .await?
-            .map_err(|e| e.to_string())
+        render_bytes(data).await
     })
     .await
     .map_err(|_| "it took too long".to_string())?
+}
+
+/// The picture as it is served, from the bytes of a file of it.
+pub(super) async fn render_bytes(data: Bytes) -> Result<Picture, String> {
+    one_at_a_time(&DECODING, move || render(&data))
+        .await?
+        .map_err(|e| e.to_string())
 }
 
 /// Run `work` on a blocking thread once the one before it, under the same `turn`, has ended. It

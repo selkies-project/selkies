@@ -34,7 +34,6 @@ pub mod http;
 pub mod input;
 pub mod log;
 pub mod machine;
-#[cfg_attr(windows, path = "media_win.rs")]
 pub mod media;
 #[cfg_attr(windows, path = "pelorus_win.rs")]
 pub mod pelorus;

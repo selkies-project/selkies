@@ -90,6 +90,7 @@ The window of a program that runs as administrator still takes no input from the
 | Gamepads | One Xbox 360 controller per slot through ViGEmBus, with rumble; a DualShock 4 with its gyroscope, accelerometer, touchpad button, and light bar while a page with motion (the touch gamepad of a phone or tablet) drives the slot, from ViGEmBus 1.17 on |
 | Printing | PDF documents a printer writes into the session's spool directory |
 | Commands | With `--command-enabled`, what a controller's page sends runs in `cmd` as the user the server runs as, on the desktop, without a console window; `start` gives a program one. It ends with the server |
+| Media players | What Windows' own media controls show, from Windows 10 version 1809 on: the track, its artwork, play, pause, next, previous, seeking, shuffle, and repeat, as far as the application takes them, without its volume |
 | Recording | One file with picture and sound, over `/api/recording` |
 | Access control | [Secure mode](secure-mode.md) and basic authentication as on Linux |
 

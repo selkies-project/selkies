@@ -455,17 +455,27 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     files_state.set_hooks(hooks);
     files::dialogs::clear_earlier_runs();
     files::dialogs::attach(&files_state);
-    #[cfg(target_os = "linux")]
-    if settings().media_player().on {
-        let input = Arc::downgrade(&dispatcher);
+    // A machine reached over VNC has players of its own, which nothing tells of.
+    if settings().media_player().on && machine.is_none() {
         let (pages, announce) = (files_state.clone(), files_state.clone());
-        crate::media::watch(
-            tokio::runtime::Handle::current(),
-            move || {
+        #[cfg(target_os = "linux")]
+        let (connect, sounds) = {
+            let input = Arc::downgrade(&dispatcher);
+            let connect = crate::media::mpris::connect(move || {
                 let input = input.upgrade();
                 async move { input?.session_bus().await }
-            },
-            crate::media::sound_server(),
+            });
+            (connect, crate::media::sound_server())
+        };
+        #[cfg(windows)]
+        let (connect, sounds): (_, crate::media::Listen) = (
+            crate::media::sessions_win::connect,
+            Arc::new(|| Box::pin(std::future::ready(None))),
+        );
+        crate::media::watch(
+            tokio::runtime::Handle::current(),
+            connect,
+            sounds,
             move || pages.hooks().sessions.map_or(0, |s| s.controller_pages()),
             move |kind, payload| {
                 if let Some(sessions) = announce.hooks().sessions {

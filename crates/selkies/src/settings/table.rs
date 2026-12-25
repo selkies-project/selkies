@@ -849,7 +849,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "media_player",
         kind: Kind::Bool,
         default: "True",
-        help: "Follow the session's media players and offer a Media Player panel for them: what plays, with its artwork, and play, pause, next, previous, seeking, shuffle, repeat, and the player's own volume, as far as the player takes them. Players are read off the session bus (MPRIS), which Spotify, VLC, and the browsers among others take part in. Only the primary display's controller pages are told what plays. Off, the session bus is not followed, and media_artwork and media_keys have nothing to act on.",
+        help: "Follow the session's media players and offer a Media Player panel for them: what plays, with its artwork, and play, pause, next, previous, seeking, shuffle, repeat, and the player's own volume, as far as the player takes them. Players are read off the session bus (MPRIS), which Spotify, VLC, and the browsers among others take part in, and on Windows from its media sessions, which have no volume. Only the primary display's controller pages are told what plays. Off, no player is followed, and media_artwork and media_keys have nothing to act on.",
         env_vars: &[],
         allowed: &[],
         value_range: None,

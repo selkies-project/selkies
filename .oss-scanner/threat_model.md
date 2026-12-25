@@ -108,7 +108,8 @@
   address the player named (`media/artwork.rs`): a `data:` URL, a regular file, or one GET with nothing of the session
   in it, redirected to http(s) only, each within a size and a time. The bytes go to the `image` crate's decoders, one
   picture at a time within a bound of its sides and memory, and `GET /api/media/artwork/{id}` (controller-only) serves
-  a new image of the decoded pixels. Serving bytes it did not encode, or a file through a redirect, is a defect.
+  a new image of the decoded pixels. On Windows the players are the media sessions its own controls show (`media/sessions_win.rs`),
+  under the same bounds, and a picture is the bytes the application hands over, never an address. Serving bytes it did not encode, or a file through a redirect, is a defect.
 - Under `--wm` (`crates/selkies-wm`, installed in the compositor through `crates/pixelflux/src/wm.rs`): the
   openbox-format `rc.xml` and `menu.xml` the session user's configuration directory or `/etc/xdg` carries are
   parsed (`selkies-wm/src/config`), as is the user's key bind override file the desktop shell's shortcut editor
