@@ -331,6 +331,8 @@ fn only_the_primary_display_shows_the_machine_and_its_password_is_not_said() {
         &[
             ("SELKIES_VNC_URL", "ws://host/console?token=abc"),
             ("SELKIES_VNC_PASSWORD", "not to be logged"),
+            ("SELKIES_VNC_USERNAME", "ann"),
+            ("SELKIES_VNC_CERTIFICATE", "AB:CD"),
         ],
     );
     let of = |display: &str| {
@@ -364,10 +366,13 @@ fn only_the_primary_display_shows_the_machine_and_its_password_is_not_said() {
     let primary = of("primary");
     assert_eq!(primary.vnc_url, "ws://host/console?token=abc");
     assert_eq!(primary.vnc_password, Password::new("not to be logged"));
+    assert_eq!(primary.vnc_username, "ann");
+    assert_eq!(primary.vnc_certificate, "AB:CD");
     assert!(!format!("{primary:?}").contains("not to be logged"));
     assert_eq!(of("display2").vnc_url, "");
     let told = serde_json::to_string(&settings.diagnostics_settings()).unwrap();
     assert!(!told.contains("not to be logged") && !told.contains("token=abc"));
+    assert!(!told.contains("\"ann\""));
 }
 
 /// A page over WebSockets, from its first settings to the end of its session.

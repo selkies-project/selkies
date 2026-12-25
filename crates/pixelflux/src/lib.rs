@@ -347,13 +347,20 @@ pub struct CaptureSettings {
     pub video_min_qp: i32,
     pub video_max_qp: i32,
     /// The VNC server whose picture is streamed in place of a local screen (`vnc`):
-    /// `tcp://host:port`, or `ws://host:port/path` behind a WebSocket bridge. Empty, the
-    /// default, captures the display and backend the other settings name. With it set those are
+    /// `tcp://host:port`, or `ws://host:port/path` behind a WebSocket bridge, `wss://` for one
+    /// over TLS in a build with the `tls` feature. Empty, the default, captures the display and backend the other settings name. With it set those are
     /// left unread, the capture's position, size, and scale among them: the stream is the
     /// server's framebuffer at its own size.
     pub vnc_url: String,
     /// The password for a VNC server that asks for one, empty for none.
     pub vnc_password: vnc::Password,
+    /// The user name for a VNC server that asks for one beside the password, which it is given
+    /// over TLS alone.
+    pub vnc_username: String,
+    /// The SHA-256 fingerprint of the one certificate a VNC server may show, whoever issued it;
+    /// nothing is then sent to a server that does not encrypt with it. Empty, a certificate has to
+    /// be for the host and lead to a root the system trusts.
+    pub vnc_certificate: String,
 }
 
 /// The per-frame decision/quality knobs every encoder re-reads from the settings on each
@@ -469,6 +476,8 @@ impl Default for CaptureSettings {
             video_max_qp: 0,
             vnc_url: String::new(),
             vnc_password: vnc::Password::default(),
+            vnc_username: String::new(),
+            vnc_certificate: String::new(),
         }
     }
 }

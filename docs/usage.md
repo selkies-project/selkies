@@ -199,13 +199,15 @@ A session starts with video, audio, and gamepad input on, and the microphone and
 
 ## Another Machine's Screen
 
-`--vnc-url` (`SELKIES_VNC_URL`) streams the screen of a VNC server in place of the desktop Selkies runs on: the console of a virtual machine before its system runs, or a machine Selkies is not installed on. It takes `tcp://host[:port]` or `vnc://host[:port]`, with port 5900 where none is given, and `ws://host[:port]/path` for a server behind a WebSocket. `SELKIES_VNC_PASSWORD` is the server's password where it asks for one; set it in the environment, since a command line is visible to every user of the host.
+`--vnc-url` (`SELKIES_VNC_URL`) streams the screen of a VNC server in place of the desktop Selkies runs on: the console of a virtual machine before its system runs, or a machine Selkies is not installed on. It takes `tcp://host[:port]` or `vnc://host[:port]`, with port 5900 where none is given, and `ws://host[:port]/path` for a server behind a WebSocket, or `wss://` for one over TLS. `SELKIES_VNC_PASSWORD` is the server's password where it asks for one; set it in the environment, since a command line is visible to every user of the host.
 
 On both transports, the keyboard, the pointer, and the clipboard's text then go to that machine, and none of them reaches the desktop of the Selkies host, not even while nothing is captured. The machine is asked for the size of the page where the server allows resizing, and shown at its own size where it keeps it. It is one display, so a second one is not offered, and a pen is the mouse. Gamepads, audio, file transfers, applications, and [Computer Use](#computer-use) stay those of the Selkies host.
 
 Text of any script crosses the clipboard where the server has the Extended Clipboard of the VNC protocol; a server without it takes the characters of Latin-1 alone, and a question mark stands for each other one.
 
-The connection to the VNC server is not encrypted, and its password protects little by itself. Reach a server past a network others can read through a tunnel. A server that goes away is connected to again, with its last picture shown meanwhile; one that refuses the password is not tried again.
+The connection is encrypted by `wss://`, and on a server that has VeNCrypt with a certificate (its X509 types), which is taken before any other type and may ask for `--vnc-username` beside the password. The certificate has to be for the host in the URL and lead to a root the Selkies host trusts. One that a server signed itself is refused, with its SHA-256 fingerprint in the log: compare that with the server's own and set it as `--vnc-certificate`, and no other certificate is taken from then on, nor anything sent in the clear. Any other server is spoken to unencrypted, VeNCrypt without a certificate included, and its password protects little by itself. Reach such a server past a network others can read through a tunnel.
+
+A server that goes away is connected to again, with its last picture shown meanwhile; one that refuses the password is not tried again.
 
 ## Command-Line Options and Environment Variables
 

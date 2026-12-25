@@ -4,19 +4,24 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Where a server is and the connection to it: plain TCP, or a WebSocket (`websocket`) over it.
+//! Where a server is and the connection to it: plain TCP, or a WebSocket (`websocket`) over it,
+//! either of them over TLS (`tls`) where the URL says so. A connection in the clear can still be
+//! encrypted while the handshake runs, as VeNCrypt has it ([`Both`]).
 //!
 //! A connection is one socket used by two threads, the session's reading and the writer's, each
 //! with a half of its own. A third ends it through a [`Switch`], and whoever waits on the socket
 //! fails at once.
 
 use std::fmt;
-use std::io::{self, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::mem;
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
+use super::handshake::{self, Failure};
+use super::tls::{self, Trust};
 use super::websocket::{self, Masker};
 
 /// The port a URL without one means.
@@ -64,13 +69,15 @@ impl Switch {
 pub struct Target {
     host: String,
     port: u16,
+    /// Whether the connection is encrypted from its first byte on.
+    tls: bool,
     /// The request path of a WebSocket, None for plain TCP.
     path: Option<String>,
 }
 
 impl Target {
-    /// Read `tcp://host[:port]`, `vnc://host[:port]`, or `ws://host[:port]/path`. A URL naming a
-    /// user is refused without being repeated, since it may hold a password.
+    /// Read `tcp://host[:port]`, `vnc://host[:port]`, `ws://host[:port]/path`, or
+    /// `wss://host[:port]/path`. A URL naming a user is refused without being repeated, since it may hold a password.
     pub fn parse(url: &str) -> Result<Self, String> {
         let (scheme, rest) = url
             .split_once("://")
@@ -85,9 +92,10 @@ impl Target {
         if rest.contains(|c: char| c.is_control() || c.is_whitespace()) {
             return Err("the VNC URL has a space or a control character in it".into());
         }
-        let (path, default_port) = match scheme {
-            "tcp" | "vnc" => (None, DEFAULT_PORT),
-            "ws" => (Some(path.to_string()), 80),
+        let (tls, path, default_port) = match scheme {
+            "tcp" | "vnc" => (false, None, DEFAULT_PORT),
+            "ws" => (false, Some(path.to_string()), 80),
+            "wss" if tls::AVAILABLE => (true, Some(path.to_string()), 443),
             "wss" => {
                 return Err(
                     "wss:// needs TLS, which this build's VNC client does not have; \
@@ -97,7 +105,7 @@ impl Target {
             }
             other => {
                 return Err(format!(
-                    "the VNC URL's scheme {other:?} is none of tcp, vnc, and ws"
+                    "the VNC URL's scheme {other:?} is none of tcp, vnc, ws, and wss"
                 ));
             }
         };
@@ -121,13 +129,19 @@ impl Target {
         Ok(Self {
             host: host.to_string(),
             port,
+            tls,
             path,
         })
     }
 
-    /// Connect, and for a WebSocket upgrade the connection. `opened` is handed the connection's
+    /// Connect, encrypt the connection where the URL says so, its server showing a certificate
+    /// `trust` takes, and for a WebSocket upgrade it. `opened` is handed the connection's
     /// switch as soon as there is one, to end it with while the rest is still going on.
-    pub fn connect(&self, opened: impl FnOnce(Switch)) -> Result<Connection, String> {
+    pub fn connect(
+        &self,
+        trust: &Trust,
+        opened: impl FnOnce(Switch),
+    ) -> Result<Connection, Failure> {
         let addresses = (self.host.as_str(), self.port)
             .to_socket_addrs()
             .map_err(|e| format!("cannot resolve {self}: {e}"))?;
@@ -156,15 +170,19 @@ impl Target {
             line: line.clone(),
         };
         opened(switch.clone());
+        let heard = Heard {
+            socket: reading,
+            line,
+        };
+        let from = ReadHalf::Plain(BufReader::with_capacity(READ_BUFFER, heard));
+        let (from, to) = if self.tls {
+            encrypt(from, WriteHalf::Plain(writing), &self.host, trust)?
+        } else {
+            (from, WriteHalf::Plain(writing))
+        };
         let mut connection = Connection {
-            from: BufReader::with_capacity(
-                READ_BUFFER,
-                Heard {
-                    socket: reading,
-                    line,
-                },
-            ),
-            to: writing,
+            from,
+            to,
             switch,
             masker: None,
         };
@@ -186,8 +204,93 @@ impl fmt::Display for Target {
     }
 }
 
+/// The reading half of a connection: the socket, or TLS over it.
+enum ReadHalf {
+    Plain(BufReader<Heard>),
+    Encrypted(BufReader<tls::Reading>),
+    /// An attempt to encrypt it failed, and the connection with it.
+    Broken,
+}
+
+impl ReadHalf {
+    fn reader(&mut self) -> io::Result<&mut dyn BufRead> {
+        match self {
+            Self::Plain(from) => Ok(from),
+            Self::Encrypted(from) => Ok(from),
+            Self::Broken => Err(ErrorKind::ConnectionAborted.into()),
+        }
+    }
+}
+
+impl Read for ReadHalf {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.reader()?.read(bytes)
+    }
+}
+
+impl BufRead for ReadHalf {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.reader()?.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        if let Ok(from) = self.reader() {
+            from.consume(amount);
+        }
+    }
+}
+
+/// The writing half of a connection.
+enum WriteHalf {
+    Plain(TcpStream),
+    Encrypted(tls::Writing),
+    /// As [`ReadHalf::Broken`].
+    Broken,
+}
+
+impl WriteHalf {
+    /// Another handle of the same half.
+    fn again(&self) -> Self {
+        match self {
+            Self::Plain(to) => to.try_clone().map_or(Self::Broken, Self::Plain),
+            Self::Encrypted(to) => Self::Encrypted(to.clone()),
+            Self::Broken => Self::Broken,
+        }
+    }
+}
+
+impl Write for WriteHalf {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(to) => to.write(bytes),
+            Self::Encrypted(to) => to.write(bytes),
+            Self::Broken => Err(ErrorKind::ConnectionAborted.into()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Go on with a connection in the clear over TLS.
+fn encrypt(
+    from: ReadHalf,
+    to: WriteHalf,
+    host: &str,
+    trust: &Trust,
+) -> Result<(ReadHalf, WriteHalf), Failure> {
+    match (from, to) {
+        (ReadHalf::Plain(from), WriteHalf::Plain(to)) => {
+            let (from, to) = tls::wrap(from, to, host, trust)?;
+            Ok((ReadHalf::Encrypted(from), WriteHalf::Encrypted(to)))
+        }
+        _ => Err(Failure::Lost("the connection is encrypted already".into())),
+    }
+}
+
 /// The socket's reading end, noting when it last gave bytes.
-struct Heard {
+pub struct Heard {
     socket: TcpStream,
     line: Arc<Line>,
 }
@@ -223,8 +326,8 @@ impl Read for Heard {
 
 /// A connected socket before its handshake is done, both ends in one.
 pub struct Connection {
-    from: BufReader<Heard>,
-    to: TcpStream,
+    from: ReadHalf,
+    to: WriteHalf,
     switch: Switch,
     masker: Option<Masker>,
 }
@@ -236,7 +339,7 @@ impl Read for Connection {
     }
 }
 
-impl io::BufRead for Connection {
+impl BufRead for Connection {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         self.from.fill_buf()
     }
@@ -265,16 +368,14 @@ impl Connection {
         mut queue: impl FnMut(Vec<u8>) -> Result<(), Vec<u8>> + Send + 'static,
     ) -> (Incoming, Outgoing) {
         let from = match self.masker {
-            None => Source::Tcp(self.from),
+            None => Source::Direct(self.from),
             Some(_) => {
-                let mut own = self.to.try_clone().ok().map(|to| Outgoing {
-                    to,
+                let mut own = Outgoing {
+                    to: self.to.again(),
                     masker: Some(Masker::default()),
-                });
+                };
                 let pinged: Pinged = Box::new(move |payload| {
-                    if let Err(payload) = queue(payload)
-                        && let Some(own) = &mut own
-                    {
+                    if let Err(payload) = queue(payload) {
                         // A failed write shows in the reads that follow.
                         let _ = own.pong(&payload);
                     }
@@ -299,8 +400,8 @@ impl Connection {
 type Pinged = Box<dyn FnMut(Vec<u8>) + Send>;
 
 enum Source {
-    Tcp(BufReader<Heard>),
-    WebSocket(websocket::Incoming<BufReader<Heard>, Pinged>),
+    Direct(ReadHalf),
+    WebSocket(websocket::Incoming<ReadHalf, Pinged>),
 }
 
 /// The protocol's bytes from the server.
@@ -328,7 +429,7 @@ impl Read for Incoming {
             return Err(ErrorKind::ConnectionAborted.into());
         }
         match &mut self.from {
-            Source::Tcp(from) => from.read(bytes),
+            Source::Direct(from) => from.read(bytes),
             Source::WebSocket(from) => from.read(bytes),
         }
     }
@@ -336,7 +437,7 @@ impl Read for Incoming {
 
 /// The protocol's bytes to the server.
 pub struct Outgoing {
-    to: TcpStream,
+    to: WriteHalf,
     masker: Option<Masker>,
 }
 
@@ -366,22 +467,49 @@ impl Write for Outgoing {
     }
 }
 
-/// Both halves as the one stream the handshake speaks over.
-pub struct Both<'a>(pub &'a mut Incoming, pub &'a mut Outgoing);
+/// Both halves as the one stream the handshake speaks over, and may have encrypted.
+pub struct Both<'a> {
+    pub from: &'a mut Incoming,
+    pub to: &'a mut Outgoing,
+    pub target: &'a Target,
+    pub trust: &'a Trust,
+}
 
 impl Read for Both<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.0.read(bytes)
+        self.from.read(bytes)
     }
 }
 
 impl Write for Both<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.1.write(bytes)
+        self.to.write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.1.flush()
+        self.to.flush()
+    }
+}
+
+impl handshake::Stream for Both<'_> {
+    fn encrypted(&self) -> bool {
+        self.target.tls
+    }
+
+    /// Not within a WebSocket, whose own TLS is `wss://`.
+    fn can_encrypt(&self) -> bool {
+        tls::AVAILABLE && matches!(self.from.from, Source::Direct(ReadHalf::Plain(_)))
+    }
+
+    fn encrypt(&mut self) -> Result<(), Failure> {
+        let Source::Direct(from) = &mut self.from.from else {
+            return Err(Failure::Lost("a WebSocket is encrypted as wss://".into()));
+        };
+        let from = mem::replace(from, ReadHalf::Broken);
+        let to = mem::replace(&mut self.to.to, WriteHalf::Broken);
+        let (from, to) = encrypt(from, to, &self.target.host, self.trust)?;
+        (self.from.from, self.to.to) = (Source::Direct(from), to);
+        Ok(())
     }
 }
 
@@ -401,6 +529,9 @@ mod tests {
         assert_eq!(shown("tcp://[::1]:5902"), ("[::1]:5902".into(), None));
         assert_eq!(shown("tcp://[::1]"), ("[::1]:5900".into(), None));
         assert_eq!(shown("ws://host"), ("host:80".into(), path("/")));
+        if tls::AVAILABLE {
+            assert_eq!(shown("wss://host/a"), ("host:443".into(), path("/a")));
+        }
         assert_eq!(
             shown("ws://host:80/vm/vnc?a=b"),
             ("host:80".into(), path("/vm/vnc?a=b"))
@@ -416,7 +547,6 @@ mod tests {
             "tcp://host:port",
             "tcp://host:70000",
             "https://host/",
-            "wss://host/",
             "ws://host/a\r\nX: y",
         ] {
             assert!(Target::parse(url).is_err(), "{url}");

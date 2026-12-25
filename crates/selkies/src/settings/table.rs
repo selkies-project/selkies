@@ -2109,7 +2109,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "vnc_url",
         kind: Kind::Str,
         default: "",
-        help: "VNC server whose screen the primary display streams in place of this host's desktop, as a virtual machine's console before its system runs: tcp://host[:port] or vnc://host[:port], port 5900 where none is given, or ws://host[:port]/path for one behind a WebSocket. The keyboard, the pointer, the clipboard's text, and the display's size then go to it and never to this host's desktop, on WebSockets and WebRTC alike; there is one display, and gamepads, audio, and files stay this host's. The connection is not encrypted, so a server past a network anyone else reads belongs behind a tunnel. Empty streams this host's desktop.",
+        help: "VNC server whose screen the primary display streams in place of this host's desktop, as a virtual machine's console before its system runs: tcp://host[:port] or vnc://host[:port], port 5900 where none is given, or ws://host[:port]/path for one behind a WebSocket, wss:// for one over TLS. The keyboard, the pointer, the clipboard's text, and the display's size then go to it and never to this host's desktop, on WebSockets and WebRTC alike; there is one display, and gamepads, audio, and files stay this host's. Only wss:// and a server with VeNCrypt and a certificate encrypt the connection, so any other past a network someone else reads belongs behind a tunnel. Empty streams this host's desktop.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -2131,6 +2131,34 @@ pub static DEFINITIONS: &[SettingDef] = &[
         max: None,
         default_value: None,
         sensitive: true,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "vnc_username",
+        kind: Kind::Str,
+        default: "",
+        help: "User name for the server vnc_url names, where it asks for one beside the password. A server is given the two over TLS alone, once its certificate was checked.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "vnc_certificate",
+        kind: Kind::Str,
+        default: "",
+        help: "SHA-256 fingerprint of the one certificate the server vnc_url names may show, 64 hexadecimal digits with or without colons, for a server that signed its own: a refused certificate is logged with its fingerprint. With one set, nothing is sent to a server that does not encrypt with it. Empty, a certificate has to be for the host in vnc_url and lead to a root this host trusts.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
         client_excluded: true,
     },
     SettingDef {
@@ -3639,6 +3667,14 @@ impl Settings {
 
     pub fn vnc_password(&self) -> &str {
         self.str_value("vnc_password")
+    }
+
+    pub fn vnc_username(&self) -> &str {
+        self.str_value("vnc_username")
+    }
+
+    pub fn vnc_certificate(&self) -> &str {
+        self.str_value("vnc_certificate")
     }
 
     pub fn recording_socket(&self) -> &str {

@@ -268,6 +268,8 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
     if p.display_id == crate::core::PRIMARY_DISPLAY && !server.vnc_url().is_empty() {
         cs.vnc_url = server.vnc_url().to_string();
         cs.vnc_password = Password::new(server.vnc_password());
+        cs.vnc_username = server.vnc_username().to_string();
+        cs.vnc_certificate = server.vnc_certificate().to_string();
     }
     cs.cursor_size = server.cursor_size() as i32;
     cs.cursor_size_cap = if p.cursor_size_cap_hint > 0 {

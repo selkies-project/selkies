@@ -161,8 +161,10 @@ clipboard calls exchange text with it: in UTF-8 where the server has the Extende
 Latin-1, as the protocol has no other, with a question mark for the rest. A server with continuous
 updates and fences sends each change as it comes, and any other is asked for the next update once one
 is read. A connection that is lost is made again while the last picture stays. RFB 3.3, 3.7, and 3.8 are spoken, without
-authentication or with VNC authentication; neither encrypts, so a connection that leaves the machine
-belongs in a tunnel.
+authentication or with VNC authentication; neither encrypts, so such a connection that leaves the
+machine belongs in a tunnel. A build with the `tls` feature, which the wheels leave off, also speaks
+`wss://` and VeNCrypt with a certificate, checked against the system's roots or pinned by
+`vnc_certificate`, where `vnc_username` goes with the password.
 
 ### Host capture (external compositors)
 
@@ -281,6 +283,8 @@ settings.target_fps = 60.0
 settings.scale = 1.0  # Fractional scaling (Wayland only)
 settings.vnc_url = ""                               # Stream a VNC server's framebuffer instead of a local screen
 settings.vnc_password = ""                          # Its password, where it asks for one
+settings.vnc_username = ""                          # Its user name, where it asks for one over TLS
+settings.vnc_certificate = ""                       # SHA-256 of the one certificate it may show, for a self-signed one
 settings.wayland_host_display = ""                  # Capture from an EXTERNAL compositor instead of the built-in one (host-capture mode)
 
 # --- Codec ---

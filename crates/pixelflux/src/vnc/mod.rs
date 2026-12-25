@@ -17,14 +17,14 @@
 //! only watched.
 //!
 //! `CaptureSettings::vnc_url` selects it on every platform, in place of the local backend; empty,
-//! the default, leaves that one alone. `CaptureSettings::vnc_password` answers a server that asks
-//! for a password.
+//! the default, leaves that one alone. `CaptureSettings::vnc_username` and `vnc_password` answer a
+//! server that asks for them, and `vnc_certificate` names the one certificate it may show.
 //!
 //! ## Parts
 //!
 //! | Module | What it holds |
 //! |--------|---------------|
-//! | `transport` | The server's address and the connection: TCP, or `websocket` over it |
+//! | `transport` | The server's address and the connection: TCP, or `websocket` over it, `tls` under either |
 //! | `handshake` | Protocol versions 3.3, 3.7, and 3.8, and the security types |
 //! | `message` | The messages both ways and the pseudo-encodings |
 //! | `rects`, `zrle` | The encodings that carry pixels |
@@ -58,6 +58,8 @@ mod message;
 mod rects;
 mod screen;
 mod session;
+#[cfg_attr(not(feature = "tls"), path = "no_tls.rs")]
+mod tls;
 mod transport;
 mod websocket;
 mod wire;
@@ -81,6 +83,7 @@ use crate::report::StreamReport;
 use crate::sink::{ClipboardSink, Delivery, FrameSink};
 use crate::{CaptureSettings, Error, LiveTunables, SHUTDOWN, join_within};
 use screen::Screen;
+use tls::Trust;
 use transport::Target;
 use writer::{Outbound, Outbox};
 
@@ -121,7 +124,9 @@ struct Controls {
     stop: AtomicBool,
     /// The encode thread returned, and with it the encoder's session is gone.
     finished: AtomicBool,
+    username: String,
     password: Password,
+    trust: Trust,
 
     force_idr: AtomicBool,
     still_wanted: AtomicBool,
@@ -149,11 +154,13 @@ struct Controls {
 }
 
 impl Controls {
-    fn new(settings: &CaptureSettings) -> Self {
+    fn new(settings: &CaptureSettings, trust: Trust) -> Self {
         Self {
             stop: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            username: settings.vnc_username.clone(),
             password: settings.vnc_password.clone(),
+            trust,
             force_idr: AtomicBool::new(false),
             still_wanted: AtomicBool::new(false),
             reference_reports: Mutex::default(),
@@ -239,9 +246,10 @@ pub(crate) struct VncCapture {
 impl VncCapture {
     /// A capture of the server `settings` name, not yet connected.
     pub fn new(settings: &CaptureSettings) -> Result<Self, Error> {
+        let trust = Trust::new(&settings.vnc_certificate).map_err(Error::Settings)?;
         Ok(Self {
             target: Target::parse(&settings.vnc_url).map_err(Error::Settings)?,
-            controls: Arc::new(Controls::new(settings)),
+            controls: Arc::new(Controls::new(settings, trust)),
             threads: Mutex::default(),
             started: AtomicBool::new(false),
         })

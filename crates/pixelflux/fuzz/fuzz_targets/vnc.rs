@@ -42,8 +42,18 @@ use vnc::{handshake, websocket};
 /// memory.
 const MOST: u32 = 1 << 18;
 
-/// A server that talks without listening.
+/// A server that talks without listening, over a connection that says it can be encrypted.
 struct Script<'a>(Cursor<&'a [u8]>);
+
+impl handshake::Stream for Script<'_> {
+    fn can_encrypt(&self) -> bool {
+        true
+    }
+
+    fn encrypt(&mut self) -> Result<(), handshake::Failure> {
+        Ok(())
+    }
+}
 
 impl Read for Script<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
@@ -128,7 +138,13 @@ fuzz_target!(|data: &[u8]| {
     match pick % 4 {
         0 => {
             let password = if pick & 4 == 0 { "" } else { "password" };
-            if let Ok(init) = handshake::open(&mut from, password) {
+            let credentials = handshake::Credentials {
+                username: if pick & 16 == 0 { "" } else { "user" },
+                password,
+                certified: pick & 32 != 0,
+                vencrypt: pick & 64 == 0,
+            };
+            if let Ok(init) = handshake::open(&mut from, &credentials) {
                 session(&mut from, init.width, init.height);
             }
         }

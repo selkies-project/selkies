@@ -64,6 +64,10 @@ cfg-if = "1"
 flate2 = "1"
 des = "0.9"
 sha1 = "0.11"
+# Its TLS (the `tls` feature): the roots the system trusts, and a pinned certificate's fingerprint.
+rustls = { version = "0.23", optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+sha2 = { version = "0.11", optional = true }
 
 # The Linux capture backends: the headless Smithay compositor with the portals and virtual devices
 # it serves, the X11 capture paths, and VA-API.
@@ -170,6 +174,8 @@ features = ["cuda"]
 # Criterion under `cargo bench`.
 criterion = { package = "codspeed-criterion-compat", version = "6.0.0" }
 tempfile = "3"
+# The certificate of the TLS tests' server (src/vnc/tests.rs).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 # The equivalence properties of the conversion kernels (src/encoders/convert.rs).
 proptest = { version = "1", default-features = false, features = ["std"] }
 
@@ -192,6 +198,10 @@ python = ["dep:pyo3", "computer-use-server"]
 ## Python package. A host with an HTTP server of its own serves `computer_use`'s entry points
 ## from it and leaves this off.
 computer-use-server = []
+## TLS for the VNC source, `wss://` and VeNCrypt with a certificate, by rustls over aws-lc-rs.
+## Off, `wss://` is refused and a server is spoken to in the clear. A host that links rustls
+## already pays nothing for it.
+tls = ["dep:rustls", "dep:rustls-native-certs", "dep:sha2"]
 ## A full-CPython-API extension: `python` with pyo3 linking against the importing
 ## interpreter rather than a libpython of its own. Tests of `python` run without it.
 extension-module = ["python", "pyo3/extension-module"]

@@ -1914,6 +1914,7 @@ fn is_redacted_diagnostic_setting(def: &SettingDef) -> bool {
                 | "pelorus_api_key"
                 | "pelorus_endpoint"
                 | "vnc_url"
+                | "vnc_username"
                 | "run_after_connect"
                 | "run_after_disconnect"
         )

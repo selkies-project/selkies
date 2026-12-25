@@ -229,6 +229,8 @@ pub(crate) fn extract_settings(settings: &Bound<'_, PyAny>) -> PyResult<CaptureS
             .unwrap_or(0),
         vnc_url: text("vnc_url"),
         vnc_password: crate::vnc::Password::new(text("vnc_password")),
+        vnc_username: text("vnc_username"),
+        vnc_certificate: text("vnc_certificate"),
         video_max_qp: settings
             .getattr("video_max_qp")
             .ok()
@@ -1073,6 +1075,13 @@ struct PyCaptureSettings {
     /// Password of a VNC server that asks for one.
     #[pyo3(get, set)]
     vnc_password: String,
+    /// User name for a VNC server that asks for one beside the password, over TLS alone.
+    #[pyo3(get, set)]
+    vnc_username: String,
+    /// SHA-256 fingerprint of the one certificate a VNC server may show; empty checks it against
+    /// the host's name and the system's roots.
+    #[pyo3(get, set)]
+    vnc_certificate: String,
     #[pyo3(get, set)]
     auto_adjust_screen_capture_size: bool,
     /// Emit the bare encoded payload without the wire header; with H.264 each frame is one
@@ -1162,6 +1171,8 @@ impl PyCaptureSettings {
             video_max_qp: 0,
             vnc_url: String::new(),
             vnc_password: String::new(),
+            vnc_username: String::new(),
+            vnc_certificate: String::new(),
             auto_adjust_screen_capture_size: false,
             omit_stripe_headers: false,
             acknowledge_references: false,

@@ -43,7 +43,7 @@ enum Heard {
 }
 
 /// The server's end of one connection.
-struct Peer(TcpStream);
+struct Peer<S = TcpStream>(S);
 
 /// A server's socket and the settings that name it.
 fn listen(scheme: &str) -> (TcpListener, CaptureSettings) {
@@ -71,7 +71,9 @@ impl Peer {
         stream.set_nodelay(true).unwrap();
         Self(stream)
     }
+}
 
+impl<S: Read + Write> Peer<S> {
     fn shake(&mut self, size: (u16, u16)) {
         self.send(b"RFB 003.008\n");
         assert_eq!(self.take::<12>(), *b"RFB 003.008\n");
@@ -648,4 +650,122 @@ fn a_hostile_picture_ends_the_connection_and_not_the_capture() {
     peer.paint((64, 64), [250, 250, 250]);
     await_color(&frames, 64, [250, 250, 250]);
     capture.stop_capture().unwrap();
+}
+
+#[cfg(feature = "tls")]
+mod tls {
+    //! Sessions over TLS, with a server whose certificate it signed itself.
+
+    use std::sync::Arc;
+
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::{ServerConfig, ServerConnection, StreamOwned};
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+
+    /// A server's end over TLS.
+    type Secured = Peer<StreamOwned<ServerConnection, TcpStream>>;
+
+    /// A certificate for the loopback address and what a server shows it with, and its
+    /// fingerprint.
+    fn certificate() -> (Arc<ServerConfig>, String) {
+        let made = rcgen::generate_simple_self_signed(["127.0.0.1".to_string()]).unwrap();
+        let der = made.cert.der().clone();
+        let fingerprint = Sha256::digest(&der)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![der], key)
+            .unwrap();
+        (Arc::new(config), fingerprint)
+    }
+
+    fn secure(peer: Peer, config: &Arc<ServerConfig>) -> Secured {
+        let tls = ServerConnection::new(config.clone()).unwrap();
+        Peer(StreamOwned::new(tls, peer.0))
+    }
+
+    /// Offer VeNCrypt with a certificate and a login beside no authentication, up to the TLS.
+    fn offer_vencrypt(peer: &mut Peer) {
+        peer.send(b"RFB 003.008\n");
+        assert_eq!(peer.take::<12>(), *b"RFB 003.008\n");
+        peer.send(&[2, 1, 19]);
+        assert_eq!(peer.take(), [19]);
+        peer.send(&[0, 2]);
+        assert_eq!(peer.take(), [0, 2]);
+        peer.send(&[0, 1, 0, 0, 1, 6]);
+        assert_eq!(peer.take(), [0, 0, 1, 6]);
+        peer.send(&[1]);
+    }
+
+    #[test]
+    fn a_session_runs_over_vencrypt_with_the_certificate_pinned() {
+        let (config, fingerprint) = certificate();
+        let (listener, mut settings) = listen("tcp");
+        settings.vnc_certificate = fingerprint;
+        settings.vnc_username = "me".into();
+        settings.vnc_password = Password::new("secret");
+        let capture = Arc::new(ScreenCapture::new());
+        let (starting, frames) = start(&capture, settings);
+        let mut peer = Peer::connected(&listener);
+        offer_vencrypt(&mut peer);
+        let mut peer = secure(peer, &config);
+        assert_eq!(peer.take(), *b"\0\0\0\x02\0\0\0\x06mesecret");
+        peer.send(&[0; 4]);
+        peer.init((640, 480));
+        starting.join().unwrap().unwrap();
+        // More than a record each way, while the client's messages are read.
+        let raw: Vec<u8> = [10, 200, 30, 0].repeat(640 * 480);
+        peer.update([0, 0, 640, 480], 0, &raw);
+        await_color(&frames, 640, [30, 200, 10]);
+        let text = "long ".repeat(20_000);
+        let entries = vec![("text/plain".to_string(), text.clone().into_bytes())];
+        capture.set_clipboard(entries).unwrap();
+        let (_, heard) = peer.hear_until(|m| matches!(m, Heard::Text(_)));
+        assert_eq!(heard, Heard::Text(text.into_bytes()));
+        assert!(capture.remote().unwrap().key(0x61, true, None));
+        peer.hear_until(|m| matches!(m, Heard::Key(_)));
+        capture.stop_capture().unwrap();
+    }
+
+    #[test]
+    fn a_certificate_nobody_vouches_for_is_refused_with_its_fingerprint() {
+        for (scheme, pinned) in [("tcp", ""), ("tcp", "other"), ("wss", "")] {
+            let (config, fingerprint) = certificate();
+            let (listener, mut settings) = listen(scheme);
+            if !pinned.is_empty() {
+                settings.vnc_certificate = certificate().1;
+            }
+            settings.vnc_username = "me".into();
+            settings.vnc_password = Password::new("secret");
+            let capture = Arc::new(ScreenCapture::new());
+            let (starting, _frames) = start(&capture, settings);
+            let mut peer = Peer::connected(&listener);
+            if scheme == "tcp" {
+                offer_vencrypt(&mut peer);
+            }
+            let mut heard = Vec::new();
+            let refused = secure(peer, &config).0.read_to_end(&mut heard);
+            assert!(refused.is_err() && heard.is_empty(), "{refused:?}");
+            let error = starting.join().unwrap().unwrap_err().to_string();
+            let shown = error.replace(':', "").to_lowercase();
+            assert!(shown.contains(&fingerprint), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_pin_of_no_fingerprint_fails_the_start() {
+        let (_listener, mut settings) = listen("tcp");
+        settings.vnc_certificate = "my certificate".into();
+        let capture = Arc::new(ScreenCapture::new());
+        let error = start(&capture, settings).0.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("SHA-256"), "{error}");
+    }
 }

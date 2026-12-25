@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use super::clipboard::Told;
 use super::framebuffer::Framebuffer;
-use super::handshake::{self, Failure};
+use super::handshake::{self, Credentials, Failure};
 use super::message::{self, After, Event, Reader};
 use super::transport::{Both, Incoming, Outgoing, Target};
 use super::writer::{self, Outbound, Peer};
@@ -89,12 +89,26 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
     cursor::forget(controls);
 }
 
-/// Connect and shake hands, up to the server's first word on its framebuffer.
-fn connect(
-    controls: &Arc<Controls>,
-    target: &Target,
-) -> Result<(Incoming, Outgoing, String, Framebuffer), Failure> {
-    let connection = target.connect(|switch| {
+/// A connection whose handshake is done, with the desktop's name.
+type Opened = (Incoming, Outgoing, String, Framebuffer);
+
+/// Connect and shake hands, up to the server's first word on its framebuffer. A server whose
+/// VeNCrypt this client cannot use is connected to again for what else it offers, since a security
+/// type once picked is final.
+fn connect(controls: &Arc<Controls>, target: &Target) -> Result<Opened, Failure> {
+    match open(controls, target, true) {
+        Err(why @ Failure::Anonymous) => {
+            if !controls.trust.pinned() {
+                println!("[VNC] {}, so nothing is encrypted", why.reason());
+            }
+            open(controls, target, false)
+        }
+        opened => opened,
+    }
+}
+
+fn open(controls: &Arc<Controls>, target: &Target, vencrypt: bool) -> Result<Opened, Failure> {
+    let connection = target.connect(&controls.trust, |switch| {
         controls.outbox.hold(switch);
         // A stop between the last look and the hold found no connection to cut.
         if controls.stopped() {
@@ -109,7 +123,20 @@ fn connect(
             Err(payload)
         }
     });
-    let init = handshake::open(&mut Both(&mut from, &mut to), controls.password.reveal())?;
+    let init = handshake::open(
+        &mut Both {
+            from: &mut from,
+            to: &mut to,
+            target,
+            trust: &controls.trust,
+        },
+        &Credentials {
+            username: &controls.username,
+            password: controls.password.reveal(),
+            certified: controls.trust.pinned(),
+            vencrypt,
+        },
+    )?;
     from.established();
     let fb = Framebuffer::new(init.width, init.height)?;
     Ok((from, to, init.name, fb))

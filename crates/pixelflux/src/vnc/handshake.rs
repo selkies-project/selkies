@@ -8,11 +8,16 @@
 //! version, the security type, its authentication, and what the server's framebuffer is.
 //!
 //! The version spoken is the highest of 3.3, 3.7, and 3.8 the server reaches; they differ in who
-//! picks the security type and in whether a result and a reason follow. No authentication is
-//! taken where the server offers it, else VNC authentication with the password of the settings.
-//! That one encrypts a challenge with DES under the password's first eight bytes, which protects
-//! neither the password from a patient listener nor anything sent after it: it is what servers
-//! have, and a connection that leaves the machine belongs in a tunnel.
+//! picks the security type and in whether a result and a reason follow. VeNCrypt with a
+//! certificate is taken first where the server offers it, since it is the one type that protects
+//! what follows: TLS, whose server proves who it is, and within it no authentication, a user name
+//! and its password, or VNC authentication. VeNCrypt without a certificate encrypts for whoever
+//! answers, so it is not taken; such a server is asked for its other types on a connection of
+//! their own ([`Failure::Anonymous`]). Those are no authentication, or VNC authentication with the
+//! password of the settings, which encrypts a challenge with DES under the password's first eight
+//! bytes and protects neither the password from a patient listener nor anything sent after it: it
+//! is what servers have, and a connection that leaves the machine belongs in a tunnel. With a
+//! certificate pinned nothing is sent over a connection that is not encrypted by it.
 //!
 //! A server says why it refuses, and the reason is what the operator reads. A refusal that asking
 //! again cannot change (a password missing or wrong, no security type in common) is told apart
@@ -33,6 +38,54 @@ const MAX_LINE_READ: u32 = 1 << 20;
 /// The security types this client has, by number.
 const NONE: u8 = 1;
 const VNC_AUTHENTICATION: u8 = 2;
+const VENCRYPT: u8 = 19;
+
+/// VeNCrypt's version spoken here, and its types whose server shows a certificate.
+const VENCRYPT_VERSION: [u8; 2] = [0, 2];
+const X509_NONE: u32 = 260;
+const X509_VNC: u32 = 261;
+const X509_PLAIN: u32 = 262;
+
+/// The connection the handshake speaks over.
+pub trait Stream: Read + Write {
+    /// Whether it is encrypted, by a server that showed the certificate wanted.
+    fn encrypted(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Self::encrypt`] can encrypt it.
+    fn can_encrypt(&self) -> bool {
+        false
+    }
+
+    /// Encrypt it from here on.
+    fn encrypt(&mut self) -> Result<(), Failure> {
+        Err(Failure::Refused(
+            "the connection cannot be encrypted".into(),
+        ))
+    }
+}
+
+/// What the client answers a server with.
+#[derive(Clone, Copy)]
+pub struct Credentials<'a> {
+    pub username: &'a str,
+    pub password: &'a str,
+    /// The connection has to be encrypted by a server with a certificate.
+    pub certified: bool,
+    /// Take VeNCrypt where the server offers it.
+    pub vencrypt: bool,
+}
+
+/// How the client proves who it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Proof {
+    None,
+    /// The answer to a challenge.
+    Challenge,
+    /// The user name and the password as they are, over TLS.
+    Login,
+}
 
 /// Why a connection did not become a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +94,8 @@ pub enum Failure {
     Lost(String),
     /// The server will answer the same settings the same way.
     Refused(String),
+    /// The server's VeNCrypt encrypts without a certificate alone.
+    Anonymous,
 }
 
 impl From<String> for Failure {
@@ -54,6 +109,7 @@ impl Failure {
     pub fn reason(&self) -> &str {
         match self {
             Self::Lost(why) | Self::Refused(why) => why,
+            Self::Anonymous => "the server encrypts without showing a certificate alone",
         }
     }
 }
@@ -76,15 +132,28 @@ enum Version {
 }
 
 /// Bring a fresh connection to a running session, shared with the server's other clients.
-pub fn open(stream: &mut (impl Read + Write), password: &str) -> Result<Init, Failure> {
+pub fn open(stream: &mut impl Stream, with: &Credentials) -> Result<Init, Failure> {
     let version = version(stream)?;
-    let security = security(stream, version, password)?;
-    if security == VNC_AUTHENTICATION {
-        let challenge = wire::array(stream)?;
-        send(stream, &response(password, challenge))?;
+    let picked = security(stream, version, with)?;
+    let proof = match picked {
+        VENCRYPT => vencrypt(stream, with)?,
+        VNC_AUTHENTICATION => Proof::Challenge,
+        _ => Proof::None,
+    };
+    match proof {
+        Proof::None => {}
+        Proof::Challenge => {
+            let challenge = wire::array(stream)?;
+            send(stream, &response(with.password, challenge))?;
+        }
+        Proof::Login => {
+            let (name, password) = (with.username.as_bytes(), with.password.as_bytes());
+            let lengths = [name.len() as u32, password.len() as u32].map(u32::to_be_bytes);
+            send(stream, &[&lengths.concat()[..], name, password].concat())?;
+        }
     }
-    if security == VNC_AUTHENTICATION || version == Version::V3_8 {
-        result(stream, version, security)?;
+    if picked != NONE || version == Version::V3_8 {
+        result(stream, version, proof)?;
     }
     send(stream, &[1])?;
     let (width, height) = (wire::u16(stream)?, wire::u16(stream)?);
@@ -101,7 +170,7 @@ pub fn open(stream: &mut (impl Read + Write), password: &str) -> Result<Init, Fa
 /// Read the server's version and answer the one to speak. A version the protocol never published
 /// counts as 3.3 below 3.7, as the protocol asks, and as 3.8 above it: servers that number their
 /// own later versions speak 3.8 to a client that answers it.
-fn version(stream: &mut (impl Read + Write)) -> Result<Version, Failure> {
+fn version(stream: &mut impl Stream) -> Result<Version, Failure> {
     let greeting: [u8; 12] = wire::array(stream)?;
     let number = |digits: &[u8]| std::str::from_utf8(digits).ok()?.parse::<u16>().ok();
     let offered = match greeting {
@@ -127,11 +196,7 @@ fn version(stream: &mut (impl Read + Write)) -> Result<Version, Failure> {
 
 /// Settle the security type: 3.3 has the server name it, later versions have the client pick
 /// from a list.
-fn security(
-    stream: &mut (impl Read + Write),
-    version: Version,
-    password: &str,
-) -> Result<u8, Failure> {
+fn security(stream: &mut impl Stream, version: Version, with: &Credentials) -> Result<u8, Failure> {
     let offered = if version == Version::V3_3 {
         // A type past a byte is one this client does not have.
         vec![u8::try_from(wire::u32(stream)?).unwrap_or(u8::MAX)]
@@ -146,7 +211,14 @@ fn security(
             reason(stream)?
         )));
     }
-    let picked = if offered.contains(&NONE) {
+    let has_vencrypt = with.vencrypt && stream.can_encrypt() && offered.contains(&VENCRYPT);
+    let picked = if has_vencrypt && version != Version::V3_3 {
+        VENCRYPT
+    } else if with.certified && !stream.encrypted() {
+        return Err(Failure::Refused(
+            "a certificate is pinned, and the server does not encrypt with one".to_string(),
+        ));
+    } else if offered.contains(&NONE) {
         NONE
     } else if !offered.contains(&VNC_AUTHENTICATION) {
         let names: Vec<String> = offered.iter().copied().map(security_name).collect();
@@ -154,10 +226,8 @@ fn security(
             "the server offers no security type this client has, only {}",
             names.join(", ")
         )));
-    } else if password.is_empty() {
-        return Err(Failure::Refused(
-            "the server asks for a password and none is set".to_string(),
-        ));
+    } else if with.password.is_empty() {
+        return Err(no_password());
     } else {
         VNC_AUTHENTICATION
     };
@@ -165,6 +235,50 @@ fn security(
         send(stream, &[picked])?;
     }
     Ok(picked)
+}
+
+/// Settle VeNCrypt's own version and type and encrypt the connection.
+fn vencrypt(stream: &mut impl Stream, with: &Credentials) -> Result<Proof, Failure> {
+    let offered: [u8; 2] = wire::array(stream)?;
+    if offered < VENCRYPT_VERSION {
+        return Err(Failure::Anonymous);
+    }
+    send(stream, &VENCRYPT_VERSION)?;
+    if wire::u8(stream)? != 0 {
+        return Err(Failure::Lost("the server refused VeNCrypt 0.2".into()));
+    }
+    let mut kinds = Vec::new();
+    for _ in 0..wire::u8(stream)? {
+        kinds.push(wire::u32(stream)?);
+    }
+    let has = |kind| kinds.contains(&kind);
+    let (kind, proof) = if has(X509_NONE) {
+        (X509_NONE, Proof::None)
+    } else if has(X509_PLAIN) && !with.username.is_empty() && !with.password.is_empty() {
+        (X509_PLAIN, Proof::Login)
+    } else if has(X509_VNC) && !with.password.is_empty() {
+        (X509_VNC, Proof::Challenge)
+    } else if has(X509_VNC) {
+        return Err(no_password());
+    } else if has(X509_PLAIN) {
+        return Err(Failure::Refused(
+            "the server asks for a user name and a password, and one is not set".to_string(),
+        ));
+    } else {
+        return Err(Failure::Anonymous);
+    };
+    send(stream, &kind.to_be_bytes())?;
+    if wire::u8(stream)? != 1 {
+        return Err(Failure::Lost(
+            "the server refused the kind of VeNCrypt it offered".to_string(),
+        ));
+    }
+    stream.encrypt()?;
+    Ok(proof)
+}
+
+fn no_password() -> Failure {
+    Failure::Refused("the server asks for a password and none is set".to_string())
 }
 
 /// A security type as the operator can look it up.
@@ -182,15 +296,16 @@ fn security_name(number: u8) -> String {
 }
 
 /// Read the result of the security handshake.
-fn result(stream: &mut impl Read, version: Version, security: u8) -> Result<(), Failure> {
+fn result(stream: &mut impl Read, version: Version, proof: Proof) -> Result<(), Failure> {
     let status = wire::u32(stream)?;
     if status == 0 {
         return Ok(());
     }
-    let mut why = match (security, status) {
+    let mut why = match (proof, status) {
         (_, 2) => "the server takes no more attempts for now",
-        (VNC_AUTHENTICATION, _) => "the server refused the password",
-        _ => "the server refused the connection",
+        (Proof::Challenge, _) => "the server refused the password",
+        (Proof::Login, _) => "the server refused the user name or the password",
+        (Proof::None, _) => "the server refused the connection",
     }
     .to_string();
     // Only 3.8 gives a reason, and a server that closes without one refused all the same.
@@ -200,10 +315,9 @@ fn result(stream: &mut impl Read, version: Version, security: u8) -> Result<(), 
     {
         why = format!("{why}: {reason}");
     }
-    Err(if security == VNC_AUTHENTICATION {
-        Failure::Refused(why)
-    } else {
-        Failure::Lost(why)
+    Err(match proof {
+        Proof::None => Failure::Lost(why),
+        Proof::Challenge | Proof::Login => Failure::Refused(why),
     })
 }
 
@@ -241,9 +355,24 @@ mod tests {
     use super::*;
 
     /// A server that says all it has to say at once, and what the client answered.
+    #[derive(Default)]
     struct Script<'a> {
         says: &'a [u8],
         heard: Vec<u8>,
+        /// Whether the connection can be encrypted, and how much was heard before it was.
+        tls: bool,
+        clear: Option<usize>,
+    }
+
+    impl Stream for Script<'_> {
+        fn can_encrypt(&self) -> bool {
+            self.tls
+        }
+
+        fn encrypt(&mut self) -> Result<(), Failure> {
+            self.clear = Some(self.heard.len());
+            Ok(())
+        }
     }
 
     impl Read for Script<'_> {
@@ -266,10 +395,109 @@ mod tests {
         let says = parts.concat();
         let mut script = Script {
             says: &says,
-            heard: Vec::new(),
+            ..Script::default()
         };
-        let opened = open(&mut script, password);
+        let opened = open(&mut script, &with("", password));
         (opened, script.heard)
+    }
+
+    fn with<'a>(username: &'a str, password: &'a str) -> Credentials<'a> {
+        Credentials {
+            username,
+            password,
+            certified: false,
+            vencrypt: true,
+        }
+    }
+
+    /// Shake hands with a server that offers VeNCrypt with `kinds` beside no authentication: how
+    /// it went, what was heard past the version, and how much of that in the clear.
+    fn shake_encrypted(
+        kinds: &[u32],
+        rest: &[&[u8]],
+        credentials: &Credentials,
+    ) -> (Result<Init, Failure>, Vec<u8>, Option<usize>) {
+        let kinds: Vec<u8> = kinds.iter().flat_map(|kind| kind.to_be_bytes()).collect();
+        let count = [(kinds.len() / 4) as u8];
+        let says: [&[u8]; 5] = [
+            b"RFB 003.008\n\x02\x01\x13",
+            b"\0\x02\0",
+            &count,
+            &kinds,
+            &rest.concat(),
+        ];
+        let says = says.concat();
+        let mut script = Script {
+            says: &says,
+            tls: true,
+            ..Script::default()
+        };
+        let opened = open(&mut script, credentials);
+        let clear = script.clear.map(|clear| clear - 12);
+        (opened, script.heard.split_off(12), clear)
+    }
+
+    #[test]
+    fn a_server_with_a_certificate_hears_the_login_over_tls_alone() {
+        let (init, all) = (init(), [256, 257, 258, 259, 261, 262]);
+        let picked = |kind: u32| [&[VENCRYPT, 0, 2][..], &kind.to_be_bytes()].concat();
+        let (opened, heard, clear) =
+            shake_encrypted(&all, &[&[1], OK, &init], &with("me", "secret"));
+        assert!(opened.is_ok(), "{opened:?}");
+        assert_eq!((&heard[..7], clear), (&picked(X509_PLAIN)[..], Some(7)));
+        assert_eq!(heard[7..], *b"\0\0\0\x02\0\0\0\x06mesecret\x01");
+
+        let (opened, heard, clear) =
+            shake_encrypted(&all, &[&[1], &CHALLENGE, OK, &init], &with("", "pw"));
+        assert!(opened.is_ok(), "{opened:?}");
+        assert_eq!((&heard[..7], clear), (&picked(X509_VNC)[..], Some(7)));
+        assert_eq!(heard[7..23], response("pw", CHALLENGE));
+
+        let (opened, heard, _) = shake_encrypted(&[261, 260], &[&[1], OK, &init], &with("", ""));
+        assert!(opened.is_ok(), "{opened:?}");
+        assert_eq!(heard, [picked(X509_NONE), vec![1]].concat());
+    }
+
+    #[test]
+    fn a_server_without_a_certificate_is_told_nothing() {
+        let me = with("me", "secret");
+        let (opened, heard, clear) = shake_encrypted(&[256, 257, 258, 259], &[], &me);
+        assert_eq!((opened, clear), (Err(Failure::Anonymous), None));
+        assert_eq!(heard, [VENCRYPT, 0, 2]);
+        // Its other types are for a connection of their own, and with a certificate pinned not
+        // even for that.
+        let mut other = Credentials {
+            vencrypt: false,
+            ..me
+        };
+        let says = [b"RFB 003.008\n\x02\x01\x13", OK, &init()].concat();
+        let shake = |credentials: &Credentials| {
+            let mut script = Script {
+                says: &says,
+                tls: true,
+                ..Script::default()
+            };
+            (open(&mut script, credentials), script.heard)
+        };
+        assert!(shake(&other).0.is_ok());
+        other.certified = true;
+        let (opened, heard) = shake(&other);
+        assert!(matches!(opened, Err(Failure::Refused(_))), "{opened:?}");
+        assert_eq!(heard.len(), 12, "the version alone");
+    }
+
+    #[test]
+    fn a_login_the_server_refuses_is_not_repeated() {
+        let why = text("no");
+        let (opened, _, _) =
+            shake_encrypted(&[262], &[&[1], &[0, 0, 0, 1], &why], &with("me", "secret"));
+        let refused = "the server refused the user name or the password: no";
+        assert_eq!(opened, Err(Failure::Refused(refused.into())));
+        for credentials in [with("me", ""), with("", "secret")] {
+            let (opened, heard, _) = shake_encrypted(&[262], &[], &credentials);
+            assert!(matches!(opened, Err(Failure::Refused(_))), "{opened:?}");
+            assert_eq!(heard, [VENCRYPT, 0, 2]);
+        }
     }
 
     const OK: &[u8] = &[0; 4];
