@@ -162,6 +162,10 @@ pub fn main(args: &[String], prog: &str) -> i32 {
         }
         Err(error) => {
             eprintln!("{prog}: {error}");
+            if args.first().is_some_and(|verb| verb == "install") {
+                // The Windows installer runs this and shows nothing of what it prints.
+                note_warning(&format!("The service was not installed: {error}."));
+            }
             1
         }
     }

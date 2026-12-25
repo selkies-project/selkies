@@ -1,0 +1,33 @@
+#!/bin/sh
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Pack the Windows programs build.sh left in a directory into the installer
+# selkies-<version>-x86_64.msi beside them (selkies.wxs). It is a step of its
+# own so that the programs can be signed before they go in.
+#
+# wixl, of GNOME's msitools, builds it on any system. It has no element for the
+# search for a folder and leaves the properties a search sets out of the ones
+# that reach the elevated half of an installation, so both are written into the
+# finished tables.
+#
+# Usage: msi.sh <directory> <version>
+set -eu
+
+DIR="$(cd "${1:?usage: msi.sh <directory> <version>}" && pwd)"
+VERSION="${2:?usage: msi.sh <directory> <version>}"
+HERE="$(dirname "$(readlink -f "$0")")"
+# Windows Installer compares three numbers and takes no suffix
+NUMBERS="$(printf '%s' "${VERSION}" | sed -nE 's/^([0-9]+\.[0-9]+\.[0-9]+)((a|b|rc)[0-9]+|\.(post|dev)[0-9]+)?$/\1/p')"
+[ -n "${NUMBERS}" ] || { echo "msi.sh: ${VERSION} is not a version (1.2.3, 2.0.0rc0)" >&2; exit 1; }
+MSI="${DIR}/selkies-${VERSION}-x86_64.msi"
+
+wixl --arch x64 --ext ui -D "Version=${NUMBERS}" -D "FullVersion=${VERSION}" -D "Files=${DIR}" \
+    --output "${MSI}" "${HERE}/selkies.wxs"
+# shellcheck disable=SC2016  # the backquotes are the tables' own
+msibuild "${MSI}" -q 'CREATE TABLE `DrLocator` (`Signature_` CHAR(72) NOT NULL, `Parent` CHAR(72), `Path` CHAR(255), `Depth` SHORT PRIMARY KEY `Signature_`, `Parent`, `Path`)' \
+    "INSERT INTO \`DrLocator\` (\`Signature_\`, \`Path\`, \`Depth\`) VALUES ('HandMade', '[ProgramFiles64Folder]Selkies', 0)" \
+    "INSERT INTO \`AppSearch\` (\`Property\`, \`Signature_\`) VALUES ('HANDMADE', 'HandMade')" \
+    "UPDATE \`Property\` SET \`Value\` = 'NEWER;REPLACED;SERVICEFOUND;HANDMADE' WHERE \`Property\` = 'SecureCustomProperties'"
+echo "${MSI}"

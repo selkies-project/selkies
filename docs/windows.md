@@ -9,23 +9,57 @@ On Windows the server streams the desktop of the signed-in user through Win32. A
 
 ## Requirements
 
-- Windows 10 or 11 on x64, with the [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe). Without it the server does not start, and Windows reports a missing `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`, or `MSVCP140.dll`.
+- Windows 10 or 11 on x64. The program of a release brings every library it needs. One you build yourself with MSVC may need the [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 - A sound output for the desktop's audio. A machine without sound hardware needs a virtual one; see [Windows drivers](windows-drivers.md).
 - Nothing else for the screen, the keyboard, the pointer, the clipboard, or file transfer. Gamepads, virtual monitors, and printing each need a driver of their own, listed under [Windows drivers](windows-drivers.md).
 
 Run the server in the session whose desktop it streams, by hand or through [the service](#as-a-service). A window of a program running as administrator takes input only from a server that runs as administrator too.
 
-## Run
+## Install
+
+Download `selkies-<version>-x86_64.msi` from the [release](https://github.com/selkies-project/selkies/releases/latest) and open it. It installs Selkies for every user of the computer, in `C:\Program Files\Selkies`, with the [display agent](windows-drivers.md#virtual-monitors) and the licenses beside it, and asks for two things, both off unless you tick them:
+
+- **Start it when somebody signs in** installs [the service](#as-a-service), with the server on port 8080.
+- **Let private networks reach it** adds a rule to Windows' firewall that lets others connect to this program alone, over TCP and UDP, in networks Windows has as private. Without it only a browser on the same computer reaches the server, until Windows asks about a server you start by hand.
+
+The last page offers to set your password. The server does not start without one, and each user who streams has their own: **Selkies password** in the Start menu asks for it again. Within a minute the page is at `http://localhost:8080`. Sign in with the name of your Windows account.
+
+The installer is not signed yet, so Windows warns that its publisher is unknown. Check that the file is the one the project built:
 
 ```
-selkies.exe --port 8080 --basic-auth-password-file "%LOCALAPPDATA%\Selkies\password.txt"
+gh attestation verify selkies-<version>-x86_64.msi --repo selkies-project/selkies
 ```
 
-Make that file first. This asks for the password, without showing it, and keeps it where only you, SYSTEM, and the Administrators may read it:
+### Upgrade and remove
+
+Open the installer of a newer version to upgrade. It stops the service, exchanges the programs, and starts the service again; its arguments, the firewall rule, and every user's password and settings stay. A server that was started by hand goes on with the old version until you restart it. An older version is refused while a newer one is installed.
+
+Remove Selkies in Windows' settings under **Apps**. The service goes too, one that `selkies.exe service install` made included, and so does the firewall rule. What each user has in `%LOCALAPPDATA%\Selkies` stays; delete it by hand.
+
+### Without a dialog
+
+In a prompt started as administrator, `Service` and `Firewall` name the two choices:
+
+```
+msiexec /i selkies-<version>-x86_64.msi ADDLOCAL=Selkies,Service,Firewall /qn
+```
+
+Add `/l*v selkies.log` for a log. Where the service cannot be installed, nothing is, and the Application log of the Event Viewer says why.
+
+An upgrade keeps them and needs no `ADDLOCAL`. For a server with other arguments, leave `Service` out and install the service [with your own](#as-a-service), or change the one that is there: remove it with `service uninstall` and install it again. The installer takes no password, since its log holds what it is given.
+
+The folder is fixed, because the service runs what is in it as SYSTEM. For the same reason the installer refuses a `C:\Program Files\Selkies` that it did not make itself: remove a service that runs from there, move the folder elsewhere, and start again.
+
+## Run by hand
+
+A release also has the server as one file, `selkies-<version>-x86_64.exe`, which needs no installation. The commands below call it `selkies.exe`; an installed one is `"C:\Program Files\Selkies\selkies.exe"`.
 
 ```
 selkies.exe service password
+selkies.exe --port 8080 --basic-auth-password-file "%LOCALAPPDATA%\Selkies\password.txt"
 ```
+
+The first asks for the password, without showing it, and keeps it where only you, SYSTEM, and the Administrators may read it.
 
 Every setting and its environment variable are in [Settings](settings.md). As on Linux, the server refuses to start without a password unless authentication is turned off on purpose. The settings of the X11, Wayland, and desktop shell backends, `--unix-socket`, and `--publish-input-devices` have no effect on Windows.
 
@@ -43,7 +77,7 @@ icacls C:\selkies\tokens.json /inheritance:r /grant:r "%USERNAME%:F" "*S-1-5-18:
 
 ### As a service
 
-The service starts the server when somebody signs in, and again when it fails. In a prompt started as administrator, with Selkies in a folder only administrators may change, such as `C:\Program Files\Selkies`:
+The service starts the server when somebody signs in, and again when it fails. The installer sets it up with the server's defaults. To choose the arguments yourself, or without the installer, use a prompt started as administrator, with Selkies in a folder only administrators may change:
 
 ```
 selkies.exe service install --port 8080 --basic-auth-password-file AppData\Local\Selkies\password.txt
