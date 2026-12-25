@@ -268,6 +268,8 @@ jobs:
         run: cargo test --locked -p pixelflux --test wayland_keyboard_focus -- --include-ignored
       - name: An output past the capture size bound is refused with an error
         run: cargo test --locked -p pixelflux --test wayland_output_bounds -- --include-ignored
+      - name: A window shown again on its surface is listed again
+        run: cargo test --locked -p pixelflux --test wayland_toplevel_list -- --include-ignored
       - name: A display keeps its refresh under a thinner stream, on X11 and the compositor
         run: cargo test --locked -p pixelflux --test display_rate -- --include-ignored
       - name: Test the non-GPL pixelflux configuration

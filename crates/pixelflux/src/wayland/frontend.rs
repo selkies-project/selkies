@@ -1755,7 +1755,8 @@ impl CompositorHandler for AppState {
 
         let mut foreign_update = None;
         if let Some(handle) = with_states(surface, |states| {
-            states.data_map.get::<ForeignToplevelHandle>().cloned()
+            let slot = states.data_map.get::<ListedToplevel>()?;
+            slot.0.lock().unwrap().clone()
         }) && let Some(window) = self
             .space
             .elements()
@@ -3413,6 +3414,12 @@ impl DmabufHandler for AppState {
     }
 }
 
+/// The handle `ext_foreign_toplevel_list_v1` lists a surface's toplevel under, kept on the
+/// surface. A surface outlives its toplevel: an application that hides a window and shows it
+/// again makes another on the same one, listed under a handle of its own.
+#[derive(Default)]
+struct ListedToplevel(Mutex<Option<ForeignToplevelHandle>>);
+
 impl ImageCaptureSourceHandler for AppState {
     fn source_destroyed(&mut self, _source: ImageCaptureSource) {}
 }
@@ -4710,7 +4717,10 @@ impl XdgShellHandler for AppState {
             .new_toplevel::<AppState>(title.unwrap_or_default(), app_id.unwrap_or_default());
 
         with_states(surface.wl_surface(), |states| {
-            states.data_map.insert_if_missing(|| handle)
+            let slot = states
+                .data_map
+                .get_or_insert_threadsafe(ListedToplevel::default);
+            *slot.0.lock().unwrap() = Some(handle);
         });
     }
     /// Register a new popup (menu, tooltip, combo-box list) with the `PopupManager`, constrain
@@ -4969,7 +4979,8 @@ impl XdgShellHandler for AppState {
             self.refocus_pointer();
         }
         if let Some(handle) = with_states(surface.wl_surface(), |states| {
-            states.data_map.get::<ForeignToplevelHandle>().cloned()
+            let slot = states.data_map.get::<ListedToplevel>()?;
+            slot.0.lock().unwrap().take()
         }) {
             self.foreign_toplevel_list.remove_toplevel(&handle);
         }
