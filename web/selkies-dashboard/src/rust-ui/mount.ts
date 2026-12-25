@@ -8,10 +8,12 @@
  * Browser host bootstrap for the opt-in pure-Rust WebAssembly UI overlay.
  *
  * Creates the full-viewport transparent overlay `<canvas>` inside
- * `#dashboard-root`, probes WebGL 2 hardware capability (`InterfacePicture` vs.
+ * `#dashboard-root` (with `pointer-events: none` at all times for true desktop
+ * pass-through), probes WebGL 2 hardware capability (`InterfacePicture` vs.
  * `CpuPicture`), loads `selkies_ui_wasm.wasm` through `WasmUiBridge`, wires
- * `ResizeObserver`, `devicePixelRatio`, pointer, wheel, touch, keyboard, and
- * dashboard-only gamepad polling, and starts `CoreBridge`.
+ * `ResizeObserver`, `devicePixelRatio`, three-state hit-tested pointer/wheel/touch
+ * routing, host cursor hints, keyboard, and dashboard-only gamepad polling, and
+ * starts `CoreBridge`.
  * @module
  */
 import { resolveLocale } from '@/i18n';
@@ -20,8 +22,17 @@ import { oneOf } from '../../../selkies-web-core/lib/narrow.ts';
 import { CoreBridge, fetchPresetsJson, resolveRustShell } from './core-bridge';
 import { CpuPicture, InterfacePicture, detectRealGpu } from './interface-picture';
 import {
+  CURSOR_DEFAULT,
+  CURSOR_EW_RESIZE,
+  CURSOR_GRAB,
+  CURSOR_GRABBING,
+  CURSOR_POINTER,
+  HIT_BACKDROP_DISMISS,
+  HIT_PASS_THROUGH,
+  HIT_UI_CONTROL,
   RUST_SHELL_IDS,
   WasmUiBridge,
+  type CursorKind,
   type RustShellId,
   type WasmKeyCode,
   type WasmMouseButton,
@@ -53,6 +64,14 @@ const STANDARD_PAD_MAP: ReadonlyArray<readonly [number, WasmPadButton]> = [
   [15, 'right'],
   [16, 'guide'],
 ];
+
+const CURSOR_CSS: Readonly<Record<CursorKind, string>> = {
+  [CURSOR_DEFAULT]: '',
+  [CURSOR_POINTER]: 'pointer',
+  [CURSOR_GRAB]: 'grab',
+  [CURSOR_GRABBING]: 'grabbing',
+  [CURSOR_EW_RESIZE]: 'ew-resize',
+};
 
 const KEY_NAME_MAP: Readonly<Record<string, WasmKeyCode>> = {
   ArrowUp: 'arrow_up',
@@ -207,6 +226,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   if (!gpuPicture) {
     cpuPicture = new CpuPicture(canvas);
   }
+  console.info(`[selkies-ui] renderer: ${gpuPicture ? 'webgl2' : 'canvas2d'}`);
 
   const [bridge, presetsJson] = await Promise.all([
     WasmUiBridge.load(),
@@ -241,6 +261,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     presets_json: presetsJson,
     transport: initialTransport,
     is_secondary_display: isSecondaryDisplay,
+    pelorus: window.__SELKIES_PELORUS__ === true,
   });
 
   // Gamepad polling runs ONLY while the dashboard captures input (zero idle CPU).
@@ -360,10 +381,22 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
   darkMql?.addEventListener('change', onDarkChange);
 
-  // Synchronous capture-phase DOM input routing so hit-tested UI controls and
-  // open overlays intercept events before selkies-web-core and preserve browser
-  // user-gesture activation for fullscreen, virtual keyboard, uploads, and popups.
+  // Manage body cursor override strictly while hovering or dragging overlay controls.
+  let appliedCursor = '';
+  const syncCursor = (active: boolean): void => {
+    const next = active ? CURSOR_CSS[bridge.cursor()] : '';
+    if (next !== appliedCursor) {
+      appliedCursor = next;
+      document.body.style.cursor = next;
+    }
+  };
+
+  // Three-state synchronous capture-phase DOM input routing:
+  // - HIT_PASS_THROUGH (0): untouched pass-through to selkies-web-core.
+  // - HIT_UI_CONTROL (1) or active drag: intercept and forward to WASM with cursor hint.
+  // - HIT_BACKDROP_DISMISS (2): intercept press/release so WASM dismisses the topmost overlay.
   let activePointerId: number | null = null;
+  let hoverActive = false;
 
   const onPointerDown = (event: PointerEvent): void => {
     if (event.pointerType === 'touch') {
@@ -375,7 +408,26 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     }
     const x = event.clientX;
     const y = event.clientY;
-    if (!bridge.inputCaptured() && !bridge.hitTest(x, y)) return;
+    const ownsDrag = activePointerId === event.pointerId;
+    const hit = bridge.hitTest(x, y);
+
+    if (hit === HIT_PASS_THROUGH && !ownsDrag) {
+      syncCursor(false);
+      if (document.activeElement === canvas) {
+        canvas.blur();
+      }
+      if (bridge.inputCaptured()) {
+        // Release keyboard capture back to the remote desktop without blocking this click.
+        coreBridge?.dispatchInput({
+          kind: 'pointer_down',
+          x,
+          y,
+          button: mouseButtonOf(event.button),
+        });
+      }
+      return;
+    }
+
     activePointerId = event.pointerId;
     event.stopImmediatePropagation();
     event.preventDefault();
@@ -385,19 +437,37 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       y,
       button: mouseButtonOf(event.button),
     });
+    if (hit === HIT_BACKDROP_DISMISS) {
+      hoverActive = false;
+      syncCursor(false);
+    } else {
+      hoverActive = true;
+      syncCursor(true);
+    }
   };
 
   const onPointerMove = (event: PointerEvent): void => {
     if (event.pointerType === 'touch') return;
     const x = event.clientX;
     const y = event.clientY;
-    const captured = bridge.inputCaptured();
     const ownsDrag = activePointerId === event.pointerId;
-    if (!captured && !ownsDrag && !bridge.hitTest(x, y)) return;
-    if (captured || ownsDrag) {
-      event.stopImmediatePropagation();
+    const hit = bridge.hitTest(x, y);
+
+    if (ownsDrag || hit === HIT_UI_CONTROL) {
+      if (ownsDrag) {
+        event.stopImmediatePropagation();
+      }
+      coreBridge?.dispatchInput({ kind: 'pointer_move', x, y });
+      hoverActive = true;
+      syncCursor(true);
+      return;
     }
-    coreBridge?.dispatchInput({ kind: 'pointer_move', x, y });
+
+    syncCursor(false);
+    if (hoverActive) {
+      hoverActive = false;
+      coreBridge?.dispatchInput({ kind: 'pointer_move', x, y });
+    }
   };
 
   const onPointerUp = (event: PointerEvent): void => {
@@ -406,7 +476,13 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     const y = event.clientY;
     const ownsDrag = activePointerId === event.pointerId;
     if (ownsDrag) activePointerId = null;
-    if (!ownsDrag && !bridge.inputCaptured() && !bridge.hitTest(x, y)) return;
+    const hit = bridge.hitTest(x, y);
+
+    if (!ownsDrag && hit === HIT_PASS_THROUGH) {
+      syncCursor(false);
+      return;
+    }
+
     event.stopImmediatePropagation();
     event.preventDefault();
     coreBridge?.dispatchInput({
@@ -415,25 +491,32 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       y,
       button: mouseButtonOf(event.button),
     });
+    syncCursor(bridge.hitTest(x, y) === HIT_UI_CONTROL);
   };
 
   const onPointerCancel = (event: PointerEvent): void => {
-    if (activePointerId === event.pointerId) activePointerId = null;
+    if (activePointerId === event.pointerId) {
+      activePointerId = null;
+      syncCursor(false);
+    }
   };
 
   const onWheel = (event: WheelEvent): void => {
     const x = event.clientX;
     const y = event.clientY;
-    if (!bridge.inputCaptured() && !bridge.hitTest(x, y)) return;
+    const hit = bridge.hitTest(x, y);
+    if (hit === HIT_PASS_THROUGH && activePointerId === null) return;
     event.stopImmediatePropagation();
     event.preventDefault();
-    coreBridge?.dispatchInput({
-      kind: 'scroll',
-      x,
-      y,
-      dx: event.deltaX,
-      dy: event.deltaY,
-    });
+    if (hit === HIT_UI_CONTROL) {
+      coreBridge?.dispatchInput({
+        kind: 'scroll',
+        x,
+        y,
+        dx: event.deltaX,
+        dy: event.deltaY,
+      });
+    }
   };
 
   // Single-finger touch tap and swipe recognizer for mobile/tablet overlays.
@@ -451,7 +534,8 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     const t = event.touches[0];
     const x = t.clientX;
     const y = t.clientY;
-    const captured = bridge.inputCaptured() || bridge.hitTest(x, y);
+    const hit = bridge.hitTest(x, y);
+    const captured = hit !== HIT_PASS_THROUGH;
     const edgeSwipeCandidate = !captured && y <= 64;
     if (!captured && !edgeSwipeCandidate) {
       touchStart = null;
@@ -549,6 +633,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
 
   return {
     dispose(): void {
+      syncCursor(false);
       setGamepadPolling(false);
       resizeObserver.disconnect();
       window.removeEventListener('resize', syncViewport);

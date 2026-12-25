@@ -17,11 +17,35 @@
  * @module
  */
 import { getRoutePrefix } from '@/utils';
-import { fields, isRecord, oneOf, parseJson, stringOr } from '../../../selkies-web-core/lib/narrow.ts';
+import { fields, isRecord, numberOr, oneOf, parseJson, stringOr } from '../../../selkies-web-core/lib/narrow.ts';
 import type { CpuPicture, InterfacePicture } from './interface-picture';
 
 /** Expected `selkies_ui_abi_version()` constant matching `crates/selkies-ui`. */
 export const EXPECTED_ABI_VERSION = 1;
+
+/** Pointer hits transparent desktop space and passes through to the remote stream. */
+export const HIT_PASS_THROUGH = 0;
+/** Pointer hits an interactive control, panel, overlay, or active drag handle. */
+export const HIT_UI_CONTROL = 1;
+/** Pointer hits the dismissible backdrop outside an open overlay, modal, or dropdown. */
+export const HIT_BACKDROP_DISMISS = 2;
+
+/** Three-state hit-test result matching `crates/selkies-ui/src/runtime.rs::HitResult`. */
+export type HitResult = 0 | 1 | 2;
+
+/** Default arrow cursor hint. */
+export const CURSOR_DEFAULT = 0;
+/** Hand pointer cursor hint over interactive controls. */
+export const CURSOR_POINTER = 1;
+/** Open-hand grab cursor hint over draggable handles. */
+export const CURSOR_GRAB = 2;
+/** Closed-hand grabbing cursor hint during active handle drags. */
+export const CURSOR_GRABBING = 3;
+/** Horizontal resize cursor hint over or while dragging range sliders. */
+export const CURSOR_EW_RESIZE = 4;
+
+/** Cursor icon hint matching `crates/selkies-ui/src/runtime.rs::CursorKind`. */
+export type CursorKind = 0 | 1 | 2 | 3 | 4;
 
 /** Built-in pure-Rust UI shell identifiers. */
 export type RustShellId = 'tactile' | 'aura' | 'vector01' | 'pulse';
@@ -127,6 +151,57 @@ export interface WasmInitConfig {
   presets_json: string | null;
   transport: WasmTransportKind;
   is_secondary_display: boolean;
+  pelorus?: boolean;
+}
+
+/** Remote MPRIS media player payload serialized into `WasmEvent::media_player`. */
+export interface WasmMediaPlayerInfo {
+  id: string;
+  state: string;
+  title: string;
+  artist: string;
+  album: string;
+  can_next: boolean;
+  can_previous: boolean;
+  can_seek: boolean;
+  shuffle: boolean | null;
+  repeat: string | null;
+  volume: number | null;
+  length_secs: number;
+  position_secs: number;
+}
+
+/** Full live gamepad snapshot payload serialized into `WasmEvent::gamepads_snapshot`. */
+export interface WasmGamepadSnapshot {
+  index: number;
+  name: string;
+  buttons: number[];
+  axes: number[];
+}
+
+/** Remote file entry serialized into `WasmEvent::files_list`. */
+export interface WasmFileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number | null;
+  mtime: string;
+}
+
+/** Remote application entry serialized into `WasmEvent::apps_list`. */
+export interface WasmAppEntry {
+  name: string;
+  full_name: string;
+  description: string;
+  category: string;
+  installed: boolean;
+  running_job: string | null;
+}
+
+/** Host audio device entry serialized into `WasmEvent::audio_devices`. */
+export interface WasmAudioDeviceEntry {
+  id: string;
+  label: string;
 }
 
 /** Host-to-WASM event pushed via `selkies_ui_push_event`. */
@@ -180,7 +255,46 @@ export type WasmEvent =
   | { type: 'presets'; json: string }
   | { type: 'toggle_dashboard' }
   | { type: 'toast'; level: 'info' | 'success' | 'warn' | 'error'; message: string }
-  | { type: 'theme'; dark: boolean };
+  | { type: 'theme'; dark: boolean }
+  | {
+      type: 'stream_info';
+      backend: string;
+      capture: string;
+      zero_copy: boolean;
+      encoder_name: string;
+      hardware_encode: boolean;
+      decoder_name: string;
+      hardware_decode: boolean;
+      gpu_name: string;
+      resolution_label: string;
+    }
+  | { type: 'media_player'; player: WasmMediaPlayerInfo | null }
+  | { type: 'gamepad_button'; index: number; button: number; value: number }
+  | { type: 'gamepad_axis'; index: number; axis: number; value: number }
+  | { type: 'gamepads_snapshot'; pads: WasmGamepadSnapshot[] }
+  | { type: 'clipboard'; text: string; truncated: boolean; secret: boolean }
+  | { type: 'files_list'; cwd: string; entries: WasmFileEntry[]; error: string | null }
+  | { type: 'apps_list'; entries: WasmAppEntry[]; command_enabled: boolean }
+  | {
+      type: 'audio_devices';
+      inputs: WasmAudioDeviceEntry[];
+      outputs: WasmAudioDeviceEntry[];
+      selected_input: string;
+      selected_output: string;
+    }
+  | {
+      type: 'restore_prefs';
+      activator_x?: number;
+      activator_y?: number;
+      activator_edge?: string;
+      stats_mode?: number;
+      stats_x?: number;
+      stats_y?: number;
+      translucency?: number;
+      pelorus?: boolean;
+      touch_gamepad?: boolean;
+      gamepad_rumble?: boolean;
+    };
 
 /** Typed command emitted from `selkies-ui` matching `crates/selkies-ui/src/contract.rs::UiCommand`. */
 export type UiCommand =
@@ -192,7 +306,21 @@ export type UiCommand =
   | { kind: 'set_recording'; data: boolean }
   | { kind: 'set_input_ownership'; data: WasmInputOwnership }
   | { kind: 'wm_action'; data: Record<string, unknown> }
-  | { kind: 'disconnect' };
+  | { kind: 'disconnect' }
+  | { kind: 'media_control'; data: { action: string; value?: unknown } }
+  | { kind: 'launch_second_display'; data: { direction: string } }
+  | { kind: 'set_touch_gamepad'; data: boolean }
+  | { kind: 'set_gamepad_rumble'; data: boolean }
+  | { kind: 'browse_files'; data: { path: string } }
+  | { kind: 'download_file'; data: { path: string } }
+  | { kind: 'upload_file' }
+  | { kind: 'apps_action'; data: { op: string; app?: string; job_id?: string } }
+  | { kind: 'copy_share_link'; data: { slot: string } }
+  | { kind: 'select_audio_device'; data: { kind: 'input' | 'output'; device_id: string } }
+  | { kind: 'copy_clipboard_secret' }
+  | { kind: 'set_clipboard_text'; data: string }
+  | { kind: 'set_stats_overlay'; data: { mode: number; x_frac: number; y_frac: number } }
+  | { kind: 'save_activator_position'; data: { x_frac: number; y_frac: number; edge: string } };
 
 type WasmFn0 = () => number;
 type WasmFn0Void = () => void;
@@ -215,6 +343,9 @@ interface WasmUiExports {
   selkies_ui_changed: WasmFn0;
   selkies_ui_hit_test: WasmFn2;
   selkies_ui_input_captured: WasmFn0;
+  selkies_ui_cursor: WasmFn0;
+  selkies_ui_stats_active: WasmFn0;
+  selkies_ui_media_panel_open: WasmFn0;
   selkies_ui_take_commands: WasmFn0;
   selkies_ui_draw_gpu: WasmFn0;
   selkies_ui_invalidate_gpu: WasmFn0Void;
@@ -227,6 +358,7 @@ interface WasmUiExports {
 const DISPLAY_MODES: readonly WasmDisplayMode[] = ['windowed', 'fullscreen', 'seamless'] as const;
 const INPUT_OWNERSHIPS: readonly WasmInputOwnership[] = ['hub', 'streaming', 'gaming_lock', 'osd_captured'] as const;
 const STREAM_KINDS: readonly WasmStreamKind[] = ['video', 'audio', 'microphone', 'gamepad', 'clipboard'] as const;
+const AUDIO_DEVICE_KINDS: readonly ('input' | 'output')[] = ['input', 'output'] as const;
 
 /**
  * Runtime guard for a WebAssembly export function with an exact parameter count.
@@ -271,6 +403,9 @@ function validateExports(exports: WebAssembly.Exports): WasmUiExports {
     selkies_ui_changed: requireExport<WasmFn0>(exports, 'selkies_ui_changed', 0),
     selkies_ui_hit_test: requireExport<WasmFn2>(exports, 'selkies_ui_hit_test', 2),
     selkies_ui_input_captured: requireExport<WasmFn0>(exports, 'selkies_ui_input_captured', 0),
+    selkies_ui_cursor: requireExport<WasmFn0>(exports, 'selkies_ui_cursor', 0),
+    selkies_ui_stats_active: requireExport<WasmFn0>(exports, 'selkies_ui_stats_active', 0),
+    selkies_ui_media_panel_open: requireExport<WasmFn0>(exports, 'selkies_ui_media_panel_open', 0),
     selkies_ui_take_commands: requireExport<WasmFn0>(exports, 'selkies_ui_take_commands', 0),
     selkies_ui_draw_gpu: requireExport<WasmFn0>(exports, 'selkies_ui_draw_gpu', 0),
     selkies_ui_invalidate_gpu: requireExport<WasmFn0Void>(exports, 'selkies_ui_invalidate_gpu', 0),
@@ -320,6 +455,75 @@ function parseUiCommand(raw: unknown): UiCommand | null {
       return isRecord(raw.data) ? { kind: 'wm_action', data: raw.data } : null;
     case 'disconnect':
       return { kind: 'disconnect' };
+    case 'media_control': {
+      const data = fields(raw.data);
+      const action = stringOr(data.action);
+      return action ? { kind: 'media_control', data: { action, value: data.value } } : null;
+    }
+    case 'launch_second_display': {
+      const data = fields(raw.data);
+      const direction = stringOr(data.direction);
+      return direction ? { kind: 'launch_second_display', data: { direction } } : null;
+    }
+    case 'set_touch_gamepad':
+      return typeof raw.data === 'boolean' ? { kind: 'set_touch_gamepad', data: raw.data } : null;
+    case 'set_gamepad_rumble':
+      return typeof raw.data === 'boolean' ? { kind: 'set_gamepad_rumble', data: raw.data } : null;
+    case 'browse_files': {
+      const data = fields(raw.data);
+      const path = stringOr(data.path);
+      return path !== undefined ? { kind: 'browse_files', data: { path } } : null;
+    }
+    case 'download_file': {
+      const data = fields(raw.data);
+      const path = stringOr(data.path);
+      return path ? { kind: 'download_file', data: { path } } : null;
+    }
+    case 'upload_file':
+      return { kind: 'upload_file' };
+    case 'apps_action': {
+      const data = fields(raw.data);
+      const op = stringOr(data.op);
+      if (!op) return null;
+      const app = stringOr(data.app);
+      const jobId = stringOr(data.job_id);
+      return { kind: 'apps_action', data: { op, app, job_id: jobId } };
+    }
+    case 'copy_share_link': {
+      const data = fields(raw.data);
+      const slot = stringOr(data.slot);
+      return slot ? { kind: 'copy_share_link', data: { slot } } : null;
+    }
+    case 'select_audio_device': {
+      const data = fields(raw.data);
+      const deviceKind = oneOf(data.kind, AUDIO_DEVICE_KINDS);
+      const deviceId = stringOr(data.device_id);
+      return deviceKind && deviceId !== undefined
+        ? { kind: 'select_audio_device', data: { kind: deviceKind, device_id: deviceId } }
+        : null;
+    }
+    case 'copy_clipboard_secret':
+      return { kind: 'copy_clipboard_secret' };
+    case 'set_clipboard_text':
+      return typeof raw.data === 'string' ? { kind: 'set_clipboard_text', data: raw.data } : null;
+    case 'set_stats_overlay': {
+      const data = fields(raw.data);
+      const mode = numberOr(data.mode);
+      const xFrac = numberOr(data.x_frac);
+      const yFrac = numberOr(data.y_frac);
+      return mode !== undefined && xFrac !== undefined && yFrac !== undefined
+        ? { kind: 'set_stats_overlay', data: { mode, x_frac: xFrac, y_frac: yFrac } }
+        : null;
+    }
+    case 'save_activator_position': {
+      const data = fields(raw.data);
+      const xFrac = numberOr(data.x_frac);
+      const yFrac = numberOr(data.y_frac);
+      const edge = stringOr(data.edge);
+      return xFrac !== undefined && yFrac !== undefined && edge
+        ? { kind: 'save_activator_position', data: { x_frac: xFrac, y_frac: yFrac, edge } }
+        : null;
+    }
     default:
       return null;
   }
@@ -439,23 +643,58 @@ export class WasmUiBridge {
   }
 
   /**
-   * Synchronously tests whether logical viewport coordinates `(x, y)` strike an
-   * interactive or opaque UI region.
+   * Synchronously classifies logical viewport coordinates `(x, y)` into
+   * pass-through desktop (`0`), active UI control (`1`), or dismissible overlay
+   * backdrop (`2`).
    * @param x Horizontal coordinate in CSS pixels.
    * @param y Vertical coordinate in CSS pixels.
-   * @returns True when the UI claims the point.
+   * @returns Three-state `HitResult`.
    */
-  hitTest(x: number, y: number): boolean {
-    return this.api.selkies_ui_hit_test(x, y) !== 0;
+  hitTest(x: number, y: number): HitResult {
+    const code = this.api.selkies_ui_hit_test(x, y);
+    if (code === HIT_UI_CONTROL) return HIT_UI_CONTROL;
+    if (code === HIT_BACKDROP_DISMISS) return HIT_BACKDROP_DISMISS;
+    return HIT_PASS_THROUGH;
   }
 
   /**
-   * Synchronously reports whether the UI currently captures keyboard and pointer
+   * Synchronously reports whether the UI currently captures keyboard and gamepad
    * input (for example while a dashboard panel or modal is open).
    * @returns True when input is captured by the overlay.
    */
   inputCaptured(): boolean {
     return this.api.selkies_ui_input_captured() !== 0;
+  }
+
+  /**
+   * Synchronously returns the active pointer cursor hint (`0..4`).
+   * @returns Cursor icon code.
+   */
+  cursor(): CursorKind {
+    const code = this.api.selkies_ui_cursor();
+    if (code === CURSOR_POINTER) return CURSOR_POINTER;
+    if (code === CURSOR_GRAB) return CURSOR_GRAB;
+    if (code === CURSOR_GRABBING) return CURSOR_GRABBING;
+    if (code === CURSOR_EW_RESIZE) return CURSOR_EW_RESIZE;
+    return CURSOR_DEFAULT;
+  }
+
+  /**
+   * Synchronously reports whether telemetry views are active and require live
+   * `statsOpen` streaming from `selkies-web-core`.
+   * @returns True when telemetry should stream.
+   */
+  statsActive(): boolean {
+    return this.api.selkies_ui_stats_active() !== 0;
+  }
+
+  /**
+   * Synchronously reports whether the dashboard is open with an active remote
+   * MPRIS media player (`mediaPanelOpen`).
+   * @returns True when media artwork and live updates should stream.
+   */
+  mediaPanelOpen(): boolean {
+    return this.api.selkies_ui_media_panel_open() !== 0;
   }
 
   /**

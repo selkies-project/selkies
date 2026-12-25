@@ -11,15 +11,17 @@
  * Inbound (`selkies-web-core` to WASM): listens to same-origin `window`
  * messages (`serverSettings`, `clientRoleUpdate`, `viewerGrants`,
  * `pipelineStatusUpdate`, `sidebarButtonStatusUpdate`, `gamingModeUpdate`,
- * `toggleDashboard`, `fileUpload`, `clipboardContentUpdate`, `transportAdvice`)
- * and `selkies-stream-stats` updates, translating them into typed `WasmEvent`
+ * `toggleDashboard`, `fileUpload`, `clipboardContentUpdate`, `transportAdvice`,
+ * `mediaPlayer`, `gamepadButtonUpdate`, `gamepadAxisUpdate`,
+ * `audioDeviceSelected`, `toggleTouchGamepad`), `appsEvent` store updates, and
+ * `selkies-stream-stats` updates, translating them into typed `WasmEvent`
  * payloads.
  *
  * Outbound (WASM to `selkies-web-core`): dispatches every `UiCommand` emitted
  * by the active Rust shell. User-gesture-gated actions (exiting fullscreen,
- * raising the virtual keyboard, triggering the file upload picker, and opening
- * a `#display2` window) run synchronously inside the DOM input callback that
- * produced them.
+ * raising the virtual keyboard, triggering the file upload picker, downloading
+ * files, and opening a `#display2` window) run synchronously inside the DOM
+ * input callback that produced them.
  *
  * Zero-poll rendering: `requestAnimationFrame` is scheduled only when
  * `bridge.changed()` is true or `bridge.tick()` returns a near wakeup; delayed
@@ -27,18 +29,42 @@
  * frames schedule neither.
  * @module
  */
+import * as yaml from 'js-yaml';
+import { listSessionFiles } from '@/lib/session-files';
 import {
+  getLastAudioDevices,
+  getLastClipboardContent,
   getLastServerSettings,
+  getPrefixedKey,
   getRoutePrefix,
   getStorageAppName,
   isViewerUrlMode,
   onCoreMessage,
   serverSettingsOf,
 } from '@/utils';
-import { fields, isRecord, numberOr, oneOf, parseJson, stringOr } from '../../../selkies-web-core/lib/narrow.ts';
+import {
+  appsCatalog,
+  appsSnapshot,
+  jobFinished,
+  jobForApp,
+  sendAppsRequest,
+  subscribeApps,
+} from '../../../selkies-web-core/lib/app-commands.ts';
+import { isPlayerState, trackPosition } from '../../../selkies-web-core/lib/media-player.ts';
 import { switchStreamMode } from '../../../selkies-web-core/lib/mode-switch.ts';
-import { sessionPageURL } from '../../../selkies-web-core/lib/page-url.ts';
-import { sessionAuthHeaders } from '../../../selkies-web-core/lib/session-token.ts';
+import {
+  errorMessage,
+  errorName,
+  fields,
+  hasFields,
+  isRecord,
+  numberOr,
+  oneOf,
+  parseJson,
+  stringOr,
+} from '../../../selkies-web-core/lib/narrow.ts';
+import { sessionPageURL, shareablePageURL } from '../../../selkies-web-core/lib/page-url.ts';
+import { sessionAuthHeaders, withSessionToken } from '../../../selkies-web-core/lib/session-token.ts';
 import { STATS_EVENT } from '../../../selkies-web-core/lib/stream-stats.ts';
 import { NO_GRANTS, isViewerGrants, type ViewerGrants } from '../../../selkies-web-core/lib/viewer-grants.ts';
 import { showVirtualKeyboard } from '../../../selkies-web-core/lib/virtual-keyboard.ts';
@@ -47,6 +73,10 @@ import {
   RUST_SHELL_IDS,
   type RustShellId,
   type UiCommand,
+  type WasmAppEntry,
+  type WasmAudioDeviceEntry,
+  type WasmEvent,
+  type WasmFileEntry,
   type WasmTransportKind,
   type WasmUiBridge,
   type WasmUiInput,
@@ -67,13 +97,36 @@ declare global {
 /** Storage key suffix for persisting the active Rust UI shell per origin+path namespace. */
 export const RUST_SHELL_STORAGE_SUFFIX = '_ui_rust_shell';
 
+/** Host element ID expected by `universalTouchGamepad`. */
+const TOUCH_GAMEPAD_HOST_DIV_ID = 'touch-gamepad-host';
+
+/** Prefixed localStorage keys for Rust UI overlay preferences. */
+const PREF_ACTIVATOR_KEY = 'rust_ui_activator';
+const PREF_STATS_OVERLAY_KEY = 'rust_ui_stats_overlay';
+const PREF_TRANSLUCENCY_KEY = 'rust_ui_translucency';
+const PREF_GAMEPAD_RUMBLE_KEY = 'gamepad_rumble';
+
 /** Maximum delta time passed into `tick()` for a single animation step. */
 const MAX_TICK_DT_MS = 100;
 /** Threshold below which a scheduled wakeup stays on `requestAnimationFrame` instead of `setTimeout`. */
 const RAF_WAKE_THRESHOLD_MS = 32;
+/** Fetch timeout for remote or local proot-apps metadata catalogs. */
+const APPS_CATALOG_TIMEOUT_MS = 10_000;
 
 const ROLES = ['controller', 'collaborator', 'viewer'] as const;
 const TRANSPORTS: readonly WasmTransportKind[] = ['websockets', 'webrtc'] as const;
+const EXPLICIT_DIRECTIONS = ['up', 'down', 'left', 'right'] as const;
+
+const PERSISTED_SERVER_SETTINGS: ReadonlySet<string> = new Set([
+  'scaling_dpi',
+  'video_bitrate',
+  'framerate',
+  'encoder',
+  'rate_control_mode',
+  'video_crf',
+  'audio_bitrate',
+  'webcam_encoder',
+]);
 
 /** Parsed subset of a `QualityPreset` entry used as a fallback if `apply_preset` arrives alone. */
 interface PresetEntry {
@@ -85,6 +138,15 @@ interface PresetEntry {
   use_paint_over_quality?: boolean;
   ten_bit?: boolean;
   chroma_444?: boolean;
+}
+
+/** One entry of the proot-apps metadata YAML catalog. */
+interface CatalogApp {
+  name: string;
+  full_name: string;
+  description: string;
+  category?: string;
+  disabled?: boolean;
 }
 
 /** Configuration passed when constructing `CoreBridge`. */
@@ -108,6 +170,23 @@ function postToCore(message: Record<string, unknown>): void {
 /** Narrowing helper for optional boolean fields. */
 function booleanOr(value: unknown): boolean | undefined {
   return typeof value === 'boolean' ? value : undefined;
+}
+
+/** Runtime guard validating one catalog app entry from `metadata.yml`. */
+function isCatalogApp(entry: unknown): entry is CatalogApp {
+  return hasFields(entry, {
+    name: 'string',
+    full_name: 'string',
+    description: 'string',
+    category: ['string', 'undefined'],
+    disabled: ['boolean', 'undefined'],
+  });
+}
+
+/** Rounds a positive pixel dimension down to the nearest even integer. */
+function roundDownToEven(value: number): number {
+  const n = Math.floor(value);
+  return n >= 2 ? n - (n % 2) : 2;
 }
 
 /** Leaves fullscreen synchronously using the standard or vendor-prefixed API. */
@@ -136,6 +215,33 @@ function parseResolution(text: string | undefined): [number, number] {
   const match = /^(\d+)x(\d+)$/.exec(text.trim());
   if (!match) return [0, 0];
   return [Number.parseInt(match[1], 10) || 0, Number.parseInt(match[2], 10) || 0];
+}
+
+/** Safely reads a localStorage item, returning null when storage is unavailable. */
+function safeGetStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+/** Safely writes a localStorage item, ignoring quota or privacy restrictions. */
+function safeSetStorage(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Storage unavailable in restricted browser contexts.
+  }
+}
+
+/** Safely removes a localStorage item, ignoring privacy restrictions. */
+function safeRemoveStorage(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Storage unavailable in restricted browser contexts.
+  }
 }
 
 /** Parses a preset catalog JSON string into lookup records for `apply_preset`. */
@@ -193,13 +299,9 @@ export function resolveRustShell(
   allowedShells: readonly RustShellId[],
 ): RustShellId {
   const admitted = allowedShells.length > 0 ? allowedShells : RUST_SHELL_IDS;
-  try {
-    const stored = localStorage.getItem(`${getStorageAppName()}${RUST_SHELL_STORAGE_SUFFIX}`);
-    const parsedStored = oneOf(stored, admitted);
-    if (parsedStored) return parsedStored;
-  } catch {
-    // Storage unavailable in restricted browser contexts.
-  }
+  const stored = safeGetStorage(`${getStorageAppName()}${RUST_SHELL_STORAGE_SUFFIX}`);
+  const parsedStored = oneOf(stored, admitted);
+  if (parsedStored) return parsedStored;
   const parsedServer = oneOf(serverDefault, admitted);
   if (parsedServer) return parsedServer;
   return admitted[0];
@@ -207,7 +309,8 @@ export function resolveRustShell(
 
 /**
  * Connects `WasmUiBridge` to `selkies-web-core`, driving the zero-poll render
- * scheduler, input command dispatch, and `window.__selkiesUiAgent`.
+ * scheduler, live telemetry/media/gamepad/files/apps/audio integration,
+ * command dispatch, and `window.__selkiesUiAgent`.
  */
 export class CoreBridge {
   private readonly bridge: WasmUiBridge;
@@ -224,7 +327,24 @@ export class CoreBridge {
   private isViewer: boolean = isViewerUrlMode;
   private viewerGrants: ViewerGrants;
   private lastCaptured = false;
+  private lastStatsActive = false;
+  private lastMediaPanelOpen = false;
+  private lastStreamInfoSig = '';
   private disposed = false;
+
+  private touchGamepadSetup = false;
+  private touchGamepadVisible = false;
+  private touchGamepadHost: HTMLDivElement | null = null;
+
+  private audioDevicesLoaded = false;
+  private audioInputs: WasmAudioDeviceEntry[] = [];
+  private audioOutputs: WasmAudioDeviceEntry[] = [];
+  private selectedAudioInput = '';
+  private selectedAudioOutput = '';
+
+  private appsCatalogEntries: CatalogApp[] = [];
+  private appsCatalogUrl: string | null = null;
+  private appsCatalogFetching = false;
 
   private rafId: number | null = null;
   private wakeTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -232,13 +352,18 @@ export class CoreBridge {
   private wakeScheduledAt: number | null = null;
 
   private readonly unsubCoreMessage: () => void;
+  private readonly unsubApps: () => void;
   private readonly handleStatsEvent = (): void => {
     this.syncStreamStats();
   };
+  private readonly handleDeviceChange = (): void => {
+    void this.enumerateAudioDevices();
+  };
 
   /**
-   * Starts listening to `selkies-web-core` events, seeds cached startup state,
-   * and exposes `window.__selkiesUiAgent`.
+   * Starts listening to `selkies-web-core` events, restores persisted
+   * preferences, seeds cached startup state, and exposes
+   * `window.__selkiesUiAgent`.
    * @param options Bridge wiring dependencies and initial policy state.
    */
   constructor(options: CoreBridgeOptions) {
@@ -254,21 +379,31 @@ export class CoreBridge {
     this.presets = parsePresetCatalog(options.initialPresetsJson);
     this.viewerGrants = isViewerGrants(window.selkiesViewerGrants) ? window.selkiesViewerGrants : NO_GRANTS;
 
+    const cachedAudio = getLastAudioDevices();
+    this.selectedAudioInput = cachedAudio.input ?? '';
+    this.selectedAudioOutput = cachedAudio.output ?? '';
+
     this.unsubCoreMessage = onCoreMessage((message) => {
       this.handleCoreMessage(message);
     });
+    this.unsubApps = subscribeApps(() => {
+      this.pushAppsList();
+    });
     window.addEventListener(STATS_EVENT, this.handleStatsEvent);
+    navigator.mediaDevices?.addEventListener?.('devicechange', this.handleDeviceChange);
 
     window.__selkiesUiAgent = (cmd: string): string => {
       const reply = this.bridge.agentDispatch(cmd);
       this.drainCommands();
       this.syncInputCapture();
+      this.syncOverlaySubscriptions();
       this.scheduleFrame();
       return reply;
     };
 
     this.seedInitialState();
     this.syncInputCapture();
+    this.syncOverlaySubscriptions();
     this.scheduleFrame();
 
     if (options.initialPresetsJson === null) {
@@ -292,6 +427,7 @@ export class CoreBridge {
     const accepted = this.bridge.sendInput(input) !== 0;
     this.drainCommands();
     this.syncInputCapture();
+    this.syncOverlaySubscriptions();
     this.scheduleFrame();
     return accepted;
   }
@@ -319,12 +455,28 @@ export class CoreBridge {
     });
   }
 
-  /** Tears down listeners, timers, and `window.__selkiesUiAgent`. */
+  /** Tears down listeners, timers, subscriptions, and `window.__selkiesUiAgent`. */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.unsubCoreMessage();
+    this.unsubApps();
     window.removeEventListener(STATS_EVENT, this.handleStatsEvent);
+    navigator.mediaDevices?.removeEventListener?.('devicechange', this.handleDeviceChange);
+    if (this.lastStatsActive) {
+      this.lastStatsActive = false;
+      postToCore({ type: 'statsOpen', open: false });
+    }
+    if (this.lastMediaPanelOpen) {
+      this.lastMediaPanelOpen = false;
+      postToCore({ type: 'mediaPanelOpen', open: false });
+    }
+    if (this.touchGamepadVisible && this.touchGamepadSetup) {
+      postToCore({
+        type: 'TOUCH_GAMEPAD_VISIBILITY',
+        payload: { visible: false, targetDivId: TOUCH_GAMEPAD_HOST_DIV_ID },
+      });
+    }
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -339,6 +491,8 @@ export class CoreBridge {
   }
 
   private seedInitialState(): void {
+    this.restorePersistedPrefs();
+
     const cachedSettings = getLastServerSettings();
     if (cachedSettings) {
       this.bridge.pushEvent({ type: 'server_settings', settings: cachedSettings });
@@ -353,7 +507,58 @@ export class CoreBridge {
         pad: this.viewerGrants.pad,
       });
     }
+    const cachedClipboard = getLastClipboardContent();
+    if (cachedClipboard) {
+      this.bridge.pushEvent({
+        type: 'clipboard',
+        text: cachedClipboard.text,
+        truncated: cachedClipboard.truncated,
+        secret: cachedClipboard.secret,
+      });
+    }
     this.syncStreamStats();
+  }
+
+  private restorePersistedPrefs(): void {
+    const prefs: Extract<WasmEvent, { type: 'restore_prefs' }> = {
+      type: 'restore_prefs',
+      pelorus: window.__SELKIES_PELORUS__ === true,
+    };
+
+    const rawActivator = parseJson(safeGetStorage(getPrefixedKey(PREF_ACTIVATOR_KEY)));
+    if (isRecord(rawActivator)) {
+      const x = numberOr(rawActivator.x);
+      const y = numberOr(rawActivator.y);
+      const edge = stringOr(rawActivator.edge);
+      if (x !== undefined) prefs.activator_x = x;
+      if (y !== undefined) prefs.activator_y = y;
+      if (edge) prefs.activator_edge = edge;
+    }
+
+    const rawStats = parseJson(safeGetStorage(getPrefixedKey(PREF_STATS_OVERLAY_KEY)));
+    if (isRecord(rawStats)) {
+      const mode = numberOr(rawStats.mode);
+      const x = numberOr(rawStats.x);
+      const y = numberOr(rawStats.y);
+      if (mode !== undefined) prefs.stats_mode = Math.max(0, Math.min(2, Math.round(mode)));
+      if (x !== undefined) prefs.stats_x = x;
+      if (y !== undefined) prefs.stats_y = y;
+    }
+
+    const rawTranslucency = safeGetStorage(getPrefixedKey(PREF_TRANSLUCENCY_KEY));
+    if (rawTranslucency !== null) {
+      const parsed = Number.parseInt(rawTranslucency, 10);
+      if (Number.isFinite(parsed)) {
+        prefs.translucency = Math.max(0, Math.min(100, parsed));
+      }
+    }
+
+    const rawRumble = safeGetStorage(getPrefixedKey(PREF_GAMEPAD_RUMBLE_KEY));
+    if (rawRumble === 'true' || rawRumble === 'false') {
+      prefs.gamepad_rumble = rawRumble === 'true';
+    }
+
+    this.bridge.pushEvent(prefs);
   }
 
   private renderTick(now: number): void {
@@ -370,6 +575,7 @@ export class CoreBridge {
     const nextWake = this.bridge.tick(dtMs, this.isGpu);
     this.drainCommands();
     this.syncInputCapture();
+    this.syncOverlaySubscriptions();
 
     if (this.bridge.changed()) {
       if (this.gpuPicture) {
@@ -405,6 +611,9 @@ export class CoreBridge {
         const payload = serverSettingsOf(message.payload);
         if (payload) {
           this.bridge.pushEvent({ type: 'server_settings', settings: payload });
+          if (this.appsCatalogEntries.length > 0) {
+            this.pushAppsList();
+          }
           this.scheduleFrame();
         }
         break;
@@ -413,6 +622,9 @@ export class CoreBridge {
         const role = oneOf(message.role, ROLES) ?? 'viewer';
         this.isViewer = role === 'viewer';
         this.bridge.pushEvent({ type: 'role', role });
+        if (this.isViewer && !this.viewerGrants.pad && this.touchGamepadVisible) {
+          this.setTouchGamepadVisible(false);
+        }
         this.scheduleFrame();
         break;
       }
@@ -424,6 +636,9 @@ export class CoreBridge {
             input: message.input,
             pad: message.pad,
           });
+          if (this.isViewer && !message.pad && this.touchGamepadVisible) {
+            this.setTouchGamepadVisible(false);
+          }
           this.scheduleFrame();
         }
         break;
@@ -435,6 +650,9 @@ export class CoreBridge {
         const microphone = booleanOr(message.microphone);
         const webcam = booleanOr(message.webcam);
         const gamepad = booleanOr(message.gamepad);
+        if (gamepad === false && this.touchGamepadVisible) {
+          this.setTouchGamepadVisible(false);
+        }
         if (
           video !== undefined ||
           audio !== undefined ||
@@ -463,19 +681,105 @@ export class CoreBridge {
         this.bridge.pushEvent({ type: 'toggle_dashboard' });
         this.drainCommands();
         this.syncInputCapture();
+        this.syncOverlaySubscriptions();
         this.scheduleFrame();
         break;
       }
-      case 'fileUpload': {
-        this.handleFileUploadToast(message.payload);
+      case 'toggleTouchGamepad': {
+        const next = !this.touchGamepadVisible;
+        this.setTouchGamepadVisible(next);
+        this.bridge.pushEvent({ type: 'restore_prefs', touch_gamepad: next });
+        this.scheduleFrame();
+        break;
+      }
+      case 'mediaPlayer': {
+        if (message.player === null) {
+          this.bridge.pushEvent({ type: 'media_player', player: null });
+          this.syncOverlaySubscriptions();
+          this.scheduleFrame();
+        } else if (isPlayerState(message.player)) {
+          const p = message.player;
+          this.bridge.pushEvent({
+            type: 'media_player',
+            player: {
+              id: p.id,
+              state: p.state,
+              title: p.title,
+              artist: p.artist,
+              album: p.album,
+              can_next: p.canNext,
+              can_previous: p.canPrevious,
+              can_seek: p.canSeek,
+              shuffle: p.shuffle,
+              repeat: p.repeat,
+              volume: p.volume,
+              length_secs: p.length,
+              position_secs: trackPosition(p),
+            },
+          });
+          this.syncOverlaySubscriptions();
+          this.scheduleFrame();
+        }
+        break;
+      }
+      case 'gamepadButtonUpdate': {
+        const index = numberOr(message.gamepadIndex);
+        const button = numberOr(message.buttonIndex);
+        const value = numberOr(message.value);
+        if (index !== undefined && button !== undefined && value !== undefined) {
+          this.bridge.pushEvent({
+            type: 'gamepad_button',
+            index: Math.max(0, Math.round(index)),
+            button: Math.max(0, Math.min(255, Math.round(button))),
+            value,
+          });
+          this.scheduleFrame();
+        }
+        break;
+      }
+      case 'gamepadAxisUpdate': {
+        const index = numberOr(message.gamepadIndex);
+        const axis = numberOr(message.axisIndex);
+        const value = numberOr(message.value);
+        if (index !== undefined && axis !== undefined && value !== undefined) {
+          this.bridge.pushEvent({
+            type: 'gamepad_axis',
+            index: Math.max(0, Math.round(index)),
+            axis: Math.max(0, Math.min(255, Math.round(axis))),
+            value,
+          });
+          this.scheduleFrame();
+        }
         break;
       }
       case 'clipboardContentUpdate': {
         if (typeof message.text === 'string' || message.secret === true) {
-          const text = message.secret === true ? 'Clipboard updated (protected)' : 'Clipboard synced';
-          this.bridge.pushEvent({ type: 'toast', level: 'info', message: text });
+          this.bridge.pushEvent({
+            type: 'clipboard',
+            text: stringOr(message.text) ?? '',
+            truncated: message.truncated === true,
+            secret: message.secret === true,
+          });
           this.scheduleFrame();
         }
+        break;
+      }
+      case 'audioDeviceSelected': {
+        const deviceId = stringOr(message.deviceId);
+        if (deviceId !== undefined) {
+          if (message.context === 'input') {
+            this.selectedAudioInput = deviceId;
+          } else if (message.context === 'output') {
+            this.selectedAudioOutput = deviceId;
+          }
+          if (this.audioDevicesLoaded) {
+            this.pushAudioDevices();
+          }
+        }
+        break;
+      }
+      case 'fileUpload': {
+        this.handleFileUploadToast(message.payload);
         break;
       }
       case 'transportAdvice': {
@@ -558,22 +862,73 @@ export class CoreBridge {
       });
     }
 
+    if (info || client) {
+      const backend = info?.backend ?? '';
+      const capture = info?.capture ?? '';
+      const zeroCopy = info?.zero_copy === true;
+      const encoderName = info
+        ? [info.encoder, info.codec ? info.codec.toUpperCase() : ''].filter(Boolean).join(' ')
+        : '';
+      const hardwareEncode = info?.hardware === true;
+      const decoderName = client
+        ? [client.decoder_evidence || client.decoder, client.decode_path].filter(Boolean).join(' · ')
+        : '';
+      const hardwareDecode = client?.decoder === 'hardware';
+      const gpuName = info?.gpu || info?.render_gpu || '';
+      const resolutionLabel = client?.resolution ?? '';
+      const sig = `${backend}|${capture}|${String(zeroCopy)}|${encoderName}|${String(hardwareEncode)}|${decoderName}|${String(hardwareDecode)}|${gpuName}|${resolutionLabel}`;
+      if (sig !== this.lastStreamInfoSig) {
+        this.lastStreamInfoSig = sig;
+        this.bridge.pushEvent({
+          type: 'stream_info',
+          backend,
+          capture,
+          zero_copy: zeroCopy,
+          encoder_name: encoderName,
+          hardware_encode: hardwareEncode,
+          decoder_name: decoderName,
+          hardware_decode: hardwareDecode,
+          gpu_name: gpuName,
+          resolution_label: resolutionLabel,
+        });
+      }
+    }
+
     if (!latest && !client && !info) return;
 
     const sample = isRecord(latest) ? latest : {};
     const [resW, resH] = parseResolution(client?.resolution);
     const fps = numberOr(sample.fps) ?? numberOr(window.fps) ?? 0;
     const rttMs = numberOr(sample.rtt_ms) ?? numberOr(sample.rtt) ?? 0;
-    const jitterMs = numberOr(sample.jitter_ms) ?? numberOr(sample.jitter) ?? 0;
+    const jitterMs =
+      numberOr(sample.jitter_buffer_ms) ??
+      numberOr(sample.audio_buffer_ms) ??
+      numberOr(sample.jitter_ms) ??
+      numberOr(sample.jitter) ??
+      0;
     const decodeMs = numberOr(sample.decode_ms) ?? 0;
-    const captureMs = numberOr(sample.capture_ms);
     const encodeMs = numberOr(sample.encode_ms);
+    const pipeMs = numberOr(sample.pipeline_ms) ?? numberOr(sample.pipe_ms);
+    const captureMs =
+      numberOr(sample.capture_ms) ??
+      (pipeMs !== undefined && encodeMs !== undefined ? Math.max(0, pipeMs - encodeMs) : undefined);
     const presentMs = numberOr(sample.present_ms);
-    const mbps = numberOr(sample.mbps);
+    const mbps = numberOr(sample.video_mbps) ?? numberOr(sample.mbps);
     const videoBitrateKbps =
       numberOr(sample.video_bitrate_kbps) ?? (mbps !== undefined ? Math.round(mbps * 1000) : 0);
     const audioBitrateKbps = numberOr(sample.audio_bitrate_kbps) ?? 0;
-    const packetLossPct = numberOr(sample.packet_loss_pct) ?? numberOr(sample.loss_pct) ?? 0;
+    const packetLossPct =
+      numberOr(sample.packet_loss_percent) ?? numberOr(sample.packet_loss_pct) ?? numberOr(sample.loss_pct) ?? 0;
+
+    const cpuPct = numberOr(sample.cpu_percent) ?? numberOr(sample.cpu_pct);
+    const gpuPct = numberOr(sample.gpu_percent) ?? numberOr(sample.gpu_pct);
+    const memUsed = numberOr(sample.mem_used);
+    const memTotal = numberOr(sample.mem_total);
+    const memPct =
+      numberOr(sample.mem_pct) ??
+      (memUsed !== undefined && memTotal !== undefined && memTotal > 0
+        ? Math.min(100, (100 * memUsed) / memTotal)
+        : undefined);
 
     this.bridge.pushEvent({
       type: 'stream_stats',
@@ -590,12 +945,20 @@ export class CoreBridge {
       capture_ms: captureMs,
       present_ms: presentMs,
       lost_frames: Math.max(0, Math.round(numberOr(sample.lost_frames) ?? 0)),
-      frames_dropped: Math.max(0, Math.round(numberOr(sample.frames_dropped) ?? numberOr(sample.dropped_frames) ?? 0)),
+      frames_dropped: Math.max(
+        0,
+        Math.round(
+          numberOr(sample.frames_dropped) ??
+            numberOr(sample.frames_not_shown) ??
+            numberOr(sample.dropped_frames) ??
+            0,
+        ),
+      ),
       freezes: Math.max(0, Math.round(numberOr(sample.freezes) ?? 0)),
-      nacks: Math.max(0, Math.round(numberOr(sample.nacks) ?? 0)),
-      gpu_pct: numberOr(sample.gpu_pct),
-      cpu_pct: numberOr(sample.cpu_pct),
-      mem_pct: numberOr(sample.mem_pct),
+      nacks: Math.max(0, Math.round(numberOr(sample.nacks) ?? numberOr(sample.keyframe_requests) ?? 0)),
+      gpu_pct: gpuPct,
+      cpu_pct: cpuPct,
+      mem_pct: memPct,
     });
     this.scheduleFrame();
   }
@@ -607,12 +970,31 @@ export class CoreBridge {
     const pendingSettings: Record<string, unknown> = {};
     let hasExplicitSettings = false;
     const appliedPresetIds: string[] = [];
+    const resolutionBatch: { manual?: boolean; width?: number; height?: number } = {};
 
     for (const cmd of commands) {
       if (cmd.kind === 'set_setting') {
         hasExplicitSettings = true;
       }
-      this.executeCommand(cmd, pendingSettings, appliedPresetIds);
+      this.executeCommand(cmd, pendingSettings, appliedPresetIds, resolutionBatch);
+    }
+
+    if (resolutionBatch.manual === false) {
+      safeRemoveStorage(getPrefixedKey('manual_width'));
+      safeRemoveStorage(getPrefixedKey('manual_height'));
+      postToCore({ type: 'resetResolutionToWindow' });
+    } else if (
+      resolutionBatch.manual === true &&
+      resolutionBatch.width !== undefined &&
+      resolutionBatch.height !== undefined &&
+      resolutionBatch.width > 0 &&
+      resolutionBatch.height > 0
+    ) {
+      const evenW = roundDownToEven(resolutionBatch.width);
+      const evenH = roundDownToEven(resolutionBatch.height);
+      safeSetStorage(getPrefixedKey('manual_width'), String(evenW));
+      safeSetStorage(getPrefixedKey('manual_height'), String(evenH));
+      postToCore({ type: 'setManualResolution', width: evenW, height: evenH });
     }
 
     // If an ApplyPreset command arrived without accompanying SetSetting entries,
@@ -632,15 +1014,12 @@ export class CoreBridge {
     cmd: UiCommand,
     pendingSettings: Record<string, unknown>,
     appliedPresetIds: string[],
+    resolutionBatch: { manual?: boolean; width?: number; height?: number },
   ): void {
     switch (cmd.kind) {
       case 'switch_shell': {
         if (this.allowedShells.includes(cmd.data)) {
-          try {
-            localStorage.setItem(`${getStorageAppName()}${RUST_SHELL_STORAGE_SUFFIX}`, cmd.data);
-          } catch {
-            // Storage unavailable in restricted browser contexts.
-          }
+          safeSetStorage(`${getStorageAppName()}${RUST_SHELL_STORAGE_SUFFIX}`, cmd.data);
         }
         break;
       }
@@ -657,7 +1036,7 @@ export class CoreBridge {
         break;
       }
       case 'set_setting': {
-        this.applySettingCommand(cmd.data.key, cmd.data.value, pendingSettings);
+        this.applySettingCommand(cmd.data.key, cmd.data.value, pendingSettings, resolutionBatch);
         break;
       }
       case 'toggle_stream': {
@@ -666,6 +1045,9 @@ export class CoreBridge {
           postToCore({ type: 'pipelineControl', pipeline: kind, enabled });
         } else if (kind === 'gamepad') {
           postToCore({ type: 'gamepadControl', enabled });
+          if (!enabled && this.touchGamepadVisible) {
+            this.setTouchGamepadVisible(false);
+          }
         } else if (kind === 'clipboard') {
           pendingSettings.clipboard_enabled = enabled;
         }
@@ -688,6 +1070,9 @@ export class CoreBridge {
         postToCore({ type: 'pipelineControl', pipeline: 'audio', enabled: false });
         postToCore({ type: 'pipelineControl', pipeline: 'microphone', enabled: false });
         postToCore({ type: 'gamepadControl', enabled: false });
+        if (this.touchGamepadVisible) {
+          this.setTouchGamepadVisible(false);
+        }
         this.bridge.pushEvent({ type: 'connection', status: 'disconnected' });
         this.bridge.pushEvent({
           type: 'toast',
@@ -696,11 +1081,143 @@ export class CoreBridge {
         });
         break;
       }
+      case 'media_control': {
+        const payload: Record<string, unknown> = {
+          type: 'mediaControl',
+          action: cmd.data.action,
+        };
+        if (cmd.data.value !== undefined && cmd.data.value !== null) {
+          payload.value = cmd.data.value;
+        }
+        postToCore(payload);
+        break;
+      }
+      case 'launch_second_display': {
+        this.launchSecondDisplay(cmd.data.direction);
+        break;
+      }
+      case 'set_touch_gamepad': {
+        this.setTouchGamepadVisible(cmd.data);
+        break;
+      }
+      case 'set_gamepad_rumble': {
+        safeSetStorage(getPrefixedKey(PREF_GAMEPAD_RUMBLE_KEY), String(cmd.data));
+        postToCore({ type: 'setGamepadRumble', value: cmd.data });
+        break;
+      }
+      case 'browse_files': {
+        void this.browseFiles(cmd.data.path);
+        break;
+      }
+      case 'download_file': {
+        this.downloadFile(cmd.data.path);
+        break;
+      }
+      case 'upload_file': {
+        window.dispatchEvent(new CustomEvent('requestFileUpload'));
+        break;
+      }
+      case 'apps_action': {
+        this.executeAppsAction(cmd.data.op, cmd.data.app, cmd.data.job_id);
+        break;
+      }
+      case 'copy_share_link': {
+        this.copyShareLink(cmd.data.slot);
+        break;
+      }
+      case 'select_audio_device': {
+        if (cmd.data.kind === 'input') {
+          this.selectedAudioInput = cmd.data.device_id;
+        } else {
+          this.selectedAudioOutput = cmd.data.device_id;
+        }
+        postToCore({
+          type: 'audioDeviceSelected',
+          context: cmd.data.kind,
+          deviceId: cmd.data.device_id,
+        });
+        break;
+      }
+      case 'copy_clipboard_secret': {
+        postToCore({ type: 'clipboardCopySecret' });
+        break;
+      }
+      case 'set_clipboard_text': {
+        postToCore({ type: 'clipboardUpdateFromUI', text: cmd.data });
+        break;
+      }
+      case 'set_stats_overlay': {
+        safeSetStorage(
+          getPrefixedKey(PREF_STATS_OVERLAY_KEY),
+          JSON.stringify({
+            mode: cmd.data.mode,
+            x: cmd.data.x_frac,
+            y: cmd.data.y_frac,
+          }),
+        );
+        this.syncOverlaySubscriptions();
+        break;
+      }
+      case 'save_activator_position': {
+        safeSetStorage(
+          getPrefixedKey(PREF_ACTIVATOR_KEY),
+          JSON.stringify({
+            x: cmd.data.x_frac,
+            y: cmd.data.y_frac,
+            edge: cmd.data.edge,
+          }),
+        );
+        break;
+      }
     }
   }
 
-  private applySettingCommand(key: string, value: unknown, pendingSettings: Record<string, unknown>): void {
+  private applySettingCommand(
+    key: string,
+    value: unknown,
+    pendingSettings: Record<string, unknown>,
+    resolutionBatch: { manual?: boolean; width?: number; height?: number },
+  ): void {
     switch (key) {
+      case 'translucency': {
+        const pct = numberOr(value);
+        if (pct !== undefined) {
+          safeSetStorage(getPrefixedKey(PREF_TRANSLUCENCY_KEY), String(Math.round(pct)));
+        }
+        return;
+      }
+      case 'resolution': {
+        if (value === 'auto') {
+          safeRemoveStorage(getPrefixedKey('manual_width'));
+          safeRemoveStorage(getPrefixedKey('manual_height'));
+          postToCore({ type: 'resetResolutionToWindow' });
+        } else if (typeof value === 'string') {
+          const [w, h] = parseResolution(value);
+          if (w > 0 && h > 0) {
+            const evenW = roundDownToEven(w);
+            const evenH = roundDownToEven(h);
+            safeSetStorage(getPrefixedKey('manual_width'), String(evenW));
+            safeSetStorage(getPrefixedKey('manual_height'), String(evenH));
+            postToCore({ type: 'setManualResolution', width: evenW, height: evenH });
+          }
+        }
+        return;
+      }
+      case 'manual_resolution': {
+        const flag = booleanOr(value);
+        if (flag !== undefined) resolutionBatch.manual = flag;
+        return;
+      }
+      case 'manual_width': {
+        const width = numberOr(value);
+        if (width !== undefined) resolutionBatch.width = width;
+        return;
+      }
+      case 'manual_height': {
+        const height = numberOr(value);
+        if (height !== undefined) resolutionBatch.height = height;
+        return;
+      }
       case 'use_css_scaling':
         postToCore({ type: 'setUseCssScaling', value: value === true });
         return;
@@ -753,9 +1270,12 @@ export class CoreBridge {
         postToCore({ type: value === true ? 'touchinput:trackpad' : 'touchinput:touch' });
         return;
       case 'gamepad_rumble':
-      case 'gamepad.rumble':
-        postToCore({ type: 'setGamepadRumble', value: value === true });
+      case 'gamepad.rumble': {
+        const enabled = value === true;
+        safeSetStorage(getPrefixedKey(PREF_GAMEPAD_RUMBLE_KEY), String(enabled));
+        postToCore({ type: 'setGamepadRumble', value: enabled });
         return;
+      }
       case 'audio.volume':
         postToCore({ type: 'setVolume', value: numberOr(value) ?? 100 });
         return;
@@ -772,13 +1292,16 @@ export class CoreBridge {
       case 'color_scheme':
       case 'theme':
       case 'telemetry.theme': {
-        const scheme = value === 'light' || value === 'dark' ? value : value === true ? 'dark' : value === false ? 'light' : null;
+        const scheme =
+          value === 'light' || value === 'dark'
+            ? value
+            : value === true
+              ? 'dark'
+              : value === false
+                ? 'light'
+                : null;
         if (scheme) {
-          try {
-            localStorage.setItem('theme', scheme);
-          } catch {
-            // Storage unavailable.
-          }
+          safeSetStorage('theme', scheme);
         }
         postToCore({ type: 'setColorScheme', value: scheme });
         return;
@@ -817,19 +1340,317 @@ export class CoreBridge {
       }
       case 'second_screen':
       case 'display.multi_display_add': {
-        const opened = window.open(sessionPageURL('display2-right'), '_blank', 'resizable=yes,scrollbars=yes');
-        if (opened) {
-          try {
-            opened.opener = null;
-          } catch {
-            // Already navigated away.
-          }
-        }
+        this.launchSecondDisplay('auto');
         return;
       }
-      default:
+      default: {
+        if (PERSISTED_SERVER_SETTINGS.has(key) && (typeof value === 'string' || typeof value === 'number')) {
+          safeSetStorage(getPrefixedKey(key), String(value));
+        }
         pendingSettings[key] = value;
+      }
     }
+  }
+
+  private setTouchGamepadVisible(visible: boolean): void {
+    this.touchGamepadVisible = visible;
+    if (visible && !this.touchGamepadHost) {
+      const existing = document.getElementById(TOUCH_GAMEPAD_HOST_DIV_ID);
+      if (existing instanceof HTMLDivElement) {
+        this.touchGamepadHost = existing;
+      } else {
+        const host = document.createElement('div');
+        host.id = TOUCH_GAMEPAD_HOST_DIV_ID;
+        document.body.appendChild(host);
+        this.touchGamepadHost = host;
+      }
+    }
+    if (visible && !this.touchGamepadSetup) {
+      postToCore({
+        type: 'TOUCH_GAMEPAD_SETUP',
+        payload: { targetDivId: TOUCH_GAMEPAD_HOST_DIV_ID, visible: true },
+      });
+      this.touchGamepadSetup = true;
+    } else if (this.touchGamepadSetup) {
+      postToCore({
+        type: 'TOUCH_GAMEPAD_VISIBILITY',
+        payload: { visible, targetDivId: TOUCH_GAMEPAD_HOST_DIV_ID },
+      });
+    }
+  }
+
+  private openSecondDisplayWindow(direction: string, screen?: ScreenDetailed | null): boolean {
+    const url = sessionPageURL(`display2-${direction}`);
+    let features = 'resizable=yes,scrollbars=yes';
+    if (screen) {
+      features += `,left=${screen.availLeft},top=${screen.availTop},width=${screen.availWidth},height=${screen.availHeight}`;
+    }
+    const opened = window.open(url, '_blank', features);
+    if (!opened) {
+      this.bridge.pushEvent({
+        type: 'toast',
+        level: 'warn',
+        message: 'Second display window was blocked by the browser.',
+      });
+      this.scheduleFrame();
+      return false;
+    }
+    try {
+      opened.opener = null;
+    } catch {
+      // Already navigated away.
+    }
+    return true;
+  }
+
+  private launchSecondDisplay(direction: string): void {
+    const explicit = oneOf(direction, EXPLICIT_DIRECTIONS);
+    if (explicit) {
+      this.openSecondDisplayWindow(explicit);
+      return;
+    }
+    if ('getScreenDetails' in window && typeof window.getScreenDetails === 'function') {
+      void this.launchAutoSecondDisplay();
+      return;
+    }
+    this.openSecondDisplayWindow('right');
+  }
+
+  private async launchAutoSecondDisplay(): Promise<void> {
+    try {
+      const details = await window.getScreenDetails();
+      if (this.disposed) return;
+      const current = details.currentScreen;
+      const others = details.screens.filter((s) => s !== current);
+      const found: Partial<Record<'up' | 'down' | 'left' | 'right', ScreenDetailed>> = {};
+      for (const s of others) {
+        if (!found.right && s.left >= current.left + current.width) found.right = s;
+        if (!found.left && s.left + s.width <= current.left) found.left = s;
+        if (!found.down && s.top >= current.top + current.height) found.down = s;
+        if (!found.up && s.top + s.height <= current.top) found.up = s;
+      }
+      for (const side of EXPLICIT_DIRECTIONS) {
+        const target = found[side];
+        if (target) {
+          this.openSecondDisplayWindow(side, target);
+          return;
+        }
+      }
+    } catch (err) {
+      if (errorName(err) !== 'NotAllowedError') {
+        console.error('Error querying Window Management API:', err);
+      }
+    }
+    if (!this.disposed) {
+      this.openSecondDisplayWindow('right');
+    }
+  }
+
+  private async browseFiles(path: string): Promise<void> {
+    const normalized = path.replace(/^\/+|\/+$/g, '');
+    try {
+      const items = await listSessionFiles(normalized);
+      if (this.disposed) return;
+      const entries: WasmFileEntry[] = items.map((item) => ({
+        name: item.name,
+        path: item.path,
+        is_dir: item.is_dir,
+        size: item.size,
+        mtime: item.mtime,
+      }));
+      this.bridge.pushEvent({
+        type: 'files_list',
+        cwd: normalized,
+        entries,
+        error: null,
+      });
+    } catch (err) {
+      if (this.disposed) return;
+      this.bridge.pushEvent({
+        type: 'files_list',
+        cwd: normalized,
+        entries: [],
+        error: errorMessage(err),
+      });
+    }
+    this.scheduleFrame();
+  }
+
+  private downloadFile(path: string): void {
+    const segments = path
+      .replace(/^\/+/, '')
+      .split('/')
+      .filter(Boolean)
+      .map((seg) => encodeURIComponent(seg));
+    if (segments.length === 0) return;
+    const url = withSessionToken(`${getRoutePrefix()}/api/files/${segments.join('/')}`);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = '';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  }
+
+  private executeAppsAction(op: string, app?: string, jobId?: string): void {
+    if (op === 'refresh' || op === 'list') {
+      sendAppsRequest('list');
+      void this.ensureAppsCatalog(op === 'refresh');
+      return;
+    }
+    if (op === 'launch' || op === 'install' || op === 'remove' || op === 'update') {
+      if (app) sendAppsRequest(op, app);
+      return;
+    }
+    if (op === 'cancel' || op === 'clear') {
+      const parsedId = jobId !== undefined ? Number.parseInt(jobId, 10) : undefined;
+      sendAppsRequest(op, undefined, parsedId !== undefined && Number.isFinite(parsedId) ? parsedId : undefined);
+    }
+  }
+
+  private async ensureAppsCatalog(force: boolean): Promise<void> {
+    const serverSettings = getLastServerSettings();
+    const catalog = appsCatalog(serverSettings, withSessionToken);
+    if (!force && this.appsCatalogUrl === catalog.metadata && this.appsCatalogEntries.length > 0) {
+      this.pushAppsList();
+      return;
+    }
+    if (this.appsCatalogFetching) return;
+    this.appsCatalogFetching = true;
+    try {
+      const resp = await fetch(catalog.metadata, {
+        credentials: catalog.local ? 'same-origin' : 'omit',
+        signal: AbortSignal.timeout(APPS_CATALOG_TIMEOUT_MS),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const text = await resp.text();
+      const loaded: unknown = yaml.load(text);
+      const listed = fields(loaded).include;
+      const entries = Array.isArray(listed) ? listed.filter(isCatalogApp).filter((item) => !item.disabled) : [];
+      if (this.disposed) return;
+      this.appsCatalogEntries = entries;
+      this.appsCatalogUrl = catalog.metadata;
+    } catch (err) {
+      console.warn('Failed to fetch apps catalog:', err);
+    } finally {
+      this.appsCatalogFetching = false;
+    }
+    if (!this.disposed) {
+      this.pushAppsList();
+    }
+  }
+
+  private pushAppsList(): void {
+    if (this.disposed) return;
+    const snap = appsSnapshot();
+    const installedSet = new Set(snap.installed ?? []);
+    const commandEnabled = getLastServerSettings()?.command_enabled?.value === true;
+    const entries: WasmAppEntry[] = [];
+    const seen = new Set<string>();
+
+    for (const item of this.appsCatalogEntries) {
+      seen.add(item.name);
+      const job = jobForApp(snap, item.name);
+      const pending = job && !jobFinished(job) ? job : null;
+      entries.push({
+        name: item.name,
+        full_name: item.full_name,
+        description: item.description,
+        category: item.category ?? '',
+        installed: installedSet.has(item.name),
+        running_job: pending ? String(pending.id) : null,
+      });
+    }
+
+    for (const installedName of installedSet) {
+      if (seen.has(installedName)) continue;
+      const job = jobForApp(snap, installedName);
+      const pending = job && !jobFinished(job) ? job : null;
+      entries.push({
+        name: installedName,
+        full_name: installedName,
+        description: '',
+        category: '',
+        installed: true,
+        running_job: pending ? String(pending.id) : null,
+      });
+    }
+
+    this.bridge.pushEvent({
+      type: 'apps_list',
+      entries,
+      command_enabled: commandEnabled,
+    });
+    this.scheduleFrame();
+  }
+
+  private copyShareLink(slot: string): void {
+    const url = `${shareablePageURL()}#${slot}`;
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+      this.bridge.pushEvent({
+        type: 'toast',
+        level: 'error',
+        message: 'Clipboard API unavailable',
+      });
+      this.scheduleFrame();
+      return;
+    }
+    void navigator.clipboard.writeText(url).then(
+      () => {
+        if (this.disposed) return;
+        this.bridge.pushEvent({
+          type: 'toast',
+          level: 'success',
+          message: `Copied ${slot} link`,
+        });
+        this.scheduleFrame();
+      },
+      (err: unknown) => {
+        if (this.disposed) return;
+        this.bridge.pushEvent({
+          type: 'toast',
+          level: 'error',
+          message: `Copy failed: ${errorMessage(err)}`,
+        });
+        this.scheduleFrame();
+      },
+    );
+  }
+
+  private async enumerateAudioDevices(): Promise<void> {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      if (this.disposed) return;
+      const inputs: WasmAudioDeviceEntry[] = [];
+      const outputs: WasmAudioDeviceEntry[] = [];
+      devices.forEach((device, idx) => {
+        if (!device.deviceId) return;
+        if (device.kind === 'audioinput') {
+          inputs.push({ id: device.deviceId, label: device.label || `Microphone ${idx + 1}` });
+        } else if (device.kind === 'audiooutput') {
+          outputs.push({ id: device.deviceId, label: device.label || `Speaker ${idx + 1}` });
+        }
+      });
+      this.audioInputs = inputs;
+      this.audioOutputs = outputs;
+      this.audioDevicesLoaded = true;
+      this.pushAudioDevices();
+    } catch {
+      // Permission or device enumeration unavailable.
+    }
+  }
+
+  private pushAudioDevices(): void {
+    if (this.disposed) return;
+    this.bridge.pushEvent({
+      type: 'audio_devices',
+      inputs: this.audioInputs,
+      outputs: this.audioOutputs,
+      selected_input: this.selectedAudioInput,
+      selected_output: this.selectedAudioOutput,
+    });
+    this.scheduleFrame();
   }
 
   private mergePresetSettings(presetId: string, pendingSettings: Record<string, unknown>): void {
@@ -873,6 +1694,23 @@ export class CoreBridge {
     this.scheduleFrame();
   }
 
+  private syncOverlaySubscriptions(): void {
+    const statsActive = this.bridge.statsActive();
+    if (statsActive !== this.lastStatsActive) {
+      this.lastStatsActive = statsActive;
+      postToCore({ type: 'statsOpen', open: statsActive });
+      if (statsActive) {
+        this.syncStreamStats();
+      }
+    }
+
+    const mediaOpen = this.bridge.mediaPanelOpen();
+    if (mediaOpen !== this.lastMediaPanelOpen) {
+      this.lastMediaPanelOpen = mediaOpen;
+      postToCore({ type: 'mediaPanelOpen', open: mediaOpen });
+    }
+  }
+
   private syncInputCapture(): void {
     const captured = this.bridge.inputCaptured();
     this.applyInputCapture(captured);
@@ -881,10 +1719,14 @@ export class CoreBridge {
   private applyInputCapture(captured: boolean): void {
     if (captured === this.lastCaptured) return;
     this.lastCaptured = captured;
-    this.canvas.style.pointerEvents = captured ? 'auto' : 'none';
+    // Always keep pointerEvents = 'none' so pass-through hits reach the live stream canvas directly.
+    this.canvas.style.pointerEvents = 'none';
     this.dashboardRoot.classList.toggle('allow-native-input', true);
     if (captured) {
       this.canvas.focus({ preventScroll: true });
+      if (!this.audioDevicesLoaded) {
+        void this.enumerateAudioDevices();
+      }
     } else if (document.activeElement === this.canvas) {
       this.canvas.blur();
     }

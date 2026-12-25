@@ -29,9 +29,13 @@ use selkies_ui::contract::{
 use selkies_ui::i18n::Locale;
 use selkies_ui::input::{DisplayMetrics, KeyCode, Modifiers, MouseButton, PadButton, UiInput};
 use selkies_ui::presets::PresetCatalog;
-use selkies_ui::runtime::SelkiesUi;
+use selkies_ui::runtime::{CursorKind, HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
-use selkies_ui::state::{ModalKind, TelemetrySample, ToastLevel, UiState, ViewerGrantEntry};
+use selkies_ui::state::{
+    ActivatorEdge, AppEntry, AudioDeviceEntry, AudioDevicesState, ClipboardState, FileEntry,
+    FilesState, GamepadSnapshot, MediaPlayerInfo, ModalKind, StatsOverlayMode, StreamPipelineInfo,
+    TelemetrySample, ToastLevel, TouchGamepadProfile, UiState, ViewerGrantEntry,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -73,6 +77,9 @@ pub struct InitConfig {
     /// Optional flag indicating a secondary browser display window.
     #[serde(default)]
     pub is_secondary_display: Option<bool>,
+    /// Optional flag indicating whether the server exposes the Pelorus assistant.
+    #[serde(default)]
+    pub pelorus: Option<bool>,
 }
 
 /// Single connected viewer entry delivered inside [`CoreEvent::ViewerGrants`].
@@ -239,6 +246,143 @@ pub enum CoreEvent {
         /// `true` for dark mode, `false` for light mode.
         dark: bool,
     },
+    /// Live capture, encode, and decode pipeline metadata reported by the host.
+    StreamInfo {
+        /// Server display backend name (for example `"wayland"` or `"x11"`).
+        #[serde(default)]
+        backend: String,
+        /// Server capture path name (for example `"pipewire"`, `"dmabuf"`, or `"xshm"`).
+        #[serde(default)]
+        capture: String,
+        /// Whether capture-to-encode runs zero-copy on GPU memory.
+        #[serde(default)]
+        zero_copy: bool,
+        /// Active server encoder name.
+        #[serde(default)]
+        encoder_name: String,
+        /// Whether video encoding uses hardware acceleration.
+        #[serde(default)]
+        hardware_encode: bool,
+        /// Active client decoder description.
+        #[serde(default)]
+        decoder_name: String,
+        /// Whether video decoding uses hardware acceleration.
+        #[serde(default)]
+        hardware_decode: bool,
+        /// Server GPU adapter name, when available.
+        #[serde(default)]
+        gpu_name: String,
+        /// Human-readable active resolution label.
+        #[serde(default)]
+        resolution_label: String,
+    },
+    /// Live remote MPRIS media player state update (`None` when no player is active).
+    MediaPlayer {
+        /// Current remote player state, or `None` when idle.
+        player: Option<MediaPlayerInfo>,
+    },
+    /// Single live gamepad button reading forwarded from `selkies-web-core`.
+    GamepadButton {
+        /// Zero-based host gamepad index.
+        index: u32,
+        /// Standard gamepad button index (`0..16`).
+        button: u8,
+        /// Normalized button value (`0.0..=1.0`).
+        value: f32,
+    },
+    /// Single live gamepad analog axis reading forwarded from `selkies-web-core`.
+    GamepadAxis {
+        /// Zero-based host gamepad index.
+        index: u32,
+        /// Standard analog axis index (`0..4`).
+        axis: u8,
+        /// Normalized axis deflection (`-1.0..=1.0`).
+        value: f32,
+    },
+    /// Full replacement snapshot of connected live gamepads.
+    GamepadsSnapshot {
+        /// Connected gamepad state snapshots.
+        pads: Vec<GamepadSnapshot>,
+    },
+    /// Synchronized remote clipboard preview update.
+    Clipboard {
+        /// Latest non-secret clipboard preview text.
+        text: String,
+        /// Whether `text` was truncated for preview display.
+        #[serde(default)]
+        truncated: bool,
+        /// Whether the clipboard holds a redacted secret entry.
+        #[serde(default)]
+        secret: bool,
+    },
+    /// Directory listing result from `/api/file-manager/browse`.
+    FilesList {
+        /// Remote directory path that was browsed.
+        cwd: String,
+        /// Entries returned for `cwd`.
+        #[serde(default)]
+        entries: Vec<FileEntry>,
+        /// Optional error message if browsing failed.
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// Remote application catalog and installation status update.
+    AppsList {
+        /// Available and installed remote applications.
+        #[serde(default)]
+        entries: Vec<AppEntry>,
+        /// Whether the server permits running application commands.
+        #[serde(default)]
+        command_enabled: bool,
+    },
+    /// Enumerated client audio input/output devices and selected identifiers.
+    AudioDevices {
+        /// Available audio input devices.
+        #[serde(default)]
+        inputs: Vec<AudioDeviceEntry>,
+        /// Available audio output devices.
+        #[serde(default)]
+        outputs: Vec<AudioDeviceEntry>,
+        /// Currently selected audio input device ID.
+        #[serde(default)]
+        selected_input: String,
+        /// Currently selected audio output device ID.
+        #[serde(default)]
+        selected_output: String,
+    },
+    /// Persisted browser preferences restored immediately after initialization.
+    RestorePrefs {
+        /// Saved normalized activator X coordinate (`0.0..=1.0`).
+        #[serde(default)]
+        activator_x: Option<f32>,
+        /// Saved normalized activator Y coordinate (`0.0..=1.0`).
+        #[serde(default)]
+        activator_y: Option<f32>,
+        /// Saved snapped activator edge (`"top"`, `"bottom"`, `"left"`, `"right"`, `"free"`).
+        #[serde(default)]
+        activator_edge: Option<String>,
+        /// Saved floating stats overlay mode (`0` off, `1` compact, `2` full).
+        #[serde(default)]
+        stats_mode: Option<u8>,
+        /// Saved normalized floating stats X coordinate (`0.0..=1.0`).
+        #[serde(default)]
+        stats_x: Option<f32>,
+        /// Saved normalized floating stats Y coordinate (`0.0..=1.0`).
+        #[serde(default)]
+        stats_y: Option<f32>,
+        /// Saved glass translucency percentage (`0..=100`).
+        #[serde(default)]
+        translucency: Option<u8>,
+        /// Whether the server exposes the Pelorus assistant.
+        #[serde(default)]
+        pelorus: Option<bool>,
+        /// Saved on-screen touch gamepad open state.
+        #[serde(default)]
+        touch_gamepad: Option<bool>,
+        /// Saved gamepad haptic rumble enabled state.
+        #[serde(default)]
+        gamepad_rumble: Option<bool>,
+    },
 }
 
 /// JSON input DTO matching `web/selkies-dashboard/src/rust-ui/wasm-bridge.ts::WasmUiInput`.
@@ -341,7 +485,9 @@ impl WasmUi {
             active_preset: None,
             telemetry: TelemetrySnapshot::default(),
         };
-        state.recording.available = state.snapshot.capabilities.supports_recording;
+        state.recording.available = false;
+        state.is_secondary_display = is_secondary;
+        state.pelorus_enabled = config.pelorus.unwrap_or(false);
 
         let metrics = DisplayMetrics {
             width: config.width,
@@ -387,7 +533,11 @@ impl WasmUi {
                 }
                 self.ui.state.recording.available =
                     self.ui.state.snapshot.capabilities.supports_recording
-                        && self.ui.state.settings.policy_flag("enable_recording", true);
+                        && self
+                            .ui
+                            .state
+                            .settings
+                            .policy_flag("enable_recording", false);
                 self.ui.mark_dirty();
                 true
             }
@@ -564,10 +714,25 @@ impl WasmUi {
             }
             CoreEvent::ToggleDashboard => {
                 self.ui.state.dashboard_open = !self.ui.state.dashboard_open;
+                self.ui.keyboard_captured = self.ui.state.dashboard_open;
                 if !self.ui.state.dashboard_open {
                     self.ui.state.drawer_open = false;
                     self.ui.state.modal = ModalKind::None;
+                    self.ui.state.open_dropdown = None;
+                    self.ui.state.screen_placement.open = false;
+                    self.ui.state.motion.drawer_spring.set_target(0.0);
+                    self.ui.state.motion.modal_spring.set_target(0.0);
+                    self.ui.state.motion.dropdown_spring.set_target(0.0);
                 }
+                self.ui
+                    .state
+                    .motion
+                    .open_spring
+                    .set_target(if self.ui.state.dashboard_open {
+                        1.0
+                    } else {
+                        0.0
+                    });
                 self.ui.state.snapshot.input_ownership = if self.ui.state.dashboard_open {
                     InputOwnership::OsdCaptured
                 } else {
@@ -588,6 +753,187 @@ impl WasmUi {
                 self.ui.state.theme_dark = dark;
                 self.ui.metrics.dark_mode = dark;
                 self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::StreamInfo {
+                backend,
+                capture,
+                zero_copy,
+                encoder_name,
+                hardware_encode,
+                decoder_name,
+                hardware_decode,
+                gpu_name,
+                resolution_label,
+            } => {
+                self.ui.state.stream_info = StreamPipelineInfo {
+                    backend,
+                    capture,
+                    zero_copy,
+                    encoder_name,
+                    hardware_encode,
+                    decoder_name,
+                    hardware_decode,
+                    gpu_name,
+                    resolution_label,
+                };
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::MediaPlayer { player } => {
+                self.ui.state.update_media_player(player);
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::GamepadButton {
+                index,
+                button,
+                value,
+            } => {
+                self.ui
+                    .state
+                    .upsert_gamepad_button(index, usize::from(button), value);
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::GamepadAxis { index, axis, value } => {
+                self.ui
+                    .state
+                    .upsert_gamepad_axis(index, usize::from(axis), value);
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::GamepadsSnapshot { pads } => {
+                self.ui.state.replace_gamepads(pads);
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::Clipboard {
+                text,
+                truncated,
+                secret,
+            } => {
+                self.ui.state.clipboard = ClipboardState {
+                    text,
+                    truncated,
+                    secret,
+                };
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::FilesList {
+                cwd,
+                entries,
+                error,
+            } => {
+                self.ui.state.files = FilesState {
+                    cwd,
+                    entries,
+                    loading: false,
+                    error,
+                };
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::AppsList {
+                entries,
+                command_enabled,
+            } => {
+                self.ui.state.apps.entries = entries;
+                self.ui.state.apps.loading = false;
+                self.ui.state.apps.command_enabled = command_enabled;
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::AudioDevices {
+                inputs,
+                outputs,
+                selected_input,
+                selected_output,
+            } => {
+                self.ui.state.audio_devices = AudioDevicesState {
+                    inputs,
+                    outputs,
+                    selected_input,
+                    selected_output,
+                };
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::RestorePrefs {
+                activator_x,
+                activator_y,
+                activator_edge,
+                stats_mode,
+                stats_x,
+                stats_y,
+                translucency,
+                pelorus,
+                touch_gamepad,
+                gamepad_rumble,
+            } => {
+                let mut repositioned = false;
+                if let Some(x) = activator_x
+                    && x.is_finite()
+                {
+                    self.ui.state.activator.x_frac = x.clamp(0.02, 0.98);
+                    repositioned = true;
+                }
+                if let Some(y) = activator_y
+                    && y.is_finite()
+                {
+                    self.ui.state.activator.y_frac = y.clamp(0.02, 0.98);
+                    repositioned = true;
+                }
+                if let Some(edge) = activator_edge {
+                    self.ui.state.activator.edge = ActivatorEdge::parse(&edge);
+                    repositioned = true;
+                }
+                if repositioned {
+                    self.ui.state.activator.user_positioned = true;
+                }
+                if let Some(mode_num) = stats_mode {
+                    let mode = StatsOverlayMode::from_u8(mode_num);
+                    self.ui.state.stats_overlay.mode = mode;
+                    self.ui
+                        .state
+                        .motion
+                        .stats_spring
+                        .snap(if mode == StatsOverlayMode::Off {
+                            0.0
+                        } else {
+                            1.0
+                        });
+                }
+                if let Some(x) = stats_x
+                    && x.is_finite()
+                {
+                    self.ui.state.stats_overlay.x_frac = x.clamp(0.0, 1.0);
+                }
+                if let Some(y) = stats_y
+                    && y.is_finite()
+                {
+                    self.ui.state.stats_overlay.y_frac = y.clamp(0.0, 1.0);
+                }
+                if let Some(t) = translucency {
+                    self.ui.state.translucency = t.min(100);
+                }
+                if let Some(enabled) = pelorus {
+                    self.ui.state.pelorus_enabled = enabled;
+                }
+                if let Some(open) = touch_gamepad {
+                    self.ui.state.touch_gamepad_open = open;
+                    self.ui.state.touch_gamepad = if open {
+                        TouchGamepadProfile::Modern
+                    } else {
+                        TouchGamepadProfile::Off
+                    };
+                }
+                if let Some(rumble) = gamepad_rumble {
+                    self.ui.state.gamepad_rumble = rumble;
+                }
+                self.ui.mark_dirty();
+                let _ = self.ui.inspect();
                 true
             }
         }
@@ -733,8 +1079,15 @@ pub unsafe extern "C" fn selkies_ui_input(ptr: *const u8, len: usize) -> u32 {
         let Some(wasm_ui) = guard.as_mut() else {
             return 0;
         };
+        let prev_translucency = wasm_ui.ui.state.translucency;
         let commands = wasm_ui.ui.handle_input(&input);
         wasm_ui.pending_commands.extend(commands);
+        if wasm_ui.ui.state.translucency != prev_translucency {
+            wasm_ui.pending_commands.push(UiCommand::SetSetting {
+                key: "translucency".to_owned(),
+                value: Value::from(wasm_ui.ui.state.translucency),
+            });
+        }
         1
     })
 }
@@ -769,8 +1122,8 @@ pub extern "C" fn selkies_ui_changed() -> u32 {
     })
 }
 
-/// Returns `1` if logical coordinate `(x, y)` hits any rendered UI region or element in the latest
-/// inspection tree, else `0`.
+/// Classifies logical coordinate `(x, y)` into [`HitResult`]:
+/// `0 = PassThrough`, `1 = UiControl`, `2 = BackdropDismiss`.
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_hit_test(x: f32, y: f32) -> u32 {
     STATE.with(|cell| {
@@ -778,17 +1131,15 @@ pub extern "C" fn selkies_ui_hit_test(x: f32, y: f32) -> u32 {
         let Some(wasm_ui) = guard.as_ref() else {
             return 0;
         };
-        let tree = wasm_ui.ui.last_tree();
-        let hits_element = tree.hit_test_any(x, y).is_some();
-        let hits_region = tree
-            .regions
-            .iter()
-            .any(|region| rect_contains(region.rect, x, y));
-        u32::from(hits_element || hits_region)
+        match wasm_ui.ui.hit_test(x, y) {
+            HitResult::PassThrough => 0,
+            HitResult::UiControl => 1,
+            HitResult::BackdropDismiss => 2,
+        }
     })
 }
 
-/// Returns `1` when the UI overlay or a modal dialog captures keyboard/gamepad input, else `0`.
+/// Returns `1` when the UI overlay currently captures keyboard/gamepad input, else `0`.
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_input_captured() -> u32 {
     STATE.with(|cell| {
@@ -796,7 +1147,51 @@ pub extern "C" fn selkies_ui_input_captured() -> u32 {
         let Some(wasm_ui) = guard.as_ref() else {
             return 0;
         };
-        u32::from(wasm_ui.ui.state.dashboard_open || wasm_ui.ui.state.modal != ModalKind::None)
+        u32::from(wasm_ui.ui.wants_keyboard_capture())
+    })
+}
+
+/// Returns the active [`CursorKind`] hint for the host pointer:
+/// `0 = default`, `1 = pointer`, `2 = grab`, `3 = grabbing`, `4 = ew-resize`.
+#[unsafe(no_mangle)]
+pub extern "C" fn selkies_ui_cursor() -> u32 {
+    STATE.with(|cell| {
+        let guard = cell.borrow();
+        let Some(wasm_ui) = guard.as_ref() else {
+            return 0;
+        };
+        match wasm_ui.ui.cursor_kind() {
+            CursorKind::Default => 0,
+            CursorKind::Pointer => 1,
+            CursorKind::Grab => 2,
+            CursorKind::Grabbing => 3,
+            CursorKind::EwResize => 4,
+        }
+    })
+}
+
+/// Returns `1` when live telemetry overlays are visible and the host should subscribe to stats,
+/// else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn selkies_ui_stats_active() -> u32 {
+    STATE.with(|cell| {
+        let guard = cell.borrow();
+        let Some(wasm_ui) = guard.as_ref() else {
+            return 0;
+        };
+        u32::from(wasm_ui.ui.stats_active())
+    })
+}
+
+/// Returns `1` when the dashboard is open with an active remote MPRIS media player, else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn selkies_ui_media_panel_open() -> u32 {
+    STATE.with(|cell| {
+        let guard = cell.borrow();
+        let Some(wasm_ui) = guard.as_ref() else {
+            return 0;
+        };
+        u32::from(wasm_ui.ui.media_panel_open())
     })
 }
 
@@ -1016,16 +1411,6 @@ fn parse_toast_level(raw: &str) -> ToastLevel {
     }
 }
 
-/// Returns `true` when `(x, y)` lies inside rectangle `[rx, ry, rw, rh]`.
-fn rect_contains(rect: [f32; 4], x: f32, y: f32) -> bool {
-    rect[2] > 0.0
-        && rect[3] > 0.0
-        && x >= rect[0]
-        && y >= rect[1]
-        && x <= rect[0] + rect[2]
-        && y <= rect[1] + rect[3]
-}
-
 #[cfg(test)]
 mod tests {
     use selkies_ui::input::{KeyCode, Modifiers};
@@ -1112,9 +1497,22 @@ mod tests {
         assert_eq!(selkies_ui_changed(), 1);
         assert_eq!(selkies_ui_tick(16, 1), -1);
 
-        // Top-left corner hits unobstructed stream; bottom-center gesture pill hits UI.
+        // Top-left corner hits unobstructed stream; draggable activator hits UI.
         assert_eq!(selkies_ui_hit_test(10.0, 10.0), 0);
-        assert_eq!(selkies_ui_hit_test(640.0, 694.0), 1);
+        let activator_center = STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            let el = wasm_ui
+                .ui
+                .last_tree()
+                .find_id("activator")
+                .expect("idle activator element");
+            (el.rect[0] + el.rect[2] * 0.5, el.rect[1] + el.rect[3] * 0.5)
+        });
+        assert_eq!(
+            selkies_ui_hit_test(activator_center.0, activator_center.1),
+            1
+        );
 
         STATE.with(|cell| {
             let guard = cell.borrow();
@@ -1238,7 +1636,10 @@ mod tests {
     fn draw_gpu_and_draw_cpu_emit_valid_buffers_and_clear_dirty_when_settled() {
         assert_eq!(init_with_json(default_init_json()), 1);
         assert_eq!(push_event_json(r#"{"type":"toggle_dashboard"}"#), 1);
+        // Settle the open spring (CPU snap) and reset process-global glyph atlas epoch.
+        let _ = selkies_ui_tick(16, 0);
         selkies_ui_resize(640, 360, 1.0, 0, 1);
+        selkies_ui_invalidate_gpu();
 
         let header_ptr = selkies_ui_draw_gpu();
         assert!(!header_ptr.is_null());
@@ -1317,5 +1718,159 @@ mod tests {
         let err_json = read_out_string(err_len);
         let err_reply: AgentReply = serde_json::from_str(&err_json).expect("parse error reply");
         assert!(matches!(err_reply, AgentReply::Error { .. }));
+    }
+
+    #[test]
+    fn hit_test_cursor_stats_media_and_recording_availability_exports_match_runtime() {
+        let init_json = r#"{
+            "shell": "tactile",
+            "allowed_shells": ["tactile", "aura"],
+            "locale": "en-US",
+            "width": 1280,
+            "height": 720,
+            "scale": 1.0,
+            "touch": false,
+            "dark": true,
+            "transport": "websockets",
+            "is_secondary_display": true,
+            "pelorus": true
+        }"#;
+        assert_eq!(init_with_json(init_json), 1);
+
+        // Recording stays disabled until server_settings proves enable_recording == true.
+        STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            assert!(wasm_ui.ui.state.is_secondary_display);
+            assert!(wasm_ui.ui.state.pelorus_enabled);
+            assert!(!wasm_ui.ui.state.recording.available);
+        });
+        assert_eq!(
+            push_event_json(r#"{"type":"server_settings","settings":{"enable_recording":true}}"#),
+            1
+        );
+        STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            assert!(wasm_ui.ui.state.recording.available);
+        });
+
+        // Closed state: stats and media panel are inactive, cursor is default.
+        assert_eq!(selkies_ui_stats_active(), 0);
+        assert_eq!(selkies_ui_media_panel_open(), 0);
+        assert_eq!(selkies_ui_cursor(), 0);
+
+        // Hovering the activator yields Grab (2).
+        assert_eq!(
+            send_input_json(r#"{"kind":"pointer_move","x":640.0,"y":700.0}"#),
+            1
+        );
+        assert_eq!(selkies_ui_cursor(), 2);
+
+        // Open dashboard via ToggleDashboard: GPU tick advances open_spring smoothly,
+        // backdrop hits return BackdropDismiss (2), stats_active becomes 1.
+        assert_eq!(push_event_json(r#"{"type":"toggle_dashboard"}"#), 1);
+        assert_eq!(selkies_ui_stats_active(), 1);
+        assert_eq!(selkies_ui_hit_test(10.0, 10.0), 2);
+        let wake = selkies_ui_tick(16, 1);
+        assert!(wake >= 0, "expected GPU spring animation wakeup");
+        STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            let v = wasm_ui.ui.state.motion.open_spring.current;
+            assert!(v > 0.0 && v < 1.0, "expected animated open_spring, got {v}");
+        });
+
+        // CPU tick snaps open_spring to target immediately.
+        let _ = selkies_ui_tick(16, 0);
+        STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            assert_eq!(wasm_ui.ui.state.motion.open_spring.current, 1.0);
+        });
+
+        // Media player event sets media_panel_open() == 1 while dashboard is open and triggers toast.
+        assert_eq!(
+            push_event_json(
+                r#"{"type":"media_player","player":{"id":"vlc","state":"playing","title":"Track A","artist":"Artist B","album":"Album","can_next":true,"can_previous":true,"can_seek":true,"shuffle":false,"repeat":"none","volume":0.8,"length_secs":180.0,"position_secs":10.0}}"#
+            ),
+            1
+        );
+        assert_eq!(selkies_ui_media_panel_open(), 1);
+        STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            assert!(
+                wasm_ui
+                    .ui
+                    .state
+                    .toasts
+                    .iter()
+                    .any(|t| t.message.contains("Now Playing: Track A"))
+            );
+        });
+    }
+
+    #[test]
+    fn extended_core_events_update_stream_info_gamepads_files_apps_clipboard_audio_and_prefs() {
+        assert_eq!(init_with_json(default_init_json()), 1);
+
+        let events = [
+            r#"{"type":"stream_info","backend":"wayland","capture":"dmabuf","zero_copy":true,"encoder_name":"nvenc_h264","hardware_encode":true,"decoder_name":"WebCodecs","hardware_decode":true,"gpu_name":"RTX 4090","resolution_label":"1920x1080"}"#,
+            r#"{"type":"gamepad_button","index":0,"button":0,"value":1.0}"#,
+            r#"{"type":"gamepad_axis","index":0,"axis":1,"value":-0.5}"#,
+            r#"{"type":"clipboard","text":"copied text","truncated":false,"secret":false}"#,
+            r#"{"type":"files_list","cwd":"Documents","entries":[{"name":"readme.txt","path":"Documents/readme.txt","is_dir":false,"size":42,"mtime":"2026-01-01T00:00:00Z"}],"error":null}"#,
+            r#"{"type":"apps_list","entries":[{"name":"firefox","full_name":"Firefox","description":"Browser","category":"WebBrowser","installed":true,"running_job":null}],"command_enabled":true}"#,
+            r#"{"type":"audio_devices","inputs":[{"id":"mic1","label":"USB Mic"}],"outputs":[{"id":"spk1","label":"Headphones"}],"selected_input":"mic1","selected_output":"spk1"}"#,
+            r#"{"type":"restore_prefs","activator_x":0.1,"activator_y":0.5,"activator_edge":"left","stats_mode":1,"stats_x":0.25,"stats_y":0.15,"translucency":76,"pelorus":true,"touch_gamepad":true,"gamepad_rumble":false}"#,
+        ];
+
+        for ev in events {
+            assert_eq!(push_event_json(ev), 1, "failed on event: {ev}");
+        }
+
+        // Floating stats mode 1 keeps stats_active() == 1 even when dashboard is closed.
+        assert_eq!(selkies_ui_stats_active(), 1);
+
+        STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            let st = &wasm_ui.ui.state;
+            assert_eq!(st.stream_info.backend, "wayland");
+            assert!(st.stream_info.zero_copy);
+            assert_eq!(st.stream_info.gpu_name, "RTX 4090");
+            assert_eq!(st.live_gamepads.len(), 1);
+            assert_eq!(st.live_gamepads[0].buttons[0], 1.0);
+            assert_eq!(st.live_gamepads[0].axes[1], -0.5);
+            assert_eq!(st.clipboard.text, "copied text");
+            assert_eq!(st.files.cwd, "Documents");
+            assert!(!st.files.loading);
+            assert_eq!(st.files.entries.len(), 1);
+            assert_eq!(st.apps.entries.len(), 1);
+            assert!(st.apps.command_enabled);
+            assert_eq!(st.audio_devices.inputs.len(), 1);
+            assert_eq!(st.audio_devices.selected_output, "spk1");
+            assert!(st.activator.user_positioned);
+            assert_eq!(st.activator.edge, ActivatorEdge::Left);
+            assert_eq!(st.stats_overlay.mode, StatsOverlayMode::CompactStrip);
+            assert_eq!(st.translucency, 76);
+            assert!(st.pelorus_enabled);
+            assert!(st.touch_gamepad_open);
+            assert!(!st.gamepad_rumble);
+        });
+
+        assert_eq!(
+            push_event_json(
+                r#"{"type":"gamepads_snapshot","pads":[{"index":2,"name":"Pad 3","buttons":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"axes":[0,0,0,0]}]}"#
+            ),
+            1
+        );
+        STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            assert_eq!(wasm_ui.ui.state.live_gamepads.len(), 1);
+            assert_eq!(wasm_ui.ui.state.live_gamepads[0].index, 2);
+        });
     }
 }
