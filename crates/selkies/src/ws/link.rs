@@ -212,7 +212,7 @@ pub struct DisplayLink {
     waiting_ms: f64,
     pub waiting_stood_ms: f64,
     /// The bytes of that stream at the last check (`GateEffects::waiting_bytes`).
-    pub waiting_bytes: u64,
+    pub waiting_bytes: usize,
     /// What the writer's gauge read the path delivering at the last check, in bits a second,
     /// where it paces the path (`GateEffects::paced_bps`).
     paced_bps: Option<f64>,
@@ -1021,6 +1021,9 @@ impl DisplayLink {
         } else {
             None
         };
+        let pad_sent = self
+            .pad_bytes
+            .saturating_sub(self.link_tick_pad.unwrap_or(self.pad_bytes));
         let mut acked_offered_bps = None;
         let mut capacity_bps = None;
         let mut measured_bps = None;
@@ -1126,10 +1129,13 @@ impl DisplayLink {
             // gate let the frames go. A stream that asked for little of its target, what
             // stands there included, shows no queue that way: one lost segment holds a quiet
             // desktop's frames through two checks, on a path on time before it and after, and
-            // what little it delivers meanwhile is no measure of the path to cut to.
-            let asked = sent.saturating_sub(sent_then) + self.waiting_bytes;
-            let quiet = (asked as f64 * 8.0 / (now - last_tick))
-                < rate_now * 1_000.0 * CongestionSteer::APP_LIMITED;
+            // what little it delivers meanwhile is no measure of the path to cut to. Padding
+            // is not the stream's, and a tick that measured no offer calls none quiet.
+            let quiet = offered_bps.is_some_and(|offered| {
+                let waiting = self.waiting_bytes as f64 - pad_sent as f64;
+                offered + waiting * 8.0 / (now - last_tick)
+                    < rate_now * 1_000.0 * CongestionSteer::APP_LIMITED
+            });
             let waited_ms = if quiet { 0.0 } else { self.waiting_stood_ms };
             let stood_ms = least_ms - floor_ms + waited_ms;
             let standing = stood_ms > allowed_ms;
@@ -1196,17 +1202,14 @@ impl DisplayLink {
         // the stream alone, as on a tick without padding.
         let (mut steer_offered_bps, mut steer_acked_bps, mut steer_goodput_bps) =
             (offered_bps, acked_offered_bps, delivered_bps);
-        if self.link_probe.as_ref().is_some_and(|p| p.padding) || self.sounding.rate_kbps.is_some()
+        if (self.link_probe.as_ref().is_some_and(|p| p.padding)
+            || self.sounding.rate_kbps.is_some())
+            && let Some(offered) = offered_bps.filter(|o| *o > 0.0 && now > last_tick)
         {
-            let padded = self
-                .pad_bytes
-                .saturating_sub(self.link_tick_pad.unwrap_or(self.pad_bytes));
-            if let Some(offered) = offered_bps.filter(|o| *o > 0.0 && now > last_tick) {
-                let content = (offered - padded as f64 * 8.0 / (now - last_tick)).max(0.0);
-                steer_goodput_bps = delivered_bps * (content / offered).min(1.0);
-                steer_offered_bps = Some(content);
-                steer_acked_bps = None;
-            }
+            let content = (offered - pad_sent as f64 * 8.0 / (now - last_tick)).max(0.0);
+            steer_goodput_bps = delivered_bps * (content / offered).min(1.0);
+            steer_offered_bps = Some(content);
+            steer_acked_bps = None;
         }
         let steer = self.link_steer.get_or_insert_with(CongestionSteer::default);
         steer.share_path(
@@ -1257,9 +1260,6 @@ impl DisplayLink {
         self.link_kbps = Some(rate);
         let cleanup_bps = path_now.filter(|bps| bps.is_infinite()).or(completed_bps);
         let settled = now >= steer.hold_until;
-        let pad_sent = self
-            .pad_bytes
-            .saturating_sub(self.link_tick_pad.unwrap_or(self.pad_bytes));
         let content_bps = offered_bps
             .filter(|_| now > last_tick)
             .map(|offered| (offered - pad_sent as f64 * 8.0 / (now - last_tick)).max(0.0));
@@ -1640,7 +1640,7 @@ impl DisplayLink {
         self.waiting_ms = (effects.waiting_frames() + effects.left_out_frames()) as f64
             / client_fps.max(1.0)
             * 1000.0;
-        self.waiting_bytes = effects.waiting_bytes() as u64;
+        self.waiting_bytes = effects.waiting_bytes();
         self.paced_bps = effects.paced_bps();
         self.page_heard_at = effects.heard_at();
         self.waiting_stood_ms = waited_ms.min(self.waiting_ms);
@@ -3206,8 +3206,13 @@ mod tests {
         // segment holds what follows it: a tenth of it is acked in the first half second,
         // one frame in the next, and two checks find frames left out behind it. The round
         // trips read the floor, and the target stays, where a cut would land on the little
-        // that was acked. A stream that asked for its target is cut there.
-        for (left_out_kbps, cut) in [(200.0, false), (3900.0, true)] {
+        // that was acked, also where a probe padded the stream up to the target. A stream
+        // that asked for its target is cut there.
+        for (left_out_kbps, pad_kbps, cut) in [
+            (200.0, 0.0, false),
+            (200.0, 3500.0, false),
+            (3900.0, 0.0, true),
+        ] {
             let mut s = Steer::new();
             let plan = |sent_kbps: f64, delivered_kbps: f64, every: usize| AckPlan {
                 delivered_kbps: Some(delivered_kbps),
@@ -3220,15 +3225,33 @@ mod tests {
             let t = s.run(&|_| 20.0, t, INTERVAL, plan(300.0, 30.0, 1));
             assert_eq!(s.current(), 4000.0);
             s.state.waiting_stood_ms = 300.0;
-            s.state.waiting_bytes = (left_out_kbps * 125.0 * INTERVAL) as u64;
-            s.run(&|_| 20.0, t, INTERVAL, plan(300.0, 300.0, 10));
+            s.state.waiting_bytes = (left_out_kbps * 125.0 * INTERVAL) as usize;
+            s.state.pad_bytes += (pad_kbps * 125.0 * INTERVAL) as u64;
+            s.run(&|_| 20.0, t, INTERVAL, plan(300.0 + pad_kbps, 300.0, 10));
             assert_eq!(
                 s.current() < 4000.0,
                 cut,
-                "{left_out_kbps}: {:?}",
+                "{left_out_kbps}, {pad_kbps}: {:?}",
                 s.rates()
             );
         }
+    }
+
+    #[test]
+    fn a_steers_first_tick_calls_no_stream_quiet() {
+        // Nothing says yet what the stream asked for, and what stands behind the path counts.
+        let mut s = Steer::new();
+        s.state.waiting_stood_ms = 300.0;
+        s.state.waiting_bytes = (3900.0 * 125.0 * INTERVAL) as usize;
+        let plan = AckPlan {
+            delivered_kbps: Some(1000.0),
+            acks: true,
+            spike_at: None,
+            every: 1,
+            sent_kbps: None,
+        };
+        s.run(&|_| 20.0, 1000.0, INTERVAL, plan);
+        assert!(s.current() < 4000.0, "{:?}", s.rates());
     }
 
     #[test]

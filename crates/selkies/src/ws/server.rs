@@ -3924,10 +3924,10 @@ impl WsService {
             }
             _ => 0,
         };
-        // What the relay left out of a paced path since the last check, and the bytes of that
-        // and of what waits with it.
+        // What the relay left out of a paced path since the last check, however late this one
+        // runs, and the bytes of that and of what waits with it.
         let (left_out, waiting_bytes) = relay.as_ref().map_or((0, 0), |relay| {
-            let span = self.timings.backpressure_check_s;
+            let span = self.timings.backpressure_check_s + late_ms / 1000.0;
             (relay.left_out_frames(span), relay.waiting_bytes(span))
         });
         let mut effects = CheckEffects {

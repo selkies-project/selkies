@@ -761,8 +761,8 @@ async fn the_gate_counts_the_frames_the_writer_holds_back_from_a_late_path() {
     );
 }
 
-/// What the relay left out behind one held frame counts at the check that follows, and not at
-/// the next once more: a queue to the steer is what stood through two.
+/// What the relay left out behind one held frame counts at the check that follows, late as it
+/// may run, and not at the next once more: a queue to the steer is what stood through two.
 #[tokio::test]
 async fn what_was_left_out_counts_at_one_check() {
     let rig = Rig::with_timings(crate::ws::server::Timings {
@@ -792,21 +792,33 @@ async fn what_was_left_out_counts_at_one_check() {
         capture.deliver(id, id - 1, false);
         settle().await;
     }
-    let check = async || {
+    let check = async |late_ms: f64| {
         rig.service
-            .backpressure_check(PRIMARY_DISPLAY, &link, crate::ws::now(), 0.0)
+            .backpressure_check(PRIMARY_DISPLAY, &link, crate::ws::now(), late_ms)
             .await;
         let link = link.lock();
-        (link.waiting_bytes > 0, link.waiting_stood_ms)
+        (link.waiting_bytes, link.waiting_stood_ms)
     };
-    let (left_out, _) = check().await;
-    assert!(left_out && owner.client().paced());
+    let checked_at = crate::ws::now();
+    let (six, _) = check(0.0).await;
+    assert!(six > 0 && owner.client().paced());
+    settle().await;
+    // Three more right behind that check, and the next one runs late.
+    for id in 11..=13u16 {
+        capture.deliver(id, id - 1, false);
+        settle().await;
+    }
+    crate::ws::clock_tests::advance(0.7);
+    let late_ms = (crate::ws::now() - checked_at - 0.5) * 1000.0;
+    let (three, stood_ms) = check(late_ms).await;
+    assert_eq!(2 * three, six, "stood {stood_ms} ms");
+    assert!(stood_ms > 0.0);
     // The path lets through what it held.
     owner.say(&stamped(3, counted(&owner))).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     owner.say(&stamped(4, counted(&owner))).await;
     crate::ws::clock_tests::advance(0.5);
-    assert_eq!(check().await, (false, 0.0));
+    assert_eq!(check(0.0).await, (0, 0.0));
 }
 
 #[tokio::test]
