@@ -23,7 +23,9 @@
 // and the video and sound the user switched off stay off over it. A cut told
 // with a TCP reset, which reaches WebKit's page as an error and a close, is
 // answered with one new signaling socket. A session that starts in a hidden tab sends it
-// no video until it is shown.
+// no video until it is shown. The microphone and the webcam, on by hand and by
+// demand, go over a new session in Firefox too (`-firefox`), whose own fake
+// devices they are.
 import { spawn } from 'node:child_process';
 
 import type { Browser, BrowserContext, Page } from '@playwright/test';
@@ -300,17 +302,22 @@ async function startAgain(page: Page, relay: CutRelay): Promise<Uplinks> {
     return now;
 }
 
-/** A page of Chromium's with its fake microphone and camera, its signaling through a relay. */
-async function devices(label: string, run: (res: Checks, page: Page, relay: CutRelay, host: Host) => Promise<void>, env: Record<string, string> = {}): Promise<void> {
+/** A page with a fake microphone and camera, its signaling through a relay. */
+async function devices(label: string, run: (res: Checks, page: Page, relay: CutRelay, host: Host) => Promise<void>, env: Record<string, string> = {}, engine: 'chromium' | 'firefox' = 'chromium'): Promise<void> {
     const res = new Checks(`webrtc-cut-${label}`);
+    if (engine === 'firefox' && !openh264Version()) {
+        res.skip(`no OpenH264 GMP plugin in ${FF_E2E_PROFILE}`, 'run tests/tools/fetch-openh264.sh to cover H.264 in Firefox');
+        res.finish();
+        return;
+    }
     const host = new Host(suiteOf(import.meta.filename));
     let relay: CutRelay | null = null;
     try {
         const { port } = await host.start({ label, mode: 'webrtc', env: { SELKIES_STUN_HOST: '', SELKIES_TURN_REST_URI: '', ...env } });
         relay = await CutRelay.start(RELAY_PORT, port);
-        const [browser, page, errors] = await launchMic(`http://127.0.0.1:${RELAY_PORT}`, 'webrtc');
+        const [browser, page, errors] = await launchMic(`http://127.0.0.1:${RELAY_PORT}`, 'webrtc', true, undefined, engine);
         try {
-            await page.context().grantPermissions(['microphone', 'camera']);
+            if (engine === 'chromium') await page.context().grantPermissions(['microphone', 'camera']);
             await page.addInitScript({ content: PC_TAP_JS });
             await page.reload({ waitUntil: 'load' });
             res.check('stream up', Boolean(await waitWrVideo(page)));
@@ -327,23 +334,25 @@ async function devices(label: string, run: (res: Checks, page: Page, relay: CutR
     res.finish();
 }
 
-test('uplinks', () => devices('uplinks', async (res, page, relay) => {
-    for (const pipeline of ['microphone', 'webcam']) await post(page, `{type: 'pipelineControl', pipeline: '${pipeline}', enabled: true}`);
-    await sleep(3000);
-    const before = await uplinks(page);
-    res.check('the microphone and the webcam go out', before.audio > 20 && before.video > 20, before);
-    const again = await startAgain(page, relay);
-    res.check('the page starts a new session', again.count > before.count && again.state === 'connected', again);
-    await sleep(3000);
-    const after = await uplinks(page);
-    res.check('both go out over it too', after.audio > 20 && after.video > 20, after);
-}));
+for (const [suffix, engine] of [['', 'chromium'], ['-firefox', 'firefox']] as const) {
+    test(`uplinks${suffix}`, () => devices(`uplinks${suffix}`, async (res, page, relay) => {
+        for (const pipeline of ['microphone', 'webcam']) await post(page, `{type: 'pipelineControl', pipeline: '${pipeline}', enabled: true}`);
+        await sleep(3000);
+        const before = await uplinks(page);
+        res.check('the microphone and the webcam go out', before.audio > 20 && before.video > 20, before);
+        const again = await startAgain(page, relay);
+        res.check('the page starts a new session', again.count > before.count && again.state === 'connected', again);
+        await sleep(3000);
+        const after = await uplinks(page);
+        res.check('both go out over it too', after.audio > 20 && after.video > 20, after);
+    }, {}, engine));
 
-test('demand', () => devices('demand', (res, page, relay) => demandOverReconnects(res, page, async () => {
-    const { count } = await uplinks(page);
-    const again = await startAgain(page, relay);
-    return again.count > count && again.state === 'connected';
-}), { SELKIES_MICROPHONE_ON_START: 'demand' }));
+    test(`demand${suffix}`, () => devices(`demand${suffix}`, (res, page, relay) => demandOverReconnects(res, page, async () => {
+        const { count } = await uplinks(page);
+        const again = await startAgain(page, relay);
+        return again.count > count && again.state === 'connected';
+    }), { SELKIES_MICROPHONE_ON_START: 'demand' }, engine));
+}
 
 /** The media packets the page's last peer connection takes in two seconds, and whether its element is muted. */
 function taken(page: Page): Promise<{ audio: number; video: number; muted: boolean }> {

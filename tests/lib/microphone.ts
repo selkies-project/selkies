@@ -4,7 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-// The microphone suites' browser and sound server: a Chromium page whose fake
+// The microphone suites' browser and sound server: a page whose fake
 // audio device stands in for a microphone, the dashboard's pipeline control,
 // and the server's SelkiesVirtualMic read back through pactl.
 import { spawn, spawnSync } from 'node:child_process';
@@ -12,7 +12,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { chromium } from '@playwright/test';
 
-import { BROWSER_ARGS } from './browsers.ts';
+import { BROWSER_ARGS, firefoxPersistentContext } from './browsers.ts';
 import type { Checks } from './checks.ts';
 import { onPath } from './desktop.ts';
 import { sleep } from './env.ts';
@@ -100,17 +100,29 @@ export async function demandOverReconnects(res: Checks, page: Page, startAgain: 
     }
 }
 
+/** The prefs that give Firefox a fake microphone, which plays a tone, and a fake camera, and have it ask nobody for them. */
+export const FIREFOX_FAKE_DEVICES: Readonly<Record<string, boolean>> = { 'media.navigator.streams.fake': true, 'media.navigator.permission.disabled': true };
+
 /**
  * The full Chromium build (new headless mode) or the system Chrome E2E_CHROME
  * names: the headless shell has no media capture. The fake device plays a
  * tone into getUserMedia. Without `granted` the page starts with no
  * microphone permission, as one that has not asked yet: Chromium names no
- * device to it. `prepare` readies the context before the page opens.
+ * device to it. `prepare` readies the context before the page opens. `firefox`
+ * is a Firefox with fake devices of its own instead, on the persistent profile,
+ * closed by its context.
  */
-export async function launchMic(url: string, mode: string, granted = true, prepare?: (context: BrowserContext) => Promise<void>): Promise<[Browser, Page, string[]]> {
-    const executablePath = process.env.E2E_CHROME || undefined;
-    const browser = await chromium.launch({ headless: true, args: [...BROWSER_ARGS, '--use-fake-device-for-media-stream'], ...(executablePath ? { executablePath } : { channel: 'chromium' }) });
-    const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, permissions: granted ? ['microphone'] : [] });
+export async function launchMic(url: string, mode: string, granted = true, prepare?: (context: BrowserContext) => Promise<void>, engine: 'chromium' | 'firefox' = 'chromium'): Promise<[Browser | BrowserContext, Page, string[]]> {
+    const viewport = { width: 1280, height: 720 };
+    let owner: Browser | BrowserContext;
+    let ctx: BrowserContext;
+    if (engine === 'firefox') {
+        owner = ctx = await firefoxPersistentContext({ viewport, prefs: FIREFOX_FAKE_DEVICES });
+    } else {
+        const executablePath = process.env.E2E_CHROME || undefined;
+        const browser = owner = await chromium.launch({ headless: true, args: [...BROWSER_ARGS, '--use-fake-device-for-media-stream'], ...(executablePath ? { executablePath } : { channel: 'chromium' }) });
+        ctx = await browser.newContext({ viewport, permissions: granted ? ['microphone'] : [] });
+    }
     await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';` });
     await ctx.addInitScript({ content: MIC_JS });
     await prepare?.(ctx);
@@ -122,5 +134,5 @@ export async function launchMic(url: string, mode: string, granted = true, prepa
         void d.dismiss();
     });
     await page.goto(`${url}/`, { waitUntil: 'load' });
-    return [browser, page, errors];
+    return [owner, page, errors];
 }

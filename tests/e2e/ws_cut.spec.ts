@@ -35,6 +35,7 @@
 //
 // firefox runs the typing cut and the paused, hidden and late ones alone:
 // Gecko routes the worker socket through the page's thread.
+// demand-firefox is the microphone on by demand there.
 import { spawn, spawnSync } from 'node:child_process';
 
 import type { Browser, BrowserContext, Page } from '@playwright/test';
@@ -46,7 +47,7 @@ import { CutRelay, cutState, HEIGHT, HOOKS, keycodes, longestSilence, longestSta
 import { pulseSine, pulseUnload } from '../lib/desktop.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host, suitesBin, type InputWatch } from '../lib/host.ts';
-import { demandOverReconnects, MIC_JS } from '../lib/microphone.ts';
+import { demandOverReconnects, FIREFOX_FAKE_DEVICES, MIC_JS } from '../lib/microphone.ts';
 import { closeBrowser, waitWsVideo, within } from '../lib/stream.ts';
 import { BTN_A, decode, EV_KEY, padInitScript, shimEnv } from '../lib/uinput.ts';
 
@@ -298,7 +299,7 @@ async function launch(engine: Engine): Promise<[Browser, BrowserContext]> {
         browser = await chromium.launch({ headless: true, args: [...BROWSER_ARGS, '--use-fake-device-for-media-stream'], ...(executablePath ? { executablePath } : { channel: 'chromium' }) });
         ctx = await browser.newContext({ viewport: { width: WIDTH, height: HEIGHT }, permissions: ['microphone'] });
     } else {
-        browser = await launchBrowser(engine);
+        browser = await launchBrowser(engine, FIREFOX_FAKE_DEVICES);
         ctx = await browser.newContext({ viewport: { width: WIDTH, height: HEIGHT } });
     }
     await ctx.addInitScript({ content: "window.__SELKIES_STREAMING_MODE__ = 'websockets';" });
@@ -375,8 +376,8 @@ async function until(done: () => Promise<boolean>, seconds: number): Promise<boo
     return done();
 }
 
-/** One Chromium page through the relay, on a screen that keeps moving; `hash` makes it a viewer beside an owner, `script` runs in it first, and `env` is the server's. */
-async function relayed(label: string, hash: string, script: string, run: (res: Checks, page: Page, relay: CutRelay, host: Host) => Promise<void>, env: Record<string, string> = {}): Promise<void> {
+/** One page through the relay, on a screen that keeps moving; `hash` makes it a viewer beside an owner, `script` runs in it first, and `env` is the server's. */
+async function relayed(label: string, hash: string, script: string, run: (res: Checks, page: Page, relay: CutRelay, host: Host) => Promise<void>, env: Record<string, string> = {}, engine: Engine = 'chromium'): Promise<void> {
     const res = new Checks(`ws-cut-${label}`);
     const host = new Host(suiteOf(import.meta.filename));
     let relay: CutRelay | null = null;
@@ -384,7 +385,7 @@ async function relayed(label: string, hash: string, script: string, run: (res: C
         const { port, url } = await host.start({ label, mode: 'websockets', env });
         const through = relay = await CutRelay.start(RELAY_PORT, port);
         const churn = await host.churn(600, 400, process.env.E2E_DISPLAY ?? '');
-        const [browser, ctx] = await launch('chromium');
+        const [browser, ctx] = await launch(engine);
         try {
             if (hash) {
                 const owner = await ctx.newPage();
@@ -567,12 +568,14 @@ test('microphone kept', () => relayed('microphone-kept', '', PROMPT_JS, async (r
     res.check('the control asks for none', (await opened(5)).at(4)?.asked === null, (await mics()).at(4));
 }));
 
-test('demand', () => relayed('demand', '', MIC_JS, (res, page, relay) => demandOverReconnects(res, page, async () => {
-    await sleep(500);
-    const from = await chunks(page);
-    relay.cut({ refuseS: 1 });
-    return until(async () => (await chunks(page)) > from + 20, 20);
-}), { SELKIES_MICROPHONE_ON_START: 'demand' }));
+for (const [name, engine] of [['demand', 'chromium'], ['demand-firefox', 'firefox']] as const) {
+    test(name, () => relayed(name, '', MIC_JS, (res, page, relay) => demandOverReconnects(res, page, async () => {
+        await sleep(500);
+        const from = await chunks(page);
+        relay.cut({ refuseS: 1 });
+        return until(async () => (await chunks(page)) > from + 20, 20);
+    }), { SELKIES_MICROPHONE_ON_START: 'demand' }, engine));
+}
 
 test('pad held', () => {
     const shim = shimEnv('ws-cut-pad');
