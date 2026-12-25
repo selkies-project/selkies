@@ -136,6 +136,7 @@ export function FileManager({
 
   const [newFolderOpen, setNewFolderOpen] = React.useState(false)
   const [newFolderName, setNewFolderName] = React.useState("")
+  const folderNameRef = React.useRef<HTMLInputElement>(null)
 
   const apiBase = React.useMemo(() => new URL("api/file-manager", window.location.href).href, [])
 
@@ -431,7 +432,8 @@ export function FileManager({
 
       {/* New Folder Dialog */}
       <Dialog open={newFolderOpen} onOpenChange={setNewFolderOpen}>
-        <DialogContent className="allow-native-input sm:max-w-md">
+        {/* The dialog moves the focus itself: an autofocus ahead of it would leave it no opener to go back to. */}
+        <DialogContent initialFocus={folderNameRef} className="allow-native-input sm:max-w-md">
           <DialogHeader>
             <DialogTitle>{t("files.newFolderTitle")}</DialogTitle>
             <DialogDescription>
@@ -442,7 +444,7 @@ export function FileManager({
             <Label htmlFor="folder-name">{t("files.folderName")}</Label>
             <Input
               id="folder-name"
-              autoFocus
+              ref={folderNameRef}
               value={newFolderName}
               onChange={(e) => setNewFolderName(e.target.value)}
               onKeyDown={(e) => {

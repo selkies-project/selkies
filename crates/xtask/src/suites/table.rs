@@ -417,6 +417,8 @@ pub static SUITES: &[Suite] = &[
             "handle-keys",
             "second-screen-keys",
             "hotkey-way",
+            "focus-return",
+            "nested-dialog",
             "drag-canceled",
             "stats-match-display",
             "dialog-keys",

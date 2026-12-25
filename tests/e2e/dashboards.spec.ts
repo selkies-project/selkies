@@ -3092,6 +3092,100 @@ async function streamHelpBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** What a key opens gives the keyboard back as it goes: no press leaves it on the page, where the next key is the session's. */
+async function focusReturnBlock(host: Host, layout: string): Promise<Checks> {
+    const res = new Checks(`focus-return-${layout}`);
+    await tapped(host, `focus-return-${layout}`, layout, async (page) => {
+        const press = async (key: string): Promise<string> => { await page.keyboard.press(key); await sleep(700); return keyboardAt(page); };
+        const tool = async (selector: string): Promise<void> => {
+            const button = page.locator(`${layout === 'edge' ? EDGE_FAN : '.toolbar'} ${selector}`);
+            if (layout === 'edge' && !(await button.count())) {
+                await page.locator(EDGE_BUTTON).focus();
+                await press('Enter');
+            }
+            await button.focus();
+        };
+        const opener = layout === 'edge' ? 'edge button' : 'toolbar';
+        await page.keyboard.press('Shift');
+        const sent = await sentBy(page, async () => {
+            if (layout === 'edge') {
+                await tool('.settings-button');
+                const at = await press('Escape');
+                res.check('Escape shuts the fan and goes back to its button', !(await edgeFanOpen(page)) && at === opener, at);
+            }
+            await tool('.settings-button');
+            const settings = await press('Enter');
+            res.check('the settings button leaves the keyboard on the bar', settings === opener, settings);
+            await page.locator('[role="tab"]').first().focus();
+            const shut = await press('Escape');
+            res.check('Escape shuts the settings and goes back', (await page.locator('[role="tab"]').count()) === 0 && shut === opener, shut);
+            await tool('button[aria-label="Gamepads"]');
+            await press('Enter');
+            await page.locator('[data-drag-handle] button[aria-label="Close"]').focus();
+            const closed = await press('Enter');
+            res.check('a floating panel closed by its button gives it back', (await page.locator('[data-drag-handle] button[aria-label="Close"]').count()) === 0 && closed === opener, closed);
+            await tool('.stats-button');
+            await press('Enter');
+            await page.locator('.stats-overlay button[aria-label="Detailed View"]').focus();
+            const detailed = await press('Enter');
+            res.check("the stats' view switch keeps it", detailed === 'stats', detailed);
+            if (layout === 'wish') {
+                await tool('button[aria-label="Hide toolbar"]');
+                await press('Enter');
+                await page.locator('.toolbar button[aria-label="Show toolbar"]').focus();
+                const shown = await press('Enter');
+                res.check('the tab that brings the toolbar back passes it on', shown === 'toolbar', shown);
+            }
+        });
+        // The bar hidden by its own button hands the keyboard to the stream, and the press ends there.
+        res.check('and the session heard no key', sent.filter((d) => d.startsWith('kd')).length === 0, sent);
+        const box = await page.locator('.stats-overlay').boundingBox();
+        await page.locator('.stats-overlay button[aria-label="Compact View"]').click();
+        await sleep(400);
+        const clicked = await sentBy(page, () => page.keyboard.press('a'));
+        res.check('after a click there the next key is the session\'s, as before', clicked.includes('kd,97'), [box, clicked]);
+        // Escape is a key too, after which a browser shows the focus of what the pointer pressed.
+        for (const [what, field] of [['a tab', undefined], ['a field', '#manualWidthInput']] as const) {
+            await openBarSettingsTab(page, 'Resolution', field);
+            if (field) await page.locator(field).click();
+            await press('Escape');
+            const typed = await sentBy(page, async () => { await page.keyboard.press('a'); await page.keyboard.press('Space'); });
+            res.check(`${what} of the settings pressed by the pointer, then Escape: what is typed is the session's`, typed.includes('kd,97') && typed.includes('kd,32') && !(await page.locator('[role="tab"]').count()), [typed, await keyboardAt(page)]);
+            await barCloseMenus(page);
+        }
+        await openBarSettingsTab(page, 'Resolution', '#manualWidthInput');
+        await page.locator('#manualWidthInput').click();
+        await page.keyboard.press('Tab');
+        const tabbed = await press('Escape');
+        res.check('but a Tab after the press has the keyboard given back', tabbed === opener, tabbed);
+    });
+    return res;
+}
+
+/** The file manager's own dialog over it: Escape shuts it alone, and the focus is back on the button that opened it, not behind both. */
+async function nestedDialogBlock(host: Host): Promise<Checks> {
+    const res = new Checks('nested-dialog');
+    await tappedSidebar(host, 'nested-dialog', async (page) => {
+        await sidebarSection(page, 'Files');
+        await page.locator('#files-content button:has-text("Download Files")').click();
+        const opener = page.getByRole('dialog').getByRole('button', { name: 'New Folder' });
+        await opener.waitFor({ timeout: 5000 });
+        await sleep(500);
+        await opener.focus();
+        const sent = await sentBy(page, async () => {
+            await page.keyboard.press('Enter');
+            await sleep(500);
+            res.check('the folder dialog opens on its field', await ev<string>(page, 'document.activeElement?.id') === 'folder-name', await ev<string>(page, 'document.activeElement?.id'));
+            await page.keyboard.press('Escape');
+            await sleep(700);
+        });
+        res.check('Escape shuts it and leaves the file manager', await page.getByRole('dialog').count() === 1);
+        res.check('the focus is on its button again', await opener.evaluate((button) => button === document.activeElement), await ev<string>(page, 'document.activeElement?.textContent'));
+        res.check('and no key reached the session', sent.length === 0, sent);
+    });
+    return res;
+}
+
 /** The stats floating over a page of the toolbar layout, whose stream moves: `stored` holds the settings of its last visit. */
 async function floatingStats(host: Host, label: string, stored: Record<string, string>, run: (page: Page, panel: Locator) => Promise<void>): Promise<void> {
     const url = await dashboardServer(host, label, 'wish', 'websockets', { SELKIES_VIDEO_STREAMING_MODE: 'true' });
@@ -3213,7 +3307,9 @@ const RUNS: Record<string, Run> = {
     'folder-loading': async (h) => [await folderLoadingBlock(h)],
     'handle-keys': async (h) => [await handleKeysBlock(h)],
     'second-screen-keys': async (h) => [await secondScreenKeysBlock(h)],
+    'nested-dialog': async (h) => [await nestedDialogBlock(h)],
     'hotkey-way': async (h) => [...await perLayout(hotkeyWayBlock)(h), await streamHelpBlock(h)],
+    'focus-return': async (h) => [await focusReturnBlock(h, 'wish'), await focusReturnBlock(h, 'edge')],
     'drag-canceled': async (h) => [await dragCanceledBlock(h)],
     'stats-match-display': async (h) => [await statsMatchDisplayBlock(h)],
     'app-name': async (h) => {

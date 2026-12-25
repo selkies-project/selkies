@@ -26,6 +26,7 @@
  * @module
  */
 import * as React from "react";
+import { flushSync } from "react-dom";
 import { ChevronDown, ChevronUp, Hand } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { BarLogo, FloatingToolPanels, GamingButton, MainButtons, SettingsPopup, SoftKeysPanel, Tool, ToolboxMenu, TouchButtons } from "@/panels/toolbox";
@@ -40,6 +41,11 @@ export default function ToolbarLayout() {
   const barRef = React.useRef<HTMLDivElement>(null);
   const buttonsRef = useKeyboardHandover<HTMLDivElement>(!bar.collapsed);
   const placement = usePlacement(barRef);
+  // The tab goes as it is pressed: the keyboard's press (a click of no pointer) takes the focus on to the bar.
+  const showBar = (event: React.MouseEvent) => {
+    flushSync(() => bar.setCollapsed(false));
+    if (event.detail === 0) buttonsRef.current?.querySelector("button")?.focus();
+  };
 
   return (
     <>
@@ -55,7 +61,8 @@ export default function ToolbarLayout() {
             <GamingButton />
             <TouchButtons bar={bar} />
           </div>
-          <Button variant="secondary" size="icon-sm" className="size-(--bar-button) cursor-grab touch-none select-none active:cursor-grabbing" aria-label={t('topMenu.dragHandle')} title={t('topMenu.dragHandle')}
+          {/* The pointer's alone, so no stop of Tab. */}
+          <Button tabIndex={-1} variant="secondary" size="icon-sm" className="size-(--bar-button) cursor-grab touch-none select-none active:cursor-grabbing" aria-label={t('topMenu.dragHandle')} title={t('topMenu.dragHandle')}
             onPointerDown={placement.begin}>
             <Hand className="size-4" />
           </Button>
@@ -64,7 +71,7 @@ export default function ToolbarLayout() {
 
         {/* What stays in view while the bar is up behind the top edge: a tab hanging from it that brings it back. */}
         {bar.collapsed && (
-          <button type="button" aria-label={t('topMenu.showToolbar')} title={t('topMenu.showToolbar')} onClick={() => bar.setCollapsed(false)}
+          <button type="button" aria-label={t('topMenu.showToolbar')} title={t('topMenu.showToolbar')} onClick={showBar}
             className="absolute top-full left-1/2 flex h-6 w-16 -translate-x-1/2 items-center justify-center rounded-b-md border border-t-0 bg-background text-muted-foreground hover:text-foreground">
             <ChevronDown className="size-4" />
           </button>

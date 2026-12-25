@@ -65,6 +65,7 @@ import * as React from "react";
 import { CircleArrowOutUpRight, Ellipsis, ScreenShare } from "lucide-react";
 import { SelkiesLogo } from "@/components/logo";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useFocusReturn } from "@/lib/focus-return";
 import { cn } from "@/lib/utils";
 import { dialogShown } from "@/lib/dialog-shown";
 import { useElementSize, useViewport } from "@/panels/anchor";
@@ -139,6 +140,7 @@ function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps)
   const touch = useTouchTools(bar);
   const hasMenu = useToolboxHasItems();
   const item = fanItemSize();
+  useFocusReturn("[data-edge-fan]", anchorRef);
 
   React.useEffect(() => {
     const onDown = (event: MouseEvent) => {

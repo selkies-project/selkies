@@ -37,6 +37,7 @@ import { ButtonGroup } from "@/components/ui/button-group";
 import { Menu, MenuCheckboxItem, MenuItem, MenuPopup, MenuSeparator, MenuSub, MenuSubPopup, MenuSubTrigger, MenuTrigger } from "@/components/ui/menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { SelkiesLogo } from "@/components/logo";
+import { useFocusReturn } from "@/lib/focus-return";
 import { cn } from "@/lib/utils";
 import { dialogShown } from "@/lib/dialog-shown";
 import { useActions, type BarState } from "@/layouts/actions";
@@ -261,11 +262,17 @@ interface SettingsPopupProps {
  * phase so the key does not reach the stream as well.
  * @param props Whether it is open, how it closes, and where it sits.
  */
-export function SettingsPopup({ open, onClose, barRef, style, className }: SettingsPopupProps) {
+export function SettingsPopup({ open, ...props }: SettingsPopupProps) {
+  return open ? <OpenSettings {...props} /> : null;
+}
+
+/** `SettingsPopup` while it is open. */
+function OpenSettings({ onClose, barRef, style, className }: Omit<SettingsPopupProps, "open">) {
   const panelRef = React.useRef<HTMLDivElement>(null);
 
+  useFocusReturn("[data-settings-popup]");
+
   React.useEffect(() => {
-    if (!open) return undefined;
     const onDown = (event: MouseEvent) => {
       const target = event.target instanceof Node ? event.target : null;
       const element = target instanceof Element ? target : null;
@@ -284,9 +291,8 @@ export function SettingsPopup({ open, onClose, barRef, style, className }: Setti
       document.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [open, onClose, barRef]);
+  }, [onClose, barRef]);
 
-  if (!open) return null;
   return (
     <div ref={panelRef} data-settings-popup className={cn("folds-on-hotkey fixed z-[2020] w-fit animate-in fade-in", className)} style={style}>
       <SettingsCard />

@@ -42,6 +42,7 @@
  * @module
  */
 import * as React from "react";
+import { flushSync } from "react-dom";
 import { Bug, Check, ChevronDown, ChevronUp, CircleCheck, Copy, Dot, Download, Mic, TriangleAlert, Video } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -338,11 +339,11 @@ function Uplinks({ latest }: { latest: Snapshot["latest"] }) {
 }
 
 /** A header button with its tooltip. */
-function HeaderButton({ label, onClick, children }: { label: string; onClick: () => void; children: React.ReactNode }) {
+function HeaderButton({ label, onClick, children, ref }: { label: string; onClick: (event: React.MouseEvent) => void; children: React.ReactNode; ref?: React.Ref<HTMLButtonElement> }) {
   return (
     <Tooltip>
       <TooltipTrigger render={
-        <Button variant="ghost" size="sm" className="h-7 w-7 p-0 min-w-0 pointer-events-auto" onClick={onClick} aria-label={label} />
+        <Button ref={ref} variant="ghost" size="sm" className="h-7 w-7 p-0 min-w-0 pointer-events-auto" onClick={onClick} aria-label={label} />
       }>
         {children}
       </TooltipTrigger>
@@ -397,6 +398,7 @@ function DiagnosticsDialog({ diag }: { diag: DiagnosticsDialogState }) {
  */
 export function StreamStats({ bar }: { bar?: boolean }) {
   const [detailed, setDetailed] = React.useState(() => localStorage.getItem(getPrefixedKey("stats_detailed")) === "true");
+  const toggleRef = React.useRef<HTMLButtonElement>(null);
   const framerate = useStatsFramerate();
   const snapshot = useStreamSnapshot(true);
   const graphs = useStatsGraphs(snapshot, framerate);
@@ -409,10 +411,12 @@ export function StreamStats({ bar }: { bar?: boolean }) {
     return <BarStrip snapshot={snapshot} />;
   }
 
+  // Each view draws the button anew, so the keyboard's press (a click of no pointer) takes the focus over to the next.
   const toggle = (
-    <HeaderButton label={detailed ? t("stats.compactView") : t("stats.detailedView")} onClick={() => {
+    <HeaderButton ref={toggleRef} label={detailed ? t("stats.compactView") : t("stats.detailedView")} onClick={(event) => {
       storeItem(getPrefixedKey("stats_detailed"), String(!detailed));
-      setDetailed(!detailed);
+      flushSync(() => setDetailed(!detailed));
+      if (event.detail === 0) toggleRef.current?.focus();
     }}>
       {detailed ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
     </HeaderButton>
