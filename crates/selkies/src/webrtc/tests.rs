@@ -296,6 +296,10 @@ struct FakePlane {
     /// Holds the next resize, once it is logged as `resizing`, until notified: a mode-set in
     /// flight.
     hold_resize: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Whether the displays are the monitors of a host.
+    monitors: AtomicBool,
+    /// Whether the host was arranged for pages and not put back.
+    arranged: AtomicBool,
 }
 
 impl FakePlane {
@@ -308,12 +312,27 @@ impl FakePlane {
             capability: Mutex::new((true, String::new())),
             refresh: Mutex::new(None),
             hold_resize: Mutex::new(None),
+            monitors: AtomicBool::new(false),
+            arranged: AtomicBool::new(false),
         })
     }
 }
 
 #[async_trait]
 impl DisplayPlane for FakePlane {
+    fn host_monitors(&self) -> bool {
+        self.monitors.load(Ordering::Relaxed)
+    }
+
+    async fn ensure_virtual_primary(&self) {
+        self.arranged.store(true, Ordering::Relaxed);
+    }
+
+    async fn restore_virtual_primary(&self) {
+        self.log.lock().push("restore".into());
+        self.arranged.store(false, Ordering::Relaxed);
+    }
+
     async fn ensure_window_manager(&self, _display_count: usize) {}
 
     async fn retire_displays(&self) {}
@@ -3703,4 +3722,138 @@ async fn a_webrtc_page_shows_and_drives_another_machine() {
     assert!(arrived);
     clipboard.stop();
     engine.stop_all_rtc_connections().await;
+}
+
+/// A host whose displays are its monitors.
+async fn monitors_rig() -> Rig {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.plane.monitors.store(true, Ordering::Relaxed);
+    rig.service.st.lock().host_monitors = true;
+    rig.service.begin().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    rig
+}
+
+async fn page_comes(rig: &Rig, id: &str) {
+    rig.service.apply_hello_size(Some((1280, 720))).await;
+    rig.peer(id, ClientType::Controller, "primary").await;
+    rig.service.start_primary_media().await;
+}
+
+fn arranged(rig: &Rig) -> bool {
+    rig.plane.arranged.load(Ordering::Relaxed)
+}
+
+async fn second_page(rig: &Rig) {
+    {
+        let mut st = rig.service.st.lock();
+        let seeds = st.seeds.clone();
+        let entry = crate::ws::state::DisplayState::new(&seeds, None, true, None);
+        st.displays.insert("display2".into(), entry);
+    }
+    rig.peer("c2", ClientType::Controller, "display2").await;
+    rig.service.on_resize_handler("800x600", "display2").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_page_arranges_the_host() {
+    let rig = monitors_rig().await;
+    page_comes(&rig, "c1").await;
+    rig.service.on_resize_handler("1300x700", "primary").await;
+    assert!(rig.primary().is_running());
+    assert!(arranged(&rig), "{:?}", rig.steps());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_viewer_alone_arranges_the_host() {
+    let rig = monitors_rig().await;
+    rig.peer("v1", ClientType::Viewer, "primary").await;
+    rig.service.start_primary_media().await;
+    assert!(rig.primary().is_running());
+    assert!(arranged(&rig), "{:?}", rig.steps());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_second_page_keeps_the_host_arranged() {
+    let rig = monitors_rig().await;
+    page_comes(&rig, "c1").await;
+    second_page(&rig).await;
+    assert!(arranged(&rig));
+    rig.service
+        .engine
+        .stop_rtc_connection("c1", "controller")
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!rig.service.consumer_flags("display2").is_empty());
+    assert!(arranged(&rig), "display2 still streams: {:?}", rig.steps());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_page_puts_the_host_back() {
+    let rig = monitors_rig().await;
+    page_comes(&rig, "c1").await;
+    second_page(&rig).await;
+    rig.service
+        .engine
+        .stop_rtc_connection("c1", "controller")
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    rig.service
+        .engine
+        .stop_rtc_connection("c2", "controller")
+        .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(rig.service.engine.peers.lock().iter().count(), 0);
+    assert!(!arranged(&rig), "nobody is there: {:?}", rig.steps());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_that_comes_back_is_sized_again() {
+    let rig = monitors_rig().await;
+    page_comes(&rig, "c1").await;
+    rig.service
+        .engine
+        .stop_rtc_connection("c1", "controller")
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(rig.steps().iter().any(|s| s == "restore"));
+    rig.log.lock().clear();
+    page_comes(&rig, "c2").await;
+    rig.service.on_resize_handler("1280x720", "primary").await;
+    assert!(
+        rig.steps().iter().any(|s| s.starts_with("root 1280 720")),
+        "{:?}",
+        rig.steps()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_that_never_connected_puts_the_host_back() {
+    let rig = monitors_rig().await;
+    rig.service.apply_hello_size(Some((1280, 720))).await;
+    rig.peer("c1", ClientType::Controller, "primary").await;
+    assert!(rig.steps().iter().any(|s| s == "root 1280 720"));
+    rig.service
+        .engine
+        .stop_rtc_connection("c1", "controller")
+        .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        rig.steps().iter().any(|s| s == "restore"),
+        "{:?}",
+        rig.steps()
+    );
+}
+
+/// The size an administrator set makes no monitor before there is a page for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manual_size_waits_for_the_first_page() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.plane.monitors.store(true, Ordering::Relaxed);
+    rig.service.st.lock().manual_dims = Some((1600, 900));
+    rig.service.begin().await.unwrap();
+    let sized = || rig.steps().iter().any(|s| s == "root 1600 900");
+    assert!(!sized(), "{:?}", rig.steps());
+    page_comes(&rig, "c1").await;
+    assert!(sized(), "{:?}", rig.steps());
 }

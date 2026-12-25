@@ -5167,3 +5167,48 @@ async fn an_application_resize_before_any_page_tells_nobody_and_refuses_no_size(
     settle().await;
     assert!(typed(&page.texts().await, "stream_resolution").is_some());
 }
+
+#[tokio::test]
+async fn a_viewer_alone_arranges_the_host() {
+    let rig = monitors(1);
+    let mut viewer = rig.viewer().await;
+    viewer.say(&viewer_settings(PRIMARY_DISPLAY)).await;
+    settle().await;
+    assert!(
+        rig.primary_capture().is_capturing_now(),
+        "the viewer streams"
+    );
+    assert!(*rig.display.arranged.lock(), "a page streams");
+}
+
+#[tokio::test]
+async fn a_viewer_left_behind_keeps_the_host_arranged() {
+    let rig = monitors(1);
+    let mut owner = rig.owner("a").await;
+    let mut viewer = rig.viewer().await;
+    viewer.say(&viewer_settings(PRIMARY_DISPLAY)).await;
+    settle().await;
+    assert!(*rig.display.arranged.lock());
+    owner.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    viewer.say("START_VIDEO").await;
+    settle().await;
+    assert!(
+        rig.primary_capture().is_capturing_now(),
+        "the viewer streams"
+    );
+    assert!(*rig.display.arranged.lock(), "a page streams");
+}
+
+#[tokio::test]
+async fn the_last_viewer_leaving_puts_the_host_back() {
+    let rig = monitors(1);
+    let mut viewer = rig.viewer().await;
+    viewer.say(&viewer_settings(PRIMARY_DISPLAY)).await;
+    settle().await;
+    assert!(*rig.display.arranged.lock());
+    viewer.conn.teardown().await;
+    settle().await;
+    assert!(!rig.primary_capture().is_capturing_now());
+    assert!(!*rig.display.arranged.lock(), "nobody is there");
+}

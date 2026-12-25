@@ -138,7 +138,7 @@ The window of a program that runs as administrator still takes no input from the
 
 `--privacy-screen=true` turns the host's own monitors black while a page streams, and its keyboard and mouse have no effect. The page sees and drives the desktop as ever. `Ctrl+Alt+Del` works at the host, and everything is back once the last page or the server is gone. It takes Windows 10 version 2004 or later.
 
-It does not hide the lock screen and the prompts for administrator rights, which Windows shows on a desktop of its own, or the pointer, and a touchscreen or a pen of the host's still works. Where Windows refuses the screen, the log says so and the session is streamed in sight, so look at the monitors once before relying on it.
+It does not hide the lock screen and the prompts for administrator rights, which Windows shows on a desktop of its own, or what Windows draws above every window: the Start menu and search, notifications, the touch keyboard, a Task Manager set to stay on top. Turn notifications off where they may tell too much. The pointer is seen too, and a touchscreen or a pen of the host's still works. Where Windows refuses the screen, the log says so and the session is streamed in sight, so look at the monitors once before relying on it.
 
 ## What works
 

@@ -180,6 +180,8 @@ pub(crate) struct State {
     pub padded: HashMap<String, Vec<(String, Peer)>>,
     pub invalidation_log: HashMap<(String, bool), (f64, u32)>,
     pub stop_grace: Option<JoinHandle<()>>,
+    /// How often a page left a host's monitors, which only the last leaving puts back.
+    pub host_left: u64,
     pub peer_events: HashMap<String, mpsc::UnboundedSender<ClientEvent>>,
     /// Whether a page has the cursor composited into the video (`handle_pointer_visible`); a
     /// display's capture starts as this stands.
@@ -199,6 +201,8 @@ pub struct WebRtcService {
     client: Mutex<Option<SignalingClient>>,
     pub(crate) st: Mutex<State>,
     pub(crate) display_lock: tokio::sync::Mutex<()>,
+    /// Held while a host's monitors are arranged for the pages or put back.
+    host_turn: tokio::sync::Mutex<()>,
     pub(crate) primary_sized: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     mic_lock: tokio::sync::Mutex<Option<(crate::audio::AudioControl, Option<u32>, bool)>>,
@@ -342,11 +346,13 @@ impl WebRtcService {
                 padded: HashMap::new(),
                 invalidation_log: HashMap::new(),
                 stop_grace: None,
+                host_left: 0,
                 peer_events: HashMap::new(),
                 pointer_visible: false,
                 shutdown: false,
             }),
             display_lock: tokio::sync::Mutex::new(()),
+            host_turn: tokio::sync::Mutex::new(()),
             primary_sized: watch::channel(false).0,
             tasks: Mutex::new(Vec::new()),
             mic_lock: tokio::sync::Mutex::new(None),
@@ -600,6 +606,15 @@ impl WebRtcService {
         self.st.lock().last_applied_dpi =
             Some(self.deps.display.applied_dpi().unwrap_or(startup_dpi));
         self.deps.display.retire_displays().await;
+        // A host's monitors take it with the first page (`start_primary_media`).
+        if !self.deps.display.host_monitors() {
+            self.take_manual_size(&pipeline).await;
+        }
+    }
+
+    /// Give the display the size an administrator set, and the pipeline what came of it.
+    async fn take_manual_size(&self, pipeline: &Arc<dyn MediaPipeline>) {
+        let manual = self.st.lock().manual_dims;
         if let Some((w, h)) = manual {
             let realized = self
                 .deps
@@ -1150,6 +1165,13 @@ impl WebRtcService {
             return;
         };
         self.cancel_primary_stop_grace();
+        if self.deps.display.host_monitors() {
+            let _guard = self.display_lock.lock().await;
+            self.arrange_host().await;
+            if !pipeline.is_screen_capturing() {
+                self.take_manual_size(&pipeline).await;
+            }
+        }
         self.await_primary_size(&pipeline).await;
         let starting = self.wayland() && !pipeline.is_screen_capturing();
         if starting {
@@ -1233,12 +1255,70 @@ impl WebRtcService {
         }
     }
 
-    /// Leave the host's monitors as they were before the first client.
-    async fn release_monitors(&self) {
-        if self.deps.display.host_monitors() {
-            self.deps.display.retire_displays().await;
-            self.deps.display.restore_virtual_primary().await;
+    /// Arrange a host's monitors for the page that comes, whatever it is to see or do there. One
+    /// that has no connection yet may never get it, and is counted as gone from here on.
+    pub(crate) async fn arrange_host(&self) {
+        if !self.deps.display.host_monitors() {
+            return;
         }
+        let _turn = self.host_turn.lock().await;
+        if self.st.lock().shutdown {
+            return;
+        }
+        self.deps.display.ensure_virtual_primary().await;
+        if !self.engine.has_peers() {
+            self.schedule_host_release();
+        }
+    }
+
+    /// Put a host's monitors back after the reconnect grace, where no page of any display is there
+    /// by then and none left since.
+    fn schedule_host_release(&self) {
+        if !self.deps.display.host_monitors() {
+            return;
+        }
+        let left = {
+            let mut st = self.st.lock();
+            st.host_left += 1;
+            st.host_left
+        };
+        let service = self.arc();
+        let grace = Duration::from_secs_f64(self.timings.reconnect_grace_s);
+        tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            let _guard = service.display_lock.lock().await;
+            let _turn = service.host_turn.lock().await;
+            let pipelines: Vec<Arc<dyn MediaPipeline>> = {
+                let st = service.st.lock();
+                if st.shutdown || st.host_left != left || service.engine.has_peers() {
+                    return;
+                }
+                st.pipelines.values().cloned().collect()
+            };
+            for pipeline in pipelines {
+                pipeline.stop().await;
+            }
+            service.put_host_back().await;
+        });
+    }
+
+    /// Leave a host's monitors as they were before the first page, with nothing remembered of the
+    /// sizes they had, so that the next page is given its own. The caller has the host's turn.
+    async fn put_host_back(&self) {
+        if !self.deps.display.host_monitors() {
+            return;
+        }
+        self.deps.display.retire_displays().await;
+        self.deps.display.restore_virtual_primary().await;
+        if let Some(pipeline) = self.pipeline("primary") {
+            let (w, h, _) = pipeline.geometry();
+            pipeline.set_geometry(w, h, None);
+        }
+        let mut st = self.st.lock();
+        st.last_resize_request = None;
+        st.last_resize_success = false;
+        st.primary_dims = None;
+        st.layouts.clear();
     }
 
     /// Stop the primary after the reconnect grace unless a consumer reclaims it first: a page reload
@@ -1265,7 +1345,6 @@ impl WebRtcService {
                 info!(target: "webrtc", "Primary unclaimed after the grace; stopping its capture.");
                 pipeline.stop().await;
             }
-            service.release_monitors().await;
         }));
     }
 
@@ -1765,7 +1844,10 @@ impl WebRtcService {
         for pipeline in pipelines {
             pipeline.stop().await;
         }
-        self.release_monitors().await;
+        {
+            let _turn = self.host_turn.lock().await;
+            self.put_host_back().await;
+        }
         if let Some(registry) = self.registry.read().clone() {
             registry.close_clients();
         }
@@ -1881,6 +1963,7 @@ impl EngineHost for WebRtcService {
     }
 
     async fn stop_display_media(&self, display: &str) {
+        self.schedule_host_release();
         if display == "primary" {
             self.schedule_primary_stop_grace();
             return;

@@ -236,8 +236,8 @@
   user's, as without the service; code that gives a client's bytes to the service is a defect.
 - The privacy screen of Windows (`privacy_screen`, off by default, the operator's alone; `display/privacy_win.rs`) covers
   the host's monitors and drops its keyboard and mouse while a page streams. It keeps a bystander from reading along; it
-  is no boundary against one who can restart the machine, unplug it, or attach a touchscreen, and no page can turn it on
-  or off. A server that ends and leaves the host dark or deaf is a defect.
+  is no boundary against one who can restart the machine, unplug it, or attach a touchscreen. What Windows puts above
+  every window shows over it (the lock screen, prompts, the Start menu, notifications), and no page can turn it on or off. A server that ends and leaves the host dark or deaf is a defect.
 - The secure-desktop helper (`crates/selkies/src/secure_desktop`) is started by the service beside its server only where
   the service's own arguments turn `secure_desktop` on, which an administrator sets and neither the user's environment
   nor a client does. It runs as SYSTEM in the server's session and reads no network. Its one entry point is the named pipe

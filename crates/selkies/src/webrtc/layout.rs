@@ -89,6 +89,7 @@ impl WebRtcService {
             // In the layout's turn: the pass a leaving secondary runs sizes the display to what
             // it read when it began.
             let _guard = self.display_lock.lock().await;
+            self.arrange_host().await;
             self.st.lock().primary_dims = None;
             self.resize_primary_display(res).await;
         }
@@ -352,7 +353,13 @@ impl WebRtcService {
     }
 
     async fn reconfigure_locked(&self) {
-        self.deps.display.ensure_virtual_primary().await;
+        if self.deps.display.host_monitors() {
+            // The pass the last page leaves behind arranges and sizes nothing for nobody.
+            if !self.engine.has_peers() {
+                return;
+            }
+            self.arrange_host().await;
+        }
         let wayland = self.wayland();
         let secondary = {
             let st = self.st.lock();

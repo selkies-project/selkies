@@ -787,6 +787,11 @@ impl RtcEngine {
         }
     }
 
+    /// Whether a page of any display has a connection, or is being given one.
+    pub(crate) fn has_peers(&self) -> bool {
+        !self.peers.lock().is_empty() || !self.starting.lock().is_empty()
+    }
+
     /// Start a peer connection and send its offer; a failure releases what the start claimed.
     pub async fn start_rtc_connection(self: &Arc<Self>, request: PeerRequest) {
         let (peer_id, client_type, display_id) = (

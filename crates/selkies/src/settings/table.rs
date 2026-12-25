@@ -2795,7 +2795,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "privacy_screen",
         kind: Kind::Bool,
         default: "False",
-        help: "On Windows, while a page streams, keep the host's monitors black and leave its own keyboard and mouse without effect, so that nobody beside it reads or disturbs the session. Ctrl+Alt+Del always gets through there, and all of it ends with the last page or the server. A touchscreen or a pen of the host's still works, and the lock screen and prompts for administrator rights are shown. It takes Windows 10 version 2004 or later; where Windows refuses, the log says so and the session is streamed in sight. No effect elsewhere.",
+        help: "On Windows, while a page streams, keep the host's monitors black and leave its own keyboard and mouse without effect, so that nobody beside it reads or disturbs the session. Ctrl+Alt+Del always gets through there, and all of it ends with the last page or the server. A touchscreen or a pen of the host's still works, and what Windows puts above every window is shown: the lock screen, prompts for administrator rights, the Start menu, and notifications. It takes Windows 10 version 2004 or later; where Windows refuses, the log says so and the session is streamed in sight. No effect elsewhere.",
         env_vars: &[],
         allowed: &[],
         value_range: None,

@@ -153,6 +153,8 @@ pub struct WsService {
     pub(crate) reg: Mutex<Registry>,
     pub(crate) st: Mutex<ServerState>,
     pub(crate) reconfigure_lock: tokio::sync::Mutex<()>,
+    /// Held while a host's monitors are arranged for the pages or put back.
+    host_turn: tokio::sync::Mutex<()>,
     reconfigure_pending: AtomicBool,
     video_capture_lock: tokio::sync::Mutex<()>,
     settings_received: watch::Sender<bool>,
@@ -185,6 +187,7 @@ impl WsService {
             reg: Mutex::new(Registry::default()),
             st: Mutex::new(ServerState::new()),
             reconfigure_lock: tokio::sync::Mutex::new(()),
+            host_turn: tokio::sync::Mutex::new(()),
             reconfigure_pending: AtomicBool::new(false),
             video_capture_lock: tokio::sync::Mutex::new(()),
             settings_received,
@@ -4452,6 +4455,26 @@ impl WsService {
             d.video_active = false;
         }
         self.stop_capture_for_display(PRIMARY_DISPLAY).await;
+        self.settle_host(false).await;
+    }
+
+    /// Arrange a host's monitors while a page is streamed to, be it a viewer alone or the one
+    /// `coming`, or has a display; put them back once none is. Each call judges for itself in its
+    /// turn, so that the last of several leaves the host right.
+    async fn settle_host(&self, coming: bool) {
+        if !self.deps.display.host_monitors() {
+            return;
+        }
+        let _turn = self.host_turn.lock().await;
+        if self.shutdown_called.load(Ordering::Relaxed) {
+            return;
+        }
+        let shown = !self.st.lock().displays.is_empty();
+        if coming || shown || !self.reg.lock().running.is_empty() {
+            self.deps.display.ensure_virtual_primary().await;
+        } else {
+            self.deps.display.restore_virtual_primary().await;
+        }
     }
 
     /// Start the primary capture a hidden owner stopped for a page that joined beside it and is
@@ -4495,6 +4518,7 @@ impl WsService {
         if self.reg.lock().running.contains(PRIMARY_DISPLAY) {
             return true;
         }
+        self.settle_host(true).await;
         let existing = self.st.lock().layouts.get(PRIMARY_DISPLAY).copied();
         let layout = match existing {
             Some(l) => l,
@@ -4522,6 +4546,7 @@ impl WsService {
         let started = self
             .start_capture_for_display(PRIMARY_DISPLAY, layout)
             .await;
+        self.settle_host(false).await;
         if started {
             self.start_backpressure_task_if_display(PRIMARY_DISPLAY);
             // Built from session defaults: a client keyed to the departed controller's encoder
@@ -4843,10 +4868,10 @@ impl WsService {
                     .wayland_layout_before_start(&mut empty, &HashSet::new(), 1.0)
                     .await;
             }
-            self.deps.display.restore_virtual_primary().await;
+            self.settle_host(false).await;
             return;
         }
-        self.deps.display.ensure_virtual_primary().await;
+        self.settle_host(false).await;
         // A host's monitors stand whether or not a page streams the first: one no page opened yet
         // has the size the host says.
         let primary_known = {
@@ -5514,8 +5539,11 @@ impl WsService {
         for capture in persistent {
             capture.set_cursor_sink(None);
         }
-        // The pass above may still have counted a page, whose leaving starts none now.
-        self.deps.display.restore_virtual_primary().await;
+        // Whoever has the turn may still have counted a page; nobody arranges the host after.
+        {
+            let _turn = self.host_turn.lock().await;
+            self.deps.display.restore_virtual_primary().await;
+        }
         if let Some(task) = self.audio_fanout.lock().take() {
             task.abort();
         }
