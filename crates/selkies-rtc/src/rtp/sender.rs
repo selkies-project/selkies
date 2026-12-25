@@ -342,6 +342,13 @@ pub trait SenderTransport {
         self.pacer().map_or(0.0, |p| p.drain_s())
     }
 
+    /// The newest sequence number of `ssrc` that went to the wire or waits in the pacer to: the
+    /// packets after it were dropped, and none of their numbers has protected anything. `None`
+    /// where the transport does not say.
+    fn newest_number(&self, _ssrc: u32) -> Option<u16> {
+        None
+    }
+
     /// Whether a padding packet of `size` bytes before protection goes out now; never without
     /// a pacer to admit it.
     fn padding_room(&mut self, _size: usize, _now: f64) -> bool {
@@ -1986,6 +1993,17 @@ impl RtpSender {
             && std::mem::take(&mut self.response_history_pending)
         {
             self.history.abandon();
+        }
+        // The packets a pacer reset dropped took their numbers with them, up to two thousand before
+        // the key frame that answers it. libwebrtc assembles frames in a window of 2048 numbers and
+        // empties it when a packet falls outside: with what the peer held of the frame the reset cut,
+        // the key frame ran past it, was thrown away half received, and left the next one the same
+        // start. The key frame goes on from the last packet that left.
+        if self.kind == Kind::Video
+            && keyframe
+            && let Some(newest) = transport.newest_number(self.ssrc)
+        {
+            self.sequence_number = newest.wrapping_add(1);
         }
         // Every datagram of the frame is built before the first is sent: building and sending
         // in turn evicts what the other just warmed, and the frame is decodable only once its

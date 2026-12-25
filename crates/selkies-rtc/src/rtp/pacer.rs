@@ -1218,6 +1218,11 @@ impl Pacer {
             .map_or(0, |at| at + 1)
     }
 
+    /// The video packets queued, the newest first.
+    pub(crate) fn queued_video(&self) -> impl Iterator<Item = &[u8]> {
+        self.video_queue.iter().rev().map(|q| &q.data[..])
+    }
+
     /// Whether a whole keyframe is still leaving.
     pub(crate) fn key_leaving(&self) -> bool {
         self.through_key() > 0
