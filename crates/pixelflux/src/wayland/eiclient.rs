@@ -1006,8 +1006,24 @@ impl Worker {
     /// toggled.
     fn press_held(&mut self, index: usize) {
         self.lifted = None;
-        let Some(state) = self.mirror.as_ref() else {
+        let keys = self.held_modifiers();
+        if keys.is_empty() {
             return;
+        }
+        self.start(index);
+        let kbd = self.devices[index].keyboard.clone().unwrap();
+        for key in keys {
+            kbd.key(key, key_state(true));
+            self.mirror_key(key, true);
+        }
+        self.frame(index);
+    }
+
+    /// The evdev keys the user holds that act while held, Shift, Control, Alt, Super, and
+    /// AltGr, read through the mirror's keymap; none without one.
+    fn held_modifiers(&self) -> Vec<u32> {
+        let Some(state) = self.mirror.as_ref() else {
+            return Vec::new();
         };
         let mut keys: Vec<u32> = self
             .mod_refs
@@ -1024,25 +1040,19 @@ impl Worker {
             .collect();
         keys.sort_unstable();
         keys.dedup();
-        if keys.is_empty() {
-            return;
-        }
-        self.start(index);
-        let kbd = self.devices[index].keyboard.clone().unwrap();
-        for key in keys {
-            kbd.key(key, key_state(true));
-            self.mirror_key(key, true);
-        }
-        self.frame(index);
+        keys
     }
 
     /// Whether the host's keyboard has no modifier but Num Lock in effect, so a character
-    /// typed on its layout's own key comes out as that key's level says.
+    /// typed on its layout's own key comes out as that key's level says. A modifier the user
+    /// holds counts whatever the mirror says: a new keyboard's first report of its modifiers
+    /// may come after [`Worker::press_held`] pressed it again, and say it is up.
     fn neutral(&self) -> bool {
         self.mirror.as_ref().is_none_or(|state| {
             let num = state.get_keymap().mod_get_index(xkb::MOD_NAME_NUM);
             let num = if num < 32 { 1u32 << num } else { 0 };
             state.serialize_mods(xkb::STATE_MODS_EFFECTIVE) & !num == 0
+                && self.held_modifiers().is_empty()
         })
     }
 
