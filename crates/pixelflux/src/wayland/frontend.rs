@@ -4886,6 +4886,15 @@ impl XdgShellHandler for AppState {
     }
 }
 
+/// The text of a client's keymap, which the protocol hands over NUL-terminated. libxkbcommon
+/// before 1.6 takes a NUL in the text for a syntax error.
+fn keymap_text(mut bytes: Vec<u8>) -> Option<String> {
+    if let Some(end) = bytes.iter().position(|&b| b == 0) {
+        bytes.truncate(end);
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// In-house `zwp_virtual_keyboard_v1` implementation. Smithay's manager swaps the
 /// client-visible seat keymap to the virtual keyboard's keymap on every VK event and never
 /// restores it, leaving every client holding a foreign keymap (and killing the compositor's
@@ -4976,7 +4985,7 @@ impl Dispatch<ZwpVirtualKeyboardV1, PfVirtualKeyboard> for AppState {
                 let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
                 let keymap = std::os::unix::fs::FileExt::read_exact_at(&file, &mut text, 0)
                     .ok()
-                    .and_then(|()| String::from_utf8(text).ok())
+                    .and_then(|()| keymap_text(text))
                     .and_then(|text| {
                         xkb::Keymap::new_from_string(
                             &ctx,
@@ -5178,6 +5187,23 @@ mod stride_tests {
     #[test]
     fn truncated_buffer_keeps_full_row() {
         assert_eq!(rgba_readback_stride(10, 5, 64), 64 * 4);
+    }
+}
+
+#[cfg(test)]
+mod keymap_text_tests {
+    use super::keymap_text;
+
+    #[test]
+    fn a_keymap_ends_before_its_nul() {
+        let text = |bytes: &[u8]| keymap_text(bytes.to_vec());
+        assert_eq!(text(b"xkb_keymap {};\0").as_deref(), Some("xkb_keymap {};"));
+        assert_eq!(
+            text(b"xkb_keymap {};\0\0\xff").as_deref(),
+            Some("xkb_keymap {};")
+        );
+        assert_eq!(text(b"xkb_keymap {};").as_deref(), Some("xkb_keymap {};"));
+        assert_eq!(text(b"\xff\0"), None);
     }
 }
 
