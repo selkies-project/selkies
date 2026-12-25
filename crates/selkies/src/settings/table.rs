@@ -2036,6 +2036,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: true,
     },
     SettingDef {
+        name: "vm_controls",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Offer the primary display's page a Virtual Machine panel with Ctrl+Alt+Del, which a browser's own system keeps, and the machine's reset and power button, both behind a question. selkies qemu turns it on where it has QEMU's QMP socket (--qmp), and --vm-controls=false takes it away again; no other session has a machine to press them on. A viewer's page and a second display's are refused.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
         name: "physical_keys",
         kind: Kind::Bool,
         default: "False",
@@ -3241,6 +3255,10 @@ impl Settings {
 
     pub fn media_keys(&self) -> BoolSetting {
         self.bool_setting("media_keys")
+    }
+
+    pub fn vm_controls(&self) -> BoolSetting {
+        self.bool_setting("vm_controls")
     }
 
     pub fn physical_keys(&self) -> BoolSetting {

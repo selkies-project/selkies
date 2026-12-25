@@ -30,6 +30,7 @@ pub mod gamepad;
 pub mod http;
 pub mod input;
 pub mod log;
+pub mod machine;
 pub mod media;
 pub mod pelorus;
 pub mod quarantine;

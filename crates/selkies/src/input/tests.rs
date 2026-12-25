@@ -3364,3 +3364,49 @@ async fn a_message_without_a_transport_gate_is_held_to_the_table() {
     );
     assert!(h.state.lock().pressed_keys.is_empty(), "no key was pressed");
 }
+
+/// The virtual machine's buttons are the primary display's controller page's, and only where the
+/// setting offers them.
+#[tokio::test]
+async fn the_machines_buttons_are_the_primary_pages_alone() {
+    use crate::machine::{self, Button};
+    let mut presses = machine::buttons().expect("no other test takes the buttons");
+    assert!(machine::buttons().is_none(), "there is one machine");
+    let rec = Arc::new(Rec::default());
+    let page = |vm_controls| {
+        let cfg = InputConfig {
+            vm_controls,
+            ..Default::default()
+        };
+        Dispatcher::new(
+            cfg,
+            rec.clone(),
+            Arc::new(Pads::default()),
+            rec.clone(),
+            None,
+            None,
+            Arc::new(crate::session_screens::AppsRunner::default()),
+        )
+    };
+    let sender = |role| Sender {
+        role: Some(role),
+        holds_mk_token: true,
+        input_authorized: true,
+        ..Default::default()
+    };
+
+    *rec.sender.lock().unwrap() = sender(Role::Viewer);
+    let refused = page(true).on_message("vm,reset", "primary", A).await;
+    assert_eq!(refused, Admission::UnauthorizedViewer);
+    *rec.sender.lock().unwrap() = sender(Role::Controller);
+    page(false).on_message("vm,reset", "primary", A).await;
+    page(true).on_message("vm,reset", "display2", A).await;
+    page(true).on_message("vm,quit", "primary", A).await;
+    page(true).on_message("vm", "primary", A).await;
+    assert!(presses.try_recv().is_err(), "none of these is a press");
+
+    page(true).on_message("vm,power", "primary", A).await;
+    page(true).on_message("vm,reset", "primary", A).await;
+    assert_eq!(presses.try_recv(), Ok(Button::Power));
+    assert_eq!(presses.try_recv(), Ok(Button::Reset));
+}

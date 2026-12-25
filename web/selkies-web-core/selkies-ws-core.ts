@@ -5924,6 +5924,9 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
   if (inputToggles.pick(message.type, message.value) || mediaKeys.pick(message.type, message.value)
     || mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)) return;
   switch (message.type) {
+    case 'machineButton':
+      if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(`vm,${String(message.value)}`);
+      break;
     case 'setVolume':
       if (typeof message.value === 'number' && audioGainNode) {
         currentVolume = Math.max(0, Math.min(1, message.value));

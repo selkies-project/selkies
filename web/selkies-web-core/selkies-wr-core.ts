@@ -2172,6 +2172,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (inputToggles.pick(message.type, message.value) || mediaKeys.pick(message.type, message.value)
 			|| mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)) return;
 		switch(message.type) {
+			case "machineButton":
+				webrtc?.sendDataChannelMessage(`vm,${String(message.value)}`);
+				break;
 			case "statsOpen":
 				streamStats.setOpen(message.open!);
 				break;

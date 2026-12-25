@@ -531,6 +531,19 @@ impl Dispatcher {
                 let action = crate::media::Action::parse(&toks[1..]).ok_or("no media action")?;
                 crate::media::press(action);
             }
+            "vm" => {
+                let button = toks
+                    .get(1)
+                    .and_then(|name| crate::machine::Button::parse(name));
+                let button = button.ok_or("no such button")?;
+                if !self.cfg.vm_controls {
+                    warn!(target: "input", "Received 'vm' message, but the machine's buttons are disabled by server settings.");
+                } else if display != PRIMARY_DISPLAY {
+                    warn!(target: "input", "Ignoring the machine's {button:?} button from '{display}': the primary display has it.");
+                } else {
+                    crate::machine::press(button);
+                }
+            }
             "_arg_fps" => {
                 let fps: f64 = toks
                     .get(1)

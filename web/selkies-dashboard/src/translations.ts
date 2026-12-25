@@ -196,6 +196,14 @@ const en: Dictionary = {
             uploadButton: "Upload Files",
             downloadButtonTitle: "Download Files",
         },
+        machine: {
+            title: "Virtual Machine",
+            keysTitle: "Press Ctrl+Alt+Del in the virtual machine",
+            reset: "Restart",
+            power: "Shut down",
+            resetQuestion: "The virtual machine restarts at once, as with a reset button. Work that is not saved is lost.",
+            powerQuestion: "The virtual machine's system is asked to shut down, as with a power button. The session may end with it.",
+        },
         media: {
             title: "Media Player",
             play: "Play",
@@ -683,6 +691,14 @@ const es: Dictionary = {
             title: "Archivos",
             uploadButton: "Subir Archivos",
             downloadButtonTitle: "Descargar Archivos",
+        },
+        machine: {
+            title: "Máquina virtual",
+            keysTitle: "Pulsar Ctrl+Alt+Supr en la máquina virtual",
+            reset: "Reiniciar",
+            power: "Apagar",
+            resetQuestion: "La máquina virtual se reinicia de inmediato, como con un botón de reinicio. Se pierde el trabajo sin guardar.",
+            powerQuestion: "Se pide al sistema de la máquina virtual que se apague, como con un botón de encendido. La sesión puede terminar con ella.",
         },
         media: {
             title: "Reproductor multimedia",
@@ -1172,6 +1188,14 @@ const zh_cn: Dictionary = {
             uploadButton: "上传文件",
             downloadButtonTitle: "下载文件",
         },
+        machine: {
+            title: "虚拟机",
+            keysTitle: "在虚拟机中按下 Ctrl+Alt+Del",
+            reset: "重启",
+            power: "关机",
+            resetQuestion: "虚拟机会立即重启，如同按下重置按钮。未保存的工作将丢失。",
+            powerQuestion: "将请求虚拟机的系统关机，如同按下电源按钮。会话可能随之结束。",
+        },
         media: {
             title: "媒体播放器",
             play: "播放",
@@ -1659,6 +1683,14 @@ const zh_tw: Dictionary = {
             title: "檔案",
             uploadButton: "上傳檔案",
             downloadButtonTitle: "下載檔案",
+        },
+        machine: {
+            title: "虛擬機器",
+            keysTitle: "在虛擬機器中按下 Ctrl+Alt+Del",
+            reset: "重新啟動",
+            power: "關機",
+            resetQuestion: "虛擬機器會立即重新啟動，如同按下重設按鈕。未儲存的工作將會遺失。",
+            powerQuestion: "將要求虛擬機器的系統關機，如同按下電源按鈕。工作階段可能隨之結束。",
         },
         media: {
             title: "媒體播放器",
@@ -2148,6 +2180,14 @@ const hi: Dictionary = {
             uploadButton: "फ़ाइलें अपलोड करें",
             downloadButtonTitle: "फ़ाइलें डाउनलोड करें",
         },
+        machine: {
+            title: "वर्चुअल मशीन",
+            keysTitle: "वर्चुअल मशीन में Ctrl+Alt+Del दबाएँ",
+            reset: "पुनः आरंभ करें",
+            power: "बंद करें",
+            resetQuestion: "वर्चुअल मशीन रीसेट बटन की तरह तुरंत पुनः आरंभ होती है। बिना सहेजा काम खो जाता है।",
+            powerQuestion: "वर्चुअल मशीन के सिस्टम को पावर बटन की तरह बंद होने को कहा जाता है। सत्र भी उसके साथ समाप्त हो सकता है।",
+        },
         media: {
             title: "मीडिया प्लेयर",
             play: "चलाएँ",
@@ -2635,6 +2675,14 @@ const pt: Dictionary = {
             title: "Arquivos",
             uploadButton: "Carregar Arquivos",
             downloadButtonTitle: "Baixar Arquivos",
+        },
+        machine: {
+            title: "Máquina virtual",
+            keysTitle: "Premir Ctrl+Alt+Del na máquina virtual",
+            reset: "Reiniciar",
+            power: "Desligar",
+            resetQuestion: "A máquina virtual reinicia de imediato, como com um botão de reposição. O trabalho não guardado perde-se.",
+            powerQuestion: "É pedido ao sistema da máquina virtual que se desligue, como com um botão de energia. A sessão pode terminar com ela.",
         },
         media: {
             title: "Reprodutor de mídia",
@@ -3124,6 +3172,14 @@ const fr: Dictionary = {
             uploadButton: "Téléverser des fichiers",
             downloadButtonTitle: "Télécharger les Fichiers",
         },
+        machine: {
+            title: "Machine virtuelle",
+            keysTitle: "Appuyer sur Ctrl+Alt+Suppr dans la machine virtuelle",
+            reset: "Redémarrer",
+            power: "Éteindre",
+            resetQuestion: "La machine virtuelle redémarre aussitôt, comme avec un bouton de réinitialisation. Le travail non enregistré est perdu.",
+            powerQuestion: "Le système de la machine virtuelle est prié de s'éteindre, comme avec un bouton d'alimentation. La session peut se terminer avec elle.",
+        },
         media: {
             title: "Lecteur multimédia",
             play: "Lecture",
@@ -3611,6 +3667,14 @@ const ru: Dictionary = {
             title: "Файлы",
             uploadButton: "Загрузить файлы",
             downloadButtonTitle: "Скачать Файлы",
+        },
+        machine: {
+            title: "Виртуальная машина",
+            keysTitle: "Нажать Ctrl+Alt+Del в виртуальной машине",
+            reset: "Перезапустить",
+            power: "Выключить",
+            resetQuestion: "Виртуальная машина перезапустится сразу, как от кнопки сброса. Несохранённая работа будет потеряна.",
+            powerQuestion: "Система виртуальной машины получит запрос на выключение, как от кнопки питания. Сеанс может завершиться вместе с ней.",
         },
         media: {
             title: "Медиаплеер",
@@ -4100,6 +4164,14 @@ const de: Dictionary = {
             uploadButton: "Dateien hochladen",
             downloadButtonTitle: "Dateien herunterladen",
         },
+        machine: {
+            title: "Virtuelle Maschine",
+            keysTitle: "Strg+Alt+Entf in der virtuellen Maschine drücken",
+            reset: "Neu starten",
+            power: "Herunterfahren",
+            resetQuestion: "Die virtuelle Maschine startet sofort neu, wie mit einer Reset-Taste. Nicht gespeicherte Arbeit geht verloren.",
+            powerQuestion: "Das System der virtuellen Maschine wird gebeten herunterzufahren, wie mit einer Einschalttaste. Die Sitzung kann mit ihr enden.",
+        },
         media: {
             title: "Mediaplayer",
             play: "Wiedergabe",
@@ -4587,6 +4659,14 @@ const tr: Dictionary = {
             title: "Dosyalar",
             uploadButton: "Dosya Yükle",
             downloadButtonTitle: "Dosyaları İndir",
+        },
+        machine: {
+            title: "Sanal Makine",
+            keysTitle: "Sanal makinede Ctrl+Alt+Del tuşlarına bas",
+            reset: "Yeniden başlat",
+            power: "Kapat",
+            resetQuestion: "Sanal makine, sıfırlama düğmesine basılmış gibi hemen yeniden başlar. Kaydedilmemiş çalışmalar kaybolur.",
+            powerQuestion: "Sanal makinenin sisteminden, güç düğmesine basılmış gibi kapanması istenir. Oturum da onunla birlikte sona erebilir.",
         },
         media: {
             title: "Medya oynatıcı",
@@ -5076,6 +5156,14 @@ const it: Dictionary = {
             uploadButton: "Carica File",
             downloadButtonTitle: "Scarica File",
         },
+        machine: {
+            title: "Macchina virtuale",
+            keysTitle: "Premi Ctrl+Alt+Canc nella macchina virtuale",
+            reset: "Riavvia",
+            power: "Spegni",
+            resetQuestion: "La macchina virtuale si riavvia subito, come con un pulsante di reset. Il lavoro non salvato va perso.",
+            powerQuestion: "Al sistema della macchina virtuale viene chiesto di spegnersi, come con un pulsante di accensione. La sessione può terminare con essa.",
+        },
         media: {
             title: "Lettore multimediale",
             play: "Riproduci",
@@ -5563,6 +5651,14 @@ const nl: Dictionary = {
             title: "Bestanden",
             uploadButton: "Bestanden Uploaden",
             downloadButtonTitle: "Bestanden Downloaden",
+        },
+        machine: {
+            title: "Virtuele machine",
+            keysTitle: "Ctrl+Alt+Del indrukken in de virtuele machine",
+            reset: "Opnieuw starten",
+            power: "Afsluiten",
+            resetQuestion: "De virtuele machine start meteen opnieuw, zoals met een resetknop. Niet-opgeslagen werk gaat verloren.",
+            powerQuestion: "Het systeem van de virtuele machine wordt gevraagd af te sluiten, zoals met een aan-uitknop. De sessie kan ermee eindigen.",
         },
         media: {
             title: "Mediaspeler",
@@ -6052,6 +6148,14 @@ const ar: Dictionary = {
             uploadButton: "تحميل الملفات",
             downloadButtonTitle: "تحميل الملفات",
         },
+        machine: {
+            title: "الجهاز الافتراضي",
+            keysTitle: "الضغط على Ctrl+Alt+Del في الجهاز الافتراضي",
+            reset: "إعادة التشغيل",
+            power: "إيقاف التشغيل",
+            resetQuestion: "يُعاد تشغيل الجهاز الافتراضي فورًا، كما يفعل زر إعادة الضبط. يضيع العمل غير المحفوظ.",
+            powerQuestion: "يُطلب من نظام الجهاز الافتراضي أن يتوقف، كما يفعل زر الطاقة. قد تنتهي الجلسة معه.",
+        },
         media: {
             title: "مشغل الوسائط",
             play: "تشغيل",
@@ -6539,6 +6643,14 @@ const ko: Dictionary = {
             title: "파일",
             uploadButton: "파일 업로드",
             downloadButtonTitle: "파일 다운로드",
+        },
+        machine: {
+            title: "가상 머신",
+            keysTitle: "가상 머신에서 Ctrl+Alt+Del 누르기",
+            reset: "다시 시작",
+            power: "종료",
+            resetQuestion: "리셋 버튼을 누른 것처럼 가상 머신이 즉시 다시 시작됩니다. 저장하지 않은 작업은 사라집니다.",
+            powerQuestion: "전원 버튼을 누른 것처럼 가상 머신의 시스템에 종료를 요청합니다. 세션도 함께 끝날 수 있습니다.",
         },
         media: {
             title: "미디어 플레이어",
@@ -7028,6 +7140,14 @@ const ja: Dictionary = {
             uploadButton: "ファイルをアップロード",
             downloadButtonTitle: "ファイルをダウンロード",
         },
+        machine: {
+            title: "仮想マシン",
+            keysTitle: "仮想マシンで Ctrl+Alt+Del を押す",
+            reset: "再起動",
+            power: "シャットダウン",
+            resetQuestion: "リセットボタンを押したように、仮想マシンがすぐに再起動します。保存していない作業は失われます。",
+            powerQuestion: "電源ボタンを押したように、仮想マシンのシステムにシャットダウンを求めます。セッションも一緒に終わることがあります。",
+        },
         media: {
             title: "メディアプレーヤー",
             play: "再生",
@@ -7515,6 +7635,14 @@ const vi: Dictionary = {
             title: "Tệp",
             uploadButton: "Tải lên Tệp",
             downloadButtonTitle: "Tải xuống Tệp",
+        },
+        machine: {
+            title: "Máy ảo",
+            keysTitle: "Nhấn Ctrl+Alt+Del trong máy ảo",
+            reset: "Khởi động lại",
+            power: "Tắt máy",
+            resetQuestion: "Máy ảo khởi động lại ngay, như khi bấm nút đặt lại. Công việc chưa lưu sẽ mất.",
+            powerQuestion: "Hệ thống của máy ảo được yêu cầu tắt, như khi bấm nút nguồn. Phiên có thể kết thúc cùng với nó.",
         },
         media: {
             title: "Trình phát đa phương tiện",
@@ -8004,6 +8132,14 @@ const th: Dictionary = {
             uploadButton: "อัปโหลดไฟล์",
             downloadButtonTitle: "ดาวน์โหลดไฟล์",
         },
+        machine: {
+            title: "เครื่องเสมือน",
+            keysTitle: "กด Ctrl+Alt+Del ในเครื่องเสมือน",
+            reset: "เริ่มใหม่",
+            power: "ปิดเครื่อง",
+            resetQuestion: "เครื่องเสมือนจะเริ่มใหม่ทันที เหมือนกดปุ่มรีเซ็ต งานที่ยังไม่ได้บันทึกจะหายไป",
+            powerQuestion: "ระบบของเครื่องเสมือนจะได้รับคำขอให้ปิดเครื่อง เหมือนกดปุ่มเปิดปิด เซสชันอาจสิ้นสุดไปด้วย",
+        },
         media: {
             title: "เครื่องเล่นสื่อ",
             play: "เล่น",
@@ -8492,6 +8628,14 @@ const fil: Dictionary = {
             uploadButton: "Mag-upload ng mga File",
             downloadButtonTitle: "I-download ang mga File",
         },
+        machine: {
+            title: "Virtual Machine",
+            keysTitle: "Pindutin ang Ctrl+Alt+Del sa virtual machine",
+            reset: "I-restart",
+            power: "I-shut down",
+            resetQuestion: "Agad na magre-restart ang virtual machine, gaya ng sa reset button. Mawawala ang hindi na-save na gawa.",
+            powerQuestion: "Hihilingin sa system ng virtual machine na mag-shut down, gaya ng sa power button. Maaaring matapos kasama nito ang session.",
+        },
         media: {
             title: "Media player",
             play: "I-play",
@@ -8979,6 +9123,14 @@ const da: Dictionary = {
             title: "Filer",
             uploadButton: "Upload Filer",
             downloadButtonTitle: "Download Filer",
+        },
+        machine: {
+            title: "Virtuel maskine",
+            keysTitle: "Tryk på Ctrl+Alt+Del i den virtuelle maskine",
+            reset: "Genstart",
+            power: "Luk ned",
+            resetQuestion: "Den virtuelle maskine genstarter med det samme, som med en nulstillingsknap. Arbejde, der ikke er gemt, går tabt.",
+            powerQuestion: "Den virtuelle maskines system bliver bedt om at lukke ned, som med en tænd/sluk-knap. Sessionen kan slutte med den.",
         },
         media: {
             title: "Medieafspiller",

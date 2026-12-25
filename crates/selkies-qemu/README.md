@@ -183,6 +183,9 @@ starting the server via `selkies qemu --print-selkies-env`:
     lacks `/org/qemu/Display1/Clipboard`, or when QMP `query-chardev` shows no
     `qemu-vdagent` device. Always locks `SELKIES_ENABLE_BINARY_CLIPBOARD=false|locked`
     because `selkies-qemu` currently bridges UTF-8 text only.
+  - Offers the primary display's page Ctrl+Alt+Del and the machine's reset and
+    power button (`SELKIES_VM_CONTROLS`) only with `--qmp` in integrated mode.
+    `--vm-controls=false` takes them away.
 - **Static profile mode** (no transport flags): emits the same pruned profile
   from CLI flags alone (`--consoles`, `--audio-mode`, `--microphone`,
   `--no-clipboard`, `--fixed-resolution`).

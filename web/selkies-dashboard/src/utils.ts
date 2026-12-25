@@ -259,6 +259,8 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   // Offered only where Option acts as level-3 shift instead of Alt.
   r.macOptionAsAlt = isSettingRenderable(s.mac_option_as_alt) && isMacDesktop();
   r.media = shown('media_player');
+  // Off where the session is no virtual machine, and absent on an older server.
+  r.machine = s.vm_controls?.value === true;
   r.mediaArtwork = r.media && isSettingRenderable(s.media_artwork);
   r.mediaKeys = r.media && isSettingRenderable(s.media_keys) && 'mediaSession' in navigator;
   r.videoBitrate = isSettingRenderable(s.video_bitrate);

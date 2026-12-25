@@ -106,6 +106,9 @@ pub struct InputConfig {
     /// Whether the seat types with its layout's own keys alone
     /// ([`WaylandKeymapOwner::physical`]).
     pub physical_keys: bool,
+    /// Whether the primary display's page may press the virtual machine's buttons
+    /// ([`crate::machine`]).
+    pub vm_controls: bool,
     /// The socket the compositor was asked to listen on (`Settings::wayland_socket`).
     pub wayland_socket: Option<String>,
     pub command_enabled: bool,
@@ -135,6 +138,7 @@ impl Default for InputConfig {
             uinput_mouse_socket: String::new(),
             app_wayland_display: String::new(),
             physical_keys: false,
+            vm_controls: false,
             wayland_socket: None,
             command_enabled: false,
             enable_collab: true,
@@ -164,6 +168,7 @@ impl InputConfig {
             uinput_mouse_socket: s.uinput_mouse_socket().to_string(),
             app_wayland_display: s.app_wayland_display().to_string(),
             physical_keys: s.physical_keys().on,
+            vm_controls: s.vm_controls().on,
             wayland_socket: s.wayland_socket(),
             command_enabled: s.command_enabled().on,
             enable_collab: s.enable_collab().on,

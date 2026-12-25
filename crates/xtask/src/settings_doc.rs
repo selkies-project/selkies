@@ -143,6 +143,7 @@ const SECTIONS: &[Section] = &[
             "auto_gpu",
             "app_wayland_display",
             "physical_keys",
+            "vm_controls",
             "wayland_host_display",
             "wayland_socket_index",
             "computer_use_bind",

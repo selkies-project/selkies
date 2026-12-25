@@ -17,10 +17,11 @@
  * @module
  */
 import type * as React from "react";
-import { Bot, Clipboard as ClipboardIcon, FileText, Gamepad2, Joystick, Keyboard, LayoutGrid, Mic, Monitor, Music, Printer, Share2, Volume2, Webcam,
+import { Bot, Clipboard as ClipboardIcon, FileText, Gamepad2, Joystick, Keyboard, LayoutGrid, Mic, Monitor, Music, Power, Printer, Share2, Volume2, Webcam,
   type LucideIcon } from "lucide-react";
 import { FilesActions, GamepadsBody, PelorusBody, SharingBody } from "@/panels/catalog-bodies";
 import { Clipboard } from "@/panels/clipboard";
+import { Machine } from "@/panels/machine";
 import { MediaPlayer } from "@/panels/media";
 import { Printing } from "@/panels/printing";
 import { AudioDeviceSettings, AudioQualitySettings, DisplaySettings, FormatSettings, PerformanceSettings, ResolutionSettings } from "@/panels/settings";
@@ -117,6 +118,10 @@ export const PANELS: PanelSpec[] = [
   {
     id: "media", contentId: "media-content", title: "sections.media.title", icon: Music, kind: "panel", floats: 3,
     shown: ({ d, primary }) => primary && d.renderable.media, Body: MediaPlayer,
+  },
+  {
+    id: "machine", contentId: "machine-content", title: "sections.machine.title", icon: Power, kind: "panel",
+    shown: ({ d, primary }) => primary && d.renderable.machine, Body: Machine,
   },
   {
     id: "stats", contentId: "stats-content", title: "sections.stats.title", kind: "stats",
