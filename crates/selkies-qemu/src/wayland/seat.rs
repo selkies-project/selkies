@@ -12,8 +12,10 @@
 //! through the bounded channel and its ordered overflow queue.
 
 use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 
 use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::time::Instant;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
@@ -27,11 +29,18 @@ use crate::event::{InputEvent, TouchKind};
 use crate::wayland::surface::WaylandState;
 
 const INPUT_BACKLOG: usize = 512;
+/// How long input waits at most for the text of a copy on the host. The compositor answers in
+/// about a millisecond; a program that never does costs this once per copy.
+const COPY_WAIT: Duration = Duration::from_millis(80);
 
-/// Ordered, bounded staging for input produced while the D-Bus input channel is full.
+/// Ordered, bounded staging for input produced while the D-Bus input channel is full, or while
+/// the text of a copy on the host is read: whatever pastes in the guest, a shortcut of any
+/// layout or a menu, comes after the copy.
 #[derive(Debug, Default)]
 pub(crate) struct InputOutbox {
     events: VecDeque<InputEvent>,
+    /// Input since a copy whose text is being read, and until when it waits.
+    held: Option<(VecDeque<InputEvent>, Instant)>,
 }
 
 impl InputOutbox {
@@ -39,22 +48,43 @@ impl InputOutbox {
         self.events.is_empty()
     }
 
+    pub(crate) fn held_until(&self) -> Option<Instant> {
+        self.held.as_ref().map(|(_, until)| *until)
+    }
+
+    /// Holds the input from here on until `release`, or for `COPY_WAIT`. One copy after another
+    /// does not prolong it.
+    pub(crate) fn hold(&mut self) {
+        self.held
+            .get_or_insert_with(|| (VecDeque::new(), Instant::now() + COPY_WAIT));
+    }
+
+    /// Ends the hold: `copy` goes ahead of what waited for it.
+    pub(crate) fn release(&mut self, copy: Option<InputEvent>) {
+        self.events.extend(copy);
+        if let Some((held, _)) = self.held.take() {
+            self.events.extend(held);
+        }
+    }
+
     pub(crate) fn emit(&mut self, sender: &mpsc::Sender<InputEvent>, event: InputEvent) {
         self.flush(sender);
-        if self.events.is_empty() {
-            match sender.try_send(event) {
-                Ok(()) => return,
-                Err(TrySendError::Closed(_)) => return,
-                Err(TrySendError::Full(event)) => {
-                    self.stage(event);
-                    return;
-                }
-            }
+        if let Some((held, _)) = &mut self.held {
+            stage(held, event);
+        } else if !self.events.is_empty() {
+            stage(&mut self.events, event);
+        } else if let Err(TrySendError::Full(event)) = sender.try_send(event) {
+            stage(&mut self.events, event);
         }
-        self.stage(event);
     }
 
     pub(crate) fn flush(&mut self, sender: &mpsc::Sender<InputEvent>) -> usize {
+        // A backlog that fills up would lose a key's release.
+        if self.held.as_ref().is_some_and(|(held, until)| {
+            held.len() >= INPUT_BACKLOG / 2 || Instant::now() >= *until
+        }) {
+            self.release(None);
+        }
         let mut sent = 0;
         while let Some(event) = self.events.pop_front() {
             match sender.try_send(event) {
@@ -83,31 +113,30 @@ impl InputOutbox {
         self.flush(sender);
     }
 
-    fn stage(&mut self, event: InputEvent) {
-        if self
-            .events
-            .back_mut()
-            .is_some_and(|last| merge_motion(last, &event))
-        {
-            return;
-        }
-        if self.events.len() == INPUT_BACKLOG {
-            if is_motion(&event) {
-                return;
-            }
-            if let Some(pos) = self.events.iter().position(is_motion) {
-                self.events.remove(pos);
-            } else {
-                self.events.pop_front();
-            }
-        }
-        self.events.push_back(event);
-    }
-
     #[cfg(test)]
     fn len(&self) -> usize {
         self.events.len()
     }
+}
+
+fn stage(events: &mut VecDeque<InputEvent>, event: InputEvent) {
+    if events
+        .back_mut()
+        .is_some_and(|last| merge_motion(last, &event))
+    {
+        return;
+    }
+    if events.len() >= INPUT_BACKLOG {
+        if is_motion(&event) {
+            return;
+        }
+        if let Some(pos) = events.iter().position(is_motion) {
+            events.remove(pos);
+        } else {
+            events.pop_front();
+        }
+    }
+    events.push_back(event);
 }
 
 fn is_motion(event: &InputEvent) -> bool {
@@ -893,7 +922,7 @@ mod tests {
     #[test]
     fn pointer_focus_changes_do_not_release_held_keys() {
         let (sender, mut receiver) = mpsc::channel(4);
-        let mut state = WaylandState::new(2, sender, None);
+        let mut state = WaylandState::new(2, sender, false);
         state.emit_input(InputEvent::Key {
             console: 0,
             evdev_code: 30,
@@ -1031,7 +1060,7 @@ mod tests {
     #[test]
     fn legacy_seat_without_pointer_frame_dispatches_motion_immediately() {
         let (sender, mut receiver) = mpsc::channel(8);
-        let mut state = WaylandState::new(1, sender, None);
+        let mut state = WaylandState::new(1, sender, false);
         state.has_pointer_frame = false;
 
         state.handle_pointer_motion(0, 42.0, 24.0, 800, 600);
@@ -1064,7 +1093,7 @@ mod tests {
     #[test]
     fn wayland_state_pointer_frame_emits_single_motion_event_for_dual_motion_frame() {
         let (sender, mut receiver) = mpsc::channel(8);
-        let mut state = WaylandState::new(2, sender, None);
+        let mut state = WaylandState::new(2, sender, false);
         state.pointer_console = 0;
         state
             .seat_state
@@ -1154,7 +1183,7 @@ mod tests {
     #[test]
     fn keyboard_leave_releases_held_keys() {
         let (sender, mut receiver) = mpsc::channel(4);
-        let mut state = WaylandState::new(2, sender, None);
+        let mut state = WaylandState::new(2, sender, false);
         state.emit_input(InputEvent::Key {
             console: 1,
             evdev_code: 30,
@@ -1163,6 +1192,28 @@ mod tests {
         state.keyboard_leave();
         assert!(matches!(receiver.try_recv(), Ok(InputEvent::Key { .. })));
         assert!(matches!(receiver.try_recv(), Ok(InputEvent::ReleaseAll)));
+    }
+
+    #[test]
+    fn a_hold_ends_before_the_backlog_would_lose_an_event() {
+        let (sender, mut receiver) = mpsc::channel(INPUT_BACKLOG);
+        let mut outbox = InputOutbox::default();
+        let key = |evdev_code| InputEvent::Key {
+            console: 0,
+            evdev_code,
+            pressed: true,
+        };
+        outbox.held = Some((VecDeque::new(), Instant::now() + Duration::from_secs(60)));
+        for code in 0..100 {
+            outbox.emit(&sender, key(code));
+        }
+        assert!(receiver.try_recv().is_err());
+        for code in 100..400 {
+            outbox.emit(&sender, key(code));
+        }
+        for code in 0..400 {
+            assert_eq!(receiver.try_recv().ok(), Some(key(code)));
+        }
     }
 
     #[test]

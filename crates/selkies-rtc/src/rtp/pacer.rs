@@ -76,7 +76,8 @@
 //!   estimate measured on a feedback window the wire cut in several places, at most one
 //!   brake per `BRAKE_HOLD_S`; recovery is +25%/s toward `PACE_FACTOR` x the steered target
 //!   (the target itself under a hold), or the configured target without one, and only a brake
-//!   resets its clock.
+//!   resets its clock. A raised setting (`raise_steered_bps`) and a path that trains of padding
+//!   read as widened (`path_widened`) take the brake back whole.
 
 use std::collections::VecDeque;
 
@@ -348,6 +349,7 @@ pub struct Pacer {
     stopped: bool,
     idr_sizes: VecDeque<usize>,
     idr_floor_bytes: usize,
+    pace_bound: Option<u64>,
     frame_floor_bytes: usize,
     gop_dead: bool,
     /// A receiver-requested key does not make already-transmitted RTP history a failed GOP.
@@ -410,6 +412,7 @@ impl Pacer {
             stopped: false,
             idr_sizes: VecDeque::with_capacity(IDR_WINDOW),
             idr_floor_bytes: 0,
+            pace_bound: None,
             frame_floor_bytes: 0,
             gop_dead: false,
             receiver_recovery: false,
@@ -458,6 +461,7 @@ impl Pacer {
         }
         self.steered_bps = bps;
         if bps.is_none() {
+            self.pace_bound = None;
             self.ever_overflowed = false;
             self.last_pace_update_at = now;
             self.path_hold = false;
@@ -466,15 +470,38 @@ impl Pacer {
         self.refresh_windows(now);
     }
 
+    /// Bound the pace to `bps`, what a path that queues little delivered while it lost the rest, or
+    /// let it to `PACE_FACTOR` of the target again.
+    pub fn set_pace_bound(&mut self, bps: Option<u64>, now: f64) {
+        if bps != self.pace_bound {
+            self.pace_bound = bps;
+            self.refresh_windows(now);
+        }
+    }
+
     /// Take a target raised by the setting it follows, at the whole pace: a brake kept from the
     /// old target would hold the new one's frames in the queue until they overflow it, and says
     /// nothing of a path that was asked for less.
     pub fn raise_steered_bps(&mut self, bps: u64, now: f64) {
+        self.forget_brake(now);
+        self.pace_bound = None;
+        self.steered_bps = Some(bps.max(MIN_PACE_BPS));
+        self.refresh_windows(now);
+    }
+
+    /// Trains of padding read the path as wider than a cut had left it: a brake from before says
+    /// nothing of it now. Kept, it would recover by a quarter a second behind a target that
+    /// doubles in one, whose frames would overflow the queue again and again.
+    pub fn path_widened(&mut self, now: f64) {
+        self.forget_brake(now);
+        self.refresh_windows(now);
+    }
+
+    /// Give the active target its whole pace again, until the next brake.
+    fn forget_brake(&mut self, now: f64) {
         self.ever_overflowed = false;
         self.brake_hold_until = self.brake_hold_until.min(now);
         self.last_pace_update_at = now;
-        self.steered_bps = Some(bps.max(MIN_PACE_BPS));
-        self.refresh_windows(now);
     }
 
     /// While a backlog stands on the path (`PATH_HOLD_BACKLOG_S`), or a shallower queue whose wire
@@ -570,7 +597,7 @@ impl Pacer {
         } else {
             path.max(self.pace_bps as f64)
         };
-        let ceiling = self.pace_factor() * self.target_bps() as f64;
+        let ceiling = self.pace_ceiling();
         self.pace_bps = (pace.min(ceiling) as u64).max(MIN_PACE_BPS);
         self.apply_pace(now);
     }
@@ -608,6 +635,15 @@ impl Pacer {
 
     fn pace_factor(&self) -> f64 {
         if self.path_hold { 1.0 } else { PACE_FACTOR }
+    }
+
+    /// The most the pace is let to: `PACE_FACTOR` of the target, and no more than a path that loses
+    /// what comes past its rate delivers (`set_pace_bound`), short of the target.
+    fn pace_ceiling(&self) -> f64 {
+        let target = self.target_bps() as f64;
+        let ceiling = self.pace_factor() * target;
+        self.pace_bound
+            .map_or(ceiling, |bound| ceiling.min(target.max(bound as f64)))
     }
 
     fn target_bps(&self) -> u64 {
@@ -763,7 +799,7 @@ impl Pacer {
         if dt < 0.25 {
             return;
         }
-        let ceiling = self.pace_factor() * self.target_bps() as f64;
+        let ceiling = self.pace_ceiling();
         self.last_pace_update_at = now;
         if self.link_bps.is_some_and(|l| l > 0.0) && now - self.link_at > LINK_MAX_AGE_S {
             self.link_bps = None;
@@ -829,7 +865,7 @@ impl Pacer {
     }
 
     fn refresh_windows(&mut self, now: f64) {
-        let ceiling = (self.pace_factor() * self.target_bps() as f64) as u64;
+        let ceiling = self.pace_ceiling() as u64;
         // Until the first brake, or a followed path's rate, the active target owns the pace;
         // afterwards it can only clamp it.
         self.pace_bps = if self.ever_overflowed || self.path_bps.is_some() {
@@ -1202,6 +1238,11 @@ impl Pacer {
             .iter()
             .rposition(|q| q.tag.is_some_and(|tag| self.key_ends.contains(&tag)))
             .map_or(0, |at| at + 1)
+    }
+
+    /// The video packets queued, the newest first.
+    pub(crate) fn queued_video(&self) -> impl Iterator<Item = &[u8]> {
+        self.video_queue.iter().rev().map(|q| &q.data[..])
     }
 
     /// Whether a whole keyframe is still leaving.
@@ -1867,6 +1908,20 @@ mod tests {
         );
     }
 
+    /// What a path that queues little delivered bounds the pace, short of the target.
+    #[test]
+    fn a_bound_holds_the_pace_to_what_the_path_carries() {
+        let mut p = Pacer::new(40_000_000, 10.0);
+        p.set_steered_bps(Some(15_400_000), 10.0);
+        assert_eq!(p.pace_bps(), 38_500_000);
+        p.set_pace_bound(Some(18_100_000), 11.0);
+        assert_eq!(p.pace_bps(), 18_100_000);
+        p.set_steered_bps(Some(20_000_000), 12.0);
+        assert_eq!(p.pace_bps(), 20_000_000, "the target goes first");
+        p.set_pace_bound(None, 13.0);
+        assert_eq!(p.pace_bps(), 50_000_000);
+    }
+
     #[test]
     fn a_raised_target_paces_whole_after_a_brake() {
         let mut p = Pacer::new(100_000, 0.0);
@@ -1880,6 +1935,44 @@ mod tests {
         assert_eq!(p.pace_bps(), braked, "a steered target keeps the brake");
         p.raise_steered_bps(4_000_000, 10.1);
         assert_eq!(p.pace_bps(), 10_000_000);
+    }
+
+    /// Frames sent at a target that climbs as on a path trains of padding read as widened, a
+    /// factor of four and then two a second, to a pacer braked while the path was narrow: with the
+    /// brake kept, they wait behind a pace that recovers by a quarter a second and overflow the
+    /// queue, a key frame each time.
+    #[test]
+    fn a_widened_path_takes_back_the_brake_its_target_would_outrun() {
+        let climb = |widened: bool| {
+            let mut now = 10.0;
+            let mut p = Pacer::new(8_000_000, 0.0);
+            p.set_steered_bps(Some(600_000), 0.0);
+            p.force_braked(800_000, now);
+            if widened {
+                p.path_widened(now);
+                assert_eq!(p.pace_bps(), 1_500_000, "the target's own pace");
+            }
+            let mut out = Vec::new();
+            for target in [2_400_000, 4_800_000, 8_000_000] {
+                p.set_steered_bps(Some(target), now);
+                for _ in 0..60 {
+                    for _ in 0..target / 60 / 8 / 1200 {
+                        p.send(packet(), Class::Video, None, now);
+                    }
+                    if p.gop_dead {
+                        p.note_keyframe(20_000, false, now);
+                    }
+                    for _ in 0..16 {
+                        now += 1.0 / 960.0;
+                        p.drain(now, &mut out);
+                    }
+                }
+            }
+            p.stats().gop_resets
+        };
+        assert_eq!(climb(true), 0);
+        let kept = climb(false);
+        assert!(kept > 1, "{kept} resets behind the brake");
     }
 
     #[test]

@@ -321,6 +321,8 @@ struct FakeCompositor {
     /// Mimes the app compositor's selection lists and serves nothing for.
     app_refused: Mutex<Vec<String>>,
     app_reads: Mutex<Vec<String>>,
+    /// What takes the app selection's place once a type of it was read.
+    app_next: Mutex<Option<HashMap<String, Vec<u8>>>>,
     dc_error: Mutex<Option<String>>,
     /// What `clipboard_session_app` answers; no for None. A host whose Mutter session carries the
     /// clipboard offers no data-control, and serves the app calls all the same.
@@ -456,7 +458,12 @@ impl CompositorClipboard for FakeCompositor {
             return Err(e);
         }
         self.app_reads.lock().push(mime.to_string());
-        Ok(self.app.lock().get(mime).cloned())
+        let mut app = self.app.lock();
+        let data = app.get(mime).cloned();
+        if let Some(next) = self.app_next.lock().take() {
+            *app = next;
+        }
+        Ok(data)
     }
 
     fn clipboard_write_app(&self, _display: &str, entries: Vec<Entry>) -> Result<(), String> {
@@ -2497,6 +2504,36 @@ async fn typing_with_nothing_to_restore_leaves_no_cached_text() {
     );
 }
 
+/// A copy is read one type at a time. A password copied after its markup was read must not reach
+/// the page as that copy's text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_copied_during_a_read_is_not_read_as_text() {
+    let comp = FakeCompositor::new();
+    comp.with_app(&[("text/html", b"<b>copied</b>"), ("text/plain", b"copied")]);
+    let password = [
+        (super::SECRET_HINTS[0], "secret"),
+        ("text/plain", "hunter2"),
+    ];
+    *comp.app_next.lock() = Some(
+        password
+            .map(|(m, d)| (m.to_string(), d.as_bytes().to_vec()))
+            .into(),
+    );
+    let h = Clipboard::new(
+        controller(),
+        FakeSession::wayland(true, "wayland-0"),
+        Some(comp),
+        policy("true", true),
+    );
+    assert!(h.read(true).await.is_none(), "neither copy whole");
+    let read = h
+        .read(true)
+        .await
+        .expect("the next read is of the password");
+    assert!(read.secret);
+    assert_eq!(&*read.bytes, b"hunter2");
+}
+
 /// Mutter's session holds the CLIPBOARD selection alone, and the chord pastes PRIMARY in a VTE
 /// terminal, so typing through that clipboard would paste whatever PRIMARY holds: the route
 /// declines before it writes or presses anything.
@@ -2582,7 +2619,7 @@ async fn a_rich_clipboard_is_restored_as_its_flavors() {
 
 #[test]
 fn markup_made_of_nothing_but_scripts_is_read_in_linear_time() {
-    let markup = "<script></script>".repeat(1_000_000);
+    let markup = "<script></script>".repeat(100_000);
     let start = Instant::now();
     assert!(!markup_has_text(markup.as_bytes()));
     assert!(

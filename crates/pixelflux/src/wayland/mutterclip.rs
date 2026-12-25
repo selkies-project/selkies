@@ -27,16 +27,16 @@
 //! This side's own selections are not reported to the watch, and are read back from here: Mutter
 //! refuses a session the read of its own selection.
 //!
-//! A caller asks for the types, decides from them whether the bytes are a password, and reads them
-//! in another call, while Mutter reads whatever selection it holds when the read reaches it. So a
-//! read is served only for the selection its caller was told the types of: one the desktop changed
-//! since, at any step before the bytes come back, reads as nothing, and its change reaches the
-//! watch as any other. Mutter keeps a copy of every selection and
-//! puts it in place when the owner goes, this side's own included; that copy reaches the watch as
-//! the change of owner it is, except the copy of a password, which reads as nothing ([`Owner`]),
-//! in the session that saw the password go and in every session after it.
+//! Mutter reads whatever selection it holds when a read reaches it. So a read is served only for
+//! the selection known as it was asked for: one the desktop changed before Mutter answered reads as
+//! nothing, and its change reaches the watch as any other. A caller that decides from the types
+//! whether the bytes are a password asks for them again once it has the bytes.
+//!
+//! Mutter keeps a copy of every selection and puts it in place when the owner goes, this side's
+//! own included; that copy reaches the watch as the change of owner it is, except the copy of a
+//! password, which reads as nothing ([`Owner`]), in the session that saw the password go and in
+//! every session after it.
 
-use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::os::fd::OwnedFd;
@@ -44,7 +44,7 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use zbus::export::futures_core::Stream;
 use zbus::proxy::SignalStream;
@@ -70,10 +70,6 @@ const PASTES_MAX: usize = 8;
 /// nobody answers. A change of owner dropped leaves [`Event::Lost`] in its place, so [`Owner`]
 /// knows the order it reads has a gap.
 const SIGNALS_MAX: usize = 256;
-/// How long a call on Mutter's session may wait for its reply. A caller waits as long for the
-/// worker, so a call past it has failed for its caller already; the session's connection sets no
-/// limit of its own.
-const CALL_TIMEOUT: Duration = IO_TIMEOUT;
 /// Types taken from one selection: a program announcing more is not one a page could use.
 const MIMES_MAX: usize = 256;
 /// The types Mutter's clipboard manager keeps a copy of a selection under, the one it prefers
@@ -156,23 +152,10 @@ enum Todo {
 /// A read of the desktop's selection waiting for the worker.
 struct ReadRequest {
     mime: String,
-    /// The [`State::shown`] its caller was told the types of.
+    /// The [`State::shown`] it was asked for.
     shown: u64,
     /// Where the pipe goes; None where the desktop's selection changed first.
     reply: mpsc::SyncSender<Result<Option<OwnedFd>, String>>,
-}
-
-/// Which selection a caller was told the types of: this side's own, by the number of the write
-/// that made it, or the desktop's, by [`State::shown`].
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Shown {
-    Ours(u64),
-    Held(u64),
-}
-
-thread_local! {
-    /// The hub, and the selection on it whose types this thread was last told.
-    static SHOWN: Cell<Option<(usize, Shown)>> = const { Cell::new(None) };
 }
 
 #[derive(Default)]
@@ -188,7 +171,7 @@ struct State {
     ours: Option<Offer>,
     /// The types the desktop's own selection offers.
     held: Vec<String>,
-    /// Numbers each `held`, so a read can be held to the one its caller saw.
+    /// Numbers each `held`, so a read can be held to the one it was asked for.
     shown: u64,
     /// Which owner may be Mutter's copy of a password, as the last session left it: the next
     /// session is told of that copy as the owner it finds ([`Owner::carried`]).
@@ -208,13 +191,6 @@ struct State {
 impl State {
     fn carried_by(&self, link: &Arc<Link>) -> bool {
         self.link.as_ref().is_some_and(|l| Arc::ptr_eq(l, link))
-    }
-
-    /// The selection the clipboard offers now.
-    fn selection(&self) -> Shown {
-        self.ours
-            .as_ref()
-            .map_or(Shown::Held(self.shown), |o| Shown::Ours(o.no))
     }
 
     /// The desktop's selection is now one offering `mimes`, or none known.
@@ -303,29 +279,22 @@ impl Hub {
         s
     }
 
-    /// The types the clipboard offers, none for nothing copied or no session. The calling thread's
-    /// reads that follow are held to the selection these are the types of.
+    /// The types the clipboard offers, none for nothing copied or no session.
     pub(crate) fn types(&self) -> Result<Vec<String>, String> {
         let s = self.want();
         if let Some(e) = &s.refused {
             return Err(e.clone());
         }
-        SHOWN.set(Some((self.addr(), s.selection())));
         Ok(s.ours.as_ref().map_or_else(|| s.held.clone(), Offer::mimes))
     }
 
-    /// The clipboard's content as `mime`, or None where it does not offer that type. A selection,
-    /// this side's or the desktop's, is read only where it is still the one the calling thread was
-    /// last told the types of ([`Self::types`]), and the desktop's reads as nothing where it
-    /// changed before the bytes came.
+    /// The clipboard's content as `mime`, or None where it does not offer that type, or where the
+    /// desktop's selection changed before Mutter served the read.
     pub(crate) fn read(&self, mime: &str) -> Result<Option<Vec<u8>>, String> {
         let _one = self.reading.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut s = self.want();
-            if SHOWN.get() != Some((self.addr(), s.selection())) {
-                return Ok(None);
-            }
             if let Some(ours) = &s.ours {
                 return Ok(ours.get(mime).map(<[u8]>::to_vec));
             }
@@ -348,10 +317,6 @@ impl Hub {
             return Ok(None);
         };
         read_fd_within(&fd, IO_TIMEOUT, READ_TOTAL, READ_CAP_MAX).map(Some)
-    }
-
-    fn addr(&self) -> usize {
-        std::ptr::from_ref(self).addr()
     }
 
     /// Take the selection with `entries`, or hold them for the next session where none is open.
@@ -659,13 +624,12 @@ enum Report {
 /// signals are the owner going (no types), then the copy, with nothing between: the owner after a
 /// marked one went, offering only the type Mutter keeps it under, is that copy and reads as
 /// nothing. A session Mutter enables is told of the owner it holds, so the next session is seeded
-/// from the hub with what this one left ([`Owner::carried`]): the copy found there reads as
-/// nothing too, and so does one found after a password the last session saw as the owner. The
-/// rule mirrors Mutter's private table rather than any interface, and it has two
-/// gaps, both on the safe side: where Mutter's fetch had not finished there is no copy, and a
-/// person's next copy offering that one type alone reads as nothing too; and Mutter 46 does not
-/// cancel the fetch from an earlier owner, which may land late and become the copy of a later
-/// selection, so that what is hidden is another text, never a password shown.
+/// from the hub with what this one left ([`Owner::carried`]): the copy found there reads as nothing
+/// too, and so does one found after a password the last session saw as the owner. The rule mirrors
+/// Mutter's private table rather than any interface. Where Mutter's fetch had not finished there is
+/// no copy, and a person's next copy offering that one type alone reads as nothing too. Mutter 46
+/// does not cancel its fetch from an earlier owner, which may land late and become the copy of a
+/// later selection: a password that slow is not hidden.
 #[derive(Default)]
 struct Owner {
     /// This session owns the selection.
@@ -899,7 +863,7 @@ impl<B: Bus> Worker<'_, B> {
         }
     }
 
-    /// Serve `request` where the selection is still the one its caller was told of: no change of
+    /// Serve `request` where the selection is still the one it was asked for: no change of
     /// owner is waiting to be reported, and none came before Mutter's reply, which it sends after
     /// the signal of any change made before it served the read.
     fn read(&mut self, request: &ReadRequest) -> Result<Option<OwnedFd>, String> {
@@ -1015,36 +979,6 @@ impl Drop for Serving {
 struct MutterBus {
     remote: Proxy<'static>,
     signals: Signals,
-    /// Wakes a call at its deadline ([`deadlines`]); none where its thread could not start.
-    deadline: Option<mpsc::Sender<(Instant, Waker)>>,
-}
-
-/// A thread that wakes the waker it was last handed once its instant has passed, until the
-/// sender is dropped: the worker's calls follow one another, so one deadline is pending at a time.
-fn deadlines() -> Option<mpsc::Sender<(Instant, Waker)>> {
-    let (tx, rx) = mpsc::channel::<(Instant, Waker)>();
-    std::thread::Builder::new()
-        .name("pf-mutter-clip-deadline".into())
-        .spawn(move || {
-            let mut next: Option<(Instant, Waker)> = None;
-            loop {
-                let got = match &next {
-                    None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-                    Some((at, _)) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
-                };
-                match got {
-                    Ok(deadline) => next = Some(deadline),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if let Some((_, waker)) = next.take() {
-                            waker.wake();
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                }
-            }
-        })
-        .ok()?;
-    Some(tx)
 }
 
 /// The session's signals: one stream of them all, since two would lose the order between a change
@@ -1130,38 +1064,25 @@ impl MutterBus {
                 queue: VecDeque::new(),
                 ended: false,
             },
-            deadline: deadlines(),
         })
     }
 
-    /// Call `method`, gathering signals until the reply is in and once more after it; a reply not
-    /// in by [`CALL_TIMEOUT`] fails the call.
+    /// Call `method`, gathering signals until the reply is in and once more after it. A reply
+    /// that never comes fails the call, by the connection's limit (`PortalSession::open_mutter`).
     fn call<B>(&mut self, method: &'static str, body: &B) -> Result<Message, String>
     where
         B: serde::Serialize + zbus::DynamicType,
     {
-        let Self {
-            remote,
-            signals,
-            deadline,
-        } = self;
-        let at = Instant::now() + CALL_TIMEOUT;
-        let mut armed = false;
+        let Self { remote, signals } = self;
         zbus::block_on(async {
             let mut reply = pin!(remote.call_method(method, body));
             std::future::poll_fn(|cx| {
                 signals.gather(cx);
-                if let Poll::Ready(reply) = reply.as_mut().poll(cx) {
+                let reply = reply.as_mut().poll(cx);
+                if reply.is_ready() {
                     signals.gather(cx);
-                    return Poll::Ready(reply.map_err(|e| e.to_string()));
                 }
-                if Instant::now() >= at {
-                    return Poll::Ready(Err("no reply in time".into()));
-                }
-                if !armed && let Some(deadline) = deadline {
-                    armed = deadline.send((at, cx.waker().clone())).is_ok();
-                }
-                Poll::Pending
+                reply
             })
             .await
         })

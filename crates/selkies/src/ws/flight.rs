@@ -117,6 +117,7 @@
 use std::collections::VecDeque;
 
 use crate::ws::client::BulkPacing;
+use crate::ws::protocol::OPCODE_JPEG;
 use crate::ws::uplink::FloorHistory;
 
 /// How far past the least round trip a frame stands on its way out before the path is late,
@@ -193,6 +194,12 @@ pub fn frame_id(data: &[u8]) -> Option<u16> {
 /// (`ws::relay` reads the same byte).
 pub fn key_frame(data: &[u8]) -> bool {
     data.len() > 10 && data[0] == 0x04 && data[1] & 0x0F == 0x01
+}
+
+/// Whether a binary message is a frame a restarted encoder may open with: a key frame, or any
+/// JPEG, which predicts from nothing.
+pub fn opens_stream(data: &[u8]) -> bool {
+    key_frame(data) || data.first() == Some(&OPCODE_JPEG)
 }
 
 /// What a stamp says of the stream.
@@ -319,6 +326,20 @@ pub struct Flight {
     reseeded: Option<f64>,
     /// The frame the last bulk frame the page's count passed carried.
     counted_frame: Option<u16>,
+    /// Where the frames' numbering last started over (`renumbered`).
+    numbering: Numbering,
+}
+
+/// Where a stream's frame ids stand after they started over.
+#[derive(Clone, Copy, Debug, Default)]
+enum Numbering {
+    /// They never did, or the page has counted a frame of the new ones.
+    #[default]
+    Known,
+    /// No frame of the new ones is written yet.
+    Unwritten,
+    /// Everything written through the first of them.
+    First(u64),
 }
 
 impl Flight {
@@ -332,6 +353,35 @@ impl Flight {
     /// arrived too.
     pub fn counted_frame(&self) -> Option<u16> {
         self.counted_frame
+    }
+
+    /// The ids of the frames written from here on start over.
+    pub fn renumbered(&mut self) {
+        self.numbering = Numbering::Unwritten;
+    }
+
+    /// A frame that may open a stream (`opens_stream`) is written, `len` bytes behind all
+    /// before it. Any other behind a restart is one the relays stopped for it still had on its
+    /// way out, under its id of the old numbering.
+    pub fn opened(&mut self, len: usize) {
+        if matches!(self.numbering, Numbering::Unwritten) {
+            self.numbering = Numbering::First(self.written + len as u64);
+        }
+    }
+
+    /// Whether an ack sent when the page had counted `received` bytes names a frame of the
+    /// numbering before the last: no frame of the new one had reached the page. A new frame
+    /// under the same id is out by then, sent less than a way back before that ack arrives,
+    /// and would read as a round trip shorter than the path's.
+    pub fn names_an_earlier_frame(&mut self, received: u64) -> bool {
+        match self.numbering {
+            Numbering::Known => false,
+            Numbering::First(through) if received >= through => {
+                self.numbering = Numbering::Known;
+                false
+            }
+            _ => true,
+        }
     }
 
     /// The writer wrote a message at `now`, after a write that `waited` on the socket or
@@ -2219,6 +2269,34 @@ mod tests {
         assert!(path.worst < 0.25, "{}", path.worst);
         assert!(flight.floor().unwrap() < 0.05, "{:?}", flight.floor());
         assert!(flight.paced());
+    }
+
+    #[test]
+    fn an_ack_names_an_earlier_frame_until_one_of_the_new_numbering_arrived() {
+        let mut flight = Flight::default();
+        flight.wrote(1000, 10.0, true, Some(1), false, false);
+        assert!(!flight.names_an_earlier_frame(0), "one numbering so far");
+        flight.renumbered();
+        assert!(flight.names_an_earlier_frame(1000), "none written yet");
+        flight.wrote(300, 10.05, false, None, false, false);
+        flight.wrote(500, 10.055, true, Some(2), false, false);
+        flight.opened(1000);
+        flight.wrote(1000, 10.06, true, Some(1), true, false);
+        assert!(
+            flight.names_an_earlier_frame(1800),
+            "the audio and the old frame 2 before it arrived, the new frame 1 did not"
+        );
+        assert!(!flight.names_an_earlier_frame(2800), "the new frame 1");
+        assert!(!flight.names_an_earlier_frame(2800), "and for good");
+    }
+
+    #[test]
+    fn a_stream_opens_on_a_key_frame_or_any_jpeg() {
+        let message = |opcode, kind| [&[opcode, kind][..], &[0; 12]].concat();
+        assert!(opens_stream(&message(0x04, 0x01)));
+        assert!(!opens_stream(&message(0x04, 0x00)));
+        assert!(opens_stream(&message(OPCODE_JPEG, 0x00)));
+        assert!(!opens_stream(&message(0x01, 0x01)), "audio");
     }
 
     #[test]

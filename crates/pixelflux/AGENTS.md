@@ -255,7 +255,10 @@ encoders and NVENC write the restriction, and the sessions whose device or drive
 M2M, Tegra) write it back where it is missing (`sps::bound_reorder`), each only where it proves its pictures leave
 in display order; the unit tests hold each encoder to it. Every session takes the capture's frame rate as the fraction
 it names (`encoders::frame_rate`: 59.94 is 60000/1001), never a whole number, so its rate control and the timing its
-stream declares hold to the rate the capture is paced at. Encoder settings are chosen by measured latency first, frame rate second, quality third, and
+stream declares hold to the rate the capture is paced at. x264 takes no other frame rate while it is open: at a
+constant rate it is told the bitrate that leaves a frame its budget (`told_kbps`), so that a frame rate congestion
+control sheds and climbs back to costs no key frame within the declared level, and the timing goes on naming the rate
+it opened at. Encoder settings are chosen by measured latency first, frame rate second, quality third, and
 bitrate last: every software encoder runs at the fastest setting its library offers in real time (x264
 ultrafast, with the uneven multi-hexagon motion search in place of its diamond, which costs a tenth of a
 millisecond and finds the scrolls and moved windows the diamond codes as new pixels, VP8 speed 16, VP9 speed 8 with screen tuning, SVT-AV1 preset 11 in its real-time mode, a frame

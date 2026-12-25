@@ -31,7 +31,10 @@ pub const QEMU_BUTTON_WHEEL_RIGHT: u32 = 8;
 pub fn evdev_to_qemu(code: u32) -> Option<u32> {
     match code {
         1..=83 | 86..=88 => Some(code),
+        85 => Some(0x76),                // KEY_ZENKAKUHANKAKU
         89 => Some(0x73),                // KEY_RO
+        90 => Some(0x78),                // KEY_KATAKANA
+        91 => Some(0x77),                // KEY_HIRAGANA
         92 => Some(0x79),                // KEY_HENKAN
         93 => Some(0x70),                // KEY_KATAKANAHIRAGANA
         94 => Some(0x7b),                // KEY_MUHENKAN
@@ -57,12 +60,29 @@ pub fn evdev_to_qemu(code: u32) -> Option<u32> {
         117 => Some(0x59),               // KEY_KPEQUAL
         119 => Some(0x80 | 0x46),        // KEY_PAUSE
         121 => Some(0x7e),               // KEY_KPCOMMA
+        122 => Some(0x72),               // KEY_HANGEUL
+        123 => Some(0x71),               // KEY_HANJA
         124 => Some(0x7d),               // KEY_YEN
         125 => Some(QEMU_KEY_META_LEFT), // KEY_LEFTMETA
         126 => Some(QEMU_KEY_META_RIGHT),
         127 => Some(0x80 | 0x5d), // KEY_COMPOSE (Menu)
+        128 => Some(0x80 | 0x68), // KEY_STOP
+        138 => Some(0x80 | 0x75), // KEY_HELP
+        139 => Some(0x80 | 0x1e), // KEY_MENU
+        140 => Some(0x80 | 0x21), // KEY_CALC
         142 => Some(0x80 | 0x5f), // KEY_SLEEP
         143 => Some(0x80 | 0x63), // KEY_WAKEUP
+        155 => Some(0x80 | 0x6c), // KEY_MAIL
+        156 => Some(0x80 | 0x66), // KEY_BOOKMARKS
+        157 => Some(0x80 | 0x6b), // KEY_COMPUTER
+        158 => Some(0x80 | 0x6a), // KEY_BACK
+        159 => Some(0x80 | 0x69), // KEY_FORWARD
+        163 => Some(0x80 | 0x19), // KEY_NEXTSONG
+        164 => Some(0x80 | 0x22), // KEY_PLAYPAUSE
+        165 => Some(0x80 | 0x10), // KEY_PREVIOUSSONG
+        166 => Some(0x80 | 0x24), // KEY_STOPCD
+        172 => Some(0x80 | 0x32), // KEY_HOMEPAGE
+        173 => Some(0x80 | 0x67), // KEY_REFRESH
         _ => {
             debug!(target: "input", "unknown evdev key code {code} ignored");
             None
@@ -108,6 +128,28 @@ mod tests {
         assert_eq!(evdev_to_qemu(127), Some(0xdd));
         assert_eq!(evdev_to_qemu(0), None);
         assert_eq!(evdev_to_qemu(84), None);
+    }
+
+    #[test]
+    fn input_method_and_media_keys_reach_the_guest() {
+        for (code, key) in [
+            (85, 0x76),
+            (90, 0x78),
+            (91, 0x77),
+            (122, 0x72),
+            (123, 0x71),
+            (140, 0xa1),
+            (158, 0xea),
+            (159, 0xe9),
+            (163, 0x99),
+            (164, 0xa2),
+            (165, 0x90),
+            (166, 0xa4),
+            (172, 0xb2),
+            (173, 0xe7),
+        ] {
+            assert_eq!(evdev_to_qemu(code), Some(key), "evdev {code}");
+        }
     }
 
     #[test]

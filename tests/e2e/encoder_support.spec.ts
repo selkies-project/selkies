@@ -15,7 +15,9 @@
 // WebRTC core is told by the server once the browser's answer left the codec
 // out. Chromium on Linux plays no H.265, which is the case driven here, and
 // WebKit with its H.264 taken away, over WebSockets: its video worker goes on
-// receiving that stream, whose frames start the page's.
+// receiving that stream, whose frames start the page's. A page beside the
+// display's owner is told the same of the owner's pick, and asks for an
+// encoder it can play once the owner left and the display is its own.
 import type { Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -186,7 +188,31 @@ async function pinnedBlock(host: Host, mode: string, codec: typeof H265 | typeof
     return res;
 }
 
-for (const which of ['menu', 'pinned']) {
+/** A page that cannot play the owner's stream, beside the owner and after it left. */
+async function handoverBlock(host: Host): Promise<Checks> {
+    const res = new Checks('encoder-handover');
+    const { url } = await host.start({ label: 'handover' });
+    const browser = await launchBrowser('chromium');
+    try {
+        const owner = await (await browser.newContext()).newPage();
+        await owner.goto(url);
+        res.check('the owner streams', await waitWsVideo(owner, 30) !== null);
+        const context = await browser.newContext();
+        await context.addInitScript({ content: NO_H264_JS });
+        const beside = await context.newPage();
+        await beside.goto(url);
+        const shown = await waitNotice(beside, `${H264} video, which this browser cannot decode`, 15);
+        res.check("a page beside it says its browser cannot play the owner's pick", shown?.includes('cannot decode'), shown);
+        await owner.context().close();
+        res.check('and plays the display once it is its own', await waitWsVideo(beside, 20) !== null);
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
+for (const which of ['menu', 'pinned', 'handover']) {
     test(which, async () => {
         const host = new Host(suiteOf(import.meta.filename));
         const failures: string[] = [];
@@ -203,6 +229,8 @@ for (const which of ['menu', 'pinned']) {
                 for (const dashboard of LAYOUTS) {
                     for (const mode of MODES) ran(await menuBlock(host, dashboard, mode));
                 }
+            } else if (which === 'handover') {
+                ran(await handoverBlock(host));
             } else {
                 for (const mode of MODES) ran(await pinnedBlock(host, mode, H265));
                 ran(await pinnedBlock(host, 'websockets', H264));

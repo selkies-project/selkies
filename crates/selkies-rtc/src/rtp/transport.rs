@@ -13,6 +13,8 @@
 //! the SRTP index stays in wire order for each SSRC, since the pacer keeps a class in order
 //! and an SSRC rides one class.
 
+use std::collections::HashMap;
+
 use bytes::Bytes;
 
 use super::pacer::{Class, Outgoing, Pacer, Verdict};
@@ -45,6 +47,30 @@ pub struct PacedTransport<S: PacketSink> {
     pub(crate) twcc: TwccSender,
     pacer: Option<Pacer>,
     released: Vec<Outgoing>,
+    /// The newest sequence number of each SSRC handed to the sink, whether or not its write failed.
+    handed: HashMap<u32, u16>,
+}
+
+/// The SSRC and sequence number of an RTP packet.
+fn numbered(packet: &[u8]) -> Option<(u32, u16)> {
+    let ssrc = packet.get(8..12)?.try_into().ok()?;
+    let seq = packet.get(2..4)?.try_into().ok()?;
+    Some((u32::from_be_bytes(ssrc), u16::from_be_bytes(seq)))
+}
+
+/// Hand an RTP packet to `sink`, noting its number in `handed`: from here on SRTP has used it.
+fn hand<S: PacketSink>(
+    sink: &mut S,
+    handed: &mut HashMap<u32, u16>,
+    packet: Bytes,
+) -> Result<(), SinkError> {
+    if let Some((ssrc, seq)) = numbered(&packet) {
+        let newest = handed.entry(ssrc).or_insert(seq);
+        if seq.wrapping_sub(*newest) < 0x8000 {
+            *newest = seq;
+        }
+    }
+    sink.send_rtp(packet)
 }
 
 impl<S: PacketSink> PacedTransport<S> {
@@ -55,6 +81,7 @@ impl<S: PacketSink> PacedTransport<S> {
             twcc: TwccSender::new(now),
             pacer: encoder_bps.map(|bps| Pacer::new(bps, now)),
             released: Vec::with_capacity(256),
+            handed: HashMap::new(),
         }
     }
 
@@ -87,7 +114,7 @@ impl<S: PacketSink> PacedTransport<S> {
             }
             let written = match item.class {
                 Class::Data => self.sink.send_data(&item.data),
-                _ => self.sink.send_rtp(item.data),
+                _ => hand(&mut self.sink, &mut self.handed, item.data),
             };
             if let Err(e) = written {
                 log::warn!(target: "webrtc", "pacer: send failed: {e}");
@@ -124,7 +151,11 @@ impl<S: PacketSink> SenderTransport for PacedTransport<S> {
         now: f64,
     ) -> Verdict {
         let Some(pacer) = self.pacer.as_mut() else {
-            match self.sink.send_rtp(packet.to_bytes(SRTP_PADDING_OVERHEAD)) {
+            match hand(
+                &mut self.sink,
+                &mut self.handed,
+                packet.to_bytes(SRTP_PADDING_OVERHEAD),
+            ) {
                 Ok(()) => {
                     if let Some(seq) = twcc_seq {
                         self.twcc.released(seq, now);
@@ -137,7 +168,7 @@ impl<S: PacketSink> SenderTransport for PacedTransport<S> {
         let data = packet.to_bytes(SRTP_PADDING_OVERHEAD);
         let verdict = pacer.send(data.clone(), class, twcc_seq, now);
         if verdict == Verdict::SendNow {
-            match self.sink.send_rtp(data) {
+            match hand(&mut self.sink, &mut self.handed, data) {
                 Ok(()) => {
                     if let Some(seq) = twcc_seq {
                         self.twcc.released(seq, now);
@@ -170,6 +201,17 @@ impl<S: PacketSink> SenderTransport for PacedTransport<S> {
         self.sink.peer_heard_at()
     }
 
+    fn newest_number(&self, ssrc: u32) -> Option<u16> {
+        self.pacer
+            .as_ref()
+            .and_then(|p| {
+                p.queued_video()
+                    .filter_map(numbered)
+                    .find_map(|(of, seq)| (of == ssrc).then_some(seq))
+            })
+            .or_else(|| self.handed.get(&ssrc).copied())
+    }
+
     fn padding_room(&mut self, size: usize, now: f64) -> bool {
         self.pacer
             .as_mut()
@@ -181,7 +223,11 @@ impl<S: PacketSink> SenderTransport for PacedTransport<S> {
             return;
         };
         pacer.take_padding(packet.len() + SRTP_PADDING_OVERHEAD);
-        match self.sink.send_rtp(packet.to_bytes(SRTP_PADDING_OVERHEAD)) {
+        match hand(
+            &mut self.sink,
+            &mut self.handed,
+            packet.to_bytes(SRTP_PADDING_OVERHEAD),
+        ) {
             Ok(()) => self.twcc.released(twcc_seq, now),
             Err(e) => {
                 log::debug!(target: "webrtc", "padding send failed: {e}");

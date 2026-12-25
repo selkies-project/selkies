@@ -47,6 +47,7 @@ const QEMU_VALUE_FLAGS: &[&str] = &[
     "audio-sink",
     "audio-source",
     "pulse-server",
+    "webcam-socket",
     "env-format",
     "fixed-resolution",
 ];
@@ -55,6 +56,7 @@ const QEMU_VALUE_FLAGS: &[&str] = &[
 const QEMU_BOOL_FLAGS: &[&str] = &[
     "p2p",
     "wait",
+    "reconnect",
     "microphone",
     "no-clipboard",
     "no-dmabuf",
@@ -386,6 +388,7 @@ fn run_integrated(
             audio_out: config.audio_mode.plays_output(),
             audio_in: config.audio_mode.captures_input() && config.microphone,
             clipboard: config.clipboard,
+            webcam: false,
             fixed_resolution: config.fixed_resolution,
         },
         &|name| std::env::var(name).ok(),
@@ -476,6 +479,9 @@ fn run_integrated(
             );
         }
     }
+    config
+        .webcam_socket
+        .get_or_insert_with(|| crate::webcam::webcam_socket_path_in(&resolved).into());
     let quarantine_mode = quarantine::Mode::parse(resolved.quarantine_xdg());
     settings::install(resolved);
     if let Some(root) = quarantine::apply_to_process(quarantine_mode) {
@@ -784,6 +790,7 @@ mod tests {
             audio_out: true,
             audio_in: false,
             clipboard: true,
+            webcam: false,
             fixed_resolution: Some((1920, 1080)),
         };
         let env = env_map(&[("SELKIES_PORT", "9090")]);
@@ -800,6 +807,7 @@ mod tests {
         assert!(settings.audio_enabled().on);
         assert!(!settings.microphone_enabled().on);
         assert!(settings.microphone_enabled().locked);
+        assert!(settings.webcam_enabled().locked && !settings.webcam_enabled().on);
         assert_eq!(settings.enable_clipboard(), "true");
         assert!(!settings.enable_binary_clipboard().on);
         assert!(settings.enable_binary_clipboard().locked);
@@ -811,6 +819,14 @@ mod tests {
         let user_env = env_map(&[("SELKIES_ENABLE_CLIPBOARD", "false")]);
         let overridden = resolve_integrated_settings(&[], &caps, &user_env);
         assert_eq!(overridden.enable_clipboard(), "false");
+
+        let caps = DetectedCapabilities {
+            webcam: true,
+            ..caps
+        };
+        let settings = resolve_integrated_settings(&[], &caps, &env);
+        assert!(settings.webcam_enabled().on);
+        assert_eq!(settings.webcam_pixel_format(), "MJPEG");
     }
 
     #[test]

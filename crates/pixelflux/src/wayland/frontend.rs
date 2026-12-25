@@ -265,6 +265,8 @@ pub struct WlCapture {
     /// copy its next frame into; the next frame rendered publishes it with that damage, the
     /// hold's end among them.
     pub host_merged: Option<(Vec<Rectangle<i32, smithay::utils::Physical>>, i64)>,
+    /// Until when a quiet host's retained frame goes on being encoded (`crate::HOST_REFINE_S`).
+    pub host_refine_until: Option<Instant>,
     /// The window boundary whose frame callbacks went out (`answer_frame_callbacks`).
     pub callbacks_at: Option<Instant>,
     /// The clients a boundary's frame callbacks skipped for their commit still pending at it,

@@ -67,7 +67,8 @@ pub struct SteerTick {
 /// on a queue; where delivery is measured by acked frames, the offer compared is what the
 /// stream sent of those frames (`acked_offered_bps`), since the tick's offer counts a burst's
 /// unacked tail. Loss backs off only on the second lossy tick in a row, by `BACKOFF`, held for
-/// `HOLD_S`. A stream that has met no queue yet, opening at [`START_KBPS`] under its ceiling,
+/// `HOLD_S`; where it is `LOSS_FULL` or more, what the path delivered meanwhile is the
+/// capacity of a path that queues little, and the target its `HEADROOM`. A stream that has met no queue yet, opening at [`START_KBPS`] under its ceiling,
 /// climbs `START_STEP` a second. A clean tick outside a hold raises by `STEP` a second, returning a target a stall
 /// or a slower moment cut to the configured one in seconds, but no further than the last
 /// capacity while it stands under `NEAR` of it, and by `STEP_NEAR` a second from there, where
@@ -75,7 +76,9 @@ pub struct SteerTick {
 /// it; a tick that offered under `APP_LIMITED`, or measured no offer, stops its step at the
 /// capacity (or the current target where none is known), and so does a tick the transport's
 /// pacer dropped video in (`pacer_dropped`): the path was not asked to carry what the pacer
-/// dropped, so a clean reading of the rest shows no room for more. A still screen the
+/// dropped, so a clean reading of the rest shows no room for more. A second such tick within
+/// `HELD_BACK_S`, the pacer pacing under the target, is the queue of a path with a buffer too short to hold one,
+/// and backs the target off to what the path carried as a standing queue does. A still screen the
 /// transport padded up to the target ([`PathProbe`], `probed`) fills its ticks as content does
 /// and climbs as content does as far as a capacity read under `FRESH_S` ago, and no further:
 /// padding asks the path for nothing it has just shown, and content that needs more probes past
@@ -146,6 +149,8 @@ pub struct SteerTick {
 #[derive(Clone, Debug, Default)]
 pub struct CongestionSteer {
     pub strikes: u32,
+    /// When the pacer last dropped video while it paced under the target.
+    held_back_at: Option<f64>,
     pub hold_until: f64,
     pub capacity_kbps: Option<f64>,
     /// When the capacity was read: a cut's delivery or a landing's.
@@ -153,6 +158,12 @@ pub struct CongestionSteer {
     /// Whether trains of padding read the capacity (`widen`), which the climb goes to at
     /// `START_STEP`.
     widened: bool,
+    /// Whether the path lost what came past its rate (`LOSS_FULL`), the capacity read then.
+    lost_past: bool,
+    /// What the last two trains the path spread crossed it at, in kbps, and when.
+    narrow: [(f64, f64); 2],
+    /// Whether that held the last tick's climb back.
+    pub limited: bool,
     /// Whether the still screen's probe after a landing's reading is still to be skipped.
     probe_owed: bool,
     cruise_kbps: Option<f64>,
@@ -234,6 +245,15 @@ struct Lift {
 
 impl CongestionSteer {
     pub const LOSS: f64 = 0.10;
+    /// How soon a second overflow of the pacer shows a path slower than the target.
+    pub const HELD_BACK_S: f64 = 3.0;
+    /// The loss that is a path's rate, behind a buffer too short to queue the rest, and not a
+    /// link's that loses at random.
+    pub const LOSS_FULL: f64 = 0.20;
+    /// How long what trains read of a path as it was limits the climb (`read_narrow`): a stream
+    /// under its target, which asks nothing of the path itself, and one that fills it.
+    pub const READ_S: f64 = 12.0;
+    pub const READ_FILLED_S: f64 = 5.0;
     pub const BACKOFF: f64 = 0.7;
     pub const HOLD_S: f64 = 2.0;
     pub const STEP: f64 = 1.5;
@@ -385,6 +405,7 @@ impl CongestionSteer {
         if let Some(queue) = queue_s.filter(|q| *q > 0.0) {
             self.met_queue = true;
             self.strikes = 0;
+            self.held_back_at = None;
             let sent_bps = match (offered_bps, acked_offered_bps) {
                 (Some(_), Some(acked)) => Some(acked),
                 (offered, _) => offered,
@@ -465,6 +486,21 @@ impl CongestionSteer {
             self.strikes = 0;
             return clamp(current);
         }
+        // Behind a short buffer the stream's queue stands in the transport's pacer, which braked to
+        // what the path carries, and the path reads clean: at the target each key frame overflowed
+        // that queue, was cut or followed by one that was, and asked for the next. One such tick is
+        // a burst the brake answers; another within `HELD_BACK_S` is a path slower than the target.
+        if pacer_dropped && goodput_bps > 0.0 && pace_bps.is_some_and(|p| p < current * 1_000.0) {
+            let again = self
+                .held_back_at
+                .replace(now)
+                .is_some_and(|at| now - at <= Self::HELD_BACK_S);
+            if again && now >= self.hold_until {
+                self.held_back_at = None;
+                self.strikes = 0;
+                return clamp(self.queue_backoff(current, goodput_bps / 1_000.0, 0.0, now));
+            }
+        }
         if loss > Self::LOSS {
             self.strikes += 1;
             if self.strikes < 2 {
@@ -474,6 +510,16 @@ impl CongestionSteer {
             self.cruise_kbps = None;
             self.hold_until = now + Self::HOLD_S;
             self.congested = true;
+            if goodput_bps > 0.0 && queue_s.is_some() && loss >= Self::LOSS_FULL {
+                let delivered = goodput_bps / 1_000.0;
+                self.capacity_kbps = Some(delivered);
+                self.capacity_at = now;
+                self.widened = false;
+                self.lost_past = true;
+                if delivered * Self::HEADROOM < current {
+                    return clamp(delivered * Self::HEADROOM);
+                }
+            }
             return clamp(current * Self::BACKOFF);
         }
         self.strikes = 0;
@@ -548,7 +594,10 @@ impl CongestionSteer {
             }
             return clamp(raised);
         }
-        clamp(raised.max(delivered * Self::HEADROOM))
+        let near = offered_bps.is_some_and(|o| o >= current * 1_000.0 * Self::NEAR);
+        let limit = self.narrow_limit(near && !probed, now);
+        self.limited = raised > limit;
+        clamp(raised.min(limit).max(delivered * Self::HEADROOM))
     }
 
     /// Land the target on a capacity the transport read apart from the tick, with a queue
@@ -582,6 +631,7 @@ impl CongestionSteer {
     fn settle(&mut self, kbps: f64, now: f64) {
         self.capacity_kbps = Some(kbps);
         self.capacity_at = now;
+        self.lost_past = false;
         self.probe_owed = true;
         self.widened = false;
         self.cruise_kbps = None;
@@ -763,12 +813,84 @@ impl CongestionSteer {
         self.probe_owed = false;
         self.capacity_kbps = Some(kbps);
         self.capacity_at = now;
+        self.lost_past = false;
+        self.narrow = Default::default();
         self.widened = true;
+    }
+
+    /// The target `current` (kbps) goes to as trains read the path as widened: as far as they show
+    /// it to have at least (`TrainRun::WIDER`), short of the capacity they read and `ceiling`.
+    pub fn step_to_reading(&self, current: f64, ceiling: f64) -> f64 {
+        let step = current * crate::ws::trains::TrainRun::WIDER;
+        step.min(self.capacity_kbps.unwrap_or(current))
+            .min(ceiling)
+            .max(current)
+    }
+
+    /// A train the path spread crossed it at `kbps`, with the target at `target_kbps`. Within a
+    /// probe's step of the capacity or the target (`PROBE_STEP`), the path is as it was, and the
+    /// capacity as good as read now: a still screen's padding past it, once the cut's own reading
+    /// had aged, climbed to twice a path the trains had read as narrow a second before.
+    pub fn read_narrow(&mut self, kbps: f64, target_kbps: f64, now: f64) {
+        self.narrow = [(kbps, now), self.narrow[0]];
+        if self
+            .capacity_kbps
+            .is_some_and(|capacity| kbps <= capacity.max(target_kbps) * Self::PROBE_STEP)
+        {
+            self.capacity_at = now;
+        }
+    }
+
+    /// What trains read of the path in the last `within` seconds, in kbps: the higher of two, as
+    /// what else crosses it only lowers one.
+    fn narrow_kbps(&self, within: f64, now: f64) -> Option<f64> {
+        let fresh = self
+            .narrow
+            .iter()
+            .filter(|(kbps, at)| *kbps > 0.0 && now - at <= within);
+        fresh.map(|(kbps, _)| *kbps).reduce(f64::max)
+    }
+
+    /// The most the climb goes to on a path trains read as narrow. A moving picture's encoder that
+    /// sent two thirds of its target raised it past the path for want of a loss, and the next
+    /// change of the screen, sent at the target, lost a third.
+    fn narrow_limit(&self, filled: bool, now: f64) -> f64 {
+        let (within, share) = if filled {
+            (Self::READ_FILLED_S, 1.0)
+        } else {
+            (Self::READ_S, Self::NEAR)
+        };
+        self.narrow_kbps(within, now)
+            .map_or(f64::INFINITY, |kbps| kbps * share)
+    }
+
+    /// Whether the capacity was measured under a queue the path or the pacer held: loss alone,
+    /// on a path that never queued, measures none for the transport's repairs to be bound by.
+    pub fn queued_capacity(&self) -> bool {
+        self.capacity_kbps.is_some() && !self.lost_past
+    }
+
+    /// The most the wire may carry at `now`, in kbps, where the path loses what is sent past its
+    /// rate instead of queueing it: a frame paced over that loses part of itself, is asked for
+    /// again as a key frame, and that one loses more.
+    pub fn pace_bound_kbps(&self, now: f64) -> Option<f64> {
+        let read = self
+            .narrow_kbps(Self::READ_S, now)
+            .map(|kbps| kbps * Self::NEAR);
+        let capacity = self
+            .capacity_kbps
+            .filter(|_| self.capacity_at > f64::NEG_INFINITY);
+        [read, capacity]
+            .into_iter()
+            .flatten()
+            .reduce(f64::max)
+            .filter(|_| self.lost_past)
     }
 
     /// Have a still screen's padding ask past the capacity as once it is old (`FRESH_S`): the path
     /// may have widened, by trains that do not tell its rate (`ws::trains`).
     pub fn doubt_capacity(&mut self) {
+        self.narrow = Default::default();
         self.probe_owed = false;
         self.capacity_at = f64::NEG_INFINITY;
     }
@@ -943,6 +1065,7 @@ impl CongestionSteer {
     fn queue_backoff(&mut self, current: f64, delivered_kbps: f64, queue_s: f64, now: f64) -> f64 {
         self.congested = true;
         self.widened = false;
+        self.lost_past = false;
         if self.wall_kbps.is_none() {
             self.landed_until = 0.0;
         }
@@ -1357,8 +1480,8 @@ pub fn start_kbps(remembered: Option<&serde_json::Value>, lo_kbps: f64, ceiling_
 }
 
 /// Whether one page's connection is poor: the share of its display's frames that do not
-/// reach it, judged over windows of `WINDOW_S` with the hysteresis of Moonlight's connection
-/// warning. A window at `POOR_SHARE`, or at `TWICE_SHARE` after one that was too, makes the
+/// reach it, judged over windows of `WINDOW_S` with a hysteresis so that it does not
+/// flicker. A window at `POOR_SHARE`, or at `TWICE_SHARE` after one that was too, makes the
 /// verdict poor, and one at `OK_SHARE` or under makes it good again. A window of fewer than
 /// `MIN_FRAMES` frames (a still screen, a caret) is not judged, nor is the first, which a
 /// joining page's wait for its key frame takes up.
@@ -2512,6 +2635,106 @@ pub(crate) mod tests {
             let mut steer = CongestionSteer::default();
             let first = clean(&mut steer, 5000.0, 0.0, pacer_dropped);
             assert_eq!(first.round(), uncut, "pacer_dropped {pacer_dropped}");
+        }
+    }
+
+    /// A path that loses what comes past its rate is read by what it delivered meanwhile, and the
+    /// pace is bound to that; a link that loses a fifth at random is backed off as before.
+    #[test]
+    fn a_cut_on_heavy_loss_reads_what_the_path_delivered() {
+        let lossy = |steer: &mut CongestionSteer, current: f64, now: f64, loss: f64| {
+            steer.target(tick_of(
+                [current, 40_000.0, FLOOR, 18_100_000.0, loss, now],
+                [Some(0.0), Some(18_100_000.0 / (1.0 - loss)), None, None],
+            ))
+        };
+        let mut steer = CongestionSteer::default();
+        assert_eq!(lossy(&mut steer, 22_500.0, 1.0, 0.36), 22_500.0);
+        let cut = lossy(&mut steer, 22_500.0, 2.0, 0.36);
+        assert_eq!(cut.round(), 18_100.0 * CongestionSteer::HEADROOM);
+        assert_eq!(steer.pace_bound_kbps(7.0), Some(18_100.0));
+        assert!(!steer.queued_capacity(), "repairs stay unbound");
+        assert!(steer.holds_padding(18_100.0, 30.0));
+        // Losing on at a target the path should carry, it backs off as before.
+        let again = [6.0, 7.0].map(|now| lossy(&mut steer, cut, now, 0.36));
+        assert_eq!(again[1].round(), (cut * CongestionSteer::BACKOFF).round());
+        steer.widen(80_000.0, 8.0);
+        assert_eq!(steer.pace_bound_kbps(7.0), None);
+        assert_eq!(steer.step_to_reading(15_000.0, 40_000.0), 40_000.0);
+        assert_eq!(steer.step_to_reading(10_000.0, 40_000.0), 30_000.0);
+
+        let mut steer = CongestionSteer::default();
+        lossy(&mut steer, 22_500.0, 1.0, 0.15);
+        let cut = lossy(&mut steer, 22_500.0, 2.0, 0.15);
+        assert_eq!(cut.round(), (22_500.0 * CongestionSteer::BACKOFF).round());
+        assert_eq!(steer.pace_bound_kbps(7.0), None);
+    }
+
+    /// What a train read of the path limits the climb of a stream that sends less than its target,
+    /// and one that fills it for a moment; once a train finds the path wider nothing does.
+    #[test]
+    fn a_narrow_reading_limits_the_climb() {
+        let clean = |steer: &mut CongestionSteer, current: f64, now: f64, share: f64| {
+            let sent = current * 1_000.0 * share;
+            steer.target(tick_of(
+                [current, 40_000.0, FLOOR, sent, 0.0, now],
+                [Some(0.0), Some(sent), None, None],
+            ))
+        };
+        let mut steer = CongestionSteer::default();
+        (steer.capacity_kbps, steer.congested) = (Some(17_000.0), true);
+        steer.read_narrow(20_000.0, 17_000.0, 5.0);
+        steer.read_narrow(12_000.0, 17_000.0, 6.0);
+        let under = clean(&mut steer, 17_500.0, 7.0, 0.6);
+        assert_eq!(under, 18_000.0, "the higher of two readings");
+        assert!(steer.limited, "and the path is asked again");
+        assert_eq!(clean(&mut steer, 22_000.0, 8.0, 0.6), 18_000.0);
+        assert_eq!(clean(&mut steer, 19_500.0, 9.0, 1.0), 20_000.0);
+        assert!(
+            clean(&mut steer, 20_000.0, 12.0, 1.0) > 20_000.0,
+            "content asks for itself"
+        );
+        steer.read_narrow(20_000.0, 17_000.0, 13.0);
+        steer.doubt_capacity();
+        assert!(clean(&mut steer, 20_000.0, 14.0, 0.6) > 20_000.0);
+    }
+
+    /// A path slower than the target behind a buffer too short to queue in: the pacer brakes to it and
+    /// drops what the target sends past that, and the path itself reads clean.
+    #[test]
+    fn a_stream_its_pacer_keeps_dropping_backs_off_to_what_the_path_carried() {
+        let tick =
+            |steer: &mut CongestionSteer, current: f64, now: f64, dropped: bool, pace: f64| {
+                steer.target(SteerTick {
+                    pacer_dropped: dropped,
+                    pace_bps: Some(pace * 1_000.0),
+                    ..tick_of(
+                        [current, 40_000.0, FLOOR, 13_600_000.0, 0.0, now],
+                        [Some(0.0), Some(14_000_000.0), None, None],
+                    )
+                })
+            };
+        let mut steer = CongestionSteer::default();
+        assert_eq!(tick(&mut steer, 40_000.0, 1.0, true, 16_000.0), 40_000.0);
+        for now in 2..5 {
+            assert_eq!(
+                tick(&mut steer, 40_000.0, f64::from(now), false, 18_000.0),
+                40_000.0
+            );
+        }
+        let burst = tick(&mut steer, 40_000.0, 5.0, true, 16_000.0);
+        assert_eq!(burst, 40_000.0, "one burst, and another long after");
+        assert_eq!(tick(&mut steer, 40_000.0, 6.0, false, 18_000.0), 40_000.0);
+        // What arrived is what the path carried: a pace that recovers from its brake is not.
+        let cut = tick(&mut steer, 40_000.0, 7.0, true, 23_000.0);
+        assert_eq!(cut.round(), 13_600.0 * CongestionSteer::HEADROOM);
+        assert!(tick(&mut steer, cut, 8.0, false, 20_000.0) >= cut);
+
+        // A pacer at the target or past it holds nothing back, whatever a key frame overflowed.
+        let mut steer = CongestionSteer::default();
+        for now in 1..5 {
+            let held = tick(&mut steer, 40_000.0, f64::from(now), true, 60_000.0);
+            assert_eq!(held, 40_000.0);
         }
     }
 

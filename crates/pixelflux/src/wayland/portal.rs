@@ -617,7 +617,11 @@ impl PortalSession {
 
     /// The steps of [`Self::open_mutter`].
     async fn connect_mutter(devices: u32, cursor_mode: u32) -> Result<Self, String> {
-        let conn = Connection::session()
+        // Mutter answers each of these calls at once; one it never answers must not hold up input
+        // or the clipboard for good.
+        let conn = zbus::connection::Builder::session()
+            .method_timeout(crate::wayland::wlclient::IO_TIMEOUT)
+            .build()
             .await
             .map_err(|e| format!("session bus: {e}"))?;
         let remote = if devices != 0 {

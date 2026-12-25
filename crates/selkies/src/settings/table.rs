@@ -1773,12 +1773,26 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "video_lossless_still",
         kind: Kind::Bool,
         default: "False",
-        help: "Send the exact pixels of a still screen beside a video stream whose chroma is subsampled (not full color), which the page lays over the video until that part of the screen changes: once the screen holds still for 300 ms, at most every 500 ms, lossless PNG tiles of what changed since, the whole screen first, a refresh past 4 MiB left to the video. Captures told every change their screen makes send them: every Wayland one, whose zero-copy session reads the still picture back from the GPU once, and an X server that shares its framebuffer (the images' Xvfb); an X server read through XShm and XDamage does not.",
+        help: "Send the exact pixels of a still screen beside a video stream whose chroma is subsampled (not full color), which the page lays over the video until that part of the screen changes: once the screen holds still for 300 ms, at most every 500 ms, lossless PNG tiles of what changed since, the whole screen first, a refresh past video_png_still_max_mib left to the video. Captures told every change their screen makes send them: every Wayland one, whose zero-copy session reads the still picture back from the GPU once, and an X server that shares its framebuffer (the images' Xvfb); an X server read through XShm and XDamage does not.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
         min: None,
         max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "video_png_still_max_mib",
+        kind: Kind::Int,
+        default: "4",
+        help: "Maximum combined size of the PNG tiles in one lossless still refresh, in MiB (1 to 8). Larger refreshes stay on video until the next change. Raising this server limit can increase bandwidth, delivery time, and memory use. It does not enable lossless refreshes.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: Some(1.0),
+        max: Some(8.0),
         default_value: None,
         sensitive: false,
         client_excluded: true,
@@ -2011,7 +2025,21 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "app_wayland_display",
         kind: Kind::Str,
         default: "",
-        help: "Wayland socket where applications run — the target for input injection and clipboard — when it differs from the pixelflux capture compositor (e.g. a nested session that pixelflux captures). Empty auto-detects the nested compositor socket in XDG_RUNTIME_DIR, falling back to the capture compositor when nothing is nested.",
+        help: "Wayland socket where applications run — the target for input injection and clipboard — when it differs from the pixelflux capture compositor (e.g. a nested session that pixelflux captures). Empty auto-detects the nested compositor socket in XDG_RUNTIME_DIR, falling back to the capture compositor when nothing is nested; none keeps the capture compositor whatever else listens there, such as the desktop of the user the server runs as.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "physical_keys",
+        kind: Kind::Bool,
+        default: "False",
+        help: "On a Wayland session, type with the keys the keyboard layout has and never bind a character to a spare one, for a program that passes on the key it gets and not the character: the display of a virtual machine, which selkies qemu sets this for. A character without a key of its own is typed with a dead key (ê), or on the key it has on a US keyboard, and is left out where neither spells it.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -2361,7 +2389,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "webrtc_public_ip",
         kind: Kind::Str,
         default: "",
-        help: "Public IP address(es) to advertise in WebRTC host ICE candidates (Pion-style NAT1TO1), for a host behind static 1:1 NAT such as a cloud instance whose private address maps to a fixed public/elastic IP with the WebRTC UDP ports forwarded. Accepts one or more addresses (comma- or space-separated): the first of each family replaces the private address of host candidates in that family, while server-reflexive (STUN) and relay (TURN) candidates are left untouched so hole-punching and TURN fallback still work. A host published at more than one public address lists each: a page whose signaling request named another listed address in its Host header is told that one instead, so its media enters where the page did; every entry must forward the same ICE ports. Empty (default) keeps the gathered addresses unchanged.",
+        help: "Public IP address(es) to advertise in WebRTC host ICE candidates, for a host behind static 1:1 NAT such as a cloud instance whose private address maps to a fixed public/elastic IP with the WebRTC UDP ports forwarded. Accepts one or more addresses (comma- or space-separated): the first of each family replaces the private address of host candidates in that family, while server-reflexive (STUN) and relay (TURN) candidates are left untouched so hole-punching and TURN fallback still work. A host published at more than one public address lists each: a page whose signaling request named another listed address in its Host header is told that one instead, so its media enters where the page did; every entry must forward the same ICE ports. Empty (default) keeps the gathered addresses unchanged.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -3215,6 +3243,10 @@ impl Settings {
         self.bool_setting("media_keys")
     }
 
+    pub fn physical_keys(&self) -> BoolSetting {
+        self.bool_setting("physical_keys")
+    }
+
     pub fn atspi_caret(&self) -> BoolSetting {
         self.bool_setting("atspi_caret")
     }
@@ -3469,6 +3501,10 @@ impl Settings {
 
     pub fn video_lossless_still(&self) -> BoolSetting {
         self.bool_setting("video_lossless_still")
+    }
+
+    pub fn video_png_still_max_mib(&self) -> i64 {
+        self.int_value("video_png_still_max_mib")
     }
 
     pub fn second_screen(&self) -> BoolSetting {

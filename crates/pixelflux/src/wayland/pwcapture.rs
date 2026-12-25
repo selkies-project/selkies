@@ -371,7 +371,8 @@ struct Shared {
     cfg: Mutex<StreamConfig>,
     negotiated: Mutex<Option<Negotiated>>,
     buffers: Mutex<Vec<BufferSlot>>,
-    /// Bumped on every renegotiation; a release naming an older generation is ignored.
+    /// The generation of the buffers, new on every format (`next_generation`); a release naming
+    /// another generation is ignored.
     generation: AtomicU64,
     state: AtomicI32,
     errored: AtomicBool,
@@ -644,7 +645,7 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
     if id != SPA_PARAM_FORMAT {
         return;
     }
-    shared.generation.fetch_add(1, Ordering::AcqRel);
+    next_generation(&shared.generation);
     if param.is_null() {
         *shared.negotiated.lock().unwrap() = None;
         shared.sink.set_stream_size(None);
@@ -682,8 +683,74 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
     *shared.params.lock().unwrap() = pods;
 }
 
+/// The type of the first block of `buf` that is neither a memfd nor a dmabuf, the two kinds
+/// of memory the stream asks for and can read; `None` when every block is one of them.
+///
+/// PipeWire can hand the stream buffers whose blocks hold no memory (type `SPA_ID_INVALID`,
+/// no fd) and log `invalid memory type`; every frame in them is unreadable, and no
+/// renegotiation follows. Seen after a PipeWire restart on Ubuntu 24.04 (PipeWire 1.0.5,
+/// Mutter 46).
+///
+/// # Safety
+/// `buf.datas` must point at `buf.n_datas` readable blocks.
+unsafe fn unusable_memory(buf: &SpaBuffer) -> Option<u32> {
+    (0..buf.n_datas as usize)
+        .map(|i| unsafe { (*buf.datas.add(i)).type_ })
+        .find(|&t| t != SPA_DATA_MEMFD && t != SPA_DATA_DMABUF)
+}
+
+/// Every generation taken so far, by any stream.
+static GENERATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Move a stream to a new generation of its buffers, on each format it negotiates, and return
+/// it. A frame carries the generation it was published under, and only a release naming the
+/// stream's current one returns a buffer (`release_target`).
+///
+/// Generations are drawn from one counter for the whole process rather than counted per
+/// stream. A stream that replaces another (after a lost PipeWire connection or a stream
+/// error) would otherwise start over at the same numbers, and a frame kept from the old
+/// stream, released later, would return the new stream's buffer in the same slot while that
+/// buffer's frame is still being read. The counter cannot come near `u64::MAX`, the
+/// generation a detached copy carries.
+fn next_generation(stream: &AtomicU64) -> u64 {
+    let generation = GENERATIONS.fetch_add(1, Ordering::Relaxed) + 1;
+    stream.store(generation, Ordering::Release);
+    generation
+}
+
+/// The buffer a release of a frame published under `generation` from `slot` hands back: the
+/// slot's, marked no longer held, when `generation` is the stream's `current` one and the slot
+/// is held; `None` for anything else, which the release then leaves alone.
+fn release_target(
+    buffers: &mut [BufferSlot],
+    current: u64,
+    generation: u64,
+    slot: usize,
+) -> Option<*mut PwBuffer> {
+    if generation != current {
+        return None;
+    }
+    let s = buffers
+        .get_mut(slot)
+        .filter(|s| s.held && !s.pw.is_null())?;
+    s.held = false;
+    Some(s.pw)
+}
+
+/// Keep a buffer the stream was given. A buffer of memory the stream cannot read fails the
+/// stream (see `unusable_memory`), so that the session is reopened rather than left without
+/// frames.
 unsafe extern "C" fn on_add_buffer(data: *mut c_void, b: *mut PwBuffer) {
     let shared = unsafe { &*(data as *const Shared) };
+    // SAFETY: PipeWire calls add_buffer with a buffer it has set up, its blocks included.
+    if let Some(ty) = unsafe { unusable_memory(&*(*b).buffer) }
+        && !shared.errored.swap(true, Ordering::AcqRel)
+    {
+        eprintln!(
+            "[HostCapture] output {}: PipeWire handed the stream a buffer with no memory it can read (data type {ty:#x})",
+            shared.sink.index
+        );
+    }
     let mut buffers = shared.buffers.lock().unwrap();
     let idx = buffers
         .iter()
@@ -1291,14 +1358,11 @@ impl PwStream {
 
     /// Return a published frame's buffer to the compositor.
     pub fn release(&self, generation: u64, slot: usize) {
-        if generation != self.shared.generation.load(Ordering::Acquire) {
-            return;
-        }
         self.core.locked(|| {
             let mut buffers = self.shared.buffers.lock().unwrap();
-            if let Some(s) = buffers.get_mut(slot).filter(|s| s.held && !s.pw.is_null()) {
-                s.held = false;
-                unsafe { (self.shared.api.stream_queue_buffer)(self.stream, s.pw) };
+            let current = self.shared.generation.load(Ordering::Acquire);
+            if let Some(pw) = release_target(&mut buffers, current, generation, slot) {
+                unsafe { (self.shared.api.stream_queue_buffer)(self.stream, pw) };
             }
         });
     }
@@ -1413,6 +1477,68 @@ mod tests {
             PW_STREAM_STATE_UNCONNECTED,
             true
         ));
+    }
+
+    /// A buffer is readable only when every block of it is a memfd or a dmabuf; a block of no
+    /// memory (`SPA_ID_INVALID`) makes it unusable.
+    #[test]
+    fn a_buffer_of_no_readable_memory_is_unusable() {
+        let block = |type_| SpaData {
+            type_,
+            flags: 0,
+            fd: -1,
+            mapoffset: 0,
+            maxsize: 0,
+            data: ptr::null_mut(),
+            chunk: ptr::null_mut(),
+        };
+        let buffer = |datas: &mut [SpaData]| SpaBuffer {
+            n_metas: 0,
+            n_datas: datas.len() as u32,
+            metas: ptr::null_mut(),
+            datas: datas.as_mut_ptr(),
+        };
+        let mut memfd = [block(SPA_DATA_MEMFD)];
+        assert_eq!(unsafe { unusable_memory(&buffer(&mut memfd)) }, None);
+        let mut planes = [block(SPA_DATA_DMABUF), block(SPA_DATA_DMABUF)];
+        assert_eq!(unsafe { unusable_memory(&buffer(&mut planes)) }, None);
+        let mut none = [block(u32::MAX)];
+        assert_eq!(
+            unsafe { unusable_memory(&buffer(&mut none)) },
+            Some(u32::MAX)
+        );
+        let mut second = [block(SPA_DATA_DMABUF), block(1)];
+        assert_eq!(unsafe { unusable_memory(&buffer(&mut second)) }, Some(1));
+    }
+
+    /// A frame kept from a stream that was replaced (a lost PipeWire connection, a stream
+    /// error) is released after the new stream has published frames of its own: it must leave
+    /// the new stream's buffers alone, while the new stream's own frames are released, and a
+    /// frame from before a renegotiation within one stream is still ignored.
+    #[test]
+    fn a_frame_kept_from_a_replaced_stream_releases_no_buffer_of_its_replacement() {
+        let replaced = AtomicU64::new(0);
+        let kept = next_generation(&replaced);
+        let replacement = AtomicU64::new(0);
+        let current = next_generation(&replacement);
+        let pw = ptr::NonNull::<PwBuffer>::dangling().as_ptr();
+        let mut buffers = vec![BufferSlot {
+            pw,
+            held: true,
+            ..BufferSlot::default()
+        }];
+        assert_eq!(
+            release_target(&mut buffers, current, kept, 0),
+            None,
+            "the replaced stream's frame names no generation of the new stream"
+        );
+        assert!(buffers[0].held);
+        assert_eq!(release_target(&mut buffers, current, current, 0), Some(pw));
+        assert!(!buffers[0].held);
+        let renegotiated = next_generation(&replacement);
+        buffers[0].held = true;
+        assert_eq!(release_target(&mut buffers, renegotiated, current, 0), None);
+        assert!(buffers[0].held);
     }
 
     /// A cursor meta lands at the display's union-layout origin plus its stream position

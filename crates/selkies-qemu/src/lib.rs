@@ -5,7 +5,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! A QEMU D-Bus display, input, clipboard, and audio client for the `selkies qemu` command.
+//! A QEMU D-Bus display, input, clipboard, audio, and webcam client for `selkies qemu`.
 //!
 //! [`dbus`] owns the D-Bus connection to QEMU (over a message bus, a QMP `add_client` socket pair,
 //! an inherited descriptor, or a direct P2P address) and the listener connections QEMU calls back
@@ -21,6 +21,8 @@ pub mod keymap;
 pub mod profile;
 pub mod qmp;
 pub mod session;
+pub mod usbredir;
 pub mod wayland;
+pub mod webcam;
 
 pub use session::run;

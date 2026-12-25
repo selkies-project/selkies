@@ -350,6 +350,13 @@ impl DisplayLink {
         self.note_ack_held_back(frame_id, held_ms, 0.0, now)
     }
 
+    /// Fold in an ack of a frame of an earlier numbering: the client is alive, and no send
+    /// is answered.
+    pub fn note_earlier_ack(&mut self, frame_id: u16) {
+        self.acknowledged_frame_id = i64::from(frame_id);
+        self.unacked_since = None;
+    }
+
     /// `note_ack` for an ack its way back held `back_ms` past the least it took, by the
     /// page's own stamps (`ws::flight`): an upload filling its uplink. That comes off the
     /// round trip as the page's own hold does: it is none of the stream's queue, which is
@@ -1431,7 +1438,7 @@ impl DisplayLink {
             .as_mut()
             .filter(|_| pad.streaming && !settled)
         {
-            let (run, widened) = self.link_trains.tick(
+            let (run, read) = self.link_trains.tick(
                 steer,
                 TrainTick {
                     target_kbps: rate,
@@ -1440,6 +1447,7 @@ impl DisplayLink {
                     queue_s: queue_s.unwrap_or(0.0),
                     padded: bps > 0.0,
                     back_s: pad.back_s,
+                    arrivals: false,
                     least: crate::ws::relay::PAD_CHUNK_MIN,
                     most: TRAIN_MOST,
                     now,
@@ -1449,7 +1457,7 @@ impl DisplayLink {
                 self.link_trains.run = run;
                 train = run.map(|run| run.bytes);
             }
-            if widened {
+            if read.is_some() {
                 self.link_probe
                     .get_or_insert_with(PathProbe::default)
                     .carried(now);

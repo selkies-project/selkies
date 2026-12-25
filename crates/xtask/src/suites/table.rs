@@ -840,7 +840,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/encoder_support.spec.ts",
         tier: "e2e",
         timeout: 900,
-        selectors: &["menu", "pinned"],
+        selectors: &["menu", "pinned", "handover"],
         name: None,
     },
     Suite {

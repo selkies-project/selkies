@@ -240,6 +240,8 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
 
     cs.use_paint_over_quality = p.use_paint_over_quality;
     cs.still_lossless = p.lossless_still;
+    cs.still_max_mib =
+        u8::try_from(server.video_png_still_max_mib()).unwrap_or(pixelflux::still::DEFAULT_MAX_MIB);
     cs.paint_over_trigger_frames = 15;
     cs.damage_block_threshold = 10;
     cs.damage_block_duration = 20;
@@ -281,8 +283,8 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
 
 /// Whether two capture settings agree on everything structural, so a running capture is kept
 /// across a reconfiguration: the codec, the encoder path, its threading, the chroma, the bit depth,
-/// the rate-control mode, and whether the still screen's exact pixels are sent. Everything else
-/// applies live.
+/// the rate-control mode, and whether and how many bytes of still tiles may be sent per refresh.
+/// Everything else applies live.
 pub fn structurally_same(a: &CaptureSettings, b: &CaptureSettings) -> bool {
     a.codec == b.codec
         && a.use_cpu == b.use_cpu
@@ -291,6 +293,7 @@ pub fn structurally_same(a: &CaptureSettings, b: &CaptureSettings) -> bool {
         && a.video_bit_depth == b.video_bit_depth
         && a.video_cbr_mode == b.video_cbr_mode
         && a.still_lossless == b.still_lossless
+        && a.still_max_mib == b.still_max_mib
 }
 
 /// The cursor payload a client is sent: the PNG as base64, the image's real pixel size (not
@@ -383,6 +386,11 @@ mod tests {
             ..CaptureSettings::default()
         };
         assert!(!structurally_same(&a, &d));
+        let larger = CaptureSettings {
+            still_max_mib: 8,
+            ..CaptureSettings::default()
+        };
+        assert!(!structurally_same(&a, &larger));
         let tiles = CaptureSettings {
             still_lossless: !a.still_lossless,
             ..CaptureSettings::default()
@@ -428,6 +436,11 @@ mod tests {
             cpu_encode_threading: false,
         };
         populate_capture_settings(&mut cs, &server, &display);
+        assert_eq!(cs.still_max_mib, 4);
+        let raised = Settings::parse(&["--video-png-still-max-mib=8".into()], &|_| None);
+        let mut larger = CaptureSettings::default();
+        populate_capture_settings(&mut larger, &raised, &display);
+        assert_eq!(larger.still_max_mib, 8);
         assert_eq!(cs.codec, Codec::Vp9);
         assert_eq!(cs.target_fps, 72.0);
         assert!(
@@ -462,7 +475,8 @@ mod tests {
             ..display
         };
         let mut cs = CaptureSettings::default();
-        populate_capture_settings(&mut cs, &server, &x11);
+        populate_capture_settings(&mut cs, &raised, &x11);
+        assert_eq!(cs.still_max_mib, 8);
         assert_eq!(cs.codec, Codec::H264);
         assert_eq!(cs.use_wayland, Some(false));
         assert_eq!(cs.cursor_size_cap, 96);

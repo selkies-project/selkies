@@ -21,6 +21,10 @@
 //! `bufferedAmount` still counts of it (Firefox keeps a message counted after it went out when
 //! a pong left during it). It is also a page's round trip (the web core's `lib/page-ping.ts`).
 //!
+//! A page that says `_ping,1` answers the server's `_ping,<n>` with `_pong,<n>`: the clocks'
+//! pings go to it that way (`Client::ping_message`), past any proxy that would answer a
+//! protocol ping on its own.
+//!
 //! The loop never waits on its own page reading a reply: a reply is queued and watched off
 //! the loop (`Client::reply`), so input, the heartbeat and the abort keep running while a frame
 //! ahead of it stands in a stalled path. Only the handshake waits on its own sends, watched,
@@ -29,7 +33,7 @@
 //! and watched off the loop (`WsService::tell`), so a page that stops reading holds up no
 //! other page's loop and is still dropped at its own stall bound.
 //!
-//! Dispatch order: `_gz,1`, `_pad,1`, `_frag,1`, `_stillparts,1`, `_still,1` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
+//! Dispatch order: `_gz,1`, `_ping,1`, `_pong,`, `_pad,1`, `_frag,1`, `_stillparts,1`, `_still,1` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
 //! `CLIENT_FRAME_ACK`; `START_VIDEO`; `PAGE_HIDDEN`/`PAGE_SHOWN`; `STOP_VIDEO`; `DECODE_PACE `;
 //! `LOST_FRAME `; `REQUEST_KEYFRAME`; `START_AUDIO`; `STOP_AUDIO`;
 //! `SET_NATIVE_CURSOR_RENDERING,`; then the gamepad slot gate, the secure-input gate, the
@@ -295,7 +299,10 @@ async fn run_socket(
                 client.set_closed(Some(code.into()));
                 break;
             } else if let Some(text) = message.as_text() {
-                client.heard();
+                // A pong is the socket's answer, not the page's.
+                if !text.starts_with(PAGE_PONG) {
+                    client.heard();
+                }
                 let handling = conn.handle_text(text);
                 if read_beside(&client, &mut stream, &mut early, handling)
                     .await
@@ -363,10 +370,27 @@ pub(crate) async fn read_beside<T, E>(
                 client.note_pong(message.as_payload());
                 continue;
             }
+            if message.as_text().is_some_and(|t| note_page_pong(client, t)) {
+                continue;
+            }
             held += size(message);
         }
         early.push_back(message);
     }
+}
+
+/// What a page's own answer to `_ping,<n>` starts with, `<n>` behind it.
+const PAGE_PONG: &str = "_pong,";
+
+/// Take a page's own `_pong,<n>` for the ping `n`; whether `text` was one.
+fn note_page_pong(client: &Client, text: &str) -> bool {
+    let Some(n) = text.strip_prefix(PAGE_PONG) else {
+        return false;
+    };
+    if let Ok(n) = n.parse::<u64>() {
+        client.note_pong(&n.to_be_bytes());
+    }
+    true
 }
 
 /// One text the handshake goes on from only once it went, watched as `send_live` watches: a
@@ -398,6 +422,17 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
+    /// Ping the page ahead of any video, its answer the round trip floor of the display it takes
+    /// (`WsService::seed_floor`).
+    fn ping_opening(&self) {
+        let answered = Arc::downgrade(&self.service);
+        self.client.ping_opening(move |client| {
+            if let Some(service) = answered.upgrade() {
+                service.seed_floor(client);
+            }
+        });
+    }
+
     pub(crate) fn new(service: Arc<WsService>, client: Arc<Client>) -> Connection {
         Connection {
             service,
@@ -543,12 +578,7 @@ impl Connection {
         // Behind MODE, which stays the first a page is told, and ahead of all that waits: a page
         // sends its first SETTINGS as its socket opens, and the rate it kept waits for this
         // ping's pong (`seat`), read beside this (`read_beside`).
-        let answered = Arc::downgrade(&service);
-        self.client.ping_opening(move |client| {
-            if let Some(service) = answered.upgrade() {
-                service.seed_floor(client);
-            }
-        });
+        self.ping_opening();
         if secure {
             // After MODE, which makes the page build the input context this verdict applies to.
             let granted = service.mk_access_verdict(&perms.role, perms.token.as_deref());
@@ -670,6 +700,18 @@ impl Connection {
             // Echoed so the client gzips its own large sends too.
             self.client.set_gz();
             self.client.reply(Frame::text("_gz,1"));
+            return Flow::Continue(());
+        }
+        if message == "_ping,1" {
+            // The opening ping may have been a proxy's to answer: the page's own answer replaces
+            // it, still ahead of the first `SETTINGS` and so of any video. Once a socket, since
+            // each ping keeps its answer's callback until a pong comes.
+            if self.client.set_answers_pings() {
+                self.ping_opening();
+            }
+            return Flow::Continue(());
+        }
+        if note_page_pong(&self.client, message) {
             return Flow::Continue(());
         }
         if message == "_pad,1" {
@@ -827,9 +869,15 @@ impl Connection {
                 };
                 self.client.note_stamp(sent_ms, said) * 1000.0
             });
+            let earlier =
+                stamp.is_some_and(|(_, received)| self.client.names_an_earlier_frame(received));
             let land = {
                 let mut state = link.lock();
-                state.note_ack_held_back(frame_id, held_ms, back_ms, now());
+                if earlier {
+                    state.note_earlier_ack(frame_id);
+                } else {
+                    state.note_ack_held_back(frame_id, held_ms, back_ms, now());
+                }
                 state.sounding.land_due
             };
             if land {

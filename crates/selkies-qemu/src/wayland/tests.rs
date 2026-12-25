@@ -29,7 +29,8 @@ use wayland_protocols::wp::viewporter::server::{
 use wayland_protocols::xdg::shell::server::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_server::backend::{ClientData, GlobalId, ObjectId};
 use wayland_server::protocol::{
-    wl_buffer, wl_compositor, wl_output, wl_region, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface,
 };
 use wayland_server::{
     Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
@@ -58,16 +59,24 @@ struct Stand {
     outputs: Vec<wl_output::WlOutput>,
     /// The last viewport source: `(x, y, width, height)`.
     source: Option<(f64, f64, f64, f64)>,
+    /// The last damage of a surface, in its buffer's pixels.
+    damage: Option<(i32, i32, i32, i32)>,
     buffer_width: i32,
     buffer_scale: i32,
     /// Buffers of `create` requests not answered yet, with the time each arrived.
     imports: Vec<(params::ZwpLinuxBufferParamsV1, Instant)>,
     /// How long an import takes.
     import_time: Duration,
+    /// The surface of each toplevel.
+    windows: Vec<wl_surface::WlSurface>,
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// Whether the last `set_cursor` showed one.
+    cursor_shown: Option<bool>,
     device: Option<device::ExtDataControlDeviceV1>,
     selection: Option<source::ExtDataControlSourceV1>,
-    /// The text the host's selection holds.
-    host_text: &'static str,
+    /// What the host's selection holds, offered as text.
+    host_text: &'static [u8],
     /// The next reader of it gets no answer yet: its pipe waits in `slow_reader`.
     slow: bool,
     slow_reader: Option<OwnedFd>,
@@ -75,11 +84,11 @@ struct Stand {
 
 impl Stand {
     /// Puts `text` in the host's clipboard as Smithay does: the old source is cancelled first.
-    fn copy_on_host(&mut self, dh: &DisplayHandle, text: &'static str) {
+    fn copy_on_host(&mut self, dh: &DisplayHandle, text: &'static (impl AsRef<[u8]> + ?Sized)) {
         if let Some(old) = self.selection.take() {
             old.cancelled();
         }
-        self.host_text = text;
+        self.host_text = text.as_ref();
         let device = self.device.as_ref().expect("a data control device");
         let client = device.client().expect("the client");
         let offer = client
@@ -88,6 +97,25 @@ impl Stand {
         device.data_offer(&offer);
         offer.offer("text/plain;charset=utf-8".to_owned());
         device.selection(Some(&offer));
+    }
+
+    fn clear_on_host(&mut self) {
+        if let Some(old) = self.selection.take() {
+            old.cancelled();
+        }
+        let device = self.device.as_ref().expect("a data control device");
+        device.selection(None);
+    }
+
+    fn press(&self, evdev_code: u32) {
+        let keyboard = self.keyboard.as_ref().expect("a keyboard");
+        keyboard.key(1, 0, evdev_code, wl_keyboard::KeyState::Pressed);
+    }
+
+    /// The program that owns the host's selection answers at last.
+    fn answer_slow_reader(&mut self, text: &[u8]) {
+        use std::io::Write;
+        let _ = std::fs::File::from(self.slow_reader.take().unwrap()).write_all(text);
     }
 
     fn answer_imports(&mut self, dh: &DisplayHandle) {
@@ -113,11 +141,10 @@ type Order = Box<dyn FnOnce(&mut Stand, &DisplayHandle) + Send>;
 struct Rig {
     orders: channel::Sender<Order>,
     display: DisplaySender,
-    from_host: mpsc::Receiver<ClipboardEvent>,
     from_guest: mpsc::Sender<ClipboardEvent>,
     _session: JoinHandle<Result<(), String>>,
     _stop: watch::Sender<bool>,
-    _input: mpsc::Receiver<InputEvent>,
+    input: mpsc::Receiver<InputEvent>,
 }
 
 impl Rig {
@@ -149,8 +176,7 @@ impl Rig {
             }
         });
         let (display, mut receiver) = display_channel();
-        let (input, _input) = mpsc::channel(256);
-        let (to_qemu, from_host) = mpsc::channel(16);
+        let (to_qemu, input) = mpsc::channel(256);
         let (from_guest, from_qemu) = mpsc::channel(16);
         let (_stop, stopped) = watch::channel(false);
         let _session = tokio::spawn(async move {
@@ -159,8 +185,7 @@ impl Rig {
                 connection,
                 consoles,
                 &mut receiver,
-                &input,
-                Some(to_qemu),
+                &to_qemu,
                 Some(from_qemu),
                 stopped,
             )
@@ -169,11 +194,10 @@ impl Rig {
         Self {
             orders,
             display,
-            from_host,
             from_guest,
             _session,
             _stop,
-            _input,
+            input,
         }
     }
 
@@ -199,11 +223,20 @@ impl Rig {
         }
     }
 
-    async fn next_from_host(&mut self) -> Option<ClipboardEvent> {
-        tokio::time::timeout(WAIT, self.from_host.recv())
-            .await
-            .ok()
-            .flatten()
+    /// The next key press or copy on its way to QEMU, or nothing within `wait`.
+    async fn next_input(&mut self, wait: Duration) -> Option<InputEvent> {
+        let next = async {
+            loop {
+                match self.input.recv().await {
+                    Some(event @ (InputEvent::Key { .. } | InputEvent::Clipboard(_))) => {
+                        return Some(event);
+                    }
+                    Some(_) => {}
+                    None => return None,
+                }
+            }
+        };
+        tokio::time::timeout(wait, next).await.ok().flatten()
     }
 }
 
@@ -224,6 +257,24 @@ fn page(console: u32) -> DisplayEvent {
         modifier: 0,
         y0_top: false,
     }
+}
+
+fn press(evdev_code: u32) -> Option<InputEvent> {
+    Some(InputEvent::Key {
+        console: 0,
+        evdev_code,
+        pressed: true,
+    })
+}
+
+fn cleared() -> Option<InputEvent> {
+    Some(InputEvent::Clipboard(ClipboardEvent::Clear {
+        selection: CLIPBOARD_SELECTION_CLIPBOARD,
+    }))
+}
+
+fn from_host(text: &str) -> Option<InputEvent> {
+    Some(InputEvent::Clipboard(copied(text)))
 }
 
 fn copied(text: &str) -> ClipboardEvent {
@@ -267,6 +318,90 @@ async fn the_right_half_of_a_shared_framebuffer_is_shown_from_whole_rows() {
         s.frames > 0 && s.source == Some((64.0, 0.0, 64.0, 64.0))
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cursor_of_the_other_screen_does_not_hide_this_one() {
+    let rig = Rig::start(2);
+    rig.on_host(|_, dh| {
+        dh.create_global::<Stand, wl_output::WlOutput, _>(4, ());
+    })
+    .await;
+    rig.until("both consoles and a pointer", |s| {
+        s.windows.len() == 2 && s.pointer.is_some()
+    })
+    .await;
+    rig.on_host(|stand, _| {
+        let pointer = stand.pointer.as_ref().unwrap();
+        pointer.enter(7, &stand.windows[1], 1.0, 1.0);
+        pointer.frame();
+    })
+    .await;
+    rig.until("the pointer's first cursor", |s| s.cursor_shown.is_some())
+        .await;
+    // The guest's pointer crossed over: shown on the second screen, then hidden on the first,
+    // whose last shape QEMU sends again with that.
+    for (console, visible) in [(1, true), (0, false)] {
+        rig.display.push(DisplayEvent::CursorDefine {
+            console,
+            width: 1,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            data: vec![0xff; 4],
+        });
+        rig.display
+            .push(DisplayEvent::CursorVisible { console, visible });
+    }
+    rig.until("a cursor", |s| s.cursor_shown == Some(true))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(rig.on_host(|stand, _| stand.cursor_shown).await, Some(true));
+}
+
+/// `page`, of which the console shows the right half.
+fn right_half() -> DisplayEvent {
+    let mut half = page(0);
+    if let DisplayEvent::ScanoutDmabuf {
+        x, backing_width, ..
+    } = &mut half
+    {
+        (*x, *backing_width) = (64, 128);
+    }
+    half
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flush_of_a_shared_buffer_redraws_the_screen_on_its_right() {
+    let rig = Rig::start(1);
+    rig.display.push(right_half());
+    rig.until("the first picture", |s| s.frames == 1).await;
+    // The guest drew on this screen alone, and names the place in the buffer.
+    rig.display.push(DisplayEvent::UpdateDmabuf {
+        console: 0,
+        damage: (96, 8, 16, 16),
+    });
+    rig.until("the change", |s| s.frames == 2).await;
+    let damage = rig.on_host(|s, _| s.damage).await;
+    assert_eq!(damage, Some((64, 0, 64, 64)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_buffer_stored_bottom_up_is_redrawn_whole() {
+    let rig = Rig::start(1);
+    let mut inverted = page(0);
+    if let DisplayEvent::ScanoutDmabuf { y0_top, .. } = &mut inverted {
+        *y0_top = true;
+    }
+    rig.display.push(inverted);
+    rig.until("the first picture", |s| s.frames == 1).await;
+    rig.display.push(DisplayEvent::UpdateDmabuf {
+        console: 0,
+        damage: (0, 0, 64, 8),
+    });
+    rig.until("the change", |s| s.frames == 2).await;
+    let damage = rig.on_host(|s, _| s.damage).await;
+    assert_eq!(damage, Some((0, 0, 64, 64)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -353,7 +488,7 @@ async fn the_host_can_copy_again_what_the_guest_copied_before() {
     for text in ["B", "A"] {
         rig.on_host(move |stand, dh| stand.copy_on_host(dh, text))
             .await;
-        assert_eq!(rig.next_from_host().await, Some(copied(text)));
+        assert_eq!(rig.next_input(WAIT).await, from_host(text));
     }
 }
 
@@ -369,14 +504,68 @@ async fn a_slow_answer_does_not_replace_what_was_copied_after_it() {
     .await;
     rig.until("the reader", |s| s.slow_reader.is_some()).await;
     rig.on_host(|stand, dh| stand.copy_on_host(dh, "new")).await;
-    assert_eq!(rig.next_from_host().await, Some(copied("new")));
-    rig.on_host(|stand, _| {
-        use std::io::Write;
-        let _ = std::fs::File::from(stand.slow_reader.take().unwrap()).write_all(b"old");
+    assert_eq!(rig.next_input(WAIT).await, from_host("new"));
+    rig.on_host(|stand, _| stand.answer_slow_reader(b"old"))
+        .await;
+    assert_eq!(rig.next_input(Duration::from_millis(200)).await, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_pressed_after_a_copy_follows_its_text() {
+    let mut rig = Rig::start(1);
+    rig.until("a clipboard and a keyboard", |s| {
+        s.device.is_some() && s.keyboard.is_some()
     })
     .await;
-    let late = tokio::time::timeout(Duration::from_millis(200), rig.from_host.recv()).await;
-    assert!(late.is_err(), "{late:?} came after it");
+    rig.on_host(|stand, dh| {
+        stand.press(29);
+        stand.slow = true;
+        stand.copy_on_host(dh, "new");
+        stand.press(47);
+    })
+    .await;
+    assert_eq!(rig.next_input(WAIT).await, press(29));
+    rig.until("the reader", |s| s.slow_reader.is_some()).await;
+    rig.on_host(|stand, _| stand.answer_slow_reader(b"new"))
+        .await;
+    assert_eq!(rig.next_input(WAIT).await, from_host("new"));
+    assert_eq!(rig.next_input(WAIT).await, press(47));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_is_never_answered_does_not_keep_the_keys() {
+    let mut rig = Rig::start(1);
+    rig.until("a clipboard and a keyboard", |s| {
+        s.device.is_some() && s.keyboard.is_some()
+    })
+    .await;
+    rig.on_host(|stand, dh| {
+        stand.slow = true;
+        stand.copy_on_host(dh, "late");
+        stand.press(47);
+    })
+    .await;
+    assert_eq!(rig.next_input(WAIT).await, press(47));
+    rig.on_host(|stand, _| stand.answer_slow_reader(b"late"))
+        .await;
+    assert_eq!(rig.next_input(WAIT).await, from_host("late"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cleared_or_unreadable_clipboard_clears_the_guests() {
+    let mut rig = Rig::start(1);
+    rig.until("a data control device", |s| s.device.is_some())
+        .await;
+    rig.on_host(|stand, dh| {
+        stand.clear_on_host();
+        stand.copy_on_host(dh, "swapped");
+    })
+    .await;
+    assert_eq!(rig.next_input(WAIT).await, cleared());
+    assert_eq!(rig.next_input(WAIT).await, from_host("swapped"));
+    rig.on_host(|stand, dh| stand.copy_on_host(dh, &[0xFF, 0xFE]))
+        .await;
+    assert_eq!(rig.next_input(WAIT).await, cleared());
 }
 
 #[test]
@@ -450,15 +639,14 @@ macro_rules! plain_globals {
 
 ignore_requests!(
     wl_buffer::WlBuffer,
+    wl_keyboard::WlKeyboard,
     wl_output::WlOutput,
     wl_region::WlRegion,
-    wl_seat::WlSeat,
 );
 plain_globals!(
     wl_compositor::WlCompositor,
     wl_shm::WlShm,
     xdg_wm_base::XdgWmBase,
-    wl_seat::WlSeat,
     dmabuf::ZwpLinuxDmabufV1,
     manager::ExtDataControlManagerV1,
     viewporter::WpViewporter,
@@ -474,6 +662,20 @@ impl GlobalDispatch<wl_output::WlOutput, ()> for Stand {
         init: &mut DataInit<'_, Self>,
     ) {
         state.outputs.push(init.init(resource, ()));
+    }
+}
+
+impl GlobalDispatch<wl_seat::WlSeat, ()> for Stand {
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<wl_seat::WlSeat>,
+        (): &(),
+        init: &mut DataInit<'_, Self>,
+    ) {
+        let seat = init.init(resource, ());
+        seat.capabilities(wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard);
     }
 }
 
@@ -524,6 +726,12 @@ impl Dispatch<wl_surface::WlSurface, std::sync::atomic::AtomicBool> for Stand {
             wl_surface::Request::Attach { buffer, .. } => {
                 attached.store(buffer.is_some(), Relaxed);
             }
+            wl_surface::Request::DamageBuffer {
+                x,
+                y,
+                width,
+                height,
+            } => state.damage = Some((x, y, width, height)),
             wl_surface::Request::SetBufferScale { scale } => state.buffer_scale = scale,
             wl_surface::Request::Commit if attached.swap(false, Relaxed) => state.frames += 1,
             _ => {}
@@ -531,6 +739,18 @@ impl Dispatch<wl_surface::WlSurface, std::sync::atomic::AtomicBool> for Stand {
     }
 }
 
+requests!(wl_seat::WlSeat, |state, _it, request, init| {
+    match request {
+        wl_seat::Request::GetPointer { id } => state.pointer = Some(init.init(id, ())),
+        wl_seat::Request::GetKeyboard { id } => state.keyboard = Some(init.init(id, ())),
+        _ => {}
+    }
+});
+requests!(wl_pointer::WlPointer, |state, _it, request, _init| {
+    if let wl_pointer::Request::SetCursor { surface, .. } = request {
+        state.cursor_shown = Some(surface.is_some());
+    }
+});
 requests!(wl_shm::WlShm, |state, _it, request, init| {
     if let wl_shm::Request::CreatePool { id, size, .. } = request {
         state.pool_size = size;
@@ -571,8 +791,9 @@ requests!(viewport::WpViewport, |state, _it, request, _init| {
         state.source = Some((x, y, width, height));
     }
 });
-requests!(xdg_wm_base::XdgWmBase, |_state, _it, request, init| {
-    if let xdg_wm_base::Request::GetXdgSurface { id, .. } = request {
+requests!(xdg_wm_base::XdgWmBase, |state, _it, request, init| {
+    if let xdg_wm_base::Request::GetXdgSurface { id, surface } = request {
+        state.windows.push(surface);
         init.init(id, ());
     }
 });
@@ -640,7 +861,7 @@ requests!(
                 state.slow_reader = Some(fd);
                 return;
             }
-            let _ = std::fs::File::from(fd).write_all(state.host_text.as_bytes());
+            let _ = std::fs::File::from(fd).write_all(state.host_text);
         }
     }
 );

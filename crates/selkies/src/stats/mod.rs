@@ -884,6 +884,8 @@ mod tests {
         for (age_ms, size) in [(4.0, 30_000), (12.0, 250_000), (8.0, 20_000)] {
             watch.note_send(now - (age_ms * 1e6) as i64, size);
         }
+        // Each was sent as long after `now` as this thread took to get there.
+        let late = (now_ns() - now) as f64 / 1e6 + 0.01;
         watch.note_send(0, 10_000);
         for (frame, age_ms) in [(1, 0.5), (2, 0.7), (3, 9.0)] {
             watch
@@ -902,9 +904,9 @@ mod tests {
         let send = num(&rates, "send_ms").unwrap_or(0.0);
         let send_max = num(&rates, "send_max_ms").unwrap_or(0.0);
         assert!(
-            (4.0..5.0).contains(&send_min)
-                && (8.0..9.0).contains(&send)
-                && (12.0..13.0).contains(&send_max),
+            (4.0..=4.0 + late).contains(&send_min)
+                && (8.0..=8.0 + late).contains(&send)
+                && (12.0..=12.0 + late).contains(&send_max),
             "a frame's way to the wire is timed from its capture, least, mean, and most: {rates:?}"
         );
         assert_eq!(num(&rates, "wire_median_ms"), Some(0.7), "{rates:?}");

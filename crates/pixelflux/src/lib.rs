@@ -565,7 +565,9 @@ pub struct CaptureSettings {
     pub video_bitrate_kbps: i32,
     /// VBV size as a multiple of one frame's bit budget (bitrate/framerate), so it rescales with
     /// live bitrate/fps changes. Under CBR, `<= 0` selects the policy default: 1.5 on an
-    /// infinite GOP, 3 when scheduled keyframes are enabled. Under CRF, a positive value caps
+    /// infinite GOP, 3 when scheduled keyframes are enabled; software x264 takes 8
+    /// (`encoders::software::CBR_VBV_FRAMES`), and software x265 a thirtieth of a second where
+    /// the rate leaves a frame room. Under CRF, a positive value caps
     /// the session at a peak of `video_bitrate_kbps` with this buffer, which a live bitrate
     /// change moves without a key frame (`encoders::CAPPED_VBV_FRAMES`), and `<= 0` leaves it
     /// uncapped. Whether a session is capped is fixed when it opens.
@@ -580,6 +582,8 @@ pub struct CaptureSettings {
     /// still frame back once, and the X11 shared framebuffer's; XDamage misses directly rendered
     /// GL, which would leave a tile standing over a change.
     pub still_lossless: bool,
+    /// Maximum combined PNG size of one lossless refresh in MiB, clamped to 1 through 8.
+    pub still_max_mib: u8,
     /// Seconds between scheduled recovery keyframes; `<= 0` keeps the GOP infinite
     /// (IDRs only on demand: client join / reset, recorder connect).
     pub keyframe_interval_s: f64,
@@ -700,6 +704,7 @@ impl Default for CaptureSettings {
             video_vbv_multiplier: 0.0,
             video_link_kbps: 0,
             still_lossless: false,
+            still_max_mib: crate::still::DEFAULT_MAX_MIB,
             keyframe_interval_s: 0.0,
             video_min_qp: 0,
             video_max_qp: 0,
@@ -1890,7 +1895,7 @@ fn wayland_encode_loop<B: WlPayload>(
     let height = settings.height;
     let mut stripes: Vec<StripeState> = Vec::with_capacity(MAX_STRIPE_CAPACITY);
     let mut hw_state = StripeState::default();
-    let mut still = crate::still::StillRefresh::default();
+    let mut still = crate::still::StillRefresh::with_max_mib(settings.still_max_mib);
     // Mid-stream recovery state for the hardware session.
     let mut hw_error_streak: u32 = 0;
     let mut hw_rebuilt = false;
@@ -3249,6 +3254,13 @@ fn host_layout_resolution(want: (i32, i32), current: Option<(i32, i32)>) -> Opti
 /// the fresh frame then waits behind.
 const HOST_QUIET_PERIODS: f64 = 1.5;
 
+/// How long a quiet host's retained frame goes on being encoded after its last change, or after
+/// the bitrate moved. A still screen's cleanup counts still frames, and a host sends none once its
+/// screen holds still, so without these the page keeps the picture the motion left. A cleanup lasts
+/// the frames of `REFINE_S` at most, which a quiet host is given one each `HOST_QUIET_PERIODS`, and
+/// starts once the screen held still for a moment.
+const HOST_REFINE_S: f64 = pipeline::REFINE_S * HOST_QUIET_PERIODS + 2.0;
+
 /// Refused mode requests in a row for one display before the log says plainly what to do: a
 /// host that keeps its own mode is asked again on every client resize, and each refusal
 /// restarts the capture at the mode the host runs.
@@ -4096,6 +4108,7 @@ fn start_capture_on_display(
         last_change: None,
         merge_hold: None,
         host_merged: None,
+        host_refine_until: None,
         callbacks_at: None,
         owed_callbacks: Vec::new(),
         commit_rhythm: Vec::new(),
@@ -5585,7 +5598,8 @@ fn render_node_tick(
         let cursor_moved = !host_cursor.damage.is_empty();
         // Streaming mode wants a constant-rate stream (the client's decoder pipeline
         // is built for it), so re-encode the retained frame every tick like the
-        // compositor path does. Outside streaming mode, stay damage-driven, waking
+        // compositor path does. Outside streaming mode, stay damage-driven once a still
+        // screen had its time to be cleaned up (`HOST_REFINE_S`), waking
         // only for a pending IDR (a viewer opening its keyframe gate), a screenshot
         // request, or a bouncing watermark that must keep moving.
         let streaming = node
@@ -5620,13 +5634,26 @@ fn render_node_tick(
                 );
             }
         }
+        if (have_new || merged || cursor_moved)
+            && let Some(cap) = node.capture.as_mut()
+        {
+            cap.host_refine_until = Some(now + Duration::from_secs_f64(HOST_REFINE_S));
+        }
+        // Frames of the retained content follow a quiet host: all along in streaming mode, else
+        // while the still screen may be cleaned up.
+        let repeats = streaming
+            || node
+                .capture
+                .as_ref()
+                .and_then(|c| c.host_refine_until)
+                .is_some_and(|until| now < until);
         if !have_new
             && !merged
             && !cursor_moved
             && !want_idr_for_host
             && !take_screenshot
             && !wm_animated
-            && !(streaming && host_quiet)
+            && !(repeats && host_quiet)
         {
             // Nothing the cursor draws changed: its pending news, if any, is served.
             host.cursor_drawn(host_idx, &host_cursor);
@@ -5634,7 +5661,7 @@ fn render_node_tick(
             if let Some(cap) = node.capture.as_mut()
                 && let Some(period) = period
             {
-                let held = if streaming {
+                let held = if repeats {
                     cap.pace
                         .last_tick
                         .map_or(now, |last| last + period.mul_f64(HOST_QUIET_PERIODS))
@@ -9000,6 +9027,11 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     && let Some(cap) = state.output_nodes[idx].capture.as_mut()
                 {
                     if let Some(b) = bitrate_kbps {
+                        if cap.settings.video_bitrate_kbps != b {
+                            // A cleanup that ended at a lower rate runs again.
+                            cap.host_refine_until =
+                                Some(Instant::now() + Duration::from_secs_f64(HOST_REFINE_S));
+                        }
                         cap.settings.video_bitrate_kbps = b;
                     }
                     if let Some(v) = vbv_multiplier {
@@ -11438,9 +11470,7 @@ impl ScreenCapture {
             .map_err(Error::Capture)
     }
 
-    /// Mimes the app compositor's current selection offers (empty = nothing copied). Where the
-    /// host's Mutter session carries the clipboard ([`Self::clipboard_session_app`]), this also
-    /// names the selection the calling thread's next `clipboard_read_app` calls may read.
+    /// Mimes the app compositor's current selection offers (empty = nothing copied).
     pub fn clipboard_types_app(&self, display: &str) -> Result<Vec<String>, Error> {
         if let Some(hub) = session_hub(display) {
             return hub.types().map_err(Error::Capture);
@@ -11449,11 +11479,9 @@ impl ScreenCapture {
     }
 
     /// The app compositor selection's payload for `mime`, or None when nothing is
-    /// copied or the selection does not offer that mime. Where the host's Mutter session carries
-    /// the clipboard, the selection is read only where it is the one the calling thread was last
-    /// told the types of by `clipboard_types_app`, and is None otherwise: a caller that judges a
-    /// selection by its types, a password by its hint among them, gets the bytes of that selection
-    /// and of no other. Ask the types, then read, on one thread.
+    /// copied or the selection does not offer that mime.
+    /// Another selection may take its place between two calls: a caller that judges the payload by
+    /// the mimes, a password by its hint among them, asks for them again afterwards.
     pub fn clipboard_read_app(&self, display: &str, mime: &str) -> Result<Option<Vec<u8>>, Error> {
         if let Some(hub) = session_hub(display) {
             return hub.read(mime).map_err(Error::Capture);
@@ -12810,6 +12838,7 @@ mod target_bind_fallback_tests {
             last_change: None,
             merge_hold: None,
             host_merged: None,
+            host_refine_until: None,
             callbacks_at: None,
             owed_callbacks: Vec::new(),
             commit_rhythm: Vec::new(),

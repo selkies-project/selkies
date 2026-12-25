@@ -665,7 +665,9 @@ fn policy_altgr(policy: &KeymapPolicy) -> Option<u32> {
 }
 
 /// Compile the compositor's keymap into a resolver over its base layout. The mmap is read once;
-/// a keymap that does not compile leaves keys to the raw-keycode path.
+/// a keymap that does not compile leaves keys to the raw-keycode path. The text ends at its first
+/// NUL or at the size EIS gives, whichever comes first: a server may count a terminating NUL in
+/// that size or send none, as Mutter does.
 fn keymap_policy(keymap: &reis::event::Keymap) -> Option<KeymapPolicy> {
     let map = unsafe {
         memmap2::MmapOptions::new()
@@ -673,11 +675,8 @@ fn keymap_policy(keymap: &reis::event::Keymap) -> Option<KeymapPolicy> {
             .map(keymap.fd.as_raw_fd())
             .ok()?
     };
-    let text = std::ffi::CStr::from_bytes_until_nul(&map)
-        .ok()?
-        .to_str()
-        .ok()?;
-    policy_from_text(text)
+    let end = map.iter().position(|&b| b == 0).unwrap_or(map.len());
+    policy_from_text(std::str::from_utf8(&map[..end]).ok()?)
 }
 
 /// A base-layout resolver over keymap text, or `None` when it does not compile.
@@ -783,6 +782,27 @@ mod tests {
             None,
             "Cyrillic short-i absent from us"
         );
+    }
+
+    /// The keymap as EIS hands it over: a fd and a size. Mutter 50.1 sends exactly the keymap
+    /// text, with no terminating NUL in `size` bytes, and a server may also count one in. Both
+    /// must give a policy.
+    #[test]
+    fn keymap_policy_reads_the_eis_keymap_with_or_without_a_nul() {
+        let text = compile_rmlvo("", "", "us", "", "").expect("us keymap");
+        let mut terminated = text.clone().into_bytes();
+        terminated.push(0);
+        for bytes in [text.as_bytes(), &terminated[..]] {
+            let keymap = reis::event::Keymap {
+                fd: crate::wayland::wlclient::memfd_with(bytes).expect("memfd"),
+                size: bytes.len() as u32,
+                type_: ei::keyboard::KeymapType::Xkb,
+            };
+            let nul = bytes.last() == Some(&0);
+            let policy = keymap_policy(&keymap)
+                .unwrap_or_else(|| panic!("no policy from a keymap with NUL = {nul}"));
+            assert!(policy.resolve(0x61).is_some(), "'a' resolves (NUL = {nul})");
+        }
     }
 
     /// A minimal in-process EIS server on `sock`: it completes the handshake, offers one seat,

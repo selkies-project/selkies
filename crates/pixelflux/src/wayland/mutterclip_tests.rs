@@ -525,15 +525,13 @@ fn a_secret_this_side_wrote_and_cleared_stays_gone() {
     assert_eq!(rig.hub.read(UTF8).unwrap(), None);
 }
 
-/// A read gives the bytes of the selection whose types its caller was told, or nothing: the caller
-/// decides from those types whether the bytes are a password, so another selection's bytes, read
-/// in their place, could be one it takes for plain text. Here a password is copied over plain text
-/// while the read is on its way: before the worker reported it, as Mutter serves the read, and
-/// after the worker reported it but before the caller asked for the types again.
+/// A read gives the bytes of the selection it was asked for, or nothing: its caller decided from
+/// that one's types whether the bytes are a password. Here a password is copied over plain text
+/// while the read is on its way: before the worker reported it, and as Mutter serves the read.
 #[test]
-fn a_read_never_gives_a_selection_its_caller_was_not_told_of() {
+fn a_read_never_gives_a_selection_that_came_after_it() {
     let mut leaked = Vec::new();
-    for when in ["unreported", "while served", "reported"] {
+    for when in ["unreported", "while served"] {
         let (rig, desk) = (Rig::new(), Desk::new());
         let _session = rig.session(&desk);
         desk.copy(&[(UTF8, b"plain")]);
@@ -555,15 +553,9 @@ fn a_read_never_gives_a_selection_its_caller_was_not_told_of() {
                 desk.lock().stalled = false;
                 reader.join().unwrap()
             }
-            "while served" => {
-                assert_eq!(rig.hub.types().unwrap(), [UTF8]);
-                desk.lock().copied_on_read = Some(owned(SECRET));
-                rig.hub.read(UTF8)
-            }
             _ => {
                 assert_eq!(rig.hub.types().unwrap(), [UTF8]);
-                desk.copy(SECRET);
-                assert_eq!(rig.told(), [[UTF8, HINT]]);
+                desk.lock().copied_on_read = Some(owned(SECRET));
                 rig.hub.read(UTF8)
             }
         };
@@ -670,24 +662,6 @@ fn a_change_of_owner_beside_a_clear_is_still_reported() {
     assert!(
         types.is_empty() && read.is_none(),
         "Mutter's copy of the password is shown: {types:?}, {read:?}"
-    );
-}
-
-/// A reader told the desktop's types reads nothing of a selection this side wrote after: it
-/// judged a plain text, and this side's may be a password.
-#[test]
-fn a_read_never_gives_this_sides_selection_to_a_caller_told_of_another() {
-    let (rig, desk) = (Rig::new(), Desk::new());
-    let _session = rig.session(&desk);
-    desk.copy(&[(UTF8, b"plain")]);
-    rig.told();
-    assert_eq!(rig.hub.types().unwrap(), [UTF8]);
-    rig.hub.write(owned(SECRET)).unwrap();
-    assert_eq!(rig.hub.read(UTF8).unwrap(), None);
-    assert_eq!(rig.hub.types().unwrap(), [UTF8, HINT]);
-    assert_eq!(
-        rig.hub.read(UTF8).unwrap().as_deref(),
-        Some(&b"hunter2"[..])
     );
 }
 
@@ -1044,8 +1018,12 @@ impl PrivateBus {
     }
 
     fn connect(&self) -> zbus::Connection {
-        zbus::block_on(zbus::connection::Builder::address(self.address.as_str()).build())
-            .expect("a connection to the private bus")
+        zbus::block_on(
+            zbus::connection::Builder::address(self.address.as_str())
+                .method_timeout(IO_TIMEOUT)
+                .build(),
+        )
+        .expect("a connection to the private bus")
     }
 }
 

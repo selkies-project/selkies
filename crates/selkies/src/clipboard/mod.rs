@@ -784,9 +784,8 @@ impl Clipboard {
         let display = self.session.app_display();
         let read = move |comp: &Arc<dyn CompositorClipboard>,
                          display: &str,
-                         use_binary: bool|
+                         types: &[String]|
               -> Result<Option<Payload>, String> {
-            let types = comp.clipboard_types_app(display)?;
             let has = |m: &str| types.iter().any(|t| t == m);
             if let Some(hint) = SECRET_HINTS.iter().find(|h| has(h))
                 && comp
@@ -839,7 +838,17 @@ impl Clipboard {
             Ok(None)
         };
         let d = display.clone();
-        let outcome = tokio::task::spawn_blocking(move || read(&comp, &d, use_binary))
+        // A copy is read one type at a time, and a password may take its place in between.
+        let whole = move || {
+            let types = comp.clipboard_types_app(&d)?;
+            let payload = read(&comp, &d, &types)?;
+            if payload.as_ref().is_some_and(|p| !p.secret) && comp.clipboard_types_app(&d)? != types
+            {
+                return Err("the selection changed while it was read".into());
+            }
+            Ok(payload)
+        };
+        let outcome = tokio::task::spawn_blocking(whole)
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
         match outcome {
