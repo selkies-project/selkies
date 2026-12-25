@@ -2763,6 +2763,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         sensitive: false,
         client_excluded: false,
     },
+    #[cfg(not(feature = "gamepad-driver"))]
     SettingDef {
         name: "gamepad_driver",
         kind: Kind::Enum,
@@ -2777,6 +2778,8 @@ pub static DEFINITIONS: &[SettingDef] = &[
         sensitive: false,
         client_excluded: true,
     },
+    #[cfg(feature = "gamepad-driver")]
+    super::OWN_GAMEPAD_DRIVER,
     SettingDef {
         name: "publish_input_devices",
         kind: Kind::Bool,

@@ -198,6 +198,18 @@ mod tests {
         i16::from_le_bytes([report[at], report[at + 1]])
     }
 
+    /// Our own driver reports the calibration that is undone here.
+    #[cfg(feature = "gamepad-driver")]
+    #[test]
+    fn both_drivers_have_one_calibration() {
+        use selkies_pads::dualshock4 as own;
+        let wide = |spans: [(i16, i16); 3]| spans.map(|(a, b)| (i32::from(a), i32::from(b)));
+        assert_eq!(wide(own::GYRO_SPAN), GYRO_SPAN);
+        assert_eq!(own::GYRO_REST.map(i32::from), GYRO_REST);
+        assert_eq!(i32::from(own::GYRO_SPEED), GYRO_SPEED);
+        assert_eq!(wide(own::ACCEL_SPAN), ACCEL_SPAN);
+    }
+
     #[test]
     fn a_pad_at_rest_is_centered_and_untouched() {
         let report = DualShock::default().report(&Report::default());

@@ -20,6 +20,8 @@
 pub mod bundle;
 #[cfg(target_os = "linux")]
 pub mod carried;
+#[cfg(all(windows, feature = "gamepad-driver"))]
+pub mod pads;
 #[cfg(target_os = "linux")]
 pub mod payload;
 #[cfg(target_os = "linux")]
@@ -62,6 +64,11 @@ pub const COMMANDS: &[Command] = &[
         name: "service",
         summary: "install or remove the service that runs the server in the session of the signed-in user",
     },
+    #[cfg(all(windows, feature = "gamepad-driver"))]
+    Command {
+        name: "pads",
+        summary: "install or remove Selkies' gamepad driver, for the account whose server uses it",
+    },
     Command {
         name: "resize",
         summary: "resize the X display to WxH",
@@ -89,7 +96,11 @@ static TOOLS: Mutex<Option<HashMap<&'static str, ToolFn>>> = Mutex::new(None);
 /// Hands in the implementation of `name`, one of [`COMMANDS`] no module here implements;
 /// false for a name `--help` does not list.
 pub fn install_tool(name: &'static str, tool: ToolFn) -> bool {
-    if matches!(name, "session" | "qemu" | "service") || !COMMANDS.iter().any(|c| c.name == name) {
+    let ours = cfg!(feature = "gamepad-driver") && name == "pads";
+    if ours
+        || matches!(name, "session" | "qemu" | "service")
+        || !COMMANDS.iter().any(|c| c.name == name)
+    {
         return false;
     }
     TOOLS
@@ -136,6 +147,10 @@ pub fn run(argv: &[String]) -> Option<i32> {
     #[cfg(windows)]
     if command.name == "service" {
         return Some(service::main(args, &prog));
+    }
+    #[cfg(all(windows, feature = "gamepad-driver"))]
+    if command.name == "pads" {
+        return Some(pads::main(args, &prog));
     }
     match tool(command.name) {
         Some(tool) => Some(tool(&prog, args)),

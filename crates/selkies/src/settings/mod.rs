@@ -82,6 +82,24 @@ pub struct SettingDef {
     pub client_excluded: bool,
 }
 
+/// `gamepad_driver` in a build that has Selkies' own driver for Windows to offer
+/// (`crates/selkies-pads/README.md`), in place of the table's, which is what a release has.
+#[cfg(feature = "gamepad-driver")]
+const OWN_GAMEPAD_DRIVER: SettingDef = SettingDef {
+    name: "gamepad_driver",
+    kind: Kind::Enum,
+    default: "selkies",
+    help: "The driver that makes the gamepads on Windows, which has none of its own for it: \"selkies\" uses Selkies' user-mode driver where an administrator installed it (selkies pads install), \"none\" leaves the host without gamepads, which the page says, and \"vigembus\" uses ViGEmBus where it is installed, a kernel driver nobody maintains any more, so a defect in it is one of the whole machine. Selkies neither brings it nor uses it unasked where it is installed. No effect elsewhere.",
+    env_vars: &[],
+    allowed: &["selkies", "none", "vigembus"],
+    value_range: None,
+    min: None,
+    max: None,
+    default_value: None,
+    sensitive: false,
+    client_excluded: true,
+};
+
 /// A number that keeps whether it was integral, for a range bound.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Num {
@@ -2135,8 +2153,10 @@ mod tests {
     #[test]
     fn vigembus_is_used_only_where_it_is_named() {
         let driver = |value| parse(&[], value).gamepad_driver().to_string();
-        assert_eq!(driver(&[]), "none");
-        assert_eq!(driver(&[("SELKIES_GAMEPAD_DRIVER", "auto")]), "none");
+        let own = cfg!(feature = "gamepad-driver");
+        let default = if own { "selkies" } else { "none" };
+        assert_eq!(driver(&[]), default);
+        assert_eq!(driver(&[("SELKIES_GAMEPAD_DRIVER", "auto")]), default);
         assert_eq!(
             driver(&[("SELKIES_GAMEPAD_DRIVER", "vigembus")]),
             "vigembus"

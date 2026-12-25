@@ -22,6 +22,9 @@ use std::sync::{Arc, Mutex};
 use super::dualshock::DualShock;
 use super::mapper;
 use super::motion::MotionSample;
+#[cfg(feature = "gamepad-driver")]
+use super::own::{self, Controller};
+#[cfg(not(feature = "gamepad-driver"))]
 use super::vigem::Controller;
 use super::xinput::Report;
 
@@ -104,6 +107,9 @@ pub(super) enum Kind {
 enum Driver {
     /// Nothing: the host has no gamepads.
     None,
+    /// Selkies' own, a user-mode driver, where an administrator installed it.
+    #[cfg(feature = "gamepad-driver")]
+    Own,
     /// ViGEmBus, a kernel driver nobody maintains, so only by the operator's choice.
     Vigem,
 }
@@ -112,6 +118,8 @@ impl Driver {
     /// The driver the setting's value `name` stands for.
     fn named(name: &str) -> Self {
         match name {
+            #[cfg(feature = "gamepad-driver")]
+            "selkies" => Self::Own,
             "vigembus" => Self::Vigem,
             _ => Self::None,
         }
@@ -260,10 +268,17 @@ impl Pad {
         }
         let (index, outputs) = (self.index, self.outputs.clone());
         let state = self.inner.lock().map_err(|e| e.to_string())?.state;
-        let controller =
-            tokio::task::spawn_blocking(move || Controller::open(index, kind, outputs, &state))
-                .await
-                .map_err(|e| e.to_string())??;
+        #[cfg(feature = "gamepad-driver")]
+        let open = if self.driver == Driver::Own {
+            Controller::open_own
+        } else {
+            Controller::open_vigem
+        };
+        #[cfg(not(feature = "gamepad-driver"))]
+        let open = Controller::open;
+        let controller = tokio::task::spawn_blocking(move || open(index, kind, outputs, &state))
+            .await
+            .map_err(|e| e.to_string())??;
         let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
         inner.controller = Some(controller);
         inner.update();
@@ -305,6 +320,11 @@ impl Pad {
     /// Create the virtual controller; false where no driver is chosen, or the one that is makes none.
     pub async fn start(&self) -> bool {
         if self.driver == Driver::None {
+            return false;
+        }
+        // That our own is not installed is how a host is without it, and no warning.
+        #[cfg(feature = "gamepad-driver")]
+        if self.driver == Driver::Own && !own::installed() {
             return false;
         }
         let _change = self.change.lock().await;
@@ -376,14 +396,24 @@ mod tests {
         fn XInputSetState(index: u32, vibration: *const XInputVibration) -> u32;
     }
 
-    /// Requires the ViGEmBus driver installed; run with `--ignored`. Setting vibration on
-    /// each XInput index in turn also rumbles a physical pad briefly where one sits at
-    /// index 0, which the host's owner has to accept for the run.
     #[tokio::test]
     #[ignore = "requires the ViGEmBus driver installed"]
-    async fn a_virtual_controller_opens_takes_state_and_relays_rumble() {
-        let pad = Pad::of(Driver::Vigem, 0);
-        assert!(pad.start().await, "the ViGEmBus driver must be installed");
+    async fn a_vigem_controller_opens_takes_state_and_relays_rumble() {
+        opens_takes_state_and_relays_rumble(Driver::Vigem).await;
+    }
+
+    #[cfg(feature = "gamepad-driver")]
+    #[tokio::test]
+    #[ignore = "requires Selkies' gamepad driver installed, on a Windows with xinputhid"]
+    async fn a_controller_of_our_own_opens_takes_state_and_relays_rumble() {
+        opens_takes_state_and_relays_rumble(Driver::Own).await;
+    }
+
+    /// Setting vibration on each XInput index in turn also rumbles a physical pad briefly where
+    /// one sits at index 0, which the host's owner has to accept for the run.
+    async fn opens_takes_state_and_relays_rumble(driver: Driver) {
+        let pad = Pad::of(driver, 0);
+        assert!(pad.start().await, "the driver must be installed");
         pad.send_event(0, 1.0, true);
         assert_eq!(pad.held_count(), 1, "button A is held");
         pad.reset_state();
@@ -441,9 +471,20 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires the ViGEmBus driver installed, 1.17 or later"]
-    async fn a_client_with_motion_gets_a_dualshock_and_the_next_an_xbox_pad() {
-        let pad = Pad::of(Driver::Vigem, 0);
-        assert!(pad.start().await, "the ViGEmBus driver must be installed");
+    async fn a_client_with_motion_gets_a_dualshock_of_vigems() {
+        a_dualshock_and_the_next_an_xbox_pad(Driver::Vigem).await;
+    }
+
+    #[cfg(feature = "gamepad-driver")]
+    #[tokio::test]
+    #[ignore = "requires Selkies' gamepad driver installed"]
+    async fn a_client_with_motion_gets_a_dualshock_of_our_own() {
+        a_dualshock_and_the_next_an_xbox_pad(Driver::Own).await;
+    }
+
+    async fn a_dualshock_and_the_next_an_xbox_pad(driver: Driver) {
+        let pad = Pad::of(driver, 0);
+        assert!(pad.start().await, "the driver must be installed");
         assert!(!pad.has_motion());
         pad.want_motion(true);
         assert!(pad.apply_motion().await && pad.has_motion());
@@ -464,6 +505,21 @@ mod tests {
         pad.want_motion(true);
         assert!(!pad.apply_motion().await && !pad.has_motion());
         pad.send_event(0, 1.0, true);
+        pad.close().await;
+    }
+
+    /// Where our own driver is not installed, the host is without gamepads, and nothing is at fault.
+    #[cfg(feature = "gamepad-driver")]
+    #[tokio::test]
+    async fn without_our_own_driver_installed_there_is_no_gamepad() {
+        assert_eq!(Driver::named("selkies"), Driver::Own);
+        if own::installed() {
+            return;
+        }
+        let pad = Pad::of(Driver::Own, 0);
+        assert!(!pad.start().await && !pad.running());
+        pad.want_motion(true);
+        assert!(!pad.apply_motion().await);
         pad.close().await;
     }
 

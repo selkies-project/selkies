@@ -26,6 +26,7 @@ path = "src/main.rs"
 pixelflux.workspace = true
 pcmflux.workspace = true
 selkies-confine = { path = "../selkies-confine" }
+selkies-pads = { path = "../selkies-pads", features = ["client"], optional = true }
 selkies-rtc = { path = "../selkies-rtc" }
 log = { version = "0.4", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
@@ -166,3 +167,6 @@ windows = { version = '0.62', features = [
 ## Writes one line per frame sent to `$BASELINE_FRAME_LOG`, what the comparison benchmark reads; a
 ## measurement build only, never a release.
 frame-log = []
+## Selkies' own gamepad driver on Windows: `gamepad_driver=selkies`, its default then, and
+## `selkies pads`. No release has it: crates/selkies-pads/README.md says when one will.
+gamepad-driver = ["dep:selkies-pads", "windows/Win32_Devices_Properties"]

@@ -239,6 +239,16 @@
   is no boundary against one who can restart the machine, unplug it, or attach a touchscreen. What Windows puts above
   every window shows over it (the lock screen, prompts, the Start menu, notifications), and no page can turn it on or
   off. A server that ends and leaves the host dark or deaf is a defect.
+- Selkies' own gamepad driver (`crates/selkies-pads`) is in a build with the feature `gamepad-driver` alone, which no
+  release is. It runs as LocalService in Windows' host for user-mode drivers, where an administrator installed it (`selkies pads install`, `crates/selkies/src/commands/pads.rs`); no code of Selkies runs
+  in the kernel, and no certificate is put into Windows' store. Its one entry point is the device interface
+  `{5b1c6a0e-93d7-4e0b-8f1b-6c2c4d0f7a31}`, whose list, held to every name below the device too, lets in SYSTEM, the
+  driver host, and the one account whose server makes gamepads, since a gamepad reaches the session at the console whoever plugged it in. That account may send four
+  requests of a fixed size: it names one of two gamepads and never a descriptor, so it can make no keyboard, and reaches
+  only the gamepads of the handle it holds, which go with it. Every program of the session may send reports to a gamepad
+  that is there. All of these bytes are read in safe Rust (`src/lib.rs`, `xbox.rs`, `dualshock4.rs`; fuzzed by
+  `gamepad_driver`), and the C code around it (`driver/driver.c`) takes no index or length from them. A pad left behind
+  by a server that ended, another account let in, and a crash of the host are defects.
 - ViGEmBus, which makes the gamepads on Windows where `gamepad_driver` names it, is an unmaintained kernel driver: a
   weakness in it is one of the whole machine, and none will be fixed. So the server is never the reason it is there or
   is used: it brings none, opens it for the operator's setting alone, which no page changes, and a build that uses one

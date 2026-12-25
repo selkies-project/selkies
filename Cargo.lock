@@ -4187,6 +4187,7 @@ dependencies = [
  "selkies-confine",
  "selkies-display-agent",
  "selkies-draw",
+ "selkies-pads",
  "selkies-qemu",
  "selkies-rtc",
  "selkies-winsec",
