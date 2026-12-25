@@ -1148,6 +1148,32 @@ impl OutputHandle {
         let _ = self.to_thread.send(msg);
         wake_write(self.wake.as_raw_fd());
     }
+
+    /// Hand every buffered frame back to the pool but the newest that `keep` takes, which stays
+    /// retained; dropping one silently would wedge its slot until the next renegotiation.
+    fn drop_buffered(&self, keep: impl Fn(&HostFrame) -> bool) {
+        let mut retained = self.retained.lock().unwrap();
+        let queued = std::iter::from_fn(|| {
+            let frame = self.frames.try_recv().ok()?;
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+            Some(frame)
+        });
+        let mut newest = None;
+        for frame in retained.take().into_iter().chain(queued) {
+            let stale = if keep(&frame) {
+                newest.replace(frame)
+            } else {
+                Some(frame)
+            };
+            if let Some(HostFrame {
+                generation, slot, ..
+            }) = stale
+            {
+                self.send(ToHost::Release { generation, slot });
+            }
+        }
+        *retained = newest;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1839,9 +1865,14 @@ impl HostSession {
             }
         };
         let (idx, start) = target;
-        // Same geometry, new buffer type: a retained dmabuf cannot be consumed
-        // by the shm path (nor vice versa), so everything buffered goes back.
-        self.drop_buffered_frames(idx);
+        // Same geometry, new buffer type: a retained dmabuf cannot be consumed by the shm path
+        // (nor vice versa) and goes back. A frame of the new type stays: a host that delivers
+        // software frames whatever it is asked for has sent the screen as it stands, and owes
+        // its session no other until something on it changes.
+        self.outputs[idx].drop_buffered(|frame| match zero_copy {
+            Some(_) => frame.dmabuf.is_some(),
+            None => frame.cpu.is_some(),
+        });
         self.outputs[idx].send(start);
     }
 
@@ -1895,27 +1926,6 @@ impl HostSession {
         }
     }
 
-    /// Drop every buffered frame for an output: a buffer-type change or a parked
-    /// output leaves them without a consumer. The slots go straight back to the
-    /// pool; dropping them silently would wedge a slot until the next
-    /// renegotiation.
-    fn drop_buffered_frames(&self, idx: usize) {
-        let handle = &self.outputs[idx];
-        if let Some(old) = handle.retained.lock().unwrap().take() {
-            handle.send(ToHost::Release {
-                generation: old.generation,
-                slot: old.slot,
-            });
-        }
-        while let Ok(frame) = handle.frames.try_recv() {
-            handle.queued.fetch_sub(1, Ordering::AcqRel);
-            handle.send(ToHost::Release {
-                generation: frame.generation,
-                slot: frame.slot,
-            });
-        }
-    }
-
     /// Park `display_id`'s capture (its slot leaves the pointer extent). The
     /// retained frame and anything still queued go back to the capture pool —
     /// an idle output has no consumer for them, and dropping them silently
@@ -1937,7 +1947,7 @@ impl HostSession {
             .or_default()
             .active = false;
         self.outputs[idx].send(ToHost::Idle);
-        self.drop_buffered_frames(idx);
+        self.outputs[idx].drop_buffered(|_| false);
     }
 
     /// Whether the grown display is a virtual monitor of a Mutter that takes its scale from the
@@ -5065,6 +5075,115 @@ mod tests {
     }
 
     use super::*;
+
+    /// A session of one captured output, 4x4, whose consumer asked for dmabufs, as its capture
+    /// thread sees it: what the thread is told, and the queue of the frames it sends.
+    fn dmabuf_session() -> (HostSession, Receiver<ToHost>, Sender<HostFrame>, UnixStream) {
+        let (ours, host) = UnixStream::pair().unwrap();
+        let (to_thread, told) = std::sync::mpsc::channel();
+        let (sink, frames) = std::sync::mpsc::channel();
+        let output = OutputHandle {
+            to_thread,
+            wake: wake_pipe().unwrap().1,
+            frames,
+            queued: Arc::default(),
+            retained: Mutex::default(),
+            name: None,
+            cursor: Arc::default(),
+            stream_size: Arc::default(),
+            monitor_scale: Arc::default(),
+            portal_capture: false,
+        };
+        let slot = LayoutSlot {
+            want: (4, 4),
+            active: true,
+            zero_copy: Some(DmabufReader::Any),
+            ..LayoutSlot::default()
+        };
+        let session = HostSession {
+            conn: Connection::from_socket(ours).unwrap(),
+            vk: None,
+            keyboard: Mutex::default(),
+            vptr: None,
+            uinput: None,
+            pen: None,
+            portal: None,
+            grown: None,
+            scales_monitor: false,
+            socket: String::new(),
+            clipboard: None,
+            geoms: Vec::new(),
+            ctrl_tx: std::sync::mpsc::channel().0,
+            ctrl_wake: wake_pipe().unwrap().1,
+            outputs: vec![output],
+            layout: Mutex::new([(0, slot)].into()),
+            order: vec![0],
+            sizes: Arc::default(),
+            positions: Arc::default(),
+            layouts: Arc::default(),
+            alive: Arc::new(AtomicBool::new(true)),
+            scroll_carry: Mutex::default(),
+            pointer_at: Mutex::default(),
+        };
+        (session, told, sink, host)
+    }
+
+    /// A 4x4 frame in `slot`: a software one, or one the shm path cannot read.
+    fn host_frame(slot: usize, software: bool) -> HostFrame {
+        HostFrame {
+            generation: 1,
+            slot,
+            dmabuf: None,
+            cpu: software.then(|| HostCpuFrame {
+                map: Arc::new([0u8; 64]),
+                offset: 0,
+                stride: 16,
+                format: wl_shm::Format::Xrgb8888 as u32,
+            }),
+            width: 4,
+            height: 4,
+            damage: Vec::new(),
+            stamp_ns: 0,
+        }
+    }
+
+    /// A host may deliver software frames to a consumer that asked for dmabufs. The consumer
+    /// then takes shm, and the frame that said so stays: it is the screen as it stands, and the
+    /// host owes no other until something on it changes. What the shm path cannot read, and a
+    /// software frame a newer one replaced, go back to the pool.
+    #[test]
+    fn a_consumer_turned_to_shm_keeps_the_newest_software_frame() {
+        let (session, told, sink, _host) = dmabuf_session();
+        session.retain_frame(0, host_frame(0, true));
+        for (slot, software) in [(1, true), (2, false)] {
+            sink.send(host_frame(slot, software)).unwrap();
+        }
+        session.set_buffer_type(0, None);
+        assert_eq!(
+            session.with_retained(0, |f| f.map(|f| (f.slot, f.cpu.is_some()))),
+            Some((1, true))
+        );
+        let told: Vec<ToHost> = told.try_iter().collect();
+        let returned: Vec<usize> = told
+            .iter()
+            .filter_map(|m| match m {
+                ToHost::Release { slot, .. } => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(returned, [0, 2]);
+        assert!(matches!(
+            told.last(),
+            Some(ToHost::Start {
+                zero_copy: None,
+                ..
+            })
+        ));
+
+        // An idle display has no consumer for any.
+        session.idle_output(0);
+        assert!(session.with_retained(0, |f| f.is_none()));
+    }
 
     fn us_host_keyboard() -> HostKeyboardState {
         let text = crate::wayland::keymap::compile_rmlvo("", "", "us", "", "").unwrap();
