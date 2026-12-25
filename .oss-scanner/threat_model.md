@@ -213,8 +213,10 @@
 - On Windows an access control list is a file's owner and mode (`crates/selkies-winsec`). What Selkies keeps, the
   certificate with its key, the print spool, and the saved display layout, is in `%LOCALAPPDATA%\Selkies`, whose list
   is its own and lets in the user, SYSTEM, and the Administrators alone; a folder of that name another account made is
-  refused. A TLS key any other account may read, and a certificate, tokens file, or RTC configuration file one may
-  change or owns, is refused as the owner and mode check refuses it on Linux, through the handle it is then read from.
+  refused. A file with a secret in it (`settings::SECRET_FILES`: the password file, the tokens file, the TLS key, and
+  the RTC configuration file) any other account may read, change, or owns, and a certificate one may change or owns, is
+  refused, all but the RTC configuration file through the handle it is then read from; `service install` refuses such a
+  file that more than one user, or a group, may read.
 - `selkies service` (`crates/selkies/src/commands/service.rs`) and the helper below are the parts of Selkies that run as
   LocalSystem, on Windows. The service opens no socket or pipe and reads nothing a client or a user writes: it takes
   the token of the user in the active session, starts the server with it, and ends the server through a job object. Of

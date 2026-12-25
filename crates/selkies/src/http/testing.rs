@@ -37,6 +37,22 @@ pub(crate) fn parse_settings(args: &[&str], env: &[(&str, &str)]) -> Settings {
     Settings::parse(&args, &|k| map.get(k).cloned())
 }
 
+/// Give the file `path` the list one made in a folder of Program Files has: every account reads it.
+#[cfg(windows)]
+pub(crate) fn let_users_read(path: &std::path::Path) {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
+    let file = std::fs::OpenOptions::new()
+        .access_mode((READ_CONTROL | WRITE_DAC).0)
+        .open(path)
+        .unwrap();
+    let me = selkies_winsec::acl::current_user().unwrap();
+    let list = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{me})(A;;0x1200a9;;;BU)");
+    let list = selkies_winsec::acl::Descriptor::parse(&list).unwrap();
+    list.protect(HANDLE(file.as_raw_handle())).unwrap();
+}
+
 /// Install default settings for a test under [`rerun_alone`] that reads the process settings.
 pub(crate) fn ensure_settings() {
     settings::install(parse_settings(&[], &[]));

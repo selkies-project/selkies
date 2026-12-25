@@ -18,7 +18,14 @@ Run the server in the session whose desktop it streams, by hand or through [the 
 ## Run
 
 ```
-selkies.exe --port 8080 --basic-auth-password-file C:\path\to\password.txt
+selkies.exe --port 8080 --basic-auth-password-file "%LOCALAPPDATA%\Selkies\password.txt"
+```
+
+Write the password into that file first, in a folder only you, SYSTEM, and the Administrators may open:
+
+```
+mkdir "%LOCALAPPDATA%\Selkies"
+notepad "%LOCALAPPDATA%\Selkies\password.txt"
 ```
 
 Every setting and its environment variable are in [Settings](settings.md). As on Linux, the server refuses to start without a password unless authentication is turned off on purpose. The settings of the X11, Wayland, and desktop shell backends, `--unix-socket`, and `--publish-input-devices` have no effect on Windows.
@@ -29,7 +36,7 @@ The server ends in order on Ctrl-C, when its console closes, and when Windows si
 
 What the server keeps is in `%LOCALAPPDATA%\Selkies`, which no account but yours, SYSTEM, and the Administrators may open: the self-signed certificate and its key, the print spool, and the saved display layout. `rtc.json`, the file of `--rtc-config-json`, is looked for there too.
 
-A TLS key that another account may read is refused, and so is a certificate, a `--tokens-file`, or an RTC configuration file that another account may change or owns. Files made at the root of a drive let every signed-in account change them. Take the inherited rights away and grant your own:
+A file with a secret in it that another account may read, change, or owns is refused: the password file, a `--tokens-file`, a TLS key, and an RTC configuration file, which may name the login of a TURN server. So is a certificate that another account may change or owns. Files made at the root of a drive let every signed-in account change them, and files made in Program Files let every account read them. Take the inherited rights away and grant your own:
 
 ```
 icacls C:\selkies\tokens.json /inheritance:r /grant:r "%USERNAME%:F" "*S-1-5-18:F" "*S-1-5-32-544:F"
@@ -40,11 +47,13 @@ icacls C:\selkies\tokens.json /inheritance:r /grant:r "%USERNAME%:F" "*S-1-5-18:
 The service starts the server when somebody signs in, and again when it fails. In a prompt started as administrator, with Selkies in a folder only administrators may change, such as `C:\Program Files\Selkies`:
 
 ```
-selkies.exe service install --port 8080 --basic-auth-password-file "C:\Program Files\Selkies\password.txt"
+selkies.exe service install --port 8080 --basic-auth-password-file AppData\Local\Selkies\password.txt
 selkies.exe service uninstall
 ```
 
-The arguments after `install` are the server's. Every account may read them, so a password or a token among them is refused: name a file, which the users who stream must be able to read, or set the variable (`SELKIES_BASIC_AUTH_PASSWORD`) for the user in the environment settings of Windows.
+The arguments after `install` are the server's. Every account may read them, so a password or a token among them is refused: name a file. A path that does not start with a drive starts at the profile of whoever signs in, so each user who streams has a password file of their own, `%LOCALAPPDATA%\Selkies\password.txt` here. The variable `SELKIES_BASIC_AUTH_PASSWORD` in the environment settings of the user does as well.
+
+A file elsewhere may be read by one user beside SYSTEM and the Administrators, and `install` refuses it otherwise. What is made in `C:\Program Files` every account may read, until the inherited rights are taken away as [above](#files).
 
 The service itself opens no port. It finds the session a user is in, the one on the console before one of Remote Desktop, starts the server there with that user's rights, and moves it when another session becomes the active one. The server writes its log to `%LOCALAPPDATA%\Selkies\server.log`, and the service to the Application log of the Event Viewer.
 
@@ -55,7 +64,7 @@ Before anyone has signed in there is no server to connect to. The lock screen an
 Windows shows the lock screen and the prompt for administrator rights (User Account Control) on a desktop of its own, which only its SYSTEM account may capture and type into. The server has the rights of the user, so the service can start a helper beside it that runs as SYSTEM and does this alone. It is off by default, and only an administrator turns it on, among the arguments of the service:
 
 ```
-selkies.exe service install --secure-desktop=true --port 8080 --basic-auth-password-file "C:\Program Files\Selkies\password.txt"
+selkies.exe service install --secure-desktop=true --port 8080 --basic-auth-password-file AppData\Local\Selkies\password.txt
 ```
 
 While that desktop is up, the stream shows it, the keyboard and the mouse go to it, and the key frame at each switch keeps every client on the stream. `Ctrl+Alt+Del` from a controller, such as the chord under **More keys** of the touch keyboard, opens the security screen of Windows; the service writes each one to the Application log. It takes the policy **Disable or enable software Secure Attention Sequence** (Computer Configuration, Administrative Templates, Windows Components, Windows Logon Options). Where that is not configured, the service allows itself the one call and puts the policy back. Where it is configured and leaves services out, nothing is pressed.

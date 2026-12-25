@@ -30,7 +30,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::HSTRING;
 
-use crate::acl::{self, ANY, Descriptor, READ, SYSTEM, WRITE};
+use crate::acl::{self, ANY, Descriptor, Intruder, READ, SYSTEM, WRITE};
 use crate::os_error;
 
 /// The right to remove what is in a folder (`FILE_DELETE_CHILD`).
@@ -89,6 +89,22 @@ pub fn open_checked(path: &Path, others: Others) -> io::Result<File> {
     Ok(file)
 }
 
+/// Refuse the file at `path` where no server a service starts would believe it, asked before it is
+/// known whose server that is: SYSTEM and the Administrators may have it, and one user beside them,
+/// for whom the file then passes [`check`]. A group is refused whoever is in it.
+///
+/// # Errors
+/// `PermissionDenied` naming the account, or what opening the file or reading its list failed with.
+pub fn check_for_one_user(path: &Path, others: Others) -> io::Result<()> {
+    let open = OpenOptions::new()
+        .access_mode((FILE_READ_ATTRIBUTES | READ_CONTROL).0)
+        .open(path)?;
+    match Descriptor::of_file(raw(&open))?.intruder_beside_one(others.refused()) {
+        Some(intruder) => Err(refused(path, intruder)),
+        None => Ok(()),
+    }
+}
+
 /// The state directory of this user, `%LOCALAPPDATA%\Selkies`, made where missing and closed to
 /// every other account: the certificate and its key, the print spool, and the saved display layout.
 ///
@@ -143,7 +159,7 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
         return Err(refused(dir, "it is no folder of its own"));
     }
     let now = Descriptor::of_file(raw(&open))?;
-    if let Some(intruder @ acl::Intruder::Owns(_)) = now.intruder(&me, 0) {
+    if let Some(intruder @ Intruder::Owns(_)) = now.intruder(&me, 0) {
         return Err(refused(dir, intruder));
     }
     if now.is_protected() && now.intruder(&me, ANY).is_none() {
@@ -347,6 +363,19 @@ mod tests {
         let error = open_checked(&path, Others::MayRead).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_secret_for_a_service_is_one_users_and_no_groups() {
+        let top = tempfile::tempdir().unwrap();
+        let path = top.path().join("p");
+        drop(create_private(&path).unwrap());
+        let ask = || check_for_one_user(&path, Others::MayNothing);
+        ask().unwrap();
+        relist(&path, "D:P(A;;FA;;;{me})(A;;0x1200a9;;;BU)");
+        assert_eq!(ask().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let missing = check_for_one_user(&top.path().join("none"), Others::MayNothing);
+        assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

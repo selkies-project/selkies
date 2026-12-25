@@ -36,6 +36,7 @@ pub mod table;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use log::{error, info, warn};
@@ -498,6 +499,29 @@ pub struct Settings {
     pub unknown_args: Vec<String>,
 }
 
+/// The settings that name a file with a secret in it. On Windows such a file is read only where no
+/// other account may read it, and a service is installed with none that several may.
+pub const SECRET_FILES: [&str; 4] = [
+    "basic_auth_password_file",
+    "tokens_file",
+    "https_key",
+    "rtc_config_json",
+];
+
+/// The text of the file at `path`, which holds a secret. Whoever set its mode decided who reads it.
+#[cfg(target_os = "linux")]
+fn read_secret(path: &Path) -> std::io::Result<String> {
+    std::fs::read_to_string(path)
+}
+
+/// The text of the file at `path`, which holds a secret: refused where another account may read or
+/// change it, since a file takes the readers of its folder, and in most folders those are everyone.
+#[cfg(windows)]
+fn read_secret(path: &Path) -> std::io::Result<String> {
+    use selkies_winsec::files::{Others, open_checked};
+    std::io::read_to_string(open_checked(path, Others::MayNothing)?)
+}
+
 fn definition(name: &str) -> Option<&'static SettingDef> {
     DEFINITIONS.iter().find(|d| d.name == name)
 }
@@ -514,7 +538,7 @@ fn items(text: &str) -> Vec<String> {
 /// The command line's raw value for each setting: `--name value`, `--name=value`, the
 /// underscore spelling, a unique prefix as argparse takes one, and a bare bool flag as
 /// `true`. Tokens no setting takes are returned for the warning.
-fn scan_args(args: &[String]) -> (HashMap<&'static str, String>, Vec<String>) {
+pub(crate) fn scan_args(args: &[String]) -> (HashMap<&'static str, String>, Vec<String>) {
     let mut found = HashMap::new();
     let mut unknown = Vec::new();
     let mut i = 0;
@@ -859,16 +883,11 @@ impl Settings {
         }
     }
 
-    /// Normalize and cross-check settings whose meaning spans several entries: the subfolder
-    /// stored the one way that composes (empty, or a leading slash and no trailing one), the
-    /// transport mode lowercased, CRF alone where rate control is locked off, the paint-over
-    /// and thread defaults, microphone requiring audio, the clipboard and start policies
-    /// normalized, the TURN username defaulted, and a public listener as the both-family
-    /// wildcard address.
     /// Take the basic-authentication password from `basic_auth_password_file` where no password
     /// was given directly, marking it given so the credential check passes. The file's trailing
-    /// newline is dropped, as an editor or `echo` leaves one; an unreadable or empty file leaves
-    /// the password unset and says why, naming the file and never its content.
+    /// newline is dropped, as an editor or `echo` leaves one; an unreadable or empty file, and
+    /// one [`read_secret`] refuses, leaves the password unset and says why, naming the file and never
+    /// its content.
     fn read_password_file(&mut self) {
         let path = self
             .str_value("basic_auth_password_file")
@@ -877,7 +896,7 @@ impl Settings {
         if path.is_empty() || self.overridden.contains("basic_auth_password") {
             return;
         }
-        match std::fs::read_to_string(&path) {
+        match read_secret(Path::new(&path)) {
             Ok(text) => {
                 let password = text.trim_end_matches(['\n', '\r']).to_string();
                 if password.is_empty() {
@@ -893,6 +912,12 @@ impl Settings {
         }
     }
 
+    /// Normalize and cross-check settings whose meaning spans several entries: the subfolder
+    /// stored the one way that composes (empty, or a leading slash and no trailing one), the
+    /// transport mode lowercased, CRF alone where rate control is locked off, the paint-over
+    /// and thread defaults, microphone requiring audio, the clipboard and start policies
+    /// normalized, the TURN username defaulted, and a public listener as the both-family
+    /// wildcard address.
     fn post_process(&mut self) {
         self.read_password_file();
         self.resolve_remote_display();
@@ -2182,6 +2207,8 @@ mod tests {
     fn a_password_file_supplies_the_password_a_direct_one_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("password");
+        #[cfg(windows)]
+        drop(selkies_winsec::files::create_private(&file).unwrap());
         std::fs::write(&file, "from-file\n").unwrap();
         let path = file.to_string_lossy().into_owned();
         let read = parse(&["--basic-auth-password-file", &path], &[]);
@@ -2198,6 +2225,42 @@ mod tests {
         );
         assert!(!missing.was_provided("basic_auth_password"));
         assert_eq!(missing.basic_auth_password(), "");
+    }
+
+    /// What a folder in Program Files passes on to a file made in it.
+    #[cfg(windows)]
+    #[test]
+    fn a_password_file_every_account_may_read_leaves_the_password_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("password");
+        std::fs::write(&file, "from-file\n").unwrap();
+        crate::http::testing::let_users_read(&file);
+        let read = parse(
+            &["--basic-auth-password-file", &file.to_string_lossy()],
+            &[],
+        );
+        assert!(!read.was_provided("basic_auth_password"));
+        assert_eq!(read.basic_auth_password(), "");
+        crate::http::require_configured_credentials(&read).unwrap_err();
+    }
+
+    /// A new setting that names a file joins [`SECRET_FILES`], or the ones here that hold none.
+    #[test]
+    fn a_setting_that_names_a_file_says_whether_a_secret_is_in_it() {
+        let open = ["app_ready_file", "https_cert"];
+        for def in DEFINITIONS {
+            let file = ["_file", "_json", "_key", "_cert"]
+                .iter()
+                .any(|end| def.name.ends_with(end));
+            // A key given as it is, and the switches of the keyboard's, name no file.
+            let value = def.kind != Kind::Str || def.name.ends_with("api_key");
+            if file && !value && !open.contains(&def.name) {
+                assert!(SECRET_FILES.contains(&def.name), "{}", def.name);
+            }
+        }
+        for name in SECRET_FILES {
+            assert!(is_redacted_diagnostic_setting(definition(name).unwrap()));
+        }
     }
 
     #[test]

@@ -82,9 +82,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{Error, HSTRING, PCWSTR, PWSTR, w};
 
+use selkies_winsec::files::{Others, check_for_one_user};
+
 use crate::server::SUPERVISED;
 use crate::server::job::Job;
-use crate::settings::{DEFINITIONS, Settings};
+use crate::settings::{DEFINITIONS, SECRET_FILES, Settings, scan_args};
 
 mod attention;
 
@@ -110,8 +112,9 @@ commands:
   install [server arguments]  keep a server with these arguments running in the session of whoever is signed in
   uninstall                   stop the service and remove it
   run [server arguments]      what the service control manager runs
-install and uninstall need a prompt that was started as administrator. A password goes into a file every user of
-the machine who may stream can read (--basic-auth-password-file), or into the environment variables of the user.";
+install and uninstall need a prompt that was started as administrator. A password goes into a file in the profile of the
+user who streams (--basic-auth-password-file AppData\\Local\\Selkies\\password.txt), or into the user's environment
+variables.";
 
 /// Run `selkies service` with the arguments after the command's name; its exit status.
 pub fn main(args: &[String], prog: &str) -> i32 {
@@ -214,6 +217,35 @@ fn secret(args: &[String]) -> Option<&'static str> {
     })
 }
 
+/// Refuse a file of `args` with a secret in it that more than one user may read, since no server the
+/// service starts would believe it ([`SECRET_FILES`]). One that is not there yet, and one named from
+/// the profile of whoever is signed in, is left to the server, which looks for itself.
+fn check_files(args: &[String]) -> Result<(), String> {
+    let (given, _) = scan_args(args);
+    for name in SECRET_FILES {
+        let Some(path) = given.get(name).map(|path| Path::new(path.trim())) else {
+            continue;
+        };
+        if !path.is_absolute() {
+            continue;
+        }
+        match check_for_one_user(path, Others::MayNothing) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "{name} names a file with a secret in it, which no one may read but SYSTEM, the Administrators, \
+                     and the one user who streams: {error}; set that with icacls \"{}\" /inheritance:r /grant:r \
+                     \"USER:R\" \"*S-1-5-18:F\" \"*S-1-5-32-544:F\", or name a file from the user's own profile, \
+                     such as AppData\\Local\\Selkies\\{}",
+                    path.display(),
+                    path.file_name().unwrap_or_default().display()
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Whether the service's arguments ask for a helper beside the server.
 fn helped(args: &[String]) -> bool {
     Settings::parse(args, &|_| None).secure_desktop().on
@@ -257,6 +289,7 @@ fn install(args: &[String]) -> Result<String, String> {
             "every account can read how a service is started, so {name} may not be an argument"
         ));
     }
+    check_files(args)?;
     let program = program()?;
     let manager = manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)
         .map_err(|error| explain("installing the service", error))?;
@@ -1074,6 +1107,24 @@ mod tests {
             "--tokens-file=C:\\t",
         ];
         assert_eq!(secret(&texts(&files)), None);
+    }
+
+    #[test]
+    fn a_file_with_a_secret_every_account_may_read_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+        for name in SECRET_FILES {
+            let args = texts(&["--port=1", &format!("--{name}={}", path.display())]);
+            drop(selkies_winsec::files::create_private(&path).unwrap());
+            check_files(&args).unwrap();
+            crate::http::testing::let_users_read(&path);
+            let refused = check_files(&args).unwrap_err();
+            assert!(refused.contains(name), "{refused}");
+            assert!(refused.contains("icacls"), "{refused}");
+        }
+        for later in [r"AppData\Local\Selkies\password.txt", r"C:\none\p.txt"] {
+            check_files(&texts(&["--basic-auth-password-file", later])).unwrap();
+        }
     }
 
     #[test]

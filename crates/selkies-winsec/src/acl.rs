@@ -26,7 +26,8 @@ use windows::Win32::Security::{
     GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
     GetTokenInformation, INHERIT_ONLY_ACE, LookupAccountNameW, LookupAccountSidW,
     OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SID_NAME_USE, SidTypeUser, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -127,17 +128,16 @@ pub fn current_user() -> io::Result<String> {
     process_user(unsafe { GetCurrentProcess() })
 }
 
-/// An account's name as a user reads it (`BUILTIN\Users`), else its SID.
-pub fn account_name(sid: &str) -> String {
+/// The name of the account `sid` as a user reads it (`BUILTIN\Users`) and what kind of one it is,
+/// where this machine knows it.
+fn look_up(sid: &str) -> Option<(String, SID_NAME_USE)> {
     let mut parsed = PSID::default();
     let (mut name, mut domain) = ([0u16; 256], [0u16; 256]);
     let (mut name_len, mut domain_len) = (name.len() as u32, domain.len() as u32);
     let mut kind = SID_NAME_USE::default();
     // SAFETY: the buffers are as long as said, and the SID is the callee's allocation, freed here.
     let found = unsafe {
-        if ConvertStringSidToSidW(&HSTRING::from(sid), &mut parsed).is_err() {
-            return sid.to_string();
-        }
+        ConvertStringSidToSidW(&HSTRING::from(sid), &mut parsed).ok()?;
         let found = LookupAccountSidW(
             PCWSTR::null(),
             parsed,
@@ -150,15 +150,27 @@ pub fn account_name(sid: &str) -> String {
         free(parsed.0);
         found
     };
+    found.ok()?;
     let text = |of: &[u16]| {
         let end = of.iter().position(|unit| *unit == 0).unwrap_or(of.len());
         String::from_utf16_lossy(&of[..end])
     };
-    match (found.is_ok(), text(&domain), text(&name)) {
-        (true, domain, name) if !domain.is_empty() => format!("{domain}\\{name}"),
-        (true, _, name) if !name.is_empty() => name,
+    let name = match (text(&domain), text(&name)) {
+        (domain, name) if !domain.is_empty() => format!("{domain}\\{name}"),
+        (_, name) if !name.is_empty() => name,
         _ => sid.to_string(),
-    }
+    };
+    Some((name, kind))
+}
+
+/// An account's name as a user reads it (`BUILTIN\Users`), else its SID.
+pub fn account_name(sid: &str) -> String {
+    look_up(sid).map_or_else(|| sid.to_string(), |(name, _)| name)
+}
+
+/// Whether `sid` is one user's, none that stands for several.
+pub fn is_one_user(sid: &str) -> bool {
+    look_up(sid).is_some_and(|(_, kind)| kind == SidTypeUser)
 }
 
 /// The SID of `account`, given as one or by name (`DOMAIN\name`, `name`).
@@ -382,6 +394,20 @@ impl Descriptor {
     }
 }
 
+impl Descriptor {
+    /// [`Descriptor::intruder`] for whichever one user the object lets in beside SYSTEM and the
+    /// Administrators, where it is not known who that is to be. A group is an intruder whoever is in
+    /// it.
+    pub fn intruder_beside_one(&self, rights: u32) -> Option<Intruder> {
+        match self.intruder(SYSTEM, rights)? {
+            Intruder::Owns(user) | Intruder::May(user) if is_one_user(&user) => {
+                self.intruder(&user, rights)
+            }
+            intruder => Some(intruder),
+        }
+    }
+}
+
 /// The descriptor of what is `me`'s and lets in only `me`, SYSTEM, and the Administrators, with
 /// everything a file grants: what is made in a folder inherits it where `folder` says it is one's.
 /// The owner is named, since what an administrator makes is otherwise the Administrators'.
@@ -436,6 +462,24 @@ mod tests {
     }
 
     #[test]
+    fn one_user_may_have_it_beside_system_and_no_second_one_or_group() {
+        let me = current_user().unwrap();
+        let others = |list: &str| {
+            let text = format!("O:BAD:(A;;FA;;;SY){list}").replace("{me}", &me);
+            Descriptor::parse(&text).unwrap().intruder_beside_one(READ)
+        };
+        assert_eq!(others("(A;;FA;;;BA)"), None);
+        assert_eq!(others("(A;;FR;;;{me})"), None);
+        // What a folder in Program Files passes on, and one at the root of a drive.
+        assert_eq!(others("(A;;0x1200a9;;;BU)"), may("S-1-5-32-545"));
+        assert_eq!(others("(A;;0x1301bf;;;AU)"), may("S-1-5-11"));
+        assert_eq!(
+            others(&format!("(A;;FR;;;{{me}})(A;;FR;;;{OTHER})")),
+            may(OTHER)
+        );
+    }
+
+    #[test]
     fn a_reader_is_told_from_a_writer() {
         // What a folder made at the root of the drive passes on: Users read, signed-in accounts change.
         let users = format!("O:{ME}D:(A;;0x1200a9;;;S-1-5-32-545)(A;;FA;;;SY)");
@@ -484,5 +528,9 @@ mod tests {
         account_sid("no such account").unwrap_err();
         assert_eq!(account_name("S-1-5-21-9-9-9-9"), "S-1-5-21-9-9-9-9");
         assert_eq!(account_name("nobody"), "nobody");
+        assert!(me == SYSTEM || is_one_user(&me), "{me}");
+        for several in [EVERYONE, SYSTEM, ADMINISTRATORS, "S-1-5-32-545", "nobody"] {
+            assert!(!is_one_user(several), "{several}");
+        }
     }
 }

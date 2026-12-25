@@ -23,8 +23,8 @@
 //! world-writable `/tmp`, so it is trusted only when it is no symlink, is owned by root or this
 //! user, and is not group- or world-writable (`is_trusted_config_file`), re-checked on every
 //! reload; on Windows it is trusted only when no account but this user, SYSTEM, and the
-//! Administrators owns it or may write it. Its monitor polls the file's identity rather than watching the directory with inotify, so a change lands within `FILE_POLL`
-//! instead of at once.
+//! Administrators owns it or may read or write it. Its monitor polls the file's identity rather than
+//! watching the directory with inotify, so a change lands within `FILE_POLL` instead of at once.
 //!
 //! This crate has no HTTP client: the REST and Cloudflare requests are built here as values, and
 //! the integrator wires `HttpFetch` to the server's own client, with the 10 second total and 5
@@ -575,7 +575,8 @@ pub fn server_urls(servers: &[IceServer]) -> String {
 }
 
 /// Whether the configuration file at `path` is safe to trust: no symlink, owned by root or this
-/// user, not group- or world-writable. Where the system has no such ownership and mode to read,
+/// user, not group- or world-writable. On Windows no other account may read it either, since it may
+/// hold the credentials of a TURN server. Where the system has no such ownership and mode to read,
 /// nothing says who may write the file, and it is refused.
 pub fn is_trusted_config_file(path: &Path) -> bool {
     let metadata = match std::fs::symlink_metadata(path) {
@@ -616,7 +617,7 @@ pub fn is_trusted_config_file(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use selkies_winsec::files::{Others, open_checked};
-        match open_checked(path, Others::MayRead) {
+        match open_checked(path, Others::MayNothing) {
             Ok(_) => true,
             Err(e) => {
                 warn!(target: "webrtc", "Not trusting the RTC config file: {e}");
@@ -1433,6 +1434,7 @@ mod tests {
     fn a_file_of_this_user_is_trusted_and_read_again_when_it_changes() {
         let dir = temp_dir("trust");
         let file = dir.join("rtc.json");
+        drop(selkies_winsec::files::create_private(&file).unwrap());
         std::fs::write(&file, b"{}").unwrap();
         assert!(is_trusted_config_file(&file));
         assert!(!is_trusted_config_file(&dir), "a folder");
@@ -1441,6 +1443,28 @@ mod tests {
         assert!(first.is_some());
         std::fs::write(&file, b"{ }").unwrap();
         assert_ne!(first, file_identity(&file));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_every_account_may_read_is_not_trusted() {
+        use selkies_winsec::acl::{Descriptor, current_user};
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        let dir = temp_dir("read");
+        let file = dir.join("rtc.json");
+        drop(selkies_winsec::files::create_private(&file).unwrap());
+        assert!(is_trusted_config_file(&file));
+        let list = format!("D:P(A;;FA;;;{})(A;;FR;;;BU)", current_user().unwrap());
+        // READ_CONTROL and WRITE_DAC.
+        let open = std::fs::OpenOptions::new()
+            .access_mode(0x6_0000)
+            .open(&file)
+            .unwrap();
+        let handle = windows::Win32::Foundation::HANDLE(open.as_raw_handle());
+        Descriptor::parse(&list).unwrap().protect(handle).unwrap();
+        drop(open);
+        assert!(!is_trusted_config_file(&file));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

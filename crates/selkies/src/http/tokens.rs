@@ -335,13 +335,14 @@ pub async fn handle_tokens(
 
 /// The token table `path` holds, or none when it is unsafe or holds none, with the reason
 /// logged. A symlink is followed, as a Kubernetes secret mount is one, and the file it
-/// reaches is the one checked.
+/// reaches is the one checked. On Windows one that another account may read is unsafe too: a token
+/// in it is a session.
 pub fn read_tokens_file(path: &str) -> Option<Map<String, Json>> {
     let read = || -> std::io::Result<Option<Map<String, Json>>> {
         #[cfg(windows)]
         let file = {
             use selkies_winsec::files::{Others, open_checked};
-            open_checked(std::path::Path::new(path), Others::MayRead)?
+            open_checked(std::path::Path::new(path), Others::MayNothing)?
         };
         #[cfg(target_os = "linux")]
         let file = std::fs::File::open(path)?;
@@ -579,7 +580,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("tokens.json");
         let of = |token: &str| format!(r#"{{"{token}": {{"role": "controller", "slot": null}}}}"#);
-        std::fs::write(&path, of("first")).unwrap();
+        let mut file = selkies_winsec::files::create_private(&path).unwrap();
+        std::io::Write::write_all(&mut file, of("first").as_bytes()).unwrap();
+        drop(file);
         let written = std::fs::metadata(&path).unwrap().modified().unwrap();
         let t = TokenTable::new();
         let watcher = tokio::spawn(watch_tokens_file(
@@ -595,6 +598,21 @@ mod tests {
         drop(file);
         assert!(settle(&t, &["other"]).await);
         watcher.abort();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_tokens_file_another_account_may_read_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tokens.json");
+        let mut file = selkies_winsec::files::create_private(&path).unwrap();
+        std::io::Write::write_all(&mut file, br#"{"t": {"role": "viewer", "slot": null}}"#)
+            .unwrap();
+        drop(file);
+        let text = path.to_string_lossy();
+        assert!(read_tokens_file(&text).is_some());
+        crate::http::testing::let_users_read(&path);
+        assert!(read_tokens_file(&text).is_none());
     }
 
     /// POSIX file modes, symlinks, and rename replacement drive this watcher test.
