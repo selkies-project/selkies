@@ -5,7 +5,7 @@
 #
 # Pack the Windows programs build.sh left in a directory into the installer
 # selkies-<version>-x86_64.msi beside them (selkies.wxs). It is a step of its
-# own so that the programs can be signed before they go in.
+# own, so what is packed can be looked at, or exchanged for a signed copy, first.
 #
 # wixl, of GNOME's msitools, builds it on any system. It has no element for the
 # search for a folder and leaves the properties a search sets out of the ones

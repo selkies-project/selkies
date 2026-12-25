@@ -7,7 +7,8 @@
 # refuses a folder it did not make, puts the programs in without a service or a
 # firewall rule, and is removed; puts them in with both, repairs them, is
 # upgraded with the arguments of the service kept, and is removed with nothing
-# left behind.
+# left behind. The programs state one product, version,
+# and publisher.
 #
 # Usage: verify-msi.ps1 <folder of the program and the installer> <folder of a later installer>
 param([Parameter(Mandatory)][string]$Media, [Parameter(Mandatory)][string]$Later)
@@ -44,6 +45,15 @@ function Assert-Gone {
 $version = & (Get-Item "$Media/*.exe").FullName --version
 Assert ($LASTEXITCODE -eq 0 -and "$version" -match 'selkies .* web client: embedded') "the program runs: $version"
 
+# A signature is held to these fields, so every program states the same
+function Assert-Fields([string]$program) {
+    $fields = (Get-Item $program).VersionInfo
+    Assert ($fields.ProductName -eq 'Selkies' -and $fields.CompanyName -eq 'Selkies Project') "$program names its product and publisher"
+    Assert ("$version" -match [regex]::Escape($fields.ProductVersion) -and $fields.FileVersion -eq $fields.ProductVersion) `
+        "$program is of version $($fields.ProductVersion)"
+}
+Assert-Fields (Get-Item "$Media/*.exe").FullName
+
 New-Item -ItemType Directory $folder | Out-Null
 Set-Content (Join-Path $folder 'version.dll') 'x'
 Invoke-Installer "/i `"$first`"" 1603
@@ -51,7 +61,7 @@ Assert ([bool](Select-String -Quiet -SimpleMatch 'was not made by this installer
 Remove-Item -Recurse $folder
 
 Invoke-Installer "/i `"$first`""
-Assert (Test-Path (Join-Path $folder 'selkies.exe')) 'the program is installed'
+foreach ($program in 'selkies.exe', 'selkies-display-agent.exe') { Assert-Fields (Join-Path $folder $program) }
 Assert ($null -eq (Get-Installed)) 'nobody asked for the service'
 Assert ((Get-Rules).Count -eq 0) 'nobody asked for the firewall rule'
 Invoke-Installer "/x `"$first`""

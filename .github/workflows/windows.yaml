@@ -7,9 +7,12 @@ name: Windows
 # with none of the build's tools runs the program, and installs, upgrades, and
 # removes it (scripts/ci/verify-msi.ps1).
 #
-# The program is signed before it goes into the installer, and the installer
-# after, by the command SIGN_WITH names. No identity is configured, so it is
-# empty, both steps are skipped, and the files go out unsigned.
+# Nothing here signs. A signing service fits between the two jobs and leaves the
+# build as it is: a job that hands the artifact `windows-x86_64` over, the
+# installer with the programs inside it, and uploads what comes back under the
+# same name (`overwrite: true`), with `check` needing it. All that is ours to
+# sign has one product name and version in its fields; the check holds them
+# to that.
 #
 # The web client is the caller's `bundle-web-client`.
 on:
@@ -21,10 +24,6 @@ on:
         default: 0.0.0.dev0
 permissions:
   contents: read
-env:
-  # A command that signs the files given to it in place, and what it needs of
-  # secrets belongs to the two steps that run it alone
-  SIGN_WITH: ""
 jobs:
   build:
     name: Programs and installer
@@ -58,9 +57,6 @@ jobs:
         env:
           SELKIES_VERSION: ${{ inputs.package_version }}
         run: infra/windows/build.sh out
-      - name: Sign the programs
-        if: env.SIGN_WITH != ''
-        run: ${SIGN_WITH} out/selkies.exe out/selkies-display-agent.exe
       - name: Pack the installer
         # And one of a later version around the same programs, to upgrade to
         env:
@@ -73,9 +69,6 @@ jobs:
           mv out/selkies-255.0.0-x86_64.msi later/
           cp out/selkies.exe "media/selkies-${VERSION}-x86_64.exe"
           ls -la media/
-      - name: Sign the installer
-        if: env.SIGN_WITH != ''
-        run: ${SIGN_WITH} media/*.msi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-x86_64

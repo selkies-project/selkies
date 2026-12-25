@@ -67,9 +67,43 @@ cp "$("${CROSS}-g++" -print-file-name=libgcc_eh.a)" "${BUILD}/static/libgcc_s.a"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-L native=${BUILD}/static -C link-arg=-Wl,--exclude-all-symbols"
 export SELKIES_WEB_DIST="${REPO}/dist/web" CARGO_TARGET_DIR="${BUILD}/target"
 cd "${SRC}"
-cargo build --profile "${PROFILE}" --locked --target "${TARGET}" -p selkies -p selkies-display-agent --bins
 
+# The fields Windows shows of a program under Properties, the same product and
+# version in each, and its icon. The strings are UTF-8 to windres.
+NUMBERS="$(printf '%s' "${VERSION}" | sed -nE 's/^([0-9]+)\.([0-9]+)\.([0-9]+).*$/\1,\2,\3,0/p')"
+[ -n "${NUMBERS}" ] || { echo "build.sh: ${VERSION} does not begin with three numbers" >&2; exit 1; }
 for program in selkies selkies-display-agent; do
+    case "${program}" in
+        selkies) what="Selkies, streams this desktop to a web browser" ;;
+        *) what="Selkies display agent" ;;
+    esac
+    cat > "${BUILD}/${program}.rc" << EOF
+1 ICON "${REPO}/docs/assets/logo/favicon.ico"
+1 VERSIONINFO FILEVERSION ${NUMBERS} PRODUCTVERSION ${NUMBERS} FILEOS 0x40004 FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "Selkies Project"
+      VALUE "ProductName", "Selkies"
+      VALUE "ProductVersion", "${VERSION}"
+      VALUE "FileVersion", "${VERSION}"
+      VALUE "FileDescription", "${what}"
+      VALUE "InternalName", "${program}"
+      VALUE "OriginalFilename", "${program}.exe"
+      VALUE "LegalCopyright", "The Selkies contributors; licenses in THIRD-PARTY-NOTICES.txt"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+EOF
+    "${CROSS}-windres" --codepage=65001 "${BUILD}/${program}.rc" "${BUILD}/${program}.res.o"
+    cargo rustc --profile "${PROFILE}" --locked --target "${TARGET}" -p "${program}" --bin "${program}" -- \
+        -C link-arg="${BUILD}/${program}.res.o"
     cp "${CARGO_TARGET_DIR}/${TARGET}/${PROFILE}/${program}.exe" "${OUT}/"
     imports="$("${CROSS}-objdump" -p "${OUT}/${program}.exe" | sed -n 's/^.*DLL Name: //p' | sort -fu)"
     [ -n "${imports}" ] || { echo "build.sh: ${program}.exe imports nothing" >&2; exit 1; }
