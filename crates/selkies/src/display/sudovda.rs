@@ -152,17 +152,18 @@ pub trait Host {
 /// The monitor this server has.
 #[derive(Default)]
 pub struct Own {
-    monitor: Option<(Slot, String)>,
+    /// Its slot, the name of its display, and the rate it was made with, the highest it has.
+    monitor: Option<(Slot, String, u32)>,
 }
 
 impl Own {
     /// The name of the monitor's display.
     pub fn name(&self) -> Option<&str> {
-        self.monitor.as_ref().map(|(_, name)| name.as_str())
+        self.monitor.as_ref().map(|(_, name, _)| name.as_str())
     }
 
     /// Have the primary display show `mode` on a monitor of this server's: the one there is, where
-    /// it offers the size, or a new one in its place. Its size, which is the one before where no
+    /// it offers the size at that rate, or a new one in its place. Its size, which is the one before where no
     /// new one came to be.
     ///
     /// # Errors
@@ -170,7 +171,8 @@ impl Own {
     pub fn fit(&mut self, host: &mut impl Host, mode: Mode) -> Result<(u32, u32), String> {
         let wanted = (mode.width, mode.height);
         let shown = self.name().and_then(|name| host.size(name));
-        if let (Some(size), Some(name)) = (shown, self.name()) {
+        let fast = matches!(&self.monitor, Some((.., rate)) if *rate >= mode.rate);
+        if let (Some(size), Some(name)) = (shown.filter(|_| fast), self.name()) {
             let fits = size == wanted || host.set(name, mode);
             if fits && host.promote(name, false).is_ok() {
                 return Ok(wanted);
@@ -200,7 +202,7 @@ impl Own {
         });
         match made {
             Ok((name, size)) => {
-                if let Some((old, _)) = self.monitor.replace((slot, name)) {
+                if let Some((old, ..)) = self.monitor.replace((slot, name, mode.rate)) {
                     host.remove(old);
                 }
                 Ok(size)
@@ -214,7 +216,7 @@ impl Own {
 
     /// Take the monitor away.
     pub fn remove(&mut self, host: &mut impl Host) {
-        if let Some((slot, _)) = self.monitor.take() {
+        if let Some((slot, ..)) = self.monitor.take() {
             host.remove(slot);
         }
     }
@@ -413,5 +415,16 @@ mod tests {
         assert_eq!(mode(0, 600, None), None);
         assert_eq!(mode(800, -1, None), None);
         assert_eq!(mode(1_000_000, 600, None), None);
+    }
+
+    #[test]
+    fn a_faster_stream_gets_a_faster_monitor() {
+        let mut host = Fake::default();
+        let mut own = Own::default();
+        own.fit(&mut host, PAGE).unwrap();
+        let before = host.did.len();
+        let faster = Mode { rate: 144, ..PAGE };
+        own.fit(&mut host, faster).unwrap();
+        assert!(host.did.len() > before, "still at 60: {:?}", host.did);
     }
 }
