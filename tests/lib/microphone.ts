@@ -9,7 +9,7 @@
 // and the server's SelkiesVirtualMic read back through pactl.
 import { spawnSync } from 'node:child_process';
 
-import type { Browser, Page } from '@playwright/test';
+import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { chromium } from '@playwright/test';
 
 import { BROWSER_ARGS } from './browsers.ts';
@@ -81,14 +81,15 @@ export const waitStatus = (page: Page, value: boolean, timeoutS = 20): Promise<b
  * names: the headless shell has no media capture. The fake device plays a
  * tone into getUserMedia. Without `granted` the page starts with no
  * microphone permission, as one that has not asked yet: Chromium names no
- * device to it.
+ * device to it. `prepare` readies the context before the page opens.
  */
-export async function launchMic(url: string, mode: string, granted = true): Promise<[Browser, Page, string[]]> {
+export async function launchMic(url: string, mode: string, granted = true, prepare?: (context: BrowserContext) => Promise<void>): Promise<[Browser, Page, string[]]> {
     const executablePath = process.env.E2E_CHROME || undefined;
     const browser = await chromium.launch({ headless: true, args: [...BROWSER_ARGS, '--use-fake-device-for-media-stream'], ...(executablePath ? { executablePath } : { channel: 'chromium' }) });
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, permissions: granted ? ['microphone'] : [] });
     await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';` });
     await ctx.addInitScript({ content: MIC_JS });
+    await prepare?.(ctx);
     const page = await ctx.newPage();
     const errors: string[] = [];
     page.on('pageerror', (e) => errors.push(String(e)));
