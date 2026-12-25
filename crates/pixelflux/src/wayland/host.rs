@@ -2128,16 +2128,16 @@ impl HostSession {
     }
 
     /// Type `text` as keys over the live EIS keyboard, binding what the host's layout lacks;
-    /// false where the host cannot have its keymap set, so the caller types it another way.
-    /// A Mutter without `SetKeymap` says so once a session, as a warning.
+    /// false where the host cannot have its keymap set or the EIS session has just ended, so
+    /// the caller types it another way. A Mutter without `SetKeymap` says so once a session,
+    /// as a warning.
     pub fn type_text(&self, text: &str) -> bool {
         let Some(live) = self.portal_ei() else {
             return false;
         };
         let ei = live.ei().unwrap();
         if ei.types_text() {
-            ei.type_text(text);
-            return true;
+            return ei.type_text(text);
         }
         if live.session.on_mutter() {
             ei.note_unbindable(text.chars().count());

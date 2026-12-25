@@ -207,14 +207,16 @@ impl EiInjector {
         self.alive.load(Ordering::Relaxed)
     }
 
-    fn push(&self, cmd: Cmd) {
+    /// Queue `cmd` for the worker; whether it was queued, the worker still running.
+    fn push(&self, cmd: Cmd) -> bool {
         if !self.alive() {
-            return;
+            return false;
         }
         self.queue.lock().unwrap().push(cmd);
         if let Some(wake) = &self.wake {
             let _ = nix_write(wake.as_raw_fd());
         }
+        true
     }
 
     /// Queue absolute motion to the logical point (`x`, `y`). `output_fraction`, the point as a
@@ -264,9 +266,9 @@ impl EiInjector {
     }
 
     /// Type `text` as keys after the keys queued before it, binding the characters the active
-    /// layout lacks to spare keys.
-    pub(crate) fn type_text(&self, text: &str) {
-        self.push(Cmd::Text(text.to_string()));
+    /// layout lacks to spare keys; whether the worker took it, false once the session ended.
+    pub(crate) fn type_text(&self, text: &str) -> bool {
+        self.push(Cmd::Text(text.to_string()))
     }
 
     /// Say that `count` characters go to another way of typing text, this Mutter session having
@@ -1756,6 +1758,8 @@ mod tests {
     enum Ctl {
         Set(Option<String>, u32, mpsc::Sender<Result<(), String>>),
         Switch(String, u32, mpsc::Sender<()>),
+        /// The EIS connection closed, as when the session ends.
+        Close,
     }
 
     /// The fake Mutter's `SetKeymap`, as an injector calls it.
@@ -1995,6 +1999,7 @@ mod tests {
                     base = text;
                     let _ = done.send(());
                 }
+                Ok(Ctl::Close) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
@@ -2355,6 +2360,21 @@ mod tests {
         injector.key(53, None, true);
         injector.key(53, None, false);
         assert_eq!(mutter.wait_typed("ax"), "ax");
+    }
+
+    /// Text handed over once the EIS session has ended is not taken, so the caller types it
+    /// another way.
+    #[test]
+    fn text_handed_over_after_the_session_ended_is_not_taken() {
+        let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
+        let injector = mutter.injector();
+        assert!(injector.type_text("é"));
+        mutter.ctl.send(Ctl::Close).unwrap();
+        let deadline = std::time::Instant::now() + PATIENCE;
+        while injector.alive() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!injector.type_text("é"));
     }
 
     /// The injector, run against a minimal in-process EIS server, emits the protocol a
