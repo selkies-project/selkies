@@ -43,6 +43,7 @@ const SHIFT_L: u32 = 0xffe1;
 const ISO_LEVEL3_SHIFT: u32 = 0xfe03;
 
 /// The compositor's keymap, and characters its layouts lack bound to its spare keys.
+#[derive(Clone)]
 pub(crate) struct TextKeymap {
     base: String,
     /// Per layout, each keysym's key (xkb keycode) and level, the lowest level first.

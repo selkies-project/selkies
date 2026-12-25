@@ -549,6 +549,9 @@ struct Worker {
     /// The keyboard [`Worker::lift_held`] released the held keys on, until they are pressed
     /// again.
     lifted: Option<ei::Device>,
+    /// The text keymap the desktop holds, binds and all, as of the last keyboard taken: what
+    /// [`Worker::text`] goes back to when a change is refused.
+    applied: Option<TextKeymap>,
 }
 
 impl Worker {
@@ -603,6 +606,7 @@ impl Worker {
             retry_at: None,
             retry,
             lifted: None,
+            applied: None,
         };
         let _ = worker.context.flush();
 
@@ -713,7 +717,7 @@ impl Worker {
         }
         if fds[2].revents & broken != 0 {
             self.link = None;
-            self.give_up("the keymap thread has ended");
+            self.give_up("the keymap thread has ended", false);
         }
         if fds[1].revents & libc::POLLIN != 0 {
             let mut buf = [0u8; 64];
@@ -882,6 +886,7 @@ impl Worker {
         if let Some(cycle) = self.cycle.as_ref().filter(|c| c.deadline.is_some()) {
             if cycle.want.is_empty() && !marked {
                 self.text = TextKeymap::new(text);
+                self.applied = self.text.clone();
                 return true;
             }
             if !cycle.want.is_empty()
@@ -902,6 +907,7 @@ impl Worker {
             return false;
         }
         self.text = TextKeymap::new(text);
+        self.applied = self.text.clone();
         self.standing = false;
         match self.cycle.as_mut() {
             Some(cycle) if cycle.deadline.is_some() => cycle.stale = true,
@@ -919,6 +925,9 @@ impl Worker {
             return;
         };
         self.standing = !cycle.want.is_empty();
+        if self.standing {
+            self.applied = self.text.clone();
+        }
         if cycle.stale {
             self.give_back_later();
         }
@@ -1128,13 +1137,15 @@ impl Worker {
                 .as_mut()
                 .and_then(|link| link.ask(keymap, self.layout));
             if cycle.call.is_none() {
-                self.give_up("the keymap thread has ended");
+                self.give_up("the keymap thread has ended", true);
             }
             return;
         }
         if cycle.deadline.is_some_and(|at| now >= at) {
-            self.lifted = None;
-            self.give_up("the desktop's keyboard did not come back after a keymap change");
+            self.give_up(
+                "the desktop's keyboard did not come back after a keymap change",
+                false,
+            );
         }
     }
 
@@ -1145,20 +1156,25 @@ impl Worker {
             if let Err(e) = answer
                 && self.cycle.as_ref().is_some_and(|c| c.call == Some(call))
             {
-                self.give_up(&e);
+                self.give_up(&e, true);
             }
         }
     }
 
-    /// Stop waiting for the keymap change: the characters it was to bind are not typed, and the
-    /// keys held are pressed again on the keyboard they were released on, which stays. Not after
-    /// a change that timed out: Mutter may still carry it out, the held keys are pressed again on
-    /// the keyboard it brings, and pressed on both they would stay down on the seat.
-    fn give_up(&mut self, why: &str) {
+    /// Stop waiting for the keymap change: the characters it was to bind are not typed. Where it
+    /// is `settled` that the desktop keeps its keymap (the change was refused, or never asked
+    /// for), the keys held are pressed again on the keyboard they were released on, and the binds
+    /// it holds stay in use. Otherwise Mutter may still carry the change out: the held keys are
+    /// pressed again on the keyboard it brings, pressed on both they would stay down on the seat,
+    /// and which binds stand is learned from the keyboard that comes, so none counts until then.
+    fn give_up(&mut self, why: &str, settled: bool) {
         let Some(cycle) = self.cycle.take() else {
             return;
         };
         crate::log::debug!("[HostCapture] keymap change given up: {why}");
+        if !settled {
+            self.lifted = None;
+        }
         if let Some(lifted) = self.lifted.take()
             && let Some(i) = self
                 .devices
@@ -1172,8 +1188,12 @@ impl Worker {
             self.last_key = Instant::now();
             return;
         }
-        let base = self.text.as_ref().map(TextKeymap::base).map(str::to_string);
-        self.text = base.and_then(TextKeymap::new);
+        self.text = if settled {
+            self.applied.clone()
+        } else {
+            let base = self.text.as_ref().map(TextKeymap::base).map(str::to_string);
+            base.and_then(TextKeymap::new)
+        };
         if let Some(Cmd::Text(text)) = self.pending.front_mut() {
             let left: String = text
                 .chars()
