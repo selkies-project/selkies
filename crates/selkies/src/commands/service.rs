@@ -52,6 +52,7 @@ use windows::Win32::Security::{
     DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS,
     TOKEN_DUPLICATE, TokenPrimary, TokenSessionId,
 };
+use windows::Win32::Storage::FileSystem::READ_CONTROL;
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::EventLog::{
     DeregisterEventSource, EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE, REPORT_EVENT_TYPE,
@@ -79,10 +80,13 @@ use windows::Win32::System::Services::{
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
     GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, PROCESS_INFORMATION,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows::core::{Error, HSTRING, PCWSTR, PWSTR, w};
 
+use selkies_winsec::acl::{Descriptor, SYSTEM, token_user};
 use selkies_winsec::files::{Others, check_for_one_user};
 
 use crate::secure_desktop::helper;
@@ -660,6 +664,25 @@ struct Start<'a> {
     input: &'a io::PipeReader,
     /// Another pipe it inherits, whose handle its arguments name.
     asks: Option<&'a io::PipeWriter>,
+    /// Who may do what to the process, or the default: its user may do everything.
+    list: Option<&'a Descriptor>,
+}
+
+/// What a user's programs may do to a server that has a helper: see it, wait for it, and end it.
+/// Writing its memory, starting a thread in it, and taking its handles, the helper's pipe among them,
+/// are left out.
+const WATCH: u32 = PROCESS_QUERY_INFORMATION.0
+    | PROCESS_QUERY_LIMITED_INFORMATION.0
+    | PROCESS_SYNCHRONIZE.0
+    | PROCESS_TERMINATE.0
+    | READ_CONTROL.0;
+
+/// The list of the process of a server that has a helper, for a server of `user`'s: SYSTEM's, so that
+/// the user's programs cannot change it back. It makes taking the server over dearer and keeps
+/// nobody from it: the threads the server starts are open to its user, whose environment and files
+/// steer it too.
+fn watched_list(user: &str) -> String {
+    format!("O:{SYSTEM}D:P(A;;GA;;;{SYSTEM})(A;;{WATCH:#x};;;{user})")
 }
 
 /// A process of the service's, in a job of its own.
@@ -776,6 +799,7 @@ impl Windows {
             hStdInput: HANDLE(start.input.as_raw_handle()),
             ..Default::default()
         };
+        let list = start.list.map(Descriptor::attributes);
         let inherit = |handle| {
             // SAFETY: the handle is open for as long as `start` borrows it.
             unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
@@ -793,7 +817,7 @@ impl Windows {
                         Some(start.token),
                         PCWSTR::null(),
                         Some(PWSTR(line.as_mut_ptr())),
-                        None,
+                        list.as_ref().map(std::ptr::from_ref),
                         None,
                         true,
                         CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
@@ -841,6 +865,7 @@ impl Windows {
             folder: None,
             input: &reads,
             asks: Some(&writes),
+            list: None,
         })?;
         drop((reads, writes));
         let input = Arc::new(Mutex::new(Some(answers)));
@@ -896,6 +921,12 @@ impl Host for Windows {
         let token = HANDLE(token.as_raw_handle());
         let (block, home) =
             Self::surroundings(token).map_err(|error| format!("no user environment: {error}"))?;
+        let list = if self.helped {
+            let list = token_user(token).and_then(|user| Descriptor::parse(&watched_list(&user)));
+            Some(list.map_err(|error| format!("no list for the server: {error}"))?)
+        } else {
+            None
+        };
         let args: Vec<&str> = self.args.iter().map(String::as_str).collect();
         let (output, input) = io::pipe().map_err(|error| format!("no pipe: {error}"))?;
         // Its log goes into its user's state directory, which the server opens itself: the service
@@ -907,6 +938,7 @@ impl Host for Windows {
             folder: (!home.is_empty()).then_some(&home),
             input: &output,
             asks: None,
+            list: list.as_ref(),
         })?;
         let process = Arc::new(started.process);
         let (awaited, events) = (process.clone(), self.events.clone());
@@ -1284,6 +1316,65 @@ mod tests {
         assert_eq!(hear(&mut &[helper::PRESS; 2][..], || false), None);
     }
 
+    /// A service that starts this program, and the token it does so with, this process's own.
+    fn own() -> (Windows, OwnedHandle) {
+        let host = Windows {
+            program: std::env::current_exe().unwrap(),
+            args: Vec::new(),
+            helped: true,
+            events: channel().0,
+        };
+        let mut token = HANDLE::default();
+        // SAFETY: the token of this process, which is the caller's to close.
+        let token = unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut token).unwrap();
+            OwnedHandle::from_raw_handle(token.0)
+        };
+        (host, token)
+    }
+
+    /// Without the owner, whom only SYSTEM may name.
+    #[test]
+    fn a_users_program_watches_a_server_with_a_helper_and_does_not_reach_into_it() {
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_VM_OPERATION,
+            PROCESS_VM_READ, PROCESS_VM_WRITE,
+        };
+        let (host, token) = own();
+        let (reads, _writes) = io::pipe().unwrap();
+        let user = token_user(HANDLE(token.as_raw_handle())).unwrap();
+        let list = watched_list(&user);
+        let list = Descriptor::parse(&list[list.find("D:").unwrap()..]).unwrap();
+        let started = host
+            .launch(&Start {
+                token: HANDLE(token.as_raw_handle()),
+                args: &["no_test_of_this_name"],
+                environment: None,
+                folder: None,
+                input: &reads,
+                asks: None,
+                list: Some(&list),
+            })
+            .unwrap();
+        let may = |rights| {
+            // SAFETY: the process is held open, so the number is its own, and the handle is closed.
+            unsafe { OpenProcess(rights, false, started.number) }
+                .map(|process| drop(unsafe { OwnedHandle::from_raw_handle(process.0) }))
+                .is_ok()
+        };
+        for right in [
+            PROCESS_VM_WRITE,
+            PROCESS_VM_OPERATION,
+            PROCESS_VM_READ,
+            PROCESS_CREATE_THREAD,
+            PROCESS_DUP_HANDLE,
+        ] {
+            assert!(!may(right), "{right:?}");
+        }
+        assert!(may(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE));
+        assert!(may(PROCESS_QUERY_INFORMATION | PROCESS_TERMINATE));
+    }
+
     /// The helper of a test, which this program is when the test starts itself with the number of the
     /// handle it may ask through.
     const ASKS: &str = "SELKIES_TEST_HELPER_ASKS";
@@ -1299,18 +1390,7 @@ mod tests {
             asks.write_all(&[helper::PRESS]).unwrap();
             std::process::exit(0);
         }
-        let mut token = HANDLE::default();
-        // SAFETY: the token of this process, which is this test's to close.
-        let token = unsafe {
-            OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut token).unwrap();
-            OwnedHandle::from_raw_handle(token.0)
-        };
-        let host = Windows {
-            program: std::env::current_exe().unwrap(),
-            args: Vec::new(),
-            helped: true,
-            events: channel().0,
-        };
+        let (host, token) = own();
         let (reads, _answers) = io::pipe().unwrap();
         let (mut asked, writes) = io::pipe().unwrap();
         let handle = writes.as_raw_handle().addr().to_string();
@@ -1323,6 +1403,7 @@ mod tests {
                 folder: None,
                 input: &reads,
                 asks: Some(&writes),
+                list: None,
             })
             .unwrap();
         drop(writes);

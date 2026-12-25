@@ -238,8 +238,13 @@
   speaks only to a pipe SYSTEM owns, and lets its owner identify and not impersonate it.
   So a server an attacker took over has what the person at the keyboard has and no more: it sees and answers prompts for
   administrator rights and the lock screen, which with an administrator's session is a way to administrator rights,
-  and is why this is off by default. More than that, input to the user's own desktop through the helper among it, is a
-  defect. Another local account reaches nothing: at most it takes the pipe's name first, and nothing is shown.
+  and is why this is off by default. Any program of the signed-in user is such an attacker: it has the server's own
+  account and integrity, steers its environment and files, and so can raise a prompt and approve it with no page and no
+  password. With the setting on, UAC is no boundary between that user's programs and administrator rights where the user
+  is an administrator, which `docs/windows.md` and the setting's help say. The service gives the server's process a list
+  of SYSTEM's that keeps the user's programs from its memory and handles, which raises the cost and is no boundary: its
+  threads and what it reads stay the user's. More than that, input to the user's own desktop through the helper among
+  it, is a defect. Another local account reaches nothing: at most it takes the pipe's name first, and nothing is shown.
 
 ## Components that matter most / least
 - Most: authentication and role checks (a viewer or slot token must never reach input, files, the clipboard or

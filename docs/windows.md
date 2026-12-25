@@ -69,7 +69,11 @@ selkies.exe service install --secure-desktop=true --port 8080 --basic-auth-passw
 
 While that desktop is up, the stream shows it, the keyboard and the mouse go to it, and the key frame at each switch keeps every client on the stream. `Ctrl+Alt+Del` from a controller, such as the chord under **More keys** of the touch keyboard, opens the security screen of Windows; the service writes each one to the Application log. It takes the policy **Disable or enable software Secure Attention Sequence** (Computer Configuration, Administrative Templates, Windows Components, Windows Logon Options). Where that is not configured, the service allows itself the one call and puts the policy back. Where it is configured and leaves services out, nothing is pressed.
 
-Whoever drives the session, a collaborator included, can then approve a prompt for administrator rights as the person at the keyboard can: with one click where the user is an administrator, with a password where not. Leave this off where a client should not have that. The window of a program that runs as administrator still takes no input from the server, and neither a pen nor the clipboard reaches that desktop. The setting has no effect in the environment of the user or on a server started by hand, whose log says so.
+Whoever drives the session, a collaborator included, can then approve a prompt for administrator rights as the person at the keyboard can: with one click where the user is an administrator, with a password where not. Leave this off where a client should not have that.
+
+The same goes for every program the signed-in user runs. The server has that user's rights and no more, so any program of the user can take it over, and through it ask for administrator rights and approve the prompt by itself, without a client, a click, or a password where the user is an administrator. With the setting on, User Account Control no longer keeps a program of an administrator from administrator rights. The service lets no program of the user open the server's process to write in it, which makes this harder and does not prevent it. Turn the setting on where you trust what the user runs as you trust an administrator, or let the user who streams be none, so that a prompt asks for the password of one.
+
+The window of a program that runs as administrator still takes no input from the server, and neither a pen nor the clipboard reaches that desktop. The setting has no effect in the environment of the user or on a server started by hand, whose log says so.
 
 ## What works
 

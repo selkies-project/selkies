@@ -2767,7 +2767,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "secure_desktop",
         kind: Kind::Bool,
         default: "False",
-        help: "On Windows, show the lock screen and the prompts for administrator rights and let those who drive the session answer them, and let a controller press Ctrl+Alt+Del. It takes the service (selkies service install) and counts only among its arguments: the service then starts a helper that runs as SYSTEM beside the server, which keeps the user's rights. Who controls the session can then approve a prompt as the person at the keyboard can. No effect elsewhere.",
+        help: "On Windows, show the lock screen and the prompts for administrator rights and let those who drive the session answer them, and let a controller press Ctrl+Alt+Del. It takes the service (selkies service install) and counts only among its arguments: the service then starts a helper that runs as SYSTEM beside the server, which keeps the user's rights. Who controls the session can then approve a prompt as the person at the keyboard can, and so can any program that runs as the signed-in user, by way of the server: with an administrator signed in, prompts then hold back no program of theirs. No effect elsewhere.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
