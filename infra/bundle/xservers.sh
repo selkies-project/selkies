@@ -178,14 +178,14 @@ d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libxshmfence-1.3.
 autotools "${d}"
 # FreeType, through which libXfont2 opens the scalable core fonts (Type1, TrueType)
 # a distribution installs for the X11 applications that ask for them
-d="$(fetch https://downloads.sourceforge.net/project/freetype/freetype2/2.13.3/freetype-2.13.3.tar.xz \
-    0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289)"
+d="$(fetch https://downloads.sourceforge.net/project/freetype/freetype2/2.15.0/freetype-2.15.0.tar.xz \
+    93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5)"
 autotools "${d}" --with-zlib=yes --with-bzip2=no --with-png=no --with-harfbuzz=no --with-brotli=no
-d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libfontenc-1.1.8.tar.xz \
-    7b02c3d405236e0d86806b1de9d6868fe60c313628b38350b032914aa4fd14c6)"
+d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libfontenc-1.1.10.tar.xz \
+    daa186a49e3cc2b6fc585ca09971351e6f010f618abc6a164eda82e42e4aa4d6)"
 autotools "${d}"
-d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libXfont2-2.0.7.tar.xz \
-    8b7b82fdeba48769b69433e8e3fbb984a5f6bf368b0d5f47abeec49de3e58efb)"
+d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libXfont2-2.0.10.tar.xz \
+    cef1f4ad9cd69f439bb1ac484bdc8f9d7f8e70215b92d8ca86b96e31513e5f9c)"
 autotools "${d}" --disable-devel-docs --disable-selective-werror
 d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libxkbfile-1.1.3.tar.xz \
     a9b63eea997abb9ee6a8b4fbb515831c841f471af845a09de443b28003874bec)"
