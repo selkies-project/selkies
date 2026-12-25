@@ -3418,6 +3418,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			videoElement.className = 'video';
 			videoElement.autoplay = true;
 			videoElement.playsInline = true;
+			// Firefox shows its picture-in-picture button over a video the pointer is on, also through the input
+			// overlay, and the click made there never reaches the page. Set before the video has a duration, which
+			// is when Firefox decides; the button in its address bar stays.
+			if (/Firefox/.test(navigator.userAgent)) videoElement.disablePictureInPicture = true;
 			// WebKit can refuse the track's play() and start the video by itself
 			// moments later; the button its refusal showed then has nothing to start.
 			videoElement.addEventListener('playing', (): void => {

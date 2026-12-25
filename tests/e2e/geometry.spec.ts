@@ -17,12 +17,13 @@
 // stay on that display's edge while it drags nothing, and so has a click made
 // there, where the neighbor's first column is the very next pixel. A manual
 // resolution shown exactly has to start on a whole pixel, or the browser draws
-// it one further than the pointer is mapped from. All are read back from the X
-// server, over both transports.
+// it one further than the pointer is mapped from. Firefox's picture-in-picture
+// button over a WebRTC stream has to stay away, since it takes the clicks made
+// on it. All are read back from the X server, over both transports.
 import type { BrowserContext, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
-import { launchChromium } from '../lib/browsers.ts';
+import { launchBrowser, launchChromium } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
 import { sleep, suiteOf } from '../lib/env.ts';
 import { Host, type InputEvent, type InputWatch } from '../lib/host.ts';
@@ -189,3 +190,40 @@ for (const mode of ['websockets', 'webrtc']) {
         });
     }
 }
+
+test('webrtc firefox-button', async () => {
+    const res = new Checks('geometry-webrtc-firefox-button');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        const { url } = await host.start({ label: 'webrtc-firefox', mode: 'webrtc' });
+        const watch = await host.watchInput(true);
+        const browser = await launchBrowser('firefox');
+        try {
+            const page = await (await browser.newContext({ viewport: { width: WIDTH, height: HEIGHT } })).newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            const shown = await waitWrVideo(page);
+            res.check('the page streams', shown !== null, shown);
+            await sleep(1500);
+            // The button comes up at the right, some way down, once the pointer has rested on the video.
+            const lost: string[] = [];
+            for (const x of [WIDTH - 95, WIDTH - 60, WIDTH - 25]) {
+                for (let y = HEIGHT * 0.3; y <= HEIGHT * 0.8; y += HEIGHT * 0.05) {
+                    const from = (await watch.events()).length;
+                    await page.mouse.move(x, y);
+                    await sleep(120);
+                    await page.mouse.down();
+                    await page.mouse.up();
+                    await sleep(120);
+                    const got = await buttons(watch, from);
+                    if (got.length !== 2) lost.push(`${x},${y}`);
+                }
+            }
+            res.check('every click down the right side reaches the session', lost.length === 0, lost);
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});
