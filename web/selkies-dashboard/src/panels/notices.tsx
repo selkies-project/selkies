@@ -22,7 +22,7 @@
  * arrive while the user is somewhere else in the interface.
  * @module
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type FocusEvent } from "react";
 import { toast, Toaster as Sonner } from "sonner";
 import { Printer, TriangleAlert, CircleCheck, Info, OctagonX, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -43,20 +43,42 @@ const COPIED_TOAST_ID = "clipboard-files";
 /** How long a copy of files is offered. */
 const COPIED_TOAST_MS = 15000;
 
-/** The toaster, following the theme, with the kit's icons. */
+/**
+ * The toaster, following the theme, with the kit's icons. It is outside the
+ * dashboard's root, so it says itself that its keys are not the session's. A
+ * toast takes the focus of any press on it, its text included, so that holds
+ * for a focus the keyboard brings alone: with one a pointer's press brought,
+ * its user types on in the session.
+ */
 export function Toaster() {
   const { resolvedTheme } = useTheme();
+  const [pressed, setPressed] = useState(false);
+  const pressing = useRef(false);
+  const pressFocused = useRef<EventTarget | null>(null);
+  const onMouseDownCapture = () => {
+    pressing.current = true;
+    setPressed(true);
+    setTimeout(() => { pressing.current = false; });
+  };
+  const onFocusCapture = ({ target }: FocusEvent) => {
+    if (pressing.current) pressFocused.current = target;
+    // A window that comes back to the front gives the focus to what had it.
+    else if (target !== pressFocused.current) setPressed(false);
+  };
   return (
-    <Sonner position="bottom-right" richColors closeButton theme={resolvedTheme} className="toaster group"
-      icons={{
-        success: <CircleCheck className="size-4" />,
-        info: <Info className="size-4" />,
-        warning: <TriangleAlert className="size-4" />,
-        error: <OctagonX className="size-4" />,
-        loading: <Loader2 className="size-4 animate-spin" />,
-      }}
-      style={{ "--normal-bg": "var(--popover)", "--normal-text": "var(--popover-foreground)", "--normal-border": "var(--border)", "--border-radius": "var(--radius)" }}
-    />
+    <div onMouseDownCapture={onMouseDownCapture} onFocusCapture={onFocusCapture}>
+      <Sonner position="bottom-right" richColors closeButton theme={resolvedTheme} className={pressed ? "toaster group" : "toaster group allow-native-input"}
+        containerAriaLabel={t("notifications.title")} toastOptions={{ closeButtonAriaLabel: t("common.close") }}
+        icons={{
+          success: <CircleCheck className="size-4" />,
+          info: <Info className="size-4" />,
+          warning: <TriangleAlert className="size-4" />,
+          error: <OctagonX className="size-4" />,
+          loading: <Loader2 className="size-4 animate-spin" />,
+        }}
+        style={{ "--normal-bg": "var(--popover)", "--normal-text": "var(--popover-foreground)", "--normal-border": "var(--border)", "--border-radius": "var(--radius)" }}
+      />
+    </div>
   );
 }
 

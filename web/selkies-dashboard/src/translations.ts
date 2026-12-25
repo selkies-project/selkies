@@ -307,6 +307,7 @@ const en: Dictionary = {
         commandsDisabled: "App installation is unavailable: remote commands are disabled on this server (SELKIES_COMMAND_ENABLED).",
     },
     notifications: {
+        title: "Notifications",
         errorPrefix: "Error:",
         unknownError: "An unknown error occurred.",
         copiedTitle: "Copied: {label}",
@@ -832,6 +833,7 @@ const es: Dictionary = {
         commandsDisabled: "La instalación de aplicaciones no está disponible: los comandos remotos están deshabilitados en este servidor (SELKIES_COMMAND_ENABLED).",
     },
     notifications: {
+        title: "Notificaciones",
         errorPrefix: "Error:",
         unknownError: "Ocurrió un error desconocido.",
         copiedTitle: "Copiado: {label}",
@@ -1357,6 +1359,7 @@ const zh_cn: Dictionary = {
         commandsDisabled: "应用安装不可用：此服务器已禁用远程命令（SELKIES_COMMAND_ENABLED）。",
     },
     notifications: {
+        title: "通知",
         errorPrefix: "错误:",
         unknownError: "发生未知错误。",
         copiedTitle: "已复制: {label}",
@@ -1882,6 +1885,7 @@ const zh_tw: Dictionary = {
         commandsDisabled: "無法安裝應用程式：此伺服器已停用遠端指令（SELKIES_COMMAND_ENABLED）。",
     },
     notifications: {
+        title: "通知",
         errorPrefix: "錯誤:",
         unknownError: "發生未知的錯誤。",
         copiedTitle: "已複製: {label}",
@@ -2407,6 +2411,7 @@ const hi: Dictionary = {
         commandsDisabled: "ऐप इंस्टॉलेशन उपलब्ध नहीं है: इस सर्वर पर रिमोट कमांड अक्षम हैं (SELKIES_COMMAND_ENABLED)।",
     },
     notifications: {
+        title: "सूचनाएँ",
         errorPrefix: "त्रुटि:",
         unknownError: "एक अज्ञात त्रुटि हुई।",
         copiedTitle: "कॉपी किया गया: {label}",
@@ -2932,6 +2937,7 @@ const pt: Dictionary = {
         commandsDisabled: "A instalação de aplicativos está indisponível: os comandos remotos estão desativados neste servidor (SELKIES_COMMAND_ENABLED).",
     },
     notifications: {
+        title: "Notificações",
         errorPrefix: "Erro:",
         unknownError: "Ocorreu um erro desconhecido.",
         copiedTitle: "Copiado: {label}",
@@ -3457,6 +3463,7 @@ const fr: Dictionary = {
         commandsDisabled: "L'installation d'applications est indisponible : les commandes à distance sont désactivées sur ce serveur (SELKIES_COMMAND_ENABLED).",
     },
     notifications: {
+        title: "Notifications",
         errorPrefix: "Erreur :",
         unknownError: "Une erreur inconnue s'est produite.",
         copiedTitle: "Copié : {label}",
@@ -3982,6 +3989,7 @@ const ru: Dictionary = {
         commandsDisabled: "Установка приложений недоступна: удалённые команды на этом сервере отключены (SELKIES_COMMAND_ENABLED).",
     },
     notifications: {
+        title: "Уведомления",
         errorPrefix: "Ошибка:",
         unknownError: "Произошла неизвестная ошибка.",
         copiedTitle: "Скопировано: {label}",
@@ -4510,6 +4518,7 @@ const de: Dictionary = {
         commandsDisabled: "Die App-Installation ist nicht verfügbar: Remote-Befehle sind auf diesem Server deaktiviert (SELKIES_COMMAND_ENABLED).",
     },
     notifications: {
+        title: "Benachrichtigungen",
         errorPrefix: "Fehler:",
         unknownError: "Ein unbekannter Fehler ist aufgetreten.",
         copiedTitle: "Kopiert: {label}",
@@ -5035,6 +5044,7 @@ const tr: Dictionary = {
         commandsDisabled: "Uygulama kurulumu kullanılamıyor: bu sunucuda uzaktan komutlar devre dışı (SELKIES_COMMAND_ENABLED).",
     },
     notifications: {
+        title: "Bildirimler",
         errorPrefix: "Hata:",
         unknownError: "Bilinmeyen bir hata oluştu.",
         copiedTitle: "Kopyalandı: {label}",
@@ -5560,6 +5570,7 @@ const it: Dictionary = {
         commandsDisabled: "L'installazione delle app non è disponibile: i comandi remoti sono disabilitati su questo server (SELKIES_COMMAND_ENABLED).",
     },
     notifications: {
+        title: "Notifiche",
         errorPrefix: "Errore:",
         unknownError: "Si è verificato un errore sconosciuto.",
         copiedTitle: "Copiato: {label}",
@@ -6085,6 +6096,7 @@ const nl: Dictionary = {
         commandsDisabled: "App-installatie is niet beschikbaar: externe opdrachten zijn uitgeschakeld op deze server (SELKIES_COMMAND_ENABLED).",
     },
     notifications: {
+        title: "Meldingen",
         errorPrefix: "Fout:",
         unknownError: "Er is een onbekende fout opgetreden.",
         copiedTitle: "Gekopieerd: {label}",
@@ -6610,6 +6622,7 @@ const ar: Dictionary = {
         commandsDisabled: "تثبيت التطبيق غير متاح: الأوامر عن بُعد معطلة على هذا الخادم (SELKIES_COMMAND_ENABLED).",
     },
     notifications: {
+        title: "الإشعارات",
         errorPrefix: "خطأ:",
         unknownError: "حدث خطأ غير معروف.",
         copiedTitle: "تم النسخ: {label}",
@@ -7143,6 +7156,7 @@ const ko: Dictionary = {
         commandsDisabled: "앱 설치를 사용할 수 없습니다: 이 서버에서 원격 명령이 비활성화되어 있습니다 (SELKIES_COMMAND_ENABLED).",
     },
     notifications: {
+        title: "알림",
         errorPrefix: "오류:",
         unknownError: "알 수 없는 오류가 발생했습니다.",
         copiedTitle: "복사됨: {label}",
@@ -7668,6 +7682,7 @@ const ja: Dictionary = {
         commandsDisabled: "アプリのインストールは利用できません：このサーバーでリモートコマンドが無効になっています（SELKIES_COMMAND_ENABLED）。",
     },
     notifications: {
+        title: "通知",
         errorPrefix: "エラー:",
         unknownError: "不明なエラーが発生しました。",
         copiedTitle: "コピーしました: {label}",
@@ -8193,6 +8208,7 @@ const vi: Dictionary = {
         commandsDisabled: "Không thể cài đặt ứng dụng: các lệnh từ xa đã bị tắt trên máy chủ này (SELKIES_COMMAND_ENABLED).",
     },
     notifications: {
+        title: "Thông báo",
         errorPrefix: "Lỗi:",
         unknownError: "Đã xảy ra lỗi không xác định.",
         copiedTitle: "Đã sao chép: {label}",
@@ -8718,6 +8734,7 @@ const th: Dictionary = {
         commandsDisabled: "การติดตั้งแอปไม่พร้อมใช้งาน: คำสั่งระยะไกลถูกปิดใช้งานบนเซิร์ฟเวอร์นี้ (SELKIES_COMMAND_ENABLED)",
     },
     notifications: {
+        title: "การแจ้งเตือน",
         errorPrefix: "ข้อผิดพลาด:",
         unknownError: "เกิดข้อผิดพลาดที่ไม่รู้จัก",
         copiedTitle: "คัดลอกแล้ว: {label}",
@@ -9243,6 +9260,7 @@ const fil: Dictionary = {
         commandsDisabled: "Hindi available ang pag-install ng app: naka-disable ang mga remote command sa server na ito (SELKIES_COMMAND_ENABLED).",
     },
     notifications: {
+        title: "Mga notipikasyon",
         errorPrefix: "Kamalian:",
         unknownError: "May naganap na hindi kilalang error.",
         copiedTitle: "Kinopya: {label}",
@@ -9768,6 +9786,7 @@ const da: Dictionary = {
         commandsDisabled: "App-installation er ikke tilgængelig: fjernkommandoer er deaktiveret på denne server (SELKIES_COMMAND_ENABLED).",
     },
     notifications: {
+        title: "Notifikationer",
         errorPrefix: "Fejl:",
         unknownError: "Der opstod en ukendt fejl.",
         copiedTitle: "Kopieret: {label}",

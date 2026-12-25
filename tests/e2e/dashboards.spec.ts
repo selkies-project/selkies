@@ -3162,6 +3162,42 @@ async function focusReturnBlock(host: Host, layout: string): Promise<Checks> {
     return res;
 }
 
+/** A toast's buttons take the keyboard's press, which is not the session's, and are named in the page's language; the pointer's press on a toast leaves the keyboard to the session. */
+async function toastKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('toast-keys');
+    await tappedSidebar(host, 'toast-keys', async (page) => {
+        await post(page, { type: 'fileUpload', payload: { status: 'error', fileName: 'toast.txt', message: 'disk full' } });
+        const toast = page.locator('[data-sonner-toast]');
+        const close = toast.locator('[data-close-button]');
+        await close.waitFor({ timeout: 5000 });
+        res.check('its close button is named by the dictionary', await close.getAttribute('aria-label') === 'Close', await close.getAttribute('aria-label'));
+        await close.focus();
+        const sent = await sentBy(page, () => page.keyboard.press('Enter'));
+        await sleep(600);
+        res.check('Enter on it closes the toast', (await toast.count()) === 0);
+        res.check('and is not the session\'s', sent.length === 0, sent);
+
+        await page.mouse.click(1000, 600);
+        await post(page, { type: 'fileUpload', payload: { status: 'start', fileName: 'toast.txt' } });
+        const title = toast.locator('[data-title]');
+        await title.waitFor({ timeout: 5000 });
+        await sleep(600);
+        await title.click();
+        const typed = await sentBy(page, async () => { await page.keyboard.press('a'); await page.keyboard.press('Space'); });
+        res.check('after a click on a toast\'s text what is typed is the session\'s', typed.includes('kd,97') && typed.includes('kd,32'), [typed, await keyboardAt(page)]);
+        await title.dblclick({ position: { x: 12, y: 8 } });
+        const selected = await ev<string>(page, 'String(getSelection())');
+        const beside = await sentBy(page, () => page.keyboard.press('a'));
+        res.check('and the pointer still selects in it, the keys the session\'s', selected.trim() === 'Uploading' && beside.includes('kd,97'), [selected, beside]);
+        await post(page, { type: 'fileUpload', payload: { status: 'error', fileName: 'toast.txt', message: 'disk full' } });
+        await close.focus();
+        const back = await sentBy(page, () => page.keyboard.press('Enter'));
+        await sleep(600);
+        res.check('and the keyboard\'s press on its button is the toast\'s again', (await toast.count()) === 0 && back.length === 0, back);
+    });
+    return res;
+}
+
 /** The file manager's own dialog over it: Escape shuts it alone, and the focus is back on the button that opened it, not behind both. */
 async function nestedDialogBlock(host: Host): Promise<Checks> {
     const res = new Checks('nested-dialog');
@@ -3307,6 +3343,7 @@ const RUNS: Record<string, Run> = {
     'folder-loading': async (h) => [await folderLoadingBlock(h)],
     'handle-keys': async (h) => [await handleKeysBlock(h)],
     'second-screen-keys': async (h) => [await secondScreenKeysBlock(h)],
+    'toast-keys': async (h) => [await toastKeysBlock(h)],
     'nested-dialog': async (h) => [await nestedDialogBlock(h)],
     'hotkey-way': async (h) => [...await perLayout(hotkeyWayBlock)(h), await streamHelpBlock(h)],
     'focus-return': async (h) => [await focusReturnBlock(h, 'wish'), await focusReturnBlock(h, 'edge')],
