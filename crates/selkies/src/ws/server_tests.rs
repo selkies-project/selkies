@@ -803,12 +803,12 @@ async fn what_was_left_out_counts_at_one_check() {
     let (six, _) = check(0.0).await;
     assert!(six > 0 && owner.client().paced());
     settle().await;
-    // Three more right behind that check, and the next one runs late.
+    // Three more right behind that check, and the next one runs 0.7 s late.
     for id in 11..=13u16 {
         capture.deliver(id, id - 1, false);
         settle().await;
     }
-    crate::ws::clock_tests::advance(0.7);
+    crate::ws::clock_tests::advance(1.2);
     let late_ms = (crate::ws::now() - checked_at - 0.5) * 1000.0;
     let (three, stood_ms) = check(late_ms).await;
     assert_eq!(2 * three, six, "stood {stood_ms} ms");
