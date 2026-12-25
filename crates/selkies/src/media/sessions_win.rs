@@ -15,8 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
-use log::{debug, info};
+use log::debug;
 use parking_lot::Mutex;
+use pixelflux::windows::known;
 use tokio::sync::Notify;
 use windows::ApplicationModel::AppInfo;
 use windows::Foundation::TypedEventHandler;
@@ -154,6 +155,10 @@ pub struct Sessions {
 
 /// The sessions for [`super::watch`], where this Windows has them.
 pub fn connect(runtime: &tokio::runtime::Handle) -> Option<Sessions> {
+    if !known::<Manager>() {
+        debug!(target: "media", "This Windows has no media sessions.");
+        return None;
+    }
     let open = async {
         let manager = within(runtime, CALL_TIMEOUT, Manager::RequestAsync()).await?;
         Ok::<_, String>(Sessions::of(runtime.clone(), manager))
@@ -199,7 +204,6 @@ impl Sessions {
             pictures: Mutex::default(),
         };
         sessions.follow();
-        info!(target: "media", "Following the session's media players");
         sessions
     }
 
@@ -347,13 +351,13 @@ impl Source for Sessions {
     async fn introduction(&self, name: &str) -> Introduction {
         let id = super::application(name);
         // Windows has it for an application with a place in the Start menu, from version 2004 on.
-        let known = AppInfo::GetFromAppUserModelId(&HSTRING::from(id))
-            .and_then(|app| app.DisplayInfo()?.DisplayName())
+        let told = known::<AppInfo>()
+            .then(|| AppInfo::GetFromAppUserModelId(&HSTRING::from(id)))
+            .and_then(|app| app.and_then(|app| app.DisplayInfo()?.DisplayName()).ok())
             .map(|title| title.to_string())
-            .ok()
             .filter(|title| !title.is_empty());
         Introduction {
-            title: Some(known.unwrap_or_else(|| application_name(id).to_string())),
+            title: Some(told.unwrap_or_else(|| application_name(id).to_string())),
             ..Introduction::default()
         }
     }
@@ -398,11 +402,12 @@ impl Source for Sessions {
         let picture = offered.map(|(_, picture)| picture.clone());
         Box::pin(async move {
             let picture = picture.ok_or("it is gone")?;
-            // Windows' objects stay on the one thread that reads them.
-            let read = tokio::task::spawn_blocking(move || {
+            // Windows' objects stay on the one thread that reads them, and one that hangs holds no
+            // more than that.
+            let read = artwork::one_at_a_time(&artwork::READING, move || {
                 futures::executor::block_on(bytes(&runtime, &picture))
             });
-            let read = read.await.map_err(|e| e.to_string())??;
+            let read = read.await??;
             artwork::render_bytes(read.into()).await
         })
     }

@@ -78,7 +78,7 @@ pub(super) struct Wgc {
 /// Whether this Windows has the class `C`, for whose sake the `windows` crate otherwise loads any
 /// file named for it (`Windows.Graphics.Capture.dll` and shorter) beside the program: it takes a
 /// class the system does not know for one of the program's own.
-fn known<C: RuntimeName>() -> bool {
+pub fn known<C: RuntimeName>() -> bool {
     let name = HSTRING::from(C::NAME);
     // SAFETY: the name outlives the call, which gives a reference of its own.
     let ask = || unsafe { RoGetActivationFactory::<IUnknown>(&name) };

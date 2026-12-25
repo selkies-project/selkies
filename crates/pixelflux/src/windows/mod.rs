@@ -50,6 +50,7 @@ pub use capture::{ScreenCapture, screenshot_png, shutdown};
 pub(crate) use draw::texture;
 pub use monitors::{Display, OutputDesc, displays};
 pub use recording::{recording_status, start_recording, start_recording_screens, stop_recording};
+pub use wgc::known;
 
 /// The text of a structure's fixed field, up to its first zero.
 pub(crate) fn text(field: &[u16]) -> String {

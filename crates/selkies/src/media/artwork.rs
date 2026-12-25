@@ -51,9 +51,9 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const REDIRECTS: usize = 3;
 const JPEG_QUALITY: u8 = 88;
 
-/// The one file read and the one picture decoded at a time, apart, so a file system that hangs
+/// The one file, or application's picture, read and the one picture decoded at a time, apart, so a file system that hangs
 /// keeps no picture from the web from being shown.
-static READING: Semaphore = Semaphore::const_new(1);
+pub(super) static READING: Semaphore = Semaphore::const_new(1);
 static DECODING: Semaphore = Semaphore::const_new(1);
 
 /// A picture as it is served.
@@ -85,7 +85,7 @@ pub(super) async fn render_bytes(data: Bytes) -> Result<Picture, String> {
 /// Run `work` on a blocking thread once the one before it, under the same `turn`, has ended. It
 /// holds its turn itself: given up on, it still ends on its own, while one that waits never
 /// begins.
-async fn one_at_a_time<T: Send + 'static>(
+pub(super) async fn one_at_a_time<T: Send + 'static>(
     turn: &'static Semaphore,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {

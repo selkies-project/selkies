@@ -16,7 +16,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
-use log::{debug, info};
+use log::debug;
 use zbus::message::Type as MessageType;
 use zbus::{Connection, MatchRule, Message, MessageStream, OwnedVariant, Variant};
 
@@ -130,7 +130,6 @@ impl Bus {
                 owners.insert(name, reply.body().deserialize()?);
             }
         }
-        info!(target: "media", "Following the session's media players");
         Ok(Self {
             conn,
             signals: signals.boxed(),
