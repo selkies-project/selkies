@@ -5822,7 +5822,8 @@ export class Input {
 
     /**
      * Direct touch: a tap clicks at the touch point, a drag beyond the tap
-     * threshold holds the left button, a long press right-clicks, two fingers
+     * threshold holds the left button from where the finger landed, so it takes
+     * hold of what was touched, a long press right-clicks, two fingers
      * scroll or pinch with the pointer between them (`_twoFingerMove`), and a
      * third finger releases everything. A drag that more fingers join ends
      * where its own finger is (`_endTouchDrag`), not at the page's pointer
@@ -5986,8 +5987,10 @@ export class Input {
                         this._twoFingerMove(touchData.currentX, touchData.currentY, touchData.currentX, touchData.currentY);
                     } else {
                         this._twoFinger = null;
-                        this._calculateTouchCoordinates({ clientX: touchData.currentX, clientY: touchData.currentY });
+                        this._calculateTouchCoordinates({ clientX: touchData.startX, clientY: touchData.startY });
                         this.buttonMask |= 1; this._sendMouseState();
+                        this._calculateTouchCoordinates({ clientX: touchData.currentX, clientY: touchData.currentY });
+                        this._sendMouseState();
                     }
                     activeTouchMoved = true; preventDefault = true;
                 } else { preventDefault = true; }
