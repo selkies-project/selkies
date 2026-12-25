@@ -15,8 +15,10 @@
 // narrow as a window's border. With a second display beside the first, a
 // pointer in the margin or over the bars around the first's picture has to
 // stay on that display's edge while it drags nothing, and so has a click made
-// there, where the neighbor's first column is the very next pixel. All are read back from the X server,
-// over both transports.
+// there, where the neighbor's first column is the very next pixel. A manual
+// resolution shown exactly has to start on a whole pixel, or the browser draws
+// it one further than the pointer is mapped from. All are read back from the X
+// server, over both transports.
 import type { BrowserContext, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -111,15 +113,40 @@ async function beside(res: Checks, tag: string, page: Page, ctx: BrowserContext,
     res.check(`${tag}: a click there ${want ? "is pressed and released on the display's last column" : 'presses nothing'}`, click.join(' ') === want, click);
 }
 
+/** An exact manual resolution in a window that leaves an odd margin around it. */
+async function manual(res: Checks, tag: string, page: Page, host: Host, mode: string): Promise<void> {
+    await page.evaluate(() => {
+        window.postMessage({ type: 'setScaleLocally', value: false }, window.location.origin);
+        window.postMessage({ type: 'setManualResolution', width: 320, height: 200 }, window.location.origin);
+    });
+    const sinks = mode === 'webrtc' ? ['stream'] : ['videoStream', 'videoWorkerCanvas', 'videoCanvas'];
+    const box = (): Promise<number[] | null> => page.evaluate((ids) => {
+        const shown = ids.map((id) => document.getElementById(id)?.getBoundingClientRect()).find((b) => b !== undefined && b.width > 0);
+        return shown ? [shown.left, shown.top, shown.width, shown.height] : null;
+    }, sinks);
+    /** The box once it is `want`, or what it is after the wait. */
+    const laid = async (want: string): Promise<number[] | null> => {
+        for (let i = 0; i < 50 && (await box())?.join() !== want; i++) await sleep(100);
+        return box();
+    };
+    const at = await laid('160,100,320,200');
+    res.check(`${tag}: a picture with an odd margin starts on a whole pixel, the one it is drawn from`, at?.join() === '160,100,320,200', at);
+    await sleep(500);
+    await page.mouse.move(161, 101);
+    await sleep(300);
+    const pointer = await host.pointer();
+    res.check(`${tag}: the pointer on its second pixel is on that pixel`, pointer?.join() === '1,1', pointer);
+}
+
 const WIDTH = 640;
 const HEIGHT = 400;
-/** Each case's display scale; `enlarged` is a stream of a pixel for each CSS pixel, `pinch` the page's zoom by a pinch, `margin` a window a CSS pixel wider than its even stream. */
-const CASES: Record<string, { dpr: number; hasTouch?: boolean; enlarged?: boolean; pinch?: number; margin?: number }> = {
-    'press-2': { dpr: 2 }, 'enlarged-2': { dpr: 2, enlarged: true }, 'pinched-1': { dpr: 1, pinch: 2 }, 'press-1.25': { dpr: 1.25 }, touch: { dpr: 3, hasTouch: true }, beside: { dpr: 1, margin: 1 },
+/** Each case's display scale; `enlarged` is a stream of a pixel for each CSS pixel, `pinch` the page's zoom by a pinch, `margin` a window a CSS pixel larger than its even stream, `exact` a manual resolution in it. */
+const CASES: Record<string, { dpr: number; hasTouch?: boolean; enlarged?: boolean; pinch?: number; margin?: number; exact?: boolean }> = {
+    'press-2': { dpr: 2 }, 'enlarged-2': { dpr: 2, enlarged: true }, 'pinched-1': { dpr: 1, pinch: 2 }, 'press-1.25': { dpr: 1.25 }, touch: { dpr: 3, hasTouch: true }, beside: { dpr: 1, margin: 1 }, manual: { dpr: 1, margin: 1, exact: true },
 };
 
 for (const mode of ['websockets', 'webrtc']) {
-    for (const [name, { dpr, hasTouch, enlarged, pinch, margin = 0 }] of Object.entries(CASES)) {
+    for (const [name, { dpr, hasTouch, enlarged, pinch, margin = 0, exact }] of Object.entries(CASES)) {
         test(`${mode} ${name}`, async () => {
             const res = new Checks(`geometry-${mode}-${name}`);
             const host = new Host(suiteOf(import.meta.filename));
@@ -128,7 +155,7 @@ for (const mode of ['websockets', 'webrtc']) {
                 const watch = await host.watchInput(true);
                 const browser = await launchChromium();
                 try {
-                    const ctx = await browser.newContext({ viewport: { width: WIDTH + margin, height: HEIGHT }, deviceScaleFactor: dpr, ...(hasTouch ? { hasTouch } : {}) });
+                    const ctx = await browser.newContext({ viewport: { width: WIDTH + margin, height: HEIGHT + (exact ? margin : 0) }, deviceScaleFactor: dpr, ...(hasTouch ? { hasTouch } : {}) });
                     await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';` });
                     const page = await ctx.newPage();
                     await page.goto(url, { waitUntil: 'load' });
@@ -137,6 +164,7 @@ for (const mode of ['websockets', 'webrtc']) {
                     res.check(`${mode}: the page streams`, shown !== null, shown);
                     await sleep(1500);
                     if (hasTouch) await touch(res, `${mode} at ${dpr}`, page, ctx, watch, dpr);
+                    else if (exact) await manual(res, mode, page, host, mode);
                     else if (margin) await beside(res, mode, page, ctx, host, watch, video);
                     else if (enlarged) {
                         await page.evaluate(() => { window.postMessage({ type: 'setUseCssScaling', value: true }, window.location.origin); });

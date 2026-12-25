@@ -147,7 +147,7 @@ import {
   keepClipboardCrlf
 } from './lib/clipboard-sync.ts';
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, pinnedStreamBox, clearPinnedStreamFit, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from './lib/stream-density.ts';
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, centeredOffset, pinnedStreamBox, clearPinnedStreamFit, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from './lib/stream-density.ts';
 import type { AutoStreamBox } from './lib/stream-density.ts';
 import {
   createFileUploader
@@ -4731,8 +4731,8 @@ function applyManualCanvasStyle(targetWidth: number, targetHeight: number, scale
     const cssHeight = internalBufferHeight / pixelsPerCss;
     cssWidthStr = `${cssWidth}px`;
     cssHeightStr = `${cssHeight}px`;
-    const topOffset = (containerHeight - cssHeight) / 2;
-    const leftOffset = (containerWidth - cssWidth) / 2;
+    const topOffset = centeredOffset(containerHeight, cssHeight, pixelsPerCss);
+    const leftOffset = centeredOffset(containerWidth, cssWidth, pixelsPerCss);
     topStr = `${topOffset}px`;
     leftStr = `${leftOffset}px`;
 
