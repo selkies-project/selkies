@@ -20,8 +20,9 @@
 //! - `SELKIES_GPU_DRIVER`: the driver behind it, empty when no GPU backs it
 //! - `SELKIES_GPU_PRESENT`: whether a GPU is here at all
 //! - `SELKIES_GPU_ACCELERATED`: whether the compositor's renderer came up on it
-//! - `SELKIES_GPU_GL_VENDOR`: the glvnd vendor library whose EGL brings that GPU up
-//! - `SELKIES_GPU_EGL_X11`: the first glvnd vendor whose EGL initializes on an X display
+//! - `SELKIES_GPU_GL_VENDOR`: the glvnd vendor whose EGL brings that GPU up, or `mesa` for the
+//!   system's own EGL library where glvnd lists no vendor
+//! - `SELKIES_GPU_EGL_X11`: the first of these whose EGL initializes on an X display
 //! - `SELKIES_GPU_MESA_DRIVER`: how Mesa reaches the GPU: `native`, `zink`, or "" for software
 //! - `SELKIES_GPU_VULKAN_PRESENTS`: whether the GPU's Vulkan driver gave an X window a
 //!   swapchain, when Zink is Mesa's path
@@ -389,8 +390,7 @@ pub fn client_facts(
     let mesa = vendors
         .iter()
         .find(|(n, _)| n == MESA_VENDOR)
-        .map(|(_, icd)| icd.clone())
-        .unwrap_or_default();
+        .map(|(_, icd)| icd);
     if out.get("SELKIES_GPU_GL_VENDOR") == MESA_VENDOR {
         out.set("SELKIES_GPU_MESA_DRIVER", "native");
     }
@@ -412,7 +412,9 @@ pub fn client_facts(
             break;
         }
     }
-    if !mesa.is_empty() && out.get("SELKIES_GPU_MESA_DRIVER") != "native" {
+    if let Some(mesa) = mesa
+        && out.get("SELKIES_GPU_MESA_DRIVER") != "native"
+    {
         let mut extra: HashMap<String, String> = ZINK_ENV
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -421,7 +423,7 @@ pub fn client_facts(
         if !select_gpu.is_empty() {
             extra.insert("MESA_VK_DEVICE_SELECT".into(), select_gpu);
         }
-        let (seen, _) = probes.window(&x_display, &mesa, Some(&extra));
+        let (seen, _) = probes.window(&x_display, mesa, Some(&extra));
         if seen.to_lowercase().starts_with("zink") {
             out.set("SELKIES_GPU_MESA_DRIVER", "zink");
             // Zink's own swap reports success whether or not the driver gave it a swapchain,
@@ -880,14 +882,20 @@ mod tests {
     fn a_mesa_without_glvnd_answers_for_itself() {
         let mut amd = found();
         amd.set("SELKIES_GPU_DRIVER", "amdgpu");
-        for (seen, vendor, driver) in [
-            ("AMD Radeon RX 7900 XTX (radeonsi)", "mesa", "native"),
-            ("llvmpipe (LLVM 21.1.8, 256 bits)", "", ""),
+        let own_driver = "AMD Radeon RX 7900 XTX (radeonsi)";
+        let software = "llvmpipe (LLVM 21.1.8, 256 bits)";
+        let through_zink = "zink Vulkan 1.4(AMD Radeon RX 7900 XTX (RADV NAVI31))";
+        for (seen, zink, vendor, driver, presents) in [
+            (own_driver, "", "mesa", "native", ""),
+            (software, through_zink, "", "zink", "true"),
+            (software, "", "", "", ""),
         ] {
-            let fake = Fake::new(&[("", seen)], &[(("", false), (seen, true))], None);
+            let windows = [(("", false), (seen, true)), (("", true), (zink, true))];
+            let fake = Fake::new(&[("", seen)], &windows, Some(true));
             let got = client_facts(&amd, &fake, Some(&[]));
             assert_eq!(got.get("SELKIES_GPU_GL_VENDOR"), vendor, "{seen}");
             assert_eq!(got.get("SELKIES_GPU_MESA_DRIVER"), driver, "{seen}");
+            assert_eq!(got.get("SELKIES_GPU_VULKAN_PRESENTS"), presents, "{seen}");
             assert_eq!(got.get("SELKIES_GPU_EGL_X11"), "mesa", "{seen}");
         }
     }
