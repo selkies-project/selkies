@@ -32,8 +32,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, SetNamedPipeHandleState,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, SetNamedPipeHandleState,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::HSTRING;
@@ -136,6 +136,17 @@ impl Connection {
         }
     }
 
+    /// The process at the other end of a [`Listener`]'s connection, as it was when it connected.
+    ///
+    /// # Errors
+    /// It is gone.
+    pub fn client(&self) -> io::Result<u32> {
+        let mut process = 0;
+        // SAFETY: the pipe is this value's, and the call writes the one number.
+        unsafe { GetNamedPipeClientProcessId(self.raw(), &mut process) }.map_err(os_error)?;
+        Ok(process)
+    }
+
     /// Write `message` whole until `by`.
     ///
     /// # Errors
@@ -230,6 +241,22 @@ impl Listener {
 /// `NotFound` where nobody serves it, `TimedOut` where it stays busy, and `PermissionDenied` where
 /// it is another account's or does not let this one in.
 pub fn connect(name: &str, owners: &[&str], by: Instant) -> io::Result<Connection> {
+    let me = acl::current_user()?;
+    connect_where(name, by, |owner| {
+        acl::trusted(owner, &me) || owners.contains(&owner)
+    })
+}
+
+/// Connect to the pipe `name` until `by`, where SYSTEM serves it and no one else.
+///
+/// # Errors
+/// As [`connect`].
+pub fn connect_to_system(name: &str, by: Instant) -> io::Result<Connection> {
+    connect_where(name, by, |owner| owner == SYSTEM)
+}
+
+/// Connect to the pipe `name` until `by`, where whoever owns it is `known`.
+fn connect_where(name: &str, by: Instant, known: impl Fn(&str) -> bool) -> io::Result<Connection> {
     let mut options = OpenOptions::new();
     options
         .access_mode(CLIENT)
@@ -246,7 +273,10 @@ pub fn connect(name: &str, owners: &[&str], by: Instant) -> io::Result<Connectio
         }
     };
     let connection = Connection::new(pipe)?;
-    if let Some(owner) = stranger(&connection, owners)? {
+    let owner = Descriptor::of_pipe(connection.raw())?.owner();
+    // A pipe without an owner is nobody's, which has a name of its own.
+    let owner = owner.unwrap_or_else(|| "S-1-0-0".to_string());
+    if !known(&owner) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("{name} is refused: {}", Intruder::Owns(owner)),
@@ -256,17 +286,6 @@ pub fn connect(name: &str, owners: &[&str], by: Instant) -> io::Result<Connectio
     // SAFETY: a call on this connection's own pipe; a byte pipe refuses it and has no messages.
     let _ = unsafe { SetNamedPipeHandleState(connection.raw(), Some(&raw const mode), None, None) };
     Ok(connection)
-}
-
-/// Who owns the pipe, where that is none of the trusted accounts and `owners`.
-fn stranger(connection: &Connection, owners: &[&str]) -> io::Result<Option<String>> {
-    let me = acl::current_user()?;
-    let owner = Descriptor::of_pipe(connection.raw())?.owner();
-    Ok(match owner {
-        Some(owner) if acl::trusted(&owner, &me) || owners.contains(&owner.as_str()) => None,
-        Some(owner) => Some(owner),
-        None => Some("S-1-0-0".to_string()),
-    })
 }
 
 #[cfg(test)]
@@ -315,6 +334,29 @@ mod tests {
             assert_eq!(&reply[..read], line.to_uppercase().as_bytes());
         }
         assert_eq!(server.join().unwrap(), ["status", "restore"]);
+    }
+
+    #[test]
+    fn a_pipe_that_is_not_systems_is_refused_where_system_is_expected() {
+        let name = named("system");
+        let listener = Listener::bind(&name, &acl::current_user().unwrap()).unwrap();
+        let refused = connect_to_system(&name, soon());
+        if acl::current_user().unwrap() == SYSTEM {
+            refused.unwrap();
+        } else {
+            let refused = refused.err().unwrap();
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
+        }
+        drop(listener);
+    }
+
+    #[test]
+    fn a_listener_knows_the_process_of_its_client() {
+        let name = named("who");
+        let listener = Listener::bind(&name, &acl::current_user().unwrap()).unwrap();
+        let server = std::thread::spawn(move || listener.serve_one(|c| c.client()).unwrap());
+        let _client = connect(&name, &[], soon()).unwrap();
+        assert_eq!(server.join().unwrap().unwrap().unwrap(), std::process::id());
     }
 
     #[test]

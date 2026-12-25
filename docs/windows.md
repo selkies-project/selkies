@@ -46,9 +46,21 @@ selkies.exe service uninstall
 
 The arguments after `install` are the server's. Every account may read them, so a password or a token among them is refused: name a file, which the users who stream must be able to read, or set the variable (`SELKIES_BASIC_AUTH_PASSWORD`) for the user in the environment settings of Windows.
 
-The service itself opens no port and does nothing but this: it finds the session a user is in, the one on the console before one of Remote Desktop, starts the server there with that user's rights, and moves it when another session becomes the active one. The server writes its log to `%LOCALAPPDATA%\Selkies\server.log`, and the service to the Application log of the Event Viewer.
+The service itself opens no port. It finds the session a user is in, the one on the console before one of Remote Desktop, starts the server there with that user's rights, and moves it when another session becomes the active one. The server writes its log to `%LOCALAPPDATA%\Selkies\server.log`, and the service to the Application log of the Event Viewer.
 
-Before anyone has signed in there is no server to connect to, and the lock screen and the prompt for administrator rights are not shown: the picture goes on when they are gone.
+Before anyone has signed in there is no server to connect to. The lock screen and the prompt for administrator rights are not shown, and the picture goes on when they are gone, unless the service is told to show them.
+
+### The lock screen and prompts for administrator rights
+
+Windows shows the lock screen and the prompt for administrator rights (User Account Control) on a desktop of its own, which only its SYSTEM account may capture and type into. The server has the rights of the user, so the service can start a helper beside it that runs as SYSTEM and does this alone. It is off by default, and only an administrator turns it on, among the arguments of the service:
+
+```
+selkies.exe service install --secure-desktop=true --port 8080 --basic-auth-password-file "C:\Program Files\Selkies\password.txt"
+```
+
+While that desktop is up, the stream shows it, the keyboard and the mouse go to it, and the key frame at each switch keeps every client on the stream.
+
+Whoever drives the session, a collaborator included, can then approve a prompt for administrator rights as the person at the keyboard can: with one click where the user is an administrator, with a password where not. Leave this off where a client should not have that. The window of a program that runs as administrator still takes no input from the server, and neither a pen nor the clipboard reaches that desktop. The setting has no effect in the environment of the user or on a server started by hand, whose log says so.
 
 ## What works
 

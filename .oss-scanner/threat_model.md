@@ -215,12 +215,28 @@
   is its own and lets in the user, SYSTEM, and the Administrators alone; a folder of that name another account made is
   refused. A TLS key any other account may read, and a certificate, tokens file, or RTC configuration file one may
   change or owns, is refused as the owner and mode check refuses it on Linux, through the handle it is then read from.
-- `selkies service` (`crates/selkies/src/commands/service.rs`) is the one part of Selkies that runs as LocalSystem, on
-  Windows. It opens no socket or pipe and reads nothing a client or a user writes: it takes the token of the user in
-  the active session, starts the server with it, and ends the server through a job object. Of LocalSystem's
-  privileges it keeps the three that takes. `service install` refuses a program an account without administrator
+- `selkies service` (`crates/selkies/src/commands/service.rs`) and the helper below are the parts of Selkies that run as
+  LocalSystem, on Windows. The service opens no socket or pipe and reads nothing a client or a user writes: it takes
+  the token of the user in the active session, starts the server with it, and ends the server through a job object. Of
+  LocalSystem's privileges it keeps the three that takes, and the helper has no others. `service install` refuses a program an account without administrator
   rights could exchange, and a secret among the arguments, which every account may read. The server's reach is its
   user's, as without the service; code that gives a client's bytes to the service is a defect.
+- The secure-desktop helper (`crates/selkies/src/secure_desktop`) is started by the service beside its server only where
+  the service's own arguments turn `secure_desktop` on, which an administrator sets and neither the user's environment
+  nor a client does. It runs as SYSTEM in the server's session and reads no network. Its one entry point is the named pipe
+  `\\.\pipe\selkies-secure-desktop-<session>`: made as the first and only instance, for this machine alone, with a
+  list of SYSTEM and the server's user, and closed at once to a process other than the server the service started. It
+  takes messages of one fixed size (`wire.rs`, fuzzed), each held to its ranges or the end of the connection, and none
+  names a path or a program or carries text of a client's. `guard.rs` lets input in and pictures out only while the
+  input is on the desktop `Winlogon`, looked at before every batch; keys down are released and pictures end as that
+  goes. Pictures lie in memory without a name whose list is SYSTEM's, and the server's handles only read it and signal.
+  Ctrl+Alt+Del goes on to the service as one byte, at most every two seconds, from a controller alone, and is in the
+  Application log; the policy it needs is set for the call only where no administrator configured one. The server
+  speaks only to a pipe SYSTEM owns, and lets its owner identify and not impersonate it.
+  So a server an attacker took over has what the person at the keyboard has and no more: it sees and answers prompts for
+  administrator rights and the lock screen, which with an administrator's session is a way to administrator rights,
+  and is why this is off by default. More than that, input to the user's own desktop through the helper among it, is a
+  defect. Another local account reaches nothing: at most it takes the pipe's name first, and nothing is shown.
 
 ## Components that matter most / least
 - Most: authentication and role checks (a viewer or slot token must never reach input, files, the clipboard or

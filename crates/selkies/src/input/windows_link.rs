@@ -9,7 +9,8 @@
 //! The worker and keyboard shim used by X11 keep their ordering, shift synthesis, and Unicode
 //! overlay bindings. This module translates those calls to `SendInput`, ordered in one queue until
 //! `flush` ([`super::windows_queue`]), which follows the input from one desktop of the session to
-//! another. The virtual-key map uses the foreground window's keyboard layout because layouts are
+//! another. The one Windows keeps for itself this process may not use; where the service's helper
+//! does (`secure_desktop`), it injects there what the queue holds. The virtual-key map uses the foreground window's keyboard layout because layouts are
 //! per thread, and the keys that carry no character are the ones [`windows_keys`] names. A
 //! pseudo-keycode allocated for an overlay is injected as Unicode, so text that the layout does
 //! not carry never requires a fictitious physical key; in a shortcut, which is made of keys, a
@@ -45,6 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::pointer::WHEEL_NOTCH;
 use super::windows_keys::{self, Physical};
 use super::windows_queue::{Desktop, Event, Follow, Lost, Queue};
+use crate::secure_desktop::client;
 
 /// Where a keysym sits in the XKB map: keycode, group, and level.
 pub type XkbPlacement = (u8, u8, u8);
@@ -237,19 +239,56 @@ pub fn follow_input_desktop() -> Follow {
     ATTACHED.with_borrow_mut(AttachedDesktop::follow)
 }
 
+/// The name of the desktop Windows shows the sign-in, the locked session, and the prompt for
+/// administrator rights on. A program cannot make another of that name where the input goes.
+const SECURE: &str = "Winlogon";
+
+/// Attach the calling thread to the desktop that has the input, and tell whether that is the one
+/// Windows keeps for itself, which only a thread of SYSTEM's is let on.
+pub fn follow_to_secure_desktop() -> bool {
+    follow_input_desktop() != Follow::Closed
+        // SAFETY: the call hands out the thread's desktop, which is not to be closed.
+        && unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+            .ok()
+            .and_then(desktop_name)
+            .is_some_and(|name| {
+                let name = String::from_utf16_lossy(&name);
+                name.trim_end_matches('\0').eq_ignore_ascii_case(SECURE)
+            })
+}
+
+/// Whether the input is on a desktop this process may not use, whatever desktop the calling thread
+/// is on.
+pub fn input_is_out_of_reach() -> bool {
+    let access = DESKTOP_ACCESS_FLAGS(GENERIC_ALL);
+    // SAFETY: the handle is closed at once.
+    unsafe {
+        OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, access)
+            .map(|desktop| CloseDesktop(desktop))
+            .is_err()
+    }
+}
+
 /// Sees the input move from one desktop to another, for the thread that looks for that.
 #[derive(Default)]
 pub struct DesktopWatch {
     closed: bool,
+    /// The input was where the helper takes it (`secure_desktop`).
+    helped: bool,
 }
 
 impl DesktopWatch {
-    /// Follow the input; true where it moved, or came back from a desktop this process may not use:
-    /// the injecting thread then has keys to release there ([`XLink::flush`]).
+    /// Follow the input; true where it moved, came back from a desktop this process may not use, or
+    /// went to one where the helper takes it: the injecting thread then has keys to release there
+    /// ([`XLink::flush`]).
     pub fn moved(&mut self) -> bool {
         let follow = follow_input_desktop();
+        if follow == Follow::Closed {
+            client::tell_unseen();
+        }
         let back = std::mem::replace(&mut self.closed, follow == Follow::Closed);
-        let moved = follow == Follow::Moved || (back && follow == Follow::Same);
+        let helped = std::mem::replace(&mut self.helped, client::up()) != self.helped;
+        let moved = follow == Follow::Moved || (back && follow == Follow::Same) || helped;
         if moved {
             INPUT_MOVES.fetch_add(1, Ordering::Release);
         }
@@ -302,7 +341,13 @@ struct Layout {
     native: std::collections::HashSet<u8>,
 }
 
-fn foreground_layout() -> HKL {
+/// The keyboard layout of the window in front; on the desktop Windows keeps for itself, whose
+/// windows this process does not see, as the helper tells it.
+pub fn foreground_layout() -> HKL {
+    if let Some(layout) = client::layout() {
+        return HKL(layout as *mut std::ffi::c_void);
+    }
+    // SAFETY: each call takes what the one before it gave, a missing window included.
     unsafe {
         let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
         if thread == 0 {
@@ -385,6 +430,8 @@ pub struct X11Link {
     pressed: Mutex<HashMap<u8, Pressed>>,
     /// The [`INPUT_MOVES`] the injecting thread has followed.
     moves: AtomicU64,
+    /// The helper takes the input, as of the last flush.
+    helped: AtomicBool,
     closed: AtomicBool,
 }
 
@@ -400,6 +447,7 @@ impl X11Link {
             queue: Mutex::new(Queue::default()),
             pressed: Mutex::new(HashMap::new()),
             moves: AtomicU64::new(INPUT_MOVES.load(Ordering::Acquire)),
+            helped: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         })
     }
@@ -450,8 +498,12 @@ impl X11Link {
 
     fn flush_inputs(&self) -> Result<(), String> {
         let moves = INPUT_MOVES.load(Ordering::Acquire);
-        let moved = self.moves.swap(moves, Ordering::AcqRel) != moves;
-        let mut injector = Injector { error: 0 };
+        let moved = self.moves.swap(moves, Ordering::AcqRel) != moves
+            || self.helped.load(Ordering::Relaxed) != client::up();
+        let mut injector = Injector {
+            error: 0,
+            helped: &self.helped,
+        };
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         queue
             .flush(&mut injector, moved)
@@ -467,33 +519,53 @@ fn refusal(lost: Lost, error: u32) -> String {
         format!(
             "{events} input events dropped: the input is on a desktop this process may not use, as \
              a locked session's, a sign-in's, or an elevation prompt's is to a program that does \
-             not run as SYSTEM"
+             not run as SYSTEM, and no helper of the service's takes it there (--secure-desktop)"
         )
     } else {
         format!("{events} input events dropped: Windows refused them (error {error})")
     }
 }
 
-/// `SendInput` on the desktop the calling thread is attached to.
-struct Injector {
+/// `SendInput` on the desktop the calling thread is attached to, or by the helper on the one Windows
+/// keeps for itself.
+struct Injector<'a> {
     /// The error of the last short write.
     error: u32,
+    helped: &'a AtomicBool,
 }
 
-impl Desktop for Injector {
+/// Inject `events` into the desktop the calling thread is attached to; how many were taken, and the
+/// system's error, which means something where not all were.
+pub fn send_input(events: &[Event]) -> (usize, u32) {
+    let inputs: Vec<INPUT> = events.iter().copied().map(native).collect();
+    // SAFETY: the inputs and the size of one are the structures the call reads.
+    unsafe {
+        let taken = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        (taken as usize, GetLastError().0)
+    }
+}
+
+impl Desktop for Injector<'_> {
     fn send(&mut self, events: &[Event]) -> usize {
-        let inputs: Vec<INPUT> = events.iter().copied().map(native).collect();
-        // SAFETY: the inputs and the size of one are the structures the call reads.
-        let taken = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
-        if taken < inputs.len() {
-            // SAFETY: the call reads the thread's last error.
-            self.error = unsafe { GetLastError() }.0;
+        if self.helped.load(Ordering::Relaxed) {
+            return client::input(events);
+        }
+        let (taken, error) = send_input(events);
+        if taken < events.len() {
+            self.error = error;
         }
         taken
     }
 
     fn follow(&mut self) -> Follow {
-        follow_input_desktop()
+        let own = follow_input_desktop();
+        let helped = own == Follow::Closed && client::look();
+        match (self.helped.swap(helped, Ordering::Relaxed), helped) {
+            (true, true) => Follow::Same,
+            (false, true) => Follow::Moved,
+            (true, false) if own == Follow::Same => Follow::Moved,
+            _ => own,
+        }
     }
 }
 

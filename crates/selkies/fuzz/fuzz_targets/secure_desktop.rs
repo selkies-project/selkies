@@ -68,7 +68,6 @@ impl Desk for Machine<'_> {
         assert!(self.shown.len() <= SHOWN);
         Ok(Shared {
             memory: 1,
-            length: 1,
             wanted: 1,
             ready: 1,
         })

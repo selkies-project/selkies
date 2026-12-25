@@ -30,7 +30,7 @@ const HEAD: usize = 4;
 /// How long every request is.
 pub const REQUEST: usize = HEAD + EVENTS * EVENT;
 /// How long every reply is.
-pub const REPLY: usize = 28;
+pub const REPLY: usize = 24;
 
 /// The farthest one event turns the wheel, a notch being 120.
 const WHEEL: i32 = 120 * 100;
@@ -125,8 +125,6 @@ impl std::fmt::Display for Refusal {
 pub struct Shared {
     /// The memory the pictures lie in, which the server may read.
     pub memory: u32,
-    /// How long it is.
-    pub length: u32,
     /// Set by the server for the next picture.
     pub wanted: u32,
     /// Set by the helper once that lies there.
@@ -390,7 +388,6 @@ impl Reply {
         if let Outcome::Shown(shared) = self.outcome {
             message
                 .put(shared.memory.to_le_bytes())
-                .put(shared.length.to_le_bytes())
                 .put(shared.wanted.to_le_bytes())
                 .put(shared.ready.to_le_bytes());
         }
@@ -417,7 +414,6 @@ impl Reply {
             (2, count) if usize::from(count) <= EVENTS => Outcome::Took(count),
             (3, 0) => Outcome::Shown(Shared {
                 memory: fields.u32()?,
-                length: fields.u32()?,
                 wanted: fields.u32()?,
                 ready: fields.u32()?,
             }),
@@ -517,7 +513,6 @@ mod tests {
         ];
         let shared = Shared {
             memory: 0x1f4,
-            length: 1 << 26,
             wanted: 8,
             ready: 12,
         };

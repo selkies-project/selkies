@@ -2764,6 +2764,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "secure_desktop",
+        kind: Kind::Bool,
+        default: "False",
+        help: "On Windows, show the lock screen and the prompts for administrator rights and let those who drive the session answer them. It takes the service (selkies service install) and counts only among its arguments: the service then starts a helper that runs as SYSTEM beside the server, which keeps the user's rights. Who controls the session can then approve a prompt as the person at the keyboard can. No effect elsewhere.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "gpu_id",
         kind: Kind::Str,
         default: "",
@@ -3857,6 +3871,10 @@ impl Settings {
 
     pub fn publish_input_devices(&self) -> BoolSetting {
         self.bool_setting("publish_input_devices")
+    }
+
+    pub fn secure_desktop(&self) -> BoolSetting {
+        self.bool_setting("secure_desktop")
     }
 
     pub fn gpu_id(&self) -> &str {

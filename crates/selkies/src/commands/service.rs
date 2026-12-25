@@ -29,18 +29,27 @@
 //!
 //! The lock screen and the prompt for administrator rights are drawn on a desktop of their own that a
 //! user's program neither sees nor reaches; the server streams the session again once that is gone.
+//! Where the arguments turn `secure_desktop` on, the service starts a helper beside the server that
+//! shows it (`secure_desktop`): this program with the service's own token, in the server's session.
+//! Only the arguments decide, which only an administrator sets; the user's environment and settings
+//! do not. Of the helper the service reads one byte, which says that Ctrl+Alt+Del was asked for, and
+//! presses it, since Windows lets a service do so and no program of a session.
 
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_SERVICE_DOES_NOT_EXIST,
     ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE, HANDLE, HANDLE_FLAG_INHERIT, NO_ERROR,
-    SetHandleInformation, WIN32_ERROR,
+    SetHandleInformation, WAIT_TIMEOUT, WIN32_ERROR,
+};
+use windows::Win32::Security::{
+    DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS,
+    TOKEN_DUPLICATE, TokenPrimary, TokenSessionId,
 };
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::EventLog::{
@@ -68,14 +77,16 @@ use windows::Win32::System::Services::{
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-    GetExitCodeProcess, INFINITE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOW, WaitForSingleObject,
+    GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, PROCESS_INFORMATION,
+    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 use windows::core::{Error, HSTRING, PCWSTR, PWSTR, w};
 
 use crate::server::SUPERVISED;
 use crate::server::job::Job;
-use crate::settings::DEFINITIONS;
+use crate::settings::{DEFINITIONS, Settings};
+
+mod attention;
 
 /// The service's name, for the service control manager and the event log.
 const NAME: PCWSTR = w!("Selkies");
@@ -83,6 +94,10 @@ const NAME: PCWSTR = w!("Selkies");
 const LOOK: Duration = Duration::from_secs(30);
 /// How long a server has to end in order.
 const ORDERLY: Duration = Duration::from_secs(10);
+/// How long a helper has.
+const HELPER_ORDERLY: Duration = Duration::from_secs(3);
+/// What the service starts the helper with, before the number of the server's process.
+const HELPER: &str = "secure-desktop";
 /// What the service needs of LocalSystem's privileges, everything else being taken from it: reading a
 /// session's token, and starting a process with it.
 const PRIVILEGES: &str =
@@ -104,6 +119,14 @@ pub fn main(args: &[String], prog: &str) -> i32 {
         Some((verb, rest)) if verb == "install" => install(rest),
         Some((verb, rest)) if verb == "uninstall" && rest.is_empty() => uninstall(),
         Some((verb, rest)) if verb == "run" => run(rest),
+        Some((verb, [server])) if verb == HELPER => match server.parse() {
+            Ok(server) => crate::secure_desktop::helper::run(server)
+                .inspect_err(|error| {
+                    note_warning(&format!("The secure-desktop helper ended: {error}"));
+                })
+                .map(|()| "ended".to_string()),
+            Err(_) => Err("only the service starts this".to_string()),
+        },
         Some((verb, _)) if verb == "--help" || verb == "-h" => {
             println!("{USAGE}");
             return 0;
@@ -189,6 +212,11 @@ fn secret(args: &[String]) -> Option<&'static str> {
             .find(|def| def.sensitive && def.name == name && !matches!(def.name, "https_key"))
             .map(|def| def.name)
     })
+}
+
+/// Whether the service's arguments ask for a helper beside the server.
+fn helped(args: &[String]) -> bool {
+    Settings::parse(args, &|_| None).secure_desktop().on
 }
 
 /// The program itself, at the path the service is to run it from.
@@ -392,6 +420,8 @@ trait Host {
     fn session(&mut self) -> Option<u32>;
     /// Start a server in `session`, whose end is told as [`Event::Ended`] with `number`.
     fn start(&mut self, session: u32, number: u64) -> Result<Self::Server, String>;
+    /// Look after what runs beside `server`.
+    fn tend(&mut self, server: &mut Self::Server);
     /// End `server` in order, or by force where it does not.
     fn stop(&mut self, server: Self::Server);
     /// Note what happened.
@@ -441,6 +471,9 @@ fn supervise<H: Host>(host: &mut H, events: &Receiver<Event>) {
                     not_before = now + pause;
                 }
             }
+        }
+        if let Some((_, _, server)) = &mut running {
+            host.tend(server);
         }
         let wait = if wanted.is_some() && running.is_none() {
             not_before.saturating_duration_since(Instant::now())
@@ -525,6 +558,8 @@ fn environment(mut entries: Vec<String>, name: &str, value: &str) -> Vec<u16> {
 struct Windows {
     program: PathBuf,
     args: Vec<String>,
+    /// Whether a helper runs beside the server.
+    helped: bool,
     events: Sender<Event>,
 }
 
@@ -532,8 +567,63 @@ struct Windows {
 struct Running {
     /// Closing it asks the server to end.
     input: Option<io::PipeWriter>,
-    process: std::sync::Arc<OwnedHandle>,
+    process: Arc<OwnedHandle>,
+    session: u32,
+    /// The number of its process.
+    number: u32,
+    helper: Option<Helper>,
+    /// No helper could be started, which was said.
+    alone: bool,
     _job: Job,
+}
+
+/// A helper the service started beside a server. The job goes last here too.
+struct Helper {
+    /// Its input, which its answers go through. Closing it asks the helper to end.
+    input: Arc<Mutex<Option<io::PipeWriter>>>,
+    process: OwnedHandle,
+    _job: Job,
+}
+
+impl Helper {
+    fn runs(&self) -> bool {
+        // SAFETY: the handle is the helper's and open.
+        unsafe { WaitForSingleObject(HANDLE(self.process.as_raw_handle()), 0) == WAIT_TIMEOUT }
+    }
+}
+
+impl Drop for Helper {
+    /// Let it release the keys that are down before its job ends it.
+    fn drop(&mut self) {
+        drop(self.input.lock().unwrap_or_else(|e| e.into_inner()).take());
+        // SAFETY: as above.
+        unsafe {
+            WaitForSingleObject(
+                HANDLE(self.process.as_raw_handle()),
+                HELPER_ORDERLY.as_millis() as u32,
+            )
+        };
+    }
+}
+
+/// What a program is started with.
+struct Start<'a> {
+    token: HANDLE,
+    args: &'a [&'a str],
+    /// The environment block, or the service's own.
+    environment: Option<&'a [u16]>,
+    /// The folder to start in, or the service's own.
+    folder: Option<&'a HSTRING>,
+    /// What it reads, and where it writes to.
+    input: &'a io::PipeReader,
+    output: Option<&'a io::PipeWriter>,
+}
+
+/// A process of the service's, in a job of its own.
+struct Started {
+    process: OwnedHandle,
+    number: u32,
+    job: Job,
 }
 
 impl Windows {
@@ -584,6 +674,149 @@ impl Windows {
             .unwrap_or_default();
         Ok((environment(found, SUPERVISED, "1"), home))
     }
+
+    /// The service's own token for a process in `session`.
+    fn own_token(session: u32) -> windows::core::Result<OwnedHandle> {
+        let (mut own, mut token) = (HANDLE::default(), HANDLE::default());
+        // SAFETY: both tokens are this function's, and the number is as long as it says.
+        unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &mut own)?;
+            let own = OwnedHandle::from_raw_handle(own.0);
+            DuplicateTokenEx(
+                HANDLE(own.as_raw_handle()),
+                TOKEN_ALL_ACCESS,
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut token,
+            )?;
+            let token = OwnedHandle::from_raw_handle(token.0);
+            SetTokenInformation(
+                HANDLE(token.as_raw_handle()),
+                TokenSessionId,
+                (&raw const session).cast(),
+                size_of::<u32>() as u32,
+            )?;
+            Ok(token)
+        }
+    }
+
+    /// Start this program on the user's desktop of its token's session, in a job.
+    fn launch(&self, start: &Start<'_>) -> Result<Started, String> {
+        let mut line: Vec<u16> = command_line(&self.program, start.args)
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let mut desktop: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
+        let job = Job::new().map_err(|error| format!("no job object: {error}"))?;
+        let output = start.output.map(|output| HANDLE(output.as_raw_handle()));
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop.as_mut_ptr()),
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: HANDLE(start.input.as_raw_handle()),
+            hStdOutput: output.unwrap_or_default(),
+            ..Default::default()
+        };
+        let inherit = |handle| {
+            // SAFETY: the handle is open for as long as `start` borrows it.
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+        };
+        let mut started = PROCESS_INFORMATION::default();
+        // SAFETY: every string and structure outlives the call, the block and the command line end
+        // with their NULs, and the two handles are this function's own. The handles that are
+        // inherited are the ends of the pipes the process is given, since the service starts one
+        // process at a time and lets those ends go before the next.
+        unsafe {
+            inherit(startup.hStdInput)
+                .and_then(|()| output.map_or(Ok(()), inherit))
+                .and_then(|()| {
+                    CreateProcessAsUserW(
+                        Some(start.token),
+                        PCWSTR::null(),
+                        Some(PWSTR(line.as_mut_ptr())),
+                        None,
+                        None,
+                        true,
+                        CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                        start.environment.map(|block| block.as_ptr().cast()),
+                        start
+                            .folder
+                            .map_or(PCWSTR::null(), |folder| PCWSTR(folder.as_ptr())),
+                        &raw const startup,
+                        &raw mut started,
+                    )
+                })
+                .map_err(|error| error.to_string())?;
+            let process = OwnedHandle::from_raw_handle(started.hProcess.0);
+            let thread = OwnedHandle::from_raw_handle(started.hThread.0);
+            // It runs no instruction before it is in the job.
+            if let Err(error) = job.take(started.hProcess) {
+                let _ = TerminateProcess(started.hProcess, 1);
+                return Err(format!(
+                    "the process could not be put into its job: {error}"
+                ));
+            }
+            ResumeThread(HANDLE(thread.as_raw_handle()));
+            Ok(Started {
+                process,
+                number: started.dwProcessId,
+                job,
+            })
+        }
+    }
+
+    /// Start the helper of the server whose process is `server`, and press Ctrl+Alt+Del in `session`
+    /// whenever it says so.
+    fn help(&self, session: u32, server: u32) -> Result<Helper, String> {
+        let token = Self::own_token(session)
+            .map_err(|error| format!("no token for the helper: {error}"))?;
+        let no_pipe = |error: io::Error| format!("no pipe: {error}");
+        let (reads, answers) = io::pipe().map_err(no_pipe)?;
+        let (mut asked, writes) = io::pipe().map_err(no_pipe)?;
+        let number = server.to_string();
+        let started = self.launch(&Start {
+            token: HANDLE(token.as_raw_handle()),
+            args: &["service", HELPER, &number],
+            environment: None,
+            folder: None,
+            input: &reads,
+            output: Some(&writes),
+        })?;
+        drop((reads, writes));
+        let input = Arc::new(Mutex::new(Some(answers)));
+        let answers = input.clone();
+        std::thread::spawn(move || {
+            let mut said = [0];
+            while asked.read_exact(&mut said).is_ok() {
+                let done = attention::press(HANDLE(token.as_raw_handle()));
+                let (kind, outcome) = match done {
+                    Ok(()) => (EVENTLOG_INFORMATION_TYPE, "was pressed".to_string()),
+                    Err(refusal) => (
+                        EVENTLOG_WARNING_TYPE,
+                        format!("was asked for and not pressed: {refusal}"),
+                    ),
+                };
+                note(
+                    kind,
+                    &format!("Ctrl+Alt+Del {outcome}, for the server of session {session}."),
+                );
+                let answer = done.map_or_else(|refusal| refusal as u8, |()| 0);
+                let mut input = answers.lock().unwrap_or_else(|e| e.into_inner());
+                if input
+                    .as_mut()
+                    .is_none_or(|input| input.write_all(&[answer]).is_err())
+                {
+                    break;
+                }
+            }
+        });
+        Ok(Helper {
+            input,
+            process: started.process,
+            _job: started.job,
+        })
+    }
 }
 
 impl Host for Windows {
@@ -603,62 +836,18 @@ impl Host for Windows {
         let (block, home) =
             Self::surroundings(token).map_err(|error| format!("no user environment: {error}"))?;
         let args: Vec<&str> = self.args.iter().map(String::as_str).collect();
-        let mut line: Vec<u16> = command_line(&self.program, &args)
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let mut desktop: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
         let (output, input) = io::pipe().map_err(|error| format!("no pipe: {error}"))?;
-        let job = Job::new().map_err(|error| format!("no job object: {error}"))?;
         // Its log goes into its user's state directory, which the server opens itself: the service
         // would follow whatever link the user left there.
-        let startup = STARTUPINFOW {
-            cb: size_of::<STARTUPINFOW>() as u32,
-            lpDesktop: PWSTR(desktop.as_mut_ptr()),
-            dwFlags: STARTF_USESTDHANDLES,
-            hStdInput: HANDLE(output.as_raw_handle()),
-            ..Default::default()
-        };
-        let mut started = PROCESS_INFORMATION::default();
-        // SAFETY: every string and structure outlives the call, the block and the command line end
-        // with their NULs, and the two handles are this function's own. The one handle that is
-        // inherited is the end of the pipe the server reads.
-        let process = unsafe {
-            SetHandleInformation(
-                startup.hStdInput,
-                HANDLE_FLAG_INHERIT.0,
-                HANDLE_FLAG_INHERIT,
-            )
-            .and_then(|()| {
-                CreateProcessAsUserW(
-                    Some(token),
-                    PCWSTR::null(),
-                    Some(PWSTR(line.as_mut_ptr())),
-                    None,
-                    None,
-                    true,
-                    CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
-                    Some(block.as_ptr().cast()),
-                    if home.is_empty() {
-                        PCWSTR::null()
-                    } else {
-                        PCWSTR(home.as_ptr())
-                    },
-                    &raw const startup,
-                    &raw mut started,
-                )
-            })
-            .map_err(|error| error.to_string())?;
-            let process = OwnedHandle::from_raw_handle(started.hProcess.0);
-            let thread = OwnedHandle::from_raw_handle(started.hThread.0);
-            // It runs no instruction before it is in the job.
-            if let Err(error) = job.take(started.hProcess) {
-                let _ = windows::Win32::System::Threading::TerminateProcess(started.hProcess, 1);
-                return Err(format!("the server could not be put into its job: {error}"));
-            }
-            ResumeThread(HANDLE(thread.as_raw_handle()));
-            std::sync::Arc::new(process)
-        };
+        let started = self.launch(&Start {
+            token,
+            args: &args,
+            environment: Some(&block),
+            folder: (!home.is_empty()).then_some(&home),
+            input: &output,
+            output: None,
+        })?;
+        let process = Arc::new(started.process);
         let (awaited, events) = (process.clone(), self.events.clone());
         std::thread::spawn(move || {
             // SAFETY: the handle is held open by this thread.
@@ -668,8 +857,31 @@ impl Host for Windows {
         Ok(Running {
             input: Some(input),
             process,
-            _job: job,
+            session,
+            number: started.number,
+            helper: None,
+            alone: false,
+            _job: started.job,
         })
+    }
+
+    /// Have a helper run beside `server`, where the service's arguments ask for one.
+    fn tend(&mut self, server: &mut Running) {
+        if !self.helped || server.helper.as_ref().is_some_and(Helper::runs) {
+            return;
+        }
+        server.helper = None;
+        match self.help(server.session, server.number) {
+            Ok(helper) => {
+                server.helper = Some(helper);
+                server.alone = false;
+            }
+            Err(error) => {
+                if !std::mem::replace(&mut server.alone, true) {
+                    self.note(true, &format!("The secure desktop is not shown: {error}"));
+                }
+            }
+        }
     }
 
     fn stop(&mut self, mut server: Running) {
@@ -695,6 +907,11 @@ impl Host for Windows {
             text,
         );
     }
+}
+
+/// Write the warning `text` to the system's event log.
+pub(crate) fn note_warning(text: &str) {
+    note(EVENTLOG_WARNING_TYPE, text);
 }
 
 /// Write `text` to the system's event log.
@@ -780,10 +997,13 @@ unsafe extern "system" fn service_main(_count: u32, _args: *mut PWSTR) {
             return;
         }
     };
+    attention::recover();
     tell(status, SERVICE_RUNNING, NO_ERROR);
+    let args = ARGS.get().cloned().unwrap_or_default();
     let mut host = Windows {
         program,
-        args: ARGS.get().cloned().unwrap_or_default(),
+        helped: helped(&args),
+        args,
         events: sender,
     };
     let waited = std::thread::spawn(move || supervise(&mut host, &events)).join();
@@ -857,6 +1077,14 @@ mod tests {
     }
 
     #[test]
+    fn only_the_arguments_ask_for_a_helper() {
+        assert!(!helped(&[]));
+        assert!(!helped(&texts(&["--port=8080", "--secure-desktop=false"])));
+        assert!(helped(&texts(&["--port=8080", "--secure-desktop=true"])));
+        assert!(helped(&texts(&["--secure-desktop", "true"])));
+    }
+
+    #[test]
     fn the_console_comes_before_a_remote_desktop_and_a_session_without_a_user_not_at_all() {
         assert_eq!(active_session(1, &[1, 3], |_| true), Some(1));
         assert_eq!(active_session(1, &[1, 3], |s| s == 3), Some(3));
@@ -922,6 +1150,8 @@ mod tests {
             }
             Ok(session)
         }
+
+        fn tend(&mut self, _server: &mut u32) {}
 
         fn stop(&mut self, server: u32) {
             self.did.push(format!("stop {server}"));

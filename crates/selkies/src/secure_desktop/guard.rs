@@ -228,7 +228,6 @@ mod tests {
             self.shown.push(number);
             Ok(Shared {
                 memory: 4,
-                length: 4096,
                 wanted: 8,
                 ready: 12,
             })

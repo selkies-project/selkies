@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     QS_ALLINPUT, SM_MOUSEPRESENT, WINEVENT_OUTOFCONTEXT,
 };
 
+use super::secure::secure;
 use crate::capturer::pointer;
 use crate::sink::{CursorImage, CursorSink};
 use crate::{SHUTDOWN, join_within};
@@ -211,8 +212,13 @@ impl Shape {
         Self(unsafe { LoadCursorW(None, IDC_ARROW) }.ok())
     }
 
-    /// The pointer's shape now; `None` where the desktop does not say.
+    /// The pointer's shape now; `None` where the desktop does not say. On the desktop Windows keeps
+    /// for itself, whose pictures come from another process (`secure`), it is the arrow: nothing
+    /// here reads the shape there, and the one before the switch is of a desktop out of sight.
     fn now() -> Option<Self> {
+        if secure().is_some() {
+            return Some(Self::arrow());
+        }
         let mut info = CURSORINFO {
             cbSize: size_of::<CURSORINFO>() as u32,
             ..Default::default()

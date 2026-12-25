@@ -1,0 +1,277 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! The helper's process, which the service starts beside a server, as SYSTEM and in its session.
+//!
+//! It makes the pipe, waits for that server, and does what [`Guard`] lets through on [`Machine`],
+//! one request after the other on the one thread that is attached to the desktop with the input. A
+//! thread for each monitor shown paints it (`pixelflux::windows::secure`). Everything here is over
+//! once the server or the service is: the keys that are down are released, and the process ends.
+//!
+//! Its standard input and output are the service's. It writes a byte for Ctrl+Alt+Del, which only a
+//! service may press, and reads one back, 0 or the [`Refusal`]. The end of its input ends it.
+
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use pixelflux::windows::secure::{Order, Painter};
+use selkies_winsec::acl::{Descriptor, SYSTEM, current_user, process_user};
+use selkies_winsec::pipe::{Connection, Listener};
+use windows::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    WaitForSingleObject,
+};
+
+use super::guard::{Desk, Guard};
+use super::wire::{Monitor, Place, REQUEST, Refusal, Shared, greeting};
+use crate::commands::service::note_warning;
+use crate::input::windows_link::{
+    follow_to_secure_desktop, foreground_layout, prepare_input_thread, send_input,
+};
+use crate::input::windows_queue::Event;
+
+/// How soon what is held or shown ends after the input moved.
+const TURN: Duration = Duration::from_millis(50);
+/// How often a connection nothing depends on is looked after.
+const IDLE: Duration = Duration::from_millis(500);
+/// How long a client has to take an answer.
+const TAKE: Duration = Duration::from_secs(1);
+/// How long the service has to press Ctrl+Alt+Del.
+const PRESS: Duration = Duration::from_secs(3);
+/// How long the helper has to end in order once its input ended.
+const ORDERLY: Duration = Duration::from_secs(1);
+
+/// The service closed this process's input.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// Windows, as the helper of one server acts on it.
+pub(super) struct Machine {
+    server: OwnedHandle,
+    /// The list of the shared memory: SYSTEM alone, since the server's handles are made for it.
+    list: Descriptor,
+    shown: HashMap<u32, Painter>,
+    /// What the service answers.
+    answers: Receiver<u8>,
+}
+
+#[cfg(test)]
+impl Machine {
+    /// The machine of a server that is this process, which has no service.
+    pub(super) fn of_this_process() -> Self {
+        // SAFETY: this process, by its number.
+        let server = unsafe {
+            let this = OpenProcess(PROCESS_DUP_HANDLE, false, std::process::id()).unwrap();
+            OwnedHandle::from_raw_handle(this.0)
+        };
+        Self {
+            server,
+            list: Descriptor::parse(&format!("D:P(A;;GA;;;{SYSTEM})")).unwrap(),
+            shown: HashMap::new(),
+            answers: channel().1,
+        }
+    }
+}
+
+/// The half of a handle that is ever used.
+fn low(handle: isize) -> Result<u32, String> {
+    u32::try_from(handle).map_err(|_| "a handle is out of range".to_string())
+}
+
+impl Machine {
+    fn paint(&mut self, number: u32, monitor: Monitor) -> Result<Option<Shared>, String> {
+        // `wire` holds each to more than zero.
+        let order = Order {
+            x: monitor.x,
+            y: monitor.y,
+            width: monitor.width.cast_unsigned(),
+            height: monitor.height.cast_unsigned(),
+            output_width: monitor.output_width.cast_unsigned(),
+            output_height: monitor.output_height.cast_unsigned(),
+            pointer: monitor.pointer,
+        };
+        let list = self.list.attributes();
+        let started = Painter::start(order, &list, follow_to_secure_desktop, |why| {
+            note_warning(&format!("The secure desktop is not shown: {why}"));
+        })?;
+        let Some(painter) = started else {
+            return Ok(None);
+        };
+        let handles = painter.hand_to(HANDLE(self.server.as_raw_handle()))?;
+        self.shown.insert(number, painter);
+        Ok(Some(Shared {
+            memory: low(handles.memory)?,
+            wanted: low(handles.wanted)?,
+            ready: low(handles.ready)?,
+        }))
+    }
+}
+
+impl Desk for Machine {
+    fn look(&mut self) -> (Place, u64) {
+        if follow_to_secure_desktop() {
+            (Place::Secure, foreground_layout().0 as u64)
+        } else {
+            (Place::User, 0)
+        }
+    }
+
+    fn send(&mut self, events: &[Event]) -> usize {
+        send_input(events).0
+    }
+
+    fn show(&mut self, number: u32, monitor: Monitor) -> Result<Shared, Refusal> {
+        match self.paint(number, monitor) {
+            Ok(Some(shared)) => Ok(shared),
+            Ok(None) => Err(Refusal::Monitor),
+            Err(why) => {
+                note_warning(&format!("The secure desktop is not shown: {why}"));
+                self.shown.remove(&number);
+                Err(Refusal::Failed)
+            }
+        }
+    }
+
+    fn hide(&mut self, number: u32) {
+        self.shown.remove(&number);
+    }
+
+    fn attention(&mut self) -> Result<(), Refusal> {
+        // An answer that came too late for the one before is not this one's.
+        while self.answers.try_recv().is_ok() {}
+        let mut service = io::stdout();
+        service
+            .write_all(&[1])
+            .and_then(|()| service.flush())
+            .map_err(|_| Refusal::Failed)?;
+        match self.answers.recv_timeout(PRESS) {
+            Ok(0) => Ok(()),
+            Ok(said) if said == Refusal::Policy as u8 => Err(Refusal::Policy),
+            _ => Err(Refusal::Failed),
+        }
+    }
+}
+
+/// Whether the process behind `process` runs.
+fn runs(process: &OwnedHandle) -> bool {
+    // SAFETY: the handle is open.
+    unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 0) == WAIT_TIMEOUT }
+}
+
+/// Serve the client at the other end of `pipe` until it goes, says what no server says, or this
+/// process is to end. `machine` comes back for the next one.
+pub(super) fn serve(pipe: &Connection, machine: Machine) -> Machine {
+    let mut guard = Guard::new(machine);
+    if pipe.write(&greeting(), Instant::now() + TAKE).is_ok() {
+        let mut message = [0; REQUEST];
+        while !LEAVING.load(Ordering::Relaxed) {
+            let tick = if guard.busy() { TURN } else { IDLE };
+            let length = match pipe.read(&mut message, Instant::now() + tick) {
+                Ok(0) => break,
+                Ok(length) => length,
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                    if guard.busy() {
+                        guard.look();
+                    }
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let Some(reply) = guard.serve(&message[..length], Instant::now()) else {
+                note_warning(
+                    "The server sent the secure-desktop helper a message it may not send.",
+                );
+                break;
+            };
+            if pipe.write(&reply.write(), Instant::now() + TAKE).is_err() {
+                break;
+            }
+        }
+    }
+    guard.end()
+}
+
+/// Hand on what the service answers, until it closes this process's input, which ends the process
+/// however long its pipe waits.
+fn listen() -> Receiver<u8> {
+    let (sender, answers) = channel();
+    std::thread::spawn(move || {
+        let mut said = [0];
+        while io::stdin().read_exact(&mut said).is_ok() {
+            let _ = sender.send(said[0]);
+        }
+        LEAVING.store(true, Ordering::Relaxed);
+        std::thread::sleep(ORDERLY);
+        std::process::exit(0);
+    });
+    answers
+}
+
+/// Be the helper of the server whose process is `server`, until that or the service ends.
+///
+/// # Errors
+/// This is no process of the service's, the server is gone, or the pipe cannot be made.
+pub fn run(server: u32) -> Result<(), String> {
+    if current_user().map_err(|error| error.to_string())? != SYSTEM {
+        return Err("only the service starts this".into());
+    }
+    prepare_input_thread();
+    let rights = PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    let mut session = 0;
+    // SAFETY: the process is opened by its number, which the service keeps from another's use by
+    // holding it open, and the handle is this function's.
+    let process = unsafe {
+        ProcessIdToSessionId(server, &mut session)
+            .and_then(|()| OpenProcess(rights, false, server))
+            .map(|process| OwnedHandle::from_raw_handle(process.0))
+    }
+    .map_err(|error| format!("the server is gone: {error}"))?;
+    let user = process_user(HANDLE(process.as_raw_handle()))
+        .map_err(|error| format!("the server's user is unknown: {error}"))?;
+    let list = Descriptor::parse(&format!("O:{SYSTEM}D:P(A;;GA;;;{SYSTEM})"))
+        .map_err(|error| format!("no access control list: {error}"))?;
+    let name = super::pipe(session);
+    let listener = Listener::bind(&name, &user).map_err(|error| error.to_string())?;
+    let mut machine = Some(Machine {
+        server: process,
+        list,
+        shown: HashMap::new(),
+        answers: listen(),
+    });
+    while !LEAVING.load(Ordering::Relaxed)
+        && let Some(waiting) = machine.take_if(|machine| runs(&machine.server))
+    {
+        let mut waiting = Some(waiting);
+        listener
+            .serve_one(|pipe| {
+                // Another program of the same user is not the server.
+                if pipe.client().ok() == Some(server) {
+                    waiting = waiting.take().map(|machine| serve(pipe, machine));
+                }
+            })
+            .map_err(|error| format!("the pipe broke: {error}"))?;
+        machine = waiting;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nobody_but_the_service_runs_a_helper() {
+        if current_user().unwrap() != SYSTEM {
+            let refused = run(std::process::id()).unwrap_err();
+            assert!(refused.contains("only the service"), "{refused}");
+        }
+    }
+}
