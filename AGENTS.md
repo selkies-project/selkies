@@ -300,7 +300,7 @@ what runs where.
   consistency, and slightly more GPU or CPU usage is also acceptable if it has no latency impact and brings a
   substantial quality improvement) >> Overall Bandwidth Efficiency (since encoded frames are only used once, unlike
   .mp4/.mkv)
-- Parity between X11 and Wayland, WebSockets and WebRTC, the dashboard's layouts, and across encoders and
+- Parity between X11 and Wayland, WebSockets, WebTransport and WebRTC, the dashboard's layouts, and across encoders and
   codecs (the hardware encoders, NVENC, VA-API, V4L2 M2M, Tegra and Media Foundation, and the software ones, x264,
   OpenH264, x265, kvazaar, libvpx, SVT-AV1 and libjpeg-turbo; H.264, H.265, AV1, VP8, VP9 and JPEG): anything wired up
   on one side but not the other is a bug, and a fix or a feature made for one encoder or codec is checked against every other
@@ -315,7 +315,7 @@ what runs where.
   thread for slight extra CPU when latency justifies it, never for work that merely moves a queue or a contended lock.
 - End-to-end latency and an unrestricted frame rate are separate goals, not two ends of one dial: neither is
   spent to buy the other, and a change that trades one away has not improved the other.
-- This is a low-latency remote desktop, not a video clip, and over WebSockets and WebRTC alike:
+- This is a low-latency remote desktop, not a video clip, and over WebSockets, WebTransport and WebRTC alike:
   - Video always runs at the lowest latency it can, and latency always outranks smoothness. A frame that arrives
     late is shown at once or dropped, never held back to even out the cadence, and nothing buffers, paces, or
     plays back frames behind the live picture to make motion look steadier.
@@ -362,7 +362,7 @@ boundary. Everywhere else, they hold.
 - Dependencies point one way: the server depends on the libraries, never the reverse, and no crate reaches into
   another's internals. What a crate exports is what another crate calls; everything else stays private.
 - One interface per axis of variation, with the difference behind it: X11 and Wayland (and host capture), the
-  encoders and codecs, WebSockets and WebRTC, the desktop environments. A caller does not branch on the backend
+  encoders and codecs, WebSockets, WebTransport and WebRTC, the desktop environments. A caller does not branch on the backend
   where the interface can carry the difference, backend-specific code stays in that backend's module, and logic
   the backends share is written once. This is what keeps the parity rule above cheap to hold.
 - One source of truth for each fact: a constant, a wire format, a setting's default, or a capability check is

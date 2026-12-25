@@ -15,5 +15,6 @@
 pub mod cert;
 pub mod congestion;
 pub mod frame;
+pub mod repair;
 pub mod session;
 pub mod ticket;
