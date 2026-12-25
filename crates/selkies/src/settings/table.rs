@@ -454,7 +454,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "rate_control_mode",
         kind: Kind::Enum,
         default: "cbr",
-        help: "Rate control mode for the video encoders on both transports (cbr = constant bitrate, crf = constant quality/QP). Honored by every video encoder when enable_rate_control is true (the default), except the two that run at the bitrate whatever the mode: a V4L2 memory-to-memory device at a variable one, Tegra's encoder at a constant one. With congestion_control on, a crf display is steered to what its path carries as a cbr one is, its encoder capped at that rate rather than held to it, where the encoder takes a cap (congestion_control names which).",
+        help: "Rate control mode for the video encoders on both transports (cbr = constant bitrate, crf = constant quality/QP). Honored by every video encoder when enable_rate_control is true (the default), except the two that run at the bitrate whatever the mode: a V4L2 memory-to-memory device at a variable one, Tegra's encoder at a constant one, as does a Media Foundation encoder of Windows that has no constant quality. With congestion_control on, a crf display is steered to what its path carries as a cbr one is, its encoder capped at that rate rather than held to it, where the encoder takes a cap (congestion_control names which).",
         env_vars: &[],
         allowed: &["cbr", "crf"],
         value_range: None,

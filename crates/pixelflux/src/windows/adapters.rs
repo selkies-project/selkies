@@ -33,8 +33,10 @@ use super::monitors::{self, Monitor};
 use super::text;
 use crate::CaptureSettings;
 use crate::capturer::adapters::{Adapter, NVIDIA};
-use crate::encoders::HardwareEncoders;
+use crate::encoders::mediafoundation::{self, MediaFoundationEncoder};
+use crate::encoders::nvenc::SESSIONS_TAKEN;
 use crate::encoders::nvenc::d3d11::{self, TextureEncoder};
+use crate::encoders::{Codec, Formats, FrameSource, MEDIA_FOUNDATION, ProbeAnswer};
 
 /// One adapter as the system lists it.
 #[derive(Clone)]
@@ -159,7 +161,7 @@ impl Listed {
 
 /// A device on one adapter, and that adapter.
 #[derive(Clone)]
-pub(super) struct Gpu {
+pub(crate) struct Gpu {
     pub adapter: Adapter,
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
@@ -188,10 +190,7 @@ impl Gpu {
             }
         };
         // The capture's own threads and the encoder's driver use the context beside this one's.
-        if let Ok(threads) = context.cast::<ID3D11Multithread>() {
-            // SAFETY: a switch of the context's.
-            let _ = unsafe { threads.SetMultithreadProtected(true) };
-        }
+        share(&context);
         if let Ok(dxgi) = device.cast::<IDXGIDevice>() {
             // SAFETY: a hint; the copies of a capture go ahead of a game's drawing where it holds.
             let _ = unsafe { dxgi.SetGPUThreadPriority(7) };
@@ -262,41 +261,143 @@ fn device(
 }
 
 /// The hardware encoders of the adapter at `index`, asked once for each adapter, or why it has
-/// none.
-pub(crate) fn probe(index: i32) -> Result<HardwareEncoders, (&'static str, String)> {
-    static PROBED: OnceLock<Mutex<HashMap<(i32, u32), HardwareEncoders>>> = OnceLock::new();
+/// none: NVENC on an NVIDIA one, and Media Foundation where that is not to be had.
+pub(crate) fn probe(index: i32) -> ProbeAnswer {
+    static PROBED: OnceLock<Mutex<HashMap<(i32, u32), ProbeAnswer>>> = OnceLock::new();
     let Some(listed) = at(index) else {
         return Err(("none", format!("there is no adapter {index}")));
     };
-    if listed.adapter.vendor != NVIDIA {
-        return Err((
-            "none",
-            format!("no encoder runs on {}", listed.adapter.name),
-        ));
-    }
     let key = (listed.luid.HighPart, listed.luid.LowPart);
     let mut probed = PROBED.get_or_init(Mutex::default).lock().unwrap();
-    if let Some(served) = probed.get(&key) {
-        return Ok(served.clone());
+    if let Some(answer) = probed.get(&key) {
+        return answer.clone();
     }
-    let (device, _context) =
-        device(Some(&listed.handle), D3D_DRIVER_TYPE_UNKNOWN).map_err(|e| ("nvenc", e))?;
-    let served: HardwareEncoders = d3d11::probe_codecs(&device)
-        .map_err(|e| {
-            println!("[pixelflux] {} encodes nothing: {e}.", listed.adapter.name);
-            ("nvenc", e)
-        })?
-        .into_iter()
-        .map(|(codec, formats)| (codec, "nvenc", formats))
-        .collect();
-    let names: Vec<&str> = served.iter().map(|(codec, ..)| codec.display()).collect();
-    println!(
-        "[pixelflux] {} encodes {} on nvenc.",
-        listed.adapter.name,
-        names.join(", ")
-    );
-    probed.insert(key, served.clone());
-    Ok(served)
+    let answer = listed.encoders();
+    // Sessions come free again; whatever else keeps an encoder away stays.
+    if matches!(&answer, Err((_, e)) if e == SESSIONS_TAKEN) {
+        return answer;
+    }
+    match &answer {
+        Ok(served) => {
+            let names: Vec<&str> = served.iter().map(|(codec, ..)| codec.display()).collect();
+            println!(
+                "[pixelflux] {} encodes {} on {}.",
+                listed.adapter.name,
+                names.join(", "),
+                served.first().map_or("nothing", |(_, backend, _)| backend)
+            );
+        }
+        Err((_, e)) => println!("[pixelflux] {} encodes nothing: {e}.", listed.adapter.name),
+    }
+    probed.insert(key, answer.clone());
+    answer
+}
+
+/// Whether the adapter at `index` encodes `codec`, or may once a session comes free. JPEG, which
+/// none does, stays with whichever adapter captures.
+pub(crate) fn encodes(index: i32, codec: Codec) -> bool {
+    codec == Codec::Jpeg
+        || match probe(index) {
+            Ok(served) => served.iter().any(|(served, ..)| *served == codec),
+            Err((_, e)) => e == SESSIONS_TAKEN,
+        }
+}
+
+impl Listed {
+    /// What the adapter encodes, through the first interface that opens a session on it.
+    fn encoders(&self) -> ProbeAnswer {
+        let none = || Err(("none", format!("no encoder runs on {}", self.adapter.name)));
+        if self.adapter.software {
+            return none();
+        }
+        let mut nvenc = None;
+        if self.adapter.vendor == NVIDIA {
+            let probed = device(Some(&self.handle), D3D_DRIVER_TYPE_UNKNOWN)
+                .and_then(|(device, _)| d3d11::probe_codecs(&device));
+            match probed {
+                Ok(served) => {
+                    return Ok(served
+                        .into_iter()
+                        .map(|(codec, formats)| (codec, "nvenc", formats))
+                        .collect());
+                }
+                Err(e) if e == SESSIONS_TAKEN => return Err(("nvenc", e)),
+                Err(e) => nvenc = Some(Err(("nvenc", e))),
+            }
+        }
+        if !mediafoundation::offered(self.luid) {
+            return nvenc.unwrap_or_else(none);
+        }
+        let served = self
+            .shared_device()
+            .and_then(|device| {
+                mediafoundation::probe_codecs(&device, self.luid, self.adapter.vendor)
+            })
+            .map_err(|e| (MEDIA_FOUNDATION, e))?;
+        Ok(served
+            .into_iter()
+            .map(|codec| (codec, MEDIA_FOUNDATION, Formats::default()))
+            .collect())
+    }
+
+    /// A device of the adapter's for an encoder, whose threads use its context beside the caller's.
+    fn shared_device(&self) -> Result<ID3D11Device, String> {
+        let (device, context) = device(Some(&self.handle), D3D_DRIVER_TYPE_UNKNOWN)?;
+        share(&context);
+        Ok(device)
+    }
+}
+
+/// Let more than one thread use `context`.
+fn share(context: &ID3D11DeviceContext) {
+    if let Ok(threads) = context.cast::<ID3D11Multithread>() {
+        // SAFETY: a switch of the context's.
+        let _ = unsafe { threads.SetMultithreadProtected(true) };
+    }
+}
+
+/// The adapter `device` is on.
+fn of_device(device: &ID3D11Device) -> Option<Listed> {
+    let handle = device
+        .cast::<IDXGIDevice>()
+        // SAFETY: the call asks the device for its adapter.
+        .and_then(|dxgi| unsafe { dxgi.GetAdapter() })
+        .and_then(|adapter| adapter.cast())
+        .ok()?;
+    listed(handle, 0)
+}
+
+/// The `ID3D11Device` a texture source of `FrameSource` points at.
+fn borrowed(device: &*mut c_void) -> Result<&ID3D11Device, String> {
+    // SAFETY: the source of a capture's frames is its live `ID3D11Device`.
+    unsafe { ID3D11Device::from_raw_borrowed(device) }
+        .ok_or_else(|| "the capture has no device".into())
+}
+
+/// A Media Foundation session for frames of `source`, and its adapter's name: on the device the
+/// textures of a capture lie on, or for host frames on one of the adapter `index`.
+///
+/// # Errors
+/// All [`MediaFoundationEncoder::new`] is refused for.
+pub(crate) fn open_media_foundation(
+    settings: &CaptureSettings,
+    source: FrameSource,
+    index: i32,
+) -> Result<(MediaFoundationEncoder, String), String> {
+    let (listed, device) = match source {
+        FrameSource::Texture { device } => {
+            let device = borrowed(&device.cast_mut())?.clone();
+            let listed = of_device(&device).ok_or("the capture's device has no adapter")?;
+            (listed, device)
+        }
+        FrameSource::Host { .. } => {
+            let listed = at(index).ok_or_else(|| format!("there is no adapter {index}"))?;
+            let device = listed.shared_device()?;
+            (listed, device)
+        }
+    };
+    MediaFoundationEncoder::new(settings, &device, listed.luid, listed.adapter.vendor)
+        .map(|session| (session, listed.adapter.name))
 }
 
 /// An NVENC session on the device a capture's textures lie on, for `FrameSource::Texture`.
@@ -307,17 +408,8 @@ pub(crate) fn open_texture_encoder(
     settings: &CaptureSettings,
     device: *const c_void,
 ) -> Result<TextureEncoder, String> {
-    let device = device.cast_mut();
-    // SAFETY: the source of a capture's frames is its live `ID3D11Device`.
-    let device =
-        unsafe { ID3D11Device::from_raw_borrowed(&device) }.ok_or("the capture has no device")?;
-    // SAFETY: the calls ask the device for its adapter.
-    let name = device
-        .cast::<IDXGIDevice>()
-        .and_then(|dxgi| unsafe { dxgi.GetAdapter() })
-        .and_then(|adapter| adapter.cast())
-        .ok()
-        .and_then(|adapter| listed(adapter, 0))
-        .map_or_else(String::new, |a| a.adapter.name);
+    let device = &device.cast_mut();
+    let device = borrowed(device)?;
+    let name = of_device(device).map_or_else(String::new, |a| a.adapter.name);
     TextureEncoder::new(settings, device, name)
 }

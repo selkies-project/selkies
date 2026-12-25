@@ -15,7 +15,9 @@
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_SHADER_RESOURCE, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, ID3D11Texture2D,
+};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY,
     DXGI_MODE_ROTATION_UNSPECIFIED,
@@ -106,7 +108,7 @@ impl Dda {
             &gpu.device,
             size,
             desc.ModeDesc.Format,
-            D3D11_BIND_SHADER_RESOURCE,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
         )?;
         Ok(Self {
             gpu: gpu.clone(),

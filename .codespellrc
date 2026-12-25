@@ -13,5 +13,6 @@ skip = ./.git,./build,./dist,./target,./crates/selkies-desktop/locales,./tests/t
 # server's propertyst.h header. notin: Kubernetes' NotIn selector operator.
 # ue: the exp-Golomb ue(v) syntax element. rightt: the X keysym's name.
 # doubleclick: Openbox's DoubleClick mouse action.
+# pevents: the MFT_OUTPUT_DATA_BUFFER member of Media Foundation.
 # bu: the access lists' name of the local Users group.
-ignore-words-list = renderd,requestor,requestors,currenty,initialy,chage,anc,zink,parm,datas,propertyst,notin,ue,rightt,doubleclick,trun,re-declares,retuned,bu
+ignore-words-list = renderd,requestor,requestors,currenty,initialy,chage,anc,zink,parm,datas,propertyst,notin,ue,rightt,doubleclick,trun,re-declares,retuned,pevents,bu

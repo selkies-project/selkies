@@ -30,6 +30,9 @@ pub(crate) mod dmabuf_identity;
 pub mod frame_rate;
 /// Software HEVC: x265 with the `gpl` feature, kvazaar without it.
 pub mod hevc;
+/// The hardware encoders of Windows' Media Foundation, on the capture's Direct3D 11 device.
+#[cfg(any(windows, test))]
+pub mod mediafoundation;
 /// NVIDIA NVENC hardware H.264 / HEVC / AV1 encoder loaded via runtime `libcuda` /
 /// `libnvidia-encode`.
 pub mod nvenc;
@@ -183,9 +186,13 @@ impl Formats {
 /// encodes the codec in.
 pub type HardwareEncoders = Vec<(Codec, &'static str, Formats)>;
 
+/// The name [`hardware_encoders`] gives a codec Windows' Media Foundation serves, on an adapter
+/// without NVENC.
+pub(crate) const MEDIA_FOUNDATION: &str = "mediafoundation";
+
 /// The hardware backend that serves each video codec on an encode node, as the name a
-/// session logs it in lower case (`"nvenc"`, `"vaapi"`, or `"tegra"`), probed once per node and
-/// remembered for the life of the process: the ladder picks the backend by the node's
+/// session logs it in lower case (`"nvenc"`, `"vaapi"`, `"tegra"`, or `"mediafoundation"`), probed
+/// once per node and remembered for the life of the process: the ladder picks the backend by the node's
 /// driver exactly as `select_frame_encoder` does, and that backend lists the codecs its
 /// device has an engine for (`nvenc::probe_codecs`, `vaapi::probe_codecs`). A node whose
 /// backend cannot be brought up serves nothing, said once in the log, so a caller offers
@@ -198,7 +205,7 @@ pub fn hardware_encoders(encode_node_index: i32) -> HardwareEncoders {
 
 /// An encode node's probe answer: its hardware table, or the refusal of its NVENC or VA-API
 /// backend as `(backend, error)`.
-type ProbeAnswer = Result<HardwareEncoders, (&'static str, String)>;
+pub(crate) type ProbeAnswer = Result<HardwareEncoders, (&'static str, String)>;
 
 /// `hardware_encoders` with the refusal of a node whose backend could not be brought up. A
 /// device with no NVENC session to spare (`nvenc::SESSIONS_TAKEN`) says nothing lasting, so
@@ -1222,6 +1229,9 @@ pub enum FrameEncoder {
     /// A stateful V4L2 M2M encoder, driven through the kernel interface directly.
     #[cfg(target_os = "linux")]
     V4l2m2m(v4l2m2m::V4l2M2mEncoder),
+    /// The adapter's own encoder through Windows' Media Foundation, hardware.
+    #[cfg(windows)]
+    MediaFoundation(mediafoundation::MediaFoundationEncoder),
 }
 
 /// Apply one expression to the session behind whichever variant `self` is.
@@ -1238,6 +1248,8 @@ macro_rules! each {
             FrameEncoder::Tegra($enc) => $e,
             #[cfg(target_os = "linux")]
             FrameEncoder::V4l2m2m($enc) => $e,
+            #[cfg(windows)]
+            FrameEncoder::MediaFoundation($enc) => $e,
         }
     };
 }
@@ -1258,18 +1270,22 @@ impl FrameEncoder {
 
     /// The rate control the session runs whatever mode it was given, for a backend that has one
     /// alone: a V4L2 M2M device offers variable bitrate only, and Tegra's encoder is driven at a
-    /// constant one. `None` where the session runs the mode it was given.
+    /// constant one, as is one of Media Foundation's without a constant quality. `None` where the
+    /// session runs the mode it was given.
     pub fn fixed_rate_control(&self) -> Option<&'static str> {
         match self {
             #[cfg(target_arch = "aarch64")]
             FrameEncoder::Tegra(_) => Some("CBR"),
             #[cfg(target_os = "linux")]
             FrameEncoder::V4l2m2m(_) => Some("VBR"),
+            #[cfg(windows)]
+            FrameEncoder::MediaFoundation(enc) => enc.fell_to_rate().then_some("CBR"),
             _ => None,
         }
     }
 
-    /// The backend as the logs name it: `NVENC`, `VAAPI`, or the software library.
+    /// The backend as the logs name it: `NVENC`, `VAAPI`, `MEDIAFOUNDATION`, or the software
+    /// library.
     pub fn backend_name(&self) -> &'static str {
         match self {
             FrameEncoder::Nvenc(_) => "NVENC",
@@ -1282,6 +1298,8 @@ impl FrameEncoder {
             FrameEncoder::Tegra(_) => "TEGRA",
             #[cfg(target_os = "linux")]
             FrameEncoder::V4l2m2m(_) => "V4L2M2M",
+            #[cfg(windows)]
+            FrameEncoder::MediaFoundation(_) => "MEDIAFOUNDATION",
         }
     }
 
@@ -1332,7 +1350,7 @@ impl FrameEncoder {
             FrameEncoder::Vpx(enc) => enc.bit_depth(),
             FrameEncoder::Hevc(enc) => enc.bit_depth(),
             FrameEncoder::Av1(enc) => enc.bit_depth(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             _ => 8,
         }
     }
@@ -1361,6 +1379,8 @@ impl FrameEncoder {
             FrameEncoder::Tegra(enc) => enc.reconfigure_rate(settings),
             #[cfg(target_os = "linux")]
             FrameEncoder::V4l2m2m(enc) => enc.reconfigure_rate(settings),
+            #[cfg(windows)]
+            FrameEncoder::MediaFoundation(enc) => enc.reconfigure_rate(settings),
         }
     }
 
@@ -1401,6 +1421,10 @@ impl FrameEncoder {
             FrameEncoder::V4l2m2m(enc) => {
                 enc.encode_host(pixels, stride, rgba, frame_number, qp, force_idr)
             }
+            #[cfg(windows)]
+            FrameEncoder::MediaFoundation(enc) => {
+                enc.encode_host(pixels, stride, rgba, frame_number, qp, force_idr)
+            }
         }
     }
 
@@ -1425,6 +1449,9 @@ impl FrameEncoder {
             #[cfg(windows)]
             Payload::Texture(texture) => match self {
                 FrameEncoder::Nvenc(Nvenc::Texture(enc)) => {
+                    enc.encode(texture, frame_number, qp, force_idr)
+                }
+                FrameEncoder::MediaFoundation(enc) => {
                     enc.encode(texture, frame_number, qp, force_idr)
                 }
                 _ => Err(format!(
@@ -1533,7 +1560,7 @@ impl FrameEncoder {
             FrameEncoder::Vpx(enc) => enc.last_quality(),
             FrameEncoder::Hevc(enc) => enc.last_quality(),
             FrameEncoder::Av1(enc) => enc.last_quality(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             _ => None,
         }
     }
@@ -1550,6 +1577,8 @@ impl FrameEncoder {
             FrameEncoder::Vaapi(enc) => enc.last_size(),
             FrameEncoder::Vpx(enc) => enc.last_size(),
             FrameEncoder::Hevc(enc) => enc.last_size(),
+            #[cfg(windows)]
+            FrameEncoder::MediaFoundation(enc) => enc.last_size(),
             _ => None,
         }
     }
@@ -1760,6 +1789,8 @@ impl FrameEncoder {
             FrameEncoder::Tegra(_) => false,
             #[cfg(target_os = "linux")]
             FrameEncoder::V4l2m2m(_) => false,
+            #[cfg(windows)]
+            FrameEncoder::MediaFoundation(enc) => !enc.is_cbr(),
         }
     }
 
@@ -1779,6 +1810,8 @@ impl FrameEncoder {
             FrameEncoder::Tegra(_) => false,
             #[cfg(target_os = "linux")]
             FrameEncoder::V4l2m2m(_) => false,
+            #[cfg(windows)]
+            FrameEncoder::MediaFoundation(_) => false,
         }
     }
 
@@ -1879,6 +1912,8 @@ impl FrameEncoder {
             FrameEncoder::Tegra(_) => {}
             #[cfg(target_os = "linux")]
             FrameEncoder::V4l2m2m(_) => {}
+            #[cfg(windows)]
+            FrameEncoder::MediaFoundation(_) => {}
         }
     }
 
@@ -2129,8 +2164,9 @@ fn threads_desc(threads: i32) -> String {
 /// 1. Unless software encoding is forced (`use_cpu`, or encode node `-1`), the hardware
 ///    backend the encode node's driver selects — NVENC on the NVIDIA driver, VA-API otherwise,
 ///    and on a Jetson the vendor V4L2 encoder before either, since that board publishes no
-///    render node driver to select on. A compatible NVENC session handed over in `prior` is
-///    reconfigured in place instead of rebuilt. A hardware refusal is logged and falls through.
+///    render node driver to select on. On Windows it is NVENC, and Media Foundation on an adapter
+///    without it or for a session NVENC refused. A compatible NVENC session handed over in
+///    `prior` is reconfigured in place instead of rebuilt. A hardware refusal is logged and falls through.
 /// 2. A dmabuf or texture source stops here: software cannot read either, and the caller's
 ///    readback path then runs this ladder again with host frames.
 /// 3. The software encoder of the codec, except JPEG and H.264, whose software path is the CPU
@@ -2311,29 +2347,38 @@ fn select_for_codec(
         crate::log::debug!("[{tag}] Encode node {node}, driver {driver}.");
         // What the node's probe settled holds for every capture start: a backend it could not
         // bring up, or a device with no engine for the codec, is not opened again.
-        let settled = match probe_node(node) {
-            Err((backend, e)) if e != nvenc::SESSIONS_TAKEN => Some(format!(
+        let probed = probe_node(node);
+        let settled = match &probed {
+            Err((backend, e)) if *e != nvenc::SESSIONS_TAKEN => Some(format!(
                 "{} {} did not open: {e}",
                 backend.to_uppercase(),
                 codec.display()
             )),
             Ok(served)
                 if !served.iter().any(|&(c, backend, ..)| {
-                    c == codec && matches!(backend, "nvenc" | "vaapi")
+                    c == codec && matches!(backend, "nvenc" | "vaapi" | MEDIA_FOUNDATION)
                 }) =>
             {
                 Some(format!("{place} has no {} engine", codec.display()))
             }
-            Ok(served) if hardware_lacks_ten_bit(&served, settings) => Some(format!(
+            Ok(served) if hardware_lacks_ten_bit(served, settings) => Some(format!(
                 "{place} encodes no 10-bit {}, which the software encoder does",
                 codec.display()
             )),
             _ => None,
         };
+        #[cfg(windows)]
+        let open = settled.is_none();
+        let nvenc = crate::render_node::driver_selects_nvenc(&driver)
+            && !probed.is_ok_and(|served| {
+                served
+                    .iter()
+                    .any(|&(c, backend, ..)| c == codec && backend == MEDIA_FOUNDATION)
+            });
         if let Some(reason) = settled {
             drop(prior);
             crate::report::encoder_reason(&reason);
-        } else if crate::render_node::driver_selects_nvenc(&driver) {
+        } else if nvenc {
             if let Some(FrameEncoder::Nvenc(mut enc)) = prior {
                 match enc.reconfigure_resolution(settings) {
                     Ok(resized) => {
@@ -2422,6 +2467,40 @@ fn select_for_codec(
                             codec.display()
                         ));
                     }
+                }
+            }
+        }
+        // On an adapter without NVENC. A session NVENC refused comes here once NVENC refused its
+        // host frames too, unless it was asked for what only NVENC or software codes.
+        #[cfg(windows)]
+        if open
+            && (!nvenc
+                || matches!(source, FrameSource::Host { .. })
+                    && !settings.video_fullcolor
+                    && settings.video_bit_depth < 10)
+        {
+            match crate::windows::open_media_foundation(settings, source, node) {
+                Ok((enc, adapter)) => {
+                    println!(
+                        "[{tag}] Encoder: MEDIAFOUNDATION {} {} 8-bit at {}x{} on {adapter} ({place}), {}.",
+                        codec.display(),
+                        chroma_name(enc.is_fullcolor()),
+                        settings.width,
+                        settings.height,
+                        enc.name()
+                    );
+                    crate::report::hardware_encoder(&adapter, enc.name(), node);
+                    return Some(FrameEncoder::MediaFoundation(enc));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[{tag}] Failed to init Media Foundation {}: {e}",
+                        codec.display()
+                    );
+                    crate::report::encoder_reason(&format!(
+                        "Media Foundation {} did not open: {e}",
+                        codec.display()
+                    ));
                 }
             }
         }

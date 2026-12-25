@@ -76,7 +76,7 @@ pub(super) struct Draw {
 }
 
 /// A texture on `device`, for the uses `bind` names.
-pub(super) fn texture(
+pub(crate) fn texture(
     device: &ID3D11Device,
     size: Size,
     format: DXGI_FORMAT,

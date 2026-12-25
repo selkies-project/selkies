@@ -24,7 +24,7 @@ use super::monitors::{self, Monitor};
 use super::stage::{Reads, Stage};
 use super::wgc::Wgc;
 use crate::CaptureSettings;
-use crate::capturer::adapters::{Choice, NVIDIA, Wanted, choose};
+use crate::capturer::adapters::{Choice, Wanted, choose};
 use crate::capturer::fit::{Geometry, Size, fit};
 use crate::capturer::{Capturer, Lost, Payload};
 use crate::encoders::{Codec, FrameSource};
@@ -116,7 +116,9 @@ impl Source {
         } else {
             Wanted::of(settings.encode_node_index, &settings.auto_gpu)
         };
-        let choice = choose(&neutral, own, wanted);
+        let choice = choose(&neutral, own, wanted, |a| {
+            adapters::encodes(a.index, settings.codec)
+        });
         if let Some(refused) = &choice.refused {
             eprintln!("[Windows] The adapter asked for is not used: {refused}.");
         }
@@ -248,8 +250,8 @@ impl Source {
         match &self.gpu {
             Some(gpu)
                 if gpu.adapter.index == self.encode
-                    && gpu.adapter.vendor == NVIDIA
-                    && codec != Codec::Jpeg =>
+                    && codec != Codec::Jpeg
+                    && adapters::encodes(self.encode, codec) =>
             {
                 FrameSource::Texture {
                     device: gpu.device.as_raw(),

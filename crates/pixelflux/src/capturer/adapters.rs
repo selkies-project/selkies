@@ -10,8 +10,8 @@
 //! encoder there where they lie. On a machine with two adapters the one that encodes may be the
 //! other. A caller that names it (`CaptureSettings::encode_node_index`, or a vendor in
 //! `CaptureSettings::auto_gpu`) gets the capture on that one, the system carrying each picture
-//! across; a caller that names none keeps the capture where the monitor is, and the encoder
-//! reads the pictures from memory. Neither is zero-copy, and [`Choice::carried`] says why.
+//! across; a caller that names none keeps the capture where the monitor is, and only where that
+//! adapter does not encode the stream's codec does another's encoder read the pictures from memory. Neither is zero-copy, and [`Choice::carried`] says why.
 
 /// What the choice reads of one adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,7 +25,7 @@ pub struct Adapter {
     pub software: bool,
 }
 
-/// The PCI vendor of the adapters an encoder of the crate runs on.
+/// The PCI vendor of the adapters NVENC runs on.
 pub const NVIDIA: u32 = 0x10de;
 
 /// Human vendor name -> PCI vendor IDs. The kernel has no such table (the
@@ -109,10 +109,16 @@ pub struct Choice {
     pub refused: Option<String>,
 }
 
-/// Choose for a monitor on adapter `own`, `None` where the system does not say.
-pub fn choose(adapters: &[Adapter], own: Option<i32>, wanted: Wanted) -> Choice {
+/// Choose for a monitor on adapter `own`, `None` where the system does not say, among adapters
+/// that encode the stream's codec where `encodes` says so.
+pub fn choose(
+    adapters: &[Adapter],
+    own: Option<i32>,
+    wanted: Wanted,
+    encodes: impl Fn(&Adapter) -> bool,
+) -> Choice {
     let at = |index: i32| adapters.iter().find(|a| a.index == index);
-    let encodes = |a: &&Adapter| a.vendor == NVIDIA && !a.software;
+    let encodes = |a: &&Adapter| !a.software && encodes(a);
     let own = own
         .and_then(at)
         .or_else(|| adapters.iter().find(|a| !a.software))
@@ -214,13 +220,18 @@ mod tests {
             .collect()
     }
 
+    /// A codec only NVIDIA's adapters encode.
+    fn nvidia(adapter: &Adapter) -> bool {
+        adapter.vendor == NVIDIA
+    }
+
     /// A monitor on an NVIDIA adapter is captured and encoded there, also where another NVIDIA
     /// one comes first.
     #[test]
     fn the_monitors_own_adapter_serves_it() {
         let two = adapters(&[(NVIDIA, false), (NVIDIA, false)]);
         for own in [0, 1] {
-            let choice = choose(&two, Some(own), Wanted::Any);
+            let choice = choose(&two, Some(own), Wanted::Any, nvidia);
             assert_eq!((choice.capture, choice.encode), (Some(own), own));
             assert_eq!(choice.carried, None, "nothing lies between them");
         }
@@ -231,15 +242,32 @@ mod tests {
     #[test]
     fn a_hybrid_machine_says_the_picture_is_carried() {
         let hybrid = adapters(&[(INTEL, false), (NVIDIA, false), (0x1414, true)]);
-        let choice = choose(&hybrid, Some(0), Wanted::Any);
+        let choice = choose(&hybrid, Some(0), Wanted::Any, nvidia);
         assert_eq!((choice.capture, choice.encode), (Some(0), 1));
         assert!(choice.carried.unwrap().contains("from memory"));
         for wanted in [Wanted::Index(1), Wanted::Vendor(vec![NVIDIA])] {
-            let choice = choose(&hybrid, Some(0), wanted);
+            let choice = choose(&hybrid, Some(0), wanted, nvidia);
             assert_eq!((choice.capture, choice.encode), (Some(1), 1));
             assert!(choice.carried.unwrap().contains("carries each picture"));
             assert_eq!(choice.refused, None);
         }
+    }
+
+    /// Where the monitor's own adapter encodes too, the picture stays there, and a codec it does
+    /// not encode goes to the one that does.
+    #[test]
+    fn each_codec_goes_where_it_is_encoded() {
+        let hybrid = adapters(&[(INTEL, false), (NVIDIA, false), (0x1414, true)]);
+        let both = choose(&hybrid, Some(0), Wanted::Any, |_| true);
+        assert_eq!((both.capture, both.encode), (Some(0), 0));
+        assert_eq!(both.carried, None);
+        let other = choose(&hybrid, Some(0), Wanted::Any, nvidia);
+        assert_eq!((other.capture, other.encode), (Some(0), 1));
+        assert!(other.carried.is_some());
+        let named = choose(&hybrid, Some(1), Wanted::Vendor(vec![INTEL]), |_| true);
+        assert_eq!((named.capture, named.encode), (Some(0), 0));
+        let alone = adapters(&[(AMD, false)]);
+        assert_eq!(choose(&alone, Some(0), Wanted::Any, |_| true).carried, None);
     }
 
     /// An adapter named by index wins over the monitor's own, and one that encodes nothing is not
@@ -247,16 +275,16 @@ mod tests {
     #[test]
     fn a_named_adapter_is_kept() {
         let mixed = adapters(&[(NVIDIA, false), (AMD, false), (NVIDIA, false)]);
-        let named = choose(&mixed, Some(0), Wanted::Index(2));
+        let named = choose(&mixed, Some(0), Wanted::Index(2), nvidia);
         assert_eq!((named.capture, named.encode), (Some(2), 2));
-        let idle = choose(&mixed, Some(0), Wanted::Index(1));
+        let idle = choose(&mixed, Some(0), Wanted::Index(1), nvidia);
         assert_eq!((idle.capture, idle.encode), (Some(0), 1));
         assert!(
             idle.carried
                 .unwrap()
                 .contains("no encoder runs on adapter 1")
         );
-        let absent = choose(&mixed, Some(0), Wanted::Index(7));
+        let absent = choose(&mixed, Some(0), Wanted::Index(7), nvidia);
         assert_eq!((absent.capture, absent.encode), (Some(0), 0));
         assert!(absent.refused.unwrap().contains("no adapter 7"));
     }
@@ -278,18 +306,24 @@ mod tests {
     #[test]
     fn the_cpu_encodes_where_no_adapter_does() {
         let amd = adapters(&[(AMD, false), (0x1414, true)]);
-        let choice = choose(&amd, Some(0), Wanted::Any);
+        let choice = choose(&amd, Some(0), Wanted::Any, nvidia);
         assert_eq!(choice.capture, Some(0));
         assert!(choice.carried.is_some());
-        let asked = choose(&adapters(&[(NVIDIA, false)]), Some(0), Wanted::Software);
+        let asked = choose(
+            &adapters(&[(NVIDIA, false)]),
+            Some(0),
+            Wanted::Software,
+            nvidia,
+        );
         assert_eq!((asked.capture, asked.encode), (Some(0), -1));
         assert!(asked.carried.is_some());
-        let none = choose(&[], None, Wanted::Any);
+        let none = choose(&[], None, Wanted::Any, nvidia);
         assert_eq!((none.capture, none.encode), (None, -1));
         let unknown = choose(
             &adapters(&[(0x1414, true), (AMD, false)]),
             None,
             Wanted::Any,
+            nvidia,
         );
         assert_eq!(
             unknown.capture,

@@ -2948,6 +2948,7 @@ dependencies = [
  "wayland-scanner",
  "wayland-server",
  "windows",
+ "windows-core",
  "x11rb 0.14.0",
  "xcursor",
  "xkeysym",

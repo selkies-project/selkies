@@ -4,8 +4,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! The Windows backend: a monitor captured as Direct3D 11 textures, which NVENC codes where they
-//! lie on an NVIDIA adapter and every other encoder reads from memory.
+//! The Windows backend: a monitor captured as Direct3D 11 textures, which the adapter's encoder
+//! codes without a pixel of them read into memory, through NVENC on an NVIDIA adapter and Media
+//! Foundation on any other. The software encoders read them from memory.
 //!
 //! | Module | Purpose |
 //! |--------|---------|
@@ -38,13 +39,14 @@ mod stage;
 mod wait;
 mod wgc;
 
-pub(crate) use adapters::{open_texture_encoder, probe as probe_adapter};
+pub(crate) use adapters::{open_media_foundation, open_texture_encoder, probe as probe_adapter};
 pub use capture::{ScreenCapture, screenshot_png, shutdown};
+pub(crate) use draw::texture;
 pub use monitors::{Display, OutputDesc, displays};
 pub use recording::{recording_status, start_recording, start_recording_screens, stop_recording};
 
 /// The text of a structure's fixed field, up to its first zero.
-fn text(field: &[u16]) -> String {
+pub(crate) fn text(field: &[u16]) -> String {
     let end = field.iter().position(|&c| c == 0).unwrap_or(field.len());
     String::from_utf16_lossy(&field[..end])
 }

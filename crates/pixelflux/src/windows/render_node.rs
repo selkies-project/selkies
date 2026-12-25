@@ -8,7 +8,7 @@
 //! render nodes do on Linux, counted in the order the system lists them.
 
 use crate::capturer::adapters::{NVIDIA, VENDOR_PCI_IDS, Wanted, choose};
-use crate::encoders;
+use crate::encoders::{self, Codec};
 use crate::windows::{adapters, monitors};
 
 /// The vendor of adapter `index` in lower case, or empty where there is none.
@@ -59,9 +59,18 @@ pub fn hardware_encoders(encode_node_index: i32, auto_gpu: &str) -> encoders::Ha
     let listed = adapters::list();
     let own = monitors::at(0).and_then(|monitor| adapters::own(&listed, &monitor));
     let neutral: Vec<_> = listed.into_iter().map(|a| a.adapter).collect();
-    let choice = choose(&neutral, own, Wanted::of(encode_node_index, auto_gpu));
-    if choice.encode < 0 {
-        return Vec::new();
-    }
-    encoders::hardware_encoders(choice.encode)
+    // Each codec for itself: on a machine with two adapters another may have the encoder of it.
+    [Codec::H264, Codec::H265, Codec::Av1, Codec::Vp8, Codec::Vp9]
+        .into_iter()
+        .filter_map(|codec| {
+            let wanted = Wanted::of(encode_node_index, auto_gpu);
+            let choice = choose(&neutral, own, wanted, |a| adapters::encodes(a.index, codec));
+            if choice.encode < 0 {
+                return None;
+            }
+            encoders::hardware_encoders(choice.encode)
+                .into_iter()
+                .find(|(served, ..)| *served == codec)
+        })
+        .collect()
 }

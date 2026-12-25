@@ -1136,8 +1136,8 @@ impl Settings {
 
     /// Whether a `video_fullcolor` session on this encoder streams 4:4:4 from this host: by
     /// the encode node's engine where the codec has one and software is not forced, else by
-    /// the build's software encoder. A VA-API engine refuses a 4:4:4 it lacks rather than
-    /// streaming 4:2:0, so that session is the software encoder's too.
+    /// the build's software encoder. VA-API and Media Foundation refuse a 4:4:4 they lack rather
+    /// than streaming 4:2:0, so that session is the software encoder's too.
     pub fn encoder_fullcolor(&self, encoder: &str, use_cpu: bool) -> Option<bool> {
         let backends = self.encoder_backends()?;
         let served = backends.get(codec_for_encoder(&canonical_encoder(encoder)))?;
@@ -1145,7 +1145,10 @@ impl Settings {
             return served.fullcolor.software;
         }
         if served.fullcolor.hardware == Some(false)
-            && served.hardware.as_deref() == Some("vaapi")
+            && matches!(
+                served.hardware.as_deref(),
+                Some("vaapi" | "mediafoundation")
+            )
             && served.fullcolor.software == Some(true)
         {
             return Some(true);

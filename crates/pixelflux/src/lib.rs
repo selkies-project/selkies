@@ -20,13 +20,13 @@
 //! encoding layer that dispatches to software (striped JPEG, H.264 through the build's
 //! software encoder — libx264 with the `gpl` feature, OpenH264 without — and the other
 //! codecs through the software encoders the build links: x265 or kvazaar, libvpx, SVT-AV1) or
-//! hardware (NVENC, VA-API) encoders based on the available GPU and operator settings.
+//! hardware (NVENC, VA-API, Media Foundation) encoders based on the available GPU and operator settings.
 //!
 //! ## Crate structure
 //!
 //! | Module | Purpose |
 //! |--------|---------|
-//! | [`encoders`] | Encoder backends: software H.264 (libx264 or OpenH264) / JPEG, NVENC, VA-API, watermark overlay |
+//! | [`encoders`] | Encoder backends: software H.264 (libx264 or OpenH264) / JPEG, NVENC, VA-API, Media Foundation, watermark overlay |
 //! | [`wayland`] | Headless Smithay compositor, cursor rendering |
 //! | [`x11`] | X11/XShm capture loop, XFixes out-of-band cursor monitor, and stripe dispatch |
 //! | [`pipeline`] | Frame-processing policy shared by both backends (send/QP/keyframe decisions) |

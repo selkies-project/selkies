@@ -115,6 +115,8 @@ features = [
 [target.'cfg(windows)'.dependencies]
 # The keysyms X names keys and characters by, which the Computer Use actions speak.
 xkeysym = "0.2"
+# The names the `windows` crate's interface macros write.
+windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Foundation",
     "Foundation_Collections",
@@ -135,12 +137,16 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media",
+    "Win32_Media_MediaFoundation",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_IO",
+    "Win32_System_Ole",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
