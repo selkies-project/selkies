@@ -713,6 +713,22 @@ fn an_answer_settles_the_codecs_the_peer_took_in_the_offers_order() {
     );
 }
 
+#[test]
+fn codecs_come_in_the_media_lines_order() {
+    let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+        m=video 9 UDP/TLS/RTP/SAVPF 98 96 97\r\nc=IN IP4 0.0.0.0\r\n\
+        a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=rtpmap:96 VP8/90000\r\n\
+        a=rtpmap:100 H264/90000\r\na=rtpmap:98 VP9/90000\r\n";
+    let parsed = SessionDescription::parse(sdp).expect("it parses");
+    let listed: Vec<u8> = parsed.media[0]
+        .codecs
+        .iter()
+        .map(|c| c.payload_type)
+        .collect();
+    assert_eq!(listed, [98, 96, 97, 100]);
+    assert_eq!(parsed.media[0].codecs[2].apt(), Some(96));
+}
+
 /// A section's formats as payload type and lowercase MIME type.
 fn formats(codecs: &[super::Codec]) -> Vec<(u8, String)> {
     codecs

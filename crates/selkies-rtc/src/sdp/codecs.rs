@@ -363,15 +363,9 @@ pub fn with_payload_types(codec: &Codec, mapping: &HashMap<u8, u8>) -> Codec {
 /// peer negotiated.
 pub fn find_common_codecs(local: &[Codec], remote: &[Codec]) -> Vec<Codec> {
     let mut common: Vec<Codec> = Vec::new();
-    let mut base_by_pt: HashMap<u8, Codec> = HashMap::new();
     for c in remote {
         if c.is_rtx() {
-            if let Some(apt) = c.apt()
-                && let Some(base) = base_by_pt.get(&apt)
-                && c.clock_rate == base.clock_rate
-            {
-                common.push(c.clone());
-            }
+            common.push(c.clone());
             continue;
         }
         if let Some(local_codec) = local.iter().find(|l| is_codec_compatible(l, c)) {
@@ -387,10 +381,20 @@ pub fn find_common_codecs(local: &[Codec], remote: &[Codec]) -> Vec<Codec> {
             taken
                 .rtcp_feedback
                 .retain(|feedback| c.rtcp_feedback.contains(feedback));
-            base_by_pt.insert(taken.payload_type, taken.clone());
             common.push(taken);
         }
     }
+    // An RTX may be listed before the codec it repairs.
+    let taken: Vec<(u8, u32)> = common
+        .iter()
+        .filter(|c| !c.is_rtx())
+        .map(|c| (c.payload_type, c.clock_rate))
+        .collect();
+    common.retain(|c| {
+        !c.is_rtx()
+            || c.apt()
+                .is_some_and(|apt| taken.contains(&(apt, c.clock_rate)))
+    });
     common
 }
 
@@ -649,5 +653,11 @@ mod tests {
             vec![RtcpFeedback::new("nack", None)]
         );
         assert_eq!(common[1].apt(), Some(120));
+        let turned: Vec<Codec> = common.iter().rev().cloned().collect();
+        let common = find_common_codecs(&video_codecs(), &turned);
+        assert_eq!(common.len(), 2, "an RTX listed first is kept: {common:?}");
+        let mut other = turned[0].clone();
+        other.set_parameter("apt", Some("99".to_owned()));
+        assert_eq!(find_common_codecs(&video_codecs(), &[other]).len(), 0);
     }
 }
