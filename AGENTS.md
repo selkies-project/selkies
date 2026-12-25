@@ -188,12 +188,13 @@ credential or role its principals, and a change to what a role may reach its rul
 tier needs (a system package the crates build against, a Makefile under `addons/` or `tests/tools`, a web
 package's lockfile) into `Dockerfile`.
 
-`.clusterfuzzlite/` builds the independent `cargo fuzz` workspaces of `crates/selkies-rtc`, `crates/pixelflux`, and
-`crates/pcmflux` in an OSS-Fuzz builder for ClusterFuzzLite (`.github/workflows/fuzz.yaml`: changed code for five
+`.clusterfuzzlite/` builds the independent `cargo fuzz` workspaces of `crates/selkies-rtc`, `crates/selkies`,
+`crates/pixelflux`, and `crates/pcmflux` in an OSS-Fuzz builder for ClusterFuzzLite (`.github/workflows/fuzz.yaml`: changed code for five
 minutes, every target for an hour a day) and OSS-Fuzz. `build.sh` builds every target each `cargo fuzz list` names
 and zips its seeds from `fuzz/seeds/<target>/`. The targets are `rtp`, `sctp`, `sdp`, and `stun` for the WebRTC
 stack (`datagrams` is the framing `rtp` and `sctp` split their input with), `sps`, `keyframe`, and `vnc` for pixelflux (the sequence parameter set reads and rewrites, the frame-kind reads
-the webcam uplink runs on a client's bitstream before any decoder, and what a VNC server sends its capture source), and `red` for pcmflux. DTLS and SRTP have none:
+the webcam uplink runs on a client's bitstream before any decoder, and what a VNC server sends its capture source),
+`secure_desktop` for selkies (what the server sends the helper that runs as SYSTEM on Windows), and `red` for pcmflux. DTLS and SRTP have none:
 the pinned `rtc-dtls` and `rtc-srtp` crates parse them, and a finding there is theirs to fix.
 Code that parses bytes a peer, a client, or another local account controls gets a target, a seed corpus where valid
 inputs are hard to stumble on, and its source among the workflow's `pull_request` paths. Native fuzz targets compile

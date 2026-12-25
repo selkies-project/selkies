@@ -45,7 +45,7 @@ impl Event {
 
     /// What releases the key or button this event is about, and whether it is that release
     /// itself; `None` for an event that holds nothing.
-    fn release(self) -> Option<(Event, bool)> {
+    pub fn release(self) -> Option<(Event, bool)> {
         let (release, down) = match self {
             Event::Key {
                 vk,
@@ -84,6 +84,19 @@ pub enum Follow {
     Moved,
     /// The input is on a desktop this process may not use.
     Closed,
+}
+
+/// Take in what one event Windows took left held: `held` has the releases of what is down, in the
+/// order it was pressed.
+pub fn note(held: &mut Vec<Event>, event: Event) {
+    let Some((release, is_release)) = event.release() else {
+        return;
+    };
+    if is_release {
+        held.retain(|held| *held != release);
+    } else if !held.contains(&release) {
+        held.push(release);
+    }
 }
 
 /// The desktop the events go to.
@@ -151,7 +164,7 @@ impl Queue {
         while !left.is_empty() {
             let taken = desktop.send(&left).min(left.len());
             for event in left.drain(..taken) {
-                self.note(event);
+                note(&mut self.held, event);
             }
             if left.is_empty() {
                 break;
@@ -166,18 +179,6 @@ impl Queue {
             }
         }
         Ok(())
-    }
-
-    /// Take in what one event Windows took left held.
-    fn note(&mut self, event: Event) {
-        let Some((release, is_release)) = event.release() else {
-            return;
-        };
-        if is_release {
-            self.held.retain(|held| *held != release);
-        } else if !self.held.contains(&release) {
-            self.held.push(release);
-        }
     }
 
     /// Put the releases of everything held ahead of `left`, in place of the ones it carries.
