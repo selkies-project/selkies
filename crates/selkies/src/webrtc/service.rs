@@ -49,7 +49,7 @@ use tokio::task::JoinHandle;
 
 use crate::display::capture::format_cursor;
 use crate::display::geometry::cursor_size_for_dpi;
-use crate::display::{Layouts, wayland_output_id};
+use crate::display::{Layouts, realized_line, wayland_output_id};
 use crate::settings::{STREAM_SETTINGS, settings};
 use crate::stats::described_size;
 use crate::webrtc::channel::ChannelTx;
@@ -1790,7 +1790,8 @@ impl WebRtcService {
         if (old_w, old_h) != (w, h) {
             pipeline.set_geometry(w, h, region);
         }
-        info!(target: "webrtc", "Wayland realized geometry for '{display}': {w}x{h} @ scale {scale} (asked {old_w}x{old_h})");
+        let line = realized_line(settings().wayland().on, display, (w, h, scale));
+        info!(target: "webrtc", "{line} (asked {old_w}x{old_h})");
         self.engine
             .send_remote_resolution(&format!("{w}x{h}"), display);
         Some((w, h))

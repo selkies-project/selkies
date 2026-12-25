@@ -128,6 +128,14 @@ pub fn monitor_index(display_id: &str) -> u32 {
     wayland_output_id(Some(display_id)).saturating_sub(1)
 }
 
+/// The log's line for the size a display's running capture came to, one text on both transports:
+/// the e2e suites wait for it on Wayland, and read the scale out of it. A capture that says its
+/// size off Wayland is another machine's screen.
+pub fn realized_line(wayland: bool, display_id: &str, (w, h, scale): (i32, i32, f64)) -> String {
+    let source = if wayland { "Wayland" } else { "Remote" };
+    format!("{source} realized geometry for '{display_id}': {w}x{h} @ scale {scale}")
+}
+
 /// A display's rectangle, `(x, y, w, h)` in root coordinates.
 pub type Rect = (i32, i32, i32, i32);
 
@@ -239,5 +247,23 @@ impl From<x11rb::errors::ConnectError> for DisplayError {
 impl From<tokio::task::JoinError> for DisplayError {
     fn from(e: tokio::task::JoinError) -> DisplayError {
         DisplayError::Connection(format!("X worker failed: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_suite_finds_the_size_realized_in_the_log() {
+        assert_eq!(
+            realized_line(true, "primary", (1242, 694, 1.5)),
+            "Wayland realized geometry for 'primary': 1242x694 @ scale 1.5",
+            "tests/e2e/matrix.spec.ts and cross_display_drag.spec.ts read this line"
+        );
+        assert_eq!(
+            realized_line(false, "display2", (800, 600, 1.0)),
+            "Remote realized geometry for 'display2': 800x600 @ scale 1"
+        );
     }
 }

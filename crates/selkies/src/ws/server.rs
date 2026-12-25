@@ -48,7 +48,8 @@ use crate::display::capture::{CommonFrames, DisplayCapture as CaptureParams, FIR
 use crate::display::{
     Layout, Layouts, align_dims_16, clamp_primary_feedback, compute_dual_layout,
     cursor_size_for_dpi, format_cursor, no_first_frame, parse_resize_dims,
-    populate_capture_settings, reconcile_realized_layout, structurally_same, wayland_output_id,
+    populate_capture_settings, realized_line, reconcile_realized_layout, structurally_same,
+    wayland_output_id,
 };
 use crate::files::pacing::TransferPacer;
 use crate::http::audit::rfc3339;
@@ -1861,7 +1862,7 @@ impl WsService {
                 st.seeds.display_height = h;
             }
         }
-        info!(target: "ws", "Capture realized geometry for '{display_id}': {w}x{h} @ scale {scale}");
+        info!(target: "ws", "{}", realized_line(Self::is_wayland(), display_id, (w, h, scale)));
         if broadcast {
             self.broadcast_stream_resolution().await;
         }
