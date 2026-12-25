@@ -107,6 +107,8 @@ async function startJupyter(binary: string, token: string, runtime: string, wayl
         PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', XDG_RUNTIME_DIR: runtime, XDG_DATA_DIRS: share, XDG_DATA_HOME: share,
         JUPYTER_CONFIG_DIR: config, JUPYTER_DATA_DIR: join(runtime, 'data'), JUPYTER_RUNTIME_DIR: join(runtime, 'jupyter'),
         SELKIES_WEB_ROOT: CORE_DIST, SELKIES_WAYLAND: wayland ? 'true' : 'false',
+        // A compositor that cannot reach the GPU would move the session to X11.
+        SELKIES_WAYLAND_X11_FALLBACK: 'false',
     };
     offerSelkies(binary, config);
     const out = openSync(LOG, 'w');
