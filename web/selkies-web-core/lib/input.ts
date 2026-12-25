@@ -279,16 +279,17 @@ type ModifierEvent = KeyboardEvent | (MouseEvent & { isComposing?: undefined; ke
 type ButtonMotionEvent = PointerEvent | (MouseEvent & { getPredictedEvents?: undefined });
 
 /**
- * The stream pixel shown on the device pixel that starts at a position. On a
- * dense page an enlarged picture spreads a stream pixel over several device
- * pixels, so the middle of the device pixel decides; elsewhere it is the
- * nearest one.
+ * The stream pixel shown on the device pixel that starts at a position. An
+ * enlarged picture on a dense page, and any picture on a page zoomed by a
+ * pinch, which leaves `devicePixelRatio` alone, spreads a stream pixel over
+ * several device pixels, so the middle of the device pixel decides; elsewhere
+ * it is the nearest one.
  * @param at Stream pixels from the picture's start, unrounded.
  * @param scale Stream pixels per CSS pixel.
  * @returns The pixel, not held to the stream's size.
  */
 function _streamPixel(at: number, scale: number): number {
-    const dpr = window.devicePixelRatio;
+    const dpr = window.devicePixelRatio * (window.visualViewport?.scale ?? 1);
     return dpr > 1 && scale < dpr ? Math.floor(at + scale / dpr / 2) : Math.round(at);
 }
 

@@ -206,6 +206,10 @@ for (const transport of ['WebSocket', 'WebRTC'] as const) {
     Object.assign(window, { devicePixelRatio: 2 });
     const at = [[0, 0], [200, 100], [201, 101], [1279, 719]].map(([x, y]) => map(x / 2, y / 2).join()).join(' ');
     check(`${transport}: both device pixels of an enlarged stream pixel are that pixel`, at === '0,0 100,50 100,50 639,359', at);
+    // The same window at a ratio of 1 with the page pinched to twice its size.
+    Object.assign(window, { devicePixelRatio: 1, visualViewport: { scale: 2 } });
+    const pinched = [[0, 0], [200, 100], [201, 101], [1279, 719]].map(([x, y]) => map(x / 2, y / 2).join()).join(' ');
+    check(`${transport}: both device pixels of a stream pixel on a pinched page are that pixel`, pinched === '0,0 100,50 100,50 639,359', pinched);
 }
 
 {

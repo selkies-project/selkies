@@ -8,7 +8,8 @@
 //
 // A mouse event names whole CSS pixels, which on a dense or zoomed page are
 // several of the stream's: a click and the end of a drag have to land on the
-// very pixel the pointer was on, as the motion before them does. A finger's
+// very pixel the pointer was on, as the motion before them does, also where a
+// pinch zooms the page and leaves its pixel ratio alone. A finger's
 // drag in direct touch is told from a tap only once the finger has moved, and
 // still has to take hold where the finger landed, or it grasps nothing as
 // narrow as a window's border. With a second display beside the first, a
@@ -30,13 +31,14 @@ import { Fingers } from '../lib/touch.ts';
 const buttons = async (watch: InputWatch, from: number): Promise<string[]> => (await watch.events()).slice(from)
     .filter((e: InputEvent) => e.kind.startsWith('Button')).map((e) => `${e.kind.slice(6)} ${e.rootX},${e.rootY}`);
 
-/** Clicks and a drag at single device pixels, at a display's scale and at a browser zoom's; `drawn` is the device pixels a side of a stream pixel. */
-async function press(res: Checks, tag: string, page: Page, watch: InputWatch, dpr: number, drawn = 1): Promise<void> {
+/** Motion, clicks and a drag at single device pixels, `dpr` of them to a CSS pixel, at a display's scale and at a zoom's; `drawn` is the device pixels a side of a stream pixel. */
+async function press(res: Checks, tag: string, page: Page, host: Host, watch: InputWatch, dpr: number, drawn = 1): Promise<void> {
     const want = (x: number, y: number): string => `${Math.floor(x / drawn)},${Math.floor(y / drawn)}`;
     for (const [x, y, x2, y2] of [[401, 303, 443, 337], [517, 211, 600, 300]]) {
         const from = (await watch.events()).length;
         await page.mouse.move(x / dpr, y / dpr);
         await sleep(150);
+        const at = await host.pointer();
         await page.mouse.down();
         await sleep(150);
         await page.mouse.move(x2 / dpr, y2 / dpr);
@@ -44,6 +46,7 @@ async function press(res: Checks, tag: string, page: Page, watch: InputWatch, dp
         await page.mouse.up();
         await sleep(300);
         const got = await buttons(watch, from);
+        res.check(`${tag}: the pointer at ${x},${y} is on ${drawn === 1 ? 'that pixel' : 'the pixel shown there'}`, at?.join() === want(x, y), at);
         res.check(`${tag}: a drag from ${x},${y} to ${x2},${y2} is pressed and released on ${drawn === 1 ? 'those pixels' : 'the pixels shown there'}`,
             got.join(' ') === `Press ${want(x, y)} Release ${want(x2, y2)}`, got);
     }
@@ -110,13 +113,13 @@ async function beside(res: Checks, tag: string, page: Page, ctx: BrowserContext,
 
 const WIDTH = 640;
 const HEIGHT = 400;
-/** Each case's display scale; `enlarged` is a stream of a pixel for each CSS pixel, `margin` a window a CSS pixel wider than its even stream. */
-const CASES: Record<string, { dpr: number; hasTouch?: boolean; enlarged?: boolean; margin?: number }> = {
-    'press-2': { dpr: 2 }, 'enlarged-2': { dpr: 2, enlarged: true }, 'press-1.25': { dpr: 1.25 }, touch: { dpr: 3, hasTouch: true }, beside: { dpr: 1, margin: 1 },
+/** Each case's display scale; `enlarged` is a stream of a pixel for each CSS pixel, `pinch` the page's zoom by a pinch, `margin` a window a CSS pixel wider than its even stream. */
+const CASES: Record<string, { dpr: number; hasTouch?: boolean; enlarged?: boolean; pinch?: number; margin?: number }> = {
+    'press-2': { dpr: 2 }, 'enlarged-2': { dpr: 2, enlarged: true }, 'pinched-1': { dpr: 1, pinch: 2 }, 'press-1.25': { dpr: 1.25 }, touch: { dpr: 3, hasTouch: true }, beside: { dpr: 1, margin: 1 },
 };
 
 for (const mode of ['websockets', 'webrtc']) {
-    for (const [name, { dpr, hasTouch, enlarged, margin = 0 }] of Object.entries(CASES)) {
+    for (const [name, { dpr, hasTouch, enlarged, pinch, margin = 0 }] of Object.entries(CASES)) {
         test(`${mode} ${name}`, async () => {
             const res = new Checks(`geometry-${mode}-${name}`);
             const host = new Host(suiteOf(import.meta.filename));
@@ -138,8 +141,12 @@ for (const mode of ['websockets', 'webrtc']) {
                     else if (enlarged) {
                         await page.evaluate(() => { window.postMessage({ type: 'setUseCssScaling', value: true }, window.location.origin); });
                         await sleep(2500);
-                        await press(res, `${mode} at ${dpr}, enlarged`, page, watch, dpr, dpr);
-                    } else await press(res, `${mode} at ${dpr}`, page, watch, dpr);
+                        await press(res, `${mode} at ${dpr}, enlarged`, page, host, watch, dpr, dpr);
+                    } else if (pinch) {
+                        await (await ctx.newCDPSession(page)).send('Emulation.setPageScaleFactor', { pageScaleFactor: pinch });
+                        await sleep(500);
+                        await press(res, `${mode} at ${dpr}, pinched to ${pinch}`, page, host, watch, dpr * pinch, pinch);
+                    } else await press(res, `${mode} at ${dpr}`, page, host, watch, dpr);
                 } finally {
                     await browser.close();
                 }
