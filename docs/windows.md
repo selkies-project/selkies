@@ -60,7 +60,7 @@ Before anyone has signed in there is no server to connect to, and the lock scree
 | Microphone | Played into a virtual cable, which applications record |
 | Keyboard and pointer | `SendInput`, with Unicode input for characters the layout lacks |
 | Pen | A Windows pen with pressure, tilt, twist, barrel button, and eraser, from Windows 10 version 1809 on; the mouse before it |
-| Clipboard | Text, HTML, and images both ways |
+| Clipboard | Text, HTML, and images both ways. What the page uploads can be pasted in Explorer, and files copied from the upload folder are offered to the page as downloads |
 | Gamepads | One Xbox 360 controller per slot through ViGEmBus, with rumble |
 | Printing | PDF documents a printer writes into the session's spool directory |
 | Recording | One file with picture and sound, over `/api/recording` |

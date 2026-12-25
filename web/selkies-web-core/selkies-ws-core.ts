@@ -187,6 +187,7 @@ import { DecodePace } from './lib/decode-pace.ts';
 import { DecodeGate } from './lib/decode-gate.ts';
 import { WebcamCapture, WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
 import { createPrintJobs, printDocument } from './lib/print-jobs.ts';
+import { offerCopiedFiles } from './lib/copied-files.ts';
 import { createFileDialogs } from './lib/file-dialogs.ts';
 import { forwardAppsEvent } from './lib/app-commands.ts';
 import type { ClipboardDigest, ClipboardSkip, LocalClipboardSender } from './lib/clipboard-sync.ts';
@@ -349,7 +350,7 @@ interface SocketClose {
 /** A JSON message from the server on the session socket, by its `type`. */
 /** The JSON messages the server sends over the socket, by `type`. */
 const SERVER_MESSAGE_TYPES: readonly string[] = ['stream_info', 'stream_stats', 'display_settings', 'server_settings',
-  'server_apps', 'print_document', 'file_dialog', 'media_player', 'pipeline_status', 'stream_resolution'];
+  'server_apps', 'print_document', 'file_dialog', 'clipboard_files', 'media_player', 'pipeline_status', 'stream_resolution'];
 
 /**
  * Whether a parsed socket message is one the server sends: a known `type`
@@ -369,6 +370,7 @@ function isServerMessage(value: unknown): value is ServerMessage {
     case 'pipeline_status': return true;
     case 'print_document': return typeof value.name === 'string' && typeof value.size_bytes === 'number';
     case 'file_dialog': return typeof value.id === 'string';
+    case 'clipboard_files': return Array.isArray(value.files);
     case 'media_player': return typeof value.state === 'string';
     case 'stream_resolution': return dimension(value.width) && dimension(value.height);
     default: return false;
@@ -396,6 +398,7 @@ type ServerMessage =
   | { type: 'server_apps'; apps?: unknown }
   | ({ type: 'print_document' } & PrintDocument)
   | { type: 'file_dialog'; id: string }
+  | { type: 'clipboard_files'; files: unknown[] }
   | { type: 'media_player'; state: string }
   | { type: 'pipeline_status'; video?: boolean; audio?: boolean }
   | { type: 'stream_resolution'; displayId?: string; width: number | string; height: number | string };
@@ -9846,6 +9849,8 @@ class WorkerWebSocket {
             if (displayId === 'primary') void printJobs.announce(obj.name, obj.size_bytes);
           } else if (obj.type === 'file_dialog') {
             if (displayId === 'primary') fileDialogs.receive(obj);
+          } else if (obj.type === 'clipboard_files') {
+            if (displayId === 'primary' && clipboard_out_enabled) offerCopiedFiles(obj);
           } else if (obj.type === 'media_player') {
             if (displayId === 'primary') mediaPlayer.receive(obj);
           } else if (obj.type === 'pipeline_status') {

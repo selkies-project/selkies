@@ -42,10 +42,12 @@ pub enum Registered {
     IncludeInHistory,
     /// A number, zero to keep the copy off the user's other devices.
     UploadToCloud,
+    /// A number, what a paste of files does with the ones pasted from.
+    DropEffect,
 }
 
 impl Registered {
-    pub const ALL: [Registered; 8] = [
+    pub const ALL: [Registered; 9] = [
         Registered::Png,
         Registered::Jpeg,
         Registered::Svg,
@@ -54,6 +56,7 @@ impl Registered {
         Registered::ViewerIgnore,
         Registered::IncludeInHistory,
         Registered::UploadToCloud,
+        Registered::DropEffect,
     ];
 
     /// The name the format is registered under.
@@ -67,6 +70,7 @@ impl Registered {
             Registered::ViewerIgnore => "Clipboard Viewer Ignore",
             Registered::IncludeInHistory => "CanIncludeInClipboardHistory",
             Registered::UploadToCloud => "CanUploadToCloudClipboard",
+            Registered::DropEffect => "Preferred DropEffect",
         }
     }
 }
@@ -175,6 +179,51 @@ pub fn offers(entries: &[Entry]) -> Vec<(Target, Vec<u8>)> {
         }
     }
     out
+}
+
+/// The size of the `DROPFILES` that begins a `CF_HDROP` copy: where its names begin, a point, whether
+/// that is outside a window's client area, and whether the names are UTF-16.
+const DROP_HEADER: usize = 20;
+/// The most files read of one copy.
+const MAX_FILES: usize = 10_000;
+/// `DROPEFFECT_COPY`: a paste leaves the files where they are.
+pub const COPY_FILES: [u8; 4] = 1u32.to_le_bytes();
+
+/// The paths `files` as `CF_HDROP` holds them.
+pub fn files_to_windows(files: &[String]) -> Vec<u8> {
+    let mut out = vec![0; DROP_HEADER];
+    out[0] = DROP_HEADER as u8;
+    out[16] = 1;
+    let names = files
+        .iter()
+        .flat_map(|file| file.encode_utf16().filter(|unit| *unit != 0).chain([0]));
+    for unit in names.chain([0]) {
+        out.extend(unit.to_le_bytes());
+    }
+    out
+}
+
+/// The paths of a `CF_HDROP` copy; none of one whose names are not UTF-16, as every program of
+/// this century writes them, or lie outside its bytes.
+pub fn files_from_windows(bytes: &[u8]) -> Vec<String> {
+    let number = |at: usize| {
+        let four = bytes.get(at..)?.first_chunk::<4>()?;
+        Some(u32::from_le_bytes(*four))
+    };
+    let names = match (number(0), number(16)) {
+        (Some(from), Some(wide)) if wide != 0 => bytes.get(from as usize..).unwrap_or_default(),
+        _ => return Vec::new(),
+    };
+    let (units, _) = names.as_chunks::<2>();
+    units
+        .split(|unit| *unit == [0, 0])
+        .take_while(|name| !name.is_empty())
+        .take(MAX_FILES)
+        .map(|name| {
+            let units: Vec<u16> = name.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
+            String::from_utf16_lossy(&units)
+        })
+        .collect()
 }
 
 /// The marks a secret given to Windows carries, with their data: each reader of the clipboard
@@ -746,6 +795,23 @@ mod tests {
         let bare = [utf16("ab"), vec![7]].concat();
         assert_eq!(text_range(&bare), Some(0..4), "no NUL, and half a unit");
         assert_eq!(text_range(&[]), Some(0..0));
+    }
+
+    #[test]
+    fn copied_files_are_the_names_that_are_there() {
+        let names = [r"C:\a.txt", "C:\\\u{d55c}.png"].map(str::to_string);
+        let copy = files_to_windows(&names);
+        assert_eq!(files_from_windows(&copy), names);
+        assert_eq!(files_from_windows(&files_to_windows(&[])), [""; 0]);
+        assert_eq!(files_from_windows(&copy[..copy.len() - 5]).len(), 2);
+        for (at, value) in [(16, 0), (0, 0xff)] {
+            let mut other = copy.clone();
+            other[at] = value;
+            assert_eq!(files_from_windows(&other), [""; 0], "byte {at}");
+        }
+        for length in 0..DROP_HEADER {
+            assert_eq!(files_from_windows(&copy[..length]), [""; 0]);
+        }
     }
 
     #[test]

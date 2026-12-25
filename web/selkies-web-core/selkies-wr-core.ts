@@ -112,6 +112,7 @@ import { WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
 import { onPageLeave } from './lib/page-leave.ts';
 import { createPagePings } from './lib/page-ping.ts';
 import { createPrintJobs, printDocument } from './lib/print-jobs.ts';
+import { offerCopiedFiles } from './lib/copied-files.ts';
 import { createFileDialogs } from './lib/file-dialogs.ts';
 import { forwardAppsEvent } from './lib/app-commands.ts';
 import { StreamStats, DecodeCapability, webrtcDecoder, FIRST_SAMPLE_MS } from './lib/stream-stats.ts';
@@ -3825,6 +3826,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			};
 			webrtc.onfiledialog = (message: Record<string, unknown>): void => {
 				if (storageDisplayId === 'primary') fileDialogs.receive(message);
+			};
+			webrtc.onclipboardfiles = (message: Record<string, unknown>): void => {
+				if (storageDisplayId === 'primary' && clipboard_out_enabled) offerCopiedFiles(message);
 			};
 			webrtc.onmediaplayer = (message: Record<string, unknown>): void => {
 				if (storageDisplayId === 'primary') mediaPlayer.receive(message);

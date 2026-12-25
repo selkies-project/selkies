@@ -235,6 +235,10 @@ pub(super) fn finished(state: &FilesState, name: &str, bytes: u64) {
         "file.upload.end",
         json!({"filename": name, "size_bytes": bytes}),
     );
+    let uploaded = state.hooks.lock().uploaded.clone();
+    if let Some(uploaded) = uploaded {
+        uploaded(name);
+    }
 }
 
 /// The handler (module docs).

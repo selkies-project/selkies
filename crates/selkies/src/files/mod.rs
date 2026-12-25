@@ -32,6 +32,8 @@ pub mod allowance;
 pub mod apps;
 pub mod archive;
 pub mod confine;
+#[cfg(any(windows, test))]
+pub mod copied;
 pub mod credit;
 #[cfg_attr(windows, path = "dialogs_win.rs")]
 pub mod dialogs;
@@ -156,6 +158,9 @@ pub type OutputIdFn = fn(&str) -> u32;
 /// Whether a session token makes its bearer a controller.
 pub type ControlsFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// Told of an upload that ended, by its name under the root.
+pub type UploadedFn = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// What the routes reach outside this module; the integrator fills it in.
 #[derive(Clone, Default)]
 pub struct Hooks {
@@ -172,6 +177,9 @@ pub struct Hooks {
     /// Whether a session token makes its bearer a controller now, for a route that outlives
     /// the gate's answer; `None` knows no token.
     pub controls: Option<ControlsFn>,
+    /// What an upload into the root is told to besides the page, where the desktop's clipboard
+    /// takes files.
+    pub uploaded: Option<UploadedFn>,
 }
 
 /// What the auth middleware read of a request beside its principal, left in its extensions for

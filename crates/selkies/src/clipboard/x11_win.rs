@@ -25,7 +25,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG, PostMessageW,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_CLOSE,
@@ -346,6 +346,34 @@ impl X11Monitor {
         Ok(windows_formats::payload(&open, use_binary))
     }
 
+    /// The paths of the files another program copied, as it wrote them; none where the copy is
+    /// not of files, is marked secret, or is this monitor's own.
+    pub fn files(&self) -> Result<Vec<String>, String> {
+        let _transfer = self.shared.transfer();
+        let open = Open::acquire(self.window)?;
+        if self.window.owns_clipboard() || open.secret() {
+            return Ok(Vec::new());
+        }
+        let files = open.with(u32::from(CF_HDROP.0), windows_formats::files_from_windows);
+        Ok(files.unwrap_or_default())
+    }
+
+    /// Take the clipboard and serve the files `paths` until another program writes: a paste copies
+    /// them.
+    pub fn offer_files(&self, paths: &[String]) -> Result<(), String> {
+        let mut offered = self.shared.transfer();
+        let open = Open::acquire(self.window)?;
+        open.empty()?;
+        offered.clear();
+        let effect = format_number(Target::Registered(Registered::DropEffect));
+        let files = windows_formats::files_to_windows(paths);
+        open.put(u32::from(CF_HDROP.0), &files)
+            .and_then(|()| open.put(effect, &windows_formats::COPY_FILES))
+            .inspect_err(|_| {
+                let _ = open.empty();
+            })
+    }
+
     /// Empty the clipboard if this server still owns its contents; false when another
     /// application wrote to it since.
     pub fn clear(&self) -> Result<bool, String> {
@@ -504,6 +532,22 @@ mod tests {
 
         assert_eq!(theirs.clear(), Ok(true));
         assert_eq!(ours.read(true).unwrap(), None);
+    }
+
+    #[test]
+    #[ignore = "takes the clipboard of the desktop it runs on"]
+    fn copied_files_reach_the_other_program_alone() {
+        let ours = X11Monitor::new(None).expect("a monitor");
+        let theirs = X11Monitor::new(None).expect("another");
+        raised(&theirs);
+        let paths = [r"C:\Files\a.txt", "C:\\Files\\\u{d55c}.png"].map(str::to_string);
+        ours.offer_files(&paths).expect("the clipboard");
+        assert!(raised(&theirs));
+        assert_eq!(theirs.files().unwrap(), paths);
+        assert_eq!(ours.files().unwrap(), [""; 0], "a copy of one's own");
+        assert_eq!(theirs.read(true).unwrap(), None, "files are no text");
+        theirs.offer(text("x")).unwrap();
+        assert_eq!(ours.files().unwrap(), [""; 0]);
     }
 
     #[test]

@@ -441,6 +441,12 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
                 .lookup(token)
                 .is_some_and(|entry| entry.role == crate::core::Role::Controller)
         })),
+        #[cfg(windows)]
+        uploaded: machine
+            .is_none()
+            .then(|| files::copied::watch(&files_state)),
+        #[cfg(not(windows))]
+        uploaded: None,
     };
     files_state.set_hooks(hooks);
     files::dialogs::clear_earlier_runs();
