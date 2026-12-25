@@ -50,11 +50,7 @@ impl Compositor {
 
 /// `command` in the shell a hook setting is written for, its quoting left to `cmd`.
 pub fn hook_command(command: &str) -> tokio::process::Command {
-    let mut shell = tokio::process::Command::new("cmd");
-    shell
-        .args(["/D", "/S", "/C"])
-        .raw_arg(format!("\"{command}\""));
-    shell
+    crate::input::command::shell(command)
 }
 
 /// Send what a supervised server writes to standard output and error into `server.log` in the state

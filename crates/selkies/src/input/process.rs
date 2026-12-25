@@ -185,6 +185,22 @@ pub fn exit_code(status: std::process::ExitStatus) -> i32 {
         .unwrap_or_else(|| -status.signal().unwrap_or(1))
 }
 
+/// `command` in the shell a client's command line is written for.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the controller's command line, run where command_enabled allows it"
+)]
+pub fn shell(command: &str) -> tokio::process::Command {
+    let mut shell = tokio::process::Command::new("/bin/sh");
+    shell.arg("-c").arg(command);
+    shell
+}
+
+/// What a program printed, as text.
+pub fn printed(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(bytes)
+}
+
 /// Spawn `command` in `env` alone, from the home directory, with no input and its stdout and
 /// stderr on one pipe, whose read end comes back: one stream keeps what a program printed in
 /// the order it printed it. Both ends are close-on-exec, so the child holds the pipe only as its

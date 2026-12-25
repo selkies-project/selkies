@@ -25,7 +25,7 @@ use log::{debug, error, info, warn};
 use tokio::io::AsyncReadExt;
 
 use super::process::session_environment;
-pub use super::process::{dbus_address_live, exit_code, spawn_merged};
+pub use super::process::{dbus_address_live, exit_code, printed, shell, spawn_merged};
 
 /// The last lines of a command's output kept.
 const COMMAND_TAIL_LINES: usize = 20;
@@ -152,7 +152,10 @@ impl SessionEnvCache {
         if let Some(wayland) = &session.wayland_display {
             env.insert("WAYLAND_DISPLAY".into(), wayland.clone());
         }
-        env.insert("XDG_SESSION_TYPE".into(), session.kind.to_string());
+        // Windows has neither kind of session, and its programs are not told of one.
+        if !cfg!(windows) {
+            env.insert("XDG_SESSION_TYPE".into(), session.kind.to_string());
+        }
         for (name, value) in self.adopted(session) {
             env.entry(name).or_insert(value);
         }
@@ -208,13 +211,7 @@ pub async fn run_client_command<F>(command: String, env: HashMap<String, String>
 where
     F: FnOnce(CommandOutcome) + Send + 'static,
 {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the controller's command line, run where command_enabled allows it"
-    )]
-    let mut shell = tokio::process::Command::new("/bin/sh");
-    shell.arg("-c").arg(&command);
-    run_watched(shell, command, env, on_end).await;
+    run_watched(shell(&command), command, env, on_end).await;
 }
 
 /// Launch `program` in `env`, from the home directory, and return once it is running; `on_end`
@@ -255,7 +252,7 @@ pub async fn run_watched<F>(
             if n == 0 {
                 break;
             }
-            buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+            buf.push_str(&printed(&chunk[..n]));
             take_lines(&mut buf, &mut tail);
         }
         if !buf.trim().is_empty() {

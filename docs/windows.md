@@ -63,10 +63,11 @@ Before anyone has signed in there is no server to connect to, and the lock scree
 | Clipboard | Text, HTML, and images both ways. What the page uploads can be pasted in Explorer, and files copied from the upload folder are offered to the page as downloads |
 | Gamepads | One Xbox 360 controller per slot through ViGEmBus, with rumble; a DualShock 4 with its gyroscope, accelerometer, touchpad button, and light bar while a page with motion (the touch gamepad of a phone or tablet) drives the slot, from ViGEmBus 1.17 on |
 | Printing | PDF documents a printer writes into the session's spool directory |
+| Commands | With `--command-enabled`, what a controller's page sends runs in `cmd` as the user the server runs as, on the desktop, without a console window; `start` gives a program one. It ends with the server |
 | Recording | One file with picture and sound, over `/api/recording` |
 | Access control | [Secure mode](secure-mode.md) and basic authentication as on Linux |
 
-Not there yet: a virtual camera for the client's webcam, forwarding of USB devices, the accessibility API, and starting applications from the dashboard.
+Not there yet: a virtual camera for the client's webcam, forwarding of USB devices, the accessibility API, and the dashboard's application catalog.
 
 ## Displays
 
