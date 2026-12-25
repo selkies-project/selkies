@@ -90,7 +90,14 @@ impl WebRtcService {
             // it read when it began.
             let _guard = self.display_lock.lock().await;
             self.arrange_host().await;
-            self.st.lock().primary_dims = None;
+            {
+                let mut st = self.st.lock();
+                // A page that was still signing in: the host was put back and stays so.
+                if st.shutdown {
+                    return;
+                }
+                st.primary_dims = None;
+            }
             self.resize_primary_display(res).await;
         }
         self.primary_sized.send_replace(true);

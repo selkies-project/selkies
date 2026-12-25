@@ -296,6 +296,8 @@ struct FakePlane {
     /// Holds the next resize, once it is logged as `resizing`, until notified: a mode-set in
     /// flight.
     hold_resize: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// The size every resize comes to, whatever it asked for.
+    refuses: Mutex<Option<(i32, i32)>>,
     /// Whether the displays are the monitors of a host.
     monitors: AtomicBool,
     /// Whether the host was arranged for pages and not put back.
@@ -312,6 +314,7 @@ impl FakePlane {
             capability: Mutex::new((true, String::new())),
             refresh: Mutex::new(None),
             hold_resize: Mutex::new(None),
+            refuses: Mutex::new(None),
             monitors: AtomicBool::new(false),
             arranged: AtomicBool::new(false),
         })
@@ -360,6 +363,7 @@ impl DisplayPlane for FakePlane {
             hold.notified().await;
         }
         *self.refresh.lock() = Some(fps);
+        let (w, h) = self.refuses.lock().unwrap_or((w, h));
         self.log.lock().push(format!("root {w} {h}"));
         *self.root.lock() = (w, h);
         Some((w, h))
@@ -3856,4 +3860,52 @@ async fn a_manual_size_waits_for_the_first_page() {
     assert!(!sized(), "{:?}", rig.steps());
     page_comes(&rig, "c1").await;
     assert!(sized(), "{:?}", rig.steps());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resize_after_the_shutdown_makes_no_monitor() {
+    let rig = monitors_rig().await;
+    page_comes(&rig, "c1").await;
+    rig.service.shutdown().await;
+    rig.log.lock().clear();
+    rig.service.apply_hello_size(Some((1400, 800))).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !rig.steps().iter().any(|s| s.starts_with("root")),
+        "{:?}",
+        rig.steps()
+    );
+}
+
+/// The first page finds the driver resting, a later one finds it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manual_size_the_host_refused_is_asked_for_again() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.plane.monitors.store(true, Ordering::Relaxed);
+    rig.service.st.lock().manual_dims = Some((1600, 900));
+    *rig.plane.refuses.lock() = Some((1920, 1080));
+    rig.service.begin().await.unwrap();
+    page_comes(&rig, "c1").await;
+    rig.service
+        .engine
+        .stop_rtc_connection("c1", "controller")
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    *rig.plane.refuses.lock() = None;
+    rig.log.lock().clear();
+    page_comes(&rig, "c2").await;
+    assert!(
+        rig.steps().iter().any(|s| s == "root 1600 900"),
+        "{:?}",
+        rig.steps()
+    );
+}
+
+/// The size of the hello is for the virtual display, which has to be the primary one by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_is_arranged_before_its_first_resize() {
+    let rig = monitors_rig().await;
+    rig.service.apply_hello_size(Some((1280, 720))).await;
+    assert!(rig.steps().iter().any(|s| s == "root 1280 720"));
+    assert!(arranged(&rig), "{:?}", rig.steps());
 }

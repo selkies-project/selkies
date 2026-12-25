@@ -622,7 +622,10 @@ impl WebRtcService {
                 .resize_display(&format!("{w}x{h}"), pipeline.framerate())
                 .await
                 .unwrap_or((w, h));
-            self.st.lock().manual_dims = Some(realized);
+            // A host's monitors are asked anew for each first page, for the size that was set.
+            if !self.deps.display.host_monitors() {
+                self.st.lock().manual_dims = Some(realized);
+            }
             pipeline.set_geometry(realized.0, realized.1, None);
         }
     }
@@ -1848,6 +1851,7 @@ impl WebRtcService {
             pipeline.stop().await;
         }
         {
+            let _guard = self.display_lock.lock().await;
             let _turn = self.host_turn.lock().await;
             self.put_host_back().await;
         }
