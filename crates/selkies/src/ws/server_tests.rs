@@ -3106,6 +3106,60 @@ async fn a_second_display_outlives_the_primarys_page() {
     assert!(!second.has("VIDEO_STOPPED").await);
 }
 
+/// A primary whose page left keeps its viewers' capture as it runs, though the page's encoder was
+/// its own fallback, which the session's defaults never take.
+#[tokio::test]
+async fn a_viewer_keeps_the_primary_whose_page_fell_back() {
+    let rig = Rig::new();
+    let mut owner = rig.controller().await;
+    owner
+        .say(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a","encoder":"jpeg","encoderFallback":true}"#)
+        .await;
+    settle().await;
+    let viewer = rig.viewer().await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    let capture = rig.primary_capture();
+    let started = capture.count("start");
+    owner.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !rig.service.st.lock().displays.contains_key(PRIMARY_DISPLAY),
+        "the primary's page is given up"
+    );
+    assert!(capture.is_capturing_now(), "{:?}", capture.calls.lock());
+    assert_eq!(capture.count("start"), started, "it is not started anew");
+    viewer.clear().await;
+    capture.deliver(1, 1, true);
+    settle().await;
+    assert_eq!(viewer.binaries().len(), 1, "the viewer's picture goes on");
+}
+
+/// Where a pass has to stop the capture viewers watch without the primary's page, it starts it
+/// again for them.
+#[tokio::test]
+async fn a_pass_starts_a_watched_primary_without_a_page_again() {
+    let rig = monitors(2);
+    *rig.display.root.lock() = Some((1920, 1080));
+    let mut owner = rig.owner("a").await;
+    settle().await;
+    let _viewer = rig.viewer().await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    owner.conn.teardown().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let capture = rig.primary_capture();
+    assert!(capture.is_capturing_now());
+
+    *rig.display.root.lock() = Some((1600, 900));
+    rig.service.reconfigure_displays().await;
+    settle().await;
+    assert!(capture.is_capturing_now(), "{:?}", capture.calls.lock());
+    assert!(capture.has("start 1600x900"), "{:?}", capture.calls.lock());
+}
+
 /// Only a session that never laid a primary out takes the root for it, once.
 #[tokio::test]
 async fn a_lone_second_display_stands_beside_the_root() {

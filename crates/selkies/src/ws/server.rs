@@ -4951,6 +4951,12 @@ impl WsService {
             }
         }
         self.verdict_on_captures(&layouts).await;
+        let paged = self.st.lock().displays.contains_key(PRIMARY_DISPLAY);
+        let watched = !self.reg.lock().active_primary_consumers(None).is_empty();
+        if !paged && watched {
+            // The pass may have stopped what the viewers watch, and no page asks for it again.
+            self.ensure_viewer_capture().await;
+        }
         let primary_layout = self.st.lock().layouts.get(PRIMARY_DISPLAY).copied();
         if wayland && let Some(primary) = primary_layout {
             // Last: the primary's view is as big as what it captures, and the capture is live at
@@ -5072,7 +5078,9 @@ impl WsService {
     }
 
     /// Which running captures follow the layout live: structurally identical sessions retune
-    /// in place, the rest are stopped and rebuilt.
+    /// in place, the rest are stopped and rebuilt. A primary whose page left has no settings but
+    /// those its capture runs with, which the session's defaults need not match: its page's
+    /// encoder may have been a fallback of its own.
     async fn classify_running_captures(&self, layouts: &Layouts) -> HashSet<String> {
         let _guard = self.video_capture_lock.lock().await;
         // Viewers stay on a primary whose page is gone.
@@ -5094,9 +5102,19 @@ impl WsService {
                     .map_or(did == PRIMARY_DISPLAY && watched, |d| d.video_active)
             });
             let alive = wanted.is_some() && self.capture_of(&did).is_some_and(|c| c.is_capturing());
-            let fresh = wanted
-                .filter(|_| alive)
-                .and_then(|l| self.capture_settings(&did, l));
+            let paged = self.st.lock().displays.contains_key(&did);
+            let fresh = wanted.filter(|_| alive).and_then(|l| {
+                if paged {
+                    return self.capture_settings(&did, l);
+                }
+                Some(CaptureSettings {
+                    width: l.w,
+                    height: l.h,
+                    capture_x: l.x,
+                    capture_y: l.y,
+                    ..old.clone()
+                })
+            });
             match fresh.filter(|f| structurally_same(f, &old)) {
                 Some(mut fresh) => {
                     if (fresh.width, fresh.height) != (old.width, old.height) {
@@ -5268,7 +5286,9 @@ impl WsService {
         }
     }
 
-    /// Start a display's capture, or push the current rates and tunables to one kept live.
+    /// Start a display's capture, or push the current rates and tunables to one kept live. A
+    /// primary without a page has none of its own to push, but on Wayland its kept capture is moved
+    /// here; one that stopped is `reconfigure_locked`'s to start.
     async fn start_or_follow(&self, display_id: &str, layouts: &Layouts, keep: &HashSet<String>) {
         let Some(layout) = layouts.get(display_id).copied() else {
             return;
@@ -5276,9 +5296,9 @@ impl WsService {
         let (active, signaled) = {
             let st = self.st.lock();
             let d = st.displays.get(display_id);
-            (
-                d.is_some_and(|d| d.video_active),
-                d.is_some_and(|d| d.stop_signaled),
+            d.map_or_else(
+                || (Self::is_wayland() && keep.contains(display_id), false),
+                |d| (d.video_active, d.stop_signaled),
             )
         };
         if !active {
@@ -5295,7 +5315,7 @@ impl WsService {
             error!(target: "ws", "Failed to start capture for display '{display_id}' during reconfiguration. This display will not stream.");
             return;
         }
-        self.start_backpressure_task(display_id);
+        self.start_backpressure_task_if_display(display_id);
         // A client told VIDEO_STOPPED by a transient abort still discards frames.
         if signaled {
             let owner = {
