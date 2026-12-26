@@ -28,10 +28,11 @@ use windows::Win32::Media::MediaFoundation::{
     MF_E_INVALIDMEDIATYPE, MF_E_INVALIDREQUEST, MF_E_SHUTDOWN, MF_MT_ALL_SAMPLES_INDEPENDENT,
     MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_STREAM_STATE,
-    MF_STREAM_STATE_PAUSED, MF_STREAM_STATE_RUNNING, MF_STREAM_STATE_STOPPED,
-    MF2DBuffer_LockFlags_Write, MFFrameSourceTypes_Color, MFMediaType_Video, MFNominalRange_16_235,
-    MFSampleExtension_Token, MFVideoFormat_NV12, MFVideoFormat_YUY2, MFVideoInterlace_Progressive,
+    MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+    MF_MT_YUV_MATRIX, MF_STREAM_STATE, MF_STREAM_STATE_PAUSED, MF_STREAM_STATE_RUNNING,
+    MF_STREAM_STATE_STOPPED, MF2DBuffer_LockFlags_Write, MFFrameSourceTypes_Color,
+    MFMediaType_Video, MFNominalRange_16_235, MFSampleExtension_Token, MFVideoFormat_NV12,
+    MFVideoFormat_YUY2, MFVideoInterlace_Progressive, MFVideoPrimaries_SMPTE170M,
     MFVideoTransferMatrix_BT601,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -196,7 +197,8 @@ fn subtype_of(format: Format) -> GUID {
     }
 }
 
-/// `format` at `size` as Media Foundation describes it.
+/// `format` at `size` as Media Foundation describes it. The primaries are named beside the matrix:
+/// Windows' Camera app takes a picture whose type names none for BT.709, whatever its matrix.
 fn media_type(library: &Library, size: Size, format: Format) -> Result<IMFMediaType> {
     let ratio = |a: u32, b: u32| u64::from(a) << 32 | u64::from(b);
     let bytes = (format.row(size) * format.rows(size)) as u32;
@@ -217,6 +219,7 @@ fn media_type(library: &Library, size: Size, format: Format) -> Result<IMFMediaT
             (&MF_MT_AVG_BITRATE, bytes.saturating_mul(8 * RATE)),
             (&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32),
             (&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32),
+            (&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_SMPTE170M.0 as u32),
         ] {
             kind.SetUINT32(key, value)?;
         }
