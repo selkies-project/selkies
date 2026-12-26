@@ -16,7 +16,7 @@
 //! missed for that, the thread makes up once the clipboard opens.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, WPARAM};
@@ -168,8 +168,15 @@ impl Shared {
 
     /// Make up what was missed if the clipboard opens now; whether nothing is left to. An offer
     /// gives way to a copy made since, and is dropped after `HOLD`.
+    ///
+    /// A transfer under way is not waited for: as it empties the clipboard, Windows tells the
+    /// window that owned it, which may be this thread's, and waits for the answer.
     fn catch_up(&self, window: Window) -> bool {
-        let mut transfers = self.transfer();
+        let mut transfers = match self.transfers.try_lock() {
+            Ok(transfers) => transfers,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
         if transfers
             .held
             .as_ref()
