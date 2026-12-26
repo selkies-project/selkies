@@ -1061,6 +1061,16 @@ pub enum ServerControlAction {
     ControlText(String),
 }
 
+/// The longest text that is read as anything but a copy, whose parts make no tree. JSON takes up to
+/// a hundred times its length once it is read, and a short gzipped message may hold megabytes of it.
+pub const LONGEST_CONTROL_TEXT: usize = 1 << 20;
+
+/// Whether a text is short enough for what it is to be read ([`LONGEST_CONTROL_TEXT`]).
+#[must_use]
+pub fn is_readable(text: &str) -> bool {
+    text.len() <= LONGEST_CONTROL_TEXT || text.starts_with("clipboard")
+}
+
 /// Parses a server-to-client UTF-8 control text message into a typed [`ServerControlAction`].
 ///
 /// Recognizes both Selkies' wire verbs (`_gz,1`, `_ping,<n>`, `_pong,<n>`, `_sent,<n>`, `ping`,

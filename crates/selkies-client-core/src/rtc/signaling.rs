@@ -10,7 +10,7 @@
 //! A socket that is cut while the media run on is opened again with the same key, for which the server
 //! holds the session a few seconds.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use selkies_ui::contract::SessionRole;
@@ -20,7 +20,7 @@ use tokio_websockets::Message;
 use crate::decode::Abilities;
 use crate::link::Socket;
 use crate::types::{AuthConfig, ClientConfig, ClientCoreError, Result};
-use crate::ws::session::{Ending, open_socket};
+use crate::ws::session::{Ending, MOST_PINGS, open_socket};
 
 /// Where the signaling socket is, beside the session's other routes.
 const ROUTE: &str = "/api/webrtc/signaling";
@@ -212,8 +212,19 @@ impl Signaling {
 
     /// The next signal; how the socket ended once it has. Safe to drop and call again.
     pub async fn next(&mut self) -> std::result::Result<Signal, Ending> {
+        // The answer to each ping is queued without a limit where the server does not read.
+        let (mut pings, mut since) = (0, Instant::now());
         while let Some(message) = self.socket.next().await {
             let Ok(message) = message else { break };
+            if message.is_ping() {
+                if since.elapsed() > Duration::from_secs(1) {
+                    (pings, since) = (0, Instant::now());
+                }
+                pings += 1;
+                if pings > MOST_PINGS {
+                    break;
+                }
+            }
             if let Some((code, reason)) = message.as_close() {
                 return Err(Ending::Closed {
                     code: code.into(),

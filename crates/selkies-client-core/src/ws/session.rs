@@ -47,8 +47,8 @@ use crate::types::{
 use crate::ws::protocol::{
     AudioRedExtractor, MAX_INFLATED_BYTES, OPCODE_JPEG, OPCODE_PADDING, OPCODE_PIECE, OPCODE_STILL,
     OPCODE_VIDEO, ParsedBinaryFrame, PieceReassembler, ServerControlAction,
-    encode_gzip_control_frame, encode_mic_opus_frame, encode_webcam_frame, parse_binary_frame,
-    parse_server_control, should_gzip_control,
+    encode_gzip_control_frame, encode_mic_opus_frame, encode_webcam_frame, is_readable,
+    parse_binary_frame, parse_server_control, should_gzip_control,
 };
 use crate::ws::telemetry::TelemetryTracker;
 
@@ -61,6 +61,13 @@ const OUTBOUND_CHANNEL_CAPACITY: usize = 512;
 /// Maximum number of recently receipt-acknowledged video frame IDs remembered so a subsequent
 /// [`WsTransport::send_frame_ack`] updates decode telemetry without emitting a duplicate ACK.
 const MAX_RECEIPT_ACKED_IDS: usize = 64;
+
+/// The longest answer to a server's ping, which carries a number back.
+const LONGEST_PONG: usize = 64;
+
+/// How many of the WebSocket's own pings are taken in a second. Each has its answer queued below this
+/// module, without a limit where the server does not read.
+pub(crate) const MOST_PINGS: u32 = 1_000;
 
 /// Interval at which background telemetry snapshots are published when the session is live.
 const TELEMETRY_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
@@ -995,6 +1002,7 @@ async fn run_reader_task(
     auto_ack_tick.tick().await;
 
     let mut terminal_status = ConnectionStatus::Disconnected;
+    let mut pings = 0;
 
     loop {
         tokio::select! {
@@ -1005,6 +1013,7 @@ async fn run_reader_task(
                 }
             }
             _ = telemetry_tick.tick() => {
+                pings = 0;
                 let snap = shared.telemetry.lock().snapshot();
                 let _ = event_tx.try_send(TransportEvent::Telemetry(snap));
                 if life.as_mut().is_some_and(|life| life.look(Instant::now())) {
@@ -1042,6 +1051,16 @@ async fn run_reader_task(
                             *shared.ending.lock() = said.unwrap_or_default();
                             terminal_status = ConnectionStatus::Disconnected;
                             break;
+                        }
+                        if msg.is_ping() {
+                            pings += 1;
+                            if pings > MOST_PINGS {
+                                warn!("ws-client leaves a server that does nothing but ping");
+                                terminal_status = ConnectionStatus::Failed;
+                                let _ = shared.shutdown_tx.send(true);
+                                break;
+                            }
+                            continue;
                         }
                         if msg.is_pong() {
                             let payload = msg.as_payload();
@@ -1279,17 +1298,19 @@ async fn handle_control_text(
     outbound_tx: &mpsc::Sender<OutboundCommand>,
     clipboard: &mut ClipboardReceiver,
 ) -> bool {
+    if !is_readable(text) {
+        warn!("ws-client drops a message of {} bytes", text.len());
+        return true;
+    }
     match parse_server_control(text) {
         ServerControlAction::EnableGzipTx => {
             shared.gz_tx_enabled.store(true, Ordering::Release);
             true
         }
         ServerControlAction::ReplyPong(reply) => {
-            if outbound_tx
-                .try_send(OutboundCommand::RawText(reply.clone()))
-                .is_err()
-            {
-                let _ = outbound_tx.send(OutboundCommand::RawText(reply)).await;
+            // Where the queue is full, the server does not read what it asks for.
+            if reply.len() <= LONGEST_PONG {
+                let _ = outbound_tx.try_send(OutboundCommand::RawText(reply));
             }
             true
         }
@@ -1436,10 +1457,106 @@ mod tests {
         TlsPinStore, TlsPolicy, VideoCodec,
     };
     use crate::ws::protocol::{
-        PIECE_NARROWED, PIECE_STARVES, encode_audio_red_frame, encode_jpeg_stripe,
-        encode_padding_frame, encode_pieces, encode_still_update, encode_video_frame,
-        parse_gzip_control_frame, parse_mic_opus_frame, parse_webcam_frame,
+        LONGEST_CONTROL_TEXT, PIECE_NARROWED, PIECE_STARVES, encode_audio_red_frame,
+        encode_jpeg_stripe, encode_padding_frame, encode_pieces, encode_still_update,
+        encode_video_frame, parse_gzip_control_frame, parse_mic_opus_frame, parse_webcam_frame,
     };
+
+    /// A session whose server is `says`, once the client's first messages are read.
+    async fn session_with<F>(
+        says: impl FnOnce(tokio_websockets::WebSocketStream<TcpStream>) -> F,
+    ) -> (WsTransport, F::Output)
+    where
+        F: Future,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let address = listener.local_addr().expect("its address");
+        let config = ClientConfig::new(format!("http://{address}"));
+        let server = async {
+            let (tcp, _) = listener.accept().await.expect("a client");
+            let (_, socket) = ServerBuilder::new().accept(tcp).await.expect("upgraded");
+            says(socket).await
+        };
+        let (client, said) = tokio::join!(WsTransport::connect(config), server);
+        (client.expect("a session"), said)
+    }
+
+    #[tokio::test]
+    async fn a_ping_is_answered_with_its_number_and_never_at_length() {
+        let (client, pongs) = session_with(async |mut socket| {
+            let long = "A".repeat(LONGEST_PONG);
+            for ping in [format!("_ping,{long}"), "_ping,77".to_owned()] {
+                socket.send(Message::text(ping)).await.expect("sent");
+            }
+            let mut pongs = Vec::new();
+            while pongs.last().is_none_or(|pong| pong != "_pong,77") {
+                let said = socket.next().await.expect("open").expect("a message");
+                pongs.extend(
+                    said.as_text()
+                        .filter(|s| s.starts_with("_pong"))
+                        .map(str::to_owned),
+                );
+            }
+            pongs
+        })
+        .await;
+        assert_eq!(pongs, ["_pong,77"]);
+        let _ = client.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_long_text_that_is_no_copy_is_dropped() {
+        let (client, _socket) = session_with(async |mut socket| {
+            let pad = " ".repeat(LONGEST_CONTROL_TEXT);
+            let long = format!(r#"{{"type":"server_settings","settings":{{}}{pad}}}"#);
+            let short = r#"{"type":"server_settings","settings":{"encoder":{"value":"x"}}}"#;
+            for text in [long, short.to_owned()] {
+                socket.send(Message::text(text)).await.expect("sent");
+            }
+            socket
+        })
+        .await;
+        let settings = loop {
+            let event = client.recv_event().await.expect("open");
+            if let TransportEvent::ServerSettings(settings) = event {
+                break settings;
+            }
+        };
+        assert!(
+            settings.contains_key("encoder"),
+            "the short one is the first"
+        );
+        assert!(is_readable(&format!(
+            "clipboard,{}",
+            "A".repeat(LONGEST_CONTROL_TEXT)
+        )));
+        let _ = client.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_server_that_does_nothing_but_ping_is_left() {
+        let (client, _socket) = session_with(async |mut socket| {
+            for _ in 0..=MOST_PINGS {
+                if socket.send(Message::ping("")).await.is_err() {
+                    break;
+                }
+            }
+            socket
+        })
+        .await;
+        let left = async {
+            while let Some(event) = client.recv_event().await {
+                if matches!(
+                    event,
+                    TransportEvent::ConnectionChanged(ConnectionStatus::Failed)
+                ) {
+                    return;
+                }
+            }
+        };
+        let left = tokio::time::timeout(Duration::from_secs(10), left).await;
+        left.expect("the session ends");
+    }
 
     #[test]
     fn normalize_ws_endpoint_rewrites_schemes_paths_and_token() {

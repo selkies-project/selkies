@@ -49,8 +49,8 @@ use crate::link::{Incoming, Link, LinkError};
 use crate::monitors::PRIMARY_DISPLAY_ID;
 use crate::types::{ClientConfig, ClientCoreError, Result, VideoCodec};
 use crate::ws::protocol::{
-    MAX_INFLATED_BYTES, OPCODE_GZIP, OPCODE_MIC, OPCODE_STILL, OPCODE_WEBCAM, WEBCAM_HEADER_LEN,
-    codec_from_wire_nibble, inflate_gzip_payload,
+    LONGEST_CONTROL_TEXT, MAX_INFLATED_BYTES, OPCODE_GZIP, OPCODE_MIC, OPCODE_STILL, OPCODE_WEBCAM,
+    WEBCAM_HEADER_LEN, codec_from_wire_nibble, inflate_gzip_payload,
 };
 use crate::ws::session::Ending;
 
@@ -812,6 +812,14 @@ impl Peer {
         if text.starts_with("{\"type\":\"ping\"") || text.contains("\"type\":\"ping\"") {
             let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
             self.say(format!("pong,{}", since.unwrap_or_default().as_secs_f64()));
+            return;
+        }
+        // A part of a copy is as long, with its frame around it.
+        if text.len() > 2 * LONGEST_CONTROL_TEXT {
+            log::warn!(
+                "a message of {} bytes on the data channel is not read",
+                text.len()
+            );
             return;
         }
         for verb in verbs(&text) {
