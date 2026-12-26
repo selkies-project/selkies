@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Selkies Client
+Comment=Open Selkies desktops in a window of their own
+Exec=selkies-client
+Icon=selkies-client
+Type=Application
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupWMClass=selkies-client
