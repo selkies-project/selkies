@@ -1676,12 +1676,16 @@ mod gpu_tests {
     #[test]
     #[ignore]
     fn gpu_dri3_capped_crf_codes_again_what_it_coded_bound() {
-        let Some([plain, (capped, sent, bytes, keys)]) = capped_crf_codes_again_what_it_coded_bound(
+        let runs = capped_crf_codes_again_what_it_coded_bound(
             |s, c, t, mut f| run_capture(s, c, t, &mut f),
             false,
-        ) else {
-            println!("the DRI3 path declined this host; nothing to capture");
-            return;
+        );
+        let [plain, (capped, sent, bytes, keys)] = match runs {
+            Ok(runs) => runs,
+            Err(why) => {
+                println!("DRI3: {why}; nothing to test");
+                return;
+            }
         };
         println!(
             "DRI3: uncapped {:.2} dB ({} frames while still), capped and refreshed {capped:.2} dB, \
@@ -1704,12 +1708,16 @@ mod gpu_tests {
     #[test]
     #[ignore]
     fn gpu_dri3_capped_crf_comes_to_the_paint_over_once_its_peak_lets_go() {
-        let Some([plain, (capped, sent, bytes, keys)]) = capped_crf_codes_again_what_it_coded_bound(
+        let runs = capped_crf_codes_again_what_it_coded_bound(
             |s, c, t, mut f| run_capture(s, c, t, &mut f),
             true,
-        ) else {
-            println!("the DRI3 path declined this host; nothing to capture");
-            return;
+        );
+        let [plain, (capped, sent, bytes, keys)] = match runs {
+            Ok(runs) => runs,
+            Err(why) => {
+                println!("DRI3: {why}; nothing to test");
+                return;
+            }
         };
         println!(
             "DRI3 paint-over: uncapped {:.2} dB ({} frames, {} bytes while still), capped \
