@@ -118,7 +118,8 @@
   the character device of the guest's agent, the bridge is the agent's peer (`agent/`): it reads the agent's chunks and
   messages, takes memory only for what arrived, a clipboard's only while it asked for one, and stops reading while the
   guest does not. The guest gets of the clipboard what the server put on the session's, in the kind it was offered,
-  and of files what it is handed by descriptor and under a cleaned name; it can name no file and send none. The camera's
+  and of files the bytes of uploads by a controller, which the bridge has by descriptor and under a cleaned name; it
+  can name no file and send none. The camera's
   frames come from the server's own webcam socket (`webcam.rs`), which its user alone can bind and connect to.
 - The session's media players (`media_player`, on by default; `media/mod.rs`): what any application on the session
   bus says of itself over MPRIS, which a web page fills in too through its browser (title, artist, album, artwork

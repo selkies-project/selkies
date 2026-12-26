@@ -11,7 +11,7 @@
 //! host file transfers, portal file dialogs, `proot-apps`, container printing, host DPI/CSS
 //! scaling, and window-manager color schemes) are disabled and hidden from the Selkies dashboard
 //! by default. Optional VM capabilities (second monitor, audio playback, microphone capture, the
-//! clipboard with the guest's agent) are enabled only when
+//! clipboard, and uploads to a guest whose agent the bridge speaks to) are enabled only when
 //! configured and, in live probe mode, detected on the target QEMU instance and session audio
 //! server.
 
@@ -77,8 +77,10 @@ pub struct DetectedCapabilities {
     pub audio_in: bool,
     pub clipboard: bool,
     pub webcam: bool,
-    /// Whether the bridge is the peer of the guest's agent, for pictures.
+    /// Whether the bridge is the peer of the guest's agent, for pictures and files.
     pub agent: bool,
+    /// The folder uploads wait in for the guest's agent, where they can be handed to it.
+    pub uploads: Option<String>,
     /// Whether QEMU's own controls are in reach (`--qmp`).
     pub qmp: bool,
     pub fixed_resolution: Option<(u32, u32)>,
@@ -103,6 +105,7 @@ pub async fn resolve_capabilities(
             clipboard: request.clipboard,
             webcam: false,
             agent: false,
+            uploads: None,
             qmp: false,
             fixed_resolution: request.fixed_resolution,
         });
@@ -174,6 +177,7 @@ pub async fn resolve_capabilities(
         clipboard,
         webcam: probe.has_webcam,
         agent: probe.has_agent,
+        uploads: None,
         qmp: matches!(transport, Transport::Qmp { .. }),
         fixed_resolution: request.fixed_resolution,
     })
@@ -207,9 +211,7 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
         ("SELKIES_ENABLE_PLAYER2", "false".to_owned()),
         ("SELKIES_ENABLE_PLAYER3", "false".to_owned()),
         ("SELKIES_ENABLE_PLAYER4", "false".to_owned()),
-        ("SELKIES_FILE_TRANSFERS", "none".to_owned()),
         ("SELKIES_FILE_DIALOGS", "false".to_owned()),
-        ("SELKIES_UI_SIDEBAR_SHOW_FILES", "false".to_owned()),
         ("SELKIES_UI_SIDEBAR_SHOW_APPS", "false".to_owned()),
         ("SELKIES_PRINTING_ENABLED", "false".to_owned()),
         // Host desktop scaling and WM theme settings do not apply inside a guest OS.
@@ -233,6 +235,19 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
             },
         ),
     ];
+
+    // The guest's agent takes files and has no way to give any.
+    pairs.push((
+        "SELKIES_UI_SIDEBAR_SHOW_FILES",
+        caps.uploads.is_some().to_string(),
+    ));
+    match &caps.uploads {
+        Some(folder) => {
+            pairs.push(("SELKIES_FILE_TRANSFERS", "upload".to_owned()));
+            pairs.push(("SELKIES_FILE_MANAGER_PATH", folder.clone()));
+        }
+        None => pairs.push(("SELKIES_FILE_TRANSFERS", "none".to_owned())),
+    }
 
     if caps.audio_out {
         pairs.push(("SELKIES_AUDIO_ENABLED", "true".to_owned()));
@@ -290,10 +305,11 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
 /// Formats the generated `SELKIES_*` environment variables in `format`.
 pub fn render_selkies_env(caps: &DetectedCapabilities, format: EnvFormat) -> String {
     let mut output = String::new();
-    // A server in a process of its own cannot pass on the machine's buttons, nor tell the bridge
-    // the client's DPI: it would scale its own screen by it.
+    // A server in a process of its own cannot pass on the machine's buttons or an upload, nor tell
+    // the bridge the client's DPI: it would scale its own screen by it.
     let caps = DetectedCapabilities {
         qmp: false,
+        uploads: None,
         ..caps.clone()
     };
     let mut pairs = selkies_env_pairs(&caps);
@@ -324,6 +340,7 @@ mod tests {
             clipboard: false,
             webcam: false,
             agent: false,
+            uploads: None,
             qmp: false,
             fixed_resolution: None,
         };
@@ -377,6 +394,7 @@ mod tests {
             clipboard: true,
             webcam: true,
             agent: true,
+            uploads: Some("/uploads".to_owned()),
             qmp: false,
             fixed_resolution: Some((1920, 1080)),
         };
@@ -404,6 +422,15 @@ mod tests {
             );
         }
 
+        // In one process with the bridge, the server hands the uploads over.
+        let pairs = selkies_env_pairs(&caps);
+        for (key, value) in [
+            ("SELKIES_FILE_TRANSFERS", "upload"),
+            ("SELKIES_FILE_MANAGER_PATH", "/uploads"),
+            ("SELKIES_UI_SIDEBAR_SHOW_FILES", "true"),
+        ] {
+            assert!(pairs.contains(&(key, value.to_owned())), "{key}");
+        }
         // Without a clipboard there are no pictures either.
         let caps = DetectedCapabilities {
             clipboard: false,
