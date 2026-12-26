@@ -30,7 +30,7 @@ import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 const WEB = join(REPO, 'dist/web');
 
 /** One control as the interface reports it. */
-interface Control { id: string; label: string; rect: [number, number, number, number]; focused: boolean }
+interface Control { id: string; label: string; rect: [number, number, number, number]; focused: boolean; interactive: boolean }
 
 const ev = <T>(page: Page, script: string): Promise<T> => within(page.evaluate<T>(script));
 
@@ -49,6 +49,15 @@ async function shows(page: Page, id: string, gone = false): Promise<boolean> {
     }
     return false;
 }
+
+/** Whether `ask` comes true within some seconds. */
+async function until(ask: () => Promise<boolean>): Promise<boolean> {
+    for (const end = Date.now() + 15_000; Date.now() < end; await sleep(150)) if (await ask()) return true;
+    return false;
+}
+
+/** Whether a control can be used, or `null` where it is not there. */
+const enabled = async (page: Page, id: string): Promise<boolean | null> => (await find(page, id))?.interactive ?? null;
 
 /** Presses a control, `at` a share of its width, scrolling it into sight first. */
 async function press(page: Page, id: string, at = 0.5): Promise<boolean> {
@@ -281,6 +290,59 @@ async function viewer(host: Host): Promise<Checks> {
     return res;
 }
 
+/** The interface opens every display the server allows, each a page of its own, and then says why there is no other. */
+async function displays(host: Host, most: number): Promise<Checks> {
+    const res = new Checks(`rust-interface-displays-${most}`);
+    const { url } = await host.start({ label: `displays-${most}`, mode: 'websockets', env: {
+        SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true', SELKIES_UI_RUST_SHELL: 'tactile', SELKIES_MAX_DISPLAYS: String(most),
+    } });
+    const browser = await launchBrowser('chromium');
+    try {
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: 'en-US' });
+        await ctx.addInitScript({ content: "window.__SELKIES_STREAMING_MODE__ = 'websockets';" });
+        const page = await ctx.newPage();
+        await page.goto(`${url}/`, { waitUntil: 'load' });
+        res.check('the primary streams', Boolean(await video(page, 'websockets')));
+        const add = 'display2:open_picker';
+        const pages: Page[] = [];
+        for (const [at, side] of (['right', 'down', 'left'] as const).slice(0, most - 1).entries()) {
+            await page.bringToFront();
+            await open(page);
+            await press(page, 'tab:1');
+            res.check(`${at + 1} open: another can be added`, await until(async () => await enabled(page, add) === true));
+            const opening = ctx.waitForEvent('page', { timeout: 15_000 }).catch(() => null);
+            await press(page, add);
+            await press(page, `display2:launch:${side}`);
+            const added = await opening;
+            res.check(`display${at + 2} opens`, added !== null);
+            if (!added) break;
+            pages.push(added);
+            res.check(`display${at + 2} streams`, Boolean(await video(added, 'websockets')));
+            const beside = (): Promise<number> => ev(added, 'window.webrtcInput?._layout?.rects.length ?? 1');
+            res.check(`and stands among ${at + 2}`, await until(async () => await beside() === at + 2), await beside());
+        }
+        await page.bringToFront();
+        await open(page);
+        await press(page, 'tab:1');
+        res.check(`${most} open: no other can be added`, await until(async () => await enabled(page, add) === false));
+        const last = pages.at(-1);
+        if (last) {
+            await last.bringToFront();
+            res.check('the last one has the interface', await open(last));
+            await press(last, 'tab:1');
+            res.check('and adds none itself', !(await find(last, add)));
+            await last.close();
+            await page.bringToFront();
+            res.check('as it is shut, another can be added again', await until(async () => await enabled(page, add) === true));
+        }
+        await ctx.close();
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
 for (const engine of ENGINES) {
     for (const mode of engine === 'chromium' ? ['websockets', 'webrtc'] : ['websockets']) {
         test(`${engine}-${mode}`, async () => {
@@ -302,6 +364,17 @@ test('phone', async () => {
         await host.close();
     }
 });
+
+for (const most of [2, 4]) {
+    test(`displays-${most}`, async () => {
+        const host = new Host(suiteOf(import.meta.filename));
+        try {
+            (await displays(host, most)).finish();
+        } finally {
+            await host.close();
+        }
+    });
+}
 
 test('viewer', async () => {
     const host = new Host(suiteOf(import.meta.filename));

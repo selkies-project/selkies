@@ -385,6 +385,7 @@ export type WasmEvent =
   | { type: 'page_tools'; tools: WasmPageTool[] }
   | { type: 'page_notices'; notices: WasmPageNotice[] }
   | { type: 'poor_connection'; poor: boolean }
+  | { type: 'screens'; open: number; most: number }
   | { type: 'ease'; reduced_motion: boolean; text_scale: number; more_contrast: boolean; less_glass: boolean }
   | {
       type: 'recording';
