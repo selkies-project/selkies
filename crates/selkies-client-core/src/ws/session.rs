@@ -569,7 +569,7 @@ impl WsTransport {
         let writer = tokio::spawn(run_writer_task(
             ws_sink,
             (outbound_rx, camera_rx),
-            event_tx.clone(),
+            event_tx.downgrade(),
             shutdown_rx.clone(),
             Arc::clone(&shared),
         ));
@@ -958,11 +958,13 @@ async fn send_camera(
     ws_sink: &mut LinkOut,
     frame: Bytes,
     shared: &SessionShared,
-    event_tx: &mpsc::Sender<TransportEvent>,
+    event_tx: &mpsc::WeakSender<TransportEvent>,
 ) -> std::result::Result<(), LinkError> {
     if let Some(unread) = &shared.unread {
         let calls = unread.lock().writes(frame.len(), Instant::now());
-        tell_bitrate(calls.bitrate, event_tx);
+        if let Some(event_tx) = event_tx.upgrade() {
+            tell_bitrate(calls.bitrate, &event_tx);
+        }
         if let Some(number) = calls.ping {
             let ping = Message::text(format!("_sent,{number}"));
             ws_sink.send(ping).await?;
@@ -981,10 +983,12 @@ fn tell_bitrate(bitrate: Option<u32>, event_tx: &mpsc::Sender<TransportEvent>) {
     }
 }
 
+/// Writes until the link takes nothing more. The session's events end with what reads them off the
+/// link, by which its end is known, so this keeps them open no longer.
 async fn run_writer_task(
     mut ws_sink: LinkOut,
     (mut outbound_rx, mut camera_rx): (mpsc::Receiver<OutboundCommand>, mpsc::Receiver<Bytes>),
-    event_tx: mpsc::Sender<TransportEvent>,
+    event_tx: mpsc::WeakSender<TransportEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
     shared: Arc<SessionShared>,
 ) {
@@ -1548,6 +1552,15 @@ mod tests {
         };
         let (client, said) = tokio::join!(WsTransport::connect(config), server);
         (client.expect("a session"), said)
+    }
+
+    #[tokio::test]
+    async fn a_session_ends_with_its_server_where_nothing_is_said() {
+        let (client, socket) = session_with(async |socket| socket).await;
+        drop(socket);
+        let events = async { while client.recv_event().await.is_some() {} };
+        let ended = tokio::time::timeout(Duration::from_secs(5), events).await;
+        ended.expect("whoever listens hears of the end");
     }
 
     #[tokio::test]
