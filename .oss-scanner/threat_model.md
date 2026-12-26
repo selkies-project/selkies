@@ -4,8 +4,9 @@
 - Selkies streams a Linux desktop to a browser: a Rust server on the tokio runtime (`crates/selkies`, the `selkies`
   executable, with its WebRTC stack in `crates/selkies-rtc`) with a JavaScript web client compiled into it
   (`web/selkies-web-core`, dashboards in `web/selkies-dashboard*`). One desktop user runs it; it injects
-  keyboard, mouse, touch and gamepad input, syncs the clipboard both ways, serves files under a configured root, and
-  plays audio, microphone and webcam through LD_PRELOAD interposers (`addons/*-interposer`, `addons/fake-udev`).
+  keyboard, mouse, touch, gamepad and MIDI input, syncs the clipboard both ways, serves files under a configured
+  root, and plays audio, microphone and webcam through LD_PRELOAD interposers (`addons/*-interposer`,
+  `addons/fake-udev`).
   Screen capture, video encode, virtual-webcam decode, and Computer Use live in `crates/pixelflux`; audio capture,
   Opus encode/decode, RFC 2198 RED, and Ogg output live in `crates/pcmflux`. Both are Rust libraries by default,
   with optional PyO3 bridges used only by their standalone wheels.
@@ -135,6 +136,13 @@
   picture at a time within a bound of its sides and memory, and `GET /api/media/artwork/{id}` (controller-only) serves
   a new image of the decoded pixels. On Windows the players are the media sessions its own controls show (`media/sessions_win.rs`),
   under the same bounds, and a picture is the bytes the application hands over, never an address. Serving bytes it did not encode, or a file through a redirect, is a defect.
+- The client's MIDI devices (`midi_enabled`, off by default; `midi/mod.rs`, `crates/pixelflux/src/midi`): the
+  `midi,` verb (controller-only, held to secure mode's input token like `cmd`) names an input, up to 32 a session
+  (64 with those still closing), and plays whole MIDI messages of up to 16 KiB into it. The name is cut to 50 bytes,
+  control characters taken out, and names nothing but the input: a PipeWire node of the session and, where the
+  session was given `/dev/snd/seq`, a port of the host kernel's sequencer, which every account and container given
+  that device sees and can read. Nothing the session or another reader of the sequencer sends reaches the client's
+  devices.
 - Under `--wm` (`crates/selkies-wm`, installed in the compositor through `crates/pixelflux/src/wm.rs`): the
   openbox-format `rc.xml` and `menu.xml` the session user's configuration directory or `/etc/xdg` carries are
   parsed (`selkies-wm/src/config`), as is the user's key bind override file the desktop shell's shortcut editor
@@ -394,11 +402,11 @@
   VA-API through a pure-Rust mock driver; pcmflux covers RED parsing and Ogg page construction and round trips.
   GPU, render-node, encoder-device, and physical sound-server tests remain `#[ignore]` without their hardware.
   `crates/pixelflux/fuzz` drives the SPS reads, the frame-kind reads the webcam uplink runs on a client's
-  bitstream, and what a VNC server sends (`sps`, `keyframe`, `vnc`), `crates/selkies/fuzz` the messages a page sends
-  over WebTransport and what the server sends the secure-desktop helper of Windows (`webtransport_frame`,
-  `secure_desktop`), and `crates/pcmflux/fuzz` drives RED, beside the WebRTC targets. DTLS and SRTP are parsed by the
-  pinned `rtc-dtls` and `rtc-srtp` crates, and QUIC and HTTP/3 by `quinn-proto` and `web-transport-proto`, not here,
-  so they have no target of their own.
+  bitstream, the messages of a client's MIDI devices, and what a VNC server sends (`sps`, `keyframe`, `midi`,
+  `vnc`), `crates/selkies/fuzz` the messages a page sends over WebTransport and what the server sends the
+  secure-desktop helper of Windows (`webtransport_frame`, `secure_desktop`), and `crates/pcmflux/fuzz` drives RED,
+  beside the WebRTC targets. DTLS and SRTP are parsed by the pinned `rtc-dtls` and `rtc-srtp` crates, and QUIC and
+  HTTP/3 by `quinn-proto` and `web-transport-proto`, not here, so they have no target of their own.
 - The full server needs a display, PulseAudio and a GPU or software encoder; reproducers that need no display are
   preferred.
 

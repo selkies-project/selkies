@@ -341,6 +341,8 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.webcamToggle = isSettingRenderable(s.webcam_enabled) && shown('ui_sidebar_show_webcam');
   r.webcamEncoder = isSettingRenderable(s.webcam_encoder) && r.webcamToggle && r.hostWebcam;
   r.gamepadToggle = isSettingRenderable(s.gamepad_enabled) && r.hostGamepads;
+  // Safari has no Web MIDI, nor has a page that did not come over HTTPS.
+  r.midiToggle = isSettingRenderable(s.midi_enabled) && 'requestMIDIAccess' in navigator;
 
   r.enableRateControl = shown('enable_rate_control');
   const transferValue = s.file_transfers?.value;

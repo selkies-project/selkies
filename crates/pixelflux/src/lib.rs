@@ -39,6 +39,7 @@
 //! | [`nvgpufilter`] | Multi-GPU NVENC device filtering via ioctl |
 //! | [`vnc`] | A remote framebuffer captured over VNC in place of a local screen |
 //! | [`webcam`] | Virtual camera: client webcam uplink decoded into a V4L2 device (interposer ring, v4l2loopback, PipeWire node) |
+//! | [`midi`] | Virtual MIDI inputs: the client's MIDI devices played into a PipeWire node and an ALSA sequencer port |
 //!
 //! ## Data flow
 //!
@@ -144,7 +145,8 @@ pub mod fixtures;
 pub mod nvgpufilter;
 /// Frame-processing policy shared by the X11 and Wayland backends.
 pub mod pipeline;
-/// Run-time libpipewire binding and SPA pod encoding shared by the webcam sink and host capture.
+/// Run-time libpipewire binding and SPA pod encoding shared by the webcam sink, host capture, and
+/// the MIDI inputs.
 #[cfg(target_os = "linux")]
 pub mod pipewire;
 /// The session's runtime directory, or this user's own where none is set.
@@ -155,6 +157,9 @@ pub mod runtime_dir;
 pub mod x11;
 
 pub mod webcam;
+
+/// The client's MIDI devices as MIDI inputs of the session.
+pub mod midi;
 
 #[cfg(all(target_os = "linux", feature = "computer-use-server"))]
 pub use capture::start_computer_use;

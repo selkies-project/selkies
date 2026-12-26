@@ -579,6 +579,10 @@ impl Input for DispatcherInput {
         self.0.release_gamepad_slots_for_conn(conn_id, &lost);
     }
 
+    fn release_midi_for_conn(&self, conn_id: ClientId) {
+        self.0.release_midi_for_conn(conn_id);
+    }
+
     async fn apply_client_keyboard_layout(&self, layout: &str) {
         self.0.apply_client_keyboard_layout(layout).await;
     }
@@ -657,6 +661,10 @@ impl InputHost for WsInputHost {
 
     fn send_system_action(&self, conn: Option<ConnId>, action: &str) {
         self.service.send_system_action(action, conn);
+    }
+
+    fn answer(&self, conn: ConnId, action: &str) {
+        self.service.send_system_action(action, Some(conn));
     }
 
     fn send_cursor(&self, cursor: &CursorMessage) {

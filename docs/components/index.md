@@ -113,12 +113,13 @@ Opus is currently the only adequate full-band audio codec supported in web brows
 
 ### Client Uplinks
 
-Both are off by default and need a secure context in the browser; see [Usage](../usage.md#microphone-and-webcam).
+All are off by default and need a secure context in the browser; see [Usage](../usage.md#microphone-and-webcam).
 
 | Uplink | Selected with | Codec | Delivered to the session as |
 |---|---|---|---|
 | Microphone | `--microphone-enabled` | Opus (WebRTC) or Opus over the WebSocket | a PulseAudio source, through the same sound server the capture reads |
 | Webcam | `--webcam-enabled` | H.264, VP8, VP9, AV1, H.265, or MJPEG, chosen by `--webcam-encoder` (`auto` measures the client) | a V4L2 device: the [V4L2 Interposer](v4l2-interposer.md) socket, a v4l2loopback device, or a PipeWire `Video/Source` node |
+| [MIDI devices](../usage.md#midi-devices) | `--midi-enabled` | MIDI 1.0 messages, stamped by the browser | a PipeWire `Midi/Source` node each, and an ALSA sequencer port where `/dev/snd/seq` opens |
 
 ### Transport Protocols
 

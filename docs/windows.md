@@ -171,7 +171,7 @@ It does not hide the lock screen and the prompts for administrator rights, which
 | Recording | One file with picture and sound, over `/api/recording` |
 | Access control | [Secure mode](secure-mode.md) and basic authentication as on Linux |
 
-Not there yet: forwarding of USB devices and the dashboard's application catalog.
+Not there yet: MIDI inputs for a client's MIDI devices, forwarding of USB devices, and the dashboard's application catalog.
 
 ## Webcam
 

@@ -143,6 +143,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "midi_enabled",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Play the MIDI devices of the client's machine in the session. Each becomes a PipeWire MIDI source, \"Selkies MIDI <device>\", which applications reach through PipeWire's JACK interface and patchbays, and an ALSA sequencer port of the same name where the session can open /dev/snd/seq. The browser asks its user first; Safari has no Web MIDI and is not offered the switch, and a Windows host has nowhere to publish them yet, so there it turns itself off again. Clients may override per user unless the value is locked.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
         name: "video_on_start",
         kind: Kind::Bool,
         default: "True",
@@ -2151,7 +2165,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "vnc_url",
         kind: Kind::Str,
         default: "",
-        help: "VNC server whose screen the primary display streams in place of this host's desktop, as a virtual machine's console before its system runs: tcp://host[:port] or vnc://host[:port], port 5900 where none is given, or ws://host[:port]/path for one behind a WebSocket, wss:// for one over TLS. The keyboard, the pointer, the clipboard's text, and the display's size then go to it and never to this host's desktop, on WebSockets and WebRTC alike; there is one display, and gamepads, audio, and files stay this host's. Only wss:// and a server with VeNCrypt and a certificate encrypt the connection, so any other past a network someone else reads belongs behind a tunnel. Empty streams this host's desktop.",
+        help: "VNC server whose screen the primary display streams in place of this host's desktop, as a virtual machine's console before its system runs: tcp://host[:port] or vnc://host[:port], port 5900 where none is given, or ws://host[:port]/path for one behind a WebSocket, wss:// for one over TLS. The keyboard, the pointer, the clipboard's text, and the display's size then go to it and never to this host's desktop, on WebSockets and WebRTC alike; there is one display, and gamepads, MIDI devices, audio, and files stay this host's. Only wss:// and a server with VeNCrypt and a certificate encrypt the connection, so any other past a network someone else reads belongs behind a tunnel. Empty streams this host's desktop.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -3212,6 +3226,10 @@ impl Settings {
 
     pub fn webcam_enabled(&self) -> BoolSetting {
         self.bool_setting("webcam_enabled")
+    }
+
+    pub fn midi_enabled(&self) -> BoolSetting {
+        self.bool_setting("midi_enabled")
     }
 
     pub fn video_on_start(&self) -> BoolSetting {

@@ -199,10 +199,10 @@ socket is not in `XDG_RUNTIME_DIR`.
 ## Pruning container-only Selkies UI (automatic & `--print-selkies-env`)
 
 Selkies' dashboard is designed for container desktops and includes features
-that cannot reach inside a VM (host `/dev/uinput` gamepads, host filesystem
-transfer, `proot-apps`, container CUPS printing, CSS scaling, and window-manager
-color schemes), or that show the desktop of the user running the server rather
-than the guest (its media players).
+that cannot reach inside a VM (host `/dev/uinput` gamepads, MIDI devices, host
+filesystem transfer, `proot-apps`, container CUPS printing, CSS scaling, and
+window-manager color schemes), or that show the desktop of the user running the
+server rather than the guest (its media players).
 
 In default integrated mode, `selkies qemu` automatically probes QEMU and applies
 this pruned profile as server defaults (any explicit CLI flag or `SELKIES_*`

@@ -41,6 +41,7 @@ const ALTGR: u32 = 0xFE03;
 #[derive(Default)]
 struct Rec {
     sent: Mutex<Vec<(Option<ConnId>, String)>>,
+    answers: Mutex<Vec<(ConnId, String)>>,
     echoes: Mutex<Vec<(ConnId, String)>>,
     calls: Mutex<Vec<String>>,
     layouts: Mutex<Layouts>,
@@ -76,6 +77,12 @@ impl InputHost for Rec {
     }
     fn send_system_action(&self, conn: Option<ConnId>, action: &str) {
         self.sent.lock().unwrap().push((conn, action.to_string()));
+    }
+    fn answer(&self, conn: ConnId, action: &str) {
+        self.answers
+            .lock()
+            .unwrap()
+            .push((conn, action.to_string()));
     }
     fn send_cursor(&self, _cursor: &CursorMessage) {}
     fn display_layouts(&self) -> Layouts {
@@ -3689,6 +3696,53 @@ async fn a_message_without_a_transport_gate_is_held_to_the_table() {
         "no command ran or answered"
     );
     assert!(h.state.lock().pressed_keys.is_empty(), "no key was pressed");
+}
+
+/// The MIDI verbs reach the session's inputs from a controller alone, a page is told where an
+/// input can be published nowhere, and a connection's end lets go of what its own inputs hold.
+#[tokio::test]
+async fn midi_inputs_follow_their_connection() {
+    // "Keys" and, as the recording table names the input it refuses, "Nowhere".
+    const KEYS: &str = "midi,c,0,S2V5cw==";
+    const NOWHERE: &str = "midi,c,1,Tm93aGVyZQ==";
+    let (h, rec) = dispatcher(InputConfig::default(), None);
+    let (midi, calls) = crate::midi::testing::table();
+    h.set_midi(Some(midi));
+
+    let controller = std::mem::replace(
+        &mut *rec.sender.lock().unwrap(),
+        Sender {
+            role: Some(Role::Viewer),
+            ..Default::default()
+        },
+    );
+    assert_ne!(
+        h.on_message(KEYS, "primary", B).await,
+        Admission::Allowed,
+        "a viewer plays nothing"
+    );
+    assert!(calls.take().is_empty());
+    *rec.sender.lock().unwrap() = controller;
+
+    send(&h, &[KEYS, "midi,m,0,1000,903c64"], A).await;
+    assert_eq!(calls.take(), ["open Keys", "[90, 3c, 64] Keys"]);
+    assert!(rec.answers.lock().unwrap().is_empty());
+    send(&h, &[NOWHERE], A).await;
+    calls.fail();
+    assert_eq!(
+        *rec.answers.lock().unwrap(),
+        [(1, "midi_unavailable".to_string())]
+    );
+    assert!(
+        rec.sent.lock().unwrap().is_empty(),
+        "no page but its own hears of it"
+    );
+    assert_eq!(calls.take(), ["open Nowhere", "gone Nowhere"]);
+
+    h.release_conn(B.unwrap());
+    assert!(calls.take().is_empty(), "another connection's end");
+    h.release_conn(A.unwrap());
+    assert_eq!(calls.take(), ["release Keys"]);
 }
 
 /// The virtual machine's buttons are the primary display's controller page's, and only where the

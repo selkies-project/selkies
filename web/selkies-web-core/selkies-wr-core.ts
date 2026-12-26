@@ -37,7 +37,8 @@
  * (cache-only clipboard fetch), `REQUEST_CLIPBOARD`, `START_VIDEO` /
  * `STOP_VIDEO` (this peer's feed), `SET_NATIVE_CURSOR_RENDERING,0|1`,
  * `vp,originX,originY,scaleX,scaleY` (this page's stream box on the user's
- * desktop, relayed to the other displays), the
+ * desktop, relayed to the other displays), the `midi,` verbs of
+ * `lib/midi.ts`, the
  * `_f,fps` and `_l,ms` client metrics, `_stats_video,{json}` when the server
  * asked for raw reports, and the chunked clipboard transfer of
  * `lib/clipboard-worker-bridge.ts`. Server to client arrives through the
@@ -46,7 +47,7 @@
  * `mk_access,0|1`, `command_error,text`, the apps panel's `apps_job,{json}` and
  * `apps_state,{json}` (`lib/app-commands.ts`), `auth_success,{json}` /
  * `role_update,{json}`, `resolution,WxH`, `video_declined,mime`,
- * `capture_demand,<subject>,0|1`, the `pointer,` echo trackpad mode asks
+ * `capture_demand,<subject>,0|1`, `midi_unavailable` (`lib/midi.ts`), the `pointer,` echo trackpad mode asks
  * for with `_pointer_echo,0|1`, and the `caret,` a session reports to
  * place the IME's composition, lib/input.ts).
  *
@@ -69,7 +70,7 @@
  * `gamepadControl`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `audioDeviceSelected`, `requestFullscreen`, `setSynth`,
  * `showVirtualKeyboard`, `setAntiAliasing`, `setUseBrowserCursors`, `setRawPointerMotion`,
- * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setImePreedit`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `setTrackpadSpeed`, `setTouchScroll`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
+ * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setImePreedit`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `setMidi`, `setTrackpadSpeed`, `setTouchScroll`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
  * `setColorScheme` (lib/color-scheme.ts, which takes it itself), `pagePing`, answered with
  * `pagePong` (lib/page-ping.ts), plus the `requestFileUpload` DOM
  * event. Window messages posted: `sidebarButtonStatusUpdate`,
@@ -106,6 +107,7 @@ import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
+import { createMidi } from './lib/midi.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, serverAnswers, videoPacketsReceived, rememberCcStart, forgetCcStart, selectedDisplayId, rememberSelectedDisplay, isDisplayId } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
@@ -940,6 +942,17 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		store: setBoolParam,
 		changed: mediaKeys.follow,
 		keysOn: mediaKeys.on,
+	});
+
+	/** Whether the server has said the page's role, which it does after its settings: a token's is not in the URL. */
+	let roleTold = false;
+	/** The client's MIDI devices, handed to the session (lib/midi.ts). */
+	const midi = createMidi({
+		plays: (): boolean => roleTold && storageDisplayId === 'primary' && !isSharedMode && clientRole !== CLIENT_VIEWER && !fatalConnectionHalt,
+		send: (message: string): void => { webrtc?.sendDataChannelMessage(message); },
+		readStored: (key: string): string | null => getStringParam(key, null),
+		store: setBoolParam,
+		changed: (): void => { window.postMessage({ type: 'pipelineStatusUpdate', midi: midi.held() }, window.location.origin); },
 	});
 
 	/**
@@ -2200,7 +2213,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			audio: isAudioPipelineActive,
 			microphone: isMicrophoneActive,
 			webcam: isWebcamActive,
-			gamepad: isGamepadEnabled
+			gamepad: isGamepadEnabled,
+			midi: midi.held()
 		};
 		console.log('Posting sidebarButtonStatusUpdate:', updatePayload);
 		window.postMessage(updatePayload, window.location.origin);
@@ -2324,7 +2338,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 		let message = event.data;
 		if (inputToggles.pick(message.type, message.value) || mediaKeys.pick(message.type, message.value)
-			|| mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)) return;
+			|| mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)
+			|| midi.pick(message.type, message.value)) return;
 		switch(message.type) {
 			case "machineButton":
 				webrtc?.sendDataChannelMessage(`vm,${String(message.value)}`);
@@ -2816,6 +2831,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		inputToggles.push(settings);
 		mediaKeys.push(settings);
 		mediaPlayer.push(settings);
+		midi.push(settings);
 		if (settings.rate_control_mode !== undefined) {
 			rateControlMode = String(settings.rate_control_mode);
 			webrtc!.sendDataChannelMessage(`_rc,${rateControlMode}`);
@@ -3724,6 +3740,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				incomingClipboard.reset();
 				void releaseWakeLock();
 				mediaPlayer.disconnected();
+				midi.disconnected();
 				// No renewal will come; a rumble playing stops now rather than at its lease.
 				if (input) input.stopRumble();
 				if (window.__selkiesAuthProbe) window.__selkiesAuthProbe();
@@ -3762,15 +3779,17 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			 * recovery timer must not reload into an eviction ping-pong. A
 			 * server going away, a mode switch included, is no verdict: it
 			 * closes as 1001 and takes the reconnect path. The microphone, the
-			 * webcam, and the wake lock are let go before the alert, which holds
-			 * the page until it is answered. A verdict on a display the tab went
-			 * to, which the host may have no more, has its next load open the primary.
+			 * webcam, the MIDI devices, and the wake lock are let go before the
+			 * alert, which holds the page until it is answered. A verdict on a
+			 * display the tab went to, which the host may have no more, has its
+			 * next load open the primary.
 			 */
 			signaling.onshowalert = (msg: string, verdict: boolean): void => {
 				fatalConnectionHalt = true;
 				if (verdict && storedDisplay !== null && storageDisplayId === storedDisplay && !queryDisplay) rememberSelectedDisplay('primary');
 				setMicrophone(false);
 				stopWebcamCapture();
+				midi.close();
 				void releaseWakeLock();
 				alert("Disconnected: " + msg + " Please try again.");
 			}
@@ -4060,6 +4079,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					if (input) input.onCaret(action);
 					return;
 				}
+				if (action === 'midi_unavailable') {
+					midi.unavailable();
+					return;
+				}
 				if (action.startsWith('video_declined,')) {
 					videoDeclined = action.slice('video_declined,'.length).split('/').pop()!.toLowerCase();
 					console.error(`This session streams ${videoDeclined}, which this browser cannot decode.`);
@@ -4077,6 +4100,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					publishViewerGrants({ input: granted });
 					inputTaken = granted;
 					if (machineTrouble) updateStatusDisplay();
+					if (granted) midi.permitted();
 					if (input) {
 						if (granted) {
 							if (!input.isInputAttached()) {
@@ -4118,6 +4142,8 @@ perms = parsed;
 					clientRole = perms.role === CLIENT_CONTROLLER ? CLIENT_CONTROLLER : CLIENT_VIEWER;
 					clientSlot = (perms.slot === null || perms.slot === undefined) ? null : perms.slot;
 					playerInputTargetIndex = slotPlayerIndex(clientSlot);
+					roleTold = true;
+					midi.permitted();
 					console.log(`Server role verdict: role=${clientRole}, slot=${clientSlot}`);
 					if (slotsFromVerdict) publishViewerGrants({ pad: slotList(clientSlot) !== null });
 					if (input) {
@@ -4326,6 +4352,7 @@ perms = parsed;
 				inputToggles.resolve(obj.settings);
 				mediaKeys.resolve(obj.settings);
 				mediaPlayer.resolve(obj.settings);
+				midi.resolve(obj.settings);
 				const cssScaling = resolvedCssScaling(obj.settings);
 				if (cssScaling !== useCssScaling) {
 					window.postMessage({ type: 'setUseCssScaling', value: cssScaling }, window.location.origin);
@@ -4513,6 +4540,7 @@ perms = parsed;
 			statWatchEnabled = false;
 			streamStats.disconnected();
 			mediaPlayer.disconnected();
+			midi.close();
 			statsBaseline = null;
 			statsTick = null;
 			if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }

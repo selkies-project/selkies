@@ -544,6 +544,13 @@ impl Dispatcher {
             "js" => {
                 self.gamepads.handle(conn.unwrap_or_default(), msg);
             }
+            "midi" => {
+                if let Some(midi) = self.midi.get() {
+                    let host = self.host.clone();
+                    let conn = conn.unwrap_or_default();
+                    midi.handle(conn, msg, move |action: &str| host.answer(conn, action))?;
+                }
+            }
             "cws" | "cbs" | "cwd" | "cbd" | "cwe" | "cbe" | "cw" | "cb" | "cr"
             | "REQUEST_CLIPBOARD" | "_ebc" => {
                 self.clipboard().handle(conn.unwrap_or_default(), msg).await;
@@ -694,16 +701,26 @@ impl Dispatcher {
         Ok(())
     }
 
-    /// Disassociate every gamepad slot this transport connection associated, forget its pointer
-    /// message count and echo, and take its pen out of the tablet's range and its fingers off the
-    /// touchscreen: the ungraceful path, since a tab that dies mid-press never sends `js,d`, and only
-    /// the transport knows the connection is gone.
+    /// Disassociate every gamepad slot this transport connection associated, let go of what its
+    /// MIDI inputs hold, forget its pointer message count and echo, and take its pen out of the
+    /// tablet's range and its fingers off the touchscreen: the ungraceful path, since a tab that
+    /// dies mid-press never sends `js,d` or a key's release, and only the transport knows the
+    /// connection is gone.
     pub fn release_conn(&self, conn: ConnId) {
         self.state.lock().pointer_seq.remove(&conn);
         self.release_pen(Some(conn));
         self.release_touch(Some(conn));
         self.drop_pointer_echo(conn);
         self.gamepads.release_conn(conn);
+        self.release_midi_for_conn(conn);
+    }
+
+    /// Let go of what the connection's MIDI inputs hold and leave them to the next page: a token
+    /// table that takes the input from a connection refuses its keys' releases as well.
+    pub fn release_midi_for_conn(&self, conn: ConnId) {
+        if let Some(midi) = self.midi.get() {
+            midi.release_conn(conn);
+        }
     }
 
     /// Disassociate the one-based `slots` this connection's pads drive: a token table that

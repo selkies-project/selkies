@@ -14,9 +14,9 @@
 //! the local desktop's has, so the rules above them are the same ones.
 //!
 //! Nothing a page sends reaches the desktop of this host while `vnc_url` is set, not even while no
-//! capture runs: its keys are then dropped, since the page shows another machine. The gamepads are
-//! the exception, which a VNC server has no notion of, and stay this host's. So does Computer Use
-//! (`http::computer_use`), whose caller is no page.
+//! capture runs: its keys are then dropped, since the page shows another machine. The gamepads and
+//! the MIDI devices are the exception, which a VNC server has no notion of, and stay this host's.
+//! So does Computer Use (`http::computer_use`), whose caller is no page.
 
 pub mod display;
 pub mod link;

@@ -121,6 +121,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/diagnostics_audit.ts", "unit", 120),
     suite("tools/mac_option_as_alt_audit.ts", "unit", 120),
     suite("tools/media_keys_audit.ts", "unit", 120),
+    suite("tools/midi_audit.ts", "unit", 120),
     suite("tools/gamepad_poll_audit.ts", "unit", 120),
     suite("tools/gamepad_slots_audit.ts", "unit", 120),
     suite("tools/gamepad_motion_audit.ts", "unit", 120),
@@ -852,6 +853,13 @@ pub static SUITES: &[Suite] = &[
             "unplugged-websockets",
             "unplugged-webrtc",
         ],
+        name: None,
+    },
+    Suite {
+        path: "e2e/midi.spec.ts",
+        tier: "e2e",
+        timeout: 600,
+        selectors: &["websockets", "webtransport", "webrtc"],
         name: None,
     },
     Suite {

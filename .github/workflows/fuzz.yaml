@@ -3,7 +3,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 # Fuzzes the parsers of what a peer sends in selkies-rtc (rtp, sctp, sdp,
-# stun), pixelflux (sps, keyframe, vnc), and pcmflux (red), and of what the
+# stun), pixelflux (sps, keyframe, midi, vnc), and pcmflux (red), and of what the
 # server sends its helper and the gamepad driver on Windows (secure_desktop and
 # gamepad_driver in selkies) and a virtual machine's guest its agent's peer
 # (vm_agent there), with ClusterFuzzLite:
@@ -28,6 +28,7 @@ on:
       - "crates/pixelflux/src/encoders/bits.rs"
       - "crates/pixelflux/src/encoders/codec.rs"
       - "crates/pixelflux/src/encoders/sps.rs"
+      - "crates/pixelflux/src/midi/message.rs"
       - "crates/pixelflux/src/vnc/**"
       - "crates/pixelflux/fuzz/**"
       - "crates/pcmflux/src/red.rs"

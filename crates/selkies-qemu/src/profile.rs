@@ -7,8 +7,8 @@
 
 //! QEMU capability detection and Selkies server environment profile generation.
 //!
-//! Container-desktop features that cannot reach inside a virtual machine (gamepads, webcam,
-//! host file transfers, portal file dialogs, `proot-apps`, container printing, host DPI/CSS
+//! Container-desktop features that cannot reach inside a virtual machine (gamepads, MIDI devices,
+//! webcam, host file transfers, portal file dialogs, `proot-apps`, container printing, host DPI/CSS
 //! scaling, and window-manager color schemes) are disabled and hidden from the Selkies dashboard
 //! by default. Optional VM capabilities (second monitor, audio playback, microphone capture, the
 //! clipboard, and uploads to a guest whose agent the bridge speaks to) are enabled only when
@@ -211,6 +211,7 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
         ("SELKIES_ENABLE_PLAYER2", "false".to_owned()),
         ("SELKIES_ENABLE_PLAYER3", "false".to_owned()),
         ("SELKIES_ENABLE_PLAYER4", "false".to_owned()),
+        ("SELKIES_MIDI_ENABLED", "false|locked".to_owned()),
         ("SELKIES_FILE_DIALOGS", "false".to_owned()),
         ("SELKIES_UI_SIDEBAR_SHOW_APPS", "false".to_owned()),
         ("SELKIES_PRINTING_ENABLED", "false".to_owned()),
@@ -348,6 +349,7 @@ mod tests {
         for expected in [
             "SELKIES_GAMEPAD_ENABLED=false|locked",
             "SELKIES_UI_SIDEBAR_SHOW_GAMEPADS=false",
+            "SELKIES_MIDI_ENABLED=false|locked",
             "SELKIES_WEBCAM_ENABLED=false|locked",
             "SELKIES_UI_SIDEBAR_SHOW_WEBCAM=false",
             "SELKIES_FILE_TRANSFERS=none",

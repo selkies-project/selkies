@@ -22,7 +22,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Component;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -53,6 +53,7 @@ use crate::clipboard::{PasteKeys, Pasted, Session};
 use crate::gamepad::ConnId;
 #[cfg(target_os = "linux")]
 use crate::gamepad::virtual_device::InterposedPen;
+use crate::midi::MidiInputs;
 use crate::remote::Machine;
 use crate::remote::link::RemoteLink;
 use crate::session_screens::app_jobs::{JobOp, Refused};
@@ -421,6 +422,7 @@ pub struct Dispatcher {
     pub(crate) cfg: InputConfig,
     pub(crate) host: Arc<dyn InputHost>,
     pub(crate) gamepads: Arc<dyn GamepadSink>,
+    pub(crate) midi: OnceLock<Arc<MidiInputs>>,
     pub(crate) clipboard: RwLock<Arc<dyn ClipboardSink>>,
     pub(crate) pointer_sink: Arc<dyn PointerSink>,
     pub(crate) devices: Option<Arc<dyn VirtualDeviceSink>>,
@@ -455,6 +457,7 @@ impl Dispatcher {
             cfg,
             host,
             gamepads,
+            midi: OnceLock::new(),
             clipboard: RwLock::new(Arc::new(NullSink)),
             pointer_sink,
             devices,
@@ -466,6 +469,13 @@ impl Dispatcher {
             apps,
             me: me.clone(),
         })
+    }
+
+    /// Wire the MIDI inputs the `midi,` verb plays; without them it does nothing.
+    pub fn set_midi(&self, midi: Option<Arc<MidiInputs>>) {
+        if let Some(midi) = midi {
+            let _ = self.midi.set(midi);
+        }
     }
 
     /// Wire the clipboard the verbs, the paste chords, and the paste rung reach.
