@@ -1412,8 +1412,13 @@ async function secondScreenAutoBlock(host: Host, dashboard: string): Promise<Che
                 for (const next of ['display3', 'display4']) {
                     await add();
                     await sleep(1500);
+                    // The one other monitor has the second display's window, so the side is asked for.
+                    const asked = await ev<number>(page, `${ARROWS}.length`);
+                    res.check(`with no monitor left it asks where ${next} goes`, asked === 4, `${asked} arrows`);
+                    await page.locator('.screen-placement-overlay button[aria-label="Right"]').click({ timeout: 5000 });
+                    await sleep(1500);
                     const last = opened.at(-1)?.url() ?? '';
-                    res.check(`pressed again it opens ${next}`, last.endsWith(`#${next}-right`), last.slice(-24));
+                    res.check(`and opens ${next} there`, last.endsWith(`#${next}-right`), last.slice(-24));
                     res.check(`which the server takes`, await host.saw(`Capture started for '${next}'`, 20));
                     await sleep(1000);
                 }

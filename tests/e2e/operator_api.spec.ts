@@ -327,7 +327,7 @@ async function screensRound(res: Checks, host: Host, page: Page, collector: Coll
     res.check("wayland: the primary's files lead the list", files[0]?.display === 'primary', files.map((f) => f.display));
     const primary = files.filter((f) => f.display === 'primary');
     const display2 = files.filter((f) => f.display === 'display2');
-    // The resize moves display2 over, which recreates its output: its next file.
+    // The resize moves display2 over, whose recording goes on where its output is kept.
     res.check('wayland: the stop lists the primary in two files, the second at the new size, and display2 in its own',
         stopStatus === 200 && primary.length === 2 && display2.length >= 1
         && basename(primary[0].path) === 'screens.mp4' && basename(primary[1].path) === 'screens-2.mp4'
