@@ -9,6 +9,10 @@
 // display a page went to, the windows it opens for others, the display
 // manager's links and answers, and what the dashboard does with files copied
 // in the session.
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -176,6 +180,31 @@ async function managerBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** How many files the copy offers: past what a browser takes from a page at once. */
+const COPIED = 14;
+
+/** Files copied in the session's desktop are all saved from the one press. */
+async function copiedFilesBlock(host: Host, engine: Engine): Promise<Checks> {
+    const res = new Checks(`host-copied-files-${engine}`);
+    const files = mkdtempSync(join(tmpdir(), 'selkies-copied-files-'));
+    const names = Array.from({ length: COPIED }, (_, i) => `file${i + 1}.txt`);
+    mkdirSync(join(files, 'copied'));
+    for (const name of names) writeFileSync(join(files, 'copied', name), name);
+    const { browser, page } = await open(host, { label: `copied-files-${engine}`, engine, env: { FILE_MANAGER_PATH: files, SELKIES_FILE_MANAGER_PATH: files } });
+    try {
+        const saved: string[] = [];
+        page.on('download', (download) => { saved.push(download.suggestedFilename()); });
+        await page.evaluate((paths) => { window.postMessage({ type: 'clipboardFiles', files: paths.map((path) => ({ path, directory: false })) }, location.origin); }, names.map((name) => `copied/${name}`));
+        await page.locator('[data-sonner-toast] button[data-action]').click({ timeout: 5000 });
+        for (const until = Date.now() + 15_000; Date.now() < until && saved.length < COPIED;) await sleep(250);
+        res.check('every file copied is saved', names.every((name) => saved.includes(name)) && saved.length === COPIED, saved);
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
 /** A player's page of a host without gamepads says so, though it hears of the host before its own script is there. */
 async function playerBlock(host: Host): Promise<Checks> {
     const res = new Checks('host-player');
@@ -256,6 +285,7 @@ const RUNS: Record<string, (host: Host) => Promise<Checks[]>> = {
     grid: async (h) => [await gridBlock(h)],
     'webrtc-grid': async (h) => [await gridReloadBlock(h)],
     manager: async (h) => [await managerBlock(h)],
+    'copied-files': async (h) => [await copiedFilesBlock(h, 'chromium'), await copiedFilesBlock(h, 'firefox'), await copiedFilesBlock(h, 'webkit')],
     player: async (h) => [await playerBlock(h)],
     'fan-menu': async (h) => [await fanMenuBlock(h)],
 };

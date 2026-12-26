@@ -92,3 +92,16 @@ export function downloadSessionFile(path: string, directory: boolean): void {
   anchor.click()
   anchor.remove()
 }
+
+/** How many downloads Chromium takes from a page in a burst, dropping the rest without a word, and how long a burst lasts, with some to spare. */
+const BURST = 10
+const BURST_MS = 1200
+
+/**
+ * Save several entries, each a download of its own.
+ * @param files The path and kind of each, as `downloadSessionFile` takes them.
+ */
+export function downloadSessionFiles(files: readonly { path: string; directory: boolean }[]): void {
+  files.slice(0, BURST).forEach(({ path, directory }) => downloadSessionFile(path, directory))
+  if (files.length > BURST) setTimeout(() => downloadSessionFiles(files.slice(BURST)), BURST_MS)
+}

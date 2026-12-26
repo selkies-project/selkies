@@ -31,7 +31,7 @@ import { useDashboard } from "@/state/dashboard";
 import { computeRenderableSettings, getLastServerSettings, isMobileClient, isViewerUrlMode, onCoreMessage } from "@/utils";
 import { switchStreamMode } from "../../../selkies-web-core/lib/mode-switch.ts";
 import { STATS_EVENT } from "../../../selkies-web-core/lib/stream-stats.ts";
-import { downloadSessionFile } from "@/lib/session-files";
+import { downloadSessionFiles } from "@/lib/session-files";
 import { t } from "@/i18n";
 import { copiedFiles } from "../../../selkies-web-core/lib/copied-files.ts";
 import { fields, numberOr, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
@@ -133,7 +133,7 @@ export function Notices() {
           id: COPIED_TOAST_ID,
           duration: COPIED_TOAST_MS,
           description: <span className="line-clamp-3 break-all">{files.map(({ path }) => path.split("/").pop()).join(", ")}</span>,
-          action: { label: t("files.download"), onClick: () => files.forEach(({ path, directory }) => downloadSessionFile(path, directory)) },
+          action: { label: t("files.download"), onClick: () => downloadSessionFiles(files) },
         });
         return;
       }
