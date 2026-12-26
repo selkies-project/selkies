@@ -623,6 +623,13 @@ pub static SUITES: &[Suite] = &[
         name: None,
     },
     Suite {
+        path: "e2e/host_monitors.spec.ts",
+        tier: "e2e",
+        timeout: 900,
+        selectors: &["manager"],
+        name: None,
+    },
+    Suite {
         path: "e2e/constrained_root.spec.ts",
         tier: "e2e",
         timeout: 900,

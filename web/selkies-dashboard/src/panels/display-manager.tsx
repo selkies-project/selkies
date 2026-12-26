@@ -22,6 +22,7 @@ import { Input } from "@/components/ui/input";
 import { shareablePageURL } from "../../../selkies-web-core/lib/page-url.ts";
 import { errorMessage, fields, hasFields, isRecord, numberOr, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
 import { sessionAuthHeaders } from "../../../selkies-web-core/lib/session-token.ts";
+import { copyText } from "@/lib/copy-text";
 import { getRoutePrefix } from "@/utils";
 import { useDashboard } from "@/state/dashboard";
 import { t } from "@/i18n";
@@ -196,12 +197,8 @@ function DisplayRow({ display, shareAvailable }: { display: ManagerDisplay; shar
     if (display.id !== "primary") url.searchParams.set("display", String(display.number));
     if (kind === "view") url.searchParams.set("view", "1");
     const link = url.href;
-    try {
-      await navigator.clipboard.writeText(link);
-      toast.success(t("sections.screen.displayShareCopied"), { description: link, duration: 3000 });
-    } catch (error) {
-      toast.error(t("sections.screen.displayShareFailed"), { description: errorMessage(error), duration: 4000 });
-    }
+    if (!await copyText(link, label, t("sections.screen.displayShareFailed"))) return;
+    toast.success(t("sections.screen.displayShareCopied"), { description: link, duration: 3000 });
   };
   return (
     <tr className={current ? "display-manager-display-row is-current" : "display-manager-display-row"} data-display-id={display.id}>

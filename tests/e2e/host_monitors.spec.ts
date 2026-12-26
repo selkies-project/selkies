@@ -1,0 +1,130 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+// The dashboard of a host with monitors of its own (`tests/lib/monitors.ts`
+// stands in for one): the grid of all displays, the settings shown for the
+// display a page went to, the windows it opens for others, the display
+// manager's links and answers, and what the dashboard does with files copied
+// in the session.
+import type { Browser, BrowserContext, Page } from '@playwright/test';
+import { test } from '@playwright/test';
+
+import { launchBrowser, launchChromium, type Engine } from '../lib/browsers.ts';
+import { Checks } from '../lib/checks.ts';
+import { sidebarOpen } from '../lib/dashboard.ts';
+import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
+import { Host } from '../lib/host.ts';
+import { standInMonitors } from '../lib/monitors.ts';
+import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
+
+/** Text the page evaluates to. */
+const ev = <T>(page: Page, script: string): Promise<T> => within(page.evaluate<T>(script));
+
+/** A page and what closes it with its browser and server. */
+interface Opened {
+    browser: Browser;
+    context: BrowserContext;
+    page: Page;
+    url: string;
+}
+
+/** What `open` takes beside the host. */
+interface OpenOptions {
+    label: string;
+    mode?: string;
+    layout?: string;
+    engine?: Engine;
+    env?: Record<string, string>;
+    args?: readonly string[];
+    /** The origin the page opens under, in place of the server's, which then takes no socket of its. */
+    origin?: (url: string) => string;
+    /** A script more ahead of the page's own. */
+    script?: string;
+}
+
+/** Opens the page of a host with three monitors on a server of `layout`, streaming. */
+async function open(host: Host, { label, mode = 'websockets', layout = 'default', engine = 'chromium', env = {}, args = [], origin, script = '' }: OpenOptions): Promise<Opened> {
+    const { url } = await host.start({ label, mode, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: layout, SELKIES_ENABLE_SHARING: 'true', ...env } });
+    const browser = engine === 'chromium' ? await launchChromium(args) : await launchBrowser(engine);
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
+    await context.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';\n${script}` });
+    await standInMonitors(context);
+    const page = await context.newPage();
+    await page.goto(`${origin ? origin(url) : url}/monitors.html`, { waitUntil: 'load' });
+    if (origin) await say(page);
+    else if (mode === 'webrtc') await waitWrVideo(page, 45);
+    else await waitWsVideo(page, 30);
+    await page.locator('.display-switch-trigger, .edge-button').first().waitFor({ state: 'attached', timeout: 20_000 });
+    await sleep(500);
+    return { browser, context, page, url };
+}
+
+/** Hands the dashboard the settings of a host with this many monitors, past the stand-in's count. */
+const say = (page: Page, count = 3): Promise<void> => within(page.evaluate((value) => {
+    window.dispatchEvent(new MessageEvent('message', { origin: location.origin, source: window,
+        data: { type: 'serverSettings', payload: { server_os: { value: 'windows' }, second_screen: { value: true }, display_count: { value }, ui_show_sidebar: { value: true } } } }));
+}, count));
+
+/** Opens the sidebar's display switcher and presses the entry of this text. */
+async function pickDisplay(page: Page, text: string): Promise<void> {
+    await sidebarOpen(page);
+    await page.locator('.display-switch-trigger').click();
+    await page.locator(`.display-switcher-menu .display-switcher-item:has-text("${text}")`).first().click();
+    await sleep(700);
+}
+
+/** The origin a page opens under that no browser takes for a secure one. */
+const PLAIN_HOST = 'plain.test';
+
+/** The display manager: its links are copied on a page of plain HTTP too. */
+async function managerBlock(host: Host): Promise<Checks> {
+    const res = new Checks('host-monitors-manager');
+    const { browser, context, page, url } = await open(host, {
+        label: 'monitors-manager', args: [`--host-resolver-rules=MAP ${PLAIN_HOST} 127.0.0.1`], origin: (at) => at.replace(/\/\/[^:/]+/, `//${PLAIN_HOST}`),
+    });
+    try {
+        await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(url).origin });
+        // The clipboard is the browser's, so a page of a secure origin reads what the plain one copied.
+        const reader = await context.newPage();
+        await reader.route('**/*', (route) => route.fulfill({ contentType: 'text/html', body: '<p>reader</p>' }));
+        await reader.goto(url);
+        await page.bringToFront();
+        await pickDisplay(page, 'Manage');
+        const row = page.locator('.display-manager-display-row').nth(1);
+        await row.waitFor({ timeout: 10_000 });
+        const plain = await ev<boolean>(page, 'isSecureContext === false && navigator.clipboard === undefined');
+        await row.locator('button').nth(2).click();
+        await sleep(800);
+        const failed = await page.locator('[data-sonner-toast][data-type="error"]').count();
+        await reader.bringToFront();
+        const copied = await reader.evaluate(() => navigator.clipboard.readText());
+        await page.bringToFront();
+        res.check("a display's link is copied on a page served over plain HTTP", plain && failed === 0 && copied === `${page.url().replace(/[?#].*$/, '')}?display=2&view=1`, [plain, failed, copied]);
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
+const RUNS: Record<string, (host: Host) => Promise<Checks[]>> = {
+    manager: async (h) => [await managerBlock(h)],
+};
+
+for (const [which, run] of Object.entries(RUNS)) {
+    test(which, async () => {
+        const host = new Host(suiteOf(import.meta.filename));
+        const failures: string[] = [];
+        try {
+            for (const res of await run(host)) {
+                try { res.finish(); } catch (e) { failures.push(String(e)); }
+            }
+        } finally {
+            await host.close();
+        }
+        if (failures.length) throw new Error(failures.join('\n'));
+    });
+}
