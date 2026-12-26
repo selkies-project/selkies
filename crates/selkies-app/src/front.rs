@@ -1,0 +1,3983 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! Platform-agnostic application front-controller bridging `selkies-ui`, `selkies-client-core`,
+//! `selkies-sealskin`, the encrypted vault, and native window/peripheral hosts.
+//!
+//! [`FrontController`] manages [`FrontMode`] (`Hub`, `Connecting`, `Streaming`, `Error`),
+//! owns [`SelkiesUi`], [`GrabController`], [`DualMonitorTopology`], [`StillOverlayCompositor`],
+//! [`ClipboardBridge`], [`GamepadStateTracker`], [`ClientVault`], and [`FilePinStore`], runs live
+//! WebSockets transport and authenticated REST calls on an internal Tokio runtime, and decodes
+//! video frames on a dedicated OS thread into a latest-frame slot without ever blocking Tokio
+//! workers or the UI/window event loop.
+
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc as std_mpsc;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{
+    STANDARD as BASE64_STANDARD, STANDARD_NO_PAD as BASE64_STANDARD_NO_PAD,
+};
+use bytes::Bytes;
+use parking_lot::Mutex;
+use png::{
+    ColorType as PngColorType, Decoder as PngDecoder, Limits as PngLimits,
+    Transformations as PngTransformations,
+};
+use selkies_client_core::decode::{
+    AutoVideoDecoder, DecodedFrame, PixelFormat, StillOverlayCompositor, VideoDecoder as _,
+};
+use selkies_client_core::http::{BrowseResponse, RecordingStatus, SelkiesHttpClient};
+use selkies_client_core::input::{
+    GamepadStateTracker, GrabController, RateControlMode, RumbleCommand, encoder,
+};
+use selkies_client_core::monitors::{DisplayGeometry, DualMonitorTopology, PRIMARY_DISPLAY_ID};
+use selkies_client_core::transport::NativeTransport;
+use selkies_client_core::ws::WsTransport;
+use selkies_client_core::{
+    AudioPacket, AuthConfig, ClientConfig, DisplayPosition, EncodedJpegStripe, EncodedVideoFrame,
+    PathPacingHint, TlsPinStore, TlsPolicy, TransportEvent,
+};
+use selkies_sealskin::{
+    Application, ApplicationKey, LaunchRequest, LaunchSimpleRequest, LaunchUrlRequest,
+    PairingPayload, ParsedKeyFile, SealSkinClient, ServerProfile, SessionInfo,
+    parse_pairing_payload,
+};
+use selkies_ui::contract::{
+    ClientCapabilities, ConnectionStatus, DisplayMode, InputOwnership, SessionRole,
+    SessionSnapshot, ShellPolicy, StreamKind, TelemetrySnapshot, TransportKind, UI_ABI_VERSION,
+    UiCommand, UiShellId, ViewerGrants,
+};
+use selkies_ui::input::{DisplayMetrics, UiInput};
+use selkies_ui::runtime::SelkiesUi;
+use selkies_ui::settings::ServerSettingState;
+use selkies_ui::state::{
+    AppEntry, AppJobInfo, FileEntry, HubTransitionKind, LaunchProgress as UiLaunchProgress,
+    RunningSessionCard, SavedHost, SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace,
+    TelemetrySample, ToastLevel, UiState,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
+use tokio::sync::mpsc;
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
+
+use crate::clipboard_io::ClipboardBridge;
+use crate::vault::{
+    ActivatorPosition, ClientVault, FilePinStore, SealSkinProfileRecord, SealSkinSecret,
+    parse_grab_shortcut,
+};
+
+/// Interval between background live session screenshot refreshes while the Hub is visible.
+const HUB_PREVIEW_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Minimum cooldown between automatic `REQUEST_KEYFRAME` recovery messages after decode errors.
+const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Maximum allowed width or height (in pixels) for decoded Hub logos and session screenshots.
+const MAX_PREVIEW_IMAGE_DIMENSION: u32 = 2048;
+
+/// Maximum decoded image memory budget (32 MiB) for a single SealSkin logo or preview image.
+const MAX_PREVIEW_DECODE_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum allowed cursor width or height (in pixels) accepted from remote `cursor,{...}` updates.
+const MAX_REMOTE_CURSOR_DIMENSION: u32 = 512;
+
+/// Maximum width (in pixels) for live video frames downscaled into immediate Hub session previews.
+const MAX_HUB_PREVIEW_WIDTH: u32 = 640;
+
+/// Bounded capacity of the job channel feeding the dedicated OS video decode thread.
+const VIDEO_DECODE_QUEUE_CAPACITY: usize = 8;
+
+/// Eight-byte PNG signature header.
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// Two-byte JPEG Start-Of-Image (SOI) marker.
+const JPEG_MAGIC: &[u8; 2] = &[0xFF, 0xD8];
+
+/// High-level lifecycle mode of [`FrontController`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum FrontMode {
+    /// Native Session Hub is shown for selecting direct hosts or SealSkin apps.
+    #[default]
+    Hub,
+    /// Transport connection and initial handshake are in flight.
+    Connecting,
+    /// Active remote desktop session is streaming media and control events.
+    Streaming,
+    /// Connection or session failed with a user-visible message.
+    Error(String),
+}
+
+/// Prepared SealSkin launcher parameters passed from CLI (`--sealskin`) or URL/file handoff.
+///
+/// The coordinator wires the live `SealSkinClient` directly onto this configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealSkinLaunchConfig {
+    /// Base URL of the SealSkin server.
+    pub server_url: String,
+    /// Optional Application Key credential (`--app-key`).
+    pub app_key: Option<String>,
+    /// Optional path to a SealSkin Key-File E2EE v2 bundle (`--key-file`).
+    pub key_file: Option<PathBuf>,
+    /// Optional SealSkin application identifier to launch immediately (`--launch`).
+    pub launch_app_id: Option<String>,
+    /// Optional URL to open inside the launched application (`--open-url`).
+    pub open_url: Option<String>,
+}
+
+impl SealSkinLaunchConfig {
+    /// Converts this launch configuration into a [`selkies_sealskin::ServerProfile`].
+    #[must_use]
+    pub fn to_server_profile(&self, name: impl Into<String>) -> selkies_sealskin::ServerProfile {
+        selkies_sealskin::ServerProfile::new(name, &self.server_url)
+    }
+}
+
+/// Decoded remote server cursor update emitted to the native window host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteCursorUpdate {
+    /// Custom RGBA8 cursor bitmap with validated dimensions (`1..=512`) and clamped hotspot.
+    Custom {
+        /// Server-assigned cache handle (`0` when unkeyed).
+        handle: u64,
+        /// Cursor bitmap width in pixels (`1..=512`).
+        width: u16,
+        /// Cursor bitmap height in pixels (`1..=512`).
+        height: u16,
+        /// Horizontal hotspot offset in pixels (`0..width`).
+        hot_x: u16,
+        /// Vertical hotspot offset in pixels (`0..height`).
+        hot_y: u16,
+        /// Tightly packed straight-alpha RGBA8 pixels (`width * height * 4` bytes).
+        rgba: Vec<u8>,
+    },
+    /// Hide the OS cursor while the pointer hovers over the remote stream.
+    Hidden,
+    /// Restore the default OS arrow cursor (for example when returning to the Hub or disconnecting).
+    Default,
+}
+
+/// Platform host side-effect emitted by [`FrontController`] for desktop/mobile window loops.
+#[derive(Clone, Debug)]
+pub enum WindowAction {
+    /// Enter (`true`) or exit (`false`) native OS fullscreen.
+    SetFullscreen(bool),
+    /// Enable (`true`) or release (`false`) cursor/keyboard grab on the native window.
+    SetGrab(bool),
+    /// Apply a decoded remote cursor bitmap, hide the stream cursor, or restore the default cursor.
+    SetRemoteCursor(RemoteCursorUpdate),
+    /// Update the borderless chrome title text.
+    UpdateWindowTitle(String),
+    /// Update the grab-hotkey badge label rendered in borderless chrome.
+    UpdateGrabShortcutLabel(String),
+    /// Spawn a secondary OS window connected to `display2`.
+    LaunchSecondDisplay {
+        /// Placement relative to `primary`.
+        direction: DisplayPosition,
+        /// Ready-to-connect `display2` client configuration.
+        config: ClientConfig,
+    },
+    /// Push an inbound Opus audio packet to [`crate::audio_io::AudioEngine`].
+    PushAudioPacket(AudioPacket),
+    /// Deliver a congestion/starvation hint to [`crate::audio_io::AudioEngine`].
+    AudioPacingHint(PathPacingHint),
+    /// Enable or mute local audio playback.
+    SetAudioPlayback(bool),
+    /// Enable or disable microphone uplink capture.
+    SetMicCapture {
+        /// Target capture state.
+        enabled: bool,
+        /// Channel receiving encoded 48 kHz mono Opus frames when `enabled` is `true`.
+        mic_tx: Option<mpsc::Sender<Bytes>>,
+    },
+    /// Switch active OS audio input or output device.
+    SelectAudioDevice {
+        /// `"input"` or `"output"`.
+        kind: String,
+        /// Host device identifier.
+        device_id: String,
+    },
+    /// Enable or disable physical gamepad polling.
+    SetGamepadEnabled(bool),
+    /// Enable or disable physical gamepad rumble haptics.
+    SetGamepadRumble(bool),
+    /// Trigger a dual-motor rumble effect on a physical gamepad slot.
+    TriggerRumble(RumbleCommand),
+    /// Minimize the primary desktop window.
+    Minimize,
+    /// Toggle maximized state on the primary desktop window.
+    ToggleMaximize,
+    /// Initiate an OS window move drag from an integrated Hub title-bar press.
+    StartDrag,
+    /// Request closing the host window.
+    RequestClose,
+}
+
+/// Outbound command queued to the background Tokio streaming session task.
+#[derive(Debug)]
+enum SessionCommand {
+    SendControl(String),
+    SendSettings(Map<String, Value>),
+    BrowseFiles(String),
+    CreateFolder(String),
+    DownloadFile(String),
+    FetchAppsCatalog {
+        catalog_url: Option<String>,
+    },
+    FetchAppIcon {
+        name: String,
+        icon: String,
+        catalog_url: Option<String>,
+    },
+    SetRecording(bool),
+    Disconnect,
+}
+
+/// One application entry parsed from a Selkies proot-apps YAML catalog (`metadata.yml`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CatalogAppRecord {
+    name: String,
+    full_name: String,
+    description: String,
+    category: String,
+    icon: String,
+}
+
+/// Asynchronous event delivered from the background Tokio session task to [`FrontController`].
+#[derive(Debug)]
+enum SessionUpdate {
+    Connected {
+        endpoint: String,
+    },
+    ConnectionFailed(String),
+    ConnectionChanged(ConnectionStatus),
+    RoleChanged(SessionRole),
+    ViewerGrantsChanged(ViewerGrants),
+    ServerSettings(Map<String, Value>),
+    StillUpdate(selkies_client_core::StillTileUpdate),
+    AudioPacket(AudioPacket),
+    PacingHint(PathPacingHint),
+    Telemetry(TelemetrySnapshot),
+    ClipboardText {
+        text: String,
+        truncated: bool,
+        secret: bool,
+    },
+    CursorUpdate(String),
+    GamepadRumble(RumbleCommand),
+    ControlText(String),
+    Notice(String),
+    FilesBrowsed {
+        path: String,
+        result: std::result::Result<BrowseResponse, String>,
+    },
+    FolderCreated {
+        path: String,
+        result: std::result::Result<(), String>,
+    },
+    FileDownloaded {
+        path: String,
+        result: std::result::Result<usize, String>,
+    },
+    AppsCatalogLoaded(std::result::Result<Vec<CatalogAppRecord>, String>),
+    AppIconDecoded {
+        name: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    RecordingUpdated(std::result::Result<RecordingStatus, String>),
+}
+
+/// Asynchronous event delivered from background SealSkin API tasks to [`FrontController`].
+#[derive(Debug)]
+enum SealSkinUpdate {
+    WorkspaceRefreshed {
+        apps: Vec<Application>,
+        sessions: Vec<SessionInfo>,
+    },
+    WorkspaceError(String),
+    AppLogoDecoded {
+        app_id: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    SessionPreviewDecoded {
+        session_id: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    LaunchReady {
+        app_id: String,
+        session_id: Option<String>,
+        config: ClientConfig,
+    },
+    LaunchFailed {
+        app_id: String,
+        error: String,
+    },
+    SessionStopped {
+        session_id: String,
+        result: std::result::Result<(), String>,
+    },
+}
+
+/// Shared latest-decoded-frame slot overwritten by the dedicated video decode OS thread and
+/// swapped out by [`FrontController::poll_session_events`].
+type LatestVideoSlot = Arc<Mutex<Option<DecodedFrame>>>;
+
+/// Work item dispatched from the Tokio transport reader to the dedicated OS video decode thread.
+enum DecodeJob {
+    VideoFrame(EncodedVideoFrame),
+    JpegStripe(EncodedJpegStripe),
+    Stop,
+}
+
+/// Asynchronous feedback sent from the dedicated OS video decode thread back to the Tokio session
+/// task so frame acknowledgments and keyframe recovery never block decoding.
+enum DecodeFeedback {
+    FrameAck { frame_id: u16, decode_ms: f32 },
+    RequestKeyframe,
+}
+
+/// Drop guard that ensures the dedicated OS video decode thread stops immediately on disconnect
+/// or session task cancellation.
+struct DecodeThreadGuard {
+    tx: std_mpsc::SyncSender<DecodeJob>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for DecodeThreadGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.tx.try_send(DecodeJob::Stop);
+    }
+}
+
+/// Active background streaming session channels and latest decoded video slot.
+struct ActiveSession {
+    config: ClientConfig,
+    cmd_tx: mpsc::Sender<SessionCommand>,
+    mic_tx: mpsc::Sender<Bytes>,
+    update_rx: mpsc::Receiver<SessionUpdate>,
+    latest_video: LatestVideoSlot,
+}
+
+/// Platform-agnostic application runtime combining `selkies-ui`, `selkies-client-core`, vault,
+/// grab controller, dual-monitor topology, still-screen compositor, clipboard, and gamepads.
+pub struct FrontController {
+    /// Current lifecycle mode (`Hub`, `Connecting`, `Streaming`, `Error`).
+    pub mode: FrontMode,
+    /// Shared pure-Rust UI runtime.
+    pub ui: SelkiesUi,
+    /// Configurable keyboard grab and fullscreen-release state machine.
+    pub grab: GrabController,
+    /// Dual-monitor geometry, DPI, and letterbox coordinate mapper.
+    pub topology: DualMonitorTopology,
+    /// Lossless `0x08` PNG still-screen overlay compositor.
+    pub still_overlay: StillOverlayCompositor,
+    /// Bidirectional clipboard bridge with echo suppression.
+    pub clipboard: ClipboardBridge,
+    /// Multi-slot virtual gamepad state tracker.
+    pub gamepad_tracker: GamepadStateTracker,
+    /// Encrypted local configuration and credential vault.
+    pub vault: ClientVault,
+    /// Persistent TOFU SHA-256 TLS pin store shared by WebSockets and HTTP clients.
+    pub pin_store: Arc<FilePinStore>,
+    /// Latest decoded RGBA8 video frame ready for compositing.
+    pub latest_video: Option<DecodedFrame>,
+    /// Pending SealSkin launch configuration when started via `--sealskin` or handoff.
+    pub sealskin_launch: Option<SealSkinLaunchConfig>,
+    runtime: Arc<Runtime>,
+    session: Option<ActiveSession>,
+    sealskin_client: Option<Arc<SealSkinClient>>,
+    sealskin_sessions: Vec<SessionInfo>,
+    active_sealskin_session_id: Option<String>,
+    last_preview_refresh: Instant,
+    sealskin_tx: mpsc::Sender<SealSkinUpdate>,
+    sealskin_rx: mpsc::Receiver<SealSkinUpdate>,
+    pending_actions: Vec<WindowAction>,
+    stream_title: String,
+    started_at: Instant,
+    next_session_id: u64,
+}
+
+impl std::fmt::Debug for FrontController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrontController")
+            .field("mode", &self.mode)
+            .field("stream_title", &self.stream_title)
+            .field("has_session", &self.session.is_some())
+            .field("grabbed", &self.grab.is_grabbed())
+            .finish()
+    }
+}
+
+impl FrontController {
+    /// Initializes a [`FrontController`] from an already-opened [`ClientVault`], initial
+    /// [`DisplayMetrics`], and platform [`ClientCapabilities`].
+    pub fn new(
+        vault: ClientVault,
+        metrics: DisplayMetrics,
+        capabilities: ClientCapabilities,
+    ) -> Result<Self, String> {
+        let pin_store = Arc::new(
+            vault
+                .open_pin_store()
+                .map_err(|e| format!("failed to open TLS pin store: {e}"))?,
+        );
+        let runtime = Arc::new(
+            RuntimeBuilder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .thread_name("selkies-client-io")
+                .build()
+                .map_err(|e| format!("failed to create Tokio runtime: {e}"))?,
+        );
+
+        let shortcut = vault.grab_shortcut();
+        let grab_label = shortcut.display_label();
+        let grab = GrabController::new(shortcut, false);
+
+        let mut ui_state = UiState::new();
+        ui_state.active_shell = vault.prefs.active_shell;
+        ui_state.shell_policy = ShellPolicy::allow_all(vault.prefs.active_shell);
+        ui_state.theme_dark = vault.prefs.theme_dark;
+        let _ = ui_state.set_grab_shortcut(&grab_label);
+        if let Some(pos) = &vault.prefs.activator_pos {
+            ui_state.activator.x_frac = pos.x_frac;
+            ui_state.activator.y_frac = pos.y_frac;
+            ui_state.activator.edge = pos.parsed_edge();
+            ui_state.activator.user_positioned = true;
+        }
+        ui_state
+            .hub
+            .saved_hosts
+            .clone_from(&vault.prefs.saved_hosts);
+        if let Some(first_ss) = vault.prefs.sealskin_profiles.first() {
+            ui_state.hub.sealskin = Some(SealSkinWorkspace {
+                server_url: first_ss.url.clone(),
+                auth_kind: first_ss.auth_kind,
+                connected: false,
+                apps: Vec::new(),
+                running: Vec::new(),
+                active_launch: None,
+            });
+        }
+        ui_state.snapshot = SessionSnapshot {
+            abi_version: UI_ABI_VERSION,
+            status: ConnectionStatus::Disconnected,
+            transport: TransportKind::WebSockets,
+            role: SessionRole::Controller,
+            active_shell: vault.prefs.active_shell,
+            shell_policy: ui_state.shell_policy.clone(),
+            display_mode: DisplayMode::Windowed,
+            input_ownership: InputOwnership::Hub,
+            capabilities,
+            viewer_grants: ViewerGrants::default(),
+            recording_active: false,
+            active_preset: None,
+            telemetry: TelemetrySnapshot::default(),
+        };
+        ui_state.recording.available = capabilities.supports_recording;
+
+        let ui = SelkiesUi::new(ui_state, metrics);
+        let primary_geom = DisplayGeometry::from_logical(
+            PRIMARY_DISPLAY_ID,
+            metrics.width,
+            metrics.height,
+            metrics.scale,
+        );
+
+        let (sealskin_tx, sealskin_rx) = mpsc::channel::<SealSkinUpdate>(128);
+
+        Ok(Self {
+            mode: FrontMode::Hub,
+            ui,
+            grab,
+            topology: DualMonitorTopology::new(primary_geom),
+            still_overlay: StillOverlayCompositor::new(),
+            clipboard: ClipboardBridge::new(),
+            gamepad_tracker: GamepadStateTracker::default(),
+            vault,
+            pin_store,
+            latest_video: None,
+            sealskin_launch: None,
+            runtime,
+            session: None,
+            sealskin_client: None,
+            sealskin_sessions: Vec::new(),
+            active_sealskin_session_id: None,
+            last_preview_refresh: Instant::now(),
+            sealskin_tx,
+            sealskin_rx,
+            pending_actions: Vec::new(),
+            stream_title: "Selkies Hub".to_owned(),
+            started_at: Instant::now(),
+            next_session_id: 1,
+        })
+    }
+
+    /// Returns the shared Tokio runtime handle for spawning auxiliary tasks (such as `display2`).
+    #[must_use]
+    pub fn runtime(&self) -> Arc<Runtime> {
+        Arc::clone(&self.runtime)
+    }
+
+    /// Returns the human-readable window title for borderless chrome.
+    #[must_use]
+    pub fn stream_title(&self) -> &str {
+        &self.stream_title
+    }
+
+    /// Returns `true` when an active streaming session exists or is connecting.
+    #[must_use]
+    pub const fn has_active_session(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// Drains pending [`WindowAction`] side-effects for the platform window loop to apply.
+    pub fn drain_window_actions(&mut self) -> Vec<WindowAction> {
+        std::mem::take(&mut self.pending_actions)
+    }
+
+    /// Applies an explicit CLI or handoff [`UiShellId`] override to the active UI state.
+    pub fn set_active_shell(&mut self, shell: UiShellId) {
+        self.ui.state.active_shell = shell;
+        self.ui.state.snapshot.active_shell = shell;
+        self.ui.mark_dirty();
+    }
+
+    /// Rebinds the keyboard grab shortcut live, updates [`GrabController`], emits a chrome badge
+    /// update, and persists the preference in [`ClientVault`].
+    pub fn set_grab_shortcut_spec(&mut self, spec: &str) {
+        let parsed = parse_grab_shortcut(spec);
+        let label = parsed.display_label();
+        self.grab.set_shortcut(parsed);
+        let _ = self.ui.state.set_grab_shortcut(&label);
+        self.ui.mark_dirty();
+        self.vault.prefs.grab_shortcut.clone_from(&label);
+        let _ = self.vault.save_prefs();
+        self.pending_actions
+            .push(WindowAction::UpdateGrabShortcutLabel(label));
+    }
+
+    /// Configures a live [`SealSkinClient`] from `config`, refreshes the catalog and running
+    /// sessions asynchronously, and immediately launches `config.launch_app_id` if specified.
+    pub fn configure_sealskin(&mut self, config: SealSkinLaunchConfig) {
+        match self.build_sealskin_profile(&config) {
+            Ok((profile, auth_kind, secret_to_store)) => {
+                let record = SealSkinProfileRecord {
+                    id: "cli-sealskin".to_owned(),
+                    name: profile.name.clone(),
+                    url: profile.url.clone(),
+                    auth_kind,
+                    tls_fingerprint: profile.tls_fingerprint.clone(),
+                };
+                let _ = self.vault.upsert_sealskin_profile(record, secret_to_store);
+                let server_url = profile.url.clone();
+                self.activate_sealskin_profile(
+                    profile,
+                    auth_kind,
+                    config.launch_app_id.clone(),
+                    config.open_url.clone(),
+                );
+                self.ui.state.push_toast(
+                    ToastLevel::Info,
+                    format!("Connecting to SealSkin at {server_url}..."),
+                    3000,
+                );
+            }
+            Err(err) => {
+                self.ui.state.push_toast(
+                    ToastLevel::Error,
+                    format!("SealSkin configuration error: {err}"),
+                    5000,
+                );
+            }
+        }
+        self.sealskin_launch = Some(config);
+        self.ui.mark_dirty();
+    }
+
+    fn build_sealskin_profile(
+        &self,
+        config: &SealSkinLaunchConfig,
+    ) -> Result<(ServerProfile, SealSkinAuthKind, Option<SealSkinSecret>), String> {
+        let mut profile = ServerProfile::new("SealSkin", &config.server_url);
+        let mut auth_kind = SealSkinAuthKind::ApplicationKey;
+        let mut secret_to_store: Option<SealSkinSecret> = None;
+
+        if let Some(key_path) = &config.key_file {
+            let raw = std::fs::read_to_string(key_path)
+                .map_err(|e| format!("failed to read key file {}: {e}", key_path.display()))?;
+            match ParsedKeyFile::parse(&raw).map_err(|e| e.to_string())? {
+                ParsedKeyFile::KeyFile(kf) => {
+                    profile = ServerProfile::from_key_file("SealSkin", *kf);
+                    auth_kind = SealSkinAuthKind::KeyFileE2eeV2;
+                    secret_to_store = Some(SealSkinSecret {
+                        app_key: None,
+                        key_file_path: Some(key_path.display().to_string()),
+                        key_file_payload: Some(raw),
+                    });
+                }
+                ParsedKeyFile::AppKey(exported) => {
+                    let url_override = exported.resolve_base_url();
+                    profile = ServerProfile::from_application_key(
+                        exported.name.as_deref().unwrap_or("SealSkin"),
+                        exported.application_key,
+                        url_override.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    auth_kind = SealSkinAuthKind::ApplicationKey;
+                    secret_to_store = Some(SealSkinSecret {
+                        app_key: None,
+                        key_file_path: Some(key_path.display().to_string()),
+                        key_file_payload: Some(raw),
+                    });
+                }
+            }
+        } else if let Some(raw_key) = &config.app_key {
+            let parsed = ApplicationKey::parse(raw_key).map_err(|e| e.to_string())?;
+            let url_override =
+                (!config.server_url.trim().is_empty()).then_some(config.server_url.as_str());
+            profile = ServerProfile::from_application_key("SealSkin", parsed, url_override)
+                .map_err(|e| e.to_string())?;
+            auth_kind = SealSkinAuthKind::ApplicationKey;
+            secret_to_store = Some(SealSkinSecret {
+                app_key: Some(raw_key.clone()),
+                key_file_path: None,
+                key_file_payload: None,
+            });
+        }
+
+        if matches!(profile.tls_policy, TlsPolicy::SystemRoots) && profile.tls_fingerprint.is_none()
+        {
+            profile.tls_policy = TlsPolicy::Tofu {
+                store: Arc::clone(&self.pin_store) as Arc<dyn TlsPinStore>,
+            };
+        }
+
+        Ok((profile, auth_kind, secret_to_store))
+    }
+
+    fn activate_sealskin_profile(
+        &mut self,
+        mut profile: ServerProfile,
+        auth_kind: SealSkinAuthKind,
+        auto_launch_app: Option<String>,
+        auto_open_url: Option<String>,
+    ) {
+        if matches!(profile.tls_policy, TlsPolicy::SystemRoots) && profile.tls_fingerprint.is_none()
+        {
+            profile.tls_policy = TlsPolicy::Tofu {
+                store: Arc::clone(&self.pin_store) as Arc<dyn TlsPinStore>,
+            };
+        }
+        let server_url = profile.url.clone();
+        self.ui.state.hub.sealskin = Some(SealSkinWorkspace {
+            server_url,
+            auth_kind,
+            connected: false,
+            apps: Vec::new(),
+            running: Vec::new(),
+            active_launch: None,
+        });
+        self.ui.state.hub.active_tab = selkies_ui::state::HubTab::SealSkinApps;
+
+        match SealSkinClient::new(profile) {
+            Ok(client) => {
+                let client = Arc::new(client);
+                self.sealskin_client = Some(Arc::clone(&client));
+                self.spawn_sealskin_refresh(Arc::clone(&client));
+                if let Some(app_id) = auto_launch_app {
+                    self.spawn_sealskin_launch(client, app_id, auto_open_url);
+                }
+            }
+            Err(err) => {
+                self.ui.state.push_toast(
+                    ToastLevel::Error,
+                    format!("SealSkin client init failed: {err}"),
+                    5000,
+                );
+            }
+        }
+    }
+
+    fn spawn_sealskin_refresh(&self, client: Arc<SealSkinClient>) {
+        let tx = self.sealskin_tx.clone();
+        self.runtime.spawn(async move {
+            let apps = client.list_applications().await;
+            let sessions = client.list_sessions().await;
+            match (apps, sessions) {
+                (Ok(apps), Ok(sessions)) => {
+                    let _ = tx
+                        .send(SealSkinUpdate::WorkspaceRefreshed { apps, sessions })
+                        .await;
+                }
+                (Err(err), _) | (_, Err(err)) => {
+                    let _ = tx
+                        .send(SealSkinUpdate::WorkspaceError(err.to_string()))
+                        .await;
+                }
+            }
+        });
+    }
+
+    fn spawn_app_logo_fetches(&self, client: &Arc<SealSkinClient>, apps: &[SealSkinAppCard]) {
+        for app in apps {
+            let Some(logo_path) = app
+                .logo_path
+                .as_deref()
+                .filter(|path| !path.trim().is_empty())
+            else {
+                continue;
+            };
+            if self.ui.state.hub_app_logo(&app.id).is_some() {
+                continue;
+            }
+            let client = Arc::clone(client);
+            let tx = self.sealskin_tx.clone();
+            let app_id = app.id.clone();
+            let path = logo_path.to_owned();
+            self.runtime.spawn(async move {
+                let bytes = match client.fetch_asset(&path).await {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        log::warn!(
+                            target: "front",
+                            "failed to fetch app logo for {app_id} ({path}): {err}"
+                        );
+                        return;
+                    }
+                };
+                match decode_image_to_rgba8(&bytes) {
+                    Ok((width, height, rgba)) => {
+                        let _ = tx
+                            .send(SealSkinUpdate::AppLogoDecoded {
+                                app_id,
+                                width,
+                                height,
+                                rgba,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            target: "front",
+                            "failed to decode app logo for {app_id} ({} bytes): {err}",
+                            bytes.len()
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    fn spawn_session_previews_fetch(&self, client: &Arc<SealSkinClient>) {
+        for sess in &self.sealskin_sessions {
+            if sess.status.eq_ignore_ascii_case("stopped") {
+                continue;
+            }
+            let client = Arc::clone(client);
+            let tx = self.sealskin_tx.clone();
+            let session_id = sess.session_id.clone();
+            self.runtime.spawn(async move {
+                let bytes = match client.session_screenshot(&session_id).await {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        log::warn!(
+                            target: "front",
+                            "failed to fetch screenshot for session {session_id}: {err}"
+                        );
+                        return;
+                    }
+                };
+                match decode_image_to_rgba8(&bytes) {
+                    Ok((width, height, rgba)) => {
+                        let _ = tx
+                            .send(SealSkinUpdate::SessionPreviewDecoded {
+                                session_id,
+                                width,
+                                height,
+                                rgba,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            target: "front",
+                            "failed to decode screenshot for session {session_id} ({} bytes): {err}",
+                            bytes.len()
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    /// Periodically refreshes live SealSkin session preview screenshots every 15 seconds while
+    /// the Session Hub is active and running sessions exist.
+    pub fn poll_hub_preview_refresh(&mut self) {
+        if self.mode != FrontMode::Hub {
+            return;
+        }
+        let Some(client) = self.sealskin_client.clone() else {
+            return;
+        };
+        if self.sealskin_sessions.is_empty() {
+            return;
+        }
+        if self.last_preview_refresh.elapsed() < HUB_PREVIEW_REFRESH_INTERVAL {
+            return;
+        }
+        self.last_preview_refresh = Instant::now();
+        self.spawn_session_previews_fetch(&client);
+    }
+
+    /// Returns to the Session Hub without disconnecting the active remote streaming session.
+    ///
+    /// Starts a [`HubTransitionKind::ZoomOut`] animation preserving any previously recorded card
+    /// origin rectangle, switches input ownership to [`InputOwnership::Hub`], releases local
+    /// cursor/keyboard grab while emitting `kr`, and refreshes SealSkin sessions and screenshots.
+    pub fn return_to_hub(&mut self) {
+        let origin_rect = self.ui.state.hub.transition.origin_rect;
+        let active_session_id = self
+            .active_sealskin_session_id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| self.ui.state.hub.transition.session_id_or_app_id.clone());
+        if !active_session_id.is_empty()
+            && let Some(frame) = self.latest_video.as_ref()
+            && let Some((w, h, rgba)) =
+                downscale_frame_for_hub_preview(frame, MAX_HUB_PREVIEW_WIDTH)
+        {
+            self.ui
+                .state
+                .set_hub_session_preview(&active_session_id, w, h, rgba);
+        }
+        self.ui
+            .state
+            .hub
+            .transition
+            .start_zoom_out(origin_rect, active_session_id);
+        self.ui.state.hub_transition.set_target(1.0);
+        self.mode = FrontMode::Hub;
+        self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
+        self.ui.state.dashboard_open = false;
+        self.ui.mark_dirty();
+
+        let release_verb = self
+            .grab
+            .on_focus_lost()
+            .unwrap_or_else(encoder::key_release_all);
+        self.send_control(release_verb);
+        self.pending_actions.push(WindowAction::SetGrab(false));
+        self.pending_actions
+            .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
+
+        if let Some(client) = self.sealskin_client.clone() {
+            self.last_preview_refresh = Instant::now();
+            self.spawn_sealskin_refresh(client);
+        }
+    }
+
+    /// Resumes an already-connected background streaming session from the Session Hub without
+    /// tearing down or reconnecting the underlying WebSocket transport.
+    pub fn resume_active_session(&mut self) {
+        if !self.has_active_session() {
+            return;
+        }
+        self.mode = FrontMode::Streaming;
+        self.ui.state.snapshot.input_ownership = InputOwnership::Streaming;
+        self.ui.state.dashboard_open = false;
+        self.ui.state.hub_transition.set_target(0.0);
+        if self.ui.state.hub.transition.kind != HubTransitionKind::ZoomIn {
+            let origin_rect = self.ui.state.hub.transition.origin_rect;
+            let target = self
+                .active_sealskin_session_id
+                .clone()
+                .filter(|id| !id.is_empty())
+                .or_else(|| {
+                    let prev = &self.ui.state.hub.transition.session_id_or_app_id;
+                    (!prev.is_empty()).then(|| prev.clone())
+                })
+                .unwrap_or_else(|| "active_session".to_owned());
+            self.ui
+                .state
+                .hub
+                .transition
+                .start_zoom_in(origin_rect, target);
+        }
+        self.ui.mark_dirty();
+    }
+
+    /// Synchronizes the primary display's physical stream resolution in [`Self::topology`] with
+    /// incoming decoded video frame dimensions so absolute pointer mapping stays pixel-accurate.
+    pub fn sync_primary_stream_size(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let primary = self.topology.primary();
+        if primary.physical_width == width && primary.physical_height == height {
+            return;
+        }
+        let scale = primary.scale_factor;
+        let dpi = primary.scaling_dpi;
+        let secondary = self.topology.secondary().cloned();
+        let secondary_pos = self.topology.secondary_position();
+        let mut updated = DisplayGeometry::from_physical(PRIMARY_DISPLAY_ID, width, height, scale);
+        updated.scaling_dpi = dpi;
+        let mut topology = DualMonitorTopology::new(updated);
+        if let Some(sec) = secondary {
+            topology.attach_secondary(sec, secondary_pos);
+        }
+        self.topology = topology;
+    }
+
+    fn spawn_sealskin_launch(
+        &mut self,
+        client: Arc<SealSkinClient>,
+        app_id: String,
+        open_url: Option<String>,
+    ) {
+        if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
+            ws.active_launch = Some(UiLaunchProgress {
+                launch_id: "pending".to_owned(),
+                app_name: app_id.clone(),
+                stage: "Starting remote session...".to_owned(),
+                pct: 20,
+                error: None,
+            });
+        }
+        self.ui.mark_dirty();
+
+        let tx = self.sealskin_tx.clone();
+        let req = match open_url {
+            Some(url) => LaunchRequest::Url(LaunchUrlRequest {
+                app_id: app_id.clone(),
+                url,
+                homedir: None,
+                extra: Map::new(),
+            }),
+            None => LaunchRequest::Simple(LaunchSimpleRequest {
+                app_id: app_id.clone(),
+                homedir: None,
+                resolution: None,
+                extra: Map::new(),
+            }),
+        };
+        self.runtime.spawn(async move {
+            match client
+                .launch_and_poll(&req, Duration::from_millis(500), Duration::from_secs(90))
+                .await
+            {
+                Ok(result) => {
+                    let session_id = Some(result.session_id.clone());
+                    let handoff = client.launch_result_handoff(&result, None);
+                    match client.prepare_session_config(&handoff).await {
+                        Ok(cfg) => {
+                            let _ = tx
+                                .send(SealSkinUpdate::LaunchReady {
+                                    app_id,
+                                    session_id,
+                                    config: cfg,
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(SealSkinUpdate::LaunchFailed {
+                                    app_id,
+                                    error: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(SealSkinUpdate::LaunchFailed {
+                            app_id,
+                            error: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
+    /// Starts an asynchronous WebSockets streaming session using `config` with persistent TOFU
+    /// certificate pinning via [`Self::pin_store`].
+    pub fn connect_direct(&mut self, mut config: ClientConfig) {
+        self.disconnect();
+
+        if matches!(config.tls_policy, TlsPolicy::SystemRoots) && config.tls_fingerprint.is_none() {
+            config.tls_policy = TlsPolicy::Tofu {
+                store: Arc::clone(&self.pin_store) as Arc<dyn selkies_client_core::TlsPinStore>,
+            };
+        }
+
+        self.topology.update_display_size(
+            PRIMARY_DISPLAY_ID,
+            self.ui.metrics.width,
+            self.ui.metrics.height,
+            self.ui.metrics.scale,
+        );
+        let (aligned_w, aligned_h) = self.topology.primary().aligned_stream_size();
+        config.initial_width = aligned_w;
+        config.initial_height = aligned_h;
+        config.display_scale = self.topology.primary().scale_factor;
+
+        let endpoint_label = config.endpoint.clone();
+        self.stream_title = format!("Selkies - {endpoint_label}");
+        self.mode = FrontMode::Connecting;
+        self.ui.state.snapshot.status = ConnectionStatus::Connecting;
+        self.ui.state.snapshot.transport = config.transport;
+        self.ui.state.snapshot.input_ownership = InputOwnership::Streaming;
+        self.ui.state.dashboard_open = false;
+        self.ui.mark_dirty();
+        self.pending_actions
+            .push(WindowAction::UpdateWindowTitle(self.stream_title.clone()));
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(256);
+        let (mic_tx, mic_rx) = mpsc::channel::<Bytes>(64);
+        let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(512);
+        let latest_video: LatestVideoSlot = Arc::new(Mutex::new(None));
+
+        let session_config = config.clone();
+        let bg_video_slot = Arc::clone(&latest_video);
+        self.next_session_id = self.next_session_id.saturating_add(1);
+        self.runtime.spawn(async move {
+            run_background_session(session_config, cmd_rx, mic_rx, update_tx, bg_video_slot).await;
+        });
+
+        self.session = Some(ActiveSession {
+            config,
+            cmd_tx,
+            mic_tx,
+            update_rx,
+            latest_video,
+        });
+    }
+
+    /// Gracefully disconnects any active session and returns to [`FrontMode::Hub`].
+    pub fn disconnect(&mut self) {
+        if let Some(session) = self.session.take() {
+            let _ = session.cmd_tx.try_send(SessionCommand::Disconnect);
+        }
+        self.active_sealskin_session_id = None;
+        self.latest_video = None;
+        self.still_overlay.clear();
+        self.mode = FrontMode::Hub;
+        "Selkies Hub".clone_into(&mut self.stream_title);
+        self.ui.state.snapshot.status = ConnectionStatus::Disconnected;
+        self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
+        self.ui.state.dashboard_open = false;
+        self.ui.state.recording.active = false;
+        self.ui.mark_dirty();
+        self.pending_actions.push(WindowAction::SetGrab(false));
+        self.pending_actions
+            .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
+        self.pending_actions.push(WindowAction::SetMicCapture {
+            enabled: false,
+            mic_tx: None,
+        });
+        self.pending_actions
+            .push(WindowAction::UpdateWindowTitle(self.stream_title.clone()));
+    }
+
+    /// Sends one raw Selkies control-plane verb to the active session (non-blocking).
+    pub fn send_control(&self, verb: String) {
+        if let Some(session) = &self.session {
+            let _ = session.cmd_tx.try_send(SessionCommand::SendControl(verb));
+        }
+    }
+
+    /// Sends a structured `SETTINGS,{json}` map to the active session (non-blocking).
+    pub fn send_settings(&self, settings: Map<String, Value>) {
+        if let Some(session) = &self.session {
+            let _ = session
+                .cmd_tx
+                .try_send(SessionCommand::SendSettings(settings));
+        }
+    }
+
+    /// Routes a normalized [`UiInput`] through [`SelkiesUi`] and executes every emitted
+    /// [`UiCommand`].
+    pub fn handle_ui_input(&mut self, input: &UiInput) {
+        let commands = self.ui.handle_input(input);
+        for cmd in commands {
+            self.execute_ui_command(cmd);
+        }
+    }
+
+    /// Updates primary display logical geometry and sends a Selkies `r,<w>x<h>` resize request
+    /// when streaming.
+    pub fn on_window_resized(&mut self, logical_w: u32, logical_h: u32, scale_factor: f32) {
+        let mut metrics = self.ui.metrics;
+        metrics.width = logical_w.max(1);
+        metrics.height = logical_h.max(1);
+        metrics.scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
+        self.handle_ui_input(&UiInput::Resize(metrics));
+
+        self.topology.update_display_size(
+            PRIMARY_DISPLAY_ID,
+            metrics.width,
+            metrics.height,
+            metrics.scale,
+        );
+
+        if self.mode == FrontMode::Streaming {
+            let (ew, eh) = self.topology.primary().aligned_stream_size();
+            self.send_control(encoder::resize(ew, eh));
+        }
+    }
+
+    /// Executes a single [`UiCommand`] emitted by [`SelkiesUi`].
+    pub fn execute_ui_command(&mut self, cmd: UiCommand) {
+        match cmd {
+            UiCommand::SwitchShell(shell) => {
+                self.vault.prefs.active_shell = shell;
+                let _ = self.vault.save_prefs();
+            }
+            UiCommand::SetDisplayMode(mode) => {
+                let fs = mode == DisplayMode::Fullscreen;
+                self.grab.set_fullscreen(fs);
+                self.pending_actions.push(WindowAction::SetFullscreen(fs));
+            }
+            UiCommand::ApplyPreset(preset_id) => {
+                self.ui.state.active_preset_id = Some(preset_id.clone());
+                self.ui.state.snapshot.active_preset = Some(preset_id);
+            }
+            UiCommand::SetSetting { key, value } => {
+                self.handle_setting_command(&key, value);
+            }
+            UiCommand::ToggleStream { kind, enabled } => match kind {
+                StreamKind::Video => {
+                    self.send_control(if enabled {
+                        "START_VIDEO".to_owned()
+                    } else {
+                        "STOP_VIDEO".to_owned()
+                    });
+                }
+                StreamKind::Audio => {
+                    self.pending_actions
+                        .push(WindowAction::SetAudioPlayback(enabled));
+                    self.send_control(if enabled {
+                        "START_AUDIO".to_owned()
+                    } else {
+                        "STOP_AUDIO".to_owned()
+                    });
+                }
+                StreamKind::Microphone => {
+                    let mic_tx = self.session.as_ref().map(|s| s.mic_tx.clone());
+                    self.pending_actions.push(WindowAction::SetMicCapture {
+                        enabled,
+                        mic_tx: if enabled { mic_tx } else { None },
+                    });
+                }
+                StreamKind::Gamepad => {
+                    self.pending_actions
+                        .push(WindowAction::SetGamepadEnabled(enabled));
+                    if !enabled {
+                        for verb in self.gamepad_tracker.disconnect_all() {
+                            self.send_control(verb);
+                        }
+                    }
+                }
+                StreamKind::Clipboard => {
+                    self.clipboard.set_enabled(enabled);
+                }
+            },
+            UiCommand::SetRecording(active) => {
+                if let Some(session) = &self.session {
+                    let _ = session
+                        .cmd_tx
+                        .try_send(SessionCommand::SetRecording(active));
+                }
+            }
+            UiCommand::SetInputOwnership(ownership) => {
+                self.ui.state.snapshot.input_ownership = ownership;
+                match ownership {
+                    InputOwnership::GamingLock => {
+                        self.pending_actions.push(WindowAction::SetGrab(true));
+                    }
+                    InputOwnership::Hub | InputOwnership::OsdCaptured => {
+                        if self.grab.is_grabbed() {
+                            if let Some(kr) = self.grab.on_focus_lost() {
+                                self.send_control(kr);
+                            }
+                            self.pending_actions.push(WindowAction::SetGrab(false));
+                        }
+                    }
+                    InputOwnership::Streaming => {
+                        if self.mode == FrontMode::Hub && self.has_active_session() {
+                            self.resume_active_session();
+                        }
+                    }
+                }
+            }
+            UiCommand::WmAction(action) => {
+                if let Ok(json) = serde_json::to_string(&action) {
+                    self.send_control(format!("wm,{json}"));
+                }
+            }
+            UiCommand::Disconnect => {
+                self.disconnect();
+            }
+            UiCommand::MediaControl { action, value } => {
+                let verb = match value {
+                    Some(v) => format!("media,{action},{v}"),
+                    None => format!("media,{action}"),
+                };
+                self.send_control(verb);
+            }
+            UiCommand::LaunchSecondDisplay { direction } => {
+                let pos = parse_display_position(&direction);
+                if let Some(session) = &self.session {
+                    let mut cfg = session.config.clone();
+                    selkies_client_core::monitors::SECONDARY_DISPLAY_ID
+                        .clone_into(&mut cfg.display_id);
+                    cfg.display_position = Some(pos);
+                    self.pending_actions
+                        .push(WindowAction::LaunchSecondDisplay {
+                            direction: pos,
+                            config: cfg,
+                        });
+                } else {
+                    self.ui.state.push_toast(
+                        ToastLevel::Warn,
+                        "Connect a primary session before launching Display 2",
+                        2800,
+                    );
+                }
+            }
+            UiCommand::SetTouchGamepad(open) => {
+                self.ui.state.touch_gamepad_open = open;
+            }
+            UiCommand::SetGamepadRumble(enabled) => {
+                self.ui.state.gamepad_rumble = enabled;
+                self.pending_actions
+                    .push(WindowAction::SetGamepadRumble(enabled));
+            }
+            UiCommand::BrowseFiles { path } => {
+                self.ui.state.files.loading = true;
+                self.ui.state.files.error = None;
+                if let Some(session) = &self.session {
+                    let _ = session.cmd_tx.try_send(SessionCommand::BrowseFiles(path));
+                }
+            }
+            UiCommand::DownloadFile { path } => {
+                if let Some(session) = &self.session {
+                    let _ = session.cmd_tx.try_send(SessionCommand::DownloadFile(path));
+                }
+            }
+            UiCommand::DownloadFolder { path } => {
+                self.ui.state.push_toast(
+                    ToastLevel::Info,
+                    format!("Folder archive download requested for {path}"),
+                    2500,
+                );
+            }
+            UiCommand::CreateFolder { path } => {
+                if let Some(session) = &self.session {
+                    let _ = session.cmd_tx.try_send(SessionCommand::CreateFolder(path));
+                }
+            }
+            UiCommand::UploadFile | UiCommand::UploadFileTo { .. } => {
+                self.ui.state.push_toast(
+                    ToastLevel::Info,
+                    "Drag and drop a file onto the window to upload it",
+                    3000,
+                );
+            }
+            UiCommand::AppsAction { op, app, job_id } => {
+                self.handle_apps_action(&op, app.as_deref(), job_id.as_deref());
+            }
+            UiCommand::RequestAppIcons { names } => {
+                self.request_app_icons(&names);
+            }
+            UiCommand::CopyShareLink { slot } => {
+                if let Some(session) = &self.session {
+                    let link = format!("{}#{}", session.config.endpoint, slot);
+                    self.clipboard.on_remote_text(&link, false);
+                    self.ui.state.push_toast(
+                        ToastLevel::Success,
+                        format!("Copied {slot} link to clipboard"),
+                        2200,
+                    );
+                }
+            }
+            UiCommand::SelectAudioDevice { kind, device_id } => {
+                self.pending_actions
+                    .push(WindowAction::SelectAudioDevice { kind, device_id });
+            }
+            UiCommand::CopyClipboardSecret => {
+                if self.clipboard.copy_secret_to_local() {
+                    self.ui.state.push_toast(
+                        ToastLevel::Success,
+                        "Copied secret clipboard entry locally",
+                        2000,
+                    );
+                }
+            }
+            UiCommand::SetClipboardText(text) => {
+                for verb in self.clipboard.encode_explicit_text(&text) {
+                    self.send_control(verb);
+                }
+            }
+            UiCommand::SetStatsOverlay { .. } => {}
+            UiCommand::SaveActivatorPosition {
+                x_frac,
+                y_frac,
+                edge,
+            } => {
+                self.vault.prefs.activator_pos = Some(ActivatorPosition {
+                    x_frac,
+                    y_frac,
+                    edge,
+                });
+                let _ = self.vault.save_prefs();
+            }
+            UiCommand::HubConnectDirect { url, username } => {
+                let mut cfg = ClientConfig::new(url.clone());
+                if let Some(saved) = self.vault.prefs.saved_hosts.iter().find(|h| h.url == url) {
+                    cfg.auth = self.vault.host_auth(&saved.id);
+                    cfg.transport = saved.transport;
+                    cfg.tls_fingerprint.clone_from(&saved.tls_fingerprint);
+                } else if let Some(user) = username {
+                    cfg.auth = AuthConfig::Basic {
+                        username: user,
+                        password: String::new(),
+                    };
+                }
+                self.connect_direct(cfg);
+            }
+            UiCommand::HubLaunchApp { app_id } => {
+                if let Some(client) = self.sealskin_client.clone() {
+                    let open_url = self
+                        .sealskin_launch
+                        .as_ref()
+                        .and_then(|cfg| cfg.open_url.clone());
+                    self.spawn_sealskin_launch(client, app_id, open_url);
+                } else {
+                    self.ui.state.push_toast(
+                        ToastLevel::Warn,
+                        "Pair a SealSkin server before launching catalog apps",
+                        3000,
+                    );
+                }
+            }
+            UiCommand::HubAttachSession { session_id } => {
+                if self.has_active_session()
+                    && self.active_sealskin_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    self.resume_active_session();
+                } else if let Some(client) = self.sealskin_client.clone() {
+                    if let Some(info) = self
+                        .sealskin_sessions
+                        .iter()
+                        .find(|s| s.session_id == session_id)
+                        .cloned()
+                    {
+                        let tx = self.sealskin_tx.clone();
+                        let label = info.app_name.clone().unwrap_or_else(|| session_id.clone());
+                        let sid = info.session_id.clone();
+                        self.runtime.spawn(async move {
+                            let handoff = client.session_handoff(&info, None);
+                            match client.prepare_session_config(&handoff).await {
+                                Ok(cfg) => {
+                                    let _ = tx
+                                        .send(SealSkinUpdate::LaunchReady {
+                                            app_id: label,
+                                            session_id: Some(sid),
+                                            config: cfg,
+                                        })
+                                        .await;
+                                }
+                                Err(err) => {
+                                    let _ = tx
+                                        .send(SealSkinUpdate::LaunchFailed {
+                                            app_id: label,
+                                            error: err.to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
+                        });
+                    } else {
+                        self.ui.state.push_toast(
+                            ToastLevel::Warn,
+                            format!("Session {session_id} is no longer listed"),
+                            3000,
+                        );
+                    }
+                } else {
+                    self.ui.state.push_toast(
+                        ToastLevel::Warn,
+                        "Pair a SealSkin server before attaching to sessions",
+                        3000,
+                    );
+                }
+            }
+            UiCommand::HubStopSession { session_id } => {
+                if let Some(client) = self.sealskin_client.clone() {
+                    let tx = self.sealskin_tx.clone();
+                    self.runtime.spawn(async move {
+                        let result = client
+                            .stop_session(&session_id)
+                            .await
+                            .map_err(|e| e.to_string());
+                        let _ = tx
+                            .send(SealSkinUpdate::SessionStopped { session_id, result })
+                            .await;
+                    });
+                }
+            }
+            UiCommand::ReturnToHub => {
+                self.return_to_hub();
+            }
+            UiCommand::WindowMinimize => {
+                self.pending_actions.push(WindowAction::Minimize);
+            }
+            UiCommand::WindowToggleMaximize => {
+                self.pending_actions.push(WindowAction::ToggleMaximize);
+            }
+            UiCommand::WindowStartDrag => {
+                self.pending_actions.push(WindowAction::StartDrag);
+            }
+            UiCommand::WindowClose => {
+                self.pending_actions.push(WindowAction::RequestClose);
+            }
+            UiCommand::HubRefresh => {
+                if let Some(client) = self.sealskin_client.clone() {
+                    self.last_preview_refresh = Instant::now();
+                    self.spawn_sealskin_refresh(client);
+                }
+            }
+            UiCommand::HubPairSealSkin { target } => match parse_pairing_payload(&target) {
+                Ok(payload @ PairingPayload::DirectSelkies { .. }) => {
+                    if let Ok(cfg) = payload.into_direct_client_config() {
+                        self.connect_direct(cfg);
+                    }
+                }
+                Ok(payload) => {
+                    let auth_kind = match &payload {
+                        PairingPayload::SealSkinServer {
+                            key_file: Some(_), ..
+                        } => SealSkinAuthKind::KeyFileE2eeV2,
+                        _ => SealSkinAuthKind::ApplicationKey,
+                    };
+                    match payload.into_server_profile("SealSkin") {
+                        Ok(profile) => {
+                            let record = SealSkinProfileRecord {
+                                id: format!(
+                                    "sealskin-{}",
+                                    self.vault.prefs.sealskin_profiles.len() + 1
+                                ),
+                                name: profile.name.clone(),
+                                url: profile.url.clone(),
+                                auth_kind,
+                                tls_fingerprint: profile.tls_fingerprint.clone(),
+                            };
+                            let secret = match auth_kind {
+                                SealSkinAuthKind::ApplicationKey => SealSkinSecret {
+                                    app_key: Some(target.clone()),
+                                    key_file_path: None,
+                                    key_file_payload: None,
+                                },
+                                SealSkinAuthKind::KeyFileE2eeV2 => SealSkinSecret {
+                                    app_key: None,
+                                    key_file_path: None,
+                                    key_file_payload: Some(target.clone()),
+                                },
+                            };
+                            let _ = self.vault.upsert_sealskin_profile(record, Some(secret));
+                            self.activate_sealskin_profile(profile, auth_kind, None, None);
+                        }
+                        Err(err) => {
+                            self.ui.state.push_toast(
+                                ToastLevel::Error,
+                                format!("Pairing target invalid: {err}"),
+                                4000,
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.ui.state.push_toast(
+                        ToastLevel::Error,
+                        format!("Unable to parse pairing target: {err}"),
+                        4000,
+                    );
+                }
+            },
+        }
+    }
+
+    fn handle_setting_command(&mut self, key: &str, value: Value) {
+        match key {
+            "grab_shortcut" => {
+                if let Some(spec) = value.as_str() {
+                    self.set_grab_shortcut_spec(spec);
+                }
+            }
+            "theme_dark" => {
+                if let Some(dark) = value.as_bool() {
+                    self.vault.prefs.theme_dark = dark;
+                    self.ui.state.theme_dark = dark;
+                    let _ = self.vault.save_prefs();
+                }
+            }
+            "hub_connect_host" => {
+                if let Some(obj) = value.as_object() {
+                    let host_id = obj.get("id").and_then(Value::as_str).unwrap_or_default();
+                    let url = obj.get("url").and_then(Value::as_str).unwrap_or_default();
+                    if !url.is_empty() {
+                        let mut cfg = ClientConfig::new(url);
+                        cfg.auth = self.vault.host_auth(host_id);
+                        if let Some(saved) = self
+                            .vault
+                            .prefs
+                            .saved_hosts
+                            .iter()
+                            .find(|h| h.id == host_id)
+                        {
+                            cfg.transport = saved.transport;
+                            cfg.tls_fingerprint.clone_from(&saved.tls_fingerprint);
+                        }
+                        self.connect_direct(cfg);
+                    }
+                }
+            }
+            "sealskin_launch_app" => {
+                if let Some(app_id) = value.as_str() {
+                    if let Some(cfg) = self.sealskin_launch.as_mut() {
+                        cfg.launch_app_id = Some(app_id.to_owned());
+                    }
+                    self.ui.state.push_toast(
+                        ToastLevel::Info,
+                        format!("SealSkin launch queued for {app_id}"),
+                        2500,
+                    );
+                }
+            }
+            "framerate" => {
+                if let Some(fps) = value.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                    self.send_control(encoder::target_fps(fps));
+                }
+                self.forward_single_setting(key, value);
+            }
+            "video_bitrate" => {
+                if let Some(kbps) = value.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                    self.send_control(encoder::video_bitrate(kbps));
+                }
+                self.forward_single_setting(key, value);
+            }
+            "audio_bitrate" => {
+                if let Some(kbps) = value.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                    self.send_control(encoder::audio_bitrate(kbps));
+                }
+                self.forward_single_setting(key, value);
+            }
+            "encoder" => {
+                if let Some(enc) = value.as_str() {
+                    self.send_control(encoder::encoder_verb(enc));
+                }
+                self.forward_single_setting(key, value);
+            }
+            "rate_control_mode" => {
+                if let Some(mode_str) = value.as_str() {
+                    let rc = if mode_str.eq_ignore_ascii_case("crf") {
+                        RateControlMode::Crf
+                    } else {
+                        RateControlMode::Cbr
+                    };
+                    self.send_control(encoder::rate_control_mode(rc));
+                }
+                self.forward_single_setting(key, value);
+            }
+            "video_crf" => {
+                if let Some(crf) = value.as_u64().and_then(|v| u8::try_from(v).ok()) {
+                    self.send_control(encoder::crf(crf));
+                }
+                self.forward_single_setting(key, value);
+            }
+            "scaling_dpi" => {
+                if let Some(dpi) = value.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                    let _ = self.topology.set_display_dpi(PRIMARY_DISPLAY_ID, dpi);
+                    self.send_control(encoder::scaling_dpi(dpi));
+                }
+                self.forward_single_setting(key, value);
+            }
+            _ => {
+                self.forward_single_setting(key, value);
+            }
+        }
+    }
+
+    fn forward_single_setting(&self, key: &str, value: Value) {
+        let mut map = Map::new();
+        map.insert(key.to_owned(), value);
+        self.send_settings(map);
+    }
+
+    /// Drains inbound decoded video frames and transport/HTTP updates from the background session,
+    /// returning `true` if visuals changed and the host should redraw.
+    pub fn poll_session_events(&mut self) -> bool {
+        let mut needs_redraw = false;
+        let mut updates = Vec::new();
+        let mut newest_frame: Option<DecodedFrame> = None;
+
+        if let Some(session) = self.session.as_mut() {
+            newest_frame = session.latest_video.lock().take();
+            while let Ok(update) = session.update_rx.try_recv() {
+                updates.push(update);
+            }
+        }
+
+        if let Some(frame) = newest_frame {
+            self.sync_primary_stream_size(frame.width, frame.height);
+            self.latest_video = Some(frame);
+            needs_redraw = true;
+        }
+
+        for update in updates {
+            if self.apply_session_update(update) {
+                needs_redraw = true;
+            }
+        }
+
+        let mut ss_updates = Vec::new();
+        while let Ok(update) = self.sealskin_rx.try_recv() {
+            ss_updates.push(update);
+        }
+        for update in ss_updates {
+            if self.apply_sealskin_update(update) {
+                needs_redraw = true;
+            }
+        }
+
+        needs_redraw
+    }
+
+    fn apply_sealskin_update(&mut self, update: SealSkinUpdate) -> bool {
+        match update {
+            SealSkinUpdate::WorkspaceRefreshed { apps, sessions } => {
+                let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+                for sess in &sessions {
+                    if let Some(app_id) = &sess.app_id {
+                        *counts.entry(app_id.clone()).or_insert(0) += 1;
+                    }
+                }
+                let app_cards: Vec<SealSkinAppCard> = apps
+                    .into_iter()
+                    .map(|app| {
+                        let running_count = counts.get(&app.id).copied().unwrap_or(0);
+                        SealSkinAppCard {
+                            id: app.id.clone(),
+                            name: if app.name.is_empty() {
+                                app.id
+                            } else {
+                                app.name
+                            },
+                            category: app.category.unwrap_or_else(|| "Apps".to_owned()),
+                            running_count,
+                            logo_path: app.icon,
+                            nvidia_support: app.nvidia_support,
+                            url_support: app.supports_url,
+                            dri3_support: app.dri3_support,
+                        }
+                    })
+                    .collect();
+                let running_cards: Vec<RunningSessionCard> = sessions
+                    .iter()
+                    .map(|sess| RunningSessionCard {
+                        session_id: sess.session_id.clone(),
+                        app_id: sess.app_id.clone().unwrap_or_default(),
+                        app_name: sess
+                            .app_name
+                            .clone()
+                            .or_else(|| sess.app_id.clone())
+                            .unwrap_or_else(|| sess.session_id.clone()),
+                        status: if sess.status.is_empty() {
+                            "running".to_owned()
+                        } else {
+                            sess.status.clone()
+                        },
+                        can_reattach: !sess.status.eq_ignore_ascii_case("stopped"),
+                    })
+                    .collect();
+                let previous_ids: Vec<String> = self
+                    .sealskin_sessions
+                    .iter()
+                    .map(|s| s.session_id.clone())
+                    .collect();
+                for old_id in previous_ids {
+                    if !sessions.iter().any(|s| s.session_id == old_id) {
+                        self.ui.state.remove_hub_session_preview(&old_id);
+                    }
+                }
+                self.sealskin_sessions = sessions;
+                self.last_preview_refresh = Instant::now();
+                if let Some(client) = self.sealskin_client.clone() {
+                    self.spawn_app_logo_fetches(&client, &app_cards);
+                    self.spawn_session_previews_fetch(&client);
+                }
+                if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
+                    ws.connected = true;
+                    ws.apps = app_cards;
+                    ws.running = running_cards;
+                }
+                self.ui.mark_dirty();
+                true
+            }
+            SealSkinUpdate::AppLogoDecoded {
+                app_id,
+                width,
+                height,
+                rgba,
+            } => {
+                self.ui.state.set_hub_app_logo(&app_id, width, height, rgba);
+                self.ui.mark_dirty();
+                true
+            }
+            SealSkinUpdate::SessionPreviewDecoded {
+                session_id,
+                width,
+                height,
+                rgba,
+            } => {
+                self.ui
+                    .state
+                    .set_hub_session_preview(&session_id, width, height, rgba);
+                self.ui.mark_dirty();
+                true
+            }
+            SealSkinUpdate::WorkspaceError(err) => {
+                if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
+                    ws.connected = false;
+                }
+                self.ui
+                    .state
+                    .push_toast(ToastLevel::Error, format!("SealSkin error: {err}"), 4500);
+                self.ui.mark_dirty();
+                true
+            }
+            SealSkinUpdate::LaunchReady {
+                app_id,
+                session_id,
+                config,
+            } => {
+                if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
+                    ws.active_launch = None;
+                }
+                self.ui.state.push_toast(
+                    ToastLevel::Success,
+                    format!("SealSkin session ready for {app_id}"),
+                    2500,
+                );
+                self.connect_direct(config);
+                self.active_sealskin_session_id = session_id;
+                true
+            }
+            SealSkinUpdate::LaunchFailed { app_id, error } => {
+                if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
+                    ws.active_launch = Some(UiLaunchProgress {
+                        launch_id: String::new(),
+                        app_name: app_id.clone(),
+                        stage: "Failed".to_owned(),
+                        pct: 0,
+                        error: Some(error.clone()),
+                    });
+                }
+                self.ui.state.push_toast(
+                    ToastLevel::Error,
+                    format!("Failed to launch {app_id}: {error}"),
+                    5000,
+                );
+                self.ui.mark_dirty();
+                true
+            }
+            SealSkinUpdate::SessionStopped { session_id, result } => {
+                match result {
+                    Ok(()) => {
+                        self.ui.state.push_toast(
+                            ToastLevel::Info,
+                            format!("Stopped session {session_id}"),
+                            2500,
+                        );
+                        if let Some(client) = self.sealskin_client.clone() {
+                            self.spawn_sealskin_refresh(client);
+                        }
+                    }
+                    Err(err) => {
+                        self.ui.state.push_toast(
+                            ToastLevel::Error,
+                            format!("Failed to stop {session_id}: {err}"),
+                            4000,
+                        );
+                    }
+                }
+                self.ui.mark_dirty();
+                true
+            }
+        }
+    }
+
+    /// Polls local clipboard changes and sends any new UTF-8 clipboard text to the remote server.
+    pub fn poll_local_clipboard(&mut self) {
+        if self.mode != FrontMode::Streaming {
+            return;
+        }
+        let verbs = self.clipboard.poll_local_changes();
+        for verb in verbs {
+            self.send_control(verb);
+        }
+    }
+
+    fn apply_session_update(&mut self, update: SessionUpdate) -> bool {
+        match update {
+            SessionUpdate::Connected { endpoint } => {
+                self.mode = FrontMode::Streaming;
+                self.ui.state.snapshot.status = ConnectionStatus::Connected;
+                self.ui.state.snapshot.input_ownership = InputOwnership::Streaming;
+                if self.ui.state.hub.transition.kind == HubTransitionKind::Idle
+                    && !self.ui.state.hub.transition.origin_rect.is_empty()
+                {
+                    let origin = self.ui.state.hub.transition.origin_rect;
+                    let target = self
+                        .active_sealskin_session_id
+                        .clone()
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or_else(|| {
+                            self.ui.state.hub.transition.session_id_or_app_id.clone()
+                        });
+                    self.ui.state.hub.transition.start_zoom_in(origin, target);
+                }
+                self.ui.state.push_toast(
+                    ToastLevel::Success,
+                    format!("Connected to {endpoint}"),
+                    2500,
+                );
+                self.ui.mark_dirty();
+                // Record bookmark in vault if not already present.
+                let already_saved = self
+                    .vault
+                    .prefs
+                    .saved_hosts
+                    .iter()
+                    .any(|h| h.url == endpoint);
+                if !already_saved {
+                    let host = SavedHost {
+                        id: format!("host-{}", self.vault.prefs.saved_hosts.len() + 1),
+                        name: endpoint.clone(),
+                        url: endpoint,
+                        transport: self.ui.state.snapshot.transport,
+                        tls_fingerprint: None,
+                        last_connected_ms: None,
+                    };
+                    let _ = self.vault.upsert_host(host, None);
+                    self.ui
+                        .state
+                        .hub
+                        .saved_hosts
+                        .clone_from(&self.vault.prefs.saved_hosts);
+                }
+                true
+            }
+            SessionUpdate::ConnectionFailed(err) => {
+                self.session = None;
+                self.mode = FrontMode::Error(err.clone());
+                self.ui.state.snapshot.status = ConnectionStatus::Failed;
+                self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
+                self.pending_actions
+                    .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
+                self.ui.state.push_toast(
+                    ToastLevel::Error,
+                    format!("Connection failed: {err}"),
+                    5000,
+                );
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::ConnectionChanged(status) => {
+                self.ui.state.snapshot.status = status;
+                match status {
+                    ConnectionStatus::Connected => {
+                        self.mode = FrontMode::Streaming;
+                    }
+                    ConnectionStatus::Disconnected => {
+                        self.mode = FrontMode::Hub;
+                        self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
+                        self.pending_actions
+                            .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
+                    }
+                    ConnectionStatus::Failed => {
+                        self.mode = FrontMode::Error("session closed unexpectedly".to_owned());
+                        self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
+                        self.pending_actions
+                            .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
+                    }
+                    ConnectionStatus::Connecting | ConnectionStatus::Reconnecting => {}
+                }
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::RoleChanged(role) => {
+                self.ui.state.snapshot.role = role;
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::ViewerGrantsChanged(grants) => {
+                self.ui.state.snapshot.viewer_grants = grants;
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::ServerSettings(map) => {
+                let parsed = parse_server_settings_map(&map);
+                self.ui.state.settings.apply_server_settings(parsed);
+                self.ui.state.apps.command_enabled =
+                    self.ui.state.settings.policy_flag("command_enabled", false);
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::StillUpdate(still) => {
+                if let Err(err) = self.still_overlay.apply(&still) {
+                    log::debug!(target: "front", "ignoring still-overlay update error: {err}");
+                    false
+                } else {
+                    true
+                }
+            }
+            SessionUpdate::AudioPacket(pkt) => {
+                self.pending_actions
+                    .push(WindowAction::PushAudioPacket(pkt));
+                false
+            }
+            SessionUpdate::PacingHint(hint) => {
+                self.pending_actions
+                    .push(WindowAction::AudioPacingHint(hint));
+                false
+            }
+            SessionUpdate::Telemetry(snap) => {
+                self.ui.state.snapshot.telemetry = snap;
+                let elapsed = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(0);
+                self.ui.state.telemetry.push(TelemetrySample {
+                    timestamp_ms: elapsed,
+                    fps: snap.fps,
+                    rtt_ms: snap.rtt_ms,
+                    video_bitrate_kbps: snap.video_bitrate_kbps,
+                    audio_bitrate_kbps: snap.audio_bitrate_kbps,
+                    decode_ms: snap.decode_ms,
+                    packet_loss_pct: snap.packet_loss_pct,
+                    jitter_ms: snap.jitter_ms,
+                    ..TelemetrySample::default()
+                });
+                if snap.width > 0 && snap.height > 0 {
+                    self.ui.state.stream_info.resolution_label =
+                        format!("{}x{} @ {:.0} fps", snap.width, snap.height, snap.fps);
+                }
+                if self.ui.stats_active() {
+                    self.ui.mark_dirty();
+                    true
+                } else {
+                    false
+                }
+            }
+            SessionUpdate::ClipboardText {
+                text,
+                truncated,
+                secret,
+            } => {
+                self.clipboard.on_remote_text(&text, secret);
+                self.ui.state.clipboard.text = if secret { String::new() } else { text };
+                self.ui.state.clipboard.truncated = truncated;
+                self.ui.state.clipboard.secret = secret;
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::CursorUpdate(cursor) => {
+                match parse_remote_cursor_update(&cursor) {
+                    Ok(update) => {
+                        self.pending_actions
+                            .push(WindowAction::SetRemoteCursor(update));
+                    }
+                    Err(err) => {
+                        log::debug!(
+                            target: "front",
+                            "ignoring invalid remote cursor update ({} bytes): {err}",
+                            cursor.len()
+                        );
+                    }
+                }
+                false
+            }
+            SessionUpdate::ControlText(text) => self.handle_control_text(&text),
+            SessionUpdate::GamepadRumble(cmd) => {
+                self.pending_actions.push(WindowAction::TriggerRumble(cmd));
+                false
+            }
+            SessionUpdate::Notice(msg) => {
+                self.ui.state.push_toast(ToastLevel::Info, msg, 3000);
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::FilesBrowsed { path, result } => {
+                self.ui.state.files.loading = false;
+                match result {
+                    Ok(resp) => {
+                        self.ui.state.files.cwd = if resp.path.is_empty() {
+                            path
+                        } else {
+                            resp.path
+                        };
+                        self.ui.state.files.error = None;
+                        self.ui.state.files.entries = resp
+                            .entries
+                            .into_iter()
+                            .map(|e| FileEntry {
+                                name: e.name,
+                                path: e.path,
+                                is_dir: e.is_dir,
+                                size: e.size,
+                                mtime: e.mtime,
+                            })
+                            .collect();
+                    }
+                    Err(err) => {
+                        self.ui.state.files.error = Some(err);
+                    }
+                }
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::FolderCreated { path, result } => {
+                match result {
+                    Ok(()) => {
+                        self.ui.state.push_toast(
+                            ToastLevel::Success,
+                            format!("Created folder {path}"),
+                            2500,
+                        );
+                    }
+                    Err(err) => {
+                        self.ui.state.push_toast(
+                            ToastLevel::Error,
+                            format!("Folder creation failed: {err}"),
+                            4000,
+                        );
+                    }
+                }
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::FileDownloaded { path, result } => {
+                match result {
+                    Ok(bytes) => {
+                        self.ui.state.push_toast(
+                            ToastLevel::Success,
+                            format!("Downloaded {path} ({bytes} bytes)"),
+                            3000,
+                        );
+                    }
+                    Err(err) => {
+                        self.ui.state.push_toast(
+                            ToastLevel::Error,
+                            format!("Download failed: {err}"),
+                            4000,
+                        );
+                    }
+                }
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::AppsCatalogLoaded(result) => {
+                self.ui.state.apps.loading = false;
+                match result {
+                    Ok(records) => {
+                        self.merge_apps_catalog(records);
+                        self.ui.state.apps.error = None;
+                    }
+                    Err(err) => {
+                        log::warn!(target: "front", "failed to fetch apps catalog: {err}");
+                        if self.ui.state.apps.entries.is_empty() {
+                            self.ui.state.apps.error = Some(err);
+                        }
+                    }
+                }
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::AppIconDecoded {
+                name,
+                width,
+                height,
+                rgba,
+            } => {
+                self.ui.state.register_app_icon(&name, width, height, rgba);
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::RecordingUpdated(result) => {
+                match result {
+                    Ok(status) => {
+                        self.ui.state.recording.active = status.active;
+                        self.ui.state.snapshot.recording_active = status.active;
+                        self.ui.state.recording.file_name = status.path;
+                        self.ui.state.recording.elapsed_secs = status.duration_s.max(0.0) as u32;
+                    }
+                    Err(err) => {
+                        self.ui.state.push_toast(
+                            ToastLevel::Error,
+                            format!("Recording error: {err}"),
+                            4000,
+                        );
+                    }
+                }
+                self.ui.mark_dirty();
+                true
+            }
+        }
+    }
+
+    /// Returns the server-published `apps_catalog` URL, when configured as an HTTP(S) URL.
+    fn apps_catalog_url(&self) -> Option<String> {
+        self.ui
+            .state
+            .settings
+            .server_setting("apps_catalog")
+            .and_then(|entry| entry.value.as_str())
+            .map(str::trim)
+            .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+            .map(str::to_owned)
+    }
+
+    /// Sends one JSON-encoded `apps,<json>` operation to the Selkies server and refreshes the
+    /// remote apps catalog YAML on `refresh` / `list`.
+    fn handle_apps_action(&mut self, op: &str, app: Option<&str>, job_id: Option<&str>) {
+        if op == "refresh" || op == "list" {
+            self.send_control(r#"apps,{"op":"list"}"#.to_owned());
+            if let Some(session) = &self.session {
+                let catalog_url = self.apps_catalog_url();
+                let _ = session
+                    .cmd_tx
+                    .try_send(SessionCommand::FetchAppsCatalog { catalog_url });
+            }
+            return;
+        }
+        let mut payload = Map::new();
+        payload.insert("op".to_owned(), Value::String(op.to_owned()));
+        if matches!(op, "launch" | "install" | "remove" | "update") {
+            let Some(app_name) = app.map(str::trim).filter(|s| !s.is_empty()) else {
+                return;
+            };
+            payload.insert("app".to_owned(), Value::String(app_name.to_owned()));
+        } else if matches!(op, "cancel" | "clear") {
+            if let Some(id_num) = job_id.and_then(|s| s.trim().parse::<u64>().ok()) {
+                payload.insert("id".to_owned(), Value::from(id_num));
+            }
+        } else {
+            return;
+        }
+        if let Ok(json_body) = serde_json::to_string(&Value::Object(payload)) {
+            self.send_control(format!("apps,{json_body}"));
+        }
+    }
+
+    /// Queues asynchronous icon downloads for catalog apps that advertise an icon filename and
+    /// have not yet been uploaded into the UI texture atlas.
+    fn request_app_icons(&self, names: &[String]) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let catalog_url = self.apps_catalog_url();
+        for name in names {
+            let Some(entry) = self.ui.state.apps.entries.iter().find(|e| e.name == *name) else {
+                continue;
+            };
+            if entry.icon.trim().is_empty() || entry.icon_tex_id.is_some() {
+                continue;
+            }
+            let _ = session.cmd_tx.try_send(SessionCommand::FetchAppIcon {
+                name: entry.name.clone(),
+                icon: entry.icon.clone(),
+                catalog_url: catalog_url.clone(),
+            });
+        }
+    }
+
+    /// Handles inbound control-plane text frames including `system,{"action":...}` events for the
+    /// in-session Apps panel (`apps_state`, `apps_job`, and `command_error`).
+    fn handle_control_text(&mut self, text: &str) -> bool {
+        let action_owned: String;
+        let action = if let Some(json_str) = text.strip_prefix("system,") {
+            let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(json_str) else {
+                log::debug!(target: "front", "received non-JSON system message ({} bytes)", text.len());
+                return false;
+            };
+            let Some(act) = obj.get("action").and_then(Value::as_str) else {
+                return false;
+            };
+            action_owned = act.to_owned();
+            action_owned.as_str()
+        } else {
+            text
+        };
+
+        if let Some(payload) = action.strip_prefix("apps_state,") {
+            return self.apply_apps_state_json(payload);
+        }
+        if let Some(payload) = action.strip_prefix("apps_job,") {
+            return self.apply_apps_job_json(payload);
+        }
+        if let Some(err_msg) = action.strip_prefix("command_error,") {
+            self.ui.state.push_toast(
+                ToastLevel::Error,
+                format!("Remote command failed: {}", err_msg.trim()),
+                4500,
+            );
+            self.ui.mark_dirty();
+            return true;
+        }
+        log::debug!(target: "front", "received control text ({} bytes)", text.len());
+        false
+    }
+
+    /// Merges server-reported `apps_state,{installed, jobs}` into [`UiState::apps`].
+    fn apply_apps_state_json(&mut self, json_payload: &str) -> bool {
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(json_payload) else {
+            return false;
+        };
+        if let Some(installed_arr) = obj.get("installed").and_then(Value::as_array) {
+            let installed: Vec<String> = installed_arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            for entry in &mut self.ui.state.apps.entries {
+                entry.installed = installed.iter().any(|name| name == &entry.name);
+            }
+            for name in &installed {
+                if !self.ui.state.apps.entries.iter().any(|e| e.name == *name) {
+                    self.ui.state.apps.entries.push(AppEntry {
+                        name: name.clone(),
+                        full_name: name.clone(),
+                        description: String::new(),
+                        category: "Installed".to_owned(),
+                        installed: true,
+                        running_job: None,
+                        icon: String::new(),
+                        icon_tex_id: None,
+                    });
+                }
+            }
+        }
+        if let Some(jobs_arr) = obj.get("jobs").and_then(Value::as_array) {
+            self.ui.state.apps.jobs = jobs_arr.iter().filter_map(parse_app_job_value).collect();
+        }
+        self.ui.state.apps.loading = false;
+        self.sync_running_job_badges();
+        self.ui.state.relink_app_icons();
+        self.ui.mark_dirty();
+        true
+    }
+
+    /// Applies one incremental `apps_job,{...}` status/console update into [`UiState::apps`].
+    fn apply_apps_job_json(&mut self, json_payload: &str) -> bool {
+        const MAX_CONSOLE_LINES: usize = 200;
+
+        let Ok(val) = serde_json::from_str::<Value>(json_payload) else {
+            return false;
+        };
+        let Some(obj) = val.as_object() else {
+            return false;
+        };
+        let Some(id) = obj
+            .get("id")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            return false;
+        };
+        let reset = obj.get("reset").and_then(Value::as_bool).unwrap_or(false);
+        let existing_idx = self.ui.state.apps.jobs.iter().position(|j| j.id == id);
+
+        if existing_idx.is_none() || reset {
+            let Some(job) = parse_app_job_value(&val) else {
+                return false;
+            };
+            if let Some(idx) = existing_idx {
+                self.ui.state.apps.jobs[idx] = job;
+            } else {
+                self.ui.state.apps.jobs.push(job);
+            }
+        } else if let Some(idx) = existing_idx {
+            let job = &mut self.ui.state.apps.jobs[idx];
+            if let Some(state) = obj.get("state").and_then(Value::as_str) {
+                state.clone_into(&mut job.state);
+            }
+            if obj.contains_key("phase") {
+                job.phase = obj.get("phase").and_then(Value::as_str).map(str::to_owned);
+            }
+            if obj.contains_key("progress") {
+                job.progress = obj.get("progress").and_then(Value::as_f64).map(|p| {
+                    let f = p as f32;
+                    if f > 1.0 {
+                        (f / 100.0).clamp(0.0, 1.0)
+                    } else {
+                        f.clamp(0.0, 1.0)
+                    }
+                });
+            }
+            if obj.contains_key("code") {
+                job.code = obj
+                    .get("code")
+                    .and_then(Value::as_i64)
+                    .and_then(|c| i32::try_from(c).ok());
+            }
+            if let Some(append) = obj.get("append").and_then(Value::as_array) {
+                for line in append.iter().filter_map(Value::as_str) {
+                    job.lines.push(line.to_owned());
+                }
+                if job.lines.len() > MAX_CONSOLE_LINES {
+                    let drop_n = job.lines.len() - MAX_CONSOLE_LINES;
+                    job.lines.drain(0..drop_n);
+                }
+            }
+            if let Some(current) = obj.get("current").and_then(Value::as_str) {
+                current.clone_into(&mut job.current);
+            }
+        }
+        self.sync_running_job_badges();
+        self.ui.mark_dirty();
+        true
+    }
+
+    /// Merges parsed YAML catalog entries into [`UiState::apps`] while preserving known installed
+    /// flags and active jobs.
+    fn merge_apps_catalog(&mut self, records: Vec<CatalogAppRecord>) {
+        let installed_names: Vec<String> = self
+            .ui
+            .state
+            .apps
+            .entries
+            .iter()
+            .filter(|e| e.installed)
+            .map(|e| e.name.clone())
+            .collect();
+
+        let mut merged: Vec<AppEntry> = Vec::with_capacity(records.len() + installed_names.len());
+        for rec in records {
+            let is_installed = installed_names.iter().any(|n| n == &rec.name);
+            merged.push(AppEntry {
+                name: rec.name,
+                full_name: rec.full_name,
+                description: rec.description,
+                category: rec.category,
+                installed: is_installed,
+                running_job: None,
+                icon: rec.icon,
+                icon_tex_id: None,
+            });
+        }
+        for name in installed_names {
+            if !merged.iter().any(|e| e.name == name) {
+                merged.push(AppEntry {
+                    name: name.clone(),
+                    full_name: name,
+                    description: String::new(),
+                    category: "Installed".to_owned(),
+                    installed: true,
+                    running_job: None,
+                    icon: String::new(),
+                    icon_tex_id: None,
+                });
+            }
+        }
+        self.ui.state.apps.entries = merged;
+        self.sync_running_job_badges();
+        self.ui.state.relink_app_icons();
+
+        let first_batch: Vec<String> = self
+            .ui
+            .state
+            .apps
+            .entries
+            .iter()
+            .take(24)
+            .map(|e| e.name.clone())
+            .collect();
+        self.request_app_icons(&first_batch);
+    }
+
+    /// Updates [`AppEntry::running_job`] badges from active entries in [`UiState::apps`].
+    fn sync_running_job_badges(&mut self) {
+        for entry in &mut self.ui.state.apps.entries {
+            entry.running_job = self
+                .ui
+                .state
+                .apps
+                .jobs
+                .iter()
+                .rev()
+                .find(|job| job.app == entry.name && job.is_active())
+                .map(|job| format!("{} ({})", job.op, job.state));
+        }
+    }
+}
+
+/// Parses one JSON job object from `apps_state` or `apps_job` into [`AppJobInfo`].
+fn parse_app_job_value(val: &Value) -> Option<AppJobInfo> {
+    let obj = val.as_object()?;
+    let id = u32::try_from(obj.get("id")?.as_u64()?).ok()?;
+    let app = obj.get("app")?.as_str()?.to_owned();
+    let op = obj
+        .get("op")
+        .and_then(Value::as_str)
+        .unwrap_or("install")
+        .to_owned();
+    let state = obj
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("queued")
+        .to_owned();
+    let phase = obj.get("phase").and_then(Value::as_str).map(str::to_owned);
+    let progress = obj.get("progress").and_then(Value::as_f64).map(|p| {
+        let f = p as f32;
+        if f > 1.0 {
+            (f / 100.0).clamp(0.0, 1.0)
+        } else {
+            f.clamp(0.0, 1.0)
+        }
+    });
+    let code = obj
+        .get("code")
+        .and_then(Value::as_i64)
+        .and_then(|c| i32::try_from(c).ok());
+    let mut lines: Vec<String> = obj
+        .get("lines")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if lines.len() > 200 {
+        let drop_n = lines.len() - 200;
+        lines.drain(0..drop_n);
+    }
+    let current = obj
+        .get("current")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Some(AppJobInfo {
+        id,
+        app,
+        op,
+        state,
+        phase,
+        progress,
+        code,
+        lines,
+        current,
+    })
+}
+
+/// Parses a Selkies proot-apps YAML catalog (`include:` sequence of application mappings) without
+/// external YAML dependencies, skipping disabled or malformed entries.
+fn parse_apps_catalog_yaml(yaml: &str) -> Vec<CatalogAppRecord> {
+    #[derive(Default)]
+    struct RawEntry {
+        name: String,
+        full_name: String,
+        description: String,
+        category: String,
+        icon: String,
+        disabled: bool,
+    }
+
+    fn unquote(raw: &str) -> String {
+        let s = raw.trim();
+        if s.len() >= 2
+            && ((s.starts_with('"') && s.ends_with('"'))
+                || (s.starts_with('\'') && s.ends_with('\'')))
+        {
+            return s[1..s.len() - 1].to_owned();
+        }
+        s.to_owned()
+    }
+
+    fn flush(cur: &mut Option<RawEntry>, out: &mut Vec<CatalogAppRecord>) {
+        if let Some(entry) = cur.take()
+            && !entry.disabled
+            && !entry.name.is_empty()
+        {
+            out.push(CatalogAppRecord {
+                full_name: if entry.full_name.is_empty() {
+                    entry.name.clone()
+                } else {
+                    entry.full_name
+                },
+                name: entry.name,
+                description: entry.description,
+                category: if entry.category.is_empty() {
+                    "Apps".to_owned()
+                } else {
+                    entry.category
+                },
+                icon: entry.icon,
+            });
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut in_include = false;
+    let mut current: Option<RawEntry> = None;
+
+    for raw_line in yaml.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            flush(&mut current, &mut out);
+            in_include = trimmed == "include:";
+            continue;
+        }
+        if !in_include {
+            continue;
+        }
+        let kv = if let Some(rest) = trimmed.strip_prefix("- ") {
+            flush(&mut current, &mut out);
+            current = Some(RawEntry::default());
+            rest.trim()
+        } else {
+            trimmed
+        };
+        let Some(entry) = current.as_mut() else {
+            continue;
+        };
+        let Some((key, val_raw)) = kv.split_once(':') else {
+            continue;
+        };
+        let val = unquote(val_raw);
+        match key.trim() {
+            "name" => entry.name = val,
+            "full_name" => entry.full_name = val,
+            "description" => entry.description = val,
+            "category" => entry.category = val,
+            "icon" => entry.icon = val,
+            "disabled" => entry.disabled = val.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+    flush(&mut current, &mut out);
+    out
+}
+
+/// Converts a Selkies server `SETTINGS` JSON object into `selkies-ui`'s `ServerSettingState` map.
+fn parse_server_settings_map(raw: &Map<String, Value>) -> BTreeMap<String, ServerSettingState> {
+    let mut out = BTreeMap::new();
+    for (key, val) in raw {
+        if let Some(obj) = val.as_object()
+            && obj.contains_key("value")
+        {
+            let state = ServerSettingState {
+                value: obj.get("value").cloned().unwrap_or(Value::Null),
+                locked: obj.get("locked").and_then(Value::as_bool).unwrap_or(false),
+                overridden: obj
+                    .get("overridden")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                allowed: obj.get("allowed").and_then(Value::as_array).cloned(),
+                min: obj.get("min").and_then(Value::as_f64),
+                max: obj.get("max").and_then(Value::as_f64),
+            };
+            out.insert(key.clone(), state);
+        } else {
+            out.insert(
+                key.clone(),
+                ServerSettingState {
+                    value: val.clone(),
+                    ..ServerSettingState::default()
+                },
+            );
+        }
+    }
+    out
+}
+
+/// Decodes a base64 payload string after stripping any optional `data:...;base64,` URI prefix.
+fn decode_base64_image_str(raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty base64 image payload".to_owned());
+    }
+    let b64 = if let Some(rest) = trimmed.strip_prefix("data:") {
+        let (_, encoded) = rest
+            .split_once(";base64,")
+            .ok_or_else(|| "data URI missing ';base64,' separator".to_owned())?;
+        encoded.trim()
+    } else {
+        trimmed
+    };
+    BASE64_STANDARD
+        .decode(b64)
+        .or_else(|_| BASE64_STANDARD_NO_PAD.decode(b64))
+        .map_err(|err| format!("base64 image decode error: {err}"))
+}
+
+/// Extracts a signed integer from a JSON object field that may be encoded as a number or string.
+fn json_field_i64(obj: &Map<String, Value>, key: &str) -> i64 {
+    match obj.get(key) {
+        Some(Value::Number(num)) => num.as_i64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Extracts an unsigned 64-bit integer from a JSON object field encoded as a number or string.
+fn json_field_u64(obj: &Map<String, Value>, key: &str) -> u64 {
+    match obj.get(key) {
+        Some(Value::Number(num)) => num.as_u64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Parses a Selkies server cursor control payload into a [`RemoteCursorUpdate`].
+///
+/// Accepts both the stripped JSON object delivered by `selkies-client-core`'s
+/// `TransportEvent::CursorUpdate` and a raw `"cursor,{...}"` message defensively. An empty
+/// `curdata` field maps to [`RemoteCursorUpdate::Hidden`]; non-empty payloads are base64-decoded,
+/// decoded via [`decode_image_to_rgba8`], validated to `1..=512` pixels in each dimension, and
+/// returned with `hot_x` and `hot_y` clamped inside the decoded bitmap bounds.
+pub fn parse_remote_cursor_update(payload: &str) -> Result<RemoteCursorUpdate, String> {
+    let trimmed = payload.trim();
+    let json_str = trimmed.strip_prefix("cursor,").unwrap_or(trimmed).trim();
+    let parsed: Value = serde_json::from_str(json_str)
+        .map_err(|err| format!("invalid cursor JSON payload: {err}"))?;
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| "cursor payload must be a JSON object".to_owned())?;
+
+    let curdata = obj
+        .get("curdata")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if curdata.is_empty() {
+        return Ok(RemoteCursorUpdate::Hidden);
+    }
+
+    let png_bytes = decode_base64_image_str(curdata)?;
+    let (dec_w, dec_h, rgba) = decode_image_to_rgba8(&png_bytes)?;
+    if dec_w == 0
+        || dec_h == 0
+        || dec_w > MAX_REMOTE_CURSOR_DIMENSION
+        || dec_h > MAX_REMOTE_CURSOR_DIMENSION
+    {
+        return Err(format!(
+            "cursor dimensions {dec_w}x{dec_h} out of allowed 1..={MAX_REMOTE_CURSOR_DIMENSION} range"
+        ));
+    }
+    let width = u16::try_from(dec_w).map_err(|_| "cursor width exceeds u16".to_owned())?;
+    let height = u16::try_from(dec_h).map_err(|_| "cursor height exceeds u16".to_owned())?;
+
+    let raw_hot_x = json_field_i64(obj, "hotx");
+    let raw_hot_y = json_field_i64(obj, "hoty");
+    let max_x = i64::from(width.saturating_sub(1));
+    let max_y = i64::from(height.saturating_sub(1));
+    let hot_x = u16::try_from(raw_hot_x.clamp(0, max_x)).unwrap_or(0);
+    let hot_y = u16::try_from(raw_hot_y.clamp(0, max_y)).unwrap_or(0);
+    let handle = json_field_u64(obj, "handle");
+
+    Ok(RemoteCursorUpdate::Custom {
+        handle,
+        width,
+        height,
+        hot_x,
+        hot_y,
+        rgba,
+    })
+}
+
+/// Downscales a packed RGBA8/BGRA8 [`DecodedFrame`] into an opaque RGBA8 Hub session thumbnail
+/// capped at `max_width` pixels while preserving aspect ratio via box filtering.
+fn downscale_frame_for_hub_preview(
+    frame: &DecodedFrame,
+    max_width: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if frame.width == 0 || frame.height == 0 || max_width == 0 {
+        return None;
+    }
+    let swap_rb = match frame.format {
+        PixelFormat::Rgba8 => false,
+        PixelFormat::Bgra8 => true,
+        PixelFormat::Nv12 | PixelFormat::I420 => return None,
+    };
+
+    let src_w = usize::try_from(frame.width).ok()?;
+    let src_h = usize::try_from(frame.height).ok()?;
+    let stride = usize::try_from(frame.stride).ok()?;
+    let min_row_bytes = src_w.checked_mul(4)?;
+    if stride < min_row_bytes {
+        return None;
+    }
+    let required_bytes = stride
+        .checked_mul(src_h.saturating_sub(1))?
+        .checked_add(min_row_bytes)?;
+    if frame.pixels.len() < required_bytes {
+        return None;
+    }
+
+    let (dst_w_u32, dst_h_u32) = if frame.width <= max_width {
+        (frame.width, frame.height)
+    } else {
+        let scaled_h = (u64::from(frame.height) * u64::from(max_width)
+            + u64::from(frame.width) / 2)
+            / u64::from(frame.width);
+        (max_width, u32::try_from(scaled_h).ok()?.max(1))
+    };
+    let dst_w = usize::try_from(dst_w_u32).ok()?;
+    let dst_h = usize::try_from(dst_h_u32).ok()?;
+    let out_len = dst_w.checked_mul(dst_h)?.checked_mul(4)?;
+    let mut out = Vec::with_capacity(out_len);
+
+    for dy in 0..dst_h {
+        let sy0 = (dy * src_h) / dst_h;
+        let sy1 = (((dy + 1) * src_h) / dst_h).max(sy0 + 1).min(src_h);
+        for dx in 0..dst_w {
+            let sx0 = (dx * src_w) / dst_w;
+            let sx1 = (((dx + 1) * src_w) / dst_w).max(sx0 + 1).min(src_w);
+            let mut r_acc: u64 = 0;
+            let mut g_acc: u64 = 0;
+            let mut b_acc: u64 = 0;
+            let mut count: u64 = 0;
+            for sy in sy0..sy1 {
+                let row_off = sy * stride;
+                for sx in sx0..sx1 {
+                    let off = row_off + sx * 4;
+                    let (r, g, b) = if swap_rb {
+                        (
+                            frame.pixels[off + 2],
+                            frame.pixels[off + 1],
+                            frame.pixels[off],
+                        )
+                    } else {
+                        (
+                            frame.pixels[off],
+                            frame.pixels[off + 1],
+                            frame.pixels[off + 2],
+                        )
+                    };
+                    r_acc += u64::from(r);
+                    g_acc += u64::from(g);
+                    b_acc += u64::from(b);
+                    count += 1;
+                }
+            }
+            let r = u8::try_from((r_acc + count / 2) / count).unwrap_or(255);
+            let g = u8::try_from((g_acc + count / 2) / count).unwrap_or(255);
+            let b = u8::try_from((b_acc + count / 2) / count).unwrap_or(255);
+            out.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+
+    Some((dst_w_u32, dst_h_u32, out))
+}
+
+/// Unwraps JSON-wrapped image payloads such as `{"image":"data:image/jpeg;base64,..."}` (or
+/// `"screenshot"` / `"data"` fields) or raw `data:image/...;base64,...` strings into raw bytes.
+fn extract_wrapped_image_bytes(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let trimmed = bytes.trim_ascii();
+    if trimmed.starts_with(b"{") {
+        let parsed: Value = serde_json::from_slice(trimmed)
+            .map_err(|err| format!("invalid JSON image wrapper: {err}"))?;
+        let obj = parsed
+            .as_object()
+            .ok_or_else(|| "JSON image wrapper must be an object".to_owned())?;
+        let field = ["image", "screenshot", "data"]
+            .into_iter()
+            .find_map(|key| obj.get(key).and_then(Value::as_str));
+        let Some(encoded) = field else {
+            return Err(
+                "JSON image wrapper missing string field ('image', 'screenshot', or 'data')"
+                    .to_owned(),
+            );
+        };
+        return decode_base64_image_str(encoded).map(Some);
+    }
+    if trimmed.starts_with(b"data:") {
+        let text = std::str::from_utf8(trimmed)
+            .map_err(|err| format!("invalid UTF-8 data URI image payload: {err}"))?;
+        return decode_base64_image_str(text).map(Some);
+    }
+    Ok(None)
+}
+
+/// Decodes a PNG or JPEG image payload into tightly packed straight-alpha RGBA8 pixels.
+///
+/// Detects PNG via its 8-byte signature (`\x89PNG\r\n\x1a\n`, expanding indexed palettes,
+/// grayscale, grayscale+alpha, and RGB into RGBA8 via `png::Decoder`) and JPEG via its SOI marker
+/// (`0xFF 0xD8`, decoding directly into RGBA8 via `zune_jpeg::JpegDecoder`). Also unwraps
+/// JSON-encoded base64 or data-URI envelopes (`{"image": ...}`, `{"screenshot": ...}`,
+/// `{"data": ...}`) before decoding. Rejects empty, unrecognized, zero-dimension, and oversized
+/// (`> 2048px`) images before allocating buffers.
+pub fn decode_image_to_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.is_empty() {
+        return Err("empty image payload".to_owned());
+    }
+
+    if bytes.starts_with(PNG_MAGIC) {
+        return decode_png_preview_rgba8(bytes);
+    }
+
+    if bytes.starts_with(JPEG_MAGIC) {
+        return decode_jpeg_preview_rgba8(bytes);
+    }
+
+    if let Some(unwrapped) = extract_wrapped_image_bytes(bytes)? {
+        if unwrapped.starts_with(PNG_MAGIC) {
+            return decode_png_preview_rgba8(&unwrapped);
+        }
+        if unwrapped.starts_with(JPEG_MAGIC) {
+            return decode_jpeg_preview_rgba8(&unwrapped);
+        }
+        return Err("unsupported wrapped image format (expected PNG or JPEG)".to_owned());
+    }
+
+    Err("unsupported image format (expected PNG or JPEG)".to_owned())
+}
+
+fn validate_preview_dimensions(width: u32, height: u32) -> Result<usize, String> {
+    if width == 0 || height == 0 {
+        return Err(format!("invalid zero image dimensions {width}x{height}"));
+    }
+    if width > MAX_PREVIEW_IMAGE_DIMENSION || height > MAX_PREVIEW_IMAGE_DIMENSION {
+        return Err(format!(
+            "image dimensions {width}x{height} exceed maximum {MAX_PREVIEW_IMAGE_DIMENSION}px"
+        ));
+    }
+    let pixel_count = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .ok_or_else(|| "image pixel count overflow".to_owned())?;
+    let rgba_bytes = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| "image RGBA byte size overflow".to_owned())?;
+    if rgba_bytes > MAX_PREVIEW_DECODE_MEMORY_BYTES {
+        return Err(format!(
+            "decoded RGBA size {rgba_bytes} exceeds limit {MAX_PREVIEW_DECODE_MEMORY_BYTES}"
+        ));
+    }
+    Ok(pixel_count)
+}
+
+fn decode_png_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let limits = PngLimits {
+        bytes: MAX_PREVIEW_DECODE_MEMORY_BYTES,
+    };
+    let mut decoder = PngDecoder::new_with_limits(Cursor::new(bytes), limits);
+    decoder.set_transformations(PngTransformations::EXPAND | PngTransformations::STRIP_16);
+
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| format!("PNG header decode error: {err}"))?;
+    let info = reader.info();
+    let _ = validate_preview_dimensions(info.width, info.height)?;
+
+    let out_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| "PNG output buffer size overflow".to_owned())?;
+    if out_size > MAX_PREVIEW_DECODE_MEMORY_BYTES {
+        return Err(format!(
+            "PNG decoded buffer size {out_size} exceeds limit {MAX_PREVIEW_DECODE_MEMORY_BYTES}"
+        ));
+    }
+
+    let mut raw = vec![0u8; out_size];
+    let frame = reader
+        .next_frame(&mut raw)
+        .map_err(|err| format!("PNG frame decode error: {err}"))?;
+    let pixel_count = validate_preview_dimensions(frame.width, frame.height)?;
+    let data = &raw[..frame.buffer_size()];
+    let rgba_len = pixel_count * 4;
+
+    let rgba = match frame.color_type {
+        PngColorType::Rgba => {
+            if data.len() != rgba_len {
+                return Err("PNG RGBA output length mismatch".to_owned());
+            }
+            data.to_vec()
+        }
+        PngColorType::Rgb => {
+            if data.len() != pixel_count * 3 {
+                return Err("PNG RGB output length mismatch".to_owned());
+            }
+            let mut out = Vec::with_capacity(rgba_len);
+            for rgb in data.as_chunks::<3>().0 {
+                out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            out
+        }
+        PngColorType::Grayscale => {
+            if data.len() != pixel_count {
+                return Err("PNG grayscale output length mismatch".to_owned());
+            }
+            let mut out = Vec::with_capacity(rgba_len);
+            for &g in data {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        PngColorType::GrayscaleAlpha => {
+            if data.len() != pixel_count * 2 {
+                return Err("PNG grayscale-alpha output length mismatch".to_owned());
+            }
+            let mut out = Vec::with_capacity(rgba_len);
+            for ga in data.as_chunks::<2>().0 {
+                out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
+            }
+            out
+        }
+        PngColorType::Indexed => {
+            return Err("unexpected unexpanded indexed PNG payload".to_owned());
+        }
+    };
+
+    Ok((frame.width, frame.height, rgba))
+}
+
+fn decode_jpeg_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let max_dim = usize::try_from(MAX_PREVIEW_IMAGE_DIMENSION)
+        .map_err(|_| "preview dimension limit exceeds usize".to_owned())?;
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGBA)
+        .set_max_width(max_dim)
+        .set_max_height(max_dim);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder
+        .decode_headers()
+        .map_err(|err| format!("JPEG header decode error: {err}"))?;
+    if let Some((w, h)) = decoder.dimensions() {
+        let width = u32::try_from(w).map_err(|_| "JPEG width exceeds u32".to_owned())?;
+        let height = u32::try_from(h).map_err(|_| "JPEG height exceeds u32".to_owned())?;
+        let _ = validate_preview_dimensions(width, height)?;
+    }
+
+    let rgba = decoder
+        .decode()
+        .map_err(|err| format!("JPEG pixel decode error: {err}"))?;
+    let (w, h) = decoder
+        .dimensions()
+        .ok_or_else(|| "JPEG decoder returned no dimensions".to_owned())?;
+    let width = u32::try_from(w).map_err(|_| "JPEG width exceeds u32".to_owned())?;
+    let height = u32::try_from(h).map_err(|_| "JPEG height exceeds u32".to_owned())?;
+    let pixel_count = validate_preview_dimensions(width, height)?;
+    if rgba.len() != pixel_count * 4 {
+        return Err(format!(
+            "JPEG RGBA length mismatch: got {}, expected {}",
+            rgba.len(),
+            pixel_count * 4
+        ));
+    }
+
+    Ok((width, height, rgba))
+}
+
+/// Parses a UI direction string (`"left"`, `"right"`, `"up"`, `"down"`) into [`DisplayPosition`].
+#[must_use]
+pub fn parse_display_position(direction: &str) -> DisplayPosition {
+    if direction.eq_ignore_ascii_case("left") {
+        DisplayPosition::Left
+    } else if direction.eq_ignore_ascii_case("up") {
+        DisplayPosition::Up
+    } else if direction.eq_ignore_ascii_case("down") {
+        DisplayPosition::Down
+    } else {
+        DisplayPosition::Right
+    }
+}
+
+/// Dedicated OS thread loop decoding inbound H.264/H.265/VP8/VP9/AV1 frames and JPEG stripes
+/// off the Tokio runtime and overwriting `latest_video` with the newest decoded frame.
+fn run_video_decode_thread(
+    decode_rx: std_mpsc::Receiver<DecodeJob>,
+    latest_video: LatestVideoSlot,
+    stop: Arc<AtomicBool>,
+    pending_keyframe: Arc<Mutex<Option<EncodedVideoFrame>>>,
+    feedback_tx: mpsc::Sender<DecodeFeedback>,
+) {
+    let mut decoder = AutoVideoDecoder::new();
+    let mut last_keyframe_req: Option<Instant> = None;
+    let mut logged_first_frame = false;
+
+    let mut publish_decoded =
+        |decoded: DecodedFrame, frame_id: u16, decode_ms: f32, dec_label: &str, is_hw: bool| {
+            if !logged_first_frame {
+                logged_first_frame = true;
+                log::info!(
+                    target: "decode",
+                    "decoded first video frame {}x{} via {} ({}, {})",
+                    decoded.width,
+                    decoded.height,
+                    dec_label,
+                    if is_hw { "hardware" } else { "software" },
+                    decoded.backend
+                );
+            }
+            *latest_video.lock() = Some(decoded);
+            let _ = feedback_tx.try_send(DecodeFeedback::FrameAck {
+                frame_id,
+                decode_ms,
+            });
+        };
+
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        // Prioritize any replacement keyframe that arrived while the bounded queue was full,
+        // discarding stale pre-keyframe queued jobs first so recovery stays low-latency.
+        let job = if let Some(kf) = pending_keyframe.lock().take() {
+            let mut stopped = false;
+            while let Ok(stale) = decode_rx.try_recv() {
+                if matches!(stale, DecodeJob::Stop) {
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped || stop.load(Ordering::Acquire) {
+                break;
+            }
+            DecodeJob::VideoFrame(kf)
+        } else {
+            match decode_rx.recv() {
+                Ok(job) => job,
+                Err(_) => break,
+            }
+        };
+
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        match job {
+            DecodeJob::Stop => break,
+            DecodeJob::VideoFrame(frame) => {
+                let frame_id = frame.frame_id;
+                let t0 = Instant::now();
+                match decoder.decode_video(&frame) {
+                    Ok(Some(decoded)) => {
+                        let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        let dec_label = decoder.active_decoder_label();
+                        let is_hw = decoder.is_hardware();
+                        publish_decoded(decoded, frame_id, decode_ms, &dec_label, is_hw);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        log::debug!(target: "decode", "video frame decode error: {err}");
+                        if last_keyframe_req
+                            .is_none_or(|prev| prev.elapsed() >= KEYFRAME_REQUEST_COOLDOWN)
+                        {
+                            last_keyframe_req = Some(Instant::now());
+                            let _ = feedback_tx.try_send(DecodeFeedback::RequestKeyframe);
+                        }
+                    }
+                }
+            }
+            DecodeJob::JpegStripe(stripe) => {
+                let frame_id = stripe.frame_id;
+                let t0 = Instant::now();
+                if let Ok(decoded) = decoder.decode_jpeg_stripe(&stripe) {
+                    let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    let dec_label = decoder.active_decoder_label();
+                    let is_hw = decoder.is_hardware();
+                    publish_decoded(decoded, frame_id, decode_ms, &dec_label, is_hw);
+                }
+            }
+        }
+    }
+}
+
+/// Background Tokio task owning `WsTransport`, `SelkiesHttpClient`, and the dedicated OS video
+/// decode thread handle.
+async fn run_background_session(
+    config: ClientConfig,
+    mut cmd_rx: mpsc::Receiver<SessionCommand>,
+    mut mic_rx: mpsc::Receiver<Bytes>,
+    update_tx: mpsc::Sender<SessionUpdate>,
+    latest_video: LatestVideoSlot,
+) {
+    let endpoint = config.endpoint.clone();
+    let http_client = SelkiesHttpClient::new(&config).ok();
+    let transport = match WsTransport::connect(config).await {
+        Ok(ws) => Arc::new(ws),
+        Err(err) => {
+            let _ = update_tx
+                .send(SessionUpdate::ConnectionFailed(err.to_string()))
+                .await;
+            return;
+        }
+    };
+
+    let _ = update_tx.send(SessionUpdate::Connected { endpoint }).await;
+
+    let (decode_tx, decode_rx) = std_mpsc::sync_channel::<DecodeJob>(VIDEO_DECODE_QUEUE_CAPACITY);
+    let decode_stop = Arc::new(AtomicBool::new(false));
+    let pending_keyframe: Arc<Mutex<Option<EncodedVideoFrame>>> = Arc::new(Mutex::new(None));
+    let (feedback_tx, mut feedback_rx) = mpsc::channel::<DecodeFeedback>(64);
+    let _decode_guard = DecodeThreadGuard {
+        tx: decode_tx.clone(),
+        stop: Arc::clone(&decode_stop),
+    };
+
+    let decode_slot = Arc::clone(&latest_video);
+    let decode_stop_flag = Arc::clone(&decode_stop);
+    let decode_pending_kf = Arc::clone(&pending_keyframe);
+    if let Err(err) = std::thread::Builder::new()
+        .name("selkies-video-decode".to_owned())
+        .spawn(move || {
+            run_video_decode_thread(
+                decode_rx,
+                decode_slot,
+                decode_stop_flag,
+                decode_pending_kf,
+                feedback_tx,
+            );
+        })
+    {
+        log::error!(target: "decode", "failed to spawn selkies-video-decode thread: {err}");
+    }
+
+    // Inbound transport event loop: never blocks Tokio workers on video decode.
+    let rx_transport = Arc::clone(&transport);
+    let rx_updates = update_tx.clone();
+    let rx_decode_tx = decode_tx;
+    let rx_pending_kf = Arc::clone(&pending_keyframe);
+    let reader_task = tokio::spawn(async move {
+        while let Some(ev) = rx_transport.recv_event().await {
+            match ev {
+                TransportEvent::VideoFrame(frame) => {
+                    let is_keyframe = frame.is_keyframe;
+                    match rx_decode_tx.try_send(DecodeJob::VideoFrame(frame)) {
+                        Ok(()) => {}
+                        Err(std_mpsc::TrySendError::Full(DecodeJob::VideoFrame(frame))) => {
+                            if is_keyframe {
+                                *rx_pending_kf.lock() = Some(frame);
+                                // Retry pushing onto the channel in case the decode thread
+                                // drained the queue concurrently while storing `rx_pending_kf`.
+                                if let Some(kf) = rx_pending_kf.lock().take()
+                                    && let Err(std_mpsc::TrySendError::Full(DecodeJob::VideoFrame(
+                                        kf,
+                                    ))) = rx_decode_tx.try_send(DecodeJob::VideoFrame(kf))
+                                {
+                                    *rx_pending_kf.lock() = Some(kf);
+                                }
+                            } else {
+                                log::debug!(
+                                    target: "decode",
+                                    "dropping non-keyframe while video decode queue is full"
+                                );
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                TransportEvent::JpegStripe(stripe) => {
+                    if let Err(std_mpsc::TrySendError::Full(_)) =
+                        rx_decode_tx.try_send(DecodeJob::JpegStripe(stripe))
+                    {
+                        log::debug!(
+                            target: "decode",
+                            "dropping JPEG stripe while video decode queue is full"
+                        );
+                    }
+                }
+                TransportEvent::StillUpdate(still) => {
+                    let _ = rx_updates.try_send(SessionUpdate::StillUpdate(still));
+                }
+                TransportEvent::AudioPacket(pkt) => {
+                    let _ = rx_updates.try_send(SessionUpdate::AudioPacket(pkt));
+                }
+                TransportEvent::PacingHint(hint) => {
+                    let _ = rx_updates.try_send(SessionUpdate::PacingHint(hint));
+                }
+                TransportEvent::Telemetry(snap) => {
+                    let _ = rx_updates.try_send(SessionUpdate::Telemetry(snap));
+                }
+                TransportEvent::ConnectionChanged(status) => {
+                    let _ = rx_updates
+                        .send(SessionUpdate::ConnectionChanged(status))
+                        .await;
+                }
+                TransportEvent::RoleChanged(role) => {
+                    let _ = rx_updates.send(SessionUpdate::RoleChanged(role)).await;
+                }
+                TransportEvent::ViewerGrantsChanged(grants) => {
+                    let _ = rx_updates
+                        .send(SessionUpdate::ViewerGrantsChanged(grants))
+                        .await;
+                }
+                TransportEvent::ServerSettings(map) => {
+                    let _ = rx_updates.send(SessionUpdate::ServerSettings(map)).await;
+                }
+                TransportEvent::ClipboardText {
+                    text,
+                    truncated,
+                    secret,
+                } => {
+                    let _ = rx_updates.try_send(SessionUpdate::ClipboardText {
+                        text,
+                        truncated,
+                        secret,
+                    });
+                }
+                TransportEvent::CursorUpdate(cursor) => {
+                    let _ = rx_updates.try_send(SessionUpdate::CursorUpdate(cursor));
+                }
+                TransportEvent::GamepadRumble {
+                    slot,
+                    strong,
+                    weak,
+                    duration_ms,
+                } => {
+                    let _ = rx_updates.try_send(SessionUpdate::GamepadRumble(RumbleCommand {
+                        slot,
+                        strong,
+                        weak,
+                        duration_ms,
+                    }));
+                }
+                TransportEvent::ControlText(text) => {
+                    let _ = rx_updates.try_send(SessionUpdate::ControlText(text));
+                }
+                TransportEvent::Notice(msg) => {
+                    let _ = rx_updates.try_send(SessionUpdate::Notice(msg));
+                }
+            }
+        }
+    });
+
+    // Outbound command, decode feedback, and microphone Opus uplink loop.
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(SessionCommand::SendControl(text)) => {
+                        let _ = transport.send_control(text).await;
+                    }
+                    Some(SessionCommand::SendSettings(map)) => {
+                        let _ = transport.send_settings(map).await;
+                    }
+                    Some(SessionCommand::BrowseFiles(path)) => {
+                        if let Some(http) = http_client.clone() {
+                            let tx = update_tx.clone();
+                            tokio::spawn(async move {
+                                let res = http.browse_files(&path).await.map_err(|e| e.to_string());
+                                let _ = tx.send(SessionUpdate::FilesBrowsed { path, result: res }).await;
+                            });
+                        }
+                    }
+                    Some(SessionCommand::CreateFolder(path)) => {
+                        if let Some(http) = http_client.clone() {
+                            let tx = update_tx.clone();
+                            tokio::spawn(async move {
+                                let res = http.mkdir(&path).await.map_err(|e| e.to_string());
+                                let _ = tx.send(SessionUpdate::FolderCreated { path, result: res }).await;
+                            });
+                        }
+                    }
+                    Some(SessionCommand::DownloadFile(path)) => {
+                        if let Some(http) = http_client.clone() {
+                            let tx = update_tx.clone();
+                            tokio::spawn(async move {
+                                let res = http
+                                    .download_file(&path)
+                                    .await
+                                    .map(|b| b.len())
+                                    .map_err(|e| e.to_string());
+                                let _ = tx.send(SessionUpdate::FileDownloaded { path, result: res }).await;
+                            });
+                        }
+                    }
+                    Some(SessionCommand::FetchAppsCatalog { catalog_url }) => {
+                        if let Some(http) = http_client.clone() {
+                            let tx = update_tx.clone();
+                            tokio::spawn(async move {
+                                let res = http
+                                    .fetch_apps_catalog_yaml(catalog_url.as_deref())
+                                    .await
+                                    .map(|yaml| parse_apps_catalog_yaml(&yaml))
+                                    .map_err(|e| e.to_string());
+                                let _ = tx.send(SessionUpdate::AppsCatalogLoaded(res)).await;
+                            });
+                        }
+                    }
+                    Some(SessionCommand::FetchAppIcon {
+                        name,
+                        icon,
+                        catalog_url,
+                    }) => {
+                        if let Some(http) = http_client.clone() {
+                            let tx = update_tx.clone();
+                            tokio::spawn(async move {
+                                let Ok(bytes) = http
+                                    .fetch_apps_icon(catalog_url.as_deref(), &icon)
+                                    .await
+                                else {
+                                    return;
+                                };
+                                if let Ok((width, height, rgba)) = decode_image_to_rgba8(&bytes) {
+                                    let _ = tx
+                                        .send(SessionUpdate::AppIconDecoded {
+                                            name,
+                                            width,
+                                            height,
+                                            rgba,
+                                        })
+                                        .await;
+                                }
+                            });
+                        }
+                    }
+                    Some(SessionCommand::SetRecording(active)) => {
+                        if let Some(http) = http_client.clone() {
+                            let tx = update_tx.clone();
+                            tokio::spawn(async move {
+                                let res = if active {
+                                    http.start_recording(None, Some(PRIMARY_DISPLAY_ID)).await
+                                } else {
+                                    http.stop_recording().await
+                                }
+                                .map_err(|e| e.to_string());
+                                let _ = tx.send(SessionUpdate::RecordingUpdated(res)).await;
+                            });
+                        }
+                    }
+                    Some(SessionCommand::Disconnect) | None => {
+                        let _ = transport.close().await;
+                        break;
+                    }
+                }
+            }
+            Some(fb) = feedback_rx.recv() => {
+                match fb {
+                    DecodeFeedback::FrameAck { frame_id, decode_ms } => {
+                        let _ = transport.send_frame_ack(frame_id, decode_ms).await;
+                    }
+                    DecodeFeedback::RequestKeyframe => {
+                        let _ = transport.send_control(encoder::request_keyframe()).await;
+                    }
+                }
+            }
+            Some(opus) = mic_rx.recv() => {
+                let _ = transport.send_mic_opus(opus).await;
+            }
+        }
+    }
+
+    reader_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use selkies_client_core::input::{GrabPreset, GrabShortcut};
+    use selkies_ui::input::ViewportPreset;
+    use serde_json::json;
+
+    use super::*;
+
+    static NEXT_FRONT_DIR: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let n = NEXT_FRONT_DIR.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "selkies-app-front-test-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn front_controller_persists_shell_theme_and_live_grab_shortcut_rebinding() {
+        let dir = TempDirGuard::new("prefs");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+
+        assert_eq!(front.mode, FrontMode::Hub);
+        assert_eq!(
+            front.grab.shortcut(),
+            GrabShortcut::from_preset(GrabPreset::CtrlAltG)
+        );
+
+        front.execute_ui_command(UiCommand::SwitchShell(UiShellId::Vector01));
+        front.execute_ui_command(UiCommand::SetSetting {
+            key: "grab_shortcut".to_owned(),
+            value: json!("Right Ctrl"),
+        });
+        front.execute_ui_command(UiCommand::SetSetting {
+            key: "theme_dark".to_owned(),
+            value: json!(false),
+        });
+        front.execute_ui_command(UiCommand::SaveActivatorPosition {
+            x_frac: 0.05,
+            y_frac: 0.5,
+            edge: "left".to_owned(),
+        });
+
+        assert_eq!(
+            front.grab.shortcut(),
+            GrabShortcut::from_preset(GrabPreset::RightCtrl)
+        );
+        let actions = front.drain_window_actions();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            WindowAction::UpdateGrabShortcutLabel(lbl) if lbl == "Right Ctrl"
+        )));
+
+        // Reopen vault from disk to verify persistence.
+        let reloaded = ClientVault::open(&dir.0).expect("reload vault");
+        assert_eq!(reloaded.prefs.active_shell, UiShellId::Vector01);
+        assert!(!reloaded.prefs.theme_dark);
+        assert_eq!(reloaded.prefs.grab_shortcut, "Right Ctrl");
+        assert_eq!(
+            reloaded
+                .prefs
+                .activator_pos
+                .as_ref()
+                .map(|p| p.edge.as_str()),
+            Some("left")
+        );
+    }
+
+    #[test]
+    fn front_controller_handles_server_settings_telemetry_and_sealskin_config() {
+        let dir = TempDirGuard::new("events");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+
+        front.configure_sealskin(SealSkinLaunchConfig {
+            server_url: "https://ss.example.com".to_owned(),
+            app_key: Some("ssk_demo_secret123".to_owned()),
+            key_file: None,
+            launch_app_id: Some("firefox".to_owned()),
+            open_url: None,
+        });
+        assert!(front.ui.state.hub.sealskin.is_some());
+        assert!(front.sealskin_client.is_some());
+
+        let mut map = Map::new();
+        map.insert(
+            "enable_recording".to_owned(),
+            json!({"value": true, "locked": false}),
+        );
+        assert!(front.apply_session_update(SessionUpdate::ServerSettings(map)));
+        assert!(
+            front
+                .ui
+                .state
+                .settings
+                .policy_flag("enable_recording", false)
+        );
+
+        assert!(front.apply_session_update(SessionUpdate::ClipboardText {
+            text: "hello remote".to_owned(),
+            truncated: false,
+            secret: false,
+        }));
+        assert_eq!(front.ui.state.clipboard.text, "hello remote");
+    }
+
+    fn encode_test_png(width: u32, height: u32, color_type: PngColorType, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, width, height);
+            enc.set_color(color_type);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().expect("write PNG header");
+            writer.write_image_data(data).expect("write PNG pixels");
+        }
+        out
+    }
+
+    /// Synthesizes a valid minimal 8x8 baseline YCbCr 4:4:4 JPEG for unit tests.
+    fn encode_test_solid_jpeg_8x8() -> Vec<u8> {
+        let mut out = Vec::with_capacity(512);
+        // SOI + APP0 (JFIF 1.01)
+        out.extend_from_slice(&[0xFF, 0xD8]);
+        out.extend_from_slice(&[
+            0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+            0x00, 0x01, 0x00, 0x00,
+        ]);
+        // DQT table 0 (all 1s)
+        out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        out.extend_from_slice(&[1u8; 64]);
+        // SOF0: 8x8, 3 components (Y, Cb, Cr), 1x1 sampling each
+        out.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03, 0x01, 0x11, 0x00, 0x02,
+            0x11, 0x00, 0x03, 0x11, 0x00,
+        ]);
+        // DHT DC table 0: symbol 0 -> 1-bit code 0
+        out.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        // DHT AC table 0: symbol 0x00 (EOB) -> 1-bit code 0
+        out.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        // SOS: 3 components using DC0/AC0, followed by 6 zero bits (DC=0, EOB for Y/Cb/Cr) + EOI
+        out.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3F, 0x00,
+            0x00, 0xFF, 0xD9,
+        ]);
+        out
+    }
+
+    #[test]
+    fn decode_image_to_rgba8_decodes_png_jpeg_and_rejects_invalid_or_oversized() {
+        // Empty and unknown bytes fail cleanly.
+        assert!(decode_image_to_rgba8(&[]).is_err());
+        assert!(decode_image_to_rgba8(b"not-an-image").is_err());
+
+        // PNG RGB expands to opaque RGBA8.
+        let rgb_png = encode_test_png(2, 1, PngColorType::Rgb, &[10, 20, 30, 40, 50, 60]);
+        let (w, h, rgba) = decode_image_to_rgba8(&rgb_png).expect("decode RGB PNG");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+
+        // PNG Grayscale expands to opaque RGBA8.
+        let gray_png = encode_test_png(1, 2, PngColorType::Grayscale, &[128, 255]);
+        let (gw, gh, grgba) = decode_image_to_rgba8(&gray_png).expect("decode grayscale PNG");
+        assert_eq!((gw, gh), (1, 2));
+        assert_eq!(grgba, vec![128, 128, 128, 255, 255, 255, 255, 255]);
+
+        // Oversized (> 2048px) PNG header is rejected cleanly before pixel allocation.
+        let mut oversized_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut oversized_png, 2049, 1);
+            enc.set_color(PngColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().expect("write oversized header");
+            writer
+                .write_image_data(&vec![0u8; 2049 * 4])
+                .expect("write oversized row");
+        }
+        assert!(decode_image_to_rgba8(&oversized_png).is_err());
+
+        // Baseline JPEG decodes directly into RGBA8.
+        let jpeg = encode_test_solid_jpeg_8x8();
+        let (jw, jh, jrgba) = decode_image_to_rgba8(&jpeg).expect("decode 8x8 JPEG");
+        assert_eq!((jw, jh), (8, 8));
+        assert_eq!(jrgba.len(), 8 * 8 * 4);
+        assert!(jrgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn return_to_hub_keeps_session_alive_and_triggers_zoom_out_and_resume() {
+        let dir = TempDirGuard::new("return-hub");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+
+        // Attach a mock active session + latest video frame.
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
+        let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
+        let (_update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
+        let latest_video: LatestVideoSlot = Arc::new(Mutex::new(None));
+        front.session = Some(ActiveSession {
+            config: ClientConfig::new("wss://host.example/websockets"),
+            cmd_tx,
+            mic_tx,
+            update_rx,
+            latest_video,
+        });
+        front.active_sealskin_session_id = Some("sess-42".to_owned());
+        front.mode = FrontMode::Streaming;
+        front.ui.state.snapshot.status = ConnectionStatus::Connected;
+        front.ui.state.snapshot.input_ownership = InputOwnership::Streaming;
+        front.ui.state.hub.transition.origin_rect =
+            selkies_ui::contract::Rect::new(40, 80, 320, 180);
+        let mut frame_pixels = vec![0u8; 1920 * 1080 * 4];
+        for px in frame_pixels.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[32, 160, 224, 255]);
+        }
+        front.latest_video = Some(DecodedFrame {
+            width: 1920,
+            height: 1080,
+            stride: 1920 * 4,
+            format: PixelFormat::Rgba8,
+            pixels: frame_pixels,
+            frame_id: 7,
+            pts_us: 0,
+            backend: selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
+        });
+
+        front.return_to_hub();
+
+        assert_eq!(front.mode, FrontMode::Hub);
+        assert_eq!(front.ui.state.snapshot.input_ownership, InputOwnership::Hub);
+        assert!(front.has_active_session());
+        assert!(front.latest_video.is_some());
+        assert_eq!(
+            front.ui.state.hub.transition.kind,
+            HubTransitionKind::ZoomOut
+        );
+        assert_eq!(
+            front.ui.state.hub.transition.origin_rect,
+            selkies_ui::contract::Rect::new(40, 80, 320, 180)
+        );
+        assert_eq!(
+            front.ui.state.hub.transition.session_id_or_app_id,
+            "sess-42"
+        );
+
+        // Verify `return_to_hub` immediately seeds a downscaled preview from `latest_video`.
+        let (_, seeded) = front
+            .ui
+            .state
+            .hub_session_preview("sess-42")
+            .expect("return_to_hub should immediately seed hub session preview");
+        assert_eq!((seeded.width, seeded.height), (640, 360));
+        assert_eq!(seeded.rgba.len(), 640 * 360 * 4);
+        assert_eq!(&seeded.rgba[..4], &[32, 160, 224, 255]);
+
+        // Verify `kr` release was queued, cursor grab was released, and default cursor restored.
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(SessionCommand::SendControl(ref verb)) if verb == "kr"
+        ));
+        let actions = front.drain_window_actions();
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, WindowAction::SetGrab(false)))
+        );
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default)
+        )));
+
+        // Resuming via `UiCommand::SetInputOwnership(Streaming)` switches back with ZoomIn.
+        front.execute_ui_command(UiCommand::SetInputOwnership(InputOwnership::Streaming));
+        assert_eq!(front.mode, FrontMode::Streaming);
+        assert_eq!(
+            front.ui.state.hub.transition.kind,
+            HubTransitionKind::ZoomIn
+        );
+        assert!(front.has_active_session());
+    }
+
+    #[test]
+    fn poll_session_events_syncs_topology_stream_size_from_decoded_frames() {
+        let dir = TempDirGuard::new("stream-size-sync");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<SessionCommand>(4);
+        let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
+        let (_update_tx, update_rx) = mpsc::channel::<SessionUpdate>(4);
+        let latest_video: LatestVideoSlot = Arc::new(Mutex::new(None));
+        front.session = Some(ActiveSession {
+            config: ClientConfig::new("wss://host.example/websockets"),
+            cmd_tx,
+            mic_tx,
+            update_rx,
+            latest_video: Arc::clone(&latest_video),
+        });
+
+        // Write an older frame then overwrite with the newest frame to verify latest-slot behavior.
+        *latest_video.lock() = Some(DecodedFrame {
+            width: 640,
+            height: 360,
+            stride: 640 * 4,
+            format: PixelFormat::Rgba8,
+            pixels: vec![0u8; 640 * 360 * 4],
+            frame_id: 1,
+            pts_us: 0,
+            backend: selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
+        });
+        *latest_video.lock() = Some(DecodedFrame {
+            width: 1920,
+            height: 1080,
+            stride: 1920 * 4,
+            format: PixelFormat::Rgba8,
+            pixels: vec![0u8; 1920 * 1080 * 4],
+            frame_id: 2,
+            pts_us: 0,
+            backend: selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
+        });
+
+        assert!(front.poll_session_events());
+        assert_eq!(front.latest_video.as_ref().map(|f| f.frame_id), Some(2));
+        assert_eq!(front.topology.primary().physical_width, 1920);
+        assert_eq!(front.topology.primary().physical_height, 1080);
+
+        // Center of a 1280x720 window now maps directly to the center of the 1920x1080 stream.
+        let center = front
+            .topology
+            .map_letterboxed_window_to_stream(PRIMARY_DISPLAY_ID, 640.0, 360.0, 1280.0, 720.0)
+            .expect("map window center");
+        assert!((center.stream_x - 960).abs() <= 1);
+        assert!((center.stream_y - 540).abs() <= 1);
+    }
+
+    #[test]
+    fn parse_remote_cursor_update_decodes_png_clamps_hotspots_and_handles_hidden() {
+        let cursor_png =
+            encode_test_png(4, 3, PngColorType::Rgba, &[255, 0, 128, 255].repeat(4 * 3));
+        let b64 = BASE64_STANDARD.encode(&cursor_png);
+
+        // Valid JSON with out-of-bounds positive hotspot gets clamped to (width - 1, height - 1).
+        let payload = json!({
+            "curdata": b64,
+            "width": 4,
+            "height": 3,
+            "hotx": 99,
+            "hoty": 42,
+            "handle": 12345u64
+        })
+        .to_string();
+        let parsed = parse_remote_cursor_update(&payload).expect("parse valid cursor JSON");
+        assert_eq!(
+            parsed,
+            RemoteCursorUpdate::Custom {
+                handle: 12345,
+                width: 4,
+                height: 3,
+                hot_x: 3,
+                hot_y: 2,
+                rgba: [255, 0, 128, 255].repeat(4 * 3),
+            }
+        );
+
+        // Defensively accepts optional "cursor," prefix and clamps negative hotspots to 0.
+        let prefixed = format!(
+            "cursor,{}",
+            json!({
+                "curdata": b64,
+                "width": 4,
+                "height": 3,
+                "hotx": -5,
+                "hoty": -1,
+                "handle": 77u64
+            })
+        );
+        let parsed_prefixed =
+            parse_remote_cursor_update(&prefixed).expect("parse prefixed cursor payload");
+        assert!(matches!(
+            parsed_prefixed,
+            RemoteCursorUpdate::Custom {
+                handle: 77,
+                width: 4,
+                height: 3,
+                hot_x: 0,
+                hot_y: 0,
+                ..
+            }
+        ));
+
+        // Empty curdata maps to Hidden.
+        let hidden = parse_remote_cursor_update(
+            r#"{"curdata":"","width":0,"height":0,"hotx":0,"hoty":0,"handle":0}"#,
+        )
+        .expect("parse hidden cursor");
+        assert_eq!(hidden, RemoteCursorUpdate::Hidden);
+
+        // Oversized (> 512px) cursor bitmap is rejected cleanly.
+        let oversized_png = encode_test_png(513, 1, PngColorType::Rgba, &vec![0u8; 513 * 4]);
+        let oversized_json = json!({
+            "curdata": BASE64_STANDARD.encode(&oversized_png),
+            "width": 513,
+            "height": 1,
+            "hotx": 0,
+            "hoty": 0,
+            "handle": 9u64
+        })
+        .to_string();
+        assert!(parse_remote_cursor_update(&oversized_json).is_err());
+    }
+
+    #[test]
+    fn decode_image_to_rgba8_unwraps_json_data_uri_payloads() {
+        let jpeg = encode_test_solid_jpeg_8x8();
+        let jpeg_uri = format!("data:image/jpeg;base64,{}", BASE64_STANDARD.encode(&jpeg));
+        let wrapped_jpeg = json!({ "image": jpeg_uri }).to_string();
+        let (jw, jh, jrgba) =
+            decode_image_to_rgba8(wrapped_jpeg.as_bytes()).expect("decode JSON-wrapped JPEG");
+        assert_eq!((jw, jh), (8, 8));
+        assert_eq!(jrgba.len(), 8 * 8 * 4);
+        assert!(jrgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+
+        let png = encode_test_png(2, 1, PngColorType::Rgb, &[11, 22, 33, 44, 55, 66]);
+        let png_uri = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&png));
+        let wrapped_screenshot = json!({ "screenshot": png_uri }).to_string();
+        let (pw, ph, prgba) = decode_image_to_rgba8(wrapped_screenshot.as_bytes())
+            .expect("decode JSON-wrapped screenshot PNG");
+        assert_eq!((pw, ph), (2, 1));
+        assert_eq!(prgba, vec![11, 22, 33, 255, 44, 55, 66, 255]);
+
+        let wrapped_data = json!({ "data": BASE64_STANDARD.encode(&png) }).to_string();
+        let (dw, dh, drgba) = decode_image_to_rgba8(wrapped_data.as_bytes())
+            .expect("decode JSON-wrapped raw base64 PNG");
+        assert_eq!((dw, dh), (2, 1));
+        assert_eq!(drgba, vec![11, 22, 33, 255, 44, 55, 66, 255]);
+
+        // Invalid JSON image wrapper fails cleanly.
+        assert!(decode_image_to_rgba8(br#"{"other":"value"}"#).is_err());
+    }
+
+    #[test]
+    fn apps_channel_parses_yaml_catalog_system_actions_and_incremental_jobs() {
+        let yaml = "\
+include:
+  - name: firefox
+    full_name: \"Firefox\"
+    icon: firefox.png
+    description: Fast web browser
+    category: Network
+  - name: hidden
+    full_name: Hidden
+    icon: hidden.png
+    disabled: true
+";
+        let records = parse_apps_catalog_yaml(yaml);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].name, "firefox");
+        assert_eq!(records[0].full_name, "Firefox");
+        assert_eq!(records[0].category, "Network");
+        assert_eq!(records[0].icon, "firefox.png");
+
+        let dir = TempDirGuard::new("apps-channel");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+
+        assert!(front.apply_session_update(SessionUpdate::AppsCatalogLoaded(Ok(records))));
+        assert_eq!(front.ui.state.apps.entries.len(), 1);
+        assert!(!front.ui.state.apps.entries[0].installed);
+
+        let state_msg = format!(
+            "system,{}",
+            json!({
+                "action": format!(
+                    "apps_state,{}",
+                    json!({
+                        "installed": ["firefox", "vlc"],
+                        "jobs": [{
+                            "id": 7,
+                            "app": "vlc",
+                            "op": "install",
+                            "state": "running",
+                            "phase": "download",
+                            "progress": 50,
+                            "lines": ["fetching vlc"],
+                            "current": "50%"
+                        }]
+                    })
+                )
+            })
+        );
+        assert!(front.apply_session_update(SessionUpdate::ControlText(state_msg)));
+        assert_eq!(front.ui.state.apps.entries.len(), 2);
+        assert!(front.ui.state.apps.entries[0].installed);
+        assert_eq!(
+            front.ui.state.apps.entries[1].running_job.as_deref(),
+            Some("install (running)")
+        );
+        assert_eq!(front.ui.state.apps.jobs.len(), 1);
+        assert_eq!(front.ui.state.apps.jobs[0].progress, Some(0.5));
+
+        let job_update = format!(
+            "system,{}",
+            json!({
+                "action": format!(
+                    "apps_job,{}",
+                    json!({
+                        "id": 7,
+                        "app": "vlc",
+                        "state": "done",
+                        "code": 0,
+                        "append": ["installed ok"],
+                        "current": ""
+                    })
+                )
+            })
+        );
+        assert!(front.apply_session_update(SessionUpdate::ControlText(job_update)));
+        assert_eq!(front.ui.state.apps.jobs[0].state, "done");
+        assert_eq!(front.ui.state.apps.jobs[0].code, Some(0));
+        assert_eq!(
+            front.ui.state.apps.jobs[0].lines,
+            vec!["fetching vlc".to_owned(), "installed ok".to_owned()]
+        );
+        assert_eq!(front.ui.state.apps.entries[1].running_job, None);
+    }
+}

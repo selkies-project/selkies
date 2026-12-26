@@ -1,0 +1,82 @@
+---
+title: Unified Pure-Rust UI and Native Client Architecture
+description: Workspace topology, web coexistence, native platforms, file-driven presets, virtual-carved Seamless mode, and the 80-byte GPU display-list ABI.
+---
+
+# Unified Pure-Rust UI and Native Client Architecture
+
+Selkies shares one pure-Rust UI engine (`selkies-ui`) and one instanced GPU display-list ABI across web browsers (via WebAssembly and WebGL 2) and native clients on Linux, Windows, macOS, Android, and iOS. The server stack remains strictly isolated from client UI and rendering dependencies, and the existing `web/selkies-dashboard` web client stays the default web interface and end-to-end test baseline.
+
+## Workspace Crate Topology and Server Isolation
+
+The unified client initiative adds six crates under `crates/` alongside the existing server workspace:
+
+| Crate | Responsibility | Target Platforms |
+| --- | --- | --- |
+| `crates/selkies-ui` | Platform-agnostic UI contracts (`contract`), file-driven preset catalog (`presets`), GPU display-list ABI (`batch`), and pure-Rust UI shells (`Tactile`, `Aura`, `Vector01`, `Pulse`) | All (native + `wasm32`) |
+| `crates/selkies-ui-wasm` | Opt-in WebAssembly ABI bridge (`cdylib`, `rlib`) exposing `selkies-ui` and WebGL 2 instanced rendering to `web/selkies-web-core` | `wasm32-unknown-unknown` |
+| `crates/selkies-client-core` | Shared native streaming core: WebSockets and `selkies-rtc` WebRTC transports, signaling, media decode pipeline, input routing, settings resolution, and Seamless window reconciliation | Linux, Windows, macOS, Android, iOS |
+| `crates/selkies-sealskin` | Sealskin server discovery, connection profiles, pairing/QR metadata, and launcher session state | Linux, Windows, macOS, Android, iOS |
+| `crates/selkies-app` | Native client application shell hosting `selkies-ui`, GPU presentation (OpenGL / Metal), input ownership, and chromeless Seamless window hosting on desktop | Linux, Windows, macOS, Android, iOS |
+| `crates/selkies-client` | Standalone native client executable wiring `selkies-app`, `selkies-client-core`, `selkies-sealskin`, and `selkies-ui` | Linux, Windows, macOS |
+
+Server isolation is enforced at the dependency graph boundary:
+
+- `crates/selkies`, `crates/pixelflux`, `crates/pcmflux`, `crates/selkies-rtc`, `crates/selkies-wm`, `crates/selkies-desktop`, and `crates/selkies-draw` do not depend on `selkies-ui`, `selkies-ui-wasm`, `selkies-client-core`, `selkies-sealskin`, `selkies-app`, or `selkies-client`.
+- `default-members` in the workspace `Cargo.toml` remains `["crates/selkies", "crates/selkies-rtc", "crates/selkies-desktop"]`, keeping the server executable headless-first with zero client windowing, GPU UI shader, or mobile SDK dependencies in its build graph or container images.
+- `crates/selkies-ui` depends only on `std`, `serde`, and `serde_json` at the contract, preset, and batch layer so it compiles cleanly on `wasm32` and every native target without system graphics headers.
+
+## Web Coexistence and Shell Policy
+
+The browser deployment keeps `web/selkies-dashboard` as the default web UI and the end-to-end suite baseline:
+
+- **Untouched streaming core:** `web/selkies-web-core` remains the single browser transport, WebCodecs decode, audio, gamepad, and input engine. Both `web/selkies-dashboard` and the opt-in Rust WASM UI (`selkies-ui-wasm`) talk to it rather than duplicating browser media code.
+- **Opt-in Rust WASM UI:** Deployments opt into `selkies-ui-wasm` explicitly through configuration. When active, the browser bridge forwards [`SessionSnapshot`](../../crates/selkies-ui/src/contract.rs) updates into the WASM module and dispatches [`UiCommand`](../../crates/selkies-ui/src/contract.rs) messages back into `selkies-web-core`.
+- **Zero cross-engine hot-swap:** A browser session boots into either legacy `selkies-dashboard` or Rust `selkies-ui`. Runtime hot-swapping between the two engines is intentionally unsupported to avoid dual DOM/canvas input owners and duplicated state machines.
+- **Allow-listed Rust shell switching:** Inside `selkies-ui`, [`ShellPolicy`](../../crates/selkies-ui/src/contract.rs) defines `default_shell` and a deduplicated `allowed` list over `UiShellId` (`tactile`, `aura`, `vector01`, `pulse`). Normalization guarantees `default_shell` is always admitted and falls back to `[default_shell]` when `allowed` is empty. `ShellPolicy::can_switch()` returns `true` only when `allowed.len() > 1`; configuring a single allowed shell locks the session and disables live shell switching in every shell and host bridge.
+
+## Native Clients Across Desktop and Mobile
+
+All native clients share `selkies-client-core` and `selkies-ui`, differing only in their platform host shell and [`ClientCapabilities`](../../crates/selkies-ui/src/contract.rs) profile:
+
+| Platform Group | Capabilities Profile | Seamless Mode | Multi-Monitor | Sealskin Hub | QR Scan |
+| --- | --- | --- | --- | --- | --- |
+| Web (`selkies-ui-wasm`) | `ClientCapabilities::web()` | `false` | `false` | `false` | `false` |
+| Linux, Windows, macOS (`selkies-client` / `selkies-app`) | `ClientCapabilities::desktop_native()` | `true` | `true` | `true` | `false` |
+| Android, iOS (`selkies-app` + `selkies-client-core` mobile hosts) | `ClientCapabilities::mobile_native()` | `false` | `false` | `true` | `true` |
+
+Mobile clients omit Seamless mode completely (`supports_seamless == false`) and gate display mode transitions through `ClientCapabilities::allows_display_mode`. Input ownership transitions cleanly across `Hub`, `Streaming`, `GamingLock`, and `OsdCaptured` so touch overlays, connection hubs, and relative gaming pointer locks never fight over events.
+
+## File-Driven Quality Presets
+
+Quality presets are externalized from Day 1 through [`PresetCatalog`](../../crates/selkies-ui/src/presets.rs):
+
+- **Placeholder defaults:** `PresetCatalog::placeholders()` provides four concise placeholder presets (`placeholder_crisp`, `placeholder_balanced`, `placeholder_low_bandwidth`, `placeholder_cinema`) used only when no external catalog path is configured.
+- **File override:** Operators point a server or client file path setting at a JSON catalog file loaded via `PresetCatalog::load_file`.
+- **Bounded, validated parsing:** `PresetCatalog::from_json_bytes` and `PresetCatalog::load_file` enforce `MAX_PRESET_FILE_BYTES` (256 KiB via metadata check and capped `Read::take`), `MAX_PRESETS` (32), schema `version == 1`, unique ASCII `[a-zA-Z0-9_-]` identifiers up to 64 characters, and non-empty labels up to 64 characters.
+- **Settings precedence:** Effective stream parameters follow `SettingPrecedence` from highest to lowest: `Locked`, `ExplicitClient`, `ServerOverride`, `Conditional`, and `ServerDefault`.
+
+## Virtual-Carved Seamless Mode
+
+Desktop native clients support Seamless mode without encoding separate video streams per window:
+
+1. **Single full-frame encode with black clear:** The server continues capturing and encoding one full-frame video stream over a black cleared background, preserving hardware encoder throughput, single-stream bitrate control, and low-latency pacing.
+2. **Authoritative `DesktopView` push diffs:** `selkies-wm` already maintains the full window tree (`pixelflux::wm::DesktopView`). In Seamless mode, the server streams monotonic [`SeamlessWindowEvent`](../../crates/selkies-ui/src/contract.rs) messages (`Full` snapshots and `Delta` upserts/removals) carrying `SeamlessWindowMeta` for every `Toplevel`, `Popup`, `OverrideRedirect`, and `Notification` surface, including geometry, z-order, parent links, focus, icon hash, and state flags.
+3. **Chromeless local OS windows:** For each visible remote window, the native client creates a chromeless local OS window with zero native OS title bars. Each surface carves its `rect` directly out of the single decoded GPU video frame texture so remote server-side frames, client-side decorations, dropdown menus, and notifications render seamlessly without double title bars or frame-to-frame sync drift.
+4. **Bidirectional window actions:** Local moves, resizes, focus changes, raises, minimize/maximize toggles, and close requests emit [`WmAction`](../../crates/selkies-ui/src/contract.rs) commands back to `selkies-wm`.
+
+## GPU Display-List and 80-Byte `UiInstance` ABI
+
+[`crates/selkies-ui/src/batch.rs`](../../crates/selkies-ui/src/batch.rs) defines the rendering boundary between UI layout and every GPU backend (WebGL 2, OpenGL, and Metal):
+
+- **`UiFrame` batching:** Each frame records an optional `clear_color`, ordered `UiCmd` operations (`Clip`, `Unclip`, `Rect`, `Image`, `Glyph`), and texture atlas deltas (`uploads` as `Full` or `SubRect` in `Rgba8` or `Alpha8`, plus `releases`).
+- **Zero-draw-call idle invariant:** When a shell is hidden or unchanged and neither `clear_color` nor `cmds` is populated, `UiFrame::is_empty()` returns `true` and the backend skips pipeline binding and draw submission entirely. `UiFrame::clear()` resets the frame for reuse without freeing backing `Vec` allocations.
+- **Packed 80-byte `UiInstance` layout:** Renderers lower `UiCmd::Rect`, `UiCmd::Image`, and `UiCmd::Glyph` into a `#[repr(C)]` array of 80-byte `UiInstance` structs (`5 x [f32; 4]`) bound as five instanced `vec4` attributes:
+
+| Offset (bytes) | Field | Type | Contents |
+| --- | --- | --- | --- |
+| `0..16` | `rect` | `[f32; 4]` | Destination quad `[x, y, w, h]` in logical pixels |
+| `16..32` | `uv` | `[f32; 4]` | Normalized texture coordinates `[u0, v0, u1, v1]` |
+| `32..48` | `color_a` | `[f32; 4]` | Primary RGBA color (solid fill, gradient start, image tint, or glyph color) |
+| `48..64` | `color_b` | `[f32; 4]` | Secondary RGBA color (gradient end or border color) |
+| `64..80` | `params` | `[f32; 4]` | `[kind, radius, border_width, extra]` selecting solid, gradient, image, or alpha-glyph shading |
