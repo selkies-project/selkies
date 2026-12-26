@@ -10775,6 +10775,7 @@ class WorkerWebSocket {
                 if (!isDisplayConfig(payload)) throw new Error('not a display configuration');
 
                 latestDisplayLayouts = payload.layouts || null;
+                window.postMessage({ type: 'displaysUpdate', displays: payload.displays ?? [] }, window.location.origin);
                 serverWayland = !!payload.wayland;
                 serverFingerScroll = !!payload.finger_scroll;
                 if (window.webrtcInput && window.webrtcInput.setFingerScroll) {

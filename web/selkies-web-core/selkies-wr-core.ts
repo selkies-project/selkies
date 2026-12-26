@@ -3986,6 +3986,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			webrtc.ondisplayconfig = (config: DisplayConfig): void => {
 				const displays = (config && config.displays) || [];
 				latestDisplayLayouts = (config && config.layouts) || null;
+				window.postMessage({ type: 'displaysUpdate', displays }, window.location.origin);
 				serverWayland = !!(config && config.wayland);
 				serverFingerScroll = !!(config && config.finger_scroll);
 				if (input && input.setFingerScroll) input.setFingerScroll(serverFingerScroll);

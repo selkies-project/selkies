@@ -209,7 +209,7 @@ export function ToolboxMenu({ open, onOpenChange, side = "bottom", tooltipSide, 
             </MenuSub>
           );
         })}
-        {primary && r.secondScreen && (
+        {primary && d.canAddScreen && (
           <>
             <MenuSeparator />
             {r.secondScreenDuplicate ? (
