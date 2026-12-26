@@ -256,8 +256,10 @@ While this instruction assumes that you are installing this project systemwide, 
 git clone https://github.com/selkies-project/selkies.git && cd selkies
 apt-get update && apt-get install --no-install-recommends -y build-essential
 make -C addons/input-interposer && PREFIX=/usr make -C addons/input-interposer install
-cd addons/fake-udev && make && cp libudev.so.1.0.0-fake libudev.so.1 libudev.so /usr/lib/$(gcc -print-multiarch)/
+make -C addons/fake-udev && install -Dm755 addons/fake-udev/libudev.so.1.0.0-fake /opt/lib/libudev.so.1.0.0-fake
 ```
+
+Keep the fake `libudev` out of the system's library directories: under the name `libudev.so.1` there it would take the place of the system's own for every program of the machine.
 
 On `x86_64`, add `apt-get install -y gcc-multilib && make -C addons/input-interposer install32` (and `make all32` in `addons/fake-udev`) for 32-bit applications such as most of the Steam and Wine catalog, since `/usr/$LIB` resolves per process bitness. Container images built on the `.deb`, `.rpm`, `.apk` or `.pkg.tar.zst` package need neither step: each of them already carries the interposer, and the `.deb` and `.rpm` carry the 32-bit variant too.
 
@@ -277,7 +279,8 @@ export DISPLAY="${DISPLAY:-:0}"
 # webcam if the client's camera is forwarded into it
 export SELKIES_INTERPOSER='/usr/$LIB/selkies_input_interposer.so'
 export SELKIES_WEBCAM_INTERPOSER='/usr/$LIB/selkies_v4l2_interposer.so'
-export LD_PRELOAD="${SELKIES_INTERPOSER}:${SELKIES_WEBCAM_INTERPOSER}${LD_PRELOAD:+:${LD_PRELOAD}}"
+export FAKE_UDEV_LIB=/opt/lib/libudev.so.1.0.0-fake  # /opt/selkies/lib/selkies/preload/libudev.so.1.0.0-fake from a package
+export LD_PRELOAD="${SELKIES_INTERPOSER}:${FAKE_UDEV_LIB}:${SELKIES_WEBCAM_INTERPOSER}${LD_PRELOAD:+:${LD_PRELOAD}}"
 sudo mkdir -pm1777 /dev/input
 
 # Commented sections are optional but may be mandatory based on setup

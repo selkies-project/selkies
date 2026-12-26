@@ -15,8 +15,10 @@ On this backend Selkies delivers the gamepads, and the keyboard and pointer copi
 git clone https://github.com/selkies-project/selkies.git && cd selkies
 apt-get update && apt-get install --no-install-recommends -y build-essential
 make -C addons/input-interposer && PREFIX=/usr make -C addons/input-interposer install
-cd addons/fake-udev && make && cp libudev.so.1.0.0-fake libudev.so.1 libudev.so /usr/lib/$(gcc -print-multiarch)/
+make -C addons/fake-udev && install -Dm755 addons/fake-udev/libudev.so.1.0.0-fake /opt/lib/libudev.so.1.0.0-fake
 ```
+
+Keep the fake `libudev` out of the system's library directories: under the name `libudev.so.1` there it would take the place of the system's own for every program of the machine. A native package has it at `/opt/selkies/lib/selkies/preload/libudev.so.1.0.0-fake`.
 
 The `/dev/input` directory has to exist for the Input Interposer to augment it:
 
@@ -30,7 +32,8 @@ The following environment variables are required to be set in the environment ea
 
 ```bash
 export SELKIES_INTERPOSER='/usr/$LIB/selkies_input_interposer.so'
-export LD_PRELOAD="${SELKIES_INTERPOSER}${LD_PRELOAD:+:${LD_PRELOAD}}"
+export FAKE_UDEV_LIB=/opt/lib/libudev.so.1.0.0-fake
+export LD_PRELOAD="${SELKIES_INTERPOSER}:${FAKE_UDEV_LIB}${LD_PRELOAD:+:${LD_PRELOAD}}"
 ```
 
 You can replace `/usr/$LIB/selkies_input_interposer.so` with any non-root path of your choice for the interposer library.
