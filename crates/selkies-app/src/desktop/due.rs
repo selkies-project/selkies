@@ -23,6 +23,10 @@ impl DesktopApp {
     fn is_hurried(&self) -> bool {
         self.seamless.is_some()
             || self.front.is_hurried()
+            || self
+                .secondaries
+                .values()
+                .any(|second| second.display.waits())
             || self.keys.holds_any()
             || self.hands_are_down()
             || self.plays_a_game()

@@ -75,6 +75,12 @@ impl RemoteDisplay {
         self.backlog.lock().say(&self.says, verb);
     }
 
+    /// Whether something waits for the connection to take it.
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        self.backlog.lock().waits()
+    }
+
     /// The next event that has come already. Asked for now and then, which also sends on what
     /// waited for the connection.
     pub fn try_next(&mut self) -> Option<DisplayEvent> {

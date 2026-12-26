@@ -1618,9 +1618,10 @@ impl FrontController {
         }
     }
 
-    /// Whether something is held for a moment that is soon over: a chord, or keys behind a paste.
+    /// Whether something is held for a moment that is soon over: a chord, keys behind a paste, or
+    /// what the user did while the connection took nothing.
     pub fn is_hurried(&self) -> bool {
-        self.chord_end.is_some() || self.held_keys.lock().waits()
+        self.chord_end.is_some() || self.held_keys.lock().waits() || self.backlog.lock().waits()
     }
 
     /// Takes a verb for `display`, the primary where it is none, and returns it where it goes at once:
@@ -4996,6 +4997,8 @@ mod tests {
         let picked = json!({ "encoder": "vp8enc" });
         front.send_settings(picked.as_object().cloned().unwrap_or_default());
 
+        assert!(front.is_hurried(), "the window does not sleep on it");
+
         let mut heard = Vec::new();
         while let Ok(command) = cmd_rx.try_recv() {
             heard.push(match command {
@@ -5020,6 +5023,7 @@ mod tests {
             r#"{"encoder":"vp8enc"}"#,
         ];
         assert_eq!(heard, due);
+        assert!(!front.is_hurried());
     }
 
     #[test]

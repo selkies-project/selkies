@@ -72,6 +72,12 @@ impl<T: Waits> Backlog<T> {
         self.go(queue);
     }
 
+    /// Whether something waits. Nothing tells of the room it waits for, so who has it looks often.
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     /// Put what waits into `queue`, as far as there is room. Called now and then, as nothing else
     /// tells of the room.
     pub fn go(&mut self, queue: &Sender<T>) {
