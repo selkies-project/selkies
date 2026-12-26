@@ -115,6 +115,9 @@ if (window.MediaDevices) MediaDevices.prototype.getUserMedia = () => {
   return Promise.reject(new DOMException('refused', 'NotAllowedError'));
 };`;
 
+/** Keeps the settings the core last handed the dashboard. */
+const SETTINGS_JS = "window.addEventListener('message', (e) => { if (e.data?.type === 'serverSettings') window.__settings ??= e.data; });";
+
 async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
     const tag = `${engine}-${mode}`;
     const res = new Checks(`rust-interface-${tag}`);
@@ -135,6 +138,7 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';` });
         await ctx.addInitScript({ content: WIRE_TAP_JS });
         await ctx.addInitScript({ content: ASKED_JS });
+        await ctx.addInitScript({ content: SETTINGS_JS });
         const page = await ctx.newPage();
         const errors: string[] = [];
         page.on('pageerror', (e) => errors.push(e.message));
@@ -200,6 +204,13 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         await press(page, 'set:enable_binary_clipboard');
         res.check('but not where pictures are off', await shows(page, 'tool:clipboard:picture', true));
         await press(page, 'set:enable_binary_clipboard');
+
+        // What a host that streams its own monitors has.
+        await ev(page, `window.postMessage({ ...window.__settings, payload: { ...window.__settings.payload, server_os: { value: 'windows' },
+            second_screen: { value: true } } }, window.location.origin)`);
+        await press(page, 'tab:1');
+        res.check('a second screen can show the same picture', await shows(page, 'tool:display:duplicate'));
+        await ev(page, 'window.postMessage(window.__settings, window.location.origin)');
 
         // What a screen reader has of it: the same controls as elements, used through them.
         const words = page.locator('.selkies-ui-words');

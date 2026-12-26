@@ -28,8 +28,11 @@ const HELD = [['Control', 'ControlLeft', 'CTRL'], ['Alt', 'AltLeft', 'ALT'], ['M
 
 /** Whatever shows or arranges the host's displays. */
 function displayTools({ dashboard: d, displays }: Session): Tool[] {
-  if (displays.length === 0) return [];
   const card = 'displays';
+  // A second window with the same picture, which only a host that streams its own monitors has.
+  const duplicate: Tool[] = d.renderable.secondScreenDuplicate && d.canAddScreen && !d.isSecondaryDisplay && !d.isViewer && !d.isViewShare
+    ? [{ card, id: 'display:duplicate', name: t('sections.screen.duplicateScreenTitle'), on: null, run: d.duplicateScreen }] : [];
+  if (displays.length === 0) return duplicate;
   const tools: Tool[] = displays.map(({ id, label }) => ({
     card, id: `display:${id}`, name: label, on: !d.gridView && id === d.displayId, run: () => { d.switchDisplay(id); },
   }));
@@ -42,7 +45,7 @@ function displayTools({ dashboard: d, displays }: Session): Tool[] {
   if (d.renderable.secondScreenDuplicate && hostMonitorPanels()) {
     tools.push({ card, id: 'display:manager', name: t('sections.screen.displayManagerMenu'), on: null, run: () => { d.openDialog('displays'); } });
   }
-  return tools;
+  return [...tools, ...duplicate];
 }
 
 /** What puts a picture on the session's clipboard, where it takes pictures. */
