@@ -112,7 +112,7 @@ fn beside(at: (i32, i32), inner: PhysicalSize<u32>, outer: PhysicalSize<u32>) ->
 }
 
 #[cfg(target_os = "android")]
-pub use android::{activity, ask, belongs_to, keep_on, with_env};
+pub use android::{activity, ask, belongs_to, class, keep_on, with_env};
 
 /// Android's insets, which only its views know. They are read on the thread the views belong to
 /// and kept here for the thread that draws.
@@ -122,7 +122,7 @@ mod android {
     use std::time::{Duration, Instant};
 
     use android_activity::AndroidApp;
-    use jni::objects::{JObject, JValue};
+    use jni::objects::{JClass, JObject, JString, JValue};
     use jni::refs::Global;
     use jni::{jni_sig, jni_str};
     use parking_lot::Mutex;
@@ -306,6 +306,36 @@ mod android {
             }
             found
         })
+    }
+
+    /// The class of the package's own that is called `name`. The activity's class is the system's,
+    /// whose loader does not know the package's classes.
+    pub fn class<'a>(
+        env: &mut jni::Env<'a>,
+        app: &AndroidApp,
+        name: &jni::strings::JNIStr,
+    ) -> jni::errors::Result<JClass<'a>> {
+        let activity: jni::sys::jobject = app.activity_as_ptr().cast();
+        // SAFETY: a global reference to the activity, which `app` holds.
+        let activity = unsafe { env.as_cast_raw::<Global<JObject<'_>>>(&activity)? };
+        let loader = env
+            .call_method(
+                activity.as_ref(),
+                jni_str!("getClassLoader"),
+                jni_sig!(() -> java.lang.ClassLoader),
+                &[],
+            )?
+            .l()?;
+        let name = JString::from_jni_str(env, name)?;
+        let class = env
+            .call_method(
+                &loader,
+                jni_str!("loadClass"),
+                jni_sig!((java.lang.String) -> java.lang.Class),
+                &[JValue::Object(&name)],
+            )?
+            .l()?;
+        env.cast_local::<JClass<'_>>(class)
     }
 
     /// The window of the activity.

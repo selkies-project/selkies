@@ -60,6 +60,8 @@ pub mod mobile;
 #[cfg(target_os = "linux")]
 mod motion_x11;
 #[cfg(not(target_family = "wasm"))]
+mod opened;
+#[cfg(not(target_family = "wasm"))]
 pub mod painter;
 #[cfg(any(target_os = "android", test))]
 mod permission;

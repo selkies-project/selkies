@@ -1367,6 +1367,7 @@ impl DesktopApp {
                 }
             }
             WindowEvent::Focused(true) => {
+                self.follow_opened();
                 if std::mem::take(&mut self.front.ui.state.covered) {
                     self.front.ui.mark_dirty();
                 }
@@ -1802,6 +1803,19 @@ impl DesktopApp {
         }
     }
 
+    /// Asks about what another program opened with this one, if any did.
+    fn follow_opened(&mut self) {
+        match crate::opened::take() {
+            Some(Ok(link)) => self.front.open_link(link),
+            Some(Err(err)) => {
+                log::warn!(target: "desktop", "what was opened leads nowhere: {err}");
+                self.front
+                    .notice(ToastLevel::Error, "client.badAddress", "");
+            }
+            None => {}
+        }
+    }
+
     /// The system puts the program away. It may take its time next, so the server is told at once.
     fn put_away(&mut self) {
         let now = Instant::now();
@@ -2115,7 +2129,16 @@ impl DesktopApp {
 }
 
 impl ApplicationHandler for DesktopApp {
+    #[cfg(target_os = "ios")]
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
+        // What started the program comes right after.
+        if cause == winit::event::StartCause::Init {
+            crate::opened::listen();
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.follow_opened();
         (self.away, self.looked) = (false, None);
         if let Some(p) = &self.primary {
             p.window.request_redraw();

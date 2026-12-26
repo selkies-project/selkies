@@ -119,25 +119,7 @@ fn ask(env: &mut Env<'_>, app: &AndroidApp, shown: bool, secret: bool) -> jni::e
     let activity: jni::sys::jobject = app.activity_as_ptr().cast();
     // SAFETY: a global reference to the activity, which `app` holds.
     let activity = unsafe { env.as_cast_raw::<Global<JObject<'_>>>(&activity)? };
-    // The activity's class is the system's, whose loader does not know the package's classes
-    let loader = env
-        .call_method(
-            activity.as_ref(),
-            jni_str!("getClassLoader"),
-            jni_sig!(() -> java.lang.ClassLoader),
-            &[],
-        )?
-        .l()?;
-    let name = JString::from_jni_str(env, jni_str!("org.selkies.client.Writing"))?;
-    let class = env
-        .call_method(
-            &loader,
-            jni_str!("loadClass"),
-            jni_sig!((java.lang.String) -> java.lang.Class),
-            &[JValue::Object(&name)],
-        )?
-        .l()?;
-    let class = env.cast_local::<JClass<'_>>(class)?;
+    let class = crate::surface::class(env, app, jni_str!("org.selkies.client.Writing"))?;
     if !KNOWN.swap(true, Ordering::Relaxed) {
         // SAFETY: both methods are static and declared in the class as they are here.
         unsafe { env.register_native_methods(&class, &METHODS)? };

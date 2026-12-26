@@ -548,7 +548,16 @@ fn parse_selkies_scheme(parsed: &Url) -> HandlerResult<HandoffIntent> {
 
 /// Parses a `.selkies` / `.sealskin` JSON handoff descriptor file into a [`HandoffIntent`].
 pub fn parse_handoff_file(path: &Path) -> HandlerResult<HandoffIntent> {
-    let raw = fs::read_to_string(path)?;
+    parse_handoff_text(&fs::read_to_string(path)?).map_err(|err| match err {
+        HandlerError::InvalidIntent(why) => {
+            HandlerError::InvalidIntent(format!("{}: {why}", path.display()))
+        }
+        err => err,
+    })
+}
+
+/// Parses what such a file says.
+pub fn parse_handoff_text(raw: &str) -> HandlerResult<HandoffIntent> {
     let trimmed = raw.trim();
     if trimmed.starts_with("selkies://")
         || trimmed.starts_with("https://")
@@ -560,10 +569,7 @@ pub fn parse_handoff_file(path: &Path) -> HandlerResult<HandoffIntent> {
     }
 
     let payload: HandoffFilePayload = serde_json::from_str(trimmed).map_err(|e| {
-        HandlerError::InvalidIntent(format!(
-            "failed to parse handoff file {}: {e}",
-            path.display()
-        ))
+        HandlerError::InvalidIntent(format!("failed to parse the handoff file: {e}"))
     })?;
 
     let is_sealskin = payload

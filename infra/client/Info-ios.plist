@@ -39,6 +39,58 @@
   <string>15.0</string>
   <key>LSRequiresIPhoneOS</key>
   <true/>
+  <!-- A link connects to nothing before the user says so (crates/selkies-app/src/opened.rs) -->
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>org.selkies.client</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>selkies</string>
+      </array>
+    </dict>
+  </array>
+  <key>UTExportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>org.selkies.session</string>
+      <key>UTTypeDescription</key>
+      <string>Selkies session</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.data</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>selkies</string>
+          <string>sealskin</string>
+        </array>
+        <key>public.mime-type</key>
+        <string>application/x-selkies-session</string>
+      </dict>
+    </dict>
+  </array>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Selkies session</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>org.selkies.session</string>
+      </array>
+      <key>LSHandlerRank</key>
+      <string>Owner</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+    </dict>
+  </array>
+  <key>LSSupportsOpeningDocumentsInPlace</key>
+  <false/>
   <key>UIDeviceFamily</key>
   <array>
     <integer>1</integer>

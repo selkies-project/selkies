@@ -73,7 +73,8 @@ cp infra/client/android-theme.xml "${WORK}/res/values/theme.xml"
 "${TOOLS}/aapt2" compile --dir "${WORK}/res" -o "${WORK}/res.zip"
 "${TOOLS}/aapt2" link -I "${PLATFORM}" --manifest infra/client/AndroidManifest.xml --min-sdk-version "${API}" \
     --target-sdk-version 35 --version-name "${VERSION}" --version-code "${CODE}" -o "${WORK}/bare.apk" "${WORK}/res.zip"
-# The view the keyboard on the screen writes in (infra/client/android), the only Java there is
+# The view the keyboard on the screen writes in, and what takes links (infra/client/android), the only
+# Java there is
 rm -rf "${WORK}/classes" "${WORK}/dex"
 mkdir -p "${WORK}/classes" "${WORK}/dex"
 javac --release 11 -Xlint:all,-options -classpath "${PLATFORM}" -d "${WORK}/classes" \

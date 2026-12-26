@@ -6,8 +6,8 @@
 
   infra/client/android.sh gives it the versions. The program is a library, which the system's
   own NativeActivity loads (crates/selkies-client/src/lib.rs). The only Java in the package is the
-  view the keyboard on the screen writes in (infra/client/android).
-  It takes no links and no file types.
+  view the keyboard on the screen writes in, and what takes a link or a file (infra/client/android).
+  A link connects to nothing before the user says so.
   Every change of the system is the program's own to take (configChanges): for one that is not
   named, as the phone finding its network, the system would make the activity anew.
 -->
@@ -29,6 +29,29 @@
       <intent-filter>
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+    <!-- Any program may open a link with it, so it is the only other thing one may start -->
+    <activity android:name="org.selkies.client.Opened" android:exported="true"
+        android:theme="@android:style/Theme.NoDisplay" android:noHistory="true"
+        android:excludeFromRecents="true" android:taskAffinity="">
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="selkies" />
+      </intent-filter>
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:scheme="content" android:mimeType="application/x-selkies-session" />
+      </intent-filter>
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:scheme="content" android:host="*" android:mimeType="application/octet-stream" />
+        <data android:pathPattern=".*\\.selkies" />
+        <data android:pathPattern=".*\\.sealskin" />
       </intent-filter>
     </activity>
   </application>

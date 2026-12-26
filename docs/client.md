@@ -46,7 +46,7 @@ selkies-client --connect https://192.168.0.10:8080 --username ubuntu --password 
 
 The window opens where you left it, whole on a screen that is there. It has no title bar: the hub's header moves it and has the buttons to minimize, maximize, and close, and while you are in a desktop a bar with the same buttons comes down as the pointer touches the upper edge.
 
-It takes no links from other programs unless you ask: `selkies-client --register-handlers` has your system open `selkies://` links with it, as the box in the Windows installer does, and `--unregister-handlers` undoes that. A link, or a `.selkies` file, says where it leads and connects only once you agree, unless it leads to a server you have saved. The macOS application cannot take them yet.
+On a computer it takes no links from other programs unless you ask: `selkies-client --register-handlers` has your system open `selkies://` links with it, as the box in the Windows installer does, and `--unregister-handlers` undoes that. A link, or a `.selkies` file, says where it leads and connects only once you agree, unless it leads to a server you have saved. The Android and iOS packages take both without being asked to. The macOS application cannot take them yet.
 
 ## What works where
 

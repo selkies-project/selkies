@@ -30,7 +30,7 @@
 #   SELKIES_SESSION_DISPLAYS  the numbers of the two X servers ("91 92")
 #   SELKIES_SESSION_PORT      the server's port (18480)
 #   SELKIES_SESSION_PENDING   what the client cannot do there yet, of "tap", "text", "away",
-#                             "copies", "keyboard", and "full": tried all the same, and a warning where it fails
+#                             "copies", "keyboard", "full", and "link": tried all the same, and a warning where it fails
 set -eu
 
 SERVER="${1:?usage: verify-client-session.sh <server program> <folder> android|x11 [<program>]}"
@@ -62,7 +62,7 @@ end() {
     [ -z "${volume}" ] || hdiutil detach -quiet -force "${volume}" || true
 }
 
-# Says that $1, one of "picture", "away", "tap", "text", "copies", "keyboard", and "full", failed, and with what: $2
+# Says that $1, one of "picture", "away", "tap", "text", "copies", "keyboard", "full", and "link", failed, and with what: $2
 fail() {
     case " ${SELKIES_SESSION_PENDING:-} " in
         *" $1 "*) echo "::warning::pending: $2" ;;
@@ -377,6 +377,25 @@ if [ "${WHERE}" = android ]; then
     else
         echo "ok: full screen leaves nothing to the system but the cutout: ${cutout:-0 0 0 0}"
     fi
+
+    # A link that another program opens reaches the program while it runs, and as it starts, and then
+    # leads to no server before its user says so
+    link() {
+        adb logcat -c
+        adb shell "am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d 'selkies://connect?url=http://10.0.2.2:${CLIENTS_PORT}'"
+        sleep 10
+        look "${OUT}/link-$1"
+        if adb logcat -d | grep -q 'another program opened a link'; then
+            echo "ok: a link reaches the program as it $1"
+        else
+            fail link "a link did not reach the program as it $1"
+        fi
+    }
+    link runs
+    adb shell am force-stop "${NAME}"
+    adb shell "setprop debug.selkies.open ''"
+    link starts
+    ! adb logcat -d | grep -q 'the session runs over' || fail link "a link was followed without a question"
 fi
 if [ -n "${failed}" ]; then
     echo "the client says:"
