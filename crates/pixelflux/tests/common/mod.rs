@@ -204,7 +204,7 @@ pub mod observer {
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, PoisonError, RwLock};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -264,8 +264,19 @@ pub mod observer {
         }
     }
 
+    /// Who reads a connection that several windows share. A window opens with calls that wait for
+    /// their answers without a limit, and one of those waits for good where another window's thread
+    /// reads its answer in between.
+    #[derive(Default)]
+    struct Reading {
+        /// A window opens: the others leave the connection to it.
+        opening: AtomicBool,
+        by: RwLock<()>,
+    }
+
     pub struct Observer {
         shared: Arc<Mutex<Shared>>,
+        reading: Arc<Reading>,
         stop: Arc<AtomicBool>,
         draws: Arc<AtomicBool>,
         hides: Arc<AtomicBool>,
@@ -281,10 +292,10 @@ pub mod observer {
                 .map_err(|e| format!("{}: {e}", socket.display()))
                 .and_then(|stream| Connection::from_socket(stream).map_err(|e| e.to_string()));
             match conn {
-                Ok(conn) => Self::on(Some(conn), output),
+                Ok(conn) => Self::on(Some(conn), Arc::default(), output),
                 Err(e) => {
                     eprintln!("observer: {e}");
-                    Self::on(None, output)
+                    Self::on(None, Arc::default(), output)
                 }
             }
         }
@@ -292,10 +303,10 @@ pub mod observer {
         /// Another window of the same client, fullscreen on the `output`th output; the client
         /// stays connected until both are dropped.
         pub fn beside(&self, output: usize) -> Self {
-            Self::on(self.conn.clone(), output)
+            Self::on(self.conn.clone(), self.reading.clone(), output)
         }
 
-        fn on(conn: Option<Connection>, output: usize) -> Self {
+        fn on(conn: Option<Connection>, reading: Arc<Reading>, output: usize) -> Self {
             let shared = Arc::new(Mutex::new(Shared::default()));
             let stop = Arc::new(AtomicBool::new(false));
             let draws = Arc::new(AtomicBool::new(false));
@@ -303,9 +314,10 @@ pub mod observer {
             let thread = {
                 let (shared, stop, draws) = (shared.clone(), stop.clone(), draws.clone());
                 let (hides, conn) = (hides.clone(), conn.clone());
+                let reading = reading.clone();
                 thread::spawn(move || {
                     if let Some(conn) = conn
-                        && let Err(e) = run(&conn, output, shared, &stop, draws, &hides)
+                        && let Err(e) = run(&conn, &reading, output, shared, &stop, draws, &hides)
                     {
                         eprintln!("observer: {e}");
                     }
@@ -313,6 +325,7 @@ pub mod observer {
             };
             Self {
                 shared,
+                reading,
                 stop,
                 draws,
                 hides,
@@ -397,12 +410,15 @@ pub mod observer {
 
     fn run(
         conn: &Connection,
+        reading: &Reading,
         output: usize,
         shared: Arc<Mutex<Shared>>,
         stop: &AtomicBool,
         draws: Arc<AtomicBool>,
         hides: &AtomicBool,
     ) -> Result<(), String> {
+        reading.opening.store(true, Ordering::Relaxed);
+        let alone = reading.by.write().unwrap_or_else(PoisonError::into_inner);
         let (globals, mut queue) = registry_queue_init::<State>(conn).map_err(|e| e.to_string())?;
         let qh = queue.handle();
         let compositor: wl_compositor::WlCompositor = globals
@@ -470,6 +486,8 @@ pub mod observer {
         queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
         shared.lock().expect("the observer").mapped = Some((width, height, configured));
         state.drawn = Some((surface, buffer, width, height));
+        reading.opening.store(false, Ordering::Relaxed);
+        drop(alone);
         let fd = conn
             .backend()
             .poll_fd()
@@ -491,12 +509,18 @@ pub mod observer {
                 surface.commit();
             }
             conn.flush().map_err(|e| e.to_string())?;
+            if reading.opening.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            let reads = reading.by.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(guard) = queue.prepare_read() {
                 // SAFETY: one pollfd that outlives the call.
                 if unsafe { libc::poll(fds.as_mut_ptr(), 1, 100) } > 0 {
                     guard.read().map_err(|e| e.to_string())?;
                 }
             }
+            drop(reads);
             queue
                 .dispatch_pending(&mut state)
                 .map_err(|e| e.to_string())?;
