@@ -1,0 +1,1385 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! Async SealSkin end-user HTTP/HTTPS API client built on `hyper` and `hyper-rustls`.
+//!
+//! Shares [`selkies_client_core::tls::build_rustls_client_config`] so self-signed SealSkin
+//! servers verify cleanly under Trust-On-First-Use (TOFU) or exact SHA-256 certificate pinning.
+//!
+//! Supports both authentication modes transparently:
+//! - [`SealSkinAuth::ApplicationKey`]: attaches `Authorization: Bearer <key>` (with any `@host`
+//!   hint stripped) and `X-Sealskin-App: native` to plaintext JSON requests.
+//! - [`SealSkinAuth::KeyFile`]: automatically establishes an E2EE v2 session
+//!   (`POST /api/handshake/initiate` + `POST /api/handshake/exchange`), signs a fresh RS256 JWT
+//!   per request, attaches `X-Session-ID`, seals JSON request payloads and opens JSON response
+//!   [`Envelope`] payloads with AES-256-GCM, and performs a bounded one-shot re-handshake if the
+//!   server signals session expiry.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use bytes::Bytes;
+use http::{HeaderName, HeaderValue, Method, Request, StatusCode, header};
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use selkies_client_core::tls::build_rustls_client_config;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use url::Url;
+
+use crate::auth::{
+    APP_HEADER_NAME, APP_HEADER_VALUE, KeyFile, SealSkinAuth, ServerProfile, hex_encode_lower,
+};
+use crate::e2ee::{
+    E2eeSession, E2eeV2PinStore, Envelope, HandshakeExchangeResponse, HandshakeInitiateResponse,
+    MemoryE2eePinStore, PendingHandshake,
+};
+use crate::error::{Result, SealSkinError};
+use crate::session_origin::{SessionHandoff, session_host};
+
+/// Header carrying the active E2EE v2 session identifier on Key-File API requests.
+pub const SESSION_ID_HEADER: &str = "x-session-id";
+
+/// Header carrying a client-generated idempotency key on launch requests.
+pub const IDEMPOTENCY_KEY_HEADER: &str = "x-idempotency-key";
+
+/// Maximum JSON API response size (8 MiB).
+const MAX_JSON_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum binary media (icon / screenshot) response size (16 MiB).
+const MAX_BINARY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum transient gateway retries (`502`/`503`/`504`) for idempotent launch POSTs.
+const MAX_LAUNCH_GATEWAY_RETRIES: usize = 3;
+
+/// Response payload from `POST /api/admin/status`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AdminStatus {
+    /// Server status summary string (for example `"ok"`).
+    #[serde(default)]
+    pub status: String,
+    /// Optional SealSkin server version string.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Optional E2EE protocol version advertised by the server.
+    #[serde(default)]
+    pub e2ee: Option<u32>,
+    /// Optional session origin port advertised by the server.
+    #[serde(default)]
+    pub session_port: Option<u16>,
+    /// Optional primary session origin hostname advertised by the server.
+    #[serde(default)]
+    pub session_host: Option<String>,
+    /// Optional list of session hostnames / wildcard patterns advertised by the server.
+    #[serde(default)]
+    pub session_hosts: Vec<String>,
+    /// Optional authenticated username echoed by the server.
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Any additional status fields returned by the server.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Application catalog entry returned by `POST /api/applications`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Application {
+    /// Unique application identifier used for icon lookup and launch requests.
+    pub id: String,
+    /// Display name of the application.
+    #[serde(default)]
+    pub name: String,
+    /// Optional human-readable description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional catalog category label.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Optional container image name.
+    #[serde(default)]
+    pub image: Option<String>,
+    /// Optional icon path or identifier.
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Whether this application accepts URL launch handoffs.
+    #[serde(default)]
+    pub supports_url: bool,
+    /// Whether this application accepts file launch handoffs.
+    #[serde(default)]
+    pub supports_file: bool,
+    /// Optional MIME types accepted by this application.
+    #[serde(default)]
+    pub mime_types: Vec<String>,
+    /// Additional catalog metadata fields.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Active or recent SealSkin session returned by `GET /api/sessions`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    /// Unique session identifier.
+    #[serde(alias = "id")]
+    pub session_id: String,
+    /// Optional application identifier for this session.
+    #[serde(default)]
+    pub app_id: Option<String>,
+    /// Optional human-readable application name.
+    #[serde(default)]
+    pub app_name: Option<String>,
+    /// Session lifecycle state (for example `"running"`, `"starting"`, `"stopped"`).
+    #[serde(default)]
+    pub status: String,
+    /// Optional direct session URL or origin-relative path.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Optional Selkies bearer/session token for connecting directly to the session stream.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Optional session host override.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Optional session port override.
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Optional persistent home directory attached to this session.
+    #[serde(default)]
+    pub homedir: Option<String>,
+    /// Optional creation timestamp string.
+    #[serde(default)]
+    pub created_at: Option<String>,
+    /// Additional session fields returned by the server.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Request payload for `POST /api/launch/simple`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LaunchSimpleRequest {
+    /// Application identifier to launch.
+    pub app_id: String,
+    /// Optional persistent home directory name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub homedir: Option<String>,
+    /// Optional requested initial resolution string (for example `"1920x1080"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    /// Optional extra launch parameters.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Request payload for `POST /api/launch/url`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LaunchUrlRequest {
+    /// Application identifier to launch.
+    pub app_id: String,
+    /// Target URL to open inside the launched application session.
+    pub url: String,
+    /// Optional persistent home directory name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub homedir: Option<String>,
+    /// Optional extra launch parameters.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Request payload for `POST /api/launch/file`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LaunchFileRequest {
+    /// Application identifier to launch.
+    pub app_id: String,
+    /// Uploaded or server-visible file path to open in the launched application.
+    pub file_path: String,
+    /// Optional chunked-upload identifier returned by [`SealSkinClient::upload_in_chunks`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_id: Option<String>,
+    /// Optional persistent home directory name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub homedir: Option<String>,
+    /// Optional extra launch parameters.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Tagged launch payload accepted by [`SealSkinClient::launch_and_poll`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum LaunchRequest {
+    /// Simple application launch (`POST /api/launch/simple`).
+    Simple(LaunchSimpleRequest),
+    /// URL handoff application launch (`POST /api/launch/url`).
+    Url(LaunchUrlRequest),
+    /// File handoff application launch (`POST /api/launch/file`).
+    File(LaunchFileRequest),
+}
+
+/// Immediate response from `POST /api/launch/{simple,url,file}`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LaunchResponse {
+    /// Asynchronous launch progress identifier polled via `GET /api/launch/progress/{launch_id}`.
+    #[serde(default)]
+    pub launch_id: Option<String>,
+    /// Session identifier when already assigned.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Initial launch status string.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Optional direct session URL or path when immediately ready.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Optional Selkies session token when immediately ready.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Optional session port override.
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Optional informational message.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Additional response fields.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Status response returned by `GET /api/launch/progress/{launch_id}`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LaunchProgress {
+    /// Launch identifier echoed by the server.
+    #[serde(default)]
+    pub launch_id: Option<String>,
+    /// Current launch state (for example `"pending"`, `"starting"`, `"ready"`, `"failed"`).
+    #[serde(default)]
+    pub status: String,
+    /// Optional numeric progress indicator (`0.0..=100.0` or `0.0..=1.0`).
+    #[serde(default)]
+    pub progress: Option<f32>,
+    /// Optional current launch phase label.
+    #[serde(default)]
+    pub stage: Option<String>,
+    /// Optional status message.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Optional error description when `status` indicates failure.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Session identifier once the container/session is created.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Direct session URL or path once ready.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Optional Selkies session token once ready.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Optional session port override.
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Additional progress fields.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Terminal result returned by [`SealSkinClient::launch_and_poll`] once a session is ready.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchResult {
+    /// Ready SealSkin session identifier.
+    pub session_id: String,
+    /// Optional direct session URL or relative path returned by the server.
+    pub url: Option<String>,
+    /// Optional Selkies bearer/session token.
+    pub token: Option<String>,
+    /// Optional session port override.
+    pub port: Option<u16>,
+    /// Terminal launch status reported by the server.
+    pub status: String,
+}
+
+/// Request payload for `POST /api/sessions/{session_id}/send_file`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendFileRequest {
+    /// Target file name inside the session.
+    pub filename: String,
+    /// Optional server-side path returned by chunked upload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    /// Optional upload identifier returned by [`SealSkinClient::upload_in_chunks`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_id: Option<String>,
+    /// Optional inline base64 file content for small files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+}
+
+/// Response payload from `POST /api/sessions/{session_id}/send_file`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendFileResponse {
+    /// Delivery status string (for example `"ok"`).
+    #[serde(default)]
+    pub status: String,
+    /// Optional destination path inside the session.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Optional status message.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Persistent home directory descriptor returned by `/api/homedirs`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeDir {
+    /// Unique home directory name.
+    pub name: String,
+    /// Optional disk usage in bytes.
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    /// Optional creation or modification timestamp.
+    #[serde(default)]
+    pub created_at: Option<String>,
+    /// Additional server metadata.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Result returned after [`SealSkinClient::upload_in_chunks`] finishes all chunks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadResult {
+    /// Server-assigned upload identifier.
+    pub upload_id: String,
+    /// Original file name.
+    pub filename: String,
+    /// Optional server-side file path ready for `launch_file` or `send_file_to_session`.
+    #[serde(default)]
+    pub file_path: Option<String>,
+    /// Total bytes uploaded across all chunks.
+    pub bytes_uploaded: usize,
+    /// Total chunk count transmitted.
+    pub chunks_uploaded: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ApplicationsWire {
+    List(Vec<Application>),
+    Wrapped {
+        #[serde(alias = "apps")]
+        applications: Vec<Application>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SessionsWire {
+    List(Vec<SessionInfo>),
+    Wrapped { sessions: Vec<SessionInfo> },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HomeDirsWire {
+    List(Vec<HomeDir>),
+    Wrapped { homedirs: Vec<HomeDir> },
+}
+
+#[derive(Serialize)]
+struct UploadInitiateRequest<'a> {
+    filename: &'a str,
+    total_size: usize,
+    total_chunks: usize,
+    chunk_size: usize,
+}
+
+#[derive(Deserialize)]
+struct UploadInitiateResponse {
+    upload_id: String,
+}
+
+#[derive(Serialize)]
+struct UploadChunkRequest<'a> {
+    upload_id: &'a str,
+    chunk_index: usize,
+    total_chunks: usize,
+    data: String,
+}
+
+#[derive(Deserialize, Default)]
+struct UploadChunkResponse {
+    #[serde(default)]
+    file_path: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// Authenticated async HTTP/HTTPS client for the SealSkin end-user API.
+#[derive(Clone)]
+pub struct SealSkinClient {
+    http: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    base_url: Url,
+    base_prefix: String,
+    host_key: String,
+    profile: ServerProfile,
+    pin_store: Arc<dyn E2eeV2PinStore>,
+    e2ee_session: Arc<Mutex<Option<E2eeSession>>>,
+}
+
+impl std::fmt::Debug for SealSkinClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealSkinClient")
+            .field("base_url", &self.base_url.as_str())
+            .field("host_key", &self.host_key)
+            .field("profile", &self.profile)
+            .finish()
+    }
+}
+
+impl SealSkinClient {
+    /// Creates a new [`SealSkinClient`] from `profile` using an ephemeral in-memory E2EE v2
+    /// downgrade pin store.
+    pub fn new(profile: ServerProfile) -> Result<Self> {
+        Self::with_pin_store(profile, Arc::new(MemoryE2eePinStore::new()))
+    }
+
+    /// Creates a new [`SealSkinClient`] from `profile` with a caller-supplied persistent
+    /// [`E2eeV2PinStore`].
+    pub fn with_pin_store(
+        profile: ServerProfile,
+        pin_store: Arc<dyn E2eeV2PinStore>,
+    ) -> Result<Self> {
+        let (base_url, base_prefix, host_key) = parse_base_url(&profile.url, profile.api_port)?;
+        let tls_policy = profile.effective_tls_policy();
+        let tls_config = build_rustls_client_config(&tls_policy, &host_key)?;
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config((*tls_config).clone())
+            .https_or_http()
+            .enable_http1()
+            .build();
+        let http = Client::builder(TokioExecutor::new()).build(connector);
+
+        Ok(Self {
+            http,
+            base_url,
+            base_prefix,
+            host_key,
+            profile,
+            pin_store,
+            e2ee_session: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Returns the normalized HTTP(S) base URL of the SealSkin API server.
+    #[must_use]
+    pub const fn base_url(&self) -> &Url {
+        &self.base_url
+    }
+
+    /// Returns the canonical `"host:port"` key used for TLS TOFU pinning.
+    #[must_use]
+    pub fn host_key(&self) -> &str {
+        &self.host_key
+    }
+
+    /// Returns the underlying [`ServerProfile`].
+    #[must_use]
+    pub const fn profile(&self) -> &ServerProfile {
+        &self.profile
+    }
+
+    /// Ensures an E2EE v2 session is active (for [`SealSkinAuth::KeyFile`]) and returns its
+    /// `session_id`.
+    ///
+    /// Returns [`SealSkinError::Auth`] if the client is not configured with a [`KeyFile`].
+    pub async fn handshake(&self) -> Result<String> {
+        let key_file = match &self.profile.auth {
+            SealSkinAuth::KeyFile(kf) => kf.as_ref(),
+            _ => {
+                return Err(SealSkinError::Auth(
+                    "E2EE v2 handshake requires KeyFile authentication".to_owned(),
+                ));
+            }
+        };
+        let session = self.ensure_e2ee_session(key_file, false).await?;
+        Ok(session.session_id().to_owned())
+    }
+
+    /// Builds a [`SessionHandoff`] for a [`SessionInfo`] using this client's resolved host,
+    /// session port, and TLS verification policy.
+    #[must_use]
+    pub fn session_handoff(
+        &self,
+        session: &SessionInfo,
+        resolved_origin_host: Option<&str>,
+    ) -> SessionHandoff {
+        let origin_host = session_host(
+            self.base_url.as_str(),
+            resolved_origin_host.or(session.host.as_deref()),
+        );
+        let port = session
+            .port
+            .unwrap_or_else(|| self.profile.effective_session_port());
+        let mut handoff = SessionHandoff::new(&session.session_id, origin_host, port);
+        handoff.session_url.clone_from(&session.url);
+        handoff.token.clone_from(&session.token);
+        handoff
+            .tls_fingerprint
+            .clone_from(&self.profile.tls_fingerprint);
+        handoff.tls_policy = self.profile.effective_tls_policy();
+        handoff
+    }
+
+    /// Builds a [`SessionHandoff`] from a terminal [`LaunchResult`] using this client's resolved
+    /// host, session port, and TLS verification policy.
+    #[must_use]
+    pub fn launch_result_handoff(
+        &self,
+        launch: &LaunchResult,
+        resolved_origin_host: Option<&str>,
+    ) -> SessionHandoff {
+        let origin_host = session_host(self.base_url.as_str(), resolved_origin_host);
+        let port = launch
+            .port
+            .unwrap_or_else(|| self.profile.effective_session_port());
+        let mut handoff = SessionHandoff::new(&launch.session_id, origin_host, port);
+        handoff.session_url.clone_from(&launch.url);
+        handoff.token.clone_from(&launch.token);
+        handoff
+            .tls_fingerprint
+            .clone_from(&self.profile.tls_fingerprint);
+        handoff.tls_policy = self.profile.effective_tls_policy();
+        handoff
+    }
+
+    /// Queries server status via `POST /api/admin/status`.
+    pub async fn status(&self) -> Result<AdminStatus> {
+        self.request_json(
+            Method::POST,
+            "/api/admin/status",
+            Some(&serde_json::json!({})),
+            &[],
+        )
+        .await
+    }
+
+    /// Lists available applications from the catalog via `POST /api/applications`.
+    pub async fn list_applications(&self) -> Result<Vec<Application>> {
+        let wire: ApplicationsWire = self
+            .request_json(
+                Method::POST,
+                "/api/applications",
+                Some(&serde_json::json!({})),
+                &[],
+            )
+            .await?;
+        Ok(match wire {
+            ApplicationsWire::List(apps) => apps,
+            ApplicationsWire::Wrapped { applications } => applications,
+        })
+    }
+
+    /// Downloads an application's icon bytes via `GET /api/app_icon/{app_id}`.
+    pub async fn app_icon(&self, app_id: &str) -> Result<Bytes> {
+        let segment = validate_path_segment("app_id", app_id)?;
+        let route = format!("/api/app_icon/{segment}");
+        self.request_binary(Method::GET, &route).await
+    }
+
+    /// Lists active sessions via `GET /api/sessions`.
+    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
+        let wire: SessionsWire = self
+            .request_json::<(), _>(Method::GET, "/api/sessions", None, &[])
+            .await?;
+        Ok(match wire {
+            SessionsWire::List(sessions) => sessions,
+            SessionsWire::Wrapped { sessions } => sessions,
+        })
+    }
+
+    /// Stops and removes a running session via `DELETE /api/sessions/{session_id}`.
+    pub async fn stop_session(&self, session_id: &str) -> Result<()> {
+        let segment = validate_path_segment("session_id", session_id)?;
+        let route = format!("/api/sessions/{segment}");
+        let _: serde_json::Value = self
+            .request_json_or_empty(Method::DELETE, &route, None::<&()>, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// Launches a simple application session via `POST /api/launch/simple`.
+    pub async fn launch_simple(&self, req: &LaunchSimpleRequest) -> Result<LaunchResponse> {
+        self.request_json(Method::POST, "/api/launch/simple", Some(req), &[])
+            .await
+    }
+
+    /// Launches an application session to open a URL via `POST /api/launch/url`.
+    pub async fn launch_url(&self, req: &LaunchUrlRequest) -> Result<LaunchResponse> {
+        self.request_json(Method::POST, "/api/launch/url", Some(req), &[])
+            .await
+    }
+
+    /// Launches an application session to open a file via `POST /api/launch/file`.
+    pub async fn launch_file(&self, req: &LaunchFileRequest) -> Result<LaunchResponse> {
+        self.request_json(Method::POST, "/api/launch/file", Some(req), &[])
+            .await
+    }
+
+    /// Polls launch progress once via `GET /api/launch/progress/{launch_id}`.
+    pub async fn launch_progress(&self, launch_id: &str) -> Result<LaunchProgress> {
+        let segment = validate_path_segment("launch_id", launch_id)?;
+        let route = format!("/api/launch/progress/{segment}");
+        self.request_json::<(), _>(Method::GET, &route, None, &[])
+            .await
+    }
+
+    /// Performs a gateway-resilient launch with an `X-Idempotency-Key` header and polls
+    /// `GET /api/launch/progress/{launch_id}` until the session is ready or `timeout` elapses.
+    ///
+    /// Retries transient `502`/`503`/`504` gateway responses on the initial launch POST with the
+    /// same `X-Idempotency-Key` so duplicate sessions are never spawned.
+    pub async fn launch_and_poll(
+        &self,
+        request: &LaunchRequest,
+        poll_interval: Duration,
+        timeout: Duration,
+    ) -> Result<LaunchResult> {
+        let idempotency_key = generate_idempotency_key()?;
+        let extra_headers = [(IDEMPOTENCY_KEY_HEADER, idempotency_key.as_str())];
+        let deadline = Instant::now() + timeout;
+
+        let mut attempt = 0usize;
+        let launch_resp: LaunchResponse = loop {
+            let res = match request {
+                LaunchRequest::Simple(r) => {
+                    self.request_json(Method::POST, "/api/launch/simple", Some(r), &extra_headers)
+                        .await
+                }
+                LaunchRequest::Url(r) => {
+                    self.request_json(Method::POST, "/api/launch/url", Some(r), &extra_headers)
+                        .await
+                }
+                LaunchRequest::File(r) => {
+                    self.request_json(Method::POST, "/api/launch/file", Some(r), &extra_headers)
+                        .await
+                }
+            };
+            match res {
+                Ok(resp) => break resp,
+                Err(err)
+                    if is_transient_gateway_error(&err)
+                        && attempt < MAX_LAUNCH_GATEWAY_RETRIES
+                        && Instant::now() < deadline =>
+                {
+                    attempt += 1;
+                    let backoff = Duration::from_millis(100 * u64::try_from(attempt).unwrap_or(1));
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    tokio::time::sleep(backoff.min(remaining)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        };
+
+        // If the server already returned a ready session with no launch_id to poll, finish immediately.
+        if let Some(session_id) = launch_resp.session_id.clone()
+            && (launch_resp.launch_id.is_none()
+                || launch_resp
+                    .status
+                    .as_deref()
+                    .is_some_and(is_launch_ready_status))
+        {
+            return Ok(LaunchResult {
+                session_id,
+                url: launch_resp.url,
+                token: launch_resp.token,
+                port: launch_resp.port,
+                status: launch_resp.status.unwrap_or_else(|| "ready".to_owned()),
+            });
+        }
+
+        let launch_id = launch_resp.launch_id.ok_or_else(|| {
+            SealSkinError::LaunchFailed(
+                "launch response contained neither `launch_id` nor ready `session_id`".to_owned(),
+            )
+        })?;
+
+        loop {
+            let progress = match self.launch_progress(&launch_id).await {
+                Ok(p) => p,
+                Err(err) if is_transient_gateway_error(&err) && Instant::now() < deadline => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    tokio::time::sleep(poll_interval.min(remaining)).await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+
+            if is_launch_failed_status(&progress.status) {
+                let reason = progress
+                    .error
+                    .or(progress.message)
+                    .unwrap_or_else(|| format!("launch status `{}`", progress.status));
+                return Err(SealSkinError::LaunchFailed(reason));
+            }
+
+            if is_launch_ready_status(&progress.status) {
+                let session_id = progress
+                    .session_id
+                    .or(launch_resp.session_id.clone())
+                    .ok_or_else(|| {
+                        SealSkinError::LaunchFailed(
+                            "launch reached ready state without a `session_id`".to_owned(),
+                        )
+                    })?;
+                return Ok(LaunchResult {
+                    session_id,
+                    url: progress.url.or(launch_resp.url),
+                    token: progress.token.or(launch_resp.token),
+                    port: progress.port.or(launch_resp.port),
+                    status: progress.status,
+                });
+            }
+
+            if Instant::now() >= deadline {
+                return Err(SealSkinError::LaunchFailed(format!(
+                    "launch `{launch_id}` timed out while in state `{}`",
+                    progress.status
+                )));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            tokio::time::sleep(poll_interval.min(remaining)).await;
+        }
+    }
+
+    /// Sends a URL to an already running session via `POST /api/sessions/{session_id}/open_url`.
+    pub async fn open_url_in_session(&self, session_id: &str, url: &str) -> Result<()> {
+        let segment = validate_path_segment("session_id", session_id)?;
+        let route = format!("/api/sessions/{segment}/open_url");
+        let payload = serde_json::json!({ "url": url });
+        let _: serde_json::Value = self
+            .request_json_or_empty(Method::POST, &route, Some(&payload), &[])
+            .await?;
+        Ok(())
+    }
+
+    /// Delivers a file reference or inline payload to a running session via
+    /// `POST /api/sessions/{session_id}/send_file`.
+    pub async fn send_file_to_session(
+        &self,
+        session_id: &str,
+        req: &SendFileRequest,
+    ) -> Result<SendFileResponse> {
+        let segment = validate_path_segment("session_id", session_id)?;
+        let route = format!("/api/sessions/{segment}/send_file");
+        self.request_json(Method::POST, &route, Some(req), &[])
+            .await
+    }
+
+    /// Fetches a session thumbnail/screenshot image via `GET /api/sessions/{session_id}/screenshot`.
+    pub async fn session_screenshot(&self, session_id: &str) -> Result<Bytes> {
+        let segment = validate_path_segment("session_id", session_id)?;
+        let route = format!("/api/sessions/{segment}/screenshot");
+        self.request_binary(Method::GET, &route).await
+    }
+
+    /// Lists user persistent home directories via `GET /api/homedirs`.
+    pub async fn list_homedirs(&self) -> Result<Vec<HomeDir>> {
+        let wire: HomeDirsWire = self
+            .request_json::<(), _>(Method::GET, "/api/homedirs", None, &[])
+            .await?;
+        Ok(match wire {
+            HomeDirsWire::List(dirs) => dirs,
+            HomeDirsWire::Wrapped { homedirs } => homedirs,
+        })
+    }
+
+    /// Creates a new persistent home directory via `POST /api/homedirs`.
+    pub async fn create_homedir(&self, name: &str) -> Result<HomeDir> {
+        let clean = validate_path_segment("homedir", name)?;
+        let payload = serde_json::json!({ "name": clean });
+        self.request_json(Method::POST, "/api/homedirs", Some(&payload), &[])
+            .await
+    }
+
+    /// Deletes a persistent home directory via `DELETE /api/homedirs/{name}`.
+    pub async fn delete_homedir(&self, name: &str) -> Result<()> {
+        let clean = validate_path_segment("homedir", name)?;
+        let route = format!("/api/homedirs/{clean}");
+        let _: serde_json::Value = self
+            .request_json_or_empty(Method::DELETE, &route, None::<&()>, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// Uploads a file in bounded chunks via `POST /api/upload/initiate` followed by sequential
+    /// `POST /api/upload/chunk` requests.
+    pub async fn upload_in_chunks(
+        &self,
+        filename: &str,
+        data: &[u8],
+        chunk_size: usize,
+    ) -> Result<UploadResult> {
+        let clean_name = validate_path_segment("filename", filename)?;
+        if chunk_size == 0 {
+            return Err(SealSkinError::Protocol(
+                "upload chunk_size must be greater than zero".to_owned(),
+            ));
+        }
+
+        let total_chunks = if data.is_empty() {
+            1
+        } else {
+            data.len().div_ceil(chunk_size)
+        };
+        let init_req = UploadInitiateRequest {
+            filename: clean_name,
+            total_size: data.len(),
+            total_chunks,
+            chunk_size,
+        };
+        let init_resp: UploadInitiateResponse = self
+            .request_json(Method::POST, "/api/upload/initiate", Some(&init_req), &[])
+            .await?;
+
+        let mut last_path: Option<String> = None;
+        if data.is_empty() {
+            let chunk_req = UploadChunkRequest {
+                upload_id: &init_resp.upload_id,
+                chunk_index: 0,
+                total_chunks: 1,
+                data: String::new(),
+            };
+            let resp: UploadChunkResponse = self
+                .request_json(Method::POST, "/api/upload/chunk", Some(&chunk_req), &[])
+                .await?;
+            last_path = resp.file_path.or(resp.path);
+        } else {
+            for (index, chunk) in data.chunks(chunk_size).enumerate() {
+                let chunk_req = UploadChunkRequest {
+                    upload_id: &init_resp.upload_id,
+                    chunk_index: index,
+                    total_chunks,
+                    data: BASE64.encode(chunk),
+                };
+                let resp: UploadChunkResponse = self
+                    .request_json(Method::POST, "/api/upload/chunk", Some(&chunk_req), &[])
+                    .await?;
+                if let Some(path) = resp.file_path.or(resp.path) {
+                    last_path = Some(path);
+                }
+            }
+        }
+
+        Ok(UploadResult {
+            upload_id: init_resp.upload_id,
+            filename: clean_name.to_owned(),
+            file_path: last_path,
+            bytes_uploaded: data.len(),
+            chunks_uploaded: total_chunks,
+        })
+    }
+
+    /// Performs an E2EE v2 handshake if no session is cached (or if `force_refresh` is `true`).
+    async fn ensure_e2ee_session(
+        &self,
+        key_file: &KeyFile,
+        force_refresh: bool,
+    ) -> Result<E2eeSession> {
+        let mut guard = self.e2ee_session.lock().await;
+        if !force_refresh && let Some(existing) = guard.as_ref() {
+            return Ok(existing.clone());
+        }
+        *guard = None;
+
+        let (pending, init_req) = PendingHandshake::start(
+            &key_file.server_public_key,
+            key_file.requires_e2ee_v2(),
+            Arc::clone(&self.pin_store),
+        )?;
+
+        let jwt1 = key_file.sign_jwt()?;
+        let init_body = serde_json::to_vec(&init_req)?;
+        let init_raw = self
+            .send_raw_http(
+                Method::POST,
+                "/api/handshake/initiate",
+                Some("application/json"),
+                Bytes::from(init_body),
+                &[(header::AUTHORIZATION.as_str(), &format!("Bearer {jwt1}"))],
+                MAX_JSON_RESPONSE_BYTES,
+            )
+            .await?
+            .body;
+        let init_resp: HandshakeInitiateResponse = serde_json::from_slice(&init_raw)?;
+
+        let (awaiting, exchange_req) = pending.process_initiate(&init_resp)?;
+
+        let jwt2 = key_file.sign_jwt()?;
+        let exchange_body = serde_json::to_vec(&exchange_req)?;
+        let exchange_raw = self
+            .send_raw_http(
+                Method::POST,
+                "/api/handshake/exchange",
+                Some("application/json"),
+                Bytes::from(exchange_body),
+                &[(header::AUTHORIZATION.as_str(), &format!("Bearer {jwt2}"))],
+                MAX_JSON_RESPONSE_BYTES,
+            )
+            .await?
+            .body;
+        let exchange_resp: HandshakeExchangeResponse = serde_json::from_slice(&exchange_raw)?;
+
+        let session = awaiting.finish(&exchange_resp)?;
+        *guard = Some(session.clone());
+        Ok(session)
+    }
+
+    /// Executes an authenticated JSON API call, sealing/opening E2EE v2 envelopes in Key-File
+    /// mode and performing a one-shot re-handshake if the E2EE session expired.
+    async fn request_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        method: Method,
+        route: &str,
+        body: Option<&Req>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Resp> {
+        let plaintext_body = match body {
+            Some(payload) => Some(serde_json::to_vec(payload)?),
+            None => None,
+        };
+        let raw = self
+            .request_authenticated_bytes(
+                method,
+                route,
+                plaintext_body.as_deref(),
+                extra_headers,
+                MAX_JSON_RESPONSE_BYTES,
+                true,
+            )
+            .await?;
+        Ok(serde_json::from_slice(&raw)?)
+    }
+
+    /// Variant of [`Self::request_json`] accepting an empty `200`/`204` response body as `{}`.
+    async fn request_json_or_empty<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        method: Method,
+        route: &str,
+        body: Option<&Req>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Resp> {
+        let plaintext_body = match body {
+            Some(payload) => Some(serde_json::to_vec(payload)?),
+            None => None,
+        };
+        let raw = self
+            .request_authenticated_bytes(
+                method,
+                route,
+                plaintext_body.as_deref(),
+                extra_headers,
+                MAX_JSON_RESPONSE_BYTES,
+                true,
+            )
+            .await?;
+        if raw.is_empty() {
+            return Ok(serde_json::from_slice(b"{}")?);
+        }
+        Ok(serde_json::from_slice(&raw)?)
+    }
+
+    /// Executes an authenticated binary GET request (for icons and session screenshots).
+    async fn request_binary(&self, method: Method, route: &str) -> Result<Bytes> {
+        self.request_authenticated_bytes(method, route, None, &[], MAX_BINARY_RESPONSE_BYTES, false)
+            .await
+    }
+
+    /// Dispatches one authenticated HTTP call according to [`ServerProfile::auth`].
+    async fn request_authenticated_bytes(
+        &self,
+        method: Method,
+        route: &str,
+        plaintext_json_body: Option<&[u8]>,
+        extra_headers: &[(&str, &str)],
+        max_response_bytes: usize,
+        expect_json: bool,
+    ) -> Result<Bytes> {
+        match &self.profile.auth {
+            SealSkinAuth::None => {
+                let (ct, body) = match plaintext_json_body {
+                    Some(b) => (Some("application/json"), Bytes::copy_from_slice(b)),
+                    None => (None, Bytes::new()),
+                };
+                let resp = self
+                    .send_raw_http(method, route, ct, body, extra_headers, max_response_bytes)
+                    .await?;
+                Ok(resp.body)
+            }
+            SealSkinAuth::ApplicationKey(app_key) => {
+                let auth_header = app_key.authorization_header();
+                let mut headers = Vec::with_capacity(extra_headers.len() + 2);
+                headers.push((header::AUTHORIZATION.as_str(), auth_header.as_str()));
+                headers.push((APP_HEADER_NAME, APP_HEADER_VALUE));
+                headers.extend_from_slice(extra_headers);
+
+                let (ct, body) = match plaintext_json_body {
+                    Some(b) => (Some("application/json"), Bytes::copy_from_slice(b)),
+                    None => (None, Bytes::new()),
+                };
+                let resp = self
+                    .send_raw_http(method, route, ct, body, &headers, max_response_bytes)
+                    .await?;
+                Ok(resp.body)
+            }
+            SealSkinAuth::KeyFile(key_file) => {
+                let mut force_refresh = false;
+                for attempt in 0..2 {
+                    let session = self.ensure_e2ee_session(key_file, force_refresh).await?;
+                    let jwt = key_file.sign_jwt()?;
+                    let auth_header = format!("Bearer {jwt}");
+
+                    let (ct, wire_body) = match plaintext_json_body {
+                        Some(plain) => {
+                            let env = session.seal(plain)?;
+                            (
+                                Some("application/json"),
+                                Bytes::from(serde_json::to_vec(&env)?),
+                            )
+                        }
+                        None => (None, Bytes::new()),
+                    };
+
+                    let mut headers = Vec::with_capacity(extra_headers.len() + 2);
+                    headers.push((header::AUTHORIZATION.as_str(), auth_header.as_str()));
+                    headers.push((SESSION_ID_HEADER, session.session_id()));
+                    headers.extend_from_slice(extra_headers);
+
+                    match self
+                        .send_raw_http(
+                            method.clone(),
+                            route,
+                            ct,
+                            wire_body,
+                            &headers,
+                            max_response_bytes,
+                        )
+                        .await
+                    {
+                        Ok(resp) => {
+                            return unwrap_e2ee_response(
+                                &session,
+                                &resp.body,
+                                resp.content_type.as_deref(),
+                                expect_json,
+                            );
+                        }
+                        Err(err) if attempt == 0 && is_session_expired_error(&err) => {
+                            force_refresh = true;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                Err(SealSkinError::SessionExpired(
+                    "E2EE v2 session expired after automatic re-handshake".to_owned(),
+                ))
+            }
+        }
+    }
+
+    /// Builds a full SealSkin API URL for `route`, preserving any reverse-proxy path prefix.
+    fn api_url(&self, route: &str) -> Result<Url> {
+        let mut url = self.base_url.clone();
+        let full_path = if self.base_prefix.is_empty() {
+            route.to_owned()
+        } else {
+            format!("{}{route}", self.base_prefix)
+        };
+        url.set_path(&full_path);
+        url.set_query(None);
+        url.set_fragment(None);
+        Ok(url)
+    }
+
+    /// Sends one raw HTTP/HTTPS request and enforces status and response size bounds.
+    async fn send_raw_http(
+        &self,
+        method: Method,
+        route: &str,
+        content_type: Option<&str>,
+        body: Bytes,
+        extra_headers: &[(&str, &str)],
+        max_response_bytes: usize,
+    ) -> Result<RawHttpResponse> {
+        let url = self.api_url(route)?;
+        let uri: http::Uri = url
+            .as_str()
+            .parse()
+            .map_err(|e| SealSkinError::InvalidUrl(format!("invalid HTTP URI `{url}`: {e}")))?;
+
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(ct) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, ct);
+        }
+        for &(name, value) in extra_headers {
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+                SealSkinError::Http(format!("invalid HTTP header name `{name}`: {e}"))
+            })?;
+            let header_val = HeaderValue::from_str(value).map_err(|e| {
+                SealSkinError::Http(format!("invalid HTTP header value for `{name}`: {e}"))
+            })?;
+            builder = builder.header(header_name, header_val);
+        }
+
+        let request = builder
+            .body(Full::new(body))
+            .map_err(|e| SealSkinError::Http(format!("failed building HTTP request: {e}")))?;
+
+        let response = self.http.request(request).await.map_err(|err| {
+            let diag = format!("{err:?}");
+            if diag.contains("TLS")
+                || diag.contains("TOFU")
+                || diag.contains("certificate")
+                || diag.contains("Handshake")
+            {
+                SealSkinError::Tls(format!("HTTPS request to {} failed: {err}", self.host_key))
+            } else {
+                SealSkinError::Http(format!("HTTP request to {url} failed: {err}"))
+            }
+        })?;
+
+        let status = response.status();
+        let resp_ct = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+
+        let collected = Limited::new(response.into_body(), max_response_bytes)
+            .collect()
+            .await
+            .map_err(|e| {
+                SealSkinError::Http(format!(
+                    "failed reading response from `{url}` (limit {max_response_bytes} bytes): {e}"
+                ))
+            })?;
+        let resp_bytes = collected.to_bytes();
+
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            let snippet = body_snippet(&resp_bytes);
+            if looks_like_expired_session(&snippet) {
+                return Err(SealSkinError::SessionExpired(format!(
+                    "HTTP {} for {}: {snippet}",
+                    status.as_u16(),
+                    url.path()
+                )));
+            }
+            return Err(SealSkinError::Auth(format!(
+                "HTTP {} for {}: {snippet}",
+                status.as_u16(),
+                url.path()
+            )));
+        }
+        if status.as_u16() == 440 {
+            return Err(SealSkinError::SessionExpired(format!(
+                "HTTP 440 for {}: {}",
+                url.path(),
+                body_snippet(&resp_bytes)
+            )));
+        }
+        if !status.is_success() {
+            return Err(SealSkinError::HttpStatus {
+                status: status.as_u16(),
+                path: url.path().to_owned(),
+                body: body_snippet(&resp_bytes),
+            });
+        }
+
+        Ok(RawHttpResponse {
+            body: resp_bytes,
+            content_type: resp_ct,
+        })
+    }
+}
+
+struct RawHttpResponse {
+    body: Bytes,
+    content_type: Option<String>,
+}
+
+/// Opens an AES-256-GCM [`Envelope`] when the server returned an encrypted JSON object, or passes
+/// plaintext responses through cleanly.
+fn unwrap_e2ee_response(
+    session: &E2eeSession,
+    body: &Bytes,
+    content_type: Option<&str>,
+    expect_json: bool,
+) -> Result<Bytes> {
+    if body.is_empty() {
+        return Ok(body.clone());
+    }
+    let is_json_ct = content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("json"));
+    if (expect_json || is_json_ct)
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some(obj) = val.as_object()
+        && obj.len() == 2
+        && obj.get("iv").is_some_and(serde_json::Value::is_string)
+        && obj
+            .get("ciphertext")
+            .is_some_and(serde_json::Value::is_string)
+    {
+        let env: Envelope = serde_json::from_value(val)?;
+        let opened = session.open(&env)?;
+        return Ok(Bytes::from(opened));
+    }
+    Ok(body.clone())
+}
+
+/// Normalizes a SealSkin base URL into `(origin_url, base_prefix, "host:port")`.
+fn parse_base_url(raw: &str, api_port_override: Option<u16>) -> Result<(Url, String, String)> {
+    let mut url =
+        Url::parse(raw.trim()).map_err(|e| SealSkinError::InvalidUrl(format!("`{raw}`: {e}")))?;
+    match url.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(SealSkinError::InvalidUrl(format!(
+                "unsupported SealSkin API scheme `{other}`"
+            )));
+        }
+    }
+    if let Some(port) = api_port_override
+        && url.port().is_none()
+    {
+        url.set_port(Some(port))
+            .map_err(|()| SealSkinError::InvalidUrl(format!("cannot apply api_port {port}")))?;
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| SealSkinError::InvalidUrl(format!("URL missing host: `{raw}`")))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| SealSkinError::InvalidUrl(format!("URL missing port: `{raw}`")))?;
+    let host_key = format!("{host}:{port}");
+
+    let trimmed_path = url.path().trim_end_matches('/');
+    let base_prefix = if trimmed_path.is_empty() {
+        String::new()
+    } else if trimmed_path.starts_with('/') {
+        trimmed_path.to_owned()
+    } else {
+        format!("/{trimmed_path}")
+    };
+
+    url.set_path("/");
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok((url, base_prefix, host_key))
+}
+
+/// Validates a single URL path segment against traversal, slashes, or control characters.
+fn validate_path_segment<'a>(field: &str, value: &'a str) -> Result<&'a str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(SealSkinError::InvalidUrl(format!(
+            "invalid `{field}` path segment: `{value}`"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Generates a random 128-bit lowercase hex `X-Idempotency-Key`.
+fn generate_idempotency_key() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| {
+        SealSkinError::Crypto("failed generating random idempotency key".to_owned())
+    })?;
+    Ok(hex_encode_lower(&bytes))
+}
+
+/// Returns `true` when an error indicates a transient reverse-proxy/gateway failure safe to retry
+/// with the same `X-Idempotency-Key`.
+const fn is_transient_gateway_error(err: &SealSkinError) -> bool {
+    matches!(
+        err,
+        SealSkinError::HttpStatus {
+            status: 502..=504,
+            ..
+        }
+    )
+}
+
+/// Returns `true` when an error indicates the E2EE session expired and warrants one re-handshake.
+fn is_session_expired_error(err: &SealSkinError) -> bool {
+    match err {
+        SealSkinError::SessionExpired(_) => true,
+        SealSkinError::Auth(msg) => looks_like_expired_session(msg),
+        SealSkinError::HttpStatus {
+            status: 400 | 401 | 403 | 440,
+            body,
+            ..
+        } => looks_like_expired_session(body),
+        _ => false,
+    }
+}
+
+/// Heuristic checking server error text for E2EE session expiration messages.
+fn looks_like_expired_session(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("session expired")
+        || lower.contains("invalid session")
+        || lower.contains("unknown session")
+        || lower.contains("handshake required")
+        || lower.contains("x-session-id")
+}
+
+/// Returns `true` when a SealSkin launch status indicates the session is ready for connection.
+fn is_launch_ready_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "ready" | "complete" | "completed" | "running" | "success"
+    )
+}
+
+/// Returns `true` when a SealSkin launch status indicates terminal failure.
+fn is_launch_failed_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "failed" | "error" | "canceled" | "cancelled" | "timeout"
+    )
+}
+
+/// Extracts a bounded UTF-8 diagnostic snippet from an HTTP error response body.
+fn body_snippet(body: &[u8]) -> String {
+    let slice = &body[..body.len().min(256)];
+    String::from_utf8_lossy(slice).trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_path_segment_rejects_traversal_and_separators() {
+        assert_eq!(
+            validate_path_segment("app_id", "firefox").expect("valid"),
+            "firefox"
+        );
+        assert!(validate_path_segment("app_id", "").is_err());
+        assert!(validate_path_segment("app_id", "..").is_err());
+        assert!(validate_path_segment("app_id", "../etc/passwd").is_err());
+        assert!(validate_path_segment("session_id", "a/b").is_err());
+        assert!(validate_path_segment("homedir", "dir?x=1").is_err());
+    }
+}
