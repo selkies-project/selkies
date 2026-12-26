@@ -180,6 +180,21 @@ impl DesktopApp {
         }
     }
 
+    /// Tell the server what the fingers did, and have the pointer they move on a trackpad drawn.
+    fn say_of_fingers(&mut self, id: WindowId, said: Vec<String>) {
+        if said.is_empty() || self.secondaries.contains_key(&id) || self.way() != Way::Trackpad {
+            self.say(id, said);
+            return;
+        }
+        for verb in said {
+            let verb = self.front.number_pointer(verb);
+            self.front.send_control(verb);
+        }
+        if let Some(p) = &self.primary {
+            p.window.request_redraw();
+        }
+    }
+
     /// Whether the interface or the window's bar has what is at `at`.
     fn covered(&self, id: WindowId, at: Point) -> bool {
         !self.secondaries.contains_key(&id)
@@ -329,7 +344,7 @@ impl DesktopApp {
         let pixel = |at| self.pixel(id, &view, at);
         said.extend(fingers.take(Instant::now(), phase, touch.id, at, pixel));
         self.hands.fingers.insert(id, fingers);
-        self.say(id, said);
+        self.say_of_fingers(id, said);
         true
     }
 
@@ -395,7 +410,7 @@ impl DesktopApp {
             if let Some(fingers) = self.hands.fingers.get_mut(&id) {
                 let mut said = fingers.set_way(way);
                 said.extend(fingers.tick(now));
-                self.say(id, said);
+                self.say_of_fingers(id, said);
             }
         }
     }

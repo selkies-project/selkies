@@ -33,7 +33,7 @@ use selkies_client_core::input::{
     MOUSE_BUTTON_SECONDARY, ModifierMask, encoder,
 };
 use selkies_client_core::monitors::{DisplayGeometry, PRIMARY_DISPLAY_ID, ViewportRect};
-use selkies_ui::batch::UiFrame;
+use selkies_ui::batch::{UiFrame, UiTextureFormat, UiTextureUpload};
 use selkies_ui::contract::Rect as UiRect;
 use selkies_ui::contract::{DisplayMode, InputOwnership, UiShellId};
 use selkies_ui::draw::CpuSurface;
@@ -72,8 +72,8 @@ use crate::chrome::{
     composite_frame,
 };
 use crate::front::{
-    FrontController, FrontMode, Linked, NO_PLACES, RemoteCursorUpdate, SealSkinLaunchConfig, Seen,
-    WindowAction, rate_of,
+    CursorImage, FrontController, FrontMode, Linked, NO_PLACES, RemoteCursorUpdate,
+    SealSkinLaunchConfig, Seen, WindowAction, draw_over, rate_of,
 };
 use crate::gamepad_io::Gamepads;
 use crate::gpu::{PresentFrame, Presenter, VideoSource, VideoZoomState};
@@ -100,6 +100,9 @@ const DEFAULT_WINDOW_HEIGHT: f64 = 800.0;
 
 /// The height of a line of text whose caret nobody told of, in logical pixels.
 const LINE: f32 = 24.0;
+
+/// The texture of the pointer this program draws, far from the interface's own.
+const POINTER_TEXTURE: u32 = u32::MAX;
 
 /// How often the windows are asked whether they can be seen: not every system says it by itself.
 const LOOK_INTERVAL: Duration = Duration::from_millis(250);
@@ -203,6 +206,8 @@ struct PrimaryWindow {
     cursor_grabbed: bool,
     active_remote_cursor: ActiveRemoteCursor,
     remote_cursor_cache: HashMap<u64, CustomCursor>,
+    /// The pointer's picture the graphics card has.
+    pointer_image: Option<Arc<CursorImage>>,
     applied_cursor: Option<AppliedCursor>,
     next_custom_cursor_id: u64,
 }
@@ -1166,6 +1171,12 @@ impl DesktopApp {
                 let still_ref = (self.front.mode == FrontMode::Streaming
                     || (video_zoom.is_some() && self.front.latest_video.is_some()))
                 .then_some(&self.front.still_overlay);
+                let pointer = self.front.pointer_drawn();
+                let drawn = primary.cached_ui_frame.as_mut().zip(pointer.as_ref()).map(
+                    |(frame, (image, place))| {
+                        lay_pointer(frame, image, *place, &mut primary.pointer_image);
+                    },
+                );
                 let present_res = card.present(PresentFrame {
                     fb_width: size.width,
                     fb_height: size.height,
@@ -1183,6 +1194,9 @@ impl DesktopApp {
                 // Texture uploads and releases are consumed on the frame they are emitted; clear
                 // them so video-only redraws reuse the cached draw commands without re-uploading.
                 if let Some(cached) = primary.cached_ui_frame.as_mut() {
+                    if drawn.is_some() {
+                        cached.commands.remove(0);
+                    }
                     cached.uploads.clear();
                     cached.releases.clear();
                 }
@@ -1228,6 +1242,10 @@ impl DesktopApp {
                     &mut buffer,
                     &mut primary.still_scratch,
                 );
+                if let Some((image, place)) = self.front.pointer_drawn() {
+                    let place = place.map(|part| part * scale);
+                    draw_over(&mut buffer, size.width as usize, &image, place);
+                }
                 primary.window.pre_present_notify();
                 let _ = buffer.present();
             }
@@ -2217,6 +2235,7 @@ impl ApplicationHandler for DesktopApp {
             cursor_grabbed: false,
             active_remote_cursor: ActiveRemoteCursor::Default,
             remote_cursor_cache: HashMap::new(),
+            pointer_image: None,
             applied_cursor: None,
             next_custom_cursor_id: 1,
         });
@@ -2481,6 +2500,40 @@ fn run(
         ));
     }
     Ok(app)
+}
+
+/// Puts the pointer's `image` at `place` under all of the interface in `frame`, as its first command;
+/// `known` is the picture the graphics card has.
+fn lay_pointer(
+    frame: &mut UiFrame,
+    image: &Arc<CursorImage>,
+    place: [f32; 4],
+    known: &mut Option<Arc<CursorImage>>,
+) {
+    if !known
+        .as_ref()
+        .is_some_and(|known| Arc::ptr_eq(known, image))
+    {
+        frame.uploads.push(UiTextureUpload::Full {
+            id: POINTER_TEXTURE,
+            width: image.width,
+            height: image.height,
+            format: UiTextureFormat::Rgba8,
+            pixels: image.pixels.clone(),
+        });
+        *known = Some(Arc::clone(image));
+    }
+    let mut laid = UiFrame::new();
+    laid.push_image(
+        place,
+        [0.0, 0.0, 1.0, 1.0],
+        0.0,
+        [255; 4],
+        POINTER_TEXTURE,
+        false,
+        [0.0; 4],
+    );
+    frame.commands.splice(0..0, laid.commands);
 }
 
 /// Has a window open where it is told to, or where the system puts it. On a phone the window is

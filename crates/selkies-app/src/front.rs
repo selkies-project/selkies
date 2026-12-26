@@ -83,10 +83,12 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 mod heard;
 mod palette;
 mod playing;
+mod pointer;
 mod seen;
 mod tells;
 
 use playing::{Asked, FORMAT_SETTINGS};
+pub use pointer::{CursorImage, draw_over};
 pub use seen::{Seen, rate_of};
 use tells::Tells;
 
@@ -502,6 +504,8 @@ pub struct FrontController {
     pub seen: Seen,
     /// What the server said of itself.
     heard: heard::Heard,
+    /// The session's pointer, where this program draws it.
+    pointer: pointer::Pointer,
     /// The turns a second of the primary's screen, once the system told.
     refresh: Option<f64>,
     /// Seamless mode.
@@ -767,6 +771,7 @@ impl FrontController {
             pictures: 0,
             seen: Seen::default(),
             heard: heard::Heard::default(),
+            pointer: pointer::Pointer::default(),
             refresh: None,
             seamless: Seamless::default(),
             sealskin_launch: None,
@@ -2589,7 +2594,7 @@ impl FrontController {
             }
             // The server draws the size it is asked for, the window's or the one that was picked.
             "manual_width" | "manual_height" | "media_keys" => {}
-            "trackpad_mode" => self.show_pointer(self.ui.state.trackpad()),
+            "trackpad_mode" => self.point_here(self.ui.state.trackpad()),
             "trackpad_speed" | "touch_scroll" => {}
             "show_virtual_keyboard" => self.soft_keyboard = !self.soft_keyboard,
             "manual_resolution" => {
@@ -2723,12 +2728,6 @@ impl FrontController {
         }
     }
 
-    /// Has the server draw the pointer into the picture, or not any more. Whoever moves it from
-    /// elsewhere on the glass sees it nowhere else.
-    fn show_pointer(&self, shown: bool) {
-        self.send_control(format!("SET_NATIVE_CURSOR_RENDERING,{}", u8::from(shown)));
-    }
-
     /// Hands the server a setting of its own, as the user's pick, by which one from beside the
     /// display's owner counts; one that is this program's alone stays here.
     fn forward_single_setting(&self, key: &str, value: Value) {
@@ -2782,6 +2781,7 @@ impl FrontController {
         }
 
         self.ask_figures();
+        self.tend_pointer(Instant::now());
         // After all that was heard, as the loop may sleep from here on.
         needs_redraw |= self.tell_interface();
         needs_redraw
@@ -3211,6 +3211,7 @@ impl FrontController {
             SessionUpdate::CursorUpdate(cursor) => {
                 match parse_remote_cursor_update(&cursor) {
                     Ok(update) => {
+                        self.keep_cursor(&update);
                         self.pending_actions
                             .push(WindowAction::SetRemoteCursor(update));
                     }
@@ -3470,6 +3471,9 @@ impl FrontController {
             text
         };
 
+        if let Some(echo) = action.strip_prefix("pointer,") {
+            return self.hear_pointer(echo);
+        }
         if let Some(caret) = action.strip_prefix("caret,") {
             self.session_caret = caret_of(caret);
             return false;

@@ -160,7 +160,7 @@ impl FrontController {
             self.send_control("STOP_VIDEO".to_owned());
         }
         if self.ui.state.trackpad() {
-            self.show_pointer(true);
+            self.point_here(true);
         }
     }
 

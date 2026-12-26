@@ -56,10 +56,7 @@ const SAID: &[(&str, Arm)] = &[
         "_l",
         Needless("the server has the round trip from the frames' acknowledgments"),
     ),
-    (
-        "_pointer_echo",
-        Missing("the server draws the pointer for a trackpad, a round trip late"),
-    ),
+    ("_pointer_echo", Does),
     ("_rc", Does),
     ("_stats", Does),
     (
@@ -178,10 +175,7 @@ const HEARD: &[(&str, Arm)] = &[
     ("command_error", Does),
     ("light", Missing("the color of a gamepad's light")),
     ("mk_access", Does),
-    (
-        "pointer",
-        Missing("the answer to _pointer_echo, which is not asked for"),
-    ),
+    ("pointer", Does),
     ("resolution", Does),
     ("role_update", Does),
     ("rumble", Does),
