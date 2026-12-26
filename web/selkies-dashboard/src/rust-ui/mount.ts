@@ -316,6 +316,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   const [bridge, presetsJson] = await Promise.all([
     WasmUiBridge.load(type),
     fetchPresetsJson(),
+    type.load(),
   ]);
 
   let touchActive = detectTouch();

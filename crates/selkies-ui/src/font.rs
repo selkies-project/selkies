@@ -9,7 +9,7 @@
 //! What letters look like is the host's to say ([`Type`]): a page draws them with the browser's
 //! own text engine, and a native program with the fonts of its system, so that every language the
 //! device can show is shown, and none of it is carried along. Where a host has nothing better,
-//! [`Bundled`] draws Latin, Greek, and Cyrillic. The marks and the button prompts are the
+//! [`crate::bundled`] draws Latin, Greek, and Cyrillic. The marks and the button prompts are the
 //! interface's own fonts everywhere.
 //!
 //! A line is drawn in pieces ([`pieces`]): the letters of a simple script one by one, so that a
@@ -23,9 +23,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use serde::{Deserialize, Serialize};
-use swash::scale::{Render, ScaleContext, Source};
-use swash::zeno::Format;
-use swash::{Charmap, FontRef, GlyphMetrics};
 use unicode_bidi::BidiInfo;
 
 use crate::batch::{UiTextureFormat, UiTextureId, UiTextureUpload};
@@ -41,16 +38,6 @@ const MOST_KEPT: usize = 8192;
 
 /// The gap around a piece in the atlas, so that none shows at the edge of another.
 const ATLAS_PADDING: u32 = 1;
-
-#[cfg(not(target_family = "wasm"))]
-static TEXT_FACES: [&[u8]; 4] = [
-    include_bytes!("../assets/fonts/NotoSans-Regular.ttf"),
-    include_bytes!("../assets/fonts/NotoSans-Bold.ttf"),
-    include_bytes!("../assets/fonts/NotoSansMono-Regular.ttf"),
-    include_bytes!("../assets/fonts/NotoSansMono-Bold.ttf"),
-];
-static FONT_ICONS: &[u8] = include_bytes!("../assets/fonts/Phosphor.ttf");
-static FONT_PROMPTS: &[u8] = include_bytes!("../assets/fonts/PromptFont.ttf");
 
 /// The faces of the interface: text in two weights, the same with letters of one width, and two
 /// sets of marks.
@@ -121,7 +108,7 @@ pub struct AtlasGlyph {
     pub advance: f32,
 }
 
-/// What letters look like on this device.
+/// What letters and marks look like on this device.
 pub trait Type: Send {
     /// The heights of a face at `size` pixels.
     fn metrics(&mut self, face: Face, size: f32) -> FontMetrics;
@@ -129,141 +116,6 @@ pub trait Type: Send {
     fn advance(&mut self, face: Face, size: f32, text: &str, from_right: bool) -> f32;
     /// The picture of a piece of text of one direction.
     fn raster(&mut self, face: Face, size: f32, text: &str, from_right: bool) -> RasterizedGlyph;
-}
-
-/// One bundled font with its tables at hand.
-#[derive(Clone, Copy)]
-struct Cut {
-    font: FontRef<'static>,
-    letters: Charmap<'static>,
-}
-
-impl Cut {
-    fn of(bytes: &'static [u8]) -> Self {
-        let font = FontRef::from_index(bytes, 0).expect("a bundled font parses");
-        Self {
-            font,
-            letters: font.charmap(),
-        }
-    }
-
-    fn widths(&self, size: f32) -> GlyphMetrics<'static> {
-        self.font.glyph_metrics(&[]).scale(size)
-    }
-}
-
-/// The fonts the interface carries: the marks and prompts, and in a native build a Latin, Greek,
-/// and Cyrillic text face for a device that has none.
-pub struct Bundled {
-    text: Vec<Cut>,
-    marks: [Cut; 2],
-    scaler: ScaleContext,
-}
-
-impl Default for Bundled {
-    fn default() -> Self {
-        #[cfg(not(target_family = "wasm"))]
-        let text = TEXT_FACES.into_iter().map(Cut::of).collect();
-        #[cfg(target_family = "wasm")]
-        let text = Vec::new();
-        Self {
-            text,
-            marks: [Cut::of(FONT_ICONS), Cut::of(FONT_PROMPTS)],
-            scaler: ScaleContext::new(),
-        }
-    }
-}
-
-impl Bundled {
-    /// The font that has `c`, the face's own or the ordinary one, else the face's own.
-    fn cut(&self, face: Face, c: char) -> Option<Cut> {
-        let own = match face {
-            Face::Icons => return Some(self.marks[0]),
-            Face::Prompts => return Some(self.marks[1]),
-            Face::Regular => self.text.first(),
-            Face::Bold => self.text.get(1),
-            Face::Mono => self.text.get(2),
-            Face::MonoBold => self.text.get(3),
-        }?;
-        let ordinary = self.text.first().filter(|cut| cut.letters.map(c) != 0);
-        Some(if own.letters.map(c) == 0 {
-            *ordinary.unwrap_or(own)
-        } else {
-            *own
-        })
-    }
-
-    /// Whether a face has a character.
-    pub fn has(&self, face: Face, c: char) -> bool {
-        self.cut(face, c).is_some_and(|cut| cut.letters.map(c) != 0)
-    }
-}
-
-impl Type for Bundled {
-    fn metrics(&mut self, face: Face, size: f32) -> FontMetrics {
-        let Some(cut) = self.cut(face, 'x') else {
-            return FontMetrics {
-                ascent: size,
-                descent: size * 0.25,
-                leading: 0.0,
-                cap_height: size * 0.72,
-                line_height: (size * 1.25).ceil(),
-            };
-        };
-        let m = cut.font.metrics(&[]).scale(size);
-        FontMetrics {
-            ascent: m.ascent,
-            descent: m.descent,
-            leading: m.leading,
-            cap_height: if m.cap_height > 0.0 {
-                m.cap_height
-            } else {
-                size * 0.72
-            },
-            line_height: (size * 1.25).max(m.ascent + m.descent).ceil(),
-        }
-    }
-
-    fn advance(&mut self, face: Face, size: f32, text: &str, _from_right: bool) -> f32 {
-        let wide = |c: char| {
-            self.cut(face, c).map_or(0.0, |cut| {
-                cut.widths(size).advance_width(cut.letters.map(c))
-            })
-        };
-        text.chars().map(wide).sum()
-    }
-
-    fn raster(&mut self, face: Face, size: f32, text: &str, from_right: bool) -> RasterizedGlyph {
-        let mut drawn = Vec::new();
-        let mut pen = 0.0;
-        let letters: Vec<char> = if from_right {
-            text.chars().rev().collect()
-        } else {
-            text.chars().collect()
-        };
-        for c in letters {
-            let Some(cut) = self.cut(face, c) else {
-                continue;
-            };
-            let id = cut.letters.map(c);
-            let mut scaler = self.scaler.builder(cut.font).size(size).hint(true).build();
-            if let Some(image) = Render::new(&[Source::Outline])
-                .format(Format::Alpha)
-                .render(&mut scaler, id)
-            {
-                let at = image.placement;
-                drawn.push((
-                    at.left + pen as i32,
-                    at.top,
-                    at.width,
-                    at.height,
-                    image.data,
-                ));
-            }
-            pen += cut.widths(size).advance_width(id);
-        }
-        together(pen, &drawn)
-    }
 }
 
 /// One bitmap of several, each with its left, its top above the baseline, its width, and its
@@ -369,26 +221,18 @@ type PieceKey = (Face, u16, bool, String);
 
 /// The letters of the device and what was drawn of them.
 struct Store {
-    host: Option<Box<dyn Type>>,
-    bundled: Bundled,
+    letters: Box<dyn Type>,
     drawn: HashMap<PieceKey, Arc<RasterizedGlyph>>,
     widths: HashMap<PieceKey, f32>,
     heights: HashMap<(Face, u16), FontMetrics>,
 }
 
 impl Store {
-    fn of(&mut self, face: Face) -> &mut dyn Type {
-        match &mut self.host {
-            Some(host) if !matches!(face, Face::Icons | Face::Prompts) => host.as_mut(),
-            _ => &mut self.bundled,
-        }
-    }
-
     fn drawn(&mut self, key: &PieceKey) -> Arc<RasterizedGlyph> {
         if let Some(held) = self.drawn.get(key) {
             return Arc::clone(held);
         }
-        let glyph = Arc::new(self.of(key.0).raster(key.0, pixels(key.1), &key.3, key.2));
+        let glyph = Arc::new(self.letters.raster(key.0, pixels(key.1), &key.3, key.2));
         if self.drawn.len() >= MOST_KEPT {
             self.drawn.clear();
         }
@@ -400,7 +244,7 @@ impl Store {
         if let Some(held) = self.widths.get(&key) {
             return *held;
         }
-        let wide = self.of(key.0).advance(key.0, pixels(key.1), &key.3, key.2);
+        let wide = self.letters.advance(key.0, pixels(key.1), &key.3, key.2);
         if self.widths.len() >= MOST_KEPT {
             self.widths.clear();
         }
@@ -557,13 +401,49 @@ impl GlyphAtlas {
     }
 }
 
+/// What draws letters until a host says otherwise.
+#[cfg(not(target_family = "wasm"))]
+fn letters() -> Box<dyn Type> {
+    Box::new(crate::bundled::Bundled::default())
+}
+
+/// In a page nothing does until the page itself is there.
+#[cfg(target_family = "wasm")]
+fn letters() -> Box<dyn Type> {
+    Box::new(Blank)
+}
+
+/// Draws nothing.
+#[cfg(target_family = "wasm")]
+struct Blank;
+
+#[cfg(target_family = "wasm")]
+impl Type for Blank {
+    fn metrics(&mut self, _: Face, size: f32) -> FontMetrics {
+        FontMetrics {
+            ascent: size,
+            descent: 0.0,
+            leading: 0.0,
+            cap_height: size,
+            line_height: size,
+        }
+    }
+
+    fn advance(&mut self, _: Face, _: f32, _: &str, _: bool) -> f32 {
+        0.0
+    }
+
+    fn raster(&mut self, _: Face, _: f32, _: &str, _: bool) -> RasterizedGlyph {
+        together(0.0, &[])
+    }
+}
+
 static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
 static GPU_ATLAS: OnceLock<Mutex<GlyphAtlas>> = OnceLock::new();
 
 fn store() -> MutexGuard<'static, Store> {
     let new = || Store {
-        host: None,
-        bundled: Bundled::default(),
+        letters: letters(),
         drawn: HashMap::new(),
         widths: HashMap::new(),
         heights: HashMap::new(),
@@ -583,7 +463,7 @@ fn gpu_atlas() -> MutexGuard<'static, GlyphAtlas> {
 
 /// Has text drawn with the device's own letters.
 pub fn set_type(host: Box<dyn Type>) {
-    store().host = Some(host);
+    store().letters = host;
     letters_changed();
 }
 
@@ -628,14 +508,9 @@ pub fn font_metrics(face: Face, size: f32) -> FontMetrics {
     if let Some(known) = held.heights.get(&key) {
         return *known;
     }
-    let metrics = held.of(face).metrics(face, pixels(key.1));
+    let metrics = held.letters.metrics(face, pixels(key.1));
     held.heights.insert(key, metrics);
     metrics
-}
-
-/// Whether one of the interface's own fonts has a character.
-pub fn has_glyph(face: Face, c: char) -> bool {
-    store().bundled.has(face, c)
 }
 
 /// How wide a line is.
@@ -759,7 +634,6 @@ mod tests {
                 glyph.width as usize * glyph.height as usize
             );
         }
-        assert!(!has_glyph(Face::Icons, '\u{10ffff}'));
     }
 
     #[test]

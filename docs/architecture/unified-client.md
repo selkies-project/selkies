@@ -47,7 +47,11 @@ The interface is described once and drawn four times. A frame goes through these
 
 `act` is the one place where using a control changes the state and yields commands for the host. While nothing changes, no scene is built, nothing is drawn, and the host is not woken.
 
-A field that is written in has a real element in the browser over the drawn one, so input methods, on-screen keyboards, and the clipboard are the browser's own.
+A field that is written in has a real element in the browser over the drawn one, so input methods, on-screen keyboards, and the clipboard are the browser's own. A native window hands the field's place to the system's input method.
+
+**Text** is drawn by whoever has the letters (`font::Type`): in a page the browser's own text engine, natively a bundled face for Latin, Greek, and Cyrillic and the system's fonts for the rest. A line is ordered by the Unicode bidirectional algorithm, and drawn letter by letter where letters stand alone, and word by word where they join or stack. The WebAssembly module therefore holds no font and no rasterizer.
+
+**Screen readers** are told of the same scene in words (`access`): a page keeps an unseen element for each control beside the canvas, and a native program hands the nodes to the system through AccessKit. What is done with one comes back by the control's id, as a press or a key does.
 
 ## Native Clients Across Desktop and Mobile
 

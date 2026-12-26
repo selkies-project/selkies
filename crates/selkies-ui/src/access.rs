@@ -137,8 +137,8 @@ fn read(node: &Node) -> (Role, String, Option<bool>, Option<f32>) {
     }
 }
 
-/// One node of a part in words, or nothing for one that only lays others out.
-fn said(item: &Placed) -> Option<Said> {
+/// One node of a part in words, in `depth` others, or nothing for one that only lays others out.
+fn said(item: &Placed, depth: u8) -> Option<Said> {
     let node = &item.node;
     let (role, value, on, at) = read(node);
     if role == Role::Group && node.name.is_empty() && value.is_empty() {
@@ -151,7 +151,7 @@ fn said(item: &Placed) -> Option<Said> {
         value,
         hint: node.hint.clone(),
         rect: item.rect,
-        depth: item.depth.saturating_add(1),
+        depth,
         on,
         at,
         disabled: node.disabled,
@@ -185,7 +185,16 @@ pub fn words(scene: &Scene) -> Vec<Said> {
             disabled: false,
             usable: false,
         });
-        out.extend(part.items.iter().filter_map(said));
+        // How deep each node the next one is in was laid out. One that only lays others out is not
+        // said, so what is in it is in what that was in.
+        let mut within: Vec<u8> = Vec::new();
+        for item in &part.items {
+            within.retain(|depth| *depth < item.depth);
+            if let Some(node) = said(item, within.len() as u8 + 1) {
+                within.push(item.depth);
+                out.push(node);
+            }
+        }
     }
     out
 }
@@ -207,5 +216,41 @@ mod tests {
         };
         assert_eq!(field(false), "hunter2");
         assert_eq!(field(true), "");
+    }
+
+    #[test]
+    fn what_follows_a_card_is_not_said_to_be_in_it() {
+        let place = |node: Node, depth| Placed {
+            node,
+            rect: [0.0, 0.0, 10.0, 10.0],
+            clip: None,
+            depth,
+        };
+        let button = |id: &str| Node::button(id, id, Act::named(id));
+        let mut part = crate::layout::Part::new("card", [0.0; 4], Ground::Panel);
+        part.items = vec![
+            place(Node::card("card", "Card", Vec::new()), 0),
+            place(button("inside"), 1),
+            place(Node::bar("tabs", Vec::new()), 0),
+            place(button("beside"), 1),
+        ];
+        let scene = Scene {
+            parts: vec![part],
+            covered: 0,
+        };
+        let told: Vec<(String, u8)> = words(&scene)
+            .into_iter()
+            .map(|node| (node.id, node.depth))
+            .collect();
+        let is = |id: &str, depth| (id.to_owned(), depth);
+        assert_eq!(
+            told,
+            [
+                is("part:card", 0),
+                is("card", 1),
+                is("inside", 2),
+                is("beside", 1)
+            ]
+        );
     }
 }

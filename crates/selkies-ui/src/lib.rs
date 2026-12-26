@@ -34,6 +34,8 @@ pub mod anim;
 pub mod arrange;
 pub mod audit;
 pub mod batch;
+#[cfg(not(target_family = "wasm"))]
+pub mod bundled;
 pub mod contract;
 pub mod demo;
 pub mod draw;

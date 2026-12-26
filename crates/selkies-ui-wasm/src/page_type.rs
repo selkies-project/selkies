@@ -43,7 +43,9 @@ const fn number(face: Face) -> u32 {
         Face::Bold => 1,
         Face::Mono => 2,
         Face::MonoBold => 3,
-        Face::Regular | Face::Icons | Face::Prompts => 0,
+        Face::Icons => 4,
+        Face::Prompts => 5,
+        Face::Regular => 0,
     }
 }
 

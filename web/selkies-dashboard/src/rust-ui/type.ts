@@ -10,15 +10,24 @@
  * The module asks for text piece by piece (`page_type.rs`), and this draws each
  * on a canvas with the browser's own shaping and the dashboard's typeface, which
  * falls back to the system's fonts, so every language the browser shows is
- * shown and no font of the kind is in the module.
+ * shown and no font is in the module. Its marks come from two small fonts of
+ * the interface's own.
  * @module
  */
+
+import marks from '../../../../crates/selkies-ui/assets/fonts/Phosphor.ttf?url';
+import prompts from '../../../../crates/selkies-ui/assets/fonts/PromptFont.ttf?url';
 
 const TEXT = '"Inter Variable", system-ui, "Noto Sans", sans-serif';
 const FIGURES = 'ui-monospace, "Cascadia Mono", "Noto Sans Mono", Menlo, Consolas, monospace';
 
 /** The faces by the number the module knows each by (`page_type.rs`). */
-const FACES: readonly (readonly [number, string])[] = [[400, TEXT], [700, TEXT], [400, FIGURES], [700, FIGURES]];
+const FACES: readonly (readonly [number, string])[] = [
+  [400, TEXT], [700, TEXT], [400, FIGURES], [700, FIGURES], [400, 'selkies-ui-marks'], [400, 'selkies-ui-prompts'],
+];
+
+/** The interface's own fonts, by the family each is known by. */
+const OWN: readonly (readonly [string, string])[] = [['selkies-ui-marks', marks], ['selkies-ui-prompts', prompts]];
 
 /** The room kept around a piece, for letters that reach past the box the browser says they have. */
 const ROOM = 1;
@@ -69,6 +78,19 @@ export class PageType {
    */
   attach(memory: WebAssembly.Memory): void {
     this.memory = memory;
+  }
+
+  /**
+   * Loads the interface's own fonts, without which its buttons have no marks.
+   * One that fails leaves its marks blank, and the interface usable.
+   */
+  async load(): Promise<void> {
+    const faces = OWN.map(([family, url]) => new FontFace(family, `url(${url})`));
+    const loaded = await Promise.allSettled(faces.map((face) => face.load()));
+    loaded.forEach((one) => {
+      if (one.status === 'fulfilled') document.fonts.add(one.value);
+      else console.error('A font of the interface did not load:', one.reason);
+    });
   }
 
   /**

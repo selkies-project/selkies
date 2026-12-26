@@ -84,7 +84,7 @@ export default ({ mode }: ConfigEnv) => {
       host: process.env.SELKIES_VITE_HOST || '127.0.0.1',
       allowedHosts: process.env.SELKIES_VITE_HOST ? true : undefined,
       // main.tsx imports the touch gamepad and the core's lib from the sibling packages.
-      fs: { allow: ['.', '../universal-touch-gamepad', '../selkies-web-core'] },
+      fs: { allow: ['.', '../universal-touch-gamepad', '../selkies-web-core', '../../crates/selkies-ui/assets'] },
     },
     build: {
       target: 'chrome94',

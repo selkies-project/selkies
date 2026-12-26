@@ -271,7 +271,8 @@ pub mod prompt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::font::{Face, has_glyph, mark, rasterize};
+    use crate::bundled::Bundled;
+    use crate::font::{Face, mark, rasterize};
 
     #[test]
     fn every_phosphor_ui_icon_exists_and_rasterizes_non_empty() {
@@ -281,7 +282,7 @@ mod tests {
             let ch = chars.next().expect("non-empty icon string");
             assert!(chars.next().is_none(), "ui::{name} must be a single char");
             assert!(
-                has_glyph(Face::Icons, ch),
+                Bundled::default().has(Face::Icons, ch),
                 "ui::{name} (U+{:04X}) is not in Phosphor.ttf (assets/fonts/README.md)",
                 u32::from(ch)
             );
@@ -305,7 +306,7 @@ mod tests {
                 "prompt::{name} must be a single char"
             );
             assert!(
-                has_glyph(Face::Prompts, ch),
+                Bundled::default().has(Face::Prompts, ch),
                 "prompt::{name} (U+{:04X}) is not in PromptFont.ttf (assets/fonts/README.md)",
                 u32::from(ch)
             );
