@@ -182,7 +182,9 @@ On Windows 11 the webcam of a client is a camera of the computer, **Selkies Virt
 
 The camera is there while a page sends its webcam, and goes 10 seconds after the last picture or with the server. An application that has it open then finds it unplugged. With `--webcam-on-start=demand` it is always there, and a page is asked for its webcam once an application opens it.
 
-`--webcam-width` and `--webcam-height` set the size of its picture, up to 4096 a side; applications get it as NV12 or YUY2 at 30 pictures a second. `--webcam-pixel-format`, `--webcam-device`, and `--webcam-socket-path` have no effect on Windows.
+One application at a time has the camera, until **Allow multiple apps to use camera at the same time** is on in the settings of Windows: **Bluetooth & devices**, **Cameras**, the camera, **Advanced camera options**.
+
+`--webcam-width` and `--webcam-height` set the size of its picture, up to 4096 a side, and the page asks the webcam for that size; applications get it as NV12 or YUY2 at 30 pictures a second. `--webcam-pixel-format`, `--webcam-device`, and `--webcam-socket-path` have no effect on Windows.
 
 Only applications of the user the server runs as see the camera, those the camera settings of Windows let use one. There, under **Privacy & security**, **Camera**, desktop apps have to be allowed for the server to make it. Windows' own camera service gets the pictures from the server over a pipe that only that service's account and SYSTEM may open.
 

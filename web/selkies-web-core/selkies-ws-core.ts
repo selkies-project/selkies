@@ -195,7 +195,7 @@ import { operatorScalingDpi, screenScopedKey, watchScreen } from './lib/screen-s
 import type { ScreenWatch } from './lib/screen-scaling.ts';
 import { DecodePace } from './lib/decode-pace.ts';
 import { DecodeGate } from './lib/decode-gate.ts';
-import { WebcamCapture, WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
+import { WebcamCapture, WEBCAM_ENCODER_PREFERENCES, webcamSizeOf } from './lib/webcam-capture.ts';
 import { createPrintJobs, printDocument } from './lib/print-jobs.ts';
 import { offerCopiedFiles } from './lib/copied-files.ts';
 import { createFileDialogs } from './lib/file-dialogs.ts';
@@ -739,6 +739,8 @@ let webcamEncoderPreference = 'auto';
 // the server's alone, as over WebRTC, where it is the offer's ceiling on the
 // camera; undefined until a server_settings payload names it.
 let webcamMaxBitrate: number | undefined;
+// webcam_width and webcam_height, the size the browser's camera is asked for.
+let webcamSize = webcamSizeOf({});
 let preferredWebcamDeviceId: string | null = null;
 let displayId = 'primary';
 let displayPosition = 'right';
@@ -10407,6 +10409,17 @@ class WorkerWebSocket {
               const so = obj.settings && obj.settings.server_os;
               window.webrtcInput?.setServerWindows(so?.value === 'windows');
               window.webrtcInput?.setKeypadKeys(obj.settings?.keypad_keys?.value === true);
+              // What the webcam is started with, ahead of the start policy, which may start it.
+              const wce = obj.settings && obj.settings.webcam_encoder;
+              const wceValue = wce ? stringOr(wce.value) : undefined;
+              if (wce && wceValue !== undefined && WEBCAM_ENCODER_PREFERENCES.includes(wceValue)) {
+                const stored = getStringParam('webcam_encoder', wceValue);
+                webcamEncoderPreference = wce.locked || !WEBCAM_ENCODER_PREFERENCES.includes(stored) ? wceValue : stored;
+              }
+              const wmb = obj.settings && obj.settings.webcam_max_bitrate;
+              const wmbKbps = wmb ? numberOr(wmb.value) : undefined;
+              if (wmbKbps !== undefined && wmbKbps > 0) webcamMaxBitrate = wmbKbps * 1000;
+              webcamSize = webcamSizeOf(obj.settings);
               // The start policy reads the server values (same reasoning as
               // command_enabled) and runs before the held initial audio
               // request is resolved, so nothing is started only to be stopped.
@@ -10445,15 +10458,6 @@ class WorkerWebSocket {
               if (ebc && typeof ebc.value === 'boolean') {
                 enable_binary_clipboard = ebc.locked ? ebc.value : getBoolParam('enable_binary_clipboard', ebc.value);
               }
-              const wce = obj.settings && obj.settings.webcam_encoder;
-              const wceValue = wce ? stringOr(wce.value) : undefined;
-              if (wce && wceValue !== undefined && WEBCAM_ENCODER_PREFERENCES.includes(wceValue)) {
-                const stored = getStringParam('webcam_encoder', wceValue);
-                webcamEncoderPreference = wce.locked || !WEBCAM_ENCODER_PREFERENCES.includes(stored) ? wceValue : stored;
-              }
-              const wmb = obj.settings && obj.settings.webcam_max_bitrate;
-              const wmbKbps = wmb ? numberOr(wmb.value) : undefined;
-              if (wmbKbps !== undefined && wmbKbps > 0) webcamMaxBitrate = wmbKbps * 1000;
               const cssScaling = resolvedCssScaling(obj.settings);
               if (cssScaling !== useCssScaling) {
                   window.postMessage({ type: 'setUseCssScaling', value: cssScaling },
@@ -12199,6 +12203,7 @@ function startWebcamCapture(askedByServer: boolean = false): void {
   webcamCapture = new WebcamCapture({
     encoderPreference: webcamEncoderPreference,
     bitrate: webcamMaxBitrate,
+    ...webcamSize,
     sendFrame: (codec: number, keyframe: boolean, payload: Uint8Array<ArrayBufferLike>, rotation: number | undefined, flip: boolean | undefined): void => {
       if (!(websocket && websocket.readyState === WebSocket.OPEN && isWebcamActive)) {
         return;
