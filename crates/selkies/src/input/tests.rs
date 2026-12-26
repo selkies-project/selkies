@@ -3039,6 +3039,21 @@ async fn a_key_held_across_a_host_layout_switch_is_released_where_it_was_pressed
     h.disconnect().await;
 }
 
+/// A letter past ASCII that the host's layout has goes down and up on its key, as a letter of
+/// ASCII does, also where the programs run under a compositor of their own, which a captured
+/// host is.
+#[tokio::test]
+async fn on_a_host_an_accented_letters_key_goes_up_again() {
+    for separate in [false, true] {
+        let seat = Arc::new(FakeSeat::host("fr"));
+        let (h, _) = wayland(seat.clone(), separate);
+        h.start_tasks();
+        send(&h, &["kd,233", "ku,233"], A).await;
+        assert_eq!(seat.injected(), [(11, 1), (11, 0)], "separate: {separate}");
+        h.disconnect().await;
+    }
+}
+
 /// With physical keys on, keys passing to a host are placed in the host's own keymap, with
 /// nothing bound there: `!` is the French key left of the right Shift, never Shift and the key
 /// that has it on the seat's US keymap.

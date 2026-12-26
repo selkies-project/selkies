@@ -1097,7 +1097,13 @@ impl Dispatcher {
                         // Its kd became text, whatever the topology is by now.
                         st.wl_text_routed.remove(i);
                         false
-                    } else if unicode_fallback && !native {
+                    } else if unicode_fallback
+                        && !native
+                        && st
+                            .wl_keymap_owner
+                            .as_ref()
+                            .is_none_or(|o| o.held_keycode(keysym).is_none())
+                    {
                         // Buffered text was typed atomically; no held key.
                         false
                     } else {

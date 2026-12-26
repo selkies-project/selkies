@@ -86,6 +86,11 @@ impl WaylandKeymapOwner {
         0
     }
 
+    /// Nothing was pressed through an owner that never built.
+    pub fn held_keycode(&self, _keysym: u32) -> Option<u32> {
+        None
+    }
+
     /// No keymap was built, so text is not typed here; the caller falls back per character.
     pub fn type_text(&mut self, _text: &str, _neutralize: bool) -> Result<bool, String> {
         Err("no compositor runs on Windows".to_string())
