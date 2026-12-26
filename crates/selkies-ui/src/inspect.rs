@@ -723,13 +723,16 @@ impl InspectTree {
 
         for el in &self.elements {
             if el.focused {
-                if !rect_inside_viewport(el.rect, vw, vh) {
+                let vis = el
+                    .clip
+                    .map_or(el.rect, |c| intersect_rects_inspect(el.rect, c));
+                if !rect_inside_viewport(vis, vw, vh) {
                     out.push(LayoutLint {
                         kind: LayoutLintKind::FocusOffscreen,
                         ref_id: Some(el.ref_id.clone()),
                         detail: format!(
                             "focused '{}' ({}) rect {:?} extends outside viewport {}x{}",
-                            el.id, el.ref_id, el.rect, vw, vh
+                            el.id, el.ref_id, vis, vw, vh
                         ),
                     });
                 }
@@ -737,7 +740,7 @@ impl InspectTree {
                 // FocusOccluded when a modal or OSK covers a focused element outside that layer.
                 for modal in &modal_regions {
                     if el.region != Some(RegionKind::Modal)
-                        && rects_overlap_area(el.rect, modal.rect) > 1.0
+                        && rects_overlap_area(vis, modal.rect) > 1.0
                     {
                         out.push(LayoutLint {
                             kind: LayoutLintKind::FocusOccluded,
@@ -750,8 +753,7 @@ impl InspectTree {
                     }
                 }
                 for osk in &osk_regions {
-                    if el.region != Some(RegionKind::Osk)
-                        && rects_overlap_area(el.rect, osk.rect) > 1.0
+                    if el.region != Some(RegionKind::Osk) && rects_overlap_area(vis, osk.rect) > 1.0
                     {
                         out.push(LayoutLint {
                             kind: LayoutLintKind::FocusOccluded,

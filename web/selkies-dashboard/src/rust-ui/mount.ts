@@ -666,6 +666,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     lastY: number;
     captured: boolean;
     hitKind: number;
+    sliderCandidate: boolean;
     mode: 'pending' | 'drag' | 'scroll';
   } | null = null;
 
@@ -872,14 +873,17 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     event.preventDefault();
 
     let mode: 'pending' | 'drag' | 'scroll' = 'pending';
+    let sliderCandidate = false;
     if (hit === HIT_UI_CONTROL) {
-      // Probe cursor hint at touch origin to distinguish direct-drag handles/sliders from scrollable content.
+      // Probe cursor hint at touch origin: activator/stats handles enter 2D drag immediately,
+      // while horizontal sliders disambiguate horizontal slide vs. vertical page scroll after slop.
       coreBridge?.dispatchInput({ kind: 'pointer_move', x, y });
       const cur = bridge.cursor();
-      if (cur === CURSOR_GRAB || cur === CURSOR_GRABBING || cur === CURSOR_EW_RESIZE) {
+      if (cur === CURSOR_GRAB || cur === CURSOR_GRABBING) {
         mode = 'drag';
         coreBridge?.dispatchInput({ kind: 'pointer_down', x, y, button: 'left' });
       } else {
+        sliderCandidate = cur === CURSOR_EW_RESIZE;
         coreBridge?.dispatchInput({ kind: 'touch_down', x, y });
       }
     }
@@ -892,6 +896,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       lastY: y,
       captured,
       hitKind: hit,
+      sliderCandidate,
       mode,
     };
   };
@@ -919,12 +924,29 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
         const dy = touchStart.lastY - y;
         coreBridge?.dispatchInput({ kind: 'scroll', x, y, dx, dy });
       } else if (touchStart.hitKind === HIT_UI_CONTROL) {
-        const dist = Math.hypot(x - touchStart.startX, y - touchStart.startY);
+        const totalDx = x - touchStart.startX;
+        const totalDy = y - touchStart.startY;
+        const dist = Math.hypot(totalDx, totalDy);
         if (dist >= TOUCH_SCROLL_SLOP_PX) {
-          touchStart.mode = 'scroll';
-          const dx = touchStart.startX - x;
-          const dy = touchStart.startY - y;
-          coreBridge?.dispatchInput({ kind: 'scroll', x, y, dx, dy });
+          if (touchStart.sliderCandidate && Math.abs(totalDx) >= Math.abs(totalDy)) {
+            touchStart.mode = 'drag';
+            coreBridge?.dispatchInput({
+              kind: 'pointer_down',
+              x: touchStart.startX,
+              y: touchStart.startY,
+              button: 'left',
+            });
+            coreBridge?.dispatchInput({ kind: 'pointer_move', x, y });
+          } else {
+            touchStart.mode = 'scroll';
+            coreBridge?.dispatchInput({
+              kind: 'scroll',
+              x,
+              y,
+              dx: -totalDx,
+              dy: -totalDy,
+            });
+          }
         }
       }
       touchStart.lastX = x;
