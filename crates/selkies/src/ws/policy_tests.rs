@@ -370,6 +370,12 @@ fn the_encode_node_and_the_backends_the_host_serves() {
         parse(&[("SELKIES_ENCODE_DRI", "/dev/dri/renderD130")]).encode_node_index(),
         Some(2)
     );
+    assert_eq!(parse(&[]).absent_encode_dri(), None);
+    let named = parse(&[("SELKIES_ENCODE_DRI", "/dev/dri/renderD9999")]);
+    assert_eq!(
+        named.absent_encode_dri(),
+        cfg!(target_os = "linux").then_some("/dev/dri/renderD9999")
+    );
     assert_eq!(
         parse(&[("SELKIES_USE_CPU", "true|locked")]).encode_node_index(),
         None
