@@ -31,6 +31,10 @@ pub enum ClientCoreError {
     /// TLS handshake failed or a TOFU pinned certificate fingerprint changed unexpectedly.
     #[error("TLS verification error: {0}")]
     Tls(String),
+    /// The server's certificate is neither one the system trusts nor the one its user does: nothing
+    /// was sent, and whether to go on is the user's to say.
+    #[error(transparent)]
+    Untrusted(#[from] UntrustedCertificate),
     /// Server rejected credentials or session token (`401`/`403`).
     #[error("authentication failed: {0}")]
     Auth(String),
@@ -52,6 +56,54 @@ pub enum ClientCoreError {
     /// Underlying I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// A certificate nobody has vouched for, by which a connection ended before anything was sent on it.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[error("the certificate of {host}:{port} is {}, its fingerprint {fingerprint}",
+    if *changed { "not the one trusted before" } else { "not trusted yet" })]
+pub struct UntrustedCertificate {
+    /// Host name or address as it was connected to.
+    pub host: String,
+    pub port: u16,
+    /// Canonical `sha256:<hex>` fingerprint of the certificate.
+    pub fingerprint: String,
+    /// Whether another certificate was trusted for this address, rather than none.
+    pub changed: bool,
+}
+
+impl UntrustedCertificate {
+    /// The key a [`TlsPinStore`] holds the address under.
+    #[must_use]
+    pub fn host_key(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    /// The certificate a connection failed over, wherever in its error that stands.
+    #[must_use]
+    pub fn behind(error: &(dyn std::error::Error + 'static)) -> Option<Self> {
+        let mut next = Some(error);
+        while let Some(error) = next {
+            if let Some(found) = error.downcast_ref::<Self>() {
+                return Some(found.clone());
+            }
+            let tls = error.downcast_ref::<rustls::Error>();
+            if let Some(rustls::Error::InvalidCertificate(rustls::CertificateError::Other(other))) =
+                tls
+            {
+                return Self::behind(other.0.as_ref());
+            }
+            // An I/O error names what it wraps by its source only from one level further down.
+            let wrapped = error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::get_ref);
+            next = match wrapped {
+                Some(wrapped) => Some(wrapped as &(dyn std::error::Error + 'static)),
+                None => error.source(),
+            };
+        }
+        None
+    }
 }
 
 /// Convenience result alias for `selkies-client-core`.
@@ -83,10 +135,10 @@ pub enum AuthConfig {
     },
 }
 
-/// Persistence interface for Trust-On-First-Use (TOFU) SHA-256 leaf certificate fingerprints.
+/// The certificates a user has trusted by hand, as `host:port -> sha256:...` fingerprints.
 ///
-/// Hosts (such as `selkies-client`'s encrypted vault in Phase 4) implement this trait to persist
-/// approved `host:port -> sha256:...` pins across launches.
+/// The verifier only reads it. A pin is written by the host application once its user has said so
+/// ([`UntrustedCertificate`]).
 pub trait TlsPinStore: Send + Sync + std::fmt::Debug {
     /// Looks up the pinned `sha256:<hex>` fingerprint for `host_key` (for example `"10.0.0.5:3001"`).
     fn get_pin(&self, host_key: &str) -> Option<String>;
@@ -130,11 +182,10 @@ pub enum TlsPolicy {
     /// Verify strictly against the OS native CA certificate store.
     #[default]
     SystemRoots,
-    /// Verify against OS roots first; if the server presents a self-signed or private-CA
-    /// certificate, trust and pin its SHA-256 leaf fingerprint on first use and fail closed if
-    /// the fingerprint ever changes.
+    /// Verify against OS roots, name included; else take the certificate its user trusted for the
+    /// address, and end the connection on any other with [`ClientCoreError::Untrusted`].
     Tofu {
-        /// Pin store recording approved `host:port -> sha256:...` fingerprints.
+        /// Pin store holding the user's `host:port -> sha256:...` fingerprints.
         store: Arc<dyn TlsPinStore>,
     },
     /// Require the server's leaf certificate to match this exact `sha256:<hex>` fingerprint
@@ -557,6 +608,8 @@ pub enum TransportEvent {
     /// Raw server control-plane text message not consumed directly by the transport layer
     /// (for example `apps`, `media`, `stream_info`, or future extensions).
     ControlText(String),
+    /// The session cannot be opened again: its server presents a certificate its user has not trusted.
+    UntrustedCertificate(UntrustedCertificate),
     /// Non-fatal diagnostic notice or server warning.
     Notice(String),
 }

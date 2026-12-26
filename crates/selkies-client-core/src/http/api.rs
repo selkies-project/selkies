@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::tls::build_rustls_client_config;
-use crate::types::{AuthConfig, ClientConfig, ClientCoreError, Result};
+use crate::types::{AuthConfig, ClientConfig, ClientCoreError, Result, UntrustedCertificate};
 
 /// Custom token header attached for [`AuthConfig::Token`] alongside `Authorization: Bearer`.
 pub const SELKIES_TOKEN_HEADER: &str = "x-selkies-token";
@@ -634,6 +634,9 @@ impl SelkiesHttpClient {
             .map_err(|e| ClientCoreError::Http(format!("failed to construct HTTP request: {e}")))?;
 
         let response = self.client.request(request).await.map_err(|err| {
+            if let Some(untrusted) = UntrustedCertificate::behind(&err) {
+                return untrusted.into();
+            }
             let msg = format!("{err:?}");
             if msg.contains("TLS")
                 || msg.contains("TOFU")
@@ -1020,7 +1023,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn https_tofu_pins_self_signed_cert_sends_basic_auth_and_rejects_mitm_cert() {
+    async fn https_sends_a_login_to_a_trusted_certificate_alone() {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind tls loopback");
@@ -1033,15 +1036,14 @@ mod tests {
         let basic_srv = Arc::clone(&basic_seen);
 
         let server = tokio::spawn(async move {
-            // Two connections with cert A (TOFU pin + pinned reuse), then one with cert B (MITM).
+            // Cert A before and after its user trusts it, then cert B.
             for (idx, acceptor) in [&acceptor_a, &acceptor_a, &acceptor_b]
                 .into_iter()
                 .enumerate()
             {
                 let (tcp, _) = listener.accept().await.expect("accept tls");
                 let Ok(mut tls) = acceptor.accept(tcp).await else {
-                    // Third connection is expected to fail TLS handshake on cert mismatch.
-                    assert_eq!(idx, 2);
+                    assert_ne!(idx, 1, "the trusted one is taken");
                     continue;
                 };
                 if let Some(req) = read_http1_request(&mut tls).await {
@@ -1064,38 +1066,40 @@ mod tests {
             store: pin_store.clone(),
         };
 
-        // First request: TOFU accepts and pins cert A.
+        // Nobody has trusted cert A yet: the login is not sent.
         let client1 = SelkiesHttpClient::new(&cfg).expect("client 1");
-        let st1 = client1.status().await.expect("TOFU first HTTPS status");
-        assert_eq!(st1.current_mode, "websockets");
-        assert_eq!(pin_store.get_pin(client1.host_key()), Some(fp_a));
+        let ClientCoreError::Untrusted(new) = client1.status().await.expect_err("asked about")
+        else {
+            panic!("an error of its own");
+        };
+        assert_eq!(
+            (new.host_key(), &new.fingerprint, new.changed),
+            (addr.to_string(), &fp_a, false)
+        );
+        assert_eq!(pin_store.get_pin(client1.host_key()), None);
 
-        // Second request (fresh client instance to force a fresh TLS handshake): matches pin A.
-        let client2 = SelkiesHttpClient::new(&cfg).expect("client 2");
-        let presets = client2
-            .presets_json()
-            .await
-            .expect("TOFU second HTTPS presets");
-        assert!(presets.contains("\"Balanced\""));
-
-        // Third request: server swaps to self-signed cert B -> MUST fail closed!
-        let client3 = SelkiesHttpClient::new(&cfg).expect("client 3");
-        let err = client3
+        // Trusted, it is.
+        pin_store.set_pin(&new.host_key(), new.fingerprint);
+        let st = client1
             .status()
             .await
-            .expect_err("MITM self-signed cert B must be rejected by TOFU");
-        assert!(
-            matches!(err, ClientCoreError::Tls(_) | ClientCoreError::Http(_)),
-            "unexpected error variant: {err:?}"
-        );
+            .expect("status over a trusted certificate");
+        assert_eq!(st.current_mode, "websockets");
+
+        // The server presents another one, cert B.
+        let client3 = SelkiesHttpClient::new(&cfg).expect("client 3");
+        let refused = client3.status().await.expect_err("asked about");
+        assert!(matches!(refused, ClientCoreError::Untrusted(cert) if cert.changed));
 
         server.await.expect("tls server join");
 
         let expected_basic = format!("Basic {}", BASE64.encode(b"abc:secret"));
         let recorded_auth = basic_seen.lock();
-        assert_eq!(recorded_auth.len(), 2);
-        assert_eq!(recorded_auth[0].as_deref(), Some(expected_basic.as_str()));
-        assert_eq!(recorded_auth[1].as_deref(), Some(expected_basic.as_str()));
+        assert_eq!(
+            *recorded_auth,
+            [Some(expected_basic)],
+            "one login, to the trusted one"
+        );
     }
 
     #[test]

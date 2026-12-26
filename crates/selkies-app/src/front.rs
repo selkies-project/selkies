@@ -43,12 +43,13 @@ use selkies_client_core::input::{
 use selkies_client_core::monitors::{DisplayGeometry, DualMonitorTopology, PRIMARY_DISPLAY_ID};
 use selkies_client_core::transport::NativeTransport;
 use selkies_client_core::{
-    AudioPacket, AuthConfig, ClientConfig, DisplayPosition, EncodedJpegStripe, EncodedVideoFrame,
-    InUse, PathPacingHint, TlsPinStore, TlsPolicy, TransportChoice, TransportEvent,
+    AudioPacket, AuthConfig, ClientConfig, ClientCoreError, DisplayPosition, EncodedJpegStripe,
+    EncodedVideoFrame, InUse, PathPacingHint, TlsPinStore, TlsPolicy, TransportChoice,
+    TransportEvent, UntrustedCertificate,
 };
 use selkies_sealskin::{
     Application, ApplicationKey, LaunchRequest, LaunchSimpleRequest, LaunchUrlRequest,
-    PairingPayload, ParsedKeyFile, SealSkinClient, ServerProfile, SessionInfo,
+    PairingPayload, ParsedKeyFile, SealSkinClient, SealSkinError, ServerProfile, SessionInfo,
     parse_pairing_payload,
 };
 use selkies_ui::contract::{
@@ -225,6 +226,26 @@ pub enum WindowAction {
     RequestClose,
 }
 
+/// A server's certificate that neither the system nor the user has vouched for, and what was being
+/// done as it came. Nothing has been sent to that server.
+#[derive(Clone, Debug)]
+pub struct CertificateQuestion {
+    /// Address, fingerprint, and whether another certificate was trusted there before.
+    pub certificate: UntrustedCertificate,
+    waits: Waiting,
+}
+
+/// What goes on once a certificate is trusted.
+#[derive(Clone, Debug)]
+enum Waiting {
+    Session(Box<ClientConfig>),
+    SealSkinWorkspace,
+    SealSkinLaunch {
+        app_id: String,
+        open_url: Option<String>,
+    },
+}
+
 /// Outbound command queued to the background Tokio streaming session task.
 #[derive(Debug)]
 enum SessionCommand {
@@ -263,6 +284,7 @@ enum SessionUpdate {
         endpoint: String,
     },
     ConnectionFailed(String),
+    UntrustedCertificate(UntrustedCertificate),
     ConnectionChanged(ConnectionStatus),
     InUse(InUse),
     RoleChanged(SessionRole),
@@ -311,6 +333,7 @@ enum SealSkinUpdate {
         sessions: Vec<SessionInfo>,
     },
     WorkspaceError(String),
+    UntrustedCertificate(CertificateQuestion),
     AppLogoDecoded {
         app_id: String,
         width: u32,
@@ -404,6 +427,8 @@ pub struct FrontController {
     pub latest_video: Option<DecodedFrame>,
     /// Pending SealSkin launch configuration when started via `--sealskin` or handoff.
     pub sealskin_launch: Option<SealSkinLaunchConfig>,
+    /// The certificate its user is asked about, and what waits for the answer.
+    pub certificate_question: Option<CertificateQuestion>,
     /// What carries the session, beside what the user chose, for the interface to show.
     pub transport_in_use: Option<InUse>,
     runtime: Arc<Runtime>,
@@ -521,6 +546,7 @@ impl FrontController {
             pin_store,
             latest_video: None,
             sealskin_launch: None,
+            certificate_question: None,
             transport_in_use: None,
             runtime,
             session: None,
@@ -735,6 +761,16 @@ impl FrontController {
                         .await;
                 }
                 (Err(err), _) | (_, Err(err)) => {
+                    if let Some(certificate) = err.untrusted().cloned() {
+                        let question = CertificateQuestion {
+                            certificate,
+                            waits: Waiting::SealSkinWorkspace,
+                        };
+                        let _ = tx
+                            .send(SealSkinUpdate::UntrustedCertificate(question))
+                            .await;
+                        return;
+                    }
                     let _ = tx
                         .send(SealSkinUpdate::WorkspaceError(err.to_string()))
                         .await;
@@ -972,6 +1008,20 @@ impl FrontController {
         self.ui.mark_dirty();
 
         let tx = self.sealskin_tx.clone();
+        let waits = Waiting::SealSkinLaunch {
+            app_id: app_id.clone(),
+            open_url: open_url.clone(),
+        };
+        // Which of the launch's requests met the certificate makes no difference to its user.
+        let failed = move |app_id: String, err: &SealSkinError| match err.untrusted().cloned() {
+            Some(certificate) => {
+                SealSkinUpdate::UntrustedCertificate(CertificateQuestion { certificate, waits })
+            }
+            None => SealSkinUpdate::LaunchFailed {
+                app_id,
+                error: err.to_string(),
+            },
+        };
         let req = match open_url {
             Some(url) => LaunchRequest::Url(LaunchUrlRequest {
                 app_id: app_id.clone(),
@@ -1005,31 +1055,22 @@ impl FrontController {
                                 .await;
                         }
                         Err(err) => {
-                            let _ = tx
-                                .send(SealSkinUpdate::LaunchFailed {
-                                    app_id,
-                                    error: err.to_string(),
-                                })
-                                .await;
+                            let _ = tx.send(failed(app_id, &err)).await;
                         }
                     }
                 }
                 Err(err) => {
-                    let _ = tx
-                        .send(SealSkinUpdate::LaunchFailed {
-                            app_id,
-                            error: err.to_string(),
-                        })
-                        .await;
+                    let _ = tx.send(failed(app_id, &err)).await;
                 }
             }
         });
     }
 
-    /// Starts an asynchronous streaming session using `config` with persistent TOFU
-    /// certificate pinning via [`Self::pin_store`].
+    /// Starts an asynchronous streaming session using `config` with the certificates
+    /// its user has trusted ([`Self::pin_store`]).
     pub fn connect_direct(&mut self, mut config: ClientConfig) {
         self.disconnect();
+        self.certificate_question = None;
 
         if matches!(config.tls_policy, TlsPolicy::SystemRoots) && config.tls_fingerprint.is_none() {
             config.tls_policy = TlsPolicy::Tofu {
@@ -1083,6 +1124,49 @@ impl FrontController {
             update_rx,
             latest_video,
         });
+    }
+
+    /// Asks the user about a certificate. What the interface does not draw as a question it still
+    /// shows as the reason of the failure.
+    fn ask_about(&mut self, question: CertificateQuestion) {
+        let why = question.certificate.to_string();
+        log::warn!(target: "front", "{why}");
+        eprintln!(
+            "{why}\nTo trust it, pass --fingerprint {}",
+            question.certificate.fingerprint
+        );
+        self.mode = FrontMode::Error(why);
+        self.certificate_question = Some(question);
+        self.ui.mark_dirty();
+    }
+
+    /// Trusts the certificate asked about for its address, and goes on with what waited for it.
+    pub fn trust_certificate(&mut self) {
+        let Some(CertificateQuestion { certificate, waits }) = self.certificate_question.take()
+        else {
+            return;
+        };
+        self.pin_store
+            .set_pin(&certificate.host_key(), certificate.fingerprint);
+        self.mode = FrontMode::Hub;
+        self.ui.mark_dirty();
+        match (waits, self.sealskin_client.clone()) {
+            (Waiting::Session(config), _) => self.connect_direct(*config),
+            (Waiting::SealSkinWorkspace, Some(client)) => self.spawn_sealskin_refresh(client),
+            (Waiting::SealSkinLaunch { app_id, open_url }, Some(client)) => {
+                self.spawn_sealskin_launch(client, app_id, open_url);
+            }
+            (_, None) => {}
+        }
+    }
+
+    /// Leaves the certificate asked about untrusted, and what waited for it undone.
+    pub fn refuse_certificate(&mut self) {
+        if self.certificate_question.take().is_some() {
+            self.mode = FrontMode::Hub;
+            self.ui.state.snapshot.status = ConnectionStatus::Disconnected;
+            self.ui.mark_dirty();
+        }
     }
 
     /// Gracefully disconnects any active session and returns to [`FrontMode::Hub`].
@@ -1591,6 +1675,11 @@ impl FrontController {
                     );
                 }
             }
+            "certificate" => match value.as_str() {
+                Some("trust") => self.trust_certificate(),
+                Some("cancel") => self.refuse_certificate(),
+                _ => {}
+            },
             "transport" => {
                 if let Some(choice) = value.as_str().and_then(TransportChoice::parse) {
                     self.vault.prefs.transport_choice = choice;
@@ -1803,6 +1892,14 @@ impl FrontController {
                 self.ui.mark_dirty();
                 true
             }
+            SealSkinUpdate::UntrustedCertificate(question) => {
+                if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
+                    ws.connected = false;
+                    ws.active_launch = None;
+                }
+                self.ask_about(question);
+                true
+            }
             SealSkinUpdate::LaunchReady {
                 app_id,
                 session_id,
@@ -1938,6 +2035,19 @@ impl FrontController {
                     5000,
                 );
                 self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::UntrustedCertificate(certificate) => {
+                if let Some(session) = self.session.take() {
+                    self.ask_about(CertificateQuestion {
+                        certificate,
+                        waits: Waiting::Session(Box::new(session.config)),
+                    });
+                }
+                self.ui.state.snapshot.status = ConnectionStatus::Failed;
+                self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
+                self.pending_actions
+                    .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
                 true
             }
             SessionUpdate::ConnectionChanged(status) => {
@@ -3167,9 +3277,11 @@ async fn run_background_session(
     let transport = match Carrier::connect(config).await {
         Ok(carrier) => Arc::new(carrier),
         Err(err) => {
-            let _ = update_tx
-                .send(SessionUpdate::ConnectionFailed(err.to_string()))
-                .await;
+            let failed = match err {
+                ClientCoreError::Untrusted(cert) => SessionUpdate::UntrustedCertificate(cert),
+                err => SessionUpdate::ConnectionFailed(err.to_string()),
+            };
+            let _ = update_tx.send(failed).await;
             return;
         }
     };
@@ -3263,6 +3375,10 @@ async fn run_background_session(
                     let _ = rx_updates
                         .send(SessionUpdate::ConnectionChanged(status))
                         .await;
+                }
+                TransportEvent::UntrustedCertificate(certificate) => {
+                    let untrusted = SessionUpdate::UntrustedCertificate(certificate);
+                    let _ = rx_updates.send(untrusted).await;
                 }
                 TransportEvent::InUse(in_use) => {
                     let _ = rx_updates.send(SessionUpdate::InUse(in_use)).await;
@@ -3533,6 +3649,57 @@ mod tests {
                 .map(|p| p.edge.as_str()),
             Some("left")
         );
+    }
+
+    #[test]
+    fn a_certificate_is_trusted_on_the_users_word_alone() {
+        let dir = TempDirGuard::new("certificate");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        let certificate = UntrustedCertificate {
+            host: "127.0.0.1".to_owned(),
+            port: 9,
+            fingerprint: format!("sha256:{}", "a".repeat(64)),
+            changed: false,
+        };
+        let refused = |front: &mut FrontController| {
+            front.connect_direct(ClientConfig::new("https://127.0.0.1:9"));
+            let told = SessionUpdate::UntrustedCertificate(certificate.clone());
+            assert!(front.apply_session_update(told));
+            let asked = front.certificate_question.as_ref().expect("a question");
+            assert_eq!(asked.certificate, certificate);
+            assert!(front.session.is_none());
+            assert_eq!(front.pin_store.get_pin("127.0.0.1:9"), None, "not yet");
+        };
+
+        refused(&mut front);
+        front.handle_setting_command("certificate", json!("cancel"));
+        assert!(front.certificate_question.is_none() && front.session.is_none());
+        assert_eq!(front.mode, FrontMode::Hub);
+        assert_eq!(front.pin_store.get_pin("127.0.0.1:9"), None);
+
+        refused(&mut front);
+        front.handle_setting_command("certificate", json!("trust"));
+        assert!(front.certificate_question.is_none());
+        assert_eq!(
+            front.pin_store.get_pin("127.0.0.1:9"),
+            Some(certificate.fingerprint)
+        );
+        assert_eq!(
+            front.mode,
+            FrontMode::Connecting,
+            "and the session is opened again"
+        );
+
+        // An answer to no question does nothing.
+        front.disconnect();
+        front.trust_certificate();
+        assert!(front.session.is_none());
     }
 
     #[test]

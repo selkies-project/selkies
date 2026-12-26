@@ -389,11 +389,17 @@ async fn opened(beside: &mut Option<JoinHandle<Beside>>) -> Beside {
     }
 }
 
-/// The server's mode, as far as it says one.
-async fn server_mode(http: Option<&SelkiesHttpClient>) -> Option<String> {
-    let status = tokio::time::timeout(STATUS, http?.status()).await;
-    let status = status.ok()?.ok()?;
-    Some(status.current_mode).filter(|mode| !mode.is_empty())
+/// The server's mode, `None` from one that says none; an error where its certificate is one its user
+/// has not trusted, which the session's connection would only meet again.
+async fn server_mode(http: Option<&SelkiesHttpClient>) -> Result<Option<String>> {
+    let Some(http) = http else {
+        return Ok(None);
+    };
+    match tokio::time::timeout(STATUS, http.status()).await {
+        Ok(Ok(status)) => Ok(Some(status.current_mode).filter(|mode| !mode.is_empty())),
+        Ok(Err(untrusted @ ClientCoreError::Untrusted(_))) => Err(untrusted),
+        Ok(Err(_)) | Err(_) => Ok(None),
+    }
 }
 
 /// Open a connection in `mode`.
@@ -416,7 +422,7 @@ impl Carrier {
         }
         let http = SelkiesHttpClient::new(&config).ok();
         // A server that says none, or one behind a proxy that hides it, is asked for a WebSocket.
-        let mode = server_mode(http.as_ref()).await;
+        let mode = server_mode(http.as_ref()).await?;
         let mode = mode.unwrap_or_else(|| "websockets".to_owned());
         let choice = config.transport_choice;
         let opener = Opener { config, http };
@@ -769,8 +775,13 @@ impl Supervisor {
             let asks = self.choice != TransportChoice::WebSockets && self.luck.asks();
             let opening = async move {
                 tokio::time::sleep(wait).await;
-                let mode = server_mode(opener.http.as_ref()).await.unwrap_or(mode);
-                (open(&opener, &mode, asks).await, mode)
+                match server_mode(opener.http.as_ref()).await {
+                    Ok(said) => {
+                        let mode = said.unwrap_or(mode);
+                        (open(&opener, &mode, asks).await, mode)
+                    }
+                    Err(e) => (Err(e), mode),
+                }
             };
             tokio::pin!(opening);
             let (opened, mode) = loop {
@@ -794,6 +805,12 @@ impl Supervisor {
                     self.say_wire().await;
                     self.plan_trial();
                     return None;
+                }
+                Err(ClientCoreError::Untrusted(certificate)) => {
+                    self.say(TransportEvent::UntrustedCertificate(certificate))
+                        .await;
+                    self.status(ConnectionStatus::Failed).await;
+                    return Some(None);
                 }
                 Err(e @ (ClientCoreError::Auth(_) | ClientCoreError::Tls(_))) => {
                     self.say(TransportEvent::Notice(e.to_string())).await;
