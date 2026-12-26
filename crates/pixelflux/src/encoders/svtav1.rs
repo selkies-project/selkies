@@ -1385,7 +1385,7 @@ mod tests {
             ..Default::default()
         };
         let page = crate::encoders::scrolled_text(W, H, 0);
-        let source = crate::cleanup_bench::source_luma(&page, Codec::Av1);
+        let source = crate::encoders::source_luma(&page, Codec::Av1);
         let mut enc = SvtAv1Encoder::new(&settings, false).expect("session");
         let mut dec = VideoDecoder::new(Codec::Av1).expect("decoder");
         let mut n = 0;
@@ -1485,7 +1485,7 @@ mod tests {
                     .expect("frame");
                 assert!(dec.decode(&data[VIDEO_HEADER_LEN..]).expect("decode"));
             }
-            let source = crate::cleanup_bench::source_luma(&page, Codec::Av1);
+            let source = crate::encoders::source_luma(&page, Codec::Av1);
             let pic = dec.frame().expect("picture");
             let mut sum = 0.0;
             for y in mark.0.clone() {

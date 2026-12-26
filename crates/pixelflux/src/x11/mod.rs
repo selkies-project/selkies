@@ -3262,8 +3262,9 @@ mod damage_tests {
 
     /// `x11_ledger_refines_the_still_area_beside_motion` in software (`use_cpu`) or not.
     fn refines_the_still_area_beside_motion(use_cpu: bool) {
-        use crate::cleanup_bench::{psnr_outside, source_luma};
+        use crate::cleanup_bench::psnr_outside;
         use crate::encoders::codec::{Codec, VIDEO_HEADER_LEN};
+        use crate::encoders::source_luma;
         use crate::webcam::decode::{Codec as DecCodec, Decoder, VideoDecoder};
         use x11rb::protocol::xproto::ImageFormat;
         let (w, h) = (512u16, 256u16);

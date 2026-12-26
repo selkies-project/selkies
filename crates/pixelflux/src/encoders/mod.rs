@@ -3545,6 +3545,27 @@ mod software_tests {
     }
 }
 
+/// Source luma the way the stream's decoder reports it: BT.709 at limited range for the video
+/// codecs (BT.601 for VP8), BT.601 at full range for JPEG.
+#[cfg(test)]
+pub(crate) fn source_luma(bgra: &[u8], codec: Codec) -> Vec<u8> {
+    let (kr, kb, limited) = match codec {
+        Codec::Jpeg => (0.299, 0.114, false),
+        Codec::Vp8 => (0.299, 0.114, true),
+        _ => (0.2126, 0.0722, true),
+    };
+    let kg = 1.0 - kr - kb;
+    bgra.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| {
+            let y = kr * f64::from(p[2]) + kg * f64::from(p[1]) + kb * f64::from(p[0]);
+            let v = if limited { 16.0 + y * 219.0 / 255.0 } else { y };
+            v.round().clamp(0.0, 255.0) as u8
+        })
+        .collect()
+}
+
 /// The fixture the capped-quality checks share: a `w` x `h` BGRA page of glyphs scrolled `t` steps
 /// of 4 rows, which costs its quantizer's bits every frame.
 #[cfg(test)]
