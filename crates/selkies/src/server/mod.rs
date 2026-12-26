@@ -307,6 +307,19 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         files: files_state.clone(),
         present: AtomicBool::new(false),
     });
+    #[cfg(windows)]
+    if machine.is_none() {
+        let modes = modes.clone();
+        tokio::spawn(async move {
+            use http::Supervisor as _;
+            let mut watch = crate::display::geometry::MonitorWatch::default();
+            loop {
+                crate::display::win32_display::monitors_changed(&mut watch).await;
+                info!(target: "display", "The host gained or lost a monitor.");
+                modes.refresh_displays().await;
+            }
+        });
+    }
     let display = |screens: Arc<SessionScreens>| -> Arc<dyn ws::host::Display> {
         match &machine {
             Some(machine) => Arc::new(RemoteDisplay::new(machine.clone())),

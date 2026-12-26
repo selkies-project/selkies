@@ -847,6 +847,32 @@ fn primary_is_kept() -> bool {
     VIRTUAL_SNAPSHOT_OWNED.load(Ordering::Acquire) || super::sudovda_device::has_primary()
 }
 
+/// How often [`monitors_changed`] looks at the host's own monitors.
+const MONITORS_LOOK: Duration = Duration::from_secs(2);
+
+/// Return once a monitor of the host's own came or went, `watch` being the same from call to call.
+/// Windows tells a program's windows of it, for every change of a mode as well, and a capture that
+/// lost its monitor waits for it: neither is a word for the page that shows it. The monitors made
+/// for the pages are the server's doing and are not counted.
+pub(crate) async fn monitors_changed(watch: &mut super::geometry::MonitorWatch) {
+    loop {
+        tokio::time::sleep(MONITORS_LOOK).await;
+        let looked = tokio::task::spawn_blocking(|| {
+            // Not while they are being changed: one that is just made has no name here yet.
+            let _turn = KEEPER.lock();
+            let names = pixelflux::displays()
+                .into_iter()
+                .map(|display| display.name);
+            names
+                .filter(|name| !super::sudovda_device::owns(name))
+                .collect()
+        });
+        if looked.await.is_ok_and(|names| watch.changed(names)) {
+            return;
+        }
+    }
+}
+
 /// Start [`keep_layout`] where it does not run.
 fn start_keeper(running: &Cell<bool>) {
     if !running.replace(true) {

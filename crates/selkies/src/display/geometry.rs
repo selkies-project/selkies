@@ -381,6 +381,32 @@ pub fn output_layout_stage(
     )
 }
 
+/// The monitors a host has of its own, looked at from time to time: while Windows arranges the
+/// displays anew a monitor may be missing for a moment, so what a look finds counts once the next
+/// one finds the same.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct MonitorWatch {
+    known: Option<Vec<String>>,
+    last: Vec<String>,
+}
+
+#[cfg(any(windows, test))]
+impl MonitorWatch {
+    /// Take in the names a look found; whether monitors came or went since the first look, or since
+    /// the last time this was so. None at all is a desktop that is not shown, and says nothing.
+    pub(crate) fn changed(&mut self, mut names: Vec<String>) -> bool {
+        names.sort();
+        let settled = !names.is_empty() && names == self.last;
+        self.last = names;
+        if !settled {
+            return false;
+        }
+        let before = self.known.replace(self.last.clone());
+        before.is_some_and(|before| before != self.last)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,6 +417,21 @@ mod tests {
 
     fn layouts(entries: &[(&str, Layout)]) -> Layouts {
         entries.iter().map(|(d, l)| (d.to_string(), *l)).collect()
+    }
+
+    #[test]
+    fn a_monitor_that_came_or_went_is_told_once_and_a_gap_is_not() {
+        let mut watch = MonitorWatch::default();
+        let mut looks = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+            watch.changed(names)
+        };
+        let [one, two] = [&["A"][..], &["A", "B"][..]];
+        assert!(!looks(two) && !looks(two), "what was there at first");
+        assert!(!looks(one) && !looks(&["B", "A"]) && !looks(two), "a gap");
+        assert!(!looks(&[]) && !looks(&[]) && !looks(two) && !looks(two));
+        assert!(!looks(one) && looks(one) && !looks(one), "one went");
+        assert!(!looks(two) && looks(two) && !looks(two), "and came back");
     }
 
     #[test]
