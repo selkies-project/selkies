@@ -25,7 +25,7 @@
 //! promotes the oldest page beside it that holds full control.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -173,7 +173,6 @@ pub struct WsService {
     reconfigure_pending: AtomicBool,
     video_capture_lock: tokio::sync::Mutex<()>,
     settings_received: watch::Sender<bool>,
-    next_client: AtomicU64,
     runtime: Handle,
     audio_fanout: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown_called: AtomicBool,
@@ -206,7 +205,6 @@ impl WsService {
             reconfigure_pending: AtomicBool::new(false),
             video_capture_lock: tokio::sync::Mutex::new(()),
             settings_received,
-            next_client: AtomicU64::new(1),
             runtime: Handle::current(),
             audio_fanout: Mutex::new(None),
             shutdown_called: AtomicBool::new(false),
@@ -234,7 +232,7 @@ impl WsService {
     }
 
     pub(crate) fn next_client_id(&self) -> ClientId {
-        self.next_client.fetch_add(1, Ordering::Relaxed)
+        crate::gamepad::next_conn_id()
     }
 
     pub(crate) fn is_wayland() -> bool {
@@ -2541,6 +2539,9 @@ impl WsService {
                 }
             }
             let access = self.mk_access_verdict(new_role, Some(&token));
+            if !access && let Some(input) = self.input() {
+                input.release_midi_for_conn(client.id);
+            }
             let verdict = if access { "MK_ACCESS,1" } else { "MK_ACCESS,0" };
             if client.send(Frame::text(verdict)).await.is_ok() && access {
                 self.send_current_cursor(&client).await;

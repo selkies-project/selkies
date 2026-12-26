@@ -13,11 +13,11 @@
  * its menu. Adding a panel is one entry here.
  *
  * The stream toggles every layout carries (video, audio, microphone, webcam,
- * and the gamepad input) are a catalog of their own, `STREAMS`.
+ * MIDI devices, and the gamepad input) are a catalog of their own, `STREAMS`.
  * @module
  */
 import type * as React from "react";
-import { Bot, Clipboard as ClipboardIcon, FileText, Gamepad2, Joystick, Keyboard, LayoutGrid, Mic, Monitor, Music, Power, Printer, Share2, Volume2, Webcam,
+import { Bot, Clipboard as ClipboardIcon, FileText, Gamepad2, Joystick, Keyboard, LayoutGrid, Mic, Monitor, Music, Piano, Power, Printer, Share2, Volume2, Webcam,
   type LucideIcon } from "lucide-react";
 import { FilesActions, GamepadsBody, PelorusBody, SharingBody } from "@/panels/catalog-bodies";
 import { Clipboard } from "@/panels/clipboard";
@@ -211,6 +211,8 @@ export const STREAMS: StreamSpec[] = [
     allowed: (r) => r.microphoneToggle, on: (d) => d.microphone, toggle: (d) => d.toggleMicrophone() },
   { id: "webcam", icon: Webcam, label: "topMenu.webcam", enable: "buttons.webcamEnableTitle", disable: "buttons.webcamDisableTitle",
     allowed: (r) => r.webcamToggle, missing: (r) => (r.hostWebcam ? null : "buttons.webcamMissing"), on: (d) => d.webcam, toggle: (d) => d.toggleWebcam() },
+  { id: "midi", icon: Piano, label: "topMenu.midi", enable: "buttons.midiEnableTitle", disable: "buttons.midiDisableTitle",
+    allowed: (r) => r.midiToggle, on: (d) => d.midi, toggle: (d) => d.toggleMidi() },
   { id: "gamepad", icon: Gamepad2, label: "sections.gamepads.title", enable: "buttons.gamepadEnableTitle", disable: "buttons.gamepadDisableTitle",
     input: true, allowed: (r) => r.gamepadToggle, on: (d) => d.gamepad, toggle: (d) => d.toggleGamepad() },
 ];

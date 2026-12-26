@@ -1670,6 +1670,41 @@ async fn a_peer_whose_path_heals_is_told_its_state_again() {
     engine.stop_all_rtc_connections().await;
 }
 
+/// What answers one page reaches no other, also where that page is gone by the time.
+#[tokio::test]
+async fn an_answer_reaches_its_own_page_alone() {
+    let (engine, _host) = engine_rig();
+    let mut pages = Vec::new();
+    for id in ["asked", "beside"] {
+        start(&engine, id, ClientType::Controller, "primary").await;
+        let (channel, rx) = ChannelTx::recording();
+        let mut peers = engine.peers.lock();
+        let entry = peers.get_mut(id).unwrap();
+        entry.channel = Some(channel.clone());
+        pages.push((entry.conn, channel, rx));
+    }
+    let (_, _, mut beside) = pages.pop().unwrap();
+    let (conn, channel, mut asked) = pages.pop().unwrap();
+
+    engine.answer(conn, "midi_unavailable");
+    assert_eq!(
+        typed(&mut asked),
+        [json!({"type": "system", "data": {"action": "midi_unavailable"}})]
+    );
+    channel.mark_closed();
+    engine.answer(conn, "midi_unavailable");
+    engine.stop_rtc_connection("asked", "controller").await;
+    engine.answer(conn, "midi_unavailable");
+    let heard = typed(&mut beside);
+    assert!(
+        !heard
+            .iter()
+            .any(|m| m["data"]["action"] == "midi_unavailable"),
+        "{heard:?}"
+    );
+    engine.stop_all_rtc_connections().await;
+}
+
 #[tokio::test]
 async fn video_declined_is_said_once_the_channel_is_open() {
     let (engine, _host) = engine_rig();
@@ -3458,6 +3493,14 @@ async fn owner_reconciliation_closes_a_revoked_peer_and_keeps_the_rest() {
         rig.input.lost_slots.lock().len(),
         1,
         "the slot it lost is released"
+    );
+    assert!(rig.input.lost_midi.lock().is_empty(), "it has the input");
+    *rig.tokens.mk.lock() = Some("other".into());
+    rig.service.reconcile_webrtc_peers().await;
+    assert_eq!(
+        rig.input.lost_midi.lock().len(),
+        1,
+        "the input went to another token, which leaves its keys down"
     );
     rig.service.shutdown().await;
 }
