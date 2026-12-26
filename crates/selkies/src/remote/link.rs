@@ -15,6 +15,13 @@
 //! other character is bound to a spare number, as on an X server, and sent by its own keysym. The
 //! keys that carry no character get a number as they are first pressed.
 //!
+//! A virtual machine's system reads the keys with a layout of its own, which its server knows
+//! nothing of. Where the settings name it (`vnc_keyboard_layout`), the link is a keyboard of that
+//! layout in place of the US one, AltGr included, and a key is sent with its number on a PC
+//! keyboard too, for a server that takes one. A character without a key goes to such a server by
+//! the dead key and the letter that spell it, where the layout has them. The US keyboard goes
+//! without numbers: a server that has another layout finds a character by its keysym alone.
+//!
 //! The pointer is told by where it is and which buttons are down, never by a distance, so the link
 //! keeps both.
 
@@ -25,17 +32,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 
 use super::Machine;
-use crate::input::keysyms::{KEYSYM_LEFT_ARROW, KEYSYM_SHIFT_L, KEYSYM_SHIFT_R};
+use super::layout::{self, Key};
+use crate::input::keysyms::{
+    KEYSYM_ISO_LEVEL3_SHIFT, KEYSYM_LEFT_ARROW, KEYSYM_MODE_SWITCH, KEYSYM_SHIFT_L, KEYSYM_SHIFT_R,
+    dead_key_keysyms, keysym_to_character,
+};
 use crate::input::x11_link::{LinkEvent, XCursorImage, XLink, XkbPlacement};
-
-/// The characters of the US layout by key: each without Shift, then with it.
-const PLAIN: &[u8] = b" `1234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./";
-const SHIFTED: &[u8] = b" ~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:\"ZXCVBNM<>?";
 
 /// The first number of the keyboard, the character keys'.
 const FIRST: u8 = 8;
 /// The numbers of the keys that carry no character.
-const NAMED: std::ops::RangeInclusive<u8> = 56..=150;
+const NAMED: std::ops::RangeInclusive<u8> = 64..=150;
+/// AltGr's number on a PC keyboard, sent with it since a server may not know its keysym.
+const ALTGR: u32 = 0xb8;
+/// The keysyms of the keys that select a level: Shift's two, and AltGr's.
+const SHIFTS: [u32; 2] = [KEYSYM_SHIFT_L, KEYSYM_SHIFT_R];
+const ALTGRS: [u32; 2] = [KEYSYM_ISO_LEVEL3_SHIFT, KEYSYM_MODE_SWITCH];
 /// Where the shim looks for the left arrow on a keyboard whose spare numbers it may bind one
 /// character after another to, in place of keeping to the few that every X client reads.
 const LEFT_ARROW: u8 = 113;
@@ -48,8 +60,15 @@ const MODIFIERS: [u32; 15] = [
     0xffee, 0xfe03, 0xff7e,
 ];
 
+/// The accents that are characters by themselves, in the order of their dead keys from
+/// `dead_grave` on.
+const ACCENTS: &str = "`´^~¯˘˙¨˚˝ˇ¸˛";
+const DEAD_GRAVE: u32 = 0xfe50;
+
 /// The keyboard: what each number stands for, and what is down.
 struct Keys {
+    /// The keys that carry characters, from [`FIRST`] on.
+    characters: Vec<Key>,
     /// The keys that carry no character, by number.
     named: HashMap<u8, u32>,
     /// The characters bound to spare numbers.
@@ -61,8 +80,10 @@ struct Keys {
 }
 
 impl Keys {
-    fn new() -> Self {
+    fn new(mut characters: Vec<Key>) -> Self {
+        characters.truncate(usize::from(*NAMED.start() - FIRST));
         let mut keys = Self {
+            characters,
             named: HashMap::from([(LEFT_ARROW, KEYSYM_LEFT_ARROW)]),
             bound: HashMap::new(),
             down: HashMap::new(),
@@ -96,22 +117,89 @@ impl Keys {
         number
     }
 
-    /// The keysyms of `number` without Shift and with it.
-    fn row(&self, number: u8) -> [u32; 2] {
-        let character = usize::from(number.wrapping_sub(FIRST));
-        if let (Some(plain), Some(shifted)) = (PLAIN.get(character), SHIFTED.get(character)) {
-            return [u32::from(*plain), u32::from(*shifted)];
-        }
-        if NAMED.contains(&number) {
-            return [self.named.get(&number).copied().unwrap_or(UNUSED); 2];
-        }
-        [self.bound.get(&number).copied().unwrap_or(0); 2]
+    /// The key of `number`, where it is one that carries characters.
+    fn character(&self, number: u8) -> Option<&Key> {
+        self.characters.get(usize::from(number.wrapping_sub(FIRST)))
     }
 
-    fn shifted(&self) -> bool {
-        self.down
-            .values()
-            .any(|keysym| [KEYSYM_SHIFT_L, KEYSYM_SHIFT_R].contains(keysym))
+    /// The key that has `keysym`, by its place, and the level: `held` where a key has it there,
+    /// else the lowest.
+    fn place(&self, keysym: u32, held: usize) -> Option<(usize, usize)> {
+        [held, 0, 1, 2, 3].into_iter().find_map(|level| {
+            let has = |key: &Key| key.levels[level] == keysym;
+            Some((self.characters.iter().position(has)?, level))
+        })
+    }
+
+    /// What types a character the machine's layout has no key for: a dead key and a letter, each
+    /// pressed and let go with the Shift and AltGr of its level, as keysyms with their numbers.
+    /// Those held go up for it, and down again after.
+    ///
+    /// An accent alone is its dead key and the space bar. A page types it ahead of the letter and
+    /// takes it back, so it has to be one character there, though a Linux system makes ´ an
+    /// apostrophe.
+    fn spelled(&self, keysym: u32) -> Option<Vec<(u32, bool, Option<u32>)>> {
+        let numbered = |keysym| {
+            let (at, level) = self.place(keysym, 0)?;
+            Some((self.characters[at].number?, level))
+        };
+        let character = keysym_to_character(keysym)?;
+        let parts = match ACCENTS.chars().position(|accent| accent == character) {
+            Some(at) => [DEAD_GRAVE + at as u32, u32::from(b' ')],
+            None => dead_key_keysyms(character, |k| numbered(k).is_some())?,
+        };
+        let held = self
+            .down
+            .iter()
+            .filter(|(_, k)| SHIFTS.contains(k) || ALTGRS.contains(k));
+        let held: Vec<_> = held.map(|(n, k)| (*k, self.pc_number(*n, *k))).collect();
+        let mut events: Vec<_> = held
+            .iter()
+            .map(|(k, number)| (*k, false, *number))
+            .collect();
+        for part in parts {
+            let (number, level) = numbered(part)?;
+            let mut chord = Vec::new();
+            if level & 1 != 0 {
+                chord.push((KEYSYM_SHIFT_L, None));
+            }
+            if level & 2 != 0 {
+                chord.push((KEYSYM_ISO_LEVEL3_SHIFT, Some(ALTGR)));
+            }
+            chord.push((part, Some(number)));
+            events.extend(chord.iter().map(|(k, number)| (*k, true, *number)));
+            events.extend(chord.iter().rev().map(|(k, number)| (*k, false, *number)));
+        }
+        events.extend(held.iter().map(|(k, number)| (*k, true, *number)));
+        Some(events)
+    }
+
+    /// The keysyms of `number` alone, with Shift, with AltGr, and with both.
+    fn row(&self, number: u8) -> [u32; 4] {
+        if let Some(key) = self.character(number) {
+            return key.levels;
+        }
+        if NAMED.contains(&number) {
+            return [self.named.get(&number).copied().unwrap_or(UNUSED); 4];
+        }
+        // One of the numbers a shorter keyboard leaves is no spare either.
+        let none = if number < *NAMED.start() { UNUSED } else { 0 };
+        [self.bound.get(&number).copied().unwrap_or(none); 4]
+    }
+
+    /// The level of a key that Shift and AltGr now select.
+    fn level(&self) -> usize {
+        let down = |keysyms: [u32; 2]| self.down.values().any(|k| keysyms.contains(k));
+        usize::from(down(SHIFTS)) + 2 * usize::from(down(ALTGRS))
+    }
+
+    /// The number of a key on a PC keyboard, where the machine's layout is known.
+    fn pc_number(&self, number: u8, keysym: u32) -> Option<u32> {
+        if let Some(key) = self.character(number) {
+            return key.number;
+        }
+        let known = self.characters.iter().any(|key| key.number.is_some());
+        (known && ALTGRS.contains(&keysym)).then_some(ALTGR)
     }
 }
 
@@ -139,9 +227,14 @@ fn is_named(keysym: u32) -> bool {
 
 impl RemoteLink {
     pub fn new(machine: Arc<Machine>) -> Self {
+        Self::with_layout(machine, "us")
+    }
+
+    /// The input of `machine`, whose keyboard has the XKB layout `layout`.
+    pub fn with_layout(machine: Arc<Machine>, layout: &str) -> Self {
         Self {
             machine,
-            keys: Mutex::new(Keys::new()),
+            keys: Mutex::new(Keys::new(layout::keys(layout))),
             pointer: Mutex::default(),
             closed: AtomicBool::new(false),
         }
@@ -166,12 +259,7 @@ impl XLink for RemoteLink {
 
     fn keysym_to_keycode(&self, keysym: u32) -> u8 {
         let mut keys = self.keys.lock();
-        if let Ok(character) = u8::try_from(keysym)
-            && let Some(at) = PLAIN
-                .iter()
-                .position(|c| *c == character)
-                .or_else(|| SHIFTED.iter().position(|c| *c == character))
-        {
+        if let Some((at, _)) = keys.place(keysym, keys.level()) {
             return FIRST + at as u8;
         }
         if is_named(keysym) {
@@ -221,7 +309,7 @@ impl XLink for RemoteLink {
     /// down, and goes out as well.
     fn fake_key(&self, keycode: u8, down: bool) {
         let mut keys = self.keys.lock();
-        let level = usize::from(keys.shifted());
+        let level = keys.level();
         let keysym = if down {
             let keysym = keys.row(keycode)[level];
             keys.down.insert(keycode, keysym);
@@ -237,7 +325,18 @@ impl XLink for RemoteLink {
         if keysym > UNUSED
             && let Some(remote) = self.machine.remote()
         {
-            remote.key(keysym, down, None);
+            if keys.bound.contains_key(&keycode)
+                && remote.takes_key_numbers()
+                && let Some(events) = keys.spelled(keysym)
+            {
+                if down {
+                    for (keysym, down, number) in events {
+                        remote.key(keysym, down, number);
+                    }
+                }
+                return;
+            }
+            remote.key(keysym, down, keys.pc_number(keycode, keysym));
         }
     }
 

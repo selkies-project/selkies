@@ -186,6 +186,7 @@ fn serve(
     fb: Framebuffer,
 ) -> String {
     let peer = Arc::new(Peer::named(name));
+    controls.key_numbers.store(false, Ordering::Relaxed);
     peer.set_size(fb.width(), fb.height());
     peer.changed_ns
         .store(crate::clock::now_ns(), Ordering::Relaxed);
@@ -288,7 +289,10 @@ fn tell(controls: &Controls, peer: &Peer, event: Event) {
             }
         }
         Event::SizeRefused(why) => println!("[VNC] The server refused the size: {why}"),
-        Event::TakesKeyNumbers => peer.key_numbers.store(true, Ordering::Relaxed),
+        Event::TakesKeyNumbers => {
+            peer.key_numbers.store(true, Ordering::Relaxed);
+            controls.key_numbers.store(true, Ordering::Relaxed);
+        }
         Event::Fence(answer) => {
             for message in [answer.map(Outbound::Fence), peer.has_fences()] {
                 message.map(|message| controls.outbox.push(message));

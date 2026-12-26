@@ -2204,6 +2204,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: true,
     },
     SettingDef {
+        name: "vnc_keyboard_layout",
+        kind: Kind::Str,
+        default: "us",
+        help: "Keyboard layout of the machine vnc_url names, by its XKB name, as de or ch(fr). A virtual machine is given the keys of a keyboard and reads them with the layout its system is set to, so each character goes to it by the key, the Shift, and the AltGr it has on this layout, with the key's number where the server takes one (QEMU's extended key event) and by the character alone where it does not. The page's keyboard may have any layout. Read on a Linux host; elsewhere the machine is typed on as on a US keyboard.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "vnc_weak_login",
         kind: Kind::Bool,
         default: "False",
@@ -3789,6 +3803,10 @@ impl Settings {
 
     pub fn vnc_certificate(&self) -> &str {
         self.str_value("vnc_certificate")
+    }
+
+    pub fn vnc_keyboard_layout(&self) -> &str {
+        self.str_value("vnc_keyboard_layout").trim()
     }
 
     pub fn vnc_weak_login(&self) -> bool {

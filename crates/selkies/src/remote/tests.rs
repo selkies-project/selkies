@@ -39,6 +39,8 @@ use crate::ws::wiring::{Captures, DispatcherInput, WsInputHost};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Said {
     Key(u32, bool),
+    /// The same with the key's number.
+    Numbered(u32, bool, u32),
     /// The buttons, and where.
     Pointer(u8, u16, u16),
     Text(String),
@@ -53,11 +55,13 @@ pub(crate) struct Peer {
     socket: Arc<Mutex<Option<TcpStream>>>,
 }
 
-/// The screen's size, and whether a client may change it.
+/// The screen's size, whether a client may change it, and whether the server takes a key's number,
+/// as one of a virtual machine does.
 #[derive(Clone, Copy)]
 struct Screen {
     size: (u16, u16),
     sizable: bool,
+    numbers: bool,
 }
 
 impl Peer {
@@ -70,6 +74,16 @@ impl Peer {
 
     /// One whose port nobody listens on before the start given back is called.
     fn later(size: (u16, u16), sizable: bool) -> (Peer, impl FnOnce()) {
+        let numbers = false;
+        Peer::of(Screen {
+            size,
+            sizable,
+            numbers,
+        })
+    }
+
+    /// A server of `screen`, which listens once the start given back is called.
+    fn of(mut screen: Screen) -> (Peer, impl FnOnce()) {
         let bind = |port| TcpListener::bind(("127.0.0.1", port)).expect("a port");
         let port = bind(0).local_addr().unwrap().port();
         let (tx, said) = mpsc::channel();
@@ -78,7 +92,6 @@ impl Peer {
         let start = move || {
             let listener = bind(port);
             std::thread::spawn(move || {
-                let mut screen = Screen { size, sizable };
                 while let Ok((stream, _)) = listener.accept() {
                     let _ = talk(stream, &open, &mut screen, &tx);
                 }
@@ -154,6 +167,7 @@ fn talk(
     // The size is said as a rectangle of its own: at first, which offers changing it, and as the
     // answer to each change.
     let mut say_size = screen.sizable.then_some(0u16);
+    let mut say_numbers = screen.numbers;
     // A framebuffer of another size holds nothing of the last one's.
     let mut blank = false;
     loop {
@@ -168,7 +182,8 @@ fn talk(
                 blank = false;
                 let (width, height) = screen.size;
                 let mut update = vec![0, 0];
-                update.extend((u16::from(say_size.is_some()) + u16::from(whole)).to_be_bytes());
+                let told = u16::from(say_size.is_some()) + u16::from(say_numbers);
+                update.extend((told + u16::from(whole)).to_be_bytes());
                 if update[3] == 0 {
                     continue; // nothing changes on a black screen
                 }
@@ -184,6 +199,10 @@ fn talk(
                     update.extend([0; 8]);
                     update.extend([width.to_be_bytes(), height.to_be_bytes()].concat());
                     update.extend([0; 4]);
+                }
+                if std::mem::take(&mut say_numbers) {
+                    update.extend([0; 8]);
+                    update.extend((-258i32).to_be_bytes());
                 }
                 if whole {
                     update.extend(header(0, 0));
@@ -226,6 +245,13 @@ fn talk(
                 update.extend([w, h].concat());
                 update.extend([0; 4]);
                 stream.write_all(&update)?;
+            }
+            255 if screen.numbers => {
+                let [_, _, down, about @ ..] = take::<11>(&mut stream)?;
+                let [keysym, number] = [0, 4].map(|at| {
+                    u32::from_be_bytes([about[at], about[at + 1], about[at + 2], about[at + 3]])
+                });
+                let _ = said.send(Said::Numbered(keysym, down != 0, number));
             }
             other => panic!("a client says {other} to a server that offered no such thing"),
         }
@@ -658,6 +684,107 @@ fn characters_are_typed_as_on_the_keyboard_a_machine_stands_for() {
     capture.stop_capture().unwrap();
     keyboard.press(97, false, &[]).unwrap();
     assert!(peer.hears().is_empty(), "nothing shows the machine");
+}
+
+/// The system of a virtual machine reads the keys with a layout of its own, which its server knows
+/// nothing of and the settings name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_machine_of_another_layout_is_typed_on_by_its_keys() {
+    if rerun_alone("remote::tests::a_machine_of_another_layout_is_typed_on_by_its_keys") {
+        return;
+    }
+    let (peer, start) = Peer::of(Screen {
+        size: (64, 48),
+        sizable: false,
+        numbers: true,
+    });
+    start();
+    settings_for(&peer);
+    let machine = machine();
+    let capture = Arc::new(ScreenCapture::new());
+    let settings = CaptureSettings {
+        vnc_url: peer.url(),
+        codec: Codec::Jpeg,
+        ..CaptureSettings::default()
+    };
+    capture
+        .start_capture(Arc::new(|_: Vec<Frame>| {}), settings)
+        .expect("the capture");
+    machine.attach(&capture, None);
+    let told = || machine.remote().is_some_and(|r| r.takes_key_numbers());
+    let asked = Instant::now();
+    while !told() {
+        assert!(asked.elapsed() < Duration::from_secs(10), "a first update");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut keyboard = XTestKeyboard::new(RemoteLink::with_layout(machine.clone(), "de"));
+    let tap = |keysym, number| [true, false].map(|down| Said::Numbered(keysym, down, number));
+    let [shift, shift_up] = [true, false].map(|down| Said::Key(SHIFT, down));
+    let [altgr, altgr_up] = tap(0xfe03, 0xb8);
+
+    // z where a US keyboard has its y, / on Shift+7, @ on AltGr+Q.
+    assert!(keyboard.type_text("z/@", true, &[]));
+    let [slash, slash_up] = tap(u32::from(b'/'), 0x08);
+    let [at, at_up] = tap(u32::from(b'@'), 0x10);
+    let mut expected = tap(u32::from(b'z'), 0x15).to_vec();
+    expected.extend([shift.clone(), slash, slash_up, shift_up.clone()]);
+    expected.extend([altgr, at, at_up, altgr_up]);
+    assert_eq!(peer.hears(), expected);
+
+    // No key of the layout has these: ^ is the dead circumflex and the space bar, and the first
+    // letter of Korean is sent as it is.
+    assert!(keyboard.type_text("^\u{ac00}", true, &[]));
+    let mut expected = [tap(0xfe52, 0x29), tap(0x20, 0x39)].concat();
+    expected.extend([true, false].map(|down| Said::Key(0x0100_ac00, down)));
+    assert_eq!(peer.hears(), expected);
+
+    // Under a held Shift, Ê is the dead circumflex without it and the E with it.
+    keyboard.press(SHIFT, false, &[]).unwrap();
+    keyboard.press(0xca, false, &[SHIFT]).unwrap();
+    keyboard.release(0xca).unwrap();
+    keyboard.release(SHIFT).unwrap();
+    let [e, e_up] = tap(u32::from(b'E'), 0x12);
+    let mut expected = vec![shift.clone(), shift_up.clone()];
+    expected.extend(tap(0xfe52, 0x29));
+    expected.extend([shift.clone(), e, e_up, shift_up.clone(), shift, shift_up]);
+    assert_eq!(peer.hears(), expected);
+
+    // The accent of a dead key, which a page types until the letter comes.
+    assert!(keyboard.type_text("´", true, &[]));
+    assert_eq!(peer.hears(), [tap(0xfe51, 0x0d), tap(0x20, 0x39)].concat());
+
+    // Two keys have ’, and it goes by the one that has it at the level held.
+    keyboard.press(SHIFT, false, &[]).unwrap();
+    keyboard.press(0xfe03, false, &[SHIFT]).unwrap();
+    keyboard.press(0x0ad1, false, &[SHIFT, 0xfe03]).unwrap();
+    for keysym in [0x0ad1, 0xfe03, SHIFT] {
+        keyboard.release(keysym).unwrap();
+    }
+    let [shift, shift_up] = [true, false].map(|down| Said::Key(SHIFT, down));
+    let [altgr, altgr_up] = tap(0xfe03, 0xb8);
+    let [quote, quote_up] = tap(0x0ad1, 0x31);
+    assert_eq!(
+        peer.hears(),
+        [shift, altgr, quote, quote_up, altgr_up, shift_up]
+    );
+
+    // A server that takes numbers hears none from the US keyboard.
+    let mut keyboard = XTestKeyboard::new(RemoteLink::new(machine));
+    for keysym in [u32::from(b'@'), 0xfe03] {
+        keyboard.press(keysym, true, &[]).unwrap();
+        keyboard.release(keysym).unwrap();
+    }
+    let said = [
+        (SHIFT, true),
+        (0x40, true),
+        (0x40, false),
+        (SHIFT, false),
+        (0xfe03, true),
+        (0xfe03, false),
+    ];
+    assert_eq!(peer.hears(), said.map(|(k, down)| Said::Key(k, down)));
+    capture.stop_capture().unwrap();
 }
 
 /// A client may press any keysym there is, and more of them than there are numbers.
