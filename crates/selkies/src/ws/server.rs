@@ -46,10 +46,11 @@ use crate::clipboard::outbound::ClipboardHost;
 use crate::core::{PRIMARY_DISPLAY, Role};
 use crate::display::capture::{CommonFrames, DisplayCapture as CaptureParams, FIRST_FRAME_WAIT_S};
 use crate::display::{
-    Layout, Layouts, admit_display, align_dims_16, captured_monitor, clamp_primary_feedback,
-    cursor_size_for_dpi, display_limit, display_refusal, displays_without_monitor, extended_layout,
-    format_cursor, no_first_frame, parse_resize_dims, populate_capture_settings, realized_line,
-    reconcile_realized_layout, structurally_same, wayland_output_id,
+    Layout, Layouts, NO_MONITOR, admit_display, admit_monitor, align_dims_16, captured_monitor,
+    clamp_primary_feedback, cursor_size_for_dpi, display_limit, display_refusal,
+    displays_without_monitor, extended_layout, format_cursor, no_first_frame, parse_resize_dims,
+    populate_capture_settings, realized_line, reconcile_realized_layout, structurally_same,
+    wayland_output_id,
 };
 use crate::files::pacing::TransferPacer;
 use crate::http::audit::rfc3339;
@@ -2240,7 +2241,8 @@ impl WsService {
     /// Admit `client` to `display_id` ([`admit_display`]): the place it is given counts while its
     /// page is seated, and then as the display itself. One within its reconnect grace still
     /// counts, since it is still laid out. The monitors of a Windows host are counted only while a
-    /// page streams them, and only against a limit the operator set.
+    /// page streams them, and only against a limit the operator set; how many there may be at all
+    /// follows from the host's own ([`admit_monitor`]).
     ///
     /// # Errors
     /// What the page is told where the session is full.
@@ -2258,6 +2260,10 @@ impl WsService {
             others.map(|(id, _)| id.clone()).collect()
         };
         let mut st = self.st.lock();
+        if monitors {
+            let there = st.displays.keys().chain(st.arriving.iter());
+            admit_monitor(display_id, there, st.host_monitor_count)?;
+        }
         if bounded {
             let there = st.displays.keys();
             let there = there.filter(|id| !monitors || owned.contains(*id));
@@ -5068,12 +5074,8 @@ impl WsService {
                     .collect();
                 for display_id in refused {
                     keep.remove(&display_id);
-                    self.drop_display(
-                        &display_id,
-                        "The host has no monitor for this display.",
-                        "Extended layout unrealizable",
-                    )
-                    .await;
+                    self.drop_display(&display_id, NO_MONITOR, "Extended layout unrealizable")
+                        .await;
                 }
                 (total_w, total_h) = crate::display::layout_extent(&layouts);
                 self.take_monitor_sizes(&layouts, &mut keep).await;

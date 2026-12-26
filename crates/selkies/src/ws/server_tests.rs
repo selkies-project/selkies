@@ -3662,6 +3662,32 @@ async fn three_monitors_stream_at_once() {
     assert!(rig.captures.of("display2").unwrap().is_capturing_now());
 }
 
+/// Where no limit is set, a page of a display past the host's monitors is let in to have one made or
+/// wait for the layout, and so are a few, not any number, under names of monitors alone. One page
+/// that goes from name to name on its socket counts with all it left.
+#[tokio::test]
+async fn displays_without_a_monitor_are_few() {
+    let rig = monitors(1);
+    let mut page = rig.owner("a").await;
+    settle().await;
+    for display in ["display2", "display3", "display4"] {
+        page.say(&secondary_settings(display, "duplicate")).await;
+        settle().await;
+        assert!(page.has(&format!("DISPLAY_SWITCHED {display}")).await);
+    }
+    for display in ["display5", "desk"] {
+        let mut other = rig.controller().await;
+        other.say(&secondary_settings(display, "duplicate")).await;
+        settle().await;
+        let refusal = format!("KILL {}", crate::display::NO_MONITOR);
+        assert!(other.has(&refusal).await, "{display}");
+    }
+    page.say(&secondary_settings("display5", "duplicate")).await;
+    settle().await;
+    assert!(!page.has("DISPLAY_SWITCHED display5").await);
+    assert_eq!(rig.service.st.lock().displays.len(), 4);
+}
+
 /// A page goes on to another monitor and back on the same socket. The one it left stays laid out,
 /// so that nothing moves on the desktop, until no page comes back to it.
 #[tokio::test]

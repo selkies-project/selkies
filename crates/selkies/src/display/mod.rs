@@ -208,6 +208,35 @@ pub fn admit_display<'a>(
     Ok(())
 }
 
+/// Why a page's display is refused or dropped where the displays are the host's monitors.
+pub const NO_MONITOR: &str = "The host has no monitor for this display.";
+
+/// How many displays a Windows host has room for past the monitors it has: one, whose monitor is
+/// made once its page is let in, and two more that wait for the layout, which drops those it finds
+/// no monitor for.
+const MONITORS_TO_COME: usize = 3;
+
+/// [`admit_display`] where the displays are the host's monitors, `count` of them, whatever limit
+/// the operator set beside it. `present` is every display there is, one its page left among them.
+///
+/// The display has to be named by its monitor's number, `displayN`: every other name stands for the
+/// second monitor ([`monitor_index`]), so pages under many names would each stream it.
+///
+/// # Errors
+/// What the page is told where the host has no monitor for it.
+pub fn admit_monitor<'a>(
+    asked: &str,
+    present: impl Iterator<Item = &'a String>,
+    count: Option<usize>,
+) -> Result<(), String> {
+    let room = count.unwrap_or(1).max(1) + MONITORS_TO_COME;
+    let named = asked == format!("display{}", monitor_index(asked) + 1);
+    if !named || admit_display(asked, present, room).is_err() {
+        return Err(NO_MONITOR.into());
+    }
+    Ok(())
+}
+
 /// The log's line for the size a display's running capture came to, one text on both transports:
 /// the e2e suites wait for it on Wayland, and read the scale out of it. A capture that says its
 /// size off Wayland is another machine's screen.
@@ -369,6 +398,30 @@ mod tests {
         );
         assert_eq!(limit_of(4, true, Some(1), false), 1, "a Wayland host");
         assert_eq!(limit_of(4, false, None, false), 4);
+    }
+
+    /// A Windows host takes a page for each of its monitors, one more, whose monitor is made then,
+    /// and two that wait for the layout; and none by a name that is no monitor's.
+    #[test]
+    fn a_host_takes_few_more_displays_than_it_has_monitors() {
+        let there: Vec<String> = (2..=5).map(|n| format!("display{n}")).collect();
+        let admit = |asked: &str, count| admit_monitor(asked, there.iter(), count).is_ok();
+        assert!(admit("display6", Some(3)));
+        assert!(!admit("display6", Some(2)));
+        assert!(admit("display5", Some(2)), "there already");
+        assert!(!admit("display6", None), "as many as with one monitor");
+        let long = format!("display{}", "7".repeat(25));
+        for name in [
+            "display",
+            "display1",
+            "display02",
+            "Display2",
+            "a2",
+            "x",
+            &long,
+        ] {
+            assert!(!admit(name, Some(8)), "{name}");
+        }
     }
 
     #[test]

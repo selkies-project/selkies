@@ -50,7 +50,7 @@ use tokio::task::JoinHandle;
 use crate::display::capture::format_cursor;
 use crate::display::geometry::cursor_size_for_dpi;
 use crate::display::{
-    Layouts, admit_display, captured_monitor, display_limit, display_refusal,
+    Layouts, admit_display, admit_monitor, captured_monitor, display_limit, display_refusal,
     displays_without_monitor, realized_line, wayland_output_id,
 };
 use crate::settings::{STREAM_SETTINGS, settings};
@@ -745,11 +745,12 @@ impl WebRtcService {
         }
     }
 
-    /// Admit a page to `display` ([`admit_display`]) and register it there with the page's
-    /// position, under one lock.
+    /// Admit a page to `display` ([`admit_display`], [`admit_monitor`]) and register it there with
+    /// the page's position, under one lock.
     ///
     /// # Errors
-    /// What the page is told where the session has `limit` displays without it.
+    /// What the page is told where the session has `limit` displays without it, or the host no
+    /// monitor for it.
     fn register_secondary(
         &self,
         display: &str,
@@ -758,6 +759,9 @@ impl WebRtcService {
         limit: usize,
     ) -> Result<(), String> {
         let mut st = self.st.lock();
+        if self.deps.display.host_monitors() {
+            admit_monitor(display, st.displays.keys(), st.host_monitor_count)?;
+        }
         admit_display(display, st.displays.keys(), limit)?;
         let seeds = st.seeds.clone();
         let primary_dpi = st
@@ -848,6 +852,13 @@ impl WebRtcService {
             };
             if let Err(reason) = admitted {
                 warn!(target: "webrtc", "Secondary display '{display_id}' refused: {reason}");
+                {
+                    let mut st = self.st.lock();
+                    st.peer_tabs.remove(peer_id);
+                    if !st.displays.contains_key(display_id) {
+                        st.owner_tabs.remove(display_id);
+                    }
+                }
                 self.close_peer_signaling(peer_id, 4000, &reason);
                 return;
             }

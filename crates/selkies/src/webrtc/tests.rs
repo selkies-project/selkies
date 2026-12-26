@@ -3956,6 +3956,23 @@ async fn second_page(rig: &Rig) {
     rig.service.on_resize_handler("800x600", "display2").await;
 }
 
+/// Where no limit is set, a few displays past the host's monitors are let in, to have one made or
+/// wait for the layout, and under names of monitors alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn displays_without_a_monitor_are_few() {
+    let rig = monitors_rig().await;
+    for display in ["desk", "display2", "display3", "display4", "display5"] {
+        let start = session_start(&format!("client-{display}"), display, "right");
+        rig.service.handle_session_start(start).await;
+    }
+    let mut there: Vec<String> = rig.service.st.lock().displays.keys().cloned().collect();
+    there.sort();
+    assert_eq!(there, ["display2", "display3", "display4", "primary"]);
+    let pages = rig.service.st.lock().peer_tabs.len();
+    assert_eq!(pages, 3, "nothing is kept of those refused");
+    rig.service.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_page_arranges_the_host() {
     let rig = monitors_rig().await;
