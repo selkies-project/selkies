@@ -159,6 +159,8 @@ struct Controls {
     clipboard: Mutex<Option<Arc<dyn ClipboardSink>>>,
     /// The size last asked of the server, for each connection to ask for.
     wanted_size: Mutex<Option<(u16, u16)>>,
+    /// The server now connected takes a key's number beside its keysym.
+    key_numbers: AtomicBool,
 
     screen: Screen,
     outbox: Outbox,
@@ -190,6 +192,7 @@ impl Controls {
             trouble: Mutex::default(),
             clipboard: Mutex::default(),
             wanted_size: Mutex::default(),
+            key_numbers: AtomicBool::new(false),
             screen: Screen::default(),
             outbox: Outbox::default(),
         }
@@ -552,6 +555,11 @@ impl Remote {
             down,
             number,
         })
+    }
+
+    /// Whether the server takes the number of [`Self::key`], which it says once connected.
+    pub fn takes_key_numbers(&self) -> bool {
+        self.0.key_numbers.load(Ordering::Relaxed)
     }
 
     /// Put the pointer at `(x, y)` in the picture's pixels with `buttons` held: bit 0 the left
