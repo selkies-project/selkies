@@ -16,8 +16,9 @@
  * waits for the next gesture only while nothing newer was asked for since.
  *
  * The engine is modeled by its rule alone: a write asked for while the page is
- * not allowed to is refused; one asked for while it is lands whenever its data
- * settle, allowed or not by then. Decoding and digests run in the real worker.
+ * not allowed to is refused; one asked for while it is lands once its data
+ * settle and it has encoded them, allowed or not by then. Decoding and digests
+ * run in the real worker.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -95,7 +96,9 @@ function gesture(type = 'keydown'): void {
     for (const fn of listeners[type] || []) fn({ type });
 }
 
-const engine = { allowed: true };
+const engine: { allowed: boolean; encode: (values: Record<string, Blob>) => Promise<void> } = {
+    allowed: true, encode: () => Promise.resolve(),
+};
 const local: { value: string | Record<string, Blob> } = { value: 'what the user had' };
 const writes: Array<{ outcome: string }> = [];
 Object.defineProperty(globalThis, 'navigator', {
@@ -120,6 +123,7 @@ if (!(item instanceof FakeClipboardItem)) throw new Error('the module wrote an i
                     // Chromium reports data that never came as an activation error.
                     throw new DOMException('Promises were rejected.', 'NotAllowedError');
                 }
+                await engine.encode(values);
                 entry.outcome = 'landed';
                 local.value = values;
             },
@@ -256,6 +260,35 @@ async function multipart(incoming: IncomingClipboard, mime: string, bytes: Uint8
           same(await localBytes(), newer) && writes.length === 2
           && writes[0].outcome === 'rejected' && writes[1].outcome === 'landed' && failures.length === 0,
           JSON.stringify(writes));
+}
+
+// A small copy written while the engine still encodes the larger one before it, at the first try or on the user's return.
+for (const away of [false, true]) {
+    const { incoming } = client();
+    writes.length = 0;
+    const older = bytesOf(8, 30000);
+    const newer = bytesOf(9, 900);
+    const { encode } = engine;
+    let encoded!: () => void;
+    const held = new Promise<void>((resolve) => { encoded = resolve; });
+    engine.encode = (values) => (values['image/png'].size === older.length ? held : Promise.resolve());
+    engine.allowed = !away;
+    await multipart(incoming, 'image/png', older);
+    await tick();
+    engine.allowed = true;
+    if (away) gesture();
+    await tick();
+    const tries = writes.length;
+    const encoding = writes.at(-1)?.outcome === 'pending';
+    incoming.single('image/png', base64(newer), false);
+    await tick();
+    const asked = writes.length - tries;
+    encoded();
+    for (let i = 0; i < 50 && writes.some((w) => w.outcome === 'pending'); i++) await tick();
+    engine.encode = encode;
+    const which = away ? 'one that waited for the user' : 'an older one';
+    check(`a newer payload is asked for while the engine encodes ${which}, and lands after it`,
+          encoding && asked === 1 && same(await localBytes(), newer), JSON.stringify(writes));
 }
 
 // Refused outright (the page had lost focus already): kept for the next gesture.
