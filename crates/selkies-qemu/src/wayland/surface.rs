@@ -899,7 +899,7 @@ impl WaylandState {
         );
         self.install_buffer(
             console,
-            ActiveBuffer::Inline(InlineShmPair::new(buffer)),
+            ActiveBuffer::Inline(Box::new(InlineShmPair::new(buffer))),
             None,
             queue,
         );
@@ -1681,7 +1681,7 @@ enum ActiveBuffer {
         height: u32,
         crop: Option<(u32, u32, u32, u32)>,
     },
-    Inline(InlineShmPair),
+    Inline(Box<InlineShmPair>),
     Dmabuf {
         _fds: Vec<OwnedFd>,
         buffer: WlBuffer,
