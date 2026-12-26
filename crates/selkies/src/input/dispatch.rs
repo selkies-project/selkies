@@ -287,7 +287,8 @@ impl Dispatcher {
                         let atomic = is_printable(keysym)
                             && st.active_modifiers.is_empty()
                             && char::from_u32(printable_codepoint(keysym))
-                                .is_some_and(|c| !c.is_alphabetic() && c != ' ');
+                                .is_some_and(|c| !c.is_alphabetic() && c != ' ')
+                            && !st.x.as_ref().is_some_and(|x| x.holds_sign(keysym));
                         (atomic, true)
                     }
                 };
