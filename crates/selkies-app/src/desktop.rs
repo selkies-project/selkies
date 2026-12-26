@@ -1749,16 +1749,13 @@ impl DesktopApp {
             return;
         }
 
-        // The interface's own chords open it over the session, which otherwise has every key.
+        // The interface's own chord opens it over the session, which otherwise has every key.
         let own = ui_mods.ctrl
             && ui_mods.shift
             && !ui_mods.alt
             && !self.in_game()
             && self.chords()
-            && matches!(
-                event.physical_key,
-                PhysicalKey::Code(WinitKeyCode::KeyM | WinitKeyCode::KeyP)
-            );
+            && event.physical_key == PhysicalKey::Code(WinitKeyCode::KeyM);
 
         // 1. In Streaming mode, GrabController always runs first so the user's grab/fullscreen
         // escape chord (default Ctrl+Alt+G) is guaranteed to work even during full keyboard grab.
@@ -1795,7 +1792,7 @@ impl DesktopApp {
                     }
                     return;
                 }
-                // It may be one of the interface's (Ctrl+Shift+M, Ctrl+Shift+P).
+                // It may be the interface's (Ctrl+Shift+M).
                 Does::Local => {}
             }
         }

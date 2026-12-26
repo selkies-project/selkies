@@ -1057,16 +1057,13 @@ impl SelkiesUi {
         if chord && matches!(key, KeyCode::Char('m' | 'M')) {
             return self.toggle();
         }
-        if chord && matches!(key, KeyCode::Char('p' | 'P')) {
-            let mut out = if self.state.dashboard_open || self.state.is_in_hub() {
-                Vec::new()
-            } else {
-                self.toggle()
-            };
-            out.extend(act::named("modal:palette", [0.0; 4], &mut self.state));
-            return out;
-        }
         self.dirty = true;
+        // Over a session that has the keyboard the chord is the session's, whose editors open their
+        // own palette with it.
+        let shown = self.state.dashboard_open || self.state.is_in_hub();
+        if chord && shown && matches!(key, KeyCode::Char('p' | 'P')) {
+            return act::named("modal:palette", [0.0; 4], &mut self.state);
+        }
         self.keyboard_captured |= self.state.dashboard_open;
         if self.state.editing.is_some()
             && let Some(out) = self.edit_key(key, mods)

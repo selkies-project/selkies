@@ -19,7 +19,7 @@ use selkies_ui::panels::View;
 use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
-    AppEntry, AppJobInfo, CertificateAsk, FileEntry, LinkAsk, PageTool, Unfinished,
+    AppEntry, AppJobInfo, CertificateAsk, FileEntry, LinkAsk, ModalKind, PageTool, Unfinished,
 };
 use selkies_ui::tree::What;
 use serde_json::{Value, json};
@@ -417,6 +417,25 @@ fn a_servers_text_is_shown_and_never_obeyed() {
     assert!(!shown.contains(['\u{202e}', '\n']), "{shown:?}");
     let path = hostile.to_owned();
     assert_eq!(press(&mut ui, &id), vec![UiCommand::DownloadFile { path }]);
+}
+
+#[test]
+fn the_search_chord_is_the_sessions_while_the_interface_is_shut() {
+    let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop1080p.metrics());
+    let chord = UiInput::KeyPress {
+        key: KeyCode::Char('P'),
+        mods: Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::NONE
+        },
+    };
+    ui.state.dashboard_open = false;
+    assert_eq!(ui.handle_input(&chord), Vec::new());
+    assert!(!ui.state.dashboard_open && ui.state.modal == ModalKind::None);
+    ui.state.dashboard_open = true;
+    let _ = ui.handle_input(&chord);
+    assert_eq!(ui.state.modal, ModalKind::CommandPalette);
 }
 
 #[test]
