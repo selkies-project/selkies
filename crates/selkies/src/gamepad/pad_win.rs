@@ -449,8 +449,9 @@ mod tests {
         for index in 0..4 {
             // SAFETY: both vibration values outlive each call.
             unsafe {
-                set_state(index, &loud);
                 for _ in 0..20 {
+                    // Again each time: Windows has the pad only some time after it was plugged in.
+                    set_state(index, &loud);
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     if seen.lock().unwrap().iter().any(|(s, _, _)| *s > 0.8) {
                         fired = true;
