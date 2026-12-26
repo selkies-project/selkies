@@ -457,6 +457,20 @@ type StripeImage =
   | (ImageBitmap & { displayWidth?: undefined; displayHeight?: undefined })
   | (HTMLImageElement & { displayWidth?: undefined; displayHeight?: undefined; close?: undefined });
 
+/**
+ * The worker in which the entry page began a session ahead of the core, for the
+ * first socket to load itself into; one that asks for anything else ends it.
+ */
+function takeEarlySession(ask: WebTransportAsk | undefined): Worker | null {
+  const early = window.__SELKIES_SESSION__;
+  // Told to one that is not there yet, too.
+  window.__SELKIES_SESSION__ = null;
+  if (!early) return null;
+  if (ask && !ask.trial && ask.offer === early.offer && Object.keys(ask.headers).length === 0) return early.worker;
+  early.worker.terminate();
+  return null;
+}
+
 /** The number of the ping `WorkerWebSocket.drained` sends, which no page's has. */
 const DRAIN_PING = -1;
 
@@ -7975,7 +7989,9 @@ self.onmessage = (e) => {
     // each would claim the display.
     const { offer, headers, patience, again } = m.webtransport;
     const lost = () => { self.postMessage({ type: 'close', code: 1006, reason: '', wasClean: false }); };
-    openWebTransport(offer, headers, patience, !!m.webtransport.trial).then(({ session, outcome }) => {
+    const early = self.early;
+    self.early = undefined;
+    openWebTransport(offer, headers, patience, !!m.webtransport.trial, early).then(({ session, outcome }) => {
       if (closed) { if (session) session.close(); return; }
       if (session && m.webtransport.trial) {
         trial = session;
@@ -8151,7 +8167,9 @@ class WorkerWebSocket {
     const blob = new Blob([SOCKET_WORKER_SRC], { type: 'text/javascript' });
     // Kept until the worker reports: one still to be fetched would find the address gone.
     this._workerURL = URL.createObjectURL(blob);
-    this._worker = new Worker(this._workerURL);
+    const early = takeEarlySession(webtransport);
+    this._worker = early ?? new Worker(this._workerURL);
+    if (early) early.postMessage({ src: this._workerURL });
     let reported = false;
     this._worker.onmessage = (e: MessageEvent<SocketWorkerMessage>): void => {
       if (!reported) URL.revokeObjectURL(this._workerURL);

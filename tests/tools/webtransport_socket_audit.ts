@@ -294,6 +294,19 @@ function framed(kind: number, mark: number, payload: Uint8Array): Uint8Array {
   check('a trial opens nothing of its own until it is begun', holding.join() === 'opened,0,1', holding);
   check('and is given up where few of its pings are answered', failing.join() === 'blocked,0,0', failing);
 
+  // A session the entry page began: taken as it stands, asked for anew where it had stood and ended, and given up where it never did.
+  class Ended extends Session { closed = Promise.resolve(); }
+  class Refused extends Session { ready = Promise.reject(new Error('refused')); closed = Promise.reject(new Error('refused')); }
+  const begun = async (kind: typeof Session): Promise<string> => {
+    let asks = 0;
+    Object.assign(globalThis, { WebTransport: kind });
+    const early = { at: performance.now(), session: Promise.resolve(new WebTransport('https://desk.example/t')) };
+    Object.assign(globalThis, { WebTransport: Session, fetch: () => { asks++; return offered(); } });
+    return `${(await openWebTransport('https://desk.example/api/webtransport', {}, 1000, false, early)).outcome},${asks}`;
+  };
+  const early = [await begun(Session), await begun(Ended), await begun(Refused)];
+  check('a session begun early is asked for again only where it had stood', early.join(' ') === 'opened,0 opened,1 blocked,0', early);
+
   const timeout = Object.getOwnPropertyDescriptor(AbortSignal, 'timeout');
   Reflect.deleteProperty(AbortSignal, 'timeout');
   const without = await outcome(offered, Session);

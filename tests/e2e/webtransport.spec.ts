@@ -18,6 +18,8 @@
 //           its page's session for good.
 // https:    over the server's own HTTPS, on a certificate nobody trusts, the
 //           page pins WebTransport's own.
+// early:    a page's session is begun while its core still loads, and taken as
+//           the core comes; one the server let go of by then is asked for anew.
 // fallback: a page whose QUIC goes nowhere streams over the WebSocket in a few
 //           seconds and asks no second time; a page in WebKit, and one of a
 //           server that offers none, ask nothing at all; one that did not know
@@ -258,6 +260,27 @@ test.describe('webtransport', () => {
         const server = await host.start({ label: 'https', ...ON, env: { ...DASHBOARD, SELKIES_HTTPS_PORT: '18926' } });
         const { page, said } = await open('https://127.0.0.1:18926/');
         res.check('a page on an untrusted certificate streams over it', await waitWsVideo(page, 30) !== null && said.join() === OPENED, [server.port, said]);
+        res.finish();
+    });
+
+    test('early', async () => {
+        const res = new Checks('webtransport-early');
+        const { url } = await host.start({ label: 'early', ...ON });
+        for (const [late, asks] of [[1500, 1], [7000, 2]] as const) {
+            const context = await browser.newContext({ viewport: VIEWPORT });
+            const asked: number[] = [];
+            let served = 0;
+            await context.route('**/api/webtransport', async (route) => { asked.push(Date.now()); await route.continue(); });
+            await context.route('**/selkies-core.js', async (route) => { await sleep(late); served = Date.now(); await route.continue(); });
+            const page = await context.newPage();
+            const said: string[] = [];
+            page.on('console', (m) => { if ([OPENED, BLOCKED, NONE].includes(m.text())) said.push(m.text()); });
+            await page.goto(url);
+            res.check(`a page whose core comes after ${late} ms streams over it`, await waitWsVideo(page, 30) !== null && said.join() === OPENED, said);
+            res.check('having asked before that, and as often as it had to', asked.length === asks && asked[0] < served, [asked.length, served - asked[0]]);
+            res.check('with its input', await moves(page, 321, 234));
+            await context.close();
+        }
         res.finish();
     });
 

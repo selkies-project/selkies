@@ -312,18 +312,14 @@ export class WebTransportSocket {
     _answers = 0;
 
     /**
-     * @param url The session's address.
-     * @param hashes The certificates' SHA-256 hashes, in hex.
+     * @param session The session, open or opening, none of it read yet.
      * @param trial Whether the path is tried first (`holds`): the server takes a
      *     session for a page's connection from its control stream on, which is
      *     then opened by `begin`.
      */
-    constructor(url: string, hashes: string[], trial = false) {
+    constructor(session: WebTransport, trial = false) {
         this._trial = trial;
-        this._session = new WebTransport(url, {
-            serverCertificateHashes: hashes.map((hash) => ({ algorithm: 'sha-256', value: wtFromHex(hash) })),
-            congestionControl: 'low-latency',
-        });
+        this._session = session;
         this._order = new LaneOrder((data) => this._deliver(data), (kind, data) => this._onControl(kind, data));
         this._session.closed.then(
             () => this._end(true),
@@ -638,6 +634,30 @@ export class WebTransportSocket {
  */
 export type WebTransportOutcome = 'opened' | 'none' | 'blocked' | 'unreached';
 
+/** A session the entry page began before the core was here, and when, by this worker's clock. */
+export interface EarlySession {
+    at: number;
+    session: Promise<WebTransport | null>;
+}
+
+/**
+ * Waits for a session to open.
+ * @param socket The session's socket.
+ * @param patience How long it may take, in ms.
+ * @returns Whether it opened, ended, or was given up late.
+ */
+function wtOpens(socket: WebTransportSocket, patience: number): Promise<'opened' | 'ended' | 'late'> {
+    return new Promise((resolve) => {
+        const late = setTimeout(() => {
+            socket.onopen = socket.onready = socket.onclose = null;
+            socket.close();
+            resolve('late');
+        }, patience);
+        socket.onopen = socket.onready = () => { clearTimeout(late); socket.onopen = socket.onready = null; resolve('opened'); };
+        socket.onclose = () => { clearTimeout(late); resolve('ended'); };
+    });
+}
+
 /**
  * Asks the page's server for a session and opens it.
  * @param offerUrl The server's `/api/webtransport` with the page's query.
@@ -646,10 +666,21 @@ export type WebTransportOutcome = 'opened' | 'none' | 'blocked' | 'unreached';
  *     up to twice as long where the offer was long in coming, as a handshake
  *     that lost a packet takes more round trips.
  * @param trial Whether the session has to show first that its path carries it (`WebTransportSocket.holds`).
+ * @param early A session begun already, taken where it opens; one the server let go of meanwhile is asked for anew.
  * @returns The open socket, which hands over nothing until `listen`, a trial's to be begun before that, or none, and why.
  */
-export async function openWebTransport(offerUrl: string, headers: Record<string, string>, patience: number, trial = false): Promise<{ session: WebTransportSocket | null; outcome: WebTransportOutcome }> {
+export async function openWebTransport(offerUrl: string, headers: Record<string, string>, patience: number, trial = false, early?: EarlySession): Promise<{ session: WebTransportSocket | null; outcome: WebTransportOutcome }> {
     if (typeof WebTransport === 'undefined') return { session: null, outcome: 'blocked' };
+    const begun = early ? await Promise.race([early.session, new Promise<null>((resolve) => { setTimeout(resolve, WT_OFFER_MS, null); })]) : null;
+    if (early && begun) {
+        const socket = new WebTransportSocket(begun);
+        // Its patience ran while the core loaded.
+        const came = await wtOpens(socket, Math.max(early.at + patience - performance.now(), WT_LOOK_MS));
+        if (came === 'opened') return { session: socket, outcome: 'opened' };
+        // One that stood until the server let it go for want of the core says nothing against the network.
+        const stood = came === 'ended' && await begun.ready.then(() => true, () => false);
+        if (!stood) return { session: null, outcome: 'blocked' };
+    }
     const asked = performance.now();
     let offer: WebTransportOffer | null;
     try {
@@ -664,22 +695,17 @@ export async function openWebTransport(offerUrl: string, headers: Record<string,
     const page = new URL(offerUrl);
     const host = offer.port === null ? page.host : `${page.hostname}:${offer.port}`;
     try {
-        const socket = new WebTransportSocket(`https://${host}/${offer.ticket}`, offer.hashes, trial);
-        const session = await new Promise<WebTransportSocket | null>((resolve) => {
-            const late = setTimeout(() => {
-                socket.onopen = socket.onready = socket.onclose = null;
-                socket.close();
-                resolve(null);
-            }, patience + Math.min(6 * took, patience));
-            socket.onopen = socket.onready = () => { clearTimeout(late); socket.onopen = socket.onready = null; resolve(socket); };
-            socket.onclose = () => { clearTimeout(late); resolve(null); };
-        });
-        if (session && trial && !await session.holds()) {
-            session.onclose = null;
-            session.close();
+        const socket = new WebTransportSocket(new WebTransport(`https://${host}/${offer.ticket}`, {
+            serverCertificateHashes: offer.hashes.map((hash) => ({ algorithm: 'sha-256', value: wtFromHex(hash) })),
+            congestionControl: 'low-latency',
+        }), trial);
+        if (await wtOpens(socket, patience + Math.min(6 * took, patience)) !== 'opened') return { session: null, outcome: 'blocked' };
+        if (trial && !await socket.holds()) {
+            socket.onclose = null;
+            socket.close();
             return { session: null, outcome: 'blocked' };
         }
-        return { session, outcome: session ? 'opened' : 'blocked' };
+        return { session: socket, outcome: 'opened' };
     } catch (e) {
         return { session: null, outcome: 'blocked' };
     }
