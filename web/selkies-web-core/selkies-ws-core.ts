@@ -2441,21 +2441,22 @@ let inputTaken = true;
 
 /** Asks for another connection to a machine that refused; the settings that follow say how it went. */
 const connectMachineAgain = (): void => {
-  followMachineTrouble(null);
   if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send('vnc');
 };
 
 /**
  * Takes what a settings payload says of the machine, over its last picture too.
+ * With nothing to say of it, the notice of an unanswerable codec refusal comes
+ * back, which a reconnect wrote over as well.
  * @param trouble What `machineTroubleOf` read.
  */
 const followMachineTrouble = (trouble: string | null): void => {
-  if (trouble === machineTrouble) return;
+  const was = machineTrouble;
   machineTrouble = trouble;
-  updateStatusDisplay();
+  if (trouble || was) updateStatusDisplay();
   if (trouble) return;
   if (codecRefusalUnanswerable) showCodecRefusal();
-  else if (streamStarted) hideStreamOverlay();
+  else if (was && streamStarted) hideStreamOverlay();
 };
 
 /**
@@ -4338,8 +4339,8 @@ function stepRefusalLadder(label: string, codec: string): void {
 
 /** Shows the notice of an unanswerable refusal, once no machine's picture is away. */
 function showCodecRefusal(): void {
-    if (!statusDisplayElement || machineTrouble) return;
-    statusDisplayElement.textContent = `Error: This session streams ${displayLabel(codecRefusalHeld!.codec)} video, which this browser cannot decode.`;
+    if (!statusDisplayElement || !codecRefusalHeld || machineTrouble) return;
+    statusDisplayElement.textContent = `Error: This session streams ${displayLabel(codecRefusalHeld.codec)} video, which this browser cannot decode.`;
     statusDisplayElement.classList.remove('hidden');
 }
 
@@ -10982,6 +10983,8 @@ class WorkerWebSocket {
     incomingClipboard.reset();
     // The auth probe reloads the page when the origin now answers 401.
     if (window.__selkiesAuthProbe) window.__selkiesAuthProbe();
+    // The next socket's settings say it anew.
+    machineTrouble = null;
     if (event.code === 4001) {
         console.error("Server rejected connection: Invalid token. Disabling reconnect.");
         endForGood();
@@ -10999,8 +11002,6 @@ class WorkerWebSocket {
         endForGood();
     }
     status = 'disconnected';
-    // The next socket's settings say it anew.
-    machineTrouble = null;
     modeSinceOpen = false;
     loadingText = superseded
       ? 'Session opened elsewhere. Reload this page to take over.'

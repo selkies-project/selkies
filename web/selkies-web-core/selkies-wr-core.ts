@@ -1233,7 +1233,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 	/** Asks for another connection to a machine that refused; the settings that follow say how it went. */
 	function connectMachineAgain(): void {
-		followMachineTrouble(null);
 		webrtc?.sendDataChannelMessage('vnc');
 	}
 
@@ -1242,10 +1241,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * @param trouble What `machineTroubleOf` read.
 	 */
 	function followMachineTrouble(trouble: string | null): void {
-		if (trouble === machineTrouble) return;
+		const was = machineTrouble;
 		machineTrouble = trouble;
-		updateStatusDisplay();
-		if (!trouble) armResumeWatchdog();
+		if (trouble || was) updateStatusDisplay();
+		if (was && !trouble) armResumeWatchdog();
 	}
 
 	/**

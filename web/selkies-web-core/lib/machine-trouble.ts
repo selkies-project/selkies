@@ -34,7 +34,8 @@ export function machineTroubleOf(settings: Record<string, ServerSettingEntry>): 
 
 /**
  * Says it. A machine that refused is not asked again by itself, which could
- * lock the login out, so a button does.
+ * lock the login out, so a button does: once, until the server's answer has the
+ * sentence said again.
  * @param status The status bar.
  * @param trouble What `machineTroubleOf` read.
  * @param connectAgain Has the server connect once more, or `null` on a page that may not.
@@ -49,7 +50,7 @@ export function showMachineTrouble(status: HTMLElement, trouble: string, connect
     button.textContent = 'Try again';
     // The page takes the browser's look from its buttons.
     button.style.cssText = 'margin-left: 8px; padding: 1px 10px; border: 1px solid; border-radius: 3px; cursor: pointer';
-    button.addEventListener('click', connectAgain);
+    button.addEventListener('click', connectAgain, { once: true });
     status.append(' ', button);
   }
   status.classList.remove('hidden');
