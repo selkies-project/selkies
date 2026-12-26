@@ -206,6 +206,16 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         await press(page, 'set:enable_binary_clipboard');
         res.check('the paper to cite is linked', await shows(page, 'tool:about:paper'));
 
+        res.check('nothing is said of printing before a document was printed', !(await find(page, 'tool:print:auto')));
+        await ev(page, `window.postMessage({ type: 'printDocument', name: 'bill.pdf', size: 4,
+            url: URL.createObjectURL(new Blob(['%PDF'], { type: 'application/pdf' })) }, window.location.origin)`);
+        res.check('a printed document is listed', await shows(page, 'tool:print:save:0') && await shows(page, 'tool:print:print:0'));
+        const bill = page.waitForEvent('download', { timeout: 5000 }).then((file) => file.suggestedFilename(), () => '');
+        await press(page, 'tool:print:save:0');
+        res.check('and saved', await bill === 'bill.pdf');
+        await press(page, 'tool:print:auto');
+        res.check('printing each by itself can be turned off', (await stored(page, 'print_auto')) === 'false');
+
         // What a host that streams its own monitors says, and what it lacks.
         await ev(page, `window.postMessage({ ...window.__settings, payload: { ...window.__settings.payload, server_os: { value: 'windows' },
             second_screen: { value: true }, gamepads_available: { value: false } } }, window.location.origin)`);

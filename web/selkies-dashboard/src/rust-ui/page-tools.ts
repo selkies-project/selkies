@@ -17,7 +17,7 @@ import { pelorusPageURL } from '@/pelorus/page-url';
 import { pickClipboardImage, sendClipboardImage } from '@/lib/clipboard-image';
 import { CITATION_URL, isRenamed } from '@/lib/credit';
 import { PALETTE_CHORDS, PALETTE_KEYS, PROJECT_URL } from '@/state/dashboard';
-import { getRoutePrefix } from '@/utils';
+import { getPrefixedKey, getPrintJobs, getRoutePrefix, isMobileClient, storedBool, storeItem } from '@/utils';
 import { picksOf, type Session } from './session';
 import type { WasmPageTool } from './wasm-bridge';
 
@@ -26,6 +26,15 @@ interface Tool extends WasmPageTool { run: () => void }
 
 /** The keys that stay down until pressed again or used. */
 const HELD = [['Control', 'ControlLeft', 'CTRL'], ['Alt', 'AltLeft', 'ALT'], ['Meta', 'MetaLeft', 'WIN']] as const;
+
+/** Saves what `href` names as `name`, on a phone in a page of its own. */
+function saveLink(href: string, name: string, beside: boolean): void {
+  const anchor = document.createElement('a');
+  Object.assign(anchor, { href, download: name }, beside ? { target: '_blank', rel: 'noopener' } : {});
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+}
 
 /** Whatever shows or arranges the host's displays. */
 function displayTools({ dashboard: d, displays }: Session): Tool[] {
@@ -56,6 +65,29 @@ function clipboardTools(session: Session): Tool[] {
     card: 'clipboard', id: 'clipboard:picture', name: t('clipboard.uploadImage'), on: null,
     run: () => { pickClipboardImage(sendClipboardImage); },
   }];
+}
+
+/** The documents the session printed, to print or to save, and the switch that prints each as it arrives. */
+function printingTools({ dashboard: d }: Session): Tool[] {
+  if (d.printJobCount === 0 || d.isSecondaryDisplay || d.isViewer || d.isViewShare) return [];
+  const card = 'printing';
+  const post = (message: object): void => { window.postMessage(message, window.location.origin); };
+  const automatic = storedBool('print_auto', true);
+  const tools: Tool[] = [{
+    card, id: 'print:auto', name: t('sections.printing.automaticLabel'), on: automatic,
+    run: () => {
+      storeItem(getPrefixedKey('print_auto'), String(!automatic));
+      post({ type: 'settings', settings: { print_auto: !automatic } });
+    },
+  }];
+  getPrintJobs().forEach(({ name, url }, at) => {
+    // A phone or a tablet prints only from its own viewer.
+    if (!isMobileClient) {
+      tools.push({ card, id: `print:print:${at}`, name: `${t('sections.printing.printButton')}: ${name}`, on: null, run: () => { post({ type: 'printRequest', url }); } });
+    }
+    tools.push({ card, id: `print:save:${at}`, name: `${t('sections.printing.saveButton')}: ${name}`, on: null, run: () => { saveLink(url, name, isMobileClient); } });
+  });
+  return tools;
 }
 
 /** The paper to cite, and the credit where the deployment goes by another name. */
@@ -93,7 +125,7 @@ function pelorusTools({ dashboard: d }: Session): Tool[] {
 }
 
 const all = (session: Session): Tool[] => [
-  ...displayTools(session), ...clipboardTools(session), ...keyTools(session), ...pelorusTools(session), ...aboutTools(session),
+  ...displayTools(session), ...clipboardTools(session), ...printingTools(session), ...keyTools(session), ...pelorusTools(session), ...aboutTools(session),
 ];
 
 /**

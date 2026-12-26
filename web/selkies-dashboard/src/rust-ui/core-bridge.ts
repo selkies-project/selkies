@@ -562,7 +562,11 @@ export class CoreBridge {
         break;
       case 'use_page_notice': this.session?.notices.use(stringOr(data) ?? ''); break;
       case 'close_page_notice': this.session?.notices.close(stringOr(data) ?? ''); break;
-      case 'page_tool': if (this.session) runPageTool(this.session, stringOr(data) ?? ''); break;
+      case 'page_tool':
+        if (!session) break;
+        runPageTool(session, stringOr(data) ?? '');
+        this.tell({ type: 'page_tools', tools: pageTools(session) });
+        break;
       case 'copy_text': this.copy(stringOr(data) ?? ''); break;
       case 'diagnostics': this.handDiagnostics(data === 'copy'); break;
       case 'select_audio_device':

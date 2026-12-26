@@ -246,6 +246,7 @@ pub(super) fn session(make: &Make<'_>) -> Vec<Node> {
     if primary && r.recording {
         out.extend(make.card("recording", "recording.title", recording(make)));
     }
+    out.extend(make.tools("printing", "sections.printing.title"));
     out.extend(make.tools("pelorus", "pelorus.title"));
     out.extend(make.card("appearance", "client.appearance", appearance(make)));
     if !viewer {
