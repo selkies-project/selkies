@@ -331,6 +331,10 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
                 vec![UiCommand::SetClipboardText(text)]
             };
         }
+        "size:apply" => {
+            let size = state.typed_size();
+            return size.map_or_else(Vec::new, |size| state.set_resolution(Some(size)));
+        }
         "clipboard:copy_local" => return vec![UiCommand::CopyClipboardSecret],
         "session:return_hub" => {
             to_hub(state);

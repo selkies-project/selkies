@@ -467,6 +467,37 @@ fn a_text_written_in_the_clipboards_box_is_sent_whole() {
 }
 
 #[test]
+fn a_size_typed_by_hand_is_set_and_one_no_desktop_has_is_not() {
+    let mut ui = open_at(
+        UiShellId::Tactile,
+        ViewportPreset::Desktop1080p.metrics(),
+        1,
+    );
+    let apply = UiInput::Use {
+        id: "size:apply".to_owned(),
+    };
+    for (width, height, there) in [
+        ("1235", "801", true),
+        ("0", "801", false),
+        ("1235", "", false),
+        ("99999", "801", false),
+        ("12x5", "801", false),
+    ] {
+        ui.state.set_text("size:width", width);
+        ui.state.set_text("size:height", height);
+        ui.rebuild();
+        let sent = ui.handle_input(&apply);
+        let size = [set(&sent, "manual_width"), set(&sent, "manual_height")];
+        let wanted = if there {
+            [Some(json!(1234)), Some(json!(800))]
+        } else {
+            [None, None]
+        };
+        assert_eq!(size, wanted, "{width}x{height}");
+    }
+}
+
+#[test]
 fn a_job_half_done_says_so() {
     let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop1080p.metrics());
     let _ = press(&mut ui, "apps:open");

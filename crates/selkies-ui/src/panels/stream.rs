@@ -244,6 +244,7 @@ pub(super) fn display(make: &Make<'_>) -> Vec<Node> {
     let mut size = Vec::new();
     if make.s.shown("resolution") {
         size.push(resolution(make));
+        size.extend(typed_size(make));
     }
     size.extend(make.switch(
         "scaleLocallyManual",
@@ -295,6 +296,36 @@ fn resolution(make: &Make<'_>) -> Node {
         value,
         picks,
     )
+}
+
+/// Where a size that is not in the list is typed.
+fn typed_size(make: &Make<'_>) -> [Node; 3] {
+    let apply = Act::named("size:apply");
+    let side = |id: &str, name: &str, example: &str| {
+        Node::field(id, make.words(name), make.s.text(id), apply.clone())
+            .saying_while_empty(make.t.t(example))
+            // Under 200 a field has no room for its name, which here tells the two apart.
+            .sharing(200.0)
+    };
+    [
+        side(
+            "size:width",
+            "sections.screen.widthLabel",
+            "sections.screen.widthPlaceholder",
+        ),
+        side(
+            "size:height",
+            "sections.screen.heightLabel",
+            "sections.screen.heightPlaceholder",
+        ),
+        Node::button(
+            "size:apply",
+            make.words("sections.screen.setManualButton"),
+            apply.clone(),
+        )
+        .disabled_if(make.s.typed_size().is_none())
+        .sharing(230.0),
+    ]
 }
 
 /// The sound's quality and the devices it comes from and goes to.

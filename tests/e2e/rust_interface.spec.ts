@@ -178,6 +178,16 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         res.check('a switch of the page\'s own is stored', (await stored(page, 'hide_on_blur')) === 'true');
         await press(page, 'set:hide_on_blur');
 
+        await press(page, 'size:width');
+        await page.keyboard.type('1234');
+        await press(page, 'size:height');
+        await page.keyboard.type('700');
+        await press(page, 'size:apply');
+        res.check('a size typed by hand is stored', (await stored(page, 'manual_width')) === '1234' && (await stored(page, 'manual_height')) === '700');
+        res.check('and set', await sent(page, '1234', '700'));
+        await press(page, 'list:resolution');
+        await press(page, 'set:resolution:auto');
+
         await press(page, 'tab:4');
         await press(page, 'clipboard:box');
         await page.keyboard.insertText('first line\nsecond');

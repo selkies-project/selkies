@@ -46,6 +46,9 @@ pub const RESOLUTIONS: &[&str] = &[
     "320x240",
 ];
 
+/// The longest side a desktop is set to by hand, in pixels.
+const LARGEST_SIDE: u32 = 16_384;
+
 /// The codecs a webcam is sent in.
 const WEBCAM_ENCODERS: &[&str] = &["auto", "h264", "h265", "vp8", "vp9", "av1", "mjpeg"];
 
@@ -596,6 +599,15 @@ impl UiState {
         } else {
             self.set(key, value)
         }
+    }
+
+    /// The size typed by hand, where both of its sides are one a desktop can have.
+    pub fn typed_size(&self) -> Option<(u32, u32)> {
+        let side = |id: &str| {
+            let typed = self.text(id).trim().parse().ok();
+            typed.filter(|side| (2..=LARGEST_SIDE).contains(side))
+        };
+        Some((side("size:width")?, side("size:height")?))
     }
 
     /// Sets the desktop to a size, or back to the window's with `None`.
