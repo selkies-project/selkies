@@ -58,6 +58,13 @@ function displayTools({ dashboard: d, displays }: Session): Tool[] {
   return [...tools, ...duplicate];
 }
 
+/** The machine's MIDI devices, which a browser that has them can hand the session. */
+function streamTools({ dashboard: d }: Session): Tool[] {
+  const { coreButtons, midiToggle } = d.renderable;
+  if (!coreButtons || !midiToggle || d.isSecondaryDisplay || d.isViewer || d.isViewShare) return [];
+  return [{ card: 'streams', id: 'stream:midi', name: t('topMenu.midi'), on: d.midi, run: d.toggleMidi }];
+}
+
 /** What puts a picture on the session's clipboard, where it takes pictures. */
 function clipboardTools(session: Session): Tool[] {
   if (!session.dashboard.renderable.binaryClipboard || picksOf(session).enable_binary_clipboard !== true) return [];
@@ -125,7 +132,7 @@ function pelorusTools({ dashboard: d }: Session): Tool[] {
 }
 
 const all = (session: Session): Tool[] => [
-  ...displayTools(session), ...clipboardTools(session), ...printingTools(session), ...keyTools(session), ...pelorusTools(session), ...aboutTools(session),
+  ...streamTools(session), ...displayTools(session), ...clipboardTools(session), ...printingTools(session), ...keyTools(session), ...pelorusTools(session), ...aboutTools(session),
 ];
 
 /**

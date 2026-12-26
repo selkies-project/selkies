@@ -8,6 +8,7 @@
 use serde_json::json;
 
 use super::{Make, known_as};
+use crate::contract::UiCommand;
 use crate::icons::ui as icon;
 use crate::presets::QualityPreset;
 use crate::rules::RESOLUTIONS;
@@ -473,6 +474,13 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
         icon::GAMEPAD,
         Act::Stream(Gamepad, !pad),
     );
+    // What a page alone can hand the session.
+    let own = make.s.page_tools.iter();
+    out.extend(own.filter(|tool| tool.card == "streams").map(|tool| {
+        let act = Act::Run(UiCommand::PageTool(tool.id.clone()));
+        let on = tool.on == Some(true);
+        Node::chip(format!("tool:{}", tool.id), clean(&tool.name), on, act).sharing(76.0)
+    }));
     out
 }
 

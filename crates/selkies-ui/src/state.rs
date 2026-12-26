@@ -1012,7 +1012,7 @@ pub struct PageNotice {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PageTool {
-    /// The card it belongs to: `displays`, `clipboard`, `printing`, `keys`, `pelorus`, or `about`.
+    /// The card it belongs to: `streams`, `displays`, `clipboard`, `printing`, `keys`, `pelorus`, or `about`.
     pub card: String,
     /// Its id, by which it is used.
     pub id: String,

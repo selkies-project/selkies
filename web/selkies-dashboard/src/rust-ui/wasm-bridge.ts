@@ -271,7 +271,7 @@ export interface WasmPageNotice {
 /** Something the page itself can do (`PageTool` in `crates/selkies-ui/src/state.rs`). */
 export interface WasmPageTool {
   /** The card it belongs to. */
-  card: 'displays' | 'clipboard' | 'printing' | 'keys' | 'pelorus' | 'about';
+  card: 'streams' | 'displays' | 'clipboard' | 'printing' | 'keys' | 'pelorus' | 'about';
   id: string;
   name: string;
   /** Whether it is on, or null where it only does something. */

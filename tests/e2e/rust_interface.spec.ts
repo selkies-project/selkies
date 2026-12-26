@@ -108,12 +108,13 @@ async function open(page: Page): Promise<boolean> {
     return shows(page, 'close_dashboard');
 }
 
-/** Counts what the page asks the user's devices for, and grants nothing. */
+/** Counts the page's requests for a microphone or a camera and grants none, and gives it a machine without MIDI devices. */
 const ASKED_JS = `window.__asked = 0;
 if (window.MediaDevices) MediaDevices.prototype.getUserMedia = () => {
   window.__asked += 1;
   return Promise.reject(new DOMException('refused', 'NotAllowedError'));
-};`;
+};
+if ('requestMIDIAccess' in navigator) navigator.requestMIDIAccess = () => Promise.resolve({ inputs: new Map(), outputs: new Map(), onstatechange: null });`;
 
 /** Keeps the settings the core last handed the dashboard. */
 const SETTINGS_JS = "window.addEventListener('message', (e) => { if (e.data?.type === 'serverSettings') window.__settings ??= e.data; });";
@@ -172,6 +173,15 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         res.check('a slider\'s pick is stored', rate > 100, rate);
         res.check('and sent', await sent(page, 'SETTINGS', `"video_bitrate":${rate}`), rate);
         await press(page, 'tab:2');
+        if (engine === 'chromium') {
+            const midi = page.locator('.selkies-ui-words [data-id="tool:stream:midi"]');
+            await press(page, 'tool:stream:midi');
+            res.check('the MIDI devices can be handed over', await until(async () => await midi.getAttribute('aria-pressed') === 'true')
+                && (await stored(page, 'midi_enabled')) === 'true');
+            await press(page, 'tool:stream:midi');
+            res.check('and taken back', await until(async () => await midi.getAttribute('aria-pressed') === 'false'));
+        }
+        if (engine === 'webkit') res.check('no switch for MIDI in a browser without it', await shows(page, 'stream:audio') && !(await find(page, 'tool:stream:midi')));
         if (engine === 'chromium') res.check('the speakers can be picked', await shows(page, 'list:audio_output'));
         await press(page, 'list:audio_input');
         res.check('opening the list of microphones does', await until(async () => await ev<number>(page, 'window.__asked') === 1));

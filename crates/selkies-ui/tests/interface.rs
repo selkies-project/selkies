@@ -562,6 +562,29 @@ fn a_host_without_a_driver_says_so_where_its_switch_would_be() {
 }
 
 #[test]
+fn a_stream_of_the_pages_own_stands_among_the_streams() {
+    for look in LOOKS {
+        let mut ui = open(look, ViewportPreset::Desktop1080p.metrics());
+        let id = "stream:midi";
+        ui.state.page_tools = vec![PageTool {
+            card: "streams".to_owned(),
+            id: id.to_owned(),
+            name: "MIDI".to_owned(),
+            on: Some(true),
+            own: false,
+        }];
+        ui.rebuild();
+        let chip = &ui.scene().find("tool:stream:midi").expect("the chip").node;
+        assert!(matches!(chip.what, What::Chip { on: true, .. }), "{look}");
+        let used = press(&mut ui, "tool:stream:midi");
+        assert_eq!(used, vec![UiCommand::PageTool(id.to_owned())], "{look}");
+        ui.state.snapshot.role = SessionRole::Viewer;
+        ui.rebuild();
+        assert!(ui.scene().find("tool:stream:midi").is_none(), "{look}");
+    }
+}
+
+#[test]
 fn a_job_half_done_says_so() {
     let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop1080p.metrics());
     let _ = press(&mut ui, "apps:open");
