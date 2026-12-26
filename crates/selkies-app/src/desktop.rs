@@ -62,6 +62,7 @@ use selkies_ui::runtime::{CursorKind, HitResult};
 )))]
 use selkies_ui::state::HubTransitionKind;
 use selkies_ui::state::ModalKind;
+use selkies_ui::state::ToastLevel;
 #[cfg(not(any(
     target_os = "android",
     target_os = "ios",
@@ -699,6 +700,13 @@ impl DesktopApp {
                     self.open_display(event_loop, *config);
                 }
                 WindowAction::PushAudioPacket(pkt) => {
+                    // Told once there is something to hear
+                    if !pkt.quiet
+                        && let Some(reason) = self.audio.take_silence()
+                    {
+                        self.front
+                            .notice(ToastLevel::Error, "client.noSound", &reason);
+                    }
                     self.audio.push_packet(pkt);
                 }
                 WindowAction::AudioPacingHint(hint) => {

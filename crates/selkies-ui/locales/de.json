@@ -76,6 +76,7 @@
  "client.nextView": "Weiter",
  "client.noHosts": "Noch keine Hosts. Fügen Sie einen über seine Adresse hinzu.",
  "client.noSessions": "Es laufen keine Sitzungen.",
+ "client.noSound": "Es konnte keine Tonausgabe geöffnet werden: {reason}",
  "client.noWorkspace": "Noch kein Arbeitsbereich. Fügen Sie einen mit seinem Kopplungscode hinzu.",
  "client.nothingFound": "Nichts gefunden.",
  "client.off": "Aus",

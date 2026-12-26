@@ -76,6 +76,7 @@
  "client.nextView": "下一个",
  "client.noHosts": "还没有主机。请按地址添加。",
  "client.noSessions": "没有正在运行的会话。",
+ "client.noSound": "无法打开声音输出：{reason}",
  "client.noWorkspace": "还没有工作区。请用配对码添加。",
  "client.nothingFound": "未找到任何内容。",
  "client.off": "关",

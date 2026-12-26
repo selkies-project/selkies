@@ -76,6 +76,7 @@
  "client.nextView": "Volgende",
  "client.noHosts": "Nog geen hosts. Voeg er een toe met het adres.",
  "client.noSessions": "Er zijn geen actieve sessies.",
+ "client.noSound": "Er kon geen geluidsuitvoer worden geopend: {reason}",
  "client.noWorkspace": "Nog geen werkruimte. Voeg er een toe met de koppelcode.",
  "client.nothingFound": "Niets gevonden.",
  "client.off": "Uit",

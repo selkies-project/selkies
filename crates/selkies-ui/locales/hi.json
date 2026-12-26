@@ -76,6 +76,7 @@
  "client.nextView": "अगला",
  "client.noHosts": "अभी कोई होस्ट नहीं। उसके पते से एक जोड़ें।",
  "client.noSessions": "कोई सत्र नहीं चल रहा।",
+ "client.noSound": "कोई ध्वनि आउटपुट नहीं खोला जा सका: {reason}",
  "client.noWorkspace": "अभी कोई कार्यक्षेत्र नहीं। पेयरिंग कोड से एक जोड़ें।",
  "client.nothingFound": "कुछ नहीं मिला।",
  "client.off": "बंद",

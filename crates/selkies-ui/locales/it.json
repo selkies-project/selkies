@@ -76,6 +76,7 @@
  "client.nextView": "Successivo",
  "client.noHosts": "Ancora nessun host. Aggiungine uno con il suo indirizzo.",
  "client.noSessions": "Nessuna sessione in corso.",
+ "client.noSound": "Non è stato possibile aprire alcuna uscita audio: {reason}",
  "client.noWorkspace": "Ancora nessuno spazio di lavoro. Aggiungine uno con il codice di associazione.",
  "client.nothingFound": "Nessun risultato.",
  "client.off": "No",

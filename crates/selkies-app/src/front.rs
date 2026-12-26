@@ -1859,7 +1859,7 @@ impl FrontController {
     }
 
     /// Shows a notice: the string `key` with `about` where it has a place for it, else after it.
-    fn notice(&mut self, level: ToastLevel, key: &str, about: &str) {
+    pub(crate) fn notice(&mut self, level: ToastLevel, key: &str, about: &str) {
         let words = self.ui.state.translator().t(key);
         let place = words.find('{').zip(words.rfind('}'));
         let words = match place {

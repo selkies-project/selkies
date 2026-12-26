@@ -203,6 +203,8 @@ pub struct AudioEngine {
     output_stream: Option<Stream>,
     #[cfg(not(target_family = "wasm"))]
     input_stream: Option<Stream>,
+    /// Why no output is open, until somebody was told ([`Self::take_silence`]).
+    silence: Option<String>,
     #[cfg(not(target_family = "wasm"))]
     selected_output_id: Option<String>,
     #[cfg(not(target_family = "wasm"))]
@@ -234,7 +236,7 @@ impl Default for AudioEngine {
 impl AudioEngine {
     /// Initializes an [`AudioEngine`] and attempts to start the default OS output stream.
     ///
-    /// Degrades silently to a headless no-op if no audio device is present or stream open fails.
+    /// Without one it takes the sound all the same, and [`Self::take_silence`] says why none is heard.
     #[must_use]
     pub fn new() -> Self {
         let mut engine = Self::new_headless();
@@ -255,6 +257,7 @@ impl AudioEngine {
             output_stream: None,
             #[cfg(not(target_family = "wasm"))]
             input_stream: None,
+            silence: None,
             #[cfg(not(target_family = "wasm"))]
             selected_output_id: None,
             #[cfg(not(target_family = "wasm"))]
@@ -377,6 +380,12 @@ impl AudioEngine {
         }
     }
 
+    /// Why the sound of a session is not heard, once for each time that an output was to open and
+    /// none did.
+    pub fn take_silence(&mut self) -> Option<String> {
+        self.silence.take()
+    }
+
     /// Selects a specific OS input device by its [`cpal::DeviceId`] string and reopens mic capture
     /// if currently active.
     pub fn select_input_device(&mut self, device_id: &str) {
@@ -397,24 +406,31 @@ impl AudioEngine {
         }
     }
 
+    /// Opens the output `preferred_id` names, or the system's own, and keeps the reason where none
+    /// opens.
     #[cfg(not(target_family = "wasm"))]
     fn open_output_stream(&mut self, preferred_id: Option<&str>) {
+        match self.output_of(preferred_id) {
+            Ok(stream) => {
+                self.output_stream = Some(stream);
+                self.silence = None;
+            }
+            Err(reason) => {
+                log::warn!(target: "audio", "no sound output is open: {reason}");
+                self.silence = Some(reason);
+            }
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn output_of(&self, preferred_id: Option<&str>) -> Result<Stream, String> {
         let host = cpal::default_host();
         let device = preferred_id
             .and_then(|id| find_device_by_id_str(&host, id))
             .or_else(|| host.default_output_device());
-        let Some(device) = device else {
-            log::debug!(target: "audio", "no OS audio output device available; running silent");
-            return;
-        };
-
-        let (config, sample_format) = match select_output_config(&device) {
-            Some(pair) => pair,
-            None => {
-                log::debug!(target: "audio", "no usable output config on {}", device);
-                return;
-            }
-        };
+        let device = device.ok_or("the system has no device for it")?;
+        let (config, sample_format) =
+            select_output_config(&device).map_err(|err| format!("{device}: {err}"))?;
 
         let rate = config.sample_rate;
         let channels = usize::from(config.channels);
@@ -425,7 +441,7 @@ impl AudioEngine {
             log::warn!(target: "audio", "output audio stream error: {err}");
         };
 
-        let stream_res = match sample_format {
+        let stream = match sample_format {
             SampleFormat::F32 => device.build_output_stream(
                 config,
                 move |data: &mut [f32], _| {
@@ -489,28 +505,16 @@ impl AudioEngine {
                     None,
                 )
             }
-            _ => return,
-        };
-
-        match stream_res {
-            Ok(stream) => {
-                if let Err(err) = stream.play() {
-                    log::warn!(target: "audio", "failed to start output audio stream: {err}");
-                } else {
-                    log::debug!(
-                        target: "audio",
-                        "audio output active on {} ({} Hz, {} ch)",
-                        device,
-                        rate,
-                        channels
-                    );
-                    self.output_stream = Some(stream);
-                }
-            }
-            Err(err) => {
-                log::debug!(target: "audio", "could not open output audio stream: {err}");
-            }
+            other => return Err(format!("{device} takes {other} alone")),
         }
+        .map_err(|err| format!("{device}: {err}"))?;
+
+        stream.play().map_err(|err| format!("{device}: {err}"))?;
+        log::debug!(
+            target: "audio",
+            "audio output active on {device} ({rate} Hz, {channels} ch)"
+        );
+        Ok(stream)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -664,7 +668,7 @@ fn find_device_by_id_str(host: &cpal::Host, id_str: &str) -> Option<Device> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn select_output_config(device: &Device) -> Option<(StreamConfig, SampleFormat)> {
+fn select_output_config(device: &Device) -> Result<(StreamConfig, SampleFormat), cpal::Error> {
     // Prefer native 48 kHz stereo f32 when supported by the device.
     if let Ok(configs) = device.supported_output_configs() {
         for range in configs {
@@ -673,7 +677,7 @@ fn select_output_config(device: &Device) -> Option<(StreamConfig, SampleFormat)>
                 && range.contains_rate(OPUS_SAMPLE_RATE)
             {
                 let chosen = range.with_sample_rate(OPUS_SAMPLE_RATE);
-                return Some((
+                return Ok((
                     StreamConfig {
                         channels: chosen.channels(),
                         sample_rate: chosen.sample_rate(),
@@ -685,9 +689,9 @@ fn select_output_config(device: &Device) -> Option<(StreamConfig, SampleFormat)>
         }
     }
 
-    let def = device.default_output_config().ok()?;
+    let def = device.default_output_config()?;
     let fmt = def.sample_format();
-    Some((def.into(), fmt))
+    Ok((def.into(), fmt))
 }
 
 #[cfg(test)]
@@ -697,6 +701,15 @@ mod tests {
     use selkies_client_core::audio::OpusMicEncoder;
 
     use super::*;
+
+    #[test]
+    fn a_missing_output_is_told_once() {
+        let mut engine = AudioEngine::new_headless();
+        assert_eq!(engine.take_silence(), None);
+        engine.silence = Some("no device".to_owned());
+        assert_eq!(engine.take_silence().as_deref(), Some("no device"));
+        assert_eq!(engine.take_silence(), None);
+    }
 
     #[test]
     fn headless_audio_engine_decodes_opus_packets_and_conceals_underruns() {

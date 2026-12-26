@@ -76,6 +76,7 @@
  "client.nextView": "Sonraki",
  "client.noHosts": "Henüz sunucu yok. Adresiyle bir tane ekleyin.",
  "client.noSessions": "Çalışan oturum yok.",
+ "client.noSound": "Hiçbir ses çıkışı açılamadı: {reason}",
  "client.noWorkspace": "Henüz çalışma alanı yok. Eşleştirme koduyla bir tane ekleyin.",
  "client.nothingFound": "Hiçbir şey bulunamadı.",
  "client.off": "Kapalı",

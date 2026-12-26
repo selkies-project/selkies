@@ -76,6 +76,7 @@
  "client.nextView": "下一個",
  "client.noHosts": "還沒有主機。請依位址新增。",
  "client.noSessions": "沒有執行中的工作階段。",
+ "client.noSound": "無法開啟聲音輸出：{reason}",
  "client.noWorkspace": "還沒有工作區。請用配對碼新增。",
  "client.nothingFound": "找不到任何項目。",
  "client.off": "關",

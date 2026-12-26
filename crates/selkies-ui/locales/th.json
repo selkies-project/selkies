@@ -76,6 +76,7 @@
  "client.nextView": "ถัดไป",
  "client.noHosts": "ยังไม่มีโฮสต์ เพิ่มด้วยที่อยู่",
  "client.noSessions": "ไม่มีเซสชันที่ทำงานอยู่",
+ "client.noSound": "ไม่สามารถเปิดเอาต์พุตเสียงได้: {reason}",
  "client.noWorkspace": "ยังไม่มีพื้นที่ทำงาน เพิ่มด้วยรหัสจับคู่",
  "client.nothingFound": "ไม่พบรายการ",
  "client.off": "ปิด",

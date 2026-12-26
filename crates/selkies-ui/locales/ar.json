@@ -76,6 +76,7 @@
  "client.nextView": "التالي",
  "client.noHosts": "لا يوجد مضيفون بعد. أضف واحدًا بعنوانه.",
  "client.noSessions": "لا توجد جلسات قيد التشغيل.",
+ "client.noSound": "تعذّر فتح أي مخرج للصوت: {reason}",
  "client.noWorkspace": "لا توجد مساحة عمل بعد. أضف واحدة برمز الاقتران.",
  "client.nothingFound": "لم يُعثر على شيء.",
  "client.off": "إيقاف",

@@ -76,6 +76,7 @@
  "client.nextView": "次へ",
  "client.noHosts": "ホストがまだありません。アドレスで追加してください。",
  "client.noSessions": "実行中のセッションはありません。",
+ "client.noSound": "音声出力を開けませんでした: {reason}",
  "client.noWorkspace": "ワークスペースがまだありません。ペアリングコードで追加してください。",
  "client.nothingFound": "見つかりませんでした。",
  "client.off": "オフ",

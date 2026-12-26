@@ -76,6 +76,7 @@
  "client.nextView": "Susunod",
  "client.noHosts": "Wala pang host. Magdagdag gamit ang address.",
  "client.noSessions": "Walang tumatakbong session.",
+ "client.noSound": "Walang nabuksang output ng tunog: {reason}",
  "client.noWorkspace": "Wala pang workspace. Magdagdag gamit ang pairing code.",
  "client.nothingFound": "Walang nakita.",
  "client.off": "Patay",

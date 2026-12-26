@@ -76,6 +76,7 @@
  "client.nextView": "Próximo",
  "client.noHosts": "Ainda não há hosts. Adicione um pelo endereço.",
  "client.noSessions": "Nenhuma sessão em andamento.",
+ "client.noSound": "Não foi possível abrir nenhuma saída de som: {reason}",
  "client.noWorkspace": "Ainda não há espaço de trabalho. Adicione um com o código de pareamento.",
  "client.nothingFound": "Nada encontrado.",
  "client.off": "Desligado",

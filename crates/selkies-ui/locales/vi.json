@@ -76,6 +76,7 @@
  "client.nextView": "Tiếp",
  "client.noHosts": "Chưa có máy chủ nào. Hãy thêm bằng địa chỉ.",
  "client.noSessions": "Không có phiên nào đang chạy.",
+ "client.noSound": "Không mở được đầu ra âm thanh nào: {reason}",
  "client.noWorkspace": "Chưa có không gian làm việc. Hãy thêm bằng mã ghép nối.",
  "client.nothingFound": "Không tìm thấy gì.",
  "client.off": "Tắt",

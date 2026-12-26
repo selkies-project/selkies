@@ -76,6 +76,7 @@
  "client.nextView": "Suivant",
  "client.noHosts": "Aucun hôte pour l'instant. Ajoutez-en un par son adresse.",
  "client.noSessions": "Aucune session en cours.",
+ "client.noSound": "Aucune sortie audio n'a pu être ouverte : {reason}",
  "client.noWorkspace": "Aucun espace de travail. Ajoutez-en un avec son code d'association.",
  "client.nothingFound": "Aucun résultat.",
  "client.off": "Non",

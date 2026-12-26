@@ -76,6 +76,7 @@
  "client.nextView": "Далее",
  "client.noHosts": "Узлов пока нет. Добавьте узел по адресу.",
  "client.noSessions": "Нет запущенных сеансов.",
+ "client.noSound": "Не удалось открыть устройство вывода звука: {reason}",
  "client.noWorkspace": "Рабочих пространств пока нет. Добавьте по коду сопряжения.",
  "client.nothingFound": "Ничего не найдено.",
  "client.off": "Выкл.",

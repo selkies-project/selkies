@@ -76,6 +76,7 @@
  "client.nextView": "Next",
  "client.noHosts": "No hosts yet. Add one by its address.",
  "client.noSessions": "No sessions are running.",
+ "client.noSound": "No sound output could be opened: {reason}",
  "client.noWorkspace": "No workspace yet. Add one with its pairing code.",
  "client.nothingFound": "Nothing found.",
  "client.off": "Off",

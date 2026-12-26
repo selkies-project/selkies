@@ -117,6 +117,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Pairing code",
             pair: "Pair",
             badAddress: "That is not an address of a host.",
+            noSound: "No sound output could be opened: {reason}",
         },
         certificate: {
             newTitle: "Unknown server",
@@ -247,6 +248,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Código de emparejamiento",
             pair: "Emparejar",
             badAddress: "Esa no es la dirección de un equipo.",
+            noSound: "No se pudo abrir ninguna salida de sonido: {reason}",
         },
         certificate: {
             newTitle: "Servidor desconocido",
@@ -377,6 +379,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "配对码",
             pair: "配对",
             badAddress: "这不是主机地址。",
+            noSound: "无法打开声音输出：{reason}",
         },
         certificate: {
             newTitle: "未知的服务器",
@@ -507,6 +510,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "配對碼",
             pair: "配對",
             badAddress: "這不是主機位址。",
+            noSound: "無法開啟聲音輸出：{reason}",
         },
         certificate: {
             newTitle: "未知的伺服器",
@@ -637,6 +641,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "पेयरिंग कोड",
             pair: "पेयर करें",
             badAddress: "यह किसी होस्ट का पता नहीं है।",
+            noSound: "कोई ध्वनि आउटपुट नहीं खोला जा सका: {reason}",
         },
         certificate: {
             newTitle: "अज्ञात सर्वर",
@@ -767,6 +772,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Código de pareamento",
             pair: "Parear",
             badAddress: "Esse não é o endereço de um host.",
+            noSound: "Não foi possível abrir nenhuma saída de som: {reason}",
         },
         certificate: {
             newTitle: "Servidor desconhecido",
@@ -897,6 +903,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Code d'association",
             pair: "Associer",
             badAddress: "Ce n'est pas l'adresse d'un hôte.",
+            noSound: "Aucune sortie audio n'a pu être ouverte : {reason}",
         },
         certificate: {
             newTitle: "Serveur inconnu",
@@ -1027,6 +1034,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Код сопряжения",
             pair: "Связать",
             badAddress: "Это не адрес узла.",
+            noSound: "Не удалось открыть устройство вывода звука: {reason}",
         },
         certificate: {
             newTitle: "Неизвестный сервер",
@@ -1157,6 +1165,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Kopplungscode",
             pair: "Koppeln",
             badAddress: "Das ist keine Adresse eines Hosts.",
+            noSound: "Es konnte keine Tonausgabe geöffnet werden: {reason}",
         },
         certificate: {
             newTitle: "Unbekannter Server",
@@ -1287,6 +1296,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Eşleştirme kodu",
             pair: "Eşleştir",
             badAddress: "Bu bir sunucu adresi değil.",
+            noSound: "Hiçbir ses çıkışı açılamadı: {reason}",
         },
         certificate: {
             newTitle: "Bilinmeyen sunucu",
@@ -1417,6 +1427,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Codice di associazione",
             pair: "Associa",
             badAddress: "Non è l'indirizzo di un host.",
+            noSound: "Non è stato possibile aprire alcuna uscita audio: {reason}",
         },
         certificate: {
             newTitle: "Server sconosciuto",
@@ -1547,6 +1558,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Koppelcode",
             pair: "Koppelen",
             badAddress: "Dat is geen adres van een host.",
+            noSound: "Er kon geen geluidsuitvoer worden geopend: {reason}",
         },
         certificate: {
             newTitle: "Onbekende server",
@@ -1677,6 +1689,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "رمز الاقتران",
             pair: "اقتران",
             badAddress: "هذا ليس عنوان مضيف.",
+            noSound: "تعذّر فتح أي مخرج للصوت: {reason}",
         },
         certificate: {
             newTitle: "خادم غير معروف",
@@ -1807,6 +1820,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "페어링 코드",
             pair: "페어링",
             badAddress: "호스트 주소가 아닙니다.",
+            noSound: "소리 출력을 열 수 없습니다: {reason}",
         },
         certificate: {
             newTitle: "알 수 없는 서버",
@@ -1937,6 +1951,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "ペアリングコード",
             pair: "ペアリング",
             badAddress: "ホストのアドレスではありません。",
+            noSound: "音声出力を開けませんでした: {reason}",
         },
         certificate: {
             newTitle: "不明なサーバー",
@@ -2067,6 +2082,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Mã ghép nối",
             pair: "Ghép nối",
             badAddress: "Đó không phải địa chỉ của máy chủ.",
+            noSound: "Không mở được đầu ra âm thanh nào: {reason}",
         },
         certificate: {
             newTitle: "Máy chủ lạ",
@@ -2197,6 +2213,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "รหัสจับคู่",
             pair: "จับคู่",
             badAddress: "นี่ไม่ใช่ที่อยู่ของโฮสต์",
+            noSound: "ไม่สามารถเปิดเอาต์พุตเสียงได้: {reason}",
         },
         certificate: {
             newTitle: "เซิร์ฟเวอร์ที่ไม่รู้จัก",
@@ -2327,6 +2344,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Pairing code",
             pair: "I-pair",
             badAddress: "Hindi iyan address ng host.",
+            noSound: "Walang nabuksang output ng tunog: {reason}",
         },
         certificate: {
             newTitle: "Hindi kilalang server",
@@ -2457,6 +2475,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Parringskode",
             pair: "Par",
             badAddress: "Det er ikke adressen på en vært.",
+            noSound: "Der kunne ikke åbnes nogen lydudgang: {reason}",
         },
         certificate: {
             newTitle: "Ukendt server",

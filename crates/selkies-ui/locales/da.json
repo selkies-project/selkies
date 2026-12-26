@@ -76,6 +76,7 @@
  "client.nextView": "Næste",
  "client.noHosts": "Ingen værter endnu. Tilføj en med dens adresse.",
  "client.noSessions": "Ingen sessioner kører.",
+ "client.noSound": "Der kunne ikke åbnes nogen lydudgang: {reason}",
  "client.noWorkspace": "Intet arbejdsområde endnu. Tilføj et med dets parringskode.",
  "client.nothingFound": "Intet fundet.",
  "client.off": "Fra",
