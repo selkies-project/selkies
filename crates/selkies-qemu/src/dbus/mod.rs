@@ -189,19 +189,23 @@ async fn connect_control_with_wait(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(Connection, Option<String>), String> {
     let can_retry = wait_for_qemu && !matches!(transport, Transport::Fd { .. });
+    // Waiting can be in vain, as for a path mistyped or a QEMU that refuses the bridge, so each
+    // new reason is said.
+    let mut told = String::new();
     loop {
-        match open_control(transport).await {
+        let error = match open_control(transport).await {
             Ok(pair) => match vm_info(&pair.0, pair.1.as_deref()).await {
                 Ok(_) => return Ok(pair),
-                Err(error) if can_retry => {
-                    debug!(target: "qemu", "waiting for QEMU Display1 VM: {error}");
-                }
-                Err(error) => return Err(error),
+                Err(error) => error,
             },
-            Err(error) if can_retry => {
-                debug!(target: "qemu", "waiting for QEMU transport: {error}");
-            }
-            Err(error) => return Err(error),
+            Err(error) => error,
+        };
+        if !can_retry {
+            return Err(error);
+        }
+        if error != told {
+            info!(target: "qemu", "waiting for QEMU: {error}");
+            told = error;
         }
         tokio::select! {
             () = tokio::time::sleep(WAIT_POLL_INTERVAL) => {}
