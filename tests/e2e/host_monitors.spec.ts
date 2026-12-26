@@ -117,6 +117,49 @@ async function gridBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** A window opened for a display leaves the page it came from its own, and finds its display without the browser's storage. */
+async function windowsBlock(host: Host, engine: Engine): Promise<Checks> {
+    const res = new Checks(`host-monitors-windows-${engine}`);
+    // A window the page opens is refused too, ahead of its own scripts, as the browser would.
+    const refuse = `if (location.search.includes('refuse')) {
+        const refuse = (at, names) => { for (const name of names) Object.defineProperty(at, name, { configurable: true, get: () => { throw new DOMException('refused', 'SecurityError'); } }); };
+        refuse(window, ['localStorage', 'sessionStorage']);
+        const open = window.open.bind(window);
+        window.open = (...asked) => { const opened = open(...asked); refuse(opened, ['sessionStorage']); return opened; };
+    }`;
+    const { browser, context, page, url } = await open(host, { label: `monitors-windows-${engine}`, engine, script: refuse });
+    /** The window that opens for the display of this number, once its dashboard says which one it streams. */
+    const ownWindow = async (from: Page, number: number): Promise<{ other: Page; at: string }> => {
+        const next = context.waitForEvent('page', { timeout: 15_000 });
+        await sidebarOpen(from);
+        await from.locator('.display-switch-trigger').click();
+        await from.locator('.display-switcher-open-window').nth(number - 1).click();
+        const other = await next;
+        const trigger = other.locator('.display-switch-trigger');
+        await trigger.waitFor({ state: 'attached', timeout: 30_000 });
+        await sleep(2000);
+        return { other, at: await trigger.innerText() };
+    };
+    try {
+        const { other: twin, at } = await ownWindow(page, 1);
+        await waitWsVideo(twin, 30);
+        await sleep(2000);
+        const live = await Promise.all([page, twin].map((one) => ev<boolean>(one, 'window.selkiesTransport.readyState === 1')));
+        res.check('a window opened on the display a page streams leaves that page its stream', at.includes('1') && live.join() === 'true,true', [at, live]);
+        await twin.close();
+        const bare = await context.newPage();
+        await bare.goto(`${url}/monitors.html?refuse=1`, { waitUntil: 'load' });
+        await bare.locator('.display-switch-trigger').waitFor({ state: 'attached', timeout: 20_000 });
+        await sleep(1000);
+        const { other, at: opened } = await ownWindow(bare, 2);
+        res.check('one opened for another is on that one where the browser refuses the page storage', opened.includes('2'), [opened, other.url()]);
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
 /** The origin a page opens under that no browser takes for a secure one. */
 const PLAIN_HOST = 'plain.test';
 
@@ -284,6 +327,7 @@ async function gridReloadBlock(host: Host): Promise<Checks> {
 const RUNS: Record<string, (host: Host) => Promise<Checks[]>> = {
     grid: async (h) => [await gridBlock(h)],
     'webrtc-grid': async (h) => [await gridReloadBlock(h)],
+    windows: async (h) => [await windowsBlock(h, 'chromium'), await windowsBlock(h, 'firefox')],
     manager: async (h) => [await managerBlock(h)],
     'copied-files': async (h) => [await copiedFilesBlock(h, 'chromium'), await copiedFilesBlock(h, 'firefox'), await copiedFilesBlock(h, 'webkit')],
     player: async (h) => [await playerBlock(h)],

@@ -607,6 +607,9 @@ export function homeScreenApp(): boolean {
   return Reflect.get(navigator, 'standalone') === true && navigator.maxTouchPoints > 0;
 }
 
+/** Where a tab keeps its id. */
+const TAB_ID_KEY = 'selkies_tab_id';
+
 /**
  * This browser tab's id, kept in its sessionStorage: a reload of the page keeps
  * it and another tab has its own, which is how the server tells a page taking
@@ -620,7 +623,7 @@ export function homeScreenApp(): boolean {
  * would make each reload another page, joining beside the socket it left.
  */
 export function pageTabId(): string | null {
-  const key = 'selkies_tab_id';
+  const key = TAB_ID_KEY;
   try {
     const store = homeScreenApp() ? 'localStorage' : 'sessionStorage';
     if (!window[store].getItem(key)) window[store].setItem(key, randomId());
@@ -628,6 +631,16 @@ export function pageTabId(): string | null {
   } catch (e) {
     return null;
   }
+}
+
+/**
+ * Has a window this page opened take an id of its own: the browser starts it
+ * with a copy of the opener's sessionStorage, under whose id the server would
+ * take it for this page come back, and end this one as both stream one display.
+ * @param opened The window, before its page has loaded.
+ */
+export function ownTabId(opened: Window): void {
+  try { opened.sessionStorage.removeItem(TAB_ID_KEY); } catch (e) { /* it keeps none */ }
 }
 
 /** How long a remembered start rate stands: a path's capacity a day later is anyone's guess. */

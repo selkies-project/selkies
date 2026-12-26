@@ -36,7 +36,7 @@ import { PALETTE_CHORDS, PALETTE_KEYS, TOUCH_SCROLL_KEY, TRACKPAD_SPEEDS, TRACKP
 import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, getPrintJobs, hardwareKeyboard, hostDisplayCount,
   displayId as initialDisplayId, isMobileClient, isSecondaryDisplay, isViewerUrlMode, isViewOnlyShare, onCoreMessage, serverSettingsOf,
   setPageDisplayId, storedBool, type Renderable, type ServerSettings, storeItem } from "@/utils";
-import { getStorageAppName, isDisplayId } from "../../../selkies-web-core/lib/util.ts";
+import { getStorageAppName, isDisplayId, ownTabId } from "../../../selkies-web-core/lib/util.ts";
 import { dropKept, keepForReload, keptForReload } from "../../../selkies-web-core/lib/page-storage.ts";
 import { LAYOUTS, layoutById, resolveLayout, storeLayout, type LayoutSpec } from "@/layouts";
 import { errorName, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
@@ -541,6 +541,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
       console.warn("Second display window was blocked; leaving the placement arrows up.");
       return false;
     }
+    ownTabId(opened);
     try { opened.opener = null; } catch { /* already navigated away */ }
     setPlacements(null);
     return true;
@@ -551,7 +552,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     launchWindow("duplicate");
   }, [launchWindow]);
 
-  /** Opens one display in a new window, selecting it for that tab and keeping the URL clean. */
+  /** Opens one display in a new window, selecting it for that tab and keeping the URL clean where the browser has storage for it. */
   const openDisplayWindow = React.useCallback((displayId: string) => {
     if (!isDisplayId(displayId)) return false;
     const opened = window.open("about:blank", "_blank", "resizable=yes,scrollbars=yes");
@@ -559,14 +560,19 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
       console.warn("Display window was blocked by the browser.");
       return false;
     }
+    ownTabId(opened);
+    const url = new URL(cleanSessionPageURL());
     try {
       opened.sessionStorage.setItem(`${getStorageAppName()}_selected_display`, displayId);
-    } catch { /* storage unavailable; the new window opens primary */ }
+    } catch {
+      // No storage to select it through: the address names it.
+      url.searchParams.set("display", displayId);
+    }
     try { opened.opener = null; } catch { /* already navigated away */ }
     try {
-      opened.location.replace(cleanSessionPageURL());
+      opened.location.replace(url.href);
     } catch {
-      opened.location.href = cleanSessionPageURL();
+      opened.location.href = url.href;
     }
     return true;
   }, []);
