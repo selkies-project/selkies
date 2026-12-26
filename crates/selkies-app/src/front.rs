@@ -438,6 +438,13 @@ enum SessionUpdate {
         endpoint: String,
     },
     ConnectionFailed(Unopened),
+    /// WebRTC found no path, at the first try or again after a session that had one.
+    Blocked {
+        /// Whether the server may be had stream over WebSockets instead.
+        leave: bool,
+        /// Whether it was the first try, which ends there.
+        ended: bool,
+    },
     UntrustedCertificate(UntrustedCertificate),
     ConnectionChanged(ConnectionStatus),
     InUse(InUse),
@@ -595,6 +602,8 @@ pub struct FrontController {
     link_question: Option<Linked>,
     /// What carries the session, beside what the user chose, for the interface to show.
     pub transport_in_use: Option<InUse>,
+    /// The session WebRTC found no path for, to be opened over WebSockets if its user says so.
+    blocked: Option<Box<ClientConfig>>,
     /// Where the session's text caret is: its display, and its place there in the stream's pixels.
     pub session_caret: Option<(String, [f32; 4])>,
     /// Whether the user of a phone wants its on-screen keyboard for the session.
@@ -881,6 +890,7 @@ impl FrontController {
             certificate_question: None,
             link_question: None,
             transport_in_use: None,
+            blocked: None,
             session_caret: None,
             soft_keyboard: false,
             interface_open: false,
@@ -1410,6 +1420,8 @@ impl FrontController {
     pub fn connect_direct(&mut self, mut config: ClientConfig) {
         self.disconnect();
         self.certificate_question = None;
+        self.blocked = None;
+        self.ui.state.say_lost(false);
 
         if matches!(config.tls_policy, TlsPolicy::SystemRoots) && config.tls_fingerprint.is_none() {
             config.tls_policy = TlsPolicy::Tofu {
@@ -2784,6 +2796,16 @@ impl FrontController {
                     }
                 }
             }
+            "leave_webrtc" => {
+                // For this session and not as the choice for every server.
+                if let Some(session) = &self.session {
+                    let command = SessionCommand::ChooseTransport(TransportChoice::WebSockets);
+                    let _ = session.cmd_tx.try_send(command);
+                } else if let Some(mut config) = self.blocked.take() {
+                    config.leave_webrtc = true;
+                    self.connect_direct(*config);
+                }
+            }
             "framerate" => {
                 if let Some(fps) = value.as_u64().and_then(|v| u32::try_from(v).ok()) {
                     self.send_control(encoder::target_fps(fps));
@@ -3163,6 +3185,20 @@ impl FrontController {
                 if let Some(tried) = tried.filter(|_| failure.wants_login) {
                     self.ask_login(&tried);
                 }
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::Blocked { leave, ended } => {
+                if ended {
+                    self.end_seamless();
+                    self.blocked = self.session.take().map(|session| Box::new(session.config));
+                    self.mode = FrontMode::Error(ClientCoreError::Blocked { leave }.to_string());
+                    self.ui.state.snapshot.status = ConnectionStatus::Failed;
+                    self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
+                    self.pending_actions
+                        .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
+                }
+                self.ui.state.say_blocked(leave);
                 self.ui.mark_dirty();
                 true
             }
@@ -4519,6 +4555,7 @@ async fn run_background_session(
         Err(err) => {
             let failed = match err {
                 ClientCoreError::Untrusted(cert) => SessionUpdate::UntrustedCertificate(cert),
+                ClientCoreError::Blocked { leave } => SessionUpdate::Blocked { leave, ended: true },
                 err => {
                     let failure = Unopened::new(&err, &endpoint, &auth);
                     log::warn!(target: "front", "no session at {}: {}", failure.address, failure.reason);
@@ -4593,6 +4630,13 @@ async fn run_background_session(
                 TransportEvent::UntrustedCertificate(certificate) => {
                     let untrusted = SessionUpdate::UntrustedCertificate(certificate);
                     let _ = rx_updates.send(untrusted).await;
+                }
+                TransportEvent::Blocked { leave } => {
+                    let blocked = SessionUpdate::Blocked {
+                        leave,
+                        ended: false,
+                    };
+                    let _ = rx_updates.send(blocked).await;
                 }
                 TransportEvent::InUse(in_use) => {
                     let _ = rx_updates.send(SessionUpdate::InUse(in_use)).await;
@@ -4995,6 +5039,46 @@ mod tests {
 
         front.open_link(to("file:///etc/passwd", AuthConfig::None));
         assert!(front.link_question.is_none() && front.session.is_none());
+    }
+
+    #[test]
+    fn a_session_webrtc_finds_no_path_for_goes_over_websockets_at_a_word() {
+        let dir = TempDirGuard::new("blocked");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        front.connect_direct(ClientConfig::new("https://127.0.0.1:9"));
+        front.apply_session_update(SessionUpdate::Blocked {
+            leave: true,
+            ended: true,
+        });
+        assert!(front.session.is_none());
+        let toast = front.ui.state.toasts.last().expect("a notice");
+        let (_, command) = toast.offer.clone().expect("a way out");
+        front.execute_ui_command(command);
+        let session = front.session.as_ref().expect("a session");
+        assert!(session.config.leave_webrtc);
+        assert_eq!(session.config.endpoint, "https://127.0.0.1:9");
+        // The word was for this server alone.
+        let kept = front.vault.prefs.transport_choice;
+        assert_eq!(kept, TransportChoice::Automatic);
+        assert!(front.ui.state.toasts.is_empty());
+
+        // Lost later, the session itself is told to go another way.
+        front.apply_session_update(SessionUpdate::Blocked {
+            leave: false,
+            ended: false,
+        });
+        assert!(front.session.is_some());
+        let toast = front.ui.state.toasts.last().expect("a notice");
+        assert!(
+            toast.offer.is_none(),
+            "one that may not switch is not asked"
+        );
     }
 
     #[test]

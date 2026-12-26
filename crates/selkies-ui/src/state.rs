@@ -2825,6 +2825,29 @@ impl UiState {
         }
     }
 
+    /// Says that WebRTC cannot reach the server from this network, until a session is there again:
+    /// with a button that has the server stream over WebSockets where this client may have it, and
+    /// who can help where it may not.
+    pub fn say_blocked(&mut self, leave: bool) {
+        let translator = self.translator();
+        let title = translator.t("notifications.webrtcFailedTitle");
+        if !leave {
+            let help = translator.t("notifications.webrtcFailedNoSwitch");
+            let words = format!("{title}. {help}");
+            self.push_toast(ToastLevel::Error, words, STAYS);
+            return;
+        }
+        let words = title.to_owned();
+        let command = UiCommand::SetSetting {
+            key: "leave_webrtc".to_owned(),
+            value: Value::Bool(true),
+        };
+        self.push_offer(words, "notifications.switchToWebsockets", command);
+        if let Some(toast) = self.toasts.last_mut() {
+            (toast.level, toast.ttl_ms) = (ToastLevel::Error, STAYS);
+        }
+    }
+
     /// Advances toast lifetimes by `delta_ms` and removes expired entries.
     pub fn tick_toasts(&mut self, delta_ms: u32) {
         self.toasts.retain_mut(|toast| {
@@ -2865,6 +2888,22 @@ mod tests {
         state.say_lost(false);
         assert_eq!(state.toasts.len(), 1, "the other one stays its time");
         assert_eq!(state.toasts[0].message, "other");
+    }
+
+    #[test]
+    fn a_blocked_webrtc_is_said_with_the_way_out_until_a_session_is_there() {
+        for leave in [true, false] {
+            let mut state = UiState::new();
+            state.say_lost(true);
+            state.say_blocked(leave);
+            state.tick_toasts(3_600_000);
+            let toast = state.toasts.last().expect("a notice");
+            assert_eq!(toast.level, ToastLevel::Error);
+            assert_eq!(toast.offer.is_some(), leave);
+            assert!(!toast.message.contains("notifications."), "it is in words");
+            state.say_lost(false);
+            assert!(state.toasts.is_empty());
+        }
     }
 
     #[test]

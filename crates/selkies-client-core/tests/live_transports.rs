@@ -974,6 +974,25 @@ async fn over_webrtc() {
     client.client.close().await.unwrap();
 }
 
+/// A network without a path for WebRTC is said with the way out, which the client then takes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn a_network_that_carries_no_webrtc_is_left_for_the_websocket() {
+    let mut desk = Desk::of_webrtc(&["--enable-dual-mode=true"]).await;
+    desk.network.udp_gone.store(true, Ordering::Relaxed);
+    let begun = Instant::now();
+    let first = Carrier::connect(desk.config.clone()).await;
+    let Err(ClientCoreError::Blocked { leave: true }) = first else {
+        panic!("not said: {:?}", first.err());
+    };
+    eprintln!("  said after {:?}", begun.elapsed());
+    desk.config.leave_webrtc = true;
+    let mut client = desk.client().await;
+    client.on(Wire::WebSocket, S).await;
+    client.works(&mut desk, "left").await;
+    client.client.close().await.unwrap();
+}
+
 /// The network carries media for a relay alone, which `turnserver` is.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server, an X server, a sound server and turnserver"]

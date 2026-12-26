@@ -19,6 +19,7 @@ pub mod signaling;
 
 mod peer;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use selkies_rtc::ice::IceServer;
@@ -59,12 +60,15 @@ async fn ice_servers(http: Option<&SelkiesHttpClient>) -> Vec<IceServer> {
     }
 }
 
-/// Open a WebRTC session with the server `config` names.
+/// Open a WebRTC session with the server `config` names. [`ClientCoreError::Blocked`] says that the
+/// server was reached and its offer answered, and that the media path did not open.
 pub async fn link(config: &ClientConfig, http: Option<&SelkiesHttpClient>) -> Result<Link> {
     let mut key = [0u8; 16];
     aws_lc_rs::rand::fill(&mut key)
         .map_err(|_| ClientCoreError::Transport("no randomness".to_owned()))?;
     let key: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+    let blocked = ClientCoreError::Blocked { leave: false };
+    let answered = AtomicBool::new(false);
     let opening = async {
         let (servers, signaling) =
             tokio::join!(ice_servers(http), signaling::Signaling::open(config, &key));
@@ -80,10 +84,16 @@ pub async fn link(config: &ClientConfig, http: Option<&SelkiesHttpClient>) -> Re
         };
         let peer = peer::Peer::answer(config, signaling?, servers, ends).await?;
         tokio::spawn(peer.run());
-        let failed = |_| ClientCoreError::Transport("the peer connection did not open".to_owned());
+        answered.store(true, Ordering::Relaxed);
+        let failed = |_| ClientCoreError::Blocked { leave: false };
         open.await.map_err(failed)?;
         Ok(peer::ends(outbox, incoming, silent))
     };
-    let late = |_| ClientCoreError::Transport("WebRTC did not open in time".to_owned());
-    tokio::time::timeout(OPENING, opening).await.map_err(late)?
+    match tokio::time::timeout(OPENING, opening).await {
+        Ok(opened) => opened,
+        Err(_) if answered.load(Ordering::Relaxed) => Err(blocked),
+        Err(_) => Err(ClientCoreError::Transport(
+            "WebRTC did not open in time".to_owned(),
+        )),
+    }
 }

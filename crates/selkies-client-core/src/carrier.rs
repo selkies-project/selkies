@@ -74,6 +74,9 @@ const LEAVING: Duration = Duration::from_secs(3);
 const CLOSING: Duration = Duration::from_secs(3);
 /// How soon a connection is asked for again beside a silent session.
 const BESIDE_AGAIN: Duration = Duration::from_millis(500);
+/// How many tries in a row WebRTC may find no path, after a session that had one, before that is
+/// said.
+const BLOCKED: u32 = 2;
 /// The frames whose acknowledgment still belongs to the connection in use.
 const FRAMES: usize = 256;
 /// The verbs that set something, by what stands before their first comma: the last of each is said
@@ -475,10 +478,35 @@ async fn turned(http: Option<&SelkiesHttpClient>, mode: &str, until: Instant) ->
     None
 }
 
+/// Has the server go over to `mode`, for every client.
+async fn switch(http: Option<&SelkiesHttpClient>, mode: &str) -> Result<()> {
+    let http =
+        http.ok_or_else(|| ClientCoreError::Unsupported("no HTTP to the server".to_owned()))?;
+    let switching = tokio::time::timeout(OPENING, http.switch_mode(mode)).await;
+    let late = |_| ClientCoreError::Http("the server did not switch in time".to_owned());
+    switching.map_err(late)?
+}
+
+/// Whether this client may have the server go over to WebSockets, which is then for every client:
+/// one that only watches may not, nor any where the server keeps its mode.
+async fn may_leave(opener: &Opener) -> bool {
+    let Some(http) = opener.http.as_ref() else {
+        return false;
+    };
+    let status = tokio::time::timeout(STATUS, http.status()).await;
+    let allows = matches!(status, Ok(Ok(status)) if status.enable_dual_mode);
+    allows && !rtc::signaling::watches(&opener.config)
+}
+
 /// Open a connection in `mode`.
 async fn open(opener: &Opener, mode: &str, asks: bool) -> Result<Open> {
     if mode == "webrtc" {
-        return opener.rtc().await;
+        return match opener.rtc().await {
+            Err(ClientCoreError::Blocked { .. }) => Err(ClientCoreError::Blocked {
+                leave: may_leave(opener).await,
+            }),
+            opened => opened,
+        };
     }
     let opening = tokio::time::timeout(OPENING, opener.sockets(asks && mode == "webtransport"));
     let late = |_| ClientCoreError::Unreached {
@@ -497,7 +525,11 @@ impl Carrier {
         let http = SelkiesHttpClient::new(&config).ok();
         // A server that says none, or one behind a proxy that hides it, is asked for a WebSocket.
         let mode = server_mode(http.as_ref()).await?;
-        let mode = mode.unwrap_or_else(|| "websockets".to_owned());
+        let mut mode = mode.unwrap_or_else(|| "websockets".to_owned());
+        if std::mem::take(&mut config.leave_webrtc) && mode == "webrtc" {
+            "websockets".clone_into(&mut mode);
+            switch(http.as_ref(), &mode).await?;
+        }
         let choice = config.transport_choice;
         let opener = Opener { config, http };
         let asks = choice != TransportChoice::WebSockets;
@@ -887,10 +919,11 @@ impl Supervisor {
         }
         let turning = Instant::now() + TURNING;
         let mut at_once = false;
+        let mut blocked = 0;
         if *self.shared.status.read() != ConnectionStatus::Reconnecting {
             self.status(ConnectionStatus::Reconnecting).await;
         }
-        loop {
+        'again: loop {
             let wait = if at_once && Instant::now() < turning {
                 TURN
             } else {
@@ -925,6 +958,14 @@ impl Supervisor {
                     command = self.commands.recv() => match command {
                         None => return Some(None),
                         Some(Command::Close(told)) => return Some(Some(told)),
+                        // Another way to the server is taken at once.
+                        Some(Command::Choose(choice, told)) => {
+                            let _ = told.send(self.choose(choice).await);
+                            // There is nothing to open one beside.
+                            self.drop_beside();
+                            self.again = AGAIN;
+                            continue 'again;
+                        }
                         // What was typed at a session that is gone is not for the next one.
                         Some(command) => self.note(&command),
                     },
@@ -956,6 +997,12 @@ impl Supervisor {
                     self.say(TransportEvent::Refused(Arc::new(e))).await;
                     self.status(ConnectionStatus::Failed).await;
                     return Some(None);
+                }
+                Err(ClientCoreError::Blocked { leave }) => {
+                    blocked += 1;
+                    if blocked == BLOCKED {
+                        self.say(TransportEvent::Blocked { leave }).await;
+                    }
                 }
                 Err(e) => debug!("not connected again yet: {e}"),
             }
@@ -1021,14 +1068,7 @@ impl Supervisor {
             TransportChoice::WebRtc => Some("webrtc"),
         };
         if let Some(mode) = mode.filter(|mode| *mode != self.mode) {
-            let Some(http) = &self.opener.http else {
-                return Err(ClientCoreError::Unsupported(
-                    "no HTTP to the server".to_owned(),
-                ));
-            };
-            let switching = tokio::time::timeout(OPENING, http.switch_mode(mode)).await;
-            let late = |_| ClientCoreError::Http("the server did not switch in time".to_owned());
-            switching.map_err(late)??;
+            switch(self.opener.http.as_ref(), mode).await?;
         }
         self.choice = choice;
         self.opener.config.transport_choice = choice;

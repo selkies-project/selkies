@@ -50,6 +50,12 @@ pub enum ClientCoreError {
         /// What the system or the library said.
         detail: String,
     },
+    /// The server answers, and its peer connection does not open: no path of the network carries it.
+    #[error("WebRTC cannot reach the server from this network")]
+    Blocked {
+        /// Whether this client may have the server stream over WebSockets instead.
+        leave: bool,
+    },
     /// Wire framing or control-plane message violated protocol bounds.
     #[error("protocol error: {0}")]
     Protocol(String),
@@ -328,6 +334,10 @@ pub struct ClientConfig {
     /// By which the server knows this client when it comes back; one is made where it is empty.
     #[serde(skip)]
     pub client_id: String,
+    /// Has a server that streams over WebRTC go over to WebSockets, for every client, before it is
+    /// connected to.
+    #[serde(skip)]
+    pub leave_webrtc: bool,
     /// Authentication mode and credentials.
     #[serde(default)]
     pub auth: AuthConfig,
@@ -407,6 +417,7 @@ impl ClientConfig {
             transport: TransportKind::WebSockets,
             transport_choice: TransportChoice::Automatic,
             client_id: String::new(),
+            leave_webrtc: false,
             auth: AuthConfig::None,
             display_id: default_display_id(),
             display_position: None,
@@ -633,6 +644,12 @@ pub enum TransportEvent {
     ConnectionChanged(ConnectionStatus),
     /// What carries the session, or what is wanted, changed.
     InUse(InUse),
+    /// WebRTC opens no more while the server answers ([`ClientCoreError::Blocked`]); said once until
+    /// a session opens again.
+    Blocked {
+        /// Whether this client may have the server stream over WebSockets instead.
+        leave: bool,
+    },
     /// Server reported the client's effective session role.
     RoleChanged(SessionRole),
     /// Server updated this viewer's interactive input/gamepad grants.
