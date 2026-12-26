@@ -22,9 +22,12 @@
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
+use mundy::{Interest, Preferences, Subscription};
 use selkies_client_core::decode::{
     AutoVideoDecoder, DecodedFrame, StillOverlayCompositor, VideoDecoder as _,
 };
@@ -59,7 +62,7 @@ use selkies_ui::runtime::{CursorKind, HitResult};
     target_os = "macos",
     target_family = "wasm"
 )))]
-use selkies_ui::state::HubTransitionKind;
+use selkies_ui::state::{FilePrompt, HubTransitionKind, ModalKind};
 #[cfg(not(any(
     target_os = "android",
     target_os = "ios",
@@ -70,12 +73,12 @@ use selkies_ui::theme::{ShellPalette, ThemeMode, Translucency};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{
-    DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton as WinitMouseButton,
+    DeviceEvent, DeviceId, ElementState, Ime, KeyEvent, MouseButton as WinitMouseButton,
     MouseScrollDelta, Touch, TouchPhase, WindowEvent,
 };
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode as WinitKeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{
     CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, ResizeDirection, Window,
@@ -99,6 +102,7 @@ use crate::gamepad_io::GamepadEngine;
 )))]
 use crate::gpu_gl::{GlPresentFrame, GlPresenter, VideoZoomState};
 use crate::vault::{ClientVault, resolve_data_dir};
+use crate::voice::Voice;
 
 /// Default logical width of the primary desktop window.
 const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
@@ -283,6 +287,20 @@ struct SecondaryWindow {
     still_rx: mpsc::Receiver<StillTileUpdate>,
 }
 
+/// What files are picked for.
+enum Wanted {
+    /// To go into this folder of the session.
+    Folder(String),
+    /// For an application's dialog.
+    Dialog(FilePrompt),
+}
+
+/// What was picked, and for what.
+type Picked = (Wanted, Vec<PathBuf>);
+
+/// A dialog the user has not answered yet.
+type Picking = Pin<Box<dyn Future<Output = Vec<PathBuf>> + Send>>;
+
 /// `winit` multi-window application handler driving [`FrontController`].
 struct DesktopApp {
     launch: DesktopLaunchConfig,
@@ -295,10 +313,23 @@ struct DesktopApp {
     last_tick: Instant,
     last_clipboard_poll: Instant,
     prev_mode: FrontMode,
+    /// What the user picks in the system's dialogs, as it is picked.
+    picked_tx: Sender<Picked>,
+    picked_rx: Receiver<Picked>,
+    /// Whether the input method is let into the window.
+    writing: bool,
+    /// What a screen reader is told by, once there is a window.
+    voice: Option<Voice>,
+    /// Wakes the loop from another thread, as it sleeps while nothing happens.
+    wake: EventLoopProxy<()>,
+    /// How the user asked the system to go easy on them, as they change it.
+    wishes: Receiver<Preferences>,
+    /// Keeps `wishes` coming.
+    _asking: Subscription,
 }
 
 impl DesktopApp {
-    fn new(launch: DesktopLaunchConfig) -> Result<Self, DesktopError> {
+    fn new(launch: DesktopLaunchConfig, wake: EventLoopProxy<()>) -> Result<Self, DesktopError> {
         let data_dir = resolve_data_dir(launch.data_dir.as_deref());
         let vault = ClientVault::open(&data_dir)
             .map_err(|e| DesktopError::Init(format!("failed to open vault: {e}")))?;
@@ -331,6 +362,14 @@ impl DesktopApp {
         }
 
         let prev_mode = front.mode.clone();
+        let (picked_tx, picked_rx) = channel();
+        let (wishes_tx, wishes) = channel();
+        let woken = wake.clone();
+        let what = Interest::ReducedMotion | Interest::Contrast | Interest::ReducedTransparency;
+        let asking = Preferences::subscribe(what, move |now| {
+            let _ = wishes_tx.send(now);
+            let _ = woken.send_event(());
+        });
         Ok(Self {
             launch,
             front,
@@ -342,7 +381,77 @@ impl DesktopApp {
             last_tick: Instant::now(),
             last_clipboard_poll: Instant::now(),
             prev_mode,
+            picked_tx,
+            picked_rx,
+            writing: false,
+            voice: None,
+            wake,
+            wishes,
+            _asking: asking,
         })
+    }
+
+    /// Asks the user, in the system's own dialog, for files or for a place to save one.
+    fn pick(&self, wanted: Wanted) {
+        let mut dialog = rfd::AsyncFileDialog::new();
+        if let Some(p) = self.primary.as_ref() {
+            dialog = dialog.set_parent(&*p.window);
+        }
+        let one = |file: rfd::FileHandle| file.path().to_owned();
+        // The dialog is made here, on the thread of the windows, and waited for elsewhere.
+        let picking: Picking = match &wanted {
+            Wanted::Dialog(asked) if asked.save => {
+                let place = dialog.set_file_name(&asked.name).save_file();
+                Box::pin(async move { place.await.map(one).into_iter().collect() })
+            }
+            Wanted::Dialog(asked) if asked.directory => {
+                let folder = dialog.pick_folder();
+                Box::pin(async move { folder.await.map(one).into_iter().collect() })
+            }
+            Wanted::Dialog(asked) if !asked.multiple => {
+                let file = dialog.pick_file();
+                Box::pin(async move { file.await.map(one).into_iter().collect() })
+            }
+            Wanted::Dialog(_) | Wanted::Folder(_) => {
+                let files = dialog.pick_files();
+                Box::pin(async move { files.await.into_iter().flatten().map(one).collect() })
+            }
+        };
+        let (tx, wake) = (self.picked_tx.clone(), self.wake.clone());
+        self.front.runtime().spawn(async move {
+            let _ = tx.send((wanted, picking.await));
+            let _ = wake.send_event(());
+        });
+    }
+
+    /// Does with what the user picked what it was picked for.
+    fn take_picked(&mut self) {
+        while let Ok((wanted, mut picked)) = self.picked_rx.try_recv() {
+            match wanted {
+                Wanted::Folder(folder) => self.front.send_files(folder, picked),
+                Wanted::Dialog(asked) if asked.save && !picked.is_empty() => {
+                    self.front.accept_save(asked.id, picked.swap_remove(0));
+                }
+                Wanted::Dialog(asked) => self.front.answer_dialog(&asked.id, picked),
+            }
+        }
+    }
+
+    /// Lets the system's input method write in the field that is written in, beside it.
+    fn sync_input_method(&mut self) {
+        let field = self.front.ui.field();
+        let Some(p) = self.primary.as_ref() else {
+            return;
+        };
+        if field.is_some() != self.writing {
+            self.writing = field.is_some();
+            p.window.set_ime_allowed(self.writing);
+        }
+        if let Some(field) = field {
+            let [x, y, w, h] = field.rect.map(f64::from);
+            p.window
+                .set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(w, h));
+        }
     }
 
     fn sync_primary_cursor(&mut self) {
@@ -494,6 +603,8 @@ impl DesktopApp {
                 WindowAction::SetAudioPlayback(enabled) => {
                     self.audio.set_playback_enabled(enabled);
                 }
+                WindowAction::PickFiles { folder } => self.pick(Wanted::Folder(folder)),
+                WindowAction::PickFor(asked) => self.pick(Wanted::Dialog(asked)),
                 WindowAction::SetVolume(volume) => self.audio.set_volume(volume),
                 WindowAction::SetMuted(muted) => self.audio.set_muted(muted),
                 WindowAction::CopyText(text) => {
@@ -1016,7 +1127,35 @@ impl DesktopApp {
                     p.modifiers = mods.state();
                 }
             }
+            WindowEvent::Focused(true) => {
+                if std::mem::take(&mut self.front.ui.state.covered) {
+                    self.front.ui.mark_dirty();
+                }
+            }
+            WindowEvent::Ime(ime) => {
+                let input = match ime {
+                    Ime::Preedit(text, _) => UiInput::Compose(text),
+                    Ime::Commit(text) => UiInput::TextInput(text),
+                    Ime::Enabled | Ime::Disabled => return,
+                };
+                self.front.handle_ui_input(&input);
+            }
+            WindowEvent::DroppedFile(path) => {
+                let files = &self.front.ui.state.files;
+                let shown = self.front.ui.state.modal == ModalKind::Files;
+                let folder = if shown {
+                    files.cwd.clone()
+                } else {
+                    String::new()
+                };
+                self.front.send_files(folder, vec![path]);
+            }
             WindowEvent::Focused(false) => {
+                let hides = self.front.ui.state.on("hide_on_blur");
+                if hides && self.front.mode == FrontMode::Streaming {
+                    self.front.ui.state.covered = true;
+                    self.front.ui.mark_dirty();
+                }
                 if let Some(kr) = self.front.grab.on_focus_lost() {
                     self.front.send_control(kr);
                 }
@@ -1565,6 +1704,8 @@ impl ApplicationHandler for DesktopApp {
             .with_title(self.front.stream_title())
             .with_decorations(false)
             .with_resizable(true)
+            // It is shown once a screen reader can be told of it.
+            .with_visible(false)
             .with_inner_size(LogicalSize::new(
                 DEFAULT_WINDOW_WIDTH,
                 DEFAULT_WINDOW_HEIGHT,
@@ -1575,6 +1716,8 @@ impl ApplicationHandler for DesktopApp {
             event_loop.exit();
             return;
         };
+        self.voice = Some(Voice::new(event_loop, &window, &self.wake));
+        window.set_visible(true);
 
         let mut chrome = ChromeState::new(
             self.front.stream_title(),
@@ -1630,6 +1773,9 @@ impl ApplicationHandler for DesktopApp {
             .as_ref()
             .is_some_and(|p| p.window.id() == window_id);
         if is_primary {
+            if let Some((voice, p)) = self.voice.as_mut().zip(self.primary.as_ref()) {
+                voice.window_event(&p.window, &event);
+            }
             self.handle_primary_event(event_loop, event);
         } else if self.secondaries.contains_key(&window_id) {
             self.handle_secondary_event(window_id, event);
@@ -1673,6 +1819,22 @@ impl ApplicationHandler for DesktopApp {
             .min(100);
         self.last_tick = now;
 
+        self.take_picked();
+        if let Some(now) = self.wishes.try_iter().last() {
+            let ui = &mut self.front.ui;
+            ui.set_reduced_motion(now.reduced_motion.is_reduce());
+            ui.state.more_contrast = now.contrast.is_more();
+            ui.state.less_glass = now.reduced_transparency.is_reduce();
+            ui.rebuild();
+        }
+        self.sync_input_method();
+        if let Some((voice, p)) = self.voice.as_mut().zip(self.primary.as_ref()) {
+            let title = self.front.stream_title();
+            let ui = &self.front.ui;
+            for input in voice.exchange(&p.window, title, || ui.words()) {
+                self.front.handle_ui_input(&input);
+            }
+        }
         let is_gpu = self.primary.as_ref().is_some_and(PrimaryWindow::is_gpu);
         let mut primary_dirty = self.front.poll_session_events();
         if self.front.ui.tick(dt_ms, is_gpu) {
@@ -1777,7 +1939,7 @@ impl ApplicationHandler for DesktopApp {
 /// Launches the native borderless multi-window desktop Selkies client.
 pub fn run_desktop_app(config: DesktopLaunchConfig) -> Result<(), DesktopError> {
     let event_loop = EventLoop::new().map_err(|e| DesktopError::EventLoop(e.to_string()))?;
-    let mut app = DesktopApp::new(config)?;
+    let mut app = DesktopApp::new(config, event_loop.create_proxy())?;
     event_loop
         .run_app(&mut app)
         .map_err(|e| DesktopError::EventLoop(e.to_string()))

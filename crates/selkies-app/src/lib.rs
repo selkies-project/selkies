@@ -33,7 +33,12 @@ pub mod gpu_gl;
 pub mod handlers;
 pub mod keep;
 pub mod mobile;
+pub mod sent;
+#[cfg(not(target_family = "wasm"))]
+pub mod system_type;
 pub mod vault;
+#[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+mod voice;
 
 pub use selkies_ui::contract::{ClientCapabilities, ShellPolicy};
 

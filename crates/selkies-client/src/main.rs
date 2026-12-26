@@ -16,6 +16,7 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use log::{LevelFilter, Log, Metadata, Record};
 use selkies_app::app_info;
 use selkies_app::front::SealSkinLaunchConfig;
 use selkies_app::handlers::{
@@ -354,7 +355,50 @@ fn next_value<'a>(args: &mut impl Iterator<Item = &'a str>, flag: &str) -> Resul
     }
 }
 
+/// Writes what the program has to say of itself to the terminal it was started from: warnings of
+/// every part, and its own notes as well where `RUST_LOG` names a level.
+struct Terminal(LevelFilter);
+
+impl Log for Terminal {
+    fn enabled(&self, metadata: &Metadata) -> bool {
+        // The program's own parts name themselves by a word, the libraries by their path.
+        let own = !metadata.target().contains("::");
+        metadata.level()
+            <= if own {
+                self.0
+            } else {
+                self.0.min(LevelFilter::Warn)
+            }
+    }
+
+    fn log(&self, record: &Record) {
+        if self.enabled(record.metadata()) {
+            // A terminal that is gone is no reason to end.
+            let _ = writeln!(
+                io::stderr(),
+                "{}:{}: {}",
+                record.level(),
+                record.target(),
+                record.args()
+            );
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Starts writing to the terminal.
+fn start_log() {
+    let asked = std::env::var("RUST_LOG").ok();
+    let level = asked.and_then(|word| word.trim().parse().ok());
+    let level = level.unwrap_or(LevelFilter::Warn);
+    if log::set_boxed_logger(Box::new(Terminal(level))).is_ok() {
+        log::set_max_level(level);
+    }
+}
+
 fn main() -> ExitCode {
+    start_log();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let action = match parse_cli(args.iter().map(String::as_str)) {
         Ok(a) => a,

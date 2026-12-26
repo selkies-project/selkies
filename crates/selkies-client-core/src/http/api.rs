@@ -36,6 +36,9 @@ pub const UPLOAD_PATH_HEADER: &str = "x-upload-path";
 /// Maximum response size accepted for JSON/metadata API endpoints (4 MiB).
 const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
+/// How much of a file one upload request carries.
+const UPLOAD_SLICE_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Maximum response size accepted by [`SelkiesHttpClient::download_file`] (256 MiB).
 const MAX_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
 
@@ -357,6 +360,87 @@ impl SelkiesHttpClient {
             MAX_DOWNLOAD_BYTES,
         )
         .await
+    }
+
+    /// Downloads what a route under `/api` serves.
+    pub async fn fetch(&self, route: &str) -> Result<Bytes> {
+        let url = self.api_url(route)?;
+        self.send_bytes(
+            Method::GET,
+            &url,
+            None,
+            Bytes::new(),
+            &[],
+            MAX_DOWNLOAD_BYTES,
+        )
+        .await
+    }
+
+    /// Posts JSON to a route under `/api`.
+    pub async fn post_json(&self, route: &str, body: &serde_json::Value) -> Result<()> {
+        let url = self.api_url(route)?;
+        let _ = self
+            .send_bytes(
+                Method::POST,
+                &url,
+                Some("application/json"),
+                Bytes::from(body.to_string()),
+                &[],
+                MAX_JSON_RESPONSE_BYTES,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Uploads a file of this device through an upload route, in slices the server joins, so that
+    /// no more than one of them is in memory.
+    pub async fn upload_from(&self, route: &str, path: &str, file: &std::path::Path) -> Result<()> {
+        use std::io::Read as _;
+
+        let failed = |e: std::io::Error| ClientCoreError::Http(format!("{}: {e}", file.display()));
+        let url = self.api_url(route)?;
+        let to = percent_encode_upload_path(&validated_relative_segments(path)?.join("/"));
+        let mut source = std::fs::File::open(file).map_err(failed)?;
+        let total = source.metadata().map_err(failed)?.len();
+        let mut name = [0_u8; 16];
+        aws_lc_rs::rand::fill(&mut name)
+            .map_err(|_| ClientCoreError::Http("no random numbers for an upload".to_owned()))?;
+        let id = format!("{:032x}", u128::from_be_bytes(name));
+        let mut offset = 0_u64;
+        loop {
+            let mut slice = Vec::new();
+            let mut part = source.by_ref().take(UPLOAD_SLICE_BYTES);
+            part.read_to_end(&mut slice).map_err(failed)?;
+            let next = offset + slice.len() as u64;
+            // A file that shrank or grew meanwhile ends where it was said to.
+            let last = next >= total || slice.is_empty();
+            let (at, all) = (offset.to_string(), total.to_string());
+            let mut headers = vec![(UPLOAD_PATH_HEADER, to.as_str())];
+            if total > UPLOAD_SLICE_BYTES {
+                headers.extend([
+                    ("X-Upload-Id", id.as_str()),
+                    ("X-Upload-Offset", at.as_str()),
+                    ("X-Upload-Total", all.as_str()),
+                ]);
+                if last {
+                    headers.push(("X-Upload-Final", "1"));
+                }
+            }
+            let _ = self
+                .send_bytes(
+                    Method::POST,
+                    &url,
+                    Some("application/octet-stream"),
+                    Bytes::from(slice),
+                    &headers,
+                    MAX_JSON_RESPONSE_BYTES,
+                )
+                .await?;
+            if last {
+                return Ok(());
+            }
+            offset = next;
+        }
     }
 
     /// Downloads a folder as a zip archive from `GET /api/file-manager/zip?path=<path>`.
