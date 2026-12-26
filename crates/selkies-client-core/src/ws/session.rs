@@ -1375,6 +1375,11 @@ async fn handle_control_text(
             false
         }
         ServerControlAction::ControlText(raw) => {
+            if raw.starts_with("PIPELINE_RESETTING ") {
+                // The frames are numbered from the start again, and one that has the number of an
+                // old one is no repetition of it.
+                *shared.frame_ack.lock() = FrameAckState::default();
+            }
             if raw.starts_with('{')
                 && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw)
                 && map.get("type").and_then(Value::as_str) == Some("stream_stats")

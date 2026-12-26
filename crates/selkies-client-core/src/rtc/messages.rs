@@ -42,6 +42,7 @@ fn action(action: &str) -> String {
         "mk_access" => format!("MK_ACCESS,{rest}"),
         "auth_success" => format!("AUTH_SUCCESS,{rest}"),
         "role_update" => format!("ROLE_UPDATE,{rest}"),
+        "capture_demand" => format!("CAPTURE_DEMAND {}", rest.replace(',', " ")),
         "resolution" => {
             let size = rest.split_once('x');
             let size =
@@ -240,6 +241,8 @@ mod tests {
         assert!(
             matches!(one(&cursor), ServerControlAction::CursorUpdate(text) if text.contains("handle"))
         );
+        let demand = json!({"type": "system", "data": {"action": "capture_demand,microphone,1"}});
+        assert_eq!(verbs(&demand.to_string()), ["CAPTURE_DEMAND microphone 1"]);
         let size = json!({"type": "system", "data": {"action": "resolution,1280x720"}});
         assert!(matches!(
             one(&size),
