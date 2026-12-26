@@ -32,6 +32,21 @@ pub fn read_text_once() -> Option<String> {
     }
 }
 
+/// Puts `text` on the clipboard of the system, or says why it is not there.
+pub fn write_text_once(text: String) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+    {
+        Clipboard::new()
+            .and_then(|mut held| held.set_text(text))
+            .map_err(|err| err.to_string())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios", target_family = "wasm"))]
+    {
+        drop(text);
+        Err("the clipboard of a phone is out of reach yet".to_owned())
+    }
+}
+
 /// Bidirectional OS clipboard bridge with echo-loop suppression.
 pub struct ClipboardBridge {
     #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]

@@ -625,9 +625,7 @@ impl DesktopApp {
                 WindowAction::SetVolume(volume) => self.audio.set_volume(volume),
                 WindowAction::SetMuted(muted) => self.audio.set_muted(muted),
                 WindowAction::CopyText(text) => {
-                    if let Err(err) =
-                        arboard::Clipboard::new().and_then(|mut held| held.set_text(text))
-                    {
+                    if let Err(err) = crate::clipboard_io::write_text_once(text) {
                         log::warn!(target: "desktop", "nothing was put on the clipboard: {err}");
                     }
                 }

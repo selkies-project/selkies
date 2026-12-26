@@ -42,7 +42,7 @@ Started without arguments it shows its hub, where you add a server, or a [SealSk
 selkies-client --connect https://192.168.0.10:8080 --username ubuntu --password mypasswd
 ```
 
-`selkies-client --help` lists the rest. A certificate that no authority signed is remembered the first time, and another one in its place is refused. The passwords and keys it saves are encrypted with a key that lies beside them, in your profile or in the folder `--data-dir` names, so keep that folder to yourself.
+`selkies-client --help` lists the rest. A certificate that no authority vouches for is refused until you trust it: the program names its fingerprint, which you compare with the server's and give with `--fingerprint`. It takes the transport the server asks for, WebRTC, WebSockets, or WebTransport, unless `--transport` names one. The passwords and keys it saves are encrypted with a key that lies beside them, in your profile or in the folder `--data-dir` names, so keep that folder to yourself.
 
 It takes no links from other programs unless you ask: `selkies-client --register-handlers` has your system open `selkies://` links with it, as the box in the Windows installer does, and `--unregister-handlers` undoes that. The macOS application cannot take them yet.
 
@@ -56,7 +56,6 @@ It takes no links from other programs unless you ask: `selkies-client --register
 
 ## What is missing
 
-- WebRTC and WebTransport. It streams over WebSockets.
 - Hardware decoding without FFmpeg, so a high resolution takes much of the processor on Windows, macOS, and phones.
 - The remote windows as windows of your own desktop.
 - On Android and iOS, touch reaches the client's own controls and not yet the desktop.
