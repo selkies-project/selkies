@@ -70,18 +70,27 @@ format() {
     fi
 }
 
+# A release named in SELKIES_VERSION may be older than the installed one, or, as the
+# pre-releases all have one package version, look the same: it replaces it all the same.
 install_package() {
     case "$1" in
-        deb) as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "$2" ;;
+        deb)
+            as_root env DEBIAN_FRONTEND=noninteractive \
+                apt-get install -y ${SELKIES_VERSION:+--allow-downgrades --reinstall} "$2"
+            ;;
         rpm)
+            verb=install
+            if [ -n "${SELKIES_VERSION:-}" ] && rpm -q "$(rpm -qp "$2" 2> /dev/null)" > /dev/null 2>&1; then
+                verb=reinstall
+            fi
             if has dnf; then
-                as_root dnf install -y "$2"
+                as_root dnf "${verb}" -y "$2"
             elif has zypper; then
                 # The packages up to 2.3.1 ask for libgcc, which openSUSE calls
                 # libgcc_s1; they need nothing else but the C library
-                as_root rpm -U --replacepkgs --nodeps "$2"
+                as_root rpm -U --replacepkgs --oldpackage --nodeps "$2"
             else
-                as_root yum install -y "$2"
+                as_root yum "${verb}" -y "$2"
             fi
             ;;
         apk) as_root apk add --allow-untrusted "$2" ;;
@@ -116,10 +125,10 @@ main() {
     version="${SELKIES_VERSION:-$(newest)}"
     [ -n "${version}" ] || die "could not find the newest release; name one in SELKIES_VERSION"
     case "${format}" in
-        deb) file="selkies-${version}-${deb_arch}.deb" ;;
-        rpm | apk) file="selkies-${version}-${arch}.${format}" ;;
-        arch) file="selkies-${version}-${arch}.pkg.tar.zst" ;;
-        appimage) file="selkies-${version}-${arch}.AppImage" ;;
+        deb) end="${deb_arch}.deb" ;;
+        rpm | apk) end="${arch}.${format}" ;;
+        arch) end="${arch}.pkg.tar.zst" ;;
+        appimage) end="${arch}.AppImage" ;;
         *) die "there is no format ${format}: deb, rpm, apk, arch, or appimage" ;;
     esac
     if [ "${format}" = appimage ] && [ -e /etc/NIXOS ]; then
@@ -131,12 +140,15 @@ main() {
     trap 'exit 1' HUP INT TERM
     # apt reads the package as a user of its own
     chmod 755 "${dir}"
+    get "${REPO}/releases/download/${version}/SHA256SUMS" "${dir}/SHA256SUMS" || die "could not download SHA256SUMS of ${version}"
+    # The list names the file: a pre-release's tag is a commit, its files' version is not
+    line="$(awk -v end="-${end}" '{ sub(/^\*/, "", $2) }
+        $2 ~ /^selkies-[0-9][^-]*-/ && substr($2, index(substr($2, 9), "-") + 8) == end { print $1, $2; exit }' "${dir}/SHA256SUMS")"
+    [ -n "${line}" ] || die "release ${version} has no selkies-*-${end}"
+    file="${line#* }"
     say "Selkies ${version}: ${file}"
     get "${REPO}/releases/download/${version}/${file}" "${dir}/${file}" || die "could not download ${file}"
-    get "${REPO}/releases/download/${version}/SHA256SUMS" "${dir}/SHA256SUMS" || die "could not download SHA256SUMS"
-    sum="$(awk -v file="${file}" '$2 == file || $2 == "*" file { print $1 }' "${dir}/SHA256SUMS")"
-    [ -n "${sum}" ] || die "SHA256SUMS does not name ${file}"
-    echo "${sum}  ${dir}/${file}" | sha256sum -c - > /dev/null || die "${file} is not the file the release lists"
+    echo "${line%% *}  ${dir}/${file}" | sha256sum -c - > /dev/null || die "${file} is not the file the release lists"
     install_package "${format}" "${dir}/${file}"
 
     selkies=selkies
