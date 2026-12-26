@@ -936,6 +936,8 @@ pub static SUITES: &[Suite] = &[
             "gnome-headless-keys-fr-us",
             "gnome-headless-keys-ru",
             "gnome-headless-keys-us",
+            "kde-keys-fr",
+            "kde-keys-de",
             "gnome-clipboard",
             "gnome-clipboard-webrtc",
             "wayland",

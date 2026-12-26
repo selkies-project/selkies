@@ -62,7 +62,8 @@
 // no key of its own there. The page has to send what a real Chromium on that
 // keyboard sends (recorded with a real browser and physical keys), and the
 // session's client has to read each key as the symbol the user typed, with no
-// dead key the user did not press and no key lost after one.
+// dead key the user did not press and no key lost after one. `kde-keys-fr` and
+// `-de` type the same into KWin with that layout set.
 //
 // `gnome-clipboard`, over either transport, runs Mutter with its Xwayland.
 // Mutter offers no data-control, so the clipboard goes through the selection
@@ -322,12 +323,14 @@ class KdeRig extends PortalRig {
     readonly logs = ['kwin', 'pipewire', 'wireplumber', 'portal-kde', 'portal'];
     private readonly portalKde = serviceExec('org.freedesktop.impl.portal.desktop.kde');
 
-    constructor(scale = 1) {
+    /** `layout`, where given, is the desktop's keyboard layout, as its settings keep it. */
+    constructor(scale = 1, layout = '') {
         super('wayland-portal', scale, { XDG_CURRENT_DESKTOP: 'KDE', QT_QPA_PLATFORM: 'wayland' });
         writeFileSync(join(this.env.XDG_CONFIG_HOME, 'kwinoutputconfig.json'), r([
             { name: 'outputs', data: [{ connectorName: 'Virtual-0', scale, mode: { width: this.mode[0], height: this.mode[1], refreshRate: 60000 } }] },
             { name: 'setups', data: [{ lidClosed: false, outputs: [{ enabled: true, outputIndex: 0, position: { x: 0, y: 0 }, priority: 0 }] }] },
         ]));
+        if (layout) writeFileSync(join(this.env.XDG_CONFIG_HOME, 'kxkbrc'), `[Layout]\nUse=true\nLayoutList=${layout}\nModel=pc105\n`);
     }
 
     async start(): Promise<string> {
@@ -969,9 +972,11 @@ const P = plain('p', 'KeyP');
  * a Mutter with no SetKeymap cannot type it at all, so it is not required here,
  * only that it brings no dead key and loses no key after it.
  */
-const KEY_CASES: Record<string, { desk: string; xkb?: string; typed: Typed[]; chords?: [string, string, number][] }> = {
+const KEY_CASES: Record<string, { desk: string; xkb?: string; typed: Typed[]; chords?: [string, string, number][]; accent?: number[] }> = {
     fr: { desk: 'fr', chords: [['a', 'KeyQ', 16], ['c', 'KeyC', 46], ['v', 'KeyV', 47]], typed: [P, plain('^', 'BracketLeft'), P, held('AltGr', '^', 'Digit9'), P, plain('!', 'Slash'), P, plain('(', 'Digit5'), P, held('AltGr', '@', 'Digit0'), P] },
-    de: { desk: 'de', chords: [['a', 'KeyA', 30], ['c', 'KeyC', 46], ['v', 'KeyV', 47]], typed: [P, plain('^', 'Backquote'), P, { ...held('Shift', '`', 'Equal'), keysym: null }, P, held('Shift', '!', 'Digit1'), P, held('Shift', '(', 'Digit8'), P, held('AltGr', '@', 'KeyQ'), P] },
+    // The accent is what Chromium sends for the dead acute and e: the acute as a preview, a
+    // BackSpace taking it back, and the letter.
+    de: { desk: 'de', accent: [0xb4, 0xff08, 0xe9], chords: [['a', 'KeyA', 30], ['c', 'KeyC', 46], ['v', 'KeyV', 47]], typed: [P, plain('^', 'Backquote'), P, { ...held('Shift', '`', 'Equal'), keysym: null }, P, held('Shift', '!', 'Digit1'), P, held('Shift', '(', 'Digit8'), P, held('AltGr', '@', 'KeyQ'), P] },
     'fr-us': { desk: 'fr', typed: [P, held('Shift', '^', 'Digit6'), P, plain('`', 'Backquote'), P, held('Shift', '!', 'Digit1'), P, held('Shift', '(', 'Digit9'), P, held('Shift', '@', 'Digit2'), P] },
     // Russian active with a Latin layout second, as a Russian user has them: the client sends
     // the Cyrillic letter on the key, and a toolkit finds the shortcut on that key.
@@ -1010,12 +1015,12 @@ const symName = (k: number): string => (k >= 0x20 && k < 0x100 ? String.fromCode
  * The headless Mutter of `gnome-headless` with a `fr`, `de` or `us` keymap, a
  * browser typing symbols as a user of the case's keyboard does, and the
  * session's client reading each key it is given against the keymap the seat
- * handed it.
+ * handed it; with `kde`, KWin with that layout set.
  */
-async function runLayoutKeys(host: Host, res: Checks, mode: string, which: string): Promise<void> {
-    const { desk, xkb: layout, typed, chords } = KEY_CASES[which];
-    const rig = new GnomeRig(1, true, false, false, false);
-    if (desk !== 'us') rig.useLayout(layout ?? desk);
+async function runLayoutKeys(host: Host, res: Checks, mode: string, which: string, kde: boolean): Promise<void> {
+    const { desk, xkb: layout, typed, chords, accent } = KEY_CASES[which];
+    const rig = kde ? new KdeRig(1, desk) : new GnomeRig(1, true, false, false, false);
+    if (rig instanceof GnomeRig && desk !== 'us') rig.useLayout(layout ?? desk);
     const why = await rig.start();
     if (why) {
         await rig.stop();
@@ -1036,7 +1041,8 @@ async function runLayoutKeys(host: Host, res: Checks, mode: string, which: strin
             // stay at a frame of its fade-in, which no key here depends on.
             res.check(`the session's client maps inside ${rig.name}`, await obs.ready(15), tail(rig.log('mutter'), 3));
             await page.mouse.click(640, 360);
-            await sleep(300);
+            // A key sent before the client has the keyboard goes to nobody, whoever sends it.
+            res.check("the session's client has the keyboard", (await obs.wait('kbd_enter', 10)) !== null, tail(rig.log(kde ? 'kwin' : 'mutter'), 3));
             const keys = new WlKeys(obs, xkb);
             const cdp = await page.context().newCDPSession(page);
             // What the page sends, from its live transport: launchClient's own page script takes
@@ -1068,6 +1074,29 @@ async function runLayoutKeys(host: Host, res: Checks, mode: string, which: strin
                 res.check(`the session's client reads every symbol a ${which === 'fr-us' ? 'us' : which} user typed on a ${desk} desktop`,
                     dead.length === 0 && got.filter((k) => !optional.has(k)).join(' ') === wanted.join(' '),
                     { typed: got.map(symName).join(''), want: wanted.map(symName).join(''), dead: dead.map(symName) });
+            }
+            if (accent) {
+                const from = await keys.count();
+                for (const sym of accent) {
+                    await page.evaluate(`for (const e of ['kd', 'ku']) window.selkiesTransport.send(e + ',${sym}')`);
+                    await sleep(150);
+                }
+                await sleep(1500);
+                const read = (await keys.since(from)).filter(([down, , sym]) => down && !isModifierSym(sym)).map(([, , sym]) => sym);
+                const DEAD_ACUTE = 0xfe51;
+                const want = [DEAD_ACUTE, DEAD_ACUTE, 0xff08, DEAD_ACUTE, 0x65];
+                res.check(`the accent a dead key shows is typed, taken back, and typed with its letter on a ${desk} desktop`,
+                    read.join(' ') === want.join(' '), { read: read.map(symName).join(' '), want: want.map(symName).join(' ') });
+                // Text of an input method: a desktop that takes its characters gets them, one that
+                // does not gets the keys that spell them.
+                const later = await keys.count();
+                await page.evaluate("window.selkiesTransport.send('co,end,né')");
+                await sleep(1500);
+                const text = (await keys.since(later)).filter(([down, , sym]) => down && !isModifierSym(sym)).map(([, , sym]) => sym).join(' ');
+                const E_ACUTE = 0xe9;
+                res.check(`text the layout spells reaches the session's client as keys on a ${desk} desktop`,
+                    [[0x6e, E_ACUTE], [0x6e, DEAD_ACUTE, 0x65]].some((form) => form.join(' ') === text),
+                    { read: text, route: (await log()).split('\n').filter((l) => /EIS|SetKeymap|around the/.test(l)).slice(-3) });
             }
             if (chords) {
                 // Ctrl+A, C and V as shortcuts: the client reads Ctrl held and the key the letter is
@@ -1117,6 +1146,8 @@ const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: 
     'gnome-headless-keys-fr-us': { mode: 'websockets', scale: 1, desktop: 'gnome-headless-keys-fr-us', eis: true },
     'gnome-headless-keys-ru': { mode: 'websockets', scale: 1, desktop: 'gnome-headless-keys-ru', eis: true },
     'gnome-headless-keys-us': { mode: 'websockets', scale: 1, desktop: 'gnome-headless-keys-us', eis: true },
+    'kde-keys-fr': { mode: 'websockets', scale: 1, desktop: 'kde-keys-fr', eis: true },
+    'kde-keys-de': { mode: 'websockets', scale: 1, desktop: 'kde-keys-de', eis: true },
     'gnome-clipboard': { mode: 'websockets', scale: 1, desktop: 'gnome-clipboard', eis: true },
     'gnome-clipboard-webrtc': { mode: 'webrtc', scale: 1, desktop: 'gnome-clipboard', eis: true },
     // The registry's `wayland` case runs the default block, as the suite runs with no selector.
@@ -1126,10 +1157,10 @@ const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: 
 for (const [which, run_] of Object.entries(RUNS)) {
     test(which, async () => {
         const { mode, scale, desktop, eis, grow = false, lone = false, restart = false, late = false } = run_;
-        const res = new Checks(`wl-host-portal-${mode}${desktop.startsWith('gnome') ? `-${desktop}` : ''}${scale !== 1 ? `-scale${scale}` : ''}${eis ? '' : '-noeis'}${grow ? '-grow' : ''}${late ? '-late' : lone ? '-lone' : ''}${restart ? '-restart' : ''}`);
+        const res = new Checks(`wl-host-portal-${mode}${desktop !== 'kde' ? `-${desktop}` : ''}${scale !== 1 ? `-scale${scale}` : ''}${eis ? '' : '-noeis'}${grow ? '-grow' : ''}${late ? '-late' : lone ? '-lone' : ''}${restart ? '-restart' : ''}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
-            await (desktop.startsWith('gnome-headless-keys-') ? runLayoutKeys(host, res, mode, desktop.slice('gnome-headless-keys-'.length)) : desktop.startsWith('gnome-headless') ? runHeadless(host, res, mode, desktop === 'gnome-headless-clipboard' ? 'cross' : desktop === 'gnome-headless-clipboard-secret' ? 'secret' : null) : desktop === 'gnome-clipboard' ? runClipboard(host, res, mode) : run(host, res, mode, scale, desktop, eis, grow, lone, restart, late));
+            await (desktop.includes('-keys-') ? runLayoutKeys(host, res, mode, desktop.slice(desktop.indexOf('-keys-') + '-keys-'.length), desktop.startsWith('kde')) : desktop.startsWith('gnome-headless') ? runHeadless(host, res, mode, desktop === 'gnome-headless-clipboard' ? 'cross' : desktop === 'gnome-headless-clipboard-secret' ? 'secret' : null) : desktop === 'gnome-clipboard' ? runClipboard(host, res, mode) : run(host, res, mode, scale, desktop, eis, grow, lone, restart, late));
         } finally {
             await host.close();
         }
