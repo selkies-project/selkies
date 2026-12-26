@@ -70,9 +70,9 @@ const ARROW: [&[u8; 12]; 19] = [
 
 /// Hand the consumer the arrow as the pointer of the capture `of`, unless one of its own is there,
 /// as after a reconnection: an image of another capture may be another server's pointer. Where the
-/// server paints its pointer into the picture there is none.
+/// server paints its pointer into the picture there is none, and none of a capture that stopped.
 pub(super) fn arrow(of: &Controls) {
-    if of.capture_cursor.load(Ordering::Relaxed) {
+    if of.stopped() || of.capture_cursor.load(Ordering::Relaxed) {
         return;
     }
     let its_own = {
