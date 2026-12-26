@@ -146,7 +146,7 @@ x11-dl = "2.21"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [target.'cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_os = "macos"))))'.dependencies]
-x11rb = { version = "0.13", features = ["screensaver", "xfixes", "xinput"] }
+x11rb = { version = "0.13", features = ["allow-unsafe-code", "screensaver", "xfixes", "xinput"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6.1", features = ["native-activity"] }

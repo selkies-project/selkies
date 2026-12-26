@@ -46,10 +46,11 @@ use std::time::{Duration, Instant};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use selkies_client_core::decode::{DecodedFrame, StillOverlayCompositor};
 use selkies_ui::batch::{UiFrame, UiTextureFormat, UiTextureUpload};
+use selkies_ui::draw::CpuSurface;
 
 use crate::chrome::RgbaImageRef;
 use crate::front::CursorImage;
-use crate::gpu::{PresentFrame, StillSource, VideoSource, VideoZoomState};
+use crate::gpu::{PresentFrame, Sheet, StillSource, VideoSource, VideoZoomState};
 use crate::painter::LatestPicture;
 
 /// How long the window's thread waits for this one to let go of the window. Android takes the window
@@ -121,6 +122,8 @@ pub struct Scene {
     pub preview: Option<Small>,
     /// The still picture over the stream's, which is let go of once it is on the graphics card.
     pub still: Option<Arc<StillOverlayCompositor>>,
+    /// The interface as the processor drew it, where that draws the window.
+    pub sheet: Option<Arc<CpuSurface>>,
     /// The bar at the top edge.
     pub bar: Option<Small>,
     /// The session's pointer where this program draws it, and its place in points.
@@ -229,6 +232,29 @@ impl Desk {
     fn drawn(&self) {
         let mut waiting = self.waiting.lock();
         waiting.since = waiting.scene.is_some().then(Instant::now);
+    }
+}
+
+// SAFETY: as of what is in the box.
+unsafe impl Draws for Box<dyn Draws> {
+    fn size(&self) -> Option<(u32, u32)> {
+        (**self).size()
+    }
+
+    fn take_textures(&mut self, interface: &UiFrame) -> Result<(), String> {
+        (**self).take_textures(interface)
+    }
+
+    fn present(&mut self, frame: PresentFrame<'_>) -> Result<(), String> {
+        (**self).present(frame)
+    }
+
+    fn finish(&mut self) {
+        (**self).finish();
+    }
+
+    fn leave_thread(&self) {
+        (**self).leave_thread();
     }
 }
 
@@ -418,9 +444,17 @@ impl Shown {
             logical_height: self.scene.logical.1,
             video: live.or(preview.map(VideoSource::Preview)),
             still_overlay: still
-                .as_deref()
+                .as_ref()
                 .map(StillSource::New)
                 .or(self.still.then_some(StillSource::Kept)),
+            sheet: self.scene.sheet.as_deref().map(|interface| Sheet {
+                interface,
+                pointer: self
+                    .scene
+                    .pointer
+                    .as_ref()
+                    .map(|(image, place)| (&**image, *place)),
+            }),
             ui_frame: self.interface.as_ref(),
             chrome_rgba: self.scene.bar.as_ref().map(Small::lent),
             video_zoom: self.scene.zoom,
