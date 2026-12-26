@@ -239,6 +239,11 @@ impl Wgc {
                 // SAFETY: the surface of a frame is a texture of the pool's device.
                 .and_then(|access| unsafe { access.GetInterface::<ID3D11Texture2D>() })
                 .map_err(|e| Lost::source(format!("a frame has no texture: {e}")))?;
+            // The regions tell the frame from the one before it, and the first has none: what it
+            // differs from is the last picture of a source that was lost.
+            if self.held.is_none() {
+                self.area.add_unknown();
+            }
             match frame.DirtyRegions() {
                 Ok(regions) => regions
                     .into_iter()
