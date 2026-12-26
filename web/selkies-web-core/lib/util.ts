@@ -486,6 +486,21 @@ export async function entryPageTag(headers?: Record<string, string>): Promise<st
 }
 
 /**
+ * The packets of the video itself a connection's `stats` count as received.
+ * Error correction and retransmissions are streams with numbers of their own:
+ * they go on arriving, and count here, where the browser takes nothing of the
+ * video any more.
+ */
+export function videoPacketsReceived(stats: RTCStatsReport): number {
+    let packets = 0;
+    stats.forEach((report: RTCInboundRtpStreamStats): void => {
+        if (report.type !== 'inbound-rtp' || report.kind !== 'video') return;
+        packets += (report.packetsReceived || 0) - (report.fecPacketsReceived || 0) - (report.retransmittedPacketsReceived || 0);
+    });
+    return packets;
+}
+
+/**
  * The localStorage namespace every stored key is prefixed with.
  *
  * Origin and pathname only, not the full URL: a per-session `?token=` must

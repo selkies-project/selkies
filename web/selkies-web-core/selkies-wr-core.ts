@@ -105,7 +105,7 @@ import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart, selectedDisplayId, rememberSelectedDisplay, isDisplayId } from './lib/util.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, serverAnswers, videoPacketsReceived, rememberCcStart, forgetCcStart, selectedDisplayId, rememberSelectedDisplay, isDisplayId } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
 import { WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
@@ -1028,11 +1028,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * gets one resend: what the server numbered while the path was cut can lie
 	 * so far ahead that this browser never takes the video again, however many
 	 * key frames follow, and only a new session brings the picture back. Video
-	 * packets it does take are a key frame on a slow path, which keeps the
-	 * usual steps.
+	 * packets it does take after the resend are a key frame on a slow path,
+	 * which keeps the usual steps.
 	 */
 	const HEALED_WATCHDOG_MS = 1500;
-	const ARRIVING_SAMPLE_MS = 300;
+	/** The video packets the healed connection had taken as the resend went out. */
+	let packetsAtResend: Promise<number> = Promise.resolve(NaN);
 
 	/** Cancels the resume watchdog. */
 	function clearResumeWatchdog(): void {
@@ -1060,32 +1061,23 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		resumeWatchdogTimer = setTimeout((): void => checkResumed(mark, healed), healed ? HEALED_WATCHDOG_MS : RESUME_WATCHDOG_MS);
 	}
 
-	/**
-	 * The video packets `pc` has taken so far, without the parity ones: those
-	 * are numbered apart, so they still count where no picture's packet does.
-	 */
-	async function videoPackets(pc: RTCPeerConnection): Promise<number> {
-		let packets = 0;
-		(await pc.getStats()).forEach((report: RTCInboundRtpStreamStats): void => {
-			if (report.type !== 'inbound-rtp' || report.kind !== 'video') return;
-			packets += (report.packetsReceived || 0) - (report.fecPacketsReceived || 0);
-		});
-		return packets;
+	/** The video packets the page's connection has taken so far, NaN where it cannot say. */
+	async function videoPackets(): Promise<number> {
+		try {
+			return videoPacketsReceived(await webrtc!.peerConnection!.getStats());
+		} catch (_) {
+			return NaN;
+		}
 	}
 
 	/**
-	 * Replaces a healed connection that takes no video packet; one that does
-	 * goes on with the watchdog's usual steps.
+	 * Replaces a healed connection that took no video packet since the resend;
+	 * one that did goes on with the watchdog's usual steps.
 	 */
 	async function replaceUnlessArriving(): Promise<void> {
 		const pc = webrtc?.peerConnection;
 		if (!pc) return;
-		let arriving = false;
-		try {
-			const before = await videoPackets(pc);
-			await new Promise((resolve): void => { setTimeout(resolve, ARRIVING_SAMPLE_MS); });
-			arriving = await videoPackets(pc) > before;
-		} catch (_) {}
+		const arriving = await videoPackets() > await packetsAtResend;
 		if (webrtc?.peerConnection !== pc || resumeWatchdogTimer !== null) return;
 		if (arriving) {
 			resumeWatchdogAttempts = 1;
@@ -1134,6 +1126,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (resumeWatchdogAttempts <= maxAttempts) {
 			console.warn(`No video after connecting or resuming; resend attempt ${resumeWatchdogAttempts}/${maxAttempts}.`);
 			try { webrtc.sendDataChannelMessage('START_VIDEO'); } catch (_) {}
+			if (healed) packetsAtResend = videoPackets();
 			armResumeWatchdog(healed);
 			return;
 		}

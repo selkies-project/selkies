@@ -161,6 +161,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/display_link_audit.ts", "unit", 120),
     suite("tools/resolution_alignment_audit.ts", "unit", 120),
     suite("tools/resumed_frame_audit.ts", "unit", 120),
+    suite("tools/video_packets_audit.ts", "unit", 120),
     suite("tools/still_overlay_audit.ts", "unit", 120),
     suite("tools/screen_scaling_audit.ts", "unit", 120),
     suite("tools/slider_stops_audit.ts", "unit", 120),
