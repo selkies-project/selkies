@@ -325,6 +325,7 @@ another Wayland compositor for debugging), use `--print-selkies-env` and
 
 ```sh
 eval "$(selkies qemu --print-selkies-env --qmp /run/user/$UID/qemu-qmp.sock --wait)"
+rm -f "$XDG_RUNTIME_DIR/wayland-7"
 selkies --wayland --wayland-socket-index 7 --basic-auth-password=mypasswd &
 until [ -S "$XDG_RUNTIME_DIR/wayland-7" ]; do sleep 0.2; done
 selkies qemu --wayland-display wayland-7 --qmp /run/user/$UID/qemu-qmp.sock --wait \
@@ -333,7 +334,8 @@ selkies qemu --wayland-display wayland-7 --qmp /run/user/$UID/qemu-qmp.sock --wa
 
 The socket is named on both sides, since the server takes the first free one
 from `wayland-1` on and `--attach` alone looks for `wayland-0`, which on a
-desktop is the desktop's own.
+desktop is the desktop's own. A server that ended leaves its socket's file
+behind, which would end the wait for the next one too early.
 
 Run `selkies qemu --help` for every option and environment variable.
 
