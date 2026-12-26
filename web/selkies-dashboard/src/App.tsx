@@ -72,6 +72,7 @@ function Chrome({ interface: Interface, onFail }: InterfaceProps & { onFail: () 
       <>
         <Interface onFail={onFail} />
         {d.isViewer && <ViewerControls />}
+        {(!d.isViewer || d.viewerGrants.input) && <StreamHelp />}
         {monitors && d.dialog === "displays" && !d.isViewer && !d.isViewShare && <monitors.Manager open onClose={d.closeDialog} />}
       </>
     );

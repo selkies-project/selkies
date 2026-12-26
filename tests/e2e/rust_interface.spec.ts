@@ -143,6 +143,8 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         await ev(page, 'window.__wireSent.length = 0');
         await page.keyboard.press('q');
         res.check('shut, a key is the session\'s', await sent(page, 'kd,') || await sent(page, 'kc,'));
+        res.check('a screen reader is told the way in from the stream', await ev<boolean>(page,
+            "document.getElementById(document.getElementById('overlayInput').getAttribute('aria-describedby') ?? '') !== null"));
         await ev(page, 'window.__wireSent.length = 0');
         await page.keyboard.press('Control+Shift+KeyP');
         res.check('Ctrl+Shift+P is the session\'s', await sent(page, 'kd,80') && !(await find(page, 'close_dashboard')));
