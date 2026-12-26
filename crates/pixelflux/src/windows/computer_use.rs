@@ -266,6 +266,20 @@ fn monitor(display: u32) -> Result<Monitor, String> {
 /// The desktop of the session this process runs in.
 struct Desktop;
 
+/// The rectangle around every monitor, as x, y, width, and height. The primary lies at its own
+/// corner, so what is left of it or above has negative coordinates.
+fn every_monitor() -> (i32, i32, i32, i32) {
+    // SAFETY: the metrics are reads.
+    let [left, top, width, height] = [
+        SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+        SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN,
+    ]
+    .map(|metric| unsafe { GetSystemMetrics(metric) });
+    (left, top, width, height)
+}
+
 impl CuBackend for Desktop {
     fn name(&self) -> &'static str {
         "windows"
@@ -278,6 +292,11 @@ impl CuBackend for Desktop {
     fn display_fb_size(&self, display: u32) -> Result<(i32, i32), String> {
         let monitor = monitor(display)?;
         Ok((monitor.width() as i32, monitor.height() as i32))
+    }
+
+    fn reach(&self) -> Result<(i32, i32, i32, i32), String> {
+        let _pixels = Physical::enter();
+        Ok(every_monitor())
     }
 
     fn key(&self, keycode: u32, pressed: bool) {
@@ -311,15 +330,7 @@ impl CuBackend for Desktop {
 
     fn mouse_move(&self, x: f64, y: f64) {
         let _pixels = Physical::enter();
-        // The primary monitor lies at the desktop's origin.
-        // SAFETY: the metrics are reads.
-        let [left, top, width, height] = [
-            SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN,
-            SM_CXVIRTUALSCREEN,
-            SM_CYVIRTUALSCREEN,
-        ]
-        .map(|metric| unsafe { GetSystemMetrics(metric) });
+        let (left, top, width, height) = every_monitor();
         send(&[mouse(
             steps(x.round() as i32, left, width),
             steps(y.round() as i32, top, height),

@@ -9,8 +9,10 @@
 //! them to the connection in that order.
 //!
 //! A pointer's motion replaces the motion queued before it, so a slow link delivers where the
-//! pointer is rather than where it was; presses, releases, and keys are never dropped. A queue
-//! that fills all the same belongs to a server that reads nothing, and ends the connection.
+//! pointer is rather than where it was, and a text for the clipboard the one queued right before
+//! it; presses, releases, and keys are never dropped. A queue that fills all the same, by its
+//! messages or the texts among them, belongs to a server that reads nothing, and ends the
+//! connection.
 //!
 //! The same thread watches for updates that stop coming. A server may lose the update it owed:
 //! a virtual machine that replaces its display surface, as a switch to a login screen does,
@@ -18,7 +20,9 @@
 //! So where the picture was changing, or input went out that should change it, and nothing came
 //! for a second, every pixel is asked for once ([`Stall`]); the picture's comparison (`screen`)
 //! keeps that from the encoder where nothing was missed. The same request answered by silence
-//! says the connection is dead, which a socket on a vanished host never does.
+//! says the connection is dead, which a socket on a vanished host never does. It also sharpens a
+//! picture at rest: a server whose JPEG carries the color at less than the picture's resolution
+//! does without for that one answer ([`repair`]).
 //!
 //! An update that waits for a request costs a round trip whatever the server and the link could
 //! do. A server with continuous updates is therefore told once to send what changes as it
@@ -38,6 +42,8 @@ use super::transport::{Outgoing, Switch};
 
 /// The most messages queued before the connection counts as dead.
 const MAX_QUEUED: usize = 4096;
+/// And the most bytes of texts among them.
+const MAX_TEXTS: usize = 32 << 20;
 /// How often a still queue looks for a stall.
 const TICK: Duration = Duration::from_millis(250);
 
@@ -75,6 +81,8 @@ pub enum Outbound {
     Fence(Fence),
     /// The encodings anew: whether the client draws the pointer changed.
     Encodings,
+    /// The encodings with JPEG again, after a picture that came without.
+    Jpeg,
     /// The answer to a WebSocket's ping.
     Pong(Vec<u8>),
 }
@@ -95,6 +103,10 @@ pub struct Peer {
     pub changed_ns: AtomicI64,
     /// The picture changed several times within a second.
     pub busy: AtomicBool,
+    /// The server's JPEG carries the color at less than the picture's resolution.
+    coarse_color: AtomicBool,
+    /// It was told to do without for the picture that is to come.
+    exact: AtomicBool,
 }
 
 /// Who starts an update.
@@ -195,6 +207,31 @@ impl Peer {
         pacing.told()
     }
 
+    /// An update came, with a JPEG that blurs the color (`coarse`) and with every pixel
+    /// (`complete`): what to tell the server.
+    ///
+    /// Such a JPEG leaves the picture to be repaired once it rests, whoever changed it. Not so where
+    /// the server was told to do without: either it was under way before, and the answer brings
+    /// every pixel after it, or the server sends one all the same, and asking again would bring no
+    /// other. The answer is the first whole picture without one.
+    pub fn updated(&self, coarse: bool, complete: bool) -> Option<Outbound> {
+        if coarse {
+            self.coarse_color.store(true, Ordering::Relaxed);
+            if !self.exact.load(Ordering::Relaxed) {
+                self.busy.store(true, Ordering::Relaxed);
+            }
+            return None;
+        }
+        complete.then(|| self.jpeg_again()).flatten()
+    }
+
+    /// Every pixel came, or the picture is changing again: what to tell a server that was to do
+    /// without JPEG meanwhile.
+    pub fn jpeg_again(&self) -> Option<Outbound> {
+        let exact = self.exact.swap(false, Ordering::Relaxed);
+        exact.then_some(Outbound::Jpeg)
+    }
+
     pub fn set_size(&self, width: u16, height: u16) {
         self.size.store(
             u32::from(width) << 16 | u32::from(height),
@@ -270,7 +307,18 @@ impl Outbox {
                 queue.messages.pop_back();
             }
         }
-        if queue.messages.len() >= MAX_QUEUED {
+        let mut full = queue.messages.len() >= MAX_QUEUED;
+        if let Outbound::Text(text) = &message {
+            if matches!(queue.messages.back(), Some(Outbound::Text(_))) {
+                queue.messages.pop_back();
+            }
+            let waiting = queue.messages.iter().map(|message| match message {
+                Outbound::Text(text) => text.len(),
+                _ => 0,
+            });
+            full |= waiting.sum::<usize>() + text.len() > MAX_TEXTS;
+        }
+        if full {
             drop(queue);
             self.cut();
             return false;
@@ -340,7 +388,7 @@ pub fn run(
             Verdict::Fine => {}
             Verdict::Repair => {
                 crate::log::debug!("[VNC] No change for a while; asking for every pixel");
-                if let Err(e) = write(to, &Outbound::Update { whole: true }, peer, false) {
+                if let Err(e) = repair(to, peer, draws_cursor()) {
                     break Some(format!("write: {e}"));
                 }
             }
@@ -349,6 +397,22 @@ pub fn run(
     };
     outbox.cut();
     ended
+}
+
+/// Ask for every pixel of a picture at rest. A server whose JPEG blurs the color is told to do
+/// without until they came ([`Peer::jpeg_again`]), since no later update would bring what was lost.
+/// One whose JPEG has the whole resolution is not: a new picture that looks the same would have the
+/// page start again from a coarse one.
+fn repair(to: &mut Outgoing, peer: &Peer, draws_cursor: bool) -> std::io::Result<()> {
+    if peer.coarse_color.load(Ordering::Relaxed) {
+        peer.exact.store(true, Ordering::Relaxed);
+        to.write_all(&message::set_encodings(
+            draws_cursor,
+            peer.alpha_cursor,
+            false,
+        ))?;
+    }
+    write(to, &Outbound::Update { whole: true }, peer, draws_cursor)
 }
 
 /// Write one message as the server takes it.
@@ -395,8 +459,11 @@ fn write(
         Outbound::Update { whole } => message::update_request(!whole, width, height),
         Outbound::Continuous => message::continuous_updates(width, height),
         Outbound::Fence(fence) => message::fence(fence),
+        Outbound::Jpeg => message::set_encodings(draws_cursor, peer.alpha_cursor, true),
         Outbound::Encodings => {
-            to.write_all(&message::set_encodings(draws_cursor, peer.alpha_cursor))?;
+            let jpeg = !peer.exact.load(Ordering::Relaxed);
+            let encodings = message::set_encodings(draws_cursor, peer.alpha_cursor, jpeg);
+            to.write_all(&encodings)?;
             // The pointer has to come off the picture, or onto it.
             message::update_request(false, width, height)
         }
@@ -535,6 +602,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_jpeg_that_blurs_is_repaired_and_none_that_comes_for_the_repair() {
+        let peer = Peer::default();
+        let after = |coarse, complete| {
+            let told = peer.updated(coarse, complete);
+            (told, peer.busy.swap(false, Ordering::Relaxed))
+        };
+        assert_eq!(after(false, true), (None, false), "nothing is lost");
+        for _ in 0..2 {
+            assert_eq!(after(true, false), (None, true), "a part of the picture");
+            // As `repair` does. A picture under way before it, or one of a server that sends JPEG
+            // all the same, neither ends it nor starts another.
+            peer.exact.store(true, Ordering::Relaxed);
+            for complete in [true, false] {
+                assert_eq!(after(true, complete), (None, false));
+            }
+            assert_eq!(after(false, false), (None, false));
+            assert_eq!(after(false, true), (Some(Outbound::Jpeg), false));
+        }
+    }
+
     fn opened() -> Outbox {
         let outbox = Outbox::default();
         outbox.open();
@@ -567,6 +655,32 @@ mod tests {
                 pointer(9, 0)
             ]
         );
+    }
+
+    /// A clipboard has one text: the one copied last, unless a key may have pasted the one before.
+    #[test]
+    fn texts_a_server_does_not_take_are_held_up_to_a_bound() {
+        let outbox = opened();
+        let key = Outbound::Key {
+            keysym: 0x61,
+            down: true,
+            number: None,
+        };
+        let text = |n: usize| Outbound::Text(n.to_string());
+        for n in 1..=3 {
+            assert!(outbox.push(text(n)));
+        }
+        outbox.push(key.clone());
+        outbox.push(text(4));
+        let sent: Vec<Outbound> = outbox.lock().messages.drain(..).collect();
+        assert_eq!(sent, [text(3), key.clone(), text(4)]);
+
+        let long = "x".repeat(1 << 20);
+        let taken = (0..200)
+            .filter(|_| outbox.push(Outbound::Text(long.clone())) && outbox.push(key.clone()))
+            .count();
+        assert_eq!(taken, 32, "MiB wait");
+        assert!(outbox.next().is_err(), "the connection goes on");
     }
 
     #[test]

@@ -34,8 +34,10 @@
 //! leaf does the same for the file itself. Both shapes carry the mode of a file of this user's
 //! they replace onto the replacement ([`dir::replace_file`]) and are refused for
 //! view-only credentials. Where the uploads are for the guest of a virtual machine
-//! ([`super::Recipient`]), one is refused before it is read while the guest takes none, and is
-//! answered once the guest has it. A chunked transfer is tracked by its destination, so a slice
+//! ([`super::Recipient`]), one is refused before it is read while the guest takes none, and is a
+//! success once the guest has it. One that takes a while is answered with 202 and a `delivery`,
+//! and the page asks how that goes with an empty `POST` whose `X-Upload-Delivery` names it
+//! ([`super::delivery`]). A chunked transfer is tracked by its destination, so a slice
 //! for a path whose staging file another slice is still writing is refused rather than
 //! interleaved.
 //!
@@ -59,6 +61,7 @@ use tokio::io::AsyncWriteExt;
 use super::Recipient;
 use super::confine::FileRoot;
 use super::confine::WalkError;
+use super::delivery::{self, Delivery};
 use super::pacing::{
     RawFd, SmallUploads, TRANSFER_MIN_GAUGED_BYTES, UplinkGauge, monotonic, pace_gauged, segments,
 };
@@ -246,18 +249,23 @@ pub(super) fn takes(state: &FilesState, root: &FileRoot) -> Result<(), (StatusCo
         .map_err(|refusal| (StatusCode::SERVICE_UNAVAILABLE, refusal))
 }
 
-/// Hand a finished upload under `root` to whom it is for, and record it; the refusal where it was
-/// not taken.
-pub(super) async fn finished(
-    state: &FilesState,
+/// Start to hand a finished upload under `root` to whom it is for; where it stays here it has
+/// ended, and is recorded.
+pub(super) fn finished(
+    state: &Arc<FilesState>,
     root: &FileRoot,
     name: &str,
     bytes: u64,
-) -> Result<(), (StatusCode, String)> {
-    if let Some(recipient) = recipient(state, root) {
-        let delivered = recipient.deliver(name).await;
-        delivered.map_err(|refusal| (StatusCode::BAD_GATEWAY, refusal))?;
-    }
+) -> Option<Delivery> {
+    let Some(recipient) = recipient(state, root) else {
+        uploaded(state, name, bytes);
+        return None;
+    };
+    Some(delivery::start(state, recipient, name, bytes))
+}
+
+/// Record an upload that is where it belongs.
+pub(super) fn uploaded(state: &FilesState, name: &str, bytes: u64) {
     state.audit(
         "file.upload.end",
         json!({"filename": name, "size_bytes": bytes}),
@@ -266,7 +274,46 @@ pub(super) async fn finished(
     if let Some(uploaded) = uploaded {
         uploaded(name);
     }
-    Ok(())
+}
+
+/// The answer to an upload that is `ended`, or goes on to whom it is for.
+async fn delivered(
+    state: &Arc<FilesState>,
+    delivery: Option<Delivery>,
+    ended: serde_json::Value,
+    short: bool,
+) -> Response {
+    let Some(mut delivery) = delivery else {
+        return answered(ended, short);
+    };
+    match delivery.within(delivery::SOON).await {
+        Some(Ok(())) => answered(ended, short),
+        Some(Err(refusal)) => json_error(StatusCode::BAD_GATEWAY, &refusal),
+        None => {
+            let mut response = answered(delivery::goes_on(&delivery), short);
+            *response.status_mut() = StatusCode::ACCEPTED;
+            delivery::keep(state, delivery);
+            response
+        }
+    }
+}
+
+/// The answer to a page that asks how the delivery `id` goes.
+async fn asked(state: &FilesState, id: &str) -> Response {
+    let Some(mut delivery) = state.deliveries.get(id) else {
+        return json_error(StatusCode::NOT_FOUND, "no such delivery");
+    };
+    match delivery.within(delivery::ASK).await {
+        Some(Ok(())) => {
+            axum::Json(json!({"status": "success", "bytes": delivery.bytes})).into_response()
+        }
+        Some(Err(refusal)) => json_error(StatusCode::BAD_GATEWAY, &refusal),
+        None => (
+            StatusCode::ACCEPTED,
+            axum::Json(delivery::goes_on(&delivery)),
+        )
+            .into_response(),
+    }
 }
 
 /// The handler (module docs).
@@ -275,6 +322,10 @@ pub async fn handle_upload(
     _grant: Grant,
     request: Request,
 ) -> Response {
+    let id = request.headers().get("x-upload-delivery");
+    if let Some(id) = id.and_then(|id| id.to_str().ok()) {
+        return asked(&state, id).await;
+    }
     let enabled = state.config.uploads && !state.config.file_manager_path.is_empty();
     let root = state.root.clone();
     upload_into(&state, &root, enabled, request).await
@@ -434,13 +485,13 @@ pub async fn upload_into(
             return failed(state, &rel, &message, StatusCode::INTERNAL_SERVER_ERROR);
         }
         log::info!(target: "server", "HTTP upload finished: {} ({written} bytes)", dest.display());
-        if let Err((status, message)) = finished(state, root, &name, written).await {
-            return failed(state, &rel, &message, status);
-        }
-        return answered(
+        return delivered(
+            state,
+            finished(state, root, &name, written),
             json!({"status": "success", "bytes": written}),
             short && takes_credit,
-        );
+        )
+        .await;
     };
 
     expire_stale_chunked_uploads(state);
@@ -567,13 +618,13 @@ pub async fn upload_into(
     }
     state.chunked.lock().remove(&dest);
     log::info!(target: "server", "HTTP chunked upload finished: {} ({received} bytes)", dest.display());
-    if let Err((status, message)) = finished(state, root, &name, received).await {
-        return failed(state, &rel, &message, status);
-    }
-    answered(
+    delivered(
+        state,
+        finished(state, root, &name, received),
         json!({"status": "success", "bytes": received, "complete": true}),
         short && takes_credit,
     )
+    .await
 }
 
 /// Drop a chunked transfer's tracking entry and its `.part` file in `dir_fd` together.
@@ -875,6 +926,8 @@ mod tests {
     struct Guest {
         away: std::sync::atomic::AtomicBool,
         full: std::sync::atomic::AtomicBool,
+        /// How long it takes for each.
+        slow: std::time::Duration,
         got: parking_lot::Mutex<Vec<String>>,
     }
 
@@ -887,10 +940,16 @@ mod tests {
         fn deliver<'a>(
             &'a self,
             name: &'a str,
+            begun: tokio::sync::oneshot::Sender<()>,
         ) -> futures::future::BoxFuture<'a, Result<(), String>> {
             let full = self.full.load(std::sync::atomic::Ordering::Relaxed);
             self.got.lock().push(name.to_string());
-            Box::pin(async move { (!full).then_some(()).ok_or("full".to_string()) })
+            Box::pin(async move {
+                tokio::time::sleep(self.slow / 2).await;
+                let _ = begun.send(());
+                tokio::time::sleep(self.slow / 2).await;
+                (!full).then_some(()).ok_or("full".to_string())
+            })
         }
     }
 
@@ -935,6 +994,64 @@ mod tests {
         assert_eq!(upload(Who::Controller, &[]).await, (503, json!("away")));
         assert!(!root.join("dir").exists());
         assert_eq!(guest.got.lock().len(), 4);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_a_guest_takes_its_time_for_is_no_success_before() {
+        use super::super::testing::{Recorder, Who, call, json, scratch, state};
+        use std::sync::atomic::Ordering;
+        let root = scratch("selkies-upload-slow-recipient");
+        let recorder = Arc::new(Recorder::default());
+        let state = state(&root, recorder.clone());
+        let guest = Arc::new(Guest {
+            slow: std::time::Duration::from_secs(300),
+            ..Guest::default()
+        });
+        state.set_hooks(super::super::Hooks {
+            audit: Some(recorder.clone()),
+            recipient: Some(guest.clone()),
+            ..super::super::Hooks::default()
+        });
+        let post = |headers: Vec<(&'static str, &'static str)>, who| {
+            let state = state.clone();
+            async move {
+                let post = axum::http::Method::POST;
+                let (status, _, body) = call(&state, who, post, "/upload", &headers, "").await;
+                (status.as_u16(), json(&body))
+            }
+        };
+        for (full, status) in [(false, 200), (true, 502)] {
+            guest.full.store(full, Ordering::Relaxed);
+            let begun = tokio::time::Instant::now();
+            let (told, body) = post(vec![("x-upload-path", "a.txt")], Who::Controller).await;
+            assert_eq!((told, &body["status"]), (202, &json!("delivering")));
+            assert_eq!(body["waits"], true);
+            let id: &'static str = body["delivery"].as_str().unwrap().to_string().leak();
+            assert_eq!(
+                post(vec![("x-upload-delivery", id)], Who::Viewer).await.0,
+                403
+            );
+            let mut answers = 0;
+            let (ended, body) = loop {
+                let asked = tokio::time::Instant::now();
+                let answer = post(vec![("x-upload-delivery", id)], Who::Controller).await;
+                assert!(asked.elapsed() < std::time::Duration::from_secs(25));
+                if answer.0 != 202 {
+                    break answer;
+                }
+                assert_eq!(answer.1["waits"], begun.elapsed().as_secs() < 150);
+                answers += 1;
+            };
+            assert!(begun.elapsed().as_secs() >= 300 && answers > 10);
+            assert_eq!(ended, status, "{body}");
+            assert_eq!(full, body["message"] == "full");
+            // The answer can be asked for again, and not for ever.
+            let again = || post(vec![("x-upload-delivery", id)], Who::Controller);
+            assert_eq!(again().await.0, status);
+            tokio::time::sleep(std::time::Duration::from_secs(601)).await;
+            assert_eq!(again().await.0, 404);
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

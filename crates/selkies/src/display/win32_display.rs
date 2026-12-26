@@ -544,7 +544,8 @@ pub fn output_layout(display_id: &str) -> Option<Layout> {
 /// second display where the host has no monitor for it.
 /// Dynamic outputs ([`is_dynamic_output`]) take the fitted advertised mode and position and report
 /// their realized rectangle back in `layouts`; physical outputs are never moved or mode-set
-/// and report the geometry Windows already has them at.
+/// and report the geometry Windows already has them at. Both are counted from the primary, which
+/// Windows has at the origin.
 pub fn apply_layout(layouts: &mut Layouts, refresh: Option<f64>) -> bool {
     let _turn = KEEPER.lock();
     leave_clone_topology();
@@ -557,6 +558,7 @@ pub fn apply_layout(layouts: &mut Layouts, refresh: Option<f64>) -> bool {
     if outputs.is_empty() || layouts.is_empty() {
         return false;
     }
+    super::geometry::count_from_primary(layouts);
     let mut all_ok = true;
     let mut changed = false;
     let mut keys: Vec<String> = layouts.keys().cloned().collect();
@@ -628,7 +630,7 @@ pub(super) fn fit_second_display(second: Option<(i32, i32)>, refresh: Option<f64
         None => super::sudovda_device::remove_second(),
     };
     if changed
-        && VIRTUAL_SNAPSHOT_OWNED.load(Ordering::Acquire)
+        && primary_is_kept()
         && let Err(error) = keep_virtual_primary()
     {
         warn!(target: "display", "The page's virtual monitor is not the primary display: {error}");
@@ -645,7 +647,7 @@ pub fn leave_clone_topology() -> bool {
     match selkies_display_agent::win::extend_topology() {
         Ok(()) => {
             debug!(target: "display", "Windows display topology left duplicate mode for an extended layout.");
-            if VIRTUAL_SNAPSHOT_OWNED.load(Ordering::Acquire)
+            if primary_is_kept()
                 && let Err(error) = keep_virtual_primary()
             {
                 warn!(target: "display", "The page's virtual monitor is not the primary display: {error}");
@@ -784,19 +786,28 @@ pub fn make_primary(name: &str, save: bool) -> Result<(), String> {
     use selkies_display_agent::win::{default_state_path, make_primary};
     let keeper = KEEPER.lock();
     let state = default_state_path()?;
+    // Where every other monitor is of this server's making too, there is no layout of the user's.
+    let made = |output: &Output| {
+        same_device_name(&output.name, name) || super::sudovda_device::owns(&output.name)
+    };
+    let save = save && !outputs().iter().all(made);
     if make_primary(name, save.then_some(state.as_path()))? {
         info!(target: "display", "Virtual monitor {name} is the primary display.");
         if save && layout_saved() {
             VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
-            start_keeper(&keeper);
         }
     }
+    // Also where it was the primary already and nothing is saved, as on a computer without a monitor
+    // of its own: the second page's monitor can take that from it.
+    start_keeper(&keeper);
     Ok(())
 }
 
 /// Restore the physical layout snapshotted by [`ensure_virtual_primary`] after the last client
-/// leaves, and take the monitor made for this server away.
+/// leaves, and take the monitor made for this server away, in one turn: the keeper would make that
+/// one the primary display again.
 pub fn restore_virtual_primary() {
+    let _turn = KEEPER.lock();
     restore_saved_layout(true);
     super::sudovda_device::remove();
 }
@@ -830,6 +841,38 @@ fn restore_saved_layout(wait: bool) {
     LAYOUT_HOLD.lock().take();
 }
 
+/// Whether the primary display is this server's to look after: the user's layout is saved for the
+/// time a page has a virtual monitor, or SudoVDA made the page's.
+fn primary_is_kept() -> bool {
+    VIRTUAL_SNAPSHOT_OWNED.load(Ordering::Acquire) || super::sudovda_device::has_primary()
+}
+
+/// How often [`monitors_changed`] looks at the host's own monitors.
+const MONITORS_LOOK: Duration = Duration::from_secs(2);
+
+/// Return once a monitor of the host's own came or went, `watch` being the same from call to call.
+/// Windows tells a program's windows of it, for every change of a mode as well, and a capture that
+/// lost its monitor waits for it: neither is a word for the page that shows it. The monitors made
+/// for the pages are the server's doing and are not counted.
+pub(crate) async fn monitors_changed(watch: &mut super::geometry::MonitorWatch) {
+    loop {
+        tokio::time::sleep(MONITORS_LOOK).await;
+        let looked = tokio::task::spawn_blocking(|| {
+            // Not while they are being changed: one that is just made has no name here yet.
+            let _turn = KEEPER.lock();
+            let names = pixelflux::displays()
+                .into_iter()
+                .map(|display| display.name);
+            names
+                .filter(|name| !super::sudovda_device::owns(name))
+                .collect()
+        });
+        if looked.await.is_ok_and(|names| watch.changed(names)) {
+            return;
+        }
+    }
+}
+
 /// Start [`keep_layout`] where it does not run.
 fn start_keeper(running: &Cell<bool>) {
     if !running.replace(true) {
@@ -848,7 +891,7 @@ fn keep_layout() {
             continue;
         }
         let running = KEEPER.lock();
-        if VIRTUAL_SNAPSHOT_OWNED.load(Ordering::Acquire) {
+        if primary_is_kept() {
             let kept = keep_virtual_primary();
             if let Err(error) = &kept
                 && !refused

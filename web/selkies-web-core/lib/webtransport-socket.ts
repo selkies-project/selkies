@@ -8,7 +8,7 @@
  * The session socket over WebTransport, with a WebSocket's face.
  *
  * The messages are the WebSocket's own; only what carries them differs
- * (`crates/selkies/src/wt/frame.rs` has the framing, `wt/link.rs` what goes
+ * (`crates/selkies-wt/src/frame.rs` has the framing, `wt/link.rs` what goes
  * where). Control messages, both ways, share one stream this end opens. Each
  * bulk message (a video frame, a JPEG stripe, padding) comes in datagrams with
  * parity (`webtransport-repair.ts`) or on a stream of its own, and audio in

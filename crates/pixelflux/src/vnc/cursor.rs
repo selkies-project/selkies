@@ -68,19 +68,20 @@ const ARROW: [&[u8; 12]; 19] = [
     b"       ##   ",
 ];
 
-/// Hand the consumer the arrow as the pointer of the capture `of`. An image that is there already,
-/// from before a reconnection or a restart, stays in its place as this capture's. Where the server
-/// paints its pointer into the picture there is none.
+/// Hand the consumer the arrow as the pointer of the capture `of`, unless one of its own is there,
+/// as after a reconnection: an image of another capture may be another server's pointer. Where the
+/// server paints its pointer into the picture there is none, and none of a capture that stopped.
 pub(super) fn arrow(of: &Controls) {
-    if of.capture_cursor.load(Ordering::Relaxed) {
+    if of.stopped() || of.capture_cursor.load(Ordering::Relaxed) {
         return;
     }
-    {
-        let mut slot = SLOT.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((whose, _)) = &mut slot.last {
-            *whose = of.report.clone();
-            return;
-        }
+    let its_own = {
+        let slot = SLOT.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = slot.last.as_ref();
+        last.is_some_and(|(whose, _)| Arc::ptr_eq(whose, &of.report))
+    };
+    if its_own {
+        return;
     }
     let pixels = ARROW.iter().copied().flatten().map(|pixel| match pixel {
         b'#' => 0xff00_0000,

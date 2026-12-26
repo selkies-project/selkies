@@ -25,7 +25,8 @@
 //! the rest of the socket, and the messages after it only say what has arrived.
 //! Binary messages follow at once, each the page's clock as it is sent, a little-endian double,
 //! then the next bytes of the file. The page sends all it may, since bytes it kept back would be
-//! waited for. `{"done": bytes}` says the file is in place and the socket free for the next one,
+//! waited for. `{"delivering": bytes, "waits"}` says, now and then, that the file is all here and on its way
+//! to whom it is for, or `waits` for others before it ([`super::delivery`]). `{"done": bytes}` says the file is in place and the socket free for the next one,
 //! and `{"error", "status"}` that the upload was refused or failed, with what the `POST` would
 //! have answered, before the socket closes.
 //!
@@ -52,6 +53,7 @@ use tokio::time::Instant;
 use tokio_websockets::{Message, WebSocketStream};
 
 use super::credit::Credit;
+use super::delivery::{self, Delivery};
 use super::pacing::{Segments, monotonic, segments};
 use super::upload::{
     Target, Unsettled, finished, open_staging, record_failure, settle, staging_leaf_name, takes,
@@ -209,12 +211,23 @@ where
         } else {
             Err(Some((StatusCode::UNAUTHORIZED, "Unauthorized".to_string())))
         };
+        let received = match received {
+            Ok(None) => Ok(()),
+            // What becomes of it is recorded where it ends, with or without the page.
+            Ok(Some(delivery)) => match handed_over(&mut line, delivery).await {
+                Ok(ended) => ended.map_err(|refusal| (StatusCode::BAD_GATEWAY, refusal)),
+                Err(_) => return,
+            },
+            Err(failure) => {
+                let failure =
+                    failure.unwrap_or((StatusCode::BAD_REQUEST, "connection lost".to_string()));
+                record_failure(&state, &opening.path, &failure.1);
+                Err(failure)
+            }
+        };
         let answer = match received {
             Ok(()) => json!({"done": opening.size}),
-            Err(failure) => {
-                let (status, message) =
-                    failure.unwrap_or((StatusCode::BAD_REQUEST, "connection lost".to_string()));
-                record_failure(&state, &opening.path, &message);
+            Err((status, message)) => {
                 let error = json!({"error": message, "status": status.as_u16()});
                 let error = line.socket.send(Message::text(error.to_string()));
                 let _ = tokio::time::timeout(CLOSE_TIMEOUT, error).await;
@@ -248,13 +261,34 @@ where
     Ok(Some(monotonic() + Credit::ASK_S))
 }
 
-/// Take the file `opening` names into place.
+/// How `delivery` ends; the page is told that it goes on meanwhile.
+async fn handed_over<S>(
+    line: &mut Line<S>,
+    mut delivery: Delivery,
+) -> Result<Result<(), String>, Failure>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut wait = delivery::SOON;
+    loop {
+        if let Some(ended) = delivery.within(wait).await {
+            // The page had nothing to say meanwhile.
+            line.heard = Instant::now();
+            return Ok(ended);
+        }
+        let goes_on = json!({"delivering": delivery.bytes, "waits": delivery.waits()});
+        line.say(Message::text(goes_on.to_string())).await?;
+        wait = delivery::ASK;
+    }
+}
+
+/// Take the file `opening` names into place, and start its delivery where it is for somebody else.
 async fn receive<S>(
     state: &Arc<FilesState>,
     line: &mut Line<S>,
     credit: &mut Credit,
     opening: &Opening,
-) -> Result<(), Failure>
+) -> Result<Option<Delivery>, Failure>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -285,9 +319,7 @@ where
         target.dest.display(),
         opening.size
     );
-    finished(state, &state.root, &target.name, opening.size)
-        .await
-        .map_err(Some)
+    Ok(finished(state, &state.root, &target.name, opening.size))
 }
 
 /// Write the `size` bytes the page sends into `file`, telling it its credit as that moves.
@@ -458,6 +490,57 @@ mod tests {
         assert_eq!(std::fs::read(root.join("sub/file.bin")).unwrap(), file);
         assert_eq!(std::fs::read(root.join("sub/next.bin")).unwrap(), file);
         assert_eq!(files(&root.join("sub")), ["file.bin", "next.bin"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Takes every upload a minute after it came, but for the one it refuses.
+    struct Slow;
+
+    impl crate::files::Recipient for Slow {
+        fn ready(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn deliver<'a>(
+            &'a self,
+            name: &'a str,
+            begun: tokio::sync::oneshot::Sender<()>,
+        ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                // Its turn comes between two of the page's reports.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let _ = begun.send(());
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                (name != "no.bin").then_some(()).ok_or("full".to_string())
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_on_its_way_to_a_guest_is_said_to_be_until_it_is_there() {
+        let root = scratch("selkies-upload-socket-guest");
+        let state = state(&root, Arc::new(Recorder::default()));
+        state.set_hooks(crate::files::Hooks {
+            recipient: Some(Arc::new(Slow)),
+            ..Default::default()
+        });
+        let (mut page, far) = tokio::io::duplex(1 << 20);
+        let line = Line::new(ServerBuilder::new().serve(far), || None);
+        let serving = tokio::spawn(serve(state, line, None));
+        for (name, last) in [("yes.bin", json!({"done": 4})), ("no.bin", json!("full"))] {
+            open(&mut page, name, 4).await;
+            bytes(&mut page, b"data").await;
+            let begun = Instant::now();
+            for (waits, at) in [(true, 2), (true, 22), (false, 30), (false, 50)] {
+                let told = answered(&mut page).await;
+                assert_eq!(told, json!({"delivering": 4, "waits": waits}));
+                assert_eq!(begun.elapsed().as_secs(), at);
+            }
+            let answer = answered(&mut page).await;
+            assert!(answer == last || answer["error"] == last, "{answer}");
+            assert!(begun.elapsed() >= Duration::from_secs(60));
+        }
+        serving.abort();
         std::fs::remove_dir_all(&root).unwrap();
     }
 

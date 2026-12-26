@@ -69,6 +69,8 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
                 );
                 controls.set_error(None);
                 controls.set_trouble(None);
+                // The last server's word on it, and this one gave none yet.
+                controls.key_numbers.store(false, Ordering::Relaxed);
                 // Open before the start is told, so what its caller sends at once is taken. The
                 // encodings go first, with a request for every pixel.
                 controls.outbox.open();
@@ -239,6 +241,9 @@ fn read(controls: &Controls, from: &mut Incoming, peer: &Peer, mut reader: Reade
                 controls.outbox.push(Outbound::Continuous);
             }
         }
+        let coarse = reader.take_coarse_color();
+        peer.updated(coarse, reader.complete)
+            .map(|told| controls.outbox.push(told));
         // Asked for ahead of the publication, which may wait for the encoder: the server gets
         // to work meanwhile.
         controls.outbox.push(Outbound::Update { whole });
@@ -252,6 +257,7 @@ fn read(controls: &Controls, from: &mut Incoming, peer: &Peer, mut reader: Reade
             let recent = changes[0] >= now - BUSY_WINDOW.as_nanos() as i64;
             if changes.len() == BUSY_CHANGES && recent {
                 peer.busy.store(true, Ordering::Relaxed);
+                peer.jpeg_again().map(|told| controls.outbox.push(told));
             }
         }
     }
@@ -288,7 +294,10 @@ fn tell(controls: &Controls, peer: &Peer, event: Event) {
             }
         }
         Event::SizeRefused(why) => println!("[VNC] The server refused the size: {why}"),
-        Event::TakesKeyNumbers => peer.key_numbers.store(true, Ordering::Relaxed),
+        Event::TakesKeyNumbers => {
+            peer.key_numbers.store(true, Ordering::Relaxed);
+            controls.key_numbers.store(true, Ordering::Relaxed);
+        }
         Event::Fence(answer) => {
             for message in [answer.map(Outbound::Fence), peer.has_fences()] {
                 message.map(|message| controls.outbox.push(message));

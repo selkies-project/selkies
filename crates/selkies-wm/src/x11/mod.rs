@@ -59,8 +59,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use pixelflux::wm::{
-    Command, DesktopView, Event, Extents, Frame, KeyEvent, Modifiers, OutputInfo, PointerEvent, PointerKind,
-    Rect, Request, ResizeEdge, Size, SizeHints, States, Transform, Under, Verdict, WindowId, WindowPolicy,
+    Command, DesktopView, Event, Extents, Frame, KeyEvent, Modifiers, OutputInfo, POPUP_IDS, PointerEvent,
+    PointerKind, PopupView, Rect, Request, ResizeEdge, Size, SizeHints, States, Transform, Under, Verdict,
+    WindowId, WindowPolicy, WindowType,
 };
 use x11rb::connection::{Connection, RequestConnection as _};
 use x11rb::protocol::randr::{self, ConnectionExt as _};
@@ -149,31 +150,53 @@ impl Keymap {
             num_lock: 0,
             scroll_lock: 0,
         };
-        let per = modifiers.keycodes_per_modifier() as usize;
-        for (index, chunk) in modifiers.keycodes.chunks(per.max(1)).enumerate().take(8) {
+        keymap.read_modifier_map(&modifiers.keycodes, modifiers.keycodes_per_modifier() as usize);
+        Ok(keymap)
+    }
+
+    /// Resolve modifier bits from a core-protocol modifier mapping reply.
+    ///
+    /// Prefer `Alt_L` over `Meta_L` and `Super_L` over `Hyper_L` rather than ORing them
+    /// together: standard XKB layouts put `Hyper_L` on `Mod3` and `Super_L` on `Mod4`, and
+    /// combining both produces a `Mod3|Mod4` mask that never matches a plain Super press.
+    fn read_modifier_map(&mut self, keycodes: &[u8], per: usize) {
+        let mut alt = 0u16;
+        let mut meta = 0u16;
+        let mut super_mask = 0u16;
+        let mut hyper = 0u16;
+        for (index, chunk) in keycodes.chunks(per.max(1)).enumerate().take(8) {
             let mask = 1u16 << index;
             for &keycode in chunk {
                 if keycode == 0 {
                     continue;
                 }
-                for sym in keymap.syms_of(keycode) {
+                for sym in self.syms_of(keycode) {
                     match sym {
-                        XK_ALT_L | XK_META_L => keymap.alt |= mask,
-                        XK_SUPER_L | XK_HYPER_L => keymap.logo |= mask,
-                        XK_NUM_LOCK => keymap.num_lock |= mask,
-                        XK_SCROLL_LOCK => keymap.scroll_lock |= mask,
+                        XK_ALT_L => alt |= mask,
+                        XK_META_L => meta |= mask,
+                        XK_SUPER_L => super_mask |= mask,
+                        XK_HYPER_L => hyper |= mask,
+                        XK_NUM_LOCK => self.num_lock |= mask,
+                        XK_SCROLL_LOCK => self.scroll_lock |= mask,
                         _ => {}
                     }
                 }
             }
         }
-        if keymap.alt == 0 {
-            keymap.alt = ModMask::M1.into();
-        }
-        if keymap.logo == 0 {
-            keymap.logo = ModMask::M4.into();
-        }
-        Ok(keymap)
+        self.alt = if alt != 0 {
+            alt
+        } else if meta != 0 {
+            meta
+        } else {
+            ModMask::M1.into()
+        };
+        self.logo = if super_mask != 0 {
+            super_mask
+        } else if hyper != 0 {
+            hyper
+        } else {
+            ModMask::M4.into()
+        };
     }
 
     /// The keysyms of a keycode, level 0 first.
@@ -284,6 +307,15 @@ struct Client {
     net_states: Vec<xproto::Atom>,
 }
 
+/// A mapped override-redirect window, which the manager leaves alone and only describes.
+struct Popup {
+    window: Window,
+    /// In the server's pixels.
+    pixels: Rect,
+    window_type: WindowType,
+    parent: Option<WindowId>,
+}
+
 /// The handle the server keeps: stopping it ends the manager's thread.
 pub struct ManagerHandle {
     running: Arc<AtomicBool>,
@@ -300,6 +332,8 @@ enum Ask {
     /// The server's ask for the desktop or the application alone, answered once the engine
     /// has run it.
     DesktopMode(bool, mpsc::Sender<bool>),
+    /// Whether a client shows the windows apart, answered once the engine knows.
+    ShownApart(bool, mpsc::Sender<bool>),
 }
 
 /// How another thread reaches the manager's thread: what it asks goes on a channel and a byte
@@ -341,6 +375,13 @@ impl Remote {
     pub fn desktop_mode(&self, on: bool) -> bool {
         let (reply, answer) = mpsc::channel();
         self.ask(Ask::DesktopMode(on, reply), answer).unwrap_or(false)
+    }
+
+    /// Tell the engine whether a client shows each window as one of its own
+    /// ([`Event::ShownApart`]). False where the manager does not answer.
+    pub fn shown_apart(&self, on: bool) -> bool {
+        let (reply, answer) = mpsc::channel();
+        self.ask(Ask::ShownApart(on, reply), answer).unwrap_or(false)
     }
 }
 
@@ -418,6 +459,9 @@ pub struct Manager {
     /// Whether the pointer is grabbed for a move or resize a client asked for through
     /// `_NET_WM_MOVERESIZE`, where no frame press holds it; released with the engine's grab.
     moveresize_grab: bool,
+    /// The mapped override-redirect windows of other clients, in the order they were mapped,
+    /// which is the order they lie in as long as none restacks itself.
+    popups: Vec<Popup>,
     /// What other threads ask ([`Remote`]) and the pipe that wakes the loop for them; absent
     /// until [`spawn`] hands them over.
     queries: Option<(mpsc::Receiver<Ask>, UnixStream)>,
@@ -708,6 +752,7 @@ impl Manager {
             last_time: x11rb::CURRENT_TIME,
             event_time: x11rb::CURRENT_TIME,
             deferred: VecDeque::new(),
+            popups: Vec::new(),
             focus_time: x11rb::CURRENT_TIME,
             focus: None,
             focus_handoff: None,
@@ -930,8 +975,8 @@ impl Manager {
         self.shutdown();
     }
 
-    /// Answer everything waiting on the channel, a view with the engine's and a request or a
-    /// desktop mode by running it through the engine, and drain the bytes that woke the loop for them.
+    /// Answer everything waiting on the channel, a view with the engine's and the rest by
+    /// running it through the engine, and drain the bytes that woke the loop for them.
     fn answer_queries(&mut self) {
         let mut asked = Vec::new();
         if let Some((receiver, woken)) = self.queries.as_mut() {
@@ -942,7 +987,9 @@ impl Manager {
         for ask in asked {
             match ask {
                 Ask::View(reply) => {
-                    let _ = reply.send(self.engine.view());
+                    let mut view = self.engine.view();
+                    view.popups = self.popup_views();
+                    let _ = reply.send(view);
                 }
                 Ask::Request(id, request, reply) => {
                     let managed = self.by_id.contains_key(&id);
@@ -953,6 +1000,10 @@ impl Manager {
                 }
                 Ask::DesktopMode(on, reply) => {
                     self.dispatch(Event::DesktopMode(on));
+                    let _ = reply.send(true);
+                }
+                Ask::ShownApart(on, reply) => {
+                    self.dispatch(Event::ShownApart(on));
                     let _ = reply.send(true);
                 }
             }
@@ -1279,6 +1330,9 @@ impl Manager {
                 continue;
             };
             if attributes.override_redirect || attributes.class == WindowClass::INPUT_ONLY {
+                if attributes.override_redirect && attributes.map_state == xproto::MapState::VIEWABLE {
+                    self.popup_mapped(window);
+                }
                 continue;
             }
             if attributes.map_state != xproto::MapState::VIEWABLE {
@@ -1295,6 +1349,64 @@ impl Manager {
             self.manage(window);
         }
         let _ = self.conn.flush();
+    }
+
+    /// Remember an override-redirect window another client mapped, for the view. The manager's
+    /// own frames and overlays carry the flag too and are left out, as is a window that only
+    /// takes input. One that names no parent belongs to the focused window, whose click or key
+    /// opened it.
+    fn popup_mapped(&mut self, window: Window) {
+        if self.popups.iter().any(|p| p.window == window)
+            || window == self.check_window
+            || self.client_of_window(window).is_some()
+            || self.overlays.values().any(|o| o.window == window)
+        {
+            return;
+        }
+        let (Ok(geometry), Ok(attributes)) = (
+            self.conn.get_geometry(window),
+            self.conn.get_window_attributes(window),
+        ) else {
+            return;
+        };
+        let (Ok(geometry), Ok(attributes)) = (geometry.reply(), attributes.reply()) else {
+            return;
+        };
+        if attributes.class == WindowClass::INPUT_ONLY {
+            return;
+        }
+        let border = 2 * i32::from(geometry.border_width);
+        let props = self.props();
+        let transient = props.transient_for(window);
+        let window_type = props.window_type(window, transient.is_some());
+        self.popups.push(Popup {
+            window,
+            pixels: Rect::new(
+                i32::from(geometry.x),
+                i32::from(geometry.y),
+                i32::from(geometry.width) + border,
+                i32::from(geometry.height) + border,
+            ),
+            window_type,
+            parent: transient
+                .and_then(|p| self.client_of_window(p))
+                .and_then(|p| self.id_of(p))
+                .or(self.focus),
+        });
+    }
+
+    /// The popups as the view describes them; a window's X id, which the protocol keeps below
+    /// 2^29, tells one from another.
+    fn popup_views(&self) -> Vec<PopupView> {
+        self.popups
+            .iter()
+            .map(|popup| PopupView {
+                id: POPUP_IDS | popup.window,
+                window_type: popup.window_type,
+                rect: self.to_logical(popup.pixels),
+                parent: popup.parent,
+            })
+            .collect()
     }
 
     fn id_of(&self, window: Window) -> Option<WindowId> {
@@ -2195,7 +2307,21 @@ impl Manager {
                     self.manage(e.window);
                 }
             }
+            XEvent::MapNotify(e) if e.override_redirect && e.event == self.root => {
+                self.popup_mapped(e.window)
+            }
+            XEvent::ConfigureNotify(e) if e.event == self.root => {
+                if let Some(popup) = self.popups.iter_mut().find(|p| p.window == e.window) {
+                    popup.pixels = Rect::new(
+                        i32::from(e.x),
+                        i32::from(e.y),
+                        i32::from(e.width) + 2 * i32::from(e.border_width),
+                        i32::from(e.height) + 2 * i32::from(e.border_width),
+                    );
+                }
+            }
             XEvent::UnmapNotify(e) => {
+                self.popups.retain(|p| p.window != e.window);
                 // One unmap reaches the manager twice, from the client's own StructureNotify and
                 // from its parent's SubstructureNotify; only the client's copy, or the synthetic
                 // one the ICCCM has a withdrawing client send to the root, is counted.
@@ -2217,6 +2343,7 @@ impl Manager {
                 self.dispatch(Event::Removed { id });
             }
             XEvent::DestroyNotify(e) => {
+                self.popups.retain(|p| p.window != e.window);
                 if let Some(id) = self.id_of(e.window) {
                     let mapped = self.clients[&e.window].mapped;
                     if mapped {
@@ -2803,5 +2930,56 @@ mod tests {
             u16::from(ModMask::M1) | u16::from(ModMask::SHIFT)
         );
         assert_eq!(keymap.lock_variants().len(), 4);
+    }
+
+    /// Standard XKB layouts map `Hyper_L` to `Mod3` and `Super_L` to `Mod4`; `logo` must resolve
+    /// to `Mod4` alone rather than `Mod3|Mod4` (and likewise `Alt_L` beats a separate `Meta_L`).
+    #[test]
+    fn modifier_map_prefers_super_over_hyper_and_alt_over_meta() {
+        let mut keymap = Keymap {
+            min_keycode: 8,
+            per_keycode: 1,
+            keysyms: vec![XK_ALT_L, XK_META_L, XK_HYPER_L, XK_SUPER_L, XK_NUM_LOCK],
+            alt: 0,
+            logo: 0,
+            num_lock: 0,
+            scroll_lock: 0,
+        };
+        // 8 modifier rows (shift, lock, control, mod1..mod5), 1 keycode per row:
+        // mod1 = Alt_L (8), mod2 = Num_Lock (12), mod3 = Hyper_L (10), mod4 = Super_L (11),
+        // mod5 = Meta_L (9).
+        let modmap = [0, 0, 0, 8, 12, 10, 11, 9];
+        keymap.read_modifier_map(&modmap, 1);
+        assert_eq!(keymap.alt, u16::from(ModMask::M1));
+        assert_eq!(keymap.logo, u16::from(ModMask::M4));
+        assert_eq!(keymap.num_lock, u16::from(ModMask::M2));
+
+        // Falls back to Meta_L / Hyper_L when Alt_L / Super_L are absent.
+        let mut fallback = Keymap {
+            min_keycode: 8,
+            per_keycode: 1,
+            keysyms: vec![XK_ALT_L, XK_META_L, XK_HYPER_L, XK_SUPER_L],
+            alt: 0,
+            logo: 0,
+            num_lock: 0,
+            scroll_lock: 0,
+        };
+        fallback.read_modifier_map(&[0, 0, 0, 0, 0, 10, 0, 9], 1);
+        assert_eq!(fallback.alt, u16::from(ModMask::M5));
+        assert_eq!(fallback.logo, u16::from(ModMask::M3));
+
+        // Falls back to Mod1 / Mod4 when none of those keysyms are mapped.
+        let mut empty = Keymap {
+            min_keycode: 8,
+            per_keycode: 1,
+            keysyms: vec![],
+            alt: 0,
+            logo: 0,
+            num_lock: 0,
+            scroll_lock: 0,
+        };
+        empty.read_modifier_map(&[0; 8], 1);
+        assert_eq!(empty.alt, u16::from(ModMask::M1));
+        assert_eq!(empty.logo, u16::from(ModMask::M4));
     }
 }

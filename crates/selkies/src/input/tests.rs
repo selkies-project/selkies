@@ -488,6 +488,42 @@ fn a_latin1_key_the_layout_lacks_is_released_on_its_overlay_key() {
     assert_eq!(injected, vec![(kc, 1), (kc, 0)]);
 }
 
+/// AltGr, and a character behind it, go down on the keys a keyboard has for them: a virtual
+/// machine reads the key, and knows no other. An option's own AltGr stays, and so does a right
+/// Alt that is Compose with Shift.
+#[tokio::test]
+async fn altgr_characters_go_down_on_keys_a_keyboard_has() {
+    const LEVEL3: u32 = 92;
+    const RIGHT_ALT: u32 = 108;
+    const CAPS_LOCK: u32 = 66;
+    for (layout, options, altgr, character, key) in [
+        ("de", "", RIGHT_ALT, '@', 24),
+        ("de", "", RIGHT_ALT, '€', 26),
+        ("fr", "", RIGHT_ALT, '€', 26),
+        ("se", "", RIGHT_ALT, '$', 13),
+        ("de", "lv3:caps_switch", CAPS_LOCK, '@', 24),
+        ("de", "lv3:ralt_switch_multikey", LEVEL3, '@', 24),
+    ] {
+        let text = pixelflux::wayland::keymap::compile_rmlvo("", "", layout, "", options)
+            .expect("the xkb data files are in the sandbox");
+        let seat = Arc::new(FakeSeat::new(&text));
+        let (h, _rec) = wayland(seat.clone(), false);
+        assert!(h.ensure_wayland_keymap_owner().await);
+        h.start_tasks();
+        let (down, up) = (
+            format!("kd,{}", u32::from(character)),
+            format!("ku,{}", u32::from(character)),
+        );
+        send(&h, &["kd,65027", &down, &up, "ku,65027"], None).await;
+        assert_eq!(
+            seat.injected(),
+            [(altgr, 1), (key, 1), (key, 0), (altgr, 0)],
+            "{character} on {layout} {options}"
+        );
+        h.disconnect().await;
+    }
+}
+
 /// Held keys survive a Wayland base-layout change.
 #[tokio::test]
 async fn held_keys_survive_a_base_layout_change() {
@@ -3789,4 +3825,142 @@ async fn the_machines_buttons_are_the_primary_pages_alone() {
     page(true).on_message("vm,reset", "primary", A).await;
     assert_eq!(presses.try_recv(), Ok(Button::Power));
     assert_eq!(presses.try_recv(), Ok(Button::Reset));
+}
+
+/// A desktop of one window, which a test moves or takes away.
+struct OneWindow {
+    x: Mutex<Option<i32>>,
+    asked: Mutex<Vec<(u32, pixelflux::wm::Request)>>,
+    apart: Mutex<Vec<bool>>,
+}
+
+impl crate::seamless::Desktop for OneWindow {
+    fn view(&self) -> Option<pixelflux::wm::DesktopView> {
+        use pixelflux::wm::{DesktopView, OutputInfo, Rect, WindowInfo, WindowView};
+        let x = (*self.x.lock().unwrap())?;
+        Some(DesktopView {
+            outputs: vec![OutputInfo {
+                rect: Rect::new(0, 0, 1280, 720),
+                scale: 1.0,
+                ..OutputInfo::default()
+            }],
+            windows: vec![WindowView {
+                info: WindowInfo {
+                    id: 5,
+                    ..WindowInfo::default()
+                },
+                rect: Rect::new(x, 0, 100, 100),
+                mapped: true,
+                ..WindowView::default()
+            }],
+            ..DesktopView::default()
+        })
+    }
+
+    fn request(&self, id: u32, request: pixelflux::wm::Request) -> bool {
+        self.asked.lock().unwrap().push((id, request));
+        true
+    }
+
+    fn apart(&self, on: bool) {
+        self.apart.lock().unwrap().push(on);
+    }
+}
+
+/// The session's windows go to the controller that asks, whole and then in changes, until it
+/// asks no more; a viewer is refused, and a session without the window manager says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sessions_windows_go_to_the_controller_that_asks() {
+    const SEAMLESS: &str = r#"{"action":"set_mode","data":"seamless"}"#;
+    let ask = format!("wm,{SEAMLESS}");
+    let (h, rec) = dispatcher(InputConfig::default(), None);
+    let told = || -> Vec<serde_json::Value> {
+        std::mem::take(&mut *rec.sent.lock().unwrap())
+            .into_iter()
+            .map(|(conn, action)| {
+                assert_eq!(conn, A, "the others are told nothing");
+                serde_json::from_str(action.strip_prefix("windows,").unwrap()).unwrap()
+            })
+            .collect()
+    };
+    let wait = || tokio::time::sleep(Duration::from_millis(150));
+
+    h.on_message(&ask, "primary", A).await;
+    let answer = told();
+    assert_eq!(answer.len(), 1);
+    assert_eq!(answer[0]["reason"], "no_window_manager");
+
+    rec.sender.lock().unwrap().role = Some(Role::Viewer);
+    let refused = h.on_message(&ask, "primary", A).await;
+    assert_eq!(refused, Admission::UnauthorizedViewer);
+    rec.sender.lock().unwrap().role = Some(Role::Controller);
+
+    let desktop = Arc::new(OneWindow {
+        x: Mutex::new(Some(0)),
+        asked: Mutex::default(),
+        apart: Mutex::default(),
+    });
+    let feed = crate::seamless::Feed::new(desktop.clone());
+    let host: Arc<dyn InputHost> = rec.clone();
+    let handle = |json: &'static str, display: &'static str| feed.handle(json, display, A, &host);
+    handle(SEAMLESS, "display2").await.unwrap();
+    assert_eq!(told()[0]["reason"], "secondary_display");
+
+    handle(SEAMLESS, "primary").await.unwrap();
+    wait().await;
+    let first = told();
+    assert_eq!(
+        first.len(),
+        1,
+        "an unchanged desktop is told once: {first:?}"
+    );
+    assert_eq!(
+        (&first[0]["kind"], &first[0]["windows"][0]["id"]),
+        (&"full".into(), &5.into())
+    );
+    *desktop.x.lock().unwrap() = Some(40);
+    wait().await;
+    let moved = told();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(
+        (&moved[0]["kind"], &moved[0]["frame_seq"]),
+        (&"delta".into(), &2.into())
+    );
+    assert_eq!(moved[0]["upsert"][0]["rect"]["x"], 40);
+
+    handle(r#"{"action":"close","data":5}"#, "primary")
+        .await
+        .unwrap();
+    assert_eq!(
+        *desktop.asked.lock().unwrap(),
+        [(5, pixelflux::wm::Request::Close)]
+    );
+    assert!(
+        handle(r#"{"action":"explode","data":5}"#, "primary")
+            .await
+            .is_err()
+    );
+
+    handle(SEAMLESS, "primary").await.unwrap();
+    wait().await;
+    assert_eq!(told()[0]["kind"], "full", "asking again starts over");
+    assert_eq!(desktop.apart.lock().unwrap().last(), Some(&true));
+
+    *desktop.x.lock().unwrap() = None;
+    wait().await;
+    assert_eq!(desktop.apart.lock().unwrap().last(), Some(&false));
+    assert_eq!(told()[0]["reason"], "no_window_manager");
+
+    *desktop.x.lock().unwrap() = Some(0);
+    handle(SEAMLESS, "primary").await.unwrap();
+    wait().await;
+    assert_eq!(told().len(), 1);
+    rec.sender.lock().unwrap().role = None;
+    wait().await;
+    *desktop.x.lock().unwrap() = Some(80);
+    wait().await;
+    assert!(
+        told().is_empty(),
+        "a connection that is gone is told nothing"
+    );
 }

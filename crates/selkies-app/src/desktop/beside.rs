@@ -1,0 +1,100 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! Where the window of a display beside the primary opens.
+//!
+//! It goes to a monitor that has none of the client's windows, on the side of the primary's the
+//! display was asked for if there is one there, and takes as much of it as the primary's window takes
+//! of its own: full screen, maximized, or a window in its middle. With no monitor free it opens on the
+//! primary's, moved off the windows there. A Wayland desktop places windows itself, all but those that
+//! fill the screen.
+
+use selkies_client_core::DisplayPosition;
+use winit::monitor::MonitorHandle;
+
+use super::*;
+
+/// A monitor's place among the monitors: its corner and its size.
+type Monitor = ((i32, i32), (u32, u32));
+
+/// The monitor of `free` a display's window opens on, the primary's being on `own`: the nearest on
+/// the side asked for, else the nearest there is.
+fn monitor_beside(own: Monitor, free: &[Monitor], side: DisplayPosition) -> Option<usize> {
+    let ends = |((x, y), (w, h)): Monitor| {
+        let [x, y, w, h] = [i64::from(x), i64::from(y), i64::from(w), i64::from(h)];
+        ((x, x + w), (y, y + h))
+    };
+    let (own_x, own_y) = ends(own);
+    let gap = |a: (i64, i64), b: (i64, i64)| (a.0 - b.1).max(b.0 - a.1).max(0);
+    let on_side = |(x, y): ((i64, i64), (i64, i64))| match side {
+        DisplayPosition::Right => x.0 >= own_x.1,
+        DisplayPosition::Left => x.1 <= own_x.0,
+        DisplayPosition::Up => y.1 <= own_y.0,
+        DisplayPosition::Down => y.0 >= own_y.1,
+    };
+    (0..free.len()).min_by_key(|&nth| {
+        let (x, y) = ends(free[nth]);
+        (!on_side((x, y)), gap(x, own_x) + gap(y, own_y))
+    })
+}
+
+fn corner_and_size(monitor: &MonitorHandle) -> Monitor {
+    (monitor.position().into(), monitor.size().into())
+}
+
+impl DesktopApp {
+    /// `attrs` for the window of a display on `side` of the primary.
+    pub(super) fn beside_the_primary(
+        &self,
+        event_loop: &ActiveEventLoop,
+        attrs: WindowAttributes,
+        side: DisplayPosition,
+    ) -> WindowAttributes {
+        let Some(primary) = self.primary.as_ref().map(|p| &p.window) else {
+            return opened_at(attrs, None);
+        };
+        let Some(own) = primary.current_monitor() else {
+            return opened_at(attrs, None);
+        };
+        let others = self.secondaries.values().map(|other| &other.window);
+        let windows: Vec<_> = std::iter::once(primary).chain(others).collect();
+        let taken: Vec<_> = windows.iter().filter_map(|w| w.current_monitor()).collect();
+        let mut free: Vec<_> = event_loop.available_monitors().collect();
+        free.retain(|monitor| !taken.contains(monitor));
+        let places: Vec<_> = free.iter().map(corner_and_size).collect();
+        let Some(nth) = monitor_beside(corner_and_size(&own), &places, side) else {
+            let corners = windows.iter().filter_map(|w| w.outer_position().ok());
+            let corners: Vec<_> = corners.map(|at| (at.x, at.y)).collect();
+            return opened_at(attrs, Some(place::area_of(&own).beside(&corners)));
+        };
+        let monitor = free.swap_remove(nth);
+        let attrs = opened_at(attrs, Some(place::area_of(&monitor).middle()));
+        if primary.fullscreen().is_some() {
+            return attrs.with_fullscreen(Some(Fullscreen::Borderless(Some(monitor))));
+        }
+        attrs.with_maximized(primary.is_maximized())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_opens_on_the_side_asked_for() {
+        let size = (1920, 1080);
+        let own = ((1920, 0), size);
+        let free = [((0, 0), size), ((3840, 0), size), ((1920, -1080), size)];
+        let on = |side| monitor_beside(own, &free, side);
+        assert_eq!(on(DisplayPosition::Left), Some(0));
+        assert_eq!(on(DisplayPosition::Right), Some(1));
+        assert_eq!(on(DisplayPosition::Up), Some(2));
+        assert_eq!(on(DisplayPosition::Down), Some(0), "none there");
+        let far = [((9000, 0), size), ((3840, 0), size)];
+        assert_eq!(monitor_beside(own, &far, DisplayPosition::Right), Some(1));
+        assert_eq!(monitor_beside(own, &[], DisplayPosition::Right), None);
+    }
+}

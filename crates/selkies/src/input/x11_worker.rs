@@ -172,6 +172,9 @@ impl<T: XLink + ?Sized> XLink for Arc<T> {
     fn sync(&self) -> Result<(), String> {
         (**self).sync()
     }
+    fn shifts_bound_capitals(&self) -> bool {
+        (**self).shifts_bound_capitals()
+    }
     fn has_xkb(&self) -> bool {
         (**self).has_xkb()
     }

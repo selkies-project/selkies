@@ -5,7 +5,8 @@
 #
 # Bundle the web client into dist/web, the directory every build of the server
 # compiles it in from (crates/selkies/build.rs). Run from the repository root;
-# requires npm.
+# requires npm and, for the Rust interface's WebAssembly module, what
+# build-wasm.sh takes, or a module it built, named in SELKIES_UI_WASM.
 #
 # Every image and package builds the bundle through this script, so the browser
 # payload is identical in every distribution channel.
@@ -33,6 +34,12 @@ rm -rf dist/web
 mkdir -p dist
 cp -ar web/selkies-dashboard/dist dist/web
 
+if [ -n "${SELKIES_UI_WASM:-}" ]; then
+    cp "${SELKIES_UI_WASM}" dist/web/selkies_ui_wasm.wasm
+else
+    scripts/ci/build-wasm.sh dist/web/selkies_ui_wasm.wasm
+fi
+
 # start_url is relative so an installed client launches back into the subfolder
 # it was served from, which an absolute "/" would discard.
 printf '%s' '{"name":"Selkies","short_name":"Selkies","display":"fullscreen","background_color":"#000000","theme_color":"#000000","icons":[{"src":"icon-512.png","type":"image/png","sizes":"512x512"}],"start_url":"."}' > dist/web/manifest.json
@@ -43,3 +50,4 @@ cp docs/assets/logo/icon-512x512.png dist/web/icon-512.png
 cp docs/assets/logo/favicon.ico dist/web/favicon.ico
 
 test -f dist/web/index.html
+test -f dist/web/selkies_ui_wasm.wasm

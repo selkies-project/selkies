@@ -12,6 +12,9 @@
  * Pinned: a row is not drawn over by a stripe that arrived before the one it
  * shows, and shows a new stream from its first frame, whose ids start over,
  * also where a decode of the last stream lands after the reset between them.
+ * The race for the fastest decode leaves the `<img>` out where a worker
+ * composites the stripes, as an element cannot be handed to it: each stripe
+ * would be lost.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -19,7 +22,7 @@
 import vm from 'node:vm';
 
 import { fields } from '../../web/selkies-web-core/lib/narrow.ts';
-import { CORE, declaration, readSource } from './core_source.ts';
+import { bind, CORE, declaration, readSource } from './core_source.ts';
 
 let failed = 0;
 
@@ -87,6 +90,23 @@ arrive('new bottom', 0, 16);
 await land('straggler');
 await land('new top', 'new bottom');
 check('a new stream is shown from its first frame', screen, { 0: 'new top', 16: 'new bottom' });
+
+/** The route the core's race settles on where the `<img>` is the fastest. */
+function route(worker: boolean): unknown {
+  const takes = (ms: number) => (): Promise<object> => new Promise((land) => { setTimeout(() => { land({ close: () => {} }); }, ms); });
+  const context = { fillRect: () => {}, beginPath: () => {}, moveTo: () => {}, lineTo: () => {}, stroke: () => {}, drawImage: () => {} };
+  const settle = bind(`async ${declaration(core, 'settleJpegRoute')}`, {
+    JPEG_ROUTES: { bitmap: takes(30), img: takes(1) },
+    ImageDecoder: undefined, createImageBitmap: () => {}, Image: class {},
+    ensureStripeWorker: () => worker,
+    uniqueJpeg: (jpeg: ArrayBuffer) => jpeg,
+    document: { createElement: () => ({ getContext: () => context, toBlob: (done: BlobCallback) => { done(new Blob(['jpeg'])); } }) },
+  });
+  return settle();
+}
+
+check('the fastest decode is an element, and the page composites', await route(false), 'img');
+check('the fastest decode is an element, and a worker composites', await route(true), 'bitmap');
 
 console.log(`[page-stripes] ${failed ? 'FAILED' : 'OK'}`);
 process.exit(failed ? 1 : 0);

@@ -19,6 +19,7 @@
 //! So does Computer Use (`http::computer_use`), whose caller is no page.
 
 pub mod display;
+mod layout;
 pub mod link;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -65,7 +66,14 @@ pub struct Machine {
     last: Mutex<Option<Remote>>,
     /// Who takes what the machine copies, told to each capture as it starts.
     copies: Mutex<Option<Arc<dyn ClipboardSink>>>,
+    /// When somebody last had it connect again after a refusal, and how long that holds for.
+    asked: Mutex<Option<(Instant, Duration)>>,
 }
+
+/// How long a machine that refused is left alone once it was asked again: this at first, twice as
+/// long each time up to [`LEFT_LONGEST`], and from the start once nobody asked for twice that.
+const LEFT_ALONE: Duration = Duration::from_secs(3);
+const LEFT_LONGEST: Duration = Duration::from_secs(300);
 
 impl fmt::Debug for Machine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -113,11 +121,23 @@ impl Machine {
         self.trouble().is_some_and(|why| why != Trouble::Away)
     }
 
-    /// Let the next capture connect to a machine that refused.
+    /// Let the next capture connect to a machine that refused, unless it was asked a moment ago:
+    /// each time is a login, and a page that asks without a pause would have the account locked.
     pub fn connect_again(&self) {
-        if self.refused() {
+        if self.refused() && self.may_ask(Instant::now()) {
             *self.last.lock() = None;
         }
+    }
+
+    fn may_ask(&self, now: Instant) -> bool {
+        let mut asked = self.asked.lock();
+        let wait = match *asked {
+            Some((at, wait)) if now < at + wait => return false,
+            Some((at, wait)) if now < at + 2 * LEFT_LONGEST => (2 * wait).min(LEFT_LONGEST),
+            _ => LEFT_ALONE,
+        };
+        *asked = Some((now, wait));
+        true
     }
 
     /// Tell the pages of `transports`, of which one runs, each time what keeps the machine's

@@ -226,6 +226,12 @@ impl Clipboard {
     }
 }
 
+/// As much of `text` as either message below can carry: what is past it is not kept. A newline of
+/// two characters becomes one, so that is twice [`MAX_TEXT`] characters.
+pub fn start_of(text: &str) -> String {
+    text.chars().take(2 * MAX_TEXT as usize).collect()
+}
+
 /// ClientCutText as the protocol has it, which carries Latin-1 with bare newlines: a character
 /// outside it goes as a question mark, and a text past [`MAX_TEXT`] is cut there.
 fn latin(text: &str) -> Vec<u8> {
@@ -336,6 +342,15 @@ mod tests {
         let (flags, sizes) = sent(&answer);
         assert_eq!((flags, sizes), (ALL, &MAX_TEXT.to_be_bytes()[..]));
         clipboard
+    }
+
+    #[test]
+    fn a_text_is_kept_as_far_as_it_can_be_sent() {
+        for text in ["\r\n".repeat(3 << 20), "\u{d55c}".repeat(3 << 20)] {
+            let start = start_of(&text);
+            assert!(start.len() <= 8 << 20);
+            assert!(latin(&start) == latin(&text) && plain(&start) == plain(&text));
+        }
     }
 
     #[test]

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  This Source Code Form is subject to the terms of the Mozilla Public
+  License, v. 2.0. If a copy of the MPL was not distributed with this
+  file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+  The window goes under the camera's cutout on every side it can have one, or the system leaves a
+  black strip beside it as the phone lies on its side. The interface keeps clear of it by itself.
+-->
+<resources>
+  <style name="Client" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+    <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+  </style>
+</resources>

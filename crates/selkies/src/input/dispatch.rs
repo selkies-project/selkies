@@ -627,6 +627,12 @@ impl Dispatcher {
                     crate::machine::press(button);
                 }
             }
+            "wm" => {
+                let json = msg.get(3..).unwrap_or("");
+                self.windows
+                    .handle(json, &display, conn, &self.host)
+                    .await?;
+            }
             "_arg_fps" => {
                 let fps: f64 = toks
                     .get(1)
@@ -702,16 +708,17 @@ impl Dispatcher {
     }
 
     /// Disassociate every gamepad slot this transport connection associated, let go of what its
-    /// MIDI inputs hold, forget its pointer message count and echo, and take its pen out of the
-    /// tablet's range and its fingers off the touchscreen: the ungraceful path, since a tab that
-    /// dies mid-press never sends `js,d` or a key's release, and only the transport knows the
-    /// connection is gone.
+    /// MIDI inputs hold, tell it no more of the session's windows, forget its pointer message count
+    /// and echo, and take its pen out of the tablet's range and its fingers off the touchscreen: the
+    /// ungraceful path, since a tab that dies mid-press never sends `js,d` or a key's release, and
+    /// only the transport knows the connection is gone.
     pub fn release_conn(&self, conn: ConnId) {
         self.state.lock().pointer_seq.remove(&conn);
         self.release_pen(Some(conn));
         self.release_touch(Some(conn));
         self.drop_pointer_echo(conn);
         self.gamepads.release_conn(conn);
+        self.windows.release(conn);
         self.release_midi_for_conn(conn);
     }
 

@@ -12,10 +12,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use log::warn;
 use selkies_winsec::acl;
 use selkies_winsec::pipe::{Connection, Listener};
 use windows::Win32::Foundation::{
-    CloseHandle, E_ACCESSDENIED, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE,
+    CloseHandle, E_ACCESSDENIED, E_UNEXPECTED, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError,
+    HANDLE,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFAsyncCallback, IMFAttributes, IMFVirtualCamera, MFVirtualCameraAccess,
@@ -31,12 +33,16 @@ use windows::core::{BOOL, Error, GUID, HRESULT, HSTRING, PCWSTR, Result, s, w};
 
 use crate::library::{Library, Out, function, made, system};
 use crate::picture::Size;
-use crate::{CLASS_KEY, CLASS_TEXT, wire};
+use crate::{CLASS_KEY, CLASS_TEXT, source, wire};
 
 /// How long the thread waits at most before it looks whether the camera is still wanted.
 const LOOK: Duration = Duration::from_millis(250);
 /// The longest the library may take to read one picture.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// The longest a caller waits for Windows to make the camera, a question to the user included. What
+/// Windows is asked cannot be broken off: until it answers, the thread, the pipes, and the lock of
+/// the camera stay, and then the camera is taken out again at once.
+const START: Duration = Duration::from_secs(60);
 /// How old a picture may be that somebody who just came is shown. An older one is from a page that
 /// stopped, and the library has black of its own.
 const FRESH: Duration = Duration::from_secs(1);
@@ -146,28 +152,57 @@ struct Latest {
     message: Vec<u8>,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     size: Size,
     latest: Mutex<Latest>,
     changed: Condvar,
     stop: AtomicBool,
     /// How many are sent the pictures.
     readers: AtomicUsize,
-    secret: String,
+    /// Whether the log says that a library of another camera came.
+    refused: AtomicBool,
 }
 
 impl Shared {
+    /// Stop serving.
+    fn end(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.changed.notify_all();
+    }
+
     fn latest(&self) -> MutexGuard<'_, Latest> {
         self.latest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Send each new picture to `library` until it is gone or the camera is, once it has shown that
-    /// it is this camera it was loaded for.
-    fn send(&self, library: &Connection) {
-        let mut said = [0; wire::SECRET];
-        match library.read(&mut said, Instant::now() + PATIENCE) {
-            Ok(length) if wire::knows(&said[..length], &self.secret) => {}
-            _ => return,
+    /// Show `picture`, NV12 of the camera's size; one of another length is passed over.
+    pub(crate) fn publish(&self, picture: &[u8]) {
+        let size = self.size;
+        if picture.len() != size.bytes() {
+            return;
+        }
+        let mut latest = self.latest();
+        latest.number += 1;
+        latest.at = Some(Instant::now());
+        let number = latest.number;
+        latest.message.resize(wire::HEADER + size.bytes(), 0);
+        wire::write_header(&mut latest.message, size, number);
+        latest.message[wire::HEADER..].copy_from_slice(picture);
+        drop(latest);
+        self.changed.notify_all();
+    }
+
+    /// Send each new picture to `library` until it is gone or the camera is, where it says that it
+    /// is the library of the camera `link`.
+    fn send(&self, library: &Connection, link: &str) {
+        let mut said = [0; wire::HELLO];
+        let Ok(length) = library.read(&mut said, Instant::now() + PATIENCE) else {
+            return;
+        };
+        if !wire::is_from(&said[..length], link) {
+            if length > 0 && !self.refused.swap(true, Ordering::Relaxed) {
+                warn!(target: "webcam", "A camera that is not this server's asked for pictures and gets none");
+            }
+            return;
         }
         let mut sent = {
             let latest = self.latest();
@@ -210,9 +245,9 @@ fn random(digits: usize) -> std::io::Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Pictures served over pipes to who knows the secret.
+/// Pictures served over pipes to the library of one camera.
 pub struct Feed {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
     name: String,
     listeners: Vec<Listener>,
 }
@@ -237,7 +272,7 @@ impl Feed {
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
             readers: AtomicUsize::new(0),
-            secret: random(wire::SECRET)?,
+            refused: AtomicBool::new(false),
         });
         Ok(Feed {
             shared,
@@ -261,26 +296,24 @@ impl Feed {
             )?;
             let name = HSTRING::from(&self.name);
             camera.SetString(&GUID::from_u128(wire::PIPE_KEY), &name)?;
-            let secret = HSTRING::from(&self.shared.secret);
-            camera.SetString(&GUID::from_u128(wire::SECRET_KEY), &secret)?;
             camera.SetString(&GUID::from_u128(wire::OWNER_KEY), &HSTRING::from(me))
         }
     }
 
-    /// Serve the library on every pipe, one connection after the other on each, until the camera is
-    /// to stop.
-    fn serve(&self) {
+    /// Serve the library of the camera `link` on every pipe, one connection after the other on each,
+    /// until the camera is to stop. One that came before the link was known has waited on its pipe.
+    fn serve(&self, link: &str) {
         thread::scope(|scope| {
             for listener in &self.listeners {
-                scope.spawn(|| self.serve_on(listener));
+                scope.spawn(|| self.serve_on(listener, link));
             }
         });
     }
 
-    fn serve_on(&self, listener: &Listener) {
+    fn serve_on(&self, listener: &Listener, link: &str) {
         while !self.shared.stop.load(Ordering::Acquire) {
             let by = Instant::now() + LOOK;
-            let served = listener.serve_one_until(by, |library| self.shared.send(library));
+            let served = listener.serve_one_until(by, |library| self.shared.send(library, link));
             if served.is_err() {
                 thread::sleep(LOOK);
             }
@@ -292,23 +325,34 @@ impl Feed {
 /// first, and take it from both as it ends.
 struct Only(HANDLE);
 
+/// Whether this process has the right, for a camera that is up or that Windows was asked for.
+static HELD: AtomicBool = AtomicBool::new(false);
+
 impl Only {
     fn new() -> std::result::Result<Only, String> {
         // SAFETY: the calls make a handle that is this value's to close, and ask what became of it.
         unsafe {
             let held = CreateMutexW(None, false, w!(r"Local\selkies-camera"));
             let there = GetLastError() == ERROR_ALREADY_EXISTS;
-            let held = Only(held.map_err(|e| format!("the lock of the camera: {e}"))?);
+            let held = held.map_err(|e| format!("the lock of the camera: {e}"))?;
             if there {
-                return Err("another Selkies server of this user has the camera".to_string());
+                let _ = CloseHandle(held);
+                return Err(if HELD.load(Ordering::Acquire) {
+                    "Windows has not answered yet for the camera it was asked for before"
+                } else {
+                    "another Selkies server of this user has the camera"
+                }
+                .to_string());
             }
-            Ok(held)
+            HELD.store(true, Ordering::Release);
+            Ok(Only(held))
         }
     }
 }
 
 impl Drop for Only {
     fn drop(&mut self) {
+        HELD.store(false, Ordering::Release);
         // SAFETY: this value's own handle.
         let _ = unsafe { CloseHandle(self.0) };
     }
@@ -317,9 +361,18 @@ impl Drop for Only {
 // SAFETY: a handle of the process, which any of its threads may close.
 unsafe impl Send for Only {}
 
+/// Keeps a camera served, and stops it with this value wherever that ends.
+struct Hold(Arc<Shared>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
 /// A camera applications of this user find beside the others, for as long as this value lives.
 pub struct Camera {
-    shared: Arc<Shared>,
+    hold: Hold,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -334,7 +387,7 @@ impl Camera {
         let make = maker().ok_or_else(|| Missing::Windows.to_string())?;
         let only = Only::new()?;
         let name = HSTRING::from(name);
-        Self::over(size, acl::LOCAL_SERVICE.to_string(), move |feed| {
+        Self::over(size, acl::LOCAL_SERVICE.to_string(), START, move |feed| {
             // SAFETY: the calls read the text and write the object, which is then called alone.
             let camera: IMFVirtualCamera = unsafe {
                 made(|out| {
@@ -354,16 +407,21 @@ impl Camera {
             feed.describe(&camera.0)?;
             // SAFETY: as above.
             unsafe { camera.0.Start(None::<&IMFAsyncCallback>)? };
-            Ok(camera)
+            // Windows gives the link as it starts the camera, and to the library before it is back here
+            let link = source::link(&camera.0).filter(|link| wire::is_link(link));
+            let link = link.ok_or_else(|| Error::new(E_UNEXPECTED, "it has no link"))?;
+            Ok((camera, link))
         })
     }
 
     /// A camera whose pictures `reader` gets, and which `make` makes known on the camera's own
-    /// thread, where what it returns is dropped at the end.
+    /// thread. It returns what is dropped at the end, and the link by which the camera's library is
+    /// known; until then a library that comes waits. The caller waits for `limit` at most.
     pub(crate) fn over<T>(
         size: Size,
         reader: String,
-        make: impl FnOnce(&Feed) -> Result<T> + Send + 'static,
+        limit: Duration,
+        make: impl FnOnce(&Feed) -> Result<(T, String)> + Send + 'static,
     ) -> std::result::Result<Camera, String> {
         let (tell, told) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -374,14 +432,15 @@ impl Camera {
                 let started = Feed::new(size, &reader)
                     .map_err(|e| format!("the pipe to the camera: {e}"))
                     .and_then(|feed| match make(&feed) {
-                        Ok(made) => Ok((made, feed)),
+                        Ok((made, link)) => Ok((made, link, feed)),
                         Err(error) => Err(refusal(&error)),
                     });
                 match started {
-                    Ok((made, feed)) => {
-                        if tell.send(Ok(feed.shared.clone())).is_ok() {
-                            feed.serve();
-                        }
+                    Ok((made, link, feed)) => {
+                        // Where nobody waits any more, what is sent goes, and stops the camera
+                        let _ = tell.send(Ok(Hold(feed.shared.clone())));
+                        drop(tell);
+                        feed.serve(&link);
                         drop(made);
                     }
                     Err(error) => {
@@ -390,42 +449,29 @@ impl Camera {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let shared = told
-            .recv()
-            .map_err(|_| "the camera's thread ended".to_string())??;
+        let hold = told
+            .recv_timeout(limit)
+            .map_err(|_| "Windows did not make the camera in time".to_string())??;
         Ok(Camera {
-            shared,
+            hold,
             thread: Some(thread),
         })
     }
 
     /// Show `picture`, NV12 of the camera's size; one of another length is passed over.
     pub fn publish(&self, picture: &[u8]) {
-        let size = self.shared.size;
-        if picture.len() != size.bytes() {
-            return;
-        }
-        let mut latest = self.shared.latest();
-        latest.number += 1;
-        latest.at = Some(Instant::now());
-        let number = latest.number;
-        latest.message.resize(wire::HEADER + size.bytes(), 0);
-        wire::write_header(&mut latest.message, size, number);
-        latest.message[wire::HEADER..].copy_from_slice(picture);
-        drop(latest);
-        self.shared.changed.notify_all();
+        self.hold.0.publish(picture);
     }
 
     /// Whether an application has the camera open.
     pub fn is_read(&self) -> bool {
-        self.shared.readers.load(Ordering::Acquire) > 0
+        self.hold.0.readers.load(Ordering::Acquire) > 0
     }
 }
 
 impl Drop for Camera {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
-        self.shared.changed.notify_all();
+        self.hold.0.end();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

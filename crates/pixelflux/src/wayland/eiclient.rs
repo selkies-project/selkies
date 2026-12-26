@@ -2403,10 +2403,10 @@ mod tests {
     }
 
     /// The refusal of a keymap change given up on, coming late, does not end the wait for the
-    /// change asked for after it. The first call is held until the second text has been handed
-    /// over, so the refusal lands while the second change waits, and each change gets
-    /// [`LATE_REFUSAL_LIMIT`]: a loaded machine can starve the fake's thread for longer than
-    /// [`KEYMAP_CYCLE_LIMIT`] once the setter is free.
+    /// change asked for after it. The first call is held until the worker has taken the second
+    /// text from its queue, which opens the second change, so the refusal lands while that change
+    /// waits, and each change gets [`LATE_REFUSAL_LIMIT`]: a loaded machine can starve the fake's
+    /// thread for longer than [`KEYMAP_CYCLE_LIMIT`] once the setter is free.
     #[test]
     fn a_late_refusal_of_a_change_given_up_on_leaves_the_next_one_alone() {
         let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
@@ -2422,7 +2422,12 @@ mod tests {
             "the first change is given up"
         );
         injector.type_text("é");
-        std::thread::sleep(Duration::from_millis(100));
+        let taken = || injector.queue.lock().unwrap().is_empty();
+        let deadline = std::time::Instant::now() + PATIENCE;
+        while !taken() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(taken(), "the worker takes the second text");
         mutter.let_go.store(true, Ordering::Relaxed);
         assert_eq!(mutter.wait_typed("é"), "é");
     }

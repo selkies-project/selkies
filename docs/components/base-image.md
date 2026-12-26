@@ -74,7 +74,7 @@ docker run --rm -it --shm-size=2g -p 8080:8080 \
   ghcr.io/selkies-project/selkies/desktop:main-ubuntu26.04
 ```
 
-The repository's [`docker-compose.yml`](https://github.com/selkies-project/selkies/tree/main/docker-compose.yml) does the same for the `desktop` service, and builds every image here; [Development](../development.md#local-builds) describes it. A change to `pixelflux` or `pcmflux` reaches the container through the server built in the mounted tree, against that checkout through a `[patch]` in a Cargo configuration outside the repository ([Development](../development.md#agentic-development)).
+The repository's [`docker-compose.yml`](https://github.com/selkies-project/selkies/tree/main/docker-compose.yml) does the same for the `desktop` service, and builds every image here; [Development](../development.md#local-builds) describes it. A change to `pixelflux` or `pcmflux` reaches the container the same way, through the server built in the mounted tree, which links both from it ([Development](../development.md#agentic-development)).
 
 ## Building a desktop on it
 

@@ -140,6 +140,8 @@ pub enum FileStatus {
     Send,
     /// It has the whole file.
     Done,
+    /// It could not make or write the file.
+    Failed,
     /// It does not take the file, for the reason given.
     Refused(&'static str),
 }
@@ -251,7 +253,7 @@ impl FromGuest {
                     5 => FileStatus::Refused("the virtual machine's session is locked"),
                     6 => FileStatus::Refused("nobody is logged in to the virtual machine"),
                     7 => FileStatus::Refused("the virtual machine's agent takes no files"),
-                    _ => FileStatus::Refused("the virtual machine could not write the file"),
+                    _ => FileStatus::Failed,
                 },
             }),
             _ => None,

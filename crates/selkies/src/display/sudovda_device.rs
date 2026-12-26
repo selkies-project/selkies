@@ -319,6 +319,12 @@ pub fn owns(name: &str) -> bool {
     NAMES.lock().iter().any(named)
 }
 
+/// Whether there is a monitor made to be the primary display.
+pub fn has_primary() -> bool {
+    let [own, _] = &*NAMES.lock();
+    own.is_some()
+}
+
 /// Whether the display `name` is the one made to be the primary.
 pub fn owns_as_primary(name: &str) -> bool {
     let [own, _] = &*NAMES.lock();

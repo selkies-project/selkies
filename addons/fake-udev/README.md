@@ -65,45 +65,11 @@ LD_PRELOAD=./libudev.so.1 /path/to/your/application [application_args]
 
 The application should then discover and interact with the virtual gamepads as if they were reported by the system's `libudev`, alongside everything the system's `libudev` reports itself.
 
-## Creating Device Nodes (Manual Step)
+Preload it by its path, and never install it as `libudev.so.1` in a library directory of the system: there it would take the place of the system's own for every program.
 
-This fake `libudev` library informs applications that device nodes like `/dev/input/js0` or `/dev/input/event1000` exist. However, **it does not create these nodes in the filesystem.** If your application attempts to `open()` these device nodes, they must actually exist.
+## Device Nodes
 
-You can create these dummy device nodes manually using `mknod` and set appropriate permissions. These nodes will not be backed by real hardware drivers but will allow `open()` calls to succeed.
-
-**Important:** These commands typically require root privileges (e.g., run with `sudo`).
-
-The major number for input devices is generally 13.
-*   Minor numbers for `/dev/input/jsX` are `0` through `X`.
-*   Minor numbers for `/dev/input/eventX` are `64 + X`.
-
-```
-# Create /dev/input directory if it doesn't exist
-sudo mkdir -p /dev/input
-
-# Create js device nodes (Major 13, Minor 0-3)
-sudo mknod /dev/input/js0 c 13 0
-sudo mknod /dev/input/js1 c 13 1
-sudo mknod /dev/input/js2 c 13 2
-sudo mknod /dev/input/js3 c 13 3
-
-# Create event device nodes (Major 13, Minor 64 + event_id)
-# event1000 (minor 64+1000 = 1064)
-sudo mknod /dev/input/event1000 c 13 1064
-# event1001 (minor 64+1001 = 1065)
-sudo mknod /dev/input/event1001 c 13 1065
-# event1002 (minor 64+1002 = 1066)
-sudo mknod /dev/input/event1002 c 13 1066
-# event1003 (minor 64+1003 = 1067)
-sudo mknod /dev/input/event1003 c 13 1067
-
-# Set permissions (e.g., world-readable/writable for simplicity in testing)
-sudo chmod 0666 /dev/input/js{0,1,2,3}
-sudo chmod 0666 /dev/input/event100{0,1,2,3}
-
-# Verify (optional)
-ls -l /dev/input/js* /dev/input/event100*
-```
+This library makes applications find the pads. Opening one (`/dev/input/js0`, `/dev/input/event1000`) is the work of the [Input Interposer](../input-interposer/README.md), preloaded beside it, which answers for those paths whether or not a file is there. Make no nodes for them by hand: a node with a pad's numbers leads to a device of the kernel's, if any, and never to the pad.
 
 ## Debugging
 

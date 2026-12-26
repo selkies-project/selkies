@@ -52,6 +52,13 @@
 //! the steer as what waits does (`left_out_frames`), and keeps the writer pacing (`Waiting`)
 //! until the stream fits.
 //!
+//! A frame that refines a still screen is not left out but not coded: the encoder asks before each
+//! (`VideoRelay::cleanup_room`), and codes it where a page has room (`cleanup_goes`). Left out at
+//! 60 a second on a path that lost 3 % of its segments, such frames ran past the encoder's
+//! references within a round trip or two, and the key frame that answered them, coarse at the cut
+//! rate, crossed no sooner than the next run was as long: a still page of text fell from 47 dB to
+//! 20 and stayed there.
+//!
 //! Where the encoder names the frame each one predicts from (a whole-frame session; the wire
 //! header's last field), a page that does not own its display is served as a selective
 //! forwarding unit serves a receiver on a narrow link: one stream for every page, each sent
@@ -332,6 +339,39 @@ pub trait RelayHost: Send + Sync {
     ) -> Option<Arc<Mutex<DisplayLink>>>;
 }
 
+/// What a relay answers the encoder before a frame of a still screen's cleanup
+/// (`VideoRelay::cleanup_room`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanupWord {
+    /// The frame goes out at once.
+    Room,
+    /// The path has no room: the frame would be left out, as part of a run the encoder still
+    /// predicts past.
+    Full,
+    /// The path has no room and its run is at the encoder's reach: one more frame left out and
+    /// the run is answered with a key frame, for every page of the display.
+    Reached,
+}
+
+/// Whether a cleanup frame is coded, by the word of each page's relay: where any page has room
+/// for it, so none waits for a slower one, unless a slower one's run is at the encoder's reach,
+/// which its room ends, or its recovery window. A display no page streams codes as ever.
+pub fn cleanup_goes(words: impl IntoIterator<Item = CleanupWord>) -> bool {
+    let mut words = words.into_iter().peekable();
+    if words.peek().is_none() {
+        return true;
+    }
+    let mut room = false;
+    for word in words {
+        match word {
+            CleanupWord::Room => room = true,
+            CleanupWord::Full => {}
+            CleanupWord::Reached => return false,
+        }
+    }
+    room
+}
+
 struct Inner {
     backlog: VecDeque<RelayItem>,
     backlog_bytes: usize,
@@ -360,6 +400,11 @@ struct Inner {
     cascade: bool,
     /// When a frame was last forced past a run in a cascade (`forward`).
     cascade_forced: Option<f64>,
+    /// When the encoder was last told the path has room for a cleanup frame
+    /// (`VideoRelay::cleanup_room`): the next frame is that one, and goes though the path turned
+    /// late as it was coded, one before it is still on its way out of this host, or it came out
+    /// larger than the one asked about.
+    granted: Option<f64>,
     /// The open run, in a cascade and past the encoder's references, waits to be told until
     /// nothing is in flight (`repair`).
     alone_wait: bool,
@@ -543,6 +588,7 @@ impl VideoRelay {
                 forced: None,
                 cascade: false,
                 cascade_forced: None,
+                granted: None,
                 alone_wait: false,
                 lost_paced: false,
                 since_key: 0,
@@ -877,7 +923,11 @@ impl VideoRelay {
         // path that takes them one at a time.
         let owner = self.host.owns_display(self.client.id, &self.display_id);
         let paced = owner && pacing.paced;
-        let room = paced.then(|| pacing.room && self.frames_ahead(inner) == 0);
+        let granted = inner
+            .granted
+            .take()
+            .is_some_and(|granted| at - granted <= VIDEO_RELAY_PACED_SECONDS);
+        let room = paced.then(|| granted || (pacing.room && self.frames_ahead(inner) == 0));
         // The frame a `frame_num` wrap falls on goes whatever the room, as to any page.
         let full = room == Some(false) && !kept;
         // So does the frame predicting past a run told with no room, one at a time: the
@@ -951,6 +1001,39 @@ impl VideoRelay {
     fn end_run(&self, inner: &mut Inner, event: RunEvent) {
         if inner.end_lost() {
             self.count(event);
+        }
+    }
+
+    /// Whether this client's path takes a frame of `len` bytes of a still screen's cleanup now,
+    /// asked before the encoder codes it (`CaptureSettings::cleanup_room`). A `gated` owner is
+    /// sent nothing, so it has none. The frame coded on this word goes whatever it came to
+    /// (`Inner::granted`).
+    pub fn cleanup_room(&self, len: usize, gated: bool) -> CleanupWord {
+        // Read before this relay's lock is taken, as in `run`.
+        let pacing = self.client.bulk_pacing(VIDEO_RELAY_PACED_SECONDS, len);
+        let owner = self.host.owns_display(self.client.id, &self.display_id);
+        let mut inner = self.inner.lock();
+        let room = if gated {
+            false
+        } else if owner {
+            let ahead = self.frames_ahead(&mut inner);
+            if pacing.paced {
+                pacing.room && ahead == 0
+            } else {
+                ahead < VIDEO_RELAY_ROOM_FRAMES
+            }
+        } else {
+            !inner.tracked || self.room(&mut inner)
+        };
+        if room {
+            inner.granted = Some(now());
+            CleanupWord::Room
+        } else if inner.lost_run >= VIDEO_RELAY_REACH_FRAMES
+            && now() - inner.lost_since <= VIDEO_RELAY_LOST_RECOVERY_SECONDS
+        {
+            CleanupWord::Reached
+        } else {
+            CleanupWord::Full
         }
     }
 
@@ -2062,6 +2145,76 @@ mod tests {
         key_out: false,
         empty: false,
     };
+
+    /// The frame the encoder coded on the relay's word goes though the path turned late since; the
+    /// one after it is left out as any other.
+    #[tokio::test]
+    async fn a_cleanup_frame_coded_on_the_relays_word_goes() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        r.relay.offer(key(1));
+        r.hand(1);
+        r.drained();
+        assert_eq!(r.relay.cleanup_room(400, true), CleanupWord::Full, "gated");
+        for n in 2..2 + ROOM as u16 {
+            assert_eq!(r.relay.cleanup_room(400, false), CleanupWord::Room);
+            r.relay.offer_paced(delta(n, n - 1), HELD);
+        }
+        assert_eq!(
+            (r.ids(), r.relay.lost_first()),
+            (vec![2, 3, 4], None),
+            "behind one on its way out too"
+        );
+        assert_eq!(
+            r.relay.cleanup_room(400, false),
+            CleanupWord::Full,
+            "but none is coded to stand in the queue of a path on time"
+        );
+        r.hand(ROOM);
+        r.drained();
+        r.relay.offer_paced(delta(5, 4), HELD);
+        assert_eq!((r.ids(), r.relay.lost_first()), (vec![], Some(5)));
+        assert_eq!(r.relay.cleanup_room(400, false), CleanupWord::Room);
+        advance(VIDEO_RELAY_PACED_SECONDS * 2.0);
+        r.relay.offer_paced(delta(6, 4), HELD);
+        assert!(
+            r.ids().is_empty(),
+            "a word is good for the frame after it alone"
+        );
+    }
+
+    /// A run at the encoder's reach stops the cleanup of every page until its page has room, or
+    /// its recovery window passed.
+    #[tokio::test]
+    async fn a_run_at_the_encoders_reach_holds_the_cleanup_for_its_window() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        r.relay.offer(key(1));
+        r.hand(1);
+        r.drained();
+        for n in 2..2 + REACH as u16 {
+            assert_eq!(r.relay.cleanup_room(400, true), CleanupWord::Full);
+            r.relay.offer_paced(delta(n, n - 1), HELD);
+        }
+        assert_eq!(r.relay.cleanup_room(400, true), CleanupWord::Reached);
+        advance(VIDEO_RELAY_LOST_RECOVERY_SECONDS + 0.1);
+        assert_eq!(r.relay.cleanup_room(400, true), CleanupWord::Full);
+    }
+
+    #[test]
+    fn a_cleanup_frame_goes_where_any_page_has_room_and_none_is_at_its_reach() {
+        use CleanupWord::{Full, Reached, Room};
+        for (words, goes) in [
+            (&[][..], true),
+            (&[Room], true),
+            (&[Full], false),
+            (&[Full, Room], true),
+            (&[Full, Full], false),
+            (&[Room, Reached], false),
+        ] {
+            assert_eq!(cleanup_goes(words.iter().copied()), goes, "{words:?}");
+        }
+    }
 
     #[tokio::test]
     async fn the_owner_behind_a_paced_path_is_sent_a_frame_only_as_there_is_room() {

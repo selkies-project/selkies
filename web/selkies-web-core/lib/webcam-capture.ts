@@ -33,7 +33,8 @@
  * sources.
  * @module
  */
-import { asError, isRecord } from "./narrow.ts";
+import type { ServerSettingEntry } from "./conditional-settings.ts";
+import { asError, isRecord, numberOr } from "./narrow.ts";
 
 /** Codec id of independent JPEG frames, as the server's webcam module numbers them. */
 export const WEBCAM_CODEC_MJPEG = 0;
@@ -54,8 +55,8 @@ interface EncoderCandidate {
   id: number;
   /** The name the `webcam_encoder` setting and the logs use. */
   name: string;
-  /** The WebCodecs codec string. */
-  codec: string;
+  /** The WebCodecs codec strings at the levels 3.1, 4, and 5.1; one where the codec has no levels. */
+  codecs: string[];
   /** The bitstream format the codec is configured with. */
   extra: Pick<VideoEncoderConfig, 'avc' | 'hevc'>;
 }
@@ -68,12 +69,29 @@ interface EncoderCandidate {
  * are slower still, and H.265 exists only where the platform encodes it.
  */
 const ENCODER_CANDIDATES: EncoderCandidate[] = [
-  { id: WEBCAM_CODEC_H264, name: "h264", codec: "avc1.42E01F", extra: { avc: { format: "annexb" } } },
-  { id: WEBCAM_CODEC_VP8, name: "vp8", codec: "vp8", extra: {} },
-  { id: WEBCAM_CODEC_VP9, name: "vp9", codec: "vp09.00.31.08", extra: {} },
-  { id: WEBCAM_CODEC_AV1, name: "av1", codec: "av01.0.05M.08", extra: {} },
-  { id: WEBCAM_CODEC_H265, name: "h265", codec: "hev1.1.6.L93.B0", extra: { hevc: { format: "annexb" } } },
+  { id: WEBCAM_CODEC_H264, name: "h264", codecs: ["avc1.42E01F", "avc1.42E028", "avc1.42E033"], extra: { avc: { format: "annexb" } } },
+  { id: WEBCAM_CODEC_VP8, name: "vp8", codecs: ["vp8"], extra: {} },
+  { id: WEBCAM_CODEC_VP9, name: "vp9", codecs: ["vp09.00.31.08", "vp09.00.40.08", "vp09.00.51.08"], extra: {} },
+  { id: WEBCAM_CODEC_AV1, name: "av1", codecs: ["av01.0.05M.08", "av01.0.08M.08", "av01.0.13M.08"], extra: {} },
+  { id: WEBCAM_CODEC_H265, name: "h265", codecs: ["hev1.1.6.L93.B0", "hev1.1.6.L120.B0", "hev1.1.6.L153.B0"], extra: { hevc: { format: "annexb" } } },
 ];
+
+/**
+ * The codec string of a candidate for one picture size: Chromium refuses H.264
+ * whose picture is larger than the level the string names. The levels end at
+ * 1280x720, 1920x1080, and 4096x2304, counted in macroblocks. The rate is not
+ * counted: the webcam's 30 pictures a second pass a level's own limit only
+ * above 4096x2048, and Chromium encodes those too. Stringified into the encode
+ * worker: keep it self-contained.
+ * @param candidate The codec to name.
+ * @param w Width of the encoded picture.
+ * @param h Height of the encoded picture.
+ * @returns The WebCodecs codec string.
+ */
+function codecFor(candidate: EncoderCandidate, w: number, h: number): string {
+  const blocks = Math.ceil(w / 16) * Math.ceil(h / 16);
+  return candidate.codecs[blocks <= 3600 ? 0 : blocks <= 8192 ? 1 : 2] || candidate.codecs[0];
+}
 
 /** What the encode worker posts to the page. */
 type EncodeWorkerMessage =
@@ -309,6 +327,7 @@ const PACE_BEHIND_RATIO = ${PACE_BEHIND_RATIO};
 const PACE_LAG_INTERVALS = ${PACE_LAG_INTERVALS};
 const PROBE_COLOR_TOLERANCE = ${PROBE_COLOR_TOLERANCE};
 const createLagGauge = ${createLagGauge.toString()};
+const codecFor = ${codecFor.toString()};
 const KEYFRAME_INTERVAL_MS = ${KEYFRAME_INTERVAL_MS};
 const HAS_FRAME_ORIENTATION = ${HAS_FRAME_ORIENTATION};
 // Frames taken from the camera to measure the candidates with, how long to wait
@@ -337,11 +356,24 @@ let paceOffered = 0, paceBehind = 0, lag = null;
 let orientation = { rotation: 0, flip: false }, derived = null;
 
 function encoderConfig(c, w, h) {
-  return { codec: c.codec, width: w, height: h, bitrate, framerate: fps, latencyMode: 'realtime', ...c.extra };
+  return { codec: codecFor(c, w, h), width: w, height: h, bitrate, framerate: fps, latencyMode: 'realtime', ...c.extra };
+}
+
+// Leaves the codec for the next rung; the page takes the JPEG one when this list runs out.
+function leaveCodec() {
+  closeEncoder();
+  candIndex++;
+  if (candIndex >= CANDIDATES.length) self.postMessage({ type: 'exhausted' });
+}
+
+function closeEncoder() {
+  try { if (encoder && encoder.state !== 'closed') encoder.close(); } catch (err) {}
+  encoder = null; encodedSize = null; lag = null;
 }
 
 async function makeEncoder(w, h, latched) {
   configuring = true;
+  closeEncoder();
   while (candIndex < CANDIDATES.length) {
     cand = CANDIDATES[candIndex];
     let support = null;
@@ -360,7 +392,7 @@ async function makeEncoder(w, h, latched) {
           if (wirePort) wirePort.postMessage(framed, [buf]);
           else self.postMessage({ type: 'chunk', ...framed }, [buf]);
         },
-        error: (err) => { try { encoder && encoder.close(); } catch (x) {} encoder = null; encodedSize = null; lag = null; candIndex++; },
+        error: () => { if (encoder === enc) leaveCodec(); },
       });
       enc.configure(support.config || encoderConfig(cand, w, h));
       encoder = enc; encodedSize = { w: w, h: h, rotation: latched.rotation, flip: latched.flip };
@@ -387,13 +419,10 @@ function encodeWith(frame, w, h) {
     paceOffered = 0; paceBehind = 0;
     // Dropping or delaying this much of the camera is what a codec this
     // engine cannot encode in real time looks like: a core at full tilt and
-    // a receiver falling behind. Take the next rung; the page takes the JPEG
-    // one when this list runs out.
+    // a receiver falling behind.
     if (slow) {
       self.postMessage({ type: 'slow', codec: cand ? cand.name : '' });
-      try { if (encoder && encoder.state !== 'closed') encoder.close(); } catch (err) {}
-      encoder = null; encodedSize = null; lag = null; candIndex++;
-      if (candIndex >= CANDIDATES.length) self.postMessage({ type: 'exhausted' });
+      leaveCodec();
       frame.close();
       return;
     }
@@ -406,7 +435,7 @@ function encodeWith(frame, w, h) {
     encoder.encode(frame, { keyFrame: keyFrame });
     if (lag) lag.sent(frame.timestamp, now);
     if (keyFrame) { lastKeyframeMs = now; forceKeyframe = false; }
-  } catch (err) { try { encoder.close(); } catch (x) {} encoder = null; encodedSize = null; lag = null; candIndex++; }
+  } catch (err) { leaveCodec(); }
   frame.close();
 }
 
@@ -523,7 +552,7 @@ async function colorError(frame, chunks, c) {
     const want = regionMeans(frame, w, h);
     let failed = false;
     const dec = new VideoDecoder({ output: (f) => decoded.push(f), error: () => { failed = true; } });
-    dec.configure({ codec: c.codec });
+    dec.configure({ codec: codecFor(c, w, h) });
     for (let i = 0; i < chunks.length; i++) {
       dec.decode(new EncodedVideoChunk({ type: chunks[i].key ? 'key' : 'delta', timestamp: chunks[i].ts, data: chunks[i].data }));
     }
@@ -649,6 +678,20 @@ async function runProbe(w, h) {
   self.postMessage({ type: 'probed', codec: CANDIDATES[best].name, rate: Math.round(bestRate) });
 }
 `;
+
+/**
+ * The size of the server's camera, which the browser's is asked for, so that a
+ * picture of that size is neither scaled up nor put between bars there.
+ * @param settings The `server_settings` payload.
+ * @returns `webcam_width` and `webcam_height`, each undefined where it names no size.
+ */
+export function webcamSizeOf(settings: Record<string, ServerSettingEntry>): { width: number | undefined; height: number | undefined } {
+  const size = (key: string): number | undefined => {
+    const value = numberOr(settings[key]?.value);
+    return value !== undefined && value > 0 ? value : undefined;
+  };
+  return { width: size("webcam_width"), height: size("webcam_height") };
+}
 
 export interface WebcamCaptureOptions {
   /** Delivers one encoded frame. `rotation` (clockwise degrees) and `flip` */
@@ -1150,7 +1193,7 @@ export class WebcamCapture {
           clearTimeout(timer);
           this._logPath(m.rate !== undefined
             ? `encode: no codec kept up with the camera (${m.codec} reached ${m.rate} fps against ${this.fps} asked for); encoding JPEG instead`
-            : "encode: no codec kept up with the camera; encoding JPEG instead");
+            : "encode: no codec is left for the camera; encoding JPEG instead");
           const wasSource = this._workerIsSource;
           this._stopEncodeWorker();
           this._candidateIndex = this._encoderCandidates.length;
@@ -1639,7 +1682,7 @@ export class WebcamCapture {
     while (this._candidateIndex < this._encoderCandidates.length) {
       const cand = this._encoderCandidates[this._candidateIndex];
       const config: VideoEncoderConfig = {
-        codec: cand.codec,
+        codec: codecFor(cand, w, h),
         width: w,
         height: h,
         bitrate: this.bitrate,
@@ -1670,7 +1713,7 @@ export class WebcamCapture {
         this._encoderCodec = cand;
         this._encodedSize = { w, h, rotation, flip };
         this._forceKeyframe = true;
-        this._logPath(`encoder: ${cand.name} (${cand.codec}) at ${w}x${h}`);
+        this._logPath(`encoder: ${cand.name} (${config.codec}) at ${w}x${h}`);
         return;
       } catch (error) {
         this._candidateIndex++;

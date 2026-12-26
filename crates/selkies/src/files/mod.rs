@@ -35,6 +35,7 @@ pub mod confine;
 #[cfg(any(windows, test))]
 pub mod copied;
 pub mod credit;
+mod delivery;
 #[cfg_attr(windows, path = "dialogs_win.rs")]
 pub mod dialogs;
 pub mod gauge;
@@ -72,6 +73,7 @@ use axum::response::{IntoResponse, Response};
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::{Map, Value as Json, json};
+use tokio::sync::oneshot;
 
 pub use confine::{FileRoot, WalkError, file_parts};
 pub use pacing::{
@@ -172,12 +174,18 @@ pub trait Recipient: Send + Sync {
     ///
     /// The reason, for the page.
     fn ready(&self) -> Result<(), String>;
-    /// Hand over the upload `name` under the root, which the page is not told has ended before.
+    /// Hand over the upload `name` under the root, however long that takes; the page is told that it
+    /// goes on, and not that it has ended before. `begun` is told once it no longer waits for
+    /// others before it.
     ///
     /// # Errors
     ///
     /// Why it was not taken, for the page.
-    fn deliver<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), String>>;
+    fn deliver<'a>(
+        &'a self,
+        name: &'a str,
+        begun: oneshot::Sender<()>,
+    ) -> BoxFuture<'a, Result<(), String>>;
 }
 
 /// What the routes reach outside this module; the integrator fills it in.
@@ -267,6 +275,8 @@ pub struct FilesState {
     /// The adaptive allowance every upload shares.
     pub upload_pacer: Arc<TransferPacer>,
     pub(crate) chunked: Mutex<HashMap<PathBuf, ChunkState>>,
+    /// The uploads on their way to whom they are for.
+    pub(crate) deliveries: delivery::Deliveries,
     /// Folder packs run at most two at a time: each stages a full copy of the folder on disk.
     pub(crate) archive_pool: Arc<tokio::sync::Semaphore>,
     /// The audio capture of the recording in progress. A start and a stop each hold the lock
@@ -313,6 +323,7 @@ impl FilesState {
             download_pacer: Arc::new(TransferPacer::adaptive()),
             upload_pacer: Arc::new(TransferPacer::adaptive()),
             chunked: Mutex::new(HashMap::new()),
+            deliveries: delivery::Deliveries::default(),
             archive_pool: Arc::new(tokio::sync::Semaphore::new(2)),
             recording_audio: tokio::sync::Mutex::new(None),
             hooks: Mutex::new(hooks),

@@ -103,6 +103,8 @@ struct Job {
     keyframe: bool,
     orientation: Orientation,
     data: Vec<u8>,
+    /// A frame others are predicted from was dropped before this one.
+    after_gap: bool,
 }
 
 struct QueueState {
@@ -208,6 +210,11 @@ impl Queue {
             None
         };
         st.jobs.push_back(job);
+        if let Some(evicted) = &evicted
+            && let Some(next) = st.jobs.front_mut()
+        {
+            next.after_gap = evicted.after_gap || evicted.codec.is_inter_coded();
+        }
         drop(st);
         self.cv.notify_one();
         evicted
@@ -474,6 +481,7 @@ fn worker(cfg: WorkerConfig) {
             }
             Popped::Closed => break,
         };
+        need_keyframe |= job.after_gap;
         if mjpeg_device && job.codec == Codec::Jpeg && job.orientation.is_upright() {
             // The device speaks the uplink's own format: an upright frame of the device's
             // size is published as received, undecoded; any other goes through decode and fit.
@@ -763,6 +771,7 @@ impl VirtualCamera {
             keyframe,
             orientation,
             data: buf,
+            after_gap: false,
         }) {
             self.stats.dropped.fetch_add(1, Ordering::Relaxed);
             if evicted.codec.is_inter_coded() {
@@ -1071,7 +1080,8 @@ mod tests {
                 codec: Codec::H264,
                 keyframe: true,
                 orientation: Orientation::UPRIGHT,
-                data: vec![1]
+                data: vec![1],
+                after_gap: false,
             })
             .is_none()
         );
@@ -1080,7 +1090,8 @@ mod tests {
                 codec: Codec::H264,
                 keyframe: false,
                 orientation: Orientation::UPRIGHT,
-                data: vec![2]
+                data: vec![2],
+                after_gap: false,
             })
             .is_none()
         );
@@ -1090,6 +1101,7 @@ mod tests {
                 keyframe: false,
                 orientation: Orientation::UPRIGHT,
                 data: vec![3],
+                after_gap: false,
             })
             .unwrap();
         assert_eq!(evicted.data, vec![1]);
@@ -1097,7 +1109,15 @@ mod tests {
             Popped::Job(j) => j.data,
             _ => panic!("no job"),
         };
-        assert_eq!(data(q.pop_within(Duration::ZERO)), vec![2]);
+        let after = match q.pop_within(Duration::ZERO) {
+            Popped::Job(j) => j,
+            _ => panic!("no job"),
+        };
+        assert_eq!(after.data, vec![2]);
+        assert!(
+            after.after_gap,
+            "the frame after the dropped one has lost its reference"
+        );
         assert_eq!(data(q.pop_within(Duration::ZERO)), vec![3]);
         q.close();
         assert!(matches!(q.pop_within(Duration::ZERO), Popped::Closed));

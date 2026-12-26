@@ -1,0 +1,407 @@
+#!/bin/sh
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Prove a session of the native client from end to end: a server on this machine
+# shows a desktop of four colored fields (tests/tools/x11_fields.c), the client
+# connects to it, and then
+#   - the four fields stand in the client's picture, each in its place,
+#   - a tap in the middle of a field is a click at that place of the desktop,
+#   - text typed at the client arrives,
+#   - on Android, a word tapped on the system's keyboard, which composes it, arrives.
+# Each is said by itself, and the script fails if any is missing that is not named as pending.
+#
+# Where the client runs:
+#   android        the installed package, on the device or emulator adb reaches,
+#                  whose 10.0.2.2 is this machine
+#   x11 <program>  the program for Linux, on an X server of its own
+#   ios            the installed bundle, on the simulator that runs
+#   macos <image>  the program of the disk image, on this Mac
+#
+# The server does not run on a Mac. There a recording of one is played
+# (crates/selkies-client-core/examples/replay.rs), which proves the picture alone.
+#
+# Usage: verify-client-session.sh <server program> <folder for logs and pictures> android|x11|ios|macos [<program>]
+#   SELKIES_SESSION_REPLAY    a recording to play in place of a server: the server program is then
+#                             the example `replay`
+#   SELKIES_SESSION_RECORDER  the example `replay`, to record the session: the client connects
+#                             through it, and the folder's `session` is the recording
+#   SELKIES_SESSION_DISPLAYS  the numbers of the two X servers ("91 92")
+#   SELKIES_SESSION_PORT      the server's port (18480)
+#   SELKIES_SESSION_PENDING   what the client cannot do there yet, of "tap", "text", "away",
+#                             "copies", "keyboard", "full", and "link": tried all the same, and a warning where it fails
+set -eu
+
+SERVER="${1:?usage: verify-client-session.sh <server program> <folder> android|x11 [<program>]}"
+OUT="${2:?names no folder}"
+WHERE="${3:?android or x11}"
+PROGRAM="${4:-}"
+PORT="${SELKIES_SESSION_PORT:-18480}"
+DISPLAYS="${SELKIES_SESSION_DISPLAYS:-91 92}"
+DESK=":${DISPLAYS% *}"
+SEEN=":${DISPLAYS#* }"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+TOOLS="${HERE}/../../tests/tools"
+REPLAY="${SELKIES_SESSION_REPLAY:-}"
+RECORDER="${SELKIES_SESSION_RECORDER:-}"
+CLIENTS_PORT="${PORT}"
+[ -z "${RECORDER}" ] || CLIENTS_PORT=$((PORT + 1))
+NAME=org.selkies.client
+TEXT=hello42
+mkdir -p "${OUT}"
+OUT="$(cd "${OUT}" && pwd)"
+started=
+failed=
+volume=
+trap 'end' EXIT
+
+end() {
+    # shellcheck disable=SC2086  # the numbers of the processes, one word each
+    [ -z "${started}" ] || kill ${started} 2> /dev/null || true
+    [ -z "${volume}" ] || hdiutil detach -quiet -force "${volume}" || true
+}
+
+# Says that $1, one of "picture", "away", "tap", "text", "copies", "keyboard", "full", and "link", failed, and with what: $2
+fail() {
+    case " ${SELKIES_SESSION_PENDING:-} " in
+        *" $1 "*) echo "::warning::pending: $2" ;;
+        *) echo "::error::$2"; failed=1 ;;
+    esac
+}
+
+# --- the client's side: what it is started with, looked at with and touched with ---
+
+# A link from elsewhere asks the user first, so the address is given in the ways that are the
+# user's own: the program's options, and on Android the property that only adb's shell can set
+HERE_ADDRESS="http://127.0.0.1:${CLIENTS_PORT}"
+
+case "${WHERE}" in
+    android)
+        EMULATED="selkies://connect?url=http://10.0.2.2:${CLIENTS_PORT}&username=u&password=p"
+        launch() {
+            adb shell am force-stop "${NAME}"
+            adb logcat -c
+            adb shell "setprop debug.selkies.open '${EMULATED}'"
+            adb shell am start -W -n "${NAME}/android.app.NativeActivity"
+        }
+        look() { adb exec-out screencap > "$1.raw"; adb exec-out screencap -p > "$1.png"; }
+        leave() { adb shell input keyevent KEYCODE_HOME; }
+        back() { adb shell am start -W -n "${NAME}/android.app.NativeActivity"; }
+        tap() { adb shell input tap "$1" "$2"; }
+        write() { adb shell input text "$1"; }
+        # What the program wrote, what the system said of it, and where each of its threads is
+        said() {
+            process="$(adb shell pidof "${NAME}" || true)"
+            adb logcat -d | grep -E " ${process:-none} |DEBUG  *:|AndroidRuntime|RustStdoutStderr|ANR " | tail -n 120
+            [ -n "${process}" ] || { echo "the program is gone"; return 0; }
+            adb root > /dev/null 2>&1 && adb wait-for-device || true
+            adb shell debuggerd -b "${process}" | grep -vE '^ *$|/apex/com.android.art' | head -n 400 || true
+        }
+        ;;
+    x11)
+        launch() {
+            Xvfb "${SEEN}" -screen 0 540x1100x24 -nolisten tcp > /dev/null 2>&1 &
+            started="${started} $!"
+            sleep 2
+            DISPLAY="${SEEN}" "${PROGRAM:?names no program}" --data-dir "${OUT}/data" \
+                --connect "${HERE_ADDRESS}" --username u --password p > "${OUT}/client.log" 2>&1 &
+            started="${started} $!"
+        }
+        look() {
+            printf '\034\002\000\000\114\004\000\000\000\000\000\000\000\000\000\000' > "$1.raw"
+            ffmpeg -loglevel error -f x11grab -video_size 540x1100 -i "${SEEN}" -frames:v 1 \
+                -f rawvideo -pix_fmt rgba - >> "$1.raw"
+            ffmpeg -loglevel error -y -f x11grab -video_size 540x1100 -i "${SEEN}" -frames:v 1 "$1.png"
+        }
+        tap() { DISPLAY="${SEEN}" xdotool mousemove "$1" "$2" sleep 0.3 click 1; }
+        # Without a window manager, nothing gives the window the focus
+        write() {
+            window="$(DISPLAY="${SEEN}" xdotool search --onlyvisible --name . | tail -n 1)"
+            DISPLAY="${SEEN}" xdotool windowfocus --sync "${window}" sleep 0.3 type --delay 80 "$1"
+        }
+        said() { tail -n 80 "${OUT}/client.log"; }
+        ;;
+    ios)
+        launch() {
+            xcrun simctl launch --terminate-running-process --stdout="${OUT}/client.log" --stderr="${OUT}/client.log" \
+                booted "${NAME}" --connect "${HERE_ADDRESS}" --username u --password p
+        }
+        look() {
+            xcrun simctl io booted screenshot --type=bmp "$1.raw"
+            xcrun simctl io booted screenshot "$1.png"
+        }
+        leave() { xcrun simctl launch booted com.apple.Preferences; }
+        back() { xcrun simctl launch booted "${NAME}"; }
+        said() { tail -n 80 "${OUT}/client.log"; }
+        ;;
+    macos)
+        launch() {
+            volume="$(mktemp -d)"
+            hdiutil attach -quiet -nobrowse -readonly -mountpoint "${volume}" "${PROGRAM:?names no disk image}"
+            "${volume}/Selkies Client.app/Contents/MacOS/selkies-client" --data-dir "${OUT}/data" \
+                --connect "${HERE_ADDRESS}" --username u --password p > "${OUT}/client.log" 2>&1 &
+            started="${started} $!"
+        }
+        look() {
+            # A Mac that is busy may have no picture of its display to give for a while
+            for _ in 1 2 3 4 5; do
+                screencapture -x "$1.png" && break
+                sleep 3
+            done
+            sips -s format bmp "$1.png" --out "$1.raw" > /dev/null
+        }
+        said() { tail -n 80 "${OUT}/client.log"; }
+        ;;
+    *)
+        echo "verify-client-session: no client runs on '${WHERE}'" >&2
+        exit 2
+        ;;
+esac
+
+# --- the picture ---
+
+# The edge $3 (2 left, 3 top, 4 right, 5 bottom) of the field $2 in the list $1
+edge() {
+    awk -v f="$2" -v n="$3" '$1 == f { print $n }' "$1"
+}
+
+# Whether the list $1 has each field in its place
+in_place() {
+    [ "$(wc -l < "$1")" -eq 4 ] &&
+        [ "$(edge "$1" red 4)" -le "$(($(edge "$1" green 2) + 16))" ] &&
+        [ "$(edge "$1" blue 4)" -le "$(($(edge "$1" yellow 2) + 16))" ] &&
+        [ "$(edge "$1" red 5)" -le "$(($(edge "$1" blue 3) + 16))" ] &&
+        [ "$(edge "$1" green 5)" -le "$(($(edge "$1" yellow 3) + 16))" ]
+}
+
+# --- the session ---
+
+if [ -n "${REPLAY}" ]; then
+    "${SERVER}" play "${PORT}" "${REPLAY}" > "${OUT}/server.log" 2>&1 &
+    started="$!"
+else
+    make -s -C "${TOOLS}" x11_fields
+    Xvfb "${DESK}" -screen 0 4096x4096x24 -nolisten tcp > /dev/null 2>&1 &
+    started="$!"
+    sleep 2
+    "${TOOLS}/x11_fields" "${DESK}" > "${OUT}/desktop.log" &
+    started="${started} $!"
+    DISPLAY="${DESK}" "${SERVER}" --addr=127.0.0.1 --port="${PORT}" --mode=websockets --wayland=false \
+        --encoder=h264enc --use-cpu=true --basic-auth-user=u --basic-auth-password=p > "${OUT}/server.log" 2>&1 &
+    started="${started} $!"
+fi
+waited=0
+until curl -s -o /dev/null "http://127.0.0.1:${PORT}/"; do
+    waited=$((waited + 1))
+    [ "${waited}" -lt 60 ] || { echo "::error::the server did not start; it wrote:"; tail -n 40 "${OUT}/server.log"; exit 1; }
+    sleep 1
+done
+if [ -n "${RECORDER}" ]; then
+    "${RECORDER}" record "${CLIENTS_PORT}" "127.0.0.1:${PORT}" "${OUT}/session" > "${OUT}/recorder.log" 2>&1 &
+    started="${started} $!"
+    sleep 1
+fi
+
+# The desktop takes the window's size a moment after its first picture, which is not to be reckoned
+# with: the fields are looked at until they stand still
+launch
+waited=0
+: > "${OUT}/fields"
+while sleep 5; do
+    look "${OUT}/session"
+    mv "${OUT}/fields" "${OUT}/before"
+    "${HERE}/client-picture.sh" fields "${OUT}/session.raw" > "${OUT}/fields"
+    ! in_place "${OUT}/fields" || ! cmp -s "${OUT}/fields" "${OUT}/before" || break
+    waited=$((waited + 1))
+    if [ "${waited}" -ge 12 ]; then
+        fail picture "the desktop is not in the client's picture; found: $(tr '\n' ';' < "${OUT}/fields")"
+        echo "the client says:"
+        said
+        echo "the server says:"
+        tail -n 30 "${OUT}/server.log"
+        exit 1
+    fi
+done
+
+# A phone puts the program away and brings it back: the server is to stop its picture, and to send it again
+if [ "${WHERE}" = android ] || [ "${WHERE}" = ios ]; then
+    # How often the server was told $1
+    told() { grep -c "Received $1" "${OUT}/server.log" || true; }
+    stops="$(told STOP_VIDEO)"
+    leave
+    sleep 5
+    look "${OUT}/away"
+    starts="$(told START_VIDEO)"
+    if [ "$(told STOP_VIDEO)" -le "${stops}" ]; then
+        fail away "the server goes on sending the picture to a program that was put away"
+    fi
+    back
+    sleep 10
+    look "${OUT}/back"
+    "${HERE}/client-picture.sh" fields "${OUT}/back.raw" > "${OUT}/fields"
+    if [ "$(told START_VIDEO)" -le "${starts}" ]; then
+        fail away "the picture was not asked for again when the program came back"
+    elif ! in_place "${OUT}/fields"; then
+        fail away "the desktop is not in the picture when the program comes back; found: $(tr '\n' ';' < "${OUT}/fields")"
+    else
+        echo "ok: the picture stops while the program is away, and is there again when it is back"
+    fi
+fi
+if [ -n "${REPLAY}" ]; then
+    [ -z "${failed}" ] || { echo "the client says:"; said; echo "the server says:"; tail -n 30 "${OUT}/server.log"; exit 1; }
+    echo "ok: the recorded desktop is in the picture: $(tr '\n' ';' < "${OUT}/fields")"
+    exit 0
+fi
+size="$(sed -n 's/^size //p' "${OUT}/desktop.log" | tail -n 1)"
+echo "ok: the desktop of ${size% *}x${size#* } is in the picture: $(tr '\n' ';' < "${OUT}/fields")"
+
+# Taps in the middle of two fields that lie across from each other, so that neither a swapped
+# axis nor a wrong scale passes
+for field in green blue; do
+    x=$((($(edge "${OUT}/fields" "${field}" 2) + $(edge "${OUT}/fields" "${field}" 4)) / 2))
+    y=$((($(edge "${OUT}/fields" "${field}" 3) + $(edge "${OUT}/fields" "${field}" 5)) / 2))
+    before="$(grep -c '^press' "${OUT}/desktop.log" || true)"
+    tap "${x}" "${y}"
+    sleep 3
+    got="$(grep '^press' "${OUT}/desktop.log" | tail -n "+$((before + 1))" | tr '\n' ';')"
+    if echo "${got}" | awk -v f="${field}" -v size="${size}" '
+        { split(size, s, " "); sub(/;$/, "")
+          wx = s[1] * (f == "green" ? 3 : 1) / 4; wy = s[2] * (f == "green" ? 1 : 3) / 4
+          near = NF == 4 && $2 == 1 && ($3 - wx)^2 < (s[1] / 40)^2 && ($4 - wy)^2 < (s[2] / 40)^2
+          exit !near }'; then
+        echo "ok: a tap at ${x} ${y}, in the middle of ${field}, is one click there: ${got}"
+    else
+        fail tap "a tap at ${x} ${y}, in the middle of ${field}, came as: ${got:-nothing}"
+    fi
+done
+
+write "${TEXT}"
+sleep 3
+got="$(sed -n 's/^text //p' "${OUT}/desktop.log" | tr -d '\n')"
+if [ "${got}" = "${TEXT}" ]; then
+    echo "ok: the text typed arrives: ${got}"
+else
+    fail text "the text typed, ${TEXT}, came as: ${got:-nothing}"
+fi
+look "${OUT}/after"
+
+# Copies, both ways
+copy() { printf %s "$2" | DISPLAY="$1" xclip -selection clipboard -in > /dev/null 2>&1; }
+held() { DISPLAY="$1" timeout 5 xclip -selection clipboard -out 2> /dev/null || true; }
+came="came über"
+copy "${DESK}" "${came}"
+sleep 4
+if [ "${WHERE}" = x11 ]; then
+    got="$(held "${SEEN}")"
+    want="went über"
+    copy "${SEEN}" "${want}"
+else
+    # A phone's clipboard is within reach of the program on the screen alone, so the copy is pasted into the
+    # search field of the system's settings, written on there, and copied from there
+    adb shell am start -W -a android.settings.APP_SEARCH_SETTINGS
+    sleep 5
+    adb shell input keycombination KEYCODE_CTRL_LEFT KEYCODE_V
+    adb shell input text "${TEXT}"
+    sleep 2
+    want="${came}${TEXT}"
+    adb shell uiautomator dump /sdcard/fields.xml > /dev/null || true
+    got="$(adb shell cat /sdcard/fields.xml | grep -o "[^\"]*${TEXT}" | head -n 1 | sed "s/${TEXT}\$//")"
+    look "${OUT}/copies"
+    adb shell input keycombination KEYCODE_CTRL_LEFT KEYCODE_A
+    adb shell input keycombination KEYCODE_CTRL_LEFT KEYCODE_C
+    back
+fi
+sleep 5
+if [ "${got}" = "${came}" ]; then
+    echo "ok: a copy comes: ${got}"
+else
+    fail copies "the desktop's copy, '${came}', came as: '${got}'"
+fi
+got="$(held "${DESK}")"
+if [ "${got}" = "${want}" ]; then
+    echo "ok: a copy goes: ${got}"
+else
+    fail copies "the device's copy, '${want}', went as: '${got}'"
+fi
+
+# The system's own keyboard: four rows of keys, 63 dp each, under a row of suggestions of 40 dp, the
+# first with ten keys, the second with nine and half a key's room on each side. The space ends the word.
+# Its top is where it cuts off the desktop's lower left field.
+if [ "${WHERE}" = android ]; then
+    adb shell settings put secure show_ime_with_hard_keyboard 1
+    adb shell setprop debug.selkies.keyboard 1
+    before="$(grep -c '^text' "${OUT}/desktop.log" || true)"
+    launch
+    sleep 15
+    look "${OUT}/keyboard"
+    "${HERE}/client-picture.sh" fields "${OUT}/keyboard.raw" > "${OUT}/fields"
+    top="$(edge "${OUT}/fields" blue 5)"
+    dots="$(adb shell wm density | tr -d '\r' | sed -n 's/.*: //p' | tail -n 1)"
+    wide="$(od -An -N4 -tu4 "${OUT}/keyboard.raw" | tr -d ' ')"
+    if adb shell dumpsys input_method | grep -q 'mInputShown=true' && [ -n "${top}" ]; then
+        # A key by its row, and its middle in twentieths of the width
+        key() { tap "$((wide * $2 / 20))" "$((top + (8 + 63 * $1) * dots / 160))"; sleep 1; }
+        key 2 12  # h
+        key 1 15  # i
+        look "${OUT}/composing"
+        key 4 10  # space
+        sleep 3
+        got="$(sed -n 's/^text //p' "${OUT}/desktop.log" | tail -n "+$((before + 1))" | tr -d '\n')"
+        if [ "${got}" = "hi " ]; then
+            echo "ok: a word written on the system's keyboard arrives: ${got}"
+        else
+            fail keyboard "the word written on the system's keyboard, 'hi ', came as: '${got}'"
+        fi
+    else
+        fail keyboard "the system's keyboard is not up (its top: ${top:-unknown})"
+    fi
+    adb shell "setprop debug.selkies.keyboard ''"
+
+    # Full screen: the system's clock and bars go, and the program keeps clear of the camera's cutout
+    # alone. The system would lay a hint of its own over it the first time.
+    adb shell settings put secure immersive_mode_confirmations confirmed
+    EMULATED="${EMULATED}&fullscreen=1"
+    launch
+    sleep 15
+    look "${OUT}/full"
+    left="$(adb logcat -d | sed -n 's/.*insets in pixels: \([0-9 ]*[0-9]\).*/\1/p' | tail -n 1)"
+    adb shell dumpsys window displays > "${OUT}/displays.log"
+    # Named as left, top, right, bottom; the program's are top, right, bottom, left
+    cutout="$(sed -nE 's/.*DisplayCutout\{insets=Rect\(([0-9]+), ([0-9]+) - ([0-9]+), ([0-9]+)\).*/\2 \3 \4 \1/p' \
+        "${OUT}/displays.log" | head -n 1)"
+    if [ "${left:-0 0 0 0}" != "${cutout:-0 0 0 0}" ]; then
+        fail full "full screen leaves ${left:-0 0 0 0} pixels to the system, whose cutout has ${cutout:-0 0 0 0}"
+    elif grep -q 'type=statusBars.*visible=true' "${OUT}/displays.log"; then
+        fail full "the system's clock shows in full screen"
+    else
+        echo "ok: full screen leaves nothing to the system but the cutout: ${cutout:-0 0 0 0}"
+    fi
+
+    # A link that another program opens reaches the program while it runs, and as it starts, and then
+    # leads to no server before its user says so
+    link() {
+        adb logcat -c
+        adb shell "am start -W -a android.intent.action.VIEW $2"
+        sleep 10
+        look "${OUT}/link-${1%% *}"
+        if adb logcat -d | grep -q 'another program opened a link'; then
+            echo "ok: a link reaches the program as it $1"
+        else
+            fail link "a link did not reach the program as it $1"
+        fi
+    }
+    address="-c android.intent.category.BROWSABLE -d 'selkies://connect?url=http://10.0.2.2:${CLIENTS_PORT}'"
+    link runs "${address}"
+    adb shell am force-stop "${NAME}"
+    adb shell "setprop debug.selkies.open ''"
+    link starts "${address}"
+    ! adb logcat -d | grep -q 'the session runs over' || fail link "a link was followed without a question"
+    # A file that nobody hands over is one that says nothing, and stops nothing
+    link "asks for a file" "-t application/x-selkies-session -d content://org.selkies.nowhere/a.selkies"
+fi
+if [ -n "${failed}" ]; then
+    echo "the client says:"
+    said
+    exit 1
+fi

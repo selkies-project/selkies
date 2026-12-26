@@ -1056,6 +1056,48 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "ui_rust",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Serve the opt-in pure-Rust WebAssembly UI shell over selkies-web-core instead of the legacy React dashboard. Off by default; switching engines requires changing this setting and reloading rather than hot-swapping at runtime.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "ui_rust_shell",
+        kind: Kind::Enum,
+        default: "aura",
+        help: "Which pure-Rust UI shell to start with when ui_rust is enabled, and which shells the user may switch between (comma-separated subset of tactile, aura, vector01, pulse). The first listed shell is the default; a single value locks the shell and hides live switching.",
+        env_vars: &[],
+        allowed: &["tactile", "aura", "vector01", "pulse"],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "ui_presets_file",
+        kind: Kind::Str,
+        default: "",
+        help: "Path to a JSON quality preset catalog file served by /api/ui/presets for the pure-Rust UI (max 256 KiB). Empty or unreadable falls back to built-in placeholder presets.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "ui_show_connection_indicator",
         kind: Kind::Bool,
         default: "True",
@@ -2218,6 +2260,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: true,
     },
     SettingDef {
+        name: "vnc_keyboard_layout",
+        kind: Kind::Str,
+        default: "us",
+        help: "Keyboard layout of the machine vnc_url names, by its XKB name, as de or ch(fr). A virtual machine is given the keys of a keyboard and reads them with the layout its system is set to, so each character goes to it by the key, the Shift, and the AltGr it has on this layout, with the key's number where the server takes one (QEMU's extended key event) and by the character alone where it does not. The page's keyboard may have any layout. Read on a Linux host; elsewhere the machine is typed on as on a US keyboard.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "vnc_weak_login",
         kind: Kind::Bool,
         default: "False",
@@ -2725,7 +2781,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "webcam_width",
         kind: Kind::Int,
         default: "1280",
-        help: "Width of the virtual webcam device; client camera frames are scaled and letterboxed to fit.",
+        help: "Width of the virtual webcam device, which the page also asks the browser's camera for; frames of another size are scaled and letterboxed to fit. A larger picture shares webcam_max_bitrate, so raise that with it.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -2739,7 +2795,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "webcam_height",
         kind: Kind::Int,
         default: "720",
-        help: "Height of the virtual webcam device; client camera frames are scaled and letterboxed to fit.",
+        help: "Height of the virtual webcam device, which the page also asks the browser's camera for; frames of another size are scaled and letterboxed to fit.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -3484,6 +3540,18 @@ impl Settings {
         self.str_value("ui_layout")
     }
 
+    pub fn ui_rust(&self) -> BoolSetting {
+        self.bool_setting("ui_rust")
+    }
+
+    pub fn ui_rust_shell(&self) -> &str {
+        self.str_value("ui_rust_shell")
+    }
+
+    pub fn ui_presets_file(&self) -> &str {
+        self.str_value("ui_presets_file")
+    }
+
     pub fn ui_show_connection_indicator(&self) -> BoolSetting {
         self.bool_setting("ui_show_connection_indicator")
     }
@@ -3807,6 +3875,10 @@ impl Settings {
 
     pub fn vnc_certificate(&self) -> &str {
         self.str_value("vnc_certificate")
+    }
+
+    pub fn vnc_keyboard_layout(&self) -> &str {
+        self.str_value("vnc_keyboard_layout").trim()
     }
 
     pub fn vnc_weak_login(&self) -> bool {

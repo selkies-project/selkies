@@ -19,17 +19,17 @@ Run the server in the session whose desktop it streams, by hand or through [the 
 
 ## Download and install
 
-Download `selkies-<version>-x86_64.msi` from the [release](https://github.com/selkies-project/selkies/releases/latest) and open it. It installs Selkies for every user of the computer, in `C:\Program Files\Selkies`, with the [display agent](windows-drivers.md#virtual-monitors) and the licenses beside it, and asks for three things, each off unless you tick it:
+Download `selkies-<version>-x86_64.msi` from the [releases](https://github.com/selkies-project/selkies/releases) and open it. Take the newest release that has one, or else the newest pre-release, whose files have `0.0.0.dev0` for a version. It installs Selkies for every user of the computer, in `C:\Program Files\Selkies`, with the [display agent](windows-drivers.md#virtual-monitors) and the licenses beside it, and asks for three things, each off unless you tick it:
 
 - **Start it when somebody signs in** installs [the service](#as-a-service), with the server on port 8080.
 - **Let private networks reach it** adds a rule to Windows' firewall that lets others connect to this program alone, over TCP and UDP, in networks Windows has as private. The service installed with it answers them (`--public`), over HTTPS alone (`--enable-https`), without which a browser plays no stream of another computer. Without the rule only a browser on the same computer reaches the server, until Windows asks about a server you start by hand with `--public`.
 - **Bring a camera for applications** adds what Windows 11 needs to show a client's webcam to the applications of this computer ([Webcam](#webcam)).
 
-The last page offers to set your password. The server does not start without one, and each user who streams has their own: **Selkies password** in the Start menu asks for it again. Within a minute the page is at `http://localhost:8080`. Sign in with the name of your Windows account.
+The last page offers to set your password. The server does not start without one, and each user who streams has their own: **Selkies password** in the Start menu asks for it again. Within a minute the page is at `http://localhost:8080`. Sign in with the name of your Windows account, which that prompt shows and `echo %USERNAME%` prints: it can differ from the name Windows greets you with.
 
 Where you let private networks reach it, the page is at `https://localhost:8080` instead, and for other computers at `https://<name or address of this one>:8080`. Type the `https://`, since plain HTTP gets no answer there. The browser warns that the connection is not private, or that something does not look right, because the server made the certificate itself: choose **Advanced**. On another computer, open the certificate with the link you find there, and compare its SHA-256 fingerprint with the one you see the same way at `https://localhost:8080` on the computer itself. If they differ, something else answers: do not go on. If they are the same, choose **Continue to** or **Proceed to** the address, and sign in.
 
-The files are built from the tagged source by the project's [release workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/release.yaml). The installer is not signed yet, so Windows warns that its publisher is unknown. See the [code signing policy](code-signing.md). Check that the file is the one the project built:
+The files of a release are built from the tagged source by the project's [release workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/release.yaml), those of a pre-release from its commit by the [CI workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/ci.yaml). The installer is not signed yet, so Windows warns that its publisher is unknown. See the [code signing policy](code-signing.md). Check that the file is the one the project built:
 
 ```
 gh attestation verify selkies-<version>-x86_64.msi --repo selkies-project/selkies
@@ -54,6 +54,7 @@ The installer adds only this:
 | What | When | Gone |
 | --- | --- | --- |
 | `C:\Program Files\Selkies`, **Selkies password** in the Start menu, and the key `HKLM\Software\Selkies` | Always | With its removal |
+| The key `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\Selkies`, which tells the Event Viewer where the text of the service's entries is | Always | With its removal, or `service uninstall` |
 | The service `Selkies`, which starts with Windows and starts the server as somebody signs in | Only if you tick it, or name `Service` | With its removal, or `service uninstall` |
 | Two inbound firewall rules for this program, in private networks | Only if you tick it, or name `Firewall` | With its removal |
 | `selkies-camera.dll` in the same folder, and its class under `HKLM\Software\Classes\CLSID` | Only if you tick it, or name `Camera` | With its removal |
@@ -69,7 +70,7 @@ It installs no driver, no printer, no sound or display device, and no certificat
 
 ### What it contacts
 
-The server has no telemetry and looks for no updates. It answers the browsers that connect to it. With `--mode=webrtc`, which is not the default, it and the browser also ask STUN servers for the address they are seen under, which so learn that address: the public ones of Google and Cloudflare, also behind a TURN or STUN server of your own. An RTC configuration file (`--rtc-config-json`) names yours alone. Any other service is contacted only where you configure it: a TURN server, a webhook of the audit log, another machine over VNC.
+The server has no telemetry and looks for no updates. It answers the browsers that connect to it. With `--mode=webrtc`, which is not the default, it and the browser also ask STUN servers for the address they are seen under, which so learn that address: the public ones of Google and Cloudflare, also behind a TURN or STUN server of your own. Until you set a TURN server, they use the public one of [Open Relay](https://www.metered.ca/tools/openrelay) as well, which learns the address too and passes the encrypted stream on where the two find no direct path. An RTC configuration file (`--rtc-config-json`) names your servers alone. Any other service is contacted only where you configure it: a webhook of the audit log, another machine over VNC.
 
 ### Without a dialog
 
@@ -119,7 +120,7 @@ selkies.exe service install --port 8080 --basic-auth-password-file AppData\Local
 selkies.exe service uninstall
 ```
 
-The arguments after `install` are the server's. Every account may read them, so a password or a token among them is refused, and so are an address with a user or a query in it, the address of a webhook, and an argument no setting takes: name a file, or set the variable of the setting in the environment settings of the user. A path that does not start with a drive starts at the profile of whoever signs in, so each user who streams has a password file of their own, `%LOCALAPPDATA%\Selkies\password.txt` here, which `selkies.exe service password` makes. The variable `SELKIES_BASIC_AUTH_PASSWORD` in the environment settings of the user does as well.
+The arguments after `install` are the server's. Every account may read them, so a password or a token among them is refused, and so are an address with a user or a query in it, the address of a webhook, and an argument no setting takes: name a file, or set the variable of the setting in the environment settings of the user. That is also the way for a command with a variable like `%TEMP%` in it, which `install` refuses, since Windows would fill in the value SYSTEM has. A path that does not start with a drive starts at the profile of whoever signs in, so each user who streams has a password file of their own, `%LOCALAPPDATA%\Selkies\password.txt` here, which `selkies.exe service password` makes. The variable `SELKIES_BASIC_AUTH_PASSWORD` in the environment settings of the user does as well.
 
 A file elsewhere may be read by one user beside SYSTEM and the Administrators, and `install` refuses it otherwise. What is made in `C:\Program Files` every account may read, until the inherited rights are taken away as [above](#files).
 
@@ -182,9 +183,11 @@ On Windows 11 the webcam of a client is a camera of the computer, **Selkies Virt
 
 The camera is there while a page sends its webcam, and goes 10 seconds after the last picture or with the server. An application that has it open then finds it unplugged. With `--webcam-on-start=demand` it is always there, and a page is asked for its webcam once an application opens it.
 
-`--webcam-width` and `--webcam-height` set the size of its picture, up to 4096 a side; applications get it as NV12 or YUY2 at 30 pictures a second. `--webcam-pixel-format`, `--webcam-device`, and `--webcam-socket-path` have no effect on Windows.
+One application at a time has the camera, until **Allow multiple apps to use camera at the same time** is on in the settings of Windows: **Bluetooth & devices**, **Cameras**, the camera, **Advanced camera options**.
 
-Only applications of the user the server runs as see the camera, those the camera settings of Windows let use one. There, under **Privacy & security**, **Camera**, desktop apps have to be allowed for the server to make it. Windows' own camera service gets the pictures from the server over a pipe that only that service's account and SYSTEM may open.
+`--webcam-width` and `--webcam-height` set the size of its picture, up to 4096 a side, and the page asks the webcam for that size; applications get it as NV12 or YUY2 at 30 pictures a second. `--webcam-pixel-format`, `--webcam-device`, and `--webcam-socket-path` have no effect on Windows.
+
+Only applications of the user the server runs as see the camera, those the camera settings of Windows let use one. There, under **Privacy & security**, **Camera**, desktop apps have to be allowed for the server to make it. Windows' own camera service gets the pictures from the server over a pipe that only that service's account and SYSTEM may open. After an upgrade the camera can stay black, since that service goes on with the library it has loaded: restart the computer.
 
 The page shows the webcam's switch disabled, as not available on this host, on Windows 10, on an edition without the media features, and where the installer did not bring the camera, as with a server that runs from the single file alone. The log says which.
 

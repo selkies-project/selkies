@@ -34,7 +34,7 @@ A scheduled workflow in each of them (`.github/workflows/sync.yml`) takes the ne
 | coTURN and TURN-REST | A TURN server and a credential service for the WebRTC transport behind restrictive networks | [TURN](turn.md) |
 | Universal Touch Gamepad | An on-screen gamepad for touch devices, part of the web client | [Web Client and Dashboards](web-client.md#universal-touch-gamepad) |
 
-[Sealskin](https://github.com/selkies-project/sealskin) is a separate project of the same organization, an example of orchestrating these images one desktop container per user on a single server, with its own web, mobile, and browser-extension clients; its documentation is at <https://sealskin.selkies.io>.
+[Sealskin](https://github.com/selkies-project/sealskin) is a separate project of the same organization, an example of orchestrating these images one desktop container per user on a single server, with its own web, mobile, and browser-extension clients; its documentation is at <https://docs.sealskin.app>.
 
 ## Container Images
 
@@ -94,7 +94,8 @@ Full color (4:4:4 chroma, `--video-fullcolor`) is carried by H.264 and H.265 on 
 | Interface | Device Selector | Input Injection | Operating Systems | Notes |
 |---|---|---|---|---|
 | X.Org / X11 (via `pixelflux`) | `DISPLAY` environment | XTEST/XFixes through [`x11rb`](https://github.com/psychon/x11rb) | Linux | Default backend |
-| Wayland (via `pixelflux`) | headless compositor started by Selkies (`--wayland=true` / `SELKIES_WAYLAND=true`), or an external compositor captured through its screencopy and portal protocols (`--wayland-host-display`) | input injection through the `pixelflux` Wayland backend | Linux | Native Wayland mode; Mac and Windows support is planned |
+| Wayland (via `pixelflux`) | headless compositor started by Selkies (`--wayland=true` / `SELKIES_WAYLAND=true`), or an external compositor captured through its screencopy and portal protocols (`--wayland-host-display`) | input injection through the `pixelflux` Wayland backend | Linux | Native Wayland mode |
+| Windows desktop (via `pixelflux`) | the host's monitors | `SendInput` | Windows 10 and 11 | Experimental; see [Windows streaming](../windows.md) |
 | Another machine's screen over VNC (via `pixelflux`) | `--vnc-url` / `SELKIES_VNC_URL` | the VNC connection | Linux, Windows | One display; see [Another machine's screen](../usage.md#another-machines-screen) |
 
 ### Audio Encoder
@@ -110,6 +111,7 @@ Opus is currently the only adequate full-band audio codec supported in web brows
 | Interface | Device Selector | Operating Systems | Notes |
 |---|---|---|---|
 | PulseAudio or PipeWire-Pulse (via `pcmflux`) | `PULSE_SERVER` or `PULSE_RUNTIME_PATH` environment, `--audio-device-name` | Linux | Default capture device is `output.monitor` |
+| WASAPI (via `pcmflux`) | `--audio-device-name` with the ID of an endpoint | Windows | Every playback device by default; before Windows 11 the default one |
 
 ### Client Uplinks
 

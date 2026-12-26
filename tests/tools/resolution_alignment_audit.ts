@@ -16,8 +16,8 @@
  * - toggling `force_aligned_resolution` updates `SETTINGS` on the server ahead
  *   of the re-sent `r,WxH` request and restyles the local element;
  * - an H.264 request over WebRTC holds the macroblocks a browser takes over RTP,
- *   and a switch of the codec asks for the size again; the other codecs, and
- *   WebSockets, know no such bound.
+ *   and a switch of the codec asks for the size again, ahead of the `SETTINGS`
+ *   that switch to H.264; the other codecs, and WebSockets, know no such bound.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -231,6 +231,8 @@ const noop = (): void => {};
 // re-snapped to 16 by the server's previous flag, and local restyling runs.
 {
     const wrSent: string[] = [];
+    const wrSized = (codec: string, picked: boolean): number => wrSent.push(`${picked ? 'the size for' : 'the word of'} ${codec}`);
+    const wrOrder = (): string => wrSent.map((m) => m.startsWith('SETTINGS,') ? 'SETTINGS' : m).join(', ');
     let wrRestyled: [number, number] | null = null;
     let wrForceAligned = true;
     Object.assign(globalThis, {
@@ -283,6 +285,9 @@ const noop = (): void => {};
                 wrSent.push(m);
             },
         },
+        encoder: '',
+        codecOfEncoder,
+        followStreamCodec: wrSized,
         console: { log: noop },
     });
     wrHandleSettings({ force_aligned_resolution: false });
@@ -295,6 +300,25 @@ const noop = (): void => {};
     check('WebRTC handleSettingsMessage sends SETTINGS before r,WxH and restyles when toggling force_aligned_resolution on',
         wrSent.length === 2 && wrSent[0].startsWith('SETTINGS,') && wrSent[1] === 'r,2496x1392' && wrRestyled !== null,
         { wrSent, wrRestyled });
+
+    // The encoder restarts the capture: on H.264 at a size it may have over WebRTC.
+    for (const [encoder, want] of [['h264enc', 'the size for h264, SETTINGS'], ['vp9enc', 'SETTINGS, the size for vp9']]) {
+        wrSent.length = 0;
+        wrHandleSettings({ encoder });
+        check(`WebRTC handleSettingsMessage on a pick of ${encoder}: ${want}`, wrOrder() === want, wrSent);
+    }
+    wrSent.length = 0;
+    const stored = new Map([['app_encoder', 'h264enc']]);
+    bindFunction(WR_FILE, wrSource, 'sendClientPersistedSettings', {
+        localStorage: { ...Object.fromEntries(stored), getItem: (key: string) => stored.get(key) ?? null },
+        storageAppName: 'app', storageDisplayId: 'primary', PER_DISPLAY_SETTINGS: [], isSharedMode: false, canReceiveEncoder: () => true,
+        streamDensity: () => 1, reportedStreamDensity: 1, manualWidth: null, manualHeight: null, effectiveScalingDpi: () => 96,
+        requestedStreamFramerate: () => null, framerateAsked: null, detectedKeyboardLayout: null, currentColorScheme: () => 'dark',
+        useCssScaling: false, reportedDisplayScale: 1, measuredDisplayScale: () => 1, persistentSettingsSent: false,
+        codecOfEncoder, followStreamCodec: wrSized, webrtc: { sendDataChannelMessage: (m: string) => wrSent.push(m) },
+        console: { log: noop, error: console.error },
+    })();
+    check('a WebRTC page that opens with H.264 stored: the size for h264, SETTINGS', wrOrder() === 'the size for h264, SETTINGS', wrSent);
 
     const wsSent: string[] = [];
     let wsRestyled: [number, number] | null = null;
@@ -441,13 +465,17 @@ const noop = (): void => {};
     /** The WebRTC core's sizing over a window of `css` pixels; `sent` gathers the sizes it asks for. */
     const sizing = (css: [number, number], page: { dpr?: number; align?: number; floor?: number; encoder?: string;
         manual?: [number, number]; pinned?: boolean; displayId?: string; shared?: boolean }): {
-        ask: () => void; follow: (codec: string) => void; sent: string[] } => {
+        ask: () => void; follow: (codec: string, picked?: boolean) => void; wait: () => void; sent: string[] } => {
         const { dpr = 1, align = 2, floor = 0, encoder = 'h264enc', manual, pinned = false, displayId = 'primary', shared = false } = page;
         Object.assign(globalThis, {
             window: { devicePixelRatio: dpr, manualResolution: !!manual, enable_resize: !pinned } satisfies StandIn<Window>,
         });
         const sent: string[] = [];
+        const timers = new Map<number, () => void>();
+        let started = 0;
         const scope: Record<string, unknown> = {
+            setTimeout: (run: () => void): number => { timers.set(++started, run); return started; },
+            clearTimeout: (id: number): boolean => timers.delete(id),
             encoder, codecOfEncoder, H264_RTP_MACROBLOCKS, STREAM_SIDE_CAP, capStreamSize, capCssForStream, floorStreamSize,
             resizeMinShortSide: floor, force_aligned_resolution: align === 16, streamDensity: () => dpr,
             alignResolution: (n: number): number => Math.floor(n / align) * align,
@@ -459,18 +487,20 @@ const noop = (): void => {};
         };
         const parts = ['streamResolution', 'sendResolutionToServer', 'handleResizeUI', 'followStreamCodec'];
         const build: unknown = vm.runInThisContext(`(function (${Object.keys(scope).join(', ')}) {
-            let streamCodec = '', requestedSize = '', pickedPreset = null;
+            let streamCodec = '', requestedSize = '', pickedPreset = null, namedCodec = '', h264Wait;
+            const H264_WAIT_MS = 1;
             const setIntParam = () => {}, applyManualStyle = () => {}, scaleLocal = true;
             const streamMacroblocks = ${literal(wrSource, 'streamMacroblocks')};
             const streamCssSize = ${literal(wrSource, 'streamCssSize')};
             ${parts.map((name) => declaration(wrSource, name)).join('\n')}
-            return (codec) => codec ? (encoder = codec + 'enc', followStreamCodec(codec))
+            return (codec, picked) => codec ? (encoder = codec + 'enc', followStreamCodec(codec, picked))
                 : manualWidth ? sendResolutionToServer(manualWidth, manualHeight) : handleResizeUI();
         })`, { filename: WR_FILE });
         if (typeof build !== 'function') throw new Error('the sizing builder is not a function');
         const run: unknown = Reflect.apply(build, undefined, Object.values(scope));
         if (typeof run !== 'function') throw new Error('the sizing is not a function');
-        return { ask: () => { Reflect.apply(run, undefined, []); }, follow: (codec) => { Reflect.apply(run, undefined, [codec]); }, sent };
+        return { ask: () => { Reflect.apply(run, undefined, []); }, follow: (codec, picked) => { Reflect.apply(run, undefined, [codec, picked]); },
+            wait: () => { for (const [id, over] of [...timers]) { timers.delete(id); over(); } }, sent };
     };
 
     const cases: Array<[string, [number, number], Parameters<typeof sizing>[1], string]> = [
@@ -519,6 +549,30 @@ const noop = (): void => {};
     live.follow('h265');
     check('a switch to H.264 asks for the bounded size, one away for the whole, one between others for nothing',
         live.sent.join(' ') === 'r,4080x2720 r,3744x2496 r,4080x2720', live.sent);
+
+    // The server names what it streams a second or more after that changed, so its word of the codec before can follow a pick.
+    const late = sizing([4500, 3000], { encoder: 'vp9enc' });
+    late.ask();
+    late.follow('vp9');
+    late.follow('h264', true);
+    late.follow('h264', true);
+    late.follow('vp9');
+    check('a pick of H.264 stands against the word of the codec before', late.sent.join(' ') === 'r,4080x2720 r,3744x2496', late.sent);
+    late.follow('h264');
+    late.follow('vp9');
+    check('once the server named H.264, its word of another codec is followed', late.sent.length === 3 && late.sent[2] === 'r,4080x2720', late.sent);
+    late.follow('h264', true);
+    late.follow('av1', true);
+    check('so is a pick of another before that', late.sent.slice(3).join(' ') === 'r,3744x2496 r,4080x2720', late.sent);
+    // A server that does not take the pick names nothing more: its stream is what it was.
+    late.follow('h264', true);
+    late.follow('vp9');
+    late.wait();
+    check('a pick of H.264 the server does not name gives way to the codec it named last', late.sent.slice(5).join(' ') === 'r,3744x2496 r,4080x2720', late.sent);
+    late.follow('h264', true);
+    late.follow('h264');
+    late.wait();
+    check('one it named waits for nothing more', late.sent.length === 8 && late.sent[7] === 'r,3744x2496', late.sent);
 
     const quiet = sizing([1920, 1080], {});
     quiet.ask();

@@ -14,6 +14,10 @@
  * reference (`import("./x").Name`) is no load; `.then`, `.catch` or `.finally`
  * on one is.
  *
+ * One line is let off: the Rust interface, which `main.tsx` loads before it draws anything, where
+ * the server chose it. Its 150 kB would be in every page, and a page that cannot load it draws the
+ * usual dashboard and says so.
+ *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
  */
@@ -63,7 +67,11 @@ if (existsSync(SRC)) {
   const lazy = offenders(LAZY);
   check('no component is React.lazy', !lazy.length, lazy);
   const dynamic = offenders(DYNAMIC_IMPORT);
-  check('no module is loaded by import()', !dynamic.length, dynamic);
+  const main = readFileSync(join(SRC, 'main.tsx'), 'utf8');
+  const guarded = main.split('\n').findIndex((line) => line.includes("import('./rust-ui/interface').catch(")) + 1;
+  const others = dynamic.filter((at) => at !== `web/selkies-dashboard/src/main.tsx:${guarded}`);
+  check('no module is loaded by import(), but the Rust interface', !others.length, others);
+  check('which the page can do without', guarded > 0);
 }
 console.log(`[dashboard-no-lazy-chunks] ${passed}/${passed + failed} passed`);
 process.exit(failed ? 1 : 0);

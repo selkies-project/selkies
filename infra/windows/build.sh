@@ -22,6 +22,8 @@
 #                      driver (crates/selkies-pads/README.md): the server is built
 #                      to use it, and msi.sh packs it; unset in every release
 #   SELKIES_LINT       set, runs clippy over each program first
+#   SELKIES_CLIENT     set, makes the native client, selkies-client.exe, in place of
+#                      the server's programs, and takes no web client and no codecs
 #   SELKIES_TESTS      set, makes the unit tests of the server, pixelflux, pelorus,
 #                      and the camera in place of the programs, a *-tests.exe each,
 #                      and the camera's library (scripts/ci/windows-tests.ps1)
@@ -37,12 +39,12 @@ TARGET=x86_64-pc-windows-gnu
 PROFILE="${SELKIES_CARGO_PROFILE:-release}"
 export CROSS=x86_64-w64-mingw32
 
-test -f "${REPO}/dist/web/index.html" || {
+[ -n "${SELKIES_CLIENT:-}" ] || test -f "${REPO}/dist/web/index.html" || {
     echo "no web client in dist/web; build it with scripts/ci/build-web.sh" >&2
     exit 1
 }
 mkdir -p "${BUILD}"
-[ -f "${BUILD}/codecs/done" ] || {
+[ -n "${SELKIES_CLIENT:-}" ] || [ -f "${BUILD}/codecs/done" ] || {
     sh "${REPO}/infra/packaging/codecs.sh" "${BUILD}/codecs" "${REPO}/crates/pixelflux"
     touch "${BUILD}/codecs/done"
 }
@@ -51,13 +53,15 @@ SRC="${BUILD}/src"
 rm -rf "${SRC}"
 mkdir -p "${SRC}"
 cp -a "${REPO}/Cargo.toml" "${REPO}/Cargo.lock" "${REPO}/crates" "${SRC}/"
-# The names of the keys come out of the web client's source
+# The names of the keys come out of the web client's source, and tests read words of the page there
 mkdir -p "${SRC}/web/selkies-web-core/lib"
-cp -a "${REPO}/web/selkies-web-core/lib/input.ts" "${SRC}/web/selkies-web-core/lib/"
+cp -a "${REPO}"/web/selkies-web-core/lib/*.ts "${SRC}/web/selkies-web-core/lib/"
 sh "${REPO}/infra/packaging/stamp-version.sh" "${SRC}" "${VERSION}"
 
-# shellcheck disable=SC1091  # written by codecs.sh
-. "${BUILD}/codecs/env.sh"
+if [ -z "${SELKIES_CLIENT:-}" ]; then
+    # shellcheck disable=SC1091  # written by codecs.sh
+    . "${BUILD}/codecs/env.sh"
+fi
 export PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_LIBDIR="${BUILD}/codecs/lib/pkgconfig"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CROSS}-gcc"
 export CC_x86_64_pc_windows_gnu="${CROSS}-gcc" CXX_x86_64_pc_windows_gnu="${CROSS}-g++" AR_x86_64_pc_windows_gnu="${CROSS}-ar"
@@ -82,7 +86,7 @@ cd "${SRC}"
 NUMBERS="$(printf '%s' "${VERSION}" | sed -nE 's/^([0-9]+)\.([0-9]+)\.([0-9]+).*$/\1,\2,\3,0/p')"
 [ -n "${NUMBERS}" ] || { echo "build.sh: ${VERSION} does not begin with three numbers" >&2; exit 1; }
 # The libraries of Windows 10 the programs may need; one that is not here is looked up, then added
-SYSTEM='advapi32|avrt|bcrypt|bcryptprimitives|cfgmgr32|combase|crypt32|d3d11|d3dcompiler_47|dwmapi|dxgi|gdi32|iphlpapi|kernel32|ktmw32|mmdevapi|msvcrt|ncrypt|netapi32|newdev|ntdll|ole32|oleaut32|pdh|powrprof|propsys|psapi|rpcrt4|secur32|setupapi|shell32|user32|userenv|winmm|ws2_32|wtsapi32'
+SYSTEM='advapi32|avrt|bcrypt|bcryptprimitives|cfgmgr32|combase|crypt32|d3d11|d3dcompiler_47|dwmapi|dxgi|gdi32|imm32|iphlpapi|kernel32|ktmw32|mmdevapi|msvcrt|ncrypt|netapi32|newdev|ntdll|ole32|oleaut32|opengl32|pdh|powrprof|propsys|psapi|rpcrt4|secur32|setupapi|shell32|uiautomationcore|user32|userenv|uxtheme|winmm|ws2_32|wtsapi32'
 # Fail for a program that needs any other
 check_imports() {
     imports="$("${CROSS}-objdump" -p "$1" | sed -n 's/^.*DLL Name: //p' | sort -fu)"
@@ -158,17 +162,23 @@ fi
 printf 'MessageId=1\nLanguage=English\n%%1\n.\n' > "${BUILD}/events.mc"
 "${CROSS}-windmc" --customflag --headerdir="${BUILD}" --rcdir="${BUILD}" "${BUILD}/events.mc"
 
-for program in selkies selkies-display-agent; do
-    features="" messages=""
+PROGRAMS="selkies selkies-display-agent"
+[ -z "${SELKIES_CLIENT:-}" ] || PROGRAMS=selkies-client
+for program in ${PROGRAMS}; do
+    features="" more=""
     case "${program}" in
+        selkies-client)
+            what="Selkies Client, opens Selkies desktops"
+            more="1 24 \"${REPO}/infra/windows/selkies-client.manifest\""
+            ;;
         selkies)
             what="Selkies, streams this desktop to a web browser"
-            messages="1 MESSAGETABLE \"${BUILD}/MSG00001.bin\""
+            more="1 MESSAGETABLE \"${BUILD}/MSG00001.bin\""
             [ -z "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ] || features="--features gamepad-driver"
             ;;
         *) what="Selkies display agent" ;;
     esac
-    resources "${program}.exe" "${what}" "${messages}"
+    resources "${program}.exe" "${what}" "${more}"
     # shellcheck disable=SC2086  # a list
     [ -z "${SELKIES_LINT:-}" ] ||
         cargo clippy --profile "${PROFILE}" --locked --target "${TARGET}" -p "${program}" ${features} --all-targets -- -D warnings
@@ -178,7 +188,7 @@ for program in selkies selkies-display-agent; do
     cp "${CARGO_TARGET_DIR}/${TARGET}/${PROFILE}/${program}.exe" "${OUT}/"
     check_imports "${OUT}/${program}.exe"
 done
-build_camera
+[ -n "${SELKIES_CLIENT:-}" ] || build_camera
 
 if [ -n "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ]; then
     mkdir -p "${OUT}/driver"
@@ -188,4 +198,6 @@ if [ -n "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ]; then
 fi
 cp "${REPO}/docs/assets/logo/favicon.ico" "${OUT}/"
 cp "${REPO}/LICENSE" "${OUT}/LICENSE.txt"
-sh "${REPO}/infra/windows/notices.sh" "${BUILD}/codecs/src" "${TARGET}" > "${OUT}/THIRD-PARTY-NOTICES.txt"
+CODECS="${BUILD}/codecs/src"
+[ -z "${SELKIES_CLIENT:-}" ] || CODECS=client
+sh "${REPO}/infra/windows/notices.sh" "${CODECS}" "${TARGET}" > "${OUT}/THIRD-PARTY-NOTICES.txt"

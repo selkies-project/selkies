@@ -2169,16 +2169,30 @@ pub fn encode_cpu_from(
                 }
             }
         };
+        // A frame of a cleanup through the rate control the path has no room for waits for it.
+        let waits = converges
+            && stripes.iter().any(|st| {
+                (st.h264_burst_frames_remaining > 0
+                    || crate::pipeline::cleanup_pending(
+                        st,
+                        trigger_frames,
+                        start_frames,
+                        paint_over_armed(st) || cleanup_owed(st),
+                        false,
+                    ))
+                    && !crate::pipeline::cleanup_room(settings, st.rc_bytes)
+            });
         let no_pending_send = |st: &StripeState| {
-            (!codec.is_video() || st.h264_burst_frames_remaining <= 0)
-                && !crate::pipeline::cleanup_pending(
-                    st,
-                    trigger_frames,
-                    start_frames,
-                    paint_over_armed(st) || cleanup_owed(st),
-                    false,
-                )
-                && !refresh_due(st)
+            waits
+                || (!codec.is_video() || st.h264_burst_frames_remaining <= 0)
+                    && !crate::pipeline::cleanup_pending(
+                        st,
+                        trigger_frames,
+                        start_frames,
+                        paint_over_armed(st) || cleanup_owed(st),
+                        false,
+                    )
+                    && !refresh_due(st)
         };
         let quiescent = if !hash_damage {
             stripes.iter().all(no_pending_send)
@@ -2203,16 +2217,18 @@ pub fn encode_cpu_from(
         };
         if quiescent {
             for st in stripes.iter_mut() {
-                let armed = paint_over_armed(st) || cleanup_owed(st);
-                crate::pipeline::cleanup_due(
-                    st,
-                    trigger_frames,
-                    start_frames,
-                    armed,
-                    true,
-                    false,
-                    Damage::None,
-                );
+                if !waits {
+                    let armed = paint_over_armed(st) || cleanup_owed(st);
+                    crate::pipeline::cleanup_due(
+                        st,
+                        trigger_frames,
+                        start_frames,
+                        armed,
+                        true,
+                        false,
+                        Damage::None,
+                    );
+                }
                 st.consecutive_changes = 0;
                 st.key_owed |= scheduled;
                 st.ledger.frame([]);
@@ -2914,6 +2930,10 @@ pub fn encode_cpu_from(
                         {
                             stripe_state.refresh = Default::default();
                         }
+                        let reference = enc.last_reference();
+                        if converges && !is_dirty && reference == Reference::None {
+                            stripe_state.key_coded(video_bitrate);
+                        }
                         Some(EncodedStripe {
                             data: Arc::new(std::mem::take(&mut stripe_state.packet_buf)),
                             codec: Codec::H264,
@@ -2921,7 +2941,7 @@ pub fn encode_cpu_from(
                             stripe_height: actual_height as i32,
                             frame_id: i32::from(frame_counter),
                             timing: FrameTiming::default(),
-                            reference: enc.last_reference(),
+                            reference,
                         })
                     } else {
                         None
@@ -5743,6 +5763,79 @@ mod qp_bound_sweep {
                 ..Default::default()
             }
         );
+    }
+
+    /// x264's cleanup of a still page codes nothing while the path has no room, goes on where it
+    /// stood with it, and has its whole time again after a key frame x264 coded unasked (here a
+    /// reopen's), which replaced the picture it had refined. A change goes whatever the room.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn x264_cleans_up_as_the_path_has_room() {
+        use crate::encoders::codec::{FRAME_KEY, h264_frame_type};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let room = std::sync::Arc::new(AtomicBool::new(true));
+        let asked = room.clone();
+        let mut settings = CaptureSettings {
+            width: W as i32,
+            height: H as i32,
+            codec: Codec::H264,
+            target_fps: 60.0,
+            video_cbr_mode: true,
+            video_bitrate_kbps: 300,
+            use_paint_over_quality: true,
+            omit_stripe_headers: true,
+            video_reference_frames: 1,
+            cleanup_room: crate::CleanupRoom::new(move |_| asked.load(Ordering::Relaxed)),
+            ..Default::default()
+        };
+        let mut stripes = Vec::new();
+        let mut n = 0u16;
+        let mut encode =
+            |stripes: &mut Vec<super::StripeState>, settings: &CaptureSettings, page| {
+                let argb: Vec<u8> = text_luma(page)
+                    .iter()
+                    .flat_map(|&l| [l, l, l, 255])
+                    .collect();
+                n += 1;
+                super::encode_cpu(
+                    stripes,
+                    &argb,
+                    W as i32,
+                    H as i32,
+                    &[],
+                    settings,
+                    n,
+                    false,
+                    true,
+                    n == 1,
+                )
+            };
+        encode(&mut stripes, &settings, 0);
+        let trigger = settings.paint_over_trigger() as usize;
+        for _ in 0..trigger + 5 {
+            encode(&mut stripes, &settings, 0);
+        }
+        let left = stripes[0].h264_burst_frames_remaining;
+        assert!(left > 0, "the cleanup runs");
+        room.store(false, Ordering::Relaxed);
+        for _ in 0..200 {
+            assert!(
+                encode(&mut stripes, &settings, 0).is_empty(),
+                "no room, no frame"
+            );
+        }
+        assert_eq!(stripes[0].h264_burst_frames_remaining, left);
+        room.store(true, Ordering::Relaxed);
+        assert_eq!(encode(&mut stripes, &settings, 0).len(), 1);
+        assert_eq!(stripes[0].h264_burst_frames_remaining, left - 1);
+        settings.video_reference_frames = 0;
+        let key = encode(&mut stripes, &settings, 0);
+        assert_eq!(h264_frame_type(&key[0].data), FRAME_KEY);
+        let st = &stripes[0];
+        assert_eq!(st.h264_burst_frames_remaining, st.cleanup_frames);
+        assert_eq!(st.cleanup_kbit, 0.0);
+        room.store(false, Ordering::Relaxed);
+        assert_eq!(encode(&mut stripes, &settings, 1).len(), 1, "a change goes");
     }
 
     /// A reference depth changed live (`LiveTunables::video_reference_frames`) reopens the

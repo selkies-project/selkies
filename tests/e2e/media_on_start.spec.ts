@@ -18,12 +18,14 @@
 // run against the Wayland backend, whose captures start and stop through the
 // compositor. Over WebSockets, video off also holds on a page whose decoder
 // probe still runs when its socket opens, so the server's first settings land
-// mid-open.
+// mid-open, and what the user switched on instead stays on over a new
+// connection, a hidden tab's once it is shown.
 import type { Browser, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
 import { launchBrowser } from '../lib/browsers.ts';
 import { Checks, finishAll } from '../lib/checks.ts';
+import { CutRelay } from '../lib/cut.ts';
 import { sleep, suiteOf } from '../lib/env.ts';
 import { Host, runtimeDir } from '../lib/host.ts';
 import { launchMic, statuses as micStatuses, unloadLeftoverVirtualMic, VIRTUAL_MIC, waitStatus as waitMic } from '../lib/microphone.ts';
@@ -52,6 +54,7 @@ const VIDEO_OFF_AT_START: Record<string, string> = { websockets: "Display 'prima
 const AUDIO_OFF_AT_START: Record<string, string> = { websockets: "settings applied for 'primary'", webrtc: 'Audio capture starts paused' };
 // How long a capture that must not start is given to prove it.
 const QUIET_S = 6;
+const CUT_PORT = Number(process.env.E2E_CUT_PORT ?? '18215');
 
 // Holds the answer of the page's H.264 framing probe (lib/util.ts, a worker
 // replying 'annexb' or 'avcc') for two seconds, as a slow first decoder does:
@@ -89,6 +92,12 @@ async function waitPipe(page: Page, key: string, value: boolean, timeoutS = 20):
     return false;
 }
 
+/** Hides or shows the page's tab, as the browser tells it. */
+const setHidden = (page: Page, hidden: boolean): Promise<unknown> => within(page.evaluate((h) => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => h });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (h ? 'hidden' : 'visible') });
+    document.dispatchEvent(new Event('visibilitychange'));
+}, hidden));
 const post = (page: Page, message: Record<string, unknown>): Promise<unknown> => within(page.evaluate((m) => { window.postMessage(m, window.location.origin); }, message));
 const videoUp = async (page: Page, mode: string, timeoutS = 20): Promise<boolean> => Boolean(mode === 'webrtc' ? await waitWrVideo(page, timeoutS) : await waitWsVideo(page, timeoutS));
 
@@ -173,6 +182,42 @@ async function heldProbeBlock(host: Host, res: Checks, mode: string): Promise<vo
         res.check('toggle on: the capture starts', await host.saw(VIDEO_STARTED[mode], 15));
         res.check('toggle on: video flows', await videoUp(page, mode, 30));
         await page.context().close();
+    });
+}
+
+/** Video off at start and switched on by the user, over a cut of the page's connections: it comes back by itself, in a hidden tab once that is shown. */
+async function cutBlock(host: Host, res: Checks, mode: string): Promise<void> {
+    await withServer(host, res.block, mode, false, { SELKIES_VIDEO_ON_START: 'false', SELKIES_DEBUG: 'true' }, async (url, browser) => {
+        const relay = await CutRelay.start(CUT_PORT, Number(new URL(url).port));
+        try {
+            const page = await openPage(browser, `http://127.0.0.1:${CUT_PORT}`, mode);
+            res.check('page announces video off', await waitPipe(page, 'video', false), await pipe(page));
+            await post(page, { type: 'pipelineControl', pipeline: 'video', enabled: true });
+            res.check('toggle on: video flows', await videoUp(page, mode, 30));
+            const chunks = async (): Promise<number> => Number(await js(page, 'window.videoChunksReceived'));
+            /** Cuts the page's connections; whether video reached the page again within ten seconds of the new one. */
+            const cut = async (between: () => Promise<void>): Promise<boolean> => {
+                // A drop is a reconnect in place for a socket that held for ten seconds.
+                await sleep(11_000);
+                const offset = await host.mark();
+                res.check('the relay cut the page', relay.cut() > 0);
+                for (const until = Date.now() + 15_000; Date.now() < until && !(await host.log(offset)).includes(VIDEO_OFF_AT_START[mode]);) await sleep(100);
+                await between();
+                const before = await chunks();
+                for (const until = Date.now() + 10_000; Date.now() < until && (await chunks()) === before;) await sleep(250);
+                return (await chunks()) > before;
+            };
+            res.check('video the user switched on comes back over a cut', await cut(() => Promise.resolve()), await pipe(page));
+            await setHidden(page, true);
+            await sleep(1000);
+            res.check('a hidden tab gets its video once it is shown', await cut(async () => { await sleep(2000); await setHidden(page, false); }), await pipe(page));
+            await post(page, { type: 'pipelineControl', pipeline: 'video', enabled: false });
+            await sleep(1000);
+            res.check('video the user switched off again stays off', !(await cut(() => sleep(1000))), await pipe(page));
+            await page.context().close();
+        } finally {
+            await relay.stop();
+        }
     });
 }
 
@@ -296,6 +341,7 @@ for (const selector of ['websockets', 'webrtc', 'websockets-wl', 'webrtc-wl']) {
                 await block(`webcam-on-${mode}`, (res) => webcamBlock(host, res, mode));
                 await block(`gamepad-off-${mode}`, (res) => gamepadOffBlock(host, res, mode));
                 if (mode === 'websockets') await block(`video-off-held-probe-${mode}`, (res) => heldProbeBlock(host, res, mode));
+                if (mode === 'websockets') await block(`video-off-cut-${mode}`, (res) => cutBlock(host, res, mode));
             }
         } finally {
             await host.close();

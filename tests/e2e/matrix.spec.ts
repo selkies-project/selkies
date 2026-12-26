@@ -263,7 +263,7 @@ for (const [selector, mode, wayland, proxied] of BLOCKS) {
                 if (mode === 'webrtc') {
                     // displayPosition reaches the server through SETTINGS passthrough. A
                     // secondary moved below the primary makes an X root taller and
-                    // narrower; a Wayland secondary is recreated at the left edge.
+                    // narrower; a Wayland secondary's output moves to the left edge.
                     const beside = await host.rootSize() ?? [0, 0];
                     await within(dpage.evaluate(() => {
                         window.postMessage({ type: 'settings', settings: { displayPosition: 'down' } }, window.location.origin);
@@ -271,7 +271,7 @@ for (const [selector, mode, wayland, proxied] of BLOCKS) {
                     let movedDown: boolean;
                     let detail: string;
                     if (wayland) {
-                        movedDown = await host.saw('moves to +0+', 8);
+                        movedDown = await host.saw('Output 2 repositioned to (0, ', 8);
                         detail = 'log check';
                     } else {
                         let stacked: [number, number] | null = null;

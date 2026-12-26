@@ -633,7 +633,7 @@ The Computer Use server listens for `POST` requests on `/computer-use` and respo
 {"result":"ok"}
 ```
 
-Coordinates are specified in absolute framebuffer pixels. Any coordinates outside the framebuffer are automatically clamped to the nearest valid pixel.
+Coordinates are specified in absolute framebuffer pixels. On Windows they span every monitor of the desktop, counted from the upper left corner of the primary one, so they are negative on a monitor to its left or above it. Any coordinates outside the framebuffer, or on Windows outside the rectangle around all monitors, are automatically clamped to its nearest pixel.
 
 ### Actions
 

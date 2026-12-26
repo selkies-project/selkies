@@ -732,6 +732,58 @@ async function unpluggedBlock(host: Host, res: Checks): Promise<void> {
     }
 }
 
+// Notes the size the page asks its camera for, and the one it gets.
+const SIZE_JS = `(() => {
+  const ask = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  window.__camSize = null;
+  navigator.mediaDevices.getUserMedia = async (want) => {
+    const stream = await ask(want);
+    const { width, height } = stream.getVideoTracks()[0].getSettings();
+    window.__camSize = { asked: [want.video.width.ideal, want.video.height.ideal], got: [width, height] };
+    return stream;
+  };
+})()`;
+
+/**
+ * The browser's camera is asked for the size of the server's, 1280x720 where
+ * none is set, on a page whose webcam the start policy turns on: what it is
+ * started with has to be known by then. Over WebSockets H.264 has to encode the
+ * larger picture too, which Chromium refuses at a level that ends below it;
+ * whether it keeps up is this machine's matter.
+ */
+async function sizeBlock(host: Host, res: Checks): Promise<void> {
+    for (const mode of ['websockets', 'webrtc']) {
+        for (const [width, height, set] of [[1920, 1080, true], [1280, 720, false]] as const) {
+            const label = `${mode}, ${set ? `${width}x${height} set` : 'no size set'}`;
+            const { url } = await start(host, `size-${mode}-${height}`, mode, {
+                SELKIES_WEBCAM_ENABLED: 'true', SELKIES_WEBCAM_ON_START: 'true', SELKIES_WEBCAM_ENCODER: 'h264',
+                ...(set ? { SELKIES_WEBCAM_WIDTH: String(width), SELKIES_WEBCAM_HEIGHT: String(height) } : {}),
+            });
+            const logs: string[] = [];
+            const [browser, page, errors] = await launchMic(url, mode, true, async (context) => {
+                await context.grantPermissions(['camera']);
+                await context.addInitScript({ content: SIZE_JS });
+                context.on('console', (m) => { if (m.text().includes('[Webcam]')) logs.push(m.text()); });
+            });
+            try {
+                res.check(`${label}: stream up`, Boolean(await waitVideo(page, mode)));
+                let seen: unknown = null;
+                for (const until = Date.now() + 20_000; Date.now() < until && seen === null; await sleep(250)) seen = await js(page, 'window.__camSize');
+                res.check(`${label}: the camera is asked for ${width}x${height} and gives it`, r(seen) === r({ asked: [width, height], got: [width, height] }), r(seen));
+                if (mode === 'websockets') {
+                    const measured = (): boolean => logs.some((l) => /encode: h264 in a worker|h264 reached/.test(l));
+                    for (const until = Date.now() + 20_000; Date.now() < until && !measured();) await sleep(250);
+                    res.check(`${label}: H.264 encodes the picture`, measured(), logs.join('; ').slice(0, 200));
+                }
+                res.check(`${label}: no page errors`, errors.length === 0, errors.join('; ').slice(0, 200));
+            } finally {
+                await browser.close();
+                await host.stop();
+            }
+        }
+    }
+}
+
 const BLOCKS: Record<string, [string, (host: Host, res: Checks) => Promise<void>]> = {
     websockets: ['webcam-websockets', (h, res) => transportBlock(h, res, 'websockets')],
     webrtc: ['webcam-webrtc', (h, res) => transportBlock(h, res, 'webrtc')],
@@ -749,16 +801,18 @@ const BLOCKS: Record<string, [string, (host: Host, res: Checks) => Promise<void>
 };
 
 // The engine's own fake camera, which no interposer has to be built for.
-test('unplugged', async () => {
-    const res = new Checks('webcam-unplugged');
-    const host = new Host(suiteOf(import.meta.filename));
-    try {
-        await unpluggedBlock(host, res);
-    } finally {
-        await host.close();
-    }
-    res.finish();
-});
+for (const [which, run] of [['unplugged', unpluggedBlock], ['size', sizeBlock]] as const) {
+    test(which, async () => {
+        const res = new Checks(`webcam-${which}`);
+        const host = new Host(suiteOf(import.meta.filename));
+        try {
+            await run(host, res);
+        } finally {
+            await host.close();
+        }
+        res.finish();
+    });
+}
 
 for (const [which, [block, run]] of Object.entries(BLOCKS)) {
     test(which, async () => {

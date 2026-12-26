@@ -149,10 +149,12 @@ const errMsg = stringOr(upload.message), code = stringOr(upload.code);
           <span role="progressbar" aria-live="off" aria-label={t('uploads.uploadingFile', { fileName })} aria-valuenow={progress}>
             <span aria-hidden>{t('uploads.uploadingFileProgress', { fileName, progress })}</span>
           </span>, { id: fileName });
+      } else if (status === 'delivering') {
+        toast.loading(t(upload.waits === true ? 'uploads.waitingFile' : 'uploads.deliveringFile', { fileName }), { id: fileName });
       } else if (status === 'end') {
         toast.success(t('uploads.uploadSuccessFile', { fileName }), { id: fileName });
       } else if (status === 'error') {
-        const errorMessage = errMsg ? `${t('notifications.errorPrefix')} ${errMsg}` : t('notifications.unknownError');
+        const errorMessage = errMsg || t('notifications.unknownError');
         toast.error(t('uploads.uploadFailedFile', { fileName, errorMessage }), { id: fileName });
       } else if (status === 'warning') {
         const codeKey = (typeof code === 'string' && (code.startsWith('clipboard') || code === 'commandFailed' || code.startsWith('keyboardLock')))
@@ -191,5 +193,15 @@ export function ConnectionIndicator() {
         </div>
       )}
     </div>
+  );
+}
+
+/** The mark and the toaster together, where the page draws them itself. */
+export function PageNotices() {
+  return (
+    <>
+      <ConnectionIndicator />
+      <Toaster />
+    </>
   );
 }

@@ -1,0 +1,82 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+[package]
+name = "selkies-client-core"
+description = "Transport-agnostic native Selkies streaming client core covering WebSockets, WebTransport and WebRTC, TLS trust, hardware/software decoding, Opus audio, input/grab/gamepad/clipboard, several displays, and HTTP APIs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+selkies-ui = { path = "../selkies-ui" }
+selkies-rtc = { path = "../selkies-rtc" }
+selkies-wt = { path = "../selkies-wt" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytes = "1"
+thiserror = "2"
+log = { version = "0.4", features = ["std"] }
+url = "2"
+base64 = "0.23"
+flate2 = "1"
+parking_lot = "0.12"
+futures-util = { version = "0.3", features = ["sink"] }
+http = "1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "tokio"] }
+http-body-util = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-native-certs = "0.8"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "aws-lc-rs", "native-tokio"] }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio-websockets = { version = "0.13", default-features = false, features = ["client", "getrandom", "aws_lc_rs", "rustls-bring-your-own-connector", "rustls-tls12"] }
+# WebTransport (`wt`), over the QUIC and the HTTP/3 parts the server has it over.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+web-transport-proto = "0.7"
+libloading = "0.9"
+openh264 = "0.9"
+yuv = { version = "0.8.9", features = ["fast_mode"] }
+zune-jpeg = "0.5"
+png = "0.18"
+opusic-sys = "0.7"
+xkeysym = "0.2"
+
+# Media Foundation's decoders and the device they decode on; `mfplat.dll` is looked up at run time.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }
+
+# VideoToolbox's decoders and the pictures they give.
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFBase", "CFData", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-video"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+objc2-video-toolbox = { version = "0.3", default-features = false, features = ["std", "VTDecompressionProperties", "VTDecompressionSession", "VTErrors", "VTSession", "VTUtilities", "objc2-core-media", "objc2-core-video"] }
+
+# MediaCodec and the reader of its pictures, on Android 9 and later.
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9", default-features = false, features = ["api-level-28", "media", "nativewindow"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio-websockets = { version = "0.13", default-features = false, features = ["client", "server", "getrandom", "aws_lc_rs", "rustls-bring-your-own-connector", "rustls-tls12"] }

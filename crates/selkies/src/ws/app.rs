@@ -850,7 +850,7 @@ impl Webcam for NoopWebcam {
         false
     }
 
-    async fn push(&self, _message: Bytes) -> Option<bool> {
+    async fn push(&self, _page: &str, _message: Bytes) -> Option<bool> {
         None
     }
 

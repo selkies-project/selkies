@@ -432,6 +432,7 @@ pub struct Dispatcher {
     wl_keymap_owner_lock: tokio::sync::Mutex<()>,
     wl_typer_lock: tokio::sync::Mutex<()>,
     apps: Arc<AppsRunner>,
+    pub(crate) windows: crate::seamless::Feed,
     me: Weak<Dispatcher>,
 }
 
@@ -467,6 +468,7 @@ impl Dispatcher {
             wl_keymap_owner_lock: tokio::sync::Mutex::new(()),
             wl_typer_lock: tokio::sync::Mutex::new(()),
             apps,
+            windows: crate::seamless::Feed::new(Arc::new(crate::seamless::SessionDesktop)),
             me: me.clone(),
         })
     }
@@ -689,7 +691,12 @@ impl Dispatcher {
         self.state.lock().x_tried_at = Some(Instant::now());
         let opened = tokio::task::spawn_blocking(move || {
             let link: Arc<dyn XLink> = match remote {
-                Some(machine) => Arc::new(RemoteLink::new(machine)),
+                Some(machine) => {
+                    let layout = crate::settings::settings()
+                        .vnc_keyboard_layout()
+                        .to_string();
+                    Arc::new(RemoteLink::with_layout(machine, &layout))
+                }
                 None => Arc::new(X11Link::connect(display.as_deref())?),
             };
             XWorker::spawn(link).map_err(|e| e.to_string())
@@ -2944,7 +2951,7 @@ impl Session for Dispatcher {
 }
 
 /// Parse a `keyboardLayout` hint ("de", "ch(fr)") into `(layout, variant)`.
-fn parse_layout_hint(hint: &str) -> Option<(String, String)> {
+pub(crate) fn parse_layout_hint(hint: &str) -> Option<(String, String)> {
     let ok = |s: &str| {
         (1..=32).contains(&s.len())
             && s.chars()

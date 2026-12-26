@@ -153,7 +153,7 @@ pub(crate) struct WaylandState {
     /// Pixels per inch of each console's screen as the server knows them, or 0.
     pub(crate) densities: [u32; 2],
     pub(crate) closed: bool,
-    dmabuf_warned: bool,
+    dmabuf_warned: String,
     cursors: [GuestCursor; 2],
     pub(crate) pointer: Option<WlPointer>,
     pub(crate) relative_pointer: Option<ZwpRelativePointerV1>,
@@ -202,7 +202,7 @@ impl WaylandState {
             secondary_closed: false,
             densities: [0; 2],
             closed: false,
-            dmabuf_warned: false,
+            dmabuf_warned: String::new(),
             cursors: Default::default(),
             pointer: None,
             relative_pointer: None,
@@ -900,7 +900,7 @@ impl WaylandState {
         );
         self.install_buffer(
             console,
-            ActiveBuffer::Inline(InlineShmPair::new(buffer)),
+            ActiveBuffer::Inline(Box::new(InlineShmPair::new(buffer))),
             None,
             queue,
         );
@@ -964,29 +964,18 @@ impl WaylandState {
         };
         self.dmabuf_imports[slot].refused = true;
         if !self.has_dmabuf() {
-            if !self.dmabuf_warned {
-                self.dmabuf_warned = true;
-                warn!(
-                    target: "wayland",
-                    "compositor has no zwp_linux_dmabuf_v1 v2; DMA-BUF scanout ignored"
-                );
-            }
+            self.warn_refused("the compositor takes none");
             return;
         }
         if !self.dmabuf_format_supported(scanout.fourcc, scanout.modifier) {
-            warn!(
-                target: "wayland",
-                "console {console} DMA-BUF fourcc=0x{:08x} modifier=0x{:016x} not advertised by compositor; ignoring",
-                scanout.fourcc,
-                scanout.modifier
-            );
+            self.warn_refused(&format!(
+                "the compositor does not take format 0x{:08x} with modifier 0x{:016x}",
+                scanout.fourcc, scanout.modifier
+            ));
             return;
         }
         if scanout.cropped() && self.viewporter.is_none() {
-            warn!(
-                target: "wayland",
-                "console {console} cropped DMA-BUF requires wp_viewporter"
-            );
+            self.warn_refused("a part of one needs the compositor's wp_viewporter");
             return;
         }
         self.dmabuf_imports[slot].refused = false;
@@ -994,6 +983,19 @@ impl WaylandState {
             self.dmabuf_imports[slot].waiting = Some(scanout);
         } else {
             self.import_dmabuf(slot, scanout, queue);
+        }
+    }
+
+    /// Says that the guest's GPU buffers are not shown and why, once for each reason: a guest hands
+    /// one over with every frame it draws.
+    fn warn_refused(&mut self, why: &str) {
+        if self.dmabuf_warned != why {
+            why.clone_into(&mut self.dmabuf_warned);
+            warn!(
+                target: "wayland",
+                "the guest's GPU buffers are not shown: {why}. Run QEMU on the GPU Selkies uses, or \
+                 its display with gl=off"
+            );
         }
     }
 
@@ -1682,7 +1684,7 @@ enum ActiveBuffer {
         height: u32,
         crop: Option<(u32, u32, u32, u32)>,
     },
-    Inline(InlineShmPair),
+    Inline(Box<InlineShmPair>),
     Dmabuf {
         _fds: Vec<OwnedFd>,
         buffer: WlBuffer,
@@ -1690,6 +1692,8 @@ enum ActiveBuffer {
         width: u32,
         height: u32,
         crop: Option<(u32, u32, u32, u32)>,
+        /// The rows of the whole buffer.
+        backing_height: u32,
         y0_top: bool,
     },
 }
@@ -1716,9 +1720,20 @@ impl ActiveBuffer {
         }
     }
 
+    /// Where that part begins in the buffer as it lies in memory, as damage is counted: from the
+    /// other end where the buffer is stored bottom up, whose crop is of the picture turned over.
     fn crop_origin(&self) -> (i32, i32) {
-        self.crop().map_or((0, 0), |(x, y, _, _)| {
-            (i32::try_from(x).unwrap_or(0), i32::try_from(y).unwrap_or(0))
+        self.crop().map_or((0, 0), |(x, y, _, height)| {
+            let row = match self {
+                Self::Dmabuf {
+                    y0_top: true,
+                    backing_height,
+                    ..
+                } => backing_height.saturating_sub(y.saturating_add(height)),
+                _ => y,
+            };
+            let place = |at| i32::try_from(at).unwrap_or(0);
+            (place(x), place(row))
         })
     }
 
@@ -2106,6 +2121,7 @@ impl Dispatch<ZwpLinuxBufferParamsV1, u64> for WaylandState {
                         width,
                         height,
                         crop,
+                        backing_height: u32::try_from(scanout.backing.1).unwrap_or(0),
                         y0_top: scanout.y0_top,
                     },
                     None,
@@ -2118,7 +2134,7 @@ impl Dispatch<ZwpLinuxBufferParamsV1, u64> for WaylandState {
                 {
                     state.dmabuf_imports[slot].refused = true;
                 }
-                warn!(target: "wayland", "compositor rejected a DMA-BUF scanout");
+                state.warn_refused("the compositor could not import one");
             }
             _ => {}
         }
@@ -2164,6 +2180,7 @@ mod tests {
             width: 1280,
             height: 800,
             crop: None,
+            backing_height: 800,
             y0_top: false,
         };
         let bottom_up = ActiveBuffer::Dmabuf {
@@ -2173,6 +2190,7 @@ mod tests {
             width: 1280,
             height: 800,
             crop: None,
+            backing_height: 800,
             y0_top: true,
         };
         assert!(!top_down.is_y_inverted());

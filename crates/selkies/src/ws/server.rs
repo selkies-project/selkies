@@ -33,9 +33,9 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use log::{debug, error, info, warn};
 use parking_lot::{Mutex, RwLock};
-use pixelflux::CaptureSettings;
 use pixelflux::encoders::Codec;
 use pixelflux::sink::{CursorImage, CursorSink, StillUpdate};
+use pixelflux::{CaptureSettings, CleanupRoom};
 use serde_json::{Map, Value as Json, json};
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, watch};
@@ -75,7 +75,7 @@ use crate::ws::protocol::{
 };
 use crate::ws::relay::{
     RelayHost, RelayItem, RunEvent, VIDEO_RELAY_BUDGET_MIN_BYTES, VIDEO_RELAY_BUDGET_SECONDS,
-    VideoRelay,
+    VideoRelay, cleanup_goes,
 };
 use crate::ws::state::{
     CaptureInstance, DisplayState, Registry, ServerState, json_f64, json_i64, sanitize,
@@ -3187,6 +3187,12 @@ impl WsService {
             })
         };
         populate_capture_settings(&mut cs, &settings(), &params);
+        let (service, display) = (Arc::downgrade(&self.arc()), display_id.to_string());
+        cs.cleanup_room = CleanupRoom::new(move |bytes| {
+            service
+                .upgrade()
+                .is_none_or(|service| service.cleanup_room(&display, bytes))
+        });
         // NVENC uses its deeper buffer and acknowledged long-term references to repair a
         // thinned page without an IDR. Only the software and VA-API paths take the latency
         // trade-off of one reference; an unknown hardware path follows the software fallback.
@@ -3862,6 +3868,31 @@ impl WsService {
         if need_sync {
             self.schedule_idr(display_id, KeyFrameCause::Relay);
         }
+    }
+
+    /// Whether the encoder of `display_id` codes a cleanup frame of `bytes` now
+    /// (`CaptureSettings::cleanup_room`): each page's relay says whether its path has room
+    /// (`relay::cleanup_goes`), an owner its gate holds back having none.
+    fn cleanup_room(&self, display_id: &str, bytes: usize) -> bool {
+        let gated = self
+            .link(display_id)
+            .is_some_and(|link| !link.lock().backpressure_enabled);
+        let relays: Vec<_> = {
+            let reg = self.reg.lock();
+            let owner = reg.owners.get(display_id).copied();
+            let Some(group) = reg.relays.get(display_id) else {
+                return true;
+            };
+            group
+                .iter()
+                .map(|(id, relay)| (relay.clone(), gated && Some(*id) == owner))
+                .collect()
+        };
+        cleanup_goes(
+            relays
+                .iter()
+                .map(|(relay, gated)| relay.cleanup_room(bytes, *gated)),
+        )
     }
 
     /// Hand a display's still screen updates to each page it streams to that lays them over its
@@ -5287,8 +5318,9 @@ impl WsService {
         }
     }
 
-    /// Give every display the size its monitor took, and stop the captures of those whose size
-    /// changed: the settings a kept one runs with name the size asked for.
+    /// Give every display the size its monitor took, and stop the captures of those that took
+    /// another than asked, which the settings a kept one runs with name. A capture that is kept is
+    /// told the size, which it otherwise streams no more than it was started with.
     async fn take_monitor_sizes(&self, layouts: &Layouts, keep: &mut HashSet<String>) {
         for (display_id, layout) in layouts {
             let captured = {
@@ -5305,6 +5337,15 @@ impl WsService {
             };
             if captured.is_some_and(|size| size != (layout.w, layout.h)) && keep.remove(display_id)
             {
+                self.stop_capture_for_display(display_id).await;
+            }
+            if keep.contains(display_id)
+                && let Some(capture) = self.capture_of(display_id)
+                && let Err(e) =
+                    capture.update_capture_region(layout.x, layout.y, layout.w, layout.h)
+            {
+                warn!(target: "ws", "Live re-target failed for '{display_id}' ({e}); restarting it.");
+                keep.remove(display_id);
                 self.stop_capture_for_display(display_id).await;
             }
         }

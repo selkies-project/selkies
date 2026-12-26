@@ -18,7 +18,10 @@
  * The POST's destination path rides URL-encoded in the `X-Upload-Path`
  * header, the secure-mode session token as a Bearer header, and progress is
  * reported to the dashboards as `{type: 'fileUpload'}` window messages with
- * the statuses `start`, `progress`, `end`, `error`, and `warning`.
+ * the statuses `start`, `progress`, `delivering`, `end`, `error`, and `warning`.
+ * `delivering` says that the server has all of the file and hands it on, to the
+ * guest of a virtual machine (`lib/upload-answer.ts`), or with `waits` that
+ * others go before it; it can come repeatedly.
  *
  * Posted files at or under `UPLOAD_CHUNK_BYTES` go up as one plain POST (the whole
  * Blob, no extra headers, the shape every server accepts). Larger files are
@@ -39,6 +42,7 @@
  */
 import UploadWorker from '../upload-worker.ts?worker&inline';
 import { sessionAuthHeaders, withSessionToken } from './session-token.ts';
+import { seeThrough, type UploadAnswer } from './upload-answer.ts';
 import type { CreditReport, CreditUpload } from './upload-credit.ts';
 import { randomId } from './util.ts';
 import { elementByTag, isTag, messageOf } from './narrow.ts';
@@ -48,6 +52,8 @@ const UPLOAD_CHUNK_BYTES = 64 * 1024 * 1024;
 const UPLOAD_ENDPOINT = 'api/upload';
 /** The smallest file sent on credit: the server's `TRANSFER_MIN_GAUGED_BYTES`. */
 const UPLOAD_CREDIT_BYTES = 4 * 1024 * 1024;
+/** How long a question about a delivery may take, which the server answers well before. */
+const ASK_TIMEOUT_MS = 60000;
 /** How long an upload's worker and socket wait for a next file. */
 const WORKER_IDLE_MS = 5000;
 
@@ -123,18 +129,18 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
     }
 
     /**
-     * One POST of a File or Blob slice. Resolves on 2xx and rejects with the
-     * dashboard-facing message otherwise; upload progress is relayed to
-     * `onProgress` raw so the caller can accumulate across slices.
+     * One POST of a File or Blob slice. Resolves with the answer and rejects
+     * where none came; upload progress is relayed to `onProgress` raw so the
+     * caller can accumulate across slices.
      * @param url The upload endpoint.
      * @param pathToSend Destination path.
      * @param body The bytes.
      * @param extraHeaders Slice headers, if any.
      * @param onProgress Upload progress listener.
-     * @returns Resolves when the server answers 2xx.
+     * @returns The answer.
      */
-    function postUploadBody(url: string, pathToSend: string, body: Blob, extraHeaders: Record<string, string> | null, onProgress: (e: ProgressEvent) => void): Promise<void> {
-        return new Promise<void>((resolve, reject) => {
+    function postUploadBody(url: string, pathToSend: string, body: Blob, extraHeaders: Record<string, string> | null, onProgress: (e: ProgressEvent) => void): Promise<UploadAnswer> {
+        return new Promise<UploadAnswer>((resolve, reject) => {
             const xhr = new XMLHttpRequest();
             xhr.open('POST', url, true);
             xhr.withCredentials = true;
@@ -145,12 +151,8 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
             }
             xhr.upload.onprogress = onProgress;
             xhr.onload = (): void => {
-                if (xhr.status >= 200 && xhr.status < 300) {
-                    if (xhr.getResponseHeader('X-Upload-Credit')) creditOffered = true;
-                    resolve();
-                } else {
-                    reject(new Error(`upload failed (${xhr.status}): ${String(xhr.responseText || '').slice(0, 160)}`));
-                }
+                if (xhr.status >= 200 && xhr.status < 300 && xhr.getResponseHeader('X-Upload-Credit')) creditOffered = true;
+                resolve({ status: xhr.status, body: xhr.responseText });
             };
             xhr.onerror = (): void => {
                 reject(new Error(`network error uploading ${pathToSend}`));
@@ -160,14 +162,34 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
     }
 
     /**
+     * Asks how a delivery goes.
+     * @param url The upload endpoint.
+     * @param delivery The delivery's id.
+     * @returns The answer.
+     */
+    async function askDelivery(url: string, delivery: string): Promise<UploadAnswer> {
+        try {
+            const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(ASK_TIMEOUT_MS) : undefined;
+            const answer = await fetch(url, {
+                method: 'POST', credentials: 'include', cache: 'no-store', signal,
+                headers: sessionAuthHeaders({ 'X-Upload-Delivery': delivery }),
+            });
+            return { status: answer.status, body: await answer.text() };
+        } catch {
+            return { status: 0, body: '' };
+        }
+    }
+
+    /**
      * Sends one file on the server's credit.
      * @param pathToSend Destination path.
      * @param file The file.
      * @param onProgress Receives the bytes the server has.
+     * @param onDelivering Told that the server hands the file on, and whether it waits for others.
      * @returns Whether it was sent; `false` where no socket opened, with nothing sent.
      * @throws The upload failure.
      */
-    function uploadOnCredit(pathToSend: string, file: File, onProgress: (arrived: number) => void): Promise<boolean> {
+    function uploadOnCredit(pathToSend: string, file: File, onProgress: (arrived: number) => void, onDelivering: (waits: boolean) => void): Promise<boolean> {
         clearTimeout(idle);
         const running = worker ??= new UploadWorker();
         /** Lets go of the worker, and with it the socket: now, or once no upload follows. */
@@ -181,6 +203,10 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
             running.onmessage = ({ data }: MessageEvent<CreditReport>): void => {
                 if (data.type === 'progress') {
                     onProgress(data.arrived);
+                    return;
+                }
+                if (data.type === 'delivering') {
+                    onDelivering(data.waits);
                     return;
                 }
                 release(WORKER_IDLE_MS);
@@ -201,7 +227,7 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
 
     /**
      * Uploads one file, on credit or as one POST or slices by size, reporting
-     * `start`, cumulative `progress`, and `end` or `error`.
+     * `start`, cumulative `progress`, `delivering`, and `end` or `error`.
      * @param file The file.
      * @param pathToSend Destination path.
      * @param endpoint The route taking the upload.
@@ -213,25 +239,28 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
             post({ status, fileName: pathToSend, fileSize: file.size, ...extra });
         const percentOf = (sentBytes: number): number => (file.size > 0)
             ? Math.min(100, Math.round((sentBytes / file.size) * 100)) : 0;
+        const delivering = (waits: boolean): void => report('delivering', { waits });
         sending++;
         try {
             const url = new URL(endpoint, window.location.href).href;
             if (creditOffered && endpoint === UPLOAD_ENDPOINT && file.size >= UPLOAD_CREDIT_BYTES) {
                 creditOffered = await uploadOnCredit(pathToSend, file, (arrived) => {
                     report('progress', { progress: percentOf(arrived) });
-                });
+                }, delivering);
                 if (creditOffered) {
                     report('progress', { progress: 100 });
                     report('end');
                     return;
                 }
             }
+            const ask = (delivery: string): Promise<UploadAnswer> => askDelivery(url, delivery);
             if (file.size <= UPLOAD_CHUNK_BYTES) {
-                await postUploadBody(url, pathToSend, file, null, (e) => {
+                const answer = await postUploadBody(url, pathToSend, file, null, (e) => {
                     const progress = (e.lengthComputable && file.size > 0)
                         ? Math.min(100, Math.round((e.loaded / e.total) * 100)) : 0;
                     report('progress', { progress });
                 });
+                await seeThrough(answer, ask, delivering);
             } else {
                 const transferId = randomId();
                 for (let offset = 0; offset < file.size;) {
@@ -243,10 +272,11 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
                     };
                     if (end >= file.size) headers['X-Upload-Final'] = '1';
                     const sentBefore = offset;
-                    await postUploadBody(url, pathToSend, file.slice(offset, end), headers, (e) => {
+                    const answer = await postUploadBody(url, pathToSend, file.slice(offset, end), headers, (e) => {
                         if (!e.lengthComputable) return;
                         report('progress', { progress: percentOf(sentBefore + e.loaded) });
                     });
+                    await seeThrough(answer, ask, delivering);
                     offset = end;
                     report('progress', { progress: percentOf(offset) });
                 }
@@ -286,12 +316,19 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
         }
 
         if (isFileEntry(entry)) {
+            let file: File;
             try {
-                const file = await getFileFromEntry(entry);
+                file = await getFileFromEntry(entry);
+            } catch (err) {
+                console.error(`Error reading ${pathToSend}: ${String(err)}`);
+                post({ status: 'error', fileName: pathToSend, message: messageOf(err) || String(err) });
+                return;
+            }
+            try {
                 await uploadFileObject(file, pathToSend);
             } catch (err) {
-                console.error(`Error processing file ${pathToSend}: ${String(err)}`);
-                post({ status: 'error', fileName: pathToSend, message: `Error processing file: ${messageOf(err) || String(err)}` });
+                // Reported already; the rest still go.
+                console.error(`Error uploading ${pathToSend}: ${messageOf(err) || String(err)}`);
             }
         } else if (isDirectoryEntry(entry)) {
             const dirReader = entry.createReader();

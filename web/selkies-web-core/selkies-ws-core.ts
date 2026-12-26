@@ -197,7 +197,7 @@ import { operatorScalingDpi, screenScopedKey, watchScreen } from './lib/screen-s
 import type { ScreenWatch } from './lib/screen-scaling.ts';
 import { DecodePace } from './lib/decode-pace.ts';
 import { DecodeGate } from './lib/decode-gate.ts';
-import { WebcamCapture, WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
+import { WebcamCapture, WEBCAM_ENCODER_PREFERENCES, webcamSizeOf } from './lib/webcam-capture.ts';
 import { createPrintJobs, printDocument } from './lib/print-jobs.ts';
 import { offerCopiedFiles } from './lib/copied-files.ts';
 import { createFileDialogs } from './lib/file-dialogs.ts';
@@ -741,6 +741,8 @@ let webcamEncoderPreference = 'auto';
 // the server's alone, as over WebRTC, where it is the offer's ceiling on the
 // camera; undefined until a server_settings payload names it.
 let webcamMaxBitrate: number | undefined;
+// webcam_width and webcam_height, the size the browser's camera is asked for.
+let webcamSize = webcamSizeOf({});
 let preferredWebcamDeviceId: string | null = null;
 let displayId = 'primary';
 let displayPosition = 'right';
@@ -5825,15 +5827,19 @@ function endReconnectInPlace(): void {
 /**
  * The user's pipeline choices a reconnect in place carried over, restored on
  * the new socket once its start policy ran: the uplinks that were on start
- * again, and video the user stopped is stopped on this socket too.
- * @returns
+ * again, and video is switched where the server began this socket otherwise,
+ * by `video_on_start` for the primary display's page and with it on for any
+ * other. A hidden tab's video starts once the tab is shown.
+ * @param serverSettings The socket's first settings payload.
  */
-function resumeCarriedPipelines(): void {
+function resumeCarriedPipelines(serverSettings: Record<string, ServerSettingEntry>): void {
   const carried = carriedPipelines;
   carriedPipelines = null;
   if (!carried || isSharedMode) return;
-  if (carried.toggled.has('video') && !carried.video && websocket && websocket.readyState === WebSocket.OPEN) {
-    websocket.send('STOP_VIDEO');
+  const begun = displayId !== 'primary' || serverSettings.video_on_start?.value !== false;
+  if (carried.toggled.has('video') && carried.video !== begun && !(carried.video && document.hidden)
+      && websocket && websocket.readyState === WebSocket.OPEN) {
+    websocket.send(carried.video ? 'START_VIDEO' : 'STOP_VIDEO');
   }
   if (carried.microphone) void startMicrophoneCapture();
   if (carried.webcam) startWebcamCapture();
@@ -7342,7 +7348,7 @@ function initWebsockets(): void {
   const clipboardGestures = createClipboardGestures({
     isChromium,
     clipboardSync,
-    sendClipboardData: (data: string | ArrayBuffer, mime: string | undefined): Promise<void> => sendClipboardData(data, mime),
+    sendClipboardData: (data: string | ArrayBuffer, mime: string | undefined, onSkip: ClipboardSkip | null | undefined): Promise<void> => sendClipboardData(data, mime, onSkip),
     canSync: (): boolean => !isSharedMode && !!window.clipboard_enabled && clipboard_seamless,
     canRead: (): boolean => !!clipboard_in_enabled,
     canWrite: (): boolean => !!clipboard_out_enabled,
@@ -7552,7 +7558,8 @@ function initWebsockets(): void {
     const names = Object.keys(JPEG_ROUTES).filter((n: string): boolean =>
       (n !== 'imagedecoder' || typeof ImageDecoder !== 'undefined')
       && (n !== 'bitmap' || typeof createImageBitmap === 'function')
-      && (n !== 'img' || typeof Image !== 'undefined'));
+      // An element cannot go to the worker that composites the stripes.
+      && (n !== 'img' || (typeof Image !== 'undefined' && !ensureStripeWorker())));
     if (names.length <= 1) return names[0] || null;
     const LANES = 8, ROUNDS = 2, SW = 1920, SH = 136;
     let samples, sink;
@@ -10425,6 +10432,17 @@ class WorkerWebSocket {
               const so = obj.settings && obj.settings.server_os;
               window.webrtcInput?.setServerWindows(so?.value === 'windows');
               window.webrtcInput?.setKeypadKeys(obj.settings?.keypad_keys?.value === true);
+              // What the webcam is started with, ahead of the start policy, which may start it.
+              const wce = obj.settings && obj.settings.webcam_encoder;
+              const wceValue = wce ? stringOr(wce.value) : undefined;
+              if (wce && wceValue !== undefined && WEBCAM_ENCODER_PREFERENCES.includes(wceValue)) {
+                const stored = getStringParam('webcam_encoder', wceValue);
+                webcamEncoderPreference = wce.locked || !WEBCAM_ENCODER_PREFERENCES.includes(stored) ? wceValue : stored;
+              }
+              const wmb = obj.settings && obj.settings.webcam_max_bitrate;
+              const wmbKbps = wmb ? numberOr(wmb.value) : undefined;
+              if (wmbKbps !== undefined && wmbKbps > 0) webcamMaxBitrate = wmbKbps * 1000;
+              webcamSize = webcamSizeOf(obj.settings);
               // The start policy reads the server values (same reasoning as
               // command_enabled) and runs before the held initial audio
               // request is resolved, so nothing is started only to be stopped.
@@ -10432,7 +10450,7 @@ class WorkerWebSocket {
               if (!serverSettingsReceived) {
                 serverSettingsReceived = true;
                 applyStartPolicy(obj.settings);
-                resumeCarriedPipelines();
+                resumeCarriedPipelines(obj.settings);
                 // A socket that opened while the tab is hidden pauses as a hide would have,
                 // after the start policy has said whether video runs at all.
                 if (document.hidden && !isSharedMode) {
@@ -10463,15 +10481,6 @@ class WorkerWebSocket {
               if (ebc && typeof ebc.value === 'boolean') {
                 enable_binary_clipboard = ebc.locked ? ebc.value : getBoolParam('enable_binary_clipboard', ebc.value);
               }
-              const wce = obj.settings && obj.settings.webcam_encoder;
-              const wceValue = wce ? stringOr(wce.value) : undefined;
-              if (wce && wceValue !== undefined && WEBCAM_ENCODER_PREFERENCES.includes(wceValue)) {
-                const stored = getStringParam('webcam_encoder', wceValue);
-                webcamEncoderPreference = wce.locked || !WEBCAM_ENCODER_PREFERENCES.includes(stored) ? wceValue : stored;
-              }
-              const wmb = obj.settings && obj.settings.webcam_max_bitrate;
-              const wmbKbps = wmb ? numberOr(wmb.value) : undefined;
-              if (wmbKbps !== undefined && wmbKbps > 0) webcamMaxBitrate = wmbKbps * 1000;
               const cssScaling = resolvedCssScaling(obj.settings);
               if (cssScaling !== useCssScaling) {
                   window.postMessage({ type: 'setUseCssScaling', value: cssScaling },
@@ -12220,6 +12229,7 @@ function startWebcamCapture(askedByServer: boolean = false): void {
   webcamCapture = new WebcamCapture({
     encoderPreference: webcamEncoderPreference,
     bitrate: webcamMaxBitrate,
+    ...webcamSize,
     sendFrame: (codec: number, keyframe: boolean, payload: Uint8Array<ArrayBufferLike>, rotation: number | undefined, flip: boolean | undefined): void => {
       if (!(websocket && websocket.readyState === WebSocket.OPEN && isWebcamActive)) {
         return;

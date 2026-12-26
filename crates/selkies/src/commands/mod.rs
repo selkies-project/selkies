@@ -201,6 +201,24 @@ mod tests {
         assert_eq!(run(&argv(&["selkies", "resize-me"])), None);
     }
 
+    /// The AppImage starts a display and a sound server for anything else, as for the server.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_appimage_runs_every_command_as_it_is() {
+        let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/../../infra/appimage/AppRun");
+        let entry = std::fs::read_to_string(entry).unwrap();
+        let known = entry
+            .lines()
+            .find_map(|line| {
+                line.trim_start()
+                    .strip_suffix(") exec \"${SELKIES}\" \"$@\" ;;")
+            })
+            .expect("the commands it knows");
+        let known: Vec<&str> = known.split('|').collect();
+        let commands: Vec<&str> = COMMANDS.iter().map(|command| command.name).collect();
+        assert_eq!(known, commands);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn session_takes_its_own_arguments_under_its_own_name() {

@@ -70,7 +70,8 @@ fuzz_target!(|data: &[u8]| {
                 if peer.start_file(&name, u64::from(*size)).is_ok() {
                     wanted = u64::from(*size);
                 }
-                let name = peer::file_name(&name, size % 2 == 0);
+                let longest = if size % 3 == 0 { 100 } else { 240 };
+                let name = peer::file_name(&name, size % 2 == 0, longest);
                 assert!(!name.is_empty() && name.len() <= 2000);
                 assert!(!name.contains(|c: char| c.is_control() || c == '\\'));
                 assert!(name.split('/').all(|part| !["", ".", ".."].contains(&part)));

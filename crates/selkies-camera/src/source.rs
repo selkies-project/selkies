@@ -23,7 +23,9 @@ pub use media::Source;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use windows::Win32::Foundation::E_POINTER;
-use windows::Win32::Media::MediaFoundation::IMFAttributes;
+use windows::Win32::Media::MediaFoundation::{
+    IMFAttributes, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+};
 use windows::core::{GUID, Result};
 
 use crate::picture::Size;
@@ -43,12 +45,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Where the pictures come from: the paths of the server's pipes, the account that serves them, and
-/// what that asks to hear.
+/// what the library of this camera says there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Server {
     pipes: Vec<String>,
     owner: String,
-    secret: String,
+    hello: Vec<u8>,
 }
 
 /// What the server set on the camera.
@@ -69,16 +71,16 @@ impl Settings {
                 attributes.GetUINT64(&GUID::from_u128(wire::SIZE_KEY)),
             )
         };
+        // Windows sets the link before it asks for the source. In a process that makes a camera the
+        // class is made once without one, and reaches nobody.
         let server = || {
-            let name = text(attributes, wire::PIPE_KEY)?;
+            let name = text(attributes, &GUID::from_u128(wire::PIPE_KEY))?;
             let pipes = (0..wire::PIPES).map(|number| wire::pipe_path(&name, number));
-            let pipes = pipes.collect::<Option<_>>()?;
-            let secret = text(attributes, wire::SECRET_KEY).filter(|s| wire::is_secret(s))?;
-            let owner = text(attributes, wire::OWNER_KEY).filter(|owner| wire::is_sid(owner))?;
+            let owner = text(attributes, &GUID::from_u128(wire::OWNER_KEY))?;
             Some(Server {
-                pipes,
-                owner,
-                secret,
+                pipes: pipes.collect::<Option<_>>()?,
+                owner: wire::is_sid(&owner).then_some(owner)?,
+                hello: wire::hello(&link(attributes)?)?,
             })
         };
         Settings {
@@ -88,14 +90,22 @@ impl Settings {
     }
 }
 
-/// The text under `key`, up to the length of a SID.
-fn text(attributes: &IMFAttributes, key: u128) -> Option<String> {
-    let mut buffer = [0u16; 200];
+/// The symbolic link Windows gave the camera of `attributes`.
+pub(crate) fn link(attributes: &IMFAttributes) -> Option<String> {
+    text(
+        attributes,
+        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+    )
+}
+
+/// The text under `key`, up to the length of a link.
+fn text(attributes: &IMFAttributes, key: &GUID) -> Option<String> {
+    let mut buffer = [0u16; wire::LINK + 1];
     let mut length = 0;
     // SAFETY: the call writes into the buffer, whose length it is told, and the length.
     unsafe {
         attributes
-            .GetString(&GUID::from_u128(key), &mut buffer, Some(&mut length))
+            .GetString(key, &mut buffer, Some(&mut length))
             .ok()?;
     }
     String::from_utf16(buffer.get(..length as usize)?).ok()

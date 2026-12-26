@@ -111,15 +111,32 @@ and `<target type='virtio' name='com.redhat.spice.0'/>`.
   crosses between the page and the guest, and `--no-clipboard` turns it off.
 - **Files:** what is uploaded in the page, or dropped on it, goes to the guest's
   download folder; on Linux a dropped folder arrives as one. The page reports
-  an upload as done once the guest has it, and says why where the guest does
-  not take it. On its way it is in a private folder under
+  an upload as done once the guest has it, however long that takes, and says
+  why where the guest does not take it. It gives up on a guest that takes
+  nothing in for five minutes. On its way it is in a private folder under
   `~/.local/state/selkies/vm-uploads`, which needs room for the largest file.
   With `SELKIES_FILE_MANAGER_PATH` it is in that folder, and is kept there.
   `SELKIES_FILE_TRANSFERS=none` turns uploads off. The agent cannot send a file
-  to the page, and a server in a process of its own (`--attach`) has no uploads
-  to the guest.
+  to the page: files copied in the guest do not cross, and as neither agent
+  tells of them, the page cannot say so. A server in a process of its own
+  (`--attach`) has no uploads to the guest.
 - **Pointer:** with `--consoles 2` it goes through the agent. Before anyone logs
   in, and with one screen, it stays with `usb-tablet`.
+
+On Windows, install `virtio-win-guest-tools.exe` from the virtio-win project: it
+has the SPICE agent and the drivers for the agent's port and the display.
+
+- Uploads land on the desktop of whoever is signed in, or in their download
+  folder, as the agent's version has it, a folder's files side by side. A name
+  too long for the agent, which takes 259 characters with the folder it is in,
+  is cut before its extension.
+- Windows takes the page's size when the display driver starts. To follow a
+  later resize it needs `vgpusrv.exe` and `viogpuap.exe` from `viogpudo` on the
+  driver ISO, in one folder, and `vgpusrv.exe -i` run there as an administrator.
+
+On macOS nothing has to be installed, and there is no agent, so no clipboard and
+no uploads. From a browser on a Mac, `SELKIES_MAC_CMD_AS_CTRL=false` leaves the
+Command key what it is.
 
 With `qemu-vdagent` (`-chardev qemu-vdagent,id=vdagent0,name=vdagent,clipboard=on`),
 the profile's `SELKIES_CLIPBOARD_CRLF` keeps the CRLF line ends of text copied
@@ -221,8 +238,8 @@ starting the server via `selkies qemu --print-selkies-env`:
     `--microphone` is requested.
   - Enables `SELKIES_WEBCAM_ENABLED`, as MJPEG, only when QEMU has the character
     device of the guest's [camera](#webcam).
-  - Hides clipboard automatically when `--no-clipboard` is passed, or when QEMU
-    has neither device of the [guest's agent](#guest-agent). Pictures
+  - Hides clipboard automatically when `--no-clipboard` is passed, or, with
+    `--qmp`, when QEMU has neither device of the [guest's agent](#guest-agent). Pictures
     (`SELKIES_ENABLE_BINARY_CLIPBOARD`) are locked off without the `dbus` one.
   - Turns uploads on (`SELKIES_FILE_TRANSFERS=upload`) in integrated mode with
     the `dbus` device of the guest's agent.
@@ -296,7 +313,9 @@ selkies qemu --dbus-addr "unix:path=/run/libvirt/qemu/dbus/my-vm-dbus.sock" --au
 
 Use `--dbus-dest NAME` if QEMU owns a bus name other than `org.qemu`, `--p2p`
 for a direct P2P listener address, or `--dbus-fd N` when a launcher (such as
-`virDomainOpenGraphicsFD`) passes an already-connected socket descriptor.
+`virDomainOpenGraphicsFD`) passes an already-connected socket descriptor. Such a
+descriptor serves one connection, so QEMU is not probed over it, and uploads,
+pictures in the clipboard, and the webcam stay off.
 
 ### Mode 3: Attach to an external Wayland compositor (`--attach`)
 
@@ -306,9 +325,17 @@ another Wayland compositor for debugging), use `--print-selkies-env` and
 
 ```sh
 eval "$(selkies qemu --print-selkies-env --qmp /run/user/$UID/qemu-qmp.sock --wait)"
-selkies --wayland &
-selkies qemu --attach --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output
+rm -f "$XDG_RUNTIME_DIR/wayland-7"
+selkies --wayland --wayland-socket-index 7 --basic-auth-password=mypasswd &
+until [ -S "$XDG_RUNTIME_DIR/wayland-7" ]; do sleep 0.2; done
+selkies qemu --wayland-display wayland-7 --qmp /run/user/$UID/qemu-qmp.sock --wait \
+  --audio-sink output
 ```
+
+The socket is named on both sides, since the server takes the first free one
+from `wayland-1` on and `--attach` alone looks for `wayland-0`, which on a
+desktop is the desktop's own. A server that ended leaves its socket's file
+behind, which would end the wait for the next one too early.
 
 Run `selkies qemu --help` for every option and environment variable.
 

@@ -43,7 +43,7 @@ The static web client (`/`, its scripts and assets) is served without credential
 | `/api/session` | session or master token (either header); a `POST` is refused to viewer tokens (403), and to controller tokens where `--session-switch` is off |
 | `/api/upload` | session or master token; viewer tokens are refused (403) |
 | `/api/files/...` (listing and downloads) | session or master token; viewer tokens are refused (403) |
-| `/api/file-manager/browse` and `/api/file-manager/zip` (the Wish file manager's listing and folder archives) | session or master token; viewer tokens are refused (403), and an archive to another site's page as well |
+| `/api/file-manager/browse` and `/api/file-manager/zip` (the dashboard's file manager: its listing and folder archives) | session or master token; viewer tokens are refused (403), and an archive to another site's page as well |
 | `POST /api/file-manager/mkdir` (a new folder) | session or master token; viewer tokens and another site's page are refused (403) |
 | `/api/print/<name>` (a printed document) | session or master token; viewer tokens and another site's page are refused (403) |
 | `/api/sessions` and `/api/screenshot` | session or master token |
@@ -95,4 +95,4 @@ Nothing above applies but the origin check. The routes are open, or Basic-gated 
 Two orchestrators drive secure mode as this page describes it, and are the place to read how the master token, the token table, and the tokened client URL fit together in a service:
 
 - [romm-broker](https://github.com/romm-streaming/romm-broker) starts a container per game session, provisions its tokens through `/api/tokens`, and hands each player a tokened URL.
-- [Sealskin](https://github.com/selkies-project/sealskin)'s [`collaboration.py`](https://github.com/selkies-project/sealskin/blob/main/server/app/collaboration.py) manages the token table of a shared desktop as collaborators join and leave, with the controller, viewer, and gamepad-slot roles above.
+- [Sealskin](https://github.com/selkies-project/sealskin)'s [`collaboration.rs`](https://github.com/selkies-project/sealskin/blob/main/crates/sealskin/src/collaboration.rs) manages the token table of a shared desktop as collaborators join and leave, with the controller, viewer, and gamepad-slot roles above.

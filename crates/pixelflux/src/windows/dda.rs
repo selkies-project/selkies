@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION,
     DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
 };
 use windows::Win32::Graphics::Dxgi::{
@@ -44,10 +44,16 @@ use crate::capturer::duplicate::{Kind, Shape, Turn};
 use crate::capturer::fit::Size;
 use crate::capturer::{Area, Capturer, Facts, Lost, Payload, Picture};
 
+/// How long the first frame of a new duplication is awaited.
+const FIRST_FRAME: Duration = Duration::from_millis(100);
+
 /// One duplicated output.
 pub(super) struct Dda {
     gpu: Gpu,
     facts: Facts,
+    /// The SDR white of an HDR desktop, and whether `facts` were handed out.
+    white: Option<f32>,
+    told: bool,
     duplication: IDXGIOutputDuplication,
     /// The newest desktop as the monitor scans it, the capture's own copy.
     copy: ID3D11Texture2D,
@@ -181,6 +187,8 @@ impl Dda {
                 height: upright.height,
                 hdr_white: white.filter(|_| desc.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT),
             },
+            white,
+            told: false,
             duplication,
             copy,
             surface,
@@ -196,6 +204,10 @@ impl Dda {
             area: Area::default(),
             alarm: Alarm::new()?,
         };
+        // The desktop as it stands is there at once and tells what the frames are like. A
+        // duplication lost already says so again when it is polled.
+        dda.changed = dda.poll(FIRST_FRAME).unwrap_or(false);
+        dda.told = true;
         if turn != Turn::None {
             dda.compose()?;
         }
@@ -352,10 +364,37 @@ impl Dda {
         compose.target()
     }
 
+    /// Have the copy in `format`, in which the frames come: the duplication's description tells the
+    /// format the desktop is scanned out in, which the system may have converted, and a copy
+    /// between two formats copies nothing, without an error.
+    ///
+    /// # Errors
+    /// The picture was linear and is no longer, or the other way round, once its facts are told.
+    fn remake(&mut self, format: DXGI_FORMAT, before: DXGI_FORMAT) -> Result<(), String> {
+        let hdr_white = self
+            .white
+            .filter(|_| format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+        if self.told && hdr_white != self.facts.hdr_white {
+            return Err(format!(
+                "the desktop came in format {}, not {}",
+                format.0, before.0
+            ));
+        }
+        self.copy = texture(
+            &self.gpu.device,
+            self.surface,
+            format,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+        )?;
+        self.facts.hdr_white = hdr_white;
+        self.compose = None;
+        Ok(())
+    }
+
     /// Copy the acquired frame, unless only the pointer moved in it.
     ///
     /// # Errors
-    /// It has another size than the duplication said.
+    /// It has another size than the duplication said, or [`Self::remake`] fails.
     fn take(
         &mut self,
         info: &DXGI_OUTDUPL_FRAME_INFO,
@@ -375,12 +414,18 @@ impl Dda {
                 desc.Width, desc.Height
             ));
         }
+        let mut copy = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: as above.
+        unsafe { self.copy.GetDesc(&mut copy) };
+        if desc.Format != copy.Format {
+            self.remake(desc.Format, copy.Format)?;
+        }
         if self.captured_ns.is_none() {
             self.area.add_unknown();
         }
         self.note(info);
         self.stale.set(true);
-        // SAFETY: the two textures have one size and the duplication's format.
+        // SAFETY: the two textures have one size and one format.
         unsafe { self.gpu.context.CopyResource(&self.copy, &desktop) };
         self.captured_ns = Some(match info.LastPresentTime {
             0 => crate::clock::now_ns(),

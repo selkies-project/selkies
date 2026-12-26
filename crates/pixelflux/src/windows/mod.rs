@@ -45,6 +45,7 @@ mod urgency;
 mod wait;
 mod wgc;
 
+pub use adapters::gpu_present;
 pub(crate) use adapters::{open_media_foundation, open_texture_encoder, probe as probe_adapter};
 pub use capture::{ScreenCapture, screenshot_png, shutdown};
 pub(crate) use draw::texture;

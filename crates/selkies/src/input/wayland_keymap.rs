@@ -43,6 +43,10 @@ pub const TEXT_SPARES: [u32; 14] = [
     191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 97, 132,
 ];
 
+/// The key `<LVL3>`, AltGr in every keymap and on no keyboard.
+const LEVEL3_KEYCODE: u32 = 92;
+/// The right Alt key, AltGr on the layouts that have one.
+const RIGHT_ALT_KEYCODE: u32 = 108;
 /// Keycodes below this reach XWayland clients.
 const SUB256_CEILING: u32 = 256;
 /// Where the overflow band starts.
@@ -146,8 +150,14 @@ impl WaylandKeymapOwner {
                     }
                     let place = map.entry(sym).or_insert((kc, level));
                     // The key that has it without AltGr: the dead circumflex of a German
-                    // keyboard is a key of its own, which a guest knows, and on AltGr+ä.
-                    if place.1 >= 2 && level < 2 {
+                    // keyboard is a key of its own, which a guest knows, and on AltGr+ä. The
+                    // euro's and the dollar's own keys are past the ceiling and on no keyboard.
+                    let without_altgr = place.1 >= 2 && level < 2 && kc < SUB256_CEILING;
+                    // A guest knows the right Alt key. Where Shift makes that one another key,
+                    // it is no AltGr for a level that has both.
+                    let right_alt = sym == KEYSYM_ISO_LEVEL3_SHIFT
+                        && (place.0, kc, levels) == (LEVEL3_KEYCODE, RIGHT_ALT_KEYCODE, 1);
+                    if without_altgr || right_alt {
                         *place = (kc, level);
                     }
                 }
@@ -175,7 +185,7 @@ impl WaylandKeymapOwner {
         Ok(Self {
             shift_kc: kc_of(KEYSYM_SHIFT_L, 50),
             shift_r_kc: kc_of(KEYSYM_SHIFT_R, 62),
-            altgr_kc: kc_of(KEYSYM_ISO_LEVEL3_SHIFT, 108),
+            altgr_kc: kc_of(KEYSYM_ISO_LEVEL3_SHIFT, RIGHT_ALT_KEYCODE),
             seat,
             map,
             overlay: carried.iter().copied().collect(),

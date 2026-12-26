@@ -34,8 +34,9 @@ const NAME: &str = "Selkies";
 const COMMENT: &str = "Documents go to the page that streams this desktop";
 /// The end of every port the command makes, whoever it is for: what tells its printers from others.
 const PORT_END: &str = r"\AppData\Local\Selkies\print\job.part";
-/// What every question to a spooler that does not run ends with (`RPC_S_SERVER_UNAVAILABLE`).
-const NO_SPOOLER: WIN32_ERROR = WIN32_ERROR(1722);
+/// What a question to a spooler that does not run ends with: `RPC_S_SERVER_UNAVAILABLE`, or for the
+/// first one after it stopped `RPC_S_CALL_CANCELLED`.
+const NO_SPOOLER: [WIN32_ERROR; 2] = [WIN32_ERROR(1722), WIN32_ERROR(1818)];
 /// How often, and how far apart, a port is tried to be removed that the spooler has not let go of.
 const TRIES: u32 = 20;
 const PAUSE: Duration = Duration::from_millis(250);
@@ -87,7 +88,7 @@ fn is(error: &Error, known: WIN32_ERROR) -> bool {
 fn explain(what: &str, error: Error) -> String {
     if is(&error, ERROR_ACCESS_DENIED) {
         format!("{what}: Windows refused it; run it in a prompt started as administrator")
-    } else if is(&error, NO_SPOOLER) {
+    } else if NO_SPOOLER.iter().any(|known| is(&error, *known)) {
         "Windows' print spooler does not run: start the service \"Print Spooler\" and run it again"
             .to_string()
     } else {
