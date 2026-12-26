@@ -50,7 +50,8 @@ use tokio::task::JoinHandle;
 use crate::display::capture::format_cursor;
 use crate::display::geometry::cursor_size_for_dpi;
 use crate::display::{
-    Layouts, captured_monitor, displays_without_monitor, realized_line, wayland_output_id,
+    Layouts, admit_display, captured_monitor, display_limit, display_refusal,
+    displays_without_monitor, realized_line, wayland_output_id,
 };
 use crate::settings::{STREAM_SETTINGS, settings};
 use crate::stats::described_size;
@@ -744,6 +745,33 @@ impl WebRtcService {
         }
     }
 
+    /// Admit a page to `display` ([`admit_display`]) and register it there with the page's
+    /// position, under one lock.
+    ///
+    /// # Errors
+    /// What the page is told where the session has `limit` displays without it.
+    fn register_secondary(
+        &self,
+        display: &str,
+        position: String,
+        tab: Option<String>,
+        limit: usize,
+    ) -> Result<(), String> {
+        let mut st = self.st.lock();
+        admit_display(display, st.displays.keys(), limit)?;
+        let seeds = st.seeds.clone();
+        let primary_dpi = st
+            .displays
+            .get("primary")
+            .and_then(|d| d.scaling_dpi.clone());
+        let entry = st
+            .displays
+            .entry(display.to_string())
+            .or_insert_with(|| DisplayState::new(&seeds, tab, true, primary_dpi));
+        entry.position = position;
+        Ok(())
+    }
+
     /// Start an RTC connection for a joining peer, a viewer's on the display it is shown
     /// ([`Self::shown_to_viewer`]). A secondary's controller is gated on the
     /// effective second-screen availability first: the published setting can lag a host-side change,
@@ -805,22 +833,24 @@ impl WebRtcService {
         if display_id != "primary" && client_type == ClientType::Controller {
             self.refresh_second_screen_capacity().await;
             let (available, reason) = self.second_screen_availability();
-            if !available {
+            // The monitors of a Windows host are counted only against a limit the operator set.
+            let bounded =
+                !self.deps.display.host_monitors() || settings().was_provided("max_displays");
+            let limit = if bounded {
+                self.display_limit()
+            } else {
+                usize::MAX
+            };
+            let admitted = if available {
+                self.register_secondary(display_id, display_position, tab.clone(), limit)
+            } else {
+                Err(reason)
+            };
+            if let Err(reason) = admitted {
                 warn!(target: "webrtc", "Secondary display '{display_id}' refused: {reason}");
                 self.close_peer_signaling(peer_id, 4000, &reason);
                 return;
             }
-            let mut st = self.st.lock();
-            let seeds = st.seeds.clone();
-            let primary_dpi = st
-                .displays
-                .get("primary")
-                .and_then(|d| d.scaling_dpi.clone());
-            let entry = st
-                .displays
-                .entry(display_id.to_string())
-                .or_insert_with(|| DisplayState::new(&seeds, tab.clone(), true, primary_dpi));
-            entry.position = display_position;
         }
         let owner = self.st.lock().owner_tabs.get(display_id).cloned();
         if display_id == "primary"
@@ -915,6 +945,10 @@ impl WebRtcService {
         if self.deps.display.remote() {
             return (false, crate::remote::ONE_DISPLAY.into());
         }
+        let limited = !self.deps.display.host_monitors() || settings().was_provided("max_displays");
+        if limited && settings().max_displays() < 2 {
+            return (false, display_refusal(1));
+        }
         if !self.wayland() {
             return (true, String::new());
         }
@@ -939,6 +973,21 @@ impl WebRtcService {
             return (false, "The input system is not up yet.".into());
         }
         self.deps.display.session_screen_capability()
+    }
+
+    /// How many displays this session may have now, the primary counted.
+    fn display_limit(&self) -> usize {
+        let monitors = self.deps.display.host_monitors();
+        let host = {
+            let st = self.st.lock();
+            if monitors {
+                st.host_monitor_count
+            } else {
+                st.host_output_capacity
+                    .and_then(|count| usize::try_from(count).ok())
+            }
+        };
+        display_limit(host, monitors)
     }
 
     /// Re-read what bounds a second display on this backend; true when the answer changed.
@@ -985,6 +1034,10 @@ impl WebRtcService {
         with_live_stream_settings(&mut payload, &live);
         if let Some(trouble) = self.deps.display.machine_trouble() {
             payload.insert("machine_trouble".into(), json!({"value": trouble}));
+        }
+        let limit = self.display_limit();
+        if let Some(Json::Object(entry)) = payload.get_mut("max_displays") {
+            entry.insert("value".into(), json!(limit));
         }
         let (available, _) = self.second_screen_availability();
         if !available

@@ -13,7 +13,7 @@
 //! behavior an implementation is held to, not only a signature. Every implementation is shared behind an `Arc` and called from tokio tasks, so
 //! a method that blocks runs its work on a blocking thread and is `async` here.
 //! `wiring` implements the traits over the modules that exist; pure helpers those modules
-//! offer (`display::compute_dual_layout`, `display::populate_capture_settings`,
+//! offer (`display::surrounding_layout`, `display::populate_capture_settings`,
 //! `stats::StreamWatch`, `files::pacing::TransferPacer`) are called directly.
 
 use std::collections::{HashMap, HashSet};

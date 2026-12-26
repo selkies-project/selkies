@@ -1829,12 +1829,26 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "second_screen",
         kind: Kind::Bool,
         default: "True",
-        help: "Enable support for a second monitor/display.",
+        help: "Enable support for more than one monitor/display.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
         min: None,
         max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "max_displays",
+        kind: Kind::Int,
+        default: "4",
+        help: "How many displays a session may have, the primary counted (1 to 8). Each one is a capture, an encoder, and a stream of its own, and software H.264 can take a processor core or more for each. An X server gives each display an output of its own only as far as it has them (four in the images); capturing a Wayland host or Windows, the host's own monitors bound it too, and on Windows it applies only where it is set.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: Some(1.0),
+        max: Some(8.0),
         default_value: None,
         sensitive: false,
         client_excluded: false,
@@ -3679,6 +3693,10 @@ impl Settings {
 
     pub fn second_screen(&self) -> BoolSetting {
         self.bool_setting("second_screen")
+    }
+
+    pub fn max_displays(&self) -> i64 {
+        self.int_value("max_displays")
     }
 
     pub fn encode_dri(&self) -> &str {

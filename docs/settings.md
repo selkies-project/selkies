@@ -75,7 +75,7 @@ Server-to-client audio and the microphone uplink.
 
 ## Display
 
-Resolution, scaling, the color scheme, cursors, and the second display.
+Resolution, scaling, the color scheme, cursors, and more displays than one.
 
 | Setting | Default | Description |
 | --- | --- | --- |
@@ -88,7 +88,8 @@ Resolution, scaling, the color scheme, cursors, and the second display.
 | `--scaling-dpi`<br>`SELKIES_SCALING_DPI` | `96`<br>enum: one of `96`, `120`, `144`, `168`, `192`, `216`, `240`, `264`, `288` | The default DPI for UI scaling. |
 | `--color-scheme`<br>`SELKIES_COLOR_SCHEME` | `off`<br>enum: one of `light`, `dark`, `off` | The light or dark color scheme the session's desktop follows under the Selkies window manager (`--wm`), on the desktop and for an application alone. By default every value is allowed and the primary display's page asks for its browser's preference, or the theme its user picked in the dashboard, and the desktop takes its Light or Dark scheme, until its user picks a scheme or a color in the desktop's settings; the Follow the browser switch there hands the choice back to the page. A single value locks it: "light" or "dark" whatever the page asks, "off" leaving the desktop's scheme alone. A page asking for a scheme outside the list gets the server's own value: "off" by default, the locked value where one is. |
 | `--use-css-scaling`<br>`SELKIES_USE_CSS_SCALING` | `false`<br>bool | HiDPI when false, if true a lower resolution is sent from the client and the canvas is stretched; the UI scaling pick then divides that resolution and the desktop stays at 96 DPI. |
-| `--second-screen`<br>`SELKIES_SECOND_SCREEN` | `true`<br>bool | Enable support for a second monitor/display. |
+| `--second-screen`<br>`SELKIES_SECOND_SCREEN` | `true`<br>bool | Enable support for more than one monitor/display. |
+| `--max-displays`<br>`SELKIES_MAX_DISPLAYS` | `4`<br>int, 1 to 8 | How many displays a session may have, the primary counted (1 to 8). Each one is a capture, an encoder, and a stream of its own, and software H.264 can take a processor core or more for each. An X server gives each display an output of its own only as far as it has them (four in the images); capturing a Wayland host or Windows, the host's own monitors bound it too, and on Windows it applies only where it is set. |
 | `--enable-cursors`<br>`SELKIES_ENABLE_CURSORS` | `true`<br>bool | Enable passing remote cursors to client |
 | `--cursor-size`<br>`SELKIES_CURSOR_SIZE`<br>`XCURSOR_SIZE` | `-1`<br>int | Cursor size in points at 96 DPI (scaled with the session DPI) for the X11 server cursor and the Wayland compositor cursor theme; -1 uses the platform default (32 on X11, 24 on Wayland). Independent of it, remote-cursor capture delivers an application's own cursor whole up to 128 points, the most a browser shows as a cursor, and a size set here beyond that raises the cap with it. |
 | `--use-browser-cursors`<br>`SELKIES_USE_BROWSER_CURSORS` | `true`<br>bool | Use browser CSS cursors instead of rendering to canvas. |

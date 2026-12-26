@@ -91,56 +91,23 @@ pub fn accepts_dpi_sync(is_wayland: bool, display_id: &str) -> bool {
     is_wayland || display_id == PRIMARY_DISPLAY
 }
 
-/// Extended-desktop layout for a primary display plus one secondary.
-///
-/// The secondary is placed at `position` (`right`, `left`, `up`, or `down`, anything
-/// else being `right`), the same placement model on both transports, so a display looks
-/// identical over either.
-///
-/// Returns the layouts under `primary` and `secondary` (the secondary's real id is filled
-/// in by the caller) with the total size, the width rounded up to a multiple of 8
-/// (xrandr framebuffer alignment).
-pub fn compute_dual_layout(
+/// The extended desktop of a primary and the other displays, as both transports lay it out: a
+/// lone one that asks to be a `duplicate` lies over the primary, which it mirrors, so that the
+/// desktop does not grow; any others stand around it ([`surrounding_layout`], whose arguments and
+/// result these are), a `duplicate` among several to the right.
+pub fn extended_layout(
     primary_wh: (i32, i32),
-    secondary_wh: (i32, i32),
-    position: &str,
+    others: &[(String, (i32, i32), String)],
 ) -> (Layouts, i32, i32) {
-    let (p_w, p_h) = primary_wh;
-    let (s_w, s_h) = secondary_wh;
-    let mut layouts = Layouts::new();
-    let (total_w, total_h) = match position {
-        "left" => {
-            layouts.insert("secondary".into(), Layout::new(0, 0, s_w, s_h));
-            layouts.insert(PRIMARY_DISPLAY.into(), Layout::new(s_w, 0, p_w, p_h));
-            (p_w + s_w, p_h.max(s_h))
+    match others {
+        [(id, _, side)] if side == "duplicate" => {
+            let (w, h) = primary_wh;
+            let over = Layout::new(0, 0, w, h);
+            let ids = [PRIMARY_DISPLAY.to_string(), id.clone()];
+            (ids.into_iter().map(|id| (id, over)).collect(), w, h)
         }
-        "down" => {
-            layouts.insert(PRIMARY_DISPLAY.into(), Layout::new(0, 0, p_w, p_h));
-            layouts.insert("secondary".into(), Layout::new(0, p_h, s_w, s_h));
-            (p_w.max(s_w), p_h + s_h)
-        }
-        "up" => {
-            layouts.insert("secondary".into(), Layout::new(0, 0, s_w, s_h));
-            layouts.insert(PRIMARY_DISPLAY.into(), Layout::new(0, s_h, p_w, p_h));
-            (p_w.max(s_w), p_h + s_h)
-        }
-        _ => {
-            layouts.insert(PRIMARY_DISPLAY.into(), Layout::new(0, 0, p_w, p_h));
-            layouts.insert("secondary".into(), Layout::new(p_w, 0, s_w, s_h));
-            (p_w + s_w, p_h.max(s_h))
-        }
-    };
-    (layouts, (total_w + 7) & !7, total_h)
-}
-
-/// Lay a second display over the primary, which it mirrors: the desktop does not grow. The
-/// secondary's real id is the caller's to fill in.
-pub fn duplicate_layout(primary_wh: (i32, i32)) -> (Layouts, i32, i32) {
-    let (w, h) = primary_wh;
-    let mut layouts = Layouts::new();
-    layouts.insert(PRIMARY_DISPLAY.into(), Layout::new(0, 0, w, h));
-    layouts.insert("secondary".into(), Layout::new(0, 0, w, h));
-    (layouts, w, h)
+        _ => surrounding_layout(primary_wh, others),
+    }
 }
 
 /// Whether a display of a layout mirrors the primary.
@@ -152,8 +119,13 @@ pub fn is_duplicate_layout(layouts: &Layouts) -> bool {
     })
 }
 
-/// Lay several displays out around the primary, each after those already on its side, with the
-/// layout's corner at the origin.
+/// Lay the other displays out around the primary, with the layout's corner at the origin: the one
+/// placement model of both transports and every backend, so a display looks identical over any.
+///
+/// Each display starts at its side of the primary, level with the primary's origin, and moves
+/// outward past every display placed before it that it would overlap. Those of one side so stand
+/// in a row, and a wide display below clears a tall one to the right: a compositor refuses an
+/// output that overlaps another, and a framebuffer would show both the same pixels.
 ///
 /// # Arguments
 /// * `primary_wh` - The primary's size.
@@ -161,43 +133,41 @@ pub fn is_duplicate_layout(layouts: &Layouts) -> bool {
 ///   in the order they are placed.
 ///
 /// # Returns
-/// The layout and its extent.
-pub fn surrounding_layout(
+/// The layout and its extent, the width rounded up to a multiple of 8 (xrandr framebuffer
+/// alignment).
+fn surrounding_layout(
     primary_wh: (i32, i32),
     others: &[(String, (i32, i32), String)],
 ) -> (Layouts, i32, i32) {
-    let (w, h) = primary_wh;
-    let (mut left, mut right, mut top, mut bottom) = (0, w, 0, h);
+    let (p_w, p_h) = primary_wh;
     let mut layouts = Layouts::new();
-    layouts.insert(PRIMARY_DISPLAY.into(), Layout::new(0, 0, w, h));
+    layouts.insert(PRIMARY_DISPLAY.into(), Layout::new(0, 0, p_w, p_h));
     for (id, (w, h), side) in others {
         let (w, h) = (*w, *h);
-        let (x, y) = match side.as_str() {
-            "left" => {
-                left -= w;
-                (left, 0)
-            }
-            "up" => {
-                top -= h;
-                (0, top)
-            }
-            "down" => {
-                bottom += h;
-                (0, bottom - h)
-            }
-            _ => {
-                right += w;
-                (right - w, 0)
-            }
+        let mut at = match side.as_str() {
+            "left" => Layout::new(-w, 0, w, h),
+            "up" => Layout::new(0, -h, w, h),
+            "down" => Layout::new(0, p_h, w, h),
+            _ => Layout::new(p_w, 0, w, h),
         };
-        layouts.insert(id.clone(), Layout::new(x, y, w, h));
+        while let Some(placed) = layouts.values().find(|placed| placed.overlaps(&at)) {
+            match side.as_str() {
+                "left" => at.x = placed.x - w,
+                "up" => at.y = placed.y - h,
+                "down" => at.y = placed.y + placed.h,
+                _ => at.x = placed.x + placed.w,
+            }
+        }
+        layouts.insert(id.clone(), at);
     }
+    let left = layouts.values().map(|l| l.x).min().unwrap_or(0);
+    let top = layouts.values().map(|l| l.y).min().unwrap_or(0);
     for layout in layouts.values_mut() {
         layout.x -= left;
         layout.y -= top;
     }
     let (total_w, total_h) = layout_extent(&layouts);
-    (layouts, total_w, total_h)
+    (layouts, (total_w + 7) & !7, total_h)
 }
 
 /// Layouts as the log states them, a literal the suites read back: `{'primary': {'x': 0, 'y': 0,
@@ -228,19 +198,23 @@ pub fn layout_extent(layouts: &Layouts) -> (i32, i32) {
 /// After the extend, a maximized primary client reports the full extended screen;
 /// re-cropping the primary to that would span both monitors and grow the framebuffer
 /// without bound. When the primary's reported size fills the current extended screen
-/// along the secondary's axis, the established primary-monitor size is kept instead.
-pub fn clamp_primary_feedback(
+/// along an axis one of the other displays' `sides` extends, the established primary-monitor
+/// size is kept instead.
+pub fn clamp_primary_feedback<'a>(
     primary_wh: (i32, i32),
     layouts: Option<&Layouts>,
-    position: &str,
+    sides: impl IntoIterator<Item = &'a str>,
 ) -> (i32, i32) {
     let Some(prev) = layouts.and_then(|l| l.get(PRIMARY_DISPLAY)) else {
         return primary_wh;
     };
     let (p_w, p_h) = primary_wh;
     let (cur_w, cur_h) = layout_extent(layouts.unwrap_or(&Layouts::new()));
-    let sideways = matches!(position, "right" | "left");
-    let stacked = matches!(position, "up" | "down");
+    let (mut sideways, mut stacked) = (false, false);
+    for side in sides {
+        sideways |= matches!(side, "right" | "left");
+        stacked |= matches!(side, "up" | "down");
+    }
     if (sideways && p_w >= cur_w) || (stacked && p_h >= cur_h) {
         return (prev.w, prev.h);
     }
@@ -436,9 +410,13 @@ mod tests {
     }
 
     #[test]
-    fn dual_layout_positions() {
+    fn one_display_goes_to_its_side() {
         let primary = (1000, 700);
         let secondary = (900, 600);
+        let beside = |side: &str| {
+            let other = ("secondary".to_string(), secondary, side.to_string());
+            surrounding_layout(primary, &[other])
+        };
         let cases: [(&str, Layouts); 4] = [
             (
                 "right",
@@ -470,7 +448,7 @@ mod tests {
             ),
         ];
         for (position, want) in &cases {
-            let (got, total_w, total_h) = compute_dual_layout(primary, secondary, position);
+            let (got, total_w, total_h) = beside(position);
             assert_eq!(&got, want, "{position}");
             let side_by_side = matches!(*position, "left" | "right");
             assert!(
@@ -482,21 +460,22 @@ mod tests {
                 "{position}"
             );
         }
-        let (got, _, _) = compute_dual_layout(primary, secondary, "sideways");
+        let (got, _, _) = beside("sideways");
         assert_eq!(got["secondary"].x, 1000);
         assert_eq!(got["primary"].x, 0);
-        let (_, total_w, total_h) = compute_dual_layout(primary, secondary, "right");
+        let (_, total_w, total_h) = beside("right");
         assert_eq!((total_w, total_h), (1904, 700));
-        let (_, stacked_w, stacked_h) = compute_dual_layout(primary, secondary, "down");
+        let (_, stacked_w, stacked_h) = beside("down");
         assert_eq!((stacked_w, stacked_h), (1000, 1300));
     }
 
     #[test]
     fn a_duplicate_mirrors_the_primary() {
-        let (l, w, h) = duplicate_layout((1280, 720));
+        let other = ("display2".to_string(), (800, 600), "duplicate".to_string());
+        let (l, w, h) = extended_layout((1280, 720), &[other]);
         assert_eq!((w, h), (1280, 720));
         assert_eq!(l["primary"], rect(0, 0, 1280, 720));
-        assert_eq!(l["secondary"], l["primary"]);
+        assert_eq!(l["display2"], l["primary"]);
         assert!(is_duplicate_layout(&l));
         let extended = layouts(&[
             ("primary", rect(0, 0, 1280, 720)),
@@ -529,6 +508,43 @@ mod tests {
     }
 
     #[test]
+    fn no_displays_overlap_whatever_their_sides_and_sizes() {
+        let sides = ["right", "left", "up", "down"];
+        let sizes = [(1920, 1080), (800, 600), (600, 1600)];
+        for case in 0..(4 * 3_usize).pow(3) {
+            let others: Vec<(String, (i32, i32), String)> = (0..3_u32)
+                .map(|n| {
+                    let pick = case / 12_usize.pow(n) % 12;
+                    let side = sides[pick % 4].to_string();
+                    (format!("display{}", n + 2), sizes[pick / 4], side)
+                })
+                .collect();
+            let (l, w, h) = surrounding_layout((1280, 720), &others);
+            let placed: Vec<Layout> = l.values().copied().collect();
+            for (at, one) in placed.iter().enumerate() {
+                assert!(one.x >= 0 && one.y >= 0, "{others:?}");
+                assert!(one.x + one.w <= w && one.y + one.h <= h, "{others:?}");
+                assert!(
+                    placed[at + 1..].iter().all(|other| !one.overlaps(other)),
+                    "{others:?}: {l:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_display_below_clears_a_tall_one_to_the_right() {
+        let at = |id: &str, side: &str| (id.to_string(), (1920, 1080), side.to_string());
+        let (l, w, h) = surrounding_layout(
+            (1280, 720),
+            &[at("display2", "right"), at("display3", "down")],
+        );
+        assert_eq!(l["display2"], rect(1280, 0, 1920, 1080));
+        assert_eq!(l["display3"], rect(0, 1080, 1920, 1080));
+        assert_eq!((w, h), (3200, 2160));
+    }
+
+    #[test]
     fn extent_and_feedback_clamp() {
         let l = layouts(&[
             ("primary", rect(0, 0, 1280, 720)),
@@ -537,19 +553,19 @@ mod tests {
         assert_eq!(layout_extent(&l), (2080, 720));
         assert_eq!(layout_extent(&Layouts::new()), (0, 0));
         assert_eq!(
-            clamp_primary_feedback((2080, 720), Some(&l), "right"),
+            clamp_primary_feedback((2080, 720), Some(&l), ["right"]),
             (1280, 720)
         );
         assert_eq!(
-            clamp_primary_feedback((1000, 720), Some(&l), "right"),
+            clamp_primary_feedback((1000, 720), Some(&l), ["right"]),
             (1000, 720)
         );
         assert_eq!(
-            clamp_primary_feedback((2080, 720), None, "right"),
+            clamp_primary_feedback((2080, 720), None, ["right"]),
             (2080, 720)
         );
         assert_eq!(
-            clamp_primary_feedback((1280, 720), Some(&l), "down"),
+            clamp_primary_feedback((1280, 720), Some(&l), ["down"]),
             (1280, 720)
         );
     }
