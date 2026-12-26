@@ -21,7 +21,8 @@
 //!
 //! The camera's first frame brings the shared camera up off the task; frames until then are dropped
 //! and the decoder's first key-frame request becomes a PLI, so the stream starts clean. The start
-//! latch is released only on success, so a camera that cannot start is not retried per frame.
+//! latch is released on success, or a while after a failure ([`bring_up`]), so a camera that cannot
+//! start is tried again and not at every frame.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -38,7 +39,7 @@ use crate::audio::microphone_playback_settings;
 use crate::core::Role;
 use crate::input::authority::may_feed_microphone;
 use crate::settings::settings;
-use crate::webcam::{VirtualWebcam, codec_by_name, shared_webcam, webcam_uplink_allowed};
+use crate::webcam::{RESTART, VirtualWebcam, codec_by_name, shared_webcam, webcam_uplink_allowed};
 use crate::webrtc::engine::RtcEngine;
 use crate::webrtc::peer::Uplink;
 
@@ -182,6 +183,14 @@ fn codec_name(codec: Codec) -> &'static str {
     }
 }
 
+/// Bring the camera up for `codec`. Where it does not start this returns after [`RESTART`], when it
+/// may be tried again.
+async fn bring_up(webcam: &Arc<VirtualWebcam>, codec: u32) {
+    if webcam.ensure(Some(codec)).await.is_none() {
+        tokio::time::sleep(RESTART).await;
+    }
+}
+
 fn on_webcam(engine: &Arc<RtcEngine>, peer: &str, frame: ReceivedFrame) {
     let (client_type, token) = {
         let peers = engine.peers.lock();
@@ -223,12 +232,12 @@ fn on_webcam(engine: &Arc<RtcEngine>, peer: &str, frame: ReceivedFrame) {
             state.starting = true;
             let (engine, peer, webcam) = (engine.clone(), peer.to_string(), webcam.clone());
             tokio::spawn(async move {
-                if webcam.ensure(Some(codec)).await.is_some()
-                    && let Some(state) = engine
-                        .peers
-                        .lock()
-                        .get_mut(&peer)
-                        .and_then(|p| p.webcam.as_mut())
+                bring_up(&webcam, codec).await;
+                if let Some(state) = engine
+                    .peers
+                    .lock()
+                    .get_mut(&peer)
+                    .and_then(|p| p.webcam.as_mut())
                 {
                     state.starting = false;
                 }
@@ -255,5 +264,39 @@ fn on_webcam(engine: &Arc<RtcEngine>, peer: &str, frame: ReceivedFrame) {
             state.last_pli = Some(Instant::now());
             handle.request_uplink_keyframe();
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::webcam::{CODEC_H264, test_config};
+
+    /// The latch of a peer whose camera did not start is let go of after a while, and at once where
+    /// it did.
+    #[tokio::test]
+    async fn a_camera_that_does_not_start_may_be_tried_again_after_a_while() {
+        let scratch = tempfile::tempdir().unwrap();
+        let webcam = |width| {
+            let mut config = test_config(scratch.path(), "auto");
+            config.width = width;
+            Arc::new(VirtualWebcam::with_config(Arc::new(move || config.clone())))
+        };
+        let good = webcam(64);
+        let bad = webcam(0);
+        let soon = Duration::from_secs(4);
+        assert!(soon < RESTART);
+        tokio::time::timeout(soon, bring_up(&good, CODEC_H264))
+            .await
+            .expect("a camera that runs holds nothing up");
+        assert!(good.camera().is_some());
+        good.stop().await;
+        tokio::time::pause();
+        let asked = tokio::time::Instant::now();
+        bring_up(&bad, CODEC_H264).await;
+        assert!(asked.elapsed() >= RESTART);
+        assert!(bad.camera().is_none());
     }
 }
