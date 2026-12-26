@@ -150,31 +150,53 @@ impl Keymap {
             num_lock: 0,
             scroll_lock: 0,
         };
-        let per = modifiers.keycodes_per_modifier() as usize;
-        for (index, chunk) in modifiers.keycodes.chunks(per.max(1)).enumerate().take(8) {
+        keymap.read_modifier_map(&modifiers.keycodes, modifiers.keycodes_per_modifier() as usize);
+        Ok(keymap)
+    }
+
+    /// Resolve modifier bits from a core-protocol modifier mapping reply.
+    ///
+    /// Prefer `Alt_L` over `Meta_L` and `Super_L` over `Hyper_L` rather than ORing them
+    /// together: standard XKB layouts put `Hyper_L` on `Mod3` and `Super_L` on `Mod4`, and
+    /// combining both produces a `Mod3|Mod4` mask that never matches a plain Super press.
+    fn read_modifier_map(&mut self, keycodes: &[u8], per: usize) {
+        let mut alt = 0u16;
+        let mut meta = 0u16;
+        let mut super_mask = 0u16;
+        let mut hyper = 0u16;
+        for (index, chunk) in keycodes.chunks(per.max(1)).enumerate().take(8) {
             let mask = 1u16 << index;
             for &keycode in chunk {
                 if keycode == 0 {
                     continue;
                 }
-                for sym in keymap.syms_of(keycode) {
+                for sym in self.syms_of(keycode) {
                     match sym {
-                        XK_ALT_L | XK_META_L => keymap.alt |= mask,
-                        XK_SUPER_L | XK_HYPER_L => keymap.logo |= mask,
-                        XK_NUM_LOCK => keymap.num_lock |= mask,
-                        XK_SCROLL_LOCK => keymap.scroll_lock |= mask,
+                        XK_ALT_L => alt |= mask,
+                        XK_META_L => meta |= mask,
+                        XK_SUPER_L => super_mask |= mask,
+                        XK_HYPER_L => hyper |= mask,
+                        XK_NUM_LOCK => self.num_lock |= mask,
+                        XK_SCROLL_LOCK => self.scroll_lock |= mask,
                         _ => {}
                     }
                 }
             }
         }
-        if keymap.alt == 0 {
-            keymap.alt = ModMask::M1.into();
-        }
-        if keymap.logo == 0 {
-            keymap.logo = ModMask::M4.into();
-        }
-        Ok(keymap)
+        self.alt = if alt != 0 {
+            alt
+        } else if meta != 0 {
+            meta
+        } else {
+            ModMask::M1.into()
+        };
+        self.logo = if super_mask != 0 {
+            super_mask
+        } else if hyper != 0 {
+            hyper
+        } else {
+            ModMask::M4.into()
+        };
     }
 
     /// The keysyms of a keycode, level 0 first.
@@ -2908,5 +2930,56 @@ mod tests {
             u16::from(ModMask::M1) | u16::from(ModMask::SHIFT)
         );
         assert_eq!(keymap.lock_variants().len(), 4);
+    }
+
+    /// Standard XKB layouts map `Hyper_L` to `Mod3` and `Super_L` to `Mod4`; `logo` must resolve
+    /// to `Mod4` alone rather than `Mod3|Mod4` (and likewise `Alt_L` beats a separate `Meta_L`).
+    #[test]
+    fn modifier_map_prefers_super_over_hyper_and_alt_over_meta() {
+        let mut keymap = Keymap {
+            min_keycode: 8,
+            per_keycode: 1,
+            keysyms: vec![XK_ALT_L, XK_META_L, XK_HYPER_L, XK_SUPER_L, XK_NUM_LOCK],
+            alt: 0,
+            logo: 0,
+            num_lock: 0,
+            scroll_lock: 0,
+        };
+        // 8 modifier rows (shift, lock, control, mod1..mod5), 1 keycode per row:
+        // mod1 = Alt_L (8), mod2 = Num_Lock (12), mod3 = Hyper_L (10), mod4 = Super_L (11),
+        // mod5 = Meta_L (9).
+        let modmap = [0, 0, 0, 8, 12, 10, 11, 9];
+        keymap.read_modifier_map(&modmap, 1);
+        assert_eq!(keymap.alt, u16::from(ModMask::M1));
+        assert_eq!(keymap.logo, u16::from(ModMask::M4));
+        assert_eq!(keymap.num_lock, u16::from(ModMask::M2));
+
+        // Falls back to Meta_L / Hyper_L when Alt_L / Super_L are absent.
+        let mut fallback = Keymap {
+            min_keycode: 8,
+            per_keycode: 1,
+            keysyms: vec![XK_ALT_L, XK_META_L, XK_HYPER_L, XK_SUPER_L],
+            alt: 0,
+            logo: 0,
+            num_lock: 0,
+            scroll_lock: 0,
+        };
+        fallback.read_modifier_map(&[0, 0, 0, 0, 0, 10, 0, 9], 1);
+        assert_eq!(fallback.alt, u16::from(ModMask::M5));
+        assert_eq!(fallback.logo, u16::from(ModMask::M3));
+
+        // Falls back to Mod1 / Mod4 when none of those keysyms are mapped.
+        let mut empty = Keymap {
+            min_keycode: 8,
+            per_keycode: 1,
+            keysyms: vec![],
+            alt: 0,
+            logo: 0,
+            num_lock: 0,
+            scroll_lock: 0,
+        };
+        empty.read_modifier_map(&[0; 8], 1);
+        assert_eq!(empty.alt, u16::from(ModMask::M1));
+        assert_eq!(empty.logo, u16::from(ModMask::M4));
     }
 }
