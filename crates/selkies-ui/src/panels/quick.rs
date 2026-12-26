@@ -318,6 +318,13 @@ pub fn notices(state: &UiState) -> Vec<(&'static str, Node)> {
             node.children
                 .push(button.with_tone(Tone::Primary).sharing(100.0));
         }
+        if !notice.always.is_empty() {
+            let act = Act::Run(UiCommand::AlwaysUsePageNotice(notice.id.clone()));
+            // A switch shows its words whole, however long they are.
+            let what = What::Switch { on: false };
+            let always = Node::new(format!("{id}:always"), clean(&notice.always), what);
+            node.children.push(always.acting(act).wide(Width::Full));
+        }
         if notice.closable {
             let act = Act::Run(UiCommand::ClosePageNotice(notice.id.clone()));
             let button = Node::button(format!("{id}:close"), make.words("common.close"), act);

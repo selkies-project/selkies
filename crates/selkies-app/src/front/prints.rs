@@ -150,11 +150,17 @@ impl FrontController {
     /// something else than before.
     fn show_question(&mut self) -> bool {
         let words = self.ui.state.translator();
+        let always = if self.may_print_always() {
+            words.t("client.printsAlways")
+        } else {
+            ""
+        };
         let notice = self.printing.question().map(|question| PageNotice {
             id: format!("{NOTICE}{}", question.id),
             level: ToastLevel::Info,
             message: format!("{}: {}", words.t("sections.printing.title"), question.about),
             action: words.t("sections.printing.openButton").to_owned(),
+            always: always.to_owned(),
             closable: true,
         });
         let notices = &mut self.ui.state.page_notices;

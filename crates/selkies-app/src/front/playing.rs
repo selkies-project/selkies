@@ -210,6 +210,7 @@ impl FrontController {
             level: ToastLevel::Error,
             message,
             action: String::new(),
+            always: String::new(),
             closable: false,
         });
     }

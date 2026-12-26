@@ -19,7 +19,8 @@ use selkies_ui::panels::View;
 use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
-    AppEntry, AppJobInfo, CertificateAsk, FileEntry, LinkAsk, ModalKind, PageTool, Unfinished,
+    AppEntry, AppJobInfo, CertificateAsk, FileEntry, LinkAsk, ModalKind, PageNotice, PageTool,
+    Unfinished,
 };
 use selkies_ui::tree::What;
 use serde_json::{Value, json};
@@ -315,6 +316,44 @@ fn a_chord_of_ones_own_is_written_added_and_taken_away() {
         assert!(ui.scene().find("chord:refused").is_none());
         assert_eq!(press(&mut ui, "chord:add"), tool("chord:add:Ctrl+Shift+T"));
         assert_eq!(ui.state.text("chord:new"), "");
+    }
+}
+
+#[test]
+fn a_lasting_permission_is_read_whole_in_every_language() {
+    for locale in Locale::ALL {
+        for look in LOOKS {
+            for preset in [ViewportPreset::Desktop1080p, ViewportPreset::MobilePortrait] {
+                let mut ui = open(look, preset.metrics());
+                ui.state.locale = locale;
+                ui.state.dashboard_open = false;
+                let always = ui.state.translator().t("client.printsAlways").to_owned();
+                ui.state.page_notices = vec![PageNotice {
+                    id: "print:1".to_owned(),
+                    message:
+                        "Printing: a long name of a letter.pdf, another long name.pdf (2, 3 KB)"
+                            .to_owned(),
+                    action: "Open".to_owned(),
+                    always: always.clone(),
+                    closable: true,
+                    ..PageNotice::default()
+                }];
+                ui.rebuild();
+                let place = |id: &str| ui.scene().find(id).expect("it is there").rect;
+                let [_, top, _, high] = place("notice:print:1");
+                let [_, below, _, own] = place("notice:print:1:always");
+                assert!(below + own <= top + high, "{locale:?}, {look:?}");
+                let [_, button, _, tall] = place("notice:print:1:use");
+                assert!(button + tall <= below, "one under the other");
+                let out = press(&mut ui, "notice:print:1:always");
+                assert_eq!(out, [UiCommand::AlwaysUsePageNotice("print:1".to_owned())]);
+                let lints = ui.inspect().lints();
+                let cut = lints
+                    .iter()
+                    .filter(|lint| lint.kind == LayoutLintKind::TextClipped);
+                assert_eq!(cut.count(), 0, "{locale:?}, {look:?}: {always}");
+            }
+        }
     }
 }
 

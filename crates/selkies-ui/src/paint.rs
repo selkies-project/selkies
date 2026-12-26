@@ -17,7 +17,7 @@ use crate::layout::{Flow, Ground, Part, Placed, Rect, Scene, lines};
 use crate::look::{Cards, Look, Picked, Track};
 use crate::state::{Editing, UiMotion, UiState};
 use crate::theme::Color;
-use crate::tree::{Node, Picture, Prose, Tone, What};
+use crate::tree::{Node, Picture, Prose, Tone, What, Width};
 use crate::ui_kit;
 
 /// Paints the scenes of one look.
@@ -712,7 +712,11 @@ impl Painter<'_> {
                     1.5,
                     tint,
                 );
-                let room = self.cut(rect, look.px(22.0), rect[2] - look.px(48.0));
+                let wide = match node.width {
+                    Width::Own(wide) => wide,
+                    _ => rect[2] - look.px(48.0),
+                };
+                let room = self.cut(rect, look.px(22.0), wide);
                 let words = lines(Face::Regular, body, &node.name, room[2], 4);
                 let high = words.len() as f32 * body * 1.4;
                 self.paragraph(

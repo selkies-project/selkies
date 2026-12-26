@@ -1956,6 +1956,7 @@ impl FrontController {
             }
             UiCommand::PageTool(id) => self.use_tool(&id),
             UiCommand::UsePageNotice(id) => self.answer_print_notice(&id, "open"),
+            UiCommand::AlwaysUsePageNotice(id) => self.answer_print_notice(&id, "always"),
             UiCommand::ClosePageNotice(id) => self.answer_print_notice(&id, "later"),
             UiCommand::Machine(what) => self.send_control(format!("vm,{what}")),
             UiCommand::CopyText(text) => self.pending_actions.push(WindowAction::CopyText(text)),
@@ -5616,9 +5617,8 @@ mod tests {
             asked(&front).is_some(),
             "it was there for no time to be read"
         );
-        std::thread::sleep(Duration::from_millis(550));
         assert!(front.may_print_always());
-        set(&mut front, "print_document", always(id));
+        press(&mut front, "always");
         assert_eq!(asked(&front), None);
         assert!(!front.prints_always(), "it has not shown who it is yet");
         front.apply_session_update(SessionUpdate::LetPrint(Err(NotTaken::AnotherServer)));

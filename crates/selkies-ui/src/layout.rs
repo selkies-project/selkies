@@ -614,10 +614,10 @@ impl<'a> Flow<'a> {
                 }
             }
             What::Status { .. } => {
-                let (beside, below): (Vec<&Node>, Vec<&Node>) =
-                    node.children.iter().partition(|child| is_beside(child));
-                let room = width - look.px(48.0) - self.beside(&beside);
-                let least = if beside.is_empty() {
+                let below = node.children.iter().filter(|child| !is_beside(child));
+                let below: Vec<Node> = below.cloned().collect();
+                let room = self.room_for_words(node, width);
+                let least = if below.len() == node.children.len() {
                     0.0
                 } else {
                     control + look.px(4.0)
@@ -626,7 +626,7 @@ impl<'a> Flow<'a> {
                 let own = if below.is_empty() {
                     0.0
                 } else {
-                    control + look.gap()
+                    self.stack_height(&below, width - look.px(24.0)) + look.gap()
                 };
                 (lines as f32 * look.body() * 1.4 + look.px(20.0))
                     .max(look.px(40.0))
@@ -637,13 +637,14 @@ impl<'a> Flow<'a> {
         }
     }
 
-    /// How wide what stands at the end of a notice's first line is.
-    fn beside(&self, nodes: &[&Node]) -> f32 {
-        let wide = |node: &&Node| match node.width {
+    /// How wide the words of a notice are, beside what stands at the end of its first line.
+    fn room_for_words(&self, notice: &Node, width: f32) -> f32 {
+        let wide = |node: &Node| match node.width {
             Width::Own(wide) => wide,
             _ => 0.0,
         };
-        nodes.iter().map(wide).sum()
+        let beside: f32 = notice.children.iter().map(wide).sum();
+        width - self.look.px(48.0) - beside
     }
 
     /// The face and size of a text.
@@ -661,6 +662,10 @@ impl<'a> Flow<'a> {
         let [x, y, w, h] = rect;
         // A list's picks are placed where the list opens.
         let keep = matches!(node.what, What::Select { .. });
+        if matches!(node.what, What::Status { .. }) {
+            // The painter does not see what stands beside the words.
+            node.width = Width::Own(self.room_for_words(&node, w));
+        }
         let children = if keep {
             Vec::new()
         } else {

@@ -1001,6 +1001,8 @@ pub struct PageNotice {
     pub message: String,
     /// What its button is called, or empty where it has none.
     pub action: String,
+    /// What the switch says that also answers all later ones, or empty where it has none.
+    pub always: String,
     /// Whether the user can take it away.
     pub closable: bool,
 }
