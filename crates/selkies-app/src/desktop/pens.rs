@@ -103,7 +103,7 @@ const MOST: usize = 256;
 
 /// What `winit` makes of what a pen did.
 #[cfg_attr(
-    not(all(test, not(windows))),
+    not(all(test, any(target_os = "linux", target_os = "macos"))),
     expect(dead_code, reason = "no system has all of these")
 )]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -123,10 +123,6 @@ enum Made {
 const ANY: u32 = u32::MAX;
 
 /// What the system said of a pen.
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "macos", windows)),
-    expect(dead_code, reason = "no pens are read there")
-)]
 #[derive(Clone, Copy, Debug)]
 struct Report {
     /// The window, as [`WindowId`] has it for a number, or 0 for that of the last report, and the
