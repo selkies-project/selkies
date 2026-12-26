@@ -50,6 +50,7 @@ use super::dmabuf::{
 };
 use super::dmabuf_identity::DmaBufIdentity;
 use super::frame_rate::FrameRate;
+use super::nvenc_order::Place;
 use super::reference::{ANCHORS, Invalidation, Reference, ReferenceReport, ReferenceWindow};
 use super::session::{PeakBucket, RateSettings};
 use super::sps::{WideFrameNum, h264_frame_num_range};
@@ -1895,8 +1896,11 @@ pub struct NvencSession {
     init_params: NV_ENC_INITIALIZE_PARAMS,
     bitstream_buffers: Vec<NV_ENC_OUTPUT_PTR>,
     current_buffer_idx: usize,
-    _nvenc_lib: Arc<NvencLibrary>,
+    nvenc_lib: Arc<NvencLibrary>,
     nvenc_funcs: NV_ENCODE_API_FUNCTION_LIST,
+    /// Where the session stands among the process's, which decides when it is destroyed; None
+    /// for one on a D3D11 device, which does not outlive its capture.
+    place: Option<Place>,
     omit_stripe_headers: bool,
     node_index: i32,
     /// The decoded picture buffer the session declares, in frames, which a resize lowers where
@@ -1919,7 +1923,9 @@ unsafe impl Send for NvencSession {}
 
 impl NvencSession {
     /// Destroy the bitstream buffers and the session, once: the device's part of a session frees
-    /// what it registered before, and the device itself after.
+    /// what it registered before, and the device itself after. A device's first session is
+    /// destroyed only once no other is open (`nvenc_order`), which its primary CUDA context, kept
+    /// for the process, allows.
     unsafe fn close(&mut self) {
         if self.encoder_session.is_null() {
             return;
@@ -1927,8 +1933,17 @@ impl NvencSession {
         for bs in self.bitstream_buffers.drain(..) {
             (self.nvenc_funcs.nvEncDestroyBitstreamBuffer.unwrap())(self.encoder_session, bs);
         }
-        (self.nvenc_funcs.nvEncDestroyEncoder.unwrap())(self.encoder_session);
-        self.encoder_session = ptr::null_mut();
+        let destroy = self.nvenc_funcs.nvEncDestroyEncoder.unwrap();
+        let session = std::mem::replace(&mut self.encoder_session, ptr::null_mut()) as usize;
+        let library = self.nvenc_lib.clone();
+        let destroy = move || {
+            unsafe { destroy(session as *mut c_void) };
+            drop(library);
+        };
+        match self.place.take() {
+            Some(place) => place.leave(destroy),
+            None => destroy(),
+        }
     }
 }
 
@@ -2942,6 +2957,9 @@ impl NvencSession {
         };
         init_params.set_splitEncodeMode(split as u32);
 
+        let (place, starting) = (device_type == NV_ENC_DEVICE_TYPE::NV_ENC_DEVICE_TYPE_CUDA)
+            .then(|| Place::take(device as usize))
+            .unzip();
         let init_fn = function_list.nvEncInitializeEncoder.unwrap();
         let mut headroom_status = init_fn(encoder_session, &mut Negotiated::new(init_params).value);
         if headroom_status != NVENCSTATUS::NV_ENC_SUCCESS && weighted_level != level {
@@ -3038,6 +3056,9 @@ impl NvencSession {
             }
             bitstream_buffers.push(bitstream_params.bitstreamBuffer);
         }
+        if let Some(starting) = starting {
+            starting.done();
+        }
 
         Ok(Self {
             encoder_session,
@@ -3077,8 +3098,9 @@ impl NvencSession {
             init_params,
             bitstream_buffers,
             current_buffer_idx: 0,
-            _nvenc_lib: nvenc_lib,
+            nvenc_lib,
             nvenc_funcs: function_list,
+            place,
             omit_stripe_headers: settings.omit_stripe_headers,
             node_index: settings.encode_node_index.max(0),
             dpb,
@@ -7954,6 +7976,61 @@ pub(crate) mod gpu_tests {
             let bytes = reopened.expect("the session reopens").expect("and encodes");
             assert!(bytes > 0);
         }
+    }
+
+    /// On a real GPU, a process outlives its first session closed while one opened after it goes
+    /// on. The driver reads the memory of that one if it was destroyed, which only faults where the
+    /// memory is gone from the process: each run is a process of its own whose large blocks are
+    /// unmapped as they are freed, and about one in three of them died. Ignored by default.
+    #[test]
+    #[ignore]
+    fn gpu_the_first_session_closes_beside_a_later_one() {
+        const RUN: &str = "PIXELFLUX_TEST_NVENC_ORDER";
+        if std::env::var_os(RUN).is_none() {
+            let name = format!(
+                "{}::gpu_the_first_session_closes_beside_a_later_one",
+                module_path!().split_once("::").unwrap().1
+            );
+            for _ in 0..4 {
+                let runs: Vec<_> = (0..4)
+                    .map(|_| {
+                        std::process::Command::new(std::env::current_exe().unwrap())
+                            .args([name.as_str(), "--exact", "--ignored"])
+                            .env("MALLOC_MMAP_THRESHOLD_", "131072")
+                            .env(RUN, "1")
+                            .stdout(std::process::Stdio::null())
+                            .spawn()
+                            .expect("the test binary runs")
+                    })
+                    .collect();
+                for mut run in runs {
+                    let status = run.wait().expect("the run ends");
+                    assert!(status.success(), "{status}");
+                }
+            }
+            return;
+        }
+        let open = || host_session(&settings(1024, 768, 60.0)).expect("NVENC init");
+        let picture = frame(1024, 768, 1);
+        let encode = |enc: &mut NvencEncoder, pts: u64| {
+            enc.encode_cpu_argb(&picture, 1024 * 4, pts, 25, pts == 0)
+                .expect("encode");
+        };
+        let mut first = open();
+        encode(&mut first, 0);
+        let mut later = open();
+        encode(&mut later, 0);
+        drop(first);
+        for pts in 1..15 {
+            encode(&mut later, pts);
+            if pts % 4 == 0 {
+                encode(&mut open(), 0);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        drop(later);
+        encode(&mut open(), 0);
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 
     #[test]

@@ -39,6 +39,8 @@ pub mod mediafoundation;
 /// NVIDIA NVENC hardware H.264 / HEVC / AV1 encoder loaded via runtime `libcuda` /
 /// `libnvidia-encode`.
 pub mod nvenc;
+/// The order NVENC sessions are destroyed in, which the driver depends on.
+mod nvenc_order;
 /// Cisco OpenH264 software H.264 encoder (BSD-licensed): the software H.264 encoder of a
 /// build without `gpl`, and always built for the test suite.
 #[cfg(any(feature = "openh264", test))]
