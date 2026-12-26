@@ -6536,12 +6536,14 @@ export class Input {
      * Shift with Caps Lock types lower case on Linux, so a Shifted key is
      * left as reported. So is a character whose capital does not convert
      * back to it, which is not one xkb converts: µ is typed as µ, never as
-     * Greek Mu. A Ctrl, Alt, or Meta chord takes its keysym from the
-     * physical key, whatever this returns. ChromeOS is left out: its
-     * keyboard has not been measured.
+     * Greek Mu. A Ctrl, Alt, or Meta chord names a shortcut, not text, so
+     * its key is left as reported; AltGr, which Blink on Linux reports as
+     * `AltGraph` without Alt, still types the capital. ChromeOS is left
+     * out: its keyboard has not been measured.
      */
     _capsLockCapital(event: KeyboardEvent): number | null {
         if (!this._isLinuxBlink() || /CrOS/.test(navigator.userAgent) || event.shiftKey ||
+            event.ctrlKey || event.altKey || event.metaKey ||
             typeof event.getModifierState !== 'function' || !event.getModifierState('CapsLock')) {
             return null;
         }

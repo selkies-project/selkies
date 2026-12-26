@@ -27,6 +27,7 @@ use super::own;
 use super::places::{self, Desk, Kind, Lost, Refusal};
 use super::vigem;
 use super::xinput::Report;
+use crate::display::sudovda_device::interfaces;
 
 /// The client button that is a DualShock's touchpad pressed, past those of the standard mapping.
 const TOUCHPAD_BUTTON: u32 = 17;
@@ -153,6 +154,23 @@ impl Controller {
     }
 }
 
+/// The device interface of the controllers XInput has, `GUID_DEVINTERFACE_XUSB`, and that of every
+/// HID device, `GUID_DEVINTERFACE_HID`.
+const XUSB: u128 = 0xec87f1e3_c13b_4100_b5f7_8b84d54260cb;
+const HID: u128 = 0x4d1e55b2_f16f_11cf_88cb_001111000030;
+
+/// The controllers of `kind` Windows shows to programs. An Xbox one is there once XInput may have
+/// it. XInput has no DualShock 4, which is there once it is a HID device.
+fn shown(kind: Kind) -> Vec<String> {
+    match kind {
+        Kind::Xbox => interfaces(XUSB),
+        Kind::DualShock4 => {
+            let sony = |path: &String| path.to_ascii_lowercase().contains("vid_054c");
+            interfaces(HID).into_iter().filter(sony).collect()
+        }
+    }
+}
+
 /// What a slot's client holds, and its controller while it has one.
 #[derive(Default)]
 struct Slot {
@@ -164,6 +182,8 @@ struct Slot {
 struct Inner {
     controller: Option<Controller>,
     state: State,
+    /// The Xbox controllers and the DualShocks Windows showed before it.
+    before: Arc<[Vec<String>; 2]>,
 }
 
 impl Inner {
@@ -219,8 +239,10 @@ impl places::Maker for Arc<Slots> {
     fn plug(&self, slot: usize, kind: Kind, lost: Lost) -> Result<(), Refusal> {
         let inner = &self.slots[slot].inner;
         let state = inner.lock().map_err(|e| e.to_string())?.state;
+        let before = [Kind::Xbox, Kind::DualShock4].map(shown);
         let controller = self.open(slot, kind, &state, lost)?;
         let mut inner = inner.lock().map_err(|e| e.to_string())?;
+        inner.before = Arc::new(before);
         inner.controller = Some(controller);
         inner.update();
         Ok(())
@@ -231,6 +253,23 @@ impl places::Maker for Arc<Slots> {
         let taken = slot.inner.lock().ok().and_then(|mut i| i.controller.take());
         drop(taken);
         slot.outputs.light(None);
+    }
+
+    fn shown(&self, slot: usize) -> bool {
+        // The one there is, which may be another than was asked for.
+        let (motion, before) = match self.slots[slot].inner.lock() {
+            Ok(inner) => {
+                let motion = inner
+                    .controller
+                    .as_ref()
+                    .is_some_and(Controller::has_motion);
+                (motion, inner.before.clone())
+            }
+            Err(_) => return true,
+        };
+        let kind = if motion { Kind::DualShock4 } else { Kind::Xbox };
+        let before = &before[usize::from(motion)];
+        shown(kind).iter().any(|path| !before.contains(path))
     }
 
     fn tell(&self, slot: usize) {
@@ -576,6 +615,18 @@ mod tests {
         assert!(!pad.running() && !pad.has_motion());
         pad.send_event(0, 1.0, true);
         pad.close().await;
+    }
+
+    #[test]
+    fn a_controller_nobody_plugged_in_is_not_shown() {
+        assert_eq!(interfaces(1), [""; 0], "an interface no device has");
+        let slots = Arc::new(Slots {
+            driver: Driver::None,
+            slots: Default::default(),
+        });
+        let before = [Kind::Xbox, Kind::DualShock4].map(shown);
+        slots.slots[0].inner.lock().unwrap().before = Arc::new(before);
+        assert!(!places::Maker::shown(&slots, 0));
     }
 
     /// Where our own driver is not installed, the host is without gamepads, and nothing is at fault.

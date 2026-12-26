@@ -931,6 +931,31 @@ async fn layout_hint_lands_on_the_seat_only_without_a_session_compositor() {
     );
 }
 
+/// A held key repeats as a keyboard's does: a Shift pressed beside it stays down, and one let go
+/// stays up. A Shift its press lifted, for a digit that needs it on the client's keyboard alone, is
+/// lifted again.
+#[tokio::test]
+async fn a_repeat_leaves_shift_as_the_client_has_it() {
+    let link = Arc::new(FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]));
+    let (h, _) = x11(link.clone());
+    h.state.lock().key_repeat_delay = Duration::ZERO;
+    let (down, up) = (format!("kd,{SHIFT_L}"), format!("ku,{SHIFT_L}"));
+    for (messages, repeat) in [
+        (["kd,97", &down, "kh,97"], vec![(38, true)]),
+        ([&down, "kd,65", &up], vec![(38, true)]),
+        (
+            [&down, "kd,49", "kh,49"],
+            vec![(50, false), (10, true), (50, true)],
+        ),
+    ] {
+        send(&h, &messages, A).await;
+        link.clear();
+        h.key_repeat_tick().await;
+        assert_eq!(link.presses(), repeat, "{messages:?}");
+        send(&h, &["kr"], A).await;
+    }
+}
+
 /// Deliver `steps`, `(seconds, message)`, on the clock, plus a rest for what they set off.
 async fn on_the_clock(h: &Arc<Dispatcher>, steps: &[(f64, String)]) {
     let start = tokio::time::Instant::now();
@@ -2513,6 +2538,33 @@ async fn a_digit_is_held_where_the_link_holds_signs() {
         link.presses(),
         [(50, true), (10, true), (10, false), (50, false)],
         "the sign above it"
+    );
+}
+
+/// A letter outside Latin-1 goes down with the Shift that its key has it at, as one of Latin-1
+/// does: the page keeps Caps Lock to itself and names the capital.
+#[tokio::test]
+async fn a_letter_outside_latin_1_takes_the_shift_of_its_level() {
+    let (small, capital) = (0x6C6, 0x6E6);
+    let mut keymap = us_core_keymap();
+    keymap.insert(38, vec![small, capital]);
+    let link = Arc::new(FakeLink::new(keymap, vec![50, 62, 37, 108]));
+    let (h, _) = x11(link.clone());
+    h.state.lock().key_repeat_enabled = false;
+    let key = |verb: &str, keysym: u32| format!("{verb},{keysym}");
+    send(&h, &[&key("kd", capital), &key("ku", capital)], A).await;
+    assert_eq!(
+        link.presses(),
+        [(50, true), (38, true), (38, false), (50, false)],
+        "the capital without a Shift at the page"
+    );
+
+    link.clear();
+    send(&h, &[&key("kd", SHIFT_L), &key("kd", small)], A).await;
+    assert_eq!(
+        link.presses(),
+        [(50, true), (50, false), (38, true), (50, true)],
+        "the small one with it"
     );
 }
 

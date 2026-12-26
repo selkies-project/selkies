@@ -69,8 +69,8 @@
  * `DISPLAY_CONFIG_UPDATE,{json}`, `cursor,{json}`, `system,{json}`,
  * `KILL <reason>`, the clipboard family (`clipboard,`, `clipboard_binary,`,
  * `clipboard_start,`, `clipboard_data,`, `clipboard_finish`,
- * `clipboard_reply,`, `clipboard_secret`), and JSON objects typed `server_settings`,
- * `server_apps`, `pipeline_status`, `stream_resolution`, `stream_info`, and
+ * `clipboard_reply,`, `clipboard_copied`, `clipboard_secret`), and JSON objects typed
+ * `server_settings`, `server_apps`, `pipeline_status`, `stream_resolution`, `stream_info`, and
  * `stream_stats` (lib/stream-stats.ts).
  *
  * Video is decoded with WebCodecs: a JPEG stripe through ImageDecoder and a
@@ -2447,22 +2447,27 @@ const playStream = (): void => {
 
 /** What keeps the picture of the machine this session shows away (`machineTroubleOf`). */
 let machineTrouble: string | null = null;
+/** Whether the server takes this page's input, which `MK_ACCESS` says in secure mode. */
+let inputTaken = true;
 
 /** Asks for another connection to a machine that refused; the settings that follow say how it went. */
 const connectMachineAgain = (): void => {
-  followMachineTrouble(null);
   if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send('vnc');
 };
 
 /**
  * Takes what a settings payload says of the machine, over its last picture too.
+ * With nothing to say of it, the notice of an unanswerable codec refusal comes
+ * back, which a reconnect wrote over as well.
  * @param trouble What `machineTroubleOf` read.
  */
 const followMachineTrouble = (trouble: string | null): void => {
-  if (trouble === machineTrouble) return;
+  const was = machineTrouble;
   machineTrouble = trouble;
-  updateStatusDisplay();
-  if (!trouble && streamStarted) hideStreamOverlay(codecRefusalUnanswerable);
+  if (trouble || was) updateStatusDisplay();
+  if (trouble) return;
+  if (codecRefusalUnanswerable) showCodecRefusal();
+  else if (was && streamStarted) hideStreamOverlay();
 };
 
 /**
@@ -2472,7 +2477,7 @@ const followMachineTrouble = (trouble: string | null): void => {
  */
 const updateStatusDisplay = (): void => {
   if (statusDisplayElement && machineTrouble) {
-    const mayAsk = !isSharedMode && clientRole !== 'viewer';
+    const mayAsk = inputTaken && !isSharedMode && clientRole !== 'viewer';
     showMachineTrouble(statusDisplayElement, machineTrouble, mayAsk ? connectMachineAgain : null);
   } else if (statusDisplayElement) {
     const _statusText = loadingText || status;
@@ -4183,8 +4188,8 @@ function returnTenBitWorker(): void {
  */
 let codecRefusalPending: string | null = null;
 let codecRefusalUnanswerable = false;
-/** The encoder and full color an unanswerable refusal was reached under; the notice stands while the server announces the same. */
-let codecRefusalHeld: { encoder: string; fullcolor: boolean; } | null = null;
+/** The encoder and full color an unanswerable refusal was reached under, and the codec refused; the notice stands while the server announces the same. */
+let codecRefusalHeld: { encoder: string; fullcolor: boolean; codec: string; } | null = null;
 /** Whether the server holds the encoder: a locked setting, or a step it answered with another value. */
 let encoderLocked = false;
 /** The encoders the server allows, in its order, when it restricts them. */
@@ -4338,12 +4343,16 @@ function stepRefusalLadder(label: string, codec: string): void {
         return;
     }
     codecRefusalUnanswerable = true;
-    codecRefusalHeld = { encoder: currentEncoderMode, fullcolor: video_fullcolor };
+    codecRefusalHeld = { encoder: currentEncoderMode, fullcolor: video_fullcolor, codec };
     console.error(`This session streams ${label}, which this browser cannot decode.`);
-    if (statusDisplayElement) {
-        statusDisplayElement.textContent = `Error: This session streams ${displayLabel(codec)} video, which this browser cannot decode.`;
-        statusDisplayElement.classList.remove('hidden');
-    }
+    showCodecRefusal();
+}
+
+/** Shows the notice of an unanswerable refusal, once no machine's picture is away. */
+function showCodecRefusal(): void {
+    if (!statusDisplayElement || !codecRefusalHeld || machineTrouble) return;
+    statusDisplayElement.textContent = `Error: This session streams ${displayLabel(codecRefusalHeld.codec)} video, which this browser cannot decode.`;
+    statusDisplayElement.classList.remove('hidden');
 }
 
 /**
@@ -4380,7 +4389,7 @@ function settleServerEncoder(encoder: string, entry?: ServerSettingEntry | null)
  */
 function endCodecRefusal(): void {
     codecRefusalUnanswerable = false;
-    if (statusDisplayElement) statusDisplayElement.classList.add('hidden');
+    if (statusDisplayElement && !machineTrouble) statusDisplayElement.classList.add('hidden');
 }
 
 /**
@@ -5833,13 +5842,14 @@ function resumeCarriedPipelines(): void {
 /**
  * Marks the stream as started and hides the status bar and start button. A
  * stream this browser cannot decode starts too, by the frames it receives: its
- * notice stands until `endCodecRefusal`.
+ * notice stands until `endCodecRefusal`, as does that of a machine whose last
+ * picture this is until `followMachineTrouble`.
  */
 const startStream = (): void => {
   if (streamStarted || (reconnectingInPlace && !modeSinceOpen)) return;
   streamStarted = true;
   endReconnectInPlace();
-  hideStreamOverlay(codecRefusalUnanswerable);
+  hideStreamOverlay(codecRefusalUnanswerable || machineTrouble !== null);
   console.log("Stream started (UI elements hidden).");
 };
 
@@ -10169,6 +10179,8 @@ class WorkerWebSocket {
         const hasAccess = (accessLevel === 1);
         console.log(`Received MK_ACCESS update: ${hasAccess}`);
         publishViewerGrants({ input: hasAccess });
+        inputTaken = hasAccess;
+        if (machineTrouble) updateStatusDisplay();
         if (hasAccess) midi.permitted();
 
         if (window.webrtcInput) {
@@ -10698,6 +10710,8 @@ class WorkerWebSocket {
             if (event.data.substring(16) === 'cr') armTaggedClipboardReply();
         } else if (event.data === 'clipboard_secret') {
             incomingClipboard.markSecret();
+        } else if (event.data === 'clipboard_copied') {
+            incomingClipboard.markCopied();
         } else if (event.data.startsWith('clipboard_start,')) {
             const parts = event.data.split(',');
             // Consumed at a payload's first frame, so message order decides which payload settles the connect-time fetch.
@@ -10992,6 +11006,8 @@ class WorkerWebSocket {
     incomingClipboard.reset();
     // The auth probe reloads the page when the origin now answers 401.
     if (window.__selkiesAuthProbe) window.__selkiesAuthProbe();
+    // The next socket's settings say it anew.
+    machineTrouble = null;
     if (event.code === 4001) {
         console.error("Server rejected connection: Invalid token. Disabling reconnect.");
         endForGood();

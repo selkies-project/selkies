@@ -99,7 +99,9 @@
   connects to where `CaptureSettings::vnc_url` names one (`SELKIES_VNC_URL`, its login `SELKIES_VNC_USERNAME` and
   `SELKIES_VNC_PASSWORD`; no client reads or sets any, and the diagnostics leave them out). A controller's keys, pointer, clipboard text, and
   size then go to that server under the rules they pass for this host's desktop, and never to that desktop
-  (`crates/selkies/src/remote`). The operator picks the server and nobody else does, but its
+  (`crates/selkies/src/remote`). A login that server refused is not sent again by itself: a page asks for one more
+  attempt (the `vnc` verb, controller-only, held to secure mode's input token like `cmd`), and is told the kind of the
+  refusal alone. The operator picks the server and nobody else does, but its
   bytes are not trusted, so every size, length, and compressed stream decodes within a fixed bound or ends the
   connection, and the text it gives the log or an error is one printable line. The server's password is never
   logged. Over TLS (`wss://`, VeNCrypt with a certificate) the server's certificate is checked against its host and the
@@ -312,8 +314,9 @@
   input is on the desktop `Winlogon`, looked at before every batch; keys and buttons down are released on that desktop
   and pictures end as it goes. Pictures lie in memory without a name whose list is SYSTEM's, and the server's handles only read it and signal.
   Ctrl+Alt+Del goes on to the service as one byte, the only one its pipe to the service carries and that pipe not its
-  output, any other ending the helper. It goes at most every two seconds, pressed or refused, from a controller alone,
-  and is in the Application log; the policy it needs is set for the call only where no administrator configured one. The server
+  output, any other ending the helper. In a Remote Desktop session, which the service's call does not reach, the helper
+  presses it itself. It goes at most every two seconds, pressed or refused, from a controller alone, and is in the
+  Application log; the policy it needs is set for the call only where no administrator configured one. The server
   speaks only to a pipe SYSTEM owns, and lets its owner identify and not impersonate it.
   So a server an attacker took over has what the person at the keyboard has and no more: it sees and answers prompts for
   administrator rights and the lock screen, which with an administrator's session is a way to administrator rights,

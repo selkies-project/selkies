@@ -24,7 +24,17 @@ The HTML5 client runs on Chromium, Firefox, and Safari, with two-way clipboard (
 
 ## Quick Start
 
-The desktop container carries a desktop, a browser, and an audio stack, so without a GPU this is the whole command:
+**Linux**, on the machine itself. One command finds the package for your distribution, checks it, installs it, and says how to start:
+
+```bash
+curl -fsSL https://docs.selkies.io/install.sh | sh
+```
+
+It gives you a desktop of your own at <https://localhost:8080>, for this machine alone until you open it to others. Running it again upgrades. The [packages, the AppImage, and `pip install selkies`](https://docs.selkies.io/native) can be had by hand too.
+
+**Windows** 10 and 11 (experimental): open the `.msi` from the [releases](https://github.com/selkies-project/selkies/releases), whose newest pre-release has one, and follow it. The [Windows guide](https://docs.selkies.io/main/windows) has the rest.
+
+**A container**, with nothing to install:
 
 ```bash
 docker run --name selkies -it -d --rm --shm-size=2g -p 8080:8080 \
@@ -41,6 +51,6 @@ Other ways to run it:
 
 **[Read the Documentation](https://docs.selkies.io/) for the rest.** The [Settings Reference](https://docs.selkies.io/settings) lists every current setting. [Licensing](https://docs.selkies.io/licensing) inventories the third-party components of an installation, with their licenses and where the GPL pieces come from.
 
-**[Code signing policy](https://github.com/selkies-project/selkies/blob/main/docs/code-signing.md)**: Windows releases use the SignPath Foundation for code signing, once it has accepted the project.
+**[Code signing policy](https://github.com/selkies-project/selkies/blob/main/docs/code-signing.md)**: releases use the SignPath Foundation for code signing, once it has accepted the project.
 
 Security scanning is provided by Anthropic's [OSS Scanner](https://github.com/anthropics/oss-scanner) and [Snyk](https://snyk.io/?utm_source=open-source&utm_medium=pg-ptr&utm_campaign=ref-2501-osp&utm_content=pg-cta). This project is fuzz-tested by Google's [OSS-Fuzz](https://github.com/google/oss-fuzz). Automated reviews are provided by [Pullfrog](https://pullfrog.com) and [Qodo](https://www.qodo.ai). Continuous benchmarking is sponsored by <a href="https://codspeed.io/?utm_source=oss-sponsorship&utm_medium=selkies-project"><picture><source media="(prefers-color-scheme: dark)" srcset="https://codspeed.io/codspeed-logo-dark.svg"><source media="(prefers-color-scheme: light)" srcset="https://codspeed.io/codspeed-logo-light.svg"><img alt="CodSpeed logo" src="https://codspeed.io/codspeed-logo-light.svg" width="100" align="middle"></picture></a>. This project is tested with BrowserStack. Static analysis is provided by [SonarQube Cloud](https://www.sonarsource.com/products/sonarcloud/). Coverage and test analytics are provided by [Codecov](https://about.codecov.io). This project is <a href="https://leaflow.net/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://leaflow.net/badges/sponsored-en-dark.svg"><source media="(prefers-color-scheme: light)" srcset="https://leaflow.net/badges/sponsored-en-light.svg"><img alt="Sponsored by Leaflow" src="https://leaflow.net/badges/sponsored-en-light.svg" width="124" align="middle"></picture></a>. Internal resources [Powered by DartNode](https://dartnode.com "Powered by DartNode - Free VPS for Open Source"). A managed VPS for testing and live demonstrations is sponsored by [Simafri](https://www.simafri.com/en/managed-vps/).

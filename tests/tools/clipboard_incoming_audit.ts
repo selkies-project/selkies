@@ -336,6 +336,34 @@ for (const away of [false, true]) {
           writes.length === 0 && clipboardSync.lastBlob !== null, `${writes.length} writes`);
 }
 
+// A page that opened onto a copy holds it in its cache alone. The same copied again
+// is written locally, once; merely repeated by the session, it is not.
+for (const [mime, bytes] of [['image/png', bytesOf(8, 7000)],
+    ['text/plain', new TextEncoder().encode('there already')]] as const) {
+    const { incoming } = client();
+    writes.length = 0;
+    await multipart(incoming, mime, bytes, { cacheOnly: true });
+    await tick();
+    await multipart(incoming, mime, bytes);
+    await tick();
+    check(`${mime} the page only cached at its start is not written when the session repeats it`,
+          writes.every((w) => w.outcome === 'rejected'), writes.map((w) => w.outcome).join());
+    writes.length = 0;
+    incoming.markCopied();
+    await multipart(incoming, mime, bytes);
+    await tick();
+    const blob = fields(local.value)[mime];
+    const held = blob instanceof Blob ? new Uint8Array(await blob.arrayBuffer()) : null;
+    check(`${mime} the page only cached at its start is written once it is copied again`,
+          writes.map((w) => w.outcome).join() === 'landed' && same(held, bytes),
+          writes.map((w) => w.outcome).join());
+    incoming.markCopied();
+    await multipart(incoming, mime, bytes);
+    await tick();
+    check(`${mime} copied once more changes nothing`,
+          writes.filter((w) => w.outcome === 'landed').length === 1, writes.map((w) => w.outcome).join());
+}
+
 // Text is written as it came, and the client then knows the local clipboard holds it.
 {
     const { incoming, clipboardSync } = client();

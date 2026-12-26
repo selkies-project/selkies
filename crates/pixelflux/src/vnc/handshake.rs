@@ -33,9 +33,10 @@
 //! two types alone, and never the one of a certificate or of an earlier session.
 //!
 //! A server says why it refuses, and the reason is what the operator reads. A refusal that asking
-//! again cannot change (a password missing or wrong, no security type in common) is told apart
-//! ([`Failure::Refused`]) from a connection that broke, since repeating a wrong password has
-//! servers lock their users out. One that turns the client away before any login, or hangs up over
+//! again cannot change (a password missing or wrong, [`Failure::Login`]; a certificate not taken,
+//! [`Failure::Certificate`]; no security type in common, [`Failure::Refused`]) is told apart from a
+//! connection that broke, since repeating a wrong password has servers lock their users out. One
+//! that turns the client away before any login, or hangs up over
 //! one, does not say which of the two it is ([`Failure::TurnedAway`]).
 
 use std::io::{Read, Write};

@@ -12,9 +12,10 @@
 //! once the server or the service is: the keys that are down are released, and the process ends.
 //!
 //! Its standard input is the service's, and so is the pipe whose handle it inherits by number. It
-//! writes [`PRESS`] there for Ctrl+Alt+Del, which only a service may press, and reads a byte back, 0
-//! or the [`Refusal`]. That pipe is not its standard output, which leads nowhere, since a line that
-//! anything here printed would be requests. The end of its input ends it.
+//! writes [`PRESS`] there for Ctrl+Alt+Del at the console, which only the service reaches, and reads
+//! a byte back, 0 or the [`Refusal`]. In a Remote Desktop session it presses that itself. That pipe is
+//! not its standard output, which leads nowhere, since a line that anything here printed would be
+//! requests. The end of its input ends it.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -29,7 +30,7 @@ use selkies_winsec::acl::{Descriptor, SYSTEM, current_user, process_user};
 use selkies_winsec::pipe::{Connection, Listener};
 use windows::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
-use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     WaitForSingleObject,
@@ -37,7 +38,7 @@ use windows::Win32::System::Threading::{
 
 use super::guard::{Desk, Guard};
 use super::wire::{Monitor, Place, REQUEST, Refusal, Shared, greeting};
-use crate::commands::service::note_warning;
+use crate::commands::service::{note_warning, press_attention};
 use crate::input::windows_link::{
     follow_to_secure_desktop, follow_to_secure_desktop_after, foreground_layout,
     prepare_input_thread, send_input,
@@ -63,6 +64,8 @@ static LEAVING: AtomicBool = AtomicBool::new(false);
 /// Windows, as the helper of one server acts on it.
 pub(super) struct Machine {
     server: OwnedHandle,
+    /// The session of the server and of this process.
+    session: u32,
     /// The list of the shared memory: SYSTEM alone, since the server's handles are made for it.
     list: Descriptor,
     shown: HashMap<u32, Painter>,
@@ -83,6 +86,9 @@ impl Machine {
         };
         Self {
             server,
+            // The service is the one to ask, and there is none: a test presses nothing.
+            // SAFETY: takes nothing and returns a plain number.
+            session: unsafe { WTSGetActiveConsoleSessionId() },
             list: Descriptor::parse(&format!("D:P(A;;GA;;;{SYSTEM})")).unwrap(),
             shown: HashMap::new(),
             service: File::options().write(true).open("NUL").unwrap(),
@@ -163,6 +169,10 @@ impl Desk for Machine {
     }
 
     fn attention(&mut self) -> Result<(), Refusal> {
+        // SAFETY: takes nothing and returns a plain number.
+        if unsafe { WTSGetActiveConsoleSessionId() } != self.session {
+            return press_attention(self.session);
+        }
         // An answer that came too late for the one before is not this one's.
         while self.answers.try_recv().is_ok() {}
         self.service
@@ -271,6 +281,7 @@ pub fn run(server: u32, asks: usize) -> Result<(), String> {
     let listener = Listener::bind(&name, &user).map_err(|error| error.to_string())?;
     let mut machine = Some(Machine {
         server: process,
+        session,
         list,
         shown: HashMap::new(),
         service,

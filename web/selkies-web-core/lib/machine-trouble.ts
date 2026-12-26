@@ -8,7 +8,8 @@
  * What the status bar says while another machine's screen, which the session
  * shows (`vnc_url`), is away. The server names the kind alone, as the
  * `machine_trouble` of its settings: a viewer's page says it too, so the
- * machine, its address, and its certificate stand in the server's log.
+ * machine, its address, and its certificate stand in the server's log. A test
+ * beside the server's words (`crates/selkies/src/remote/mod.rs`) reads these.
  * @module
  */
 
@@ -33,7 +34,8 @@ export function machineTroubleOf(settings: Record<string, ServerSettingEntry>): 
 
 /**
  * Says it. A machine that refused is not asked again by itself, which could
- * lock the login out, so a button does.
+ * lock the login out, so a button does: once, until the server's answer has the
+ * sentence said again.
  * @param status The status bar.
  * @param trouble What `machineTroubleOf` read.
  * @param connectAgain Has the server connect once more, or `null` on a page that may not.
@@ -48,7 +50,7 @@ export function showMachineTrouble(status: HTMLElement, trouble: string, connect
     button.textContent = 'Try again';
     // The page takes the browser's look from its buttons.
     button.style.cssText = 'margin-left: 8px; padding: 1px 10px; border: 1px solid; border-radius: 3px; cursor: pointer';
-    button.addEventListener('click', connectAgain);
+    button.addEventListener('click', connectAgain, { once: true });
     status.append(' ', button);
   }
   status.classList.remove('hidden');

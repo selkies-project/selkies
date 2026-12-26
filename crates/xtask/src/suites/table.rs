@@ -623,6 +623,7 @@ pub static SUITES: &[Suite] = &[
             "webtransport-wl",
             "secure-websockets",
             "secure-webrtc",
+            "windows",
         ],
         name: None,
     },

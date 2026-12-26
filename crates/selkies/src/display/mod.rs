@@ -165,8 +165,15 @@ pub fn displays_without_monitor<'a>(
 pub fn display_limit(host: Option<usize>, monitors: bool) -> usize {
     let s = crate::settings::settings();
     let configured = usize::try_from(s.max_displays()).unwrap_or(1);
+    limit_of(configured, s.was_provided("max_displays"), host, monitors)
+}
+
+/// [`display_limit`] of the setting's value and whether the operator gave it. A Windows host of
+/// one monitor counts as two: the second page's is made once that page is let in.
+fn limit_of(configured: usize, given: bool, host: Option<usize>, monitors: bool) -> usize {
     match host {
-        Some(count) if monitors && !s.was_provided("max_displays") => count,
+        Some(count) if monitors && !given => count,
+        Some(count) if monitors => configured.min(count.max(2)),
         Some(count) => configured.min(count),
         None => configured,
     }
@@ -346,6 +353,22 @@ mod tests {
             displays_without_monitor(ids.iter(), 0),
             ["display2", "display3"]
         );
+    }
+
+    /// The operator's limit lets a second page in to a Windows host of one monitor, which is where
+    /// it is given a monitor of its own.
+    #[test]
+    fn a_host_of_one_monitor_has_room_for_the_page_it_makes_one_for() {
+        assert_eq!(limit_of(2, true, Some(1), true), 2);
+        assert_eq!(limit_of(1, true, Some(1), true), 1);
+        assert_eq!(limit_of(4, true, Some(3), true), 3);
+        assert_eq!(
+            limit_of(4, false, Some(1), true),
+            1,
+            "what is there is told"
+        );
+        assert_eq!(limit_of(4, true, Some(1), false), 1, "a Wayland host");
+        assert_eq!(limit_of(4, false, None, false), 4);
     }
 
     #[test]

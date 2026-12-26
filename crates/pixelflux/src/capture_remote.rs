@@ -56,7 +56,8 @@ impl ScreenCapture {
 
     /// Begin a capture of the VNC server `settings` name, delivering every frame to `sink`. What
     /// ran before is stopped; a stop or a newer start meanwhile ends this one, which then reports
-    /// nothing.
+    /// nothing. One the server refused stays, stopped, to say why ([`Self::capture_state`],
+    /// [`Remote::trouble`]).
     pub fn start_capture(
         &self,
         sink: Arc<dyn FrameSink>,
@@ -75,14 +76,15 @@ impl ScreenCapture {
         let capture = Arc::new(VncCapture::new(&settings)?);
         *self.slot() = Some(capture.clone());
         let started = capture.start(sink, settings);
-        if started.is_err() {
-            let mut slot = self.slot();
-            if !slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &capture)) {
-                return Ok(());
-            }
-            *slot = None;
+        if self
+            .slot()
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, &capture))
+        {
+            started
+        } else {
+            Ok(())
         }
-        started
     }
 
     pub fn stop_capture(&self) -> Result<(), Error> {

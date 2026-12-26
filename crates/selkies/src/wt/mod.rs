@@ -30,7 +30,7 @@ pub mod repair;
 pub mod session;
 pub mod ticket;
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -257,7 +257,7 @@ impl WebTransport {
         let addrs = self.addrs.lock().clone();
         let mut tries = 0;
         loop {
-            match self.serve(&addrs) {
+            match self.serve(&addrs, tries < REBINDS) {
                 Err(ServeError::Bind(_, e))
                     if e.kind() == std::io::ErrorKind::AddrInUse && tries < REBINDS =>
                 {
@@ -269,7 +269,10 @@ impl WebTransport {
         }
     }
 
-    fn serve(self: &Arc<Self>, addrs: &[SocketAddr]) -> Result<(), ServeError> {
+    /// Serve on `addrs`, and where browsers look for `localhost` ([`localhost_beside`]) if that
+    /// can be had. `again` says that the caller tries once more, so that a port of the latter
+    /// still held is an error too.
+    fn serve(self: &Arc<Self>, addrs: &[SocketAddr], again: bool) -> Result<(), ServeError> {
         let certificates = Arc::new(Certificates::new()?);
         let mut tls = rustls::ServerConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -281,8 +284,19 @@ impl WebTransport {
             QuicServerConfig::try_from(tls).map_err(|e| ServeError::Config(e.to_string()))?;
         let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
         let mut endpoints = Vec::new();
-        for addr in addrs {
-            let socket = bind(*addr).map_err(|e| ServeError::Bind(*addr, e))?;
+        let mut served = Vec::new();
+        let beside = localhost_beside(addrs);
+        for addr in addrs.iter().chain(&beside) {
+            let socket = match bind(*addr) {
+                Err(e)
+                    if beside.as_ref() == Some(addr)
+                        && !(again && e.kind() == std::io::ErrorKind::AddrInUse) =>
+                {
+                    debug!(target: "server", "WebTransport goes without UDP {addr}: {e}");
+                    continue;
+                }
+                bound => bound.map_err(|e| ServeError::Bind(*addr, e))?,
+            };
             let endpoint = quinn::Endpoint::new(
                 quinn::EndpointConfig::default(),
                 Some(config.clone()),
@@ -291,6 +305,7 @@ impl WebTransport {
             )
             .map_err(|e| ServeError::Bind(*addr, e))?;
             endpoints.push(endpoint);
+            served.push(addr.to_string());
         }
         let port = addrs.first().ok_or(ServeError::Nowhere)?.port();
         let handshakes = Arc::new(Semaphore::new(HANDSHAKES_MAX));
@@ -305,7 +320,7 @@ impl WebTransport {
                 ))
             })
             .collect();
-        info!(target: "server", "WebTransport served on UDP {}", addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "));
+        info!(target: "server", "WebTransport served on UDP {}", served.join(", "));
         *self.serving.lock() = Some(Serving {
             certificates,
             port,
@@ -372,7 +387,7 @@ impl WebTransport {
             let ends = link::open(session, path).await.ok()?;
             Some((conn, ends))
         });
-        let Ok(Some((conn, (sink, stream, path)))) = opening.await else {
+        let Ok(Some((conn, (sink, stream, path, tried)))) = opening.await else {
             debug!(target: "ws", "WebTransport session of {remote} opened no control stream.");
             return;
         };
@@ -383,11 +398,26 @@ impl WebTransport {
             token: claim.token,
             role: claim.role,
             slot: claim.slot,
+            tried,
         };
         let service = self.service.clone();
         let dead = run_link(service, sink, stream, Box::new(path), remote, who).await;
         link::finish(&conn, dead).await;
     }
+}
+
+/// The IPv6 loopback address to serve on beside `addrs`, where they take connections on the IPv4
+/// one alone. Browsers hold `localhost` for both, whatever the system's names say, and try IPv6
+/// first; a page falls back to the other for TCP, and for a WebTransport session it does not.
+fn localhost_beside(addrs: &[SocketAddr]) -> Option<SocketAddr> {
+    let on = |loopback: IpAddr, any: IpAddr| {
+        let mut ips = addrs.iter().map(|a| (a.ip(), a.port()));
+        ips.find(|(ip, _)| *ip == loopback || *ip == any)
+    };
+    let (four, six) = (Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST);
+    let (_, port) = on(four.into(), Ipv4Addr::UNSPECIFIED.into())?;
+    let there = on(six.into(), Ipv6Addr::UNSPECIFIED.into()).is_some();
+    (!there).then(|| SocketAddr::from((six, port)))
 }
 
 /// A UDP socket on `addr`, an IPv6 one for IPv6 alone, as the TCP listener's are.
