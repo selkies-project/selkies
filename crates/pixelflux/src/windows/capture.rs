@@ -287,7 +287,8 @@ impl ScreenCapture {
     /// wherever it is, and follows its mode by itself, but never streams more than this size.
     ///
     /// # Errors
-    /// There is no size: a Windows capture has no root to follow.
+    /// `width` or `height` is not above zero, or the capture is of another machine's screen, whose
+    /// size is asked for through [`Self::remote`].
     pub fn update_capture_region(
         &self,
         _x: i32,
@@ -298,6 +299,12 @@ impl ScreenCapture {
         if width <= 0 || height <= 0 {
             return Err(Error::Capture(
                 "a Windows capture is of a monitor and takes no region without a size".into(),
+            ));
+        }
+        if self.remote.holds() {
+            return Err(Error::Capture(
+                "a VNC capture has the server's whole framebuffer; ask for a size through remote()"
+                    .into(),
             ));
         }
         self.tell(|c| *c.size.lock().unwrap() = Some((width, height)))

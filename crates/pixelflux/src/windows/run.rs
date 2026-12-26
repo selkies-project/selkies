@@ -162,14 +162,15 @@ struct Run {
 }
 
 impl Run {
-    /// Take the size the consumer last asked for; whether the capture had another.
+    /// Take the size the consumer last asked for; whether what is streamed changes with it, as it
+    /// does not where the capture follows its monitor whatever the size.
     fn resized(&mut self) -> bool {
         let Some(size) = self.controls.size.lock().unwrap().take() else {
             return false;
         };
         let had = (self.settings.width, self.settings.height);
         (self.settings.width, self.settings.height) = size;
-        had != size
+        had != size && !self.settings.auto_adjust_screen_capture_size
     }
 
     /// Open the source on the display `device`, and have the encoder follow it.
