@@ -223,8 +223,8 @@ impl Network {
             let mut free = Instant::now();
             let mut state = 88_172_645_463_325_252;
             while let Ok(len @ 1..) = from_client.read(&mut up).await {
-                {
-                    let sent = &mut self.sent.lock().unwrap()[number];
+                // A test that forgot what was sent asks after later connections.
+                if let Some(sent) = self.sent.lock().unwrap().get_mut(number) {
                     let room = 4096usize.saturating_sub(sent.len()).min(len);
                     sent.extend_from_slice(&up[..room]);
                 }
@@ -1459,7 +1459,9 @@ async fn beside_the_primary(desk: &mut Desk, wire: Wire) {
         );
         assert!(first.displays.contains(&"display2".to_owned()));
         // The server passes on what moved, and the X server moves the pointer as a display leaves.
+        // Over WebRTC the client sends the last of what moves within a few milliseconds.
         second.say(mouse_absolute(180, 90, 0, 0));
+        first.until(Duration::from_millis(60), |_| false).await;
         second.say(mouse_absolute(200, 100, 0, 0));
         for c in format!("{word}\n").chars() {
             let key = if c == '\n' { 0xff0d } else { u32::from(c) };
