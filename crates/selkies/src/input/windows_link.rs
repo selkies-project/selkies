@@ -138,6 +138,11 @@ pub trait XLink: Send + Sync {
     fn span_kernel_pen(&self) {}
     fn flush(&self);
     fn sync(&self) -> Result<(), String>;
+    /// Whether a capital bound to a spare keycode wants Shift down for it, as where another
+    /// machine binds the character once more, to a key of its own.
+    fn shifts_bound_capitals(&self) -> bool {
+        false
+    }
     fn has_xkb(&self) -> bool;
     fn xkb_placement(&self) -> Result<HashMap<u32, XkbPlacement>, String>;
     fn xkb_locked_group(&self) -> Result<u8, String>;

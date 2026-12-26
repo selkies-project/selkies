@@ -598,7 +598,8 @@ fn characters_are_typed_as_on_the_keyboard_a_machine_stands_for() {
         .start_capture(Arc::new(|_: Vec<Frame>| {}), settings)
         .expect("the capture");
     machine.attach(&capture, None);
-    let mut keyboard = XTestKeyboard::new(RemoteLink::new(machine));
+    let link: Arc<dyn XLink> = Arc::new(RemoteLink::new(machine));
+    let mut keyboard = XTestKeyboard::new(link);
 
     // A capital by itself brings its Shift, as a page that sends text alone needs.
     assert!(keyboard.type_text("aB", true, &[]));
@@ -632,6 +633,20 @@ fn characters_are_typed_as_on_the_keyboard_a_machine_stands_for() {
     keyboard.press(0xff0d, false, &[]).unwrap();
     keyboard.release(0xff0d).unwrap();
     let typed = [tap(0x0100_ac00), tap(0xff0d)].concat();
+    assert_eq!(peer.hears(), typed);
+
+    // A capital of no key has Shift down, the held one or one of its own; a small letter has not.
+    let (typed, capital, small) = (0x07d9, 0x0100_03a9, 0x0100_03c9); // Greek omega
+    keyboard.press(SHIFT, false, &[]).unwrap();
+    keyboard.press(typed, true, &[SHIFT]).unwrap();
+    keyboard.release(typed).unwrap();
+    keyboard.release(SHIFT).unwrap();
+    assert!(keyboard.type_text("\u{3a9}\u{3c9}\u{3a9}", true, &[]));
+    let [shift, up] = tap(SHIFT);
+    let mut shifted = vec![shift];
+    shifted.extend(tap(capital));
+    shifted.push(up);
+    let typed = [&shifted[..], &shifted, &tap(small), &shifted].concat();
     assert_eq!(peer.hears(), typed);
     capture.stop_capture().unwrap();
     keyboard.press(97, false, &[]).unwrap();

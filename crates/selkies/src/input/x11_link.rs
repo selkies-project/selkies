@@ -166,6 +166,11 @@ pub trait XLink: Send + Sync {
     fn flush(&self);
     /// Round trip to the server, so the requests before it have been processed.
     fn sync(&self) -> Result<(), String>;
+    /// Whether a capital bound to a spare keycode wants Shift down for it, as where another
+    /// machine binds the character once more, to a key of its own.
+    fn shifts_bound_capitals(&self) -> bool {
+        false
+    }
     /// Whether the XKEYBOARD link is open.
     fn has_xkb(&self) -> bool;
     /// The XKB symbol map indexed by keysym: the lowest group, then level, then keycode carrying

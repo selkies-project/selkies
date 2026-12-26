@@ -12,8 +12,10 @@
 //! down for a capital or a symbol above a digit as it would be on the keyboard it stands for. The
 //! link is therefore a keyboard of the US layout: a character of it is a key and a level, for
 //! which the shim presses Shift or lets it go, and what is sent is the keysym of that level. Every
-//! other character is bound to a spare number, as on an X server, and sent by its own keysym. The
-//! keys that carry no character get a number as they are first pressed.
+//! other character is bound to a spare number, as on an X server, and sent by its own keysym, a
+//! capital with Shift down: a server that adds a letter to its layout may add it in both cases, and
+//! goes by Shift from then on. The keys that carry no character get a number as they are first
+//! pressed.
 //!
 //! The pointer is told by where it is and which buttons are down, never by a distance, so the link
 //! keeps both.
@@ -272,6 +274,10 @@ impl XLink for RemoteLink {
 
     fn sync(&self) -> Result<(), String> {
         Ok(())
+    }
+
+    fn shifts_bound_capitals(&self) -> bool {
+        true
     }
 
     fn has_xkb(&self) -> bool {

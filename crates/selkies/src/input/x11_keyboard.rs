@@ -28,7 +28,7 @@ use log::debug;
 
 use super::keysyms::{
     KEYSYM_ISO_LEVEL3_SHIFT, KEYSYM_LEFT_ARROW, KEYSYM_MODE_SWITCH, KEYSYM_SHIFT_L, KEYSYM_SHIFT_R,
-    is_unicode_plane, overlay_bind_keysym,
+    is_unicode_plane, keysym_to_character, overlay_bind_keysym,
 };
 use super::wayland_keymap::TEXT_SPARES;
 use super::x11_link::{XLink, XkbPlacement};
@@ -574,7 +574,8 @@ impl<L: XLink> XTestKeyboard<L> {
     /// flattened columns are all there is.
     ///
     /// A keysym the layout lacks binds to a spare keycode in-process; overlay keysyms sit at
-    /// level 0 and never need modifiers. The same bind is used when the level a glyph sits at
+    /// level 0 and never need modifiers, but for a capital where the link wants Shift with it
+    /// ([`XLink::shifts_bound_capitals`]). The same bind is used when the level a glyph sits at
     /// is unreachable because its modifier keycode is not in the modifier map: the glyph then
     /// carries its own case instead of depending on a modifier the server will not act on.
     /// Fails when no keycode exists and no spare keycode can be bound; the caller falls back to
@@ -607,10 +608,12 @@ impl<L: XLink> XTestKeyboard<L> {
             let kc = self
                 .overlay_keycode(keysym)
                 .ok_or_else(|| format!("no keycode for keysym {keysym:#x}"))?;
-            return Ok((kc, Vec::new(), None));
+            let mods = self.bound_capital(keysym).then_some(self.shift_kc);
+            return Ok((kc, mods.into_iter().collect(), None));
         }
         let mut mods = Vec::new();
-        if level & 1 != 0 && self.shift_kc != 0 {
+        let shifted = level & 1 != 0 || level == 0 && self.bound_capital(keysym);
+        if shifted && self.shift_kc != 0 {
             mods.push(self.shift_kc);
         }
         if level & 2 != 0 && self.altgr_kc != 0 {
@@ -623,6 +626,13 @@ impl<L: XLink> XTestKeyboard<L> {
             return Ok((overlay_kc, Vec::new(), None));
         }
         Ok((kc, mods, group))
+    }
+
+    /// Whether this keysym is a capital that the link wants Shift with once it is bound to a spare
+    /// keycode, where it sits at level 0.
+    fn bound_capital(&self, keysym: u32) -> bool {
+        self.link.shifts_bound_capitals()
+            && keysym_to_character(keysym).is_some_and(char::is_uppercase)
     }
 
     /// Whether holding these keycodes actually selects a shifted level.
