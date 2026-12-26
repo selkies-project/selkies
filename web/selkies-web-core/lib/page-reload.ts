@@ -48,7 +48,7 @@ function reloadOnLostFile(): void {
     const state: unknown = history.state;
     const reloads = typeof state === 'object' && state !== null && 'selkiesReloads' in state ? Number(state.selkiesReloads) : 0;
     const count = (n: number): void => { history.replaceState(Object.assign({}, history.state, { selkiesReloads: n }), ''); };
-    const settled = new Set<EventTarget | null>();
+    const settled = new Set<Element>();
     let lost = '';
     let acted = false;
 
@@ -83,10 +83,10 @@ function reloadOnLostFile(): void {
     };
 
     const settle = ({ type, target }: Event): void => {
+        // Pictures and frames load here too, for as long as the page lives
+        if (acted || !(target instanceof HTMLScriptElement || target instanceof HTMLLinkElement) || !target.matches(FILES)) return;
         settled.add(target);
-        let url = '';
-        if (target instanceof HTMLScriptElement && target.type === 'module') url = target.src;
-        else if (target instanceof HTMLLinkElement && target.rel === 'stylesheet') url = target.href;
+        const url = target instanceof HTMLScriptElement ? target.src : target.href;
         if (type === 'error' && url.startsWith(`${location.origin}/`)) lost ||= url;
         look();
     };
