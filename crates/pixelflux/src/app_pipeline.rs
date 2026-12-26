@@ -1806,8 +1806,8 @@ mod tests {
         }
     }
 
-    /// One host frame at 60 fps for as long as a cleanup through the rate control flows at most
-    /// (`pipeline::converge_frames`) and two seconds more, the last of which sends nothing.
+    /// One host frame at 60 fps for as long as the encoder's cleanup flows at most
+    /// (`pipeline::cleanup_frames`) and two seconds more, the last of which sends nothing.
     fn still_host_frames_settle(video_cbr_mode: bool) {
         let settings = CaptureSettings {
             width: 256,
@@ -1819,7 +1819,6 @@ mod tests {
             video_cbr_mode,
             ..Default::default()
         };
-        let frames = crate::pipeline::converge_frames(&settings) + 120;
         let mut pipe = AppPipeline::new(settings, true);
         let frame = test_rgba(256, 240, 3);
         let first = pipe.push_host_scaled(
@@ -1833,6 +1832,8 @@ mod tests {
             Damage::Area(1.0),
         );
         assert_eq!(first.len(), 1, "the first frame goes");
+        let encoder = EncoderQuality::of(pipe.hw.as_ref().expect("a hardware session"));
+        let frames = crate::pipeline::cleanup_frames(&pipe.settings, encoder) + 120;
         let sent: Vec<usize> = (0..frames)
             .map(|_| {
                 std::thread::sleep(std::time::Duration::from_micros(16_667));

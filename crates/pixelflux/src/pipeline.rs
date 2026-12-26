@@ -708,7 +708,7 @@ pub fn refine_frames(settings: &CaptureSettings) -> i32 {
 }
 
 /// `converge_frames` for the session `encoder` describes (`REFINE_S`).
-fn cleanup_frames(settings: &CaptureSettings, encoder: EncoderQuality) -> i32 {
+pub fn cleanup_frames(settings: &CaptureSettings, encoder: EncoderQuality) -> i32 {
     if encoder.holds || (encoder.last.is_none() && !encoder.measures) {
         converge_frames(settings)
     } else {
