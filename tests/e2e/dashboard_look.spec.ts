@@ -35,8 +35,9 @@
 // press does; no hidden control is a stop of Tab; and a dialog that closes
 // gives the keyboard back to something on screen. About two minutes a layout.
 //
-// told-monitors: the same of what only a host with monitors of its own or a
-// virtual machine shows, stood in for (`lib/monitors.ts`): the display switcher's menu, the grid, the display
+// contrast-monitors and told-monitors: the same of what only a host with
+// monitors of its own or a virtual machine shows, stood in for
+// (`lib/monitors.ts`): the display switcher's menu, the grid, the display
 // manager, and the machine's panel with its question.
 //
 // spacing: the rows of a panel keep one rhythm. A label sits one field gap
@@ -778,7 +779,7 @@ async function spacingBlock(host: Host, res: Checks, layout: string): Promise<vo
     }
 }
 
-for (const which of ['contrast-default', 'contrast-wish', 'contrast-edge', 'told-default', 'told-wish', 'told-edge', 'told-monitors', 'spacing']) {
+for (const which of ['contrast-default', 'contrast-wish', 'contrast-edge', 'contrast-monitors', 'told-default', 'told-wish', 'told-edge', 'told-monitors', 'spacing']) {
     test(which, async () => {
         const [kind, only] = which.split('-');
         const monitors = only === 'monitors';

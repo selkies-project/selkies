@@ -990,6 +990,7 @@ pub static SUITES: &[Suite] = &[
             "contrast-default",
             "contrast-wish",
             "contrast-edge",
+            "contrast-monitors",
             "told-default",
             "told-wish",
             "told-edge",

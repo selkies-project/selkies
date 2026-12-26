@@ -241,7 +241,7 @@ export default function SidebarLayout() {
                       {d.gridView ? <LayoutGrid className="size-4" /> : <Monitor className="size-4" />}
                       <span>{label}</span>
                     </span>
-                    <ChevronDown className="size-4 opacity-70" aria-hidden />
+                    <ChevronDown className="size-4 opacity-80" aria-hidden />
                   </MenuTrigger>
                   <MenuPopup align="start" className="sidebar-skin sidebar-menu-popup display-switcher-menu">
                     {displayChoices.map((choice) => {

@@ -347,7 +347,7 @@ html[data-embed="1"] #playButton {
 .display-manager-mode-buttons { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; }
 .display-manager-status { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.72rem; color: var(--muted-foreground); }
 .display-manager-status-dot { width: 0.45rem; height: 0.45rem; border-radius: 999px; background: var(--muted-foreground); }
-.display-manager-status.is-online { color: var(--color-green-600, #16a34a); }
+.display-manager-status.is-online { color: var(--stat-good); }
 .display-manager-status.is-online .display-manager-status-dot { background: var(--color-green-500, #22c55e); }
 .display-manager-resolution-list {
   display: grid;
