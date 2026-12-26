@@ -371,7 +371,8 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
 
   const field = new FieldInput(bridge, canvas, (input) => { coreBridge?.dispatchInput(input); });
 
-  const spoken = new SpokenInterface(bridge, canvas, (input) => { coreBridge?.dispatchInput(input); });
+  const spoken = new SpokenInterface(bridge, canvas, (input) => { coreBridge?.dispatchInput(input); },
+    (shows) => { coreBridge?.followDeviceLists(shows); });
 
   // Manage body cursor override strictly while hovering or dragging overlay controls.
   let appliedCursor = '';

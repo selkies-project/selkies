@@ -756,11 +756,30 @@ export class CoreBridge {
     }
   }
 
+  /** Which list of audio devices is open. */
+  private openDevices: 'input' | 'output' | null = null;
+
+  /**
+   * Asks the browser for the audio devices as one of their lists is opened and
+   * holds none. Their names take the leave to use the microphone, which merely
+   * opening the interface must not ask for.
+   * @param shows Whether the control of an id is there.
+   */
+  followDeviceLists(shows: (id: string) => boolean): void {
+    const open = (['input', 'output'] as const).find((kind) => shows(`set:audio_${kind}:`)) ?? null;
+    if (open === this.openDevices) return;
+    this.openDevices = open;
+    const settings = this.session?.settings;
+    if (!open || !settings) return;
+    const held = open === 'input' ? settings.audioInputDevices : settings.audioOutputDevices;
+    if (held.length === 0) settings.askForAudioOutputs();
+  }
+
   private syncInputCapture(): void {
     const captured = this.bridge.inputCaptured();
     if (captured === this.lastCaptured) return;
     this.lastCaptured = captured;
-    if (captured) this.session?.settings.ensureAudioDevices();
+    if (captured) this.session?.settings.relistAudioDevices();
     if (captured && !this.bridge.wantsTextInput()) this.canvas.focus({ preventScroll: true });
     else if (!captured && document.activeElement === this.canvas) this.canvas.blur();
     this.session?.dashboard.reportChromeOpen(captured);

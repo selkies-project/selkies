@@ -9,8 +9,8 @@
 // is stored and sent as the dashboard stores and sends it and is there again
 // after a reload, what the server locks is not offered, files are listed,
 // found by typing, and put in new folders, and a viewer is offered nothing of
-// the session's. Where its module does not load the usual dashboard comes up.
-// The interface is one canvas, so a control is found through
+// the session's. Opening it asks for no microphone, and where its module does
+// not load the usual dashboard comes up. The interface is one canvas, so a control is found through
 // the interface's own agent (`window.__selkiesUiAgent`) and pressed where it
 // is, with the browser's own pointer.
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
@@ -104,6 +104,13 @@ async function open(page: Page): Promise<boolean> {
     return shows(page, 'close_dashboard');
 }
 
+/** Counts what the page asks the user's devices for, and grants nothing. */
+const ASKED_JS = `window.__asked = 0;
+if (window.MediaDevices) MediaDevices.prototype.getUserMedia = () => {
+  window.__asked += 1;
+  return Promise.reject(new DOMException('refused', 'NotAllowedError'));
+};`;
+
 async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
     const tag = `${engine}-${mode}`;
     const res = new Checks(`rust-interface-${tag}`);
@@ -123,6 +130,7 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: 'en-US' });
         await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';` });
         await ctx.addInitScript({ content: WIRE_TAP_JS });
+        await ctx.addInitScript({ content: ASKED_JS });
         const page = await ctx.newPage();
         const errors: string[] = [];
         page.on('pageerror', (e) => errors.push(e.message));
@@ -141,12 +149,21 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         await sleep(300);
         res.check('open, a key is the interface\'s', !(await ev<string[]>(page, 'window.__wireSent')).some((text) => /^k[dc],/.test(text)));
 
+        await sleep(500);
+        res.check('opening it asks for no microphone', await ev<number>(page, 'window.__asked') === 0);
+
         res.check('what the server locked is not offered', !(await find(page, 'set:use_cpu')));
         await press(page, 'set:rate_control_mode:cbr');
         await press(page, 'set:video_bitrate', 0.5);
         const rate = Number(await stored(page, 'video_bitrate'));
         res.check('a slider\'s pick is stored', rate > 100, rate);
         res.check('and sent', await sent(page, 'SETTINGS', `"video_bitrate":${rate}`), rate);
+        await press(page, 'tab:2');
+        if (engine === 'chromium') res.check('the speakers can be picked', await shows(page, 'list:audio_output'));
+        await press(page, 'list:audio_input');
+        res.check('opening the list of microphones does', await until(async () => await ev<number>(page, 'window.__asked') === 1));
+        await page.keyboard.press('Escape');
+        await shows(page, 'set:audio_input:', true);
         await press(page, 'tab:1');
         await press(page, 'set:hide_on_blur');
         res.check('a switch of the page\'s own is stored', (await stored(page, 'hide_on_blur')) === 'true');

@@ -56,6 +56,7 @@ export class SpokenInterface {
   private readonly bridge: WasmUiBridge;
   private readonly canvas: HTMLCanvasElement;
   private readonly send: (input: WasmUiInput) => void;
+  private readonly followed: (shows: (id: string) => boolean) => void;
   private readonly root: HTMLDivElement;
   /** What is said at once. It is there all along: a screen reader does not say what a region holds as it comes up. */
   private readonly live: HTMLDivElement;
@@ -67,11 +68,14 @@ export class SpokenInterface {
    * @param bridge The interface.
    * @param canvas What it is drawn on.
    * @param send Hands it an input.
+   * @param followed Told as the elements have followed, with whether one of an id is there.
    */
-  constructor(bridge: WasmUiBridge, canvas: HTMLCanvasElement, send: (input: WasmUiInput) => void) {
+  constructor(bridge: WasmUiBridge, canvas: HTMLCanvasElement, send: (input: WasmUiInput) => void,
+    followed: (shows: (id: string) => boolean) => void) {
     this.bridge = bridge;
     this.canvas = canvas;
     this.send = send;
+    this.followed = followed;
     this.root = document.createElement('div');
     this.root.className = 'selkies-ui-words';
     Object.assign(this.root.style, {
@@ -157,6 +161,7 @@ export class SpokenInterface {
     }
     this.focus = words.focus;
     this.takeFocus();
+    this.followed((id) => this.elements.has(id));
   }
 
   /** Puts the page's focus where the interface's is, or gives it back. */
