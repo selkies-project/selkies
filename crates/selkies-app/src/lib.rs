@@ -11,7 +11,8 @@
 //! URL/MIME handler registration and handoff parsing ([`handlers`]), borderless desktop floating
 //! chrome and zero-allocation CPU compositor ([`chrome`]), drawing with the graphics card (`gpu`,
 //! with OpenGL or, on Apple's systems, Metal), cross-platform audio playback
-//! and microphone uplink ([`audio_io`]), gamepad polling and rumble ([`gamepad_io`]), OS clipboard
+//! and microphone uplink ([`audio_io`]), the cameras of the
+//! device and their uplink ([`camera`]), gamepad polling and rumble ([`gamepad_io`]), OS clipboard
 //! synchronization ([`clipboard_io`]), platform-agnostic session orchestration ([`front`]),
 //! multi-window desktop `winit` hosting that draws with the graphics card and falls back to
 //! `softbuffer` (`desktop`), and mobile host helpers ([`mobile`]).
@@ -24,6 +25,7 @@ mod aids;
 pub mod audio_io;
 #[cfg(not(target_family = "wasm"))]
 mod awake;
+pub mod camera;
 pub mod chrome;
 pub mod clipboard_io;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]

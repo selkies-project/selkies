@@ -105,6 +105,8 @@
     <string>UIInterfaceOrientationLandscapeLeft</string>
     <string>UIInterfaceOrientationLandscapeRight</string>
   </array>
+  <key>NSCameraUsageDescription</key>
+  <string>The desktop you open sees your camera when you turn it on there.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>The desktop you open hears your microphone when you turn it on there.</string>
   <key>NSCameraUsageDescription</key>

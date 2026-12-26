@@ -34,6 +34,8 @@
   <string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSCameraUsageDescription</key>
+  <string>The desktop you open sees your camera when you turn it on there.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>The desktop you open hears your microphone when you turn it on there.</string>
   <key>NSCameraUsageDescription</key>
