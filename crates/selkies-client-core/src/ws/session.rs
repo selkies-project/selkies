@@ -22,28 +22,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
-use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, COOKIE, HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
 use log::{debug, warn};
 use parking_lot::{Mutex, RwLock};
 use selkies_ui::contract::{ConnectionStatus, TelemetrySnapshot, TransportKind, ViewerGrants};
 use serde_json::{Map, Value};
-use tokio::net::TcpStream;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio_websockets::{
-    ClientBuilder, CloseCode, Connector, Limits, MaybeTlsStream, Message, WebSocketStream,
-};
+use tokio_websockets::{ClientBuilder, CloseCode, Connector, Limits, Message};
 use url::Url;
 
+use crate::link::{Incoming, Link, LinkIn, LinkOut};
 use crate::tls::build_rustls_client_config;
 use crate::transport::{BoxFuture, NativeTransport, TransportCapabilities};
 use crate::types::{AuthConfig, ClientConfig, ClientCoreError, Result, TransportEvent};
 use crate::ws::protocol::{
-    AudioRedExtractor, MAX_INFLATED_BYTES, OPCODE_PADDING, OPCODE_PIECE, ParsedBinaryFrame,
-    PieceReassembler, ServerControlAction, encode_gzip_control_frame, encode_mic_opus_frame,
-    encode_webcam_frame, parse_binary_frame, parse_server_control, should_gzip_control,
+    AudioRedExtractor, MAX_INFLATED_BYTES, OPCODE_JPEG, OPCODE_PADDING, OPCODE_PIECE, OPCODE_VIDEO,
+    ParsedBinaryFrame, PieceReassembler, ServerControlAction, encode_gzip_control_frame,
+    encode_mic_opus_frame, encode_webcam_frame, parse_binary_frame, parse_server_control,
+    should_gzip_control,
 };
 use crate::ws::telemetry::TelemetryTracker;
 
@@ -327,6 +325,8 @@ struct SessionShared {
     telemetry: Mutex<TelemetryTracker>,
     viewer_grants: Mutex<ViewerGrants>,
     frame_ack: Mutex<FrameAckState>,
+    /// Whether the link says when a frame arrived whole, which is then what is acknowledged.
+    tells_arrivals: bool,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -353,6 +353,7 @@ pub struct WsTransport {
     outbound_tx: mpsc::Sender<OutboundCommand>,
     event_rx: AsyncMutex<mpsc::Receiver<TransportEvent>>,
     tasks: AsyncMutex<Option<TaskHandles>>,
+    silent: Option<watch::Receiver<bool>>,
 }
 
 impl WsTransport {
@@ -430,21 +431,33 @@ impl WsTransport {
             builder = builder.connector(tls_connector);
         }
 
-        let (mut ws_stream, _response) = builder.connect().await.map_err(map_ws_connect_error)?;
+        let (ws_stream, _response) = builder.connect().await.map_err(map_ws_connect_error)?;
+        Self::over(Link::socket(ws_stream), &config).await
+    }
+
+    /// Starts a session on an open `link`: capability negotiation, initial `SETTINGS`,
+    /// `START_VIDEO` and `START_AUDIO`, and the background reader/writer tasks.
+    pub async fn over(link: Link, config: &ClientConfig) -> Result<Self> {
+        let Link {
+            out: mut ws_sink,
+            incoming: ws_reader,
+            tells_arrivals,
+            silent,
+        } = link;
 
         // Negotiate wire capabilities immediately after upgrade.
         for cap in ["_gz,1", "_ping,1", "_frag,1", "_still,1", "_pad,1"] {
-            ws_stream
+            ws_sink
                 .send(Message::text(cap))
                 .await
                 .map_err(|e| ClientCoreError::Transport(format!("capability send failed: {e}")))?;
         }
 
         // Send initial SETTINGS,{...} payload.
-        let initial_settings = build_initial_settings(&config);
+        let initial_settings = build_initial_settings(config);
         let settings_json = serde_json::to_string(&Value::Object(initial_settings))
             .map_err(|e| ClientCoreError::Protocol(format!("serialize initial SETTINGS: {e}")))?;
-        ws_stream
+        ws_sink
             .send(Message::text(format!("SETTINGS,{settings_json}")))
             .await
             .map_err(|e| {
@@ -453,12 +466,11 @@ impl WsTransport {
 
         // Immediately request video and audio pipelines just like the web client does on ready.
         for verb in ["START_VIDEO", "START_AUDIO"] {
-            ws_stream.send(Message::text(verb)).await.map_err(|e| {
+            ws_sink.send(Message::text(verb)).await.map_err(|e| {
                 ClientCoreError::Transport(format!("initial {verb} send failed: {e}"))
             })?;
         }
 
-        let (ws_sink, ws_reader) = ws_stream.split();
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -470,6 +482,7 @@ impl WsTransport {
             telemetry: Mutex::new(TelemetryTracker::new()),
             viewer_grants: Mutex::new(ViewerGrants::default()),
             frame_ack: Mutex::new(FrameAckState::default()),
+            tells_arrivals,
             shutdown_tx,
         });
 
@@ -496,7 +509,14 @@ impl WsTransport {
             outbound_tx,
             event_rx: AsyncMutex::new(event_rx),
             tasks: AsyncMutex::new(Some(TaskHandles { reader, writer })),
+            silent,
         })
+    }
+
+    /// Whether the path has gone silent, on a link that finds that out.
+    #[must_use]
+    pub fn silent(&self) -> Option<watch::Receiver<bool>> {
+        self.silent.clone()
     }
 
     /// Returns whether the server acknowledged `_gz,1` for outbound control compression.
@@ -675,7 +695,7 @@ fn map_ws_connect_error(err: tokio_websockets::Error) -> ClientCoreError {
 }
 
 async fn run_writer_task(
-    mut ws_sink: SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
+    mut ws_sink: LinkOut,
     mut outbound_rx: mpsc::Receiver<OutboundCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
     shared: Arc<SessionShared>,
@@ -732,7 +752,7 @@ async fn run_writer_task(
 }
 
 async fn run_reader_task(
-    mut ws_reader: SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    mut ws_reader: LinkIn,
     event_tx: mpsc::Sender<TransportEvent>,
     outbound_tx: mpsc::Sender<OutboundCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -778,7 +798,15 @@ async fn run_reader_task(
             }
             frame = ws_reader.next() => {
                 match frame {
-                    Some(Ok(msg)) => {
+                    Some(Ok(Incoming::Arrived { data, newest })) => {
+                        shared
+                            .received_binary_bytes
+                            .fetch_add(data.len() as u64, Ordering::Relaxed);
+                        if newest {
+                            ack_arrival(&data, &shared, &outbound_tx);
+                        }
+                    }
+                    Some(Ok(Incoming::Message(msg))) => {
                         if msg.is_close() {
                             terminal_status = ConnectionStatus::Disconnected;
                             break;
@@ -810,9 +838,11 @@ async fn run_reader_task(
                             }
                         } else if msg.is_binary() {
                             let bytes = Bytes::from(msg.into_payload());
-                            shared
-                                .received_binary_bytes
-                                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                            if !shared.tells_arrivals {
+                                shared
+                                    .received_binary_bytes
+                                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                            }
                             if bytes.first().copied() == Some(OPCODE_PADDING) {
                                 continue;
                             }
@@ -908,6 +938,32 @@ fn try_send_media_event(
     }
 }
 
+/// Acknowledges a video frame as it is received, which the server times its path by.
+fn ack_receipt(frame_id: u16, shared: &SessionShared, outbound_tx: &mpsc::Sender<OutboundCommand>) {
+    let now = Instant::now();
+    shared.frame_ack.lock().note_received(frame_id, now);
+    let received = shared.received_binary_bytes.load(Ordering::Relaxed);
+    let ack = format_frame_ack(frame_id, 0.0, wall_clock_ms(), received);
+    if outbound_tx.try_send(OutboundCommand::RawText(ack)).is_ok() {
+        shared.frame_ack.lock().note_receipt_acked(frame_id, now);
+    }
+}
+
+/// Acknowledges the newest message to arrive, ahead of its turn, where it is a picture.
+fn ack_arrival(data: &[u8], shared: &SessionShared, outbound_tx: &mpsc::Sender<OutboundCommand>) {
+    match data {
+        [OPCODE_VIDEO, _, high, low, ..] => {
+            ack_receipt(u16::from_be_bytes([*high, *low]), shared, outbound_tx);
+        }
+        [OPCODE_JPEG, _, high, low, ..] => {
+            let frame_id = u16::from_be_bytes([*high, *low]);
+            let now = Instant::now();
+            shared.frame_ack.lock().note_received(frame_id, now);
+        }
+        _ => {}
+    }
+}
+
 async fn dispatch_binary_frame(
     frame: Bytes,
     shared: &Arc<SessionShared>,
@@ -931,10 +987,10 @@ async fn dispatch_binary_frame(
             true
         }
         Ok(ParsedBinaryFrame::JpegStripe(stripe)) => {
-            shared
-                .frame_ack
-                .lock()
-                .note_received(stripe.frame_id, Instant::now());
+            if !shared.tells_arrivals {
+                let now = Instant::now();
+                shared.frame_ack.lock().note_received(stripe.frame_id, now);
+            }
             shared
                 .telemetry
                 .lock()
@@ -942,20 +998,15 @@ async fn dispatch_binary_frame(
             try_send_media_event(event_tx, TransportEvent::JpegStripe(stripe), "jpeg stripe")
         }
         Ok(ParsedBinaryFrame::VideoFrame(video)) => {
-            let now = Instant::now();
             let frame_id = video.frame_id;
-            let received = shared.received_binary_bytes.load(Ordering::Relaxed);
-            shared.frame_ack.lock().note_received(frame_id, now);
             shared.telemetry.lock().note_video_frame(
                 frame_id,
                 raw_len,
                 Some(u32::from(video.width)),
                 Some(u32::from(video.height)),
             );
-            let sent_ms = wall_clock_ms();
-            let ack = format_frame_ack(frame_id, 0.0, sent_ms, received);
-            if outbound_tx.try_send(OutboundCommand::RawText(ack)).is_ok() {
-                shared.frame_ack.lock().note_receipt_acked(frame_id, now);
+            if !shared.tells_arrivals {
+                ack_receipt(frame_id, shared, outbound_tx);
             }
             try_send_media_event(event_tx, TransportEvent::VideoFrame(video), "video frame")
         }

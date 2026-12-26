@@ -16,11 +16,13 @@ pub mod audio;
 pub mod decode;
 pub mod http;
 pub mod input;
+pub mod link;
 pub mod monitors;
 pub mod tls;
 pub mod transport;
 pub mod types;
 pub mod ws;
+pub mod wt;
 
 pub use selkies_ui::contract::TransportKind;
 pub use transport::{NativeTransport, TransportCapabilities, connect_transport};

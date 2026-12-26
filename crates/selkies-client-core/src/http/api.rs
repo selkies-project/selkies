@@ -199,6 +199,41 @@ impl SelkiesHttpClient {
             .map_err(|e| ClientCoreError::Http(format!("failed to parse /api/status JSON: {e}")))
     }
 
+    /// Asks for a WebTransport session with `POST /api/webtransport`, as the role and the player's
+    /// slot the endpoint names: the answer's bytes, empty where the server offers none. The server
+    /// ties what it gives out to the origin it was asked from.
+    pub async fn webtransport_offer(
+        &self,
+        role: Option<String>,
+        slot: Option<String>,
+    ) -> Result<Bytes> {
+        let mut url = self.api_url("/api/webtransport")?;
+        for (name, value) in [("role", role), ("slot", slot)] {
+            if let Some(value) = value {
+                url.query_pairs_mut().append_pair(name, &value);
+            }
+        }
+        let origin = self.base_url.origin().ascii_serialization();
+        let headers = [("origin", origin.as_str())];
+        let most = MAX_JSON_RESPONSE_BYTES;
+        self.send_bytes(Method::POST, &url, None, Bytes::new(), &headers, most)
+            .await
+    }
+
+    /// Switches the server, and with it every client, to another streaming mode with
+    /// `POST /api/switch`.
+    pub async fn switch_mode(&self, mode: &str) -> Result<()> {
+        let url = self.api_url("/api/switch")?;
+        let body = Bytes::from(serde_json::json!({ "mode": mode }).to_string());
+        let kind = Some("application/json");
+        let origin = self.base_url.origin().ascii_serialization();
+        let headers = [("origin", origin.as_str())];
+        let most = MAX_JSON_RESPONSE_BYTES;
+        self.send_bytes(Method::POST, &url, kind, body, &headers, most)
+            .await
+            .map(drop)
+    }
+
     /// Fetches the raw JSON preset catalog from `GET /api/ui/presets`.
     pub async fn presets_json(&self) -> Result<String> {
         let url = self.api_url("/api/ui/presets")?;
@@ -674,7 +709,8 @@ fn parse_base_endpoint(endpoint: &str) -> Result<(Url, String, String)> {
 
     let raw_path = url.path().trim_end_matches('/');
     let stripped = raw_path
-        .strip_suffix("/websockets")
+        .strip_suffix("/api/websockets")
+        .or_else(|| raw_path.strip_suffix("/websockets"))
         .or_else(|| raw_path.strip_suffix("/ws"))
         .unwrap_or(raw_path)
         .trim_end_matches('/');
@@ -1060,5 +1096,24 @@ mod tests {
         assert_eq!(recorded_auth.len(), 2);
         assert_eq!(recorded_auth[0].as_deref(), Some(expected_basic.as_str()));
         assert_eq!(recorded_auth[1].as_deref(), Some(expected_basic.as_str()));
+    }
+
+    #[test]
+    fn a_socket_endpoint_and_its_page_have_the_same_routes() {
+        for (endpoint, status) in [
+            ("https://desk.example", "https://desk.example/api/status"),
+            (
+                "wss://desk.example/api/websockets",
+                "https://desk.example/api/status",
+            ),
+            (
+                "wss://desk.example/sub/api/websockets",
+                "https://desk.example/sub/api/status",
+            ),
+            ("ws://127.0.0.1:9000/ws", "http://127.0.0.1:9000/api/status"),
+        ] {
+            let client = SelkiesHttpClient::new(&ClientConfig::new(endpoint)).expect("client");
+            assert_eq!(client.api_url("/api/status").expect("url").as_str(), status);
+        }
     }
 }
