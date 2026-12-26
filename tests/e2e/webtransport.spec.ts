@@ -32,6 +32,9 @@
 //           capture, and the sound running on; to WebRTC and back a page loads
 //           itself again; a port taken by another program is said to have
 //           failed and leaves the mode as it was.
+// hop:      a page away while the mode changed comes back over the transport it
+//           knew and goes over at once: the sound its user switched off stays
+//           off, and the microphone switched on is on.
 // choice:   every layout offers it as experimental; a page that cannot have it
 //           (Safari, no secure context) sees it disabled with the reason; where
 //           the server runs it, Safari and a page whose network loses it say in a
@@ -44,6 +47,7 @@ import { chromium, test } from '@playwright/test';
 
 import { BROWSER_ARGS, launchBrowser } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
+import { CutRelay, post } from '../lib/cut.ts';
 import { openVideoSettings } from '../lib/dashboard.ts';
 import { pulseSine, pulseUnload } from '../lib/desktop.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
@@ -52,6 +56,7 @@ import { closeBrowser, waitWrVideo, waitWsVideo, within } from '../lib/stream.ts
 import { fields } from '../../web/selkies-web-core/lib/narrow.ts';
 
 const MASTER = 'e2e-master-token';
+const RELAY_PORT = Number(process.env.E2E_CUT_PORT ?? '18214');
 /** The dashboard's page, which has the server's mode before it connects, in place of the bare client's. */
 const DASHBOARD = { SELKIES_WEB_ROOT: DASHBOARD_DIST };
 const ON = { mode: 'webtransport', env: DASHBOARD };
@@ -67,6 +72,7 @@ const SAFARI = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.
 
 declare global {
     interface Window {
+        __pipelines?: { audio?: boolean; microphone?: boolean };
         currentAudioBufferDuration?: number;
         currentAudioUnderrunSamples?: number;
         selkiesTransport?: { close: (code?: number, reason?: string) => void } | null;
@@ -383,6 +389,45 @@ test.describe('webtransport', () => {
         } finally {
             pulseUnload(tone);
             for (const holder of holders) holder.close();
+        }
+        res.finish();
+    });
+
+    test('hop', async () => {
+        const res = new Checks('webtransport-hop');
+        const { url, port } = await host.start({ label: 'hop', env: DASHBOARD });
+        const relay = await CutRelay.start(RELAY_PORT, port);
+        const engine = await chromium.launch({ headless: true, args: [...BROWSER_ARGS, '--use-fake-device-for-media-stream'], ...(process.env.E2E_CHROME ? { executablePath: process.env.E2E_CHROME } : { channel: 'chromium' }) });
+        try {
+            const context = await engine.newContext({ viewport: VIEWPORT, permissions: ['microphone'] });
+            // The relay carries TCP alone.
+            await pointAt(context, port);
+            await context.addInitScript(() => {
+                const now: NonNullable<Window['__pipelines']> = window.__pipelines = {};
+                window.addEventListener('message', ({ data }: MessageEvent<{ type?: string; audio?: boolean; microphone?: boolean } | null>) => {
+                    if (data?.type === 'pipelineStatusUpdate' && data.audio !== undefined) now.audio = data.audio;
+                    if (data?.type === 'sidebarButtonStatusUpdate' && data.microphone !== undefined) now.microphone = data.microphone;
+                });
+            });
+            const page = await context.newPage();
+            const said: string[] = [];
+            page.on('console', (m) => { if (m.text() === OPENED) said.push(m.text()); });
+            await page.goto(`http://127.0.0.1:${RELAY_PORT}/`);
+            res.check('a page streams through the relay', await waitWsVideo(page, 30) !== null && said.length === 0, said);
+            const pipelines = (): Promise<Window['__pipelines']> => within(page.evaluate(() => window.__pipelines));
+            const are = async (audio: boolean, microphone: boolean): Promise<boolean> => { const now = await pipelines(); return now?.audio === audio && now.microphone === microphone; };
+            await post(page, "{type: 'pipelineControl', pipeline: 'audio', enabled: false}");
+            await post(page, "{type: 'pipelineControl', pipeline: 'microphone', enabled: true}");
+            res.check('its sound is switched off and its microphone on', await until(() => are(false, true), 10_000), await pipelines());
+            relay.cut({ refuseS: 2 });
+            const switched = await fetch(`${url}/api/switch`, { method: 'POST', body: JSON.stringify({ mode: 'webtransport' }) });
+            res.check('it comes back, and goes over to the mode switched to meanwhile', switched.ok && await until(() => Promise.resolve(said.length === 1), 15_000), said);
+            await until(() => are(false, true), 8000);
+            await sleep(1500);
+            res.check('the sound is off still, and the microphone on', await are(false, true), await pipelines());
+        } finally {
+            await engine.close();
+            await relay.stop();
         }
         res.finish();
     });

@@ -732,8 +732,8 @@ const PER_DISPLAY_SETTINGS = [
 ];
 let micStream: MediaStream | null = null;
 /**
- * The microphone start waiting on getUserMedia, which a permission prompt holds
- * for as long as the user takes, as `{withdrawn}`: a stop meanwhile withdraws it.
+ * The microphone start under way, which a permission prompt holds for as long
+ * as the user takes, as `{withdrawn}`: a stop meanwhile withdraws it.
  */
 let micPending: { withdrawn: boolean; } | null = null;
 let micAudioContext: AudioContext | null = null;
@@ -10713,14 +10713,18 @@ class WorkerWebSocket {
     }
     const inPlace = !superseded && !reconnectByReload;
     // A drop of a socket that had opened starts one; an attempt failing inside it does not.
-    if (inPlace && socketOpenedAt && !reconnectingInPlace) {
-      reconnectingInPlace = true;
-      inputHeldSince = performance.now();
-      carriedPipelines = {
+    // One may drop as soon as it opened, as it does where the server names another transport than
+    // this page came back over (`followTransport`): with the settings not here yet, what the last
+    // drop carried stands, and an uplink the user turned on may still be starting.
+    if (inPlace && socketOpenedAt) {
+      carriedPipelines ??= {
         // What a hidden tab paused, the user left on.
         toggled: new Set(pipelinesToggledByUser), video: isVideoPipelineActive || videoPausedForHiddenTab, audio: isAudioPipelineActive,
-        microphone: isMicrophoneActive, webcam: isWebcamActive,
+        microphone: isMicrophoneActive || (micPending !== null && !micPending.withdrawn && pipelinesToggledByUser.has('microphone')),
+        webcam: isWebcamActive || (webcamCapture !== null && pipelinesToggledByUser.has('webcam')),
       };
+      reconnectingInPlace = true;
+      inputHeldSince = performance.now();
     }
     cleanupJpegStripeQueue();
     clearAllVncStripeDecoders();
@@ -11676,7 +11680,8 @@ async function startMicrophoneCapture(askedByServer: boolean = false): Promise<v
     postSidebarButtonUpdate();
     return;
   }
-  if (isMicrophoneActive || micPending || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+  // A request withdrawn is still open until the browser answers it, and holds up no other.
+  if (isMicrophoneActive || (micPending && !micPending.withdrawn) || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     if (!isMicrophoneActive) isMicrophoneActive = false;
     postSidebarButtonUpdate();
     return;
@@ -11693,28 +11698,26 @@ async function startMicrophoneCapture(askedByServer: boolean = false): Promise<v
     },
     video: false
   });
+  micPending = pending;
   try {
     setAudioSessionType('play-and-record');
-    micPending = pending;
-    let stream;
-    try {
-      stream = await ask(preferredInputDeviceId ?? lastInputDeviceId).catch((e: unknown): Promise<MediaStream> => {
-        // Not asked for as `ideal`: Chromium opens its default device over that.
-        if (pending.withdrawn || preferredInputDeviceId || !lastInputDeviceId || errorName(e) !== 'OverconstrainedError') throw e;
-        return ask(null);
-      });
-    } finally {
-      micPending = null;
-    }
+    const stream = await ask(preferredInputDeviceId ?? lastInputDeviceId).catch((e: unknown): Promise<MediaStream> => {
+      // Not asked for as `ideal`: Chromium opens its default device over that.
+      if (pending.withdrawn || preferredInputDeviceId || !lastInputDeviceId || errorName(e) !== 'OverconstrainedError') throw e;
+      return ask(null);
+    });
     if (pending.withdrawn) {
       stream.getTracks().forEach((track: MediaStreamTrack): void => track.stop());
-      setAudioSessionType('playback');
+      // Another start may be under way by now, and record.
+      if (micPending === pending) setAudioSessionType('playback');
       return;
     }
     micStream = stream;
     const [track] = stream.getAudioTracks();
     if (track) lastInputDeviceId = track.getSettings().deviceId;
     if (micAudioContext && micAudioContext.state !== 'closed') await micAudioContext.close();
+    // Withdrawn from here on, the stop has let go of all there was.
+    if (pending.withdrawn) return;
     micAudioContext = new AudioContext({
       sampleRate: 24000
     });
@@ -11726,13 +11729,16 @@ async function startMicrophoneCapture(askedByServer: boolean = false): Promise<v
       // context runs at the stream's, and the capture worklet resamples.
       if (errorName(e) !== 'NotSupportedError') throw e;
       await micAudioContext.close();
+      if (pending.withdrawn) return;
       micAudioContext = new AudioContext();
       micSourceNode = micAudioContext.createMediaStreamSource(micStream);
       console.info(`[Main] Microphone captured at ${micAudioContext.sampleRate} Hz and resampled to 24 kHz, the engine refusing a 24 kHz context.`);
     }
     if (micAudioContext.state === 'suspended') await micAudioContext.resume();
+    if (pending.withdrawn) return;
     if (typeof micWorkletProcessorCode === 'undefined' || !micWorkletProcessorCode) throw new Error("micWorkletProcessorCode undefined");
     await micAudioContext.audioWorklet.addModule(workletModuleURL(micWorkletProcessorCode));
+    if (pending.withdrawn) return;
     micWorkletNode = new AudioWorkletNode(micAudioContext, 'mic-worklet-processor');
     const micEncodeWorkerURL = URL.createObjectURL(new Blob([micEncodeWorkerCode], { type: 'application/javascript' }));
     micEncodeWorker = new Worker(micEncodeWorkerURL);
@@ -11780,16 +11786,20 @@ async function startMicrophoneCapture(askedByServer: boolean = false): Promise<v
     console.error('Failed to start microphone capture:', error);
     if (!askedByServer && !pending.withdrawn) alert(`Microphone error: ${String(errorName(error))} - ${String(messageOf(error))}`);
     else if (isCaptureRefusal(error)) micDemandRefused = true;
+    // What a later start has by now is its own.
+    if (micPending !== pending) return;
     stopMicrophoneCapture();
     // A refused request leaves the stop above nothing to release.
     setAudioSessionType('playback');
+  } finally {
+    if (micPending === pending) micPending = null;
   }
 }
 
 /**
  * Stops the microphone uplink and releases the stream, worklet, worker, and
- * context; a start still waiting on its permission prompt is withdrawn, so the
- * stream it gets is released at once.
+ * context; a start still under way is withdrawn, so the stream its permission
+ * prompt gives it is released at once.
  */
 function stopMicrophoneCapture(): void {
   if (micPending) micPending.withdrawn = true;
