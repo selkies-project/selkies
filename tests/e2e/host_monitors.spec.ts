@@ -147,9 +147,35 @@ async function managerBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** Escape shuts the menu a button of the edge's fan opened, and the fan stays. */
+async function fanMenuBlock(host: Host): Promise<Checks> {
+    const res = new Checks('host-monitors-fan');
+    const { browser, page } = await open(host, { label: 'monitors-fan', layout: 'edge' });
+    try {
+        await page.locator('.edge-button').first().click();
+        await sleep(600);
+        const button = page.locator('[data-edge-fan] .display-switcher-button');
+        await button.click({ timeout: 5000 });
+        await sleep(500);
+        const opened = await page.locator('[role="menu"]').count();
+        await page.keyboard.press('Escape');
+        await sleep(600);
+        const now = [await page.locator('[role="menu"]').count(), await button.count()];
+        res.check('Escape shuts the menu of displays before the fan', opened === 1 && now.join() === '0,1', [opened, now]);
+        await page.keyboard.press('Escape');
+        await sleep(600);
+        res.check('and then the fan', await button.count() === 0);
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
 const RUNS: Record<string, (host: Host) => Promise<Checks[]>> = {
     grid: async (h) => [await gridBlock(h)],
     manager: async (h) => [await managerBlock(h)],
+    'fan-menu': async (h) => [await fanMenuBlock(h)],
 };
 
 for (const [which, run] of Object.entries(RUNS)) {

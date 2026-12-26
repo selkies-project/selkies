@@ -67,7 +67,7 @@ import { SelkiesLogo } from "@/components/logo";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useFocusReturn } from "@/lib/focus-return";
 import { cn } from "@/lib/utils";
-import { dialogShown } from "@/lib/dialog-shown";
+import { dialogShown, menuShown } from "@/lib/dialog-shown";
 import { useElementSize, useViewport } from "@/panels/anchor";
 import { PANELS, usePanelContext } from "@/panels/catalog";
 import { StreamStats } from "@/panels/stats";
@@ -126,7 +126,7 @@ interface FanProps {
  * outer row, and the pointer must pass through it to the button beneath. It
  * closes on a click outside it or on Escape; a Base UI popup is a body child,
  * so a click in one belongs to the fan, and Escape reaches the menu first
- * while the menu is open.
+ * while a menu is open.
  * @param props Where the button is docked, the page shown, and the state the buttons open things by.
  */
 function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps) {
@@ -151,7 +151,7 @@ function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps)
     };
     const onKey = (event: KeyboardEvent) => {
       // A dialog the fan opened (files, apps) takes the Escape first, as it does over the toolbar.
-      if (event.key !== "Escape" || bar.menuOpen || dialogShown()) return;
+      if (event.key !== "Escape" || menuShown() || dialogShown()) return;
       event.preventDefault();
       event.stopPropagation();
       onClose();
@@ -162,7 +162,7 @@ function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps)
       document.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [onClose, anchorRef, bar.menuOpen]);
+  }, [onClose, anchorRef]);
 
   const r = d.renderable;
   const shareView = d.isViewer || d.isViewShare;
