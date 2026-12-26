@@ -649,3 +649,146 @@ fn activator_auto_hide_fades_to_zero_poll_idle_and_wakes_on_tap_at_last_location
         assert_eq!(ui.state.activator.visibility, 1.0);
     }
 }
+
+#[test]
+fn activator_drag_drop_collapses_immediately_and_pins_flush_to_side_edges() {
+    use selkies_ui::input::MouseButton;
+    use selkies_ui::state::ActivatorEdge;
+
+    for &shell in &UiShellId::ALL {
+        for touch in [false, true] {
+            let metrics = if touch {
+                DisplayMetrics {
+                    width: 412,
+                    height: 830,
+                    scale: 2.625,
+                    insets: [0.0, 0.0, 0.0, 0.0],
+                    touch: true,
+                    dark_mode: true,
+                }
+            } else {
+                DisplayMetrics {
+                    width: 1280,
+                    height: 720,
+                    scale: 1.0,
+                    insets: [0.0, 0.0, 0.0, 0.0],
+                    touch: false,
+                    dark_mode: true,
+                }
+            };
+            let mut ui = make_seeded_mobile_ui();
+            ui.state.dashboard_open = false;
+            ui.state.motion.open_spring.snap(0.0);
+            let _ = ui.switch_shell(shell);
+            let _ = ui.resize(metrics);
+
+            let rest_before = ui.inspect().find_id("activator").expect("rest").rect;
+            let start_x = rest_before[0] + rest_before[2] * 0.5;
+            let start_y = rest_before[1] + rest_before[3] * 0.5;
+
+            // Hover over activator (expands on desktop; stays compact on touch), then drag to the
+            // RIGHT screen edge and drop.
+            let _ = ui.handle_input(&UiInput::PointerMove {
+                x: start_x,
+                y: start_y,
+            });
+            let _ = ui.settle();
+            if touch {
+                assert_eq!(
+                    ui.state.motion.activator_hover.target, 0.0,
+                    "{shell:?} touch must not hover-expand activator"
+                );
+            } else {
+                assert_eq!(
+                    ui.state.motion.activator_hover.target, 1.0,
+                    "{shell:?} desktop hover should expand activator"
+                );
+            }
+
+            let pre_drag = ui.inspect().find_id("activator").expect("pre-drag").rect;
+            let press_x = pre_drag[0] + pre_drag[2] * 0.5;
+            let press_y = pre_drag[1] + pre_drag[3] * 0.5;
+            let _ = ui.handle_input(&UiInput::PointerDown {
+                x: press_x,
+                y: press_y,
+                button: MouseButton::Left,
+            });
+            let target_x = (metrics.width as f32) - 4.0;
+            let target_y = (metrics.height as f32) * 0.5;
+            let _ = ui.handle_input(&UiInput::PointerMove {
+                x: target_x,
+                y: target_y,
+            });
+            let _ = ui.handle_input(&UiInput::PointerUp {
+                x: target_x,
+                y: target_y,
+                button: MouseButton::Left,
+            });
+            let _ = ui.settle();
+
+            // 1. After drop, hover expansion must collapse immediately back to 0.0 without needing
+            //    to open and close the dashboard.
+            assert_eq!(
+                ui.state.motion.activator_hover.target, 0.0,
+                "{shell:?} touch={touch} activator must collapse immediately on drop"
+            );
+            assert_eq!(
+                ui.state.motion.activator_hover.current, 0.0,
+                "{shell:?} touch={touch} activator hover spring must settle to 0.0"
+            );
+            assert!(
+                ui.hovered_id.is_none() && ui.state.hovered_id.is_none(),
+                "{shell:?} touch={touch} hovered_id must clear on drop"
+            );
+
+            // 2. Pinning to the Right side snaps cleanly to Right and sits flush at the right edge
+            //    with resting width (never offset by expanded width).
+            assert_eq!(
+                ui.state.activator.edge,
+                ActivatorEdge::Right,
+                "{shell:?} touch={touch} should snap to Right edge"
+            );
+            let after_right = ui.inspect().find_id("activator").expect("after right").rect;
+            let right_gap = (metrics.width as f32) - (after_right[0] + after_right[2]);
+            let max_gap = if touch { 8.5 } else { 3.0 };
+            assert!(
+                right_gap <= max_gap,
+                "{shell:?} touch={touch} right-pinned activator gap {right_gap:.1}px > {max_gap}px (rect={after_right:?})"
+            );
+            assert!(
+                after_right[2] <= 64.0,
+                "{shell:?} touch={touch} dropped activator stayed expanded: {after_right:?}"
+            );
+
+            // 3. Also verify pinning to the Left side snaps flush to Left.
+            let lx = after_right[0] + after_right[2] * 0.5;
+            let ly = after_right[1] + after_right[3] * 0.5;
+            let _ = ui.handle_input(&UiInput::PointerDown {
+                x: lx,
+                y: ly,
+                button: MouseButton::Left,
+            });
+            let _ = ui.handle_input(&UiInput::PointerMove {
+                x: 4.0,
+                y: target_y,
+            });
+            let _ = ui.handle_input(&UiInput::PointerUp {
+                x: 4.0,
+                y: target_y,
+                button: MouseButton::Left,
+            });
+            let _ = ui.settle();
+            assert_eq!(
+                ui.state.activator.edge,
+                ActivatorEdge::Left,
+                "{shell:?} touch={touch} should snap to Left edge"
+            );
+            let after_left = ui.inspect().find_id("activator").expect("after left").rect;
+            assert!(
+                after_left[0] <= max_gap,
+                "{shell:?} touch={touch} left-pinned activator offset {:.1}px > {max_gap}px (rect={after_left:?})",
+                after_left[0]
+            );
+        }
+    }
+}

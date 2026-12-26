@@ -335,9 +335,11 @@ fn active_translucency_index(pct: u8) -> u8 {
 fn draw_idle_activator(canvas: &mut Canvas, ctx: &PulseCtx<'_>, safe: [f32; 4]) {
     let state = ctx.state;
     let theme = &ctx.theme;
-    let margin = if ctx.metrics.touch { 8.0_f32 } else { 6.0_f32 };
+    let margin = if ctx.metrics.touch { 8.0_f32 } else { 2.0_f32 };
 
-    let hover_t = if ctx.is_gpu {
+    let hover_t = if ctx.metrics.touch || state.activator.dragging {
+        0.0
+    } else if ctx.is_gpu {
         safe_clamp(state.motion.activator_hover.current, 0.0, 1.0)
     } else if state.hovered_id.as_deref() == Some("activator") {
         1.0
@@ -413,13 +415,13 @@ fn draw_idle_activator(canvas: &mut Canvas, ctx: &PulseCtx<'_>, safe: [f32; 4]) 
         let paint_rect = if ctx.metrics.touch && hover_t < 0.35 {
             let sz = 30.0_f32.min(rect[2]).min(rect[3]);
             let px = match edge {
-                ActivatorEdge::Left => rect[0] + 2.0,
-                ActivatorEdge::Right => rect[0] + rect[2] - sz - 2.0,
+                ActivatorEdge::Left => rect[0],
+                ActivatorEdge::Right => rect[0] + rect[2] - sz,
                 _ => rect[0] + (rect[2] - sz) * 0.5,
             };
             let py = match edge {
-                ActivatorEdge::Top => rect[1] + 2.0,
-                ActivatorEdge::Bottom => rect[1] + rect[3] - sz - 2.0,
+                ActivatorEdge::Top => rect[1],
+                ActivatorEdge::Bottom => rect[1] + rect[3] - sz,
                 _ => rect[1] + (rect[3] - sz) * 0.5,
             };
             [px, py, sz, sz]
@@ -8316,7 +8318,9 @@ mod tests {
                     hover_tree.lints()
                 );
                 let act_hover = hover_tree.find_id("activator").expect("hovered activator");
-                assert!(act_hover.rect[2] >= 120.0);
+                if !metrics.touch {
+                    assert!(act_hover.rect[2] >= 120.0);
+                }
                 state.hovered_id = None;
 
                 // Open across all 5 bumper tabs.
@@ -8667,7 +8671,7 @@ mod tests {
                         tree.lints()
                     );
                     let act = tree.find_id("activator").expect("activator element");
-                    let expected_margin = if metrics.touch { 8.0 } else { 6.0 };
+                    let expected_margin = if metrics.touch { 8.0 } else { 2.0 };
                     // Strictly inside safe bounds with >= edge margin and zero clipping.
                     assert!(act.rect[0] >= safe[0] + expected_margin - 0.5);
                     assert!(act.rect[1] >= safe[1] + expected_margin - 0.5);

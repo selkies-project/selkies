@@ -394,7 +394,7 @@ fn activator_rect_for(state: &UiState, safe: [f32; 4], touch: bool, hover_t: f32
     let h = raw_h.min(safe[3].max(0.0));
 
     let (x_frac, y_frac, edge) = state.activator.effective_position(UiShellId::Aura);
-    let base_margin: f32 = if touch { 8.0 } else { 4.0 };
+    let base_margin: f32 = if touch { 8.0 } else { 2.0 };
     let margin_x = base_margin.min((safe[2] - w).max(0.0) * 0.5);
     let margin_y = base_margin.min((safe[3] - h).max(0.0) * 0.5);
     let min_x = safe[0] + margin_x;
@@ -425,7 +425,9 @@ fn activator_rect_for(state: &UiState, safe: [f32; 4], touch: bool, hover_t: f32
 /// last anchored location so tapping near it wakes and opens the dashboard.
 fn draw_morphing_activator(canvas: &mut Canvas, aura: &AuraCtx<'_>, safe: [f32; 4]) {
     let focused = aura.focused_id == Some("activator");
-    let hover_t = if canvas.is_gpu() {
+    let hover_t = if aura.metrics.touch || aura.state.activator.dragging {
+        0.0
+    } else if canvas.is_gpu() {
         aura.state.motion.activator_hover.current.clamp(0.0, 1.0)
     } else if aura.state.hovered_id.as_deref() == Some("activator") {
         1.0
@@ -470,18 +472,18 @@ fn draw_morphing_activator(canvas: &mut Canvas, aura: &AuraCtx<'_>, safe: [f32; 
 
     if vis > 0.01 {
         // Keep the touch hit rect `>= 48x48`, while visually drawing a compact `30x30` pearl orb
-        // at rest so mobile screens stay unobstructed.
+        // flush (`2px`) against the snapped viewport edge so mobile screens stay unobstructed.
         let paint_rect = if aura.metrics.touch && hover_t < 0.25 {
             let sz = 30.0_f32.min(rect[2]).min(rect[3]);
             let (_, _, edge) = aura.state.activator.effective_position(UiShellId::Aura);
             let px = match edge {
-                ActivatorEdge::Left => rect[0] + 2.0,
-                ActivatorEdge::Right => rect[0] + rect[2] - sz - 2.0,
+                ActivatorEdge::Left => rect[0],
+                ActivatorEdge::Right => rect[0] + rect[2] - sz,
                 _ => rect[0] + (rect[2] - sz) * 0.5,
             };
             let py = match edge {
-                ActivatorEdge::Top => rect[1] + 2.0,
-                ActivatorEdge::Bottom => rect[1] + rect[3] - sz - 2.0,
+                ActivatorEdge::Top => rect[1],
+                ActivatorEdge::Bottom => rect[1] + rect[3] - sz,
                 _ => rect[1] + (rect[3] - sz) * 0.5,
             };
             [px, py, sz, sz]

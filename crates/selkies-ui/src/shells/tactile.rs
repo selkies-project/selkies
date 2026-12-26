@@ -299,7 +299,7 @@ fn compute_activator_rect(ctx: &DrawCtx<'_>, safe: [f32; 4], hover_t: f32) -> [f
         (rw, rh, 136.0, 32.0)
     };
 
-    let raw_margin: f32 = if ctx.is_touch() { 12.0 } else { 2.0 };
+    let raw_margin: f32 = if ctx.is_touch() { 8.0 } else { 2.0 };
     let margin = raw_margin
         .min((safe[2] - 12.0).max(0.0) * 0.25)
         .min((safe[3] - 12.0).max(0.0) * 0.25);
@@ -344,7 +344,9 @@ fn compute_activator_rect(ctx: &DrawCtx<'_>, safe: [f32; 4], hover_t: f32) -> [f
 /// resting glow (or a restrained crimson pulse while recording). Warm glow and expanded status
 /// chrome (`136x32px`) appear only when `hover_t > 0.05`. Touch viewports stay `>= 48x48`.
 fn draw_activator(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
-    let hover_t = if ctx.is_gpu {
+    let hover_t = if ctx.is_touch() || ctx.state.activator.dragging {
+        0.0
+    } else if ctx.is_gpu {
         ctx.state.motion.activator_hover.current.clamp(0.0, 1.0)
     } else if ctx.state.hovered_id.as_deref() == Some("activator") {
         1.0
@@ -386,8 +388,8 @@ fn draw_activator(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
     let fps = current_fps(ctx.state);
     let title = ctx.state.app_title();
 
-    // Keep touch hit rect >= 48x48 while painting a sleek compact edge-hugging pill (`36x22`
-    // horizontal or `22x36` vertical) at rest so mobile screens stay unobstructed.
+    // Keep the hit rect >= 48x48 on touch, while painting a sleek compact edge-hugging pill
+    // (`36x22` horizontal or `22x36` vertical) flush (`2px`) against the snapped viewport edge.
     let paint_rect = if ctx.is_touch() && hover_t < 0.25 {
         let (_, _, edge) = ctx.state.activator.effective_position(UiShellId::Tactile);
         let vertical_edge = matches!(edge, ActivatorEdge::Left | ActivatorEdge::Right);
@@ -397,13 +399,13 @@ fn draw_activator(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
             (36.0_f32.min(act_rect[2]), 22.0_f32.min(act_rect[3]))
         };
         let px = match edge {
-            ActivatorEdge::Left => act_rect[0] + 2.0,
-            ActivatorEdge::Right => act_rect[0] + act_rect[2] - pw - 2.0,
+            ActivatorEdge::Left => act_rect[0],
+            ActivatorEdge::Right => act_rect[0] + act_rect[2] - pw,
             _ => act_rect[0] + (act_rect[2] - pw) * 0.5,
         };
         let py = match edge {
-            ActivatorEdge::Top => act_rect[1] + 2.0,
-            ActivatorEdge::Bottom => act_rect[1] + act_rect[3] - ph - 2.0,
+            ActivatorEdge::Top => act_rect[1],
+            ActivatorEdge::Bottom => act_rect[1] + act_rect[3] - ph,
             _ => act_rect[1] + (act_rect[3] - ph) * 0.5,
         };
         [px, py, pw, ph]

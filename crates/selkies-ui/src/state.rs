@@ -1050,10 +1050,24 @@ impl ActivatorState {
     /// Determines which viewport edge to snap the activator to from normalized safe-area
     /// coordinates `(x_frac, y_frac)`.
     ///
-    /// Coordinates within the left (`< 0.08`), right (`> 0.92`), top (`< 0.12`), or bottom
+    /// Coordinates within the left (`< 0.12`), right (`> 0.88`), top (`< 0.12`), or bottom
     /// (`> 0.88`) bands snap to the nearest matching edge; interior positions stay
     /// [`ActivatorEdge::Free`].
     pub fn snap_edge_from_position(x_frac: f32, y_frac: f32) -> ActivatorEdge {
+        Self::snap_edge_with_bands(x_frac, y_frac, 0.12, 0.12)
+    }
+
+    /// Determines which viewport edge to snap the activator to given explicit safe-area pixel
+    /// dimensions `(safe_w, safe_h)`, ensuring a consistent minimum `48 px` magnetic snap band on
+    /// wide desktop monitors as well as narrow phones.
+    pub fn snap_edge_in_safe(x_frac: f32, y_frac: f32, safe_w: f32, safe_h: f32) -> ActivatorEdge {
+        let band_x = (48.0 / safe_w.max(1.0)).clamp(0.08, 0.16);
+        let band_y = (48.0 / safe_h.max(1.0)).clamp(0.08, 0.16);
+        Self::snap_edge_with_bands(x_frac, y_frac, band_x, band_y)
+    }
+
+    /// Resolves the closest matching edge within horizontal/vertical snap bands.
+    fn snap_edge_with_bands(x_frac: f32, y_frac: f32, band_x: f32, band_y: f32) -> ActivatorEdge {
         let xf = clamp_f32(x_frac, 0.0, 1.0);
         let yf = clamp_f32(y_frac, 0.0, 1.0);
         let mut best: Option<(f32, ActivatorEdge)> = None;
@@ -1062,17 +1076,17 @@ impl ActivatorState {
                 best = Some((dist, edge));
             }
         };
-        if xf < 0.08 {
-            consider(xf, ActivatorEdge::Left);
+        if xf < band_x {
+            consider(xf / band_x, ActivatorEdge::Left);
         }
-        if xf > 0.92 {
-            consider(1.0 - xf, ActivatorEdge::Right);
+        if xf > 1.0 - band_x {
+            consider((1.0 - xf) / band_x, ActivatorEdge::Right);
         }
-        if yf < 0.12 {
-            consider(yf, ActivatorEdge::Top);
+        if yf < band_y {
+            consider(yf / band_y, ActivatorEdge::Top);
         }
-        if yf > 0.88 {
-            consider(1.0 - yf, ActivatorEdge::Bottom);
+        if yf > 1.0 - band_y {
+            consider((1.0 - yf) / band_y, ActivatorEdge::Bottom);
         }
         best.map_or(ActivatorEdge::Free, |(_, edge)| edge)
     }

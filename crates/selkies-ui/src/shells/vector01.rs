@@ -350,7 +350,9 @@ fn draw_idle_activator(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
     let theme = &ctx.theme;
     let is_touch = ctx.metrics.touch;
     let focused = ctx.focused_id == Some("activator");
-    let hover_t = if canvas.is_gpu() {
+    let hover_t = if is_touch || ctx.state.activator.dragging {
+        0.0
+    } else if canvas.is_gpu() {
         clamp_f32(ctx.state.motion.activator_hover.current, 0.0, 1.0)
     } else if ctx.state.hovered_id.as_deref() == Some("activator") {
         1.0
@@ -456,13 +458,13 @@ fn draw_idle_activator(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
                 (34.0_f32.min(rect[2]), 22.0_f32.min(rect[3]))
             };
             let px = match edge {
-                ActivatorEdge::Left => rect[0] + 2.0,
-                ActivatorEdge::Right => rect[0] + rect[2] - pw - 2.0,
+                ActivatorEdge::Left => rect[0],
+                ActivatorEdge::Right => rect[0] + rect[2] - pw,
                 _ => rect[0] + (rect[2] - pw) * 0.5,
             };
             let py = match edge {
-                ActivatorEdge::Top => rect[1] + 2.0,
-                ActivatorEdge::Bottom => rect[1] + rect[3] - ph - 2.0,
+                ActivatorEdge::Top => rect[1],
+                ActivatorEdge::Bottom => rect[1] + rect[3] - ph,
                 _ => rect[1] + (rect[3] - ph) * 0.5,
             };
             [px, py, pw, ph]

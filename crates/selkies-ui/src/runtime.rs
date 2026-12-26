@@ -34,9 +34,9 @@ use crate::inspect::{
     AuditMatrixRow, AuditNavReport, ElementRole, InspectElement, InspectTree, RegionKind,
 };
 use crate::state::{
-    ActivatorState, HubTab, LaunchProgress, ModalKind, PerfOsdLevel, RunningSessionCard, SavedHost,
-    SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace, StatsOverlayMode, TelemetrySample,
-    UiState, ViewerGrantEntry, clamp_f32,
+    ActivatorEdge, ActivatorState, HubTab, LaunchProgress, ModalKind, PerfOsdLevel,
+    RunningSessionCard, SavedHost, SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace,
+    StatsOverlayMode, TelemetrySample, UiState, ViewerGrantEntry, clamp_f32,
 };
 use crate::widgets;
 
@@ -1043,25 +1043,33 @@ impl SelkiesUi {
             let dy = y - self.state.activator.drag_start[1];
             if !self.state.activator.drag_moved && dx.hypot(dy) > ACTIVATOR_DRAG_THRESHOLD_PX {
                 self.state.activator.drag_moved = true;
+                // Collapse hover bloom immediately when dragging starts so the compact pill tracks
+                // the pointer 1:1 all the way to any screen edge instead of being offset by its
+                // expanded width.
+                self.hovered_id = None;
+                self.state.hovered_id = None;
+                self.state.motion.activator_hover.set_target(0.0);
+                self.state.motion.set_hovered(None);
+                self.clock.mark_active();
             }
             if self.state.activator.drag_moved {
                 let safe = self.metrics.safe_rect();
                 let safe_w = safe[2].max(1.0);
                 let safe_h = safe[3].max(1.0);
-                let pad_x = 12.0_f32.min(safe_w * 0.5);
-                let pad_y = 12.0_f32.min(safe_h * 0.5);
-                let min_x = safe[0] + pad_x;
-                let max_x = (safe[0] + safe_w - pad_x).max(min_x);
-                let min_y = safe[1] + pad_y;
-                let max_y = (safe[1] + safe_h - pad_y).max(min_y);
-                let nx = clamp_f32(self.state.activator.drag_origin_px[0] + dx, min_x, max_x);
-                let ny = clamp_f32(self.state.activator.drag_origin_px[1] + dy, min_y, max_y);
-                let xf = clamp_f32((nx - safe[0]) / safe_w, 0.02, 0.98);
-                let yf = clamp_f32((ny - safe[1]) / safe_h, 0.02, 0.98);
-                let edge = ActivatorState::snap_edge_from_position(xf, yf);
+                let xf_raw = clamp_f32((x - safe[0]) / safe_w, 0.0, 1.0);
+                let yf_raw = clamp_f32((y - safe[1]) / safe_h, 0.0, 1.0);
+                let edge = ActivatorState::snap_edge_in_safe(xf_raw, yf_raw, safe_w, safe_h);
 
-                self.state.activator.x_frac = xf;
-                self.state.activator.y_frac = yf;
+                self.state.activator.x_frac = match edge {
+                    ActivatorEdge::Left => 0.0,
+                    ActivatorEdge::Right => 1.0,
+                    _ => clamp_f32(xf_raw, 0.02, 0.98),
+                };
+                self.state.activator.y_frac = match edge {
+                    ActivatorEdge::Top => 0.0,
+                    ActivatorEdge::Bottom => 1.0,
+                    _ => clamp_f32(yf_raw, 0.02, 0.98),
+                };
                 self.state.activator.edge = edge;
                 self.state.activator.user_positioned = true;
                 self.dirty = true;
@@ -1119,10 +1127,12 @@ impl SelkiesUi {
             if hovering_activator {
                 self.state.activator.wake();
             }
+            // Coarse touch pointers have no hover state: keep the mobile activator compact at rest.
+            let expand_hover = hovering_activator && !self.metrics.touch;
             self.state
                 .motion
                 .activator_hover
-                .set_target(if hovering_activator { 1.0 } else { 0.0 });
+                .set_target(if expand_hover { 1.0 } else { 0.0 });
             self.state.motion.set_hovered(next_hover.as_deref());
             self.dirty = true;
         }
@@ -1144,6 +1154,10 @@ impl SelkiesUi {
             self.state.dashboard_open = false;
             self.state.drawer_open = false;
             self.state.activator.wake();
+            self.hovered_id = None;
+            self.state.hovered_id = None;
+            self.state.motion.activator_hover.set_target(0.0);
+            self.state.motion.set_hovered(None);
             self.state.motion.open_spring.set_target(0.0);
             self.state.motion.drawer_spring.set_target(0.0);
             self.keyboard_captured = false;
@@ -1242,6 +1256,11 @@ impl SelkiesUi {
 
         if self.state.activator.dragging {
             self.state.activator.dragging = false;
+            self.hovered_id = None;
+            self.state.hovered_id = None;
+            self.state.motion.activator_hover.set_target(0.0);
+            self.state.motion.set_hovered(None);
+            self.clock.mark_active();
             if self.state.activator.drag_moved {
                 self.state.activator.drag_moved = false;
                 self.dirty = true;
@@ -1423,6 +1442,10 @@ impl SelkiesUi {
             self.state.motion.open_spring.set_target(1.0);
         } else {
             self.state.activator.wake();
+            self.hovered_id = None;
+            self.state.hovered_id = None;
+            self.state.motion.activator_hover.set_target(0.0);
+            self.state.motion.set_hovered(None);
             self.state.drawer_open = false;
             self.state.modal = ModalKind::None;
             self.state.open_dropdown = None;
@@ -1648,6 +1671,10 @@ impl SelkiesUi {
         if !self.state.is_in_hub() && self.state.dashboard_open {
             self.state.dashboard_open = false;
             self.state.activator.wake();
+            self.hovered_id = None;
+            self.state.hovered_id = None;
+            self.state.motion.activator_hover.set_target(0.0);
+            self.state.motion.set_hovered(None);
             self.state.motion.open_spring.set_target(0.0);
             self.keyboard_captured = false;
             self.state.snapshot.input_ownership = InputOwnership::Streaming;
@@ -2550,6 +2577,7 @@ mod tests {
         let mut ui = SelkiesUi::demo_web();
         ui.state.active_shell = UiShellId::Tactile;
         ui.state.dashboard_open = false;
+        ui.state.motion.open_spring.snap(0.0);
         let tree = ui.inspect();
         let pill = tree
             .elements
@@ -2841,6 +2869,7 @@ mod tests {
         let mut ui = SelkiesUi::demo_web();
         ui.state.active_shell = UiShellId::Tactile;
         ui.state.dashboard_open = false;
+        ui.state.motion.open_spring.snap(0.0);
         let tree = ui.inspect();
         let pill = tree
             .elements
