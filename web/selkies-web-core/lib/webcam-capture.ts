@@ -373,6 +373,7 @@ function closeEncoder() {
 
 async function makeEncoder(w, h, latched) {
   configuring = true;
+  closeEncoder();
   while (candIndex < CANDIDATES.length) {
     cand = CANDIDATES[candIndex];
     let support = null;

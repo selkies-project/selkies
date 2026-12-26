@@ -12,7 +12,8 @@
  * the encoder took and sat on counts against the same share, since a pipeline
  * deeper than encodeQueueSize shows up only as stale output. An encoder that
  * fails gives the codec up as well, and the encode worker says so once none is
- * left, for the page to send JPEG frames.
+ * left, for the page to send JPEG frames. A new picture size replaces the
+ * encoder and closes the one before.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -206,6 +207,13 @@ for (const how of ['reports an error', 'throws'] as const) {
     for (let i = 0; i < 3; i++) await frame();
     const ready = posts.flatMap((m) => (m.type === 'ready' && 'codec' in m ? [m.codec] : []));
     check('with another codec left, the worker goes on with that', ready.at(-1) === 'vp8' && !posts.some((m) => m.type === 'exhausted'), ready);
+}
+
+{
+    const { frame } = await encodeWorker(['h264']);
+    for (const width of [640, 1280, 640]) await frame(width);
+    const open = encoders.filter((e) => e.state !== 'closed').length;
+    check('a camera that changes its size leaves one encoder open', open === 1, `${open} of ${encoders.length}`);
 }
 
 console.log(`\n[encode-pace] ${failed ? 'FAILED' : 'OK'}`);
