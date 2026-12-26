@@ -626,7 +626,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/host_monitors.spec.ts",
         tier: "e2e",
         timeout: 900,
-        selectors: &["manager"],
+        selectors: &["grid", "manager"],
         name: None,
     },
     Suite {

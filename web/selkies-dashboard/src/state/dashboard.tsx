@@ -33,7 +33,7 @@ import { cleanSessionPageURL, sessionPageURL } from "../../../selkies-web-core/l
 import { showVirtualKeyboard as raiseVirtualKeyboard } from "../../../selkies-web-core/lib/virtual-keyboard.ts";
 import { PALETTE_CHORDS, PALETTE_KEYS, TOUCH_SCROLL_KEY, TRACKPAD_SPEEDS, TRACKPAD_SPEED_KEY, USER_CHORDS_KEY, chordEvents,
   formatChord, parseChord, readUserChords, writeUserChords, type ChordEvent } from "../../../selkies-web-core/lib/touch-controls.ts";
-import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, getPrintJobs, hardwareKeyboard,
+import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, getPrintJobs, hardwareKeyboard, hostDisplayCount,
   displayId as initialDisplayId, isMobileClient, isSecondaryDisplay, isViewerUrlMode, isViewOnlyShare, onCoreMessage, serverSettingsOf,
   setPageDisplayId, storedBool, type Renderable, type ServerSettings, storeItem } from "@/utils";
 import { getStorageAppName, isDisplayId } from "../../../selkies-web-core/lib/util.ts";
@@ -225,6 +225,8 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const [secondaryDisplay, setSecondaryDisplay] = React.useState<boolean>(isSecondaryDisplay);
   const [gridView, setGridView] = React.useState(false);
   const pendingGridView = React.useRef(false);
+  // The grid goes with what it shows: the other displays, or this page's control of them.
+  if (gridView && serverSettings && (isViewer || !renderable.secondScreen || hostDisplayCount(serverSettings) < 2)) setGridView(false);
   const [hasDetectedTouch, setHasDetectedTouch] = React.useState(false);
   const [isGamingMode, setIsGamingMode] = React.useState(false);
   const [video, setVideo] = React.useState(true);

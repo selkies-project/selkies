@@ -76,6 +76,43 @@ async function pickDisplay(page: Page, text: string): Promise<void> {
     await sleep(700);
 }
 
+/** How the page stands with the grid: whether it is up, and how much of the window the stream's picture box takes. */
+const gridState = (page: Page): Promise<{ up: boolean; marked: boolean; wide: boolean; taps: boolean }> => ev(page, `(() => {
+    const overlay = document.getElementById('overlayInput');
+    return { up: !!document.querySelector('.display-grid'), marked: document.documentElement.dataset.displayGrid === 'true',
+        wide: overlay.getBoundingClientRect().width > innerWidth * 0.9, taps: getComputedStyle(overlay).pointerEvents !== 'none' };
+})()`);
+
+/** The grid of all displays: its cells lead out of it, the first one too, and it goes with the monitors. */
+async function gridBlock(host: Host): Promise<Checks> {
+    const res = new Checks('host-monitors-grid');
+    const { browser, page } = await open(host, { label: 'monitors-grid' });
+    try {
+        await pickDisplay(page, 'grid');
+        const up = await gridState(page);
+        const cells = await page.locator('.display-grid-cell').count();
+        res.check('the grid comes up over the stream, a cell for each display', up.up && !up.wide && cells === 3, [up, cells]);
+        await page.locator('.display-grid-cell > button').first().click();
+        await sleep(500);
+        const left = await gridState(page);
+        res.check('a press on the first display leaves it on that one', !left.up && !left.marked && left.wide && left.taps, left);
+        if (!left.up) await pickDisplay(page, 'grid');
+        const again = await gridState(page);
+        await say(page, 1);
+        await sleep(800);
+        const lone = await gridState(page);
+        res.check('a host left with one monitor has the stream fill the page again', again.up && !lone.up && !lone.marked && lone.wide && lone.taps, [again, lone]);
+        await say(page, 3);
+        await sleep(500);
+        const back = await gridState(page);
+        res.check('and stays so as its monitors come back', !back.up && !back.marked, back);
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
 /** The origin a page opens under that no browser takes for a secure one. */
 const PLAIN_HOST = 'plain.test';
 
@@ -111,6 +148,7 @@ async function managerBlock(host: Host): Promise<Checks> {
 }
 
 const RUNS: Record<string, (host: Host) => Promise<Checks[]>> = {
+    grid: async (h) => [await gridBlock(h)],
     manager: async (h) => [await managerBlock(h)],
 };
 

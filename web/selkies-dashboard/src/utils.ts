@@ -212,6 +212,12 @@ export function isSettingRenderable(setting: ServerSetting | undefined): boolean
   return true;
 }
 
+/** How many displays the host says it has, up to the eight a page offers: two where it says nothing. */
+export function hostDisplayCount(serverSettings: ServerSettings | null): number {
+  const reported = Number(serverSettings?.display_count?.value);
+  return Number.isFinite(reported) && reported >= 1 ? Math.min(8, Math.trunc(reported)) : 2;
+}
+
 /** Every visibility flag the panels and layouts read, from `computeRenderableSettings`. */
 export type Renderable = Record<string, boolean>;
 
