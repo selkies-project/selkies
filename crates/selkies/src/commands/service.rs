@@ -258,6 +258,20 @@ fn check_files(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The variable an argument names as `%NAME%`, if any. Windows fills those in as it starts a service,
+/// with SYSTEM's values, whoever the server then runs as.
+fn variable(argument: &str) -> Option<&str> {
+    let mut parts = argument.split('%').skip(1).peekable();
+    while let Some(name) = parts.next() {
+        // Without a second sign behind it, it is no name.
+        parts.peek()?;
+        if std::env::var_os(name).is_some_and(|_| !name.is_empty()) {
+            return Some(name);
+        }
+    }
+    None
+}
+
 /// Whether the service's arguments ask for a helper beside the server. The other settings are left
 /// alone: resolving them all opens the password file, and the service, as SYSTEM, would follow
 /// whatever link the user left at that name.
@@ -309,6 +323,12 @@ fn install(args: &[String]) -> Result<String, String> {
         )
     })?;
     check_files(args)?;
+    if let Some(name) = args.iter().find_map(|argument| variable(argument)) {
+        return Err(format!(
+            "Windows fills in %{name}% as it starts the service, with the value SYSTEM has and not the user who \
+             streams: set the setting that has it in the environment variables of that user, or write it out"
+        ));
+    }
     let program = program()?;
     let manager = manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)
         .map_err(|error| explain("installing the service", error))?;
@@ -1201,6 +1221,22 @@ mod tests {
             let error = install(&texts(&["--port=1", secret])).unwrap_err();
             assert!(error.contains("every account can read"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_variable_windows_would_fill_in_as_system_is_no_argument_of_a_service() {
+        for (argument, name) in [
+            (r"--run-after-connect=echo on > %PATH%\on.txt", Some("PATH")),
+            ("--run-after-connect=100% of %PATH%", Some("PATH")),
+            ("--run-after-connect=%PATH", None),
+            ("--run-after-connect=100%% sure", None),
+            ("--apps-catalog=https://h/a%20b%2Fc", None),
+            ("--port=8080", None),
+        ] {
+            assert_eq!(variable(argument), name, "{argument}");
+        }
+        let error = install(&texts(&["--run-after-connect=echo %PATH%"])).unwrap_err();
+        assert!(error.contains("%PATH%"), "{error}");
     }
 
     #[test]
