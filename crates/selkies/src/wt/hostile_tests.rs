@@ -476,6 +476,17 @@ async fn a_page_that_reads_nothing_is_let_go() {
     assert!(client.aborted(), "still waited for");
 }
 
+/// What the server takes a session's end for, once it has seen it.
+async fn close_code(client: &crate::ws::client::Client) -> Option<u16> {
+    let ended = async {
+        while client.close_code().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let _ = timeout(Duration::from_secs(10), ended).await;
+    client.close_code()
+}
+
 /// A close reaches the page, with its code, though frames were on their way, and the server takes
 /// the end for the close it asked for: a cut would leave the page's keys down.
 #[tokio::test]
@@ -505,8 +516,7 @@ async fn a_close_amid_frames_is_read_and_remembered() {
         "ended before the page did"
     );
     page.conn.close(0u32.into(), b"");
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(client.close_code(), Some(4002));
+    assert_eq!(close_code(&client).await, Some(4002));
 }
 
 /// What a page's end says of it: a tab that closes says goodbye, one that means to come back does
@@ -526,8 +536,7 @@ async fn a_goodbye_is_told_from_a_cut() {
             None => page.conn.close(0u32.into(), b""),
             Some(code) => page.end(code).await,
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(client.close_code(), told, "{code:?}");
+        assert_eq!(close_code(&client).await, told, "{code:?}");
     }
 }
 

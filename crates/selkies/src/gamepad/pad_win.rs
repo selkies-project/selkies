@@ -391,9 +391,22 @@ mod tests {
         right_motor: u16,
     }
 
-    #[link(name = "Xinput")]
-    unsafe extern "system" {
-        fn XInputSetState(index: u32, vibration: *const XInputVibration) -> u32;
+    type SetState = unsafe extern "system" fn(u32, *const XInputVibration) -> u32;
+
+    /// `XInputSetState`, looked up by the tests that call it: a library an edition of Windows may
+    /// lack is not one the others here need.
+    fn xinput_set_state() -> SetState {
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        use windows::core::{s, w};
+        // SAFETY: a library of the system's, which stays loaded, and the function's own signature.
+        unsafe {
+            let library =
+                LoadLibraryExW(w!("xinput1_4.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).unwrap();
+            let found = GetProcAddress(library, s!("XInputSetState")).unwrap();
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, SetState>(found)
+        }
     }
 
     #[tokio::test]
@@ -431,11 +444,12 @@ mod tests {
             left_motor: 0,
             right_motor: 0,
         };
+        let set_state = xinput_set_state();
         let mut fired = false;
         for index in 0..4 {
             // SAFETY: both vibration values outlive each call.
             unsafe {
-                XInputSetState(index, &loud);
+                set_state(index, &loud);
                 for _ in 0..20 {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     if seen.lock().unwrap().iter().any(|(s, _, _)| *s > 0.8) {
@@ -443,7 +457,7 @@ mod tests {
                         break;
                     }
                 }
-                XInputSetState(index, &still);
+                set_state(index, &still);
             }
             if fired {
                 break;
