@@ -929,7 +929,7 @@ export function useStreamSettings() {
         cpu: softwareChoiceAvailable(encoder, conditionalCtx.encoderBackends) && renderable.useCpu,
         cpuThreading: cpuEncodeThreadingApplies(encoder, conditionalCtx.encoderBackends, useCpu, videoFullColor, video10Bit) && renderable.cpuEncodeThreading,
         audioBitrate: renderable.audioBitrate || pcmBitrateKbps !== null,
-        audioCodec: renderable.audioCodec && picksAudioFormat,
+        audioCodec: renderable.audioCodec && audioCodecChoices.length > 1 && picksAudioFormat,
         audioBufferSize: audioBufferChoices.length > 1 && picksAudioFormat,
         audioLowLatencyHint: renderable.audioLowLatencyHint && picksAudioFormat,
         audioInputDevice: renderable.audioInputDevice,
