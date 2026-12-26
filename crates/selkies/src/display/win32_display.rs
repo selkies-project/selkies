@@ -544,7 +544,8 @@ pub fn output_layout(display_id: &str) -> Option<Layout> {
 /// second display where the host has no monitor for it.
 /// Dynamic outputs ([`is_dynamic_output`]) take the fitted advertised mode and position and report
 /// their realized rectangle back in `layouts`; physical outputs are never moved or mode-set
-/// and report the geometry Windows already has them at.
+/// and report the geometry Windows already has them at. Both are counted from the primary, which
+/// Windows has at the origin.
 pub fn apply_layout(layouts: &mut Layouts, refresh: Option<f64>) -> bool {
     let _turn = KEEPER.lock();
     leave_clone_topology();
@@ -557,6 +558,7 @@ pub fn apply_layout(layouts: &mut Layouts, refresh: Option<f64>) -> bool {
     if outputs.is_empty() || layouts.is_empty() {
         return false;
     }
+    super::geometry::count_from_primary(layouts);
     let mut all_ok = true;
     let mut changed = false;
     let mut keys: Vec<String> = layouts.keys().cloned().collect();
