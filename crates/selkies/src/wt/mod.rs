@@ -372,7 +372,7 @@ impl WebTransport {
             let ends = link::open(session, path).await.ok()?;
             Some((conn, ends))
         });
-        let Ok(Some((conn, (sink, stream, path)))) = opening.await else {
+        let Ok(Some((conn, (sink, stream, path, tried)))) = opening.await else {
             debug!(target: "ws", "WebTransport session of {remote} opened no control stream.");
             return;
         };
@@ -383,6 +383,7 @@ impl WebTransport {
             token: claim.token,
             role: claim.role,
             slot: claim.slot,
+            tried,
         };
         let service = self.service.clone();
         let dead = run_link(service, sink, stream, Box::new(path), remote, who).await;

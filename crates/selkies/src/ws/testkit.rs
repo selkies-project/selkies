@@ -855,7 +855,7 @@ impl Rig {
         // Every page its own address: the reconnect debounce is per address.
         let _ = n;
         let mut conn = Connection::new(self.service.clone(), page.client.clone());
-        if !conn.handshake(token, role, slot).await {
+        if !conn.handshake(token, role, slot, false).await {
             return None;
         }
         Some(RigPage { page, conn })

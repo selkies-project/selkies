@@ -5135,7 +5135,7 @@ async fn a_reply_the_socket_cannot_take_holds_up_no_input() {
     });
     let socket = FakeSocket::new(rig.service.next_client_id(), 0.0, 0, liveness);
     let mut conn = crate::ws::handler::Connection::new(rig.service.clone(), socket.client.clone());
-    assert!(conn.handshake("", "", None).await);
+    assert!(conn.handshake("", "", None, false).await);
     let _ = conn
         .handle_text(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a","encoder":"h264enc"}"#)
         .await;
@@ -5177,7 +5177,7 @@ async fn a_page_asking_faster_than_it_reads_is_dropped() {
         crate::ws::client::Liveness::default(),
     );
     let mut conn = crate::ws::handler::Connection::new(rig.service.clone(), socket.client.clone());
-    assert!(conn.handshake("", "", None).await);
+    assert!(conn.handshake("", "", None, false).await);
     settle().await;
     // A key frame the far side takes a kilobyte a second of.
     socket
@@ -5216,7 +5216,7 @@ async fn a_broadcast_to_a_page_that_stopped_reading_holds_up_no_other_page() {
     let mut dead_conn =
         crate::ws::handler::Connection::new(rig.service.clone(), dead.client.clone());
     rig.service.st.lock().last_connections.clear();
-    assert!(dead_conn.handshake("", "", None).await);
+    assert!(dead_conn.handshake("", "", None, false).await);
     // A key frame the far side never takes, ahead of everything queued after it.
     dead.client
         .fire(crate::ws::client::Frame::Binary(Bytes::from(vec![
