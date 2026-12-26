@@ -83,12 +83,15 @@ Quality presets are externalized from Day 1 through [`PresetCatalog`](../../crat
 
 ## Virtual-Carved Seamless Mode
 
-Desktop native clients support Seamless mode without encoding separate video streams per window:
+Desktop native clients can show each window of the session as a window of the user's own desktop, without a video stream per window. The switch in the interface or `selkies-client --seamless` turns it on; it is off otherwise.
 
-1. **Single full-frame encode with black clear:** The server continues capturing and encoding one full-frame video stream over a black cleared background, preserving hardware encoder throughput, single-stream bitrate control, and low-latency pacing.
-2. **Authoritative `DesktopView` push diffs:** `selkies-wm` already maintains the full window tree (`pixelflux::wm::DesktopView`). In Seamless mode, the server streams monotonic [`SeamlessWindowEvent`](../../crates/selkies-ui/src/contract.rs) messages (`Full` snapshots and `Delta` upserts/removals) carrying `SeamlessWindowMeta` for every `Toplevel`, `Popup`, `OverrideRedirect`, and `Notification` surface, including geometry, z-order, parent links, focus, icon hash, and state flags.
-3. **Chromeless local OS windows:** For each visible remote window, the native client creates a chromeless local OS window with zero native OS title bars. Each surface carves its `rect` directly out of the single decoded GPU video frame texture so remote server-side frames, client-side decorations, dropdown menus, and notifications render seamlessly without double title bars or frame-to-frame sync drift.
-4. **Bidirectional window actions:** Local moves, resizes, focus changes, raises, minimize/maximize toggles, and close requests emit [`WmAction`](../../crates/selkies-ui/src/contract.rs) commands back to `selkies-wm`.
+1. **One picture:** the server captures and encodes the whole desktop as always. The session is sized to the monitor the client is on, so each window lies on that monitor where it lies in the session.
+2. **The window list:** a controller sends `wm,{"action":"set_mode","data":"seamless"}` and its connection alone is answered with the system action `windows,{json}`: a `full` list, then numbered `delta` messages for what changed (`crates/selkies/src/seamless.rs`). Each entry names a window's rectangle in pixels of the stream with the window manager's frame, its stacking, title, state, and parent. Windows that place themselves are in the list too: menus, tooltips, and notifications. A client that misses a number asks for the whole list again. The list is bounded, and nothing is read or sent until a client asks.
+3. **Local windows:** the client opens a borderless window for each entry and cuts its pixels from the picture (`crates/selkies-client-core/src/seamless.rs`). It takes only what shows of a window and keeps the rest from before, so a window covered in the session stays whole. The list arrives ahead of the picture, so a window that moved is looked for where the picture still holds it, and a new one opens once the picture shows it.
+4. **Actions back:** `wm,{json}` carries activate, raise, geometry, minimize, maximize, and close. A drag begun on the session's title bar or edge is handed to the local window manager, so it follows the hand and not the network. A change is told to the other side once, and for a moment after a local change the server's word on that window is its answer (`crates/selkies-app/src/seamless.rs`).
+5. **Where it cannot be had:** only Selkies' own window manager (`--wm`, `--desktop`) knows the windows. A session of another desktop, a remote machine, a Windows host, a second display, and a viewer are told why instead. The local desktop has to let a program place its windows, which Wayland does not: there the client has to be started with `--seamless`, and then runs on the desktop's X server.
+
+A session of the application alone opens its windows maximized; while a client shows them apart they open at a size of their own, except under a locked `--wm-maximize`.
 
 ## GPU Display-List and 80-Byte `UiInstance` ABI
 
