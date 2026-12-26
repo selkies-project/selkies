@@ -252,19 +252,17 @@ const MIN_PIECE_FRAMES: u64 = 128;
 /// What the capture's connection tells the sound server about itself. Pieces longer than a
 /// packet and out of step with it hold packets back, so a capture that asks for less than
 /// `DEFAULT_MIN_PIECE_FRAMES`, as those of 2.5 and 5 ms packets do, lowers PipeWire's limit on
-/// them. Only one that asks for less than `MIN_PIECE_FRAMES` also lowers the limit on the
-/// latency it requests, which may make the whole sound graph run in blocks that short.
-/// PulseAudio has no such limits and does not read the properties, and `PULSE_PROP` in the
-/// environment overrides them.
+/// them. The limit on the latency it requests (`pulse.min.quantum`) stays: under it the whole
+/// sound graph runs in blocks that short, which without realtime priority, as in a container,
+/// breaks up the applications' own sound. An operator shortens the graph's blocks with
+/// `PIPEWIRE_LATENCY`. PulseAudio has no such limits and does not read the property, and
+/// `PULSE_PROP` in the environment overrides it.
 fn capture_proplist(spec: &Spec, latency_ms: i32) -> Option<Proplist> {
     let mut props = Proplist::new()?;
     let asked = u64::try_from(latency_ms).unwrap_or(0) * u64::from(spec.rate) / 1000;
-    let shortest = format!("{MIN_PIECE_FRAMES}/{}", spec.rate);
     if (1..DEFAULT_MIN_PIECE_FRAMES).contains(&asked) {
+        let shortest = format!("{MIN_PIECE_FRAMES}/{}", spec.rate);
         props.set_str("pulse.min.frag", &shortest).ok()?;
-    }
-    if (1..MIN_PIECE_FRAMES).contains(&asked) {
-        props.set_str("pulse.min.quantum", &shortest).ok()?;
     }
     Some(props)
 }
@@ -744,31 +742,27 @@ mod tests {
         }
     }
 
-    /// PipeWire's limits are lowered as far as the packets need: the pieces for 2.5 ms packets,
-    /// which ask for 2 ms, and 5 ms ones, the block size of the sound graph for 2.5 ms alone.
+    /// PipeWire's limit on the pieces is lowered for the packets shorter than it, 2.5 ms ones, which
+    /// ask for 2 ms, and 5 ms ones, and the block size of the sound graph never.
     #[test]
-    fn a_capture_lowers_only_the_limits_that_hold_it_back() {
+    fn a_capture_lowers_the_limit_on_its_own_pieces_alone() {
         let spec = Spec {
             format: Format::F32le,
             rate: 48000,
             channels: 2,
         };
         let low = Some("128/48000");
-        for (ms, frag, quantum) in [
-            (-1, None, None),
-            (0, None, None),
-            (2, low, low),
-            (5, low, None),
-            (10, None, None),
-            (20, None, None),
+        for (ms, frag) in [
+            (-1, None),
+            (0, None),
+            (2, low),
+            (5, low),
+            (10, None),
+            (20, None),
         ] {
             let props = capture_proplist(&spec, ms).unwrap();
             assert_eq!(props.get_str("pulse.min.frag").as_deref(), frag, "{ms} ms");
-            assert_eq!(
-                props.get_str("pulse.min.quantum").as_deref(),
-                quantum,
-                "{ms} ms"
-            );
+            assert_eq!(props.get_str("pulse.min.quantum"), None, "{ms} ms");
         }
     }
 
