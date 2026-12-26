@@ -55,14 +55,6 @@ fn broken(what: impl std::fmt::Display) -> ClientCoreError {
     ClientCoreError::Transport(format!("signaling: {what}"))
 }
 
-/// Whether the link asks to watch alone.
-pub fn watches(config: &ClientConfig) -> bool {
-    url::Url::parse(config.endpoint.trim()).is_ok_and(|url| {
-        let role = url.query_pairs().find(|(name, _)| name == "role");
-        role.is_some_and(|(_, role)| role.eq_ignore_ascii_case("viewer"))
-    })
-}
-
 /// The hello's metadata, as a page sends it.
 fn hello(config: &ClientConfig, key: &str) -> String {
     let query = url::Url::parse(config.endpoint.trim()).ok();
@@ -72,7 +64,7 @@ fn hello(config: &ClientConfig, key: &str) -> String {
             .find(|(k, _)| k == name)
             .map(|(_, value)| value.into_owned())
     };
-    let viewer = watches(config);
+    let viewer = config.watches();
     let role = if viewer {
         SessionRole::Viewer
     } else {

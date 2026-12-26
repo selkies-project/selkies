@@ -15,6 +15,7 @@
 //! input/grab/gamepad/clipboard state machines ([`input`]), the displays of a session
 //! ([`monitors`]) and the connection of each beside the primary ([`display`]), and authenticated Selkies REST APIs ([`http`]).
 
+mod address;
 pub mod audio;
 pub mod camera;
 pub mod carrier;

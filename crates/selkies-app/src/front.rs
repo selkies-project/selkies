@@ -990,9 +990,9 @@ impl FrontController {
 
     /// Goes where a link leads that another program opened, once its user says so: any web page can
     /// open one, and what is typed and copied here goes to the server it names. Only the address of
-    /// a saved host needs no word, where the link brings nothing to sign in with. While one is asked
-    /// about, another is dropped.
-    pub fn open_link(&mut self, link: Linked) {
+    /// a saved host needs no word, whichever display, role, or slot the link names there, where it
+    /// brings nothing to sign in with. While one is asked about, another is dropped.
+    pub fn open_link(&mut self, mut link: Linked) {
         if self.link_question.is_some() {
             log::warn!(target: "front", "a link was dropped: another one waits for its answer");
             return;
@@ -1001,12 +1001,16 @@ impl FrontController {
             self.notice(ToastLevel::Error, "client.badAddress", "");
             return;
         }
+        if let Linked::Session(config) = &mut link {
+            config.read_address();
+        }
         if let Linked::Session(config) = &link
             && config.auth == AuthConfig::None
-            && let Ok(address) = url::Url::parse(config.endpoint.trim())
+            && let Some(address) = config.place()
         {
             let hosts = &self.vault.prefs.saved_hosts;
-            let same = |host: &&SavedHost| url::Url::parse(&host.url).as_ref() == Ok(&address);
+            let same =
+                |host: &&SavedHost| ClientConfig::new(&host.url).place().as_ref() == Some(&address);
             if let Some(host) = hosts.iter().find(same) {
                 let mut config = config.as_ref().clone();
                 config.auth = self.vault.host_auth(&host.id);
@@ -1429,6 +1433,7 @@ impl FrontController {
     /// its user has trusted ([`Self::pin_store`]).
     pub fn connect_direct(&mut self, mut config: ClientConfig) {
         self.disconnect();
+        config.read_address();
         self.certificate_question = None;
         self.blocked = None;
         self.ui.state.say_lost(false);
@@ -2007,8 +2012,8 @@ impl FrontController {
                 self.request_app_icons(&names);
             }
             UiCommand::CopyShareLink { slot } => {
-                if let Some(session) = &self.session {
-                    let link = format!("{}#{}", session.config.endpoint, slot);
+                let config = self.session.as_ref().map(|session| &session.config);
+                if let Some(link) = config.and_then(|config| config.shared_address(&slot)) {
                     self.clipboard.put_text(link);
                     self.notice(ToastLevel::Success, "notifications.copiedTitle", &slot);
                 }
@@ -5100,9 +5105,68 @@ mod tests {
         let session = front.session.as_ref().expect("a session");
         assert_eq!(session.config.auth, password);
         front.disconnect();
+        for (part, role) in [
+            ("#shared", "?role=viewer"),
+            ("?view=1", "?role=viewer"),
+            ("#player3", "?role=viewer&slot=3"),
+            ("#display2-left", ""),
+        ] {
+            let address = format!("https://127.0.0.1:9/seat{part}");
+            front.open_link(to(&address, AuthConfig::None));
+            let session = front.session.as_ref().expect("a session");
+            assert_eq!(session.config.auth, password);
+            let asked = format!("https://127.0.0.1:9/seat{role}");
+            assert_eq!(session.config.endpoint, asked);
+            front.disconnect();
+        }
+        // What signs in or asks for anything else is asked about there too.
+        for part in ["#token=t", "#shared&token=t", "?token=t", "?view=1&a=b"] {
+            let address = format!("https://127.0.0.1:9/seat{part}");
+            front.open_link(to(&address, AuthConfig::None));
+            let _ = front.poll_session_events();
+            assert!(front.session.is_none(), "{part}");
+            answer(&mut front, "link:cancel");
+        }
 
         front.open_link(to("file:///etc/passwd", AuthConfig::None));
         assert!(front.link_question.is_none() && front.session.is_none());
+    }
+
+    #[test]
+    fn a_token_reaches_neither_the_title_nor_the_saved_places_nor_a_shared_link() {
+        let dir = TempDirGuard::new("token");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        for address in [
+            "https://127.0.0.1:9/#token=hidden",
+            "https://127.0.0.1:9/?token=hidden",
+            "https://user:hidden@127.0.0.1:9/",
+        ] {
+            front.connect_direct(ClientConfig::new(address));
+            let session = front.session.as_ref().expect("a session");
+            let config = session.config.clone();
+            assert_ne!(config.auth, AuthConfig::None);
+            front.apply_session_update(SessionUpdate::Connected {
+                endpoint: config.endpoint.clone(),
+            });
+            assert!(!front.stream_title.contains("hidden"));
+            assert!(!format!("{:?}", front.ui.state.toasts).contains("hidden"));
+            let link = config.shared_address("shared");
+            assert_eq!(link.as_deref(), Some("https://127.0.0.1:9/#shared"));
+        }
+        assert_eq!(front.vault.prefs.saved_hosts.len(), 1, "one place");
+        for file in fs::read_dir(&dir.0).expect("the vault's folder").flatten() {
+            let Ok(text) = fs::read(file.path()) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&text);
+            assert!(!text.contains("hidden"), "{:?}", file.path());
+        }
     }
 
     #[test]

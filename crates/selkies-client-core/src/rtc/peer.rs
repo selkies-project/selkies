@@ -49,7 +49,6 @@ use super::motion::{Motion, Say};
 use super::signaling::{Signal, Signaling};
 use crate::decode::{Abilities, StreamFormat};
 use crate::link::{CameraWay, Incoming, Link, LinkError};
-use crate::monitors::PRIMARY_DISPLAY_ID;
 use crate::room::{self, Look, Room};
 use crate::types::{ClientConfig, ClientCoreError, Result, VideoCodec};
 use crate::ws::protocol::{
@@ -436,7 +435,7 @@ impl Peer {
             motion: Motion::default(),
             frames: 0,
             filmed: 0,
-            hears: config.display_id == PRIMARY_DISPLAY_ID,
+            hears: config.hears(),
             pauses: Pauses::default(),
             awaited: Awaited::default(),
         };

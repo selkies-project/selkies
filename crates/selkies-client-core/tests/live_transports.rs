@@ -1138,6 +1138,84 @@ async fn a_network_that_carries_no_webrtc_is_left_for_the_websocket() {
     client.client.close().await.unwrap();
 }
 
+/// A link with a token behind its `#` opens a session in secure mode, that of a viewer to look on
+/// alone, and one the server does not know opens none.
+async fn a_link_with_a_token(mode: &str, wire: Wire) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let table = std::env::temp_dir().join(format!("live-tokens-{mode}-{}", std::process::id()));
+    let tokens = r#"{"drives+it": {"role": "controller"}, "looks-on": {"role": "viewer"}}"#;
+    std::fs::write(&table, tokens).unwrap();
+    std::fs::set_permissions(&table, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let file = format!("--tokens-file={}", table.display());
+    let settings = ["--master-token=nobody-has-it", &file];
+    let mut desk = match wire {
+        Wire::WebRtc => Desk::of_webrtc(&settings).await,
+        _ => Desk::with(mode, &settings).await,
+    };
+    let server = desk.config.endpoint.clone();
+    let link = |part: &str| format!("{}/{part}", server.trim_end_matches('/'));
+
+    desk.config.endpoint = link("#token=not-there");
+    // Over WebRTC the server lets nobody in, and it closes a WebSocket as soon as that stands.
+    if let Ok(refused) = Carrier::connect(desk.config.clone()).await {
+        let over = async {
+            loop {
+                match refused.recv_event().await.expect("it says that it failed") {
+                    TransportEvent::ConnectionChanged(ConnectionStatus::Failed) => return,
+                    TransportEvent::VideoFrame(_) => panic!("a picture"),
+                    _ => {}
+                }
+            }
+        };
+        let over = tokio::time::timeout(10 * S, over).await;
+        over.expect("it is not tried for ever");
+    }
+
+    desk.config.endpoint = link("#token=drives%2Bit");
+    let mut client = desk.client().await;
+    client.on(wire, S).await;
+    client.works(&mut desk, "link").await;
+
+    desk.config.endpoint = link("#shared&token=looks-on");
+    let mut viewer = desk.client().await;
+    let seen = viewer.watch(3 * S).await;
+    assert!(seen.pictures >= 10, "{} pictures", seen.pictures);
+    viewer.types("nobody").await;
+    viewer.watch(S).await;
+    assert_eq!(std::fs::read_to_string(&desk.typed).unwrap(), desk.words);
+    // A proxy writes the first line of a request to its log.
+    for sent in desk.network.sent.lock().unwrap().iter() {
+        let line = sent.split(|byte| *byte == b'\n').next().unwrap_or_default();
+        let line = String::from_utf8_lossy(line);
+        assert!(
+            !["there", "drives", "looks"]
+                .iter()
+                .any(|part| line.contains(part)),
+            "{line}"
+        );
+    }
+    viewer.client.close().await.unwrap();
+    client.client.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn a_link_with_a_token_websocket() {
+    a_link_with_a_token("websockets", Wire::WebSocket).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn a_link_with_a_token_webtransport() {
+    a_link_with_a_token("webtransport", Wire::WebTransport).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn a_link_with_a_token_webrtc() {
+    a_link_with_a_token("webrtc", Wire::WebRtc).await;
+}
+
 /// The network carries media for a relay alone, which `turnserver` is.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server, an X server, a sound server and turnserver"]

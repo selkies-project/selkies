@@ -456,11 +456,12 @@ pub fn parse_handoff_url(raw: &str) -> HandlerResult<HandoffIntent> {
         ));
     }
     let parsed = Url::parse(trimmed)
-        .map_err(|e| HandlerError::InvalidIntent(format!("malformed URL {trimmed:?}: {e}")))?;
+        .map_err(|e| HandlerError::InvalidIntent(format!("malformed URL: {e}")))?;
 
     match parsed.scheme() {
         "http" | "https" | "ws" | "wss" => {
-            let config = ClientConfig::new(trimmed);
+            let mut config = ClientConfig::new(trimmed);
+            config.read_address();
             Ok(HandoffIntent::DirectConnect {
                 config,
                 shell: None,
@@ -516,7 +517,10 @@ fn parse_selkies_scheme(parsed: &Url) -> HandlerResult<HandoffIntent> {
         } else {
             parsed.path()
         };
-        format!("{target_scheme}://{host}{port_part}{path_part}")
+        // The session's own part of a page's address, which this one is but for its scheme.
+        let fragment = parsed.fragment().map_or(String::new(), |f| format!("#{f}"));
+        let view = if flag("view") { "?view=1" } else { "" };
+        format!("{target_scheme}://{host}{port_part}{path_part}{view}{fragment}")
     };
 
     let mut config = ClientConfig::new(endpoint);
@@ -528,14 +532,19 @@ fn parse_selkies_scheme(parsed: &Url) -> HandlerResult<HandoffIntent> {
             password: query("password").unwrap_or_default(),
         };
     }
-    if let Some(display) = query("display").or_else(|| query("display_id"))
-        && selkies_client_core::valid_display_id(&display)
+    let display = query("display").or_else(|| query("display_id"));
+    if let Some(display) = display.map(|name| match name.trim().parse::<u32>() {
+        Ok(1) => "primary".to_owned(),
+        Ok(number) => format!("display{number}"),
+        Err(_) => name,
+    }) && selkies_client_core::valid_display_id(&display)
     {
         config.display_id = display;
     }
     if query("pin").or_else(|| query("tls_fingerprint")).is_some() {
         pin_dropped();
     }
+    config.read_address();
 
     let shell = query("shell").and_then(|s| UiShellId::parse(&s));
     let fullscreen = flag("fullscreen");
@@ -610,6 +619,7 @@ pub fn parse_handoff_text(raw: &str) -> HandlerResult<HandoffIntent> {
     if payload.tls_fingerprint.is_some() {
         pin_dropped();
     }
+    config.read_address();
 
     let shell = payload.shell.as_deref().and_then(UiShellId::parse);
     Ok(HandoffIntent::DirectConnect {
@@ -779,6 +789,33 @@ mod tests {
         let plist = render_macos_info_plist_fragment("org.selkies.client");
         assert!(plist.contains("<string>selkies</string>"));
         assert!(plist.contains("<string>application/x-selkies-session</string>"));
+    }
+
+    #[test]
+    fn a_link_is_read_as_the_page_reads_its_own_address() {
+        let read = |link: &str| match parse_handoff_url(link).expect("a link") {
+            HandoffIntent::DirectConnect { config, .. } => config,
+            other => panic!("unexpected intent: {other:?}"),
+        };
+        for link in [
+            "https://desk:3001/s/#display2-left&token=t",
+            "selkies://desk:3001/s/#display2-left&token=t",
+            "selkies://connect?url=https%3A%2F%2Fdesk%3A3001%2Fs%2F%23display2-left%26token%3Dt",
+            "selkies://desk:3001/s/?token=t&display=2#display2-left",
+        ] {
+            let config = read(link);
+            assert_eq!(config.endpoint, "https://desk:3001/s/", "{link}");
+            assert_eq!(config.display_id, "display2", "{link}");
+            assert_eq!(config.display_position.map(|p| p.as_str()), Some("left"));
+            let token = "t".to_owned();
+            assert_eq!(config.auth, AuthConfig::Token { token }, "{link}");
+        }
+        for link in ["selkies://desk/#shared", "selkies://desk/?view=1"] {
+            assert_eq!(read(link).endpoint, "https://desk/?role=viewer", "{link}");
+        }
+        // A word on a link that is none does not repeat what it may hold.
+        let wrong = parse_handoff_url("https://u:hidden@[x/#token=hidden").expect_err("no link");
+        assert!(!wrong.to_string().contains("hidden"), "{wrong}");
     }
 
     #[test]

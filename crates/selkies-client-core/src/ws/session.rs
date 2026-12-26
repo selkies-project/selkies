@@ -20,10 +20,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::engine::general_purpose::{
+    STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD,
+};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use http::header::{AUTHORIZATION, COOKIE, HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
+use http::header::{AUTHORIZATION, COOKIE, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
 use log::{debug, warn};
 use parking_lot::{Mutex, RwLock};
 use selkies_ui::contract::{ConnectionStatus, TelemetrySnapshot, TransportKind, ViewerGrants};
@@ -36,7 +38,6 @@ use url::Url;
 
 use crate::input::clipboard::ClipboardReceiver;
 use crate::link::{CameraWay, Incoming, LastByte, Link, LinkError, LinkIn, LinkOut, Noted, Socket};
-use crate::monitors::PRIMARY_DISPLAY_ID;
 use crate::stills::Joiner;
 use crate::tls::build_rustls_client_config;
 use crate::transport::{BoxFuture, NativeTransport, TransportCapabilities};
@@ -95,8 +96,12 @@ const SILENT: Duration = Duration::from_secs(8);
 /// Selkies WebSocket subprotocol advertised during upgrade.
 const SELKIES_SUBPROTOCOL: &str = "selkies";
 
-/// Custom HTTP header carrying a Selkies session token on direct or proxied upgrades.
-const SELKIES_TOKEN_HEADER: &str = "x-selkies-token";
+/// The subprotocols that carry a session token on the handshake, the server's own and the token
+/// behind it, which the server reads and never repeats.
+fn token_protocol(token: &str) -> String {
+    let token = BASE64_URL_SAFE_NO_PAD.encode(token);
+    format!("{SELKIES_SUBPROTOCOL}, {SELKIES_SUBPROTOCOL}.token.{token}")
+}
 
 /// Normalized WebSocket target URL and TLS host pin key derived from [`ClientConfig`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,23 +118,24 @@ pub struct NormalizedWsEndpoint {
 ///
 /// - Maps `http://` -> `ws://` and `https://` -> `wss://`, keeping `ws://` and `wss://`.
 /// - Appends `/api/websockets` when the path does not already end in `/websockets` or `/ws`.
-/// - Appends `?token=<token>` when [`AuthConfig::Token`] is configured and no `token` query
-///   parameter is already present.
-pub fn normalize_ws_endpoint(endpoint: &str, auth: &AuthConfig) -> Result<NormalizedWsEndpoint> {
+/// - Leaves out what comes after a `#`, which is no server's to know.
+///
+/// The session token is not put into it: a URL is written to the logs of whatever stands between
+/// ([`token_protocol`]). Nor does a failure quote the endpoint, which may hold one.
+pub fn normalize_ws_endpoint(endpoint: &str) -> Result<NormalizedWsEndpoint> {
     let mut url = Url::parse(endpoint.trim())
-        .map_err(|e| ClientCoreError::InvalidUrl(format!("failed to parse '{endpoint}': {e}")))?;
+        .map_err(|e| ClientCoreError::InvalidUrl(format!("not an address: {e}")))?;
+    url.set_fragment(None);
 
     let is_tls = match url.scheme() {
         "http" | "ws" => {
-            url.set_scheme("ws").map_err(|()| {
-                ClientCoreError::InvalidUrl(format!("could not convert '{endpoint}' to ws://"))
-            })?;
+            url.set_scheme("ws")
+                .map_err(|()| ClientCoreError::InvalidUrl("no address for ws://".to_owned()))?;
             false
         }
         "https" | "wss" => {
-            url.set_scheme("wss").map_err(|()| {
-                ClientCoreError::InvalidUrl(format!("could not convert '{endpoint}' to wss://"))
-            })?;
+            url.set_scheme("wss")
+                .map_err(|()| ClientCoreError::InvalidUrl("no address for wss://".to_owned()))?;
             true
         }
         other => {
@@ -141,7 +147,7 @@ pub fn normalize_ws_endpoint(endpoint: &str, auth: &AuthConfig) -> Result<Normal
 
     let host = url
         .host_str()
-        .ok_or_else(|| ClientCoreError::InvalidUrl(format!("missing host in '{endpoint}'")))?
+        .ok_or_else(|| ClientCoreError::InvalidUrl("the address names no host".to_owned()))?
         .to_owned();
     let default_port = if is_tls { 443 } else { 80 };
     let port = url.port_or_known_default().unwrap_or(default_port);
@@ -155,15 +161,6 @@ pub fn normalize_ws_endpoint(endpoint: &str, auth: &AuthConfig) -> Result<Normal
             format!("{trimmed_path}/api/websockets")
         };
         url.set_path(&new_path);
-    }
-
-    if let AuthConfig::Token { token } = auth
-        && !token.is_empty()
-    {
-        let has_token = url.query_pairs().any(|(k, _)| k == "token");
-        if !has_token {
-            url.query_pairs_mut().append_pair("token", token);
-        }
     }
 
     Ok(NormalizedWsEndpoint {
@@ -543,7 +540,7 @@ impl WsTransport {
 
         // Immediately request video and audio pipelines just like the web client does on ready. The
         // sound is the primary's: the server has one switch for it over a WebSocket.
-        let sound = (config.display_id == PRIMARY_DISPLAY_ID).then_some("START_AUDIO");
+        let sound = config.hears().then_some("START_AUDIO");
         for verb in std::iter::once("START_VIDEO").chain(sound) {
             ws_sink.send(Message::text(verb)).await.map_err(|e| {
                 ClientCoreError::Transport(format!("initial {verb} send failed: {e}"))
@@ -810,7 +807,7 @@ pub(crate) async fn open_socket(
     config: &ClientConfig,
     route: &str,
 ) -> Result<(Socket, Arc<LastByte>)> {
-    let mut normalized = normalize_ws_endpoint(&config.endpoint, &config.auth)?;
+    let mut normalized = normalize_ws_endpoint(&config.endpoint)?;
     if route != SOCKET_ROUTE {
         normalized.uri = normalized.uri.replacen(SOCKET_ROUTE, route, 1);
     }
@@ -824,18 +821,21 @@ pub(crate) async fn open_socket(
         Connector::Plain
     };
 
+    let protocol = match &config.auth {
+        AuthConfig::Token { token } if !token.is_empty() => token_protocol(token),
+        _ => SELKIES_SUBPROTOCOL.to_owned(),
+    };
+    let protocol = HeaderValue::from_str(&protocol)
+        .map_err(|e| ClientCoreError::Auth(format!("invalid session token: {e}")))?;
     let mut builder = ClientBuilder::new()
         .uri(&normalized.uri)
         .map_err(|e| ClientCoreError::InvalidUrl(format!("invalid WebSocket URI: {e}")))?
         .limits(limits)
-        .add_header(
-            SEC_WEBSOCKET_PROTOCOL,
-            HeaderValue::from_static(SELKIES_SUBPROTOCOL),
-        )
+        .add_header(SEC_WEBSOCKET_PROTOCOL, protocol)
         .map_err(|e| ClientCoreError::Transport(format!("failed to set subprotocol: {e}")))?;
 
     match &config.auth {
-        AuthConfig::None => {}
+        AuthConfig::None | AuthConfig::Token { .. } => {}
         AuthConfig::Basic { username, password } => {
             let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
             let header_val = HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|e| {
@@ -844,20 +844,6 @@ pub(crate) async fn open_socket(
             builder = builder.add_header(AUTHORIZATION, header_val).map_err(|e| {
                 ClientCoreError::Transport(format!("failed to set Authorization: {e}"))
             })?;
-        }
-        AuthConfig::Token { token } => {
-            if !token.is_empty() {
-                let header_val = HeaderValue::from_str(token).map_err(|e| {
-                    ClientCoreError::Auth(format!("invalid session token header value: {e}"))
-                })?;
-                builder = builder
-                    .add_header(HeaderName::from_static(SELKIES_TOKEN_HEADER), header_val)
-                    .map_err(|e| {
-                        ClientCoreError::Transport(format!(
-                            "failed to set {SELKIES_TOKEN_HEADER}: {e}"
-                        ))
-                    })?;
-            }
         }
         AuthConfig::Cookie { cookie } => {
             if !cookie.is_empty() {
@@ -1671,37 +1657,30 @@ mod tests {
     }
 
     #[test]
-    fn normalize_ws_endpoint_rewrites_schemes_paths_and_token() {
-        let plain = normalize_ws_endpoint("http://127.0.0.1:8080", &AuthConfig::None)
-            .expect("http normalize");
+    fn normalize_ws_endpoint_rewrites_schemes_and_paths() {
+        let plain = normalize_ws_endpoint("http://127.0.0.1:8080").expect("http normalize");
         assert_eq!(plain.uri, "ws://127.0.0.1:8080/api/websockets");
         assert!(!plain.is_tls);
         assert_eq!(plain.host_key, "127.0.0.1:8080");
 
-        let https = normalize_ws_endpoint(
-            "https://desktop.example.com/sub/",
-            &AuthConfig::Token {
-                token: "tok123".to_owned(),
-            },
-        )
-        .expect("https normalize");
+        let https = normalize_ws_endpoint("https://desktop.example.com/sub/?role=viewer#shared")
+            .expect("https normalize");
         assert_eq!(
             https.uri,
-            "wss://desktop.example.com/sub/api/websockets?token=tok123"
+            "wss://desktop.example.com/sub/api/websockets?role=viewer"
         );
         assert!(https.is_tls);
         assert_eq!(https.host_key, "desktop.example.com:443");
 
-        let explicit_ws = normalize_ws_endpoint("ws://127.0.0.1:9000/ws", &AuthConfig::None)
-            .expect("ws suffix kept");
+        let explicit_ws = normalize_ws_endpoint("ws://127.0.0.1:9000/ws").expect("ws suffix kept");
         assert_eq!(explicit_ws.uri, "ws://127.0.0.1:9000/ws");
 
-        let api_ws = normalize_ws_endpoint("https://host:3001/api/websockets", &AuthConfig::None)
+        let api_ws = normalize_ws_endpoint("https://host:3001/api/websockets")
             .expect("api websockets suffix kept");
         assert_eq!(api_ws.uri, "wss://host:3001/api/websockets");
         assert_eq!(api_ws.host_key, "host:3001");
 
-        assert!(normalize_ws_endpoint("ftp://example.com", &AuthConfig::None).is_err());
+        assert!(normalize_ws_endpoint("ftp://example.com").is_err());
     }
 
     #[test]
@@ -2618,13 +2597,14 @@ mod tests {
                     .accept(tls_stream)
                     .await
                     .expect("ws upgrade over tls");
+                // The token is offered as a subprotocol, and is in no URL.
                 assert_eq!(
                     req.headers()
-                        .get(SELKIES_TOKEN_HEADER)
+                        .get(SEC_WEBSOCKET_PROTOCOL)
                         .and_then(|v| v.to_str().ok()),
-                    Some("session-secret-token")
+                    Some("selkies, selkies.token.c2Vzc2lvbi1zZWNyZXQtdG9rZW4")
                 );
-                assert_eq!(req.uri().query(), Some("token=session-secret-token"));
+                assert_eq!(req.uri().query(), None);
 
                 // Read capabilities + initial SETTINGS + START_VIDEO + START_AUDIO.
                 let mut handshake = Vec::with_capacity(8);

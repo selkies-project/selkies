@@ -795,7 +795,7 @@ impl SelkiesHttpClient {
 /// Where it is no address of a server.
 pub fn parse_base_endpoint(endpoint: &str) -> Result<(Url, String, String)> {
     let mut url = Url::parse(endpoint.trim())
-        .map_err(|e| ClientCoreError::InvalidUrl(format!("{endpoint:?}: {e}")))?;
+        .map_err(|e| ClientCoreError::InvalidUrl(format!("not an address: {e}")))?;
     match url.scheme() {
         "http" | "https" => {}
         "ws" => {
@@ -816,10 +816,10 @@ pub fn parse_base_endpoint(endpoint: &str) -> Result<(Url, String, String)> {
     }
     let host = url
         .host_str()
-        .ok_or_else(|| ClientCoreError::InvalidUrl(format!("endpoint missing host: {endpoint}")))?;
+        .ok_or_else(|| ClientCoreError::InvalidUrl("the address names no host".to_owned()))?;
     let port = url
         .port_or_known_default()
-        .ok_or_else(|| ClientCoreError::InvalidUrl(format!("endpoint missing port: {endpoint}")))?;
+        .ok_or_else(|| ClientCoreError::InvalidUrl("the address names no port".to_owned()))?;
     let host_key = format!("{host}:{port}");
 
     let raw_path = url.path().trim_end_matches('/');

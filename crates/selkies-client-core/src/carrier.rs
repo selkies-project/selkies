@@ -524,7 +524,7 @@ async fn may_leave(opener: &Opener) -> bool {
     };
     let status = tokio::time::timeout(STATUS, http.status()).await;
     let allows = matches!(status, Ok(Ok(status)) if status.enable_dual_mode);
-    allows && !rtc::signaling::watches(&opener.config)
+    allows && !opener.config.watches()
 }
 
 /// Open a connection in `mode`.
@@ -548,6 +548,7 @@ async fn open(opener: &Opener, mode: &str, asks: bool) -> Result<Open> {
 impl Carrier {
     /// Connect as `config` says, in the mode the server is in.
     pub async fn connect(mut config: ClientConfig) -> Result<Carrier> {
+        config.read_address();
         if config.client_id.is_empty() {
             config.client_id = client_id();
         }
