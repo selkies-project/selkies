@@ -44,7 +44,9 @@
 //! the wall the steer learned of it, is a longer path's or other traffic's and becomes the floor
 //! (`settle_path_floor`). Until the floor falls back near where it stood, and after it until the
 //! stream carries again what it did before, the steer learns no wall
-//! (`CongestionSteer::share_path`).
+//! (`CongestionSteer::share_path`). A link that controls its own sending knows sooner what stands
+//! on its path (`SocketLink::path_known`): another flow's queue is taken off the round trips at
+//! once, and the target is the rate the link holds itself to.
 //!
 //! Once a queue has cut the target, a still screen's trickle tests nothing of the path, so a
 //! page that sent `_pad,1` is padded by its relay up to the target while the display's
@@ -56,6 +58,7 @@ use std::collections::VecDeque;
 
 use log::{debug, info, warn};
 
+use crate::ws::client::PathKnown;
 use crate::ws::host::KeyFrameCause;
 use crate::ws::server::PACED_DEPTH_HOLD_S;
 use crate::ws::sounding::{self, SoundPhase, Sounding};
@@ -218,6 +221,8 @@ pub struct DisplayLink {
     /// What the writer's gauge read the path delivering at the last check, in bits a second,
     /// where it paces the path (`GateEffects::paced_bps`).
     paced_bps: Option<f64>,
+    /// What the page's link knows of its path (`GateEffects::path_known`).
+    path_known: PathKnown,
     hold_ping: Option<u64>,
     fps_sample: Option<(i64, f64)>,
     measured_client_fps: Option<f64>,
@@ -1060,7 +1065,8 @@ impl DisplayLink {
                 jitter_ms = Some(round_trip_jitter(&stand));
                 self.link_jitter_ms = jitter_ms;
             }
-            let allowed_ms = LINK_QUEUE_MS + jitter_ms.unwrap_or(0.0) / 2.0;
+            let allowed_ms =
+                LINK_QUEUE_MS + jitter_ms.unwrap_or(0.0) / 2.0 + self.path_known.others_ms;
             let catching_up =
                 delivered > self.video_bitrate_kbps(target) * 1000.0 && last.1 < first.1;
             let raw_least_ms = self
@@ -1274,6 +1280,12 @@ impl DisplayLink {
             })
         }
         .round();
+        // A link that holds itself to a rate found what its path carries: what is lost past that
+        // leaves no queue to read, and the frames that wait for their turn under it are none.
+        let rate = self.path_known.holds_to_bps.map_or(rate, |bps| {
+            let known = bps / 1_000.0 * CongestionSteer::HEADROOM;
+            known.min(target).max(lo_kbps).round()
+        });
         self.held_cut = before.filter(|before| rate < before.kbps);
         let restored = steer.restored || taken_back;
         // A queue that cut the peak showed it its path; content that fills it since asks for
@@ -1561,6 +1573,10 @@ pub trait GateEffects {
     fn paced_bps(&self) -> Option<f64> {
         None
     }
+    /// What the page's link knows of its path (`SocketLink::path_known`).
+    fn path_known(&self) -> PathKnown {
+        PathKnown::default()
+    }
     /// How long the page's acks are held on their way back, past the least any took, in
     /// seconds: the least of the last few stamps, where they tell (`ws::flight`), an upload
     /// filling its uplink.
@@ -1683,6 +1699,7 @@ impl DisplayLink {
             / client_fps.max(1.0)
             * 1000.0;
         self.paced_bps = effects.paced_bps();
+        self.path_known = effects.path_known();
         self.page_heard_at = effects.heard_at();
         self.waiting_stood_ms = waited_ms.min(self.waiting_ms);
         let allowed_desync_frames = input.allowed_desync_ms / 1000.0 * client_fps;
@@ -3339,6 +3356,33 @@ mod tests {
         assert!(cut < 3000.0, "{:?}", s.rates());
         s.flat(20.0, t, 0.5, Some(3000.0));
         assert_eq!(s.current(), cut, "{:?}", s.rates());
+    }
+
+    #[test]
+    fn a_queue_the_link_knows_for_anothers_does_not_cut_the_rate() {
+        for (others_ms, cut) in [(150.0, false), (0.0, true)] {
+            let mut s = Steer::new();
+            let t = s.flat(20.0, 0.0, 10.0, Some(3000.0));
+            s.state.path_known.others_ms = others_ms;
+            s.flat(170.0, t, 3.0, Some(3000.0));
+            assert_eq!(!s.rates().is_empty(), cut, "{:?}", s.rates());
+        }
+    }
+
+    #[test]
+    fn a_link_that_holds_itself_to_a_rate_is_asked_for_that() {
+        // The frames it leaves behind make no queue, and the round trips read clean.
+        let mut s = Steer::new();
+        let t = s.flat(20.0, 0.0, 10.0, Some(3000.0));
+        s.state.path_known.holds_to_bps = Some(2_000_000.0);
+        let t = s.flat(20.0, t, 2.0, Some(2000.0));
+        assert_eq!(s.current(), 2000.0 * CongestionSteer::HEADROOM);
+        // Nor for less, where frames wait for their turn under that rate.
+        let t = s.flat(120.0, t, 5.0, Some(1200.0));
+        assert_eq!(s.current(), 2000.0 * CongestionSteer::HEADROOM);
+        s.state.path_known.holds_to_bps = None;
+        s.flat(20.0, t, 30.0, Some(4000.0));
+        assert!(s.current() > 2000.0, "{:?}", s.rates());
     }
 
     #[test]
