@@ -253,7 +253,8 @@ impl WriteHalf {
     fn again(&self) -> Self {
         match self {
             Self::Plain(to) => to.try_clone().map_or(Self::Broken, Self::Plain),
-            Self::Encrypted(to) => Self::Encrypted(to.clone()),
+            // Without `tls` there is no such half, and a clone of it counts as unreachable.
+            Self::Encrypted(to) => Some(to).cloned().map_or(Self::Broken, Self::Encrypted),
             Self::Broken => Self::Broken,
         }
     }
