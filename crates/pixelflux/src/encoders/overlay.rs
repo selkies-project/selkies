@@ -8,8 +8,10 @@
 //!
 //! Supports static positioning (top-left, top-right, bottom-left, bottom-right, center) and an
 //! animated "DVD-screensaver" bounce mode. The watermark is rendered into the compositor frame on
-//! the GPU path (no readback) or blitted onto the host-ARGB buffer on the CPU path.
+//! the GPU path (no readback), which only the Linux compositor has, or blitted onto the
+//! host-ARGB buffer on the CPU path.
 
+#[cfg(target_os = "linux")]
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -21,9 +23,12 @@ use smithay::{
             },
         },
     },
-    utils::{Physical, Point, Rectangle, Transform},
+    utils::{Point, Transform},
 };
 use std::path::Path;
+
+use crate::CaptureSettings;
+use crate::geometry::{Physical, Rectangle};
 
 #[derive(Clone, Copy, PartialEq)]
 /// Watermark anchor: corners (TL/TR/BL/BR), middle (MI), or bouncing (AN).
@@ -67,6 +72,7 @@ pub struct OverlayState {
     wm_loaded: bool,
     is_animated: bool,
     wm_pixels: Vec<u8>,
+    #[cfg(target_os = "linux")]
     render_buffer: Option<MemoryRenderBuffer>,
 }
 
@@ -85,6 +91,7 @@ impl Default for OverlayState {
             wm_loaded: false,
             is_animated: false,
             wm_pixels: Vec::new(),
+            #[cfg(target_os = "linux")]
             render_buffer: None,
         }
     }
@@ -142,29 +149,21 @@ impl OverlayState {
             self.wm_width = rgba.width();
             self.wm_height = rgba.height();
             self.wm_loaded = true;
-            let buffer_scale = output_scale.ceil().max(1.0) as i32;
-
             let pixels = rgba.into_vec();
-            let mut gpu_pixels = pixels.clone();
-            for pixel in gpu_pixels.as_chunks_mut::<4>().0 {
-                let alpha = u16::from(pixel[3]);
-                for channel in &mut pixel[..3] {
-                    *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
-                }
+            #[cfg(target_os = "linux")]
+            {
+                self.render_buffer = Some(self.upload(&pixels, output_scale));
             }
-            self.render_buffer = Some(MemoryRenderBuffer::from_slice(
-                &gpu_pixels,
-                Fourcc::Abgr8888,
-                (self.wm_width as i32, self.wm_height as i32),
-                buffer_scale,
-                Transform::Normal,
-                None,
-            ));
+            #[cfg(not(target_os = "linux"))]
+            let _ = output_scale;
             self.wm_pixels = pixels;
         } else {
             self.wm_loaded = false;
             self.wm_pixels = Vec::new();
-            self.render_buffer = None;
+            #[cfg(target_os = "linux")]
+            {
+                self.render_buffer = None;
+            }
         }
     }
 
@@ -312,6 +311,117 @@ impl OverlayState {
             WatermarkLocation::None => {}
         }
     }
+}
+
+/// A capture's pictures with the watermark on them, where the settings name one, for a capture that
+/// is told where its pictures changed.
+pub struct Marked {
+    watermark: OverlayState,
+    location: i32,
+    /// The last picture in memory with the mark on it: a copy, since the picture itself is what the
+    /// next one is told apart from.
+    copy: Vec<u8>,
+    /// Where the watermark lies.
+    drawn: Option<Rectangle<i32, Physical>>,
+}
+
+/// The bytes of a pixel.
+const PIXEL: usize = 4;
+
+impl Marked {
+    pub fn new(settings: &CaptureSettings) -> Self {
+        let mut watermark = OverlayState::default();
+        if !settings.watermark_path.is_empty() {
+            watermark.load_watermark(&settings.watermark_path, 1.0);
+        }
+        Self {
+            watermark,
+            location: settings.watermark_location_enum,
+            copy: Vec::new(),
+            drawn: None,
+        }
+    }
+
+    /// The watermark, where there is one.
+    pub fn watermark(&self) -> Option<&OverlayState> {
+        self.watermark.is_active().then_some(&self.watermark)
+    }
+
+    /// Put the watermark where the next picture of `width` x `height` has it, which `resized` says
+    /// is another size than the last, and add what it covers and uncovers to `changed`.
+    pub fn place(
+        &mut self,
+        (width, height): (i32, i32),
+        resized: bool,
+        changed: &mut Vec<Rectangle<i32, Physical>>,
+    ) {
+        if !self.watermark.is_active() {
+            return;
+        }
+        if resized {
+            self.copy.clear();
+            self.drawn = None;
+        }
+        self.watermark.update_position(width, height, self.location);
+        let onto = self.watermark.damage_rect(width, height);
+        if onto != self.drawn {
+            changed.extend(self.drawn);
+            changed.extend(onto);
+        }
+        self.drawn = onto;
+    }
+
+    /// `pixels`, B,G,R,A rows that differ from the last ones where they `changed`, with the
+    /// watermark on them.
+    pub fn draw<'a>(
+        &'a mut self,
+        pixels: &'a [u8],
+        stride: usize,
+        (width, height): (i32, i32),
+        changed: &[Rectangle<i32, Physical>],
+    ) -> &'a [u8] {
+        if !self.watermark.is_active() {
+            return pixels;
+        }
+        if self.copy.len() != pixels.len() {
+            self.copy = pixels.to_vec();
+        }
+        // Blending over a mark already there would deepen it, so what lies under it is laid anew.
+        for area in changed.iter().copied().chain(self.drawn) {
+            let left = area.loc.x.clamp(0, width) as usize * PIXEL;
+            let right = (area.loc.x + area.size.w).clamp(0, width) as usize * PIXEL;
+            for y in area.loc.y.clamp(0, height)..(area.loc.y + area.size.h).clamp(0, height) {
+                let row = y as usize * stride;
+                self.copy[row + left..row + right]
+                    .copy_from_slice(&pixels[row + left..row + right]);
+            }
+        }
+        self.watermark
+            .blend_bgra(&mut self.copy, stride, width, height);
+        &self.copy
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl OverlayState {
+    /// The loaded image as the compositor draws it, from its straight-alpha `pixels`.
+    fn upload(&self, pixels: &[u8], output_scale: f64) -> MemoryRenderBuffer {
+        let mut gpu_pixels = pixels.to_vec();
+        for pixel in gpu_pixels.as_chunks_mut::<4>().0 {
+            let alpha = u16::from(pixel[3]);
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+            }
+        }
+        MemoryRenderBuffer::from_slice(
+            &gpu_pixels,
+            Fourcc::Abgr8888,
+            (self.wm_width as i32, self.wm_height as i32),
+            output_scale.ceil().max(1.0) as i32,
+            Transform::Normal,
+            None,
+        )
+    }
 
     /// Render element for the watermark; `None` when no watermark is loaded.
     pub fn get_watermark_element<R>(
@@ -408,6 +518,7 @@ mod tests {
         let mut frame = vec![0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
         overlay.blend_bgra(&mut frame, 12, 3, 1);
         assert_eq!(frame, [32, 64, 255, 255, 32, 64, 128, 255, 0, 0, 0, 255]);
+        #[cfg(target_os = "linux")]
         overlay
             .render_buffer
             .as_mut()
@@ -422,6 +533,57 @@ mod tests {
         overlay.load_watermark(path.to_str().unwrap(), 1.0);
         assert!(!overlay.wm_loaded);
         assert!(overlay.wm_pixels.is_empty());
+        #[cfg(target_os = "linux")]
         assert!(overlay.render_buffer.is_none());
+    }
+
+    /// A marked picture is the picture with one mark on it, wherever that went and whatever
+    /// changed under it, and it names both places of a mark that moved.
+    #[test]
+    fn a_moving_mark_leaves_nothing_behind() {
+        let scratch = tempfile::Builder::new()
+            .prefix("pixelflux-watermark-")
+            .tempdir()
+            .unwrap();
+        let path = scratch.path().join("watermark.png");
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([200, 100, 50, 128]))
+            .save(&path)
+            .unwrap();
+        let settings = CaptureSettings {
+            watermark_path: path.to_str().unwrap().into(),
+            watermark_location_enum: WatermarkLocation::AN as i32,
+            ..Default::default()
+        };
+        let mut marked = Marked::new(&settings);
+        let (width, height) = (16, 12);
+        let mut pixels = vec![10u8; 16 * 12 * 4];
+        for count in 0..40 {
+            let mut changed = Vec::new();
+            if count % 5 == 4 {
+                pixels[40 * 4..44 * 4].fill(count);
+                changed.push(Rectangle::new((8, 2).into(), (4, 1).into()));
+            }
+            let named = changed.len();
+            marked.place((width, height), count == 0, &mut changed);
+            assert!(changed.len() > named, "it moved");
+            let mut want = pixels.clone();
+            marked
+                .watermark()
+                .unwrap()
+                .blend_bgra(&mut want, 64, width, height);
+            assert_eq!(
+                marked.draw(&pixels, 64, (width, height), &changed),
+                want,
+                "picture {count}"
+            );
+        }
+        let mut none = Marked::new(&CaptureSettings::default());
+        let mut changed = Vec::new();
+        none.place((width, height), true, &mut changed);
+        assert!(changed.is_empty());
+        assert_eq!(
+            none.draw(&pixels, 64, (width, height), &[]).as_ptr(),
+            pixels.as_ptr()
+        );
     }
 }

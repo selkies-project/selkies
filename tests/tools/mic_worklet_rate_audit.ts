@@ -13,7 +13,8 @@
  * `addModule` runs at 48 and 44.1 kHz, each rate in a context of its own: a
  * tone under 12 kHz has to come out at 24 kHz at its own pitch and level, one
  * above it has to be filtered out rather than fold back into the band, and at
- * 24 kHz the samples pass through untouched.
+ * 24 kHz the samples pass through untouched. Told that it ends, the processor
+ * finishes.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -33,6 +34,7 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
 
 /** The worklet as far as a render quantum drives it. */
 interface Processor {
+  port: { onmessage: ((event: { data: { type: string } }) => void) | null };
   process(inputs: Float32Array[][], outputs: Float32Array[][], parameters: object): boolean;
 }
 
@@ -43,6 +45,7 @@ interface Case {
   amplitude: number;
   alias: number;
   first: number[];
+  ends: boolean;
 }
 
 const WORKLET = workerSource(readSource(CORE), 'micWorkletProcessorCode');
@@ -80,12 +83,15 @@ function runCase(rate: number, hz: number, amp = 0.5): Case {
     for (let i = 0; i < 128; i++, n++) block[i] = amp * Math.sin(2 * Math.PI * hz * n / rate);
     p.process([[block]], [], {});
   }
+  const runs = p.process([], [], {});
+  p.port.onmessage?.({ data: { type: 'end' } });
+  const ends = runs && !p.process([], [], {});
   const out: number[] = [];
   for (const b of posted) out.push(...new Int16Array(b));
   const tail = out.slice(2400);
   const alias = hz > 12000 ? 24000 - (hz % 24000) : hz;
   return { fed: n, samples: out.length, amplitude: tone(hz <= 12000 ? hz : alias, tail), alias: tone(alias, tail),
-           first: out.slice(0, 4) };
+           first: out.slice(0, 4), ends };
 }
 
 const full = 0.5 * 32767;
@@ -105,5 +111,6 @@ const want = [0, 1, 2, 3].map((i) => Math.trunc(0.5 * 32767 * Math.sin(2 * Math.
 check('at 24 kHz the samples pass straight through',
       got.samples === 24064 && want.every((w, i) => Math.abs(got.first[i] - w) <= 1),
       `(${got.samples}, [${got.first.join(', ')}], [${want.join(', ')}])`);
+check('a processor told to end finishes', got.ends);
 console.log(`[mic-worklet-rate] ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

@@ -127,6 +127,21 @@ export const NO_WEBCODECS_AUDIO_JS = `
 `;
 
 /**
+ * Fails the first request of a context for libopus-wasm, as a network change
+ * does. The engines differ in what they answer the next `import()` of it.
+ * @param context The context, before its page asks.
+ * @returns How many requests failed so far.
+ */
+export async function loseOpusOnce(context: BrowserContext): Promise<() => number> {
+    let failed = 0;
+    await context.route('**/codecs/libopus-wasm/index.js', async (route) => {
+        failed++;
+        await route.abort();
+    }, { times: 1 });
+    return () => failed;
+}
+
+/**
  * An init script running `body` on every page-side send, with the payload in
  * `data`; mutating an ArrayBuffer in place changes what goes out.
  * @param body JavaScript statements, evaluated with `data` in scope.

@@ -118,6 +118,22 @@ pub trait XLink: Send + Sync {
     fn fake_motion(&self, x: i16, y: i16, relative: bool);
     /// XTEST button press or release, queued and not flushed.
     fn fake_button(&self, button: u8, down: bool);
+    /// Whether a digit or a sign is held as long as the page's key is, as a letter is, rather than
+    /// typed whole as it goes down.
+    fn holds_signs(&self) -> bool {
+        false
+    }
+    /// Whether [`Self::turn_wheel`] turns it: a wheel that takes less than a notch.
+    fn turns_wheel_in_fractions(&self) -> bool {
+        false
+    }
+    /// Turn a wheel by `delta` 120ths of a notch, positive up or to the right.
+    fn turn_wheel(&self, _horizontal: bool, _delta: i32) {}
+    /// Whether only the pointer's and the keyboard's events reach the desktop that has the input, as
+    /// where a helper injects them; a pen and the fingers are the pointer there.
+    fn pointer_only(&self) -> bool {
+        false
+    }
     /// Whether the server has the pen and eraser devices.
     fn has_pen(&self) -> bool {
         false

@@ -42,7 +42,7 @@ use crate::report::StreamReport;
 use crate::{CaptureSettings, LiveTunables, StreamStats};
 
 /// The EGL display NVENC imports an application's dmabufs through, on the GBM device of the
-/// encode node: the same [`crate::egl_display`] the DRI3 capture opens for it, since an
+/// encode node: the same [`crate::wayland::thread::egl_display`] the DRI3 capture opens for it, since an
 /// application that pushes dmabufs owns no compositor or window whose display could serve.
 fn headless_egl(node_index: i32) -> Result<EGLDisplay, String> {
     let path = crate::render_node_path(node_index.max(0));
@@ -52,7 +52,7 @@ fn headless_egl(node_index: i32) -> Result<EGLDisplay, String> {
         .open(&path)
         .map_err(|e| format!("open {path}: {e}"))?;
     let gbm = GbmDevice::new(file).map_err(|e| format!("no GBM device on {path}: {e:?}"))?;
-    crate::egl_display(gbm)
+    crate::wayland::thread::egl_display(gbm)
 }
 
 /// Active input mode of an [`AppPipeline`].
@@ -216,8 +216,8 @@ impl AppPipeline {
 
         if want_dmabuf && !self.settings.use_cpu && self.settings.codec.is_video() {
             let node = self.settings.encode_node_index.max(0);
-            let driver = crate::get_gpu_driver(node);
-            let egl_ptr = if crate::driver_selects_nvenc(&driver) {
+            let driver = crate::render_node::get_gpu_driver(node);
+            let egl_ptr = if crate::render_node::driver_selects_nvenc(&driver) {
                 if self.headless_egl.is_none() {
                     match headless_egl(node) {
                         Ok(egl) => self.headless_egl = Some(egl),
@@ -233,7 +233,7 @@ impl AppPipeline {
                 ptr::null()
             };
 
-            if !crate::driver_selects_nvenc(&driver) || !egl_ptr.is_null() {
+            if !crate::render_node::driver_selects_nvenc(&driver) || !egl_ptr.is_null() {
                 let source = FrameSource::Dmabuf {
                     egl_display: egl_ptr,
                 };
@@ -282,7 +282,7 @@ impl AppPipeline {
     pub fn describe(report: &StreamReport) -> crate::report::StreamInfo {
         let mut info = report.info();
         if info.hardware && info.gpu.is_empty() {
-            info.gpu = crate::node_gpu_name(info.encode_node);
+            info.gpu = crate::wayland::thread::node_gpu_name(info.encode_node);
         }
         info
     }
@@ -524,7 +524,7 @@ impl AppPipeline {
         target_height: u32,
         damage: Damage,
     ) -> Result<Vec<EncodedStripe>, String> {
-        let capture_ns = crate::wayland::host::now_ns();
+        let capture_ns = crate::clock::now_ns();
         let (tw, th) = (
             align_even(target_width) as u32,
             align_even(target_height) as u32,
@@ -680,7 +680,7 @@ impl AppPipeline {
             return out;
         }
         self.record_path("host");
-        let capture_ns = crate::wayland::host::now_ns();
+        let capture_ns = crate::clock::now_ns();
         if self.mode != (InputMode::Host { rgba }) {
             self.settings.width = target_w;
             self.settings.height = target_h;
@@ -753,7 +753,7 @@ impl AppPipeline {
         } else {
             &[]
         };
-        let encode_start_ns = crate::wayland::host::now_ns();
+        let encode_start_ns = crate::clock::now_ns();
         let mut out = encode_cpu_from(
             &mut self.stripes,
             bgra,
@@ -825,7 +825,7 @@ impl AppPipeline {
             return Ok(Vec::new());
         }
         d.prepare(enc);
-        let encode_start_ns = crate::wayland::host::now_ns();
+        let encode_start_ns = crate::clock::now_ns();
         let res = match (d.send, frame) {
             (false, _) => enc.push_held(fc),
             (true, HwFrame::Dmabuf(dmabuf)) => {
@@ -846,6 +846,7 @@ impl AppPipeline {
             &self.settings,
             &d,
             EncoderQuality::of(enc),
+            (self.frame_counter, enc.last_reference()),
             bytes,
             bound,
             enc.coded_capped(),
@@ -1806,7 +1807,8 @@ mod tests {
         }
     }
 
-    /// Ten seconds of one host frame at 60 fps, the last of which sends nothing.
+    /// One host frame at 60 fps for as long as the encoder's cleanup flows at most
+    /// (`pipeline::cleanup_frames`) and two seconds more, the last of which sends nothing.
     fn still_host_frames_settle(video_cbr_mode: bool) {
         let settings = CaptureSettings {
             width: 256,
@@ -1831,7 +1833,9 @@ mod tests {
             Damage::Area(1.0),
         );
         assert_eq!(first.len(), 1, "the first frame goes");
-        let sent: Vec<usize> = (0..600)
+        let encoder = EncoderQuality::of(pipe.hw.as_ref().expect("a hardware session"));
+        let frames = crate::pipeline::cleanup_frames(&pipe.settings, encoder) + 120;
+        let sent: Vec<usize> = (0..frames)
             .map(|_| {
                 std::thread::sleep(std::time::Duration::from_micros(16_667));
                 pipe.push_host_scaled(&frame, 256 * 4, 256, 240, 1024, 960, true, Damage::None)
@@ -1844,7 +1848,11 @@ mod tests {
         eprintln!(
             "cbr {video_cbr_mode}: bytes sent each second of a still picture: {per_second:?}"
         );
-        assert_eq!(per_second[9], 0, "a still picture settles to nothing sent");
+        assert_eq!(
+            per_second.last(),
+            Some(&0),
+            "a still picture settles to nothing sent"
+        );
     }
 
     /// A dmabuf the surface could not read has already taken the surface's last target, so the

@@ -10,9 +10,10 @@
  * later, or as soon as the session's clipboard moves on, but only while the
  * local clipboard still holds it, and only where the engine lets a page check
  * that without a gesture or a prompt (Chromium, with clipboard-read granted
- * and the page focused). The engine is modeled by those rules; the long timer
- * is fired by hand, everything shorter runs on the real clock, and decoding
- * runs in the real worker.
+ * and the page focused), whatever line ends the local clipboard gave it. The
+ * engine is modeled by those rules; the long timer is fired by hand,
+ * everything shorter runs on the real clock, and decoding runs in the real
+ * worker.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -238,6 +239,18 @@ function reset(): Promise<void> {
     check('the session copying it again afterwards puts it back', local.text === HIDDEN_TEXT,
           JSON.stringify(calls));
 
+    const lines = 'user: me\npassword: correct horse';
+    incoming.single('text/plain', b64(lines), false, true);
+    await settle();
+    const landed = local.text === lines;
+    // Chromium on Windows keeps text with CRLF line ends.
+    local.text = lines.replace('\n', '\r\n');
+    fireDeadlines();
+    await settle();
+    check('and so is one of several lines that Windows keeps with CRLF line ends', landed && local.text === '', JSON.stringify(local.text));
+
+    incoming.single('text/plain', b64(HIDDEN_TEXT), false, true);
+    await settle();
     local.text = 'a copy the user made since';
     calls.length = 0;
     fireDeadlines();

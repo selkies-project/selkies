@@ -11,9 +11,10 @@
  * derived from the window where it does not -- and derived on that engine alone,
  * because deriving on one that already pre-rotates the camera turns every
  * upright frame sideways. The rate the frames are admitted at and the chain the
- * server's decoder follows are checked here too: both are silent failures in a
- * browser (a halved uplink, a permanently smeared picture) and neither shows up
- * in a screenshot.
+ * server's decoder follows are checked here too, and that a camera goes on once
+ * the worker reading it stops: all are silent failures in a browser (a halved
+ * uplink, a permanently smeared picture, a frozen one) and none shows up in a
+ * screenshot.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -44,9 +45,15 @@ type WorkerListener = (event: StandIn<MessageEvent<{ type: string }>>) => void;
 
 /** A worker that answers the handshake the module expects and records what it was sent. */
 class FakeWorker implements StandIn<Worker> {
+    /** The worker made last. */
+    static last: FakeWorker;
     sent: Array<{ type: string }> = [];
     listeners: WorkerListener[] = [];
     onmessage: WorkerListener | null = null;
+
+    constructor() {
+        FakeWorker.last = this;
+    }
 
     postMessage(message: { type: string }): void {
         this.sent.push(message);
@@ -223,6 +230,26 @@ function makeCapture(mod: WebcamModule, opts: { canSend?: () => boolean; fps?: n
           JSON.stringify(sent));
     capture._deliverEncoded(mod.WEBCAM_CODEC_H264, false, new Uint8Array(1), 0, false);
     check('deltas flow again after it', sent.length === 2);
+}
+
+// --- a worker that read the camera and stops ---------------------------------
+for (const [end, reads, reopened] of [
+    ['exhausted', true, 1], ['unsupported', true, 1], ['exhausted', false, 0],
+] satisfies Array<[string, boolean, number]>) {
+    const mod = await load({ orientation: undefined, metadata: false });
+    const { capture } = makeCapture(mod);
+    let opened = 0;
+    const source = { close() {} };
+    capture._openSource = () => { opened++; return Promise.resolve(source); };
+    const decided = capture._openEncodeWorker(capture._generation);
+    const worker = FakeWorker.last;
+    worker.deliver({ type: 'probed' });
+    await decided;
+    capture._workerIsSource = reads;
+    worker.deliver({ type: end });
+    await sleep(0);
+    check(`${end}, a worker ${reads ? 'reading the camera leaves it to the page' : 'the page feeds keeps the page\'s source'}`,
+          opened === reopened && !capture._workerIsSource && (capture._source === source) === reads, `opened ${opened}`);
 }
 
 // --- the rate frames are admitted at ----------------------------------------

@@ -191,6 +191,8 @@ pub struct Association {
     outgoing_reset: Option<reset::OutgoingReset>,
     reconfig_requests: HashMap<u32, reset::IncomingReset>,
     completed_resets: VecDeque<reset::CompletedReset>,
+    /// Requests that arrived ahead of the next expected one, by sequence number.
+    early_resets: HashMap<u32, ParamOutgoingResetRequest>,
 
     // Non-RFC internal data
     remote_addr: SocketAddr,
@@ -304,6 +306,7 @@ impl Default for Association {
             outgoing_reset: None,
             reconfig_requests: HashMap::default(),
             completed_resets: VecDeque::new(),
+            early_resets: HashMap::default(),
 
             // Non-RFC internal data
             remote_addr: SocketAddr::from_str("0.0.0.0:0").unwrap(),
@@ -1126,6 +1129,7 @@ impl Association {
             i.initial_tsn - 1
         };
         self.peer_last_rsn = i.initial_tsn.wrapping_sub(1);
+        self.early_resets.clear();
         self.peer_supports_reconfig = false;
 
         // Adopt the peer's advertised receive window and seed ssthresh from it,
@@ -1223,6 +1227,7 @@ impl Association {
             i.initial_tsn - 1
         };
         self.peer_last_rsn = i.initial_tsn.wrapping_sub(1);
+        self.early_resets.clear();
         self.peer_supports_reconfig = false;
         if self.source_port != p.common_header.destination_port
             || self.destination_port != p.common_header.source_port
@@ -1410,7 +1415,7 @@ impl Association {
         let mut stream_handle_data = false;
         if can_push && !self.is_acceptable_data(d) {
             debug!(
-                "[{}] discard invalid DATA: tsn={} si={} len={}",
+                "[{}] discard undeliverable DATA: tsn={} si={} len={}",
                 self.side,
                 d.tsn,
                 d.stream_identifier,
@@ -1530,6 +1535,11 @@ impl Association {
             // There has to be some user data (RFC 9260 section 3.3.1). As the receiver window is
             // counted in bytes of it, any amount of DATA without would fit.
             && !d.user_data.is_empty()
+            // After stop() nothing reads the stream until the peer's reset retires it.
+            && self
+                .streams
+                .get(&d.stream_identifier)
+                .is_none_or(StreamState::is_read_open)
     }
 
     fn handle_sack(&mut self, d: &ChunkSelectiveAck, now: Instant) -> Result<Vec<Packet>> {
@@ -1887,8 +1897,18 @@ impl Association {
                 reset::ReceiveResetAction::Reply(result) => {
                     reply.push(self.reconfig_response_packet(sequence, result));
                 }
+                reset::ReceiveResetAction::Hold => {}
                 reset::ReceiveResetAction::Apply => {
                     self.reset_streams_if_any(sequence, true, reply)?;
+                    // Requests held because they arrived before this one can
+                    // now be processed, in order.
+                    while let Some(next) = self.take_next_early_reset() {
+                        let sequence = next.reconfig_request_sequence_number;
+                        if let reset::ReceiveResetAction::Apply = self.accept_incoming_reset(&next)
+                        {
+                            self.reset_streams_if_any(sequence, true, reply)?;
+                        }
+                    }
                 }
             }
             self.immediate_ack_triggered = true;
@@ -2271,12 +2291,7 @@ impl Association {
     /// outgoing one, unless `stop()` or an earlier boundary already did.
     fn needs_reciprocal_reset(&self, id: StreamId) -> bool {
         self.peer_supports_reconfig
-            && self.streams.get(&id).is_some_and(|s| {
-                matches!(
-                    s.state,
-                    RecvSendState::Readable | RecvSendState::ReadWritable
-                )
-            })
+            && self.streams.get(&id).is_some_and(StreamState::is_read_open)
             && !self.pending_queue.is_resetting(id)
     }
 

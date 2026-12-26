@@ -3,6 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
+#![cfg(target_os = "linux")]
 
 //! The virtual webcam end to end below the transports: encoded frames pushed into pixelflux's
 //! `VirtualCamera`, as the server pushes a client's uplink, must come out of the V4L2 device an

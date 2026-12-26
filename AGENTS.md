@@ -5,7 +5,12 @@ stack, `crates/pixelflux` its screen-capture and video-encode library, `crates/p
 library, `crates/selkies-wm` the window manager the server runs under `--wm` (the window policy of pixelflux's
 compositor on Wayland, an x11rb manager on X11), `crates/selkies-draw` the one rasterizer the window manager's frames
 and menus and the desktop shell draw with, and `crates/selkies-desktop` that shell, its own binary the server starts
-under `--desktop`; `crates/selkies-qemu` is the QEMU D-Bus display, input, clipboard, and audio client library
+under `--desktop`; `crates/selkies-confine` holds the paths requests name to their roots; `crates/selkies-winsec` holds
+who may reach a file or a pipe on Windows; `crates/selkies-pads` is Selkies' gamepad driver for Windows, which no
+release has until it is signed (its `README.md`), with the messages the server sends it and each gamepad as a HID
+device; `crates/selkies-display-agent` is the Windows tool that makes a virtual monitor the primary display and puts
+the layout back, and its library, which the server calls; `crates/selkies-qemu` is
+the QEMU D-Bus display, input, clipboard, and audio client library
 integrated into the `selkies` binary as `selkies qemu`; `crates/selkies-turn-rest` is the TURN REST credential service the `turn-rest` image runs, a binary
 of its own that shares none of the server's code, `crates/selkies-suites` the integration suites that drive a built
 server as a black box and the harness they share, and `crates/xtask` the repository's own tooling (`cargo xtask`: the
@@ -50,8 +55,8 @@ rationale live in the docblock of the module that implements them, never here.
 
 The developer reference is generated from the docblocks, so explanation that lives in an inline comment is lost to
 it. Put rationale in the docblock of the function or module it explains, and prefer a clearer name or a small
-helper over a comment. An inline comment is for the line that stays surprising after that -- a workaround for a
-specific bug, an ordering or value that looks wrong but is required -- and says why the line is that way, not what
+helper over a comment. An inline comment is for the line that stays surprising after that — a workaround for a
+specific bug, an ordering or value that looks wrong but is required — and says why the line is that way, not what
 it does. Comments are terse and current: no PR summaries, no issue or task numbers, no narration of what the code
 used to do. Everything is written in American English -- color, behavior, center, initialize, canceled, and the
 serial comma in a list of three or more -- except a name something upstream owns, such as GitHub Actions'
@@ -63,7 +68,7 @@ Every language follows one shape: a docblock on the module, on every type, and o
 trivially self-describing, with the types on the signature. A docblock opens with a summary line, then the
 mechanism and its rationale, then what the parameters, return value, and failures mean only where non-obvious;
 never pad trivial helpers. Contrasting with a rejected design alternative is good rationale; narrating past
-revisions is forbidden. A module's docblock carries the mechanism the module implements -- a fallback ladder, a
+revisions is forbidden. A module's docblock carries the mechanism the module implements — a fallback ladder, a
 wire framing, the `window` contract a streaming core publishes for the dashboards. Docblocks render as Markdown,
 so keep anything shaped like `<name>` or containing braces inside backticks.
 
@@ -86,7 +91,7 @@ so keep anything shaped like `<name>` or containing braces inside backticks.
   Tests sit beside the code they test (`mod tests`, or a `tests.rs` beside a large module) and are named for the
   behavior they hold, as a sentence.
 - TypeScript (`.ts`/`.tsx`): JSDoc blocks with `@param name description`, `@returns`, `@throws`, and no types in
-  the tags -- the signature is the type. Props are an `interface` or `type` with a line per field. No `any`: a
+  the tags — the signature is the type. Props are an `interface` or `type` with a line per field. No `any`: a
   value whose shape is not known is `unknown` and narrowed before use (a wire message once, where it is parsed, by
   the shape its module declares), and an untyped global or a vendor-prefixed API is declared in a `.d.ts`
   augmentation (`web/selkies-web-core/lib/window-globals.d.ts`), never reached through a cast. No `as` that
@@ -169,7 +174,7 @@ constructed and constrained. A suite that skips is a failure in CI; say which ch
 hardware for them was not available.
 
 A defect that predates the change you are making is still in scope: fix it, or say precisely what is broken, what
-you ruled out, and what you would do next. The same applies to a failure you cannot reproduce yet -- narrow it until
+you ruled out, and what you would do next. The same applies to a failure you cannot reproduce yet — narrow it until
 it is fixed or precisely described, and never let a test that fails for an unknown reason pass unremarked.
 
 Nothing is pushed before `pre-commit run --all-files` passes on the exact tree being pushed: CI's Lint job runs the
@@ -200,12 +205,15 @@ credential or role its principals, and a change to what a role may reach its rul
 tier needs (a system package the crates build against, a Makefile under `addons/` or `tests/tools`, a web
 package's lockfile) into `Dockerfile`.
 
-`.clusterfuzzlite/` builds the independent `cargo fuzz` workspaces of `crates/selkies-rtc`, `crates/pixelflux`, and
-`crates/pcmflux` in an OSS-Fuzz builder for ClusterFuzzLite (`.github/workflows/fuzz.yaml`: changed code for five
+`.clusterfuzzlite/` builds the independent `cargo fuzz` workspaces of `crates/selkies-rtc`, `crates/selkies`,
+`crates/pixelflux`, and `crates/pcmflux` in an OSS-Fuzz builder for ClusterFuzzLite (`.github/workflows/fuzz.yaml`: changed code for five
 minutes, every target for an hour a day) and OSS-Fuzz. `build.sh` builds every target each `cargo fuzz list` names
 and zips its seeds from `fuzz/seeds/<target>/`. The targets are `rtp`, `sctp`, `sdp`, and `stun` for the WebRTC
-stack (`datagrams` is the framing `rtp` and `sctp` split their input with), `sps` and `keyframe` for pixelflux (the sequence parameter set reads and rewrites, and the frame-kind reads
-the webcam uplink runs on a client's bitstream before any decoder), and `red` for pcmflux. DTLS and SRTP have none:
+stack (`datagrams` is the framing `rtp` and `sctp` split their input with), `sps`, `keyframe`, and `vnc` for pixelflux (the sequence parameter set reads and rewrites, the frame-kind reads
+the webcam uplink runs on a client's bitstream before any decoder, and what a VNC server sends its capture source),
+`webtransport_frame`, `secure_desktop`, and `gamepad_driver` for selkies (the streams a page opens over WebTransport;
+on Windows, what the server sends the helper that runs as SYSTEM, and what a client or a game sends the gamepad
+driver), and `red` for pcmflux. DTLS and SRTP have none:
 the pinned `rtc-dtls` and `rtc-srtp` crates parse them, and a finding there is theirs to fix.
 Code that parses bytes a peer, a client, or another local account controls gets a target, a seed corpus where valid
 inputs are hard to stumble on, and its source among the workflow's `pull_request` paths. Native fuzz targets compile
@@ -256,8 +264,8 @@ a change that adds a route, a message verb, or a filesystem sink takes the step 
   rule both call, as a display id is to `selkies_rtc::signaling::valid_display_id`. The viewer's and the
   collaborator's sets are pinned by `the_viewer_and_collaborator_sets_are_pinned`; widening them is a maintainer's
   call. Adding a verb: give it an entry, which `every_dispatched_verb_has_an_entry` asks for.
-- Paths. A path a request or message names reaches the filesystem only as a `files::confine::Confined` that a
-  `FileRoot` made, and what a route serves, lists, removes, or records into is opened from it by descriptor
+- Paths. A path a request or message names reaches the filesystem only as a `Confined` that a `FileRoot` made
+  (`crates/selkies-confine`), and what a route serves, lists, removes, or records into is opened from it by descriptor
   (`FileRoot::pin`, `pin_parent`, `open_dir_fd`), never looked up by name again; a file response takes a `Pinned`,
   never a path. A recording writes over no file: pixelflux creates each of its files new (`O_EXCL`) in the pinned
   directory, at the first free name where the one asked for is taken (`Existing::Keep`), and reports the name it
@@ -308,10 +316,10 @@ what runs where.
   consistency, and slightly more GPU or CPU usage is also acceptable if it has no latency impact and brings a
   substantial quality improvement) >> Overall Bandwidth Efficiency (since encoded frames are only used once, unlike
   .mp4/.mkv)
-- Parity between X11 and Wayland, WebSockets and WebRTC, the dashboard's layouts, and across encoders and
-  codecs (the hardware encoders, NVENC, VA-API, V4L2 M2M and Tegra, and the software ones, x264, OpenH264, x265,
-  kvazaar, libvpx, SVT-AV1 and libjpeg-turbo; H.264, H.265, AV1, VP8, VP9 and JPEG): anything wired up on one side
-  but not the other is a bug, and a fix or a feature made for one encoder or codec is checked against every other
+- Parity between X11 and Wayland, WebSockets, WebTransport and WebRTC, the dashboard's layouts, and across encoders and
+  codecs (the hardware encoders, NVENC, VA-API, V4L2 M2M, Tegra and Media Foundation, and the software ones, x264,
+  OpenH264, x265, kvazaar, libvpx, SVT-AV1 and libjpeg-turbo; H.264, H.265, AV1, VP8, VP9 and JPEG): anything wired up
+  on one side but not the other is a bug, and a fix or a feature made for one encoder or codec is checked against every other
   its mechanism applies to and carried there, or the reason one cannot take it is stated. Prefer deduplicating code
   that serves the same purpose across modes over keeping parallel copies, when you are confident there is no
   regression or can validate it.
@@ -323,7 +331,7 @@ what runs where.
   thread for slight extra CPU when latency justifies it, never for work that merely moves a queue or a contended lock.
 - End-to-end latency and an unrestricted frame rate are separate goals, not two ends of one dial: neither is
   spent to buy the other, and a change that trades one away has not improved the other.
-- This is a low-latency remote desktop, not a video clip, and over WebSockets and WebRTC alike:
+- This is a low-latency remote desktop, not a video clip, and over WebSockets, WebTransport and WebRTC alike:
   - Video always runs at the lowest latency it can, and latency always outranks smoothness. A frame that arrives
     late is shown at once or dropped, never held back to even out the cadence, and nothing buffers, paces, or
     plays back frames behind the live picture to make motion look steadier.
@@ -337,7 +345,7 @@ what runs where.
   seems to be in the way, say what it is rather than removing it.
 - Compatibility spans the Rust toolchain from the workspace's `rust-version` on and CUDA/NVENC 11 to 13 or higher.
   Gate on capabilities, never on versions: prefer the API that already encapsulates the difference, else probe the
-  feature itself (a symbol resolved at run time, a capability the driver reports, an error the API returns) --
+  feature itself (a symbol resolved at run time, a capability the driver reports, an error the API returns) —
   never compare a version number.
 - pixelflux and pcmflux are built from the workspace's path dependencies, never fetched from a second revision or
   detected through a compatibility probe: every build and release uses the pixelflux and pcmflux sources beside the
@@ -362,20 +370,20 @@ boundary. Everywhere else, they hold.
   compositor, input injection, screenshots, recording). `pcmflux`: audio capture, encode, and decode.
   `selkies-rtc`: the WebRTC transport. `selkies`: serving and access (HTTP, TLS, tokens, roles), settings,
   sessions, and the orchestration of the others. `selkies-wm`: window policy. `selkies-draw`: rasterization.
-  `selkies-desktop`: the shell. `selkies-qemu`: QEMU D-Bus scanouts, input, clipboard, and audio, presented through
-  the session compositor and integrated into the `selkies` executable under `selkies qemu`. `selkies-ui`: shared
-  pure-Rust UI state, layout, widgets, shells, presets, localization, and headless `--agent` audits. `selkies-ui-wasm`:
-  browser WASM bindings bridging `selkies-ui` to `web/selkies-web-core`. `selkies-client-core`: native session
-  transports, media decoding, input, audio, clipboard, gamepad, multi-monitor, QR, and TOFU TLS pinning.
-  `selkies-sealskin`: SealSkin end-user API and Key-File E2EE v2 client. `selkies-app`: native application runtime,
-  Session Hub, native rendering/windowing, and desktop Seamless mode. `selkies-client`: native executable entry point.
-  A library crate knows no HTTP, authentication, or setting names (except where a client library speaks its own remote
-  API, such as `selkies-sealskin`): the server reads its settings and passes values in, and the server binary never
-  links GUI or native-client crates.
+  `selkies-desktop`: the shell. `selkies-confine`: paths under a root. `selkies-winsec`: who may reach a file or a pipe
+  on Windows. `selkies-pads`: the virtual gamepads of Windows, their driver and its messages. `selkies-qemu`: QEMU D-Bus scanouts, input,
+  clipboard, and audio, presented through
+  the session compositor and integrated into the `selkies` executable under `selkies qemu`.
+  `selkies-ui`: the state, layout, widgets, shells, presets, and texts of the Rust interface, and its headless
+  `--agent` audits. `selkies-ui-wasm`: its bridge to `web/selkies-web-core`. `selkies-client-core`: the native client's
+  transports, decoding, input, sound, clipboard, gamepads, and pinned certificates. `selkies-sealskin`: the client of
+  Sealskin's API. `selkies-app`: the native program, its hub, windows, and drawing. `selkies-client`: its executable.
+  A library crate knows no HTTP, authentication, or setting names, but for a client's of its own remote API: the server
+  reads its settings and passes values in, and never links a client crate.
 - Dependencies point one way: the server depends on the libraries, never the reverse, and no crate reaches into
   another's internals. What a crate exports is what another crate calls; everything else stays private.
 - One interface per axis of variation, with the difference behind it: X11 and Wayland (and host capture), the
-  encoders and codecs, WebSockets and WebRTC, the desktop environments. A caller does not branch on the backend
+  encoders and codecs, WebSockets, WebTransport and WebRTC, the desktop environments. A caller does not branch on the backend
   where the interface can carry the difference, backend-specific code stays in that backend's module, and logic
   the backends share is written once. This is what keeps the parity rule above cheap to hold.
 - One source of truth for each fact: a constant, a wire format, a setting's default, or a capability check is

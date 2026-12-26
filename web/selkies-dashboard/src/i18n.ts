@@ -5,11 +5,13 @@
  */
 
 /**
- * The translator: one dictionary per locale (`translations.ts`), the locale
+ * The translator: one dictionary per locale (`translations.ts`), to which a
+ * page with panels of its own adds theirs (`addTranslations`), the locale
  * resolved once at module load from `navigator.language`, and English as the
  * fallback for a key the locale lacks. A key no dictionary has is returned as
  * written, or as the literal a caller passes in place of its variables, so a
- * misspelled key shows its English text rather than nothing. Loading it also
+ * misspelled key shows its English text rather than nothing. A counted phrase
+ * is worded for its number as the language counts (`tn`). Loading it also
  * sets the page's language to the one it shows: the browser's tag where a
  * dictionary is written for it, else English, so `hyphens: auto` and the
  * stylesheets' `:lang()` rules read the language on screen.
@@ -36,7 +38,10 @@ export function resolveLocale(langCode: string = "en"): string {
 
 const tag = (typeof navigator !== "undefined" && navigator.language) || "en";
 const locale = resolveLocale(tag);
-const dict: Dictionary = translations[locale] || translations.en;
+/** The dictionaries a key is looked up in, in order. */
+const tables: Record<string, Dictionary>[] = [translations];
+/** The forms the language on screen words a number with (`tn`). */
+const plurals = new Intl.PluralRules(translations[locale] ? locale.split("_")[0] : "en");
 if (typeof document !== "undefined") document.documentElement.lang = translations[locale] ? tag : "en";
 
 /** Resolves a dotted key against a dictionary, a string or nothing. */
@@ -47,6 +52,23 @@ function lookup(table: Dictionary, key: string): string | undefined {
         node = node[part];
     }
     return typeof node === "string" ? node : undefined;
+}
+
+/** What a dotted key holds in a locale, a string or nothing. */
+function find(name: string, key: string): string | undefined {
+    for (const table of tables) {
+        const hit = table[name] && lookup(table[name], key);
+        if (hit !== undefined) return hit;
+    }
+    return undefined;
+}
+
+/**
+ * Adds the dictionaries of panels that come with one page alone.
+ * @param more One dictionary per locale, by the keys of `translations`.
+ */
+export function addTranslations(more: Record<string, Dictionary>): void {
+    tables.push(more);
 }
 
 /** Substitutes `{name}` placeholders from `vars`, leaving unknown ones intact. */
@@ -65,7 +87,7 @@ function interpolate(text: string, vars?: Record<string, unknown>): string {
 export function t(key: string, vars?: Record<string, unknown> | string): string {
     const literal = typeof vars === "string" ? vars : null;
     const values = typeof vars === "string" ? undefined : vars;
-    const hit = lookup(dict, key) ?? lookup(translations.en, key);
+    const hit = find(locale, key) ?? find("en", key);
     if (hit !== undefined) return interpolate(hit, values);
     console.warn(`Translation key not found: ${key}`);
     return literal ?? key;
@@ -80,4 +102,18 @@ export function t(key: string, vars?: Record<string, unknown> | string): string 
  */
 export function tl(key: string, vars?: Record<string, unknown>): string {
     return t(key, vars).replace(/[:：]\s*$/, "");
+}
+
+/**
+ * A phrase that counts, in the form its number takes in the language: the key
+ * itself holds the general one, and `<key>One`, `<key>Two`, `<key>Few`, and
+ * `<key>Many` the plural categories a dictionary words apart.
+ * @param key Dotted lookup key of the general form.
+ * @param count The number, also the value of `{count}`.
+ * @returns The translated string.
+ */
+export function tn(key: string, count: number): string {
+    const category = plurals.select(count);
+    const form = `${key}${category[0].toUpperCase()}${category.slice(1)}`;
+    return t(find(translations[locale] ? locale : "en", form) === undefined ? key : form, { count });
 }

@@ -400,7 +400,7 @@ impl Device {
         // NVIDIA's VA driver only decodes, and its constructor calls cuInit under the loader's
         // lock, while a cuInit in another thread loads libraries under CUDA's: each would wait
         // for the other.
-        if crate::get_gpu_driver(encode_node_index.max(0)).contains("nvidia") {
+        if crate::render_node::get_gpu_driver(encode_node_index.max(0)).contains("nvidia") {
             return Err(format!(
                 "{render_node} is NVIDIA's, whose VA driver encodes nothing"
             ));
@@ -1091,7 +1091,7 @@ const DMABUF_IMPORTS: usize = 8;
 /// from 31.0 to 33.3 at 8 Mbit/s and from 19.0 to 21.1 at 2, the video unchanged.
 const REFINE_FINER: u32 = 3;
 
-/// The most quantizer steps off the frame's own a refined region is coded at
+/// The most quantizer steps off the frame's own a region refined at a constant rate is coded at
 /// (`VaapiEncoder::refines`): on Intel's iHD (N97, H.264 on the low-power entry point, 3 Mbit/s
 /// CBR at 1080p60) a region 10 finer came out at a quantizer 7 under the rest with the rate held,
 /// 25 finer at 20 under it at 54 Mbit/s, the rate control lost; 5 finer, a delta the driver
@@ -2154,16 +2154,26 @@ impl VaapiEncoder {
     /// sent with the picture.
     /// How the session refines blocks of a frame of its rate control's (`refine_blocks`): an
     /// H.264 session whose driver takes regions of interest with a quantizer delta, one region a
-    /// run of blocks along a row (`Negotiated::roi_regions`), each at most `REFINE_REACH` steps
-    /// off the frame's quality. HEVC takes none: on Intel's iHD (N97) refined regions took 1080p
-    /// text beside a video from 41.4 dB to 25.4 at 8 Mbit/s and the video from 34.7 to 30.3, and
-    /// from 47.6 to 44.5 at a constant quantizer, where the driver's HEVC path carries the
-    /// regions as a delta map it lays out wrong.
+    /// run of blocks along a row (`Negotiated::roi_regions`), at a constant rate each at most
+    /// `REFINE_REACH` steps off the frame's quality. A constant quantizer has no rate control to
+    /// lose and takes the delta whole, down to the lowest quantizer a picture is coded at
+    /// (`h264::MIN_QP`): held to the reach, a texture beside motion at CRF 35 under a paint-over at
+    /// 18 stopped at 37.6 dB on radeonsi, against 47.7. At a constant rate the driver adds the delta
+    /// to a quantizer it picks later, and the rate control's own bound at that floor holds the
+    /// regions too: on radeonsi none of their blocks came out under it, at 8 to 150 Mbit/s and 720p.
+    /// HEVC takes none: on Intel's iHD (N97) refined regions took 1080p text beside a video from
+    /// 41.4 dB to 25.4 at 8 Mbit/s and the video from 34.7 to 30.3, and from 47.6 to 44.5 at a
+    /// constant quantizer, where the driver's HEVC path carries the regions as a delta map it lays
+    /// out wrong.
     pub fn refines(&self) -> Option<crate::ledger::Refiner> {
         (self.codec == Codec::H264 && self.negotiated.roi_regions > 0).then_some(
             crate::ledger::Refiner {
                 finer: REFINE_FINER,
-                reach: REFINE_REACH,
+                reach: if self.rate.cbr {
+                    REFINE_REACH
+                } else {
+                    u32::MAX
+                },
                 runs: self.negotiated.roi_regions as usize,
             },
         )
@@ -2177,13 +2187,19 @@ impl VaapiEncoder {
 
     /// The regions of interest of `refinement` into `out`: a rectangle a run of its blocks
     /// along a row, each at the quantizer delta from the rate control's last to the target,
-    /// within `REFINE_REACH`. The driver reads the rectangles through the parameter's pointer
-    /// when the picture is issued, so they live in the session until then.
+    /// within its reach, and neither end of it under the lowest quantizer a picture is coded at
+    /// (`h264::MIN_QP`): a paint-over quality of 10 or finer has its target there, and a region
+    /// ends at the floor. The driver reads the rectangles through the parameter's pointer when the
+    /// picture is issued, so they live in the session until then.
     fn roi_parameter(&mut self, refinement: &crate::ledger::Refinement, out: &mut Buffers) {
         use crate::ledger::BLOCK;
-        let hw = |index: i32| self.codec.hardware_quantizer(self.device.hardware(), index) as i32;
-        let delta =
-            (hw(refinement.target) - hw(refinement.from)).clamp(-(REFINE_REACH as i32), 0) as i8;
+        let hw = |index: i32| {
+            self.codec
+                .hardware_quantizer(self.device.hardware(), index)
+                .max(h264::MIN_QP) as i32
+        };
+        let reach = refinement.reach.min(i32::MAX as u32) as i32;
+        let delta = (hw(refinement.target) - hw(refinement.from)).clamp(-reach, 0) as i8;
         let plan = &refinement.plan;
         let (width, height) = (self.negotiated.width as i32, self.negotiated.height as i32);
         self.roi.clear();

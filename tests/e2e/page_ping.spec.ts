@@ -19,7 +19,8 @@
 // back is answered with its round trip.
 //
 // Tests: ws-x11-chromium, ws-x11-firefox, ws-x11-webkit, wr-x11-chromium,
-// wr-x11-firefox, wr-x11-webkit, ws-wl-chromium, reconnect-ws, reconnect-wr.
+// wr-x11-firefox, wr-x11-webkit, wt-x11-chromium, ws-wl-chromium, reconnect-ws,
+// reconnect-wr.
 import type { Frame, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -42,7 +43,7 @@ window.__pongs = {};
 addEventListener('message', (e) => { if (e.data && e.data.type === 'pagePong') __pongs[e.data.id] = e.data; });
 </script>`;
 
-type Mode = 'websockets' | 'webrtc';
+type Mode = 'websockets' | 'webtransport' | 'webrtc';
 
 /** What a ping was answered. */
 interface Pong {
@@ -151,7 +152,7 @@ async function embedded(name: string, engine: Engine, mode: Mode, wayland: boole
 
 /** One cell: an engine streaming over a transport from a display server. */
 const cell = (engine: Engine, mode: Mode, wayland: boolean): void => {
-    const name = `${mode === 'webrtc' ? 'wr' : 'ws'}-${wayland ? 'wl' : 'x11'}-${engine}`;
+    const name = `${{ websockets: 'ws', webtransport: 'wt', webrtc: 'wr' }[mode]}-${wayland ? 'wl' : 'x11'}-${engine}`;
     test(name, () => embedded(name, engine, mode, wayland, async ({ res, server, page, frame }) => {
         const first = await reply(page, await ask(page), 5000);
         res.check('a ping is answered with its round trip', first?.rtt_ms !== undefined, first);
@@ -159,7 +160,7 @@ const cell = (engine: Engine, mode: Mode, wayland: boolean): void => {
         const id = await stopped(server, async () => {
             const held = await ask(page);
             await sleep(STOP_MS);
-            const down = mode === 'websockets' || await until(20_000, () =>
+            const down = mode !== 'webrtc' || await until(20_000, () =>
                 within(frame.evaluate(() => window.__pcs?.at(-1)?.connectionState === 'disconnected' || null)));
             res.check('with the server stopped, a ping gets no reply', down && await reply(page, held, 200) === null, { down });
             return held;
@@ -181,6 +182,7 @@ for (const engine of ['chromium', 'firefox', 'webkit'] as const) {
     cell(engine, 'websockets', false);
     cell(engine, 'webrtc', false);
 }
+cell('chromium', 'webtransport', false);
 cell('chromium', 'websockets', true);
 
 test('reconnect-ws', () => embedded('reconnect-ws', 'chromium', 'websockets', false, async ({ res, server, relay, page }) => {

@@ -27,10 +27,14 @@
     <div id="app"></div>
     <div id="root"></div>
     <div id="touch-gamepad-host"></div>
-    <!-- Defer the runtime-served core so main.tsx can probe /api/status for the
-         active mode first, regardless of script execution order. -->
-    <script>window.__SELKIES_DEFER_INITIALIZATION = true;</script>
-    <script vite-ignore type="module" src="selkies-core.js"></script>
+    <!-- The core starts once it and the server's status, which names the transport, are here. It is async and asked for
+         first, so the picture does not wait for the dashboard, which weighs twice as much. -->
+    <script>window.__SELKIES_DEFER_INITIALIZATION = true;
+      window.__SELKIES_STATUS__ = Promise.resolve().then(function () {
+        return fetch('api/status', { credentials: 'same-origin', signal: AbortSignal.timeout ? AbortSignal.timeout(2000) : undefined });
+      }).then(function (r) { if (r.ok) return r.json(); throw new Error('status: ' + r.status); })
+        .catch(function (e) { console.warn('Error detecting initial mode: ' + e); });</script>
+    <script vite-ignore type="module" async fetchpriority="high" src="selkies-core.js"></script>
     <script type="module" src="src/main.tsx"></script>
   </body>
 </html>

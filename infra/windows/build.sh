@@ -1,0 +1,158 @@
+#!/bin/sh
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Build the Windows programs of a release on Linux: selkies.exe with the web
+# client in it and selkies-display-agent.exe, for x86_64-pc-windows-gnu with
+# mingw-w64, and beside them what else the installer carries (msi.sh).
+#
+# The codec libraries are the ones the Linux releases link, built from the same
+# commits with the same patches (infra/packaging/codecs.sh). They, the C++
+# library, and GCC's and the thread library's runtimes go into the programs, so
+# that these need nothing Windows 10 does not have: a program that imports
+# anything else fails the build.
+#
+# Usage: build.sh <output directory>
+#   SELKIES_VERSION    the version stamped into the programs (0.0.0.dev0)
+#   SELKIES_BUILD_DIR  where it builds (build/windows)
+#   SELKIES_CARGO_PROFILE  the profile (release)
+#   SELKIES_GAMEPAD_DRIVER_PACKAGE  a folder with the signed package of Selkies' gamepad
+#                      driver (crates/selkies-pads/README.md): the server is built
+#                      to use it, and msi.sh packs it; unset in every release
+#   SELKIES_LINT       set, runs clippy over each program first
+#   SELKIES_TESTS      set, makes the unit tests of the server and of pixelflux in
+#                      place of the programs: selkies-tests.exe and
+#                      pixelflux-tests.exe (scripts/ci/windows-tests.ps1)
+set -eu
+
+REPO="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
+mkdir -p "${1:?usage: build.sh <output directory>}"
+OUT="$(cd "$1" && pwd)"
+VERSION="${SELKIES_VERSION:-0.0.0.dev0}"
+[ -z "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ] || SELKIES_GAMEPAD_DRIVER_PACKAGE="$(cd "${SELKIES_GAMEPAD_DRIVER_PACKAGE}" && pwd)"
+BUILD="${SELKIES_BUILD_DIR:-${REPO}/build/windows}"
+TARGET=x86_64-pc-windows-gnu
+PROFILE="${SELKIES_CARGO_PROFILE:-release}"
+export CROSS=x86_64-w64-mingw32
+
+test -f "${REPO}/dist/web/index.html" || {
+    echo "no web client in dist/web; build it with scripts/ci/build-web.sh" >&2
+    exit 1
+}
+mkdir -p "${BUILD}"
+[ -f "${BUILD}/codecs/done" ] || {
+    sh "${REPO}/infra/packaging/codecs.sh" "${BUILD}/codecs" "${REPO}/crates/pixelflux"
+    touch "${BUILD}/codecs/done"
+}
+
+SRC="${BUILD}/src"
+rm -rf "${SRC}"
+mkdir -p "${SRC}"
+cp -a "${REPO}/Cargo.toml" "${REPO}/Cargo.lock" "${REPO}/crates" "${SRC}/"
+# The names of the keys come out of the web client's source
+mkdir -p "${SRC}/web/selkies-web-core/lib"
+cp -a "${REPO}/web/selkies-web-core/lib/input.ts" "${SRC}/web/selkies-web-core/lib/"
+sh "${REPO}/infra/packaging/stamp-version.sh" "${SRC}" "${VERSION}"
+
+# shellcheck disable=SC1091  # written by codecs.sh
+. "${BUILD}/codecs/env.sh"
+export PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_LIBDIR="${BUILD}/codecs/lib/pkgconfig"
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CROSS}-gcc"
+export CC_x86_64_pc_windows_gnu="${CROSS}-gcc" CXX_x86_64_pc_windows_gnu="${CROSS}-g++" AR_x86_64_pc_windows_gnu="${CROSS}-ar"
+# The headers' names are written in the case Windows ignores
+mkdir -p "${BUILD}/include" "${BUILD}/static"
+echo '#include <windows.h>' > "${BUILD}/include/Windows.h"
+echo '#include <setupapi.h>' > "${BUILD}/include/SetupAPI.h"
+export CXXFLAGS_x86_64_pc_windows_gnu="-I${BUILD}/include"
+export BINDGEN_EXTRA_CLANG_ARGS="--target=${CROSS} ${BINDGEN_EXTRA_CLANG_ARGS:--isystem /usr/${CROSS}/include}"
+# The linker takes the first of a name it finds, which is the archive in a folder that holds no
+# import library; what unwinds the stack is an archive of another name. The symbols of pixelflux's library for Python are more than one can export.
+for archive in libstdc++.a libwinpthread.a libpthread.a; do
+    cp "$("${CROSS}-g++" -print-file-name="${archive}")" "${BUILD}/static/"
+done
+cp "$("${CROSS}-g++" -print-file-name=libgcc_eh.a)" "${BUILD}/static/libgcc_s.a"
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-L native=${BUILD}/static -C link-arg=-Wl,--exclude-all-symbols"
+export SELKIES_WEB_DIST="${REPO}/dist/web" CARGO_TARGET_DIR="${BUILD}/target"
+cd "${SRC}"
+
+# The fields Windows shows of a program under Properties, the same product and
+# version in each, and its icon. The strings are UTF-8 to windres.
+NUMBERS="$(printf '%s' "${VERSION}" | sed -nE 's/^([0-9]+)\.([0-9]+)\.([0-9]+).*$/\1,\2,\3,0/p')"
+[ -n "${NUMBERS}" ] || { echo "build.sh: ${VERSION} does not begin with three numbers" >&2; exit 1; }
+# The libraries of Windows 10 the programs may need; one that is not here is looked up, then added
+SYSTEM='advapi32|avrt|bcrypt|bcryptprimitives|cfgmgr32|combase|crypt32|d3d11|d3dcompiler_47|dwmapi|dxgi|gdi32|iphlpapi|kernel32|ktmw32|mmdevapi|msvcrt|ncrypt|netapi32|newdev|ntdll|ole32|oleaut32|pdh|powrprof|propsys|psapi|rpcrt4|secur32|setupapi|shell32|user32|userenv|winmm|ws2_32|wtsapi32'
+# Fail for a program that needs any other
+check_imports() {
+    imports="$("${CROSS}-objdump" -p "$1" | sed -n 's/^.*DLL Name: //p' | sort -fu)"
+    [ -n "${imports}" ] || { echo "build.sh: $1 imports nothing" >&2; exit 1; }
+    if echo "${imports}" | grep -viE "^(api-ms-win-core-[a-z0-9-]+|${SYSTEM})\.dll\$"; then
+        echo "build.sh: $1 needs the libraries above, which are not known to be in every Windows 10" >&2
+        exit 1
+    fi
+}
+if [ -n "${SELKIES_TESTS:-}" ]; then
+    # Unoptimized, as tests are elsewhere, and without what a debugger reads
+    export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=symbols
+    cargo test --locked --target "${TARGET}" -p selkies -p pixelflux --lib --no-run --message-format json-render-diagnostics > "${BUILD}/tests.json"
+    for name in selkies pixelflux; do
+        made="$(jq -r "select(.profile.test and .target.name == \"${name}\") | .executable" "${BUILD}/tests.json")"
+        cp "${made}" "${OUT}/${name}-tests.exe"
+        check_imports "${OUT}/${name}-tests.exe"
+    done
+    exit
+fi
+
+for program in selkies selkies-display-agent; do
+    features=""
+    case "${program}" in
+        selkies)
+            what="Selkies, streams this desktop to a web browser"
+            [ -z "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ] || features="--features gamepad-driver"
+            ;;
+        *) what="Selkies display agent" ;;
+    esac
+    cat > "${BUILD}/${program}.rc" << EOF
+1 ICON "${REPO}/docs/assets/logo/favicon.ico"
+1 VERSIONINFO FILEVERSION ${NUMBERS} PRODUCTVERSION ${NUMBERS} FILEOS 0x40004 FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "Selkies Project"
+      VALUE "ProductName", "Selkies"
+      VALUE "ProductVersion", "${VERSION}"
+      VALUE "FileVersion", "${VERSION}"
+      VALUE "FileDescription", "${what}"
+      VALUE "InternalName", "${program}"
+      VALUE "OriginalFilename", "${program}.exe"
+      VALUE "LegalCopyright", "The Selkies contributors; licenses in THIRD-PARTY-NOTICES.txt"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+EOF
+    "${CROSS}-windres" --codepage=65001 "${BUILD}/${program}.rc" "${BUILD}/${program}.res.o"
+    # shellcheck disable=SC2086  # a list
+    [ -z "${SELKIES_LINT:-}" ] ||
+        cargo clippy --profile "${PROFILE}" --locked --target "${TARGET}" -p "${program}" ${features} --all-targets -- -D warnings
+    # shellcheck disable=SC2086  # a list
+    cargo rustc --profile "${PROFILE}" --locked --target "${TARGET}" -p "${program}" --bin "${program}" ${features} -- \
+        -C link-arg="${BUILD}/${program}.res.o"
+    cp "${CARGO_TARGET_DIR}/${TARGET}/${PROFILE}/${program}.exe" "${OUT}/"
+    check_imports "${OUT}/${program}.exe"
+done
+
+if [ -n "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ]; then
+    mkdir -p "${OUT}/driver"
+    for file in inf cat dll; do
+        cp "${SELKIES_GAMEPAD_DRIVER_PACKAGE}/selkies-pads.${file}" "${OUT}/driver/"
+    done
+fi
+cp "${REPO}/docs/assets/logo/favicon.ico" "${OUT}/"
+cp "${REPO}/LICENSE" "${OUT}/LICENSE.txt"
+sh "${REPO}/infra/windows/notices.sh" "${BUILD}/codecs/src" "${TARGET}" > "${OUT}/THIRD-PARTY-NOTICES.txt"

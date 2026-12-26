@@ -53,7 +53,8 @@
  * Under pointer lock the payload is a relative delta, scaled to server pixels
  * and quantized with a carried remainder. Gaming mode is document fullscreen
  * plus pointer and keyboard lock. Touch is direct (tap, drag, long-press right
- * click, two-finger scroll and pinch) or a trackpad emulation. Wheel events are
+ * click, two-finger scroll and pinch) or a trackpad emulation, and where the
+ * session has a touchscreen, direct touch is its contacts instead. Wheel events are
  * classified as discrete wheel or trackpad and accumulated in fractional
  * notches so no distance is lost; a macOS wheel, whose deltas the system
  * accelerates past any notch size, is one notch a detent (`_isDetentWheel`),
@@ -72,8 +73,11 @@
  * changes, the latter also where trackpad mode gets no pointer echo; `js,c`,
  * `js,d`, `js,b`, `js,a`, and `js,h` for gamepads, whose
  * rumble comes back as the system action `rumble,<slot>,<strong>,<weak>,<ms>`
- * (`rumble`); `_pointer_echo,<0|1>` in trackpad mode, answered by the system
+ * (`rumble`), and the light bar's color as `light,<slot>,<red>,<green>,<blue>`
+ * (`gamepadLight`); `_pointer_echo,<0|1>` in trackpad mode, answered by the system
  * action `pointer,<display>,<x>,<y>,<scale>,<seq>` or `pointer,none`;
+ * where the session takes a page's fingers as contacts (`setTouch`),
+ * `tc,<flags>,<finger>,<x>,<y>,...`, every finger that is down each time;
  * where the session takes a touchpad's scroll as a finger's, `sf,<dx>,<dy>`
  * in stream pixels and `sfe` at its end (`setFingerScroll`); and, from a
  * session that knows the focused text field's caret, the system action
@@ -291,6 +295,8 @@ interface PointerPosition {
 
 /** CSS class on elements (and their descendants) whose input stays native. */
 const WHITELIST_CLASS = 'allow-native-input';
+/** CSS class on a dashboard's elements the menu hotkey folds away, for as long as it would. */
+const FOLDS_ON_HOTKEY_CLASS = 'folds-on-hotkey';
 
 /**
  * Shortest spacing of two pointer motion messages, in milliseconds. Motion
@@ -349,6 +355,13 @@ const LONG_PRESS_MAX_MOVEMENT_SQ = 15 * 15;
  * right-click (`Input._armLongPress`).
  */
 const LONG_PRESS_SETTLE_MS = 50;
+
+/**
+ * How often a page with fingers down says them again, in milliseconds: the
+ * server takes away the fingers of a page it has not heard of for 2 s
+ * (`PAGE_STALE` in `crates/selkies/src/input/touch.rs`).
+ */
+const FINGERS_REPEAT_MS = 500;
 
 /**
  * Trackpad pointer acceleration, on the finger's speed in CSS pixels per
@@ -1486,6 +1499,8 @@ const DOMKeyTable: Record<string, number[]> = {};
     addStandard("MediaFastForward", KeyTable.XF86XK_AudioForward);
     addStandard("MediaPause", KeyTable.XF86XK_AudioPause);
     addStandard("MediaPlay", KeyTable.XF86XK_AudioPlay);
+    // The toggle keyboards have; X names no keysym for it and sends XF86AudioPlay.
+    addStandard("MediaPlayPause", KeyTable.XF86XK_AudioPlay);
     addStandard("MediaRecord", KeyTable.XF86XK_AudioRecord);
     addStandard("MediaRewind", KeyTable.XF86XK_AudioRewind);
     addStandard("MediaStop", KeyTable.XF86XK_AudioStop);
@@ -1697,6 +1712,11 @@ const NumpadTranslations_NumLockOff = {
     [KeyTable.XK_KP_Delete]: KeyTable.XK_Delete,
     [KeyTable.XK_KP_Enter]: KeyTable.XK_Return,
 };
+
+/** Keypad keysyms sent as the main keys whatever the server presses: which
+ *  character the pad's decimal key types is up to the layout there, and `=` and
+ *  the space have no key on its pad. */
+const KEYPAD_CHARACTERS = [KeyTable.XK_KP_Decimal, KeyTable.XK_KP_Separator, KeyTable.XK_KP_Equal, KeyTable.XK_KP_Space];
 
 /** Event-to-keysym resolution, with what the browser engines do differently. */
 const KeyboardUtil = {
@@ -1934,6 +1954,11 @@ export class Input {
     _echoComposited!: boolean;
     fingerScroll!: boolean;
     pen!: boolean;
+    /** Whether the session takes fingers as contacts (`setTouch`). */
+    touch!: boolean;
+    /** The stream position of each finger that is down as a contact, by the touch's identifier. */
+    _fingers!: Map<number, [x: number, y: number]>;
+    _fingersTimer!: ReturnType<typeof setTimeout> | null;
     gamepadMotion!: boolean;
     /** Whether the device has reported motion, which makes the touch gamepad's pad a pad with motion. */
     _motionSeen!: boolean;
@@ -1985,6 +2010,8 @@ export class Input {
     onfullscreenhotkey!: (() => void);
     ongaminghotkey!: (() => void);
     ongamepadhotkey!: (() => void) | null;
+    /** Told when held keys were all released at once, their keyups not coming. */
+    onkeysreleased!: (() => void) | null;
     ongamepadconnected!: ((gamepadId: string) => void) | null;
     ongamepaddisconnected!: (() => void) | null;
     listeners!: (ListenerRecord | null)[];
@@ -2023,7 +2050,13 @@ export class Input {
     _compositionBox!: HTMLElement | null;
     _suppressDeadComposition!: boolean;
     _suppressDeadCompositionArmedAt!: number;
+    /** Whether a Windows dead key waits for the character key after it (`_writesByKeypress`). */
+    _afterDeadKey!: boolean;
+    /** The keydown last seen, where it left its text to the keypress events after it (`_handleKeyPress`), else null. */
+    _writingKey!: { key: string; code: string } | null;
     _pendingChord!: PendingChord | null;
+    /** Code and time stamp of the keydown `_pendingChord` was last taken from. */
+    _composedChordKey: string | undefined;
     _momentaryChordMods!: Set<number>;
     _momentaryChordModsTimer!: ReturnType<typeof setTimeout> | null;
     _chordKeySent!: boolean;
@@ -2044,6 +2077,10 @@ export class Input {
     _TAP_THRESHOLD_DISTANCE_SQ!: number;
     _touchScrollMode!: boolean;
     _trackpadMode!: boolean;
+    /** Whether the server streams a Windows desktop, where the cursor is drawn from shape updates and never composited into the frames. */
+    _serverWindows!: boolean;
+    /** Whether the server presses the numeric pad's own keys (`setKeypadKeys`). */
+    _keypadKeys!: boolean;
     _trackpadTouches!: Map<number, TrackpadTouch>;
     _trackpadGestureMode!: string | null;
     _trackpadReleaseTimer!: ReturnType<typeof setTimeout> | null;
@@ -2119,6 +2156,9 @@ export class Input {
         /** Whether the session takes a touchpad's scroll as a finger's (`setFingerScroll`). */
         this.fingerScroll = false;
         this.pen = false;
+        this.touch = false;
+        this._fingers = new Map();
+        this._fingersTimer = null;
         this.gamepadMotion = false;
         this._motionSeen = false;
         this._motionListener = null;
@@ -2186,6 +2226,7 @@ export class Input {
         this.onfullscreenhotkey = this.enterFullscreen;
         this.ongaminghotkey = this.toggleGamingMode;
         this.ongamepadhotkey = null;
+        this.onkeysreleased = null;
         this.ongamepadconnected = null;
         this.ongamepaddisconnected = null;
         this.listeners = [];
@@ -2255,6 +2296,8 @@ export class Input {
         this._suppressDeadComposition = false;
         /** Timestamp of a macOS Option dead-key keydown that may trigger a composition immediately after. */
         this._suppressDeadCompositionArmedAt = 0;
+        this._afterDeadKey = false;
+        this._writingKey = null;
         /** Shortcut chord that arrived mid-composition, held until the commit lands so it applies after the text. */
         this._pendingChord = null;
         /**
@@ -2300,6 +2343,8 @@ export class Input {
         /** Whether a one-finger drag in direct touch scrolls rather than drags (`setTouchScrollMode`). */
         this._touchScrollMode = false;
         this._trackpadMode = false;
+        this._serverWindows = false;
+        this._keypadKeys = false;
         this._trackpadTouches = new Map();
         this._trackpadGestureMode = null;
         /** Pending release of the button a trackpad tap pressed; a touch landing before it fires drags. */
@@ -2545,6 +2590,19 @@ export class Input {
     }
 
     /**
+     * Decodes the cursor for the canvas, for the shape the server sent last:
+     * one that a later update replaced or hid while it decoded is dropped.
+     * @param b64 The cursor's PNG, as `_cursorBase64Data` holds it.
+     * @returns Whether the canvas has that shape to draw.
+     */
+    async _loadCursorBitmap(b64: string): Promise<boolean> {
+        const bitmap = await this._cursorBitmapFromBase64(b64);
+        if (this._cursorBase64Data !== b64) return false;
+        this._cursorImageBitmap = bitmap;
+        return true;
+    }
+
+    /**
      * Applies a cursor update from the server; an empty or null-handle update
      * hides the cursor. A new PNG invalidates the cached canvas bitmap even
      * while CSS renders it, so changing modes retains the current shape and
@@ -2575,13 +2633,11 @@ export class Input {
             return;
         }
         if (this._trackpadMode) {
-            this._cursorImageBitmap = await this._cursorBitmapFromBase64(this._cursorBase64Data);
-            this._drawAndScaleCursor();
+            if (await this._loadCursorBitmap(cursorData.curdata)) this._drawAndScaleCursor();
         } else if (this.use_browser_cursors) {
             this.cursorDiv.style.display = 'none';
             this._updateBrowserCursor();
-        } else {
-            this._cursorImageBitmap = await this._cursorBitmapFromBase64(this._cursorBase64Data);
+        } else if (await this._loadCursorBitmap(cursorData.curdata)) {
             this.element.style.setProperty('cursor', 'none', 'important');
             this.cursorDiv.style.display = 'block';
             this._drawAndScaleCursor();
@@ -2605,8 +2661,25 @@ export class Input {
     }
 
     /**
+     * Whether a keysym goes out as the numeric pad's own key, so that Alt codes
+     * and programs that tell the pad from the main keys work. Not a digit under
+     * Shift, which types nothing on Windows: a pad there has none, Shift turning
+     * it into an arrow. Nor under Alt on a Windows page: that Windows makes the
+     * character of the Alt code itself, and the page types it.
+     * @param keysym
+     * @returns
+     */
+    _sendsKeypadKey(keysym: number): boolean {
+        if (!this._keypadKeys || KEYPAD_CHARACTERS.includes(keysym)) return false;
+        if (keysym >= KeyTable.XK_KP_0 && keysym <= KeyTable.XK_KP_9
+            && this._keysymHeld(KeyTable.XK_Shift_L, KeyTable.XK_Shift_R)) return false;
+        return !(browser.isWindows() && this._keysymHeld(KeyTable.XK_Alt_L, KeyTable.XK_Alt_R));
+    }
+
+    /**
      * Sends a key press or release, translating keypad keysyms to their main
-     * keyboard equivalents, and tracks it in `_keyDownList` so the release
+     * keyboard equivalents where the server does not press the pad's own keys
+     * (`_sendsKeypadKey`), and tracks it in `_keyDownList` so the release
      * sends whatever the press did; a release for a code that is not held is
      * dropped. The server keeps a set of keysyms held, not a count of presses,
      * so a release whose keysym another held entry still holds (the user's
@@ -2619,7 +2692,9 @@ export class Input {
     _sendKeyEvent(keysym: number | null, code: string, down: boolean): void {
         if (keysym === null) return;
         let finalKeysymToSend = keysym;
-        if (Object.prototype.hasOwnProperty.call(NumpadTranslations_NumLockOn, keysym)) {
+        if (this._sendsKeypadKey(keysym)) {
+            // As it is.
+        } else if (Object.prototype.hasOwnProperty.call(NumpadTranslations_NumLockOn, keysym)) {
             finalKeysymToSend = NumpadTranslations_NumLockOn[keysym];
         } else if (Object.prototype.hasOwnProperty.call(NumpadTranslations_NumLockOff, keysym)) {
             finalKeysymToSend = NumpadTranslations_NumLockOff[keysym];
@@ -2973,16 +3048,19 @@ export class Input {
      * (`_doubtChordKey`), and stops the heartbeat; the autorepeat timing
      * measured stays, being the OS's. The armed Windows AltGr timer is
      * canceled so it cannot synthesize a Control keydown after the reset,
-     * while the page is hidden or detached.
+     * while the page is hidden or detached. Where any key was held the
+     * dashboard is told (`onkeysreleased`), whose soft keys show what is held.
      */
     resetKeyboard(): void {
         this._stopKeyHeartbeat();
         clearTimeout(this._altGrTimeout);
         this._altGrArmed = false;
-        for (const code in this._keyDownList) {
+        const held = Object.keys(this._keyDownList);
+        for (const code of held) {
             this._sendKeyEvent(this._keyDownList[code], code, false);
         }
         this._keyDownList = {};
+        if (held.length > 0) this.onkeysreleased?.();
         this._altKeysymByCode.clear();
         this._suppressDeadComposition = false;
         this._suppressDeadCompositionArmedAt = 0;
@@ -3008,6 +3086,7 @@ export class Input {
      * release among them, and releases the buttons they or a press held.
      */
     _resetPointerState(): void {
+        this._cancelFingers();
         if (this._activeTouches) this._activeTouches.clear();
         this._activeTouchIdentifier = null;
         this._joinedDrag = null;
@@ -3084,10 +3163,10 @@ export class Input {
      * released before it goes down again.
      *
      * Hotkeys come before the native-input class, which exempts plain typing,
-     * not the chords. CapsLock is swallowed: case is already resolved into
-     * `event.key`, and forwarding it would toggle the server's Lock modifier
-     * and invert every letter (an OS-level remap reports a different key and
-     * passes through).
+     * not the chords, and run once however long the chord is held. CapsLock is
+     * swallowed: case is already resolved into `event.key`, and forwarding it
+     * would toggle the server's Lock modifier and invert every letter (an
+     * OS-level remap reports a different key and passes through).
      *
      * With an IME active (composing, or keyCode 229) a modifier chord is a
      * shortcut the IME will not compose, resolved from the physical code.
@@ -3098,7 +3177,9 @@ export class Input {
      * held until the composition settles and applied after the text; no
      * prompt commit means the IME consumed it. The armed Control counts as an
      * intended Ctrl either way, as the Korean IME can deliver the Process
-     * keydown with ctrlKey unset.
+     * keydown with ctrlKey unset. Where the key also edits text (Cmd+Backspace,
+     * Ctrl+K), Blink on macOS reports it once more after the commit, as itself
+     * and with the same time stamp: the chord has it already.
      *
      * The Windows AltGr and macOS remaps describe physical keys, so an event
      * the page constructed -- a soft keyboard naming the modifier it wants
@@ -3114,6 +3195,7 @@ export class Input {
      * still streams to the remote desktop.
      */
     _handleKeyDown(event: KeyboardEvent): void {
+        this._writingKey = null;
         if (!event.ctrlKey) this._releaseZoomControl();
         this._noteKeyPress(event);
         if (this._escapeHatch(event)) {
@@ -3123,12 +3205,17 @@ export class Input {
         if (event.ctrlKey && event.shiftKey && this.shortcutsEnabled) {
             let hotkey = null;
             if (event.code === 'KeyM' && !this.gamingMode) hotkey = this.onmenuhotkey;
-            else if (event.code === 'KeyF' && document.fullscreenElement === null) hotkey = this.onfullscreenhotkey;
+            // Still held once fullscreen has begun, the chord that began it is not the session's.
+            else if (event.code === 'KeyF' && (document.fullscreenElement === null ||
+                (event.repeat && !(event.code in this._keyDownList)))) hotkey = this.onfullscreenhotkey;
             else if (event.code === 'KeyX') hotkey = this.ongaminghotkey;
             else if (event.code === 'KeyG') hotkey = this.ongamepadhotkey;
             if (hotkey !== null && this._guac_markEvent(event)) {
                 // call() keeps `this` for the method-style default (enterFullscreen).
-                hotkey.call(this);
+                if (!event.repeat) {
+                    if (hotkey === this.onmenuhotkey) this._takeKeyboardFromFolding();
+                    hotkey.call(this);
+                }
                 _stopEvent(event);
                 return;
             }
@@ -3163,14 +3250,17 @@ export class Input {
                 (event.key !== 'Dead' || optionChord) && !this._composesText(event)) {
                 const chordKeysym = KeyboardUtil.getKeysymFromCode(event.code);
                 if (chordKeysym) {
+                    const commandAsControl = this._commandMeansControl(event);
                     if ((this.isComposing || event.isComposing) && !optionChord) {
                         this._pendingChord = {
                             keysym: chordKeysym,
-                            ctrl: event.ctrlKey || armedCtrl, alt: event.altKey,
-                            meta: event.metaKey, shift: event.shiftKey,
+                            ctrl: event.ctrlKey || armedCtrl || commandAsControl, alt: event.altKey,
+                            meta: event.metaKey && !commandAsControl, shift: event.shiftKey,
                             at: performance.now(),
                         };
+                        this._composedChordKey = `${event.code} ${event.timeStamp}`;
                     } else {
+                        if (commandAsControl) this._holdCommandAsControl(event.code);
                         if (optionChord) {
                             if (this.isComposing) {
                                 // WebKit starts the dead-key composition and streams its
@@ -3203,6 +3293,11 @@ export class Input {
             return;
         }
 
+        if (this._composedChordKey === `${event.code} ${event.timeStamp}`) {
+            _stopEvent(event);
+            return;
+        }
+
         const code = KeyboardUtil.getKeyCode(event);
         let keysym = KeyboardUtil.getKeysym(event);
 
@@ -3224,6 +3319,12 @@ export class Input {
             } else {
                 this._sendKeyEvent(KeyTable.XK_Control_L, "ControlLeft", true);
             }
+        }
+
+        if (this._writesByKeypress(event)) {
+            this._writingKey = { key: event.key, code };
+            event.stopPropagation();
+            return;
         }
 
         if (keysym !== null && !this._composesText(event) &&
@@ -3252,28 +3353,7 @@ export class Input {
             return;
         }
 
-        if (browser.isMac() && Input.macCmdAsCtrl && _isPhysicalKey(event) && code !== "MetaLeft" &&
-            code !== "MetaRight" && event.metaKey && !event.ctrlKey && !event.altKey &&
-            !this._commandIsControl()) {
-            if (this._keyDownList["MetaLeft"] || this._keyDownList["MetaRight"]) {
-                console.log(`macOS: Cmd+key detected for code '${code}'. Remapping Cmd to Ctrl.`);
-                const command = this._keyDownList["MetaLeft"] ? "MetaLeft" : "MetaRight";
-                if (this._keyDownList["MetaLeft"]) {
-                    this._sendKeyEvent(this._keyDownList["MetaLeft"], "MetaLeft", false);
-                }
-                if (this._keyDownList["MetaRight"]) {
-                    this._sendKeyEvent(this._keyDownList["MetaRight"], "MetaRight", false);
-                }
-                // Held on Command's code, whose state _releaseDesyncedModifiers reads for it.
-                this._sendKeyEvent(KeyTable.XK_Control_L, command, true);
-            } else {
-                // Command went down before the page had the keyboard (held through
-                // Cmd+Tab back to it): it stands for Control from this chord on, held
-                // on the left Command's code for its keyup, or the next event showing
-                // it up, to release.
-                this._sendKeyEvent(KeyTable.XK_Control_L, "MetaLeft", true);
-            }
-        }
+        if (this._commandMeansControl(event)) this._holdCommandAsControl(code);
 
         if ((browser.isMac() || browser.isIOS()) && _isPhysicalKey(event)) {
             if (Input.macOptionAsAlt && (code === 'AltLeft' || code === 'AltRight')) {
@@ -3367,6 +3447,53 @@ export class Input {
         if (tap) this._sendKeyEvent(keysym, code, false);
     }
 
+    /**
+     * Whether a keydown leaves its text to the keypress events after it: on
+     * Windows, a dead key and the character key that follows it. Where the two
+     * do not combine (`'` then S on a US-International layout, `^` twice) the
+     * second key writes both characters, which its keydown cannot say: Blink
+     * names the key's own character alone, Gecko both in one `key`. Windows
+     * sends one character message for each character and both engines make each
+     * a keypress, unless the keydown was canceled.
+     *
+     * A named key between the two (Shift, an arrow) leaves the wait standing,
+     * and a key that writes one character after all is typed all the same. A
+     * shortcut chord is no text, nor is a keydown the page dispatched, which
+     * no keypress follows.
+     * @param event
+     * @returns
+     */
+    _writesByKeypress(event: KeyboardEvent): boolean {
+        if (!browser.isWindows() || event.isTrusted === false) return false;
+        const dead = event.key === 'Dead';
+        if (!dead && /^[A-Z][A-Za-z0-9]+$/.test(event.key)) return false;
+        const writes = dead || this._afterDeadKey;
+        this._afterDeadKey = dead;
+        return writes && (event.getModifierState('AltGraph') || !(event.ctrlKey || event.altKey || event.metaKey));
+    }
+
+    /**
+     * Keypress handler: types the character where the keydown left it to this
+     * event (`_writesByKeypress`). The key's own character, the last its keydown
+     * names, is held until its keyup as any key is; the dead key's is a tap.
+     */
+    _handleKeyPress(event: KeyboardEvent): void {
+        const writing = this._writingKey;
+        if (writing === null || !this._guac_markEvent(event)) return;
+        _stopEvent(event);
+        if (!_isCharacterKey(event.key)) return;
+        const { key, code } = writing;
+        const own = key !== 'Dead' && code !== 'Unidentified' && [...key].at(-1) === event.key;
+        const keysym = own ? Keysyms.lookup(event.key.codePointAt(0)!) : null;
+        if (!keysym) {
+            this._typeText(event.key);
+            return;
+        }
+        // The key wrote its character twice.
+        this._sendKeyEvent(keysym, code, false);
+        this._sendKeyEvent(keysym, code, true);
+    }
+
     /** Keyup handler: releases the keysym the key went down with, with the macOS Command and Windows Shift cleanups. */
     /**
      * Leaves gaming mode on three quick Escape presses in a row, for
@@ -3395,6 +3522,7 @@ export class Input {
             // Focus moved to a native control while the stream held the key.
             const code = KeyboardUtil.getKeyCode(event);
             if (code in this._keyDownList) this._releaseLostKey(code);
+            this._releaseCommandControl(event);
             return;
         }
         if (!this._guac_markEvent(event)) return;
@@ -3424,6 +3552,7 @@ export class Input {
         if (event.key === 'Dead') this._suppressDeadCompositionArmedAt = 0;
         const keysym = this._keyDownList[code];
         this._sendKeyEvent(keysym, code, false);
+        this._releaseCommandControl(event);
         const modState = MODIFIER_STATE_BY_CODE[code];
         if (modState && modState !== 'Shift') this._doubtChordKey();
 
@@ -3924,6 +4053,53 @@ export class Input {
         return false;
     }
 
+    /**
+     * Whether an event is a macOS Command chord that names the Control one
+     * (`mac_cmd_as_ctrl`): Command alone, or with Shift, over another key.
+     * @param event
+     * @returns
+     */
+    _commandMeansControl(event: KeyboardEvent): boolean {
+        const code = KeyboardUtil.getKeyCode(event);
+        return browser.isMac() && Input.macCmdAsCtrl && _isPhysicalKey(event) && code !== "MetaLeft" &&
+            code !== "MetaRight" && event.metaKey && !event.ctrlKey && !event.altKey;
+    }
+
+    /**
+     * Holds Control for the Command key that is down, in place of what
+     * Command was sent as. It is held on Command's code, whose state
+     * `_releaseDesyncedModifiers` reads for it. A Command that went down before
+     * the page had the keyboard (held through Cmd+Tab back to it), or while an
+     * input method composed, is taken for the left one: the keyup after which no
+     * Command is down (`_releaseCommandControl`), or the next event showing it
+     * up, releases it.
+     * @param code The key pressed under Command.
+     */
+    _holdCommandAsControl(code: string): void {
+        if (this._commandIsControl()) return;
+        const command = !this._keyDownList["MetaLeft"] && this._keyDownList["MetaRight"] ? "MetaRight" : "MetaLeft";
+        for (const held of ["MetaLeft", "MetaRight"]) {
+            if (!this._keyDownList[held]) continue;
+            console.log(`macOS: Cmd+key detected for code '${code}'. Remapping Cmd to Ctrl.`);
+            this._sendKeyEvent(this._keyDownList[held], held, false);
+        }
+        this._sendKeyEvent(KeyTable.XK_Control_L, command, true);
+    }
+
+    /**
+     * Releases the Control a macOS Command stands for once the keyup of either
+     * Command says none is down: the page may hold it on the other one's code
+     * (`_holdCommandAsControl`).
+     * @param event A keyup.
+     */
+    _releaseCommandControl(event: KeyboardEvent): void {
+        const code = KeyboardUtil.getKeyCode(event);
+        if (!browser.isMac() || (code !== 'MetaLeft' && code !== 'MetaRight') || event.metaKey || !_isPhysicalKey(event)) return;
+        for (const held of ['MetaLeft', 'MetaRight']) {
+            if (this._keyDownList[held] === KeyTable.XK_Control_L) this._sendKeyEvent(KeyTable.XK_Control_L, held, false);
+        }
+    }
+
     /** True while a macOS Command key holds the Control a chord made it stand for. */
     _commandIsControl(): boolean {
         return this._keyDownList["MetaLeft"] === KeyTable.XK_Control_L ||
@@ -4413,7 +4589,7 @@ export class Input {
      * Sends one pointer message, numbered in order of sending so the server can
      * drop an absolute position that arrives after a later message: motion may
      * travel a channel that keeps no order, buttons and wheel always the ordered one.
-     * @param fields Type, x, y, button mask, wheel magnitude.
+     * @param fields Type and what it carries: x, y, button mask, wheel magnitude; or every finger.
      * @param motion Whether the message is coalesced motion.
      */
     _sendPointer(fields: (string | number)[], motion: boolean): void {
@@ -5247,10 +5423,14 @@ export class Input {
         }
     }
 
-    /** Sends the button mask after flushing pending motion; under lock as a zero delta, since `this.x`/`this.y` hold deltas there. */
+    /**
+     * Sends the button mask after flushing pending motion; under lock and in
+     * trackpad mode as a zero delta, since `this.x`/`this.y` hold deltas in the
+     * one and nothing in the other.
+     */
     _sendMouseState(): void {
         this._flushCoalescedMouseMove();
-        if (this._isStreamLocked()) {
+        if (this._isStreamLocked() || this._trackpadMode) {
             this._sendPointer([ "m2", 0, 0, this.buttonMask, 0 ], false);
             return;
         }
@@ -5265,14 +5445,14 @@ export class Input {
         }
 
         console.log(`Input: Trackpad mode ${newMode ? 'enabled' : 'disabled'}.`);
+        // A held button is let go in the coordinates of the mode it was pressed in.
+        this._resetPointerState();
         this._trackpadMode = newMode;
         if (newMode) {
             this._startPointerEcho();
         } else {
             this._stopPointerEcho();
         }
-
-        this._resetPointerState();
 
         if (this._trackpadMode) {
             this.element.style.setProperty('cursor', 'none', 'important');
@@ -5289,7 +5469,9 @@ export class Input {
     /**
      * Switches one-finger scrolling in direct touch: a drag scrolls as two
      * fingers do (`_handleTouchEvent`) instead of holding the left button.
-     * Trackpad mode is left as it is. Clears touch state and any held button.
+     * Trackpad mode is left as it is. A session with a touchscreen scrolls by
+     * one finger as it is, and with this on leaves the gestures to the page.
+     * Clears touch state and any held button.
      * @param enabled
      */
     setTouchScrollMode(enabled: boolean): void {
@@ -5308,6 +5490,21 @@ export class Input {
     }
 
     /**
+     * @param windows Whether the server streams a Windows desktop.
+     */
+    setServerWindows(windows: boolean): void {
+        this._serverWindows = windows;
+    }
+
+    /**
+     * @param own Whether the server presses the numeric pad's own keys, as its
+     *     `keypad_keys` says; without it they arrive as the main keys.
+     */
+    setKeypadKeys(own: boolean): void {
+        this._keypadKeys = own;
+    }
+
+    /**
      * The transport connected again: a page that still holds pointer lock on
      * the stream asks the new connection to composite the cursor again (`p,1`,
      * `SET_NATIVE_CURSOR_RENDERING,1`). The lock hid the page's own cursor, and
@@ -5318,7 +5515,7 @@ export class Input {
     resumePointerLock(): void {
         if (!this._isStreamLocked()) return;
         this.send("p,1");
-        this.send("SET_NATIVE_CURSOR_RENDERING,1");
+        if (!this._serverWindows) this.send("SET_NATIVE_CURSOR_RENDERING,1");
     }
 
     /**
@@ -5343,11 +5540,8 @@ export class Input {
                 if (this._trackpadMode && !this._echo) this._compositeCursor();
             }, POINTER_ECHO_WAIT_MS);
             if (!this._cursorImageBitmap && this._cursorBase64Data) {
-                this._cursorBitmapFromBase64(this._cursorBase64Data).then((bitmap: ImageBitmap): void => {
-                    if (!this._cursorImageBitmap && this._trackpadMode) {
-                        this._cursorImageBitmap = bitmap;
-                        this._drawAndScaleCursor();
-                    }
+                this._loadCursorBitmap(this._cursorBase64Data).then((loaded: boolean): void => {
+                    if (loaded && this._trackpadMode) this._drawAndScaleCursor();
                 }, (): void => {});
             }
         });
@@ -5589,9 +5783,8 @@ export class Input {
             this._updateBrowserCursor();
         } else {
             this.element.style.setProperty('cursor', 'none', 'important');
-            if (this._cursorBase64Data && !this._cursorImageBitmap) {
-                this._cursorImageBitmap = await this._cursorBitmapFromBase64(this._cursorBase64Data);
-            }
+            if (this._cursorBase64Data && !this._cursorImageBitmap &&
+                !await this._loadCursorBitmap(this._cursorBase64Data)) return;
             if (this._cursorImageBitmap) {
                 this.cursorDiv.style.display = 'block';
                 this._drawAndScaleCursor();
@@ -5621,6 +5814,11 @@ export class Input {
      * touches whose `touchType` is `stylus`, and taking both would click
      * twice. In trackpad mode the pen pointer
      * path sends nothing, so there the stylus is a finger on the trackpad.
+     *
+     * A session with a touchscreen takes the fingers themselves
+     * (`_handleContacts`), short of either mode the user turned on: trackpad
+     * mode, or one-finger scrolling, under which the gestures above stay the
+     * page's.
      */
     _handleTouchEvent(event: TouchEvent): void {
         if (event.type === 'touchstart' || event.touches.length < 2) this._releaseZoomControl();
@@ -5634,6 +5832,10 @@ export class Input {
             return;
         }
         if (!this._guac_markEvent(event)) return;
+        if (this.touch && !this._touchScrollMode) {
+            this._handleContacts(event);
+            return;
+        }
         const type = event.type;
         // When the finger moved, not when the handler runs: a main thread busy decoding the
         // stream runs a lift's handler late, which would time a quick tap past a tap's length
@@ -5868,6 +6070,57 @@ export class Input {
         if (preventDefault && this.element.contains(nodeOr(event.target))) {
             event.preventDefault();
         }
+    }
+
+    /**
+     * Direct touch on a session with a touchscreen: each finger is a contact
+     * where it is, and the session makes the gestures of them, with no pointer
+     * and no button of the page's.
+     */
+    _handleContacts(event: TouchEvent): void {
+        const { type } = event;
+        const down = type === 'touchstart';
+        if (down) this._forgetLiftedTouches(this._fingers, event);
+        let changed = false;
+        for (const touch of event.changedTouches) {
+            if (!down && !this._fingers.has(touch.identifier)) continue;
+            changed = true;
+            if (down || type === 'touchmove') {
+                this._calculateTouchCoordinates(touch);
+                this._fingers.set(touch.identifier, [this.x, this.y]);
+            } else {
+                this._fingers.delete(touch.identifier);
+            }
+        }
+        if (changed) this._sendFingers(type === 'touchmove', type === 'touchcancel');
+        if (this.element.contains(nodeOr(event.target))) event.preventDefault();
+    }
+
+    /**
+     * Sends every finger that is down (`tc`), and again every
+     * `FINGERS_REPEAT_MS` while they rest: the session lifts what is no longer
+     * named, so none stays down behind a message that never arrived.
+     * @param motion Whether fingers only moved.
+     * @param canceled Whether the fingers gone since the last message were
+     *     taken away rather than lifted, which taps nothing.
+     */
+    _sendFingers(motion: boolean, canceled: boolean): void {
+        if (this._fingersTimer !== null) clearTimeout(this._fingersTimer);
+        this._fingersTimer = null;
+        const fingers = Array.from(this._fingers, ([id, [x, y]]: [number, [number, number]]): number[] => [id, x, y]).flat();
+        if (!this.use_browser_cursors) this.cursorDiv.style.visibility = fingers.length > 0 ? 'hidden' : 'visible';
+        this._flushCoalescedMouseMove();
+        this._sendPointer([ "tc", canceled ? 1 : 0, ...fingers ], motion);
+        if (fingers.length > 0) {
+            this._fingersTimer = setTimeout((): void => this._sendFingers(false, false), FINGERS_REPEAT_MS);
+        }
+    }
+
+    /** Takes every finger that is down as a contact away; one still on the glass is a new one once it lands again. */
+    _cancelFingers(): void {
+        if (this._fingers.size === 0) return;
+        this._fingers.clear();
+        this._sendFingers(false, true);
     }
 
     /**
@@ -6511,11 +6764,12 @@ export class Input {
     }
 
     /**
-     * Sets whether the session takes a touchpad's scroll as a finger's: the
-     * display config's `finger_scroll`, a Wayland session's. There a wheel
-     * classified as a touchpad sends its travel instead of notches
-     * (`_isFingerScroll`); a wheel's notches, line and page deltas, and X11
-     * stay as they are.
+     * Sets whether the session takes a touchpad's scroll as it moves: the
+     * display config's `finger_scroll`, a Wayland session's, which scrolls as
+     * a finger does, and a Windows one's, whose wheel turns by fractions of a
+     * notch. There a wheel classified as a touchpad sends its travel instead
+     * of notches (`_isFingerScroll`); a wheel's notches, line and page deltas,
+     * and X11 stay as they are.
      * @param enabled
      */
     setFingerScroll(enabled: boolean): void {
@@ -6534,6 +6788,20 @@ export class Input {
      */
     setPen(enabled: boolean): void {
         this.pen = !!enabled;
+    }
+
+    /**
+     * Sets whether the session takes fingers as contacts of a touchscreen: the
+     * display config's `touch`, a Windows desktop's. There direct touch sends
+     * them (`_handleContacts`); elsewhere, and in the touch modes the user
+     * turns on, it is the pointer.
+     * @param enabled
+     */
+    setTouch(enabled: boolean): void {
+        const want = !!enabled;
+        if (this.touch === want) return;
+        this._resetPointerState();
+        this.touch = want;
     }
 
     /**
@@ -6798,8 +7066,12 @@ export class Input {
         this._relCarryY = 0;
         if (this._isStreamLocked()) {
             this.send("p,1");
-            this.send("SET_NATIVE_CURSOR_RENDERING,1");
-            this.cursorDiv.style.visibility = 'hidden';
+            if (this._serverWindows) {
+                this.cursorDiv.style.visibility = 'visible';
+            } else {
+                this.send("SET_NATIVE_CURSOR_RENDERING,1");
+                this.cursorDiv.style.visibility = 'hidden';
+            }
         } else {
             this.send("p,0");
             this.send("SET_NATIVE_CURSOR_RENDERING,0");
@@ -6964,6 +7236,20 @@ export class Input {
     }
 
     /**
+     * Shows the color a game gives the light bar of a slot's controller
+     * (`light,<slot>,<red>,<green>,<blue>`), on the on-screen touch gamepad
+     * where its pad drives the slot: a slot has a light bar only while a pad
+     * with motion drives it, and the browser sets none on a physical one.
+     * @param slot Zero-based server slot.
+     * @param color Red, green, and blue, 0 to 255; black for a light that is off.
+     */
+    gamepadLight(slot: number, color: number[]): void {
+        const position = this._touchGamepadPosition();
+        if (position === null || this._gamepadIndex(position) !== slot) return;
+        window.postMessage({ type: 'TOUCH_GAMEPAD_LIGHT', payload: { color } }, window.location.origin);
+    }
+
+    /**
      * Turns rumble on this client's pads on or off (the dashboards' toggle,
      * persisted by the core as `gamepad_rumble`); off stops one playing.
      * @param on
@@ -7042,6 +7328,7 @@ export class Input {
      * @param onFailure
      */
     _requestPointerLock(element: Element, again: () => void, onFailure: (err: Error) => void): void {
+        if (this._serverWindows) return;
         const askRaw = Input._asksRawMotion();
         const lockPromise: Promise<void> | undefined = askRaw
             ? element.requestPointerLock({ unadjustedMovement: true })
@@ -7110,6 +7397,15 @@ export class Input {
     }
 
     /**
+     * Hands the keyboard to the stream where a panel the menu hotkey folds has
+     * it. The dashboard folds it some frames later, and a key typed until then
+     * would go to a control on its way out rather than to the session.
+     */
+    _takeKeyboardFromFolding(): void {
+        if (this._targetHasClass(document.activeElement, FOLDS_ON_HOTKEY_CLASS)) this.element.focus({ preventScroll: true });
+    }
+
+    /**
      * True when the target or one of its ancestors carries the class.
      * @returns
      */
@@ -7160,6 +7456,7 @@ export class Input {
             try { Input._attachedInstance.detach(); } catch (e) { /* already torn down */ }
         }
         Input._attachedInstance = this;
+        if (!this.cursorDiv.isConnected) document.body.appendChild(this.cursorDiv);
         this._watchCursorScale();
         this._applyKeysOnly();
         this._focusCompositionHost();
@@ -7210,12 +7507,21 @@ export class Input {
         if (this._cursorImageBitmap || this._cursorBase64Data) {
             if (this.use_browser_cursors) {
                 this._updateBrowserCursor();
-            } else {
+            } else if (this._cursorImageBitmap) {
                 this.cursorDiv.style.display = 'block';
                 this._drawAndScaleCursor();
+            } else if (this._cursorBase64Data) {
+                this._cursorBitmapFromBase64(this._cursorBase64Data).then((bitmap: ImageBitmap): void => {
+                    this._cursorImageBitmap = bitmap;
+                    if (this.inputAttached && !this.use_browser_cursors && !this._trackpadMode) {
+                        this.cursorDiv.style.display = 'block';
+                        this._drawAndScaleCursor();
+                    }
+                }, (): void => {});
             }
         }
         this.listeners_context.push(addListener(window, 'keydown', this._handleKeyDown, this, true));
+        this.listeners_context.push(addListener(window, 'keypress', this._handleKeyPress, this, true));
         this.listeners_context.push(addListener(window, 'keyup', this._handleKeyUp, this, true));
         this.listeners_context.push(addListener(window, 'blur', this.releaseInput, this));
         this.listeners_context.push(addListener(document, 'visibilitychange', this._onVisibilityChange, this));
@@ -7299,7 +7605,10 @@ export class Input {
         }
     }
 
-    /** Removes every listener and the gamepad manager, then the input context. */
+    /**
+     * Removes every listener, the device's motion among them, and the gamepad
+     * manager, then the input context, and takes the cursor canvas out of the page.
+     */
     detach(): void {
         if (Input._attachedInstance === this) {
             Input._attachedInstance = null;
@@ -7314,8 +7623,10 @@ export class Input {
             this.gamepadManager = null;
         }
         this._gamepadAnnounced = {};
+        this.setGamepadMotion(false);
         this._watchScreenGeometry(false);
         this.detach_context();
+        this.cursorDiv.remove();
     }
 
     /**
@@ -7359,6 +7670,7 @@ export class Input {
         this._pendingChord = null;
         this.send("kr");
         this.resetKeyboard();
+        this._cancelFingers();
         this._activeTouches.clear();
         this._activeTouchIdentifier = null;
         this._joinedDrag = null;

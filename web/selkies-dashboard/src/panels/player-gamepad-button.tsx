@@ -6,9 +6,9 @@
 
 import React from "react";
 import { t } from "@/i18n";
-import type { Corner } from "@/panels/gamepads";
+import { type Corner, keepInWindow, useViewport } from "@/panels/anchor";
 import { usePhysicalGamepad } from "@/state/physical-gamepad";
-import { isMobileClient } from "@/utils";
+import { computeRenderableSettings, isMobileClient, onCoreMessage, serverSettingsOf } from "@/utils";
 
 /**
  * The floating, draggable touch-gamepad toggle for a page that holds a
@@ -19,7 +19,8 @@ import { isMobileClient } from "@/utils";
  * posts on the primary display; controlled, the dashboard keeps that state so
  * the Ctrl+Shift+G hotkey and the button agree. While a physical pad is in
  * use (`usePhysicalGamepad`) the toggle steps aside, unless the overlay is
- * up, so it can still be put away.
+ * up, so it can still be put away. On a host without a gamepad driver a
+ * notice (`NoGamepadsNotice`) stands in for it.
  * @module
  */
 
@@ -37,12 +38,48 @@ interface PlayerGamepadButtonProps {
 const TOUCH_GAMEPAD_HOST_DIV_ID = "touch-gamepad-host";
 /** Pointer travel in pixels before a press counts as a drag rather than a click. */
 const DRAG_THRESHOLD = 10;
+const BUTTON = { width: 60, height: 60 };
+
+/** How long the notice stands over the stream, in milliseconds. */
+const NOTICE_MS = 10000;
 
 const GamepadIcon = () => (
     <svg viewBox="0 0 24 24" fill="currentColor" width="28" height="28">
         <path d="M15 7.5V2H9v5.5l3 3 3-3zM7.5 9H2v6h5.5l3-3-3-3zM9 16.5V22h6v-5.5l-3-3-3 3zM16.5 9l-3 3 3 3H22V9h-5.5z" />
     </svg>
 );
+
+/** Says, for a while, that the host has no gamepads, to a page that holds a slot to play in. */
+export function NoGamepadsNotice() {
+    const [shown, setShown] = React.useState(true);
+    React.useEffect(() => {
+        const timer = setTimeout(() => setShown(false), NOTICE_MS);
+        return () => clearTimeout(timer);
+    }, []);
+    if (!shown) return null;
+    return (
+        <p
+            role="status"
+            className="no-gamepads-notice"
+            style={{
+                position: 'fixed',
+                left: '20px',
+                bottom: '20px',
+                maxWidth: '320px',
+                margin: 0,
+                padding: '10px 14px',
+                borderRadius: '8px',
+                zIndex: 10000,
+                pointerEvents: 'none',
+                backgroundColor: 'rgba(0, 0, 0, 0.75)',
+                color: 'white',
+                font: '14px/1.4 system-ui, sans-serif',
+            }}
+        >
+            {t("sections.gamepads.unavailable")}
+        </p>
+    );
+}
 
 /**
  * Renders the toggle. The player slots exist to contribute gamepad input, so
@@ -70,8 +107,17 @@ export default function PlayerGamepadButton({ touchOnly = false, isActive, onTog
         return () => window.removeEventListener("touchstart", detectTouch);
     }, [hasDetectedTouch]);
 
+    // Without a dashboard around it, the page hears of the host here.
+    const [hostGamepads, setHostGamepads] = React.useState(true);
+    React.useEffect(() => onCoreMessage((message) => {
+        if (message.type === "serverSettings") {
+            setHostGamepads(computeRenderableSettings(serverSettingsOf(message.payload)).hostGamepads);
+        }
+    }), []);
+
     const physicalPad = usePhysicalGamepad();
-    const [buttonPosition, setButtonPosition] = React.useState(start);
+    const [corner, setCorner] = React.useState(start);
+    const buttonPosition = keepInWindow(corner, useViewport(), BUTTON);
     const dragInfo = React.useRef({
         isDragging: false,
         hasDragged: false,
@@ -128,7 +174,7 @@ export default function PlayerGamepadButton({ touchOnly = false, isActive, onTog
         }
 
         if (dragInfo.current.hasDragged) {
-            setButtonPosition({
+            setCorner({
                 bottom: dragInfo.current.initialBottom - dy,
                 right: dragInfo.current.initialRight - dx,
             });
@@ -154,6 +200,7 @@ export default function PlayerGamepadButton({ touchOnly = false, isActive, onTog
         handleToggleTouchGamepad();
     };
 
+    if (!hostGamepads) return <NoGamepadsNotice />;
     if ((touchOnly && !hasDetectedTouch) || (physicalPad && !isTouchGamepadActive)) return null;
 
     const title = t(isTouchGamepadActive
@@ -174,8 +221,8 @@ export default function PlayerGamepadButton({ touchOnly = false, isActive, onTog
                 bottom: `${buttonPosition.bottom}px`,
                 touchAction: 'none',
                 zIndex: 10000,
-                width: '60px',
-                height: '60px',
+                width: `${BUTTON.width}px`,
+                height: `${BUTTON.height}px`,
                 borderRadius: '50%',
                 backgroundColor: 'rgba(0, 0, 0, 0.6)',
                 border: '2px solid rgba(255, 255, 255, 0.7)',

@@ -9,6 +9,8 @@
 //! answer at theirs, and the geometry a session reads while screenshots compress stays the
 //! output's. A test binary of its own, because the compositor is one per process.
 
+#![cfg(target_os = "linux")]
+
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};

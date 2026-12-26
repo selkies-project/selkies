@@ -48,15 +48,39 @@ use std::sync::OnceLock;
 /// Seconds between the NTP epoch (1900) and the Unix epoch (1970).
 pub const NTP_UNIX_OFFSET: u64 = 2_208_988_800;
 
-/// Nanoseconds of `CLOCK_MONOTONIC` now.
+/// Nanoseconds of the system's monotonic clock now: `CLOCK_MONOTONIC`, or on Windows the
+/// performance counter. Either counts from an origin the whole system shares, so an instant a
+/// capture library read of the same clock compares with one read here.
 pub fn monotonic_ns() -> i64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: clock_gettime writes the timespec it is handed and nothing else.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec * 1_000_000_000 + ts.tv_nsec
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime writes the timespec it is handed and nothing else.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        ts.tv_sec * 1_000_000_000 + ts.tv_nsec
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryPerformanceCounter(count: *mut i64) -> i32;
+            fn QueryPerformanceFrequency(frequency: *mut i64) -> i32;
+        }
+        static FREQUENCY: OnceLock<i64> = OnceLock::new();
+        let frequency = *FREQUENCY.get_or_init(|| {
+            let mut frequency = 0;
+            // SAFETY: the call writes the one integer it is handed.
+            unsafe { QueryPerformanceFrequency(&mut frequency) };
+            frequency.max(1)
+        });
+        let mut count = 0;
+        // SAFETY: as above.
+        unsafe { QueryPerformanceCounter(&mut count) };
+        (i128::from(count) * 1_000_000_000 / i128::from(frequency)) as i64
+    }
 }
 
 /// Seconds of `CLOCK_MONOTONIC` now.
@@ -67,13 +91,9 @@ pub fn monotonic() -> f64 {
 fn ntp_offset_ns() -> i64 {
     static OFFSET: OnceLock<i64> = OnceLock::new();
     *OFFSET.get_or_init(|| {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: as above, for the wall clock.
-        unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
-        let wall_ns = ts.tv_sec * 1_000_000_000 + ts.tv_nsec;
+        let wall_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| i64::try_from(since.as_nanos()).unwrap_or(0));
         wall_ns + NTP_UNIX_OFFSET as i64 * 1_000_000_000 - monotonic_ns()
     })
 }

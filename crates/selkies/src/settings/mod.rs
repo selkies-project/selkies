@@ -36,6 +36,7 @@ pub mod table;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use log::{error, info, warn};
@@ -80,6 +81,24 @@ pub struct SettingDef {
     /// Listener, filesystem, and lifecycle settings a browser has no use for.
     pub client_excluded: bool,
 }
+
+/// `gamepad_driver` in a build that has Selkies' own driver for Windows to offer
+/// (`crates/selkies-pads/README.md`), in place of the table's, which is what a release has.
+#[cfg(feature = "gamepad-driver")]
+const OWN_GAMEPAD_DRIVER: SettingDef = SettingDef {
+    name: "gamepad_driver",
+    kind: Kind::Enum,
+    default: "selkies",
+    help: "The driver that makes the gamepads on Windows, which has none of its own for it: \"selkies\" uses Selkies' user-mode driver where an administrator installed it (selkies pads install), \"none\" leaves the host without gamepads, which the page says, and \"vigembus\" uses ViGEmBus where it is installed, a kernel driver nobody maintains any more, so a defect in it is one of the whole machine. Selkies neither brings it nor uses it unasked where it is installed. No effect elsewhere.",
+    env_vars: &[],
+    allowed: &["selkies", "none", "vigembus"],
+    value_range: None,
+    min: None,
+    max: None,
+    default_value: None,
+    sensitive: false,
+    client_excluded: true,
+};
 
 /// A number that keeps whether it was integral, for a range bound.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -498,6 +517,29 @@ pub struct Settings {
     pub unknown_args: Vec<String>,
 }
 
+/// The settings that name a file with a secret in it. On Windows such a file is read only where no
+/// other account may read it, and a service is installed with none that several may.
+pub const SECRET_FILES: [&str; 4] = [
+    "basic_auth_password_file",
+    "tokens_file",
+    "https_key",
+    "rtc_config_json",
+];
+
+/// The text of the file at `path`, which holds a secret. Whoever set its mode decided who reads it.
+#[cfg(target_os = "linux")]
+fn read_secret(path: &Path) -> std::io::Result<String> {
+    std::fs::read_to_string(path)
+}
+
+/// The text of the file at `path`, which holds a secret: refused where another account may read or
+/// change it, since a file takes the readers of its folder, and in most folders those are everyone.
+#[cfg(windows)]
+fn read_secret(path: &Path) -> std::io::Result<String> {
+    use selkies_winsec::files::{Others, open_checked};
+    std::io::read_to_string(open_checked(path, Others::MayNothing)?)
+}
+
 fn definition(name: &str) -> Option<&'static SettingDef> {
     DEFINITIONS.iter().find(|d| d.name == name)
 }
@@ -511,11 +553,55 @@ fn items(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The command line's raw value for each setting: `--name value`, `--name=value`, the
-/// underscore spelling, a unique prefix as argparse takes one, and a bare bool flag as
-/// `true`. Tokens no setting takes are returned for the warning.
-fn scan_args(args: &[String]) -> (HashMap<&'static str, String>, Vec<String>) {
-    let mut found = HashMap::new();
+/// The command line's raw value for each setting, the last one given where there are several.
+/// Tokens no setting takes are returned for the warning.
+pub(crate) fn scan_args(args: &[String]) -> (HashMap<&'static str, String>, Vec<String>) {
+    let (found, unknown) = scan_each(args);
+    let found = found.into_iter().map(|(def, value)| (def.name, value));
+    (found.collect(), unknown)
+}
+
+/// Why `args` may not be where every account reads them, as it does the arguments of a service: one
+/// is a secret, or an address that carries one, or no setting takes it, which a misspelled secret
+/// looks like. The names are resolved as the server resolves them, and no value is repeated.
+pub fn refuse_open_args(args: &[String]) -> Result<(), String> {
+    let (found, unknown) = scan_each(args);
+    for (def, value) in found {
+        let name = def.name;
+        // The address of a webhook is often all that a sender needs.
+        if (def.sensitive && !SECRET_FILES.contains(&name)) || name == "audit_webhook_url" {
+            return Err(format!("{name} is a secret"));
+        }
+        if holds_credentials(&value) {
+            return Err(format!(
+                "the address in {name} carries a user or a query, which may be a secret"
+            ));
+        }
+    }
+    match unknown.first() {
+        Some(token) if token.starts_with("--") => {
+            let name = token.split('=').next().unwrap_or_default();
+            Err(format!("no setting is called {name}"))
+        }
+        Some(_) => Err("one of these belongs to no setting".to_string()),
+        None => Ok(()),
+    }
+}
+
+/// Whether a URL in `value` names a user or has something behind its path, where tokens go.
+fn holds_credentials(value: &str) -> bool {
+    value.split("://").skip(1).any(|rest| {
+        let rest = rest.split_whitespace().next().unwrap_or_default();
+        let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+        authority.contains('@') || rest.contains(['?', '#'])
+    })
+}
+
+/// Each setting the command line names with its raw value, in order: `--name value`,
+/// `--name=value`, the underscore spelling, a unique prefix as argparse takes one, and a bare bool
+/// flag as `true`. Tokens no setting takes come back beside them.
+fn scan_each(args: &[String]) -> (Vec<(&'static SettingDef, String)>, Vec<String>) {
+    let mut found = Vec::new();
     let mut unknown = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -562,9 +648,37 @@ fn scan_args(args: &[String]) -> (HashMap<&'static str, String>, Vec<String>) {
                 }
             }
         };
-        found.insert(def.name, value);
+        found.push((def, value));
     }
     (found, unknown)
+}
+
+/// The built-in default of `def` as text.
+#[cfg(target_os = "linux")]
+fn default_text(def: &SettingDef, _env: &dyn Fn(&str) -> Option<String>) -> String {
+    def.default.to_string()
+}
+
+/// The built-in default of `def` as text. Where the table's is a path of Unix it is one in the state
+/// directory here, as the environment `env` reads places it, or none where that names no place; no
+/// certificate is configured, so one is made; no playback device is named, so what all of them play
+/// is recorded; and the interfaces have the names of Windows.
+#[cfg(windows)]
+fn default_text(def: &SettingDef, env: &dyn Fn(&str) -> Option<String>) -> String {
+    let name = match def.name {
+        "https_cert" | "https_key" | "audio_device_name" => return String::new(),
+        "rtc_config_json" => "rtc.json",
+        "app_ready_file" => "appready",
+        "webrtc_statistics_dir" => "statistics",
+        // The switches whose networks Windows translates: Hyper-V's, WSL's, and that of containers.
+        "webrtc_ignore_interfaces" => {
+            return "vEthernet (Default Switch), vEthernet (WSL*, vEthernet (nat)".to_string();
+        }
+        _ => return def.default.to_string(),
+    };
+    selkies_winsec::files::state_dir_in(|name| env(name).map(Into::into))
+        .map(|dir| dir.join(name).to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 impl Settings {
@@ -604,10 +718,10 @@ impl Settings {
             let mut raw = cli_val
                 .or(std_env)
                 .or(fallback)
-                .unwrap_or_else(|| def.default.to_string());
+                .unwrap_or_else(|| default_text(def, env));
             if is_override && def.kind != Kind::List && raw.trim().is_empty() {
                 is_override = false;
-                raw = def.default.to_string();
+                raw = default_text(def, env);
             }
             let value = match s.parse_value(def, &raw, &mut is_override) {
                 Ok(v) => v,
@@ -786,6 +900,22 @@ impl Settings {
         }
     }
 
+    /// Another machine's screen (`vnc_url`) needs no compositor here: the session is driven the way
+    /// an X server is, with the machine in its place, whatever `wayland` says.
+    fn resolve_remote_display(&mut self) {
+        if self.vnc_url().is_empty() || !self.bool_setting("wayland").on {
+            return;
+        }
+        info!(target: "settings", "vnc_url names the display; no Wayland compositor is started for it.");
+        self.values.insert(
+            "wayland",
+            Value::Bool(BoolSetting {
+                on: false,
+                locked: true,
+            }),
+        );
+    }
+
     /// Manual-resolution mode follows a positive manual width or height override, or an
     /// explicit `manual_resolution`: 0 is both the built-in default and the no-manual-width
     /// sentinel, so a templated launcher emitting `--manual-width 0` must not lock the display
@@ -816,16 +946,11 @@ impl Settings {
         }
     }
 
-    /// Normalize and cross-check settings whose meaning spans several entries: the subfolder
-    /// stored the one way that composes (empty, or a leading slash and no trailing one), the
-    /// transport mode lowercased, CRF alone where rate control is locked off, the paint-over
-    /// and thread defaults, microphone requiring audio, the clipboard and start policies
-    /// normalized, the TURN username defaulted, and a public listener as the both-family
-    /// wildcard address.
     /// Take the basic-authentication password from `basic_auth_password_file` where no password
     /// was given directly, marking it given so the credential check passes. The file's trailing
-    /// newline is dropped, as an editor or `echo` leaves one; an unreadable or empty file leaves
-    /// the password unset and says why, naming the file and never its content.
+    /// newline is dropped, as an editor or `echo` leaves one; an unreadable or empty file, and
+    /// one [`read_secret`] refuses, leaves the password unset and says why, naming the file and never
+    /// its content.
     fn read_password_file(&mut self) {
         let path = self
             .str_value("basic_auth_password_file")
@@ -834,7 +959,7 @@ impl Settings {
         if path.is_empty() || self.overridden.contains("basic_auth_password") {
             return;
         }
-        match std::fs::read_to_string(&path) {
+        match read_secret(Path::new(&path)) {
             Ok(text) => {
                 let password = text.trim_end_matches(['\n', '\r']).to_string();
                 if password.is_empty() {
@@ -850,8 +975,15 @@ impl Settings {
         }
     }
 
+    /// Normalize and cross-check settings whose meaning spans several entries: the subfolder
+    /// stored the one way that composes (empty, or a leading slash and no trailing one), the
+    /// transport mode lowercased, CRF alone where rate control is locked off, the paint-over
+    /// and thread defaults, microphone requiring audio, the clipboard and start policies
+    /// normalized, the TURN username defaulted, and a public listener as the both-family
+    /// wildcard address.
     fn post_process(&mut self) {
         self.read_password_file();
+        self.resolve_remote_display();
         let subfolder = self
             .str_value("subfolder")
             .trim()
@@ -866,13 +998,12 @@ impl Settings {
             },
         );
 
-        let mode = self.str_value("mode").trim().to_lowercase();
-        if mode != "websockets" && mode != "webrtc" {
+        let mut mode = self.str_value("mode").trim().to_lowercase();
+        if !["websockets", "webtransport", "webrtc"].contains(&mode.as_str()) {
             warn!(target: "settings", "Invalid mode value {:?}; using 'websockets'.", self.str_value("mode"));
-            self.set_str("mode", "websockets".into());
-        } else {
-            self.set_str("mode", mode);
+            mode = "websockets".into();
         }
+        self.set_str("mode", mode);
 
         self.apply_webrtc_encoder_filter();
 
@@ -1092,8 +1223,8 @@ impl Settings {
 
     /// Whether a `video_fullcolor` session on this encoder streams 4:4:4 from this host: by
     /// the encode node's engine where the codec has one and software is not forced, else by
-    /// the build's software encoder. A VA-API engine refuses a 4:4:4 it lacks rather than
-    /// streaming 4:2:0, so that session is the software encoder's too.
+    /// the build's software encoder. VA-API and Media Foundation refuse a 4:4:4 they lack rather
+    /// than streaming 4:2:0, so that session is the software encoder's too.
     pub fn encoder_fullcolor(&self, encoder: &str, use_cpu: bool) -> Option<bool> {
         let backends = self.encoder_backends()?;
         let served = backends.get(codec_for_encoder(&canonical_encoder(encoder)))?;
@@ -1101,7 +1232,10 @@ impl Settings {
             return served.fullcolor.software;
         }
         if served.fullcolor.hardware == Some(false)
-            && served.hardware.as_deref() == Some("vaapi")
+            && matches!(
+                served.hardware.as_deref(),
+                Some("vaapi" | "mediafoundation")
+            )
             && served.fullcolor.software == Some(true)
         {
             return Some(true);
@@ -1435,7 +1569,9 @@ impl Settings {
             }
             let overridden = self.overridden.contains(def.name);
             entry.insert("overridden".into(), json!(overridden));
-            if OPERATOR_LOCKED_WHEN_OVERRIDDEN.contains(&def.name) && overridden {
+            // On Windows the density is the desktop's own, set or not (`display::dpi_fixed`).
+            if OPERATOR_LOCKED_WHEN_OVERRIDDEN.contains(&def.name) && (overridden || cfg!(windows))
+            {
                 entry.insert("locked".into(), json!(true));
             }
             match def.kind {
@@ -1864,6 +2000,8 @@ fn is_redacted_diagnostic_setting(def: &SettingDef) -> bool {
                 | "audit_webhook_token"
                 | "pelorus_api_key"
                 | "pelorus_endpoint"
+                | "vnc_url"
+                | "vnc_username"
                 | "run_after_connect"
                 | "run_after_disconnect"
         )
@@ -1910,6 +2048,36 @@ mod tests {
             let s = parse(&["--video-png-still-max-mib", raw], &env);
             assert_eq!(s.video_png_still_max_mib(), expected);
         }
+    }
+
+    /// A path of Unix would land at the root of whatever drive the server was started on, which every
+    /// account may write.
+    #[cfg(windows)]
+    #[test]
+    fn no_default_is_a_path_of_unix() {
+        let env = |name: &str| (name == "LOCALAPPDATA").then(|| r"C:\Local".to_string());
+        let s = Settings::parse(&[], &env);
+        assert_eq!((s.https_cert(), s.https_key()), ("", ""));
+        assert_eq!(s.rtc_config_json(), r"C:\Local\Selkies\rtc.json");
+        for def in DEFINITIONS {
+            let text = default_text(def, &env);
+            assert!(!text.starts_with('/'), "{}: {text}", def.name);
+        }
+        let args = ["--https-cert=/c.pem".to_string()];
+        assert_eq!(Settings::parse(&args, &env).https_cert(), "/c.pem");
+        assert_eq!(Settings::parse(&[], &|_| None).rtc_config_json(), "");
+    }
+
+    /// The table's is a source of PulseAudio, which WASAPI takes for the ID of an endpoint it does not
+    /// have, so a server nobody named a device to would record nothing.
+    #[cfg(windows)]
+    #[test]
+    fn no_playback_device_is_named_by_default() {
+        let named = |args: &[&str]| parse(args, &[]).audio_device_name().to_string();
+        assert_eq!(named(&[]), "");
+        assert_eq!(named(&["--audio-device-name="]), "");
+        let endpoint = "{0.0.0.00000000}.{5a1cbd3c}";
+        assert_eq!(named(&["--audio-device-name", endpoint]), endpoint);
     }
 
     /// A thread that holds the settings reads them again while a writer waits for the first read
@@ -1992,6 +2160,19 @@ mod tests {
         assert_eq!(s.range_default("framerate"), Some(Num::Int(60)));
         assert_eq!(s.mode(), "websockets");
         assert!(!s.was_provided("port"));
+    }
+
+    #[test]
+    fn vigembus_is_used_only_where_it_is_named() {
+        let driver = |value| parse(&[], value).gamepad_driver().to_string();
+        let own = cfg!(feature = "gamepad-driver");
+        let default = if own { "selkies" } else { "none" };
+        assert_eq!(driver(&[]), default);
+        assert_eq!(driver(&[("SELKIES_GAMEPAD_DRIVER", "auto")]), default);
+        assert_eq!(
+            driver(&[("SELKIES_GAMEPAD_DRIVER", "vigembus")]),
+            "vigembus"
+        );
     }
 
     #[test]
@@ -2113,6 +2294,8 @@ mod tests {
     fn a_password_file_supplies_the_password_a_direct_one_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("password");
+        #[cfg(windows)]
+        drop(selkies_winsec::files::create_private(&file).unwrap());
         std::fs::write(&file, "from-file\n").unwrap();
         let path = file.to_string_lossy().into_owned();
         let read = parse(&["--basic-auth-password-file", &path], &[]);
@@ -2129,6 +2312,93 @@ mod tests {
         );
         assert!(!missing.was_provided("basic_auth_password"));
         assert_eq!(missing.basic_auth_password(), "");
+    }
+
+    /// What a folder in Program Files passes on to a file made in it.
+    #[cfg(windows)]
+    #[test]
+    fn a_password_file_every_account_may_read_leaves_the_password_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("password");
+        std::fs::write(&file, "from-file\n").unwrap();
+        crate::http::testing::let_users_read(&file);
+        let read = parse(
+            &["--basic-auth-password-file", &file.to_string_lossy()],
+            &[],
+        );
+        assert!(!read.was_provided("basic_auth_password"));
+        assert_eq!(read.basic_auth_password(), "");
+        crate::http::require_configured_credentials(&read).unwrap_err();
+    }
+
+    #[test]
+    fn a_secret_is_refused_where_every_account_reads_the_arguments() {
+        let refused = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            refuse_open_args(&args).err()
+        };
+        for args in [
+            &["--port=1", "--basic-auth-password=hunter2"][..],
+            &["--master_token", "hunter2"],
+            // As the server takes them: a prefix no other setting has, and the last of several.
+            &["--master-tok=hunter2"],
+            &["--turn-sh=hunter2"],
+            &["--vnc-url=wss://h/p?vncticket=hunter2"],
+            &[
+                "--vnc-url=wss://h/p?vncticket=hunter2",
+                "--vnc-url=wss://h/p",
+            ],
+            &["--vnc-url", "ws://u:hunter2@h/p"],
+            &["--turn-rest-uri=https://h/turn?key=hunter2"],
+            &["--audit-webhook-url=https://h/services/hunter2"],
+            &["--run-after-connect=curl https://h/x#hunter2"],
+            &["--master-tokn=hunter2"],
+            &["--port=1", "hunter2"],
+        ] {
+            let why = refused(args).unwrap_or_else(|| panic!("{args:?}"));
+            assert!(!why.contains("hunter2"), "{why}");
+        }
+        let open = [
+            "--basic-auth-password-file=C:\\p.txt",
+            "--https-key=C:\\k",
+            "--tokens-file=C:\\t",
+            "--vnc-url=wss://host:5900/path",
+            "--turn-host=turn.example",
+            "--secure-desktop",
+        ];
+        assert_eq!(refused(&open), None);
+    }
+
+    /// A new setting that names a file joins [`SECRET_FILES`], or the ones here that hold none.
+    #[test]
+    fn a_setting_that_names_a_file_says_whether_a_secret_is_in_it() {
+        let open = ["app_ready_file", "https_cert"];
+        for def in DEFINITIONS {
+            let file = ["_file", "_json", "_key", "_cert"]
+                .iter()
+                .any(|end| def.name.ends_with(end));
+            // A key given as it is, and the switches of the keyboard's, name no file.
+            let value = def.kind != Kind::Str || def.name.ends_with("api_key");
+            if file && !value && !open.contains(&def.name) {
+                assert!(SECRET_FILES.contains(&def.name), "{}", def.name);
+            }
+        }
+        for name in SECRET_FILES {
+            assert!(is_redacted_diagnostic_setting(definition(name).unwrap()));
+        }
+    }
+
+    #[test]
+    fn a_mode_is_one_of_three() {
+        for (mode, is) in [
+            ("websockets", "websockets"),
+            ("WebTransport", "webtransport"),
+            (" webrtc ", "webrtc"),
+            ("quic", "websockets"),
+        ] {
+            assert_eq!(parse(&[], &[("SELKIES_MODE", mode)]).mode(), is);
+        }
+        assert_eq!(parse(&[], &[]).mode(), "websockets");
     }
 
     #[test]
@@ -2283,6 +2553,7 @@ mod tests {
     /// The catalog is read from the URL the setting names, from a file where it names a path,
     /// and from a local repository over either, and the page is told the URL only where it reads
     /// one itself.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_apps_catalog_follows_the_setting_and_a_local_repository() {
         let s = parse(&[], &[]);

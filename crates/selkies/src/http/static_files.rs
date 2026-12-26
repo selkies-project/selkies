@@ -21,7 +21,8 @@
 //! revalidates them on every load and never runs an old core under a new page after an upgrade;
 //! what the build names by content hash under `assets/`, and the icons and manifest, keep heuristic
 //! caching. The image that covers an unfocused page ([`UNFOCUSED_IMAGE`]) is revalidated too, so a
-//! deployment's change of it shows. The entry page is also where a browser that arrived on the IPv6
+//! deployment's change of it shows. A host that streams its own monitors has an entry page of its own,
+//! which brings their panels along ([`entry`]). The entry page is also where a browser that arrived on the IPv6
 //! loopback is moved to the IPv4 one ([`super::listen::ipv6_loopback_redirect`]).
 //!
 //! What a deployment brands is served from its settings rather than from a copy of the client
@@ -44,11 +45,14 @@ use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use tower::ServiceExt;
+#[cfg(target_os = "linux")]
 use tower_http::services::fs::{Backend, TokioBackend};
 use tower_http::services::{ServeDir, ServeFile};
 
 use super::embedded::{self, EMBEDDED, EmbeddedClient};
 use super::listen::{ConnInfo, ipv6_loopback_redirect};
+#[cfg(windows)]
+use super::pinned_entry::PinnedEntry;
 use super::{AppState, WEB_CODE};
 use crate::files::confine::{FileRoot, Pinned, realpath};
 
@@ -183,13 +187,14 @@ pub async fn fallback(
         )
             .into_response();
     }
-    if (decoded.is_empty() || decoded == INDEX)
-        && let Some(page) = titled_index(&state.config, client).await
-    {
-        return page;
-    }
-    if decoded.is_empty() {
-        return index(client, &parts).await;
+    if decoded.is_empty() || decoded == INDEX {
+        let page = entry(client, cfg!(windows)).await;
+        if let Some(titled) = titled_index(&state.config, client, page).await {
+            return titled;
+        }
+        if decoded.is_empty() || page != INDEX {
+            return index(client, &parts, page).await;
+        }
     }
     if decoded == MANIFEST {
         return manifest(&state.config, client).await;
@@ -355,9 +360,11 @@ fn pin_inside(root: &Path, name: &str) -> Option<Pinned> {
 /// file alone, so its answers (the directory's 404, the type from the request's name, `HEAD`,
 /// a `Range`, the conditionals) read the object the check resolved, through its
 /// [`Pinned::proc_path`], and never a name looked up again.
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct PinnedEntry(Arc<Pinned>);
 
+#[cfg(target_os = "linux")]
 impl Backend for PinnedEntry {
     type File = <TokioBackend as Backend>::File;
     type Metadata = <TokioBackend as Backend>::Metadata;
@@ -400,12 +407,32 @@ pub async fn loopback_redirect(
 
 /// The client's entry page.
 const INDEX: &str = "index.html";
+/// The entry page that brings the panels of a host's own monitors along
+/// (`web/selkies-dashboard/src/monitors.tsx`).
+const MONITORS_PAGE: &str = "monitors.html";
 
-/// The entry page, `index.html`.
-async fn index(client: &WebClient, parts: &Parts) -> Response {
+/// The entry page `client` has for this host: the one with the panels of a host's own monitors
+/// where the displays are those (`host_monitors`) and the client has one, else [`INDEX`]. No page
+/// loads code later than it opens, since the server may have been replaced by then, so what only
+/// some hosts have comes with a page of theirs.
+async fn entry(client: &WebClient, host_monitors: bool) -> &'static str {
+    if !host_monitors {
+        return INDEX;
+    }
+    let has = match client {
+        WebClient::Embedded(table) => table.get(MONITORS_PAGE).is_some(),
+        WebClient::Directory(root) => tokio::fs::metadata(root.join(MONITORS_PAGE))
+            .await
+            .is_ok_and(|page| page.is_file()),
+    };
+    if has { MONITORS_PAGE } else { INDEX }
+}
+
+/// The entry page, by the `name` [`entry`] gives it.
+async fn index(client: &WebClient, parts: &Parts, name: &'static str) -> Response {
     let mut response = match client {
-        WebClient::Embedded(table) => embedded::serve(table, parts, INDEX).await,
-        WebClient::Directory(root) => serve(ServeFile::new(root.join(INDEX)), parts, INDEX).await,
+        WebClient::Embedded(table) => embedded::serve(table, parts, name).await,
+        WebClient::Directory(root) => serve(ServeFile::new(root.join(name)), parts, name).await,
     };
     no_cache(&mut response);
     response
@@ -418,14 +445,18 @@ async fn index(client: &WebClient, parts: &Parts) -> Response {
 /// The page is built anew for every request, uncompressed and with no validator of the file's:
 /// those describe the file as it is stored, so a browser holding them would keep a page named
 /// by an earlier start of the server.
-async fn titled_index(config: &super::HttpConfig, client: &WebClient) -> Option<Response> {
+async fn titled_index(
+    config: &super::HttpConfig,
+    client: &WebClient,
+    page: &'static str,
+) -> Option<Response> {
     let name = config.app_name();
     if name.is_empty() {
         return None;
     }
     let raw = match client {
-        WebClient::Embedded(table) => table.read(INDEX)?.to_vec(),
-        WebClient::Directory(root) => tokio::fs::read(root.join(INDEX)).await.ok()?,
+        WebClient::Embedded(table) => table.read(page)?.to_vec(),
+        WebClient::Directory(root) => tokio::fs::read(root.join(page)).await.ok()?,
     };
     let page = titled(std::str::from_utf8(&raw).ok()?, name)?;
     let kind = HeaderValue::from_static("text/html; charset=utf-8");
@@ -537,6 +568,27 @@ mod tests {
         assert!(!revalidates("manifest.json"));
     }
 
+    #[tokio::test]
+    async fn a_host_of_monitors_alone_opens_with_their_panels() {
+        let root = crate::http::testing::tempfile_dir("selkies-web-entry-");
+        std::fs::write(root.join("index.html"), "<html>").unwrap();
+        let directory = WebClient::Directory(root.clone());
+        let plain = WebClient::Embedded(embedded::leak(&[("index.html", b"<html>")], 0));
+        let both = [("index.html", &b"<html>"[..]), ("monitors.html", b"<html>")];
+        let both = WebClient::Embedded(embedded::leak(&both, 0));
+        assert_eq!(
+            entry(&directory, true).await,
+            "index.html",
+            "a client without one"
+        );
+        assert_eq!(entry(&plain, true).await, "index.html");
+        std::fs::write(root.join("monitors.html"), "<html>").unwrap();
+        for client in [&directory, &both] {
+            assert_eq!(entry(client, true).await, "monitors.html");
+            assert_eq!(entry(client, false).await, "index.html");
+        }
+    }
+
     fn origin_of(chosen: Option<(WebClient, String)>) -> String {
         chosen.map(|(_, origin)| origin).unwrap_or_default()
     }
@@ -616,8 +668,9 @@ mod tests {
         let (parts, _) = request.body(Body::empty()).unwrap().into_parts();
         let response = serve(service, &parts, rel).await;
         let (status, headers) = (response.status(), response.headers().clone());
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        (status, headers, body.to_vec())
+        let body = response.into_body().collect().await;
+        let body = body.unwrap_or_else(|e| panic!("{method} {rel} {status} {headers:?}: {e}"));
+        (status, headers, body.to_bytes().to_vec())
     }
 
     /// `ServeDir` reading the pinned entry answers as it does looking the name up itself: a
@@ -632,7 +685,10 @@ mod tests {
         std::fs::write(web.join("core.js"), "let core = 1;").unwrap();
         std::fs::write(web.join("macro.docm"), vec![7u8; 4096]).unwrap();
         std::fs::create_dir_all(web.join("sub")).unwrap();
+        #[cfg(target_os = "linux")]
         std::os::unix::fs::symlink("core.js", web.join("alias.js")).unwrap();
+        #[cfg(windows)]
+        std::fs::copy(web.join("core.js"), web.join("alias.js")).unwrap();
         let plain = || ServeDir::new(&web).append_index_html_on_directories(false);
         let (_, first, _) = answer(plain(), &Method::GET, "core.js", &[]).await;
         let etag = first.get("etag").unwrap().to_str().unwrap().to_string();

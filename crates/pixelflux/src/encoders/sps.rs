@@ -670,6 +670,163 @@ impl NoReorder {
     }
 }
 
+/// What a device's stream says about the color its pictures were converted with.
+enum Color {
+    /// No access unit has come back yet, and nothing is on record for this device either, so
+    /// what the stream will say is not known until one arrives.
+    Unknown,
+    /// The device declares its own color, whatever it is, and the stream is left alone.
+    Declared(ColorSignal),
+    /// The device declares nothing and its conversion is on record, so every sequence parameter
+    /// set is written with it on the way out.
+    Writing(ColorSignal),
+    /// The device declares nothing and nothing is known about it, so nothing is claimed.
+    Untagged,
+}
+
+/// The H.264 sequence parameter sets of an encoder that writes its own, as they go out: declaring
+/// the color its pictures were converted with, and bounding reordering at zero ([`NoReorder`]).
+/// The session hands it one picture and takes that picture's unit before the next, so its stream
+/// cannot reorder.
+pub struct DeviceSets {
+    /// What the stream is named as in the log.
+    source: &'static str,
+    color: Color,
+    /// What to declare when the device declares nothing, or `None` for a device off the record.
+    fallback: Option<ColorSignal>,
+    /// A set arrives with every key frame and is identical each time, so it is written once and
+    /// matched by bytes after that.
+    written: Option<(Vec<u8>, Vec<u8>)>,
+    /// Whether the first access unit has settled what the stream says.
+    decided: bool,
+    reorder: NoReorder,
+}
+
+impl DeviceSets {
+    /// The sets of `source`, whose pictures were converted as `fallback` says where that is known.
+    /// Such a stream is described from the start rather than from its first access unit: the
+    /// session line is printed before a frame exists, and a line saying limited range while the
+    /// stream will say full is a line that misleads whoever reads it.
+    pub fn new(source: &'static str, fallback: Option<ColorSignal>) -> Self {
+        Self {
+            source,
+            color: match fallback {
+                Some(signal) => Color::Writing(signal),
+                None => Color::Unknown,
+            },
+            fallback,
+            written: None,
+            decided: false,
+            reorder: NoReorder::new(source, true),
+        }
+    }
+
+    /// The sets of `source`, whose pictures the crate itself converted as `signal` says: every set
+    /// declares that, whatever the encoder wrote.
+    pub fn converted(source: &'static str, signal: ColorSignal) -> Self {
+        Self {
+            decided: true,
+            ..Self::new(source, Some(signal))
+        }
+    }
+
+    /// What the stream says about its color, once an access unit has settled it.
+    pub fn signal(&self) -> Option<ColorSignal> {
+        match self.color {
+            Color::Declared(signal) | Color::Writing(signal) => Some(signal),
+            Color::Unknown | Color::Untagged => None,
+        }
+    }
+
+    /// Learn what the first sequence parameter set says, and write one into every later set when
+    /// the device said nothing and its conversion is on record; then hold every set to a reorder
+    /// bound of zero. None where `unit` goes out as it came.
+    pub fn apply(&mut self, unit: &[u8]) -> Option<Vec<u8>> {
+        let sets = sequence_parameter_sets(unit);
+        if sets.is_empty() {
+            return None;
+        }
+        if !self.decided {
+            self.decided = true;
+            let (start, end) = sets[0];
+            self.color = match read_color(&unit[start..end]) {
+                Some(signal) => {
+                    println!(
+                        "[pixelflux] {} declares its own color: matrix {}, {} range.",
+                        self.source,
+                        signal.matrix,
+                        if signal.full_range { "full" } else { "limited" }
+                    );
+                    Color::Declared(signal)
+                }
+                None => match self.fallback {
+                    Some(signal) => {
+                        println!(
+                            "[pixelflux] {} declares no color; writing matrix {}, {} range into its headers.",
+                            self.source,
+                            signal.matrix,
+                            if signal.full_range { "full" } else { "limited" }
+                        );
+                        Color::Writing(signal)
+                    }
+                    None => {
+                        eprintln!(
+                            "[pixelflux] {} declares no color and none is on record for it; the stream carries none, and a decoder will guess from the frame size.",
+                            self.source
+                        );
+                        Color::Untagged
+                    }
+                },
+            };
+        }
+
+        let mut out: Option<Vec<u8>> = None;
+        let mut copied = 0;
+        for (start, end) in sets {
+            let original = &unit[start..end];
+            let colored = match self.color {
+                Color::Writing(signal) => self.colored(original, signal),
+                _ => None,
+            };
+            let set = colored.as_deref().unwrap_or(original);
+            let Some(replacement) = self.reorder.set(set).or(colored) else {
+                continue;
+            };
+            let out = out.get_or_insert_with(|| Vec::with_capacity(unit.len() + 16 * 4));
+            out.extend_from_slice(&unit[copied..start]);
+            out.extend_from_slice(&replacement);
+            copied = end;
+        }
+        let mut out = out?;
+        out.extend_from_slice(&unit[copied..]);
+        Some(out)
+    }
+
+    /// `original` declaring `signal`, or None where the set cannot be written, in which case it
+    /// is left as it came: a stream that carries no color is watchable, and one carrying a set
+    /// built wrong is not.
+    fn colored(&mut self, original: &[u8], signal: ColorSignal) -> Option<Vec<u8>> {
+        if let Some((was, now)) = &self.written
+            && was == original
+        {
+            return Some(now.clone());
+        }
+        match write_color(original, signal) {
+            Ok(written) => {
+                self.written = Some((original.to_vec(), written.clone()));
+                Some(written)
+            }
+            Err(e) => {
+                if self.written.is_none() {
+                    eprintln!("[pixelflux] The sequence parameter set was left as it came: {e}");
+                    self.color = Color::Untagged;
+                }
+                None
+            }
+        }
+    }
+}
+
 /// The bits `WideFrameNum` adds to `frame_num`: a whole byte, so everything after the field in a
 /// slice moves by one byte and keeps the alignment its entropy coding and trailing bits rest on.
 const WIDER_FRAME_NUM: u32 = 8;

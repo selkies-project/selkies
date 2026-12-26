@@ -6,12 +6,11 @@
 //! `write()` per published frame. It is a best-effort mirror of the ring: an error disables the
 //! sink and is reported once, never failing the camera.
 
-use std::ffi::CStr;
 use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-use super::ring::{RingFormat, V4L2_PIX_FMT_MJPEG};
+use super::ring::{RingFormat, V4L2_PIX_FMT_MJPEG, fourcc_str};
 
 const V4L2_BUF_TYPE_VIDEO_OUTPUT: u32 = 2;
 const V4L2_CAP_VIDEO_OUTPUT: u32 = 0x0000_0002;
@@ -227,13 +226,6 @@ impl V4l2Output {
             self.failed = true;
         }
     }
-}
-
-pub fn fourcc_str(f: u32) -> String {
-    let b = f.to_le_bytes();
-    CStr::from_bytes_until_nul(&[b[0], b[1], b[2], b[3], 0])
-        .map(|c| c.to_string_lossy().into_owned())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

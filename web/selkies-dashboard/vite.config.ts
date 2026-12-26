@@ -5,11 +5,13 @@
  */
 
 import { codecovRollupPlugin } from "@codecov/rollup-plugin"
+import { readFileSync } from "node:fs"
 import path from "path"
 import tailwindcss from "@tailwindcss/vite"
 import react from "@vitejs/plugin-react"
 import { minify } from "html-minifier-next"
 import { defineConfig, loadEnv, type ConfigEnv, type Plugin } from "vite"
+import { pageReload } from "../selkies-web-core/lib/page-reload.ts"
 
 // The build's statistics go to Codecov's bundle analysis where CI hands it the
 // upload token. The plugin is typed for Rollup, whose hooks Vite's bundler runs as they are:
@@ -43,6 +45,24 @@ function minifyHtml(): Plugin {
   }
 }
 
+// The entry page of a host that streams its own monitors: the dashboard's page, starting the
+// dashboard through the entry that brings their panels along (src/monitors.tsx)
+const MONITORS_PAGE = path.resolve(import.meta.dirname, "monitors.html");
+function monitorsPage(): Plugin {
+  return {
+    name: "monitors-page",
+    enforce: "pre",
+    resolveId: (id) => (id === MONITORS_PAGE ? id : undefined),
+    load(id) {
+      if (id !== MONITORS_PAGE) return undefined;
+      const page = readFileSync(path.resolve(import.meta.dirname, "index.html"), "utf8");
+      const own = page.replace("src/main.tsx", "src/monitors.tsx");
+      if (own === page) throw new Error("index.html loads no src/main.tsx");
+      return own;
+    },
+  }
+}
+
 // https://vite.dev/config/
 export default ({ mode }: ConfigEnv) => {
   const env = loadEnv(mode, process.cwd(), '');
@@ -52,7 +72,7 @@ export default ({ mode }: ConfigEnv) => {
   return defineConfig({
     // Relative asset URLs so the dist works when served under a subfolder prefix.
     base: '',
-    plugins: [react(), tailwindcss(), minifyHtml(), ...bundleAnalysis("selkies-dashboard")],
+    plugins: [monitorsPage(), react(), tailwindcss(), pageReload(), minifyHtml(), ...bundleAnalysis("selkies-dashboard")],
     resolve: {
       alias: {
         "@": path.resolve(import.meta.dirname, "./src"),
@@ -70,9 +90,11 @@ export default ({ mode }: ConfigEnv) => {
       target: 'chrome94',
       chunkSizeWarningLimit: 1000,
       rollupOptions: {
-        // Two pages: the dashboard, and the Pelorus chat on a page of its own at pelorus/.
+        // Three pages: the dashboard, the dashboard of a host's own monitors, and the Pelorus
+        // chat on a page of its own at pelorus/.
         input: {
           main: path.resolve(import.meta.dirname, "index.html"),
+          monitors: MONITORS_PAGE,
           pelorus: path.resolve(import.meta.dirname, "pelorus/index.html"),
         },
         output: {

@@ -40,7 +40,7 @@ use crate::audio::{AudioEngine, AudioPacket};
 use crate::display::capture::{DisplayCapture as CaptureParams, populate_capture_settings};
 use crate::settings::{encoder_for_codec, settings};
 use crate::stats::StreamWatch;
-use crate::webrtc::media::{VideoClock, encoded_frame};
+use crate::webrtc::media::{SizeNotice, VideoClock, encoded_frame};
 use crate::webrtc::peer::AudioSample;
 use crate::ws::host::CaptureHandle;
 use crate::ws::protocol::fps_label;
@@ -52,6 +52,8 @@ const FIRST_FRAME_WAIT: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, PartialEq)]
 pub struct PipelineConfig {
     pub display_id: String,
+    /// The host's monitor to capture, where the displays are those.
+    pub monitor: Option<u32>,
     pub encoder: String,
     pub framerate: f64,
     pub video_bitrate: f64,
@@ -139,6 +141,10 @@ pub trait MediaPipeline: Send + Sync {
     fn set_link_rate(&self, kbps: i64);
     fn set_scale(&self, scale: f64);
     fn scale(&self) -> f64;
+    /// Desktop pixels per stream pixel on each axis, where the capture scales what it streams.
+    fn video_to_native_scale(&self) -> Option<(f64, f64)> {
+        None
+    }
     /// Push the cursor cap and other tunables to the running capture.
     fn refresh_tunables(&self);
     /// Stream statistics, read by the stats tick.
@@ -308,6 +314,7 @@ impl PixelPipeline {
         let params = CaptureParams {
             display_id: c.display_id.clone(),
             is_wayland: s.wayland().on,
+            monitor: c.monitor,
             scale: c.scale,
             framerate: c.framerate,
             display_fps: c.framerate,
@@ -338,6 +345,7 @@ impl PixelPipeline {
         let display = self.live.lock().config.display_id.clone();
         let this = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut size = SizeNotice::default();
             loop {
                 match rx.recv().await {
                     Ok(batch) => {
@@ -346,6 +354,9 @@ impl PixelPipeline {
                             host.still(&display, &batch.still);
                         }
                         for frame in &batch.frames {
+                            if let Some(notice) = size.check(&frame.data) {
+                                warn!(target: "webrtc", "Display '{display}': {notice}");
+                            }
                             let mapped = encoded_frame(frame, &mut clock.lock());
                             let Some(mapped) = mapped else { continue };
                             if mapped.keyframe
@@ -1026,6 +1037,10 @@ impl MediaPipeline for Handle {
 
     fn scale(&self) -> f64 {
         self.0.live.lock().config.scale
+    }
+
+    fn video_to_native_scale(&self) -> Option<(f64, f64)> {
+        self.0.capture.video_to_native_scale()
     }
 
     fn refresh_tunables(&self) {

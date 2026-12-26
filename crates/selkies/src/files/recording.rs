@@ -22,9 +22,9 @@
 //! `path`, its `files`, and the `recording.start` audit event carry. A start refused after its
 //! file was made leaves that new file, empty, and every other as it was. The audio track is
 //! read from an Ogg Opus socket served by a pcmflux capture of the session's sink that runs for
-//! the recorder alone; unlike the live streams' captures it encodes silence rather than gating
-//! it, so the track spans the recording instead of stopping at every silence. A capture that
-//! does not start leaves the recording video-only.
+//! the recorder alone, on Windows from that capture itself; unlike the live streams' captures it
+//! encodes silence rather than gating it, so the track spans the recording instead of stopping
+//! at every silence. A capture that does not start leaves the recording video-only.
 //!
 //! A screenshot is a PNG of one display by pixelflux: on X11 the root, which holds every
 //! display, with the cursor drawn in; on Wayland the output, with the cursor where the stream
@@ -32,7 +32,7 @@
 //! too busy for or that timed out is a 503 to retry. A screenshot handed out is on the audit
 //! trail with the role that took it; the refusals are not.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
@@ -43,18 +43,9 @@ use serde_json::{Value as Json, json};
 use pixelflux::computer_use::mp4_name;
 
 use super::confine::{Confined, FileRoot, WalkError};
+use super::recorder::{display_name, requested_screen, start_recording_audio, start_screens};
 use super::{FilesState, body_bytes, query_param, text};
 use crate::http::auth::{Grant, Principal};
-
-/// The display name a recorded screen goes by, the screenshot query's: `primary` for the
-/// session's screen (and the view of it the primary streams), `display<id>` for the others.
-fn display_name(display_id: u32) -> String {
-    if display_id <= 1 {
-        "primary".to_string()
-    } else {
-        format!("display{display_id}")
-    }
-}
 
 /// One file of a recording as JSON.
 fn file_json(f: &pixelflux::recorder::RecordedFile) -> Json {
@@ -99,7 +90,7 @@ pub fn status_json(s: &pixelflux::recorder::RecordingStatus) -> Json {
 /// session token that reaches this endpoint carries no authority over the rest of the
 /// filesystem.
 pub fn recording_target(root: &FileRoot, name: &str) -> Option<Confined> {
-    if Path::new(name).is_absolute() {
+    if Path::new(name).has_root() {
         return None;
     }
     let target = root.resolve_file_path(name)?;
@@ -147,14 +138,7 @@ pub async fn handle_recording_start(
             Err(_) => return text(StatusCode::BAD_REQUEST, "Body is not JSON"),
         }
     };
-    // The screenshot query's names; X11 records the root, which holds every display.
-    let display_id = if !state.config.wayland || display.is_empty() {
-        None
-    } else if display == "primary" {
-        Some(0)
-    } else {
-        state.hooks.lock().wayland_output_id.map(|f| f(&display))
-    };
+    let display_id = requested_screen(&state, &display);
     let name = if requested.is_empty() {
         format!(
             "recording-{}.mp4",
@@ -178,13 +162,13 @@ pub async fn handle_recording_start(
     if pixelflux::recording_status().is_some_and(|s| s.active) {
         return refused("a recording is already active");
     }
-    let audio_socket = start_recording_audio(&state, &mut audio).await;
+    let track = start_recording_audio(&state, &mut audio).await;
     let path = target.as_path().to_string_lossy().into_owned();
     let started = {
-        let (root, path, socket) = (state.root.clone(), path.clone(), audio_socket.clone());
+        let (root, path) = (state.root.clone(), path.clone());
         tokio::task::spawn_blocking(move || {
             let dir = root.pin_parent(&target).map_err(walk_error);
-            pixelflux::start_recording_screens(dir, path, display_id, &socket)
+            start_screens(dir, path, display_id, track)
         })
         .await
     };
@@ -193,7 +177,7 @@ pub async fn handle_recording_start(
         Ok(Err(e)) => {
             stop_recording_audio(&mut audio).await;
             let reason = e.to_string();
-            if reason.starts_with("no wayland output") {
+            if reason.starts_with("no wayland output") || reason.starts_with("no Windows display") {
                 log::warn!(target: "server", "Recording of display {display:?} refused: {reason}");
                 return text(StatusCode::NOT_FOUND, "No such display");
             }
@@ -251,72 +235,6 @@ fn refused(reason: &str) -> Response {
         StatusCode::CONFLICT,
         "Recording request refused; the server log names the reason",
     )
-}
-
-/// The Ogg Opus socket a recording's audio track is read from, served by a pcmflux capture of
-/// the session's sink with no sink callback, so no frame passes through this process; empty
-/// for a video-only recording: audio off, or a capture that does not start. The capture is left
-/// in `audio`, the locked [`FilesState::recording_audio`].
-async fn start_recording_audio(
-    state: &Arc<FilesState>,
-    audio: &mut Option<pcmflux::AudioCapture>,
-) -> String {
-    let config = &state.config;
-    if !config.audio_enabled {
-        return String::new();
-    }
-    let runtime = std::env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|r| !r.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let socket = runtime.join(format!("selkies-record-audio-{}.sock", std::process::id()));
-    let settings = pcmflux::AudioCaptureSettings {
-        device_name: (!config.audio_device_name.is_empty())
-            .then(|| config.audio_device_name.clone()),
-        sample_rate: 48_000,
-        channels: config.audio_channels,
-        opus_bitrate: config.audio_bitrate,
-        frame_duration_ms: 20.0,
-        use_vbr: true,
-        use_silence_gate: false,
-        latency_ms: 10,
-        output_socket: socket.to_string_lossy().into_owned(),
-        ..pcmflux::AudioCaptureSettings::default()
-    };
-    let provisioner = state.hooks.lock().capture_sink.clone();
-    if let Some(provisioner) = provisioner {
-        provisioner
-            .ensure_capture_sink(&config.audio_device_name)
-            .await;
-    }
-    let started = tokio::task::spawn_blocking(move || {
-        let capture = pcmflux::AudioCapture::new();
-        let result = capture.start(&settings, None);
-        (capture, result, settings.output_socket)
-    })
-    .await;
-    let Ok((capture, result, socket)) = started else {
-        return String::new();
-    };
-    let failure = match result {
-        Err(e) => Some(e.to_string()),
-        Ok(()) if capture.state() == pcmflux::State::Failed || capture.last_error().is_some() => {
-            Some(format!(
-                "capture {}: {}",
-                capture.state().as_str(),
-                capture.last_error().unwrap_or_default()
-            ))
-        }
-        Ok(()) => None,
-    };
-    if let Some(reason) = failure {
-        log::warn!(target: "server", "Recording without audio: {reason}");
-        let _ = tokio::task::spawn_blocking(move || capture.stop()).await;
-        return String::new();
-    }
-    *audio = Some(capture);
-    socket
 }
 
 /// Stop the recording's audio capture, if one runs.
@@ -390,12 +308,15 @@ mod tests {
         for name in ["", ".", "sub/.."] {
             assert_eq!(target(name), None, "the directory itself: {name:?}");
         }
-        std::os::unix::fs::symlink(base.parent().unwrap(), base.join("away")).unwrap();
-        assert_eq!(
-            target("away/take.mp4"),
-            None,
-            "a symlinked parent pointing outside"
-        );
+        #[cfg(target_os = "linux")]
+        {
+            std::os::unix::fs::symlink(base.parent().unwrap(), base.join("away")).unwrap();
+            assert_eq!(
+                target("away/take.mp4"),
+                None,
+                "a symlinked parent pointing outside"
+            );
+        }
         assert_eq!(
             target("gone/../../take.mp4"),
             None,

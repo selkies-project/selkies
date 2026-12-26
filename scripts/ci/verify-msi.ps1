@@ -1,0 +1,127 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Prove the Windows program and its installer on a machine that has neither, as
+# an administrator. The bare program says its version. Then the installer
+# refuses a folder it did not make, puts the programs in without a service or a
+# firewall rule, and is removed; puts them in with both, repairs them, is
+# upgraded with the arguments of the service kept, and is removed with nothing
+# left behind but the user's own files. The programs state one product, version,
+# and publisher.
+#
+# Usage: verify-msi.ps1 <folder of the program and the installer> <folder of a later installer>
+param([Parameter(Mandatory)][string]$Media, [Parameter(Mandatory)][string]$Later)
+$ErrorActionPreference = 'Stop'
+
+$folder = Join-Path $env:ProgramFiles 'Selkies'
+$first = (Get-Item "$Media/*.msi").FullName
+$second = (Get-Item "$Later/*.msi").FullName
+$log = Join-Path ([IO.Path]::GetTempPath()) 'selkies-msi.log'
+
+function Assert([bool]$holds, [string]$what) {
+    if (-not $holds) { throw "not so: $what" }
+    Write-Host "ok: $what"
+}
+
+# Run Windows Installer without a dialog, and show its log where it ends with another code
+function Invoke-Installer([string]$arguments, [int]$expected = 0) {
+    $run = Start-Process msiexec.exe "$arguments /qn /l*v `"$log`"" -Wait -PassThru
+    if ($run.ExitCode -ne $expected) { Get-Content $log | Select-Object -Last 200 | Write-Host }
+    Assert ($run.ExitCode -eq $expected) "msiexec $arguments ends with $expected (it was $($run.ExitCode))"
+}
+
+function Get-Rules { @(Get-NetFirewallRule -DisplayName Selkies -ErrorAction SilentlyContinue) }
+function Get-Installed { Get-CimInstance Win32_Service -Filter "Name='Selkies'" }
+
+function Assert-Gone {
+    Assert (-not (Test-Path $folder)) 'the folder is gone'
+    Assert ($null -eq (Get-Installed)) 'no service is left'
+    Assert ((Get-Rules).Count -eq 0) 'no firewall rule is left'
+    Assert (-not (Test-Path 'HKLM:\Software\Selkies')) 'no key is left'
+    Assert (-not (Test-Path (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Selkies password.lnk'))) 'no shortcut is left'
+}
+
+$version = & (Get-Item "$Media/*.exe").FullName --version
+Assert ($LASTEXITCODE -eq 0 -and "$version" -match 'selkies .* web client: embedded') "the program runs: $version"
+
+# A signature is held to these fields, so every program states the same: the version in the files' names
+$expected = (Get-Item "$Media/*.exe").BaseName -replace '^selkies-(.+)-x86_64$', '$1'
+function Assert-Fields([string]$program) {
+    $fields = (Get-Item $program).VersionInfo
+    Assert ($fields.ProductName -eq 'Selkies' -and $fields.CompanyName -eq 'Selkies Project') "$program names its product and publisher"
+    Assert ($fields.ProductVersion -eq $expected -and $fields.FileVersion -eq $expected) `
+        "$program is of version $expected (it says $($fields.ProductVersion) and $($fields.FileVersion))"
+}
+Assert-Fields (Get-Item "$Media/*.exe").FullName
+
+New-Item -ItemType Directory $folder | Out-Null
+Set-Content (Join-Path $folder 'version.dll') 'x'
+Invoke-Installer "/i `"$first`"" 1603
+Assert ([bool](Select-String -Quiet -SimpleMatch 'was not made by this installer' $log)) 'a folder made by hand is refused, and the log says so'
+Remove-Item -Recurse $folder
+
+Invoke-Installer "/i `"$first`""
+foreach ($program in 'selkies.exe', 'selkies-display-agent.exe') { Assert-Fields (Join-Path $folder $program) }
+Assert ($null -eq (Get-Installed)) 'nobody asked for the service'
+Assert ((Get-Rules).Count -eq 0) 'nobody asked for the firewall rule'
+Invoke-Installer "/i `"$first`" ADDLOCAL=Service"
+$path = (Get-Installed).PathName
+Assert ($path -notmatch '--public') "the service alone answers this computer alone: $path"
+Invoke-Installer "/x `"$first`""
+Assert-Gone
+
+Invoke-Installer "/i `"$first`" ADDLOCAL=ALL"
+$service = Get-Installed
+Assert ($service.State -eq 'Running') 'the service runs'
+Assert ($service.PathName.StartsWith("`"$folder\selkies.exe`" ")) "its path is quoted: $($service.PathName)"
+$rules = Get-Rules
+Assert ($rules.Count -eq 2) 'there are two rules, TCP and UDP'
+Assert ($service.PathName -match ' --public --enable-https ') 'the service beside them answers other computers, over HTTPS'
+foreach ($rule in $rules) {
+    $program = ($rule | Get-NetFirewallApplicationFilter).Program
+    Assert ($rule.Profile -eq 'Private' -and $rule.Direction -eq 'Inbound' -and $program -eq "$folder\selkies.exe") `
+        "a rule is for $program in private networks alone"
+}
+$changes = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+$others = (Get-Acl $folder).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object {
+    # Users, whoever is signed in, and everyone
+    $_.IdentityReference.Value -in 'S-1-5-32-545', 'S-1-5-11', 'S-1-1-0' -and ($_.FileSystemRights -band $changes)
+}
+Assert ($null -eq $others) 'users only read the folder'
+
+Remove-Item (Join-Path $folder 'LICENSE.txt')
+Invoke-Installer "/fomus `"$first`""
+Assert (Test-Path (Join-Path $folder 'LICENSE.txt')) 'a repair brings a file back'
+Assert ((Get-Installed).ProcessId -eq $service.ProcessId) 'a repair leaves the service running'
+
+& "$folder\selkies.exe" service uninstall
+& "$folder\selkies.exe" service install --port 8099 --basic-auth-password-file AppData\Local\Selkies\password.txt
+Assert ($LASTEXITCODE -eq 0) 'the service is installed with arguments of our own'
+$path = (Get-Installed).PathName
+Get-Rules | Where-Object { ($_ | Get-NetFirewallPortFilter).Protocol -eq 'TCP' } | Set-NetFirewallRule -RemoteAddress 192.0.2.1
+Invoke-Installer "/i `"$second`""
+$service = Get-Installed
+Assert ($service.PathName -eq $path) "an upgrade keeps the arguments: $path"
+Assert ($service.State -eq 'Running') 'the service runs after the upgrade'
+Assert ((Get-Rules).Count -eq 2) 'the rules are there once after the upgrade'
+Assert ('192.0.2.1' -in (Get-Rules | Get-NetFirewallAddressFilter).RemoteAddress) 'a rule that was narrowed stays narrow'
+Invoke-Installer "/i `"$first`"" 1603
+Assert ((Get-Installed).State -eq 'Running') 'an older version is refused and changes nothing'
+Invoke-Installer "/i `"$second`" REMOVE=Service"
+Assert ($null -eq (Get-Installed)) 'the service alone is removed'
+Invoke-Installer "/i `"$second`" ADDLOCAL=Service"
+Assert ((Get-Installed).PathName -match ' --public --enable-https ') 'one made beside rules that are there answers other computers too'
+# What a server started by hand leaves: a rule Windows made as it asked, which has the path in lower
+# case, and what is kept of the user
+$rule = @{ DisplayName = 'selkies.exe'; Program = "$folder\selkies.exe".ToLower(); Direction = 'Inbound'; Action = 'Block' }
+New-NetFirewallRule @rule | Out-Null
+$kept = Join-Path $env:LOCALAPPDATA 'Selkies'
+'the password' | & "$folder\selkies.exe" service password
+Assert ($LASTEXITCODE -eq 0 -and (Test-Path "$kept\password.txt")) 'a password is kept'
+Set-Content "$kept\rtc.json" '{}'
+Invoke-Installer "/x `"$second`""
+Assert-Gone
+Assert (@(Get-NetFirewallRule -DisplayName selkies.exe -ErrorAction SilentlyContinue).Count -eq 0) 'nor the rule Windows made'
+Assert (-not (Test-Path "$kept\password.txt")) 'the password is gone'
+Assert (Test-Path "$kept\rtc.json") "the user's own file stays"

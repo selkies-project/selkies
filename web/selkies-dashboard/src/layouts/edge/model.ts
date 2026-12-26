@@ -54,7 +54,7 @@
 import * as React from "react";
 import { fractionOf, place, type Point, type Size } from "@/panels/anchor";
 import type { Side } from "@/panels/toolbox";
-import { getPrefixedKey } from "@/utils";
+import { getPrefixedKey, storeItem } from "@/utils";
 
 /** The edge of the window the button is docked on. */
 export type Placement = "top" | "bottom" | "left" | "right";
@@ -556,8 +556,8 @@ function readDock(): Dock {
 export function useDock(): [Dock, (dock: Dock) => void] {
   const [dock, setDock] = React.useState<Dock>(readDock);
   React.useEffect(() => {
-    localStorage.setItem(getPrefixedKey("edge_placement"), dock.placement);
-    localStorage.setItem(getPrefixedKey("edge_offset"), String(dock.offset));
+    storeItem(getPrefixedKey("edge_placement"), dock.placement);
+    storeItem(getPrefixedKey("edge_offset"), String(dock.offset));
   }, [dock]);
   return [dock, setDock];
 }

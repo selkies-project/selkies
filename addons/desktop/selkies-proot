@@ -15,10 +15,10 @@
 # runs it at every start, so `proot-apps` in a terminal works before the panel
 # was ever opened and follows the image's release after an update.
 #
-# proot also stands in for bubblewrap when it is started as `bwrap`, so the
-# link gets that name too: the sandboxes applications build with bubblewrap
-# (Steam's runtime, a Flatpak) need user namespaces a container does not
-# grant, and proot's take none.
+# proot also stands in for bubblewrap when it is started as `bwrap`, so where
+# it runs the link gets that name too: the sandboxes applications build with
+# bubblewrap (Steam's runtime, a Flatpak) need user namespaces a container does
+# not grant, and proot's take none.
 
 set -eu
 
@@ -31,6 +31,12 @@ bin="${HOME}/.local/bin"
 # proot-apps), and an `ln -sf` of one finds the name the other just made.
 link_name() {
     ln -sfn "$1" "$2.link.$$" && mv -fT "$2.link.$$" "$2"
+}
+
+# A proot that cannot start a guest here leaves nothing for the panel to
+# install or launch.
+proot_runs() {
+    [ -x "${bin}/proot" ] && "${bin}/proot" -0 /bin/true > /dev/null 2>&1
 }
 
 if [ -d "${staging}" ]; then
@@ -46,17 +52,19 @@ if [ -d "${staging}" ]; then
     if [ -x "${capable}" ] && "${capable}" -0 /bin/true > /dev/null 2>&1; then
         link_name "${capable}" "${bin}/proot"
     fi
-    # A bwrap the user put there themselves is theirs
+    # A bwrap the user put there themselves is theirs. Where proot cannot run,
+    # the link would only hide the system's bwrap: an application can do
+    # without a sandbox the kernel refuses, as GTK's image loader does, but not
+    # with one that does not start, and Firefox goes down with that loader. A
+    # home that is kept can hold the link of an earlier start.
     if [ ! -e "${bin}/bwrap" ] && [ ! -L "${bin}/bwrap" ] || [ "$(readlink "${bin}/bwrap")" = "proot" ]; then
-        link_name proot "${bin}/bwrap"
+        if proot_runs; then
+            link_name proot "${bin}/bwrap"
+        else
+            rm -f "${bin}/bwrap"
+        fi
     fi
 fi
-
-# A proot that cannot start a guest here leaves nothing for the panel to
-# install or launch.
-proot_runs() {
-    [ -x "${bin}/proot" ] && "${bin}/proot" -0 /bin/true > /dev/null 2>&1
-}
 
 # proot's own reason comes first: it names what this host refused.
 explain_denial() {

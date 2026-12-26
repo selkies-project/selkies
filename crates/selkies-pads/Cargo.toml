@@ -1,0 +1,44 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+[package]
+name = "selkies-pads"
+description = "Selkies' virtual gamepads on Windows: what the server and the user-mode driver say to each other, and what each pad is as a HID device."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The C interface driver/driver.c calls, for the static library driver/build.ps1 links into it
+driver = []
+# The requests of a client, for the server and the tests: needs the standard library
+client = ["dep:windows"]
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", optional = true, features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
+
+# What tests/installed.rs, which runs on a Windows with the driver, asks Windows for besides
+[target.'cfg(windows)'.dev-dependencies]
+selkies-winsec = { path = "../selkies-winsec" }
+windows = { version = "0.62", features = [
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Devices_Properties",
+    "Win32_UI_Input_XboxController",
+] }
+
+[[test]]
+name = "installed"
+required-features = ["client"]

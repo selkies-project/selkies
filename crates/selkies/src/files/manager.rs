@@ -20,14 +20,13 @@
 //! Another site's page is refused a new folder too: a form posting `text/plain` needs no
 //! preflight, and the browser attaches a cached Basic login to it.
 
-use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use nix::sys::stat::{Mode, mkdirat};
+use selkies_confine::dir;
 use serde_json::json;
 
 use super::confine::{BrowseError, WalkError, browse_dir};
@@ -120,11 +119,7 @@ pub async fn handle_mkdir(
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
         };
         let parent = root.open_dir_fd(dirs, true)?;
-        mkdirat(
-            parent.as_fd(),
-            leaf.as_str(),
-            Mode::from_bits_truncate(0o777),
-        )?;
+        dir::make_directory(&parent, leaf)?;
         Ok(())
     })
     .await;

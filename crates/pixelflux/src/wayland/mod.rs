@@ -9,12 +9,16 @@
 //! `frontend` owns the compositor state machine, protocol handlers, and input routing.
 //! `cursor` resolves Wayland cursor shapes to PNG images for the Python callback.
 
+/// The handle to the process's one compositor, and the registry of its captures.
+pub mod compositor;
 /// Wayland cursor shape to PNG resolution and the cursor delivery worker.
 pub mod cursor;
 /// Data-control clipboard client bridging a nested app compositor's selection.
 pub mod dcclient;
 /// libei (EIS) input injection over a portal session's `ConnectToEIS` socket.
 pub mod eiclient;
+/// The host's keymap with spare keys bound to text its layouts lack, for the EIS keyboard.
+pub(crate) mod eikeymap;
 /// Fake-input client delivering relative pointer motion into a nested KWin session.
 pub mod ficlient;
 /// `zwlr_foreign_toplevel_manager_v1`, the window list a taskbar reads and acts on.
@@ -42,6 +46,8 @@ pub mod portal;
 pub mod pwcapture;
 /// `zwp_text_input_v3`: the focused text field's caret, for a remote input method.
 pub mod text_input;
+/// The compositor's thread: rendering, readback, and the captures it serves.
+pub mod thread;
 /// Virtual-keyboard client for typing into a nested app compositor's socket.
 pub mod vkclient;
 /// Shared plumbing for outbound Wayland client connections.

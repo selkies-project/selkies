@@ -1,0 +1,21 @@
+pcm_pulse: wait for the first timing information in snd_pcm_delay
+
+pa_stream_get_latency() returns -PA_ERR_NODATA until the stream has some,
+which the plugin compared with PA_ERR_NODATA, so an application that asked
+for the delay before its first write got an input/output error in place of
+the wait written below. Upstream commit
+811c2ce69d1265ace42a05ef045ca1b4ed72e01c.
+
+diff --git a/pulse/pcm_pulse.c b/pulse/pcm_pulse.c
+index a201bf9..e05eaa5 100644
+--- a/pulse/pcm_pulse.c
++++ b/pulse/pcm_pulse.c
+@@ -396,7 +396,7 @@ static int pulse_delay(snd_pcm_ioplug_t * io, snd_pcm_sframes_t * delayp)
+ 
+ 		err = pa_stream_get_latency(pcm->stream, &lat, NULL);
+ 		if (err) {
+-			if (err != PA_ERR_NODATA) {
++			if (err != -PA_ERR_NODATA) {
+ 				err = -EIO;
+ 				goto finish;
+ 			}

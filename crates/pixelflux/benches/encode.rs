@@ -6,8 +6,9 @@
 
 //! What a software encode costs a frame, timed for CodSpeed: one frame through the X11
 //! host-frame pipeline a capture runs (`X11Pipeline::process_reported`, the path of a shared
-//! framebuffer, handed the blocks the frame changed), for JPEG stripes, x264 at a UMH motion
-//! search range of 16 and of 64 pixels, and libvpx's VP9.
+//! framebuffer, handed the blocks the frame changed), for JPEG stripes, x264 at fixed UMH
+//! motion search ranges of 16 and 64 pixels plus the default adaptive 28/64 range, and libvpx's
+//! VP9.
 //!
 //! The screens are the cleanup measurements' (`pixelflux::fixtures`): a document scrolling 4,
 //! 40, and 96 rows a frame under a still title bar, coded at a constant quality (CRF 25, JPEG
@@ -21,7 +22,7 @@
 //! (`paint_over_trigger_frames`), each checked to come out coded by a software encoder. The
 //! frames go on from there, drawn outside the timed call, so every timed frame is a new one
 //! predicted from the frame before. x264's range is set for the thread before its session opens
-//! (`set_x264_me_range`), and every benchmark sets its own.
+//! (`set_x264_me_range` and `set_x264_adaptive_me_narrow`), and every benchmark sets its own.
 //!
 //! `cargo bench -p pixelflux --bench encode` runs them under Criterion; CI runs them under
 //! CodSpeed's instruction counting (`cargo codspeed`), which keys its history on the names
@@ -33,10 +34,10 @@ use std::sync::LazyLock;
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use pixelflux::CaptureSettings;
 use pixelflux::encoders::Codec;
-use pixelflux::encoders::software::set_x264_me_range;
+use pixelflux::encoders::software::{set_x264_adaptive_me_narrow, set_x264_me_range};
 use pixelflux::fixtures::{Canvas, changed_blocks, paint_video};
+use pixelflux::geometry::{Physical, Rectangle};
 use pixelflux::pipeline::X11Pipeline;
-use smithay::utils::{Physical, Rectangle};
 
 const W: usize = 1280;
 const H: usize = 720;
@@ -126,10 +127,11 @@ fn warmed(
     name: &str,
     codec: Codec,
     content: Content,
-    me_range: Option<i32>,
+    me_range: Option<(i32, i32)>,
 ) -> (X11Pipeline, Scene) {
-    if let Some(range) = me_range {
+    if let Some((range, narrow)) = me_range {
         set_x264_me_range(range);
+        set_x264_adaptive_me_narrow(narrow);
     }
     let mut pipeline = X11Pipeline::new(content.settings(codec));
     assert!(
@@ -158,7 +160,7 @@ fn bench_encode(
     name: &str,
     codec: Codec,
     content: Content,
-    me_range: Option<i32>,
+    me_range: Option<(i32, i32)>,
 ) {
     let mut state = None;
     c.bench_function(name, |b| {
@@ -182,15 +184,15 @@ fn jpeg(c: &mut Criterion) {
 }
 
 fn x264(c: &mut Criterion) {
-    for range in [16, 64] {
+    for (label, range, narrow) in [("umh16", 16, 0), ("umh64", 64, 0), ("adaptive", 64, 28)] {
         for content in [
             Content::Scroll(4),
             Content::Scroll(40),
             Content::Scroll(96),
             Content::Video,
         ] {
-            let name = format!("x264_umh{range}_720p_{}", content.name());
-            bench_encode(c, &name, Codec::H264, content, Some(range));
+            let name = format!("x264_{label}_720p_{}", content.name());
+            bench_encode(c, &name, Codec::H264, content, Some((range, narrow)));
         }
     }
 }

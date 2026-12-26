@@ -249,6 +249,8 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
         pairs.push(("SELKIES_ENABLE_CLIPBOARD", "false".to_owned()));
         pairs.push(("SELKIES_UI_SIDEBAR_SHOW_CLIPBOARD", "false".to_owned()));
     }
+    // The guest's programs get the text as it was copied, and those of Windows need its CRLF.
+    pairs.push(("SELKIES_CLIPBOARD_CRLF", "true".to_owned()));
     // `selkies-qemu` currently bridges UTF-8 text selections only.
     pairs.push(("SELKIES_ENABLE_BINARY_CLIPBOARD", "false|locked".to_owned()));
 
@@ -334,6 +336,7 @@ mod tests {
             "SELKIES_MICROPHONE_ENABLED=false|locked",
             "SELKIES_ENABLE_CLIPBOARD=false",
             "SELKIES_UI_SIDEBAR_SHOW_CLIPBOARD=false",
+            "SELKIES_CLIPBOARD_CRLF=true",
             "SELKIES_ENABLE_BINARY_CLIPBOARD=false|locked",
         ] {
             assert!(

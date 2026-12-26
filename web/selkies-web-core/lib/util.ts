@@ -16,6 +16,7 @@
 import { H264_ANNEXB_SAMPLE, PROBE_CODEC_STRINGS, PROBE_FULLCOLOR_STRINGS, TEN_BIT_SAMPLES, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor } from './wire-codecs.ts';
 import { CAP_CEILING, CAP_FLOOR } from './decode-pace.ts';
 import { isRecord } from "./narrow.ts";
+import { outlastsPage } from './page-storage.ts';
 export { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit };
 
 /** A FIFO queue over an array. */
@@ -82,6 +83,7 @@ export class Queue<T> {
  */
 export const DISPLAY_LABELS: Record<string, string> = {
     websockets: "WebSockets",
+    webtransport: "WebTransport",
     webrtc: "WebRTC",
     h264enc: "H.264",
     h265enc: "H.265",
@@ -497,6 +499,59 @@ export function getStorageAppName(): string {
     return urlForKey.replace(/[^a-zA-Z0-9._-]/g, '_');
 }
 
+/** The display a clean-URL page last selected in this browser tab: `primary` or `displayN`. */
+export type SelectedDisplayId = string;
+
+/** Whether `value` names a display a page may stream (`primary` or `displayN`). */
+export function isDisplayId(value: string): boolean {
+  return value === 'primary' || /^display[2-9]\d*$/.test(value);
+}
+
+/**
+ * Parses the numeric display index of a display id: `primary` is 1, `displayN` is N.
+ * @param displayId A display id.
+ * @returns The one-based display number, or null where the id is not one.
+ */
+export function displayNumber(displayId: string): number | null {
+  if (displayId === 'primary') return 1;
+  const match = /^display([2-9]\d*)$/.exec(displayId);
+  return match ? Number.parseInt(match[1], 10) : null;
+}
+
+/**
+ * The display id of one-based display `number`: 1 is `primary`, N is `displayN`.
+ * @param number The one-based display number.
+ * @returns The display id.
+ */
+export function displayIdForNumber(number: number): string {
+  return number <= 1 ? 'primary' : `display${number}`;
+}
+
+/**
+ * The display this tab last selected on a clean URL, so a reload keeps the
+ * monitor the user switched to without putting a display keyword in the URL.
+ * A fragment naming a display still wins at load.
+ * @returns The stored selection, or null where there is none or storage is unavailable.
+ */
+export function selectedDisplayId(): SelectedDisplayId | null {
+  try {
+    const value = window.sessionStorage.getItem(`${getStorageAppName()}_selected_display`);
+    return typeof value === 'string' && isDisplayId(value) ? value : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * Remembers a display switch for this browser tab's reloads.
+ * @param displayId The display the page now streams.
+ */
+export function rememberSelectedDisplay(displayId: SelectedDisplayId): void {
+  try {
+    window.sessionStorage.setItem(`${getStorageAppName()}_selected_display`, displayId);
+  } catch (e) { /* storage unavailable */ }
+}
+
 /**
  * macOS proper, a narrower question than the Mac family `navigator.platform`
  * names: an iPad in its desktop-class default reports `MacIntel` like a Mac
@@ -522,6 +577,11 @@ export function randomId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+/** Whether this page is an app on an iPhone's or iPad's Home Screen, which Safari's apps on a Mac, without a touch screen, are not. */
+export function homeScreenApp(): boolean {
+  return Reflect.get(navigator, 'standalone') === true && navigator.maxTouchPoints > 0;
+}
+
 /**
  * This browser tab's id, kept in its sessionStorage: a reload of the page keeps
  * it and another tab has its own, which is how the server tells a page taking
@@ -531,19 +591,15 @@ export function randomId(): string {
  * is that app's alone. Such an app has one page, and closing it can leave that
  * page running, sound and all, with no event to tell it: opened again, the app
  * takes the place of the page it left rather than joining beside it.
- * @returns Null where the tab has no storage.
+ * @returns Null where the browser keeps nothing for the tab: an id of one load
+ * would make each reload another page, joining beside the socket it left.
  */
 export function pageTabId(): string | null {
   const key = 'selkies_tab_id';
   try {
-    const homeScreenApp = Reflect.get(navigator, 'standalone') === true && navigator.maxTouchPoints > 0;
-    const store = homeScreenApp ? window.localStorage : window.sessionStorage;
-    let id = store.getItem(key);
-    if (!id) {
-      id = randomId();
-      store.setItem(key, id);
-    }
-    return id;
+    const store = homeScreenApp() ? 'localStorage' : 'sessionStorage';
+    if (!window[store].getItem(key)) window[store].setItem(key, randomId());
+    return outlastsPage(store, key) ? window[store].getItem(key) : null;
   } catch (e) {
     return null;
   }
@@ -768,6 +824,31 @@ export function forgetDecodePace(stream: DecodePaceStream): void {
   const entries = readDecodePaceMap();
   if (!entries.delete(streamKey)) return;
   writeDecodePaceMap(entries, Date.now(), decodePaceUa());
+}
+
+/**
+ * Whether the browser is WebKit: Safari, WebKit's Linux ports, and every
+ * browser on iOS, whichever name it adds.
+ * @param userAgent `navigator.userAgent`.
+ * @returns
+ */
+export function isWebKit(userAgent: string | null | undefined): boolean {
+    return /AppleWebKit\//.test(userAgent || '') && !/Chrom(e|ium)\/|Edg\/|OPR\//.test(userAgent || '');
+}
+
+/**
+ * Why a page like this one can have no WebTransport session, whatever the
+ * server and the network carry: its browser, or its context, which is secure
+ * over HTTPS and on localhost alone. WebKit has the interface and never renews
+ * a connection's flow control: a session stops for good once its streams have
+ * carried 16 MiB (https://bugs.webkit.org/show_bug.cgi?id=319818).
+ * @returns `null` where it can have one.
+ */
+export function webTransportBar(): 'browser' | 'insecure' | null {
+    if (isWebKit(navigator.userAgent)) return 'browser';
+    // Outside a secure context a browser hides the interface.
+    if (!window.isSecureContext) return 'insecure';
+    return typeof WebTransport === 'undefined' ? 'browser' : null;
 }
 
 /**

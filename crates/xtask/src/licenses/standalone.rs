@@ -71,7 +71,7 @@ fn resolve(dir: &Path, set: &str, targets: &[&str]) -> Result<Value, String> {
             .iter()
             .any(|kept| name == *kept)
         {
-            std::os::unix::fs::symlink(source.join(&name), scratch.0.join(&name)).map_err(io)?;
+            crate::symlink(&source.join(&name), &scratch.0.join(&name)).map_err(io)?;
         }
     }
     let meta = cargo_metadata(&scratch.0.join("Cargo.toml"), &args, targets)?;

@@ -11,13 +11,15 @@
 //! identically either way. Keeping the decision logic here, source-agnostic, is what guarantees it.
 
 use crate::CaptureSettings;
+use crate::capturer::{Changed, Payload};
+use crate::encoders::reference::Reference;
 use crate::encoders::session::{HostPlanes, PlaneLayout};
 use crate::encoders::software::{
     EncodedStripe, StripeState, acknowledge_reference, encode_cpu_from, held_input,
     invalidate_reference, release_input, stripes_held_still, stripes_in_burst,
 };
 use crate::encoders::{self, Codec, FrameEncoder, FrameSource};
-use smithay::utils::{Physical, Rectangle};
+use crate::geometry::{Physical, Rectangle};
 use std::sync::Arc;
 
 /// How much of a frame changed since the frame before it, as far as its capture can tell.
@@ -134,7 +136,7 @@ impl Damage {
     /// The damage a set of rectangles on a `width` x `height` frame reports: their summed area,
     /// clipped to the frame, overlaps counted twice.
     pub fn of_rects<'a>(
-        rects: impl IntoIterator<Item = &'a smithay::utils::Rectangle<i32, smithay::utils::Physical>>,
+        rects: impl IntoIterator<Item = &'a Rectangle<i32, Physical>>,
         width: i32,
         height: i32,
     ) -> Self {
@@ -277,7 +279,8 @@ impl StripeState {
     /// low frame rate's frames back on a long path, the anchor, seconds old, whose picture shows
     /// through the recovery as a ghost. A region that was clean is due its cleanup again, of the
     /// kind it lost (a key frame clears what the anchor left), or the picture would stay as the
-    /// loss left it until the region next changes.
+    /// loss left it until the region next changes. The blocks refined beside motion are due again
+    /// once a frame does without them (`BlockLedger::predicted`), not with the report.
     pub fn lost_frame(&mut self) {
         if self.paint_over_sent {
             self.paint_over_sent = false;
@@ -707,7 +710,7 @@ pub fn refine_frames(settings: &CaptureSettings) -> i32 {
 }
 
 /// `converge_frames` for the session `encoder` describes (`REFINE_S`).
-fn cleanup_frames(settings: &CaptureSettings, encoder: EncoderQuality) -> i32 {
+pub fn cleanup_frames(settings: &CaptureSettings, encoder: EncoderQuality) -> i32 {
     if encoder.holds || (encoder.last.is_none() && !encoder.measures) {
         converge_frames(settings)
     } else {
@@ -994,12 +997,14 @@ pub fn plan_refinement(
 }
 
 /// What a full-frame frame decided as `d` left in `st`'s ledger once coded in `bytes`, the
-/// encoder now reporting `quality`: its refined blocks are clean where the rate control's quality index put
-/// them at the target (`BlockLedger::refinement_coded`) and, where a rate binds the session
-/// (`bound`, as `plan_refinement` takes it), the pace follows the rate control
-/// (`RefinePace`); a frame held whole at the paint-over quality, or the region's cleanup having
-/// run its course, cleans the region, and a key frame at the rate control's own leaves it
-/// unclean. A frame coded under a capped constant quality's binding peak (`capped`,
+/// encoder now reporting `quality`, and `coded_as` the frame's id and what it predicted from: the
+/// blocks cleaned since that reference are unclean again (`BlockLedger::predicted`); its refined
+/// blocks are clean where the rate control's quality index put them at the target
+/// (`BlockLedger::refinement_coded`) and, where a rate binds the session (`bound`, as
+/// `plan_refinement` takes it), the pace follows the rate control (`RefinePace`); a frame held
+/// whole at the paint-over quality, or the region's cleanup having run its course, cleans the
+/// region, and a key frame at the rate control's own leaves it unclean. A frame coded under a
+/// capped constant quality's binding peak (`capped`,
 /// `FrameEncoder::coded_capped`) leaves the blocks it coded coarse and cleans nothing; one coded
 /// without it takes the blocks it refreshed (`HwFrameDecision::refresh`) off the coarse ones and
 /// paces the refresh against the peak's frame budget (`ledger::RefreshPace`), where it came out
@@ -1011,6 +1016,7 @@ pub fn refinement_coded(
     settings: &CaptureSettings,
     d: &HwFrameDecision,
     quality: EncoderQuality,
+    coded_as: (u16, Reference),
     bytes: usize,
     bound: bool,
     capped: bool,
@@ -1020,6 +1026,7 @@ pub fn refinement_coded(
     // A frame the encoder refused, or coded to nothing, reached no one: the blocks it would have
     // coded keep what the ledger had for them.
     if d.send && bytes > 0 {
+        st.ledger.predicted(coded_as.0, coded_as.1);
         st.ledger.coded(capped, d.force_idr);
         if let Some(plan) = d.refresh.as_ref().filter(|_| !capped) {
             // The last owed block refreshed, the cleanup the peak spent falls due again: its
@@ -2072,7 +2079,8 @@ fn band_rects(dirty: &[bool], width: i32, height: i32) -> Vec<Rectangle<i32, Phy
 /// and return what `encode` returned with the bands that changed: a Turbo frame's hash kept off
 /// its encode's path. A scoped thread per frame rather than the rayon pool, whose idle workers
 /// spin after every wake; where no thread starts, the hash runs here after the encode. The
-/// thread keeps to the CPUs sharing this one's last-level cache (`share_cache_with`).
+/// thread keeps to the CPUs sharing this one's last-level cache (`share_cache_with`)
+/// on Linux.
 #[allow(clippy::too_many_arguments)]
 fn hash_beside<R>(
     bands: &mut Vec<StripeState>,
@@ -2083,11 +2091,13 @@ fn hash_beside<R>(
     duration: i32,
     encode: impl FnOnce() -> R,
 ) -> (R, Vec<bool>) {
+    #[cfg(target_os = "linux")]
     let cpu = unsafe { libc::sched_getcpu() };
     let (out, hashed) = std::thread::scope(|s| {
         let hashing = std::thread::Builder::new()
             .name("pxf-x11-hash".into())
             .spawn_scoped(s, || {
+                #[cfg(target_os = "linux")]
                 share_cache_with(cpu);
                 hash_bands(bands, pixels, stride, height, threshold, duration)
             });
@@ -2108,6 +2118,7 @@ fn hash_beside<R>(
 /// evicts whatever else runs there. Beside the encode, which has just read the same frame, it
 /// costs neither. A CPU whose caches the kernel does not list, or a cache of no CPU this thread
 /// may use, leaves it where it is.
+#[cfg(target_os = "linux")]
 fn share_cache_with(cpu: i32) {
     static CACHES: std::sync::Mutex<std::collections::BTreeMap<i32, Option<libc::cpu_set_t>>> =
         std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -2141,6 +2152,7 @@ fn share_cache_with(cpu: i32) {
 }
 
 /// The CPUs sharing `cpu`'s last-level cache, the highest level its sysfs cache entries list.
+#[cfg(target_os = "linux")]
 fn last_cache_cpus(cpu: i32) -> Option<libc::cpu_set_t> {
     let (_, list) = std::fs::read_dir(format!("/sys/devices/system/cpu/cpu{cpu}/cache"))
         .ok()?
@@ -2162,6 +2174,7 @@ fn last_cache_cpus(cpu: i32) -> Option<libc::cpu_set_t> {
 }
 
 /// A kernel CPU list ("0-3,32-35") as a set.
+#[cfg(target_os = "linux")]
 fn cpu_list(list: &str) -> Option<libc::cpu_set_t> {
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     for part in list.trim().split(',').filter(|p| !p.is_empty()) {
@@ -2216,6 +2229,25 @@ pub struct X11Pipeline {
     /// was decided on, and the ones it was coded with.
     #[cfg(test)]
     hold: [(Option<u32>, bool); 2],
+    /// Where the frames come from, which a fallback changes to the host.
+    source: FrameSource,
+    /// The backend the log lines name.
+    tag: &'static str,
+}
+
+/// The full-frame encoder of `settings` for frames from `source`, or, where nothing reads that
+/// source, for host frames, which `source` then says.
+fn select_reading(
+    settings: &mut CaptureSettings,
+    source: &mut FrameSource,
+    tag: &str,
+) -> Option<FrameEncoder> {
+    let selected = encoders::select_frame_encoder(settings, *source, None, tag);
+    if selected.is_some() || matches!(source, FrameSource::Host { .. }) {
+        return selected;
+    }
+    *source = FrameSource::Host { rgba: false };
+    encoders::select_frame_encoder(settings, *source, None, tag)
 }
 
 impl X11Pipeline {
@@ -2224,13 +2256,19 @@ impl X11Pipeline {
     /// selects, then the codec's software encoder, or the CPU path for JPEG and
     /// H.264. A codec no backend serves falls through to the video codecs the host does serve,
     /// JPEG last.
-    pub fn new(mut settings: CaptureSettings) -> Self {
-        let hw = encoders::select_frame_encoder(
-            &mut settings,
-            FrameSource::Host { rgba: false },
-            None,
-            "X11",
-        );
+    pub fn new(settings: CaptureSettings) -> Self {
+        Self::reading(settings, FrameSource::Host { rgba: false }, "X11")
+    }
+
+    /// [`Self::new`] for another capture, whose frames come from `source` and whose log lines name
+    /// it (`tag`). Where no session reads that source, the pipeline takes host BGRA frames
+    /// ([`Self::source`]).
+    pub fn reading(
+        mut settings: CaptureSettings,
+        mut source: FrameSource,
+        tag: &'static str,
+    ) -> Self {
+        let hw = select_reading(&mut settings, &mut source, tag);
         let pipeline = Self {
             settings,
             stripes: Vec::new(),
@@ -2246,6 +2284,8 @@ impl X11Pipeline {
             hw_rebuilt: false,
             #[cfg(test)]
             hold: [(None, false); 2],
+            source,
+            tag,
         };
         pipeline.record_stream();
         pipeline
@@ -2281,7 +2321,8 @@ impl X11Pipeline {
         self.hw_error_streak = 0;
         if self.hw_rebuilt {
             eprintln!(
-                "[X11] HW encoder unrecoverable; demoting to software encoding ({}).",
+                "[{}] HW encoder unrecoverable; demoting to software encoding ({}).",
+                self.tag,
                 crate::encoders::software_library(self.settings.codec)
             );
             // The broken session is released before its replacement is built: these failures
@@ -2289,30 +2330,30 @@ impl X11Pipeline {
             // the replacement fail too.
             self.hw = None;
             self.settings.use_cpu = true;
-            self.hw = encoders::select_frame_encoder(
-                &mut self.settings,
-                FrameSource::Host { rgba: false },
-                None,
-                "X11",
-            );
+            self.source = FrameSource::Host { rgba: false };
+            self.hw = select_reading(&mut self.settings, &mut self.source, self.tag);
             crate::report::encoder_reason(
                 "the hardware encoder failed repeatedly and was given up",
             );
         } else {
-            eprintln!("[X11] rebuilding HW encoder after repeated encode errors.");
-            self.hw = None;
-            self.hw = encoders::select_frame_encoder(
-                &mut self.settings,
-                FrameSource::Host { rgba: false },
-                None,
-                "X11",
+            eprintln!(
+                "[{}] rebuilding HW encoder after repeated encode errors.",
+                self.tag
             );
+            self.hw = None;
+            self.hw = select_reading(&mut self.settings, &mut self.source, self.tag);
             self.hw_rebuilt = true;
         }
         self.record_stream();
         self.hw_state = StripeState::default();
         self.stripes.clear();
         self.pending_force_idr = true;
+    }
+
+    /// Continue a stream another encoder began at its next frame number, so its clients see the
+    /// numbers run on.
+    pub fn renumber_from(&mut self, next_frame: u16) {
+        self.frame_counter = next_frame;
     }
 
     /// Request an on-demand keyframe on the next processed frame.
@@ -2356,6 +2397,12 @@ impl X11Pipeline {
             None if !self.settings.codec.is_video() => "CPU (turbojpeg)".to_string(),
             None => format!("CPU ({})", crate::encoders::software_library(Codec::H264)),
         }
+    }
+
+    /// Where the pipeline reads its frames from now: host frames once no session reads what it was
+    /// made for.
+    pub fn source(&self) -> FrameSource {
+        self.source
     }
 
     /// Whether the session streams video with its chroma subsampled, which a still screen's
@@ -2408,6 +2455,52 @@ impl X11Pipeline {
         )
     }
 
+    /// The `Stream settings active` line of the log for this pipeline, made for `settings`.
+    pub fn settings_line(&self, settings: &CaptureSettings) -> String {
+        let mut line = format!(
+            "[{}] Stream settings active -> Res: {}x{} | FPS: {:.1} | Encoder: {}",
+            self.tag,
+            settings.width,
+            settings.height,
+            settings.target_fps,
+            self.encoder_name()
+        );
+        let fixed = self.fixed_rate_control();
+        let paint_over = encoders::paint_over_desc(settings, fixed, self.holds_quantizer());
+        if self.codec().is_video() {
+            line.push_str(&format!(
+                " | Mode: {} | {}",
+                self.codec().display(),
+                encoders::rate_desc(settings, fixed, self.capped())
+            ));
+        } else {
+            line.push_str(&format!(
+                " | Mode: JPEG | Quality: {}",
+                settings.jpeg_quality
+            ));
+        }
+        if let Some(paint_over) = paint_over {
+            line.push_str(&format!(" | {paint_over}"));
+        }
+        if self.codec().is_video() {
+            line.push_str(&format!(" | Colorspace: {}", self.colorspace_desc()));
+        }
+        line.push_str(&format!(
+            " | Damage Thresh: {}f | Damage Dur: {}f",
+            settings.damage_block_threshold, settings.damage_block_duration
+        ));
+        line
+    }
+
+    /// Stop reading any memory or texture of the capture's, ahead of its end: a session keeps
+    /// what it registered with its device until told.
+    pub fn leave_source(&mut self) {
+        self.release_input();
+        if let Some(FrameEncoder::Nvenc(enc)) = &mut self.hw {
+            enc.release_pinned_hosts();
+        }
+    }
+
     /// Adapt the live pipeline to recreated capture surfaces without rebuilding it.
     ///
     /// # Arguments
@@ -2436,7 +2529,10 @@ impl X11Pipeline {
         match &mut self.hw {
             Some(FrameEncoder::Nvenc(enc)) => {
                 if let Err(e) = enc.reconfigure_resolution(settings) {
-                    eprintln!("[X11] NVENC in-place resize unavailable ({e}); rebuilding");
+                    eprintln!(
+                        "[{}] NVENC in-place resize unavailable ({e}); rebuilding",
+                        self.tag
+                    );
                     return false;
                 }
             }
@@ -2485,7 +2581,7 @@ impl X11Pipeline {
         {
             // The failed re-open left the session without a codec context, so it goes
             // through the rebuild-or-demote ladder instead of being encoded into.
-            eprintln!("[X11] rate reconfigure failed: {e}");
+            eprintln!("[{}] rate reconfigure failed: {e}", self.tag);
             self.recover_hw();
         }
     }
@@ -2535,7 +2631,12 @@ impl X11Pipeline {
         stride: usize,
         changed: &[Rectangle<i32, Physical>],
     ) -> Vec<EncodedStripe> {
-        self.process_frame(argb, stride, None, changed, false)
+        self.process_frame(
+            Payload::bgra(argb, stride),
+            None,
+            Changed::At(changed),
+            false,
+        )
     }
 
     /// [`Self::process`] for a frame whose source reports every change it made (`changed`):
@@ -2548,7 +2649,12 @@ impl X11Pipeline {
         stride: usize,
         changed: &[Rectangle<i32, Physical>],
     ) -> Vec<EncodedStripe> {
-        self.process_frame(argb, stride, None, changed, true)
+        self.process_frame(
+            Payload::bgra(argb, stride),
+            None,
+            Changed::At(changed),
+            true,
+        )
     }
 
     /// [`Self::process_reported`] for a frame its capture already converted to the picture the
@@ -2562,7 +2668,28 @@ impl X11Pipeline {
         planes: &HostPlanes,
         changed: &[Rectangle<i32, Physical>],
     ) -> Vec<EncodedStripe> {
-        self.process_frame(argb, stride, Some(planes), changed, true)
+        self.process_frame(
+            Payload::bgra(argb, stride),
+            Some(planes),
+            Changed::At(changed),
+            true,
+        )
+    }
+
+    /// Encode one picture of a capture (`capturer`) from where it lies. Its capture reports every
+    /// change, so what it says is where the picture changed; one it cannot place is found by the
+    /// content hash in rows, and taken as a change of unknown extent in a texture.
+    pub fn process_picture(
+        &mut self,
+        payload: Payload<'_>,
+        changed: Changed<'_>,
+    ) -> Vec<EncodedStripe> {
+        let hashed =
+            matches!(changed, Changed::Somewhere) && matches!(payload, Payload::Rows { .. });
+        if hashed {
+            self.report_whole = false;
+        }
+        self.process_frame(payload, None, changed, !hashed)
     }
 
     /// The picture the session still reads after the last frame's encode returned, by its
@@ -2598,23 +2725,30 @@ impl X11Pipeline {
         }
     }
 
-    /// [`Self::process_damaged`], or [`Self::process_reported`] where `reported`, from `planes`
-    /// where the capture converted the frame itself.
+    /// Every entry point above: a frame whose changes its source reports where `reported`, else
+    /// found by the content hash, from `planes` where the capture converted the frame itself.
     fn process_frame(
         &mut self,
-        argb: &[u8],
-        stride: usize,
+        payload: Payload<'_>,
         planes: Option<&HostPlanes>,
-        changed: &[Rectangle<i32, Physical>],
+        changed: Changed<'_>,
         reported: bool,
     ) -> Vec<EncodedStripe> {
+        let (argb, stride) = payload.rows();
         let width = self.settings.width;
         let height = self.settings.height;
         let whole = [Rectangle::new((0, 0).into(), (width, height).into())];
         let changed = if reported && std::mem::take(&mut self.report_whole) {
-            &whole[..]
+            Changed::At(&whole)
         } else {
             changed
+        };
+        // Where the frame changed: a change of unknown place counts as none where the content hash
+        // finds it, and is told apart where nothing does.
+        let (changed, placed) = match changed {
+            Changed::At(rects) => (rects, true),
+            Changed::Nothing => (&[][..], true),
+            Changed::Somewhere => (&[][..], !reported),
         };
         let requested = self.pending_force_idr;
         let threshold = self.settings.damage_block_threshold;
@@ -2622,7 +2756,9 @@ impl X11Pipeline {
 
         let out = if self.hw.is_some() {
             let turbo = self.settings.video_streaming_mode;
-            let damage = if reported {
+            let damage = if !placed {
+                Damage::Unknown
+            } else if reported {
                 Damage::of_rects(changed, width, height)
             } else if turbo {
                 band_damage(&self.turbo_dirty)
@@ -2725,7 +2861,7 @@ impl X11Pipeline {
                     &self.settings,
                     &mut d,
                     damage,
-                    Some(changed),
+                    placed.then_some(changed),
                     enc.refines(),
                     enc.last_quality(),
                     bound,
@@ -2749,7 +2885,7 @@ impl X11Pipeline {
                     } else if let Some(planes) = planes.and_then(HostPlanes::i420) {
                         enc.encode_planes(planes, fc, d.target_qp, force_idr)
                     } else {
-                        enc.encode_host(argb, stride, false, fc, d.target_qp, force_idr)
+                        enc.encode(payload, fc, d.target_qp, force_idr)
                     }
                 };
                 let res = if on_device {
@@ -2794,6 +2930,7 @@ impl X11Pipeline {
                     &self.settings,
                     &d,
                     EncoderQuality::of(enc),
+                    (self.frame_counter, enc.last_reference()),
                     bytes,
                     bound,
                     enc.coded_capped(),
@@ -2828,7 +2965,7 @@ impl X11Pipeline {
                             .hw_error_streak
                             .is_multiple_of(crate::HW_ERROR_RECOVERY_THRESHOLD)
                         {
-                            eprintln!("[X11] HW encode error: {e}");
+                            eprintln!("[{}] HW encode error: {e}", self.tag);
                         }
                         self.hw_error_streak = self.hw_error_streak.saturating_add(1);
                         if self.hw_error_streak >= crate::HW_ERROR_RECOVERY_THRESHOLD {
@@ -3006,6 +3143,7 @@ mod tests {
     /// frame or not: a refresh held at the paint-over quantizer after the trigger, a key frame
     /// held there once it has held still four trigger periods, each followed by the recovery
     /// burst, then silence (or Turbo's frames at the session quality).
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_kernel_cpu_list_reads_as_its_cpus() {
         let set = cpu_list("0-3,32-35\n").unwrap();
@@ -3017,6 +3155,7 @@ mod tests {
         assert!(cpu_list("x").is_none());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_hash_thread_keeps_to_cpus_it_was_allowed() {
         let size = std::mem::size_of::<libc::cpu_set_t>();
@@ -3327,6 +3466,57 @@ mod tests {
         decide_hw_fullframe(&mut moving, &s, 0, Damage::Area(1.0), false, false, HOLDS);
         moving.lost_frame();
         assert!(!moving.paint_over_sent);
+    }
+
+    /// The blocks refined beside motion are refined again once a frame predicts from before that,
+    /// past a loss, while the motion still runs: it codes them at the stream's own quality. A
+    /// report alone refines nothing, nor does a frame predicting past a later loss, whose
+    /// reference holds them refined.
+    #[test]
+    fn blocks_refined_beside_motion_are_refined_again_after_a_loss() {
+        use crate::encoders::reference::ReferenceReport;
+        let s = CaptureSettings {
+            width: 64,
+            height: 32,
+            ..crf_settings()
+        };
+        let refiner = crate::ledger::Refiner {
+            finer: 3,
+            reach: 10,
+            runs: usize::MAX,
+        };
+        let moving = [Rectangle::new((0, 0).into(), (16, 16).into())];
+        // Frame `past` predicts from frame `from`, every other one from the frame before it.
+        let refined = |st: &mut StripeState, frames: std::ops::Range<u16>, past: u16, from: u16| {
+            frames
+                .map(|i| {
+                    let damage = Damage::Area(0.125);
+                    let mut d = decide_hw_fullframe(st, &s, i, damage, false, false, HOLDS);
+                    plan_refinement(
+                        st,
+                        &s,
+                        &mut d,
+                        damage,
+                        Some(&moving),
+                        Some(refiner),
+                        None,
+                        false,
+                    );
+                    let reference = if i == past { from } else { i.wrapping_sub(1) };
+                    let coded_as = (i, Reference::Frame(reference));
+                    refinement_coded(st, &s, &d, HOLDS, coded_as, 100, false, false);
+                    d.refine.map_or(0, |r| r.plan.count)
+                })
+                .sum::<usize>()
+        };
+        let mut st = StripeState::default();
+        assert_eq!(refined(&mut st, 0..20, 0, 0), 7, "all but the moving, once");
+        st.take_report(ReferenceReport::Lost(1));
+        assert_eq!(refined(&mut st, 20..30, 20, 0), 7, "predicted from before");
+        st.take_report(ReferenceReport::Lost(2));
+        assert_eq!(refined(&mut st, 30..40, 0, 0), 0, "reported once more");
+        st.take_report(ReferenceReport::Lost(38));
+        assert_eq!(refined(&mut st, 40..50, 40, 37), 0, "a later loss");
     }
 
     /// A still screen the rate control codes finer than the paint-over quantizer owes no cleanup,
@@ -6590,7 +6780,7 @@ mod tests {
         let pixels = vec![0x80u8; 64 * 64 * 4];
         let mut stripes = p.process(&pixels, 64 * 4);
         assert!(!stripes.is_empty(), "the first frame of a pipeline is sent");
-        let start = crate::wayland::host::now_ns();
+        let start = crate::clock::now_ns();
         crate::encoders::software::FrameTiming::stamp(
             &mut stripes,
             start - 2_000_000,
@@ -6662,6 +6852,7 @@ mod tests {
 
     /// A capture larger than the engine's maximum H.264 picture comes up in software, and a
     /// resize into the engine's range rebuilds it there. Ignored by default; run with the GPU set.
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore]
     fn gpu_x11_h264_past_the_engine_maximum_takes_the_engine_once_resized() {
@@ -6704,6 +6895,7 @@ mod tests {
     }
 
     /// On a host with a hardware encoder the report names it, the GPU it runs on, and the node.
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore]
     fn gpu_x11_pipeline_reports_the_hardware_session() {
@@ -6732,6 +6924,7 @@ mod tests {
     /// up. Mixed into the device's band state, the CPU hashes read every band as changed two
     /// frames in three, and the cleanup never came due. Ignored by default.
     #[test]
+    #[cfg(target_os = "linux")]
     #[ignore]
     fn gpu_a_turbo_still_screen_reads_still_through_its_cleanup() {
         let (w, h) = (1280usize, 720usize);
@@ -6910,7 +7103,6 @@ mod tests {
     /// Damage rectangles report the share of the frame they cover, clipped to it.
     #[test]
     fn damage_rectangles_report_their_share_of_the_frame() {
-        use smithay::utils::Rectangle;
         assert_eq!(Damage::of_rects(&[], 100, 100), Damage::None);
         let quarter = [Rectangle::new((0, 0).into(), (50, 50).into())];
         assert_eq!(Damage::of_rects(&quarter, 100, 100), Damage::Area(0.25));
@@ -7184,7 +7376,16 @@ mod refresh_tests {
                 video_cbr_mode: cbr,
                 ..settings.clone()
             };
-            refinement_coded(&mut st, &settings, &d, quality, 100, bound, bound && !cbr);
+            refinement_coded(
+                &mut st,
+                &settings,
+                &d,
+                quality,
+                (1, Reference::Frame(0)),
+                100,
+                bound,
+                bound && !cbr,
+            );
             assert_eq!(
                 st.ledger.settled(),
                 clean,
@@ -7244,13 +7445,31 @@ mod refresh_tests {
             finer: 0,
             ends_on_key: false,
         };
-        refinement_coded(&mut st, &settings, &d, quality, 0, false, false);
+        refinement_coded(
+            &mut st,
+            &settings,
+            &d,
+            quality,
+            (1, Reference::Frame(0)),
+            0,
+            false,
+            false,
+        );
         assert!(
             st.ledger.coarse(),
             "a frame of no bytes refreshed its blocks"
         );
         assert_eq!(st.refresh.most(st.ledger.blocks()), most, "the pace moved");
-        refinement_coded(&mut st, &settings, &d, quality, 100, false, false);
+        refinement_coded(
+            &mut st,
+            &settings,
+            &d,
+            quality,
+            (1, Reference::Frame(0)),
+            100,
+            false,
+            false,
+        );
         assert!(!st.ledger.coarse());
     }
 
@@ -7314,6 +7533,19 @@ mod refresh_tests {
     #[test]
     #[ignore]
     fn gpu_a_capped_nvenc_quantizer_refreshes_what_it_coded_bound() {
+        let session = X11Pipeline::new(CaptureSettings {
+            width: W as i32,
+            height: H as i32,
+            codec: Codec::H264,
+            video_bitrate_kbps: 100,
+            video_vbv_multiplier: crate::encoders::CAPPED_VBV_FRAMES,
+            ..Default::default()
+        });
+        if !session.hw.as_ref().is_some_and(|hw| hw.capped()) {
+            println!("this GPU's encoder takes no peak under a constant quality; nothing is bound");
+            return;
+        }
+        drop(session);
         let (plain, _, _, _) = scroll_then_still(Codec::H264, false, 0, 0, 150, false);
         let (capped, still, keys, coarse) =
             scroll_then_still(Codec::H264, false, 100, 100_000, 150, false);

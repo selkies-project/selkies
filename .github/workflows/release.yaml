@@ -10,7 +10,9 @@ name: Release
 # then released as a release since GitHub gives the badge to no pre-release.
 #
 # The run builds the wheel ONCE at the release version, then builds multi-arch
-# images, native packages, and AppImages around it, and the release's
+# images, native packages, and AppImages around it, Windows' program and
+# installer (windows.yaml), without which the release goes out where that job
+# fails, and the release's
 # Developer Reference as one archive (build-reference.yaml), which the docs
 # site links rather than hosting a reference as pages, and publishes the
 # GitHub release with those files attached, and none of the run's other
@@ -66,6 +68,8 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   # Heads every pre-release's notes
   PRERELEASE_NOTICE: "**Pre-releases may contain security vulnerabilities. We do not publish advisories for vulnerabilities introduced and fixed between consecutive versioned releases.**"
+  # Ends the notes of a release that carries the Windows files
+  WINDOWS_NOTICE: "**The Windows program and its installer are experimental.** See the [Windows guide](https://docs.selkies.io/windows)."
 
 jobs:
   check:
@@ -179,6 +183,15 @@ jobs:
       contents: read
     uses: ./.github/workflows/smoke-wheel.yaml
 
+  windows:
+    name: Windows program and installer
+    needs: [check, wheel]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/windows.yaml
+    with:
+      package_version: ${{ needs.check.outputs.version }}
+
   images:
     name: Build and publish multi-arch images
     needs: [check, wheel, wheel-smoke]
@@ -211,7 +224,12 @@ jobs:
 
   release:
     name: Publish the release
-    needs: [check, wheel, wheel-smoke, pixelflux-pcmflux-wheels, images, reference]
+    needs: [check, wheel, wheel-smoke, pixelflux-pcmflux-wheels, images, reference, windows]
+    # Every job before it has to have passed but `windows`, whose files are left out where it has not
+    if: >-
+      ${{ !cancelled() && needs.check.result == 'success' && needs.wheel.result == 'success'
+      && needs.wheel-smoke.result == 'success' && needs.pixelflux-pcmflux-wheels.result == 'success'
+      && needs.images.result == 'success' && needs.reference.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -244,6 +262,13 @@ jobs:
           pattern: "{bundle-glibc,bundle-musl,executable,deb,rpm,apk,arch,appimage}-*"
           path: release-artifacts/
           merge-multiple: true
+      # The artifact is there where the installer was built and failed its check too
+      - name: Download Windows' files
+        if: needs.windows.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x86_64
+          path: release-artifacts/
       - name: Download the Developer Reference
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -252,6 +277,7 @@ jobs:
       - name: Collect release files
         env:
           VERSION: ${{ needs.check.outputs.version }}
+          WINDOWS: ${{ needs.windows.result }}
         run: |
           set -e
           mkdir -p release
@@ -271,6 +297,13 @@ jobs:
             "selkies-${VERSION}-x86_64" "selkies-${VERSION}-aarch64"
             "selkies-${VERSION}-x86_64-musl" "selkies-${VERSION}-aarch64-musl"
           )
+          if [ "${WINDOWS}" = success ]; then
+            kinds+=("selkies-${VERSION}-x86_64.exe" "selkies-${VERSION}-x86_64.msi")
+          else
+            echo "::warning::the Windows job ended as ${WINDOWS}; the release goes out without the Windows files"
+            printf '### No Windows files\n\nThe Windows job ended as %s, so release %s carries neither the program nor the installer for Windows.\n' \
+              "${WINDOWS}" "${VERSION}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
           declare -A found
           shopt -s nullglob
           for path in release/*; do
@@ -309,6 +342,7 @@ jobs:
           LATEST: ${{ needs.check.outputs.latest }}
           PYPI: ${{ needs.check.outputs.pypi }}
           PRERELEASE: ${{ needs.check.outputs.prerelease }}
+          WINDOWS: ${{ needs.windows.result }}
         run: |
           set -eu
           printf '<!-- selkies-release: latest=%s --><!-- selkies-release: pypi=%s -->\n' "${LATEST}" "${PYPI}" > release-body.md
@@ -321,6 +355,11 @@ jobs:
             { echo; cat "${notes}"; } >> release-body.md
           else
             echo "::warning::no release-notes/${VERSION}.md; the release carries GitHub's generated notes alone"
+          fi
+          if [ "${WINDOWS}" = success ]; then
+            printf '\n%s\n' "${WINDOWS_NOTICE}" >> release-body.md
+          else
+            printf '\nThis release carries no files for Windows.\n' >> release-body.md
           fi
       - name: Publish the release
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3

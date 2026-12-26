@@ -65,6 +65,33 @@ export function literal(text: string, name: string): string {
     throw new Error(`${name} is unterminated`);
 }
 
+/** The arrow function `target` is given for its `event`, to the brace that closes it, so an
+ *  audit runs what the core wired to it rather than the functions it calls. */
+export function listener(text: string, target: string, event: string): string {
+    const call = `${target}.addEventListener('${event}', `;
+    const at = text.indexOf(call);
+    if (at < 0) throw new Error(`${target} has no ${event} listener`);
+    const from = at + call.length;
+    let depth = 0;
+    for (let i = from; i < text.length; i++) {
+        if (text[i] === '{') depth++;
+        else if (text[i] === '}' && --depth === 0) return text.slice(from, i + 1);
+    }
+    throw new Error(`${target}'s ${event} listener is unterminated`);
+}
+
+/**
+ * A function of a core, over the names it reads.
+ * @param expression Its source, as `declaration` or `literal` cuts it out.
+ * @param scope What stands for the names; one it assigns is its own from then on.
+ */
+export function bind(expression: string, scope: Record<string, unknown>): (...args: unknown[]) => unknown {
+    const build: unknown = vm.runInThisContext(`(function (${Object.keys(scope).join(', ')}) { return ${expression}; })`);
+    const fn: unknown = typeof build === 'function' ? Reflect.apply(build, undefined, Object.values(scope)) : undefined;
+    if (typeof fn !== 'function') throw new Error('not a function');
+    return (...args: unknown[]): unknown => Reflect.apply(fn, undefined, args);
+}
+
 /** Helpers a worker source splices in that its own module imports. */
 const IMPORTED: Record<string, (...args: never[]) => unknown> = { createStripeClock, createChunkStamp, createFrameFit, createPresentMeter, isSkiaWebKit };
 
@@ -72,12 +99,15 @@ const IMPORTED: Record<string, (...args: never[]) => unknown> = { createStripeCl
 const RAW_SOURCES: Record<string, () => string> = {
     wireCodecsSource: () => readSource(join(WEB, 'lib', 'wire-codecs.ts')).replace(/^export /gm, ''),
     decodeGateSource: () => readSource(join(WEB, 'lib', 'decode-gate.ts')).replace(/^export /gm, ''),
+    webTransportRepairSource: () => readSource(join(WEB, 'lib', 'webtransport-repair.ts')).replace(/^export /gm, ''),
+    webTransportSocketSource: () => readSource(join(WEB, 'lib', 'webtransport-socket.ts')).replace(/^import .*$/gm, '').replace(/^export /gm, ''),
     decodePaceSource: () => readSource(join(WEB, 'lib', 'decode-pace.ts')).replace(/^export /gm, ''),
+    opusModuleSource: () => readSource(join(WEB, 'lib', 'opus-module.ts')).replace(/^export /gm, ''),
 };
 
 /** Resolves one `${...}` the client would have interpolated. */
 function splice(text: string, token: string): string {
-    let m = token.match(/^(\w+)\.replace\(\/\^export \/gm, ''\)$/);
+    let m = token.match(/^(\w+)(?:\.replace\(\/\^import \.\*\$\/gm, ''\))?\.replace\(\/\^export \/gm, ''\)$/);
     if (m && RAW_SOURCES[m[1]]) return RAW_SOURCES[m[1]]();
     m = token.match(/^(\w+)\.toString\(\)$/);
     if (m) {

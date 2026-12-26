@@ -18,7 +18,9 @@
 //!
 //! The answer goes to one page, since every page that captures pushes into the same device:
 //! the first candidate a transport offers, told to release before another is asked or once it
-//! may no longer capture. A transport takes part as a [`DemandTransport`]: `capture_candidates`
+//! may no longer capture. Once nothing has read the device for its hold-off, every other page
+//! that may capture is told so too, once: one that came back after a cut may still hold it from
+//! before. A transport takes part as a [`DemandTransport`]: `capture_candidates`
 //! lists the pages that may capture with the preferred one first, `tell_capture` sends the
 //! answer to one; it calls [`sync`] wherever that list changes and [`detach`] at shutdown. The
 //! wire verb is `CAPTURE_DEMAND <subject> <0|1>` over WebSockets and the
@@ -124,11 +126,26 @@ pub fn on_demand_in(settings: &Settings, subject: &str) -> bool {
 struct State {
     ports: Vec<Arc<dyn DemandTransport>>,
     told: Option<(Arc<dyn DemandTransport>, Page)>,
+    /// The pages that know the device is not wanted, of those that may capture.
+    released: Vec<(Arc<dyn DemandTransport>, Page)>,
     wanted: bool,
     reader: Option<String>,
     idle_since: Option<Instant>,
     idle_polls: u32,
     task: Option<JoinHandle<()>>,
+}
+
+/// Whether two name the same page of the same transport.
+fn same_page(a: &(Arc<dyn DemandTransport>, Page), b: &(Arc<dyn DemandTransport>, Page)) -> bool {
+    Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1
+}
+
+/// Whether `page` is among `pages`.
+fn holds(
+    pages: &[(Arc<dyn DemandTransport>, Page)],
+    page: &(Arc<dyn DemandTransport>, Page),
+) -> bool {
+    pages.iter().any(|p| same_page(p, page))
 }
 
 /// Polls one device's readers and keeps the page that may capture told of the answer.
@@ -163,6 +180,7 @@ impl CaptureDemand {
             state: Mutex::new(State {
                 ports: Vec::new(),
                 told: None,
+                released: Vec::new(),
                 wanted: false,
                 reader: None,
                 idle_since: None,
@@ -218,12 +236,51 @@ impl CaptureDemand {
     pub fn detach(&self, port: &Arc<dyn DemandTransport>) {
         let mut state = self.lock();
         state.ports.retain(|p| !Arc::ptr_eq(p, port));
+        state.released.retain(|(p, _)| !Arc::ptr_eq(p, port));
         if state
             .told
             .as_ref()
             .is_some_and(|(p, _)| Arc::ptr_eq(p, port))
         {
             state.told = None;
+        }
+    }
+
+    /// The pages that may capture, over every transport, the preferred one first.
+    fn candidates(&self) -> Vec<(Arc<dyn DemandTransport>, Page)> {
+        self.ports()
+            .into_iter()
+            .flat_map(|port| {
+                port.capture_candidates()
+                    .into_iter()
+                    .map(move |page| (Arc::clone(&port), page))
+            })
+            .collect()
+    }
+
+    /// Tells each page that may capture, once, that nothing reads the device.
+    ///
+    /// A page keeps a device it was asked for through a reconnect, and the watch knows it only
+    /// by its new connection, or not at all where the server started again: a reader that went
+    /// in between would leave the device open. Called while an idle run is believed, so a
+    /// device whose reader has not been found yet is not closed under it.
+    async fn release_untold(&self) {
+        let _serial = self.routing.lock().await;
+        let candidates = self.candidates();
+        let untold: Vec<_> = {
+            let mut state = self.lock();
+            if state.wanted {
+                return;
+            }
+            state.released.retain(|r| holds(&candidates, r));
+            candidates
+                .into_iter()
+                .filter(|c| !holds(&state.released, c))
+                .collect()
+        };
+        for (port, page) in untold {
+            port.tell_capture(&page, self.subject(), false).await;
+            self.lock().released.push((port, page));
         }
     }
 
@@ -234,18 +291,11 @@ impl CaptureDemand {
     pub async fn route(&self) {
         let _serial = self.routing.lock().await;
         let subject = self.subject();
-        let candidates: Vec<(Arc<dyn DemandTransport>, Page)> = self
-            .ports()
-            .into_iter()
-            .flat_map(|port| {
-                port.capture_candidates()
-                    .into_iter()
-                    .map(move |page| (Arc::clone(&port), page))
-            })
-            .collect();
+        let candidates = self.candidates();
         let target = candidates.first();
         let release = {
             let mut state = self.lock();
+            state.released.retain(|r| holds(&candidates, r));
             let stale = state.told.as_ref().is_some_and(|(port, page)| {
                 !state.wanted
                     || !target.is_some_and(|(tp, tpage)| Arc::ptr_eq(port, tp) && page == tpage)
@@ -254,6 +304,7 @@ impl CaptureDemand {
         };
         if let Some((port, page)) = release {
             port.tell_capture(&page, subject, false).await;
+            self.lock().released.push((port, page));
         }
         {
             let state = self.lock();
@@ -262,8 +313,13 @@ impl CaptureDemand {
             }
         }
         for (port, page) in candidates {
-            if port.tell_capture(&page, subject, true).await {
-                self.lock().told = Some((port, page));
+            let asked = port.tell_capture(&page, subject, true).await;
+            let mut state = self.lock();
+            state
+                .released
+                .retain(|r| !same_page(r, &(Arc::clone(&port), page.clone())));
+            if asked {
+                state.told = Some((port, page));
                 return;
             }
         }
@@ -312,6 +368,7 @@ impl CaptureDemand {
             None => {
                 if self.note_idle(true) {
                     self.publish(false).await;
+                    self.release_untold().await;
                 }
             }
         }
@@ -595,7 +652,8 @@ pub fn detach(port: &Arc<dyn DemandTransport>) {
     demands().detach(port);
 }
 
-#[cfg(test)]
+/// The virtual-camera devices and demand sockets the tests drive are Linux's.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::collections::HashSet;
@@ -900,6 +958,48 @@ mod tests {
             port.sent() == sent(&[("a", false)]) && !watch.wanted(),
             "a poll with no candidate releases the page asked before and forgets the answer"
         );
+    }
+
+    /// A page may come back from a cut with the device still open for a reader that has gone.
+    #[tokio::test]
+    async fn a_page_that_may_still_hold_an_unread_device_is_released() {
+        let device = Device::new();
+        let watch = make_watch(&device);
+        let port = Port::new(&["back"]);
+        watch.attach(port.as_transport());
+        settle(100).await;
+        assert!(port.sent().is_empty(), "not before the hold-off is over");
+        settle(300).await;
+        assert_eq!(
+            port.sent(),
+            sent(&[("back", false)]),
+            "a page never asked is told once that nothing reads the device"
+        );
+        port.set_pages(&["back", "beside"]);
+        settle(100).await;
+        assert_eq!(
+            port.sent()[1..],
+            sent(&[("beside", false)])[..],
+            "and so is one that joins later, alone"
+        );
+        device.set(Some("an application"));
+        settle(100).await;
+        port.set_pages(&["beside", "again"]);
+        settle(300).await;
+        assert_eq!(
+            port.sent()[2..],
+            sent(&[("back", true), ("back", false), ("beside", true)])[..],
+            "a device that is read is taken from no page but the one asked before"
+        );
+        device.set(None);
+        settle(400).await;
+        assert_eq!(
+            port.sent()[5..],
+            sent(&[("beside", false), ("again", false)])[..],
+            "and once its reader is gone each page hears it once"
+        );
+        watch.detach(&port.as_transport());
+        settle(100).await;
     }
 
     /// Two routes in flight must not interleave their sends.

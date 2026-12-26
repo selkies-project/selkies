@@ -9,7 +9,11 @@
  * application copying formatted text offers a picture of the selection beside
  * its markup and plain text (Word's bitmap, which Chromium hands the page as
  * image/png), so a copy whose markup carries text is text; a copied picture's
- * markup is only an img tag, so the picture stays the picture.
+ * markup is only an img tag, so the picture stays the picture. Windows keeps
+ * text with CRLF line ends whatever was copied, and Chromium hands them over
+ * as they are, so there the text goes with LF; elsewhere a CRLF is the text's
+ * own, and so it is for a session that asks for it (`clipboard_crlf`), as a
+ * Windows guest's does.
  *
  * The engine's clipboard is modeled by the item its read() returns, and its
  * DOMParser by the text a body shows: what is outside the head, styles,
@@ -61,9 +65,17 @@ interface FakeItem {
 }
 
 let local: FakeItem | null = null;
+let localText = '';
+/** Why `read()` fails, where it does. */
+let refusal: string | null = null;
+let platform = 'Linux x86_64';
 Object.defineProperty(globalThis, 'navigator', {
     value: {
-        clipboard: { read: () => Promise.resolve([local!]), readText: () => Promise.resolve('') },
+        get platform() { return platform; },
+        clipboard: {
+            read: () => (refusal ? Promise.reject(new DOMException('', refusal)) : Promise.resolve([local!])),
+            readText: () => Promise.resolve(localText),
+        },
     } satisfies StandIn<Navigator>,
     configurable: true, writable: true });
 
@@ -75,7 +87,7 @@ function item(flavours: Record<string, string>): FakeItem {
     };
 }
 
-const { readLocalClipboard } = await import('../../web/selkies-web-core/lib/clipboard-sync.ts');
+const { keepClipboardCrlf, readLocalClipboard } = await import('../../web/selkies-web-core/lib/clipboard-sync.ts');
 
 let failed = 0;
 /** Prints one check's line and counts a failure. */
@@ -120,6 +132,34 @@ const PICTURE = '\x89PNG\r\n\x1a\n';
     const got = await readLocalClipboard(true);
     check('formatted text alone goes as the text', got?.kind === 'flavours' && got.text === 'bold words',
           JSON.stringify(got && got.kind));
+}
+
+const CRLF_TEXT = 'ls\r\npwd\rtail\r\n';
+for (const [on, setting, want] of [
+    ['Win32', false, 'ls\npwd\rtail\n'], ['Win32', true, CRLF_TEXT], ['Win32', undefined, 'ls\npwd\rtail\n'],
+    ['Linux x86_64', false, CRLF_TEXT], ['MacIntel', false, CRLF_TEXT],
+] as const) {
+    platform = on;
+    // A server from before the setting names none.
+    keepClipboardCrlf(setting === undefined ? {} : { clipboard_crlf: { value: setting } });
+    localText = CRLF_TEXT;
+    const label = `${on}${setting === undefined ? ', no word from the server' : setting ? ', for a session that keeps them' : ''}: text with CRLF line ends goes ${want === CRLF_TEXT ? 'as it is' : 'with LF'}`;
+    const textOf = async (binary: boolean): Promise<unknown> => {
+        const got = await readLocalClipboard(binary);
+        return got && 'text' in got ? got.text : got;
+    };
+    local = item({ 'text/plain': localText });
+    const plain = await textOf(true);
+    check(label, plain === want, JSON.stringify(plain));
+    local = item({ 'text/html': '<p>ls</p>', 'text/plain': localText });
+    const beside = await textOf(true);
+    check(`${label}, beside markup`, beside === want, JSON.stringify(beside));
+    const textOnly = await textOf(false);
+    check(`${label}, with images off`, textOnly === want, JSON.stringify(textOnly));
+    refusal = 'DataError';
+    const fallback = await textOf(true);
+    refusal = null;
+    check(`${label}, where the engine reads it only as text`, fallback === want, JSON.stringify(fallback));
 }
 
 console.log(`[clip-local-read] ${failed === 0 ? 'all checks passed' : failed + ' failed'}`);

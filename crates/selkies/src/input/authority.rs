@@ -89,6 +89,7 @@ pub const VERBS: &[Verb] = &[
     drives("m", Need::Collaborator),
     drives("m2", Need::Collaborator),
     drives("pn", Need::Collaborator),
+    drives("tc", Need::Collaborator),
     drives("sf", Need::Collaborator),
     drives("sfe", Need::Collaborator),
     drives("co", Need::Collaborator),
@@ -139,11 +140,11 @@ pub fn verb_of(msg: &str) -> Option<&'static Verb> {
     VERBS.iter().find(|v| v.name == name)
 }
 
-/// A person at work through a page: a key pressed, the pointer or a pen moved or pressed, a
-/// gamepad's button, an IME's text. Key releases, a blur's resets, a gamepad's axes, which a
-/// drifting stick or trigger moves on its own, and what a page sends by itself (acks, stats,
-/// sizes) are none of it.
-pub const PAGE_USE_PREFIXES: &[&str] = &["kd,", "m,", "m2,", "pn,", "js,b,", "co,"];
+/// A person at work through a page: a key pressed, the pointer, a pen, or a finger moved or
+/// pressed, a gamepad's button, an IME's text. Key releases, a blur's resets, a gamepad's axes,
+/// which a drifting stick or trigger moves on its own, and what a page sends by itself (acks,
+/// stats, sizes) are none of it.
+pub const PAGE_USE_PREFIXES: &[&str] = &["kd,", "m,", "m2,", "pn,", "tc,", "js,b,", "co,"];
 
 /// Whether `msg` starts with any of `prefixes`.
 pub fn starts_with_any(msg: &str, prefixes: &[&str]) -> bool {
@@ -390,6 +391,7 @@ mod tests {
     #[test]
     fn a_pen_puts_its_page_to_use() {
         assert!(page_put_to_use("pn,100,50,0.5,30,-20,370,1,0"));
+        assert!(page_put_to_use("tc,0,1,100,50,7"), "as one touched is");
     }
 
     fn names(filter: impl Fn(&Verb) -> bool) -> Vec<&'static str> {
@@ -435,7 +437,8 @@ mod tests {
                 "m2",
                 "pn",
                 "sf",
-                "sfe"
+                "sfe",
+                "tc"
             ]
         );
         assert_eq!(

@@ -138,6 +138,7 @@ export class Conversation {
   private listeners = new Set<() => void>();
   private session: string | undefined;
   private abort: AbortController | null = null;
+  private draft = "";
 
   constructor(private readonly base: string) {}
 
@@ -147,6 +148,13 @@ export class Conversation {
   };
 
   read = (): Snapshot => this.snapshot;
+
+  /** The text typed for the next task and not yet sent. */
+  readDraft = (): string => this.draft;
+
+  keepDraft(text: string): void {
+    this.draft = text;
+  }
 
   private update(change: (exchange: Exchange) => Exchange, running: boolean): void {
     const exchanges = this.snapshot.exchanges.slice();

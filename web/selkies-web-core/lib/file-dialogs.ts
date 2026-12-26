@@ -99,11 +99,11 @@ function pickedPath(file: File): string {
  * @param hooks
  * @param hooks.uploader The core's uploader, whose upload path an open's files take.
  * @param hooks.canPrompt Whether this page has a dashboard to show a dialog:
- *   by default whether the dashboard mounted its root, which it does before
- *   the core can take any message.
+ *   by default whether the dashboard mounted its root, or is still loading
+ *   behind the core (`__SELKIES_EARLY__`); a dialog then waits for it.
  * @returns The handler.
  */
-export function createFileDialogs({ uploader, canPrompt = () => document.getElementById('dashboard-root') !== null }: {
+export function createFileDialogs({ uploader, canPrompt = () => document.getElementById('dashboard-root') !== null || window.__SELKIES_EARLY__ !== undefined }: {
     uploader: Pick<FileUploader, 'uploadFileObject'>;
     canPrompt?: () => boolean;
 }): FileDialogs {

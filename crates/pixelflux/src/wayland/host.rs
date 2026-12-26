@@ -101,7 +101,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 
 use crate::encoders::vaapi::DmabufReader;
 use crate::wayland::cursor::CursorJob;
-use crate::wayland::eiclient::EiInjector;
+use crate::wayland::eiclient::{EiInjector, KeymapSetter};
 use crate::wayland::mutterclip::{self, ClipboardLink};
 use crate::wayland::portal::{self, PortalSession, PortalStream};
 use crate::wayland::pwcapture::{PwCore, PwStream, StreamConfig};
@@ -141,6 +141,15 @@ pub struct HostFrame {
 }
 
 impl HostFrame {
+    /// Whether a consumer that imports dmabufs (`zero_copy`), or one that reads shm frames, can
+    /// take this frame.
+    fn suits(&self, zero_copy: Option<DmabufReader>) -> bool {
+        match zero_copy {
+            Some(_) => self.dmabuf.is_some(),
+            None => self.cpu.is_some(),
+        }
+    }
+
     /// This frame as copied into `dmabuf`, a buffer of the capture's own: retained in its place,
     /// it holds none of the stream's buffers (`HostSession::detach_retained`).
     pub fn detached_into(&self, dmabuf: Dmabuf) -> HostFrame {
@@ -160,16 +169,6 @@ impl HostFrame {
     pub fn is_detached(&self) -> bool {
         self.generation == DETACHED
     }
-}
-
-/// CLOCK_MONOTONIC in nanoseconds, the clock PipeWire stamps frames with.
-pub(crate) fn now_ns() -> i64 {
-    let mut t = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
-    t.tv_sec * 1_000_000_000 + t.tv_nsec
 }
 
 /// `PIXELFLUX_HOST_TRACE` set: log every host frame's age on arrival and once encoded.
@@ -1158,6 +1157,32 @@ impl OutputHandle {
         let _ = self.to_thread.send(msg);
         wake_write(self.wake.as_raw_fd());
     }
+
+    /// Hand every buffered frame back to the pool but the newest that `keep` takes, which stays
+    /// retained; dropping one silently would wedge its slot until the next renegotiation.
+    fn drop_buffered(&self, keep: impl Fn(&HostFrame) -> bool) {
+        let mut retained = self.retained.lock().unwrap();
+        let queued = std::iter::from_fn(|| {
+            let frame = self.frames.try_recv().ok()?;
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+            Some(frame)
+        });
+        let mut newest = None;
+        for frame in retained.take().into_iter().chain(queued) {
+            let stale = if keep(&frame) {
+                newest.replace(frame)
+            } else {
+                Some(frame)
+            };
+            if let Some(HostFrame {
+                generation, slot, ..
+            }) = stale
+            {
+                self.send(ToHost::Release { generation, slot });
+            }
+        }
+        *retained = newest;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1813,12 +1838,17 @@ impl HostSession {
         // Ranks may have shifted (a lower id joined): repoint every assigned
         // capture thread; a same-size Start is a no-op for an unaffected one.
         let mut by_output: Vec<LayoutSlot> = Vec::new();
-        for (rank, (_, slot)) in assignments.iter().enumerate() {
+        for (rank, (id, slot)) in assignments.iter().enumerate() {
             if rank >= self.outputs.len() {
                 break;
             }
             // Frames buffered at another size stay: the capture consumes only frames of its own
-            // size, and a host that keeps its own mode brings the capture back to theirs.
+            // size, and a host that keeps its own mode brings the capture back to theirs. The ones
+            // the last encoder read and this one cannot go back: a software frame would tell a
+            // zero-copy encoder that the host has no dmabufs to give.
+            if *id == display_id {
+                self.outputs[rank].drop_buffered(|frame| frame.suits(zero_copy));
+            }
             self.outputs[rank].send(slot.start());
             by_output.push(*slot);
         }
@@ -1849,9 +1879,11 @@ impl HostSession {
             }
         };
         let (idx, start) = target;
-        // Same geometry, new buffer type: a retained dmabuf cannot be consumed
-        // by the shm path (nor vice versa), so everything buffered goes back.
-        self.drop_buffered_frames(idx);
+        // Same geometry, new buffer type: a retained dmabuf cannot be consumed by the shm path
+        // (nor vice versa) and goes back. A frame of the new type stays: a host that delivers
+        // software frames whatever it is asked for has sent the screen as it stands, and owes
+        // its session no other until something on it changes.
+        self.outputs[idx].drop_buffered(|frame| frame.suits(zero_copy));
         self.outputs[idx].send(start);
     }
 
@@ -1905,27 +1937,6 @@ impl HostSession {
         }
     }
 
-    /// Drop every buffered frame for an output: a buffer-type change or a parked
-    /// output leaves them without a consumer. The slots go straight back to the
-    /// pool; dropping them silently would wedge a slot until the next
-    /// renegotiation.
-    fn drop_buffered_frames(&self, idx: usize) {
-        let handle = &self.outputs[idx];
-        if let Some(old) = handle.retained.lock().unwrap().take() {
-            handle.send(ToHost::Release {
-                generation: old.generation,
-                slot: old.slot,
-            });
-        }
-        while let Ok(frame) = handle.frames.try_recv() {
-            handle.queued.fetch_sub(1, Ordering::AcqRel);
-            handle.send(ToHost::Release {
-                generation: frame.generation,
-                slot: frame.slot,
-            });
-        }
-    }
-
     /// Park `display_id`'s capture (its slot leaves the pointer extent). The
     /// retained frame and anything still queued go back to the capture pool —
     /// an idle output has no consumer for them, and dropping them silently
@@ -1947,7 +1958,7 @@ impl HostSession {
             .or_default()
             .active = false;
         self.outputs[idx].send(ToHost::Idle);
-        self.drop_buffered_frames(idx);
+        self.outputs[idx].drop_buffered(|_| false);
     }
 
     /// Whether the grown display is a virtual monitor of a Mutter that takes its scale from the
@@ -2135,6 +2146,24 @@ impl HostSession {
             Some(sym) => p.keysym(sym as i32, pressed),
             None => p.keycode(xkb_keycode as i32 - 8, pressed),
         });
+    }
+
+    /// Type `text` as keys over the live EIS keyboard, binding what the host's layout lacks;
+    /// false where the host cannot have its keymap set or the EIS session has just ended, so
+    /// the caller types it another way. A Mutter without `SetKeymap` says so once a session,
+    /// as a warning.
+    pub fn type_text(&self, text: &str) -> bool {
+        let Some(live) = self.portal_ei() else {
+            return false;
+        };
+        let ei = live.ei().unwrap();
+        if ei.types_text() {
+            return ei.type_text(text);
+        }
+        if live.session.on_mutter() {
+            ei.note_unbindable(text.chars().count());
+        }
+        false
     }
 
     /// Run `f` with the portal session while one is live, once it is known to have no EIS.
@@ -2432,7 +2461,9 @@ impl HostSession {
         if dx == 0.0 && dy == 0.0 {
             return;
         }
-        let steps = |value: f64| (value * crate::SCROLL_V120_PER_UNIT / 120.0).round() as i32;
+        let steps = |value: f64| {
+            (value * crate::wayland::thread::SCROLL_V120_PER_UNIT / 120.0).round() as i32
+        };
         let scroll =
             |axis: u32, value: f64, cont: &dyn Fn(f64, f64, bool), disc: &dyn Fn(u32, i32)| {
                 match steps(value) {
@@ -2874,6 +2905,13 @@ impl PortalLive {
                 .then(|| open_eis(&self.session))
                 .flatten()
         });
+    }
+}
+
+impl Drop for PortalLive {
+    /// End the injector first, so it gives the user's keymap back before the session stops.
+    fn drop(&mut self) {
+        drop(self.ei.take());
     }
 }
 
@@ -3403,7 +3441,10 @@ fn open_eis(session: &PortalSession) -> Option<EiInjector> {
             return None;
         }
     };
-    match EiInjector::spawn(fd) {
+    let setter = session
+        .keymap_setter()
+        .map(|k| Box::new(k) as Box<dyn KeymapSetter>);
+    match EiInjector::spawn(fd, setter) {
         Ok(ei) => Some(ei),
         Err(e) => {
             eprintln!(
@@ -3925,7 +3966,7 @@ fn alloc_gpu_slot(
     let qh = queue.handle();
     let format = fourcc_to_gbm(fourcc);
     let bo = if modifiers.is_empty() {
-        crate::alloc_render_target(dev, w as u32, h as u32, format)
+        crate::wayland::thread::alloc_render_target(dev, w as u32, h as u32, format)
     } else {
         // Without the flags argument, which implies the rendering use asked for either
         // way: the entry point taking flags is Mesa 21.1 and later, and an extension
@@ -3936,10 +3977,10 @@ fn alloc_gpu_slot(
             format,
             modifiers.iter().map(|&m| gbm::Modifier::from(m)),
         )
-        .or_else(|_| crate::alloc_render_target(dev, w as u32, h as u32, format))
+        .or_else(|_| crate::wayland::thread::alloc_render_target(dev, w as u32, h as u32, format))
     }
     .map_err(|e| format!("GBM allocation {w}x{h}: {e:?}"))?;
-    let dmabuf = crate::create_dmabuf_from_bo(&bo);
+    let dmabuf = crate::wayland::thread::create_dmabuf_from_bo(&bo);
     let params = dmabuf_global.create_params(&qh, ());
     let modifier: u64 = dmabuf.format().modifier.into();
     for (i, handle) in dmabuf.handles().enumerate() {
@@ -4430,7 +4471,7 @@ fn capture_loop(
                 width: fw,
                 height: fh,
                 damage,
-                stamp_ns: now_ns(),
+                stamp_ns: crate::clock::now_ns(),
             },
             SlotBuffer::Cpu {
                 map,
@@ -4450,7 +4491,7 @@ fn capture_loop(
                 width: fw,
                 height: fh,
                 damage,
-                stamp_ns: now_ns(),
+                stamp_ns: crate::clock::now_ns(),
             },
         };
         if !frames.send(out) {
@@ -4581,9 +4622,12 @@ fn capture_loop_ext(
             teardown(&session, &source);
             return ExtOutcome::Finished;
         }
-        if want_paint != session_paints {
-            // The cursor option is fixed per session: reopen with the wanted one. Its
-            // constraints arrive under a new serial, which reallocates the slots below.
+        if want_paint != session_paints || slot_zero_copy.is_some_and(|z| z != want_zero_copy) {
+            // The cursor option is fixed per session, and a session copies a still screen once,
+            // so a consumer that switched between importing dmabufs and reading pixels would
+            // wait for it to change: reopen with what is wanted now. The constraints arrive
+            // under a new serial, which reallocates the slots below.
+            slot_zero_copy = None;
             teardown(&session, &source);
             (source, session) = match open_ext_session(
                 conn, queue, state, output, wake, index, from_main, want_paint, generation,
@@ -4597,7 +4641,7 @@ fn capture_loop_ext(
         }
 
         // Fresh constraints obsolete every allocated buffer.
-        if seen_serial != state.ext_serial || slot_zero_copy.is_some_and(|z| z != want_zero_copy) {
+        if seen_serial != state.ext_serial {
             seen_serial = state.ext_serial;
             for s in slots.iter_mut() {
                 *s = None;
@@ -4799,7 +4843,7 @@ fn capture_loop_ext(
                 width: cw,
                 height: ch,
                 damage,
-                stamp_ns: now_ns(),
+                stamp_ns: crate::clock::now_ns(),
             },
             SlotBuffer::Cpu {
                 map,
@@ -4819,7 +4863,7 @@ fn capture_loop_ext(
                 width: cw,
                 height: ch,
                 damage,
-                stamp_ns: now_ns(),
+                stamp_ns: crate::clock::now_ns(),
             },
         };
         if !frames.send(out) {
@@ -5073,6 +5117,152 @@ mod tests {
     }
 
     use super::*;
+    use smithay::backend::allocator::dmabuf::DmabufFlags;
+    use smithay::backend::allocator::{Fourcc, Modifier};
+
+    /// A session of one captured output, 4x4, whose consumer asked for dmabufs, as its capture
+    /// thread sees it: what the thread is told, and the queue of the frames it sends.
+    fn dmabuf_session() -> (HostSession, Receiver<ToHost>, Sender<HostFrame>, UnixStream) {
+        let (ours, host) = UnixStream::pair().unwrap();
+        let (to_thread, told) = std::sync::mpsc::channel();
+        let (sink, frames) = std::sync::mpsc::channel();
+        let output = OutputHandle {
+            to_thread,
+            wake: wake_pipe().unwrap().1,
+            frames,
+            queued: Arc::default(),
+            retained: Mutex::default(),
+            name: None,
+            cursor: Arc::default(),
+            stream_size: Arc::default(),
+            monitor_scale: Arc::default(),
+            portal_capture: false,
+        };
+        let slot = LayoutSlot {
+            want: (4, 4),
+            active: true,
+            zero_copy: Some(DmabufReader::Any),
+            ..LayoutSlot::default()
+        };
+        let session = HostSession {
+            conn: Connection::from_socket(ours).unwrap(),
+            vk: None,
+            keyboard: Mutex::default(),
+            vptr: None,
+            uinput: None,
+            pen: None,
+            portal: None,
+            grown: None,
+            scales_monitor: false,
+            socket: String::new(),
+            clipboard: None,
+            geoms: Vec::new(),
+            ctrl_tx: std::sync::mpsc::channel().0,
+            ctrl_wake: wake_pipe().unwrap().1,
+            outputs: vec![output],
+            layout: Mutex::new([(0, slot)].into()),
+            order: vec![0],
+            sizes: Arc::default(),
+            positions: Arc::default(),
+            layouts: Arc::default(),
+            alive: Arc::new(AtomicBool::new(true)),
+            scroll_carry: Mutex::default(),
+            pointer_at: Mutex::default(),
+        };
+        (session, told, sink, host)
+    }
+
+    /// A 4x4 frame in `slot`: a software one, or a dmabuf, for which `/dev/null` stands in.
+    fn host_frame(slot: usize, software: bool) -> HostFrame {
+        let dmabuf = || {
+            let mut builder = Dmabuf::builder(
+                (4, 4),
+                Fourcc::Xrgb8888,
+                Modifier::Linear,
+                DmabufFlags::empty(),
+            );
+            builder.add_plane(OwnedFd::from(File::open("/dev/null").unwrap()), 0, 16);
+            builder.build().unwrap()
+        };
+        HostFrame {
+            generation: 1,
+            slot,
+            dmabuf: (!software).then(dmabuf),
+            cpu: software.then(|| HostCpuFrame {
+                map: Arc::new([0u8; 64]),
+                offset: 0,
+                stride: 16,
+                format: wl_shm::Format::Xrgb8888 as u32,
+            }),
+            width: 4,
+            height: 4,
+            damage: Vec::new(),
+            stamp_ns: 0,
+        }
+    }
+
+    /// A host may deliver software frames to a consumer that asked for dmabufs. The consumer
+    /// then takes shm, and the frame that said so stays: it is the screen as it stands, and the
+    /// host owes no other until something on it changes. What the shm path cannot read, and a
+    /// software frame a newer one replaced, go back to the pool.
+    #[test]
+    fn a_consumer_turned_to_shm_keeps_the_newest_software_frame() {
+        let (session, told, sink, _host) = dmabuf_session();
+        session.retain_frame(0, host_frame(0, true));
+        for (slot, software) in [(1, true), (2, false)] {
+            sink.send(host_frame(slot, software)).unwrap();
+        }
+        session.set_buffer_type(0, None);
+        assert_eq!(
+            session.with_retained(0, |f| f.map(|f| (f.slot, f.cpu.is_some()))),
+            Some((1, true))
+        );
+        let told: Vec<ToHost> = told.try_iter().collect();
+        let returned: Vec<usize> = told
+            .iter()
+            .filter_map(|m| match m {
+                ToHost::Release { slot, .. } => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(returned, [0, 2]);
+        assert!(matches!(
+            told.last(),
+            Some(ToHost::Start {
+                zero_copy: None,
+                ..
+            })
+        ));
+
+        // An idle display has no consumer for any.
+        session.idle_output(0);
+        assert!(session.with_retained(0, |f| f.is_none()));
+    }
+
+    /// A capture that starts over for an encoder of the other kind gives back the frames it
+    /// cannot read, ahead of asking for its own: a software frame left from the last one would
+    /// have a zero-copy encoder given up as on a host without dmabufs. A frame it can read stays.
+    #[test]
+    fn a_start_for_another_encoder_gives_back_the_frames_it_cannot_read() {
+        let (session, told, _sink, _host) = dmabuf_session();
+        let start = |zero_copy| session.start_capture(0, (4, 4), zero_copy, false, 60.0, None);
+        let retained = || session.with_retained(0, |f| f.map(|f| f.slot));
+        for (slot, software, zero_copy, kept) in [
+            (0, true, Some(DmabufReader::Any), None),
+            (1, false, None, None),
+            (0, true, None, Some(0)),
+            (1, false, Some(DmabufReader::Any), Some(1)),
+        ] {
+            session.retain_frame(0, host_frame(slot, software));
+            start(zero_copy);
+            assert_eq!(retained(), kept, "software {software}, {zero_copy:?}");
+            let told: Vec<ToHost> = told.try_iter().collect();
+            let given_back =
+                |m: &ToHost| matches!(m, ToHost::Release { slot: s, .. } if *s == slot);
+            assert_eq!(told.first().is_some_and(given_back), kept.is_none());
+            assert!(matches!(told.last(), Some(ToHost::Start { .. })));
+        }
+    }
 
     fn us_host_keyboard() -> HostKeyboardState {
         let text = crate::wayland::keymap::compile_rmlvo("", "", "us", "", "").unwrap();

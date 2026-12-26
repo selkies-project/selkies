@@ -36,6 +36,7 @@
 
 import type { StreamClient, StreamInfo, StreamSample } from './stream-stats.ts';
 import { numberOr } from './narrow.ts';
+import { displayLabel } from './util.ts';
 
 /** One status row. */
 export interface StreamRow {
@@ -152,7 +153,7 @@ function connectionRow(client: StreamClient | null, latest: StreamSample | null,
   return {
     key: 'connection',
     status: throttled ? 'warn' : webrtc && direct ? 'good' : 'neutral',
-    value: joined([webrtc ? 'WebRTC' : 'WebSockets', sentence(path.replace(/\b(udp|tcp|tls)\b/g, (p) => p.toUpperCase()))]),
+    value: joined([displayLabel(client ? client.transport : 'websockets'), sentence(path.replace(/\b(udp|tcp|tls)\b/g, (p) => p.toUpperCase()))]),
     detail: '',
     reason: throttled ? words.throttled : '',
   };
@@ -281,7 +282,7 @@ export interface StreamTile extends TileFigure {
  * @param history What the time figures fall back on.
  * @returns
  */
-export function streamTiles(latest: StreamSample | null, transport: 'websockets' | 'webrtc', history: StreamSample[] | null = null): StreamTile[] {
+export function streamTiles(latest: StreamSample | null, transport: StreamClient['transport'], history: StreamSample[] | null = null): StreamTile[] {
   return (TRANSPORT_TILES[transport] || TRANSPORT_TILES.websockets).map((key) => (
     { key, label: TILES[key][0], ...figure(latest, key, history) }));
 }
@@ -300,7 +301,7 @@ export interface StripEntry extends TileFigure {
  * @param transport
  * @returns
  */
-export function streamStrip(latest: StreamSample | null, transport: 'websockets' | 'webrtc'): StripEntry[] {
+export function streamStrip(latest: StreamSample | null, transport: StreamClient['transport']): StripEntry[] {
   const fps = latest && typeof latest.fps === 'number' ? `${latest.fps} fps` : '\u2013';
   const keys = transport === 'webrtc' ? ['video_mbps', 'send_ms'] : ['video_mbps', 'send_ms', 'rtt_ms'];
   return [{ key: 'fps', value: fps, warn: false, detail: '' }, ...keys.map((key) => {

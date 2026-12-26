@@ -78,6 +78,27 @@ fn main() {
         .map(|dir| dir.canonicalize().unwrap_or(dir).display().to_string())
         .unwrap_or_default();
     println!("cargo:rustc-env=SELKIES_WEB_EMBEDDED_FROM={embedded_from}");
+    let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target != "linux" {
+        generate_legacy_keymap(&manifest);
+    }
+    if target == "windows" {
+        build_vigemclient(&manifest);
+    }
+}
+
+/// Compile the vendored ViGEmClient into a static library on Windows hosts: the gamepad
+/// driver is the only prerequisite its users install, the client travels with the server.
+fn build_vigemclient(manifest: &Path) {
+    let vendor = manifest.join("vendor/vigemclient");
+    println!("cargo:rerun-if-changed={}", vendor.display());
+    cc::Build::new()
+        .cpp(true)
+        .file(vendor.join("src/ViGEmClient.cpp"))
+        .include(vendor.join("include"))
+        .include(vendor.join("src"))
+        .compile("vigemclient");
+    println!("cargo:rustc-link-lib=setupapi");
 }
 
 /// The table's `Last-Modified`, in seconds since the epoch: `SOURCE_DATE_EPOCH` where a
@@ -100,4 +121,43 @@ fn last_modified(listed: &[(String, PathBuf)]) -> u64 {
 fn modified(path: &Path) -> Option<u64> {
     let time = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
     Some(time.duration_since(UNIX_EPOCH).ok()?.as_secs())
+}
+
+/// Generate the legacy-X-keysym table from the web client's Unicode mapping, so Windows can
+/// type every script the client resolves without an independently maintained table.
+fn generate_legacy_keymap(manifest: &Path) {
+    let input = manifest
+        .join("../..")
+        .join("web/selkies-web-core/lib/input.ts");
+    println!("cargo:rerun-if-changed={}", input.display());
+    let source = std::fs::read_to_string(&input).expect("read browser keysym mapping");
+    let object = source
+        .split("const keysymsByCodepoint")
+        .nth(1)
+        .and_then(|rest| rest.split_once('{').map(|(_, object)| object))
+        .and_then(|rest| rest.split("};").next())
+        .expect("keysymsByCodepoint object");
+    let mut entries = Vec::new();
+    for pair in object.split(',') {
+        let mut sides = pair.trim().split(':');
+        let codepoint = sides.next().and_then(|v| v.trim().strip_prefix("0x"));
+        let keysym = sides.next().and_then(|v| v.trim().strip_prefix("0x"));
+        if let (Some(codepoint), Some(keysym)) = (codepoint, keysym) {
+            entries.push((
+                u32::from_str_radix(codepoint, 16).expect("Unicode codepoint"),
+                u32::from_str_radix(keysym, 16).expect("X keysym"),
+            ));
+        }
+    }
+    assert!(entries.len() > 100, "the browser's legacy table is missing");
+    let mut generated = String::from(
+        "/// `(Unicode codepoint, legacy keysym)`, generated from the web client's mapping.\n\
+         const LEGACY_UNICODE: &[(u32, u32)] = &[\n",
+    );
+    for (codepoint, keysym) in entries {
+        generated.push_str(&format!("    (0x{codepoint:x}, 0x{keysym:x}),\n"));
+    }
+    generated.push_str("];\n");
+    let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("legacy-keymap.rs");
+    std::fs::write(out, generated).expect("write generated legacy keysym table");
 }

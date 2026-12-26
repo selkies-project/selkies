@@ -20,8 +20,9 @@
 //! - `SELKIES_GPU_DRIVER`: the driver behind it, empty when no GPU backs it
 //! - `SELKIES_GPU_PRESENT`: whether a GPU is here at all
 //! - `SELKIES_GPU_ACCELERATED`: whether the compositor's renderer came up on it
-//! - `SELKIES_GPU_GL_VENDOR`: the glvnd vendor library whose EGL brings that GPU up
-//! - `SELKIES_GPU_EGL_X11`: the first glvnd vendor whose EGL initializes on an X display
+//! - `SELKIES_GPU_GL_VENDOR`: the glvnd vendor whose EGL brings that GPU up, or `mesa` for the
+//!   system's own EGL library where glvnd lists no vendor
+//! - `SELKIES_GPU_EGL_X11`: the first of these whose EGL initializes on an X display
 //! - `SELKIES_GPU_MESA_DRIVER`: how Mesa reaches the GPU: `native`, `zink`, or "" for software
 //! - `SELKIES_GPU_VULKAN_PRESENTS`: whether the GPU's Vulkan driver gave an X window a
 //!   swapchain, when Zink is Mesa's path
@@ -43,9 +44,11 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use pixelflux::WaylandGpuProbe;
 use regex::Regex;
 
+#[cfg(target_os = "linux")]
 use super::gpu_probe_helpers::{
     RealProbes, print_device_renderer, print_vulkan_window, print_window_test,
 };
@@ -76,6 +79,8 @@ pub const ZINK_ENV: [(&str, &str); 3] = [
 /// How long one helper or the throwaway X server may take.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const SYSFS_DRM: &str = "/sys/class/drm";
+/// The proprietary stack's device node, which the sysfs walk below asks after.
+#[cfg(target_os = "linux")]
 const NVIDIA_DEVICE: &str = "/dev/nvidiactl";
 
 /// The variables the probe exports, in the order they are printed.
@@ -159,6 +164,8 @@ pub fn session_gpu(node: &str, sysfs: &Path, nvidia_device: &Path) -> String {
 }
 
 /// The GPU a pixelflux probe report describes, as the variables a caller exports.
+/// Linux alone: the report it reads is of the compositor's GBM/GL bring-up.
+#[cfg(target_os = "linux")]
 pub fn facts(report: &WaylandGpuProbe) -> Facts {
     // The report echoes the node it was asked for, which a failed bring-up may say is not
     // there at all; that is no node to render on.
@@ -185,6 +192,8 @@ pub fn facts(report: &WaylandGpuProbe) -> Facts {
 }
 
 /// One line describing `found`, for a log, with the report's renderer name and error.
+/// Linux alone, with the report `facts` reads.
+#[cfg(target_os = "linux")]
 pub fn summary(report: &WaylandGpuProbe, found: &Facts) -> String {
     let node = found.get("SELKIES_GPU_RENDER_NODE");
     let where_ = if node.is_empty() {
@@ -333,6 +342,10 @@ pub trait ClientProbes {
 /// How the session's applications reach the GPU `found` describes: the client-side
 /// variables, all present and all strings. `vendors` is the glvnd list, read from the host
 /// where `None`.
+///
+/// Where the list is empty, the host's EGL library is asked with no ICD file: a Mesa built
+/// without glvnd, as Alpine's is, answers for itself, and a glvnd without vendors gives
+/// nothing.
 pub fn client_facts(
     found: &Facts,
     probes: &dyn ClientProbes,
@@ -361,6 +374,12 @@ pub fn client_facts(
             &host_vendors
         }
     };
+    let unlisted = [(MESA_VENDOR.to_string(), String::new())];
+    let vendors = if vendors.is_empty() {
+        &unlisted
+    } else {
+        vendors
+    };
     for (name, icd) in vendors {
         let seen = probes.renderer(node, icd, None);
         if !seen.is_empty() && !software_renderer(&seen) {
@@ -371,8 +390,7 @@ pub fn client_facts(
     let mesa = vendors
         .iter()
         .find(|(n, _)| n == MESA_VENDOR)
-        .map(|(_, icd)| icd.clone())
-        .unwrap_or_default();
+        .map(|(_, icd)| icd);
     if out.get("SELKIES_GPU_GL_VENDOR") == MESA_VENDOR {
         out.set("SELKIES_GPU_MESA_DRIVER", "native");
     }
@@ -394,7 +412,9 @@ pub fn client_facts(
             break;
         }
     }
-    if !mesa.is_empty() && out.get("SELKIES_GPU_MESA_DRIVER") != "native" {
+    if let Some(mesa) = mesa
+        && out.get("SELKIES_GPU_MESA_DRIVER") != "native"
+    {
         let mut extra: HashMap<String, String> = ZINK_ENV
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -403,7 +423,7 @@ pub fn client_facts(
         if !select_gpu.is_empty() {
             extra.insert("MESA_VK_DEVICE_SELECT".into(), select_gpu);
         }
-        let (seen, _) = probes.window(&x_display, &mesa, Some(&extra));
+        let (seen, _) = probes.window(&x_display, mesa, Some(&extra));
         if seen.to_lowercase().starts_with("zink") {
             out.set("SELKIES_GPU_MESA_DRIVER", "zink");
             // Zink's own swap reports success whether or not the driver gave it a swapchain,
@@ -427,6 +447,7 @@ pub fn client_facts(
 /// `--vulkan-window <node>` one of the helpers a probe runs in a child process; otherwise
 /// the probe itself, reading `render_dri` and `auto_gpu` from the installed settings and
 /// printing the facts. Returns the process exit code.
+#[cfg(target_os = "linux")]
 pub fn main(args: &[String]) -> i32 {
     let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
     match arg(0) {
@@ -452,8 +473,18 @@ pub fn main(args: &[String]) -> i32 {
     0
 }
 
-#[cfg(test)]
+/// The `selkies gpu-probe` command where no compositor bring-up exists to probe: the
+/// documented exit for a session that cannot have a report.
+#[cfg(windows)]
+pub fn main(_args: &[String]) -> i32 {
+    eprintln!("No GPU probe exists on this OS: no compositor bring-up to report.");
+    1
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
+    //! The probe's sysfs and render-node fixtures exist on Linux.
+    //!
     //! The reading of the helpers' answers, which is where a wrong fact would come from: a software
     //! renderer mistaken for a vendor's, a vendor listed twice, a Zink that initializes but cannot
     //! present reported as a working path.
@@ -845,6 +876,28 @@ mod tests {
                 && fake.displays.lock().unwrap().last().map(String::as_str) == Some(""),
             "a driver that could not be asked leaves the presentation fact unanswered, on a software server: {unanswered:?}"
         );
+    }
+
+    #[test]
+    fn a_mesa_without_glvnd_answers_for_itself() {
+        let mut amd = found();
+        amd.set("SELKIES_GPU_DRIVER", "amdgpu");
+        let own_driver = "AMD Radeon RX 7900 XTX (radeonsi)";
+        let software = "llvmpipe (LLVM 21.1.8, 256 bits)";
+        let through_zink = "zink Vulkan 1.4(AMD Radeon RX 7900 XTX (RADV NAVI31))";
+        for (seen, zink, vendor, driver, presents) in [
+            (own_driver, "", "mesa", "native", ""),
+            (software, through_zink, "", "zink", "true"),
+            (software, "", "", "", ""),
+        ] {
+            let windows = [(("", false), (seen, true)), (("", true), (zink, true))];
+            let fake = Fake::new(&[("", seen)], &windows, Some(true));
+            let got = client_facts(&amd, &fake, Some(&[]));
+            assert_eq!(got.get("SELKIES_GPU_GL_VENDOR"), vendor, "{seen}");
+            assert_eq!(got.get("SELKIES_GPU_MESA_DRIVER"), driver, "{seen}");
+            assert_eq!(got.get("SELKIES_GPU_VULKAN_PRESENTS"), presents, "{seen}");
+            assert_eq!(got.get("SELKIES_GPU_EGL_X11"), "mesa", "{seen}");
+        }
     }
 
     #[test]

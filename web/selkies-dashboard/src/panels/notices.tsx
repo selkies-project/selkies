@@ -8,7 +8,8 @@
  * What the dashboard says beside the stream whatever the layout: the toasts
  * for the core's `fileUpload` channel (upload progress and failures,
  * clipboard-image refusals, app commands that did not run), the
- * `printDocument` notice a touch-first client gets, the notice the WebRTC
+ * `printDocument` notice a touch-first client gets, the `clipboardFiles` offer
+ * to download what was copied in a Windows desktop, the notice the WebRTC
  * core's `transportAdvice` raises while its media path keeps failing beside a
  * working signaling socket (withdrawn once a session connects, offering the
  * switch to WebSockets where the settings would: dual mode on, not a viewer),
@@ -30,11 +31,17 @@ import { useDashboard } from "@/state/dashboard";
 import { computeRenderableSettings, getLastServerSettings, isMobileClient, isViewerUrlMode, onCoreMessage } from "@/utils";
 import { switchStreamMode } from "../../../selkies-web-core/lib/mode-switch.ts";
 import { STATS_EVENT } from "../../../selkies-web-core/lib/stream-stats.ts";
+import { downloadSessionFile } from "@/lib/session-files";
 import { t } from "@/i18n";
+import { copiedFiles } from "../../../selkies-web-core/lib/copied-files.ts";
 import { fields, numberOr, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
 
 
 const TRANSPORT_TOAST_ID = "transport-advice";
+/** One offer at a time, as there is one clipboard. */
+const COPIED_TOAST_ID = "clipboard-files";
+/** How long a copy of files is offered. */
+const COPIED_TOAST_MS = 15000;
 
 /** The toaster, following the theme, with the kit's icons. */
 export function Toaster() {
@@ -96,6 +103,16 @@ export function Notices() {
           </div>,
           { id: url, duration: Infinity, classNames: { content: 'min-w-0 flex-1', title: 'w-full' } },
         );
+        return;
+      }
+      if (message.type === "clipboardFiles") {
+        const files = copiedFiles(message.files);
+        toast(t("files.copiedInSession"), {
+          id: COPIED_TOAST_ID,
+          duration: COPIED_TOAST_MS,
+          description: <span className="line-clamp-3 break-all">{files.map(({ path }) => path.split("/").pop()).join(", ")}</span>,
+          action: { label: t("files.download"), onClick: () => files.forEach(({ path, directory }) => downloadSessionFile(path, directory)) },
+        });
         return;
       }
       if (message.type !== 'fileUpload') return;

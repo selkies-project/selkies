@@ -1,0 +1,153 @@
+name: Gamepad driver
+# Selkies' gamepad driver for Windows (crates/selkies-pads): built with
+# Microsoft's driver kit, signed with a certificate made for the run, installed
+# on a Windows that is thrown away, and read back as a game reads it; and the
+# server and the installer that use it, which every other build leaves out.
+#
+# No release waits for this or takes anything from it. crates/selkies-pads/README.md
+# says what turns the driver on in the releases.
+on:
+  pull_request:
+    paths:
+      - "crates/selkies-pads/**"
+      - "crates/selkies/src/commands/pads.rs"
+      - "crates/selkies/src/gamepad/own.rs"
+      - "crates/selkies/src/gamepad/pad_win.rs"
+      - "infra/windows/**"
+      - ".github/workflows/gamepad-driver.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and sign for this run
+    # The image that has the driver kit; its Windows is older than the driver takes
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the server's toolchain
+        shell: bash
+        run: |
+          pin="$(sed -n 's/^PIN="\(.*\)"$/\1/p' infra/packaging/rust.sh)"
+          rustup toolchain install "${pin}" --profile minimal --target x86_64-pc-windows-msvc
+          rustup default "${pin}"
+      - name: Build the package
+        shell: pwsh
+        run: crates/selkies-pads/driver/build.ps1 package
+      - name: Sign the catalog with a certificate of this run
+        # The key is never exported, and goes with this machine. Windows' own PowerShell: another
+        # may reach the certificate's module through it, and hands back a copy without the key
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Selkies, for one run of its tests' `
+            -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddDays(2)
+          $signed = Set-AuthenticodeSignature package/selkies-pads.cat $certificate -HashAlgorithm SHA256
+          if (-not $signed.SignerCertificate) { throw "the catalog was not signed: $($signed.StatusMessage)" }
+          Export-Certificate -Cert $certificate -FilePath package/throwaway.cer | Out-Null
+          Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)"
+      - name: Build the tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $built = cargo test --locked -p selkies-pads --features client --test installed --no-run --message-format json
+          if ($LASTEXITCODE -ne 0) { throw 'the tests do not build' }
+          $program = $built | ConvertFrom-Json | Where-Object executable | Select-Object -Last 1 -ExpandProperty executable
+          Copy-Item $program package/installed.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gamepad-driver-for-tests
+          path: |
+            package/selkies-pads.dll
+            package/selkies-pads.inf
+            package/selkies-pads.cat
+            package/throwaway.cer
+            package/installed.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  check:
+    name: Install, read, shake, and remove
+    needs: build
+    # Windows Server 2025, the oldest server the driver takes
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: crates/selkies-pads/driver/tests
+      - name: Download the package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gamepad-driver-for-tests
+          path: package
+      - name: Install the driver, use every gamepad, and remove it
+        timeout-minutes: 10
+        shell: pwsh
+        run: crates/selkies-pads/driver/tests/check.ps1 package package/installed.exe
+      - name: What Windows wrote about it
+        # A step of its own, so that one that hangs is told of too
+        if: failure()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          pnputil.exe /enum-devices /class System /drivers /services /stack /interfaces /properties |
+            Out-String -Stream | Select-String -Context 0, 60 'SELKIESPADS' | Select-Object -First 1
+          pnputil.exe /enum-devices /problem
+          Get-Content "$env:SystemRoot\INF\setupapi.dev.log" -Tail 300
+          foreach ($log in 'Microsoft-Windows-DriverFrameworks-UserMode/Operational', 'Microsoft-Windows-Kernel-PnP/Configuration') {
+            Get-WinEvent $log -MaxEvents 60 -ErrorAction SilentlyContinue | Format-List TimeCreated, Id, Message
+          }
+          Get-WinEvent -FilterHashtable @{ LogName = 'System', 'Application'; Level = 1, 2, 3; StartTime = (Get-Date).AddMinutes(-15) } `
+            -ErrorAction SilentlyContinue | Format-List TimeCreated, ProviderName, Id, Message
+
+  server:
+    name: Server and installer that use it
+    needs: build
+    # As windows.yaml builds the release's
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix cmake meson ninja-build nasm \
+            pkg-config clang libclang-dev jq msitools wixl
+          pin="$(sed -n 's/^PIN="\(.*\)"$/\1/p' infra/packaging/rust.sh)"
+          rustup toolchain install "${pin}" --profile minimal --component clippy --target x86_64-pc-windows-gnu
+          rustup default "${pin}"
+      - name: Cache the codec libraries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/windows/codecs
+          key: windows-codecs-${{ hashFiles('infra/packaging/codecs.sh', 'crates/pixelflux/pyproject.toml', 'crates/pixelflux/patches/**') }}
+      - name: Download the package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gamepad-driver-for-tests
+          path: package
+      - name: Lint and build the server, and pack the installer
+        # Without the web client, which is not what is looked at
+        env:
+          SELKIES_GAMEPAD_DRIVER_PACKAGE: package
+          SELKIES_LINT: "1"
+          SELKIES_CARGO_PROFILE: iterate
+        run: |
+          mkdir -p dist/web && echo '<!doctype html>' > dist/web/index.html
+          infra/windows/build.sh out
+          infra/windows/msi.sh out 0.0.0
+          msiinfo export out/selkies-0.0.0-x86_64.msi File | grep selkies-pads.dll

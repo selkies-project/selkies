@@ -54,6 +54,7 @@ dependency of the workspace's crates, by what it does:
 | `pixelflux` | MPL-2.0 | weak copyleft | screen capture and video encoding, over the native libraries below | see [pixelflux's LICENSES.md](https://github.com/selkies-project/selkies/blob/main/crates/pixelflux/LICENSES.md) |
 | `pcmflux` | MPL-2.0 | weak copyleft | audio capture and Opus encoding, over libpulse and libopus | see [pcmflux's LICENSES.md](https://github.com/selkies-project/selkies/blob/main/crates/pcmflux/LICENSES.md) |
 | `selkies-rtc` | MPL-2.0 | weak copyleft | the WebRTC stack, in this repository under `crates/selkies-rtc` |  |
+| `selkies-confine` | MPL-2.0 | weak copyleft | the confinement of the paths requests name, in this repository under `crates/selkies-confine` |  |
 | `selkies-wm` | MPL-2.0 | weak copyleft | the window manager and desktop session `--wm` and `--desktop` run, in this repository under `crates/selkies-wm` |  |
 | `selkies-draw` | MPL-2.0 | weak copyleft | the desktop entries the window manager's menus launch, in this repository under `crates/selkies-draw` |  |
 | `selkies-qemu` | MPL-2.0 | weak copyleft | the QEMU display client `selkies qemu` runs, in this repository under `crates/selkies-qemu` |  |
@@ -62,6 +63,7 @@ dependency of the workspace's crates, by what it does:
 | `tokio`, `tokio-util`, `futures`, `async-trait`, `bytes` | MIT; Apache-2.0 OR MIT | permissive | async runtime |  |
 | `axum`, `matchit`, `tokio-websockets`, `hyper`, `hyper-util`, `tower`, `tower-http`, `http`, `http-body-util` | MIT; BSD-3-Clause AND MIT; Apache-2.0 OR MIT | permissive | HTTP and WebSocket server |  |
 | `rustls`, `tokio-rustls`, `hyper-rustls`, `rustls-native-certs` | Apache-2.0 OR ISC OR MIT; Apache-2.0 OR MIT | permissive | HTTPS, TLS to TURN servers, and the outgoing requests of the TURN REST and Cloudflare sources | cryptography from `aws-lc-rs` |
+| `quinn`, `quinn-proto`, `web-transport-proto` | Apache-2.0 OR MIT | permissive | WebTransport: QUIC, and the HTTP/3 session over it | cryptography from `aws-lc-rs` |
 | `rcgen` | Apache-2.0 OR MIT | permissive | self-signed certificates |  |
 | `aws-lc-rs`, `aws-lc-sys`, `rand` | (Apache-2.0 OR ISC) AND ISC; Apache-2.0 AND (Apache-2.0 OR ISC) AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) AND BSD-3-Clause AND ISC AND MIT; Apache-2.0 OR MIT | permissive | the WebRTC stack's ciphers, key exchange, signatures, and random values; hashes, HMAC credentials, constant-time comparison, random identifiers | `aws-lc-sys` called directly for AES-CCM and MD5, which `aws-lc-rs` does not expose |
 | `x11rb` | Apache-2.0 OR MIT | permissive | X11 input injection (XTEST), the clipboard (XFixes), and the display's outputs (RandR) | speaks the X protocol itself, no libxcb |
@@ -133,7 +135,7 @@ Most crates in either graph, the dependencies of pixelflux and pcmflux included,
 | ISC | permissive | `libloading`, `rustls-webpki`, `untrusted` |
 | Unicode-3.0 | permissive | `icu_collections`, `icu_locale_core`, `icu_normalizer`, `icu_normalizer_data`, `icu_properties`, `icu_properties_data`, `icu_provider`, `litemap`, `potential_utf`, `tinystr`, `writeable`, `yoke`, `yoke-derive`, `zerofrom`, `zerofrom-derive`, `zerotrie`, `zerovec`, `zerovec-derive` |
 | Zlib | permissive | `foldhash`, `slotmap`, `zlib-rs` |
-| MPL-2.0 | weak copyleft | `pcmflux`, `pelorus`, `pixelflux`, `selkies`, `selkies-draw`, `selkies-qemu`, `selkies-rtc`, `selkies-turn-rest`, `selkies-wm` |
+| MPL-2.0 | weak copyleft | `pcmflux`, `pelorus`, `pixelflux`, `selkies`, `selkies-confine`, `selkies-draw`, `selkies-qemu`, `selkies-rtc`, `selkies-turn-rest`, `selkies-wm` |
 
 <!-- check-licenses:end rust-licenses -->
 
@@ -158,7 +160,7 @@ program or library under its own license, unmodified but for the patches named:
 | PulseAudio | LGPL-2.1-or-later | the daemon and the modules a session loads, with its libraries, built from the pinned release |
 | libsndfile | LGPL-2.1-or-later | linked statically into PulseAudio's shared `libpulsecommon`, without codecs of its own, from the pinned release (`crates/pcmflux/scripts/build-libpulse.sh`) |
 | libltdl | LGPL-2.1-or-later | `lib/selkies/libltdl.so.7`, built from the pinned libtool release, through which the PulseAudio daemon loads its modules |
-| alsa-plugins' PulseAudio plugin | LGPL-2.1-or-later | `lib/selkies/alsa-lib`, its PCM and control modules alone, built from the pinned release (`infra/bundle/alsa-pulse.sh`), which an application's own libasound loads; no alsa-lib is carried |
+| alsa-plugins' PulseAudio plugin | LGPL-2.1-or-later | `lib/selkies/alsa-lib`, its PCM and control modules alone, built from the pinned release with `infra/bundle/patches/alsa` (`infra/bundle/alsa-pulse.sh`), which an application's own libasound loads; no alsa-lib is carried |
 | dbus-daemon | AFL-2.1 OR GPL-2.0-or-later | built from the pinned release (`infra/bundle/dbus.sh`), its own library linked in statically |
 | Expat | MIT | linked statically into dbus-daemon, from the pinned release |
 | libwayland-server | MIT | `lib/selkies/libwayland-server.so.0`, built from the pinned Wayland release, which the server opens at run time for its compositor |
@@ -189,6 +191,14 @@ asks.
 
 <!-- check-licenses:end vendored-crates -->
 
+The tables follow the Linux releases. A build for Windows also compiles in
+[ViGEmClient](https://github.com/nefarius/ViGEmClient) (MIT, permissive), whose
+sources and license are in `crates/selkies/vendor/vigemclient`, to reach that
+gamepad driver where the operator chooses it, and links the `windows` crates (Apache-2.0 OR MIT). The release's
+program for Windows links the codec libraries above from the same sources, and
+libstdc++, libgcc, and mingw-w64's runtime, all statically. The installer puts a
+file with every license text beside it (`infra/windows/notices.sh`).
+
 The built web client (`dist/web`, generated by `scripts/ci/build-web.sh` and not
 committed, compiled into the executable) is Selkies' MPL-2.0 code plus the npm
 runtime dependencies below.
@@ -202,7 +212,7 @@ What the built client contains (packages under `dependencies` are what
 
 | Addon | Shipped in the build | Build-only |
 | --- | --- | --- |
-| `web/selkies-web-core` | the bundle is Selkies' own MPL-2.0 code; `gendb.ts` converts the SDL_GameControllerDB `gamecontrollerdb.txt` (Zlib) into the `jsdb/` mapping files at build time; libopus-wasm with the libopus it compiles to WebAssembly (BSD-3-Clause) is copied into `codecs/libopus-wasm/`, its generated module renamed to `.js`, beside its `LICENSE` and `THIRD_PARTY_NOTICES.md`, for the browsers without WebCodecs audio | vite and vite-plugin-minify, declared under `dependencies` but used by the build only, with what they pull in, lightningcss (MPL-2.0) among them; typescript (Apache-2.0) and `@codecov/rollup-plugin` (MIT) with what it pulls in, under `devDependencies`: the first checks the sources, the second uploads the build's bundle statistics to Codecov where CI hands it a token, and neither ships |
+| `web/selkies-web-core` | the bundle is Selkies' own MPL-2.0 code; `gendb.ts` converts the SDL_GameControllerDB `gamecontrollerdb.txt` (Zlib) into the `jsdb/` mapping files at build time; libopus-wasm with the libopus it compiles to WebAssembly (BSD-3-Clause) goes into `codecs/libopus-wasm/`, its two modules as one file, beside its `LICENSE` and `THIRD_PARTY_NOTICES.md`, for the browsers without WebCodecs audio | vite and vite-plugin-minify, declared under `dependencies` but used by the build only, with what they pull in, lightningcss (MPL-2.0) among them; typescript (Apache-2.0) and `@codecov/rollup-plugin` (MIT) with what it pulls in, under `devDependencies`: the first checks the sources, the second uploads the build's bundle statistics to Codecov where CI hands it a token, and neither ships |
 | `web/selkies-dashboard` | react, react-dom, `@base-ui/react`, lucide-react, sonner, cn, class-variance-authority, js-yaml with argparse, `@fontsource-variable/inter` (its Inter font files are bundled into the build), tw-animate-css, shadcn's `tailwind.css` (MIT, kept with its notice as `src/shadcn-tailwind.css`); `universalTouchGamepad.js` (MPL-2.0); the core above | vite, typescript, eslint, `@codecov/rollup-plugin` (bundle statistics uploaded to Codecov where CI hands the build a token), and tailwindcss with lightningcss (MPL-2.0), and what they pull in |
 
 The direct runtime dependencies, with the license each package's lockfile entry

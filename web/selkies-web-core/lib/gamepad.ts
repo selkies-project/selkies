@@ -26,9 +26,16 @@
  * the per-platform profile database that gendb.ts generates: raw button and
  * axis indices differ across platforms for the same pad, so the lookup is
  * scoped to the platform this browser runs on, and anything unmatched
- * (ChromeOS, the BSDs) uses the evdev layout Linux browsers report. Such pads
+ * (ChromeOS, the BSDs) uses the evdev layout Linux browsers report. A browser
+ * shows a pad on its first press, so what the pad does before its profile has
+ * come waits for it: sent raw, that press would be let go as another button.
+ * The wait ends after `PROFILE_WAIT_MS`, for the request may hang on a bad
+ * line; the pad then goes out raw, and takes a profile that comes later once it
+ * holds nothing (`GamepadManager._adoptProfile`). The page asks once for each
+ * kind of pad, so the manager a reconnect makes has the answer already. A
+ * trigger the profile has on an axis goes out as its button. Such pads
  * also carry the D-pad on axes 4 and 5, which is translated to the standard
- * buttons 12 to 15.
+ * buttons 12 to 15 where the profile names neither axis.
  * @module
  */
 import { fields } from './narrow.ts';
@@ -71,6 +78,12 @@ const DPAD_REST = (): Record<number, boolean> => ({ 12: false, 13: false, 14: fa
 /** The longest effect the Gamepad API plays at once, in milliseconds. */
 const RUMBLE_MAX_MS = 5000;
 
+/** How long an unmapped pad's controls wait for its profile, in milliseconds from the request. */
+const PROFILE_WAIT_MS = 2000;
+
+/** How long each step a pad made during that wait lasts as it goes out: a frame at 60 Hz, since games read a pad once a frame. */
+const WAITED_STEP_MS = 17;
+
 /** The remap database platform this browser's pads are looked up under. */
 const JSDB_PLATFORM: string = (() => {
     const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
@@ -85,7 +98,24 @@ const JSDB_PLATFORM: string = (() => {
 export interface RemapProfile {
   buttons: Record<number, number>;
   axes: Record<number, number>;
+  /** The analog triggers on an axis of their own: raw axis to standard button. */
+  triggers: Record<number, number>;
+  /** Whether raw axes 4 and 5, neither named by the profile, are the D-pad. */
+  dpadAxes: boolean;
 }
+
+/** A profile the page has asked for. */
+interface ProfileRequest {
+  /** When it was asked for (`performance.now`). */
+  at: number;
+  /** The profile, or null where there is none; undefined until the answer has come. */
+  profile?: RemapProfile | null;
+  /** Settles with `profile`, and with null where the request failed. */
+  answer: Promise<RemapProfile | null>;
+}
+
+/** The profiles asked for in the page's life, by pad id; a request that failed leaves, to be made again. */
+const profileRequests = new Map<string, ProfileRequest>();
 
 /** One pad's tracked state. */
 export interface PadState {
@@ -93,7 +123,21 @@ export interface PadState {
   buttons: number[];
   dpadAxisState: Record<number, boolean>;
   remapProfile: RemapProfile | null;
-  loadingProfile: boolean;
+  /** Until when the pad's controls wait for a profile on its way (`performance.now`), or null. */
+  profileWait: number | null;
+  /** A profile that came after the wait, until the pad takes it. */
+  lateProfile: RemapProfile | null;
+  /**
+   * What the buttons did during the wait, oldest first: the raw values of those
+   * pressed, an entry for each change of which they are.
+   */
+  waited: Array<Map<number, number>>;
+  /** The step of `waited` that went out last. */
+  step: Map<number, number>;
+  /** When the next step of `waited` goes out. */
+  stepAt: number;
+  /** The raw trigger axes that have read other than 0, which one not heard from yet does. */
+  triggersHeard: Set<number>;
   deadzoned?: number[];
 }
 
@@ -216,60 +260,165 @@ export class GamepadManager {
     }
 
     /**
-     * Loads a pad's remap profile and stores it on the pad's state as a map
-     * from raw to standard-layout indices; a missing or unreadable profile
-     * leaves the pad on the browser's mapping.
+     * Gives a pad its remap profile: at once where the page has the answer,
+     * else when it comes, the pad's controls waiting `PROFILE_WAIT_MS` for it
+     * from when it was asked for.
      * @param gamepadId The pad's `vendor-product` id, four hex digits each.
      * @param state The pad's entry in `this.state`.
      */
-    async _loadRemapProfile(gamepadId: string, state: PadState): Promise<void> {
-        state.loadingProfile = true;
+    _loadRemapProfile(gamepadId: string, state: PadState): void {
+        let request = profileRequests.get(gamepadId);
+        if (request?.profile !== undefined) {
+            state.remapProfile = request.profile;
+            return;
+        }
+        if (!request) {
+            request = { at: performance.now(), answer: this._requestProfile(gamepadId) };
+            profileRequests.set(gamepadId, request);
+        }
+        state.profileWait = request.at + PROFILE_WAIT_MS;
+        void request.answer.then((profile) => {
+            if (state.profileWait === null) {
+                state.lateProfile = profile;
+            } else {
+                state.remapProfile = profile;
+                state.profileWait = null;
+            }
+        });
+    }
+
+    /**
+     * Fetches a pad's remap profile as a map from raw to standard-layout
+     * indices, and keeps it, or that there is none, for the life of the page.
+     * @param gamepadId The pad's `vendor-product` id, four hex digits each.
+     * @returns The profile, or null where there is none or the request failed: the pad stays on the browser's mapping.
+     */
+    async _requestProfile(gamepadId: string): Promise<RemapProfile | null> {
         const url = `jsdb/${JSDB_PLATFORM}/${gamepadId}.json`;
+        let profile: RemapProfile | null | undefined;
 
         try {
             console.log(`Attempting to load mapping for ${gamepadId} from ${url}`);
             const response = await fetch(url);
 
-            if (!response.ok) {
-                if (response.status === 404) {
-                    console.log(`No custom mapping file found for ${gamepadId}. Using browser default.`);
-                } else {
-                    console.warn(`Failed to load mapping for ${gamepadId} (HTTP Status: ${response.status})`);
-                }
-                state.remapProfile = null;
-                return;
+            if (response.ok) {
+                profile = this._parseProfile(fields(await response.json()));
+                console.log(`Successfully loaded custom mapping for: ${gamepadId}`);
+            } else if (response.status === 404) {
+                profile = null;
+                console.log(`No custom mapping file found for ${gamepadId}. Using browser default.`);
+            } else {
+                console.warn(`Failed to load mapping for ${gamepadId} (HTTP Status: ${response.status})`);
             }
-
-            const dbEntryMapping = fields(await response.json());
-            console.log(`Successfully loaded and applying custom mapping for: ${gamepadId}`);
-
-            const reverseMap: RemapProfile = { buttons: {}, axes: {} };
-            for (const sdlName in dbEntryMapping) {
-                const raw = fields(dbEntryMapping[sdlName]);
-                if (typeof raw.index !== 'number') continue;
-                if (raw.type === 'button') {
-                    const standardIndex = STANDARD_LAYOUT.buttons[sdlName];
-                    if (standardIndex !== undefined) {
-                        reverseMap.buttons[raw.index] = standardIndex;
-                    }
-                } else if (raw.type === 'axis') {
-                    const standardIndex = STANDARD_LAYOUT.axes[sdlName];
-                    if (standardIndex !== undefined) {
-                        reverseMap.axes[raw.index] = standardIndex;
-                    }
-                }
-            }
-            state.remapProfile = reverseMap;
-
         } catch (error) {
             console.error(`Error fetching or parsing mapping file for ${gamepadId}:`, error);
-            state.remapProfile = null;
+        }
+
+        const request = profileRequests.get(gamepadId);
+        if (profile === undefined) profileRequests.delete(gamepadId);
+        else if (request) request.profile = profile;
+        return profile ?? null;
+    }
+
+    /**
+     * The remap profile a database entry describes.
+     * @param entry SDL control names, each with the raw button or axis it is on.
+     * @returns
+     */
+    _parseProfile(entry: Record<string, unknown>): RemapProfile {
+        const profile: RemapProfile = { buttons: {}, axes: {}, triggers: {}, dpadAxes: true };
+        const namedAxes: number[] = [];
+        for (const sdlName in entry) {
+            const raw = fields(entry[sdlName]);
+            if (typeof raw.index !== 'number') continue;
+            if (raw.type === 'button') {
+                const standardIndex = STANDARD_LAYOUT.buttons[sdlName];
+                if (standardIndex !== undefined) {
+                    profile.buttons[raw.index] = standardIndex;
+                }
+            } else if (raw.type === 'axis') {
+                const standardIndex = STANDARD_LAYOUT.axes[sdlName];
+                if (standardIndex !== undefined) {
+                    profile.axes[raw.index] = standardIndex;
+                } else if (sdlName === 'lefttrigger' || sdlName === 'righttrigger') {
+                    profile.triggers[raw.index] = STANDARD_LAYOUT.buttons[sdlName];
+                }
+                if (!sdlName.startsWith('dp')) namedAxes.push(raw.index);
+            }
+        }
+        profile.dpadAxes = !namedAxes.includes(4) && !namedAxes.includes(5);
+        // An axis two controls share is no trigger of its own.
+        for (const x of namedAxes) {
+            if (namedAxes.indexOf(x) !== namedAxes.lastIndexOf(x)) delete profile.triggers[x];
+        }
+        return profile;
+    }
+
+    /**
+     * Moves a pad that went out raw onto the profile that came late, once it
+     * holds nothing the profile has elsewhere, so that no control is pressed
+     * under one mapping and let go under the other: no button, no stick axis
+     * pushed past `TAKE_UP`, and no trigger pulled as far. What such an axis
+     * still reports, a trigger that rests at an end among them, is let go raw.
+     * @param i
+     * @param state The pad's entry in `this.state`.
+     * @param profile
+     */
+    _adoptProfile(i: number, state: PadState, profile: RemapProfile): void {
+        if (state.buttons.some((value) => value !== 0)) return;
+        const moved: number[] = [];
+        for (let x = 0; x < state.axes.length; x++) {
+            const v = state.axes[x];
+            if (v === 0) continue;
+            if (profile.triggers[x] !== undefined) {
+                if (v > -TAKE_UP) return;
+            } else if (profile.axes[x] === undefined || profile.axes[x] === x) {
+                continue;
+            } else if (Math.abs(v) >= TAKE_UP) {
+                return;
+            }
+            moved.push(x);
+        }
+        for (const x of moved) {
+            if (x !== 4 && x !== 5) this.onAxis(i, x, 0);
+            state.axes[x] = 0;
+        }
+        if (!profile.dpadAxes) {
+            for (const button of [12, 13, 14, 15]) {
+                if (state.dpadAxisState[button]) this.onButton(i, button, 0, false);
+            }
+            state.dpadAxisState = DPAD_REST();
+        }
+        state.remapProfile = profile;
+        state.lateProfile = null;
+    }
+
+    /**
+     * Notes what the buttons do while the pad waits for its profile: a new
+     * entry when another set of them is pressed than in the last one, gone out
+     * or not, else each at the furthest it went.
+     * @param gp
+     * @param state The pad's entry in `this.state`.
+     */
+    _noteWaiting(gp: Gamepad, state: PadState): void {
+        const pressed = new Map<number, number>();
+        for (let x = 0; x < gp.buttons.length; x++) {
+            const value = gp.buttons[x]?.value;
+            if (value) pressed.set(x, value);
+        }
+        const last = state.waited.at(-1) ?? state.step;
+        if (pressed.size === last.size && [...pressed.keys()].every((x) => last.has(x))) {
+            for (const [x, value] of pressed) last.set(x, Math.max(value, last.get(x) ?? 0));
+        } else {
+            state.waited.push(pressed);
         }
     }
 
     /**
      * One polling tick: reports changed buttons and axes for every connected
-     * pad and forgets pads that disconnected.
+     * pad and forgets pads that disconnected. What the buttons did while the
+     * profile loaded goes out in its order, each step for WAITED_STEP_MS, and
+     * what they do meanwhile behind it.
      */
     _poll(): void {
         if (!this._active) {
@@ -288,20 +437,33 @@ export class GamepadManager {
                         buttons: new Array<number>(currentGp.buttons.length).fill(0),
                         dpadAxisState: DPAD_REST() as Record<number, boolean>,
                         remapProfile: null,
-                        loadingProfile: false,
+                        profileWait: null,
+                        lateProfile: null,
+                        waited: [],
+                        step: new Map<number, number>(),
+                        stepAt: 0,
+                        triggersHeard: new Set<number>(),
                     };
 
                     if (currentGp.mapping !== 'standard') {
                         const match = currentGp.id.match(/Vendor: ([0-9a-f]{4}) Product: ([0-9a-f]{4})/i);
-                        if (match && !gpState.loadingProfile) {
+                        if (match) {
                             const vendor = match[1].toLowerCase();
                             const product = match[2].toLowerCase();
                             const gamepadId = `${vendor}-${product}`;
-                            void this._loadRemapProfile(gamepadId, gpState);
+                            this._loadRemapProfile(gamepadId, gpState);
                         }
                     }
                 }
                 if (this.drivers.indexOf(i) < 0) continue;
+                if (gpState.profileWait !== null) {
+                    if (performance.now() < gpState.profileWait) {
+                        this._noteWaiting(currentGp, gpState);
+                        continue;
+                    }
+                    gpState.profileWait = null;
+                }
+                if (gpState.lateProfile) this._adoptProfile(i, gpState, gpState.lateProfile);
 
                 if (gpState.buttons.length !== currentGp.buttons.length) {
                     gpState.buttons = new Array<number>(currentGp.buttons.length).fill(0);
@@ -310,10 +472,15 @@ export class GamepadManager {
                     gpState.axes = new Array<number>(currentGp.axes.length).fill(0);
                 }
 
-                for (let x = 0; x < currentGp.buttons.length; x++) {
+                const holding = gpState.stepAt > 0 && performance.now() < gpState.stepAt;
+                if (holding || gpState.waited.length > 0) this._noteWaiting(currentGp, gpState);
+                const waited = holding ? undefined : gpState.waited.shift();
+                if (waited) gpState.step = waited;
+                gpState.stepAt = holding ? gpState.stepAt : waited ? performance.now() + WAITED_STEP_MS : 0;
+                for (let x = 0; !holding && x < currentGp.buttons.length; x++) {
                     if (currentGp.buttons[x] === undefined) continue;
-                    const value = currentGp.buttons[x].value;
-                    const pressed = currentGp.buttons[x].pressed;
+                    const value = waited ? waited.get(x) ?? 0 : currentGp.buttons[x].value;
+                    const pressed = waited ? value > 0 : currentGp.buttons[x].pressed;
                     let buttonIndex = x;
 
                     if (currentGp.mapping !== "standard" && navigator.userAgent.includes("Firefox")) {
@@ -339,10 +506,22 @@ export class GamepadManager {
                 for (let x = 0; x < currentGp.axes.length; x++) {
                     if (currentGp.axes[x] === undefined) continue;
 
+                    const trigger = gpState.remapProfile?.triggers[x];
+                    if (trigger !== undefined) {
+                        if (currentGp.axes[x] !== 0) gpState.triggersHeard.add(x);
+                        const pulled = gpState.triggersHeard.has(x) ? Math.min(1, Math.max(0, (currentGp.axes[x] + 1) / 2)) : 0;
+                        if (gpState.axes[x] !== pulled) {
+                            this.onButton(i, trigger, pulled, pulled > 0);
+                            gpState.axes[x] = pulled;
+                        }
+                        continue;
+                    }
+
                     const val = axes[x];
 
                     if (gpState.axes[x] !== val) {
-                        const isUniversalDpadAxis = (currentGp.mapping !== 'standard' && (x === 4 || x === 5));
+                        const isUniversalDpadAxis = (currentGp.mapping !== 'standard' && (x === 4 || x === 5) &&
+                            gpState.remapProfile?.axes[x] === undefined);
 
                         if (!isUniversalDpadAxis) {
                             let axisIndex = x;
@@ -356,7 +535,7 @@ export class GamepadManager {
                     }
                 }
 
-                if (currentGp.mapping !== 'standard' && currentGp.axes.length >= 6) {
+                if (currentGp.mapping !== 'standard' && currentGp.axes.length >= 6 && gpState.remapProfile?.dpadAxes !== false) {
                     const axisThreshold = 0.5;
                     const dpad = {
                         up: currentGp.axes[5] < -axisThreshold,
@@ -476,7 +655,8 @@ export class GamepadManager {
     /**
      * Hands the slot at `position` to pad `next` (null: to none). Neither
      * pad's controls count as reported any more, so the next tick sends the
-     * new pad's whole state onto the slot the switch cleared.
+     * new pad's whole state onto the slot the switch cleared, and what either
+     * did while its profile loaded is over.
      * @param position
      * @param next
      * @param gp The pad at `next`.
@@ -486,6 +666,7 @@ export class GamepadManager {
         const switched = previous !== null;
         for (const i of [previous, next]) {
             this._unreport(i);
+            if (i !== null && this.state[i]) this.state[i].waited = [];
         }
         this.drivers[position] = next;
         if (this.onActive) this.onActive(gp, switched, position);

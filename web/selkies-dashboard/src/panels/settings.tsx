@@ -19,9 +19,10 @@
 import * as React from "react";
 import { hint } from "@/utils";
 import { Input } from "@/components/ui/input";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
 import { ActionButton, Field, NativeSelect, RangeSlider, SwitchRow, Clip } from "@/panels/controls";
 import { useDashboard } from "@/state/dashboard";
-import { RESOLUTION_PRESETS, STREAMING_MODES, WEBCAM_ENCODER_OPTIONS, canPlayEncoder, displayLabel, framerateLabel } from "@/state/settings";
+import { RESOLUTION_PRESETS, WEBCAM_ENCODER_OPTIONS, canPlayEncoder, displayLabel, framerateLabel } from "@/state/settings";
 import { useSettings } from "@/state/settings-context";
 import { setHideOnBlur, useHideOnBlur } from "@/state/hide-on-blur";
 import { t, tl } from "@/i18n";
@@ -37,8 +38,13 @@ export function FormatSettings() {
       {s.show.streamMode && (
         <Field htmlFor="streamModeSelect" label={t('streamingModeTitle')}>
           <NativeSelect id="streamModeSelect" value={s.streamMode} onValueChange={s.setStreamMode}
-            options={STREAMING_MODES.map((mode) => ({ value: mode, label: displayLabel(mode) }))} />
+            options={s.streamModeOptions} />
         </Field>
+      )}
+      {s.webTransportMissing !== null && (
+        <p id="streamModeNote" role="status" className="text-xs text-muted-foreground">
+          {t(`streamingModes.missing.${s.webTransportMissing}`)}
+        </p>
       )}
       {s.show.encoder && (
         <Field htmlFor="encoderSelect" label={tl('sections.video.encoderLabel')}>
@@ -168,8 +174,15 @@ export function AudioQualitySettings() {
 /** The audio device pickers; mounting asks for the devices. */
 export function AudioDeviceSettings() {
   const s = useSettings();
-  const { ensureAudioDevices } = s;
+  const { ensureAudioDevices, relistAudioDevices } = s;
   React.useEffect(() => { ensureAudioDevices(); }, [ensureAudioDevices]);
+  // A panel opened again, and a device that comes or goes while it is, list again.
+  React.useEffect(() => {
+    relistAudioDevices();
+    if (!("mediaDevices" in navigator)) return undefined;
+    navigator.mediaDevices.addEventListener("devicechange", relistAudioDevices);
+    return () => navigator.mediaDevices.removeEventListener("devicechange", relistAudioDevices);
+  }, [relistAudioDevices]);
   const deviceOptions = (devices: typeof s.audioInputDevices, selected: string) => {
     const options = devices.map((device) => ({ value: device.deviceId, label: device.label }));
     // The pick the core holds, listed even before the devices are enumerated.
@@ -204,14 +217,30 @@ export function AudioDeviceSettings() {
 export function DisplaySettings() {
   const s = useSettings();
   const hideOnBlur = useHideOnBlur();
-  const { addScreen, renderable, isSecondaryDisplay } = useDashboard();
+  const { addScreen, duplicateScreen, renderable, isSecondaryDisplay } = useDashboard();
   return (
     <>
-      {!isSecondaryDisplay && renderable.secondScreen && (
+      {!isSecondaryDisplay && renderable.secondScreen && (renderable.secondScreenDuplicate ? (
+        <Menu>
+          <MenuTrigger render={
+            <ActionButton className="w-full" title={hint(t('sections.screen.addScreenButton'), t('sections.screen.addScreenTitle'))}>
+              <Clip>{t('sections.screen.addScreenButton')}</Clip>
+            </ActionButton>
+          } />
+          <MenuPopup align="start" side="bottom">
+            <MenuItem className="screen-mode-item" onClick={duplicateScreen} title={t('sections.screen.duplicateScreenTitle')}>
+              <Clip>{t('sections.screen.duplicateScreenTitle')}</Clip>
+            </MenuItem>
+            <MenuItem className="screen-mode-item" onClick={addScreen} title={t('sections.screen.extendScreenTitle')}>
+              <Clip>{t('sections.screen.extendScreenTitle')}</Clip>
+            </MenuItem>
+          </MenuPopup>
+        </Menu>
+      ) : (
         <ActionButton className="w-full" onClick={addScreen} title={hint(t('sections.screen.addScreenButton'), t('sections.screen.addScreenTitle'))}>
           <Clip>{t('sections.screen.addScreenButton')}</Clip>
         </ActionButton>
-      )}
+      ))}
       <SwitchRow id="antiAliasingToggle" label={t('sections.screen.antiAliasingLabel')} checked={s.antiAliasing} onToggle={s.toggleAntiAliasing} />
       <SwitchRow id="hideOnBlurToggle" label={t('sections.screen.hideOnBlurLabel')} title={t('sections.screen.hideOnBlurTitle')}
         checked={hideOnBlur} onToggle={() => setHideOnBlur(!hideOnBlur)} />

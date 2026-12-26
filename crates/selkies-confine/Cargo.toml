@@ -1,0 +1,37 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+[package]
+name = "selkies-confine"
+description = "The confinement of every path a Selkies request names to its root: the check, the path it yields, and the descriptor the act is named through."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The instant between the check and the act, where a dependent's test swaps a name (src/lib.rs, `seam`).
+seam = []
+
+[target.'cfg(target_os = "linux")'.dependencies]
+log = "0.4"
+nix = { version = "0.32", features = ["fs", "user"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
+
+[dev-dependencies]
+libc = "0.2"
+tempfile = "3"

@@ -17,23 +17,26 @@
  * buttons for what they hold), `viewerGrants` (the gamepad slot and the input
  * a viewer holds, `lib/viewer-grants.ts`), `serverSettings` (the payload
  * every visibility flag derives from), `trackpadModeUpdate`,
- * `gamingModeUpdate`, and the core-owned hotkey message `toggleTouchGamepad`;
+ * `gamingModeUpdate`, `keysReleased` (the core let go of every held key, the
+ * soft keys' modifiers among them), and the core-owned hotkey message `toggleTouchGamepad`;
  * `toggleDashboard` (Ctrl+Shift+M) is each layout's own, since what folds
  * differs. The touch overlay is driven with `TOUCH_GAMEPAD_SETUP` and
  * `TOUCH_GAMEPAD_VISIBILITY`; the soft keys dispatch synthetic
  * `KeyboardEvent`s on `window`, which the core's input handler consumes like
  * real ones, under `setSynth`; a second display opens as a new window on the
- * `#display2-<direction>` fragment, placed with the Window Management API
- * where the browser offers it.
+ * `#display2-<direction>` fragment (`#display2-duplicate` mirrors the primary
+ * on Windows), placed with the Window Management API where the browser offers it.
  * @module
  */
 import * as React from "react";
-import { sessionPageURL } from "../../../selkies-web-core/lib/page-url.ts";
+import { cleanSessionPageURL, sessionPageURL } from "../../../selkies-web-core/lib/page-url.ts";
 import { showVirtualKeyboard as raiseVirtualKeyboard } from "../../../selkies-web-core/lib/virtual-keyboard.ts";
 import { PALETTE_CHORDS, PALETTE_KEYS, TOUCH_SCROLL_KEY, TRACKPAD_SPEEDS, TRACKPAD_SPEED_KEY, USER_CHORDS_KEY, chordEvents,
   formatChord, parseChord, readUserChords, writeUserChords, type ChordEvent } from "../../../selkies-web-core/lib/touch-controls.ts";
 import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, getPrintJobs, hardwareKeyboard,
-  isMobileClient, isSecondaryDisplay, isViewerUrlMode, onCoreMessage, serverSettingsOf, storedBool, type Renderable, type ServerSettings } from "@/utils";
+  displayId as initialDisplayId, isMobileClient, isSecondaryDisplay, isViewerUrlMode, isViewOnlyShare, onCoreMessage, serverSettingsOf,
+  setPageDisplayId, storedBool, type Renderable, type ServerSettings, storeItem } from "@/utils";
+import { getStorageAppName, isDisplayId } from "../../../selkies-web-core/lib/util.ts";
 import { LAYOUTS, layoutById, resolveLayout, storeLayout, type LayoutSpec } from "@/layouts";
 import { errorName, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
 import { NO_GRANTS, isViewerGrants, type ViewerGrants } from "../../../selkies-web-core/lib/viewer-grants.ts";
@@ -86,6 +89,8 @@ export interface DashboardState {
   uiShowLogo: boolean;
   /** The server demoted this page to a viewer, or its URL names one. */
   isViewer: boolean;
+  /** The URL is a `?view=1` share link: the dashboard keeps display switching but no manager. */
+  isViewShare: boolean;
   /** What this page holds as a viewer: a gamepad slot, the keyboard and pointer. */
   viewerGrants: ViewerGrants;
   /** This page is the `#display2` window. */
@@ -145,8 +150,20 @@ export interface DashboardState {
   placements: Placements;
   /** Adds a second display, placing it unasked where one adjacent screen is measured. */
   addScreen: () => Promise<void>;
+  /** Adds a duplicate (mirrored) second display window. */
+  duplicateScreen: () => void;
+  /** The display this page streams now (`primary` or `displayN`). */
+  displayId: string;
+  /** Switches this window's stream to another remote display in place. */
+  switchDisplay: (displayId: string) => void;
+  /** All remote displays are tiled live in a grid over the stream. */
+  gridView: boolean;
+  /** Shows or hides the all-displays grid overview. */
+  toggleGridView: () => void;
   /** Opens the second display's window on `direction`, on `screen` when measured. */
   launchWindow: (direction: string, screen?: ScreenDetailed | null) => boolean;
+  /** Opens `displayId` in a new window with a clean URL and that display preselected. */
+  openDisplayWindow: (displayId: string) => boolean;
   dismissPlacements: () => void;
   /** Leaves fullscreen when in it, else asks the core for it. */
   toggleFullscreen: () => void;
@@ -155,8 +172,8 @@ export interface DashboardState {
   /** Tells the core whether the chrome holds input focus. */
   reportChromeOpen: (open: boolean) => void;
   /** The dialog open over the stream, which every layout hosts the same way. */
-  dialog: "apps" | "files" | null;
-  openDialog: (name: "apps" | "files") => void;
+  dialog: "apps" | "files" | "displays" | null;
+  openDialog: (name: "apps" | "files" | "displays") => void;
   closeDialog: () => void;
 }
 
@@ -204,6 +221,10 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const [serverSettings, setServerSettings] = React.useState<ServerSettings | null>(getLastServerSettings);
   const renderable = React.useMemo(() => computeRenderableSettings(serverSettings), [serverSettings]);
   const [isViewer, setIsViewer] = React.useState<boolean>(isViewerUrlMode);
+  const [currentDisplayId, setCurrentDisplayId] = React.useState<string>(initialDisplayId);
+  const [secondaryDisplay, setSecondaryDisplay] = React.useState<boolean>(isSecondaryDisplay);
+  const [gridView, setGridView] = React.useState(false);
+  const pendingGridView = React.useRef(false);
   const [hasDetectedTouch, setHasDetectedTouch] = React.useState(false);
   const [isGamingMode, setIsGamingMode] = React.useState(false);
   const [video, setVideo] = React.useState(true);
@@ -234,7 +255,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const [userChords, setUserChords] = React.useState<string[]>(() => readUserChords(localStorage, getPrefixedKey(USER_CHORDS_KEY)));
   const [placements, setPlacements] = React.useState<Placements>(null);
   const [layoutPick, setLayoutPick] = React.useState<string | null>(null);
-  const [dialog, setDialog] = React.useState<"apps" | "files" | null>(null);
+  const [dialog, setDialog] = React.useState<"apps" | "files" | "displays" | null>(null);
 
   // The layout the server allows and names: the status probe before the
   // stream connects, the settings payload after.
@@ -268,12 +289,14 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  // A viewer whose slot is taken away loses the overlay with it: its presses would go nowhere.
+  // A viewer whose slot is taken away loses the overlay with it, and every page does on a host without gamepads:
+  // its presses would go nowhere.
   React.useEffect(() => {
-    if (isViewer && !viewerGrants.pad) hideTouchGamepad();
-  }, [isViewer, viewerGrants.pad, hideTouchGamepad]);
+    if ((isViewer && !viewerGrants.pad) || !renderable.hostGamepads) hideTouchGamepad();
+  }, [isViewer, viewerGrants.pad, renderable.hostGamepads, hideTouchGamepad]);
 
   const toggleTouchGamepad = React.useCallback(() => {
+    if (!renderable.hostGamepads) return;
     setTouchGamepad((active) => {
       const next = !active;
       if (next && !touchGamepadSetup.current) {
@@ -284,7 +307,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
       }
       return next;
     });
-  }, []);
+  }, [renderable.hostGamepads]);
 
   React.useEffect(() => {
     const offMessages = onCoreMessage((message) => {
@@ -322,6 +345,28 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
         case "gamingModeUpdate":
           setIsGamingMode(!!message.active);
           break;
+        case "displayChanged":
+          if (typeof message.displayId === "string" && isDisplayId(message.displayId)) {
+            setPageDisplayId(message.displayId);
+            setCurrentDisplayId(message.displayId);
+            const targetSecondary = message.displayId !== "primary";
+            setSecondaryDisplay(targetSecondary);
+            if (targetSecondary) {
+              pendingGridView.current = false;
+              setGridView(false);
+            } else if (pendingGridView.current) {
+              pendingGridView.current = false;
+              setGridView(true);
+            }
+          }
+          break;
+        case "keysReleased":
+          setHeldKeys((held) => {
+            if (!Object.values(held).some(Boolean)) return held;
+            post({ type: "setSynth", value: false });
+            return { Control: false, Alt: false, Meta: false };
+          });
+          break;
       }
     });
     const countPrintJobs = () => setPrintJobCount(getPrintJobs().length);
@@ -331,6 +376,13 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener("printJobsChanged", countPrintJobs);
     };
   }, [hideTouchGamepad, toggleTouchGamepad]);
+
+  React.useEffect(() => {
+    const root = document.documentElement;
+    if (gridView) root.dataset.displayGrid = "true";
+    else delete root.dataset.displayGrid;
+    return () => { delete root.dataset.displayGrid; };
+  }, [gridView]);
 
   // The first touch enables the touch-specific controls for the session. In
   // the capture phase: in trackpad mode the stream's own handler stops the
@@ -343,7 +395,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   React.useEffect(() => {
-    localStorage.setItem(getPrefixedKey("stats_strip"), String(statsOpen));
+    storeItem(getPrefixedKey("stats_strip"), String(statsOpen));
   }, [statsOpen]);
 
   const toggleGamepad = React.useCallback(() => {
@@ -483,6 +535,71 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     return true;
   }, []);
 
+  /** Opens the second display in duplicate mode (mirrors the primary desktop). */
+  const duplicateScreen = React.useCallback(() => {
+    launchWindow("duplicate");
+  }, [launchWindow]);
+
+  /** Opens one display in a new window, selecting it for that tab and keeping the URL clean. */
+  const openDisplayWindow = React.useCallback((displayId: string) => {
+    if (!isDisplayId(displayId)) return false;
+    const opened = window.open("about:blank", "_blank", "resizable=yes,scrollbars=yes");
+    if (!opened) {
+      console.warn("Display window was blocked by the browser.");
+      return false;
+    }
+    try {
+      opened.sessionStorage.setItem(`${getStorageAppName()}_selected_display`, displayId);
+    } catch { /* storage unavailable; the new window opens primary */ }
+    try { opened.opener = null; } catch { /* already navigated away */ }
+    try {
+      opened.location.replace(cleanSessionPageURL());
+    } catch {
+      opened.location.href = cleanSessionPageURL();
+    }
+    return true;
+  }, []);
+
+  /** Switches this window's stream to another remote display in place, keeping
+   * the URL and the browser window, via the core's `switchDisplay` command. */
+  const switchDisplay = React.useCallback((displayId: string) => {
+    if (!isDisplayId(displayId)) return;
+    const secondary = displayId !== "primary";
+    if (displayId === currentDisplayId) return;
+    if (secondary && !renderable.secondScreen) return;
+    if (isViewOnlyShare) {
+      const url = new URL(window.location.href);
+      if (secondary) url.searchParams.set("display", displayId.replace(/^display/, ""));
+      else url.searchParams.delete("display");
+      window.location.assign(url.href);
+      return;
+    }
+    if (gridView) {
+      pendingGridView.current = false;
+      setGridView(false);
+      if (secondary) setTimeout(() => post({ type: "switchDisplay", displayId }), 80);
+      return;
+    }
+    post({ type: "switchDisplay", displayId });
+  }, [currentDisplayId, gridView, renderable.secondScreen]);
+
+  /** Opens the all-displays grid from the primary page, switching back to it
+   * first when this page is showing the second display. */
+  const toggleGridView = React.useCallback(() => {
+    if (isViewer || !renderable.secondScreen) return;
+    if (gridView) {
+      pendingGridView.current = false;
+      setGridView(false);
+      return;
+    }
+    if (secondaryDisplay) {
+      pendingGridView.current = true;
+      post({ type: "switchDisplay", displayId: "primary" });
+      return;
+    }
+    setGridView(true);
+  }, [gridView, isViewer, renderable.secondScreen, secondaryDisplay]);
+
   /**
    * Adds a secondary display. With the Window Management API a single adjacent
    * screen is used directly; anything else offers the placement arrows. Asking
@@ -529,8 +646,10 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     uiTitle: String(serverSettings?.ui_title?.value ?? "Selkies"),
     uiShowLogo: serverSettings?.ui_show_logo?.value !== false,
     isViewer,
+    isViewShare: isViewOnlyShare,
     viewerGrants,
-    isSecondaryDisplay,
+    displayId: currentDisplayId,
+    isSecondaryDisplay: secondaryDisplay,
     isTouch: isMobileClient || hasDetectedTouch,
     isGamingMode,
     layout,
@@ -557,7 +676,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     setStatsOpen: setStatsOpenState,
     printJobCount,
     heldKeys, holdKey, pressKey, playChord, userChords, addChord, removeChord,
-    placements, addScreen, launchWindow,
+    placements, addScreen, duplicateScreen, switchDisplay, gridView, toggleGridView, launchWindow, openDisplayWindow,
     dismissPlacements: () => setPlacements(null),
     toggleFullscreen: () => leaveOrRequest("requestFullscreen"),
     toggleGamingMode: () => leaveOrRequest("requestGamingMode"),

@@ -13,9 +13,9 @@
   Both are Rust libraries by default, with optional PyO3 bridges used only by their standalone wheels.
 - Network input, weakest principal first: any peer that reaches a listener (`port`, the HTTPS `https_port`, and
   `unix_socket`, whichever are set, all serving the same router behind the same gate; HTTP, the data WebSocket, WebRTC
-  signaling, ICE/STUN/TURN, DTLS, SCTP, RTP/RTCP); a viewer token (watch only); a gamepad slot token; a read-write
-  collaborator; the controller (full token or Basic auth user); the orchestrator holding the master token
-  (`POST /api/tokens`, the signaling server peer). Apart from that ladder, the holder of the Computer Use token
+  signaling, ICE/STUN/TURN, DTLS, SCTP, RTP/RTCP, and in WebTransport mode QUIC and HTTP/3); a viewer token (watch
+  only); a gamepad slot token; a read-write collaborator; the controller (full token or Basic auth user); the
+  orchestrator holding the master token (`POST /api/tokens`, the signaling server peer). Apart from that ladder, the holder of the Computer Use token
   (`computer_use_token`): it reaches `/api/computer-use`, `/api/recording`, and the paths kept from pixelflux's own
   server (`/computer-use`, `/record_start`, `/record_stop`, `/record_status`) and nothing else, and there holds the
   session user's reach (the screen, keyboard and pointer input, and a recording written inside
@@ -29,6 +29,21 @@
   is what keeps those out) and not on the others. A request is refused before its body is read, a body is at
   most 4 MiB, and a handler runs only on the grant the token check makes, so the routes mounted behind no check
   refuse everything.
+- WebTransport (`crates/selkies/src/wt`), in the mode of its name alone: a UDP listener on the addresses of the HTTP
+  one, which any peer reaches and which speaks QUIC and HTTP/3 (`quinn`, `web-transport-proto`) from a certificate made
+  in memory. The server is started in that mode (`mode`) or a controller switches it there (`POST /api/switch`),
+  unless `enable_dual_mode` is off; so a controller can open that UDP port and close it, and no other: its number is
+  the operator's. It opens a session only for a ticket that `POST /api/webtransport` (`Access::Viewer`, refused to another
+  site's page) gave out behind the gate: random, taken once within ten seconds, and only by a CONNECT that names the
+  same `Origin`. One who only asks for tickets spends its own (`wt/ticket.rs`). The ticket stands for the role and the
+  session token the gate found, the token is looked up again as the session opens, and from there the session is the
+  data WebSocket's, behind the same input authority. Before a ticket a peer costs a bounded handshake: 128 at once, 5 s
+  each, 64 KiB of its bytes held, its address proven by a Retry from the 32nd on and answered with three times what it
+  sent until then, and nothing taken as early data. After it, what it sends is parsed by `wt/frame.rs`, a length over
+  its kind's limit refused as its header is read; one stream of the page's is read beside its control stream, 256 KiB
+  or one message ahead of the data plane; what is kept for it to ask for again ends with its word that it has it, with
+  ten seconds, or with 32 MiB; and what it leaves no way for is dropped. Tests that attack each bound are in
+  `wt/hostile_tests.rs`.
 - Embedding (`crates/selkies/src/ws/app.rs`; pixelflux's `AppPipeline` and its GPU surface in `app_pipeline.rs` and
   `app_surface.rs`; pcmflux's `PushAudioEncoder`): an application links the `selkies` crate as a library, pushes its
   own frames and PCM, and mounts `WsService`'s WebSocket on its own router through `app_websocket_handler`. None of
@@ -44,18 +59,25 @@
   every request it passes to a principal: anonymous where no credential was checked, a viewer, or a controller
   holding a grant nothing else makes; the access every route declares where it is registered in `access.rs`, which
   the gate reads a path's credentials from and every route checks the principal against again behind it; the token
-  endpoint and table in `tokens.rs`, the operator routes in `routes.rs` -- including `GET /api/diagnostics`, which is
+  endpoint and table in `tokens.rs`, the operator routes in `routes.rs` — including `GET /api/diagnostics`, which is
   controller-only (`Access::Controller`), redacts all tokens, passwords, TURN credentials, and TURN/STUN addresses,
-  and gates the bounded server-log tail to the operator/master token when secure mode is active -- the web client in `static_files.rs`: a
+  and gates the bounded server-log tail to the operator/master token when secure mode is active — on Windows the
+  display manager's routes in `displays.rs`, controller-only as well: `GET /api/displays` lists the host's monitors,
+  and `POST /api/displays/vdd` takes a bounded number of virtual monitors and a checked list of modes, writes them to
+  the Virtual Display Driver's fixed settings file, and restarts that driver, with no path or command taken from the
+  request, through a held handle of that folder that follows no link, and from an elevated server only where no account
+  without administrator rights may change the folder, its `Backups`, or the file — the web client in `static_files.rs`: a
   `web_root` directory no path or link leaves, or the table `embedded.rs` serves, which a request names by key,
   with the manifest built from the settings and the entry page's `<title>` set, escaped, to the name they give, the
   one file `ui_icon` names served under the client's three fixed icon names alone, and the one file
   `ui_unfocused_image` names under `unfocused.svg` alone),
   `files` (upload, download, recording, screenshot, print, apps routes), `ws` (data plane, binary opcodes in
-  `protocol.rs`), WebRTC signaling (`crates/selkies-rtc/src/signaling`, mounted by `webrtc/routes.rs`), the WebRTC
+  `protocol.rs`; a viewer may ask for a display other than the primary and is shown it only while a controller
+  streams it, over WebRTC as here, `Registry::settle_viewers` and `WebRtcService::shown_to_viewer`), WebRTC signaling (`crates/selkies-rtc/src/signaling`, mounted by `webrtc/routes.rs`), the WebRTC
   stack (`crates/selkies-rtc`: `ice`, `dtls`, `srtp`, `rtp`, `sctp`, `sdp`, `crypto` (the AWS-LC provider they run on, with its `aws-lc-sys` calls), and the vendored `rtc-dtls`, `rtc-ice`, `rtc-sctp`, `rtc-srtp`, and `rtc-turn` under `vendor/`, edited in tree and in scope),
   `input` (`Dispatcher::on_message`, the input authority in `authority.rs`: one table of every verb and the least
-  role that may send it, applied by both transports and again by the dispatcher, a verb it does not name refused;
+  role that may send it, applied by both transports and again by the dispatcher, a verb it does not name refused, a page's fingers on a
+  Windows host's touchscreen, `tc`, taking the pointer's role;
   ahead of it each transport echoes `_sent,<n>` to any role, and the data WebSocket takes from any role its own
   socket's framing capabilities, `_gz,1`, `_pad,1`, `_ping,1` (the server's pings as text the page
   answers `_pong,<n>`), `_frag,1` (video cut into `0x09` pieces the page joins) and `_still,1`, which change only how that socket is sent to),
@@ -63,11 +85,33 @@
   `$XDG_RUNTIME_DIR/selkies-display-<the compositor's socket name>`, mode 0600, a peer of another uid closed
   unanswered), which takes one `resize WxH` line from `selkies resize` and sizes the primary's screen, fitted
   under the RandR ceiling and never over another display's output: it is the session user's alone, as the X
-  server `selkies resize` reaches on X11 is. Native media entry
+  server `selkies resize` reaches on X11 is. Where SudoVDA is installed, the size a page asks for is that of a monitor
+  the server has the driver make, held to numbers a monitor can have (`Mode::of_page` in `display/sudovda.rs`). On Windows `selkies-display-agent serve`
+  (`crates/selkies-display-agent`) takes one-line commands on the named pipe `\\.\pipe\selkies-display-agent`, which
+  make a virtual monitor the primary display or restore the saved layout, from SYSTEM and the one account it serves:
+  the pipe (`crates/selkies-winsec/src/pipe.rs`) has a list of its own, is the first and only instance of its name,
+  refuses other machines, and takes one message of at most 256 bytes within five seconds of each client, and the
+  server speaks only to a pipe that its own user, SYSTEM, or the Administrators own, which learns who calls and
+  cannot act as the caller. Native media entry
   points include browser webcam bitstreams and H.264 SPS input in `crates/pixelflux/src/{webcam,encoders/sps.rs}`,
   microphone Opus and RED in `crates/pcmflux/src/red.rs`, the Computer Use action and recorder requests in
   `crates/pixelflux/src/computer_use.rs` (JSON a token holder sends), and untrusted Wayland buffers and local
-  recording, webcam, and Ogg sockets. pixelflux's own token-gated HTTP server for those requests
+  recording, webcam, and Ogg sockets, and what a VNC server sends the capture source `crates/pixelflux/src/vnc`
+  connects to where `CaptureSettings::vnc_url` names one (`SELKIES_VNC_URL`, its login `SELKIES_VNC_USERNAME` and
+  `SELKIES_VNC_PASSWORD`; no client reads or sets any, and the diagnostics leave them out). A controller's keys, pointer, clipboard text, and
+  size then go to that server under the rules they pass for this host's desktop, and never to that desktop
+  (`crates/selkies/src/remote`). The operator picks the server and nobody else does, but its
+  bytes are not trusted, so every size, length, and compressed stream decodes within a fixed bound or ends the
+  connection, and the text it gives the log or an error is one printable line. The server's password is never
+  logged. Over TLS (`wss://`, VeNCrypt with a certificate) the server's certificate is checked against its host and the
+  system's roots, or is the one `SELKIES_VNC_CERTIFICATE` pins, before the login leaves. What a server offers is said in
+  the clear and can be stripped on the way, so with a certificate pinned or a trusted one asked for (`trusted`), with a
+  user name set, and once a session was encrypted, nothing but the protocol's version goes to a server in the clear.
+  The operator can lift the user name's part of that rule with `SELKIES_VNC_WEAK_LOGIN`, off by default and no
+  client's to set, for the Diffie-Hellman and MS-Logon II logins alone, which have the server prove nothing; the rules
+  for a certificate and for a session that was encrypted hold with it on.
+  Otherwise plain VNC is taken, which carries the password weakly and the session in the clear, and the log warns of
+  it. pixelflux's own token-gated HTTP server for those requests
   (`crates/pixelflux/src/computer_use/server.rs`, the `computer-use-server` feature) is built into its Python
   wheel alone (`PIXELFLUX_CU`); the `selkies` executable does not carry it.
 - `selkies qemu` (`crates/selkies-qemu`): what a virtual machine's guest controls reaches this process through QEMU,
@@ -84,7 +128,8 @@
   address the player named (`media/artwork.rs`): a `data:` URL, a regular file, or one GET with nothing of the session
   in it, redirected to http(s) only, each within a size and a time. The bytes go to the `image` crate's decoders, one
   picture at a time within a bound of its sides and memory, and `GET /api/media/artwork/{id}` (controller-only) serves
-  a new image of the decoded pixels. Serving bytes it did not encode, or a file through a redirect, is a defect.
+  a new image of the decoded pixels. On Windows the players are the media sessions its own controls show (`media/sessions_win.rs`),
+  under the same bounds, and a picture is the bytes the application hands over, never an address. Serving bytes it did not encode, or a file through a redirect, is a defect.
 - Under `--wm` (`crates/selkies-wm`, installed in the compositor through `crates/pixelflux/src/wm.rs`): the
   openbox-format `rc.xml` and `menu.xml` the session user's configuration directory or `/etc/xdg` carries are
   parsed (`selkies-wm/src/config`), as is the user's key bind override file the desktop shell's shortcut editor
@@ -192,6 +237,64 @@
   segment any local account could read and write, and shares its framebuffer (`SELKIES-FRAMEBUFFER`) only with a
   local X client that may read the root, read-only.
 
+- On Windows an access control list is a file's owner and mode (`crates/selkies-winsec`). What Selkies keeps, the
+  certificate with its key, the print spool, and the saved display layout, is in `%LOCALAPPDATA%\Selkies`, whose list
+  is its own and lets in the user, SYSTEM, and the Administrators alone; a folder of that name another account made is
+  refused. A file with a secret in it (`settings::SECRET_FILES`: the password file, the tokens file, the TLS key, and
+  the RTC configuration file) any other account may read, change, or owns, and a certificate one may change or owns, is
+  refused, all but the RTC configuration file through the handle it is then read from; `service install` refuses such a
+  file that more than one user, or a group, may read.
+- `selkies service` (`crates/selkies/src/commands/service.rs`) and the helper below are the parts of Selkies that run as
+  LocalSystem, on Windows. The service opens no socket or pipe and reads nothing a client or a user writes: it takes
+  the token of the user in the active session, starts the server with it, and ends the server through a job object. Of
+  LocalSystem's privileges it keeps the three that takes, and the helper has no others. `service install` refuses a program an account without administrator
+  rights could exchange, and among the arguments, which every account may read, a secret, an address that may carry one,
+  and what no setting takes, the names resolved as the server resolves them. The server's reach is its
+  user's, as without the service; code that gives a client's bytes to the service is a defect.
+- The privacy screen of Windows (`privacy_screen`, off by default, the operator's alone; `display/privacy_win.rs`) covers
+  the host's monitors and drops its keyboard and mouse while a page streams. It keeps a bystander from reading along; it
+  is no boundary against one who can restart the machine, unplug it, or attach a touchscreen. What Windows puts above
+  every window shows over it (the lock screen, prompts, the Start menu, notifications), and no page can turn it on or
+  off. A server that ends and leaves the host dark or deaf is a defect.
+- Selkies' own gamepad driver (`crates/selkies-pads`) is in a build with the feature `gamepad-driver` alone, which no
+  release is. It runs as LocalService in Windows' host for user-mode drivers, where an administrator installed it (`selkies pads install`, `crates/selkies/src/commands/pads.rs`); no code of Selkies runs
+  in the kernel, and no certificate is put into Windows' store. Its one entry point is the device interface
+  `{5b1c6a0e-93d7-4e0b-8f1b-6c2c4d0f7a31}`, whose list, held to every name below the device too, lets in SYSTEM, the
+  driver host, and the one account whose server makes gamepads, since a gamepad reaches the session at the console whoever plugged it in. That account may send four
+  requests of a fixed size: it names one of two gamepads and never a descriptor, so it can make no keyboard, and reaches
+  only the gamepads of the handle it holds, which go with it. Every program of the session may send reports to a gamepad
+  that is there. All of these bytes are read in safe Rust (`src/lib.rs`, `xbox.rs`, `dualshock4.rs`; fuzzed by
+  `gamepad_driver`), and the C code around it (`driver/driver.c`) takes no index or length from them. A pad left behind
+  by a server that ended, another account let in, and a crash of the host are defects.
+- ViGEmBus, which makes the gamepads on Windows where `gamepad_driver` names it, is an unmaintained kernel driver: a
+  weakness in it is one of the whole machine, and none will be fixed. So the server is never the reason it is there or
+  is used: it brings none, opens it for the operator's setting alone, which no page changes, and a build that uses one
+  because it is installed is defective. What a client sends reaches it as reports of a fixed size
+  (`gamepad/vigem.rs`), and no answer of its is used as an index or a length (`vendor/vigemclient`).
+- The secure-desktop helper (`crates/selkies/src/secure_desktop`) is started by the service beside its server only where
+  the service's own arguments turn `secure_desktop` on, which an administrator sets and neither the user's environment
+  nor a client does. It runs as SYSTEM in the server's session and reads no network. Its one entry point is the named pipe
+  `\\.\pipe\selkies-secure-desktop-<session>`: made as the first and only instance, for this machine alone, with a
+  list of SYSTEM and the server's user, and closed at once to a process other than the server the service started. It
+  takes messages of one fixed size (`wire.rs`, fuzzed), each held to its ranges or the end of the connection, and none
+  names a path or a program or carries text of a client's. `guard.rs` lets input in and pictures out only while the
+  input is on the desktop `Winlogon`, looked at before every batch; keys and buttons down are released on that desktop
+  and pictures end as it goes. Pictures lie in memory without a name whose list is SYSTEM's, and the server's handles only read it and signal.
+  Ctrl+Alt+Del goes on to the service as one byte, the only one its pipe to the service carries and that pipe not its
+  output, any other ending the helper. It goes at most every two seconds, pressed or refused, from a controller alone,
+  and is in the Application log; the policy it needs is set for the call only where no administrator configured one. The server
+  speaks only to a pipe SYSTEM owns, and lets its owner identify and not impersonate it.
+  So a server an attacker took over has what the person at the keyboard has and no more: it sees and answers prompts for
+  administrator rights and the lock screen, which with an administrator's session is a way to administrator rights,
+  and is why this is off by default. Any program of the signed-in user is such an attacker: it has the server's own
+  account and integrity, steers its environment and files, and so can raise a prompt and approve it with no page and no
+  password. With the setting on, UAC is no boundary between that user's programs and administrator rights where the user
+  is an administrator, which `docs/windows.md` and the setting's help say. The service gives the server's process a list
+  of SYSTEM's that keeps the user's programs from its memory and handles, which raises the cost and is no boundary: its
+  threads and what it reads stay the user's. More than that, input to the user's own desktop through the helper among
+  it, is a defect. Another local account reaches nothing: at most it takes the pipe's name first, and nothing is shown.
+
+
 ## Unified Pure-Rust UI, Native Clients, and Seamless WM Boundaries
 
 These rules extend and harden the threat model across the pure-Rust UI, native multi-platform clients, file-driven
@@ -255,11 +358,14 @@ route, verb, or confinement boundary above.
   the parsers of remote bytes in `crates/selkies-rtc` (one packet must not stall a tokio worker or a
   task every client depends on); native decoder and FFI memory safety, RED bounds, Computer-Use token checks, and
   peer-controlled sizes in pixelflux and pcmflux; the interposers' C code; file upload and download confinement:
-  the paths the file routes take (the file manager's, a recording's, a printed document's, a catalog icon's, a cached
-  window icon's, or the operator preset file's) resolve
-  through `FileRoot` (`files/confine.rs`) to a `Confined` path under their root, what a route serves, lists, takes,
+  the paths the file routes take (the file manager's, a recording's, a printed document's, a catalog icon's) resolve
+  through `FileRoot` (`crates/selkies-confine`) to a `Confined` path under their root, what a route serves, lists, takes,
+
+@@CLIENT@@
   or records into is opened from it by descriptor (`FileRoot::pin`, `pin_parent`, `open_dir_fd`) and never looked
-  up by name again, so a link swapped in after the check cannot lead it out; a recording creates each of its files
+  up by name again, so a link swapped in after the check cannot lead it out, and on Windows a link that leads to
+  another machine, which following it would log the user in to, is refused by what it says before anything follows it
+  (`stays_here`); a recording creates each of its files
   new (`O_EXCL`) there, at the first free name where the one asked for is taken, so it writes over no file, a start
   that then fails included, and a name a request gives it (`/api/recording`, `/record_start`) ends in `.mp4`; a
   recording's audio socket is `PIXELFLUX_RECORD_AUDIO` or the caller's argument, never a request's (`/record_start`
@@ -323,9 +429,12 @@ route, verb, or confinement boundary above.
   and pcmflux with `--features python`. The pixelflux suites cover SPS/webcam decoding, Computer-Use requests, and
   VA-API through a pure-Rust mock driver; pcmflux covers RED parsing and Ogg page construction and round trips.
   GPU, render-node, encoder-device, and physical sound-server tests remain `#[ignore]` without their hardware.
-  `crates/pixelflux/fuzz` drives the SPS reads and the frame-kind reads the webcam uplink runs on a client's
-  bitstream (`sps`, `keyframe`), and `crates/pcmflux/fuzz` drives RED, beside the WebRTC targets. DTLS and SRTP
-  are parsed by the pinned `rtc-dtls` and `rtc-srtp` crates, not here, so they have no target of their own.
+  `crates/pixelflux/fuzz` drives the SPS reads, the frame-kind reads the webcam uplink runs on a client's
+  bitstream, and what a VNC server sends (`sps`, `keyframe`, `vnc`), `crates/selkies/fuzz` the messages a page sends
+  over WebTransport and what the server sends the secure-desktop helper of Windows (`webtransport_frame`,
+  `secure_desktop`), and `crates/pcmflux/fuzz` drives RED, beside the WebRTC targets. DTLS and SRTP are parsed by the
+  pinned `rtc-dtls` and `rtc-srtp` crates, and QUIC and HTTP/3 by `quinn-proto` and `web-transport-proto`, not here,
+  so they have no target of their own.
 - The full server needs a display, PulseAudio and a GPU or software encoder; reproducers that need no display are
   preferred.
 

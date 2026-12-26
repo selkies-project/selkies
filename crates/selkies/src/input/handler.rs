@@ -41,24 +41,23 @@ use super::keysyms::{
     keysym_to_character, layout_text_keysym, lower_case_keysym, printable_codepoint,
     text_to_wayland_keysyms, xkey_name,
 };
-use super::pointer::{PointerEcho, PointerTracker, caret_message};
+#[cfg(target_os = "linux")]
+use super::pointer::caret_message;
+use super::pointer::{PointerEcho, PointerTracker, WheelTravel};
 use super::seat::{CAPS_LOCKED, WaylandSeat};
 use super::wayland_keymap::WaylandKeymapOwner;
-use super::x11_link::X11Link;
+use super::x11_link::{X11Link, XLink};
 use super::x11_worker::XWorker;
 use super::{ClipboardSink, GamepadSink, InputHost, NullSink, PointerSink, VirtualDeviceSink};
 use crate::clipboard::{PasteKeys, Pasted, Session};
 use crate::gamepad::ConnId;
+#[cfg(target_os = "linux")]
 use crate::gamepad::virtual_device::InterposedPen;
+use crate::remote::Machine;
+use crate::remote::link::RemoteLink;
 use crate::session_screens::app_jobs::{JobOp, Refused};
 use crate::session_screens::{AppCompositor, AppsRunner, JobHost};
 
-/// Ctrl+V and Shift+Insert: the keysym pasted and the modifiers either needs held.
-pub const PASTE_CHORDS: &[(u32, [u32; 2])] = &[
-    (0x76, [0xFFE3, 0xFFE4]),
-    (0x56, [0xFFE3, 0xFFE4]),
-    (0xFF63, [0xFFE1, 0xFFE2]),
-];
 /// Bound on waiting for a queued Wayland reset: the worker drains key work in client order,
 /// each item a bounded compositor round trip at most.
 const WL_RESET_WAIT: Duration = Duration::from_secs(5);
@@ -121,6 +120,9 @@ pub struct InputConfig {
     /// Whether an X11 session reads the focused text field's caret off the accessibility bus
     /// (`Settings::atspi_caret`).
     pub atspi_caret: bool,
+    /// The machine the session shows in place of this host's desktop, which takes all of the
+    /// input then.
+    pub remote: Option<Arc<Machine>>,
 }
 
 impl Default for InputConfig {
@@ -145,6 +147,7 @@ impl Default for InputConfig {
             secure: false,
             xkb_defaults: Default::default(),
             atspi_caret: false,
+            remote: None,
         }
     }
 }
@@ -156,8 +159,11 @@ impl InputConfig {
         Self {
             is_wayland: s.wayland().on,
             host_capture: !s.wayland_host_display().trim().is_empty(),
+            #[cfg(target_os = "linux")]
             pen_tablet: s.wayland_host_display().trim().is_empty()
                 || pixelflux::uinput::available(),
+            #[cfg(windows)]
+            pen_tablet: false,
             interposer_dir: crate::gamepad::uinput::interposer_configured()
                 .then(|| crate::settings::socket_dir(s.js_socket_path()).into()),
             x_display: None,
@@ -176,6 +182,21 @@ impl InputConfig {
             xkb_defaults: ["LAYOUT", "VARIANT", "OPTIONS", "MODEL", "RULES"]
                 .map(|n| std::env::var(format!("XKB_DEFAULT_{n}")).unwrap_or_default()),
             atspi_caret: s.atspi_caret().on,
+            remote: None,
+        }
+    }
+
+    /// This configuration for a session that shows `machine`, with none of what reaches or reads
+    /// this host's own desktop.
+    pub fn driving(self, machine: Option<Arc<Machine>>) -> Self {
+        if machine.is_none() {
+            return self;
+        }
+        Self {
+            remote: machine,
+            atspi_caret: false,
+            uinput_mouse_socket: String::new(),
+            ..self
         }
     }
 }
@@ -183,6 +204,7 @@ impl InputConfig {
 /// Offer the X server a tablet for a pen; true once it took one. A server that preloads the
 /// interposer has one of the session's own; a uinput tablet, which is the whole machine's, is made
 /// only where that was not taken.
+#[cfg(target_os = "linux")]
 async fn offer_kernel_pen(x: &XWorker, sock_dir: Option<&std::path::Path>) -> bool {
     if let Some(dir) = sock_dir
         && let Some(pen) = InterposedPen::open(dir).await
@@ -193,6 +215,15 @@ async fn offer_kernel_pen(x: &XWorker, sock_dir: Option<&std::path::Path>) -> bo
     match tokio::task::spawn_blocking(pixelflux::uinput::Pen::open).await {
         Ok(Some(pen)) => x.adopt_kernel_pen(pen).await,
         _ => false,
+    }
+}
+
+/// Offer a pen the one Windows makes; true where it makes one.
+#[cfg(windows)]
+async fn offer_kernel_pen(x: &XWorker, _sock_dir: Option<&std::path::Path>) -> bool {
+    match super::windows_pointer::WindowsPen::open() {
+        Some(pen) => x.adopt_kernel_pen(pen).await,
+        None => false,
     }
 }
 
@@ -270,6 +301,8 @@ pub(crate) struct State {
     pub app_wl_negcache_ttl: Duration,
     pub app_wl_is_separate: bool,
     pub system_dpi: f64,
+    /// A touchpad's scroll short of a step of the wheel (`XLink::turns_wheel_in_fractions`).
+    pub wheel_travel: WheelTravel,
     pub cursor_size_cap: u32,
     pub cursor_encoder: CursorEncoder,
     pub ping_start: Option<Instant>,
@@ -330,6 +363,7 @@ impl State {
             app_wl_negcache_ttl: APP_WL_NEGCACHE_INITIAL,
             app_wl_is_separate: false,
             system_dpi: 96.0,
+            wheel_travel: WheelTravel::default(),
             cursor_size_cap: max_cursor,
             cursor_encoder: CursorEncoder::default(),
             ping_start: None,
@@ -505,10 +539,12 @@ impl Dispatcher {
             self.reset_keyboard().await;
         }
         self.start_tasks();
+        #[cfg(target_os = "linux")]
         if !self.cfg.is_wayland && self.cfg.atspi_caret {
             self.follow_atspi_caret();
         }
         if self.cfg.is_wayland {
+            #[cfg(target_os = "linux")]
             self.report_text_caret();
             self.take_wayland_keymap().await;
             self.push_wayland_base_layout(false).await;
@@ -522,6 +558,7 @@ impl Dispatcher {
     /// (`caret_message`), so the page of its display composes its input method's text there.
     /// The compositor's caret thread hands each report to the transport itself, since neither
     /// waits to queue a system action.
+    #[cfg(target_os = "linux")]
     fn report_text_caret(self: &Arc<Self>) {
         let Some(seat) = &self.seat else { return };
         let me = Arc::downgrade(self);
@@ -536,6 +573,7 @@ impl Dispatcher {
 
     /// Tell every page where the focused text field's caret is on an X11 session, as the
     /// applications report it on the accessibility bus ([`super::atspi_caret`]).
+    #[cfg(target_os = "linux")]
     fn follow_atspi_caret(self: &Arc<Self>) {
         let me = Arc::downgrade(self);
         super::atspi_caret::watch(
@@ -553,6 +591,7 @@ impl Dispatcher {
     }
 
     /// Send one caret, or its absence, to every page, and keep it for a page that joins after.
+    #[cfg(target_os = "linux")]
     fn tell_caret(&self, caret: Option<pixelflux::sink::TextCaret>) {
         let message = caret_message(&self.host.display_layouts(), caret);
         self.state.lock().caret = Some(message.clone());
@@ -565,8 +604,9 @@ impl Dispatcher {
         self.state.lock().caret.clone()
     }
 
-    /// Start the background tasks: the Wayland keyboard worker, the stale-key sweep, and the
-    /// repeat loop. Each holds the handler weakly and ends with it.
+    /// Start the background tasks: the Wayland keyboard worker, the watch of which desktop of
+    /// Windows has the input, the stale-key sweep, and the repeat loop. Each holds the handler
+    /// weakly and ends with it.
     pub(crate) fn start_tasks(self: &Arc<Self>) {
         let mut tasks = Vec::new();
         if self.cfg.is_wayland {
@@ -600,11 +640,33 @@ impl Dispatcher {
                 h.key_repeat_tick().await;
             }
         }));
+        #[cfg(target_os = "windows")]
+        if self.cfg.remote.is_none() {
+            let me = Arc::downgrade(self);
+            let monitor = std::thread::Builder::new()
+                .name("windows-desktop".into())
+                .spawn(move || {
+                    let mut desktop = super::windows_link::DesktopWatch::default();
+                    loop {
+                        let Some(h) = me.upgrade() else { break };
+                        if desktop.moved()
+                            && let Some(x) = h.x()
+                        {
+                            x.send(|s| s.link().flush());
+                        }
+                        drop(h);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                });
+            if let Err(e) = monitor {
+                error!(target: "input", "The input is not followed between the desktops: {e}");
+            }
+        }
         self.state.lock().tasks.extend(tasks);
     }
 
     /// Install an X thread built elsewhere (a test's fake connection).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn install_x(&self, worker: XWorker) {
         self.state.lock().x = Some(worker);
     }
@@ -613,10 +675,14 @@ impl Dispatcher {
     /// until the health tick tries again, and is an error once, not per try.
     async fn open_x(&self) {
         let display = self.cfg.x_display.clone();
+        let remote = self.cfg.remote.clone();
         self.state.lock().x_tried_at = Some(Instant::now());
         let opened = tokio::task::spawn_blocking(move || {
-            let link = X11Link::connect(display.as_deref())?;
-            XWorker::spawn(Arc::new(link)).map_err(|e| e.to_string())
+            let link: Arc<dyn XLink> = match remote {
+                Some(machine) => Arc::new(RemoteLink::new(machine)),
+                None => Arc::new(X11Link::connect(display.as_deref())?),
+            };
+            XWorker::spawn(link).map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| e.to_string())
@@ -637,15 +703,22 @@ impl Dispatcher {
         }
     }
 
-    /// Give a pen a tablet the X server reads, beside whatever else input waits for:
-    /// `pen_available` once it does. A server that takes none has its input devices switched off,
-    /// or takes no new ones, so it is offered one again as it switches one on.
+    /// Give a pen a tablet the X server reads, and on Windows fingers a touchscreen, beside
+    /// whatever else input waits for: `pen_available` and `touch_available` once it does. A server
+    /// that takes none has its input devices switched off, or takes no new ones, so it is offered
+    /// one again as it switches one on.
     fn find_kernel_pen(&self) {
         if let Some(x) = self.x() {
             let (host, sock_dir) = (self.host.clone(), self.cfg.interposer_dir.clone());
             tokio::spawn(async move {
                 if !x.may_adopt_kernel_pen().await {
                     return;
+                }
+                #[cfg(windows)]
+                if let Some(screen) = super::windows_pointer::WindowsTouch::open()
+                    && x.adopt_touch(screen).await
+                {
+                    host.input_capabilities_changed().await;
                 }
                 while !offer_kernel_pen(&x, sock_dir.as_deref()).await {
                     if !x.device_switched_on().await {
@@ -857,7 +930,10 @@ impl Dispatcher {
     /// only the characters its keymap cannot spell pasted via the clipboard in between, which
     /// only a toolkit honoring the paste chord takes; a lone one nothing took rides KWin's
     /// temporary keymap after all. Without the fake input the batch is one
-    /// paste. Never through the keymap overlay.
+    /// paste. Never through the keymap overlay. On a host capture whose host lets its
+    /// keymap be set (Mutter's `SetKeymap`), the batch goes to the host whole after the
+    /// virtual keyboard, typed as keys over its own keymap with spare keys bound to what its
+    /// layout lacks ([`Self::host_type_text`]).
     async fn flush_text_buffer(self: &Arc<Self>, buffer: &mut String) {
         if buffer.is_empty() {
             return;
@@ -866,6 +942,17 @@ impl Dispatcher {
         match self.wl_type_text(&text).await {
             Ok(()) => return,
             Err(e) => debug!(target: "input", "virtual-keyboard batch failed ({e})"),
+        }
+        match self.host_type_text(&text).await {
+            Ok(()) => return,
+            Err(pixelflux::Error::Unavailable(e)) => {
+                debug!(target: "input", "host keymap batch not taken ({e})");
+            }
+            Err(e) => {
+                // The host may still type it: another way would type it twice.
+                warn!(target: "input", "Host keymap batch not confirmed ({e}); {} chars may be lost.", text.chars().count());
+                return;
+            }
         }
         let stretches = self.fake_input_stretches(&text).await;
         // A paste ahead of the first typed stretch would split a batch a missing fake input pastes whole.
@@ -1129,11 +1216,21 @@ impl Dispatcher {
         }
     }
 
-    /// Whether this session takes a touchpad's scroll as a finger's: Wayland, with its seat.
-    /// The display config tells the page (`finger_scroll`); X11 scrolls by the page's wheel
-    /// notches.
+    /// Whether this session takes a touchpad's scroll as it moves: Wayland with its seat, as a
+    /// finger's, and Windows, as fractions of a wheel's notch. The display config tells the page
+    /// (`finger_scroll`); X11 scrolls by the page's wheel notches.
     pub fn finger_scroll_available(&self) -> bool {
-        self.cfg.is_wayland && self.seat.is_some()
+        if self.cfg.is_wayland {
+            self.seat.is_some()
+        } else {
+            self.x().is_some_and(|x| x.turns_wheel_in_fractions())
+        }
+    }
+
+    /// Whether the host has gamepads at all; where it has none, the page's settings say so
+    /// (`gamepads_available`).
+    pub fn gamepads_available(&self) -> bool {
+        self.gamepads.available()
     }
 
     /// Whether a gamepad slot takes a pad's motion (`js,m`), which none does while
@@ -1154,9 +1251,40 @@ impl Dispatcher {
         }
     }
 
+    /// Whether this session takes a page's fingers as contacts of their own (`tc`): a Windows
+    /// desktop does. The display config tells the page (`touch`); elsewhere, and where the page's
+    /// user chose a touch mode, the page makes the pointer's gestures of them.
+    pub fn touch_available(&self) -> bool {
+        self.x().is_some_and(|x| x.has_touch())
+    }
+
+    /// A touchpad's scroll, or its end with None, where [`Self::finger_scroll_available`].
+    pub(crate) fn finger_scroll(&self, delta: Option<(f64, f64)>) {
+        if self.cfg.is_wayland {
+            return self.wl_finger_scroll(delta);
+        }
+        let Some((dx, dy)) = delta else { return };
+        let (right, down) = {
+            let mut st = self.state.lock();
+            let scale = st.system_dpi / 96.0;
+            st.wheel_travel.add(dx, dy, scale)
+        };
+        if let Some(x) = self.x().filter(|_| (right, down) != (0, 0)) {
+            x.send(move |s| {
+                let link = s.link();
+                for (horizontal, delta) in [(true, right), (false, -down)] {
+                    if delta != 0 {
+                        link.turn_wheel(horizontal, delta);
+                    }
+                }
+                link.flush();
+            });
+        }
+    }
+
     /// A touchpad's scroll on the Wayland seat, or its end with None, behind any key still
     /// waiting in the keyboard worker (`behind_keys`).
-    pub(crate) fn wl_finger_scroll(&self, delta: Option<(f64, f64)>) {
+    fn wl_finger_scroll(&self, delta: Option<(f64, f64)>) {
         if self.behind_keys() {
             self.enqueue(KeyItem::FingerScroll(delta));
         } else {
@@ -1325,7 +1453,10 @@ impl Dispatcher {
                 }
             }
             let action = if down { "keydown" } else { "keyup" };
-            match run_xdotool(&[action, name], Duration::from_millis(500)).await {
+            match self
+                .xdotool(&[action, name], Duration::from_millis(500))
+                .await
+            {
                 Some(true) => return,
                 Some(false) => {
                     warn!(target: "input", "xdotool {action} failed for keysym {keysym}")
@@ -1378,6 +1509,15 @@ impl Dispatcher {
         }
     }
 
+    /// Run `xdotool` on this host's desktop; `None` without a try where the session shows another
+    /// machine, whose keys must not land here.
+    pub(crate) async fn xdotool(&self, args: &[&str], timeout: Duration) -> Option<bool> {
+        if self.cfg.remote.is_some() {
+            return None;
+        }
+        run_xdotool(args, timeout).await
+    }
+
     /// Deliver a keysym the primary injector could not, resolving the newest mechanism first
     /// and degrading rung by rung. Wayland is subprocess-free: the keysym becomes text and goes
     /// through the in-process virtual-keyboard client, then the clipboard paste. X11 falls to
@@ -1405,13 +1545,16 @@ impl Dispatcher {
             None => return,
         };
         let action = if down { "keydown" } else { "keyup" };
-        match run_xdotool(&[action, &key_arg], Duration::from_secs(1)).await {
+        match self
+            .xdotool(&[action, &key_arg], Duration::from_secs(1))
+            .await
+        {
             Some(true) | None => {}
             Some(false) => {
                 if down && let Some(ch) = char_fallback {
                     let cp = ch as u32;
                     if ((0x20..=0x7E).contains(&cp) || cp >= 0xA0) && !ch.is_control() {
-                        run_xdotool(
+                        self.xdotool(
                             &["type", "--clearmodifiers", "--", &ch.to_string()],
                             Duration::from_secs(1),
                         )
@@ -1787,6 +1930,22 @@ impl Dispatcher {
             .is_ok_and(|typed| typed.is_ok())
     }
 
+    /// Type `text` on the host of a host capture through its keymap, in order with the keys
+    /// sent before it; `Error::Unavailable` where the host takes no text that way, and with
+    /// [`InputConfig::physical_keys`], which leaves every keymap as the user set it.
+    async fn host_type_text(&self, text: &str) -> Result<(), pixelflux::Error> {
+        if self.cfg.physical_keys {
+            return Err(pixelflux::Error::Unavailable("physical keys".into()));
+        }
+        let Some(seat) = self.seat.clone() else {
+            return Err(pixelflux::Error::Unavailable("no compositor seat".into()));
+        };
+        let text = text.to_string();
+        tokio::task::spawn_blocking(move || seat.type_text_host(text))
+            .await
+            .unwrap_or_else(|e| Err(pixelflux::Error::Capture(e.to_string())))
+    }
+
     /// The fake-input rung: `keysyms` through the app compositor's `org_kde_kwin_fake_input`
     /// (KWin from version 6), with the Shift and AltGr the client holds released around them,
     /// since KWin gives each keysym the level it needs and a held Shift would move the lower
@@ -1843,6 +2002,7 @@ impl Dispatcher {
     /// The compositor's real socket name: the running backend is authoritative, the process
     /// env is next, then the socket the compositor was asked for; empty where none says.
     fn wayland_display_name(&self) -> String {
+        #[cfg(target_os = "linux")]
         if let Some(name) = pixelflux::wayland_display_name()
             && !name.is_empty()
         {
@@ -2357,12 +2517,14 @@ impl Dispatcher {
     }
 
     /// Release every pointer button still held server-side, and take a pen out of the tablet's
-    /// range: a client that dies mid-drag never sends the mask with the button cleared, so the
-    /// desktop would keep the drag alive until some future client happens to diff the bit away.
-    /// The releases ride the normal mask-diff loop, so X11 and Wayland both heal; the zero-delta
-    /// relative move leaves the pointer where it is and injects no motion.
+    /// range and the fingers off the touchscreen: a client that dies mid-drag never sends the mask
+    /// with the button cleared, so the desktop would keep the drag alive until some future client
+    /// happens to diff the bit away. The releases ride the normal mask-diff loop, so X11 and
+    /// Wayland both heal; the zero-delta relative move leaves the pointer where it is and injects
+    /// no motion.
     pub async fn release_mouse_buttons(self: &Arc<Self>) {
         self.release_pen(None);
+        self.release_touch(None);
         if self.state.lock().pointer.button_mask == 0 {
             return;
         }
@@ -2371,9 +2533,11 @@ impl Dispatcher {
     }
 
     /// One-shot fetch of the current X cursor as a client message, for seeding a newly connected
-    /// client; None when unavailable or on Wayland.
+    /// client; None when unavailable, on Wayland and Windows, or for another machine's, which come
+    /// with the picture.
     pub async fn current_cursor(self: &Arc<Self>) -> Option<CursorMessage> {
-        if self.cfg.is_wayland || !self.cfg.enable_cursors {
+        let with_picture = cfg!(windows) || self.cfg.is_wayland || self.cfg.remote.is_some();
+        if with_picture || !self.cfg.enable_cursors {
             return None;
         }
         let x = self.x()?;
@@ -2538,6 +2702,7 @@ impl Dispatcher {
 
     /// The session bus the session's applications are on, found as a command's is
     /// ([`Self::session_launch_env`]).
+    #[cfg(target_os = "linux")]
     pub(crate) async fn session_bus(&self) -> Option<String> {
         self.session_launch_env()
             .await?
@@ -2705,8 +2870,20 @@ impl AppCompositor for Dispatcher {
 }
 
 impl Session for Dispatcher {
+    /// Another machine's clipboard is reached as a compositor's is: through its capture.
     fn is_wayland(&self) -> bool {
-        self.cfg.is_wayland
+        self.cfg.is_wayland || self.cfg.remote.is_some()
+    }
+
+    /// This host's X server, which is no part of a session that shows another machine.
+    fn x11_display(&self) -> Option<String> {
+        if self.cfg.remote.is_some() {
+            return None;
+        }
+        std::env::var("DISPLAY")
+            .ok()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
     }
 
     fn is_host_capture(&self) -> bool {
@@ -2793,10 +2970,14 @@ pub(crate) fn detect_app_compositor_in(runtime: &str, capture: &str) -> Option<S
             if !name.starts_with("wayland-") || name.ends_with(".lock") || name == cap_base {
                 return None;
             }
+            #[cfg(target_os = "linux")]
             let meta = std::fs::metadata(e.path()).ok()?;
-            use std::os::unix::fs::FileTypeExt;
-            if !meta.file_type().is_socket() {
-                return None;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if !meta.file_type().is_socket() {
+                    return None;
+                }
             }
             // A stale wayland-* file left by a dead compositor must not be adopted; it would
             // silently break clipboard and input.
@@ -2829,8 +3010,15 @@ pub(crate) fn detect_app_compositor_in(runtime: &str, capture: &str) -> Option<S
 
 /// Whether a Wayland socket accepts a connection right now (rejecting a stale socket file with
 /// no listener).
+#[cfg(target_os = "linux")]
 fn wl_socket_live(path: &std::path::Path) -> bool {
     std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+/// No compositor's socket on Windows.
+#[cfg(windows)]
+fn wl_socket_live(_path: &std::path::Path) -> bool {
+    false
 }
 
 /// The `xdotool key` argument for a keysym the shim could not inject, and the character an

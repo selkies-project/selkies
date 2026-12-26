@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 
 use log::{debug, error, info, warn};
 use selkies_wm::config::{Backend, Policy};
-use selkies_wm::core::SessionMode;
+pub use selkies_wm::core::SessionMode;
 use selkies_wm::frame::Buttons;
 use selkies_wm::session::{
     SessionBus, SessionControl, SessionEnv, SessionPolicy, ShellLauncher, ShellSupervisor,

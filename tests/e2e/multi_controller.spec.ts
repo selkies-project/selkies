@@ -15,6 +15,12 @@
 // WebSockets and WebRTC: the page beside the owner starts on what the owner
 // streams with, whatever it has stored, a pick of its user changes the display
 // for both, and the owner's own later picks leave it be.
+// paint-over / paint-over-wr: a dashboard beside the owner leaves the display's
+// paint-over as the owner's user set it, and shows it as the owner changes it.
+// held-alone / held-alone-wr: a page that was beside the owner and is alone when
+// the server comes back asks for the display as it was, and shows it so.
+// shown-beside: such a dashboard shows the frame rate and the rate control the
+// display runs, whatever its own user had stored.
 // nodisrupt: the page beside the owner keeps to its own stream over
 // WebSockets: its audio starts and stops for itself alone, and its hidden tab
 // pauses its own feed, while the owner's audio and video go on. Once the owner
@@ -40,8 +46,9 @@ import { test } from '@playwright/test';
 import { fields, isRecord, stringOr } from '../../web/selkies-web-core/lib/narrow.ts';
 import { launchBrowser } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
+import { sidebarSection, switchOn } from '../lib/dashboard.ts';
 import { pulseSine, pulseUnload } from '../lib/desktop.ts';
-import { sleep, suiteOf } from '../lib/env.ts';
+import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 import { launchClient, PAGE_TAP_JS, PC_TAP_JS } from '../lib/page.ts';
 import { Picture } from '../lib/picture.ts';
@@ -705,11 +712,136 @@ async function runHomeScreen(res: Checks, host: Host, mode: 'websockets' | 'webr
     }
 }
 
+/** Paint-over as the page's storage and its dashboard's switch have it. */
+async function paintOver(page: Page): Promise<{ stored: string | null; shown: boolean }> {
+    const stored = await within(page.evaluate(() =>
+        localStorage.getItem(`${(location.origin + location.pathname).replace(/[^a-zA-Z0-9._-]/g, '_')}_use_paint_over_quality`)));
+    return { stored, shown: await switchOn(page.locator('#usePaintOverQualityToggle')) };
+}
+
+/** Poll until the page's switch shows `on`; whether it did. */
+async function showsPaintOver(page: Page, on: boolean, timeoutS = 8): Promise<boolean> {
+    for (const until = Date.now() + timeoutS * 1000; Date.now() < until;) {
+        if ((await paintOver(page)).shown === on) return true;
+        await sleep(300);
+    }
+    return false;
+}
+
+/**
+ * A page that joins beside the owner leaves the display's paint-over as the
+ * owner's user set it, though its dashboard would derive another, and shows
+ * what the display does, then and as the owner changes it; its own user's pick
+ * still changes the display.
+ */
+async function runPaintOver(res: Checks, host: Host, mode: string): Promise<void> {
+    const tag = mode === 'webrtc' ? 'paint-over-wr' : 'paint-over';
+    const { url } = await host.start({ label: tag, mode, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_RATE_CONTROL_MODE: 'crf' } });
+    const [ownerBrowser, owner] = await openPage(url, { use_paint_over_quality: 'false', use_paint_over_quality_explicit_choice: 'true' }, { mode });
+    res.check(`${tag}: the owner streams`, await video(owner, mode));
+    await sidebarSection(owner, 'Video');
+    await sleep(1500);
+    const [otherBrowser, other] = await openPage(url, {}, { mode });
+    res.check(`${tag}: a second page streams`, await video(other, mode));
+    await sidebarSection(other, 'Video');
+    await sleep(4000);
+    res.check(`${tag}: which leaves the owner's paint-over off`, !(await paintOver(owner)).shown && (await paintOver(owner)).stored === 'false', await paintOver(owner));
+    res.check(`${tag}: and shows it off`, !(await paintOver(other)).shown, await paintOver(other));
+    await owner.locator('#usePaintOverQualityToggle').click();
+    res.check(`${tag}: the owner's switch shows on the page beside it`, await showsPaintOver(other, true), await paintOver(other));
+    await owner.locator('#usePaintOverQualityToggle').click();
+    res.check(`${tag}: and so when it goes back`, await showsPaintOver(other, false), await paintOver(other));
+    await sleep(1500);
+    await other.locator('#usePaintOverQualityToggle').click();
+    res.check(`${tag}: a pick on that page changes the display`, await showsPaintOver(owner, true), await paintOver(owner));
+    await otherBrowser.close();
+    await ownerBrowser.close();
+    await host.stop();
+}
+
+/**
+ * A page beside the owner holds what the display does, a value it has stored
+ * already as any other. Alone at the server's next start, reloaded over
+ * WebSockets and reconnected over WebRTC, it asks for the display as it was,
+ * which a page opened beside it then finds; the threads of its encoder it
+ * takes from the server, as it picks another.
+ */
+async function runHeldAlone(res: Checks, host: Host, mode: string): Promise<void> {
+    const tag = mode === 'webrtc' ? 'held-alone-wr' : 'held-alone';
+    const env = { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_RATE_CONTROL_MODE: 'crf', SELKIES_USE_CPU: 'true' };
+    const { url } = await host.start({ label: tag, mode, env });
+    const [ownerBrowser, owner] = await openPage(url, { use_paint_over_quality: 'false', use_paint_over_quality_explicit_choice: 'true' }, { mode });
+    res.check(`${tag}: the owner streams`, await video(owner, mode));
+    const [otherBrowser, other] = await openPage(url, { use_paint_over_quality: 'false', video_streaming_mode: 'true' }, { mode });
+    res.check(`${tag}: a second page streams`, await video(other, mode));
+    await sidebarSection(other, 'Video');
+    await sleep(3000);
+    res.check(`${tag}: which shows the display's paint-over, one it had stored too`, !(await paintOver(other)).shown, await paintOver(other));
+    await sidebarSection(owner, 'Video');
+    await owner.locator('#usePaintOverQualityToggle').click();
+    await showsPaintOver(other, true);
+    await owner.locator('#usePaintOverQualityToggle').click();
+    res.check(`${tag}: and follows it`, await showsPaintOver(other, false), await paintOver(other));
+    await ownerBrowser.close();
+    await host.stop();
+    await host.start({ label: `${tag}-later`, mode, env, port: Number(new URL(url).port) });
+    if (mode === 'websockets') {
+        await other.reload({ waitUntil: 'load' });
+        res.check(`${tag}: the page left alone streams after a reload`, await video(other, mode));
+        await sidebarSection(other, 'Video');
+        await sleep(3000);
+    } else {
+        await sleep(8000);
+    }
+    const [thirdBrowser, third] = await openPage(url, {}, { mode });
+    res.check(`${tag}: a page beside it at the server's next start streams`, await video(third, mode));
+    await sidebarSection(third, 'Video');
+    await sleep(2500);
+    const [asked, shown] = [await paintOver(third), await paintOver(other)];
+    res.check(`${tag}: the display runs what the page left alone held and shows`, !asked.shown && asked.stored === 'false' && !shown.shown, [asked, shown]);
+    const threads = other.locator('#cpuEncodeThreadingToggle');
+    const before = await switchOn(threads);
+    await pick(other, { encoder: 'vp8enc' });
+    let after = before;
+    for (const until = Date.now() + 10_000; after && Date.now() < until;) {
+        await sleep(300);
+        after = await switchOn(threads);
+    }
+    res.check(`${tag}: and the threads the server runs its next encoder with`, before && !after, [before, after]);
+    for (const browser of [thirdBrowser, otherBrowser]) await browser.close();
+    await host.stop();
+}
+
+/** A page beside the owner shows the rate control and the frame rate the display runs, whatever its user had, and as the owner changes them. */
+async function runShownBeside(res: Checks, host: Host): Promise<void> {
+    const { url } = await host.start({ label: 'shown-beside', mode: 'webrtc', env: { SELKIES_WEB_ROOT: DASHBOARD_DIST } });
+    const [ownerBrowser, owner] = await openPage(url, { framerate: '30' }, { mode: 'webrtc' });
+    res.check('shown-beside: the owner streams', await video(owner, 'webrtc'));
+    const [otherBrowser, other] = await openPage(url, { framerate: 'display' }, { mode: 'webrtc' });
+    res.check('shown-beside: a second page streams', await video(other, 'webrtc'));
+    await sidebarSection(other, 'Video');
+    await sleep(2000);
+    const rate = await other.locator('label[for="framerateSlider"]').innerText();
+    res.check("shown-beside: it shows the display's frame rate, not its own match with the monitor", /\(30 FPS\)/.test(rate), rate);
+    await pick(owner, { rate_control_mode: 'crf' });
+    await sleep(3000);
+    const mode = await other.locator('#rateControlSelect').inputValue();
+    res.check('shown-beside: and the rate control the owner changes to', mode === 'crf', mode);
+    await otherBrowser.close();
+    await ownerBrowser.close();
+    await host.stop();
+}
+
 const BLOCKS: Record<string, (res: Checks, host: Host) => Promise<void>> = {
     websockets: (r, h) => run(r, h, 'websockets'),
     webrtc: (r, h) => run(r, h, 'webrtc'),
     settings: runSettings,
     'settings-wr': runSettingsWr,
+    'paint-over': (r, h) => runPaintOver(r, h, 'websockets'),
+    'paint-over-wr': (r, h) => runPaintOver(r, h, 'webrtc'),
+    'held-alone': (r, h) => runHeldAlone(r, h, 'websockets'),
+    'held-alone-wr': (r, h) => runHeldAlone(r, h, 'webrtc'),
+    'shown-beside': runShownBeside,
     nodisrupt: runNodisrupt,
     visible: (r, h) => runVisible(r, h, 'websockets'),
     'visible-wr': (r, h) => runVisible(r, h, 'webrtc'),

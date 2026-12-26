@@ -173,6 +173,12 @@ const ROLES: &[Role] = &[
         notes: "",
     },
     Role {
+        crates: &["selkies-confine"],
+        how: "the confinement of the paths requests name, in this repository under \
+              `crates/selkies-confine`",
+        notes: "",
+    },
+    Role {
         crates: &["selkies-wm"],
         how: "the window manager and desktop session `--wm` and `--desktop` run, in this \
               repository under `crates/selkies-wm`",
@@ -243,6 +249,11 @@ const ROLES: &[Role] = &[
         ],
         how: "HTTPS, TLS to TURN servers, and the outgoing requests of the TURN REST and \
               Cloudflare sources",
+        notes: "cryptography from `aws-lc-rs`",
+    },
+    Role {
+        crates: &["quinn", "quinn-proto", "web-transport-proto"],
+        how: "WebTransport: QUIC, and the HTTP/3 session over it",
         notes: "cryptography from `aws-lc-rs`",
     },
     Role {
@@ -474,7 +485,7 @@ fn resolve(set: &str, targets: &[&str]) -> Result<Value, String> {
     let io = |e: std::io::Error| format!("{}: {e}", scratch.0.display());
     fs::write(scratch.0.join("Cargo.toml"), swapped).map_err(io)?;
     fs::copy(repo.join("Cargo.lock"), scratch.0.join("Cargo.lock")).map_err(io)?;
-    std::os::unix::fs::symlink(repo.join("crates"), scratch.0.join("crates")).map_err(io)?;
+    crate::symlink(&repo.join("crates"), &scratch.0.join("crates")).map_err(io)?;
     let meta = cargo_metadata(
         &scratch.0.join("Cargo.toml"),
         &["--no-default-features"],
@@ -888,7 +899,7 @@ fn render_vendored(graphs: &Graphs, problems: &mut Vec<String>) -> String {
         rows.push(vec![
             format!("`{name}`"),
             c.version.clone(),
-            format!("`{}`", place.display()),
+            format!("`{}`", place.display().to_string().replace('\\', "/")),
             license,
             rank.label().into(),
             (*notes).into(),

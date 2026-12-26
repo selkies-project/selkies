@@ -10,7 +10,8 @@
  * then the pad announced again with motion (`js,c`'s `m`) and each sample as
  * `js,m` on its slot, in the screen's axes as it is rotated. A physical pad
  * gets no motion, a sample with no readings is no sample, and on iOS the
- * first touch asks for the permission.
+ * first touch asks for the permission. An input detached, as at every
+ * reconnect, leaves no motion listener and no cursor canvas behind.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -48,18 +49,21 @@ const element: StandIn<HTMLElement> = {
 };
 let angle = 0;
 let asked = 0;
+const posted: unknown[] = [];
+/** The cursor canvases in the page's body. */
+const canvases = new Set<unknown>();
 Object.assign(globalThis, {
     window: {
         devicePixelRatio: 1,
         requestAnimationFrame: () => 0,
         addEventListener: (type: string, l: Listener) => { on(type).add(l); },
         removeEventListener: (type: string, l: Listener) => { on(type).delete(l); },
-        postMessage() {},
+        postMessage: (message: unknown) => { posted.push(message); },
         location: { origin: 'http://localhost' },
     },
     document: {
-        createElement: () => ({ style: {}, getContext: () => ({}) }) satisfies StandIn<HTMLCanvasElement>,
-        body: { appendChild() {} },
+        createElement: () => ({ style: {}, getContext: () => ({}), remove() { canvases.delete(this); } }) satisfies StandIn<HTMLCanvasElement>,
+        body: { appendChild: (node) => { canvases.add(node); return node; } },
         getElementById: () => null,
         pointerLockElement: null,
         activeElement: null,
@@ -133,6 +137,18 @@ const announces = (sent: string[]): string[] => sent.filter((m) => m.startsWith(
           JSON.stringify(sent));
 }
 
+// --- a light bar --------------------------------------------------------------
+{
+    const { input } = page(TOUCH_GAMEPAD_ID);
+    posted.length = 0;
+    input.gamepadLight(1, [1, 2, 3]);
+    check('the light of another slot is not this pad\'s', posted.length === 0, JSON.stringify(posted));
+    input.gamepadLight(0, [0, 128, 255]);
+    check('a game\'s light goes to the touch gamepad that drives its slot',
+          JSON.stringify(posted) === JSON.stringify([{ type: 'TOUCH_GAMEPAD_LIGHT', payload: { color: [0, 128, 255] } }]),
+          JSON.stringify(posted));
+}
+
 // --- a physical pad ---------------------------------------------------------
 {
     const { input, sent } = page('Xbox Controller (STANDARD GAMEPAD Vendor: 045e Product: 0b13)');
@@ -168,6 +184,20 @@ const announces = (sent: string[]): string[] => sent.filter((m) => m.startsWith(
     off.setGamepadMotion(false);
     fire('touchend', {});
     check('a touch after gamepads went off asks nothing', asked === 0 && on('touchend').size === 0, asked);
+}
+
+// --- a reconnect ------------------------------------------------------------
+{
+    canvases.clear();
+    for (let i = 0; i < 3; i++) {
+        const { input } = page(TOUCH_GAMEPAD_ID);
+        input.setGamepadMotion(true);
+        input.detach_context = () => {};
+        input.detach();
+    }
+    check('three inputs detached leave nothing behind',
+          canvases.size === 0 && on('devicemotion').size === 0 && on('touchend').size === 0,
+          `canvases=${canvases.size} devicemotion=${on('devicemotion').size} touchend=${on('touchend').size}`);
 }
 
 process.exit(failed === 0 ? 0 : 1);

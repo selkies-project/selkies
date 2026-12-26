@@ -557,7 +557,7 @@ pub async fn stop_shared_webcam() {
 }
 
 /// A directory of this process's own for a test camera's socket.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn test_socket_dir(tag: &str) -> std::path::PathBuf {
     tempfile::Builder::new()
         .prefix(&format!("selkies-webcam-{tag}-"))
@@ -567,7 +567,7 @@ fn test_socket_dir(tag: &str) -> std::path::PathBuf {
 }
 
 /// A configuration for a test camera: its own socket, no kernel device, no PipeWire node.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn test_config(dir: &Path, pixel_format: &str) -> WebcamConfig {
     WebcamConfig {
         socket_path: dir.join(WEBCAM_SOCKET_NAME).to_string_lossy().into_owned(),
@@ -579,13 +579,14 @@ pub(crate) fn test_config(dir: &Path, pixel_format: &str) -> WebcamConfig {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn test_webcam(dir: &Path, pixel_format: &str) -> Arc<VirtualWebcam> {
     let config = test_config(dir, pixel_format);
     Arc::new(VirtualWebcam::with_config(Arc::new(move || config.clone())))
 }
 
-#[cfg(test)]
+/// The interposer socket and virtual-device fixtures are Linux's.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::io::{Read, Write};

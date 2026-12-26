@@ -20,7 +20,7 @@ import * as React from "react";
 import { Crosshair, Gamepad2, Gauge, Hand, Keyboard, Maximize, Touchpad } from "lucide-react";
 import { STREAMS, type StreamSpec } from "@/panels/catalog";
 import { useDashboard } from "@/state/dashboard";
-import { getPrefixedKey, onCoreMessage } from "@/utils";
+import { getPrefixedKey, onCoreMessage, storeItem } from "@/utils";
 import { t } from "@/i18n";
 
 /**
@@ -49,7 +49,7 @@ export interface Action {
 export interface Actions {
   /** The stream switches this page may use; none on a second display's page. */
   streams: StreamSpec[];
-  /** A touch client's own, once the page has seen a touch: the touch gamepad (on the primary's page). */
+  /** A touch client's own, once the page has seen a touch: the touch gamepad (on the primary's page, where the host has gamepads). */
   touchGamepad: Action | null;
   /** Trackpad mode on a touch client. */
   trackpad: Action | null;
@@ -72,11 +72,12 @@ export function useActions(): Actions {
   const d = useDashboard();
   const r = d.renderable;
   const primary = !d.isSecondaryDisplay;
-  const touch = d.isTouch;
+  const interactive = !d.isViewer && !d.isViewShare;
+  const touch = d.isTouch && interactive;
   const gaming = t("gamingModeTitle");
   return {
-    streams: primary && r.coreButtons ? STREAMS.filter((stream) => stream.allowed(r)) : [],
-    touchGamepad: touch && primary ? {
+    streams: primary && interactive && r.coreButtons ? STREAMS.filter((stream) => stream.allowed(r)) : [],
+    touchGamepad: touch && primary && r.hostGamepads ? {
       className: "touch-gamepad-button", label: t("topMenu.touchGamepad"), title: t("topMenu.touchGamepad"),
       icon: Gamepad2, active: d.touchGamepad, run: d.toggleTouchGamepad,
     } : null,
@@ -97,11 +98,11 @@ export function useActions(): Actions {
       className: "fullscreen-button", label: t("topMenu.toggleFullscreen"), title: t("topMenu.toggleFullscreen"),
       icon: FullscreenIcon, run: d.toggleFullscreen,
     } : null,
-    gamingMode: r.gamingMode ? {
+    gamingMode: interactive && r.gamingMode ? {
       className: "gaming-mode-button", label: gaming, title: `${gaming} — ${t("gamingModeHint")}`,
       icon: Crosshair, run: d.toggleGamingMode,
     } : null,
-    stats: primary && r.stats ? {
+    stats: primary && interactive && r.stats ? {
       className: "stats-button", label: t("topMenu.systemMonitoring"), title: t("topMenu.systemMonitoring"),
       icon: Gauge, active: d.statsOpen, run: () => d.setStatsOpen(!d.statsOpen),
     } : null,
@@ -143,6 +144,28 @@ export function useChromeEvents(events: ChromeEvents): void {
     };
   }, []);
   React.useEffect(() => { reportChromeOpen(events.open); }, [events.open, reportChromeOpen]);
+}
+
+/**
+ * Keeps the keyboard out of a part of the chrome while it is folded away. It
+ * stays mounted, to slide, so it is made inert; the focus is handed to the
+ * stream first where the part held it, since a key pressed in a dashboard
+ * control is not the session's. Where Ctrl+Shift+M folds it, the input core
+ * does that with the chord itself, by the `folds-on-hotkey` class.
+ * @param shown Whether the part is out.
+ * @returns The ref for its element.
+ */
+export function useKeyboardHandover<T extends HTMLElement>(shown: boolean): React.RefObject<T | null> {
+  const part = React.useRef<T>(null);
+  React.useLayoutEffect(() => {
+    const element = part.current;
+    if (!element) return;
+    if (!shown && element.contains(document.activeElement)) {
+      document.getElementById("overlayInput")?.focus({ preventScroll: true });
+    }
+    element.inert = !shown;
+  }, [shown]);
+  return part;
 }
 
 /** How see-through the layout's panels are: solid, light, medium, or strong. */
@@ -192,8 +215,8 @@ const barPrefsListeners = new Set<() => void>();
 /** Replaces both preferences, keeps the keys, and wakes every reader. */
 function writeBarPrefs(next: ChromePrefs): void {
   barPrefs = next;
-  localStorage.setItem(getPrefixedKey("bar_strip"), String(next.barStrip));
-  localStorage.setItem(getPrefixedKey("bar_translucency"), String(next.translucency));
+  storeItem(getPrefixedKey("bar_strip"), String(next.barStrip));
+  storeItem(getPrefixedKey("bar_translucency"), String(next.translucency));
   barPrefsListeners.forEach((listener) => listener());
 }
 

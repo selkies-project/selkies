@@ -1,6 +1,6 @@
 ---
 title: Selkies
-description: Open-Source Low-Latency Accelerated Linux WebSocket and WebRTC HTML5 Remote Desktop Streaming Platform for Self-Hosting, Containers, Kubernetes, or Cloud/HPC
+description: Open-Source Low-Latency Accelerated Linux WebSocket, WebTransport, and WebRTC HTML5 Remote Desktop Streaming Platform for Self-Hosting, Containers, Kubernetes, or Cloud/HPC
 ---
 
 <p align="center">
@@ -25,7 +25,7 @@ While designed for clustered or unprivileged containerized environments, Selkies
 
 The HTML5 client runs on Chromium, Firefox, and Safari, with two-way clipboard (text and images), low-latency zero-copy video rendering, automatic GPU selection, resilient keyboard, mouse, and gamepad input, and microphone and webcam forwarding into the session.
 
-Video is H.264, H.265, VP8, VP9, or AV1, chosen from the dashboard, encoded on the GPU wherever it carries the codec (NVENC, VA-API, the Jetson and V4L2 engines) and in software where it does not, with 4:4:4 chroma where both ends carry it, and Motion JPEG as the path that plays everywhere; the same menu drives both transports, and a codec a browser cannot play is stepped past rather than shown as a black screen. Screen capture and encoding are the work of [pixelflux](components/pixelflux.md) and audio of [pcmflux](components/pcmflux.md), two Rust libraries of the same workspace with references at [pixelflux](/rustdoc/pixelflux/index.html) and [pcmflux](/rustdoc/pcmflux/index.html). [Sealskin](https://github.com/selkies-project/sealskin) orchestrates the desktop containers one per user on a single server, an example of building a service on them.
+Video is H.264, H.265, VP8, VP9, or AV1, chosen from the dashboard, encoded on the GPU wherever it carries the codec (NVENC, VA-API, Media Foundation on Windows, the Jetson and V4L2 engines) and in software where it does not, with 4:4:4 chroma where both ends carry it, and Motion JPEG as the path that plays everywhere; the same menu drives every transport, and a codec a browser cannot play is stepped past rather than shown as a black screen. Screen capture and encoding are the work of [pixelflux](components/pixelflux.md) and audio of [pcmflux](components/pcmflux.md), two Rust libraries of the same workspace with references at [pixelflux](/rustdoc/pixelflux/index.html) and [pcmflux](/rustdoc/pcmflux/index.html). [Sealskin](https://github.com/selkies-project/sealskin) orchestrates the desktop containers one per user on a single server, an example of building a service on them.
 
 **Please read [Troubleshooting and FAQs](faq.md) first, then use [Discord](https://discord.gg/wDNGDeSW5F) or [GitHub Discussions](https://github.com/selkies-project/selkies/discussions) for support questions. Please only use [Issues](https://github.com/selkies-project/selkies/issues) for technical inquiries or bug reports.**
 
@@ -48,6 +48,8 @@ Video is H.264, H.265, VP8, VP9, or AV1, chosen from the dashboard, encoded on t
 [**Secure Mode (token authentication)**](secure-mode.md)
 
 [**Jupyter, Coder, and Open OnDemand**](platforms.md)
+
+[**Windows streaming**](windows.md) (experimental) and the [drivers it can use](windows-drivers.md)
 
 [**Components including Encoders and Interfaces**](components/index.md): [pixelflux](components/pixelflux.md), [pcmflux](components/pcmflux.md), the [web client and dashboards](components/web-client.md), the [Base Container](components/base-image.md), the [Desktop Container](components/desktop-image.md), the [KDE Plasma desktops](components/kde-images.md), [gamepads](components/input-interposer.md), the [webcam](components/v4l2-interposer.md), and [TURN](components/turn.md)
 

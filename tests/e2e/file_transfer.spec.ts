@@ -708,12 +708,37 @@ async function policyBlock(host: Host, res: Checks): Promise<void> {
     }
 }
 
-for (const which of ['websockets', 'webrtc', 'policy']) {
+/** Of three files picked at once the second is refused: it is reported by name, once, and the third still arrives. */
+async function refusedBlock(host: Host, res: Checks): Promise<void> {
+    freshFilesDir();
+    const { url } = await host.start({ label: 'files-refused', mode: 'websockets', env: { SELKIES_FILE_MANAGER_PATH: FILES_DIR } });
+    const [browser, page] = await dashboardPage(url, 'websockets');
+    try {
+        res.check('stream up', (await waitVideo(page, 'websockets')) !== null);
+        await page.route('**/api/upload', (route) => (route.request().headers()['x-upload-path'] === 'refused-2.bin'
+            ? route.fulfill({ status: 507, body: 'no space' }) : route.continue()));
+        const reported: string[] = [];
+        await page.exposeFunction('reportUpload', (line: string) => { reported.push(line); });
+        await within(page.evaluate(`window.addEventListener('message', ({ data }) => {
+          if (data && data.type === 'fileUpload' && ['end', 'error'].includes(data.payload.status)) window.reportUpload(data.payload.status + ' ' + data.payload.fileName);
+        })`));
+        await page.setInputFiles('#globalFileInput', [1, 2, 3].map((n) => (
+            { name: `refused-${n}.bin`, mimeType: 'application/octet-stream', buffer: Buffer.from(`file ${n}`) })));
+        res.check('the file after a refused one arrives', await waitFile(onDisk('refused-3.bin'), 5));
+        await sleep(500);
+        res.check('each file is reported once, by name', reported.join() === 'end refused-1.bin,error refused-2.bin,end refused-3.bin', reported);
+    } finally {
+        await browser.close();
+    }
+}
+
+for (const which of ['websockets', 'webrtc', 'policy', 'refused']) {
     test(which, async () => {
         const res = new Checks(`files-${which}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
             if (which === 'policy') await policyBlock(host, res);
+            else if (which === 'refused') await refusedBlock(host, res);
             else await transportBlock(host, res, which);
         } finally {
             await host.close();

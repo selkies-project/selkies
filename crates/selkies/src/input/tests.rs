@@ -45,6 +45,7 @@ struct Rec {
     calls: Mutex<Vec<String>>,
     layouts: Mutex<Layouts>,
     sender: Mutex<Sender>,
+    native_scale: Mutex<Option<(f64, f64)>>,
 }
 
 impl Rec {
@@ -79,6 +80,9 @@ impl InputHost for Rec {
     fn send_cursor(&self, _cursor: &CursorMessage) {}
     fn display_layouts(&self) -> Layouts {
         self.layouts.lock().unwrap().clone()
+    }
+    fn video_to_native_scale(&self, _display_id: &str) -> Option<(f64, f64)> {
+        *self.native_scale.lock().unwrap()
     }
     async fn resize(&self, resolution: &str, display_id: &DisplayId) {
         self.call(format!("resize {resolution} {display_id}"));
@@ -1387,6 +1391,9 @@ impl WaylandSeat for Compositor {
     fn type_keysyms_fake_input(&self, _keysyms: Vec<u32>) -> Result<(), Error> {
         Err(Error::Unavailable("no org_kde_kwin_fake_input".into()))
     }
+    fn type_text_host(&self, _text: String) -> Result<(), Error> {
+        Err(Error::Unavailable("no host capture".into()))
+    }
     fn inject_pen(&self, _sample: pixelflux::PenSample) -> Result<(), Error> {
         Ok(())
     }
@@ -2062,6 +2069,120 @@ async fn pen_on_a_kernel_tablet() {
     );
 }
 
+/// A page's fingers on a host that takes contacts: every finger in one message, each where its
+/// display is on the desktop whatever size its stream has, and gone with the page.
+#[tokio::test]
+async fn fingers() {
+    use super::touch::{Contact, TouchPanel, pointer};
+
+    #[derive(Clone, Default)]
+    struct Screen(Arc<Mutex<Vec<Vec<Contact>>>>);
+    impl TouchPanel for Screen {
+        fn inject(&mut self, frame: &[Contact]) -> Result<(), String> {
+            self.0.lock().unwrap().push(frame.to_vec());
+            Ok(())
+        }
+    }
+    const DOWN: u32 = pointer::INRANGE | pointer::INCONTACT | pointer::DOWN;
+    const UPDATE: u32 = pointer::INRANGE | pointer::INCONTACT | pointer::UPDATE;
+
+    let link = Arc::new(FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]));
+    let (h, rec) = x11(link.clone());
+    assert!(!h.touch_available(), "an X server has no such screen");
+    send(&h, &["tc,0,0,5,5,1"], A).await;
+    let screen = Screen::default();
+    assert!(h.x().unwrap().adopt_touch(screen.clone()).await);
+    assert!(h.touch_available());
+    /// Contacts as their number, flags, and position.
+    type Frame = Vec<(u32, u32, (i32, i32))>;
+    // The keep-alive's frames, which come when they are due, are left out.
+    let seen = || -> Vec<Frame> {
+        let frames = std::mem::take(&mut *screen.0.lock().unwrap());
+        let mut seen: Vec<Vec<_>> = Vec::new();
+        for frame in frames {
+            let frame: Vec<_> = frame
+                .iter()
+                .map(|c| (c.id, c.pointer_flags, c.at))
+                .collect();
+            let still = frame.iter().all(|c| c.1 == UPDATE);
+            let before = seen
+                .last()
+                .map(|f: &Vec<_>| f.iter().map(|c: &(u32, u32, _)| c.2));
+            if !(still && before.is_some_and(|b| b.eq(frame.iter().map(|c| c.2)))) {
+                seen.push(frame);
+            }
+        }
+        seen
+    };
+
+    send(&h, &["tc,0,0,100,50,-7,300,60,2"], A).await;
+    assert_eq!(seen(), [[(0, DOWN, (100, 50)), (1, DOWN, (300, 60))]]);
+    let broken = [
+        "tc",
+        "tc,",
+        "tc,0",
+        "tc,x,0,1,1,3",
+        "tc,0,0,1,3",
+        "tc,0,0,1,1,",
+        "tc,0,0,nan,1,3",
+    ];
+    send(&h, &broken, A).await;
+    send(&h, &["tc,0,1"], A).await;
+    assert!(
+        seen().iter().flatten().all(|c| c.1 == UPDATE),
+        "a message that is not whole, or that a later one overtook, lifts nothing"
+    );
+    send(&h, &["tc,1,0,101,50,4"], A).await;
+    let end = pointer::UP | pointer::CANCELED;
+    assert_eq!(
+        seen().last().unwrap(),
+        &[(0, UPDATE, (101, 50)), (1, end, (300, 60))]
+    );
+    h.release_conn(A.unwrap());
+    settle(&h).await;
+    assert_eq!(seen().last().unwrap(), &[(0, end, (101, 50))]);
+
+    rec.layouts.lock().unwrap().extend([
+        (
+            "primary".to_string(),
+            Rect {
+                x: 0,
+                y: 0,
+                w: 2560,
+                h: 1440,
+            },
+        ),
+        (
+            "display2".to_string(),
+            Rect {
+                x: -1920,
+                y: 200,
+                w: 1920,
+                h: 1080,
+            },
+        ),
+    ]);
+    *rec.native_scale.lock().unwrap() = Some((1.5, 1.5));
+    h.on_message("tc,0,0,100,50,1", "display2", Some(2)).await;
+    settle(&h).await;
+    assert_eq!(
+        seen(),
+        [[(0, DOWN, (-1770, 275))]],
+        "a stream of 1280x720 of a monitor of 1920x1080 left of the primary"
+    );
+    h.release_mouse_buttons().await;
+    settle(&h).await;
+    assert_eq!(seen().last().unwrap(), &[(0, end, (-1770, 275))]);
+
+    let viewer = Sender {
+        role: Some(Role::Viewer),
+        ..Default::default()
+    };
+    *rec.sender.lock().unwrap() = viewer;
+    send(&h, &["tc,0,0,1,1,1"], Some(3)).await;
+    assert!(seen().is_empty(), "a viewer has no fingers here");
+}
+
 /// A touchpad's scroll as a finger's.
 #[tokio::test]
 async fn finger_scroll() {
@@ -2128,6 +2249,33 @@ async fn finger_scroll() {
         !x.finger_scroll_available() && finger(&seat).is_empty(),
         "X11 takes no finger's scroll"
     );
+}
+
+/// A touchpad's scroll on a wheel that takes less than a notch: 100 pixels a notch on a desktop at
+/// 96 DPI and the less of it the denser the desktop, both axes, and nothing of it lost.
+#[tokio::test]
+async fn a_finger_turns_a_fine_wheel_by_fractions() {
+    let link = Arc::new(FakeLink {
+        fine_wheel: true,
+        ..FakeLink::new(HashMap::new(), Vec::new())
+    });
+    let (h, _) = x11(link.clone());
+    assert!(h.finger_scroll_available(), "the page is told to send it");
+    let wheels = async |messages: &[&str]| {
+        send(&h, messages, A).await;
+        h.x().unwrap().call(|_| ()).await;
+        std::mem::take(&mut link.recorded.lock().unwrap().wheels)
+    };
+    assert_eq!(
+        wheels(&["sf,50,100", "sfe"]).await,
+        [(true, 60), (false, -120)],
+        "right is right, and down is a wheel turned toward the user"
+    );
+    let small = wheels(&["sf,0,-0.625"; 80]).await;
+    assert!(small.iter().all(|(horizontal, _)| !horizontal));
+    assert_eq!(small.iter().map(|(_, delta)| delta).sum::<i32>(), 60);
+    h.set_system_dpi(192.0);
+    assert_eq!(wheels(&["sf,0,100"]).await, [(false, -60)]);
 }
 
 /// A click sent right behind a key waits for the keyboard worker, as a scroll does, so a
@@ -2325,6 +2473,36 @@ async fn ime_binds_keep_the_runtime_free() {
     assert!(
         gap < Duration::from_millis(15),
         "with the runtime free throughout: longest gap {gap:?}"
+    );
+}
+
+/// Where the link holds signs, a digit is down as long as the page's key is, through a Shift that
+/// comes and goes, and goes up with a page that leaves. A sign that wants Shift is typed whole.
+#[tokio::test]
+async fn a_digit_is_held_where_the_link_holds_signs() {
+    let link = Arc::new(FakeLink {
+        holds_signs: true,
+        ..FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108])
+    });
+    let (h, _) = x11(link.clone());
+    h.state.lock().key_repeat_enabled = false;
+    let shift = [format!("kd,{SHIFT_L}"), format!("ku,{SHIFT_L}")];
+    send(&h, &["kd,49", &shift[0], &shift[1]], A).await;
+    assert_eq!(link.presses(), [(10, true), (50, true), (50, false)]);
+    send(&h, &["ku,49"], A).await;
+    assert_eq!(link.presses().last(), Some(&(10, false)));
+
+    link.clear();
+    send(&h, &["kd,49", "kr"], A).await;
+    let ups = |link: &FakeLink| link.presses().contains(&(10, false));
+    assert!(ups(&link), "a page that leaves lets go of it");
+
+    link.clear();
+    send(&h, &["kd,33"], A).await;
+    assert_eq!(
+        link.presses(),
+        [(50, true), (10, true), (10, false), (50, false)],
+        "the sign above it"
     );
 }
 
@@ -2559,6 +2737,97 @@ async fn nested_compositor_routes_text_to_the_virtual_keyboard() {
         h.state.lock().wl_typer_retry_at.is_some(),
         "a compositor without the protocol is re-probed on a cooldown"
     );
+    h.disconnect().await;
+}
+
+/// Wait, five seconds at most, for `done` to hold; a loaded machine may take longer than any
+/// fixed pause to dispatch.
+async fn until(done: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !done() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// On a host whose keymap can be set, text the seat cannot place goes to the host whole, as
+/// keys in order with the ones around it, ahead of KWin's fake input and the paste; on one
+/// whose keymap cannot, the ladder goes on as before.
+#[tokio::test]
+async fn text_a_host_types_through_its_keymap_goes_there_before_the_other_ways() {
+    let ch = keymap_text("ch");
+    assert!(!ch.is_empty(), "the xkb data files are in the sandbox");
+    let seat = Arc::new(FakeSeat::new(&ch));
+    *seat.typer_unavailable.lock().unwrap() = true;
+    *seat.fake_input.lock().unwrap() = Some(Vec::new());
+    *seat.host_text.lock().unwrap() = Some(Vec::new());
+    let (h, _) = wayland(seat.clone(), true);
+    h.start_tasks();
+    send(&h, &["co,end,äé無🤷"], A).await;
+    until(|| {
+        seat.host_text
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|t| !t.is_empty())
+    })
+    .await;
+    assert_eq!(
+        *seat.host_text.lock().unwrap(),
+        Some(vec!["äé無🤷".to_string()])
+    );
+    assert_eq!(*seat.fake_input.lock().unwrap(), Some(Vec::new()));
+
+    *seat.host_text.lock().unwrap() = None;
+    send(&h, &["co,end,äé"], A).await;
+    until(|| {
+        seat.fake_input
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|t| !t.is_empty())
+    })
+    .await;
+    assert_eq!(
+        *seat.fake_input.lock().unwrap(),
+        Some(vec![vec![0xE4, 0xE9]]),
+        "a host that takes no text leaves it to the fake input"
+    );
+    h.disconnect().await;
+}
+
+/// With physical keys on, the host's keymap is left as the user set it: text goes the other
+/// ways, never to the host's keymap.
+#[tokio::test]
+async fn with_physical_keys_text_never_changes_the_hosts_keymap() {
+    let ch = keymap_text("ch");
+    assert!(!ch.is_empty(), "the xkb data files are in the sandbox");
+    let seat = Arc::new(FakeSeat::new(&ch));
+    *seat.typer_unavailable.lock().unwrap() = true;
+    *seat.fake_input.lock().unwrap() = Some(Vec::new());
+    *seat.host_text.lock().unwrap() = Some(Vec::new());
+    let cfg = InputConfig {
+        is_wayland: true,
+        physical_keys: true,
+        ..Default::default()
+    };
+    let (h, _) = dispatcher(cfg, Some(seat.clone() as Arc<dyn WaylandSeat>));
+    set_topology(&h, true);
+    h.start_tasks();
+    send(&h, &["co,end,äé"], A).await;
+    until(|| {
+        seat.fake_input
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|t| !t.is_empty())
+    })
+    .await;
+    assert_eq!(
+        *seat.fake_input.lock().unwrap(),
+        Some(vec![vec![0xE4, 0xE9]]),
+        "the text went the other ways"
+    );
+    assert_eq!(*seat.host_text.lock().unwrap(), Some(Vec::new()));
     h.disconnect().await;
 }
 

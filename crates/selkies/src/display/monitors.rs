@@ -1496,6 +1496,11 @@ mod tests {
     /// Start a private Xvfb sized to `screen` (`WxHxD`) on a display nothing holds; `None` where
     /// none can.
     fn private_x_server_sized(screen: &str) -> Option<(std::process::Child, String)> {
+        private_x_server_with(screen, &[])
+    }
+
+    /// [`private_x_server_sized`] with more arguments for the server.
+    fn private_x_server_with(screen: &str, more: &[&str]) -> Option<(std::process::Child, String)> {
         if !super::super::xrandr::which("Xvfb") {
             return None;
         }
@@ -1519,6 +1524,7 @@ mod tests {
                     "-ac",
                     "-noreset",
                 ])
+                .args(more)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -1539,6 +1545,44 @@ mod tests {
             let _ = child.wait();
         }
         None
+    }
+
+    /// A desktop is resized for as long as it runs, and each layout watches its background
+    /// window on a connection of its own.
+    #[test]
+    #[ignore = "starts a private Xvfb; sets DISPLAY for the process"]
+    fn live_a_layouts_window_watch_leaves_no_client_behind() {
+        let Some((mut xvfb, display)) =
+            private_x_server_with("1280x720x24", &["-maxclients", "64"])
+        else {
+            eprintln!("no private X server could be started; skipping");
+            return;
+        };
+        let previous = std::env::var_os("DISPLAY");
+        // SAFETY: the test binary is single-threaded for this ignored test, run alone.
+        unsafe { std::env::set_var("DISPLAY", &display) };
+        x11::drop_connection();
+        let before = x11::with_x11(|x| x.root_size());
+        for _ in 0..80 {
+            x11::seat_desktop_windows_blocking(Duration::ZERO);
+        }
+        x11::drop_connection();
+        let after = x11::with_x11(|x| x.root_size());
+        x11::drop_connection();
+        // SAFETY: as above.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("DISPLAY", value),
+                None => std::env::remove_var("DISPLAY"),
+            }
+        }
+        let _ = xvfb.kill();
+        let _ = xvfb.wait();
+        assert_eq!(before.expect("a new server takes a client"), (1280, 720));
+        assert_eq!(
+            after.expect("and one more after eighty layouts"),
+            (1280, 720)
+        );
     }
 
     /// A lone display on a server with a connected physical output keeps the output's own

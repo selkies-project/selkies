@@ -11,7 +11,8 @@
 //! consumes it: a video bridge and relay, and on the primary the audio's. Its controller creates
 //! it; on the primary a lone viewer does too, since the desktop exists whether or not anyone
 //! controls it (WebSockets parity), while a secondary exists only through its controller's layout,
-//! so a viewer cannot bring one up, and its controller leaving ends it with its viewers.
+//! so a viewer cannot bring one up, and its controller leaving ends it with the sessions of its
+//! viewers, whose pages start new ones and are shown the primary.
 //!
 //! Peers are registered only after the offer was sent: a failure before registration tears the
 //! half-built connection down there, because no other teardown path could ever find it. Until
@@ -784,6 +785,11 @@ impl RtcEngine {
                 }
             }
         }
+    }
+
+    /// Whether a page of any display has a connection, or is being given one.
+    pub(crate) fn has_peers(&self) -> bool {
+        !self.peers.lock().is_empty() || !self.starting.lock().is_empty()
     }
 
     /// Start a peer connection and send its offer; a failure releases what the start claimed.

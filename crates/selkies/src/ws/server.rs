@@ -46,9 +46,10 @@ use crate::clipboard::outbound::ClipboardHost;
 use crate::core::{PRIMARY_DISPLAY, Role};
 use crate::display::capture::{CommonFrames, DisplayCapture as CaptureParams, FIRST_FRAME_WAIT_S};
 use crate::display::{
-    Layout, Layouts, align_dims_16, clamp_primary_feedback, compute_dual_layout,
-    cursor_size_for_dpi, format_cursor, no_first_frame, parse_resize_dims,
-    populate_capture_settings, reconcile_realized_layout, structurally_same, wayland_output_id,
+    Layout, Layouts, align_dims_16, captured_monitor, clamp_primary_feedback, compute_dual_layout,
+    cursor_size_for_dpi, displays_without_monitor, format_cursor, no_first_frame,
+    parse_resize_dims, populate_capture_settings, realized_line, reconcile_realized_layout,
+    structurally_same, wayland_output_id,
 };
 use crate::files::pacing::TransferPacer;
 use crate::http::audit::rfc3339;
@@ -152,6 +153,8 @@ pub struct WsService {
     pub(crate) reg: Mutex<Registry>,
     pub(crate) st: Mutex<ServerState>,
     pub(crate) reconfigure_lock: tokio::sync::Mutex<()>,
+    /// Held while a host's monitors are arranged for the pages or put back.
+    host_turn: tokio::sync::Mutex<()>,
     reconfigure_pending: AtomicBool,
     video_capture_lock: tokio::sync::Mutex<()>,
     settings_received: watch::Sender<bool>,
@@ -184,6 +187,7 @@ impl WsService {
             reg: Mutex::new(Registry::default()),
             st: Mutex::new(ServerState::new()),
             reconfigure_lock: tokio::sync::Mutex::new(()),
+            host_turn: tokio::sync::Mutex::new(()),
             reconfigure_pending: AtomicBool::new(false),
             video_capture_lock: tokio::sync::Mutex::new(()),
             settings_received,
@@ -408,13 +412,21 @@ impl WsService {
     /// back to back; so this asks only where the relay has not, and the relay waits for it.
     pub(crate) fn schedule_idr_for_page(&self, client: ClientId, display_id: &str) {
         self.deepen_references(display_id, false);
-        let relay = self
-            .reg
-            .lock()
-            .relays
-            .get(display_id)
-            .and_then(|group| group.get(&client).cloned());
+        let (relay, still) = {
+            let reg = self.reg.lock();
+            (
+                reg.relays
+                    .get(display_id)
+                    .and_then(|group| group.get(&client).cloned()),
+                reg.clients.get(&client).is_some_and(|c| c.still()),
+            )
+        };
         if relay.as_ref().is_some_and(|r| r.sync_pending()) {
+            // The still tiles start over with a key frame, and the relay's may have gone before the
+            // page said it lays them over its video (`_still,1`).
+            if still && let Some(capture) = self.capture_of(display_id) {
+                capture.request_still();
+            }
             return;
         }
         self.schedule_idr(display_id, KeyFrameCause::Page);
@@ -423,20 +435,20 @@ impl WsService {
         }
     }
 
-    /// The pages streaming `display_id`: its owner and, on the primary, the pages beside it and
-    /// the viewers, each unless its video is paused.
+    /// The pages streaming `display_id`: its owner, the viewers shown it and, on the primary, the
+    /// pages beside the owner, each unless its video is paused.
     pub(crate) fn pages_streaming(&self, display_id: &str) -> usize {
         let reg = self.reg.lock();
         let live = |c: &ClientId| reg.clients.contains_key(c) && !reg.video_paused.contains(c);
         let owner = usize::from(reg.owners.get(display_id).is_some_and(live));
         if display_id != PRIMARY_DISPLAY {
-            return owner;
+            return owner + reg.viewers_shown(display_id).count();
         }
         let beside = reg.co_controllers.iter().filter(|(c, _)| live(c)).count();
         let viewers = reg
             .clients
             .iter()
-            .filter(|(c, client)| client.is_viewer() && live(c))
+            .filter(|(c, client)| client.is_viewer() && live(c) && !reg.on_secondary(**c))
             .count();
         owner + beside + viewers
     }
@@ -1518,8 +1530,8 @@ impl WsService {
             return;
         }
         let dpi = (dpi.round() as i64).clamp(96, 288) as i32;
-        if settings().was_provided("scaling_dpi") {
-            info!(target: "ws", "Ignoring client DPI sync: scaling_dpi is operator-overridden.");
+        if let Some(reason) = crate::display::dpi_fixed() {
+            info!(target: "ws", "Ignoring client DPI sync: {reason}.");
             return;
         }
         let wayland = Self::is_wayland();
@@ -1528,11 +1540,12 @@ impl WsService {
                 info!(target: "ws", "Ignoring DPI {dpi} from '{display_id}': the desktop DPI follows the primary display.");
                 return;
             }
-            if !self.deps.display.set_dpi(dpi).await {
+            if self.deps.display.set_dpi(dpi).await {
+                info!(target: "ws", "Successfully set DPI to {dpi}");
+            } else if !self.deps.display.remote() {
                 error!(target: "ws", "Failed to set DPI to {dpi}");
                 return;
             }
-            info!(target: "ws", "Successfully set DPI to {dpi}");
             self.update_cursor_cap(f64::from(dpi));
         } else {
             if display_id == PRIMARY_DISPLAY {
@@ -1799,12 +1812,18 @@ impl WsService {
             .await;
     }
 
+    /// Whether a display's size is read back from its running capture: the compositor's output on
+    /// Wayland, and another machine's screen.
+    fn capture_says_size(&self) -> bool {
+        Self::is_wayland() || self.deps.display.remote()
+    }
+
     /// Reconcile a display's state with the compositor's realized geometry (it may even-mask
     /// dimensions or keep the old mode), the Wayland counterpart of X11's realized clamp. The
     /// read is a barrier too: answered only after any queued capture start finished. A size the
     /// page asked for after the pass laid its display out stays the display's request.
     pub(crate) async fn sync_wayland_realized_geometry(&self, display_id: &str, broadcast: bool) {
-        if !Self::is_wayland() || !self.reg.lock().running.contains(display_id) {
+        if !self.capture_says_size() || !self.reg.lock().running.contains(display_id) {
             return;
         }
         let Some(capture) = self.capture_of(display_id) else {
@@ -1855,7 +1874,7 @@ impl WsService {
                 st.seeds.display_height = h;
             }
         }
-        info!(target: "ws", "Wayland realized geometry for '{display_id}': {w}x{h} @ scale {scale}");
+        info!(target: "ws", "{}", realized_line(Self::is_wayland(), display_id, (w, h, scale)));
         if broadcast {
             self.broadcast_stream_resolution().await;
         }
@@ -1878,13 +1897,14 @@ impl WsService {
         self.tell(&clients, text).await;
     }
 
-    /// The `DISPLAY_CONFIG_UPDATE` body: the roster, the backend and whether it takes a
-    /// touchpad's scroll as a finger's, a pen's pressure, tilt and eraser, or a gamepad's
-    /// motion, and each laid-out display's rectangle, its client's CSS-to-remote scale, and the
-    /// desktop box that client draws it in.
+    /// The `DISPLAY_CONFIG_UPDATE` body: the roster, the backend and whether it takes a touchpad's
+    /// scroll as a finger's, a pen's pressure, tilt and eraser, fingers, or a gamepad's motion, and
+    /// each laid-out display's rectangle, its client's CSS-to-remote scale, and the desktop box
+    /// that client draws it in.
     pub(crate) fn display_config_payload(&self) -> Json {
         let finger_scroll = self.input().is_some_and(|i| i.finger_scroll_available());
         let pen = self.input().is_some_and(|i| i.pen_available());
+        let touch = self.input().is_some_and(|i| i.touch_available());
         let gamepad_motion = self.input().is_some_and(|i| i.gamepad_motion_available());
         let st = self.st.lock();
         let mut layouts = Map::new();
@@ -1913,6 +1933,7 @@ impl WsService {
             "wayland": Self::is_wayland(),
             "finger_scroll": finger_scroll,
             "pen": pen,
+            "touch": touch,
             "gamepad_motion": gamepad_motion,
         });
         if !layouts.is_empty() {
@@ -1968,21 +1989,25 @@ impl WsService {
         let message_for = |did: &str, d: &DisplayState| {
             json!({"type": "stream_resolution", "width": d.width, "height": d.height, "displayId": did}).to_string()
         };
-        let (owners, clients) = {
+        let clients: Vec<(Arc<Client>, String)> = {
             let reg = self.reg.lock();
-            (reg.owners.clone(), reg.snapshot())
+            let shown = |c: &Arc<Client>| reg.shown_to(c.id).to_string();
+            reg.snapshot()
+                .into_iter()
+                .map(|c| {
+                    let d = shown(&c);
+                    (c, d)
+                })
+                .collect()
         };
-        let (per_socket, primary) = {
+        let (secondaries, primary) = {
             let st = self.st.lock();
-            let mut per_socket = std::collections::HashMap::new();
-            for (did, d) in &st.displays {
-                if d.width > 0
-                    && d.height > 0
-                    && let Some(owner) = owners.get(did)
-                {
-                    per_socket.insert(*owner, message_for(did, d));
-                }
-            }
+            let secondaries: std::collections::HashMap<String, String> = st
+                .displays
+                .iter()
+                .filter(|(did, d)| did.as_str() != PRIMARY_DISPLAY && d.width > 0 && d.height > 0)
+                .map(|(did, d)| (did.clone(), message_for(did, d)))
+                .collect();
             let primary = st
                 .displays
                 .get(PRIMARY_DISPLAY)
@@ -2002,14 +2027,14 @@ impl WsService {
                             .to_string()
                         })
                 });
-            (per_socket, primary)
+            (secondaries, primary)
         };
-        if per_socket.is_empty() && primary.is_none() {
+        if secondaries.is_empty() && primary.is_none() {
             warn!(target: "ws", "Cannot broadcast stream resolution: no display has realized dimensions.");
             return;
         }
-        for client in clients {
-            if let Some(message) = per_socket.get(&client.id).or(primary.as_ref()) {
+        for (client, shown) in clients {
+            if let Some(message) = secondaries.get(&shown).or(primary.as_ref()) {
                 self.tell(std::slice::from_ref(&client), message).await;
             }
         }
@@ -2018,7 +2043,7 @@ impl WsService {
     /// The client settings snapshot as it applies to one display: the boot payload patched with
     /// what the display streams with, since clients key their wire-format demux off its encoder,
     /// plus `ws_max_message_bytes`, `second_screen` and `ui_sidebar_show_apps` as effective
-    /// availability.
+    /// availability, and `gamepads_available` where the host has none.
     pub(crate) fn settings_payload_for_display(&self, display_id: &str) -> Map<String, Json> {
         let mut payload = settings().client_payload();
         let mut live = {
@@ -2035,6 +2060,17 @@ impl WsService {
             "ws_max_message_bytes".into(),
             json!({"value": crate::settings::WS_MAX_MESSAGE_BYTES}),
         );
+        // What a page offers for the host's monitors: only where the displays are those.
+        if self.deps.display.host_monitors() {
+            payload.insert("server_os".into(), json!({"value": "windows"}));
+            // The numeric pad's keys are keys of their own there, whatever Num Lock says.
+            payload.insert("keypad_keys".into(), json!({"value": true}));
+            let count = self.st.lock().host_monitor_count.unwrap_or(1);
+            payload.insert("display_count".into(), json!({"value": count}));
+        }
+        if self.input().is_some_and(|i| !i.gamepads_available()) {
+            payload.insert("gamepads_available".into(), json!({"value": false}));
+        }
         let (available, _) = self.second_screen_availability();
         if !available
             && let Some(Json::Object(entry)) = payload.get_mut("second_screen")
@@ -2059,21 +2095,39 @@ impl WsService {
             json!({"type": "server_settings", "displayId": did, "settings": self.settings_payload_for_display(did)})
                 .to_string()
         };
-        let (owners, clients) = {
+        let clients: Vec<(Arc<Client>, String)> = {
             let reg = self.reg.lock();
-            (reg.owners.clone(), reg.snapshot())
+            let shown = |c: &Arc<Client>| reg.shown_to(c.id).to_string();
+            reg.snapshot()
+                .into_iter()
+                .map(|c| {
+                    let d = shown(&c);
+                    (c, d)
+                })
+                .collect()
         };
-        let primary = message_for(PRIMARY_DISPLAY);
-        let per_owner: std::collections::HashMap<ClientId, String> = owners
-            .iter()
-            .filter(|(d, _)| d.as_str() != PRIMARY_DISPLAY)
-            .map(|(d, c)| (*c, message_for(d)))
-            .collect();
+        let mut messages = std::collections::HashMap::new();
         debug!(target: "ws", "Re-announcing live server settings after the '{display_id}' capture restart to {} client(s).", clients.len());
-        for client in clients {
-            let message = per_owner.get(&client.id).unwrap_or(&primary);
+        for (client, shown) in clients {
+            let message = messages
+                .entry(shown)
+                .or_insert_with_key(|display| message_for(display));
             self.tell(std::slice::from_ref(&client), message).await;
         }
+    }
+
+    /// Let every page connected now come back at once, its link about to be switched.
+    pub fn expect_back(&self) {
+        let mut pages = std::collections::HashMap::new();
+        for client in self.clients() {
+            *pages.entry(client.remote.ip()).or_insert(0) += 1;
+        }
+        self.st.lock().moving = (pages, now() + self.timings.reconnect_grace_s);
+    }
+
+    /// Announce the server's settings to every page, after a change that is no display's own.
+    pub async fn tell_settings(&self) {
+        self.broadcast_live_server_settings(PRIMARY_DISPLAY).await;
     }
 
     /// Tell pages what `display_id` streams with (`display_settings`): a page beside the owner
@@ -2103,6 +2157,9 @@ impl WsService {
             if !s.second_screen().on {
                 return (false, "Second screens are disabled on this server.".into());
             }
+            if self.deps.display.remote() {
+                return (false, crate::remote::ONE_DISPLAY.into());
+            }
             if !s.wayland().on {
                 return (true, String::new());
             }
@@ -2127,7 +2184,11 @@ impl WsService {
     /// Re-read what bounds a second display on this backend; whether the answer changed.
     pub(crate) async fn refresh_second_screen_capacity(&self) -> bool {
         if !Self::is_wayland() {
-            return false;
+            let Some(count) = self.deps.display.host_monitor_count().await else {
+                return false;
+            };
+            let known = self.st.lock().host_monitor_count.replace(count);
+            return known != Some(count);
         }
         if settings().wayland_host_display().trim().is_empty() {
             let before = self.deps.display.session_screen_capability().0;
@@ -2148,6 +2209,26 @@ impl WsService {
     /// the offer the session allows now.
     pub async fn republish_second_screen(&self) {
         self.refresh_second_screen_capacity().await;
+        self.broadcast_live_server_settings(PRIMARY_DISPLAY).await;
+    }
+
+    /// The host gained or lost monitors: the displays past its last go, the rest are laid out
+    /// anew, and every page is told how many there are.
+    pub async fn refresh_after_display_change(&self) {
+        self.refresh_second_screen_capacity().await;
+        let gone = {
+            let st = self.st.lock();
+            displays_without_monitor(st.displays.keys(), st.host_monitor_count.unwrap_or(0))
+        };
+        for display_id in gone {
+            self.drop_display(
+                &display_id,
+                "The host no longer has this display.",
+                "Display removed",
+            )
+            .await;
+        }
+        self.reconfigure_displays().await;
         self.broadcast_live_server_settings(PRIMARY_DISPLAY).await;
     }
 
@@ -2255,14 +2336,20 @@ impl WsService {
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let owners = self.reg.lock().owners.clone();
+        let shown: std::collections::HashMap<ClientId, String> = {
+            let reg = self.reg.lock();
+            clients
+                .iter()
+                .map(|c| (c.id, reg.shown_to(c.id).to_string()))
+                .collect()
+        };
         clients
             .iter()
             .map(|c| {
                 let perms = c.perms();
-                let display = owners.iter().find(|(_, o)| **o == c.id).map(|(d, _)| d.as_str()).unwrap_or(PRIMARY_DISPLAY);
+                let display = shown.get(&c.id).map_or(PRIMARY_DISPLAY, String::as_str);
                 let connected_at = (perms.connected_at > 0.0).then(|| rfc3339(perms.connected_at));
-                json!({"id": perms.id, "transport": "websockets", "role": perms.role, "slot": perms.slot,
+                json!({"id": perms.id, "transport": c.mode(), "role": perms.role, "slot": perms.slot,
                        "display": display, "connected_at": connected_at, "rtt_ms": c.rtt_ms()})
             })
             .collect()
@@ -2631,15 +2718,15 @@ impl WsService {
                 scale_changed = true;
             }
             store_stream_settings(d, &s, &seeds_view);
-            let dpi_override = settings().was_provided("scaling_dpi");
+            let dpi_override = crate::display::dpi_fixed();
             let wanted = match s.scaling_dpi {
                 Some(v) => sanitize("scaling_dpi", Some(&json!(v)))
                     .and_then(|v| v.as_str().map(str::to_string)),
                 None => old_dpi.clone(),
             };
-            let new_dpi = if dpi_override {
+            let new_dpi = if let Some(reason) = dpi_override {
                 if wanted.is_some() && wanted != old_dpi {
-                    info!(target: "ws", "Ignoring client DPI sync: scaling_dpi is operator-overridden.");
+                    info!(target: "ws", "Ignoring client DPI sync: {reason}.");
                 }
                 old_dpi.clone()
             } else if !Self::is_wayland() && did != PRIMARY_DISPLAY && wanted != old_dpi {
@@ -2978,6 +3065,11 @@ impl WsService {
         let params = CaptureParams {
             display_id: display_id.to_string(),
             is_wayland: Self::is_wayland(),
+            monitor: self
+                .deps
+                .display
+                .host_monitors()
+                .then(|| captured_monitor(display_id, &d.position)),
             scale: d.scale,
             framerate: d.capture_fps(),
             display_fps: d.framerate,
@@ -3020,8 +3112,9 @@ impl WsService {
             }
         } else {
             // A codec the resolved probe serves no hardware backend for opens in software, so it
-            // starts with the routing the reconciler would otherwise reopen it with.
-            if backends.is_some() && hardware.is_none() {
+            // starts with the routing the reconciler would otherwise reopen it with. Windows has
+            // no render nodes for the probe to list, and finds its adapter as the capture opens.
+            if cfg!(target_os = "linux") && backends.is_some() && hardware.is_none() {
                 cs.encode_node_index = -1;
                 cs.encode_node_path.clear();
             }
@@ -3484,36 +3577,43 @@ impl WsService {
         }
     }
 
-    /// Reset a display's frame-id state and send `PIPELINE_RESETTING`: to every client for the
-    /// primary, whose viewers decode the same stream, to its own socket for a secondary. A
-    /// stale stamp matched by a new id of the same value would manufacture a giant round trip.
+    /// Reset a display's frame-id state and send `PIPELINE_RESETTING` to every client shown it, its
+    /// owner and the viewers that decode the same stream; the primary's to every client but the
+    /// viewers shown another display, which take any reset for their own. A stale stamp matched by
+    /// a new id of the same value would manufacture a giant round trip.
     pub(crate) async fn reset_frame_ids_and_notify(&self, display_id: &str) {
         let Some(link) = self.link(display_id) else {
             return;
         };
         debug!(target: "ws", "Resetting frame IDs for display '{display_id}'.");
         link.lock().reset_frame_ids(now());
-        let owner = {
+        let message = format!("PIPELINE_RESETTING {display_id}");
+        let mut clients: Vec<Arc<Client>> = Vec::new();
+        {
             let reg = self.reg.lock();
-            let owner = reg.owners.get(display_id);
-            // A viewer of the primary may own it by the time its old acks arrive.
-            for (id, client) in &reg.clients {
-                let elsewhere = || reg.owners.iter().any(|(d, o)| d != display_id && o == id);
-                if owner == Some(id) || (display_id == PRIMARY_DISPLAY && !elsewhere()) {
+            for client in reg.clients.values() {
+                let shown = reg.shown_to(client.id) == display_id;
+                if shown {
+                    // It took the frames that were numbered before, the owner or a viewer that may
+                    // own the display by the time its old acks arrive.
                     client.renumbered();
                 }
+                let every = display_id == PRIMARY_DISPLAY && !reg.viewers.contains_key(&client.id);
+                if shown || every {
+                    clients.push(client.clone());
+                }
             }
-            owner.and_then(|o| reg.clients.get(o).cloned())
-        };
-        let message = format!("PIPELINE_RESETTING {display_id}");
+        }
         if display_id == PRIMARY_DISPLAY {
-            self.tell_everyone(&message).await;
-        } else if let Some(owner) = owner {
-            match owner
-                .send_live(Frame::text(message), "Pipeline reset")
+            self.tell(&clients, &message).await;
+            return;
+        }
+        for client in clients {
+            match client
+                .send_live(Frame::text(message.clone()), "Pipeline reset")
                 .await
             {
-                Err(SendError::Stalled) => self.discard(&[owner.id]),
+                Err(SendError::Stalled) => self.discard(&[client.id]),
                 Err(_) => {
                     warn!(target: "ws", "Could not notify client for '{display_id}' of reset; connection closed.")
                 }
@@ -3686,9 +3786,10 @@ impl WsService {
         let clients: Vec<Arc<Client>> = {
             let reg = self.reg.lock();
             if display_id == PRIMARY_DISPLAY {
-                let secondary = reg.secondary_owners();
-                for id in reg.video_paused.difference(&secondary) {
-                    if let Some(client) = reg.clients.get(id) {
+                for id in &reg.video_paused {
+                    if let Some(client) = reg.clients.get(id)
+                        && !reg.on_secondary(*id)
+                    {
                         client.still_tiles.miss();
                     }
                 }
@@ -4142,9 +4243,18 @@ impl WsService {
         let _ = tokio::time::timeout(Duration::from_secs_f64(BOUNDED_SEND_SECONDS), send).await;
     }
 
-    /// Tell a display's controller what its capture streams and how.
+    /// Tell a display's controller what its capture streams and how, and where the displays are the
+    /// host's monitors the size of it, which the capture fits to the monitor it found.
     pub(crate) async fn publish_stream_info(&self, display_id: &str, info: Map<String, Json>) {
         let reconcile = info.get("encoder").and_then(Json::as_str).is_some();
+        let side = |key: &str| {
+            info.get(key)
+                .and_then(Json::as_i64)
+                .filter(|side| *side > 0)
+        };
+        let fitted = side("width")
+            .zip(side("height"))
+            .filter(|_| self.deps.display.host_monitors());
         let resized = described_size(&info).is_some_and(|size| {
             let st = self.st.lock();
             st.layouts
@@ -4160,6 +4270,15 @@ impl WsService {
         }
         if reconcile {
             self.schedule_reference_reconcile(display_id);
+        }
+        if let Some((width, height)) = fitted
+            && let Some(client) = self.controller_socket(display_id)
+        {
+            self.send_stream_message(
+                client,
+                json!({"type": "stream_resolution", "displayId": display_id, "width": width, "height": height}),
+            )
+            .await;
         }
         if resized {
             // The capture moved to its host's size after the layout pass read it, as when a
@@ -4291,7 +4410,7 @@ impl WsService {
             .map(|c| format!("{:?}", c.perms().role))
             .collect();
         json!({
-            "transport": "websockets",
+            "transport": self.deps.supervisor.current_mode(),
             "host": host,
             "displays": displays,
             "sessions_count": roles.len(),
@@ -4344,11 +4463,11 @@ impl WsService {
     /// Stop the primary capture once nothing decodes it: the last unpaused consumer hid its tab
     /// or disconnected; only a pending reconnect grace keeps the capture warm.
     pub(crate) async fn stop_primary_if_unconsumed(&self, reason: &str) {
+        if !self.reg.lock().running.contains(PRIMARY_DISPLAY) {
+            return self.settle_host(false).await;
+        }
         let consumers = {
             let reg = self.reg.lock();
-            if !reg.running.contains(PRIMARY_DISPLAY) {
-                return;
-            }
             let pending_grace = reg
                 .owners
                 .get(PRIMARY_DISPLAY)
@@ -4363,6 +4482,31 @@ impl WsService {
             d.video_active = false;
         }
         self.stop_capture_for_display(PRIMARY_DISPLAY).await;
+        self.settle_host(false).await;
+    }
+
+    /// Arrange a host's monitors while a page is streamed to, be it a viewer alone or the one
+    /// `coming`, or has a display; put them back once none is. Each call judges for itself in its
+    /// turn, so that the last of several leaves the host right.
+    async fn settle_host(&self, coming: bool) {
+        if !self.deps.display.host_monitors() {
+            return;
+        }
+        let _turn = self.host_turn.lock().await;
+        if self.shutdown_called.load(Ordering::Relaxed) {
+            return;
+        }
+        let shown = !self.st.lock().displays.is_empty();
+        let watched = {
+            let reg = self.reg.lock();
+            // A viewer whose controller left asks for the video again only after some seconds.
+            !reg.running.is_empty() || !reg.active_primary_consumers(None).is_empty()
+        };
+        if coming || shown || watched {
+            self.deps.display.ensure_virtual_primary().await;
+        } else {
+            self.deps.display.restore_virtual_primary().await;
+        }
     }
 
     /// Start the primary capture a hidden owner stopped for a page that joined beside it and is
@@ -4406,6 +4550,7 @@ impl WsService {
         if self.reg.lock().running.contains(PRIMARY_DISPLAY) {
             return true;
         }
+        self.settle_host(true).await;
         let existing = self.st.lock().layouts.get(PRIMARY_DISPLAY).copied();
         let layout = match existing {
             Some(l) => l,
@@ -4433,6 +4578,7 @@ impl WsService {
         let started = self
             .start_capture_for_display(PRIMARY_DISPLAY, layout)
             .await;
+        self.settle_host(false).await;
         if started {
             self.start_backpressure_task_if_display(PRIMARY_DISPLAY);
             // Built from session defaults: a client keyed to the departed controller's encoder
@@ -4449,6 +4595,103 @@ impl WsService {
             }
         }
         started
+    }
+
+    /// Move the viewers whose display a controller started or stopped streaming
+    /// ([`crate::ws::state::Registry::settle_viewers`]): each is told of its display's reset, size,
+    /// and settings, and joins at a key frame. Those back on the primary have it started, as a
+    /// viewer joining does.
+    pub(crate) async fn settle_viewers(&self) {
+        let moved: Vec<(Arc<Client>, String, bool)> = {
+            let mut reg = self.reg.lock();
+            reg.settle_viewers()
+                .into_iter()
+                .filter_map(|(id, display)| {
+                    let paused = reg.video_paused.contains(&id);
+                    Some((reg.clients.get(&id)?.clone(), display, paused))
+                })
+                .collect()
+        };
+        if moved.is_empty() {
+            return;
+        }
+        if moved
+            .iter()
+            .any(|(_, display, paused)| display == PRIMARY_DISPLAY && !paused)
+        {
+            self.ensure_viewer_capture().await;
+        }
+        for (client, display, paused) in &moved {
+            info!(target: "ws", "Viewer {} is shown '{display}' now.", client.remote);
+            client.reply(Frame::text(format!("PIPELINE_RESETTING {display}")));
+            if !paused {
+                self.schedule_idr_for_page(client.id, display);
+            }
+            let settings = json!({"type": "server_settings", "displayId": display,
+                "settings": self.settings_payload_for_display(display)});
+            client.reply(Frame::text(settings.to_string()));
+        }
+        self.broadcast_stream_resolution().await;
+        self.stop_primary_if_unconsumed("The last viewer of 'primary' is shown another display.")
+            .await;
+    }
+
+    /// Whether several secondaries stream at once: where the host has the monitors for them.
+    pub(crate) fn allows_parallel_secondaries(&self) -> bool {
+        self.deps.display.host_monitors()
+            && self
+                .st
+                .lock()
+                .host_monitor_count
+                .is_some_and(|count| count >= 3)
+    }
+
+    /// A page of the host's monitors goes on to another display on the same socket: it leaves the
+    /// one it was on, which stays laid out as it is, so that going back changes no mode. A primary
+    /// other pages still stream keeps its capture.
+    pub(crate) fn leave_display(&self, display_id: &str, client: ClientId) {
+        let watched = {
+            let mut reg = self.reg.lock();
+            if display_id == PRIMARY_DISPLAY {
+                reg.co_controllers.retain(|(c, _)| *c != client);
+                reg.beside_audio.remove(&client);
+            }
+            if reg.owners.get(display_id) != Some(&client) {
+                return;
+            }
+            reg.owners.remove(display_id);
+            display_id == PRIMARY_DISPLAY && !reg.active_primary_consumers(Some(client)).is_empty()
+        };
+        if !watched && let Some(d) = self.st.lock().displays.get_mut(display_id) {
+            d.video_active = false;
+            d.stop_signaled = false;
+        }
+    }
+
+    /// Drop the displays pages left ([`Self::leave_display`]) that none came back to.
+    pub(crate) fn drop_left_displays(&self) {
+        if !self.deps.display.host_monitors() {
+            return;
+        }
+        let owned: HashSet<String> = self.reg.lock().owners.keys().cloned().collect();
+        let left: Vec<String> = {
+            let mut st = self.st.lock();
+            let left: Vec<String> = st
+                .displays
+                .iter()
+                .filter(|(id, d)| !d.video_active && !owned.contains(*id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &left {
+                st.displays.remove(id);
+                st.layouts.remove(id);
+            }
+            left
+        };
+        let mut reg = self.reg.lock();
+        for id in left {
+            reg.links.remove(&id);
+        }
     }
 
     fn start_backpressure_task_if_display(&self, display_id: &str) {
@@ -4479,25 +4722,26 @@ impl WsService {
         let client = client.clone();
         let task = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs_f64(delay.max(0.05))).await;
-            let (present, paused) = {
+            let (present, paused, display) = {
                 let reg = service.reg.lock();
                 (
                     reg.clients.contains_key(&id),
                     reg.video_paused.contains(&id),
+                    reg.shown_to(id).to_string(),
                 )
             };
             if present && paused {
                 service.st.lock().last_start_video.insert(id, now());
                 service.reg.lock().video_paused.remove(&id);
                 if client
-                    .send(Frame::text("PIPELINE_RESETTING primary"))
+                    .send(Frame::text(format!("PIPELINE_RESETTING {display}")))
                     .await
                     .is_ok()
                 {
                     // A controller tab-hide can tear the capture down mid-resume; an IDR request
                     // is then a no-op and the reset decoder would wait forever.
-                    if service.reg.lock().running.contains(PRIMARY_DISPLAY) {
-                        service.schedule_idr_for_page(id, PRIMARY_DISPLAY);
+                    if service.reg.lock().running.contains(&display) {
+                        service.schedule_idr_for_page(id, &display);
                     } else {
                         service.ensure_viewer_capture().await;
                     }
@@ -4522,6 +4766,7 @@ impl WsService {
         loop {
             self.reconfigure_pending.store(false, Ordering::Relaxed);
             self.reconfigure_locked().await;
+            self.settle_viewers().await;
             drop(guard);
             if !self.layout_requested() {
                 return;
@@ -4644,6 +4889,7 @@ impl WsService {
             for display_id in running {
                 self.stop_capture_for_display(&display_id).await;
             }
+            self.st.lock().primary_left = None;
             warn!(target: "ws", "No display clients connected. Video pipelines remain stopped.");
             if !wayland {
                 self.deps.display.retire_displays().await;
@@ -4654,10 +4900,23 @@ impl WsService {
                     .wayland_layout_before_start(&mut empty, &HashSet::new(), 1.0)
                     .await;
             }
+            self.settle_host(false).await;
             return;
         }
+        self.settle_host(false).await;
+        // A host's monitors stand whether or not a page streams the first: one no page opened yet
+        // has the size the host says.
+        let primary_known = {
+            let st = self.st.lock();
+            st.displays.contains_key(PRIMARY_DISPLAY) || st.layouts.contains_key(PRIMARY_DISPLAY)
+        };
+        let root = if self.deps.display.host_monitors() && !primary_known {
+            self.deps.display.current_root_size().await
+        } else {
+            None
+        };
         debug!(target: "ws", "Calculating new extended desktop layout from ALL clients...");
-        let Some((mut layouts, mut total_w, mut total_h, stream_fps)) = self.compute_layouts()
+        let Some((mut layouts, mut total_w, mut total_h, stream_fps)) = self.compute_layouts(root)
         else {
             error!(target: "ws", "Calculated total display size is zero. Aborting reconfiguration.");
             self.signal_all_displays_stopped().await;
@@ -4684,7 +4943,25 @@ impl WsService {
             {
                 warn!(target: "ws", "The extended layout {total_w}x{total_h} could not be realized; clamping to the realized size below.");
             }
-            layouts = requested;
+            if self.deps.display.host_monitors() {
+                let refused: Vec<String> = requested
+                    .into_keys()
+                    .filter(|display_id| !layouts.contains_key(display_id))
+                    .collect();
+                for display_id in refused {
+                    keep.remove(&display_id);
+                    self.drop_display(
+                        &display_id,
+                        "The host has no monitor for this display.",
+                        "Extended layout unrealizable",
+                    )
+                    .await;
+                }
+                (total_w, total_h) = crate::display::layout_extent(&layouts);
+                self.take_monitor_sizes(&layouts, &mut keep).await;
+            } else {
+                layouts = requested;
+            }
             self.clamp_to_realized_root(
                 &mut layouts,
                 &mut keep,
@@ -4694,13 +4971,7 @@ impl WsService {
             )
             .await;
         } else {
-            let scale = self
-                .st
-                .lock()
-                .displays
-                .get(PRIMARY_DISPLAY)
-                .map(|d| d.scale)
-                .unwrap_or(1.0);
+            let scale = self.primary_scale();
             let outcome = self
                 .deps
                 .display
@@ -4732,17 +5003,17 @@ impl WsService {
             }
         }
         self.verdict_on_captures(&layouts).await;
+        let paged = self.st.lock().displays.contains_key(PRIMARY_DISPLAY);
+        let watched = !self.reg.lock().active_primary_consumers(None).is_empty();
+        if !paged && watched {
+            // The pass may have stopped what the viewers watch, and no page asks for it again.
+            self.ensure_viewer_capture().await;
+        }
         let primary_layout = self.st.lock().layouts.get(PRIMARY_DISPLAY).copied();
         if wayland && let Some(primary) = primary_layout {
             // Last: the primary's view is as big as what it captures, and the capture is live at
             // its new size only past the barrier above.
-            let scale = self
-                .st
-                .lock()
-                .displays
-                .get(PRIMARY_DISPLAY)
-                .map(|d| d.scale)
-                .unwrap_or(1.0);
+            let scale = self.primary_scale();
             self.deps
                 .display
                 .wayland_size_screen(primary.w, primary.h, scale, false)
@@ -4753,52 +5024,95 @@ impl WsService {
         debug!(target: "ws", "Display reconfiguration finished successfully.");
     }
 
+    /// The primary's scale, the one it was left with once its page is gone.
+    fn primary_scale(&self) -> f64 {
+        let st = self.st.lock();
+        st.displays
+            .get(PRIMARY_DISPLAY)
+            .map(|d| d.scale)
+            .or(st.primary_left)
+            .unwrap_or(1.0)
+    }
+
     /// The union layout from all display clients, and the fastest stream: a real display's
     /// refresh caps what a vsynced application shows, so its modes never run slower than that.
     /// Each display's size is marked laid out (`DisplayState::laid_out`), and a primary the
     /// feedback guard clamps no longer stands on its page's request, which asked for the size
-    /// refused.
-    fn compute_layouts(&self) -> Option<(Layouts, i32, i32, f64)> {
+    /// refused. A primary whose page left stands as it was last laid out while a second display's
+    /// page stays; without either there is nothing to extend and no layout, except where the
+    /// displays are the host's monitors, which stand by themselves, the first as `root` where none
+    /// was laid out. There every secondary is laid out, elsewhere one, the streaming one.
+    fn compute_layouts(&self, root: Option<(i32, i32)>) -> Option<(Layouts, i32, i32, f64)> {
+        let monitors = self.deps.display.host_monitors();
         let mut st = self.st.lock();
-        let primary = st.displays.get(PRIMARY_DISPLAY);
-        let secondary = st
+        let page = st
+            .displays
+            .get(PRIMARY_DISPLAY)
+            .map(|p| (p.width, p.height));
+        let stands = monitors || st.primary_left.is_some();
+        let stood = st.layouts.get(PRIMARY_DISPLAY).map(|l| (l.w, l.h));
+        let stood = stood.filter(|_| stands);
+        let primary = page.or(stood).or(root).filter(|(w, h)| *w > 0 && *h > 0)?;
+        let side = |s: &DisplayState| match s.position.as_str() {
+            "duplicate" if monitors => "duplicate",
+            "left" => "left",
+            "up" => "up",
+            "down" => "down",
+            "right" => "right",
+            other => {
+                warn!(target: "ws", "Invalid display position '{other}'; falling back to 'right'.");
+                "right"
+            }
+        };
+        let mut secondaries: Vec<(String, (i32, i32), String)> = st
             .displays
             .iter()
-            .find(|(d, _)| d.as_str() != PRIMARY_DISPLAY);
+            .filter(|(d, _)| d.as_str() != PRIMARY_DISPLAY)
+            .map(|(d, s)| (d.clone(), (s.width, s.height), side(s).to_string()))
+            .collect();
+        secondaries.sort_by_key(|(d, _, _)| (wayland_output_id(Some(d)), d.clone()));
+        if !monitors && secondaries.len() > 1 {
+            let streams = |d: &String| st.displays.get(d).is_some_and(|s| s.video_active);
+            let at = secondaries.iter().position(|(d, _, _)| streams(d));
+            secondaries = vec![secondaries.swap_remove(at.unwrap_or(0))];
+        }
         let mut layouts = Layouts::new();
         let (mut total_w, mut total_h) = (0, 0);
         let mut clamped = false;
-        match (primary, secondary) {
-            (Some(p), None) if p.width > 0 && p.height > 0 => {
-                layouts.insert(
-                    PRIMARY_DISPLAY.to_string(),
-                    Layout::new(0, 0, p.width, p.height),
-                );
-                (total_w, total_h) = (p.width, p.height);
+        match secondaries.as_slice() {
+            [] => {
+                let (w, h) = primary;
+                layouts.insert(PRIMARY_DISPLAY.to_string(), Layout::new(0, 0, w, h));
+                (total_w, total_h) = (w, h);
             }
-            (Some(p), Some((secondary_id, s))) => {
-                let mut position = s.position.as_str();
-                if !["right", "left", "up", "down"].contains(&position) {
-                    warn!(target: "ws", "Invalid display position '{position}'; falling back to 'right'.");
-                    position = "right";
-                }
+            [(secondary_id, (w, h), position)] => {
+                let mirrored = position == "duplicate";
                 // Auto-resize feedback guard, shared with the WebRTC layout engine.
-                let previous = (!st.layouts.is_empty()).then_some(&st.layouts);
-                let (pw, ph) = clamp_primary_feedback((p.width, p.height), previous, position);
-                clamped = (pw, ph) != (p.width, p.height);
-                if pw > 0 && ph > 0 && s.width > 0 && s.height > 0 {
-                    let (computed, w, h) =
-                        compute_dual_layout((pw, ph), (s.width, s.height), position);
-                    if let (Some(pl), Some(sl)) =
-                        (computed.get(PRIMARY_DISPLAY), computed.get("secondary"))
-                    {
-                        layouts.insert(PRIMARY_DISPLAY.to_string(), *pl);
-                        layouts.insert(secondary_id.clone(), *sl);
+                let previous = Some(&st.layouts).filter(|l| page.is_some() && !l.is_empty());
+                let fed = if mirrored {
+                    primary
+                } else {
+                    clamp_primary_feedback(primary, previous, position)
+                };
+                clamped = fed != primary;
+                if mirrored || (*w > 0 && *h > 0) {
+                    let (mut computed, w, h) = if mirrored {
+                        crate::display::duplicate_layout(fed)
+                    } else {
+                        compute_dual_layout(fed, (*w, *h), position)
+                    };
+                    if let Some(rect) = computed.remove("secondary") {
+                        computed.insert(secondary_id.clone(), rect);
+                        layouts = computed;
                         (total_w, total_h) = (w, h);
                     }
                 }
             }
-            _ => {}
+            _ => {
+                secondaries.retain(|(_, (w, h), _)| *w > 0 && *h > 0);
+                (layouts, total_w, total_h) =
+                    crate::display::surrounding_layout(primary, &secondaries);
+            }
         }
         if total_w == 0 || total_h == 0 {
             return None;
@@ -4822,9 +5136,13 @@ impl WsService {
     }
 
     /// Which running captures follow the layout live: structurally identical sessions retune
-    /// in place, the rest are stopped and rebuilt.
+    /// in place, the rest are stopped and rebuilt. A primary whose page left has no settings but
+    /// those its capture runs with, which the session's defaults need not match: its page's
+    /// encoder may have been a fallback of its own.
     async fn classify_running_captures(&self, layouts: &Layouts) -> HashSet<String> {
         let _guard = self.video_capture_lock.lock().await;
+        // Viewers stay on a primary whose page is gone.
+        let watched = !self.reg.lock().active_primary_consumers(None).is_empty();
         let mut keep = HashSet::new();
         let running: Vec<(String, CaptureSettings)> = self
             .st
@@ -4839,12 +5157,22 @@ impl WsService {
                     .lock()
                     .displays
                     .get(&did)
-                    .is_some_and(|d| d.video_active)
+                    .map_or(did == PRIMARY_DISPLAY && watched, |d| d.video_active)
             });
             let alive = wanted.is_some() && self.capture_of(&did).is_some_and(|c| c.is_capturing());
-            let fresh = wanted
-                .filter(|_| alive)
-                .and_then(|l| self.capture_settings(&did, l));
+            let paged = self.st.lock().displays.contains_key(&did);
+            let fresh = wanted.filter(|_| alive).and_then(|l| {
+                if paged {
+                    return self.capture_settings(&did, l);
+                }
+                Some(CaptureSettings {
+                    width: l.w,
+                    height: l.h,
+                    capture_x: l.x,
+                    capture_y: l.y,
+                    ..old.clone()
+                })
+            });
             match fresh.filter(|f| structurally_same(f, &old)) {
                 Some(mut fresh) => {
                     if (fresh.width, fresh.height) != (old.width, old.height) {
@@ -4861,7 +5189,9 @@ impl WsService {
 
     /// X11, kept captures: grow first, shrink after, since a region outside the root fails the
     /// grab and kills the capture thread. At the framebuffer's bound a layout past the root
-    /// restarts after the mode-set.
+    /// restarts after the mode-set. The host's monitors have no region to move, and
+    /// `take_monitor_sizes` restarts those that changed; another machine's screen has none either,
+    /// and its capture follows it.
     async fn retarget_kept_x11(
         &self,
         layouts: &Layouts,
@@ -4869,7 +5199,7 @@ impl WsService {
         total_w: i32,
         total_h: i32,
     ) {
-        if keep.is_empty() {
+        if keep.is_empty() || self.deps.display.host_monitors() || self.deps.display.remote() {
             return;
         }
         let (cur_w, cur_h) = self
@@ -4905,6 +5235,29 @@ impl WsService {
                     keep.remove(&did);
                     self.stop_capture_for_display(&did).await;
                 }
+            }
+        }
+    }
+
+    /// Give every display the size its monitor took, and stop the captures of those whose size
+    /// changed: the settings a kept one runs with name the size asked for.
+    async fn take_monitor_sizes(&self, layouts: &Layouts, keep: &mut HashSet<String>) {
+        for (display_id, layout) in layouts {
+            let captured = {
+                let mut st = self.st.lock();
+                if let Some(d) = st.displays.get_mut(display_id) {
+                    (d.width, d.height) = (layout.w, layout.h);
+                }
+                if display_id == PRIMARY_DISPLAY {
+                    st.seeds.display_width = layout.w;
+                    st.seeds.display_height = layout.h;
+                }
+                let instance = st.instances.get(display_id);
+                instance.map(|i| (i.settings.width, i.settings.height))
+            };
+            if captured.is_some_and(|size| size != (layout.w, layout.h)) && keep.remove(display_id)
+            {
+                self.stop_capture_for_display(display_id).await;
             }
         }
     }
@@ -4991,7 +5344,9 @@ impl WsService {
         }
     }
 
-    /// Start a display's capture, or push the current rates and tunables to one kept live.
+    /// Start a display's capture, or push the current rates and tunables to one kept live. A
+    /// primary without a page has none of its own to push, but on Wayland its kept capture is moved
+    /// here; one that stopped is `reconfigure_locked`'s to start.
     async fn start_or_follow(&self, display_id: &str, layouts: &Layouts, keep: &HashSet<String>) {
         let Some(layout) = layouts.get(display_id).copied() else {
             return;
@@ -4999,9 +5354,9 @@ impl WsService {
         let (active, signaled) = {
             let st = self.st.lock();
             let d = st.displays.get(display_id);
-            (
-                d.is_some_and(|d| d.video_active),
-                d.is_some_and(|d| d.stop_signaled),
+            d.map_or_else(
+                || (Self::is_wayland() && keep.contains(display_id), false),
+                |d| (d.video_active, d.stop_signaled),
             )
         };
         if !active {
@@ -5018,7 +5373,7 @@ impl WsService {
             error!(target: "ws", "Failed to start capture for display '{display_id}' during reconfiguration. This display will not stream.");
             return;
         }
-        self.start_backpressure_task(display_id);
+        self.start_backpressure_task_if_display(display_id);
         // A client told VIDEO_STOPPED by a transient abort still discards frames.
         if signaled {
             let owner = {
@@ -5082,13 +5437,7 @@ impl WsService {
     /// Wayland, once the primary's capture carries its rectangle: its screen comes down to it
     /// before a secondary is created in the room it gave up.
     async fn wayland_after_primary(&self, layouts: &mut Layouts, keep: &mut HashSet<String>) {
-        let scale = self
-            .st
-            .lock()
-            .displays
-            .get(PRIMARY_DISPLAY)
-            .map(|d| d.scale)
-            .unwrap_or(1.0);
+        let scale = self.primary_scale();
         if let Some(primary) = layouts.get(PRIMARY_DISPLAY) {
             self.deps
                 .display
@@ -5135,7 +5484,7 @@ impl WsService {
             if !active {
                 continue;
             }
-            if wayland {
+            if self.capture_says_size() {
                 // Barrier: the read answers only after the queued start finished.
                 self.sync_wayland_realized_geometry(display_id, false).await;
             }
@@ -5221,6 +5570,11 @@ impl WsService {
             self.st.lock().persistent.drain().map(|(_, c)| c).collect();
         for capture in persistent {
             capture.set_cursor_sink(None);
+        }
+        // Whoever has the turn may still have counted a page; nobody arranges the host after.
+        {
+            let _turn = self.host_turn.lock().await;
+            self.deps.display.restore_virtual_primary().await;
         }
         if let Some(task) = self.audio_fanout.lock().take() {
             task.abort();

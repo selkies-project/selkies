@@ -75,9 +75,10 @@ declare global {
  * @param url The server.
  * @param mode The transport.
  * @param engine The engine.
+ * @param script Run in the page before the client.
  * @returns What to close, and the page.
  */
-export async function openPage(url: string, mode: string, engine: Engine): Promise<[Browser | BrowserContext, Page]> {
+export async function openPage(url: string, mode: string, engine: Engine, script = ''): Promise<[Browser | BrowserContext, Page]> {
     let owner: Browser | BrowserContext;
     let ctx: BrowserContext;
     if (engine === 'firefox') {
@@ -93,6 +94,7 @@ export async function openPage(url: string, mode: string, engine: Engine): Promi
     // ladder stored must not become this block's pick.
     await ctx.addInitScript({ content: 'try { localStorage.clear(); } catch (e) {}' });
     await ctx.addInitScript({ content: STRIPE_TAP });
+    if (script) await ctx.addInitScript({ content: script });
     const page = await ctx.newPage();
     await page.goto(`${url}/`, { waitUntil: 'load' });
     return [owner, page];

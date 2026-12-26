@@ -652,6 +652,9 @@ const parsedData = { include: Array.isArray(listed) ? listed.filter(isApp) : [] 
                                                     className="group/tile relative cursor-pointer transition-colors hover:bg-accent/50 hover:ring-primary/30 [content-visibility:auto] [contain-intrinsic-size:auto_7rem]"
                                                     onClick={() => setSelectedApp(app)}
                                                 >
+                                                    {/* What the keyboard and a screen reader press: its click is the tile's own. */}
+                                                    <button type="button" aria-label={app.full_name}
+                                                        className="pointer-events-none absolute inset-0 rounded-xl outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring" />
                                                     {pending ? (
                                                         <span className="absolute top-1.5 right-1.5">
                                                             <JobStateIcon job={pending} />

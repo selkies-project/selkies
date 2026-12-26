@@ -825,6 +825,14 @@ impl Attachment {
         }
     }
 
+    /// The shared UDP socket, `None` for a TCP listener or once the mux is closed.
+    pub(super) fn udp_socket(&self) -> Option<Arc<UdpSocket>> {
+        match &self.point {
+            PointRef::Udp(p) => p.socket.read().unwrap().clone(),
+            PointRef::Tcp(_) => None,
+        }
+    }
+
     /// The transport of the shared socket.
     pub fn protocol(&self) -> Protocol {
         match &self.point {

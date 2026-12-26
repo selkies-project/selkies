@@ -28,20 +28,22 @@
  * @module
  */
 import * as React from "react";
-import { ArrowUpRight, ChevronDown, ChevronUp, Menu as MenuIcon } from "lucide-react";
+import { ArrowUpRight, ChevronDown, ChevronUp, ExternalLink, LayoutGrid, Menu as MenuIcon, Monitor, Settings2 } from "lucide-react";
 import { SelkiesLogo } from "@/components/logo";
 import { Menu, MenuCheckboxItem, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
+import { Clip } from "@/panels/controls";
 import { LayoutToggle, ThemePill, TranslucencyToggle } from "@/panels/appearance";
 import { fractionOf, place, useViewport } from "@/panels/anchor";
 import { PANELS, shownCards, usePanelContext, type PanelSpec } from "@/panels/catalog";
 import { CardList } from "@/panels/catalog-bodies";
 import { SwitchRow } from "@/panels/controls";
+import { useDisplayChoices } from "@/panels/tools";
 import { SoftKeys } from "@/panels/soft-keys";
 import { CiteLink, PoweredBy } from "@/panels/shortcuts";
 import { StatsSection } from "@/panels/stats";
 import { PROJECT_URL, useDashboard } from "@/state/dashboard";
 import { t } from "@/i18n";
-import { useActions, useChromeEvents, type Action } from "../actions";
+import { useActions, useChromeEvents, useKeyboardHandover, type Action } from "../actions";
 import "./sidebar.css";
 
 /** Height of the handle in pixels, which its drag keeps inside the window. */
@@ -140,8 +142,10 @@ export default function SidebarLayout() {
   const handleSize = React.useMemo(() => ({ width: 0, height: HANDLE_HEIGHT }), []);
   const handleTop = place({ x: 0, y: handleAt }, viewport, handleSize).y;
   const drag = React.useRef<{ startY: number; startTop: number; moved: boolean } | null>(null);
-  // Hidden for a viewer and in gaming mode; entering fullscreen folds the drawer.
-  const shown = open && !d.isViewer && !d.isGamingMode;
+  // Hidden for a plain viewer and in gaming mode; a view-only share keeps the display switcher.
+  const viewerShare = d.isViewer && d.isViewShare;
+  const shown = open && (!d.isViewer || viewerShare) && !d.isGamingMode;
+  const drawer = useKeyboardHandover<HTMLElement>(shown);
   useChromeEvents({ open: shown, onToggle: () => setOpen((value) => !value), onFullscreen: () => setOpen(false) });
 
   const onHandleDown = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -159,6 +163,12 @@ export default function SidebarLayout() {
     const state = drag.current;
     drag.current = null;
     if (state && !state.moved) setOpen((value) => !value);
+  };
+  // The keyboard's press. The pointer's leaves the focus where it is (`onMouseDown`), in the stream.
+  const onHandleKey = (event: React.KeyboardEvent) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    if (!event.repeat) setOpen((value) => !value);
   };
 
   const toggleSection = (name: string) => setSections((state) => ({ ...state, [name]: !state[name] }));
@@ -180,6 +190,7 @@ export default function SidebarLayout() {
   };
 
   const actions = useActions();
+  const displayChoices = useDisplayChoices();
   // The touch gamepad's switch is in the gamepads section.
   const present = (list: (Action | null)[]) => list.filter((action): action is Action => action !== null);
   const modes = present([actions.fullscreen, actions.gamingMode]);
@@ -188,13 +199,14 @@ export default function SidebarLayout() {
 
   return (
     <>
-      {!d.isViewer && !d.isGamingMode && (
-        <div className="toggle-handle sidebar-skin fixed z-[2010]" style={{ top: handleTop }} role="button" aria-label={handleLabel} title={handleLabel}
-          onPointerDown={onHandleDown} onPointerMove={onHandleMove} onPointerUp={onHandleUp} onPointerCancel={onHandleUp}>
+      {(!d.isViewer || viewerShare) && !d.isGamingMode && (
+        <div className="toggle-handle sidebar-skin fixed z-[2010]" style={{ top: handleTop }} role="button" tabIndex={0} aria-expanded={shown} aria-label={handleLabel} title={handleLabel}
+          onKeyDown={onHandleKey} onMouseDown={(event) => event.preventDefault()}
+          onPointerDown={onHandleDown} onPointerMove={onHandleMove} onPointerUp={onHandleUp} onPointerCancel={() => { drag.current = null; }}>
           <div className="toggle-indicator" />
         </div>
       )}
-      <aside className={`sidebar z-[2000] ${shown ? "is-open" : ""}`} aria-hidden={!shown}>
+      <aside ref={drawer} className={`sidebar z-[2000] ${shown ? "is-open folds-on-hotkey" : ""}`} aria-hidden={!shown}>
         <header className="sidebar-header">
           <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer" aria-label={t("projectLinkTitled", { title: d.uiTitle })}>
             {d.uiShowLogo && <SelkiesLogo width={30} height={30} />}
@@ -214,6 +226,64 @@ export default function SidebarLayout() {
             ))}
           </div>
         )}
+
+        {(displayChoices.length > 0 || (!d.isViewer && !d.isViewShare && d.renderable.secondScreen && d.renderable.secondScreenDuplicate)) && (() => {
+          const current = displayChoices.find((choice) => choice.id === d.displayId) ?? displayChoices[0];
+          const label = d.gridView ? t('sections.screen.displayGridButton') : current?.label;
+          const shareView = d.isViewer || d.isViewShare;
+          const manager = !shareView && d.renderable.secondScreen && d.renderable.secondScreenDuplicate;
+          return (
+            <div className="sidebar-action-buttons display-switcher">
+              {displayChoices.length > 0 && (
+                <Menu>
+                  <MenuTrigger className="action-button display-switch-trigger" aria-label={t('sections.screen.displaySwitcherTitle')} title={t('sections.screen.displaySwitcherTitle')}>
+                    <span className="display-switch-content">
+                      {d.gridView ? <LayoutGrid className="size-4" /> : <Monitor className="size-4" />}
+                      <span>{label}</span>
+                    </span>
+                    <ChevronDown className="size-4 opacity-70" aria-hidden />
+                  </MenuTrigger>
+                  <MenuPopup align="start" className="sidebar-skin sidebar-menu-popup display-switcher-menu">
+                    {displayChoices.map((choice) => {
+                      const active = !d.gridView && choice.id === d.displayId;
+                      const openLabel = t('sections.screen.displayOpenWindowTitle', { n: choice.number });
+                      return (
+                        <div key={choice.id} className="display-switcher-row">
+                          <MenuItem className={active ? "display-switcher-item is-active" : "display-switcher-item"}
+                            title={choice.label} onClick={() => d.switchDisplay(choice.id)}>
+                            <Monitor className="size-4" />
+                            <Clip>{choice.label}</Clip>
+                          </MenuItem>
+                          {!shareView && (
+                            <MenuItem className="display-switcher-item display-switcher-open-window size-(--menu-item-h) min-w-(--menu-item-h) justify-center p-0"
+                              aria-label={openLabel} title={openLabel} onClick={() => d.openDisplayWindow(choice.id)}>
+                              <ExternalLink className="size-4" />
+                            </MenuItem>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {!shareView && (
+                      <>
+                        <MenuSeparator />
+                        <MenuItem className="display-switcher-item display-switcher-grid" title={t('sections.screen.displayGridMenu')} onClick={d.toggleGridView}>
+                          <LayoutGrid className="size-4" />
+                          <Clip>{t('sections.screen.displayGridMenu')}</Clip>
+                        </MenuItem>
+                      </>
+                    )}
+                    {manager && (
+                      <MenuItem className="display-switcher-item display-switcher-manager" title={t('sections.screen.displayManagerMenu')} onClick={() => d.openDialog("displays")}>
+                        <Settings2 className="size-4" />
+                        <Clip>{t('sections.screen.displayManagerMenu')}</Clip>
+                      </MenuItem>
+                    )}
+                  </MenuPopup>
+                </Menu>
+              )}
+            </div>
+          );
+        })()}
 
         <div className="sidebar-mobile-key-actions">
           <SoftKeys showTrackpad={false} showKeyboardButton={false} palette="below" />

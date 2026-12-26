@@ -2589,30 +2589,36 @@ fn hevc_predicts_in_the_direction_the_driver_takes() {
     }
 }
 
+/// A region of interest: x, y, width, height, and quantizer delta.
+type Region = (i16, i16, u16, u16, i8);
+
+/// The regions of interest the last picture named.
+fn regions_of_interest() -> Option<Vec<Region>> {
+    mock::with(|d| {
+        d.last_misc()
+            .into_iter()
+            .find(|m| m.0 == VAEncMiscParameterTypeROI)
+            .map(|m| unsafe {
+                let p = ptr::read_unaligned(m.1.as_ptr() as *const VAEncMiscParameterBufferROI);
+                std::slice::from_raw_parts(p.roi, p.num_roi as usize)
+                    .iter()
+                    .map(|r| {
+                        let rect = r.roi_rectangle;
+                        (rect.x, rect.y, rect.width, rect.height, r.roi_value)
+                    })
+                    .collect()
+            })
+    })
+}
+
 /// A driver that takes regions of interest with a quantizer delta under its rate control
 /// (`VAConfigAttribEncROI`) is handed a refinement as a region a run of blocks along a row, each
-/// at the delta to the target within `REFINE_REACH`; one that takes none under a constant rate
-/// refines nothing, and a key frame carries no regions.
+/// at the delta to the target, held within `REFINE_REACH` at a constant rate alone; one that takes
+/// none under a constant rate refines nothing, and a key frame carries no regions.
 #[test]
 fn a_refinement_reaches_the_driver_as_regions_of_interest() {
     use crate::ledger::{BlockLedger, Refinement};
-    let regions = || {
-        mock::with(|d| {
-            d.last_misc()
-                .into_iter()
-                .find(|m| m.0 == VAEncMiscParameterTypeROI)
-                .map(|m| unsafe {
-                    let p = ptr::read_unaligned(m.1.as_ptr() as *const VAEncMiscParameterBufferROI);
-                    std::slice::from_raw_parts(p.roi, p.num_roi as usize)
-                        .iter()
-                        .map(|r| {
-                            let rect = r.roi_rectangle;
-                            (rect.x, rect.y, rect.width, rect.height, r.roi_value)
-                        })
-                        .collect::<Vec<_>>()
-                })
-        })
-    };
+    let regions = regions_of_interest;
     let mut driver = Driver::generous();
     driver.attributes.push((VAConfigAttribEncROI, 0x210));
     mock::reset(driver);
@@ -2655,7 +2661,53 @@ fn a_refinement_reaches_the_driver_as_regions_of_interest() {
         session(Codec::H264, true).refines().is_none(),
         "no quantizer delta under the rate control"
     );
-    assert!(session(Codec::H264, false).refines().is_some());
+    let mut enc = session(Codec::H264, false);
+    let refiner = enc.refines().expect("a constant quantizer takes regions");
+    encode(&mut enc, 0, true);
+    enc.refine_blocks(&Refinement {
+        reach: refiner.reach,
+        ..refinement
+    });
+    encode(&mut enc, 1, false);
+    assert_eq!(
+        regions(),
+        Some(vec![(0, 0, 32, 16, -27), (48, 0, 48, 16, -27)]),
+        "a constant quantizer takes the whole delta"
+    );
+}
+
+/// A refinement whose target lies under the lowest quantizer a picture is coded at
+/// (`h264::MIN_QP`) ends there, under a constant rate as at a constant quantizer, and moves
+/// nothing in a frame that lies there itself. Its blocks are clean with that one frame: the ledger
+/// has them at the target's quality index, which the floor leaves as it is.
+#[test]
+fn a_refinement_ends_at_the_lowest_quantizer_a_picture_is_coded_at() {
+    use crate::ledger::{BlockLedger, Refinement};
+    for (cbr, from, delta) in [(false, 25, 7 - 22), (true, 15, 7 - 11), (false, 5, 0)] {
+        let case = format!("constant rate {cbr}, from index {from}");
+        let mut driver = Driver::generous();
+        driver.attributes.push((VAConfigAttribEncROI, 0x210));
+        mock::reset(driver);
+        let mut enc = session(Codec::H264, cbr);
+        let refiner = enc.refines().expect("the driver takes regions");
+        let mut ledger = BlockLedger::new(W, H);
+        ledger.frame([]);
+        let refinement = Refinement {
+            plan: ledger.plan(1, usize::MAX, refiner.runs).unwrap(),
+            target: 5 - refiner.finer as i32,
+            from,
+            reach: refiner.reach,
+        };
+        encode(&mut enc, 0, true);
+        enc.refine_blocks(&refinement);
+        encode(&mut enc, 1, false);
+        let regions = regions_of_interest().expect(&case);
+        assert!(regions.iter().all(|r| r.4 == delta), "{case}: {regions:?}");
+        ledger.refinement_coded(&refinement, from);
+        ledger.frame([]);
+        assert!(ledger.settled(), "{case}: blocks left to refine");
+        assert_eq!(ledger.plan(1, usize::MAX, refiner.runs), None, "{case}");
+    }
 }
 
 /// A driver offering HEVC temporal motion-vector prediction is told it on predicted frames, with

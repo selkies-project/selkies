@@ -51,6 +51,8 @@ declare global {
   }
 
   interface AudioContext {
+    /** The output device in use, empty for the default one, where the engine has it. */
+    readonly sinkId?: string;
     /** Routes the context's output to a device, where the engine has it. */
     setSinkId(sinkId: string): Promise<void>;
   }
@@ -134,6 +136,8 @@ declare global {
     enabled?: boolean;
     pipeline?: string;
     settings?: Record<string, unknown>;
+    /** The names in `settings` the dashboard derived itself, which are no pick of the user's. */
+    derived?: string[];
     deviceId?: string;
     context?: string;
     imageBlob?: Blob;
@@ -147,6 +151,10 @@ declare global {
     video?: boolean;
     microphone?: boolean;
     gamepad?: boolean;
+    /** The display a `switchDisplay` asks this page to stream in place. */
+    displayId?: string;
+    /** The second display's placement, where a switch asks for one. */
+    position?: string;
     /** A `pagePing`'s own name, posted back on its `pagePong` (`lib/page-ping.ts`). */
     id?: unknown;
   }

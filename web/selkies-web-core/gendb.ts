@@ -16,13 +16,16 @@ import zlib from 'node:zlib';
 // one GitHub's API serves. Where the API refuses, as it does an address that
 // has spent the 60 requests an hour it allows without a token, the commit is
 // the one git's own HTTP protocol advertises for the branch and the copy the
-// one in that commit's tarball, which the hourly limit does not cover.
+// one in that commit's tarball, which the hourly limit does not cover. Where
+// the host of the file itself refuses, the tarball stands in for it beside the
+// API's copy.
 const DB_REPO = 'mdqinc/SDL_GameControllerDB';
 const DB_BRANCH = 'master';
 const DB_FILE = 'gamecontrollerdb.txt';
 const API = 'https://api.github.com';
 const GIT = 'https://github.com';
 const CODELOAD = 'https://codeload.github.com';
+const API_COPY = "GitHub's API copy";
 const OUTPUT_DIR = 'dist/jsdb';
 // A fetch that fails is tried again this many times in all, this far apart.
 const FETCH_ATTEMPTS = 3;
@@ -187,7 +190,7 @@ async function main() {
         if (!commit) throw new Error(`no commit name for ${DB_BRANCH}`);
         reference = Buffer.from(await (await fetchOk(`${API}/repos/${DB_REPO}/contents/${DB_FILE}?ref=${encodeURIComponent(commit)}`,
           { ...headers, Accept: 'application/vnd.github.raw+json' })).arrayBuffer());
-        referenceName = "GitHub's API copy";
+        referenceName = API_COPY;
       } catch (error) {
         console.warn(`GitHub's API did not serve the controller DB (${String(error)}); taking the branch from git ` +
           "and the second copy from the commit's tarball.");
@@ -197,7 +200,14 @@ async function main() {
       }
       const url = `https://raw.githubusercontent.com/${DB_REPO}/${encodeURIComponent(commit)}/${DB_FILE}`;
       console.log(`Fetching controller DB from ${url}...`);
-      body = Buffer.from(await (await fetchOk(url)).arrayBuffer());
+      try {
+        body = Buffer.from(await (await fetchOk(url)).arrayBuffer());
+      } catch (error) {
+        // Not where the second copy is the tarball's: one host would then vouch for itself.
+        if (referenceName !== API_COPY) throw error;
+        console.warn(`The file's own host did not serve it (${String(error)}); taking it from the commit's tarball.`);
+        body = await archivedCopy(commit);
+      }
       break;
     } catch (error) {
       console.error(`Error fetching game controller DB (attempt ${attempt} of ${FETCH_ATTEMPTS}):`, error);

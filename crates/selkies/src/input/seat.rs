@@ -16,8 +16,10 @@
 
 use std::sync::Arc;
 
+use pixelflux::Error;
+#[cfg(target_os = "linux")]
+use pixelflux::ScreenCapture;
 use pixelflux::sink::TextCaretSink;
-use pixelflux::{Error, ScreenCapture};
 
 /// The bit of [`WaylandSeat::get_keyboard_state`]'s modifier mask that says Caps Lock is locked.
 pub const CAPS_LOCKED: u32 = 0x10;
@@ -50,6 +52,9 @@ pub trait WaylandSeat: Send + Sync {
     /// Tap keysyms through the app compositor's `org_kde_kwin_fake_input`; `Error::Unavailable`
     /// when none at `keyboard_keysym`'s version serves it.
     fn type_keysyms_fake_input(&self, keysyms: Vec<u32>) -> Result<(), Error>;
+    /// Type text as keys on the host of a host capture, ordered with the key events, binding
+    /// what its layout lacks; `Error::Unavailable` where the host takes no text that way.
+    fn type_text_host(&self, text: String) -> Result<(), Error>;
     /// Warp the pointer; the move's number, None without a running compositor.
     fn inject_mouse_move(&self, x: f64, y: f64) -> Result<Option<u64>, Error>;
     /// Move the pointer by a delta; the move's number, None without a running compositor.
@@ -74,6 +79,7 @@ pub trait WaylandSeat: Send + Sync {
     fn set_text_caret_sink(&self, sink: Arc<dyn TextCaretSink>);
 }
 
+#[cfg(target_os = "linux")]
 impl WaylandSeat for ScreenCapture {
     fn inject_key(&self, keycode: u32, state: u32) -> Result<(), Error> {
         ScreenCapture::inject_key(self, keycode, state)
@@ -112,6 +118,10 @@ impl WaylandSeat for ScreenCapture {
 
     fn type_keysyms_fake_input(&self, keysyms: Vec<u32>) -> Result<(), Error> {
         ScreenCapture::type_keysyms_fake_input(self, &keysyms)
+    }
+
+    fn type_text_host(&self, text: String) -> Result<(), Error> {
+        ScreenCapture::type_text_host(self, &text)
     }
 
     fn inject_mouse_move(&self, x: f64, y: f64) -> Result<Option<u64>, Error> {
