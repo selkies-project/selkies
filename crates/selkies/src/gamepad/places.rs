@@ -748,4 +748,49 @@ mod tests {
         let rest: Vec<_> = asked.iter().map(|(what, slot, _)| (what, slot)).collect();
         assert_eq!(rest, [("unplug", 1), ("unplug", 2)]);
     }
+
+    /// The driver takes its time over slot 0, and slot 1 is closed meanwhile.
+    #[test]
+    fn a_gamepad_that_is_closed_waits_for_no_other() {
+        let (told, asked) = mpsc::channel();
+        let (answer, answers) = mpsc::channel();
+        let desk = Arc::new(Desk::default());
+        desk.start(StandIn { told, answers }).unwrap();
+        desk.enter(0, Kind::Xbox);
+        desk.enter(1, Kind::Xbox);
+        let limit = Duration::from_secs(20);
+        let (what, slot, _) = asked.recv_timeout(limit).unwrap();
+        assert_eq!((what, slot), ("plug", 0));
+        let (closed, is_closed) = mpsc::channel();
+        let second = desk.clone();
+        std::thread::spawn(move || {
+            second.leave(1);
+            closed.send(()).unwrap();
+        });
+        assert_eq!(is_closed.recv_timeout(limit), Ok(()), "slot 1 is through");
+        answer.send(Ok(())).unwrap();
+        desk.end();
+        let rest: Vec<_> = asked.iter().map(|(what, slot, _)| (what, slot)).collect();
+        assert_eq!(rest, [("unplug", 0)], "slot 1 is not plugged in");
+    }
+
+    /// Slot 0 is to try again in a while, and slot 1 waits for it.
+    #[test]
+    fn a_gamepad_that_is_closed_gives_up_its_turn() {
+        let mut stage = Stage::with(&[0, 1]);
+        stage.refused.insert(0);
+        stage.lose(&[0, 1]);
+        stage.pass(AGAIN);
+        stage.settle();
+        assert_eq!(stage.xinput, [None; 4], "slot 1 lets slot 0 go first");
+        stage.places.leave(0, stage.now);
+        stage.settle();
+        assert_eq!(stage.xinput, [Some(1), None, None, None]);
+        stage.pass(GRACE);
+        assert_eq!(
+            stage.xinput,
+            [Some(1), None, None, None],
+            "slot 0 is let go"
+        );
+    }
 }
