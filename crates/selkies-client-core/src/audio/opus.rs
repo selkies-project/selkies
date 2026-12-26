@@ -10,8 +10,8 @@
 //! (as well as the other standard Opus sample rates: 8, 12, 16, and 24 kHz) with 20 ms
 //! (960 samples per channel at 48 kHz) as the default streaming frame size. Packet-loss
 //! concealment (PLC) is exposed explicitly via [`OpusAudioDecoder::decode_plc_f32`] and
-//! [`OpusAudioDecoder::decode_plc_i16`] so the adaptive jitter buffer can conceal brief
-//! mid-stream drops without audible clicks.
+//! [`OpusAudioDecoder::decode_plc_i16`] so that [`super::Ear`] can make up for packets
+//! that never came.
 
 use bytes::Bytes;
 
@@ -53,6 +53,116 @@ fn validate_format(sample_rate: u32, channels: u8) -> Result<()> {
     Ok(())
 }
 
+/// The streams of a sound with more than two channels, how many of them are pairs, and which of
+/// their channels each of the sound's is, as the server codes them.
+fn surround(channels: u8) -> Option<(i32, i32, &'static [u8])> {
+    match channels {
+        6 => Some((4, 2, &[0, 4, 1, 2, 3, 5])),
+        8 => Some((5, 3, &[0, 6, 1, 2, 3, 4, 5, 7])),
+        _ => None,
+    }
+}
+
+/// A decoder of the library's: of one stream, or of the several of a surround sound.
+#[derive(Clone, Copy)]
+enum Raw {
+    One(*mut opusic_sys::OpusDecoder),
+    Several(*mut opusic_sys::OpusMSDecoder),
+}
+
+impl Raw {
+    fn new(rate: i32, channels: u8) -> Result<Self> {
+        let mut err: i32 = 0;
+        let (raw, is_null) = if let Some((streams, pairs, table)) = surround(channels) {
+            let channels = i32::from(channels);
+            // SAFETY: the table has an entry for each channel, none past the streams' channels,
+            // and `&mut err` is valid storage.
+            let raw = unsafe {
+                opusic_sys::opus_multistream_decoder_create(
+                    rate,
+                    channels,
+                    streams,
+                    pairs,
+                    table.as_ptr(),
+                    &mut err,
+                )
+            };
+            (Self::Several(raw), raw.is_null())
+        } else {
+            // SAFETY: the caller checked the rate and the channels, and `&mut err` is valid storage.
+            let raw =
+                unsafe { opusic_sys::opus_decoder_create(rate, i32::from(channels), &mut err) };
+            (Self::One(raw), raw.is_null())
+        };
+        if is_null || err != 0 {
+            // SAFETY: it is null, which is left alone, or was made above and is used no more.
+            unsafe { raw.destroy() };
+            return Err(ClientCoreError::Codec(format!(
+                "no Opus decoder for {channels} channels at {rate} Hz: code {err}"
+            )));
+        }
+        Ok(raw)
+    }
+
+    /// # Safety
+    ///
+    /// The decoder is not used after this.
+    unsafe fn destroy(self) {
+        // SAFETY: as the caller says; the library takes null.
+        unsafe {
+            match self {
+                Self::One(raw) => opusic_sys::opus_decoder_destroy(raw),
+                Self::Several(raw) => opusic_sys::opus_multistream_decoder_destroy(raw),
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The decoder is live and in no other hands.
+    unsafe fn reset(self) -> i32 {
+        let what = opusic_sys::OPUS_RESET_STATE;
+        // SAFETY: as the caller says; the request takes no argument.
+        unsafe {
+            match self {
+                Self::One(raw) => opusic_sys::opus_decoder_ctl(raw, what),
+                Self::Several(raw) => opusic_sys::opus_multistream_decoder_ctl(raw, what),
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The decoder is live and in no other hands, `data` is null or has `len` bytes, and `pcm` has
+    /// room for `samples` of each channel.
+    unsafe fn decode_f32(self, data: *const u8, len: i32, pcm: *mut f32, samples: i32) -> i32 {
+        // SAFETY: as the caller says.
+        unsafe {
+            match self {
+                Self::One(raw) => opusic_sys::opus_decode_float(raw, data, len, pcm, samples, 0),
+                Self::Several(raw) => {
+                    opusic_sys::opus_multistream_decode_float(raw, data, len, pcm, samples, 0)
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// As for [`Self::decode_f32`].
+    unsafe fn decode_i16(self, data: *const u8, len: i32, pcm: *mut i16, samples: i32) -> i32 {
+        // SAFETY: as the caller says.
+        unsafe {
+            match self {
+                Self::One(raw) => opusic_sys::opus_decode(raw, data, len, pcm, samples, 0),
+                Self::Several(raw) => {
+                    opusic_sys::opus_multistream_decode(raw, data, len, pcm, samples, 0)
+                }
+            }
+        }
+    }
+}
+
 /// Validates that `frame_samples` matches one of the legal Opus frame durations for `sample_rate`
 /// (2.5, 5, 10, 20, 40, or 60 ms).
 fn validate_encode_frame_samples(sample_rate: u32, frame_samples: usize) -> Result<()> {
@@ -75,53 +185,43 @@ fn validate_encode_frame_samples(sample_rate: u32, frame_samples: usize) -> Resu
     }
 }
 
-/// Safe single-stream Opus audio decoder wrapping `opusic_sys::OpusDecoder`.
+/// Safe Opus audio decoder of one stream (mono or stereo) or of a surround sound's (5.1 or 7.1).
 ///
 /// Decodes raw Opus packets into interleaved `f32` or `i16` PCM samples and generates
 /// packet-loss concealment (PLC) frames on missing packets.
 pub struct OpusAudioDecoder {
-    raw: *mut opusic_sys::OpusDecoder,
+    raw: Raw,
     sample_rate: u32,
     channels: u8,
 }
 
-// SAFETY: `OpusAudioDecoder` exclusively owns the underlying `opusic_sys::OpusDecoder` pointer,
+// SAFETY: `OpusAudioDecoder` exclusively owns the library's decoder behind its pointer,
 // never aliases it across threads, and requires `&mut self` for all mutating libopus calls.
 unsafe impl Send for OpusAudioDecoder {}
 
 impl Drop for OpusAudioDecoder {
     fn drop(&mut self) {
-        // SAFETY: `self.raw` was created by `opus_decoder_create` and is non-null for the
-        // entire lifetime of `Self`; `Drop` runs exactly once.
-        unsafe {
-            opusic_sys::opus_decoder_destroy(self.raw);
-        }
+        // SAFETY: it was made in `new` and goes with this.
+        unsafe { self.raw.destroy() };
     }
 }
 
 impl OpusAudioDecoder {
-    /// Creates a new Opus decoder for `sample_rate` (8/12/16/24/48 kHz) and `channels` (`1` or `2`).
+    /// Creates a new Opus decoder for `sample_rate` (8/12/16/24/48 kHz) and `channels` (1, 2, 6 or 8).
     pub fn new(sample_rate: u32, channels: u8) -> Result<Self> {
-        validate_format(sample_rate, channels)?;
-        let rate_i32 = i32::try_from(sample_rate).map_err(|_| {
+        validate_format(
+            sample_rate,
+            if surround(channels).is_some() {
+                2
+            } else {
+                channels
+            },
+        )?;
+        let rate = i32::try_from(sample_rate).map_err(|_| {
             ClientCoreError::Codec(format!("sample rate out of range: {sample_rate}"))
         })?;
-        let mut err: i32 = 0;
-        // SAFETY: `rate_i32` and `channels` are validated against libopus limits and `&mut err`
-        // points to valid stack storage.
-        let raw =
-            unsafe { opusic_sys::opus_decoder_create(rate_i32, i32::from(channels), &mut err) };
-        if raw.is_null() || err != 0 {
-            if !raw.is_null() {
-                // SAFETY: Clean up partially initialized decoder if libopus returned non-null with error.
-                unsafe { opusic_sys::opus_decoder_destroy(raw) };
-            }
-            return Err(ClientCoreError::Codec(format!(
-                "opus_decoder_create({sample_rate}, {channels}) failed with code {err}"
-            )));
-        }
         Ok(Self {
-            raw,
+            raw: Raw::new(rate, channels)?,
             sample_rate,
             channels,
         })
@@ -143,7 +243,7 @@ impl OpusAudioDecoder {
         self.sample_rate
     }
 
-    /// Returns the configured channel count (`1` for mono, `2` for stereo).
+    /// Returns the configured channel count.
     #[must_use]
     pub const fn channels(&self) -> u8 {
         self.channels
@@ -157,9 +257,8 @@ impl OpusAudioDecoder {
 
     /// Resets the internal Opus decoder state, clearing PLC history between discontinuous streams.
     pub fn reset(&mut self) -> Result<()> {
-        // SAFETY: `self.raw` is a valid, exclusively owned `OpusDecoder` and `OPUS_RESET_STATE`
-        // takes no extra variadic arguments.
-        let ret = unsafe { opusic_sys::opus_decoder_ctl(self.raw, opusic_sys::OPUS_RESET_STATE) };
+        // SAFETY: the decoder is live and this one's own.
+        let ret = unsafe { self.raw.reset() };
         if ret != 0 {
             return Err(ClientCoreError::Codec(format!(
                 "opus_decoder_ctl(OPUS_RESET_STATE) failed with code {ret}"
@@ -194,14 +293,8 @@ impl OpusAudioDecoder {
         // SAFETY: `self.raw` is valid and exclusively owned; `packet` has `pkt_len` readable bytes
         // and `out` has at least `frame_cap * channels` writable `f32` elements.
         let decoded = unsafe {
-            opusic_sys::opus_decode_float(
-                self.raw,
-                packet.as_ptr(),
-                pkt_len,
-                out.as_mut_ptr(),
-                frame_cap,
-                0,
-            )
+            self.raw
+                .decode_f32(packet.as_ptr(), pkt_len, out.as_mut_ptr(), frame_cap)
         };
         if decoded < 0 {
             return Err(ClientCoreError::Codec(format!(
@@ -235,14 +328,8 @@ impl OpusAudioDecoder {
         // SAFETY: `self.raw` is valid and exclusively owned; `packet` has `pkt_len` readable bytes
         // and `out` has at least `frame_cap * channels` writable `i16` elements.
         let decoded = unsafe {
-            opusic_sys::opus_decode(
-                self.raw,
-                packet.as_ptr(),
-                pkt_len,
-                out.as_mut_ptr(),
-                frame_cap,
-                0,
-            )
+            self.raw
+                .decode_i16(packet.as_ptr(), pkt_len, out.as_mut_ptr(), frame_cap)
         };
         if decoded < 0 {
             return Err(ClientCoreError::Codec(format!(
@@ -275,14 +362,8 @@ impl OpusAudioDecoder {
         // SAFETY: Passing a null packet pointer and length 0 invokes libopus PLC; `out` has at
         // least `frame_samples * channels` writable `f32` elements.
         let decoded = unsafe {
-            opusic_sys::opus_decode_float(
-                self.raw,
-                std::ptr::null(),
-                0,
-                out.as_mut_ptr(),
-                frame_i32,
-                0,
-            )
+            self.raw
+                .decode_f32(std::ptr::null(), 0, out.as_mut_ptr(), frame_i32)
         };
         if decoded < 0 {
             return Err(ClientCoreError::Codec(format!(
@@ -315,14 +396,8 @@ impl OpusAudioDecoder {
         // SAFETY: Passing a null packet pointer and length 0 invokes libopus PLC; `out` has at
         // least `frame_samples * channels` writable `i16` elements.
         let decoded = unsafe {
-            opusic_sys::opus_decode(
-                self.raw,
-                std::ptr::null(),
-                0,
-                out.as_mut_ptr(),
-                frame_i32,
-                0,
-            )
+            self.raw
+                .decode_i16(std::ptr::null(), 0, out.as_mut_ptr(), frame_i32)
         };
         if decoded < 0 {
             return Err(ClientCoreError::Codec(format!(
@@ -667,6 +742,70 @@ mod tests {
             level > 0.30 && level < 0.55,
             "expected decoded 440 Hz sine RMS near 0.424, got {level}"
         );
+    }
+
+    /// A packet as the server codes one, with a tone on `loud` alone.
+    fn surround_packets(channels: u8, loud: usize) -> Vec<Vec<u8>> {
+        let (streams, pairs, table) = surround(channels).expect("a layout");
+        let mut err = 0;
+        // SAFETY: the table has an entry for each channel, and `err` is valid storage.
+        let encoder = unsafe {
+            opusic_sys::opus_multistream_encoder_create(
+                48_000,
+                i32::from(channels),
+                streams,
+                pairs,
+                table.as_ptr(),
+                opusic_sys::OPUS_APPLICATION_AUDIO,
+                &mut err,
+            )
+        };
+        assert!(!encoder.is_null() && err == 0);
+        let count = usize::from(channels);
+        let packets = (0..6).map(|n| {
+            let mut pcm = vec![0.0f32; 480 * count];
+            for (i, frame) in pcm.chunks_mut(count).enumerate() {
+                frame[loud] = (((n * 480 + i) as f32) * 0.01).sin() * 0.5;
+            }
+            let mut out = vec![0; 8000];
+            // SAFETY: the encoder is live, and both buffers are as long as is said.
+            let written = unsafe {
+                opusic_sys::opus_multistream_encode_float(
+                    encoder,
+                    pcm.as_ptr(),
+                    480,
+                    out.as_mut_ptr(),
+                    8000,
+                )
+            };
+            out.truncate(usize::try_from(written).expect("it is coded"));
+            out
+        });
+        let packets = packets.collect();
+        // SAFETY: it is used no more.
+        unsafe { opusic_sys::opus_multistream_encoder_destroy(encoder) };
+        packets
+    }
+
+    #[test]
+    fn each_channel_of_a_surround_sound_comes_out_where_it_went_in() {
+        for channels in [6, 8] {
+            let count = usize::from(channels);
+            for loud in 0..count {
+                let mut decoder = OpusAudioDecoder::new(48_000, channels).expect("a decoder");
+                let mut heard = Vec::new();
+                for packet in surround_packets(channels, loud) {
+                    heard.extend(decoder.decode_to_vec_f32(&packet).expect("it decodes"));
+                }
+                let level = |at: usize| {
+                    let own: Vec<f32> = heard.iter().skip(at).step_by(count).copied().collect();
+                    rms(&own)
+                };
+                assert!(level(loud) > 0.2, "{channels}: {loud} is {}", level(loud));
+                let others = (0..count).filter(|at| *at != loud).map(level);
+                assert!(others.fold(0.0, f32::max) < 0.05, "{channels}: {loud}");
+            }
+        }
     }
 
     #[test]

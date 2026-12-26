@@ -30,6 +30,7 @@ use png::{
     ColorType as PngColorType, Decoder as PngDecoder, Limits as PngLimits,
     Transformations as PngTransformations,
 };
+use selkies_client_core::audio::Ear;
 use selkies_client_core::carrier::{self, Carrier};
 use selkies_client_core::decode::{Abilities, DecodedFrame, StillOverlayCompositor, StreamFormat};
 use selkies_client_core::display::RemoteDisplay;
@@ -47,8 +48,8 @@ use selkies_client_core::seamless::{Applied, RemoteDesktop};
 use selkies_client_core::stills::{StillChange, Stills};
 use selkies_client_core::transport::NativeTransport;
 use selkies_client_core::{
-    AudioPacket, AuthConfig, ClientConfig, ClientCoreError, DisplayPosition, InUse, PathPacingHint,
-    TlsPinStore, TlsPolicy, TransportChoice, TransportEvent, UntrustedCertificate, Wire,
+    AuthConfig, ClientConfig, ClientCoreError, DisplayPosition, InUse, TlsPinStore, TlsPolicy,
+    TransportChoice, TransportEvent, UntrustedCertificate, Wire,
 };
 use selkies_sealskin::{
     Application, ApplicationKey, LaunchRequest, LaunchSimpleRequest, LaunchUrlRequest,
@@ -250,10 +251,6 @@ pub enum WindowAction {
     OpenPage(String),
     /// Bring the window that shows this display to the front.
     ShowDisplay(String),
-    /// Push an inbound Opus audio packet to [`crate::audio_io::AudioEngine`].
-    PushAudioPacket(AudioPacket),
-    /// Deliver a congestion/starvation hint to [`crate::audio_io::AudioEngine`].
-    AudioPacingHint(PathPacingHint),
     /// Enable or mute local audio playback.
     SetAudioPlayback(bool),
     /// Set how loud the session plays, from 0 to 1.
@@ -458,8 +455,6 @@ enum SessionUpdate {
     /// No decoder here shows the stream.
     Undecodable(StreamFormat),
     Stills(Vec<StillChange>),
-    AudioPacket(AudioPacket),
-    PacingHint(PathPacingHint),
     Telemetry(TelemetrySnapshot),
     Clipboard(Shown),
     CursorUpdate(String),
@@ -614,6 +609,11 @@ pub struct FrontController {
     pub soft_keyboard: bool,
     /// What the session's tasks know of the thread that draws.
     pub painter: Arc<Painter>,
+    /// What takes the sound of the session.
+    pub ear: Ear,
+    /// This device has nothing to play sound on, so that a server is not asked for samples that are
+    /// not coded, which take ten times the rate.
+    pub is_deaf: bool,
     /// Whether the interface was open when it was last told of the session.
     interface_open: bool,
     /// The page of the server's assistant, where it has one a browser can open.
@@ -923,6 +923,8 @@ impl FrontController {
             started_at: Instant::now(),
             next_session_id: 1,
             painter,
+            ear: Ear::default(),
+            is_deaf: false,
             settling: None,
             saves: BTreeMap::new(),
         })
@@ -1472,9 +1474,16 @@ impl FrontController {
         let (update_tx, update_rx) = tells::channel::<SessionUpdate>(512, &self.painter);
         let latest_video: LatestPicture = Arc::new(Mutex::new(None));
 
+        // Of every display's connection, as the server sends them only where each says so.
+        config.plays_pcm = !self.is_deaf;
         let session_config = config.clone();
         let own_tx = update_tx.clone();
-        let (slot, painter) = (Arc::clone(&latest_video), Arc::clone(&self.painter));
+        self.ear.reset();
+        let goes = Goes {
+            latest_video: Arc::clone(&latest_video),
+            painter: Arc::clone(&self.painter),
+            ear: self.ear.clone(),
+        };
         self.next_session_id = self.next_session_id.saturating_add(1);
         let clipboard = self.clipboard.session();
         // What the last server allowed is not this one's word.
@@ -1488,16 +1497,8 @@ impl FrontController {
         let server = standing::address_of(&config.endpoint).unwrap_or_default();
         self.printing.begin(&server);
         self.runtime.spawn(async move {
-            run_background_session(
-                session_config,
-                cmd_rx,
-                mic_rx,
-                update_tx,
-                slot,
-                painter,
-                clipboard,
-            )
-            .await;
+            run_background_session(session_config, cmd_rx, mic_rx, update_tx, goes, clipboard)
+                .await;
         });
 
         *self.backlog.lock() = Backlog::default();
@@ -3353,16 +3354,6 @@ impl FrontController {
                 self.pictures = self.pictures.wrapping_add(1);
                 true
             }
-            SessionUpdate::AudioPacket(pkt) => {
-                self.pending_actions
-                    .push(WindowAction::PushAudioPacket(pkt));
-                false
-            }
-            SessionUpdate::PacingHint(hint) => {
-                self.pending_actions
-                    .push(WindowAction::AudioPacingHint(hint));
-                false
-            }
             SessionUpdate::Telemetry(snap) => {
                 self.ui.state.snapshot.telemetry = snap;
                 let elapsed = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(0);
@@ -4575,16 +4566,27 @@ pub fn parse_display_position(direction: &str) -> DisplayPosition {
 /// How long what the window said last to a session it leaves may take to go.
 const LAST_WORDS: Duration = Duration::from_millis(500);
 
+/// Where a session's picture and its sound go.
+struct Goes {
+    latest_video: LatestPicture,
+    painter: Arc<Painter>,
+    ear: Ear,
+}
+
 /// Background Tokio task owning the [`Carrier`], `SelkiesHttpClient`, and the picture's decoder.
 async fn run_background_session(
     config: ClientConfig,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     mut mic_rx: mpsc::Receiver<Bytes>,
     update_tx: Tells<SessionUpdate>,
-    latest_video: LatestPicture,
-    painter: Arc<Painter>,
+    goes: Goes,
     clipboard: ClipboardSession,
 ) {
+    let Goes {
+        latest_video,
+        painter,
+        ear,
+    } = goes;
     let endpoint = config.endpoint.clone();
     let auth = config.auth.clone();
     let http_client = SelkiesHttpClient::new(&config).ok();
@@ -4668,12 +4670,13 @@ async fn run_background_session(
                         let _ = rx_updates.send(SessionUpdate::Stills(vec![change])).await;
                     }
                 }
+                // The player is the next session's as soon as this one is left.
+                TransportEvent::AudioPacket(_) | TransportEvent::PacingHint(_)
+                    if rx_updates.is_closed() => {}
                 TransportEvent::AudioPacket(pkt) => {
-                    let _ = rx_updates.try_send(SessionUpdate::AudioPacket(pkt));
+                    ear.hear(&pkt);
                 }
-                TransportEvent::PacingHint(hint) => {
-                    let _ = rx_updates.try_send(SessionUpdate::PacingHint(hint));
-                }
+                TransportEvent::PacingHint(hint) => ear.hint(hint),
                 TransportEvent::Telemetry(snap) => {
                     let _ = rx_updates.try_send(SessionUpdate::Telemetry(snap));
                 }
@@ -4708,6 +4711,9 @@ async fn run_background_session(
                         .await;
                 }
                 TransportEvent::ServerSettings(map) => {
+                    if !rx_updates.is_closed() {
+                        ear.told(&map);
+                    }
                     let _ = rx_updates.send(SessionUpdate::ServerSettings(map)).await;
                 }
                 TransportEvent::Clipboard(copy) => {

@@ -394,6 +394,7 @@ impl DesktopApp {
         if let Some(spec) = &launch.grab_shortcut {
             front.set_grab_shortcut_spec(spec);
         }
+        let audio = AudioEngine::new(front.ear.clone());
         let waker = wake.clone();
         front.painter.wake_by(move || {
             let _ = waker.send_event(());
@@ -422,7 +423,7 @@ impl DesktopApp {
         Ok(Self {
             launch,
             front,
-            audio: AudioEngine::new(),
+            audio,
             gamepads,
             softbuffer_ctx: None,
             away: false,
@@ -901,19 +902,6 @@ impl DesktopApp {
                 }
                 WindowAction::LaunchDisplay(config) => {
                     self.open_display(event_loop, *config);
-                }
-                WindowAction::PushAudioPacket(pkt) => {
-                    // Told once there is something to hear
-                    if !pkt.quiet
-                        && let Some(reason) = self.audio.take_silence()
-                    {
-                        self.front
-                            .notice(ToastLevel::Error, "client.noSound", &reason);
-                    }
-                    self.audio.push_packet(pkt);
-                }
-                WindowAction::AudioPacingHint(hint) => {
-                    self.audio.on_pacing_hint(hint);
                 }
                 WindowAction::SetAudioPlayback(enabled) => {
                     self.audio.set_playback_enabled(enabled);
@@ -1895,7 +1883,19 @@ impl DesktopApp {
         self.awake.follow(None, self.front.runtime().handle());
     }
 
-    /// Take what came of the displays beside the primary, which are there as long as its session is.
+    /// Plays the session's sound on the devices there are, and says once where there is none.
+    fn tend_sound(&mut self, now: Instant) {
+        let in_session = self.front.has_active_session();
+        let known = &mut self.front.ui.state.audio_devices;
+        if self.audio.tend(in_session, known, now) {
+            self.front.is_deaf = known.outputs.is_empty();
+            self.front.ui.mark_dirty();
+        }
+        if let Some(why) = self.audio.take_silence() {
+            self.front.notice(ToastLevel::Error, "client.noSound", &why);
+        }
+    }
+
     /// Tells the servers of each window whether anybody can see it, and of the primary's screen,
     /// and keeps that screen on while one shows a session.
     fn look_at_windows(&mut self, now: Instant) {
@@ -1937,6 +1937,7 @@ impl DesktopApp {
         self.awake.follow(lit.map(AsRef::as_ref), runtime.handle());
     }
 
+    /// Take what came of the displays beside the primary, which are there as long as its session is.
     fn poll_displays(&mut self) {
         let in_session = self.front.has_active_session();
         let mut closed = Vec::new();
@@ -2447,7 +2448,7 @@ impl ApplicationHandler for DesktopApp {
                     p.applied_cursor = None;
                     p.chrome.grabbed = false;
                     if !self.front.has_active_session() {
-                        self.audio.reset();
+                        self.front.ear.reset();
                     }
                 }
             }
@@ -2503,11 +2504,7 @@ impl ApplicationHandler for DesktopApp {
 
         self.poll_displays();
         self.look_at_windows(now);
-        let in_session = self.front.has_active_session();
-        let devices = &mut self.front.ui.state.audio_devices;
-        if self.audio.tend(in_session, devices, now) {
-            self.front.ui.mark_dirty();
-        }
+        self.tend_sound(now);
         if let Some(why) = self.audio.take_unheard() {
             self.front.say_unheard(&why);
         }

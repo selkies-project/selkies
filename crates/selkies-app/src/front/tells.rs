@@ -58,6 +58,12 @@ impl<T> Tells<T> {
         self.to.closed().await;
     }
 
+    /// Whether nobody hears it any more.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.to.is_closed()
+    }
+
     /// Tells it from a thread that may wait.
     ///
     /// # Errors

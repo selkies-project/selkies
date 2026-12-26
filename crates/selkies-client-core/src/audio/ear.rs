@@ -1,0 +1,381 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! Takes the sound off the connection: decodes each packet as it arrives, on the connection's
+//! thread, and keeps it for the device ([`Player`]). Neither the windows nor the device's own
+//! thread wait for a decoder.
+//!
+//! Where a packet names its time and some before it never came, the decoder makes up for them.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use serde_json::{Map, Value};
+
+use super::opus::{OPUS_MAX_FRAME_SAMPLES, OPUS_SAMPLE_RATE, OpusAudioDecoder};
+use super::player::{Player, PlayerStats, SoundPath};
+use crate::types::{AudioPacket, PathPacingHint, Result};
+
+/// How long a word of the server on the path holds.
+const PATH_HOLD: Duration = Duration::from_secs(1);
+/// The most that is made up for, in samples, and what it is a multiple of.
+const MOST_MISSING: u32 = OPUS_SAMPLE_RATE / 1000 * 60;
+const PIECE: u32 = OPUS_SAMPLE_RATE / 400;
+/// The sound a session is held to be stereo after, where the server did not say.
+const UNTOLD: u32 = 50;
+/// A picked reserve up to a packet's length is the packet's.
+const LEAST_PICK_MS: f64 = 10.0;
+
+/// What takes the sound of a session. A copy is the same one.
+#[derive(Clone, Default)]
+pub struct Ear(Arc<Shared>);
+
+impl std::fmt::Debug for Ear {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ear").field("stats", &self.stats()).finish()
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    hearing: Mutex<Hearing>,
+    player: Mutex<Option<Player>>,
+    /// Whether sound came, until somebody was told.
+    came: AtomicBool,
+}
+
+#[derive(Default)]
+struct Hearing {
+    /// The channels of the sound, once the server said, and the packets that came before it did.
+    channels: Option<u8>,
+    untold: u32,
+    decoder: Option<OpusAudioDecoder>,
+    /// The last packet was not coded, so what the decoder remembers is older than that.
+    is_stale: bool,
+    pcm: Vec<f32>,
+    /// When the packet after the last one begins, where packets name their time.
+    due: Option<u32>,
+    starved: Option<Instant>,
+    narrowed: Option<Instant>,
+    pick: usize,
+}
+
+impl Ear {
+    /// Takes what the settings of the server say of its sound.
+    pub fn told(&self, settings: &Map<String, Value>) {
+        let number = |key: &str| {
+            let held = settings.get(key)?;
+            let held = held.get("value").unwrap_or(held);
+            held.as_f64().or_else(|| held.as_str()?.parse().ok())
+        };
+        let mut hearing = self.0.hearing.lock();
+        if let Some(count) = number("audio_channels") {
+            let channels = [1, 6, 8].into_iter().find(|n| f64::from(*n) == count);
+            self.tune(&mut hearing, channels.unwrap_or(2));
+        }
+        if let Some(reserve) = number("audio_target_buffer_ms") {
+            // A longer reserve than the packet's is this player's own to keep.
+            hearing.pick = if reserve > LEAST_PICK_MS {
+                reserve.min(1000.0) as usize
+            } else {
+                0
+            };
+            if let Some(player) = self.0.player.lock().as_mut() {
+                player.pick(hearing.pick);
+            }
+        }
+    }
+
+    fn tune(&self, hearing: &mut Hearing, channels: u8) {
+        if hearing.channels == Some(channels) {
+            return;
+        }
+        hearing.channels = Some(channels);
+        hearing.due = None;
+        hearing.decoder = match OpusAudioDecoder::new(OPUS_SAMPLE_RATE, channels) {
+            Ok(decoder) => Some(decoder),
+            Err(err) => {
+                log::warn!(target: "audio", "the sound is not decoded: {err}");
+                None
+            }
+        };
+        let mut player = Player::new(channels.into());
+        player.pick(hearing.pick);
+        *self.0.player.lock() = Some(player);
+        log::debug!(target: "audio", "the sound has {channels} channels");
+    }
+
+    /// Takes a packet.
+    pub fn hear(&self, packet: &AudioPacket) {
+        let mut hearing = self.0.hearing.lock();
+        let hearing = &mut *hearing;
+        if hearing.channels.is_none() {
+            hearing.untold += 1;
+            if hearing.untold < UNTOLD {
+                return;
+            }
+            self.tune(hearing, 2);
+        }
+        let path = hearing.path(Instant::now());
+        if packet.data.is_empty() {
+            if let Some(player) = self.0.player.lock().as_mut() {
+                player.follow(path);
+                if packet.quiet {
+                    player.quiet();
+                }
+            }
+            // What comes next begins anew, however long after.
+            hearing.due = None;
+            return;
+        }
+        let missing = match (packet.timestamp, hearing.due) {
+            (Some(at), Some(due)) => at.wrapping_sub(due),
+            _ => 0,
+        };
+        let conceal = !packet.pcm && !hearing.is_stale && (PIECE..=MOST_MISSING).contains(&missing);
+        let made_up = if conceal {
+            hearing.decode(None, missing).unwrap_or(0)
+        } else {
+            0
+        };
+        if made_up > 0
+            && let Some(player) = self.0.player.lock().as_mut()
+        {
+            player.fill(&hearing.pcm[..made_up]);
+        }
+        let decoded = if packet.pcm {
+            hearing.is_stale = true;
+            hearing.samples(&packet.data)
+        } else {
+            if std::mem::take(&mut hearing.is_stale)
+                && let Some(decoder) = &mut hearing.decoder
+            {
+                let _ = decoder.reset();
+            }
+            hearing.decode(Some(&packet.data), 0)
+        };
+        let count = match decoded {
+            Ok(count) => count,
+            Err(err) => {
+                log::debug!(target: "audio", "a packet is not heard: {err}");
+                return;
+            }
+        };
+        let channels = usize::from(hearing.channels.unwrap_or(2));
+        let samples = u32::try_from(count / channels).unwrap_or(0);
+        hearing.due = packet.timestamp.map(|at| at.wrapping_add(samples));
+        if packet.quiet {
+            hearing.due = None;
+        }
+        if let Some(player) = self.0.player.lock().as_mut() {
+            player.follow(path);
+            player.push(&hearing.pcm[..count], packet.quiet);
+        }
+        self.0.came.store(true, Ordering::Relaxed);
+    }
+
+    /// Takes the server's word that the picture is in the sound's way.
+    pub fn hint(&self, hint: PathPacingHint) {
+        let mut hearing = self.0.hearing.lock();
+        let now = Instant::now();
+        if hint.audio_starves {
+            hearing.starved = Some(now);
+        }
+        if hint.path_narrowed {
+            hearing.narrowed = Some(now);
+        }
+    }
+
+    /// The session is over, or another begins.
+    pub fn reset(&self) {
+        *self.0.hearing.lock() = Hearing::default();
+        *self.0.player.lock() = None;
+        self.0.came.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether sound came since this was asked last.
+    #[must_use]
+    pub fn came(&self) -> bool {
+        self.0.came.swap(false, Ordering::Relaxed)
+    }
+
+    /// The figures of what is held.
+    #[must_use]
+    pub fn stats(&self) -> PlayerStats {
+        self.0
+            .player
+            .lock()
+            .as_ref()
+            .map(Player::stats)
+            .unwrap_or_default()
+    }
+
+    /// The device takes sound: `play` is given the player, or nothing where there is no sound yet.
+    pub fn play<R>(&self, play: impl FnOnce(Option<&mut Player>) -> R) -> R {
+        play(self.0.player.lock().as_mut())
+    }
+}
+
+impl Hearing {
+    fn path(&self, now: Instant) -> SoundPath {
+        let holds = |since: Option<Instant>| since.is_some_and(|at| now - at < PATH_HOLD);
+        if holds(self.starved) {
+            SoundPath::Starved
+        } else if holds(self.narrowed) {
+            SoundPath::Narrowed
+        } else {
+            SoundPath::Wide
+        }
+    }
+
+    /// Decodes a packet, or makes up for `missing` samples that never came, and returns how many
+    /// samples of all channels there are.
+    fn decode(&mut self, packet: Option<&[u8]>, missing: u32) -> Result<usize> {
+        let Some(decoder) = &mut self.decoder else {
+            return Ok(0);
+        };
+        let channels = usize::from(decoder.channels());
+        self.pcm.resize(OPUS_MAX_FRAME_SAMPLES * channels, 0.0);
+        let samples = match packet {
+            Some(packet) => decoder.decode_f32(packet, &mut self.pcm)?,
+            None => {
+                let whole = usize::try_from(missing / PIECE * PIECE).unwrap_or(0);
+                decoder.decode_plc_f32(whole, &mut self.pcm)?
+            }
+        };
+        Ok(samples * channels)
+    }
+
+    /// The samples of a packet that is not coded.
+    fn samples(&mut self, data: &[u8]) -> Result<usize> {
+        let (samples, rest) = data.as_chunks::<4>();
+        let channels = usize::from(self.channels.unwrap_or(2));
+        if !rest.is_empty() || samples.len() % channels != 0 {
+            let why = format!("{} bytes are no samples of {channels} channels", data.len());
+            return Err(crate::types::ClientCoreError::Codec(why));
+        }
+        self.pcm.clear();
+        // One that is no number would be heard as whatever the device makes of it.
+        let sound = samples.iter().map(|b| f32::from_le_bytes(*b));
+        self.pcm
+            .extend(sound.map(|s| if s.is_finite() { s } else { 0.0 }));
+        Ok(samples.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use serde_json::json;
+
+    use super::*;
+    use crate::audio::OpusMicEncoder;
+
+    fn settings(channels: u32) -> Map<String, Value> {
+        let settings = json!({"audio_channels": {"value": channels}});
+        settings.as_object().expect("an object").clone()
+    }
+
+    fn packet(data: Vec<u8>, timestamp: Option<u32>, pcm: bool) -> AudioPacket {
+        AudioPacket {
+            quiet: false,
+            timestamp,
+            pcm,
+            data: Bytes::from(data),
+        }
+    }
+
+    fn pull(ear: &Ear, samples: usize) -> Vec<f32> {
+        ear.play(|player| {
+            let player = player.expect("a player");
+            // A device takes a little at a time.
+            let mut out = vec![0.0; samples * player.channels()];
+            for part in out.chunks_mut(120 * player.channels()) {
+                player.pull(part);
+            }
+            out
+        })
+    }
+
+    fn tone(encoder: &mut OpusMicEncoder, n: usize) -> Vec<u8> {
+        let at = |i: usize| (((n * 480 + i) as f32) * 0.05).sin() * 0.5;
+        let pcm: Vec<f32> = (0..480).flat_map(|i| [at(i), at(i)]).collect();
+        encoder
+            .encode_f32_to_bytes(&pcm)
+            .expect("a packet")
+            .to_vec()
+    }
+
+    #[test]
+    fn a_coded_sound_and_samples_as_they_are_both_play() {
+        let ear = Ear::default();
+        ear.told(&settings(2));
+        let mut encoder = OpusMicEncoder::new_48k_stereo(128_000).expect("an encoder");
+        for n in 0..4 {
+            ear.hear(&packet(tone(&mut encoder, n), None, false));
+        }
+        assert!(ear.came() && !ear.came());
+        let heard = pull(&ear, 1920);
+        assert!(heard.iter().map(|s| s * s).sum::<f32>() > 100.0);
+
+        ear.reset();
+        ear.told(&settings(2));
+        let samples: Vec<u8> = [0.25f32, -0.5]
+            .repeat(480)
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        for _ in 0..4 {
+            ear.hear(&packet(samples.clone(), None, true));
+        }
+        assert_eq!(pull(&ear, 480)[400..402], [0.25, -0.5]);
+        ear.hear(&packet(vec![0; 7], None, true));
+        assert_eq!(ear.stats().held, 30, "what is cut short is left out");
+    }
+
+    #[test]
+    fn packets_that_never_came_are_made_up_for() {
+        let ear = Ear::default();
+        ear.told(&settings(2));
+        let mut encoder = OpusMicEncoder::new_48k_stereo(128_000).expect("an encoder");
+        let at = |n: usize| Some(u32::try_from(n * 480).expect("it is small"));
+        for n in 0..6 {
+            let coded = tone(&mut encoder, n);
+            if n != 3 && n != 4 {
+                ear.hear(&packet(coded, at(n), false));
+            }
+        }
+        assert_eq!(ear.stats().held, 60, "of six packets four came");
+        ear.hear(&packet(tone(&mut encoder, 6), at(100), false));
+        assert_eq!(ear.stats().held, 70, "a pause is none that was lost");
+    }
+
+    #[test]
+    fn sound_of_a_server_that_says_nothing_of_it_is_taken_for_stereo() {
+        let ear = Ear::default();
+        let mut encoder = OpusMicEncoder::new_48k_stereo(128_000).expect("an encoder");
+        for n in 0..60 {
+            ear.hear(&packet(tone(&mut encoder, n), None, false));
+        }
+        assert_eq!(ear.play(|p| p.map(|p| p.channels())), Some(2));
+        ear.told(&settings(6));
+        assert_eq!(ear.play(|p| p.map(|p| p.channels())), Some(6));
+    }
+
+    #[test]
+    fn what_the_server_has_held_is_held() {
+        let ear = Ear::default();
+        let mut held = settings(2);
+        held.insert("audio_target_buffer_ms".to_owned(), json!({"value": "40"}));
+        ear.told(&held);
+        assert_eq!(ear.stats().reserve, 40);
+        held.insert("audio_target_buffer_ms".to_owned(), json!({"value": "2.5"}));
+        ear.told(&held);
+        assert_eq!(ear.stats().reserve, 10);
+    }
+}

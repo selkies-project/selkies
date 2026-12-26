@@ -245,6 +245,15 @@ fn local_transport(transport: &Transport) -> Result<LocalTransport> {
     })
 }
 
+/// The channels of the surround sound an offer has, or two.
+fn channels_offered(offer: &str) -> u8 {
+    let name = " multiopus/48000/";
+    let channels = offer.lines().find_map(|line| line.split_once(name));
+    channels
+        .and_then(|(_, channels)| channels.trim().parse().ok())
+        .unwrap_or(2)
+}
+
 /// Tell ICE of a candidate of the server's, `None` for the end of them.
 async fn add_candidate(transport: &Transport, candidate: Option<&str>) {
     let parsed = match candidate.map(Candidate::from_sdp) {
@@ -336,7 +345,7 @@ impl Peer {
                 }
             }
         };
-        let mut session = Session::new(false, 2);
+        let mut session = Session::new(false, channels_offered(&offer));
         let negotiated = session
             .set_remote_description(SdpType::Offer, &offer)
             .map_err(failed)?;
@@ -1082,6 +1091,13 @@ async fn next_event(events: &mut Option<mpsc::UnboundedReceiver<SctpEvent>>) -> 
 mod tests {
     use super::*;
     use crate::decode::Shown;
+
+    #[test]
+    fn surround_sound_is_taken_where_it_is_offered() {
+        let offer = "a=rtpmap:109 multiopus/48000/6\r\na=rtpmap:111 opus/48000/2\r\n";
+        assert_eq!(channels_offered(offer), 6);
+        assert_eq!(channels_offered("a=rtpmap:111 opus/48000/2"), 2);
+    }
 
     #[test]
     fn an_answer_takes_the_codecs_that_are_shown() {

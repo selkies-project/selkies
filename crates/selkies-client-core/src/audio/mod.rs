@@ -4,14 +4,21 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Opus audio decoding, microphone encoding, and adaptive low-latency jitter buffering.
+//! The sound of a session: its decoding, what is held of it against a path that is not even, the
+//! speakers it is laid on, the conversion to a device's rate, and the microphone's encoding.
 
-pub mod jitter;
+pub mod ear;
 pub mod opus;
+pub mod player;
+pub mod resample;
+pub mod speakers;
 
-pub use jitter::{AudioJitterBuffer, AudioJitterConfig, JitterPop, JitterStats};
+pub use ear::Ear;
 pub use opus::{
     OPUS_BITRATE_MAX, OPUS_BITRATE_MIN, OPUS_DEFAULT_MIC_BITRATE, OPUS_FRAME_SAMPLES_20MS,
     OPUS_MAX_FRAME_SAMPLES, OPUS_MAX_PACKET_BYTES, OPUS_SAMPLE_RATE, OpusAudioDecoder,
     OpusMicEncoder,
 };
+pub use player::{Player, PlayerStats, SoundPath};
+pub use resample::Resampler;
+pub use speakers::Speakers;

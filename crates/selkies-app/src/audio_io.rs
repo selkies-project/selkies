@@ -4,205 +4,132 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Cross-platform `cpal` 48 kHz stereo audio playback and optional microphone uplink engine.
+//! What a session sounds like on this device's speakers, and its microphone on the way to the server.
 //!
-//! Playback drains [`AudioJitterBuffer`] into [`OpusAudioDecoder`] (invoking Opus PLC on
-//! unexpected mid-stream underruns and playing clean silence on server `WS_QUIET` marks), with
-//! graceful channel and sample-rate adaptation when the host audio device does not natively open
-//! at 48 kHz stereo. Optional microphone capture encodes 20 ms 48 kHz mono frames via
-//! [`OpusMicEncoder`] and forwards raw Opus [`Bytes`] packets over a non-blocking channel.
+//! The session's own task decodes the sound and keeps it in its [`Ear`]; a device takes it from
+//! there on its own thread, at its own rate and with the speakers it has, and no window's thread is
+//! in between. The microphone is converted to 48 kHz mono, encoded in 20 ms frames by
+//! [`OpusMicEncoder`], and forwarded as raw Opus [`Bytes`] packets over a non-blocking channel.
 //! If no OS audio device exists (such as in headless CI or sandboxed containers), [`AudioEngine`]
 //! degrades silently to a safe no-op without failing startup.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use bytes::Bytes;
-use parking_lot::Mutex;
 use selkies_client_core::audio::{
-    AudioJitterBuffer, JitterPop, JitterStats, OPUS_DEFAULT_MIC_BITRATE, OPUS_FRAME_SAMPLES_20MS,
-    OPUS_MAX_FRAME_SAMPLES, OPUS_SAMPLE_RATE, OpusAudioDecoder, OpusMicEncoder,
+    Ear, OPUS_DEFAULT_MIC_BITRATE, OPUS_FRAME_SAMPLES_20MS, OPUS_SAMPLE_RATE, OpusMicEncoder,
+    Resampler, Speakers,
 };
-use selkies_client_core::{AudioPacket, PathPacingHint};
 use selkies_ui::state::AudioDevicesState;
 
 #[cfg(not(target_family = "wasm"))]
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 #[cfg(not(target_family = "wasm"))]
-use cpal::{BufferSize, Device, SampleFormat, Stream, StreamConfig};
+use cpal::{
+    BufferSize, Device, ErrorKind, FromSample, Sample, SampleFormat, SizedSample, Stream,
+    StreamConfig, SupportedStreamConfig,
+};
 
 #[cfg(not(target_family = "wasm"))]
 use crate::sound_devices::{Alive, Devices, InUse};
 #[cfg(target_os = "ios")]
 use crate::sound_session::SoundSession;
 
-/// Maximum buffered decoded PCM floats kept in the playback FIFO (~240 ms of 48 kHz stereo).
-const MAX_PLAYBACK_FIFO_SAMPLES: usize = OPUS_FRAME_SAMPLES_20MS * 2 * 12;
+/// What Linux's devices are asked to take at a time: left to themselves some take 100 ms.
+#[cfg(not(target_family = "wasm"))]
+const LINUX_PERIOD: u32 = OPUS_SAMPLE_RATE / 100;
+/// How much of the full level the sound gets louder or quieter by with each frame: a step is heard
+/// as a click, and 2 ms are not.
+const GLIDE: f32 = 500.0 / OPUS_SAMPLE_RATE as f32;
 
-/// Shared playback state accessed by the real-time `cpal` output callback and session thread.
-struct PlaybackState {
-    jitter: AudioJitterBuffer,
-    decoder: Option<OpusAudioDecoder>,
-    pcm_fifo: VecDeque<f32>,
-    decode_scratch: Vec<f32>,
-    resample_phase: f64,
-    last_frame_lr: [f32; 2],
-    curr_frame_lr: [f32; 2],
-    has_curr_frame: bool,
+/// How loud the session is wanted, as the bits of an `f32`.
+struct Level(AtomicU32);
+
+impl Level {
+    fn set(&self, gain: f32) {
+        self.0.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+}
+
+/// What a device plays, on its own thread.
+struct Render {
+    ear: Ear,
+    level: Arc<Level>,
+    /// How loud it is by now.
     gain: f32,
+    rate: u32,
+    channels: usize,
+    /// For the channels the sound had last.
+    fitted: Option<(usize, Speakers, Option<Resampler>)>,
+    sound: Vec<f32>,
+    turned: Vec<f32>,
 }
 
-impl PlaybackState {
-    fn new() -> Self {
-        let decoder = match OpusAudioDecoder::new_48k_stereo() {
-            Ok(dec) => Some(dec),
-            Err(err) => {
-                log::warn!(target: "audio", "failed to initialize 48 kHz stereo Opus decoder: {err}");
-                None
-            }
-        };
+impl Render {
+    fn new(ear: Ear, level: Arc<Level>, rate: u32, channels: usize) -> Self {
         Self {
-            jitter: AudioJitterBuffer::default(),
-            decoder,
-            pcm_fifo: VecDeque::with_capacity(OPUS_FRAME_SAMPLES_20MS * 2 * 4),
-            decode_scratch: vec![0.0; OPUS_MAX_FRAME_SAMPLES * 2],
-            resample_phase: 0.0,
-            last_frame_lr: [0.0; 2],
-            curr_frame_lr: [0.0; 2],
-            has_curr_frame: false,
-            gain: 1.0,
+            ear,
+            gain: level.get(),
+            level,
+            rate,
+            channels: channels.max(1),
+            fitted: None,
+            sound: Vec::new(),
+            turned: Vec::new(),
         }
     }
 
-    fn reset(&mut self) {
-        self.jitter.reset();
-        if let Some(dec) = self.decoder.as_mut() {
-            let _ = dec.reset();
-        }
-        self.pcm_fifo.clear();
-        self.resample_phase = 0.0;
-        self.last_frame_lr = [0.0; 2];
-        self.curr_frame_lr = [0.0; 2];
-        self.has_curr_frame = false;
-    }
-
-    /// Decodes one jitter-buffer tick (20 ms stereo at 48 kHz) into `self.pcm_fifo`.
-    fn refill_one_frame(&mut self) {
-        match self.jitter.pop_frame() {
-            JitterPop::Packet(opus) => {
-                if let Some(dec) = self.decoder.as_mut()
-                    && let Ok(samples_per_ch) = dec.decode_f32(&opus, &mut self.decode_scratch)
-                {
-                    let count = samples_per_ch * 2;
-                    self.pcm_fifo
-                        .extend(self.decode_scratch[..count].iter().copied());
-                } else {
-                    self.push_silence_frame();
-                }
+    fn play(&mut self, out: &mut [f32]) {
+        let frames = out.len() / self.channels;
+        let (sound, fitted) = (&mut self.sound, &mut self.fitted);
+        let (rate, to) = (self.rate, self.channels);
+        let is_there = self.ear.play(|player| {
+            let Some(player) = player else {
+                return false;
+            };
+            let from = player.channels();
+            if fitted.as_ref().is_none_or(|(for_, ..)| *for_ != from) {
+                let turn = (rate != OPUS_SAMPLE_RATE)
+                    .then(|| Resampler::new(from, OPUS_SAMPLE_RATE, rate));
+                *fitted = Some((from, Speakers::new(from, to), turn));
             }
-            JitterPop::Conceal => {
-                if let Some(dec) = self.decoder.as_mut()
-                    && let Ok(samples_per_ch) =
-                        dec.decode_plc_f32(OPUS_FRAME_SAMPLES_20MS, &mut self.decode_scratch)
-                {
-                    let count = samples_per_ch * 2;
-                    self.pcm_fifo
-                        .extend(self.decode_scratch[..count].iter().copied());
-                } else {
-                    self.push_silence_frame();
-                }
-            }
-            JitterPop::Silence => {
-                self.push_silence_frame();
-            }
-        }
-
-        while self.pcm_fifo.len() > MAX_PLAYBACK_FIFO_SAMPLES {
-            let _ = self.pcm_fifo.pop_front();
-        }
-    }
-
-    fn push_silence_frame(&mut self) {
-        let count = OPUS_FRAME_SAMPLES_20MS * 2;
-        for _ in 0..count {
-            self.pcm_fifo.push_back(0.0);
-        }
-    }
-
-    fn pop_stereo_48k_frame(&mut self) -> [f32; 2] {
-        if self.pcm_fifo.len() < 2 {
-            self.refill_one_frame();
-        }
-        let l = self.pcm_fifo.pop_front().unwrap_or(0.0) * self.gain;
-        let r = self.pcm_fifo.pop_front().unwrap_or(0.0) * self.gain;
-        [l, r]
-    }
-
-    /// Renders `out` interleaved `f32` samples for an output stream running at `device_rate` Hz
-    /// and `device_channels` channels.
-    fn render_output_f32(&mut self, out: &mut [f32], device_rate: u32, device_channels: usize) {
-        if device_channels == 0 || out.is_empty() {
+            let turn = fitted.as_ref().and_then(|(.., turn)| turn.as_ref());
+            let needed = turn.map_or(frames, |turn| turn.needs(frames));
+            sound.resize(needed * from, 0.0);
+            player.pull(sound);
+            true
+        });
+        let Some((from, speakers, turn)) = fitted.as_mut().filter(|_| is_there) else {
+            out.fill(0.0);
             return;
-        }
-        let frames = out.len() / device_channels;
-        if device_rate == OPUS_SAMPLE_RATE {
-            for f in 0..frames {
-                let lr = self.pop_stereo_48k_frame();
-                write_frame_to_channels(
-                    &mut out[f * device_channels..(f + 1) * device_channels],
-                    lr,
-                );
-            }
-            return;
-        }
-
-        let step = f64::from(OPUS_SAMPLE_RATE) / f64::from(device_rate.max(1));
-        if !self.has_curr_frame {
-            self.curr_frame_lr = self.pop_stereo_48k_frame();
-            self.has_curr_frame = true;
-        }
-        for f in 0..frames {
-            while self.resample_phase >= 1.0 {
-                self.resample_phase -= 1.0;
-                self.last_frame_lr = self.curr_frame_lr;
-                self.curr_frame_lr = self.pop_stereo_48k_frame();
-            }
-            let frac = self.resample_phase as f32;
-            let l = self.last_frame_lr[0] + (self.curr_frame_lr[0] - self.last_frame_lr[0]) * frac;
-            let r = self.last_frame_lr[1] + (self.curr_frame_lr[1] - self.last_frame_lr[1]) * frac;
-            write_frame_to_channels(
-                &mut out[f * device_channels..(f + 1) * device_channels],
-                [l, r],
-            );
-            self.resample_phase += step;
+        };
+        let sound = if let Some(turn) = turn {
+            self.turned.resize(frames * *from, 0.0);
+            turn.give(sound, &mut self.turned);
+            &self.turned
+        } else {
+            &self.sound
+        };
+        speakers.play(sound, out);
+        let wanted = self.level.get();
+        for frame in out.chunks_mut(to) {
+            self.gain += (wanted - self.gain).clamp(-GLIDE, GLIDE);
+            frame.iter_mut().for_each(|sample| *sample *= self.gain);
         }
     }
 }
 
-fn write_frame_to_channels(dst: &mut [f32], lr: [f32; 2]) {
-    match dst.len() {
-        0 => {}
-        1 => dst[0] = (lr[0] + lr[1]) * 0.5,
-        2 => {
-            dst[0] = lr[0];
-            dst[1] = lr[1];
-        }
-        _ => {
-            dst[0] = lr[0];
-            dst[1] = lr[1];
-            for extra in &mut dst[2..] {
-                *extra = 0.0;
-            }
-        }
-    }
-}
-
-/// Cross-platform `cpal` audio playback and optional microphone capture engine.
+/// Plays a session's sound, and hears the microphone for it.
 pub struct AudioEngine {
-    playback: Arc<Mutex<PlaybackState>>,
-    playback_enabled: Arc<AtomicBool>,
+    ear: Ear,
+    level: Arc<Level>,
+    is_played: bool,
     volume: f32,
     muted: bool,
     #[cfg(target_os = "ios")]
@@ -211,6 +138,9 @@ pub struct AudioEngine {
     devices: Devices,
     #[cfg(not(target_family = "wasm"))]
     output: InUse<Stream>,
+    /// The channels of the sound the output was opened for.
+    #[cfg(not(target_family = "wasm"))]
+    channels: usize,
     #[cfg(not(target_family = "wasm"))]
     input: InUse<Stream>,
     /// Why no output is open, until somebody was told ([`Self::take_silence`]).
@@ -240,29 +170,22 @@ pub enum Unheard {
 impl std::fmt::Debug for AudioEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AudioEngine")
-            .field(
-                "playback_enabled",
-                &self.playback_enabled.load(Ordering::Relaxed),
-            )
+            .field("ear", &self.ear)
+            .field("is_played", &self.is_played)
             .field("mic_enabled", &self.mic_enabled)
             .finish()
     }
 }
 
-impl Default for AudioEngine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl AudioEngine {
-    /// An engine that looks for devices, and opens none before a session is there ([`Self::tend`]).
+    /// An engine that looks for devices to play what `ear` hears, and opens none before a session is there ([`Self::tend`]).
     /// Without one it takes the sound all the same, and [`Self::take_silence`] says why none is heard.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(ear: Ear) -> Self {
         Self {
-            playback: Arc::new(Mutex::new(PlaybackState::new())),
-            playback_enabled: Arc::new(AtomicBool::new(true)),
+            ear,
+            level: Arc::new(Level(AtomicU32::new(1.0f32.to_bits()))),
+            is_played: true,
             volume: 1.0,
             muted: false,
             #[cfg(target_os = "ios")]
@@ -271,6 +194,8 @@ impl AudioEngine {
             devices: Devices::begin(),
             #[cfg(not(target_family = "wasm"))]
             output: InUse::default(),
+            #[cfg(not(target_family = "wasm"))]
+            channels: 2,
             #[cfg(not(target_family = "wasm"))]
             input: InUse::default(),
             silence: None,
@@ -285,22 +210,10 @@ impl AudioEngine {
         }
     }
 
-    /// Pushes an inbound encoded Opus [`AudioPacket`] into the adaptive jitter buffer.
-    pub fn push_packet(&self, packet: AudioPacket) {
-        self.playback.lock().jitter.push_packet(packet);
-    }
-
-    /// Applies a `0x09` congestion/audio-starvation pacing hint to the jitter buffer.
-    pub fn on_pacing_hint(&self, hint: PathPacingHint) {
-        self.playback.lock().jitter.on_pacing_hint(hint);
-    }
-
-    /// Enables or mutes remote audio playback.
-    pub fn set_playback_enabled(&self, enabled: bool) {
-        self.playback_enabled.store(enabled, Ordering::Relaxed);
-        if !enabled {
-            self.playback.lock().pcm_fifo.clear();
-        }
+    /// Lets the session be heard or not.
+    pub fn set_playback_enabled(&mut self, enabled: bool) {
+        self.is_played = enabled;
+        self.apply_volume();
     }
 
     /// Sets how loud the session plays, from 0 to 1.
@@ -320,30 +233,8 @@ impl AudioEngine {
     }
 
     fn apply_volume(&self) {
-        self.playback.lock().gain = if self.muted { 0.0 } else { self.volume };
-    }
-
-    /// Resets jitter buffer and Opus decoder state (for example on disconnect or reconnect).
-    pub fn reset(&self) {
-        self.playback.lock().reset();
-    }
-
-    /// Returns a diagnostic snapshot of the adaptive jitter buffer.
-    #[must_use]
-    pub fn jitter_stats(&self) -> JitterStats {
-        self.playback.lock().jitter.stats()
-    }
-
-    /// Renders one 48 kHz stereo `f32` PCM buffer directly from the jitter buffer + Opus decoder
-    /// (also used by deterministic unit tests without requiring an OS audio device).
-    pub fn render_stereo_48k_f32(&self, out: &mut [f32]) {
-        if !self.playback_enabled.load(Ordering::Relaxed) {
-            out.fill(0.0);
-            return;
-        }
-        self.playback
-            .lock()
-            .render_output_f32(out, OPUS_SAMPLE_RATE, 2);
+        let heard = self.is_played && !self.muted;
+        self.level.set(if heard { self.volume } else { 0.0 });
     }
 
     /// Enables or disables microphone capture, forwarding encoded 48 kHz mono Opus frames to
@@ -367,10 +258,14 @@ impl AudioEngine {
         }
     }
 
-    /// Why the sound of a session is not heard, once for each time that an output was to open and
-    /// none did.
+    /// Why the sound that comes is not heard, once for each time that an output was to open and none
+    /// did.
     pub fn take_silence(&mut self) -> Option<String> {
-        self.silence.take()
+        if self.silence.is_some() && self.ear.came() {
+            self.silence.take()
+        } else {
+            None
+        }
     }
 
     /// Why the microphone is not heard, once for each time that one was to open and none did.
@@ -402,17 +297,22 @@ impl AudioEngine {
         }
         #[cfg(target_os = "ios")]
         self.session.fit(self.mic_tx.is_some());
-        let mut output = std::mem::take(&mut self.output);
+        let channels = self.ear.play(|player| player.map(|p| p.channels()));
+        let channels = channels.unwrap_or(self.channels);
+        if std::mem::replace(&mut self.channels, channels) != channels {
+            self.output.close();
+        }
+        let (ear, level) = (&self.ear, &self.level);
         // One that is picked and does not open is stood in for by the system's own.
+        let output = &mut self.output;
         let tried = output.tend(&known.outputs, &known.selected_output, now, |id| {
-            let opened = self.output_of(id);
+            let opened = output_of(id, channels, ear, level);
             if id.is_some() {
-                opened.or_else(|_| self.output_of(None))
+                opened.or_else(|_| output_of(None, channels, ear, level))
             } else {
                 opened
             }
         });
-        self.output = output;
         match tried {
             Some(Ok(())) => (self.silence, self.is_silent) = (None, false),
             Some(Err(reason)) if !self.is_silent => {
@@ -446,279 +346,336 @@ impl AudioEngine {
         }
         changed
     }
+}
 
-    #[cfg(not(target_family = "wasm"))]
-    fn output_of(&self, preferred_id: Option<&str>) -> Result<(Stream, Alive), String> {
-        let host = cpal::default_host();
-        let device = preferred_id
-            .and_then(|id| find_device_by_id_str(&host, id))
-            .or_else(|| host.default_output_device());
-        let device = device.ok_or("the system has no device for it")?;
-        let (config, sample_format) =
-            select_output_config(&device).map_err(|err| format!("{device}: {err}"))?;
-
-        let rate = config.sample_rate;
-        let channels = usize::from(config.channels);
-        let playback = Arc::clone(&self.playback);
-        let enabled = Arc::clone(&self.playback_enabled);
-
-        let alive = Alive::default();
-        let (turns, err_fn) = (alive.clone(), alive.listener("sound output"));
-
-        let stream = match sample_format {
-            SampleFormat::F32 => device.build_output_stream(
-                config,
-                move |data: &mut [f32], _| {
-                    turns.turn();
-                    if !enabled.load(Ordering::Relaxed) {
-                        data.fill(0.0);
-                        return;
-                    }
-                    playback.lock().render_output_f32(data, rate, channels);
-                },
-                err_fn,
-                None,
-            ),
+#[cfg(not(target_family = "wasm"))]
+fn output_of(
+    asked: Option<&str>,
+    channels: usize,
+    ear: &Ear,
+    level: &Arc<Level>,
+) -> Result<(Stream, Alive), String> {
+    let host = cpal::default_host();
+    let device = asked.and_then(|id| find_device(&host, id));
+    let device = device.or_else(|| host.default_output_device());
+    let device = device.ok_or("the system has no device for it")?;
+    let config =
+        output_config(&host, &device, channels).map_err(|err| format!("{device}: {err}"))?;
+    let format = config.sample_format();
+    let (rate, count) = (config.sample_rate(), config.channels());
+    let alive = Alive::default();
+    let build = |buffer_size: BufferSize| {
+        let config = StreamConfig {
+            buffer_size,
+            ..config.into()
+        };
+        let render = Render::new(ear.clone(), Arc::clone(level), rate, count.into());
+        let failed = alive.listener("sound output");
+        match format {
+            SampleFormat::F32 => {
+                output_stream::<f32>(&device, config, render, alive.clone(), failed)
+            }
             SampleFormat::I16 => {
-                let mut f32_buf = Vec::<f32>::new();
-                device.build_output_stream(
-                    config,
-                    move |data: &mut [i16], _| {
-                        turns.turn();
-                        if !enabled.load(Ordering::Relaxed) {
-                            data.fill(0);
-                            return;
-                        }
-                        if f32_buf.len() < data.len() {
-                            f32_buf.resize(data.len(), 0.0);
-                        }
-                        playback.lock().render_output_f32(
-                            &mut f32_buf[..data.len()],
-                            rate,
-                            channels,
-                        );
-                        for (dst, &src) in data.iter_mut().zip(f32_buf.iter()) {
-                            *dst = (src.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-                        }
-                    },
-                    err_fn,
-                    None,
-                )
+                output_stream::<i16>(&device, config, render, alive.clone(), failed)
+            }
+            SampleFormat::I32 => {
+                output_stream::<i32>(&device, config, render, alive.clone(), failed)
+            }
+            SampleFormat::I24 => {
+                output_stream::<cpal::I24>(&device, config, render, alive.clone(), failed)
             }
             SampleFormat::U16 => {
-                let mut f32_buf = Vec::<f32>::new();
-                device.build_output_stream(
-                    config,
-                    move |data: &mut [u16], _| {
-                        turns.turn();
-                        if !enabled.load(Ordering::Relaxed) {
-                            data.fill(u16::MAX / 2);
-                            return;
-                        }
-                        if f32_buf.len() < data.len() {
-                            f32_buf.resize(data.len(), 0.0);
-                        }
-                        playback.lock().render_output_f32(
-                            &mut f32_buf[..data.len()],
-                            rate,
-                            channels,
-                        );
-                        for (dst, &src) in data.iter_mut().zip(f32_buf.iter()) {
-                            let norm = (src.clamp(-1.0, 1.0) + 1.0) * 0.5;
-                            *dst = (norm * f32::from(u16::MAX)) as u16;
-                        }
-                    },
-                    err_fn,
-                    None,
-                )
+                output_stream::<u16>(&device, config, render, alive.clone(), failed)
             }
-            other => return Err(format!("{device} takes {other} alone")),
+            SampleFormat::U8 => output_stream::<u8>(&device, config, render, alive.clone(), failed),
+            _ => Err(cpal::Error::new(ErrorKind::UnsupportedConfig)),
         }
-        .map_err(|err| format!("{device}: {err}"))?;
+    };
+    let period = BufferSize::Fixed(LINUX_PERIOD);
+    let stream = if cfg!(target_os = "linux") {
+        build(period).or_else(|_| build(BufferSize::Default))
+    } else {
+        build(BufferSize::Default)
+    };
+    let stream = stream.map_err(|err| format!("{device} ({format}): {err}"))?;
+    log::info!(
+        target: "audio",
+        "{channels} channels play on {device} ({rate} Hz, {count} speakers, {format})"
+    );
+    Ok((stream, alive))
+}
 
-        stream.play().map_err(|err| format!("{device}: {err}"))?;
-        log::info!(
-            target: "audio",
-            "audio output active on {device} ({rate} Hz, {channels} ch)"
-        );
-        Ok((stream, alive))
+#[cfg(not(target_family = "wasm"))]
+fn output_stream<T: SizedSample + FromSample<f32>>(
+    device: &Device,
+    config: StreamConfig,
+    mut render: Render,
+    alive: Alive,
+    failed: impl FnMut(cpal::Error) + Send + 'static,
+) -> Result<Stream, cpal::Error> {
+    let mut sound = Vec::new();
+    let play = move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+        alive.turn();
+        sound.resize(out.len(), 0.0);
+        render.play(&mut sound);
+        for (to, from) in out.iter_mut().zip(&sound) {
+            *to = T::from_sample(from.clamp(-1.0, 1.0));
+        }
+    };
+    let stream = device.build_output_stream(config, play, failed, None)?;
+    stream.play()?;
+    Ok(stream)
+}
+
+/// The configuration a sound of `channels` is best heard with: at its own rate, and with the
+/// speakers the device has for it.
+#[cfg(not(target_family = "wasm"))]
+fn output_config(
+    host: &cpal::Host,
+    device: &Device,
+    channels: usize,
+) -> Result<SupportedStreamConfig, cpal::Error> {
+    let own = device.default_output_config()?;
+    let count = if channels <= 2 {
+        2
+    } else if own.channels() > 2 {
+        own.channels()
+    } else if is_mixed(host, device) {
+        u16::try_from(channels).unwrap_or(2)
+    } else {
+        2
+    };
+    let mut fitting: Vec<_> = device
+        .supported_output_configs()?
+        .filter(|range| range.channels() == count && range.contains_rate(OPUS_SAMPLE_RATE))
+        .collect();
+    fitting.sort_by_key(|range| match range.sample_format() {
+        SampleFormat::F32 => 0,
+        SampleFormat::I32 => 1,
+        SampleFormat::I24 => 2,
+        SampleFormat::I16 => 3,
+        _ => 4,
+    });
+    let best = fitting.into_iter().next();
+    Ok(best.map_or(own, |range| range.with_sample_rate(OPUS_SAMPLE_RATE)))
+}
+
+/// Whether a sound server is behind a device of Linux's own interface: it takes any channels and
+/// lays them on the speakers there are, where the interface says two. The list of devices has it
+/// by name, for the system's own device too.
+#[cfg(not(target_family = "wasm"))]
+fn is_mixed(host: &cpal::Host, device: &Device) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
     }
+    let listed = device.id().ok().and_then(|id| host.device_by_id(&id));
+    let name = listed.map_or_else(String::new, |device| device.to_string());
+    let name = name.to_ascii_lowercase();
+    name.contains("pulse") || name.contains("pipewire")
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn input_of(
-    preferred_id: Option<&str>,
-    mic_tx: tokio::sync::mpsc::Sender<Bytes>,
+    asked: Option<&str>,
+    mic: tokio::sync::mpsc::Sender<Bytes>,
 ) -> Result<(Stream, Alive), String> {
     let host = cpal::default_host();
-    let device = preferred_id
-        .and_then(|id| find_device_by_id_str(&host, id))
-        .or_else(|| host.default_input_device());
+    let device = asked.and_then(|id| find_device(&host, id));
+    let device = device.or_else(|| host.default_input_device());
     let device = device.ok_or("the system has none")?;
     let named = |err: &dyn std::fmt::Display| format!("{device}: {err}");
-
-    let default_cfg = device.default_input_config().map_err(|err| named(&err))?;
-    let sample_format = default_cfg.sample_format();
-    let in_rate = default_cfg.sample_rate();
-    let in_channels = usize::from(default_cfg.channels()).max(1);
-    let config: StreamConfig = default_cfg.into();
-
-    let mut encoder =
+    let config = device.default_input_config().map_err(|err| named(&err))?;
+    let encoder =
         OpusMicEncoder::new_48k_mono(OPUS_DEFAULT_MIC_BITRATE).map_err(|err| named(&err))?;
-    let mut mono_48k = Vec::<f32>::with_capacity(OPUS_FRAME_SAMPLES_20MS * 2);
-    let mut phase: f64 = 0.0;
-    let ratio = f64::from(OPUS_SAMPLE_RATE) / f64::from(in_rate.max(1));
-
+    let voice = Voice {
+        channels: usize::from(config.channels()).max(1),
+        encoder,
+        turn: Resampler::new(1, config.sample_rate(), OPUS_SAMPLE_RATE),
+        heard: Vec::new(),
+        frame: vec![0.0; OPUS_FRAME_SAMPLES_20MS],
+        mic,
+    };
     let alive = Alive::default();
-    let (turns, err_fn) = (alive.clone(), alive.listener("microphone"));
-
-    let mut push_mono_sample = move |sample: f32| {
-        if in_rate == OPUS_SAMPLE_RATE {
-            mono_48k.push(sample);
-        } else {
-            phase += ratio;
-            while phase >= 1.0 {
-                mono_48k.push(sample);
-                phase -= 1.0;
-            }
+    let failed = alive.listener("microphone");
+    let format = config.sample_format();
+    let config = config.into();
+    let stream = match format {
+        SampleFormat::F32 => input_stream::<f32>(&device, config, voice, alive.clone(), failed),
+        SampleFormat::I16 => input_stream::<i16>(&device, config, voice, alive.clone(), failed),
+        SampleFormat::I32 => input_stream::<i32>(&device, config, voice, alive.clone(), failed),
+        SampleFormat::I24 => {
+            input_stream::<cpal::I24>(&device, config, voice, alive.clone(), failed)
         }
-        while mono_48k.len() >= OPUS_FRAME_SAMPLES_20MS {
-            let frame: Vec<f32> = mono_48k.drain(..OPUS_FRAME_SAMPLES_20MS).collect();
-            if let Ok(packet) = encoder.encode_f32_to_bytes(&frame) {
-                let _ = mic_tx.try_send(packet);
-            }
-        }
+        SampleFormat::U16 => input_stream::<u16>(&device, config, voice, alive.clone(), failed),
+        SampleFormat::U8 => input_stream::<u8>(&device, config, voice, alive.clone(), failed),
+        _ => Err(cpal::Error::new(ErrorKind::UnsupportedConfig)),
     };
-
-    let stream_res = match sample_format {
-        SampleFormat::F32 => device.build_input_stream(
-            config,
-            move |data: &[f32], _| {
-                turns.turn();
-                for chunk in data.chunks(in_channels) {
-                    let sum: f32 = chunk.iter().copied().sum();
-                    push_mono_sample(sum / (chunk.len().max(1) as f32));
-                }
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::I16 => device.build_input_stream(
-            config,
-            move |data: &[i16], _| {
-                turns.turn();
-                for chunk in data.chunks(in_channels) {
-                    let sum: f32 = chunk
-                        .iter()
-                        .map(|&s| f32::from(s) / f32::from(i16::MAX))
-                        .sum();
-                    push_mono_sample(sum / (chunk.len().max(1) as f32));
-                }
-            },
-            err_fn,
-            None,
-        ),
-        other => return Err(named(&format!("it gives {other} alone"))),
-    };
-
-    let stream = stream_res.map_err(|err| named(&err))?;
-    stream.play().map_err(|err| named(&err))?;
+    let stream = stream.map_err(|err| format!("{device} ({format}): {err}"))?;
     log::info!(target: "audio", "the microphone is {device}");
     Ok((stream, alive))
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn find_device_by_id_str(host: &cpal::Host, id_str: &str) -> Option<Device> {
-    if let Ok(parsed_id) = id_str.parse::<cpal::DeviceId>()
-        && let Some(dev) = host.device_by_id(&parsed_id)
-    {
-        return Some(dev);
-    }
-    host.devices().ok()?.find(|d| d.to_string() == id_str)
+fn input_stream<T>(
+    device: &Device,
+    config: StreamConfig,
+    mut voice: Voice,
+    alive: Alive,
+    failed: impl FnMut(cpal::Error) + Send + 'static,
+) -> Result<Stream, cpal::Error>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let hear = move |sound: &[T], _: &cpal::InputCallbackInfo| {
+        alive.turn();
+        voice.hear(sound.iter().map(|sample| f32::from_sample(*sample)));
+    };
+    let stream = device.build_input_stream(config, hear, failed, None)?;
+    stream.play()?;
+    Ok(stream)
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn select_output_config(device: &Device) -> Result<(StreamConfig, SampleFormat), cpal::Error> {
-    // Prefer native 48 kHz stereo f32 when supported by the device.
-    if let Ok(configs) = device.supported_output_configs() {
-        for range in configs {
-            if range.channels() == 2
-                && range.sample_format() == SampleFormat::F32
-                && range.contains_rate(OPUS_SAMPLE_RATE)
-            {
-                let chosen = range.with_sample_rate(OPUS_SAMPLE_RATE);
-                return Ok((
-                    StreamConfig {
-                        channels: chosen.channels(),
-                        sample_rate: chosen.sample_rate(),
-                        buffer_size: BufferSize::Default,
-                    },
-                    SampleFormat::F32,
-                ));
+/// What the microphone hears, on its way to the server: one channel, coded in packets of 20 ms.
+struct Voice {
+    channels: usize,
+    encoder: OpusMicEncoder,
+    turn: Resampler,
+    heard: Vec<f32>,
+    frame: Vec<f32>,
+    mic: tokio::sync::mpsc::Sender<Bytes>,
+}
+
+impl Voice {
+    fn hear(&mut self, sound: impl Iterator<Item = f32>) {
+        let share = 1.0 / self.channels as f32;
+        let mut sound = sound.peekable();
+        while sound.peek().is_some() {
+            self.heard
+                .push(sound.by_ref().take(self.channels).sum::<f32>() * share);
+        }
+        loop {
+            let needed = self.turn.needs(self.frame.len());
+            if self.heard.len() < needed {
+                return;
+            }
+            self.turn.give(&self.heard[..needed], &mut self.frame);
+            self.heard.drain(..needed);
+            if let Ok(packet) = self.encoder.encode_f32_to_bytes(&self.frame) {
+                // One that finds no room is late already.
+                let _ = self.mic.try_send(packet);
             }
         }
     }
+}
 
-    let def = device.default_output_config()?;
-    let fmt = def.sample_format();
-    Ok((def.into(), fmt))
+#[cfg(not(target_family = "wasm"))]
+fn find_device(host: &cpal::Host, id: &str) -> Option<Device> {
+    let known = id.parse::<cpal::DeviceId>().ok();
+    known
+        .and_then(|id| host.device_by_id(&id))
+        .or_else(|| host.devices().ok()?.find(|device| device.to_string() == id))
 }
 
 #[cfg(test)]
 mod tests {
     use std::f32::consts::TAU;
 
-    use selkies_client_core::audio::OpusMicEncoder;
+    use selkies_client_core::AudioPacket;
 
     use super::*;
 
+    fn tone(rate: u32, hertz: f32, from: usize, frames: usize) -> Vec<f32> {
+        let at = |i: usize| (TAU * hertz * (from + i) as f32 / rate as f32).sin() * 0.5;
+        (0..frames).map(at).collect()
+    }
+
     #[test]
-    fn a_missing_output_is_told_once() {
-        let mut engine = AudioEngine::new();
-        assert_eq!(engine.take_silence(), None);
+    fn a_session_plays_on_the_devices_terms() {
+        let ear = Ear::default();
+        let mut engine = AudioEngine::new(ear.clone());
+        let samples: Vec<u8> = [0.5f32, -0.25]
+            .repeat(960)
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        let settings = serde_json::json!({"audio_channels": {"value": 2}});
+        ear.told(settings.as_object().expect("an object"));
+        let packet = AudioPacket {
+            quiet: false,
+            timestamp: None,
+            pcm: true,
+            data: samples.into(),
+        };
+        let play = |engine: &AudioEngine, channels: usize| {
+            ear.hear(&packet);
+            ear.hear(&packet);
+            let mut render = Render::new(ear.clone(), Arc::clone(&engine.level), 48_000, channels);
+            let mut out = vec![9.0; 480 * channels];
+            render.play(&mut out);
+            out[out.len() - channels..].to_vec()
+        };
+        assert_eq!(play(&engine, 2), [0.5, -0.25]);
+        assert_eq!(play(&engine, 1), [0.125]);
+        engine.set_playback_enabled(false);
+        assert_eq!(play(&engine, 2), [0.0, 0.0]);
+        // One that plays gets quieter without a step.
+        engine.set_playback_enabled(true);
+        let mut render = Render::new(ear.clone(), Arc::clone(&engine.level), 48_000, 1);
+        engine.set_volume(0.0);
+        ear.hear(&packet);
+        ear.hear(&packet);
+        let mut out = vec![0.0; 480];
+        render.play(&mut out);
+        let steps = out.windows(2).map(|pair| (pair[1] - pair[0]).abs());
+        assert!(steps.fold(0.0, f32::max) < 0.01 && out[..90].iter().any(|s| *s != 0.0));
+        assert_eq!(out[479], 0.0);
+        ear.reset();
+        let mut out = vec![9.0; 16];
+        Render::new(ear, Arc::clone(&engine.level), 44_100, 2).play(&mut out);
+        assert_eq!(out, [0.0; 16], "without a session");
+    }
+
+    #[test]
+    fn a_missing_output_is_told_once_and_only_where_there_is_sound() {
+        let ear = Ear::default();
+        let mut engine = AudioEngine::new(ear.clone());
         engine.silence = Some("no device".to_owned());
+        assert_eq!(engine.take_silence(), None);
+        ear.told(
+            serde_json::json!({"audio_channels": 2})
+                .as_object()
+                .expect("one"),
+        );
+        ear.hear(&AudioPacket {
+            quiet: false,
+            timestamp: None,
+            pcm: true,
+            data: vec![0; 8].into(),
+        });
         assert_eq!(engine.take_silence().as_deref(), Some("no device"));
         assert_eq!(engine.take_silence(), None);
     }
 
     #[test]
-    fn headless_audio_engine_decodes_opus_packets_and_conceals_underruns() {
-        let engine = AudioEngine::new();
-        let mut enc = OpusMicEncoder::new_48k_stereo(128_000).expect("stereo encoder");
-
-        // Push 2 stereo 20 ms 440 Hz packets to satisfy the 40 ms jitter buffer target.
-        for idx in 0..2 {
-            let mut pcm = Vec::with_capacity(OPUS_FRAME_SAMPLES_20MS * 2);
-            for i in 0..OPUS_FRAME_SAMPLES_20MS {
-                let t = ((idx * OPUS_FRAME_SAMPLES_20MS + i) as f32) / (OPUS_SAMPLE_RATE as f32);
-                let s = (TAU * 440.0 * t).sin() * 0.5;
-                pcm.push(s);
-                pcm.push(s);
-            }
-            let opus = enc.encode_f32_to_bytes(&pcm).expect("encode opus");
-            engine.push_packet(AudioPacket {
-                quiet: false,
-                timestamp: Some(((idx + 1) * OPUS_FRAME_SAMPLES_20MS) as u32),
-                pcm: false,
-                data: opus,
-            });
+    fn the_microphone_is_sent_in_whole_packets_whatever_it_gives() {
+        let (mic, mut sent) = tokio::sync::mpsc::channel(100);
+        let mut voice = Voice {
+            channels: 2,
+            encoder: OpusMicEncoder::new_48k_mono(OPUS_DEFAULT_MIC_BITRATE).expect("an encoder"),
+            turn: Resampler::new(1, 44_100, OPUS_SAMPLE_RATE),
+            heard: Vec::new(),
+            frame: vec![0.0; OPUS_FRAME_SAMPLES_20MS],
+            mic,
+        };
+        for turn in 0..100 {
+            let sound = tone(44_100, 300.0, turn * 441, 441);
+            voice.hear(sound.into_iter().flat_map(|sample| [sample, sample]));
         }
-
-        let mut out = vec![0.0f32; OPUS_FRAME_SAMPLES_20MS * 2 * 2];
-        engine.render_stereo_48k_f32(&mut out);
-        let energy: f32 = out.iter().map(|s| s * s).sum();
-        assert!(energy > 1.0, "expected decoded tone energy, got {energy}");
-
-        // Next pull with empty queue triggers Opus PLC concealment cleanly.
-        let mut plc = vec![0.0f32; OPUS_FRAME_SAMPLES_20MS * 2];
-        engine.render_stereo_48k_f32(&mut plc);
-        assert!(plc.iter().all(|s| s.is_finite()));
-        assert_eq!(engine.jitter_stats().underruns, 1);
-
-        // Muting zeroes output deterministically.
-        engine.set_playback_enabled(false);
-        let mut muted = vec![1.0f32; 64];
-        engine.render_stereo_48k_f32(&mut muted);
-        assert!(muted.iter().all(|&s| s == 0.0));
+        let mut count = 0;
+        while sent.try_recv().is_ok() {
+            count += 1;
+        }
+        assert!((49..=50).contains(&count), "a second is {count} packets");
     }
 }
