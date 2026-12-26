@@ -113,6 +113,9 @@ const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
 /// Default logical height of the primary desktop window.
 const DEFAULT_WINDOW_HEIGHT: f64 = 800.0;
 
+/// What a screen has to have beside the default size, or the window opens maximized.
+const ROOM_BESIDE: f64 = 100.0;
+
 /// Polling cadence when a streaming session is live (~120 Hz cap for frame & gamepad drain).
 const STREAMING_POLL_INTERVAL: Duration = Duration::from_millis(8);
 
@@ -1840,8 +1843,8 @@ impl ApplicationHandler for DesktopApp {
             .with_decorations(false)
             .with_resizable(true)
             // It is shown once a screen reader can be told of it.
-            .with_visible(false)
-            .with_inner_size(first_size(event_loop));
+            .with_visible(false);
+        let attrs = first_size(event_loop, attrs);
 
         let (window, renderer) = self.create_primary_window_and_renderer(event_loop, attrs);
         let Some((window, renderer)) = window.zip(renderer) else {
@@ -2118,32 +2121,33 @@ fn run(mut builder: EventLoopBuilder<()>, config: DesktopLaunchConfig) -> Result
     Ok(())
 }
 
-/// The size the window opens at: the default, or what the screen has where that is less. The
-/// window draws its own frame, so one that hangs over the edge has its buttons out of reach.
-fn first_size(event_loop: &ActiveEventLoop) -> LogicalSize<f64> {
+/// Gives the window the size it opens at: the default, or on a screen with little room beside
+/// that the whole of it, maximized. The window draws its own frame, so one that hangs over the
+/// edge has its buttons out of reach, and a system places a window some way in from the corner.
+fn first_size(event_loop: &ActiveEventLoop, attrs: WindowAttributes) -> WindowAttributes {
     let screen = event_loop
         .primary_monitor()
-        .or_else(|| event_loop.available_monitors().next());
-    let (width, height) = screen.map_or((f64::MAX, f64::MAX), |screen| {
-        let size = screen.size().to_logical::<f64>(screen.scale_factor());
-        (size.width, size.height)
-    });
-    fit_screen(width, height)
+        .or_else(|| event_loop.available_monitors().next())
+        .map(|screen| screen.size().to_logical::<f64>(screen.scale_factor()));
+    let (size, maximized) = fit_screen(screen);
+    attrs.with_inner_size(size).with_maximized(maximized)
 }
 
-/// A screen that says it has no size is one that does not know it.
-fn fit_screen(width: f64, height: f64) -> LogicalSize<f64> {
-    let within = |wanted: f64, there: f64| {
-        if there > 0.0 {
-            wanted.min(there)
-        } else {
-            wanted
-        }
-    };
-    LogicalSize::new(
-        within(DEFAULT_WINDOW_WIDTH, width),
-        within(DEFAULT_WINDOW_HEIGHT, height),
-    )
+/// The size for a screen, and whether to maximize the window. The size stays within the screen
+/// where nothing maximizes windows. A screen without a size is one that does not know it.
+fn fit_screen(screen: Option<LogicalSize<f64>>) -> (LogicalSize<f64>, bool) {
+    let wanted = LogicalSize::new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+    match screen {
+        Some(screen) if screen.width > 0.0 && screen.height > 0.0 => (
+            LogicalSize::new(
+                wanted.width.min(screen.width),
+                wanted.height.min(screen.height),
+            ),
+            screen.width < wanted.width + ROOM_BESIDE
+                || screen.height < wanted.height + ROOM_BESIDE,
+        ),
+        _ => (wanted, false),
+    }
 }
 
 /// Marks a window as the program's, for the taskbar: on Linux the name of its desktop entry
@@ -2425,10 +2429,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_first_window_is_no_larger_than_the_screen() {
-        assert_eq!(fit_screen(1920.0, 1080.0), LogicalSize::new(1280.0, 800.0));
-        assert_eq!(fit_screen(1024.0, 768.0), LogicalSize::new(1024.0, 768.0));
-        assert_eq!(fit_screen(0.0, 0.0), LogicalSize::new(1280.0, 800.0));
+    fn the_first_window_is_maximized_where_the_screen_is_small() {
+        let on = |width, height| fit_screen(Some(LogicalSize::new(width, height)));
+        assert_eq!(on(1920.0, 1080.0), (LogicalSize::new(1280.0, 800.0), false));
+        assert_eq!(on(1366.0, 768.0), (LogicalSize::new(1280.0, 768.0), true));
+        assert_eq!(on(1024.0, 768.0), (LogicalSize::new(1024.0, 768.0), true));
+        assert_eq!(on(0.0, 0.0), fit_screen(None));
     }
 
     #[test]
