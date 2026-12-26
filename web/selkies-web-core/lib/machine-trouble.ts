@@ -8,7 +8,8 @@
  * What the status bar says while another machine's screen, which the session
  * shows (`vnc_url`), is away. The server names the kind alone, as the
  * `machine_trouble` of its settings: a viewer's page says it too, so the
- * machine, its address, and its certificate stand in the server's log.
+ * machine, its address, and its certificate stand in the server's log. A test
+ * beside the server's words (`crates/selkies/src/remote/mod.rs`) reads these.
  * @module
  */
 

@@ -1111,8 +1111,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * that healed and takes no video), then replaces the session. A tab
 	 * hidden again stands the watchdog down, the visibility path owning that
 	 * state, and so does a stream the server declined, which no resend brings
-	 * back, a play button waiting on the user's gesture, or video the page has
-	 * off (its `video_on_start` setting, or the user's toggle). Each attempt
+	 * back, a machine whose picture is away (`followMachineTrouble` arms it once
+	 * that is back), a play button waiting on the user's gesture, or video the page
+	 * has off (its `video_on_start` setting, or the user's toggle). Each attempt
 	 * also replays the element, since one the browser paused while the tab was
 	 * away plays nothing however much RTP arrives.
 	 * @param mark Playback time when the watchdog was armed.
@@ -1120,7 +1121,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	function checkResumed(mark: number, healed: boolean): void {
 		resumeWatchdogTimer = null;
-		if (document.hidden || !webrtc || videoDeclined || showStart || !isVideoPipelineActive) {
+		if (document.hidden || !webrtc || videoDeclined || machineTrouble || showStart || !isVideoPipelineActive) {
 			resumeWatchdogAttempts = 0;
 			return;
 		}
@@ -1223,10 +1224,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 	}
 
-	/** Whether the server sends this page no video for a codec its answer declined; the notice then stays over later statuses. */
-	let videoDeclined = false;
+	/** The codec this page's answer declined, of which the server then sends it no video; the notice stays over later statuses. */
+	let videoDeclined: string | null = null;
 	/** What keeps the picture of the machine this session shows away (`machineTroubleOf`). */
 	let machineTrouble: string | null = null;
+	/** Whether the server takes this page's input, which `mk_access` says in secure mode. */
+	let inputTaken = true;
 
 	/** Asks for another connection to a machine that refused; the settings that follow say how it went. */
 	function connectMachineAgain(): void {
@@ -1242,6 +1245,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (trouble === machineTrouble) return;
 		machineTrouble = trouble;
 		updateStatusDisplay();
+		if (!trouble) armResumeWatchdog();
 	}
 
 	/**
@@ -1254,9 +1258,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	function updateStatusDisplay(): void {
 		if (statusDisplayElement && machineTrouble && status == 'connected') {
-			const mayAsk = !isSharedMode && clientRole !== CLIENT_VIEWER;
+			const mayAsk = inputTaken && !isSharedMode && clientRole !== CLIENT_VIEWER;
 			showMachineTrouble(statusDisplayElement, machineTrouble, mayAsk ? connectMachineAgain : null);
-		} else if (statusDisplayElement && !videoDeclined) {
+		} else if (statusDisplayElement && videoDeclined) {
+			statusDisplayElement.textContent = `Error: This session streams ${displayLabel(videoDeclined)} video, which this browser cannot decode.`;
+			statusDisplayElement.classList.remove('hidden');
+		} else if (statusDisplayElement) {
 			statusDisplayElement.textContent = status ? status.charAt(0).toUpperCase() + status.slice(1) : status;
 			if (status == 'connected') {
 				statusDisplayElement.classList.add("hidden");
@@ -4054,13 +4061,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					return;
 				}
 				if (action.startsWith('video_declined,')) {
-					const codec = action.slice('video_declined,'.length).split('/').pop()!.toLowerCase();
-					videoDeclined = true;
-					console.error(`This session streams ${codec}, which this browser cannot decode.`);
-					if (statusDisplayElement) {
-						statusDisplayElement.textContent = `Error: This session streams ${displayLabel(codec)} video, which this browser cannot decode.`;
-						statusDisplayElement.classList.remove('hidden');
-					}
+					videoDeclined = action.slice('video_declined,'.length).split('/').pop()!.toLowerCase();
+					console.error(`This session streams ${videoDeclined}, which this browser cannot decode.`);
+					updateStatusDisplay();
 					return;
 				}
 				webrtc!._setStatus("Executing system action: " + action);
@@ -4072,6 +4075,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					const granted = action.slice('mk_access,'.length) === '1';
 					collabInputGranted = granted;
 					publishViewerGrants({ input: granted });
+					inputTaken = granted;
+					if (machineTrouble) updateStatusDisplay();
 					if (input) {
 						if (granted) {
 							if (!input.isInputAttached()) {
@@ -4129,6 +4134,7 @@ perms = parsed;
 						}
 					}
 					window.postMessage({ type: 'clientRoleUpdate', role: clientRole }, window.location.origin);
+					if (machineTrouble) updateStatusDisplay();
 				} else if (action.startsWith('capture_demand,') && !isSharedMode) {
 					// The user's own toggle outranks the session, as in applyStartPolicy.
 					const [subject, wanted] = action.slice('capture_demand,'.length).split(',');

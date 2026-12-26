@@ -17,12 +17,12 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use parking_lot::Mutex;
 use pixelflux::encoders::Codec;
 use pixelflux::sink::Frame;
-use pixelflux::vnc::Password;
+use pixelflux::vnc::{Password, Trouble};
 use pixelflux::{CaptureSettings, ScreenCapture};
 
 use super::display::RemoteDisplay;
 use super::link::RemoteLink;
-use super::{FIRST_UPDATE, Machine, ONE_DISPLAY};
+use super::{FIRST_UPDATE, Machine, ONE_DISPLAY, word};
 use crate::clipboard::{Clipboard, CompositorClipboard, Payload, Policy};
 use crate::core::PRIMARY_DISPLAY;
 use crate::display::capture::{DisplayCapture as CaptureParams, populate_capture_settings};
@@ -571,12 +571,34 @@ async fn a_refused_login_is_told_and_not_sent_again_unasked() {
     page.say("STOP_VIDEO").await;
     page.say("START_VIDEO").await;
     let _reload = rig.owner("tab").await;
-    assert_eq!(*logins.lock(), 1);
+    // Twice the wait before a second attempt.
+    let until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < until {
+        assert_eq!(*logins.lock(), 1);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     rig.service.connect_machine_again().await;
     assert_eq!(
         (told().as_str(), *logins.lock()),
         (r#"{"value":"login"}"#, 2)
     );
+}
+
+/// A word the page has no sentence for would be shown as no trouble at all.
+#[test]
+fn the_page_has_a_sentence_for_every_trouble() {
+    let page = include_str!("../../../../web/selkies-web-core/lib/machine-trouble.ts");
+    let (_, sentences) = page.split_once("const SENTENCES").expect("the sentences");
+    let (sentences, _) = sentences.split_once("};").expect("their end");
+    let words = sentences.lines().filter_map(|l| l.trim().split_once(": '"));
+    let words: Vec<&str> = words.map(|(word, _)| word).collect();
+    let troubles = [
+        Trouble::Away,
+        Trouble::Login,
+        Trouble::Certificate,
+        Trouble::Refused,
+    ];
+    assert_eq!(words, troubles.map(word));
 }
 
 /// The keyboard the shim types on, against the machine's.
