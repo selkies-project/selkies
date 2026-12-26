@@ -5,7 +5,7 @@
  */
 //! What stands in the fields, and writing in the one that has the focus.
 //!
-//! A field is one line of text by its id in [`UiState::fields`], and the field written in has a
+//! A field is one line of text, but the clipboard's box, by its id in [`UiState::fields`], and the field written in has a
 //! caret, a selection, and what an input method is composing ([`Editing`]). A native program sends
 //! keys and composition here; in a browser a real input element is written in over the drawn field,
 //! and the whole of its text and selection arrives at once ([`UiState::replace_text`]).
@@ -34,6 +34,8 @@ pub struct FieldView {
     pub ink: String,
     /// Whether what stands in it is not shown.
     pub secret: bool,
+    /// How many lines it shows; one of several takes line breaks.
+    pub lines: u8,
     /// Whether the interface is written from the right.
     pub right_to_left: bool,
     /// Whether it is used by touch.
@@ -42,6 +44,12 @@ pub struct FieldView {
 
 /// The longest text a field takes, in bytes.
 const LONGEST: usize = 64 * 1024;
+
+/// The box whose text is put on the session's clipboard, line breaks and all.
+pub const CLIPBOARD_BOX: &str = "clipboard:box";
+
+/// The longest text that box takes, in bytes.
+const LONGEST_COPY: usize = 1024 * 1024;
 
 /// Whether `c` belongs to the character before it: a mark that combines with it, a joiner, or a
 /// shade of an emoji.
@@ -105,10 +113,15 @@ impl UiState {
         self.fields.get(id).map_or("", String::as_str)
     }
 
-    /// Writes `text` into a field, one line of it.
+    /// Writes `text` into a field, as one line where it is not the clipboard's box.
     pub fn set_text(&mut self, id: &str, text: &str) {
-        let line: String = text.chars().filter(|c| !c.is_control()).collect();
-        let end = (0..=line.len().min(LONGEST))
+        let copy = id == CLIPBOARD_BOX;
+        let line: String = text
+            .chars()
+            .filter(|&c| !c.is_control() || (copy && matches!(c, '\n' | '\t')))
+            .collect();
+        let longest = if copy { LONGEST_COPY } else { LONGEST };
+        let end = (0..=line.len().min(longest))
             .rev()
             .find(|&at| line.is_char_boundary(at))
             .unwrap_or(0);
@@ -310,6 +323,14 @@ mod tests {
         state.replace_text("f", "한글", 1, 99);
         state.type_text("x");
         assert_eq!(state.text("f"), "x");
+    }
+
+    #[test]
+    fn the_clipboards_box_alone_keeps_its_line_breaks() {
+        let mut state = writing("one\n\ttwo\r\n\u{7}");
+        assert_eq!(state.text("f"), "onetwo");
+        state.set_text(CLIPBOARD_BOX, "one\n\ttwo\r\n\u{7}");
+        assert_eq!(state.text(CLIPBOARD_BOX), "one\n\ttwo\n");
     }
 
     #[test]

@@ -598,6 +598,8 @@ export class CoreBridge {
       case 'translucency': safeSetStorage(getPrefixedKey(PREF_TRANSLUCENCY_KEY), String(value)); break;
       default:
         if (!applyPick(session, key, value)) postToCore({ type: 'settings', settings: { [key]: value } });
+        // A switch of the clipboard's is in no state of the dashboard's that would have this told.
+        this.tell({ type: 'page_tools', tools: pageTools(session) });
     }
   }
 

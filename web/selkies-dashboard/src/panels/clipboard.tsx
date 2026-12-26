@@ -9,6 +9,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { ActionButton, SwitchRow, Clip } from "@/panels/controls";
 import { computeRenderableSettings, getLastClipboardContent, getLastServerSettings, getPrefixedKey, onCoreMessage, serverSettingsOf, storedBool, type ServerSetting, storeItem } from "@/utils";
+import { pickClipboardImage, sendClipboardImage } from "@/lib/clipboard-image";
 import { t } from "@/i18n";
 
 /**
@@ -22,40 +23,11 @@ import { t } from "@/i18n";
  * which the core persists). A
  * rejected non-image file is reported through the `fileUpload` warning channel
  * core-emitted clipboard skips use.
- *
- * The image picker belongs to the page, not to the view: the view unmounts the
- * moment its menu closes, and a picker unmounted with it never reports the
- * pick; the page outlives every menu.
  * @module
  */
 
-/** The page's image picker, created on first use and kept for the page's life. */
-let imagePicker: HTMLInputElement | null = null;
 /** The image picked last, shown again when the view mounts. */
 let lastPickedImage: File | null = null;
-
-/**
- * Opens the browser's file dialog for an image and hands the pick to
- * `onPicked`, whether or not the view that asked is still mounted.
- * @param onPicked Receives the chosen file.
- */
-function pickClipboardImage(onPicked: (file: File) => void): void {
-	if (!imagePicker) {
-		imagePicker = document.createElement('input');
-		imagePicker.type = 'file';
-		imagePicker.accept = 'image/*';
-		imagePicker.style.display = 'none';
-		document.body.appendChild(imagePicker);
-	}
-	const picker = imagePicker;
-	picker.onchange = () => {
-		const file = picker.files?.[0];
-		// Cleared so re-picking the same file fires a change event.
-		picker.value = '';
-		if (file) onPicked(file);
-	};
-	picker.click();
-}
 
 /**
  * Renders the clipboard text area, the binary-clipboard switch, and the image
@@ -167,26 +139,9 @@ export function Clipboard() {
 
 	/** Sends a picked image to the session clipboard, or reports a non-image. */
 	const handleImagePicked = (file: File) => {
-		if (!file.type.startsWith('image/')) {
-			window.postMessage({
-				type: 'fileUpload',
-				payload: {
-					status: 'warning',
-					fileName: 'clipboard-image',
-					message: t('notifications.clipboardImageRejected', {
-						name: file.name,
-						mime: file.type || 'unknown',
-					}),
-				},
-			}, window.location.origin);
-			return;
-		}
+		if (!sendClipboardImage(file)) return;
 		lastPickedImage = file;
 		setClipboardImage(file);
-		window.postMessage({
-			type: 'clipboardImageUpdate',
-			imageBlob: file,
-		}, window.location.origin);
 	};
 
 	// The preview draws the picked image rather than pointing an <img> at a URL

@@ -439,6 +439,34 @@ fn the_search_chord_is_the_sessions_while_the_interface_is_shut() {
 }
 
 #[test]
+fn a_text_written_in_the_clipboards_box_is_sent_whole() {
+    let off = |ui: &SelkiesUi| ui.scene().find("clipboard:send").map(|b| b.node.disabled);
+    for look in LOOKS {
+        for preset in ViewportPreset::ALL {
+            let place = format!("{look} {}", preset.as_str());
+            let mut ui = open_at(look, preset.metrics(), 4);
+            assert_eq!(off(&ui), None, "{place}: a program shares the device's own");
+            ui.state.device.browser = true;
+            ui.rebuild();
+            assert_eq!(off(&ui), Some(true), "{place}");
+            let text = "one\n\ttwo\nand a third that is longer than any phone is wide, by far\n";
+            ui.state.set_text("clipboard:box", text);
+            ui.rebuild();
+            assert_eq!(off(&ui), Some(false), "{place}");
+            // What scrolls is cut at the edge of its region on purpose.
+            let cut = [LayoutLintKind::FocusOccluded, LayoutLintKind::TextClipped];
+            let mut lints = ui.inspect().lints();
+            lints.retain(|lint| !cut.contains(&lint.kind));
+            assert!(lints.is_empty(), "{place}: {lints:?}");
+            let sent = ui.handle_input(&UiInput::Use {
+                id: "clipboard:send".to_owned(),
+            });
+            assert_eq!(sent, vec![UiCommand::SetClipboardText(text.to_owned())]);
+        }
+    }
+}
+
+#[test]
 fn a_job_half_done_says_so() {
     let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop1080p.metrics());
     let _ = press(&mut ui, "apps:open");

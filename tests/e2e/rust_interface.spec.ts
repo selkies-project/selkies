@@ -178,6 +178,19 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         res.check('a switch of the page\'s own is stored', (await stored(page, 'hide_on_blur')) === 'true');
         await press(page, 'set:hide_on_blur');
 
+        await press(page, 'tab:4');
+        await press(page, 'clipboard:box');
+        await page.keyboard.insertText('first line\nsecond');
+        await press(page, 'clipboard:send');
+        const copied = Buffer.from('first line\nsecond').toString('base64');
+        res.check('a text written in the clipboard\'s box goes to the session whole', await sent(page, copied));
+        const picked = chosen(page);
+        await press(page, 'tool:clipboard:picture');
+        res.check('a picture for it can be picked', await picked);
+        await press(page, 'set:enable_binary_clipboard');
+        res.check('but not where pictures are off', await shows(page, 'tool:clipboard:picture', true));
+        await press(page, 'set:enable_binary_clipboard');
+
         // What a screen reader has of it: the same controls as elements, used through them.
         const words = page.locator('.selkies-ui-words');
         const bitrate = words.locator('[data-id="set:video_bitrate"]');

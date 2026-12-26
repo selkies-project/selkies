@@ -14,9 +14,10 @@
 import { t } from '@/i18n';
 import { hostMonitorPanels } from '@/panels/host-monitors';
 import { pelorusPageURL } from '@/pelorus/page-url';
+import { pickClipboardImage, sendClipboardImage } from '@/lib/clipboard-image';
 import { PALETTE_CHORDS, PALETTE_KEYS } from '@/state/dashboard';
 import { getRoutePrefix } from '@/utils';
-import type { Session } from './session';
+import { picksOf, type Session } from './session';
 import type { WasmPageTool } from './wasm-bridge';
 
 /** One of the page's tools with what it does. */
@@ -44,6 +45,15 @@ function displayTools({ dashboard: d, displays }: Session): Tool[] {
   return tools;
 }
 
+/** What puts a picture on the session's clipboard, where it takes pictures. */
+function clipboardTools(session: Session): Tool[] {
+  if (!session.dashboard.renderable.binaryClipboard || picksOf(session).enable_binary_clipboard !== true) return [];
+  return [{
+    card: 'clipboard', id: 'clipboard:picture', name: t('clipboard.uploadImage'), on: null,
+    run: () => { pickClipboardImage(sendClipboardImage); },
+  }];
+}
+
 /** The keys a touch client lacks. */
 function keyTools({ dashboard: d }: Session): Tool[] {
   if (!d.isTouch || !d.renderable.softButtons) return [];
@@ -68,7 +78,9 @@ function pelorusTools({ dashboard: d }: Session): Tool[] {
   }];
 }
 
-const all = (session: Session): Tool[] => [...displayTools(session), ...keyTools(session), ...pelorusTools(session)];
+const all = (session: Session): Tool[] => [
+  ...displayTools(session), ...clipboardTools(session), ...keyTools(session), ...pelorusTools(session),
+];
 
 /**
  * The page's tools as they are now.

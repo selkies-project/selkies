@@ -409,7 +409,7 @@ impl SelkiesUi {
     pub fn field(&self) -> Option<FieldView> {
         let editing = self.state.editing.as_ref()?;
         let item = self.scene.find(&editing.id)?;
-        let What::Field { secret, .. } = item.node.what else {
+        let What::Field { secret, lines, .. } = item.node.what else {
             return None;
         };
         let [x, y, w, h] = field_box(&self.look, &item.node, item.rect);
@@ -423,6 +423,7 @@ impl SelkiesUi {
             size: self.look.body(),
             ink: format!("#{:02x}{:02x}{:02x}", ink.r, ink.g, ink.b),
             secret,
+            lines,
             right_to_left: self.state.locale.is_rtl(),
             touch: self.metrics.touch,
         })

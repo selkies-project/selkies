@@ -12,6 +12,7 @@ use crate::chord::Chord;
 use crate::contract::{
     ConnectionStatus, DisplayMode, InputOwnership, Rect, StreamKind, UiCommand, UiShellId,
 };
+use crate::field::CLIPBOARD_BOX;
 use crate::panels::hub::typed_host;
 use crate::state::{HubTab, LaunchProgress, ModalKind, StatsOverlayMode, UiState};
 use crate::tree::{Act, Node, What};
@@ -322,6 +323,14 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
         }
         "apps:installed_only" => state.apps.installed_only = !state.apps.installed_only,
         "apps:back" => state.apps.selected_app = None,
+        "clipboard:send" => {
+            let text = state.text(CLIPBOARD_BOX).to_owned();
+            return if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![UiCommand::SetClipboardText(text)]
+            };
+        }
         "clipboard:copy_local" => return vec![UiCommand::CopyClipboardSecret],
         "session:return_hub" => {
             to_hub(state);

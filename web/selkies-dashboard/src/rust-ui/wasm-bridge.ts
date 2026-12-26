@@ -243,6 +243,8 @@ export interface WasmField {
   size: number;
   ink: string;
   secret: boolean;
+  /** How many lines it shows; one of several takes line breaks. */
+  lines: number;
   right_to_left: boolean;
   touch: boolean;
 }
@@ -251,7 +253,7 @@ export interface WasmField {
 function isField(value: unknown): value is WasmField {
   return hasFields(value, {
     id: 'string', name: 'string', text: 'string', size: 'number', ink: 'string', secret: 'boolean',
-    right_to_left: 'boolean', touch: 'boolean',
+    lines: 'number', right_to_left: 'boolean', touch: 'boolean',
   }) && 'rect' in value && Array.isArray(value.rect) && value.rect.length === 4;
 }
 
@@ -269,7 +271,7 @@ export interface WasmPageNotice {
 /** Something the page itself can do (`PageTool` in `crates/selkies-ui/src/state.rs`). */
 export interface WasmPageTool {
   /** The card it belongs to. */
-  card: 'displays' | 'keys' | 'pelorus';
+  card: 'displays' | 'clipboard' | 'keys' | 'pelorus';
   id: string;
   name: string;
   /** Whether it is on, or null where it only does something. */

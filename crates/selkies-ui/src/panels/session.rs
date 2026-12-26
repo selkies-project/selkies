@@ -10,6 +10,7 @@ use serde_json::json;
 
 use super::{Make, known_as, leave, stream};
 use crate::contract::{SessionRole, UiCommand, UiShellId};
+use crate::field::CLIPBOARD_BOX;
 use crate::icons::ui as icon;
 use crate::state::{GRAB_SHORTCUT_PRESETS, MediaPlayerInfo, StatsOverlayMode, Told};
 use crate::theme::Translucency;
@@ -26,6 +27,9 @@ const CHORDS: [(&str, &str); 5] = [
         "Ctrl + Shift + Left Click",
     ),
 ];
+
+/// How much of a long text the clipboard's box draws, in characters.
+const BOX_SHOWS: usize = 600;
 
 /// The chords of a page alone: the program draws no gamepad.
 const PAGES: [&str; 1] = ["sections.shortcuts.toggleGamepad"];
@@ -479,6 +483,37 @@ fn clipboard(make: &Make<'_>) -> Vec<Node> {
     } else if !held.text.is_empty() {
         out.push(Node::text("clipboard:text", clean(&held.text), Prose::Body));
     }
+    // A program shares its device's own clipboard; a page may not be let at it.
+    if make.s.device.browser {
+        let written = make.s.text(CLIPBOARD_BOX);
+        let seen: String = written.chars().take(BOX_SHOWS).collect();
+        let mut field = Node::field(
+            CLIPBOARD_BOX,
+            make.words("sections.clipboard.title"),
+            seen,
+            Act::None,
+        )
+        .saying_while_empty(make.t.t("clipboard.inputPlaceholder"));
+        if let What::Field { lines, .. } = &mut field.what {
+            *lines = 3;
+        }
+        out.push(field);
+        let send = Node::button(
+            "clipboard:send",
+            make.words("sections.clipboard.upLabel"),
+            Act::named("clipboard:send"),
+        );
+        out.push(
+            send.with_icon(icon::CLIPBOARD)
+                .disabled_if(written.is_empty())
+                .sharing(150.0),
+        );
+    }
+    let own = make.s.page_tools.iter();
+    out.extend(own.filter(|tool| tool.card == "clipboard").map(|tool| {
+        let act = Act::Run(UiCommand::PageTool(tool.id.clone()));
+        Node::button(format!("tool:{}", tool.id), clean(&tool.name), act).sharing(150.0)
+    }));
     out
 }
 

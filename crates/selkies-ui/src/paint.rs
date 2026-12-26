@@ -1241,8 +1241,28 @@ impl Painter<'_> {
         if editing.is_none() {
             self.ring(node, rect, look.corners[2]);
         }
-        let inner = self.cut(rect, look.px(10.0), rect[2] - look.px(20.0));
+        let mut inner = self.cut(rect, look.px(10.0), rect[2] - look.px(20.0));
         let size = look.body();
+        if count > 1 {
+            // Its text starts at the top, where the page's own box has it while it is written in.
+            if !(self.state.device.browser && editing.is_some()) {
+                inner[1] += look.px(7.0);
+                let (words, ink) = if text.is_empty() {
+                    (empty, p.text_muted)
+                } else {
+                    (text, p.text_primary)
+                };
+                let most = usize::from(count);
+                let shown: Vec<String> = words
+                    .split('\n')
+                    .flat_map(|line| lines(Face::Regular, size, line, inner[2], most))
+                    .take(most)
+                    .collect();
+                inner[3] = size * 1.4 * shown.len() as f32;
+                self.paragraph(inner, size, Face::Regular, ink, &shown);
+            }
+            return;
+        }
         if text.is_empty() && editing.is_none_or(|e| e.composing.is_empty()) {
             self.write(
                 inner,
@@ -1260,17 +1280,6 @@ impl Painter<'_> {
                 words.to_owned()
             }
         };
-        if count > 1 {
-            let words = lines(
-                Face::Regular,
-                size,
-                &covered(text),
-                inner[2],
-                usize::from(count),
-            );
-            self.paragraph(inner, size, Face::Regular, p.text_primary, &words);
-            return;
-        }
         // The page's own input shows its text and its caret over the field while it is written in.
         if self.state.device.browser && editing.is_some() {
             return;
