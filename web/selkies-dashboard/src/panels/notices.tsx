@@ -144,8 +144,11 @@ const errMsg = stringOr(upload.message), code = stringOr(upload.code);
       if (status === 'start') {
         toast.loading(t('uploads.uploadingFile', { fileName }), { id: fileName });
       } else if (status === 'progress') {
-        // Shown, not said: a screen reader would read out every percent. The start and the end are said.
-        toast.loading(<span aria-live="off">{t('uploads.uploadingFileProgress', { fileName, progress })}</span>, { id: fileName });
+        // A progress bar to a screen reader, whose user sets how one is told; as text it would be read out at every percent.
+        toast.loading(
+          <span role="progressbar" aria-live="off" aria-label={t('uploads.uploadingFile', { fileName })} aria-valuenow={progress}>
+            <span aria-hidden>{t('uploads.uploadingFileProgress', { fileName, progress })}</span>
+          </span>, { id: fileName });
       } else if (status === 'end') {
         toast.success(t('uploads.uploadSuccessFile', { fileName }), { id: fileName });
       } else if (status === 'error') {
@@ -164,7 +167,11 @@ const errMsg = stringOr(upload.message), code = stringOr(upload.code);
 
 const isPoor = () => window.stream_client?.connection === "poor";
 
-/** The poor-connection mark; `ui_show_connection_indicator` hides it. */
+/**
+ * The poor-connection mark; `ui_show_connection_indicator` hides it. The live
+ * region around it is there all along, since a screen reader does not say what
+ * a region holds as it comes up.
+ */
 export function ConnectionIndicator() {
   const { renderable } = useDashboard();
   const [poor, setPoor] = useState(isPoor);
@@ -174,12 +181,15 @@ export function ConnectionIndicator() {
     window.addEventListener(STATS_EVENT, read);
     return () => window.removeEventListener(STATS_EVENT, read);
   }, []);
-  if (!poor || !renderable.connectionIndicator) return null;
   return (
-    <div role="status" className="connection-indicator pointer-events-none fixed left-5 z-[2040] flex select-none items-center gap-1.5 rounded-md bg-black/55 px-2.5 py-1 text-xs text-white"
-      style={{ bottom: "min(calc(var(--soft-keys-top, 0.75rem) + 0.5rem), calc(100% - 2.5rem))" }}>
-      <TriangleAlert className="size-3.5 shrink-0 text-[var(--stat-warn)]" aria-hidden />
-      {t("notifications.poorConnection")}
+    <div role="status">
+      {poor && renderable.connectionIndicator && (
+        <div className="connection-indicator pointer-events-none fixed left-5 z-[2040] flex select-none items-center gap-1.5 rounded-md bg-black/55 px-2.5 py-1 text-xs text-white"
+          style={{ bottom: "min(calc(var(--soft-keys-top, 0.75rem) + 0.5rem), calc(100% - 2.5rem))" }}>
+          <TriangleAlert className="size-3.5 shrink-0 text-[var(--stat-warn)]" aria-hidden />
+          {t("notifications.poorConnection")}
+        </div>
+      )}
     </div>
   );
 }

@@ -395,6 +395,9 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
         </DialogHeader>
 
         {error ? <p className="display-manager-error" role="alert">{error}</p> : null}
+        <p aria-live="polite" className="sr-only">
+          {loading ? t("sections.screen.displayLoading") : busy ? t("sections.screen.displayApplying") : ""}
+        </p>
 
         <div className="display-manager-body thin-scroll">
           {loading && !state ? (

@@ -2732,16 +2732,23 @@ async function scrollKeysBlock(host: Host): Promise<Checks> {
     return res;
 }
 
-/** Keeps in `window.__told` each text that comes up in the page where a screen reader says it by itself: in a live region that is not turned off. */
+/**
+ * Keeps in `window.__told` each text that comes up in the page where a screen reader says it by itself: in a live region that is not turned off,
+ * and that was there before the text or is an alert. One that comes up with the text in it goes to `window.__missed`.
+ */
 const TOLD_JS = `(() => {
     window.__told = [];
+    window.__missed = [];
+    let fresh = new Set();
     const said = (node) => {
         const element = node instanceof Element ? node : node.parentElement;
         const region = element?.closest('[aria-live], [role="alert"], [role="status"]');
         const text = (node.textContent ?? '').trim();
-        if (region && region.getAttribute('aria-live') !== 'off' && text && element.checkVisibility()) window.__told.push(text);
+        if (!region || region.getAttribute('aria-live') === 'off' || !text || !element.checkVisibility()) return;
+        (fresh.has(region) && !region.matches('[role="alert"]') ? window.__missed : window.__told).push(text);
     };
     new MutationObserver((changes) => {
+        fresh = new Set(changes.flatMap((change) => [...change.addedNodes]).flatMap((node) => node instanceof Element ? [node, ...node.querySelectorAll('*')] : []));
         for (const change of changes) {
             if (change.type === 'childList') change.addedNodes.forEach((node) => {
                 const own = node instanceof Element ? [node, ...node.querySelectorAll('*')] : [];
@@ -2767,7 +2774,7 @@ async function saidBlock(host: Host, mode: 'websockets' | 'webrtc'): Promise<Che
             const page = await ctx.newPage();
             await page.goto(url, { waitUntil: 'load' });
             await waitVideo(page, mode);
-            const first = await ev<string[]>(page, 'window.__told');
+            const first = await ev<string[]>(page, '[...window.__missed, ...window.__told]');
             res.check('the page says that it connects', first.some((text) => text.startsWith('Connecting')), first);
             const told = async (act: () => Promise<unknown>): Promise<string[]> => {
                 await ev(page, 'window.__told.length = 0');
@@ -2782,6 +2789,16 @@ async function saidBlock(host: Host, mode: 'websockets' | 'webrtc'): Promise<Che
                 await upload('end');
             });
             res.check('an upload is said as it starts and as it ends, not at each percent', uploaded.length === 2 && !uploaded.some((text) => text.includes('%')), uploaded);
+            await upload('progress', 40);
+            await sleep(500);
+            const cdp = await ctx.newCDPSession(page);
+            const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+            await cdp.detach();
+            const names = nodes.filter((node) => !node.ignored && /a\.txt/.test(String(node.name?.value))).map((node) => [node.role?.value, node.name?.value, node.value?.value].join());
+            res.check('its percent is a progress bar\'s, with the file\'s name, and no text', names.join('|') === 'progressbar,Uploading a.txt...,40', names);
+            const poor = await told(() => ev(page, `(() => { Object.defineProperty(window.stream_client ??= {}, 'connection', { configurable: true, get: () => 'poor', set: () => undefined });
+                window.dispatchEvent(new Event('selkies-stream-stats')); })()`));
+            res.check('a connection that turns poor is said', poor.includes('Poor connection'), [poor, await ev(page, 'window.__missed')]);
             await standInFolders(page);
             const manager = await openFileManager(page);
             const denied = await told(() => manager.getByRole('button', { name: 'locked' }).first().click());

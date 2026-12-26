@@ -103,7 +103,7 @@ function localRepository(folder: string): string {
 const spinning = async (page: Page): Promise<boolean> => (await page.locator('[role="dialog"] button:has(svg.animate-spin)').count()) > 0;
 const has = async (page: Page, selector: string): Promise<boolean> => (await page.locator(selector).count()) > 0;
 
-/** The keyboard opens an app: Tab from the search box comes to its tile, named by the app, and Enter shows it. */
+/** The keyboard opens an app: Tab from the search box comes to its tile, named by the app, and Enter shows it. A search without results is said, in a region there before it. */
 async function keyboardOpensTile(page: Page, res: Checks): Promise<void> {
     const dialog = page.locator('[role="dialog"]');
     await dialog.locator('input[type="text"]').first().focus();
@@ -119,6 +119,13 @@ async function keyboardOpensTile(page: Page, res: Checks): Promise<void> {
     const shown = (await back.count()) > 0;
     res.check('and Enter opens it', shown);
     if (shown) await back.click();
+    await sleep(500);
+    await page.evaluate(() => { document.querySelectorAll('[role="dialog"] [aria-live="polite"]').forEach((region) => { region.setAttribute('data-was-there', ''); }); });
+    const search = dialog.locator('input[type="text"]').first();
+    await search.fill('nothing is called so');
+    const said = dialog.locator('[data-was-there]:has-text("No apps found")');
+    res.check('a search that finds nothing is said', await said.waitFor({ timeout: 3000 }).then(() => true, () => false), await dialog.getByText('No apps found').count());
+    await search.fill('');
     await sleep(500);
 }
 

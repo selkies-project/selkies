@@ -655,46 +655,47 @@ const parsedData = { include: Array.isArray(listed) ? listed.filter(isApp) : [] 
                                 </div>
                             ) : (
                                 <div key="grid" className="grid grid-cols-3 gap-3 animate-in fade-in-0 duration-300 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8">
-                                    {filteredApps.length > 0 ? (
-                                        filteredApps.map(app => {
-                                            const job = jobForApp(apps, app.name);
-                                            const pending = job && !jobFinished(job) ? job : null;
-                                            return (
-                                                <Card
-                                                    key={app.name}
-                                                    size="sm"
-                                                    className="group/tile relative cursor-pointer transition-colors hover:bg-accent/50 hover:ring-primary/30 [content-visibility:auto] [contain-intrinsic-size:auto_7rem]"
-                                                    onClick={() => setSelectedApp(app)}
-                                                >
-                                                    {/* What the keyboard and a screen reader press: its click is the tile's own. */}
-                                                    <button type="button" aria-label={app.full_name} aria-describedby={`app-state-${app.name}`}
-                                                        className="pointer-events-none absolute inset-0 rounded-xl outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring" />
-                                                    {pending ? (
-                                                        <span id={`app-state-${app.name}`} className="absolute top-1.5 right-1.5">
-                                                            <JobStateIcon job={pending} />
-                                                        </span>
-                                                    ) : isAppInstalled(app.name) && (
-                                                        <span id={`app-state-${app.name}`} className="absolute top-1.5 right-1.5 flex size-4 items-center justify-center rounded-full bg-primary text-primary-foreground">
-                                                            <Check className="size-2.5" />
-                                                            <span className="sr-only">{t('appsModal.installedBadge')}</span>
-                                                        </span>
-                                                    )}
-                                                    <CardContent className="flex flex-col items-center gap-2">
-                                                        <AppIcon app={app} src={catalog.icon(app.icon)} className="size-10 object-contain" />
-                                                        <CardTitle className="line-clamp-2 text-center text-xs group-hover/tile:text-primary">
-                                                            {app.full_name}
-                                                        </CardTitle>
-                                                    </CardContent>
-                                                    {pending?.progress != null && <JobProgress job={pending} percent={pending.progress} className="absolute inset-x-2 bottom-1.5 h-0.5" />}
-                                                </Card>
-                                            );
-                                        })
-                                    ) : (
-                                        <div aria-live="polite" className="col-span-full flex flex-col items-center justify-center gap-3 py-16 text-center">
-                                            <SearchX className="size-8 text-muted-foreground/50" />
-                                            <p className="text-muted-foreground">{t('appsModal.noAppsFound')}</p>
-                                        </div>
-                                    )}
+                                    {filteredApps.map(app => {
+                                        const job = jobForApp(apps, app.name);
+                                        const pending = job && !jobFinished(job) ? job : null;
+                                        return (
+                                            <Card
+                                                key={app.name}
+                                                size="sm"
+                                                className="group/tile relative cursor-pointer transition-colors hover:bg-accent/50 hover:ring-primary/30 [content-visibility:auto] [contain-intrinsic-size:auto_7rem]"
+                                                onClick={() => setSelectedApp(app)}
+                                            >
+                                                {/* What the keyboard and a screen reader press: its click is the tile's own. */}
+                                                <button type="button" aria-label={app.full_name} aria-describedby={`app-state-${app.name}`}
+                                                    className="pointer-events-none absolute inset-0 rounded-xl outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring" />
+                                                {pending ? (
+                                                    <span id={`app-state-${app.name}`} className="absolute top-1.5 right-1.5">
+                                                        <JobStateIcon job={pending} />
+                                                    </span>
+                                                ) : isAppInstalled(app.name) && (
+                                                    <span id={`app-state-${app.name}`} className="absolute top-1.5 right-1.5 flex size-4 items-center justify-center rounded-full bg-primary text-primary-foreground">
+                                                        <Check className="size-2.5" />
+                                                        <span className="sr-only">{t('appsModal.installedBadge')}</span>
+                                                    </span>
+                                                )}
+                                                <CardContent className="flex flex-col items-center gap-2">
+                                                    <AppIcon app={app} src={catalog.icon(app.icon)} className="size-10 object-contain" />
+                                                    <CardTitle className="line-clamp-2 text-center text-xs group-hover/tile:text-primary">
+                                                        {app.full_name}
+                                                    </CardTitle>
+                                                </CardContent>
+                                                {pending?.progress != null && <JobProgress job={pending} percent={pending.progress} className="absolute inset-x-2 bottom-1.5 h-0.5" />}
+                                            </Card>
+                                        );
+                                    })}
+                                    <div aria-live="polite" className="contents">
+                                        {filteredApps.length === 0 && (
+                                            <div className="col-span-full flex flex-col items-center justify-center gap-3 py-16 text-center">
+                                                <SearchX className="size-8 text-muted-foreground/50" />
+                                                <p className="text-muted-foreground">{t('appsModal.noAppsFound')}</p>
+                                            </div>
+                                        )}
+                                    </div>
                                 </div>
                             )
                         )}

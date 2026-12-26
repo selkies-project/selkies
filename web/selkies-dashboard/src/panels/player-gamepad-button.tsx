@@ -59,7 +59,7 @@ export function NoGamepadsNotice() {
     if (!shown) return null;
     return (
         <p
-            role="status"
+            role="alert"
             className="no-gamepads-notice"
             style={{
                 position: 'fixed',
