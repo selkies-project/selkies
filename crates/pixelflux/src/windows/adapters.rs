@@ -80,6 +80,12 @@ pub(crate) fn list() -> Vec<Listed> {
         .collect()
 }
 
+/// Whether the machine has a GPU: an adapter that is not the system's software renderer, as which a
+/// virtual machine's plain display is listed too.
+pub fn gpu_present() -> bool {
+    list().iter().any(|listed| !listed.adapter.software)
+}
+
 /// The adapter at `index`.
 pub(crate) fn at(index: i32) -> Option<Listed> {
     list().into_iter().find(|a| a.adapter.index == index)

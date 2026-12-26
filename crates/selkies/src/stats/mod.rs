@@ -121,6 +121,7 @@ pub fn stats_request(message: &str) -> Option<bool> {
 /// control device of a container given the card without its graphics stack, where NVENC
 /// still encodes. A GPU on the machine that the container was not given is, from in here,
 /// no GPU.
+#[cfg(target_os = "linux")]
 pub fn gpu_present() -> bool {
     let render_node = std::fs::read_dir("/dev/dri")
         .map(|entries| {
@@ -131,6 +132,10 @@ pub fn gpu_present() -> bool {
         .unwrap_or(false);
     render_node || std::path::Path::new("/dev/nvidiactl").exists()
 }
+
+/// Whether the machine has a GPU.
+#[cfg(windows)]
+pub use pixelflux::windows::gpu_present;
 
 /// Whether a session with this encoder should be encoding on a GPU: there is one, it has an
 /// engine for the codec, and the session asked for it, which JPEG never does and any other
@@ -790,6 +795,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn gpu_presence_is_what_the_device_nodes_say() {
         let nodes = std::fs::read_dir("/dev/dri")

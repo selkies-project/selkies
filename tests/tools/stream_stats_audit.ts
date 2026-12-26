@@ -181,6 +181,11 @@ check('the encoder row names the GPU and its node', rowOf(rows, 'encoder').detai
 rows = streamRows({ ...hardware, zero_copy: true, capture: 'DRI3', capture_reason: '' }, client, null, words);
 check('zero-copy is good', rowOf(rows, 'capture').status === 'good' && rowOf(rows, 'capture').value.includes('Zero-copy'));
 
+for (const [backend, name] of [['x11', 'X11'], ['wayland', 'Wayland'], ['windows', 'Windows'], ['vnc', 'VNC']]) {
+  rows = streamRows({ ...hardware, backend }, client, null, words);
+  check(`a ${backend} capture is called ${name}`, rowOf(rows, 'capture').value.startsWith(`${name} \u00b7 `), rowOf(rows, 'capture').value);
+}
+
 rows = streamRows({ ...info, backend: 'wayland', capture: 'readback', renderer: 'pixman', renderer_reason: 'no render node' },
   client, null, words);
 check('a Wayland session rendering in software that asked for hardware warns', rowOf(rows, 'capture').status === 'warn'

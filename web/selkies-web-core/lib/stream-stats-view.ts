@@ -59,6 +59,9 @@ export interface StreamWords {
 
 const CODEC_NAMES: Record<string, string> = { h264: 'H.264', h265: 'H.265', hevc: 'H.265', av1: 'AV1', vp8: 'VP8', vp9: 'VP9', jpeg: 'JPEG' };
 
+/** What a capture takes its pictures from, as the server names it. */
+const CAPTURE_NAMES: Record<string, string> = { wayland: 'Wayland', x11: 'X11', windows: 'Windows', vnc: 'VNC' };
+
 /** @param codec @returns */
 const codecName = (codec: string): string => CODEC_NAMES[String(codec || '').toLowerCase()] || String(codec || '').toUpperCase();
 /** @param path @returns */
@@ -101,7 +104,7 @@ function captureRow(info: StreamInfo | null): StreamRow {
   return {
     key: 'capture',
     status: info.zero_copy ? 'good' : (readbackToGpu || renderedInSoftware) ? 'warn' : 'neutral',
-    value: joined([wayland ? 'Wayland' : 'X11', path]),
+    value: joined([CAPTURE_NAMES[info.backend] || info.backend, path]),
     detail: !wayland ? '' : software ? 'Pixman (software rendering)'
       : joined([`GL on ${nodeName(info.render_node || '')}`, info.render_gpu]),
     reason: sentence(renderedInSoftware ? info.renderer_reason : readbackToGpu ? info.capture_reason : ''),
