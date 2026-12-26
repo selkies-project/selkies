@@ -25,24 +25,25 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
 
 const json = (status: number, body: Record<string, unknown>): UploadAnswer => ({ status, body: JSON.stringify(body) });
 const there = json(200, { status: 'success', bytes: 4 });
-const goesOn = json(202, { status: 'delivering', delivery: 'd1', bytes: 4 });
+const goesOn = json(202, { status: 'delivering', delivery: 'd1', bytes: 4, waits: false });
+const queued = json(202, { status: 'delivering', delivery: 'd1', bytes: 4, waits: true });
 const locked = "the virtual machine's session is locked";
 const nobody: UploadAnswer = { status: 0, body: '' };
 const proxy: UploadAnswer = { status: 504, body: '<html>Gateway Time-out</html>' };
 
 /** Sees an upload through whose questions are answered with `answers`, and says how that went. */
-async function through(first: UploadAnswer, ...answers: UploadAnswer[]): Promise<{ end: string; asked: string[]; waited: number }> {
+async function through(first: UploadAnswer, ...answers: UploadAnswer[]): Promise<{ end: string; asked: string[]; told: string }> {
   const asked: string[] = [];
-  let waited = 0;
+  const told: string[] = [];
   const ask = (delivery: string): Promise<UploadAnswer> => {
     asked.push(delivery);
     return Promise.resolve(answers.shift() ?? nobody);
   };
   try {
-    await seeThrough(first, ask, () => { waited++; }, 0);
-    return { end: 'there', asked, waited };
+    await seeThrough(first, ask, (waits) => { told.push(waits ? 'waits' : 'goes'); }, 0);
+    return { end: 'there', asked, told: told.join() };
   } catch (error) {
-    return { end: error instanceof Error ? error.message : String(error), asked, waited };
+    return { end: error instanceof Error ? error.message : String(error), asked, told: told.join() };
   }
 }
 
@@ -52,12 +53,12 @@ check('and so is an answer that is no object', refusalOf({ status: 500, body: 'n
 check('a reason is shown up to a length', refusalOf(json(500, { message: 'x'.repeat(9000) })).length === 300);
 
 {
-  const { end, asked, waited } = await through(there);
-  check('a file in place has ended', end === 'there' && asked.length === 0 && waited === 0);
+  const { end, asked, told } = await through(there);
+  check('a file in place has ended', end === 'there' && asked.length === 0 && told === '');
 }
 {
-  const { end, asked, waited } = await through(goesOn, goesOn, goesOn, there);
-  check('one on its way is asked for until it is there', end === 'there' && asked.join() === 'd1,d1,d1' && waited === 3, `${end}, ${asked.join()}, ${waited}`);
+  const { end, asked, told } = await through(queued, queued, goesOn, there);
+  check('one on its way is asked for until it is there', end === 'there' && asked.join() === 'd1,d1,d1' && told === 'waits,waits,goes', `${end}, ${asked.join()}, ${told}`);
 }
 {
   const { end } = await through(goesOn, goesOn, json(502, { message: locked, status: 'error' }));

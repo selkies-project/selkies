@@ -73,6 +73,7 @@ use axum::response::{IntoResponse, Response};
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::{Map, Value as Json, json};
+use tokio::sync::oneshot;
 
 pub use confine::{FileRoot, WalkError, file_parts};
 pub use pacing::{
@@ -174,12 +175,17 @@ pub trait Recipient: Send + Sync {
     /// The reason, for the page.
     fn ready(&self) -> Result<(), String>;
     /// Hand over the upload `name` under the root, however long that takes; the page is told that it
-    /// goes on, and not that it has ended before.
+    /// goes on, and not that it has ended before. `begun` is told once it no longer waits for
+    /// others before it.
     ///
     /// # Errors
     ///
     /// Why it was not taken, for the page.
-    fn deliver<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), String>>;
+    fn deliver<'a>(
+        &'a self,
+        name: &'a str,
+        begun: oneshot::Sender<()>,
+    ) -> BoxFuture<'a, Result<(), String>>;
 }
 
 /// What the routes reach outside this module; the integrator fills it in.

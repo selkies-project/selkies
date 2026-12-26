@@ -25,8 +25,8 @@
 //! the rest of the socket, and the messages after it only say what has arrived.
 //! Binary messages follow at once, each the page's clock as it is sent, a little-endian double,
 //! then the next bytes of the file. The page sends all it may, since bytes it kept back would be
-//! waited for. `{"delivering": bytes}` says, now and then, that the file is all here and on its way
-//! to whom it is for ([`super::delivery`]). `{"done": bytes}` says the file is in place and the socket free for the next one,
+//! waited for. `{"delivering": bytes, "waits"}` says, now and then, that the file is all here and on its way
+//! to whom it is for, or `waits` for others before it ([`super::delivery`]). `{"done": bytes}` says the file is in place and the socket free for the next one,
 //! and `{"error", "status"}` that the upload was refused or failed, with what the `POST` would
 //! have answered, before the socket closes.
 //!
@@ -276,7 +276,7 @@ where
             line.heard = Instant::now();
             return Ok(ended);
         }
-        let goes_on = json!({"delivering": delivery.bytes});
+        let goes_on = json!({"delivering": delivery.bytes, "waits": delivery.waits()});
         line.say(Message::text(goes_on.to_string())).await?;
         wait = delivery::ASK;
     }
@@ -504,9 +504,13 @@ mod tests {
         fn deliver<'a>(
             &'a self,
             name: &'a str,
+            begun: tokio::sync::oneshot::Sender<()>,
         ) -> futures::future::BoxFuture<'a, Result<(), String>> {
             Box::pin(async move {
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                // Its turn comes between two of the page's reports.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let _ = begun.send(());
+                tokio::time::sleep(Duration::from_secs(30)).await;
                 (name != "no.bin").then_some(()).ok_or("full".to_string())
             })
         }
@@ -527,8 +531,10 @@ mod tests {
             open(&mut page, name, 4).await;
             bytes(&mut page, b"data").await;
             let begun = Instant::now();
-            for _ in 0..3 {
-                assert_eq!(answered(&mut page).await, json!({"delivering": 4}));
+            for (waits, at) in [(true, 2), (true, 22), (false, 30), (false, 50)] {
+                let told = answered(&mut page).await;
+                assert_eq!(told, json!({"delivering": 4, "waits": waits}));
+                assert_eq!(begun.elapsed().as_secs(), at);
             }
             let answer = answered(&mut page).await;
             assert!(answer == last || answer["error"] == last, "{answer}");

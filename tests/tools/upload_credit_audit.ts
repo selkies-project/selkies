@@ -140,10 +140,10 @@ const data = new Uint8Array(3 * 1024 * 1024 + 123).map((_, i) => (i * 7) % 251);
   const { socket, reports } = start(new Blob([data.subarray(0, 1000)]));
   socket.tell({ limit: 1400, message: 1400, arrived: 0 });
   await settle();
-  socket.tell({ delivering: 1000 });
-  socket.tell({ delivering: 1000 });
-  const waits = reports.filter((r) => r.type === 'delivering').length;
-  check('a file the server hands on is said to be, and has not ended', waits === 2 && !reports.some((r) => r.type === 'done'), JSON.stringify(reports));
+  socket.tell({ delivering: 1000, waits: true });
+  socket.tell({ delivering: 1000, waits: false });
+  const waits = reports.flatMap((r) => (r.type === 'delivering' ? [r.waits] : []));
+  check('a file the server hands on is said to wait or to go, and has not ended', waits.join() === 'true,false' && !reports.some((r) => r.type === 'done'), JSON.stringify(reports));
   socket.tell({ done: 1000 });
   check('until it is there', reports.at(-1)?.type === 'done');
 }

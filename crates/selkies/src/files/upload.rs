@@ -940,11 +940,14 @@ mod tests {
         fn deliver<'a>(
             &'a self,
             name: &'a str,
+            begun: tokio::sync::oneshot::Sender<()>,
         ) -> futures::future::BoxFuture<'a, Result<(), String>> {
             let full = self.full.load(std::sync::atomic::Ordering::Relaxed);
             self.got.lock().push(name.to_string());
             Box::pin(async move {
-                tokio::time::sleep(self.slow).await;
+                tokio::time::sleep(self.slow / 2).await;
+                let _ = begun.send(());
+                tokio::time::sleep(self.slow / 2).await;
                 (!full).then_some(()).ok_or("full".to_string())
             })
         }
@@ -1023,6 +1026,7 @@ mod tests {
             let begun = tokio::time::Instant::now();
             let (told, body) = post(vec![("x-upload-path", "a.txt")], Who::Controller).await;
             assert_eq!((told, &body["status"]), (202, &json!("delivering")));
+            assert_eq!(body["waits"], true);
             let id: &'static str = body["delivery"].as_str().unwrap().to_string().leak();
             assert_eq!(
                 post(vec![("x-upload-delivery", id)], Who::Viewer).await.0,
@@ -1036,6 +1040,7 @@ mod tests {
                 if answer.0 != 202 {
                     break answer;
                 }
+                assert_eq!(answer.1["waits"], begun.elapsed().as_secs() < 150);
                 answers += 1;
             };
             assert!(begun.elapsed().as_secs() >= 300 && answers > 10);

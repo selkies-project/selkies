@@ -150,7 +150,7 @@ const errMsg = stringOr(upload.message), code = stringOr(upload.code);
             <span aria-hidden>{t('uploads.uploadingFileProgress', { fileName, progress })}</span>
           </span>, { id: fileName });
       } else if (status === 'delivering') {
-        toast.loading(t('uploads.deliveringFile', { fileName }), { id: fileName });
+        toast.loading(t(upload.waits === true ? 'uploads.waitingFile' : 'uploads.deliveringFile', { fileName }), { id: fileName });
       } else if (status === 'end') {
         toast.success(t('uploads.uploadSuccessFile', { fileName }), { id: fileName });
       } else if (status === 'error') {
