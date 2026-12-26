@@ -65,6 +65,10 @@ const GOODBYE: Duration = Duration::from_millis(500);
 const SILENT: Duration = Duration::from_secs(3);
 /// How often reports go out.
 const REPORT_S: f64 = 1.0;
+/// How often the way of the camera to the server is looked at, and the least it is taken to send in
+/// bits a second, for what is sent again of the last frames after it went still.
+const CAMERA_LOOK: Duration = Duration::from_millis(500);
+const CAMERA_LEAST: f64 = 200_000.0;
 /// The packets of the data channel's association that may wait.
 const PACKETS: usize = 4096;
 /// The candidates taken ahead of the offer.
@@ -287,6 +291,8 @@ pub(super) struct Peer {
     /// What is said on the channel, in order, by a task of its own.
     says: Option<mpsc::UnboundedSender<Said>>,
     frames: u16,
+    /// The bytes of the camera since its way was last looked at.
+    filmed: usize,
     hears: bool,
 }
 
@@ -401,6 +407,7 @@ impl Peer {
             channel: None,
             says: None,
             frames: 0,
+            filmed: 0,
             hears: config.display_id == PRIMARY_DISPLAY_ID,
         };
         peer.tracks(&session);
@@ -523,6 +530,8 @@ impl Peer {
         let mut look = tokio::time::interval(LOOK);
         look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut report_at = Instant::now();
+        let mut looked_at = Instant::now();
+        self.look_at_the_way(CAMERA_LOOK);
         let mut drain_at: Option<f64> = None;
         loop {
             let drain =
@@ -577,8 +586,25 @@ impl Peer {
                         report_at = Instant::now();
                         self.report();
                     }
+                    if looked_at.elapsed() >= CAMERA_LOOK {
+                        self.look_at_the_way(looked_at.elapsed());
+                        looked_at = Instant::now();
+                    }
                 }
             }
+        }
+    }
+
+    /// Holds what is sent again of the camera to a part of what it sent in the `time` since the last
+    /// look. Each packet is sent twice for every time the server misses it, and on a link narrower
+    /// than the camera most of those are lost as well: without a bound they took seven times what the
+    /// camera did, and all else on that way waited behind them.
+    fn look_at_the_way(&mut self, time: Duration) {
+        let filmed = std::mem::take(&mut self.filmed) as f64 * 8.0 / time.as_secs_f64();
+        let window = self.paced.twcc_state().take_window(clock::monotonic());
+        if let Some(webcam) = &mut self.webcam {
+            let arrives = window.map(|window| window.goodput_bps as f64);
+            webcam.set_repair_budget(Some(filmed.max(CAMERA_LEAST)), arrives);
         }
     }
 
@@ -913,6 +939,7 @@ impl Peer {
             codec: Some(codec),
             ..EncodedFrame::default()
         };
+        self.filmed += frame.data.len();
         sender.push_frame(frame, &mut self.paced, now);
     }
 }
