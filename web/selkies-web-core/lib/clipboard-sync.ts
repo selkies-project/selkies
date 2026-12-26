@@ -479,6 +479,9 @@ export function createTaggedClipboardFetch(): TaggedClipboardFetch {
  */
 const EXPLICIT_PRECEDENCE_MS = 1000;
 
+/** Whether a skipped send left the session without the content for want of a connection. */
+const neverLeft = (code: string | null): boolean => code === 'clipboardSkipNotConnected' || code === 'clipboardSkipSendFailed';
+
 /** What the local clipboard is known to hold right after a push the user asked for. */
 const PREDATES_EXPLICIT = Symbol('predates an explicit push');
 
@@ -631,7 +634,7 @@ export function createLocalClipboardSender({
                 if (res.kind !== 'image' && clipboardSync.echoes(res.text)) return;
                 let skipped = null as string | null;
                 await sendClipboardData(payload!, mime, (reason: string, code: string): void => { skipped = code || reason; });
-                if (skipped === 'clipboardSkipNotConnected' || skipped === 'clipboardSkipSendFailed') {
+                if (neverLeft(skipped)) {
                     clipboardSync.forgetLocal(localSig);
                     readAgainOnConnect = true;
                     return;
@@ -2086,7 +2089,8 @@ export function createClipboardGestures({
      * itself: where the markup has text the text goes, by the rule
      * `readLocalClipboard` follows. Only content the page has not seen on the local clipboard
      * is sent: what it has seen there is older than whatever the session took
-     * since, an upload or a copy made in the session.
+     * since, an upload or a copy made in the session. A copy that found no
+     * connection counts as unseen, so the next paste sends it.
      * @param event
      */
     function onPaste(event: ClipboardEvent): void {
@@ -2117,10 +2121,13 @@ export function createClipboardGestures({
         }
         const earlier = pasteSendInFlight;
         const sending = content.then(async ([data, mime]: [string | ArrayBuffer, string]): Promise<void> => {
-            if (!clipboardSync.noteLocal(await clipboardSync.localSig(data, mime))) return;
+            const localSig = await clipboardSync.localSig(data, mime);
+            if (!clipboardSync.noteLocal(localSig)) return;
             clipboardSync.startSend();
             if (typeof data === 'string' && clipboardSync.echoes(data)) return;
-            await sendClipboardData(data, mime);
+            await sendClipboardData(data, mime, (_reason: string, code: string): void => {
+                if (neverLeft(code)) clipboardSync.forgetLocal(localSig);
+            });
         }).catch((err: Error | null): void => console.warn(`Paste could not reach the session: ${err && err.name}`))
             .then(async (): Promise<void> => { await earlier; });
         pasteSendInFlight = sending;

@@ -7328,7 +7328,7 @@ function initWebsockets(): void {
   const clipboardGestures = createClipboardGestures({
     isChromium,
     clipboardSync,
-    sendClipboardData: (data: string | ArrayBuffer, mime: string | undefined): Promise<void> => sendClipboardData(data, mime),
+    sendClipboardData: (data: string | ArrayBuffer, mime: string | undefined, onSkip: ClipboardSkip | null | undefined): Promise<void> => sendClipboardData(data, mime, onSkip),
     canSync: (): boolean => !isSharedMode && !!window.clipboard_enabled && clipboard_seamless,
     canRead: (): boolean => !!clipboard_in_enabled,
     canWrite: (): boolean => !!clipboard_out_enabled,
