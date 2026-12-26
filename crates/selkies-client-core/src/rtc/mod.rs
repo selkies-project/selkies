@@ -15,6 +15,7 @@
 
 mod awaited;
 pub mod messages;
+mod motion;
 pub mod signaling;
 
 mod peer;

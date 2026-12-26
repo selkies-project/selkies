@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -44,6 +45,7 @@ use tokio_websockets::{CloseCode, Message};
 
 use super::awaited::{Awaited, Due};
 use super::messages::{self, picture, said, samples, sound, verbs};
+use super::motion::{Motion, Say};
 use super::signaling::{Signal, Signaling};
 use crate::decode::{Abilities, StreamFormat};
 use crate::link::{CameraWay, Incoming, Link, LinkError};
@@ -56,9 +58,12 @@ use crate::ws::protocol::{
 };
 use crate::ws::session::Ending;
 
-/// The channel the server opens for the session's messages; the one beside it, for the pointer's
-/// motion without order, is not needed to say everything.
+/// The channels the server opens: for the session's messages, and for the pointer's motion, which
+/// keeps no order.
 const INPUT: &str = "input";
+const POINTER: &str = "pointer";
+/// How much may wait on the pointer's channel before motion goes out more rarely.
+const BACKED_UP: usize = 16 * 1024;
 /// How often the peer is looked after, and how long it may say nothing before it counts as silent.
 /// Its reports come twice a second at the least.
 const LOOK: Duration = Duration::from_millis(250);
@@ -173,7 +178,10 @@ fn codec_parameters(codec: &selkies_rtc::sdp::Codec) -> CodecParameters {
 
 /// Leaves out the video codecs no decoder here shows, each with what repairs it, so that the server
 /// answers with one that is shown. Where that is none all stay, and the picture says so itself.
+/// Forward error correction goes too: nothing here repairs a packet with it, and a server that was
+/// told otherwise spends part of the rate on it as soon as packets are lost.
 fn keep_shown(codecs: &mut Vec<selkies_rtc::sdp::Codec>, ours: &Abilities) {
+    codecs.retain(|codec| !codec.mime_type.eq_ignore_ascii_case("video/flexfec-03"));
     let hidden: Vec<String> = VideoCodec::VIDEO
         .into_iter()
         .filter(|codec| !ours.shows(StreamFormat::plain(*codec)))
@@ -292,6 +300,10 @@ pub(super) struct Peer {
     channel: Option<DataChannel>,
     /// What is said on the channel, in order, by a task of its own.
     says: Option<mpsc::UnboundedSender<Said>>,
+    /// The same for the pointer's motion, and whether its channel is backed up.
+    moves: Option<mpsc::UnboundedSender<Said>>,
+    backed_up: Arc<AtomicBool>,
+    motion: Motion,
     frames: u16,
     /// The bytes of the camera since its way was last looked at.
     filmed: usize,
@@ -409,6 +421,9 @@ impl Peer {
             events: None,
             channel: None,
             says: None,
+            moves: None,
+            backed_up: Arc::default(),
+            motion: Motion::default(),
             frames: 0,
             filmed: 0,
             hears: config.display_id == PRIMARY_DISPLAY_ID,
@@ -541,6 +556,8 @@ impl Peer {
         loop {
             let drain =
                 drain_at.map(|at| Duration::from_secs_f64((at - clock::monotonic()).max(0.0)));
+            let moves = self.motion.due(self.backed_up.load(Ordering::Relaxed));
+            let moves = moves.map(|due| due.saturating_duration_since(Instant::now()));
             tokio::select! {
                 packet = self.io.incoming.recv() => match packet {
                     Some(packet) => self.packet(packet),
@@ -580,6 +597,11 @@ impl Peer {
                     }
                     self.outgoing(message);
                     drain_at = self.paced.drain(clock::monotonic());
+                }
+                () = sleep(moves), if moves.is_some() => {
+                    if let Some(said) = self.motion.flush(Instant::now()) {
+                        self.point(said);
+                    }
                 }
                 () = sleep(drain), if drain.is_some() => {
                     drain_at = self.paced.drain(clock::monotonic());
@@ -839,6 +861,24 @@ impl Peer {
                     let _ = opened.send(());
                 }
             }
+            SctpEvent::ChannelOpened(id, parameters) if parameters.label == POINTER => {
+                let Some(association) = &self.association else {
+                    return;
+                };
+                let channel = association.channel(id, &parameters);
+                let (moves, mut to_say) = mpsc::unbounded_channel();
+                let backed_up = Arc::clone(&self.backed_up);
+                tokio::spawn(async move {
+                    while let Some(message) = to_say.recv().await {
+                        if channel.send(message).await.is_err() {
+                            break;
+                        }
+                        let waits = channel.buffered_amount().await;
+                        backed_up.store(waits > BACKED_UP, Ordering::Relaxed);
+                    }
+                });
+                self.moves = Some(moves);
+            }
             SctpEvent::Message(id, message)
                 if self.channel.as_ref().is_some_and(|c| c.id() == id) =>
             {
@@ -851,6 +891,24 @@ impl Peer {
     fn say(&self, text: String) {
         if let Some(says) = &self.says {
             let _ = says.send(Said::Text(text));
+        }
+    }
+
+    /// Says a verb of the application's, the pointer's motion on the channel of its own.
+    fn point(&self, said: Say) {
+        match said {
+            Say::InOrder(text) => self.say(text),
+            Say::Motion(text) => {
+                let Some(moves) = &self.moves else {
+                    self.say(text);
+                    return;
+                };
+                if let Err(unsent) = moves.send(Said::Text(text))
+                    && let Said::Text(text) = unsent.0
+                {
+                    self.say(text);
+                }
+            }
         }
     }
 
@@ -925,7 +983,10 @@ impl Peer {
                         "STOP_VIDEO" => self.awaited.done(),
                         _ => {}
                     }
-                    self.say(verb);
+                    let backed_up = self.backed_up.load(Ordering::Relaxed);
+                    for said in self.motion.take(verb, Instant::now(), backed_up) {
+                        self.point(said);
+                    }
                 }
                 messages::Said::Nothing => {}
             }
@@ -1057,8 +1118,8 @@ mod tests {
             keep_shown(&mut codecs, &ours);
             codecs.iter().map(|c| c.payload_type).collect::<Vec<_>>()
         };
-        assert_eq!(left(&[VideoCodec::H264]), [98, 99, 100]);
-        assert_eq!(left(&[VideoCodec::H264, VideoCodec::Av1]).len(), 5);
-        assert_eq!(left(&[]).len(), 5, "an answer names some codec");
+        assert_eq!(left(&[VideoCodec::H264]), [98, 99]);
+        assert_eq!(left(&[VideoCodec::H264, VideoCodec::Av1]).len(), 4);
+        assert_eq!(left(&[]).len(), 4, "an answer names some codec");
     }
 }
