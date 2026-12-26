@@ -10,12 +10,18 @@
  * camera never grows a queue -- it drops a growing share of frames while a core
  * runs flat out. That share, not a synthetic probe, is what decides; a frame
  * the encoder took and sat on counts against the same share, since a pipeline
- * deeper than encodeQueueSize shows up only as stale output.
+ * deeper than encodeQueueSize shows up only as stale output. An encoder that
+ * fails gives the codec up as well, and the encode worker says so once none is
+ * left, for the page to send JPEG frames.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
  */
 
+import { join } from 'node:path';
+import { fields } from '../../web/selkies-web-core/lib/narrow.ts';
+import { type StandIn, standIn } from './stand_in.ts';
+import { WEB, post, readSource, startWorker, workerSource } from './core_source.ts';
 import {
     createEncodePace,
     createLagGauge,
@@ -140,6 +146,66 @@ function offer(pace: ReturnType<typeof createEncodePace>, n: number, behind: num
     lag.sent(0, 1000);
     lag.reset();
     check('reset forgets outstanding frames', lag.lagMs(9000) === 0);
+}
+
+/** The encoders the encode worker made, the probe's among them. */
+const encoders: FakeEncoder[] = [];
+
+/** An encoder that answers each frame at once, until a check has it fail. */
+class FakeEncoder {
+    static isConfigSupported = (config: VideoEncoderConfig): Promise<VideoEncoderSupport> => Promise.resolve({ supported: true, config });
+    state: CodecState = 'unconfigured';
+    encodeQueueSize = 0;
+    /** Whether `encode` throws. */
+    throws = false;
+    init: VideoEncoderInit;
+    constructor(init: VideoEncoderInit) { this.init = init; encoders.push(this); }
+    configure(): void { this.state = 'configured'; }
+    encode(frame: { timestamp: number }): void {
+        if (this.throws) throw new Error('the encoder is gone');
+        this.init.output(standIn<EncodedVideoChunk>({ type: 'key', timestamp: frame.timestamp, byteLength: 1, copyTo: () => {} }));
+    }
+    flush(): Promise<void> { return Promise.resolve(); }
+    close(): void { this.state = 'closed'; }
+    /** Fails as an engine reports it: closed, then told. */
+    fail(): void { this.state = 'closed'; this.init.error(new DOMException('the encoder is gone')); }
+}
+
+/** A running encode worker over some codecs: what it posted, and a camera frame handed to it. */
+async function encodeWorker(codecs: string[]): Promise<{ posts: Array<{ type?: string }>; frame: (width?: number) => Promise<void> }> {
+    encoders.length = 0;
+    Object.assign(globalThis, { VideoEncoder: FakeEncoder satisfies StandIn<typeof VideoEncoder> });
+    const posts: Array<{ type?: string }> = [];
+    const scope = { postMessage: (m: unknown): void => { posts.push(fields(m)); }, onmessage: null };
+    startWorker(workerSource(readSource(join(WEB, 'lib', 'webcam-capture.ts')), 'ENCODE_WORKER_SRC'), 'encode-worker.js', scope);
+    let timestamp = 0;
+    const frame = async (width = 1280): Promise<void> => {
+        timestamp += 33333;
+        void post(scope, { type: 'frame', rotation: 0, flip: false, frame: { displayWidth: width, displayHeight: 720, timestamp, close: () => {} } });
+        await new Promise((resolve) => { setTimeout(resolve, 5); });
+    };
+    void post(scope, { type: 'probe', fps: 30, candidates: codecs.map((name, id) => ({ id, name, codecs: [name], extra: {} })) });
+    for (let i = 0; i < 10; i++) await frame();
+    return { posts, frame };
+}
+
+for (const how of ['reports an error', 'throws'] as const) {
+    const { posts, frame } = await encodeWorker(['h264']);
+    const count = (type: string): number => posts.filter((m) => m.type === type).length;
+    check('the encode worker sends the camera', count('chunk') > 0, `${count('chunk')} chunks`);
+    const encoder = encoders.at(-1)!;
+    if (how === 'throws') encoder.throws = true;
+    else encoder.fail();
+    for (let i = 0; i < 3; i++) await frame();
+    check(`the only codec's encoder ${how}: the worker says that none is left, once`, count('exhausted') === 1, `${count('exhausted')} times`);
+}
+
+{
+    const { posts, frame } = await encodeWorker(['h264', 'vp8']);
+    encoders.at(-1)!.fail();
+    for (let i = 0; i < 3; i++) await frame();
+    const ready = posts.flatMap((m) => (m.type === 'ready' && 'codec' in m ? [m.codec] : []));
+    check('with another codec left, the worker goes on with that', ready.at(-1) === 'vp8' && !posts.some((m) => m.type === 'exhausted'), ready);
 }
 
 console.log(`\n[encode-pace] ${failed ? 'FAILED' : 'OK'}`);

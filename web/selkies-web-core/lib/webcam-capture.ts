@@ -359,6 +359,18 @@ function encoderConfig(c, w, h) {
   return { codec: codecFor(c, w, h), width: w, height: h, bitrate, framerate: fps, latencyMode: 'realtime', ...c.extra };
 }
 
+// Leaves the codec for the next rung; the page takes the JPEG one when this list runs out.
+function leaveCodec() {
+  closeEncoder();
+  candIndex++;
+  if (candIndex >= CANDIDATES.length) self.postMessage({ type: 'exhausted' });
+}
+
+function closeEncoder() {
+  try { if (encoder && encoder.state !== 'closed') encoder.close(); } catch (err) {}
+  encoder = null; encodedSize = null; lag = null;
+}
+
 async function makeEncoder(w, h, latched) {
   configuring = true;
   while (candIndex < CANDIDATES.length) {
@@ -379,7 +391,7 @@ async function makeEncoder(w, h, latched) {
           if (wirePort) wirePort.postMessage(framed, [buf]);
           else self.postMessage({ type: 'chunk', ...framed }, [buf]);
         },
-        error: (err) => { try { encoder && encoder.close(); } catch (x) {} encoder = null; encodedSize = null; lag = null; candIndex++; },
+        error: () => { if (encoder === enc) leaveCodec(); },
       });
       enc.configure(support.config || encoderConfig(cand, w, h));
       encoder = enc; encodedSize = { w: w, h: h, rotation: latched.rotation, flip: latched.flip };
@@ -406,13 +418,10 @@ function encodeWith(frame, w, h) {
     paceOffered = 0; paceBehind = 0;
     // Dropping or delaying this much of the camera is what a codec this
     // engine cannot encode in real time looks like: a core at full tilt and
-    // a receiver falling behind. Take the next rung; the page takes the JPEG
-    // one when this list runs out.
+    // a receiver falling behind.
     if (slow) {
       self.postMessage({ type: 'slow', codec: cand ? cand.name : '' });
-      try { if (encoder && encoder.state !== 'closed') encoder.close(); } catch (err) {}
-      encoder = null; encodedSize = null; lag = null; candIndex++;
-      if (candIndex >= CANDIDATES.length) self.postMessage({ type: 'exhausted' });
+      leaveCodec();
       frame.close();
       return;
     }
@@ -425,7 +434,7 @@ function encodeWith(frame, w, h) {
     encoder.encode(frame, { keyFrame: keyFrame });
     if (lag) lag.sent(frame.timestamp, now);
     if (keyFrame) { lastKeyframeMs = now; forceKeyframe = false; }
-  } catch (err) { try { encoder.close(); } catch (x) {} encoder = null; encodedSize = null; lag = null; candIndex++; }
+  } catch (err) { leaveCodec(); }
   frame.close();
 }
 
@@ -1183,7 +1192,7 @@ export class WebcamCapture {
           clearTimeout(timer);
           this._logPath(m.rate !== undefined
             ? `encode: no codec kept up with the camera (${m.codec} reached ${m.rate} fps against ${this.fps} asked for); encoding JPEG instead`
-            : "encode: no codec kept up with the camera; encoding JPEG instead");
+            : "encode: no codec is left for the camera; encoding JPEG instead");
           const wasSource = this._workerIsSource;
           this._stopEncodeWorker();
           this._candidateIndex = this._encoderCandidates.length;
