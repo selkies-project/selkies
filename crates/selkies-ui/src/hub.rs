@@ -1522,24 +1522,68 @@ fn draw_pair_connect(
             &fit_text(conn_label, status_w, 11.0),
         );
     }
-    let qr_btn_w = lw.clamp(136.0, 196.0);
-    draw_hub_button(
-        canvas,
-        palette,
-        shell,
-        state.theme_dark,
-        HubButtonSpec {
-            id: "modal:pair",
-            role: ElementRole::Button,
-            label: "Show Pair QR",
-            icon: Some(icons::ui::QR),
-            rect: [left_rect[0] + pad_x, qr_btn_y, qr_btn_w, btn_h],
-            focused: focused_id == Some("modal:pair"),
-            active: false,
-            primary: true,
-            danger: false,
-        },
-    );
+    if lw >= 296.0 {
+        let pair_gap = 8.0_f32;
+        let pair_w = ((lw - pair_gap) * 0.5).min(176.0);
+        draw_hub_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            HubButtonSpec {
+                id: "hub:pair",
+                role: ElementRole::Button,
+                label: "Connect SealSkin",
+                icon: Some(icons::ui::PLUG),
+                rect: [left_rect[0] + pad_x, qr_btn_y, pair_w, btn_h],
+                focused: focused_id == Some("hub:pair"),
+                active: false,
+                primary: true,
+                danger: false,
+            },
+        );
+        draw_hub_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            HubButtonSpec {
+                id: "modal:pair",
+                role: ElementRole::Button,
+                label: "Pair QR",
+                icon: Some(icons::ui::QR),
+                rect: [
+                    left_rect[0] + pad_x + pair_w + pair_gap,
+                    qr_btn_y,
+                    pair_w,
+                    btn_h,
+                ],
+                focused: focused_id == Some("modal:pair"),
+                active: false,
+                primary: false,
+                danger: false,
+            },
+        );
+    } else {
+        let qr_btn_w = lw.clamp(136.0, 196.0);
+        draw_hub_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            HubButtonSpec {
+                id: "modal:pair",
+                role: ElementRole::Button,
+                label: "Show Pair QR",
+                icon: Some(icons::ui::QR),
+                rect: [left_rect[0] + pad_x, qr_btn_y, qr_btn_w, btn_h],
+                focused: focused_id == Some("modal:pair"),
+                active: false,
+                primary: true,
+                danger: false,
+            },
+        );
+    }
 
     // Card 2: Direct TLS TOFU & Diagnostics.
     if right_rect[1] + right_rect[3] <= area[1] + area[3] + 0.5 {

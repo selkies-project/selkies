@@ -31,6 +31,17 @@ use crate::settings::{DPI_STOPS, ServerSettingState, SettingsStore};
 /// Fixed ring-buffer sample capacity (10 minutes at 1 Hz) for [`TelemetryHistory`].
 pub const TELEMETRY_HISTORY_CAPACITY: usize = 600;
 
+/// Default keyboard chord for toggling native desktop input grab and releasing fullscreen.
+pub const DEFAULT_GRAB_SHORTCUT: &str = "Ctrl+Alt+G";
+
+/// Built-in preset keyboard chords offered by the native desktop grab/release hotkey selector.
+pub const GRAB_SHORTCUT_PRESETS: [&str; 4] = [
+    DEFAULT_GRAB_SHORTCUT,
+    "Right Ctrl",
+    "Ctrl+Shift+Alt",
+    "Scroll Lock",
+];
+
 /// Clamps `val` to `[min, max]`, guarding against inverted bounds (`min > max`) and non-finite
 /// floating-point values so layout and input math can never panic.
 pub(crate) fn clamp_f32(val: f32, min: f32, max: f32) -> f32 {
@@ -1663,6 +1674,10 @@ const fn default_true() -> bool {
     true
 }
 
+fn default_grab_shortcut() -> String {
+    DEFAULT_GRAB_SHORTCUT.to_owned()
+}
+
 /// Root unified UI state shared by TACTILE, AURA, VECTOR-01, PULSE, and the Session Hub.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiState {
@@ -1753,6 +1768,9 @@ pub struct UiState {
     /// Whether this UI instance is attached to a secondary display (`#display2`).
     #[serde(default)]
     pub is_secondary_display: bool,
+    /// Active native desktop grab/ungrab and fullscreen-release shortcut chord.
+    #[serde(default = "default_grab_shortcut")]
+    pub grab_shortcut: String,
     /// GPU-animated spring and hover motion state (skipped during serialization).
     #[serde(skip)]
     pub motion: UiMotion,
@@ -1834,6 +1852,7 @@ impl UiState {
             open_dropdown: None,
             pelorus_enabled: false,
             is_secondary_display: false,
+            grab_shortcut: DEFAULT_GRAB_SHORTCUT.to_owned(),
             motion: UiMotion::default(),
             hovered_id: None,
             pressed_id: None,
@@ -2263,6 +2282,106 @@ impl UiState {
         Some(UiCommand::SetDisplayMode(mode))
     }
 
+    /// Returns `true` when the native desktop grab/release hotkey selector should be shown.
+    ///
+    /// Strictly gated on native non-mobile capabilities and server lock visibility so web and
+    /// mobile layouts remain unchanged.
+    pub fn show_grab_shortcut_selector(&self) -> bool {
+        self.snapshot.capabilities.is_native
+            && !self.snapshot.capabilities.is_mobile
+            && self.is_setting_visible("grab_shortcut")
+    }
+
+    /// Returns `true` when `preset` matches the active [`UiState::grab_shortcut`] chord
+    /// case-insensitively.
+    pub fn is_grab_shortcut_preset_active(&self, preset: &str) -> bool {
+        self.grab_shortcut.trim().eq_ignore_ascii_case(preset)
+    }
+
+    /// Returns `true` when [`UiState::grab_shortcut`] holds a non-empty user-defined chord outside
+    /// [`GRAB_SHORTCUT_PRESETS`].
+    pub fn is_custom_grab_shortcut(&self) -> bool {
+        let trimmed = self.grab_shortcut.trim();
+        !trimmed.is_empty()
+            && !GRAB_SHORTCUT_PRESETS
+                .iter()
+                .any(|&preset| preset.eq_ignore_ascii_case(trimmed))
+    }
+
+    /// Formats the active grab/release chord for section headers and status badges, annotating
+    /// non-preset user chords with a `"Custom:"` prefix.
+    pub fn grab_shortcut_badge(&self) -> String {
+        let trimmed = self.grab_shortcut.trim();
+        if trimmed.is_empty() {
+            DEFAULT_GRAB_SHORTCUT.to_owned()
+        } else if self.is_custom_grab_shortcut() {
+            format!("Custom: {trimmed}")
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
+    /// Updates [`UiState::grab_shortcut`] and client overrides unless locked by server policy,
+    /// returning the outbound [`UiCommand::SetSetting`] command.
+    pub fn set_grab_shortcut(&mut self, shortcut: &str) -> Option<UiCommand> {
+        let trimmed = shortcut.trim();
+        if trimmed.is_empty()
+            || self
+                .settings
+                .server_setting("grab_shortcut")
+                .is_some_and(|s| s.locked)
+        {
+            return None;
+        }
+        trimmed.clone_into(&mut self.grab_shortcut);
+        let value = json!(trimmed);
+        self.settings
+            .set_client_override("grab_shortcut", value.clone(), true);
+        Some(UiCommand::SetSetting {
+            key: "grab_shortcut".to_owned(),
+            value,
+        })
+    }
+
+    /// Updates a named setting in [`UiState::settings`], synchronizing mirrored state fields such
+    /// as [`UiState::grab_shortcut`], and returns [`UiCommand::SetSetting`] unless locked.
+    pub fn set_setting(&mut self, key: &str, value: Value) -> Option<UiCommand> {
+        if self.settings.server_setting(key).is_some_and(|s| s.locked) {
+            return None;
+        }
+        if key == "grab_shortcut" {
+            let shortcut = value.as_str()?;
+            return self.set_grab_shortcut(shortcut);
+        }
+        self.settings.set_client_override(key, value.clone(), true);
+        Some(UiCommand::SetSetting {
+            key: key.to_owned(),
+            value,
+        })
+    }
+
+    /// Replaces the server settings table and synchronizes mirrored state fields such as
+    /// [`UiState::grab_shortcut`].
+    pub fn apply_server_settings(&mut self, settings: BTreeMap<String, ServerSettingState>) {
+        self.settings.apply_server_settings(settings);
+        self.sync_grab_shortcut_from_settings();
+    }
+
+    /// Synchronizes [`UiState::grab_shortcut`] from the resolved `"grab_shortcut"` setting in
+    /// [`UiState::settings`].
+    pub fn sync_grab_shortcut_from_settings(&mut self) {
+        let ctx = crate::settings::ConditionalContext {
+            transport: self.snapshot.transport,
+            ..Default::default()
+        };
+        let resolved = self.settings.resolve("grab_shortcut", &ctx);
+        if let Some(val) = resolved.value.as_str().map(str::trim)
+            && !val.is_empty()
+        {
+            val.clone_into(&mut self.grab_shortcut);
+        }
+    }
+
     /// Returns `true` when the Session Hub should be shown instead of the active stream shell.
     ///
     /// Always `false` on hosts without hub support (such as browser WebAssembly builds). On native
@@ -2654,5 +2773,69 @@ mod tests {
         assert_eq!(clamp_f32(f32::NAN, 1.0, 5.0), 1.0);
         assert_eq!(clamp_f32(f32::INFINITY, 1.0, 5.0), 5.0);
         assert_eq!(clamp_f32(f32::NEG_INFINITY, 1.0, 5.0), 1.0);
+    }
+
+    #[test]
+    fn grab_shortcut_defaults_syncs_and_gates_by_capabilities() {
+        let mut state = UiState::new();
+        assert_eq!(state.grab_shortcut, DEFAULT_GRAB_SHORTCUT);
+        assert_eq!(state.grab_shortcut, "Ctrl+Alt+G");
+        assert!(state.is_grab_shortcut_preset_active("Ctrl+Alt+G"));
+        assert!(!state.is_custom_grab_shortcut());
+        assert_eq!(state.grab_shortcut_badge(), "Ctrl+Alt+G");
+
+        // Hidden on web and mobile; shown on desktop native.
+        state.snapshot.capabilities = ClientCapabilities::web();
+        assert!(!state.show_grab_shortcut_selector());
+        state.snapshot.capabilities = ClientCapabilities::mobile_native();
+        assert!(!state.show_grab_shortcut_selector());
+        state.snapshot.capabilities = ClientCapabilities::desktop_native();
+        assert!(state.show_grab_shortcut_selector());
+
+        // Local updates via set_setting synchronize grab_shortcut and emit SetSetting.
+        let cmd = state
+            .set_setting("grab_shortcut", json!("Right Ctrl"))
+            .expect("set_setting grab_shortcut");
+        assert_eq!(state.grab_shortcut, "Right Ctrl");
+        assert!(state.is_grab_shortcut_preset_active("Right Ctrl"));
+        assert_eq!(
+            cmd,
+            UiCommand::SetSetting {
+                key: "grab_shortcut".to_owned(),
+                value: json!("Right Ctrl"),
+            }
+        );
+
+        // Custom user-bound chord is preserved and annotated cleanly.
+        let custom_cmd = state
+            .set_setting("grab_shortcut", json!("Ctrl+Alt+F12"))
+            .expect("custom grab shortcut");
+        assert_eq!(state.grab_shortcut, "Ctrl+Alt+F12");
+        assert!(state.is_custom_grab_shortcut());
+        assert_eq!(state.grab_shortcut_badge(), "Custom: Ctrl+Alt+F12");
+        assert_eq!(
+            custom_cmd,
+            UiCommand::SetSetting {
+                key: "grab_shortcut".to_owned(),
+                value: json!("Ctrl+Alt+F12"),
+            }
+        );
+
+        // apply_server_settings locks and overrides when server locks grab_shortcut.
+        let mut server = BTreeMap::new();
+        server.insert(
+            "grab_shortcut".to_owned(),
+            ServerSettingState {
+                value: json!("Scroll Lock"),
+                locked: true,
+                overridden: true,
+                ..Default::default()
+            },
+        );
+        state.apply_server_settings(server);
+        assert_eq!(state.grab_shortcut, "Scroll Lock");
+        assert!(!state.show_grab_shortcut_selector());
+        assert!(state.set_grab_shortcut("Right Ctrl").is_none());
+        assert_eq!(state.grab_shortcut, "Scroll Lock");
     }
 }

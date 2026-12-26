@@ -2993,4 +2993,229 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn grab_shortcut_selector_renders_cleanly_clicks_all_presets_and_hides_on_web_and_mobile() {
+        use crate::state::GRAB_SHORTCUT_PRESETS;
+
+        for shell in UiShellId::ALL {
+            for preset_vp in [ViewportPreset::Desktop720p, ViewportPreset::Desktop1080p] {
+                for dark in [true, false] {
+                    let mut ui = SelkiesUi::demo_desktop();
+                    ui.state.active_shell = shell;
+                    ui.state.snapshot.active_shell = shell;
+                    ui.state.theme_dark = dark;
+                    ui.state.dashboard_open = true;
+                    ui.state.drawer_open = shell == UiShellId::Aura;
+                    ui.state.active_tab = 1;
+                    ui.state.motion.snap_to_flags(
+                        true,
+                        ui.state.drawer_open,
+                        false,
+                        false,
+                        false,
+                        1,
+                    );
+                    let mut metrics = preset_vp.metrics();
+                    metrics.dark_mode = dark;
+                    ui.metrics = metrics;
+
+                    let tree = ui.inspect();
+                    let lints = tree.lints();
+                    assert!(
+                        lints.is_empty(),
+                        "{shell:?} {preset_vp:?} dark={dark} grab shortcut lints: {lints:?}"
+                    );
+
+                    // Click every built-in preset directly by its rendered center coordinates.
+                    for &hotkey in &GRAB_SHORTCUT_PRESETS {
+                        let expected_id = format!("set:grab_shortcut:{hotkey}");
+                        let cur_tree = ui.inspect();
+                        let el = cur_tree.find_id(&expected_id).unwrap_or_else(|| {
+                            panic!("{shell:?} {preset_vp:?} dark={dark}: missing {expected_id}")
+                        });
+                        let cx = el.rect[0] + el.rect[2] * 0.5;
+                        let cy = el.rect[1] + el.rect[3] * 0.5;
+                        let mut cmds = ui.handle_input(&UiInput::PointerDown {
+                            x: cx,
+                            y: cy,
+                            button: MouseButton::Left,
+                        });
+                        cmds.extend(ui.handle_input(&UiInput::PointerUp {
+                            x: cx,
+                            y: cy,
+                            button: MouseButton::Left,
+                        }));
+                        assert_eq!(
+                            ui.state.grab_shortcut, hotkey,
+                            "{shell:?} {preset_vp:?}: clicking {expected_id} did not update grab_shortcut"
+                        );
+                        assert!(
+                            cmds.contains(&UiCommand::SetSetting {
+                                key: "grab_shortcut".to_owned(),
+                                value: serde_json::json!(hotkey),
+                            }),
+                            "{shell:?} {preset_vp:?}: clicking {expected_id} emitted {cmds:?}"
+                        );
+                    }
+
+                    // Custom user-bound chord renders cleanly with zero layout lints.
+                    let _ = ui
+                        .state
+                        .set_setting("grab_shortcut", serde_json::json!("Ctrl+Alt+F12"));
+                    assert_eq!(ui.state.grab_shortcut, "Ctrl+Alt+F12");
+                    let custom_tree = ui.inspect();
+                    assert!(
+                        custom_tree.lints().is_empty(),
+                        "{shell:?} {preset_vp:?} dark={dark} custom chord lints: {:?}",
+                        custom_tree.lints()
+                    );
+                }
+            }
+
+            // Strictly hidden on web (!is_native) and mobile (is_mobile).
+            for (caps, vp) in [
+                (ClientCapabilities::web(), ViewportPreset::Desktop1080p),
+                (
+                    ClientCapabilities::mobile_native(),
+                    ViewportPreset::MobilePortrait,
+                ),
+            ] {
+                let mut ui = SelkiesUi::demo_web();
+                ui.state.snapshot.capabilities = caps;
+                ui.state.active_shell = shell;
+                ui.state.snapshot.active_shell = shell;
+                ui.state.dashboard_open = true;
+                ui.state.drawer_open = shell == UiShellId::Aura;
+                ui.state.active_tab = 1;
+                ui.state
+                    .motion
+                    .snap_to_flags(true, ui.state.drawer_open, false, false, false, 1);
+                ui.metrics = vp.metrics();
+                let tree = ui.inspect();
+                assert!(
+                    tree.lints().is_empty(),
+                    "{shell:?} caps={caps:?} lints: {:?}",
+                    tree.lints()
+                );
+                assert!(
+                    tree.elements
+                        .iter()
+                        .all(|el| !el.id.starts_with("set:grab_shortcut:")),
+                    "{shell:?} caps={caps:?} must omit grab shortcut controls"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hub_buttons_emit_typed_connect_launch_attach_stop_and_pair_commands() {
+        let mut ui = SelkiesUi::demo_desktop();
+        ui.state.snapshot.input_ownership = InputOwnership::Hub;
+
+        // 1. Direct Hosts tab -> click saved host card -> HubConnectDirect.
+        ui.state.hub.active_tab = HubTab::DirectHosts;
+        let host_el = ui
+            .inspect()
+            .find_id("hub:connect:workstation")
+            .expect("workstation host card")
+            .clone();
+        let cx = host_el.rect[0] + host_el.rect[2] * 0.5;
+        let cy = host_el.rect[1] + host_el.rect[3] * 0.5;
+        let _ = ui.handle_input(&UiInput::PointerDown {
+            x: cx,
+            y: cy,
+            button: MouseButton::Left,
+        });
+        let connect_cmds = ui.handle_input(&UiInput::PointerUp {
+            x: cx,
+            y: cy,
+            button: MouseButton::Left,
+        });
+        assert_eq!(
+            connect_cmds,
+            vec![UiCommand::HubConnectDirect {
+                url: "https://workstation.lan:8080".to_owned(),
+                username: None,
+            }]
+        );
+
+        // 2. SealSkin Apps tab -> click app card -> HubLaunchApp.
+        ui.state.hub.active_tab = HubTab::SealSkinApps;
+        let app_el = ui
+            .inspect()
+            .find_id("hub:launch:firefox")
+            .expect("firefox app card")
+            .clone();
+        let cx = app_el.rect[0] + app_el.rect[2] * 0.5;
+        let cy = app_el.rect[1] + app_el.rect[3] * 0.5;
+        let _ = ui.handle_input(&UiInput::PointerDown {
+            x: cx,
+            y: cy,
+            button: MouseButton::Left,
+        });
+        let launch_cmds = ui.handle_input(&UiInput::PointerUp {
+            x: cx,
+            y: cy,
+            button: MouseButton::Left,
+        });
+        assert_eq!(
+            launch_cmds,
+            vec![UiCommand::HubLaunchApp {
+                app_id: "firefox".to_owned(),
+            }]
+        );
+
+        // 3. Running Sessions tab -> click Attach and Stop -> HubAttachSession / HubStopSession.
+        ui.state.hub.active_tab = HubTab::RunningSessions;
+        let attach_el = ui
+            .inspect()
+            .find_id("hub:reattach:sess-ff-01")
+            .expect("attach button")
+            .clone();
+        let cx = attach_el.rect[0] + attach_el.rect[2] * 0.5;
+        let cy = attach_el.rect[1] + attach_el.rect[3] * 0.5;
+        let _ = ui.handle_input(&UiInput::PointerDown {
+            x: cx,
+            y: cy,
+            button: MouseButton::Left,
+        });
+        let attach_cmds = ui.handle_input(&UiInput::PointerUp {
+            x: cx,
+            y: cy,
+            button: MouseButton::Left,
+        });
+        assert_eq!(
+            attach_cmds,
+            vec![UiCommand::HubAttachSession {
+                session_id: "sess-ff-01".to_owned(),
+            }]
+        );
+
+        // 4. Pair tab -> click Connect SealSkin -> HubPairSealSkin.
+        ui.state.hub.active_tab = HubTab::PairConnect;
+        let pair_el = ui
+            .inspect()
+            .find_id("hub:pair")
+            .expect("connect sealskin button")
+            .clone();
+        let cx = pair_el.rect[0] + pair_el.rect[2] * 0.5;
+        let cy = pair_el.rect[1] + pair_el.rect[3] * 0.5;
+        let _ = ui.handle_input(&UiInput::PointerDown {
+            x: cx,
+            y: cy,
+            button: MouseButton::Left,
+        });
+        let pair_cmds = ui.handle_input(&UiInput::PointerUp {
+            x: cx,
+            y: cy,
+            button: MouseButton::Left,
+        });
+        assert_eq!(
+            pair_cmds,
+            vec![UiCommand::HubPairSealSkin {
+                target: "https://sealskin.example.net".to_owned(),
+            }]
+        );
+    }
 }

@@ -362,6 +362,7 @@ pub fn builtin_fallback(key: &str) -> Value {
         "rate_control_mode" => json!("cbr"),
         "ime_preedit" => json!("remote"),
         "scaling_dpi" => json!(96),
+        "grab_shortcut" => json!(crate::state::DEFAULT_GRAB_SHORTCUT),
         _ => Value::Null,
     }
 }

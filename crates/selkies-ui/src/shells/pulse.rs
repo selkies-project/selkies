@@ -37,7 +37,8 @@ use crate::input::DisplayMetrics;
 use crate::inspect::{ElementRole, RegionKind};
 use crate::settings::ConditionalContext;
 use crate::state::{
-    ActivatorEdge, MediaPlayerInfo, RenderableFlags, StatsOverlayMode, TelemetryTile, UiState,
+    ActivatorEdge, GRAB_SHORTCUT_PRESETS, MediaPlayerInfo, RenderableFlags, StatsOverlayMode,
+    TelemetryTile, UiState,
 };
 use crate::theme::{Color, ShellPalette, ThemeMode, Translucency};
 use crate::ui_kit;
@@ -2220,6 +2221,67 @@ fn draw_mobile_display_tab(
         y += card_h + card_gap;
     }
 
+    if state.show_grab_shortcut_selector() {
+        let chip_h = if ctx.metrics.touch {
+            TOUCH_MIN_PX
+        } else {
+            28.0
+        };
+        let cols: usize = if cw >= 390.0 {
+            4
+        } else if cw >= 180.0 {
+            2
+        } else {
+            1
+        };
+        let rows = GRAB_SHORTCUT_PRESETS.len().div_ceil(cols);
+        let grid_h = (rows as f32) * chip_h + (rows.saturating_sub(1) as f32) * GAP;
+        let card_h = card_pad * 2.0 + kicker_h + 6.0 + grid_h;
+        draw_section_card(canvas, theme, [x, y, w, card_h]);
+        let mut cy = y + card_pad;
+        let badge = state.grab_shortcut_badge();
+        ui_kit::section_kicker(
+            canvas,
+            [cx, cy, cw, kicker_h],
+            "GRAB / RELEASE HOTKEY",
+            Some((&badge, safe_ink(theme.cyan(), card_bg, &theme.palette))),
+            safe_ink(theme.palette.text_secondary, card_bg, &theme.palette),
+        );
+        cy += kicker_h + 6.0;
+        for chunk in GRAB_SHORTCUT_PRESETS.chunks(cols) {
+            let n = chunk.len();
+            let item_w = ((cw - GAP * (n.saturating_sub(1) as f32)) / (n as f32)).max(1.0);
+            for (c_idx, &preset) in chunk.iter().enumerate() {
+                let bx = cx + (c_idx as f32) * (item_w + GAP);
+                let bw = if c_idx + 1 == n {
+                    (cx + cw - bx).max(item_w)
+                } else {
+                    item_w
+                };
+                let btn_id = format!("set:grab_shortcut:{preset}");
+                draw_pill_button(
+                    canvas,
+                    ctx,
+                    card_bg,
+                    [bx, cy, bw, chip_h],
+                    &btn_id,
+                    preset,
+                    PillStyle {
+                        role: ElementRole::Chip,
+                        focused: ctx.focused_id == Some(btn_id.as_str()),
+                        active: state.is_grab_shortcut_preset_active(preset),
+                        danger: false,
+                        emerald: false,
+                        icon: None,
+                        font_size: if ctx.metrics.touch { 11.0 } else { 10.0 },
+                    },
+                );
+            }
+            cy += chip_h + GAP;
+        }
+        y += card_h + card_gap;
+    }
+
     if !is_landscape {
         let topo_h = 74.0;
         draw_display_topology_card(canvas, ctx, [x, y, w, topo_h]);
@@ -3438,7 +3500,7 @@ fn right_wing_content_height(
     let active_tab = ctx.state.active_tab % TAB_TITLES.len();
     let body_h = match active_tab {
         0 => video_tab_content_height(ctx, w, avail_body, compact),
-        1 => display_tab_content_height(ctx, avail_body, compact),
+        1 => display_tab_content_height(ctx, w, avail_body, compact),
         2 => audio_tab_content_height(ctx, avail_body, volume_in_left_rail),
         3 => tools_tab_content_height(ctx, avail_body, compact),
         _ => telemetry_tab_content_height(ctx, w, avail_body),
@@ -3626,12 +3688,13 @@ fn visible_video_toggles(state: &UiState) -> Vec<(&'static str, &'static str, &'
 }
 
 /// Computes the exact content height of Tab 1 (`Display`) within `avail_h`.
-fn display_tab_content_height(ctx: &PulseCtx<'_>, avail_h: f32, compact: bool) -> f32 {
+fn display_tab_content_height(ctx: &PulseCtx<'_>, w: f32, avail_h: f32, compact: bool) -> f32 {
     let state = ctx.state;
     let row_h = ctx.btn_h();
     let gap = 5.0;
     let use_card = !compact && avail_h >= 160.0;
     let pad = if use_card { 9.0 } else { 0.0 };
+    let inner_w = (w - pad * 2.0).max(0.0);
     let mut inner = if use_card { 20.0 } else { 0.0 };
     let mut count = 0_usize;
 
@@ -3655,6 +3718,23 @@ fn display_tab_content_height(ctx: &PulseCtx<'_>, avail_h: f32, compact: bool) -
     }
     if state.is_setting_visible("manual_resolution") {
         push_row(row_h);
+    }
+    if state.show_grab_shortcut_selector() {
+        let chip_h = if ctx.metrics.touch {
+            TOUCH_MIN_PX
+        } else {
+            26.0
+        };
+        let cols: usize = if inner_w >= 390.0 {
+            4
+        } else if inner_w >= 180.0 {
+            2
+        } else {
+            1
+        };
+        let rows = GRAB_SHORTCUT_PRESETS.len().div_ceil(cols);
+        let grid_h = (rows as f32) * chip_h + (rows.saturating_sub(1) as f32) * gap;
+        push_row(18.0 + grid_h);
     }
 
     let is_mobile = state.snapshot.capabilities.is_mobile;
@@ -4968,7 +5048,7 @@ fn draw_display_tab(
     let font_size = if ctx.metrics.touch { 11.5 } else { 10.5 };
     let gap = 5.0;
 
-    let card_h = display_tab_content_height(ctx, rect[3], compact);
+    let card_h = display_tab_content_height(ctx, rect[2], rect[3], compact);
     let use_card = !compact && rect[3] >= 160.0;
     let card_rect = [rect[0], rect[1], rect[2], card_h];
     let bg = if use_card {
@@ -5082,6 +5162,67 @@ fn draw_display_tab(
             font_size,
         );
         y += row_h + gap;
+    }
+
+    // Native desktop Grab / Release Hotkey selector (omitted on web and mobile).
+    if state.show_grab_shortcut_selector() {
+        let chip_h = if ctx.metrics.touch {
+            TOUCH_MIN_PX
+        } else {
+            26.0
+        };
+        let cols: usize = if w >= 390.0 {
+            4
+        } else if w >= 180.0 {
+            2
+        } else {
+            1
+        };
+        let rows = GRAB_SHORTCUT_PRESETS.len().div_ceil(cols);
+        let grid_h = (rows as f32) * chip_h + (rows.saturating_sub(1) as f32) * gap;
+        let block_h = 18.0 + grid_h;
+        if y + block_h <= max_y + 0.5 {
+            let badge = state.grab_shortcut_badge();
+            ui_kit::section_kicker(
+                canvas,
+                [x, y, w, 14.0],
+                "GRAB / RELEASE HOTKEY",
+                Some((&badge, safe_ink(theme.cyan(), bg, &theme.palette))),
+                safe_ink(theme.palette.text_secondary, bg, &theme.palette),
+            );
+            y += 18.0;
+            for chunk in GRAB_SHORTCUT_PRESETS.chunks(cols) {
+                let n = chunk.len();
+                let item_w = ((w - gap * (n.saturating_sub(1) as f32)) / (n as f32)).max(1.0);
+                for (c_idx, &preset) in chunk.iter().enumerate() {
+                    let bx = x + (c_idx as f32) * (item_w + gap);
+                    let bw = if c_idx + 1 == n {
+                        (x + w - bx).max(item_w)
+                    } else {
+                        item_w
+                    };
+                    let btn_id = format!("set:grab_shortcut:{preset}");
+                    draw_pill_button(
+                        canvas,
+                        ctx,
+                        bg,
+                        [bx, y, bw, chip_h],
+                        &btn_id,
+                        preset,
+                        PillStyle {
+                            role: ElementRole::Chip,
+                            focused: ctx.focused_id == Some(btn_id.as_str()),
+                            active: state.is_grab_shortcut_preset_active(preset),
+                            danger: false,
+                            emerald: false,
+                            icon: None,
+                            font_size: if ctx.metrics.touch { 11.0 } else { 10.0 },
+                        },
+                    );
+                }
+                y += chip_h + gap;
+            }
+        }
     }
 
     // Display & Input animated toggle switches gated on `is_setting_visible`.

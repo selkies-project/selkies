@@ -39,8 +39,8 @@ use crate::input::DisplayMetrics;
 use crate::inspect::{ElementRole, RegionKind};
 use crate::settings::ConditionalContext;
 use crate::state::{
-    ActivatorEdge, MediaPlayerInfo, RenderableFlags, StatsOverlayMode, TelemetrySample,
-    TelemetryTile, UiState,
+    ActivatorEdge, GRAB_SHORTCUT_PRESETS, MediaPlayerInfo, RenderableFlags, StatsOverlayMode,
+    TelemetrySample, TelemetryTile, UiState,
 };
 use crate::theme::{Color, ShellPalette, ThemeMode, Translucency};
 use crate::{ui_kit, widgets};
@@ -1562,7 +1562,7 @@ fn left_module_height_for_tab(ctx: &DrawCtx<'_>, width: f32, avail_h: f32, is_wi
 fn natural_tab_height(ctx: &DrawCtx<'_>, w: f32, active_tab: usize, is_wide: bool) -> f32 {
     match active_tab {
         0 => video_tab_natural_height(ctx, w),
-        1 => display_tab_natural_height(ctx),
+        1 => display_tab_natural_height(ctx, w),
         2 => audio_tab_natural_height(ctx, !is_wide),
         3 => tools_tab_natural_height(ctx, w, is_wide),
         _ => stats_tab_natural_height(ctx),
@@ -1744,7 +1744,7 @@ fn display_toggles_for(ctx: &DrawCtx<'_>) -> Vec<(&'static str, &'static str, &'
 }
 
 /// Computes the full natural body height of Tab 1 (`DISPLAY`) without dropping controls.
-fn display_tab_natural_height(ctx: &DrawCtx<'_>) -> f32 {
+fn display_tab_natural_height(ctx: &DrawCtx<'_>, w: f32) -> f32 {
     let r = &ctx.renderable;
     let is_touch = ctx.metrics.touch;
     let chip_h = if is_touch { TOUCH_MIN_PX } else { 28.0 };
@@ -1758,6 +1758,16 @@ fn display_tab_natural_height(ctx: &DrawCtx<'_>) -> f32 {
     }
 
     if !r.screen_settings {
+        if ctx.state.show_grab_shortcut_selector() {
+            let min_w = (if is_touch { 108.0_f32 } else { 104.0_f32 }).min(w.max(1.0));
+            let (grid_end, grid_next) =
+                wrapped_grid_natural_metrics(GRAB_SHORTCUT_PRESETS.len(), w, chip_h, min_w);
+            if grid_end > 0.0 {
+                y += KICKER_STEP;
+                last_end = y + grid_end;
+                let _ = grid_next;
+            }
+        }
         return last_end;
     }
 
@@ -1773,6 +1783,17 @@ fn display_tab_natural_height(ctx: &DrawCtx<'_>) -> f32 {
         }
         last_end = y + chip_h;
         y = last_end + GAP;
+    }
+
+    if ctx.state.show_grab_shortcut_selector() {
+        let min_w = (if is_touch { 108.0_f32 } else { 104.0_f32 }).min(w.max(1.0));
+        let (grid_end, grid_next) =
+            wrapped_grid_natural_metrics(GRAB_SHORTCUT_PRESETS.len(), w, chip_h, min_w);
+        if grid_end > 0.0 {
+            y += KICKER_STEP;
+            last_end = y + grid_end;
+            y += grid_next;
+        }
     }
 
     let toggles = display_toggles_for(ctx);
@@ -2585,8 +2606,8 @@ fn draw_video_quick_scaling(
     y
 }
 
-/// Tab 1 (`DISPLAY`): second-display launch button, DPI & resolution dropdowns, and
-/// visibility-gated display/input toggle switches.
+/// Tab 1 (`DISPLAY`): second-display launch button, DPI & resolution dropdowns, native desktop
+/// grab/release hotkey selector, and visibility-gated display/input toggle switches.
 fn draw_display_tab(
     canvas: &mut Canvas,
     ctx: &DrawCtx<'_>,
@@ -2595,8 +2616,59 @@ fn draw_display_tab(
     start_y: f32,
     w: f32,
 ) -> f32 {
-    let y = draw_display_primary_controls(canvas, ctx, parent_bg, x, start_y, w);
+    let mut y = draw_display_primary_controls(canvas, ctx, parent_bg, x, start_y, w);
+    y = draw_grab_shortcut_selector(canvas, ctx, parent_bg, x, y, w);
     draw_display_toggle_list(canvas, ctx, parent_bg, x, y, w)
+}
+
+/// Renders the native desktop Grab / Release Hotkey selector (omitted on web and mobile) and
+/// returns the next `y` cursor.
+fn draw_grab_shortcut_selector(
+    canvas: &mut Canvas,
+    ctx: &DrawCtx<'_>,
+    parent_bg: Color,
+    x: f32,
+    start_y: f32,
+    w: f32,
+) -> f32 {
+    if !ctx.state.show_grab_shortcut_selector() {
+        return start_y;
+    }
+    let theme = &ctx.theme;
+    let is_touch = ctx.metrics.touch;
+    let chip_h = if is_touch { TOUCH_MIN_PX } else { 28.0 };
+    let min_w = (if is_touch { 108.0_f32 } else { 104.0_f32 }).min(w.max(1.0));
+    let badge = ctx.state.grab_shortcut_badge();
+    let y = draw_kicker(
+        canvas,
+        theme,
+        x,
+        start_y,
+        w,
+        "GRAB / RELEASE HOTKEY",
+        Some((&badge, theme.cyan)),
+    );
+    let items: Vec<ButtonItem<'_>> = GRAB_SHORTCUT_PRESETS
+        .iter()
+        .map(|&preset| ButtonItem {
+            id: format!("set:grab_shortcut:{preset}"),
+            label: preset.to_owned(),
+            icon: None,
+            role: ElementRole::Chip,
+            active: ctx.state.is_grab_shortcut_preset_active(preset),
+            tone: ButtonTone::Cyan,
+        })
+        .collect();
+    draw_wrapped_button_grid(
+        canvas,
+        ctx,
+        parent_bg,
+        [x, y, w, 100_000.0],
+        &items,
+        chip_h,
+        min_w,
+        if is_touch { 10.5 } else { 9.5 },
+    )
 }
 
 /// Renders the primary Display controls (`ADD DISPLAY`, DPI scaling, and manual resolution)
@@ -5182,7 +5254,9 @@ fn draw_mobile_landscape_tab(
             (ly, ry)
         }
         1 => {
-            let ly = draw_display_primary_controls(canvas, ctx, parent_bg, left_x, start_y, col_w);
+            let mut ly =
+                draw_display_primary_controls(canvas, ctx, parent_bg, left_x, start_y, col_w);
+            ly = draw_grab_shortcut_selector(canvas, ctx, parent_bg, left_x, ly, col_w);
             let ry = draw_display_toggle_list(canvas, ctx, parent_bg, right_x, start_y, col_w);
             (ly, ry)
         }

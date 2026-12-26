@@ -45,7 +45,10 @@ use crate::input::DisplayMetrics;
 use crate::inspect::{ElementRole, RegionKind};
 use crate::presets::QualityPreset;
 use crate::settings::ConditionalContext;
-use crate::state::{ActivatorEdge, MediaPlayerInfo, RenderableFlags, StatsOverlayMode, UiState};
+use crate::state::{
+    ActivatorEdge, GRAB_SHORTCUT_PRESETS, MediaPlayerInfo, RenderableFlags, StatsOverlayMode,
+    UiState,
+};
 use crate::theme::{Color, ShellPalette, ThemeMode, Translucency};
 use crate::ui_kit;
 use crate::widgets;
@@ -4783,7 +4786,63 @@ fn draw_drawer_display_tab(
         y += btn_h + row_gap;
     }
 
-    // 3. Display & Pointer toggles strictly gated on `is_setting_visible`.
+    // 3. Native desktop Grab / Release Hotkey selector (omitted on web and mobile).
+    if aura.state.show_grab_shortcut_selector() {
+        let badge = aura.state.grab_shortcut_badge();
+        let badge_ink = if aura.theme.accent_ink.contrast_ratio(parent_bg) >= 4.5 {
+            aura.theme.accent_ink
+        } else {
+            best_ink(parent_bg, aura.palette)
+        };
+        ui_kit::section_kicker(
+            canvas,
+            [rect[0], y, rect[2], 15.0],
+            "GRAB / RELEASE HOTKEY",
+            Some((&badge, badge_ink)),
+            best_muted_ink(parent_bg, &aura.theme, aura.palette),
+        );
+        y += 20.0;
+
+        let preset_cols: usize = if rect[2] >= 460.0 {
+            4
+        } else if rect[2] >= 220.0 {
+            2
+        } else {
+            1
+        };
+        for chunk in GRAB_SHORTCUT_PRESETS.chunks(preset_cols) {
+            let n = chunk.len();
+            let item_w =
+                ((rect[2] - TIGHT_GAP * (n.saturating_sub(1) as f32)) / (n as f32)).max(1.0);
+            for (c_idx, &preset) in chunk.iter().enumerate() {
+                let bx = rect[0] + (c_idx as f32) * (item_w + TIGHT_GAP);
+                let bw = if c_idx + 1 == n {
+                    (rect[0] + rect[2] - bx).max(item_w)
+                } else {
+                    item_w
+                };
+                let btn_id = format!("set:grab_shortcut:{preset}");
+                draw_glass_chip(
+                    canvas,
+                    aura,
+                    parent_bg,
+                    [bx, y, bw, btn_h],
+                    &ChipSpec {
+                        id: &btn_id,
+                        role: ElementRole::Chip,
+                        label: preset.to_owned(),
+                        icon_glyph: None,
+                        active: aura.state.is_grab_shortcut_preset_active(preset),
+                        danger: false,
+                        dot_color: None,
+                    },
+                );
+            }
+            y += btn_h + row_gap;
+        }
+    }
+
+    // 4. Display & Pointer toggles strictly gated on `is_setting_visible`.
     let mut toggles: Vec<&'static ControlSpec> = filter_controls(
         Some(ControlCategory::Display),
         "",

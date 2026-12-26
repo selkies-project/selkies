@@ -6608,6 +6608,12 @@ pub fn dispatch_action_with_rect(
     }
 
     if let Some(action) = id.strip_prefix("modal:action:") {
+        if action == "copy_pair" {
+            let target = resolve_pair_target(state);
+            cmds.push(UiCommand::HubPairSealSkin { target });
+            state.push_toast(ToastLevel::Info, "Pairing target copied", 2500);
+            return cmds;
+        }
         cmds.push(UiCommand::SetSetting {
             key: format!("modal_action_{action}"),
             value: json!(true),
@@ -6809,6 +6815,11 @@ fn dispatch_direct_set(rest: &str, state: &mut UiState) -> Vec<UiCommand> {
                 device_id: val.to_owned(),
             });
         }
+        "grab_shortcut" => {
+            if let Some(cmd) = state.set_grab_shortcut(val) {
+                cmds.push(cmd);
+            }
+        }
         _ => {}
     }
 
@@ -6856,7 +6867,26 @@ fn dispatch_stream_toggle(stream_name: &str, state: &mut UiState) -> Vec<UiComma
     }
 }
 
-/// Handles Session Hub tab switching, direct host connect, and SealSkin launch/reattach/stop.
+/// Resolves the active SealSkin or direct pairing target URL for Session Hub pairing commands.
+fn resolve_pair_target(state: &UiState) -> String {
+    state
+        .hub
+        .sealskin
+        .as_ref()
+        .filter(|ws| !ws.server_url.trim().is_empty())
+        .map(|ws| ws.server_url.trim().to_owned())
+        .or_else(|| {
+            state
+                .hub
+                .saved_hosts
+                .first()
+                .filter(|h| !h.url.trim().is_empty())
+                .map(|h| h.url.trim().to_owned())
+        })
+        .unwrap_or_else(|| "https://selkies.local:8080".to_owned())
+}
+
+/// Handles Session Hub tab switching, direct host connect, and SealSkin launch/reattach/stop/pair.
 fn dispatch_hub_action(rest: &str, state: &mut UiState) -> Vec<UiCommand> {
     let mut cmds = Vec::new();
     if let Some(tab_str) = rest.strip_prefix("tab:") {
@@ -6877,14 +6907,17 @@ fn dispatch_hub_action(rest: &str, state: &mut UiState) -> Vec<UiCommand> {
             .saved_hosts
             .iter()
             .find(|h| h.id == host_id)
-            .map(|h| (h.id.clone(), h.url.clone(), h.name.clone()));
-        if let Some((id, url, name)) = matched {
-            cmds.push(UiCommand::SetSetting {
-                key: "hub_connect_host".to_owned(),
-                value: json!({
-                    "id": id,
-                    "url": url,
-                }),
+            .map(|h| (h.url.clone(), h.name.clone()))
+            .or_else(|| {
+                let trimmed = host_id.trim();
+                trimmed
+                    .contains("://")
+                    .then(|| (trimmed.to_owned(), trimmed.to_owned()))
+            });
+        if let Some((url, name)) = matched {
+            cmds.push(UiCommand::HubConnectDirect {
+                url,
+                username: None,
             });
             state.snapshot.status = ConnectionStatus::Connecting;
             state.push_toast(ToastLevel::Info, format!("Connecting to {name}"), 2500);
@@ -6911,9 +6944,8 @@ fn dispatch_hub_action(rest: &str, state: &mut UiState) -> Vec<UiCommand> {
             None
         };
         if let Some(app_name) = launched_name {
-            cmds.push(UiCommand::SetSetting {
-                key: "sealskin_launch_app".to_owned(),
-                value: json!(app_id),
+            cmds.push(UiCommand::HubLaunchApp {
+                app_id: app_id.to_owned(),
             });
             state.push_toast(ToastLevel::Info, format!("Launching {app_name}"), 2500);
         }
@@ -6921,9 +6953,8 @@ fn dispatch_hub_action(rest: &str, state: &mut UiState) -> Vec<UiCommand> {
     }
 
     if let Some(session_id) = rest.strip_prefix("reattach:") {
-        cmds.push(UiCommand::SetSetting {
-            key: "sealskin_reattach_session".to_owned(),
-            value: json!(session_id),
+        cmds.push(UiCommand::HubAttachSession {
+            session_id: session_id.to_owned(),
         });
         state.snapshot.status = ConnectionStatus::Connecting;
         state.push_toast(
@@ -6938,15 +6969,25 @@ fn dispatch_hub_action(rest: &str, state: &mut UiState) -> Vec<UiCommand> {
         if let Some(ws) = state.hub.sealskin.as_mut() {
             ws.running.retain(|s| s.session_id != session_id);
         }
-        cmds.push(UiCommand::SetSetting {
-            key: "sealskin_stop_session".to_owned(),
-            value: json!(session_id),
+        cmds.push(UiCommand::HubStopSession {
+            session_id: session_id.to_owned(),
         });
         state.push_toast(
             ToastLevel::Warn,
             format!("Stopping session {session_id}"),
             2500,
         );
+        return cmds;
+    }
+
+    if rest == "pair" || rest.starts_with("pair:") {
+        let explicit = rest
+            .strip_prefix("pair:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let target = explicit.map_or_else(|| resolve_pair_target(state), str::to_owned);
+        cmds.push(UiCommand::HubPairSealSkin { target });
+        state.push_toast(ToastLevel::Info, "Pairing SealSkin workspace", 2500);
         return cmds;
     }
 
@@ -8093,5 +8134,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn grab_shortcut_and_hub_actions_emit_typed_commands() {
+        use crate::state::{
+            GRAB_SHORTCUT_PRESETS, RunningSessionCard, SavedHost, SealSkinAppCard,
+            SealSkinAuthKind, SealSkinWorkspace,
+        };
+
+        let mut state = UiState::new();
+        state.snapshot.capabilities = ClientCapabilities::desktop_native();
+
+        // Direct set actions for every built-in grab shortcut preset update state and emit SetSetting.
+        for &preset in &GRAB_SHORTCUT_PRESETS {
+            let action = format!("set:grab_shortcut:{preset}");
+            let cmds = dispatch_action(&action, &mut state);
+            assert_eq!(state.grab_shortcut, preset);
+            assert_eq!(
+                cmds,
+                vec![UiCommand::SetSetting {
+                    key: "grab_shortcut".to_owned(),
+                    value: json!(preset),
+                }]
+            );
+        }
+
+        // Hub actions emit dedicated typed UiCommand variants.
+        state.hub.saved_hosts.push(SavedHost {
+            id: "desk".to_owned(),
+            name: "Workstation".to_owned(),
+            url: "https://desk.lan:8080".to_owned(),
+            transport: TransportKind::WebSockets,
+            tls_fingerprint: None,
+            last_connected_ms: None,
+        });
+        state.hub.sealskin = Some(SealSkinWorkspace {
+            server_url: "https://sealskin.example.net".to_owned(),
+            auth_kind: SealSkinAuthKind::ApplicationKey,
+            connected: true,
+            apps: vec![SealSkinAppCard {
+                id: "firefox".to_owned(),
+                name: "Firefox".to_owned(),
+                category: "Browser".to_owned(),
+                running_count: 0,
+            }],
+            running: vec![RunningSessionCard {
+                session_id: "sess-42".to_owned(),
+                app_id: "firefox".to_owned(),
+                app_name: "Firefox".to_owned(),
+                status: "running".to_owned(),
+                can_reattach: true,
+            }],
+            active_launch: None,
+        });
+
+        assert_eq!(
+            dispatch_action("hub:connect:desk", &mut state),
+            vec![UiCommand::HubConnectDirect {
+                url: "https://desk.lan:8080".to_owned(),
+                username: None,
+            }]
+        );
+        assert_eq!(
+            dispatch_action("hub:launch:firefox", &mut state),
+            vec![UiCommand::HubLaunchApp {
+                app_id: "firefox".to_owned(),
+            }]
+        );
+        assert_eq!(
+            dispatch_action("hub:reattach:sess-42", &mut state),
+            vec![UiCommand::HubAttachSession {
+                session_id: "sess-42".to_owned(),
+            }]
+        );
+        assert_eq!(
+            dispatch_action("hub:stop:sess-42", &mut state),
+            vec![UiCommand::HubStopSession {
+                session_id: "sess-42".to_owned(),
+            }]
+        );
+        assert_eq!(
+            dispatch_action("hub:pair", &mut state),
+            vec![UiCommand::HubPairSealSkin {
+                target: "https://sealskin.example.net".to_owned(),
+            }]
+        );
+        assert_eq!(
+            dispatch_action("modal:action:copy_pair", &mut state),
+            vec![UiCommand::HubPairSealSkin {
+                target: "https://sealskin.example.net".to_owned(),
+            }]
+        );
     }
 }

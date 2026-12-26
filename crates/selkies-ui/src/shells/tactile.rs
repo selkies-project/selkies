@@ -34,7 +34,10 @@ use crate::input::DisplayMetrics;
 use crate::inspect::{ElementRole, RegionKind};
 use crate::presets::QualityPreset;
 use crate::settings::ConditionalContext;
-use crate::state::{ActivatorEdge, MediaPlayerInfo, RenderableFlags, StatsOverlayMode, UiState};
+use crate::state::{
+    ActivatorEdge, GRAB_SHORTCUT_PRESETS, MediaPlayerInfo, RenderableFlags, StatsOverlayMode,
+    UiState,
+};
 use crate::theme::{Color, ShellPalette, ThemeMode};
 use crate::ui_kit;
 use crate::widgets;
@@ -3019,6 +3022,19 @@ fn estimate_tab_display_height(ctx: &DrawCtx<'_>, inner_w: f32) -> f32 {
         };
         blocks.push(pad * 2.0 + 20.0 + dd_h);
     }
+    if ctx.state.show_grab_shortcut_selector() {
+        let iw = (inner_w - pad * 2.0).max(MIN_TOUCH_PX);
+        let cols: usize = if iw >= 460.0 {
+            4
+        } else if iw >= 220.0 {
+            2
+        } else {
+            1
+        };
+        let rows = GRAB_SHORTCUT_PRESETS.len().div_ceil(cols);
+        let grid_h = (rows as f32) * ctl_h + (rows.saturating_sub(1) as f32) * TIGHT_GAP;
+        blocks.push(pad * 2.0 + 20.0 + grid_h);
+    }
     let switches = collect_display_switches(ctx);
     if !switches.is_empty() {
         let cols: usize = if inner_w >= 540.0 { 2 } else { 1 };
@@ -3218,7 +3234,70 @@ fn draw_tab_display(
         drawn_any = true;
     }
 
-    // 3. Display & Pointer Switches Grid gated on `state.is_setting_visible(...)`.
+    // 3. Native desktop Grab / Release Hotkey selector (omitted on web and mobile).
+    if ctx.state.show_grab_shortcut_selector() {
+        let iw = (w - pad * 2.0).max(MIN_TOUCH_PX);
+        let cols: usize = if iw >= 460.0 {
+            4
+        } else if iw >= 220.0 {
+            2
+        } else {
+            1
+        };
+        let rows = GRAB_SHORTCUT_PRESETS.len().div_ceil(cols);
+        let grid_h = (rows as f32) * ctl_h + (rows.saturating_sub(1) as f32) * TIGHT_GAP;
+        let card_h = pad * 2.0 + 20.0 + grid_h;
+        let card_rect = [x, y, w, card_h];
+        let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, card_rect, 16.0);
+        let ix = card_rect[0] + pad;
+        let mut cy = card_rect[1] + pad;
+        let badge = ctx.state.grab_shortcut_badge();
+
+        ui_kit::section_kicker(
+            canvas,
+            [ix, cy, iw, 15.0],
+            "GRAB / RELEASE HOTKEY",
+            Some((&badge, wcag_accent_ink(ctx.theme.sky, card_bg, ctx.palette))),
+            secondary_ink(card_bg, ctx.palette),
+        );
+        cy += 20.0;
+
+        for chunk in GRAB_SHORTCUT_PRESETS.chunks(cols) {
+            let n = chunk.len();
+            let item_w = ((iw - TIGHT_GAP * (n.saturating_sub(1) as f32)) / (n as f32)).max(1.0);
+            for (c_idx, &preset) in chunk.iter().enumerate() {
+                let bx = ix + (c_idx as f32) * (item_w + TIGHT_GAP);
+                let bw = if c_idx + 1 == n {
+                    (ix + iw - bx).max(item_w)
+                } else {
+                    item_w
+                };
+                let btn_id = format!("set:grab_shortcut:{preset}");
+                let active = ctx.state.is_grab_shortcut_preset_active(preset);
+                draw_ceramic_button(
+                    canvas,
+                    ctx,
+                    card_bg,
+                    CeramicBtn {
+                        id: &btn_id,
+                        role: ElementRole::Chip,
+                        icon: None,
+                        label: preset,
+                        rect: [bx, cy, bw, ctl_h],
+                        active,
+                        gradient_active: active,
+                        danger: false,
+                        focused: ctx.focused_id == Some(btn_id.as_str()),
+                    },
+                );
+            }
+            cy += ctl_h + TIGHT_GAP;
+        }
+        y += card_h + ROW_GAP;
+        drawn_any = true;
+    }
+
+    // 4. Display & Pointer Switches Grid gated on `state.is_setting_visible(...)`.
     let switches = collect_display_switches(ctx);
     let sw_h = draw_toggle_switch_grid(canvas, ctx, parent_bg, x, y, w, &switches);
     if sw_h > 0.0 {

@@ -553,6 +553,34 @@ pub enum UiCommand {
         /// Snapped edge name (`"top"`, `"bottom"`, `"left"`, `"right"`, or `"free"`).
         edge: String,
     },
+    /// Requests connecting to a direct Selkies server URL from the native Session Hub.
+    HubConnectDirect {
+        /// Target Selkies server URL.
+        url: String,
+        /// Optional username or account hint for authentication.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+    },
+    /// Requests launching a SealSkin catalog application from the native Session Hub.
+    HubLaunchApp {
+        /// Unique SealSkin application identifier to launch.
+        app_id: String,
+    },
+    /// Requests attaching to a running SealSkin session from the native Session Hub.
+    HubAttachSession {
+        /// Unique SealSkin session identifier to attach to.
+        session_id: String,
+    },
+    /// Requests stopping a running SealSkin session from the native Session Hub.
+    HubStopSession {
+        /// Unique SealSkin session identifier to stop.
+        session_id: String,
+    },
+    /// Requests pairing or connecting to a SealSkin workspace or QR pairing target.
+    HubPairSealSkin {
+        /// SealSkin server URL or pairing URI target.
+        target: String,
+    },
 }
 
 /// Signed integer rectangle in logical remote-desktop coordinates.
@@ -868,6 +896,22 @@ mod tests {
                 x_frac: 0.5,
                 y_frac: 0.985,
                 edge: "bottom".to_string(),
+            },
+            UiCommand::HubConnectDirect {
+                url: "https://workstation.lan:8080".to_string(),
+                username: Some("alice".to_string()),
+            },
+            UiCommand::HubLaunchApp {
+                app_id: "firefox".to_string(),
+            },
+            UiCommand::HubAttachSession {
+                session_id: "sess-ff-01".to_string(),
+            },
+            UiCommand::HubStopSession {
+                session_id: "sess-ff-01".to_string(),
+            },
+            UiCommand::HubPairSealSkin {
+                target: "https://sealskin.example.net".to_string(),
             },
         ];
         for cmd in commands {
