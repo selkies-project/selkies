@@ -25,6 +25,7 @@ import { TOUCH_GAMEPAD_ID } from '../../../universal-touch-gamepad/universalTouc
 import { CoreBridge, fetchPresetsJson, resolveRustShell } from './core-bridge';
 import { flattenDictionary } from './dictionary';
 import { SpokenInterface } from './access';
+import { coverCutouts } from './cutouts';
 import { FieldInput } from './field';
 import { CpuPicture, InterfacePicture, detectRealGpu } from './interface-picture';
 import type { Session } from './session';
@@ -1179,6 +1180,8 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   window.addEventListener('touchend', onTouchEnd, { capture: true, passive: false });
   window.addEventListener('touchcancel', onTouchCancel, { capture: true });
   window.addEventListener('keydown', onKeyDown, { capture: true });
+  // The window's change of size that follows hands the interface the insets.
+  const uncoverCutouts = coverCutouts(document);
 
   return {
     update: (session) => { coreBridge?.update(session); },
@@ -1229,6 +1232,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       field.dispose();
       spoken.dispose();
       unfollowType();
+      uncoverCutouts();
       canvas.remove();
     },
   };
