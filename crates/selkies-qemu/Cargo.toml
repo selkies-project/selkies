@@ -17,6 +17,7 @@ categories = ["gui"]
 workspace = true
 
 [dependencies]
+bytes = "1"
 futures = "0.3"
 log = { version = "0.4", features = ["std"] }
 rustix = { version = "1", features = ["event", "fs", "mm", "net", "pipe", "rand"] }

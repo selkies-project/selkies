@@ -9,8 +9,8 @@
  *
  * Storage keys: every localStorage key is prefixed with the storage namespace
  * the streaming cores derive from the page URL (`lib/util.ts`), and the
- * per-display settings gain a `_display2` suffix on the secondary display,
- * selected by the `#display2` URL hash, and the scaling picks name the screen
+ * per-display settings gain a `_displayN` suffix on another display than the primary,
+ * selected by the `#displayN` URL hash, and the scaling picks name the screen
  * the window is on (`lib/screen-scaling.ts`). The route prefix is the cores'
  * derivation too, so the dashboard and both cores agree on all of them.
  *
@@ -36,7 +36,7 @@ export { isMobileClient, hardwareKeyboard, getRoutePrefix, getStorageAppName, st
 /**
  * Union of both streaming cores' `PER_DISPLAY_SETTINGS` lists so the
  * dashboard and whichever core is running agree on which keys get the
- * `_display2` suffix. The websockets core alone owns `jpeg_quality` and
+ * `_displayN` suffix. The websockets core alone owns `jpeg_quality` and
  * `paint_over_jpeg_quality` (jpeg is websockets framing); a key the running
  * core ignores is inert, while a missing one would make the secondary display
  * write the primary's key.
@@ -146,6 +146,7 @@ export function onCoreMessage(handler: (message: CoreMessage) => void): () => vo
 
 let lastServerSettings: ServerSettings | null = null;
 let lastClipboardContent: ClipboardPreview | null = null;
+let lastDisplays: readonly string[] = [];
 let printJobs: PrintJob[] = [];
 let lastEffectiveCursorState: boolean | null = null;
 const lastAudioDevices: { input: string | null; output: string | null } = { input: null, output: null };
@@ -156,6 +157,8 @@ if (typeof window !== 'undefined') {
     } else if (message.type === 'displayChanged' && typeof message.displayId === 'string') {
       // Before any panel reads what is stored for the display.
       setPageDisplayId(message.displayId);
+    } else if (message.type === 'displaysUpdate') {
+      lastDisplays = displaysOf(message.displays);
     } else if (message.type === 'clipboardContentUpdate' && typeof message.text === 'string') {
       lastClipboardContent = { text: message.text, truncated: message.truncated === true,
         secret: message.secret === true };
@@ -174,6 +177,16 @@ if (typeof window !== 'undefined') {
 /** The documents printed so far this page; `printJobsChanged` fires on each. */
 export function getPrintJobs(): PrintJob[] {
   return printJobs;
+}
+
+/** The display ids a `displaysUpdate` message carries. */
+export function displaysOf(displays: unknown): readonly string[] {
+  return Array.isArray(displays) ? displays.filter((id: unknown): id is string => typeof id === 'string') : [];
+}
+
+/** The displays the session had when the core last said so. */
+export function getLastDisplays(): readonly string[] {
+  return lastDisplays;
 }
 
 /** The last `serverSettings` payload, or null before the first connection. */
@@ -219,6 +232,16 @@ export function isSettingRenderable(setting: ServerSetting | undefined): boolean
 export function hostDisplayCount(serverSettings: ServerSettings | null): number {
   const reported = Number(serverSettings?.display_count?.value);
   return Number.isFinite(reported) && reported >= 1 ? Math.min(8, Math.trunc(reported)) : 2;
+}
+
+/**
+ * How many displays the session may have, the primary counted: what the server says, two where it
+ * says nothing, and on Windows the monitors its host has.
+ */
+export function displayLimit(serverSettings: ServerSettings | null): number {
+  if (serverSettings?.server_os?.value === 'windows') return hostDisplayCount(serverSettings);
+  const limit = Number(serverSettings?.max_displays?.value);
+  return Number.isInteger(limit) && limit >= 1 ? limit : 2;
 }
 
 /** Every visibility flag the panels and layouts read, from `computeRenderableSettings`. */

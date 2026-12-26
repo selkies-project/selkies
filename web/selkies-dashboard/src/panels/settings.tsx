@@ -224,10 +224,10 @@ export function AudioDeviceSettings() {
 export function DisplaySettings() {
   const s = useSettings();
   const hideOnBlur = useHideOnBlur();
-  const { addScreen, duplicateScreen, renderable, isSecondaryDisplay } = useDashboard();
+  const { addScreen, canAddScreen, duplicateScreen, renderable, isSecondaryDisplay } = useDashboard();
   return (
     <>
-      {!isSecondaryDisplay && renderable.secondScreen && (renderable.secondScreenDuplicate ? (
+      {!isSecondaryDisplay && canAddScreen && (renderable.secondScreenDuplicate ? (
         <Menu>
           <MenuTrigger render={
             <ActionButton className="w-full" title={hint(t('sections.screen.addScreenButton'), t('sections.screen.addScreenTitle'))}>

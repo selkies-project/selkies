@@ -23,8 +23,8 @@
  * differs. The touch overlay is driven with `TOUCH_GAMEPAD_SETUP` and
  * `TOUCH_GAMEPAD_VISIBILITY`; the soft keys dispatch synthetic
  * `KeyboardEvent`s on `window`, which the core's input handler consumes like
- * real ones, under `setSynth`; a second display opens as a new window on the
- * `#display2-<direction>` fragment (`#display2-duplicate` mirrors the primary
+ * real ones, under `setSynth`; another display opens as a new window on the
+ * `#displayN-<direction>` fragment, N the lowest number `displaysUpdate` does not name (`#display2-duplicate` mirrors the primary
  * on Windows), placed with the Window Management API where the browser offers it.
  * @module
  */
@@ -33,10 +33,10 @@ import { cleanSessionPageURL, sessionPageURL } from "../../../selkies-web-core/l
 import { showVirtualKeyboard as raiseVirtualKeyboard } from "../../../selkies-web-core/lib/virtual-keyboard.ts";
 import { PALETTE_CHORDS, PALETTE_KEYS, TOUCH_SCROLL_KEY, TRACKPAD_SPEEDS, TRACKPAD_SPEED_KEY, USER_CHORDS_KEY, chordEvents,
   formatChord, parseChord, readUserChords, writeUserChords, type ChordEvent } from "../../../selkies-web-core/lib/touch-controls.ts";
-import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, getPrintJobs, hardwareKeyboard, hostDisplayCount,
+import { computeRenderableSettings, displayLimit, displaysOf, getLastDisplays, getLastServerSettings, getPrefixedKey, getPrintJobs, hardwareKeyboard, hostDisplayCount,
   displayId as initialDisplayId, isMobileClient, isSecondaryDisplay, isViewerUrlMode, isViewOnlyShare, onCoreMessage, serverSettingsOf,
   storedBool, type Renderable, type ServerSettings, storeItem } from "@/utils";
-import { getStorageAppName, isDisplayId, ownTabId } from "../../../selkies-web-core/lib/util.ts";
+import { freeDisplayId, getStorageAppName, isDisplayId, ownTabId } from "../../../selkies-web-core/lib/util.ts";
 import { dropKept, keepForReload, keptForReload } from "../../../selkies-web-core/lib/page-storage.ts";
 import { LAYOUTS, layoutById, resolveLayout, storeLayout, type LayoutSpec } from "@/layouts";
 import { errorName, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
@@ -149,7 +149,9 @@ export interface DashboardState {
   removeChord: (name: string) => void;
   /** The sides a second display can go, while the arrows ask; null otherwise. */
   placements: Placements;
-  /** Adds a second display, placing it unasked where one adjacent screen is measured. */
+  /** Whether the session takes another display, which hides the controls that add one where it does not. */
+  canAddScreen: boolean;
+  /** Adds a display, placing it unasked where one adjacent screen is measured. */
   addScreen: () => Promise<void>;
   /** Adds a duplicate (mirrored) second display window. */
   duplicateScreen: () => void;
@@ -223,6 +225,9 @@ dropKept("sessionStorage", GRID_ASKED_KEY);
 /** Every side, with no screen to place the window on: what the arrows offer when nothing can be measured. */
 const ANY_SIDE: Placements = { up: null, down: null, left: null, right: null };
 
+/** How long a display whose window was opened counts as there, ahead of the server naming it. */
+const DISPLAY_OPENING_MS = 5000;
+
 /** Holds the shared state and feeds it to the layout and the panels. */
 export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const [serverSettings, setServerSettings] = React.useState<ServerSettings | null>(getLastServerSettings);
@@ -230,6 +235,11 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const [isViewer, setIsViewer] = React.useState<boolean>(isViewerUrlMode);
   const [currentDisplayId, setCurrentDisplayId] = React.useState<string>(initialDisplayId);
   const [secondaryDisplay, setSecondaryDisplay] = React.useState<boolean>(isSecondaryDisplay);
+  const [displays, setDisplays] = React.useState<readonly string[]>(getLastDisplays);
+  /** When each display's window was opened, for one whose page the server has not named yet. */
+  const openedDisplays = React.useRef(new Map<string, number>());
+  const windowsHost = renderable.secondScreenDuplicate;
+  const canAddScreen = renderable.secondScreen && (windowsHost || freeDisplayId(displays, displayLimit(serverSettings)) !== null);
   const [gridView, setGridView] = React.useState(gridAsked);
   // Asked for on another display's page; kept for the page's next load too, which is how the WebRTC client goes to the primary.
   const pendingGridView = React.useRef(false);
@@ -324,6 +334,9 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
       switch (message.type) {
         case "serverSettings":
           setServerSettings(serverSettingsOf(message.payload));
+          break;
+        case "displaysUpdate":
+          setDisplays(displaysOf(message.displays));
           break;
         case "clientRoleUpdate":
           setIsViewer(message.role === "viewer");
@@ -522,7 +535,8 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   /**
-   * Opens the secondary display in a new window, sized to `screen` when the
+   * Opens another display in a new window, the lowest number neither the
+   * session nor a window just opened has, sized to `screen` when the
    * Window Management API supplied one. Not `noopener` in the features: that
    * makes window.open return null even when it opened, leaving a refusal
    * indistinguishable from success, so the opener is severed on the handle.
@@ -530,21 +544,27 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
    * leaves the arrows up: an arrow click is a fresh one.
    */
   const launchWindow = React.useCallback((direction: string, screen: ScreenDetailed | null = null) => {
-    const url = sessionPageURL(`display2-${direction}`);
+    const now = Date.now();
+    const opening = [...openedDisplays.current].filter(([, at]) => now - at < DISPLAY_OPENING_MS).map(([id]) => id);
+    const free = direction === "duplicate" ? null : freeDisplayId([...displays, ...opening], displayLimit(serverSettings));
+    if (free === null && !windowsHost) return false;
+    const added = free ?? "display2";
+    const url = sessionPageURL(`${added}-${direction}`);
     let features = "resizable=yes,scrollbars=yes";
     if (screen) {
       features += `,left=${screen.availLeft},top=${screen.availTop},width=${screen.availWidth},height=${screen.availHeight}`;
     }
     const opened = window.open(url, "_blank", features);
     if (!opened) {
-      console.warn("Second display window was blocked; leaving the placement arrows up.");
+      console.warn("The display's window was blocked; leaving the placement arrows up.");
       return false;
     }
+    openedDisplays.current.set(added, now);
     ownTabId(opened);
     try { opened.opener = null; } catch { /* already navigated away */ }
     setPlacements(null);
     return true;
-  }, []);
+  }, [displays, serverSettings, windowsHost]);
 
   /** Opens the second display in duplicate mode (mirrors the primary desktop). */
   const duplicateScreen = React.useCallback(() => {
@@ -619,7 +639,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   }, [gridView, isViewer, renderable.secondScreen, secondaryDisplay]);
 
   /**
-   * Adds a secondary display. With the Window Management API a single adjacent
+   * Adds a display. With the Window Management API a single adjacent
    * screen is used directly; anything else offers the placement arrows. Asking
    * beats guessing: the API answers nothing without the window-management
    * permission, and a display silently opened to the right of a monitor that
@@ -694,7 +714,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     setStatsOpen: setStatsOpenState,
     printJobCount,
     heldKeys, holdKey, pressKey, playChord, userChords, addChord, removeChord,
-    placements, addScreen, duplicateScreen, switchDisplay, gridView, toggleGridView, launchWindow, openDisplayWindow,
+    placements, canAddScreen, addScreen, duplicateScreen, switchDisplay, gridView, toggleGridView, launchWindow, openDisplayWindow,
     dismissPlacements: () => setPlacements(null),
     toggleFullscreen: () => leaveOrRequest("requestFullscreen"),
     toggleGamingMode: () => leaveOrRequest("requestGamingMode"),

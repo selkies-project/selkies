@@ -20,12 +20,13 @@ use log::{debug, error, info, warn};
 use selkies_rtc::signaling::ClientType;
 
 use crate::display::geometry::{
-    align_dims_16, clamp_primary_feedback, compute_dual_layout, duplicate_layout, parse_resize_dims,
+    align_dims_16, clamp_primary_feedback, extended_layout, parse_resize_dims,
 };
 use crate::display::{Layout, Layouts, wayland_output_id};
 use crate::settings::settings;
 use crate::webrtc::pipeline::{MediaPipeline, PipelineHost};
 use crate::webrtc::service::WebRtcService;
+use crate::ws::host::DroppedDisplay;
 
 /// A display's pinned capture and the rectangle it moves to.
 type CaptureMove = (String, Arc<dyn MediaPipeline>, (i32, i32, i32, i32));
@@ -341,14 +342,15 @@ impl WebRtcService {
     }
 
     /// Lay the extended desktop out for the connected displays and point each display's capture at
-    /// its region, for the primary plus one secondary.
+    /// its region.
     ///
     /// With no laid-out secondary the plain full-screen capture is restored. Otherwise the primary
     /// size comes from its last layout-path request, else its pipeline dimensions or the live
-    /// root, passes the auto-resize feedback clamp, and the dual layout is realized. A layout the
-    /// server cannot realize takes the secondary down with it, since an input channel left connected
-    /// would keep feeding a display with no laid-out region. A new secondary's pipeline is built from
-    /// its own settings, and a bring-up failure drops it so the next pass retries.
+    /// root, passes the auto-resize feedback clamp, and the whole layout is realized. A display the
+    /// server cannot realize is dropped, since an input channel left connected would keep feeding a
+    /// display with no laid-out region, and those left are laid out again without it. A new
+    /// secondary's pipeline is built from its own settings, and a bring-up failure drops it so the
+    /// next pass retries.
     pub fn reconfigure_displays(&self) -> futures::future::BoxFuture<'_, ()> {
         Box::pin(async move {
             {
@@ -368,20 +370,53 @@ impl WebRtcService {
             self.arrange_host().await;
         }
         let wayland = self.wayland();
-        let secondary = {
-            let st = self.st.lock();
-            st.displays
-                .iter()
-                .find(|(d, e)| *d != "primary" && e.width > 0 && e.height > 0)
-                .map(|(d, e)| (d.clone(), e.width, e.height, e.position.clone()))
-        };
         let Some(primary_pipeline) = self.pipeline("primary") else {
             return;
         };
-        let Some((did, sec_w, sec_h, position)) = secondary else {
+        let mut secondaries = self.sized_secondaries();
+        if secondaries.is_empty() {
             self.reconfigure_alone(&primary_pipeline, wayland).await;
             return;
-        };
+        }
+        // Each round but the last drops a display, so the rounds end.
+        while !secondaries.is_empty()
+            && !self
+                .extend_desktop(&secondaries, &primary_pipeline, wayland)
+                .await
+        {
+            secondaries = self.sized_secondaries();
+        }
+    }
+
+    /// The secondaries whose page has said its size, with that size and their side of the
+    /// primary, by number: the order they are placed in.
+    fn sized_secondaries(&self) -> Vec<(String, (i32, i32), String)> {
+        let mirrors = self.deps.display.host_monitors();
+        let st = self.st.lock();
+        let mut sized: Vec<_> = st
+            .displays
+            .iter()
+            .filter(|(d, e)| *d != "primary" && e.width > 0 && e.height > 0)
+            .map(|(d, e)| {
+                let side = match e.position.as_str() {
+                    "duplicate" if !mirrors => "right",
+                    side => side,
+                };
+                (d.clone(), (e.width, e.height), side.to_string())
+            })
+            .collect();
+        sized.sort_by_key(|(d, _, _)| (wayland_output_id(Some(d)), d.clone()));
+        sized
+    }
+
+    /// Realize the layout of the primary and `secondaries`, and bring each one's capture to its
+    /// region. False where a display was dropped, which leaves the others to be laid out anew.
+    async fn extend_desktop(
+        &self,
+        secondaries: &[(String, (i32, i32), String)],
+        primary_pipeline: &Arc<dyn MediaPipeline>,
+        wayland: bool,
+    ) -> bool {
         let count = self.st.lock().displays.len();
         self.deps.display.ensure_window_manager(count).await;
         let realized = if wayland {
@@ -404,13 +439,13 @@ impl WebRtcService {
                 if w <= 0 || h <= 0 {
                     if wayland {
                         error!(target: "webrtc", "Cannot determine primary display size; aborting layout.");
-                        return;
+                        return true;
                     }
                     match self.deps.display.root_size().await {
                         Some(root) => (w, h) = root,
                         None => {
                             error!(target: "webrtc", "Cannot determine primary display size; aborting layout.");
-                            return;
+                            return true;
                         }
                     }
                 }
@@ -419,7 +454,9 @@ impl WebRtcService {
         };
         let dims = {
             let st = self.st.lock();
-            clamp_primary_feedback(dims, Some(&st.layouts).filter(|l| !l.is_empty()), &position)
+            let previous = Some(&st.layouts).filter(|l| !l.is_empty());
+            let sides = secondaries.iter().map(|(_, _, side)| side.as_str());
+            clamp_primary_feedback(dims, previous, sides)
         };
         self.st.lock().primary_dims = Some(dims);
         // A Wayland primary takes its size, and its screen gives up the room past it, only once its
@@ -432,14 +469,8 @@ impl WebRtcService {
         if standing.is_some() && !capturing {
             primary_pipeline.set_geometry(dims.0, dims.1, region);
         }
-        let (mut layouts, total_w, total_h) = if position == "duplicate" {
-            duplicate_layout(dims)
-        } else {
-            compute_dual_layout(standing.unwrap_or(dims), (sec_w, sec_h), &position)
-        };
-        if let Some(rect) = layouts.remove("secondary") {
-            layouts.insert(did.clone(), rect);
-        }
+        let (mut layouts, total_w, total_h) =
+            extended_layout(standing.unwrap_or(dims), secondaries);
         if wayland {
             // The compositor refuses an output that overlaps the primary's screen, and the screen
             // gives room up only once the primary's capture carries the smaller rectangle: a
@@ -465,9 +496,13 @@ impl WebRtcService {
                     self.size_wayland_screen(p.w, p.h, false).await;
                 }
             }
-            if let Some(refusal) = self.apply_wayland_extension(&did, &mut layouts).await {
-                self.drop_secondary(&did, &refusal).await;
-                return;
+            let refused = self.apply_wayland_extension(&mut layouts).await;
+            if !refused.is_empty() {
+                for display in refused {
+                    self.drop_secondary(&display.display_id, &display.reason)
+                        .await;
+                }
+                return false;
             }
         } else {
             let requested: HashMap<String, (i32, i32)> = layouts
@@ -481,19 +516,30 @@ impl WebRtcService {
             self.retarget_ahead_of_root(&rects, total_w, total_h).await;
             let fps = WebRtcService::fastest_framerate(&self.st.lock(), layouts.keys())
                 .max(primary_pipeline.framerate());
-            if !self
+            let realized = self
                 .deps
                 .display
                 .apply_extended_layout(&mut layouts, total_w, total_h, fps)
-                .await
-                || !layouts.contains_key(&did)
-            {
-                self.drop_secondary(
-                    &did,
-                    "The X server cannot extend the desktop to fit this display.",
-                )
                 .await;
-                return;
+            let mut ids = secondaries.iter().map(|(did, _, _)| did);
+            let mut refused: Vec<&String> = ids
+                .clone()
+                .filter(|did| !layouts.contains_key(*did))
+                .collect();
+            if !realized && refused.is_empty() {
+                // Nothing says which one is too many: the last placed.
+                refused.extend(ids.next_back());
+            }
+            if !refused.is_empty() {
+                let reason = if self.deps.display.host_monitors() {
+                    "The host has no monitor for this display."
+                } else {
+                    "The X server cannot extend the desktop to fit this display."
+                };
+                for did in refused {
+                    self.drop_secondary(did, reason).await;
+                }
+                return false;
             }
             // Only what the root cut down: a rectangle the layout itself derived must not feed the
             // next pass as its own input.
@@ -512,7 +558,7 @@ impl WebRtcService {
         }
         self.st.lock().layouts = layouts.clone();
         let Some(p) = layouts.get("primary").copied() else {
-            return;
+            return true;
         };
         if wayland {
             let (w, h, _) = primary_pipeline.geometry();
@@ -520,7 +566,7 @@ impl WebRtcService {
                 primary_pipeline
                     .update_capture_region(p.x, p.y, p.w, p.h)
                     .await;
-                self.push_wayland_realized_geometry("primary", &primary_pipeline)
+                self.push_wayland_realized_geometry("primary", primary_pipeline)
                     .await;
             }
         } else {
@@ -529,15 +575,18 @@ impl WebRtcService {
                 .await;
             primary_pipeline.revive_screen().await;
         }
-        let Some(s) = layouts.get(&did).copied() else {
-            return;
-        };
-        self.bring_up_secondary(&did, s, wayland).await;
+        let mut all_up = true;
+        for (did, _, _) in secondaries {
+            if let Some(s) = layouts.get(did).copied() {
+                all_up &= self.bring_up_secondary(did, s, wayland).await;
+            }
+        }
         if !wayland {
             self.push_layout_geometry(&layouts);
         } else {
             self.deps.display.schedule_session_screen_layout(&layouts);
         }
+        all_up
     }
 
     /// No secondary is laid out: restore the plain full-screen capture.
@@ -604,8 +653,8 @@ impl WebRtcService {
         self.push_layout_geometry(&layouts);
     }
 
-    /// Wayland: realize the extension as compositor outputs; the refusal, if any.
-    async fn apply_wayland_extension(&self, did: &str, layouts: &mut Layouts) -> Option<String> {
+    /// Wayland: realize the extension as compositor outputs; the displays refused one, and why.
+    async fn apply_wayland_extension(&self, layouts: &mut Layouts) -> Vec<DroppedDisplay> {
         let keep: HashSet<String> = {
             let st = self.st.lock();
             st.pipelines
@@ -620,8 +669,8 @@ impl WebRtcService {
             .display
             .wayland_layout_before_start(layouts, &keep, scale)
             .await;
-        if let Some(dropped) = before.dropped.iter().find(|d| d.display_id == did) {
-            return Some(dropped.reason.clone());
+        if !before.dropped.is_empty() {
+            return before.dropped;
         }
         let dpis: HashMap<String, String> = {
             let st = self.st.lock();
@@ -635,14 +684,12 @@ impl WebRtcService {
             .display
             .wayland_layout_after_primary(layouts, &dpis)
             .await;
-        if let Some(dropped) = after.dropped.iter().find(|d| d.display_id == did) {
-            return Some(dropped.reason.clone());
-        }
-        None
+        after.dropped
     }
 
-    /// Start a secondary's pipeline, or point its running one at its rectangle.
-    async fn bring_up_secondary(&self, did: &str, s: Layout, wayland: bool) {
+    /// Start a secondary's pipeline, or point its running one at its rectangle. False where the
+    /// display was dropped, since its capture did not start.
+    async fn bring_up_secondary(&self, did: &str, s: Layout, wayland: bool) -> bool {
         let existing = self.pipeline(did);
         let Some(pipeline) = existing else {
             let (config, dpi) = {
@@ -680,7 +727,7 @@ impl WebRtcService {
                     )
                     .await;
                 }
-                return;
+                return !wayland;
             }
             if wayland {
                 if !self.wayland_capture_live(did, &pipeline).await {
@@ -692,12 +739,12 @@ impl WebRtcService {
                         }),
                     )
                     .await;
-                    return;
+                    return false;
                 }
                 self.push_wayland_realized_geometry(did, &pipeline).await;
             }
             info!(target: "webrtc", "Secondary display '{did}' pipeline started at {{'x': {}, 'y': {}, 'w': {}, 'h': {}}}", s.x, s.y, s.w, s.h);
-            return;
+            return true;
         };
         let (w, h, region) = pipeline.geometry();
         // A Wayland restart is a full capture reconfigure: skip it when the region is unchanged and
@@ -713,6 +760,7 @@ impl WebRtcService {
             }
         }
         pipeline.revive_screen().await;
+        true
     }
 
     /// Tell each laid-out display's pages the size the X11 layout pass gave it: the root may not fit

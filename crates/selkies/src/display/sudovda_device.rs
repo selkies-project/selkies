@@ -7,7 +7,8 @@
 //! SudoVDA's device and the desktop its monitors come to: what [`super::sudovda`] decides, done.
 //!
 //! The driver is the user's to install. Where its device interface is there, the server has one
-//! monitor of it while clients stream, and calls the driver from a thread of its own for as long,
+//! monitor of it while clients stream, a second one while a page has a second display the host has
+//! no monitor for, and calls the driver from a thread of its own for as long,
 //! which the driver's watchdog asks for. Where it is not, or it made no monitor just now, every
 //! function here says so and the displays are what they are without it.
 
@@ -47,8 +48,9 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// This process is the server, whose displays pages size: the command that sets a resolution and
 /// ends has no use for a monitor that would go with it.
 static SERVES: AtomicBool = AtomicBool::new(false);
-/// The name of the monitor's display, for the calls the state is held over.
-static NAME: Mutex<Option<String>> = Mutex::new(None);
+/// The names of the displays of the primary's monitor and of the one beside it, for the calls the
+/// state is held over.
+static NAMES: Mutex<[Option<String>; 2]> = Mutex::new([None, None]);
 static STATE: Mutex<State> = Mutex::new(State {
     session: None,
     failed: None,
@@ -60,10 +62,11 @@ struct State {
     failed: Option<Instant>,
 }
 
-/// The driver, open, and the monitor it made.
+/// The driver, open, and the monitors it made.
 struct Session {
     desktop: Desktop,
     own: Own,
+    second: Own,
 }
 
 /// The driver's device.
@@ -304,11 +307,16 @@ pub fn available() -> bool {
     !rests && interface().is_some()
 }
 
-/// Whether the display `name` is the monitor made for this server.
+/// Whether the display `name` is a monitor made for this server.
 pub fn owns(name: &str) -> bool {
-    let own = NAME.lock();
-    own.as_ref()
-        .is_some_and(|own| own.eq_ignore_ascii_case(name))
+    let named = |own: &Option<String>| own.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(name));
+    NAMES.lock().iter().any(named)
+}
+
+/// Whether the display `name` is the one made to be the primary.
+pub fn owns_as_primary(name: &str) -> bool {
+    let [own, _] = &*NAMES.lock();
+    own.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(name))
 }
 
 /// Have the primary display be a monitor of `width` by `height`, for a page of that size; the size
@@ -318,15 +326,18 @@ pub fn fit_primary(width: i32, height: i32, fps: Option<f64>) -> Option<(i32, i3
     if !available() {
         return None;
     }
+    // Before the state, as a change of the displays that comes to ask for a size has it already.
+    let _turn = win32_display::KEEPER.lock();
     let mut state = STATE.lock();
     let mut session = match state.session.take() {
         Some(session) => Ok(session),
         None => Desktop::open().map(|desktop| Session {
             desktop,
             own: Own::default(),
+            second: Own::beside(),
         }),
     };
-    let before = NAME.lock().clone();
+    let [before, _] = NAMES.lock().clone();
     let size = session
         .as_mut()
         .map_err(|error| error.clone())
@@ -338,7 +349,7 @@ pub fn fit_primary(width: i32, height: i32, fps: Option<f64>) -> Option<(i32, i3
             let name = state.session.as_ref().and_then(|s| s.own.name());
             if name != before.as_deref() {
                 info!(target: "display", "Made a virtual monitor of {width}x{height} the primary display for the page.");
-                *NAME.lock() = name.map(str::to_string);
+                NAMES.lock()[0] = name.map(str::to_string);
                 win32_display::announce_change();
             }
             Some((width.cast_signed(), height.cast_signed()))
@@ -346,21 +357,73 @@ pub fn fit_primary(width: i32, height: i32, fps: Option<f64>) -> Option<(i32, i3
         Err(error) => {
             // The device goes with the session, for one that was restarted.
             state.failed = Some(Instant::now());
-            *NAME.lock() = None;
+            if let Ok(mut session) = session {
+                session.second.remove(&mut session.desktop);
+            }
+            *NAMES.lock() = [None, None];
             warn!(target: "display", "SudoVDA made no monitor of {width}x{height}; the displays stay as they are: {error}");
             None
         }
     }
 }
 
-/// Take the monitor away, with no client left.
+/// Have a monitor of `width` by `height` beside the primary's, for a second page of that size.
+/// Whether a new one came, which takes a driver that made the primary's. The layout says where it is
+/// to be.
+pub fn fit_second(width: i32, height: i32, fps: Option<f64>) -> bool {
+    let Some(mode) = Mode::of_page(width, height, fps) else {
+        return false;
+    };
+    // Before the state, as in `fit_primary`.
+    let _turn = win32_display::KEEPER.lock();
+    let mut state = STATE.lock();
+    let Some(session) = state.session.as_mut() else {
+        return false;
+    };
+    let made = session.second.fit(&mut session.desktop, mode);
+    let name = session.second.name().map(str::to_string);
+    let new = std::mem::replace(&mut NAMES.lock()[1], name.clone()) != name;
+    match made {
+        Ok((width, height)) => {
+            if new {
+                info!(target: "display", "Made a virtual monitor of {width}x{height} for the second display.");
+                win32_display::announce_change();
+            }
+            new
+        }
+        Err(error) => {
+            warn!(target: "display", "SudoVDA made no second monitor of {width}x{height}: {error}");
+            false
+        }
+    }
+}
+
+/// Take the second page's monitor away; whether it had one.
+pub fn remove_second() -> bool {
+    let _turn = win32_display::KEEPER.lock();
+    let mut state = STATE.lock();
+    let Some(session) = state.session.as_mut() else {
+        return false;
+    };
+    if session.second.name().is_none() {
+        return false;
+    }
+    session.second.remove(&mut session.desktop);
+    NAMES.lock()[1] = None;
+    info!(target: "display", "Removed the second display's virtual monitor.");
+    win32_display::announce_change();
+    true
+}
+
+/// Take the monitors away, with no client left.
 pub fn remove() {
     let session = STATE.lock().session.take();
     if let Some(mut session) = session {
+        session.second.remove(&mut session.desktop);
         session.own.remove(&mut session.desktop);
         info!(target: "display", "Removed the page's virtual monitor.");
     }
-    *NAME.lock() = None;
+    *NAMES.lock() = [None, None];
 }
 
 #[cfg(test)]
@@ -376,6 +439,8 @@ mod tests {
         serve();
         assert!(!available() && !owns(""));
         assert_eq!(fit_primary(1366, 1024, Some(60.0)), None);
+        assert!(!fit_second(1366, 1024, Some(60.0)));
+        assert!(!remove_second());
         assert!(Device::open().is_err_and(|e| e.contains("not installed")));
         remove();
     }
@@ -411,6 +476,19 @@ mod tests {
         assert_eq!(fit_primary(1500, 844, Some(60.0)), Some((1500, 844)));
         let second = primary();
         assert!(owns(&second.name) && (second.width, second.height) == (1500, 844));
+        assert!(fit_second(1024, 768, Some(60.0)));
+        let beside = || {
+            let outputs = win32_display::outputs();
+            let ours = |o: &win32_display::Output| owns(&o.name) && !owns_as_primary(&o.name);
+            outputs.into_iter().find(ours)
+        };
+        let made = beside().expect("a monitor beside the primary's");
+        assert!(!made.primary && (made.width, made.height) == (1024, 768));
+        assert_eq!(primary(), second, "the primary stays as it was");
+        assert!(remove_second());
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(win32_display::current_mode(&made.name), None);
+        assert_eq!(primary(), second);
         win32_display::restore_virtual_primary();
         std::thread::sleep(Duration::from_secs(1));
         assert_eq!(primary().name, before.name);

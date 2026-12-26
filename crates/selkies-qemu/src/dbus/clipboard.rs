@@ -20,6 +20,7 @@ use log::{debug, warn};
 use tokio::sync::mpsc;
 use zbus::Connection;
 
+use crate::agent::peer::GrabSerial;
 use crate::event::{
     CLIPBOARD_MIME_UTF8, CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, MAX_CLIPBOARD_BYTES,
 };
@@ -29,7 +30,7 @@ pub const CLIPBOARD_PATH: &str = "/org/qemu/Display1/Clipboard";
 /// How long the guest's agent has to take a copy before the input that follows it. QEMU passes
 /// the grab on and nothing answers it; until the agent owns the guest's clipboard, a paste there
 /// gets what an application copied before.
-const GUEST_SETTLE: Duration = Duration::from_millis(20);
+pub(super) const GUEST_SETTLE: Duration = Duration::from_millis(20);
 /// QEMU's clipboard D-Bus interface name.
 pub const CLIPBOARD_INTERFACE: &str = "org.qemu.Display1.Clipboard";
 
@@ -42,32 +43,25 @@ enum Owner {
 
 #[derive(Debug, Default)]
 struct ClipboardState {
-    /// The serial the next grab of either side carries: 0 after a `Register`. A guest grab
-    /// without text raises QEMU's and is not reported, which leaves this one behind.
-    next_serial: u32,
+    /// Starts over with a `Register`. A guest grab without text raises QEMU's and is not
+    /// reported, which leaves this one behind.
+    serial: GrabSerial,
     owners: HashMap<u32, Owner>,
     local_text: HashMap<u32, String>,
 }
 
 impl ClipboardState {
-    /// The serial for a grab of the client's. The guest's agent counts along and discards a
-    /// client grab with any other serial than the one it expects next, or the one just used,
-    /// where both sides grabbed at once and the client's wins (vd_agent's
-    /// `do_client_clipboard`).
+    /// The serial for a grab of the client's.
     fn grab(&mut self, selection: u32) -> u32 {
-        let serial = self.next_serial;
-        self.next_serial = serial.wrapping_add(1);
         self.owners.insert(selection, Owner::Client);
-        serial
+        self.serial.grab()
     }
 
     /// Applies an incoming guest `Grab`, returning `true` when ownership transfers to the guest.
-    /// A serial already used is a grab the client's own overtook, or one out of order.
     fn accept_guest_grab(&mut self, selection: u32, serial: u32) -> bool {
-        if serial < self.next_serial {
+        if !self.serial.accept(serial) {
             return false;
         }
-        self.next_serial = serial.wrapping_add(1);
         self.owners.insert(selection, Owner::Guest);
         true
     }
@@ -75,7 +69,7 @@ impl ClipboardState {
     /// Handles QEMU's `Register`, which says the serials start over (the guest's agent came or
     /// came back): what the client still owns is grabbed again under the first serial.
     fn handle_guest_register(&mut self) -> Option<(u32, u32)> {
-        self.next_serial = 0;
+        self.serial.restart();
         (self.owners.get(&CLIPBOARD_SELECTION_CLIPBOARD) == Some(&Owner::Client)
             && self.local_text.contains_key(&CLIPBOARD_SELECTION_CLIPBOARD))
         .then(|| {
@@ -203,7 +197,8 @@ impl ClipboardBridge {
                     .map_err(|error| format!("QEMU clipboard Grab: {error}"))?;
                 tokio::time::sleep(GUEST_SETTLE).await;
             }
-            ClipboardEvent::Clear { selection } => {
+            // QEMU's clipboard has no pictures.
+            ClipboardEvent::SetPicture { selection, .. } | ClipboardEvent::Clear { selection } => {
                 let was_client = {
                     let mut state = self.lock();
                     let owned = state.owners.get(&selection) == Some(&Owner::Client);
@@ -244,7 +239,7 @@ impl ClipboardBridge {
                 debug!(
                     target: "clipboard",
                     "discarding stale or tied guest clipboard grab serial {serial}, expected {}",
-                    state.next_serial
+                    state.serial.next()
                 );
                 return;
             }
@@ -294,7 +289,7 @@ impl ClipboardBridge {
         {
             let mut state = self.lock();
             if state.owners.get(&selection) != Some(&Owner::Guest)
-                || state.next_serial != serial.wrapping_add(1)
+                || state.serial.next() != serial.wrapping_add(1)
             {
                 return;
             }

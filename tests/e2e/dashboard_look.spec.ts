@@ -431,7 +431,7 @@ async function barViews(page: Page, tag: string, w: Walk): Promise<void> {
             await barCloseMenus(page);
         }
         for (const name of dialogs) {
-            if (name === 'Add a second screen') continue;
+            if (name === 'Add a screen') continue;
             menu = await barTool(page, 'button[aria-label="Menu"]');
             await menu?.click();
             await sleep(500);

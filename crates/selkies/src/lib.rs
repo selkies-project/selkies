@@ -35,7 +35,6 @@ pub mod input;
 pub mod log;
 pub mod machine;
 pub mod media;
-#[cfg_attr(windows, path = "pelorus_win.rs")]
 pub mod pelorus;
 #[cfg(target_os = "linux")]
 pub mod quarantine;

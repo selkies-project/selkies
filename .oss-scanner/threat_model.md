@@ -116,7 +116,12 @@
   wheel alone (`PIXELFLUX_CU`); the `selkies` executable does not carry it.
 - `selkies qemu` (`crates/selkies-qemu`): what a virtual machine's guest controls reaches this process through QEMU,
   its framebuffers, cursor, and clipboard over D-Bus, and, where QEMU has a character device for the webcam, USB
-  control and bulk requests in usbredir packets (`usbredir.rs`), whose lengths and counts are bounded. The camera's
+  control and bulk requests in usbredir packets (`usbredir.rs`), whose lengths and counts are bounded. Where QEMU has
+  the character device of the guest's agent, the bridge is the agent's peer (`agent/`): it reads the agent's chunks and
+  messages, takes memory only for what arrived, a clipboard's only while it asked for one, and stops reading while the
+  guest does not. The guest gets of the clipboard what the server put on the session's, in the kind it was offered,
+  and of files the bytes of uploads by a controller, which the bridge has by descriptor and under a cleaned name; it
+  can name no file and send none. The camera's
   frames come from the server's own webcam socket (`webcam.rs`), which its user alone can bind and connect to.
 - The session's media players (`media_player`, on by default; `media/mod.rs`): what any application on the session
   bus says of itself over MPRIS, which a web page fills in too through its browser (title, artist, album, artwork
@@ -279,6 +284,13 @@
   that is there. All of these bytes are read in safe Rust (`src/lib.rs`, `xbox.rs`, `dualshock4.rs`; fuzzed by
   `gamepad_driver`), and the C code around it (`driver/driver.c`) takes no index or length from them. A pad left behind
   by a server that ended, another account let in, and a crash of the host are defects.
+- The printer of Windows (`selkies printer install`, `crates/selkies/src/commands/printer.rs`) is made by an administrator
+  for one user, from the driver Windows has. Its port is a file in that user's print spool, which the spooler writes with
+  the rights of whoever prints, and with those of SYSTEM where it was started again while a document waited. The path is
+  taken from Windows' own list of profiles, never from the environment, and refused where a link leads out of the
+  profile; a link laid there later is the spooler's to refuse. The printer's list lets in that user, SYSTEM, and the
+  Administrators. Another account that can read a printed document, a port outside the profile it is made for, and a
+  printer or port that outlives the product are defects.
 - ViGEmBus, which makes the gamepads on Windows where `gamepad_driver` names it, is an unmaintained kernel driver: a
   weakness in it is one of the whole machine, and none will be fixed. So the server is never the reason it is there or
   is used: it brings none, opens it for the operator's setting alone, which no page changes, and a build that uses one

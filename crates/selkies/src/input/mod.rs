@@ -149,6 +149,8 @@ pub trait InputHost: Send + Sync {
     async fn request_keyframe(&self, display_id: &DisplayId);
     /// `p,<0|1>` and `SET_NATIVE_CURSOR_RENDERING`: whether the capture composites the cursor.
     async fn pointer_visible(&self, visible: bool);
+    /// `vnc`: connect once more to the machine the display shows, which refused the last connection.
+    async fn connect_machine_again(&self) {}
     /// `_rc,<mode>` for a display, `cbr` or `crf`.
     async fn rate_control_mode(&self, mode: &str, display_id: &DisplayId);
     /// `_crf,<value>` for a display.

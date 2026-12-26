@@ -9,9 +9,13 @@
 
 use std::os::unix::net::UnixStream as StdUnixStream;
 
+use futures::StreamExt;
 use tokio::net::UnixStream;
-use zbus::Connection;
+use tokio::sync::watch;
 use zbus::fdo::ManagedObjects;
+use zbus::{Connection, MatchRule, MessageStream};
+
+use super::{PROPERTIES_INTERFACE, property};
 
 /// Where QEMU lists its objects.
 pub const ROOT_PATH: &str = "/org/qemu/Display1";
@@ -78,4 +82,37 @@ pub async fn open(
     ours.set_nonblocking(true)
         .and_then(|()| UnixStream::from_std(ours))
         .map_err(|error| format!("use the stream of {path}: {error}"))
+}
+
+/// Keeps `open` at whether the guest has the device at `path` open, for as long as the future
+/// runs.
+///
+/// # Errors
+///
+/// Returns an error if QEMU does not say.
+pub async fn follow(
+    connection: &Connection,
+    destination: Option<&str>,
+    path: &str,
+    open: &watch::Sender<bool>,
+) -> Result<(), String> {
+    let ask = || property::<bool>(connection, destination, path, CHARDEV_INTERFACE, "FEOpened");
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(PROPERTIES_INTERFACE)
+        .member("PropertiesChanged")
+        .path(path)
+        .build()
+        .map_err(|error| format!("follow {path}: {error}"))?;
+    let mut changes = MessageStream::for_match_rule(rule, connection, None)
+        .await
+        .map_err(|error| format!("follow {path}: {error}"))?;
+    // The property is asked for after each signal, which may be about another one.
+    loop {
+        let now = ask().await?;
+        open.send_if_modified(|open| std::mem::replace(open, now) != now);
+        if changes.next().await.is_none() {
+            return Err("QEMU's connection ended".to_owned());
+        }
+    }
 }

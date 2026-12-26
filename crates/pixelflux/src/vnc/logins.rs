@@ -167,7 +167,7 @@ pub fn vnc_des(key: [u8; 8]) -> Des {
 fn write_field(field: &mut [u8], what: &str, text: &str) -> Result<(), Failure> {
     let most = field.len() - 1;
     if text.len() > most {
-        return Err(Failure::Refused(format!(
+        return Err(Failure::Login(format!(
             "the server's login takes a {what} of at most {most} bytes"
         )));
     }
@@ -323,8 +323,7 @@ mod tests {
         let mut field = [9; 64];
         write_field(&mut field, "password", &"x".repeat(63)).unwrap();
         assert_eq!((field[62], field[63]), (b'x', 0));
-        let Err(Failure::Refused(why)) = write_field(&mut field, "password", &"x".repeat(64))
-        else {
+        let Err(Failure::Login(why)) = write_field(&mut field, "password", &"x".repeat(64)) else {
             panic!("it fits");
         };
         assert!(why.contains("63 bytes") && !why.contains("xx"), "{why}");

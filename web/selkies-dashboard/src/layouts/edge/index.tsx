@@ -172,7 +172,7 @@ function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps)
     key: panel.id, label: t(panel.title), className: `${panel.id}-button`,
     icon: panel.icon && <panel.icon className="size-4" />, run: () => panel.dialog && d.openDialog(panel.dialog),
   }));
-  const addScreen: ToolSpec[] = primary && r.secondScreen
+  const addScreen: ToolSpec[] = primary && d.canAddScreen
     ? [{
         key: "add-screen", label: t('sections.screen.addScreenTitle'), className: "add-screen-button",
         icon: <ScreenShare className="size-4" />, run: d.addScreen,

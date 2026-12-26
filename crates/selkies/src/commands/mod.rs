@@ -13,7 +13,7 @@
 //! by (`selkies resize`), as a console script of its own would. `session` lives here; the two
 //! display tools are the display and stats modules', which hand them in through
 //! [`install_tool`] at startup, so a build that lacks one says so rather than guessing.
-//! Those two and what a bundle carries for them are Linux's; `service` ([`service`]) is Windows'.
+//! Those two and what a bundle carries for them are Linux's; `service` ([`service`]) and `printer` ([`printer`]) are Windows'.
 //! `selkies --help` lists the commands after the server's options ([`help_epilog`]).
 
 #[cfg(target_os = "linux")]
@@ -24,6 +24,8 @@ pub mod carried;
 pub mod pads;
 #[cfg(target_os = "linux")]
 pub mod payload;
+#[cfg(windows)]
+pub mod printer;
 #[cfg(target_os = "linux")]
 pub mod qemu;
 #[cfg(windows)]
@@ -69,6 +71,11 @@ pub const COMMANDS: &[Command] = &[
         name: "pads",
         summary: "install or remove Selkies' gamepad driver, for the account whose server uses it",
     },
+    #[cfg(windows)]
+    Command {
+        name: "printer",
+        summary: "make or remove the printer whose documents go to the page",
+    },
     Command {
         name: "resize",
         summary: "resize the X display to WxH",
@@ -98,7 +105,7 @@ static TOOLS: Mutex<Option<HashMap<&'static str, ToolFn>>> = Mutex::new(None);
 pub fn install_tool(name: &'static str, tool: ToolFn) -> bool {
     let ours = cfg!(feature = "gamepad-driver") && name == "pads";
     if ours
-        || matches!(name, "session" | "qemu" | "service")
+        || matches!(name, "session" | "qemu" | "service" | "printer")
         || !COMMANDS.iter().any(|c| c.name == name)
     {
         return false;
@@ -148,9 +155,13 @@ pub fn run(argv: &[String]) -> Option<i32> {
     if command.name == "service" {
         return Some(service::main(args, &prog));
     }
+    #[cfg(windows)]
+    if command.name == "printer" {
+        return Some(printer::main(args, &prog));
+    }
     #[cfg(all(windows, feature = "gamepad-driver"))]
     if command.name == "pads" {
-        return Some(pads::main(args, &prog));
+        return Some(pads::main(args, &prog, service::runs));
     }
     match tool(command.name) {
         Some(tool) => Some(tool(&prog, args)),

@@ -18,4 +18,5 @@ skip = ./.git,./build,./dist,./target,./crates/selkies-ui/locales,./crates/selki
 # trough: the groove a slider's knob runs in. pres: short for the presentation of a frame.
 # te: the time of an event in a scroll test.
 # fo: the /fo switch of the Windows compilers, the object to write.
-ignore-words-list = renderd,requestor,requestors,currenty,initialy,chage,anc,zink,parm,datas,propertyst,notin,ue,rightt,doubleclick,trun,re-declares,retuned,pevents,bu,fo,trough,pres,te
+# cros: ChromeOS's token in a browser's user agent (CrOS).
+ignore-words-list = renderd,requestor,requestors,currenty,initialy,chage,anc,zink,parm,datas,propertyst,notin,ue,rightt,doubleclick,trun,re-declares,retuned,pevents,bu,fo,trough,pres,te,cros

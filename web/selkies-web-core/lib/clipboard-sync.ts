@@ -984,7 +984,9 @@ export interface IncomingClipboard {
  * written as soon as it is decoded. Every write goes through `writer`, which
  * stashes one the engine refuses until the next gesture, and an older write
  * still waiting for its data is withdrawn when a newer one is issued, so a
- * slow conversion can never land an older value over a newer one.
+ * slow conversion can never land an older value over a newer one. One that
+ * has its data can no longer be withdrawn, and Chromium encodes an image before
+ * it lands: the newer write is asked for at once, and its data wait for that.
  *
  * A payload superseded before it landed is dropped whole, its cache update
  * included: the newer one carries the session's clipboard, and a repeat of the
@@ -1029,6 +1031,8 @@ export function createIncomingClipboard({
     let secretNext = false;
     /** The session's clipboard text while it is a secret, for the copy the user asks for. */
     let sessionSecret: string | null = null;
+    /** Settles once every write asked of the browser so far is over. */
+    let writesOver: Promise<unknown> = Promise.resolve();
     const guard = createSecretClipboardGuard({
         isChromium,
         writer,
@@ -1102,10 +1106,17 @@ export function createIncomingClipboard({
         settled.then((): void => { landing.settled = true; }, (): void => {});
         lastLanding = landing;
         void writer.write(async (): Promise<void> => {
+            const before = writesOver;
             const item: Record<string, Promise<Blob>> = {};
-            for (const type of types) item[type] = landing.parts[type].promise;
+            for (const type of types) {
+                item[type] = before.then((): Promise<Blob> => landing.parts[type].promise);
+                // A write refused outright leaves its data to nobody.
+                item[type].catch((): void => {});
+            }
             try {
-                await navigator.clipboard.write([new ClipboardItem(item)]);
+                const write = navigator.clipboard.write([new ClipboardItem(item)]);
+                writesOver = Promise.allSettled([before, write]);
+                await write;
             } catch (err) {
                 // Engines report data that never came under names of their own
                 // choosing, an activation error's among them.

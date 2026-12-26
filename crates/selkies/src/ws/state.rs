@@ -713,6 +713,8 @@ pub struct ServerState {
     /// second display's page still there, the primary stands as it was laid out. `None` until a
     /// page had it, and again once no display has a page.
     pub primary_left: Option<f64>,
+    /// The displays pages were admitted to and are being seated on, one entry a page.
+    pub arriving: Vec<DisplayId>,
     pub audio_started: bool,
     pub monitor_started: bool,
 }
@@ -746,6 +748,7 @@ impl ServerState {
             host_output_capacity: None,
             host_monitor_count: None,
             primary_left: None,
+            arriving: Vec::new(),
             audio_started: false,
             monitor_started: false,
         }

@@ -121,7 +121,7 @@ commands:
   install [server arguments]  keep a server with these arguments running in the session of whoever is signed in
   uninstall                   stop the service and remove it
   password                    ask for the password of this user's server and keep it in the user's profile
-  forget                      remove the certificate, the password, the logs, and the saved display layout of this user
+  forget                      remove the certificate, the password, the logs, and, once put back, the saved display layout of this user
   run [server arguments]      what the service control manager runs
 install and uninstall need a prompt that was started as administrator. `password` puts the password of the user who runs it
 into AppData\\Local\\Selkies\\password.txt in their profile, which --basic-auth-password-file names; the user's
@@ -422,6 +422,22 @@ fn uninstall() -> Result<String, String> {
         DeleteService(service.0).map_err(failed)?;
     }
     Ok("removed".to_string())
+}
+
+/// Whether the service is installed and runs.
+#[cfg(feature = "gamepad-driver")]
+pub(super) fn runs() -> bool {
+    let Ok(manager) = manager(SC_MANAGER_CONNECT) else {
+        return false;
+    };
+    let mut status = SERVICE_STATUS::default();
+    // SAFETY: the handles are open, and the status outlives the call that fills it.
+    let asked = unsafe {
+        OpenServiceW(manager.0, NAME, SERVICE_QUERY_STATUS)
+            .map(Service)
+            .and_then(|service| QueryServiceStatus(service.0, &mut status))
+    };
+    asked.is_ok() && status.dwCurrentState == SERVICE_RUNNING
 }
 
 /// What the supervisor hears of.

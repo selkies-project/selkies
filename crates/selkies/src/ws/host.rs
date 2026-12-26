@@ -13,7 +13,7 @@
 //! behavior an implementation is held to, not only a signature. Every implementation is shared behind an `Arc` and called from tokio tasks, so
 //! a method that blocks runs its work on a blocking thread and is `async` here.
 //! `wiring` implements the traits over the modules that exist; pure helpers those modules
-//! offer (`display::compute_dual_layout`, `display::populate_capture_settings`,
+//! offer (`display::surrounding_layout`, `display::populate_capture_settings`,
 //! `stats::StreamWatch`, `files::pacing::TransferPacer`) are called directly.
 
 use std::collections::{HashMap, HashSet};
@@ -220,6 +220,14 @@ pub trait Display: Send + Sync {
     fn remote(&self) -> bool {
         false
     }
+
+    /// What keeps that machine's picture away, as the settings tell the pages (`machine_trouble`).
+    fn machine_trouble(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Let the next capture connect to that machine though it refused the last one.
+    fn connect_again(&self) {}
 
     /// The host's monitors, how many there are, where the displays are those.
     async fn host_monitor_count(&self) -> Option<usize> {

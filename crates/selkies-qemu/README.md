@@ -64,10 +64,9 @@ header.
     the page, so that a guest on a HiDPI client scales its own desktop; an
     attached bridge takes it from the compositor's output. QEMU 11.2 also takes
     the page's frame rate as the monitor's refresh rate.
-  - With two consoles the guest needs `spice-vdagent` and QEMU the
-    `qemu-vdagent` device below: a position then names its screen. A plain
-    `usb-tablet` knows none, and the guest stretches it over both, so the
-    pointer is off on either.
+  - With two consoles the guest needs [its agent](#guest-agent): a position
+    then names its screen. A plain `usb-tablet` knows none, and the guest
+    stretches it over both, so the pointer is off on either.
   - The guest gets keys, not characters, so it needs the keyboard layout of the
     browser's machine, as with a monitor and keyboard of its own. The profile
     sets `SELKIES_PHYSICAL_KEYS`: a character without a key on that layout is
@@ -78,14 +77,55 @@ header.
     with the keys it is made of, and other composed text is left out.
   - The Hangul, Hanja, and media keys need `-device virtio-keyboard-pci`:
     QEMU's `usb-kbd` has none of them, and its PS/2 keyboard has no Hangul.
-- **Clipboard:** `org.qemu.Display1.Clipboard` bridges UTF-8 plain text
-  bidirectionally with Wayland's `ext_data_control_v1`. Guest clipboard sync
-  requires both QEMU's `-chardev qemu-vdagent,id=vdagent0,name=vdagent,clipboard=on`
-  device and `spice-vdagent` running inside the guest OS. The profile sets
-  `SELKIES_CLIPBOARD_CRLF`, so text copied on Windows keeps the CRLF line ends
-  a Windows guest needs; for a Linux guest set it to `false`. QEMU does not
-  report a copy without text, an image, though it counts it: after several in
-  a row, the next few host copies do not reach the guest.
+- **Clipboard:** goes through [the guest's agent](#guest-agent), both ways, to
+  and from Wayland's `ext_data_control_v1`.
+
+## Guest agent
+
+A guest with the SPICE agent (`spice-vdagent` on Linux, the SPICE guest tools
+on Windows) shares its clipboard, takes files, and knows which of two screens
+the pointer is on. The agent's port, `com.redhat.spice.0`, needs a character
+device in QEMU, of one of two types:
+
+| | `dbus`: the bridge speaks to the agent | `qemu-vdagent`: QEMU does |
+| --- | --- | --- |
+| Text | yes, line ends as the guest wants them | yes |
+| Pictures (PNG, BMP, TIFF, JPEG) | yes | no |
+| Files uploaded in the page | yes | no |
+| Pointer on two screens | yes | yes |
+
+```sh
+-device virtio-serial-pci \
+-chardev dbus,id=vdagent,name=com.redhat.spice.0 \
+-device virtserialport,chardev=vdagent,name=com.redhat.spice.0
+```
+
+The bridge finds the device by its name and takes the agent's stream over the
+D-Bus connection it already has, so there is no socket to protect: whoever may
+connect to QEMU's display may speak to the agent, and nobody else. With libvirt
+it is a `<channel type='dbus'>` with `<source channel='com.redhat.spice.0'/>`
+and `<target type='virtio' name='com.redhat.spice.0'/>`.
+
+- **Clipboard:** a copy goes as text, else as one picture, of up to 64 MiB.
+  `SELKIES_ENABLE_CLIPBOARD` and `SELKIES_ENABLE_BINARY_CLIPBOARD` decide what
+  crosses between the page and the guest, and `--no-clipboard` turns it off.
+- **Files:** what is uploaded in the page, or dropped on it, goes to the guest's
+  download folder; on Linux a dropped folder arrives as one. The page reports
+  an upload as done once the guest has it, and says why where the guest does
+  not take it. On its way it is in a private folder under
+  `~/.local/state/selkies/vm-uploads`, which needs room for the largest file.
+  With `SELKIES_FILE_MANAGER_PATH` it is in that folder, and is kept there.
+  `SELKIES_FILE_TRANSFERS=none` turns uploads off. The agent cannot send a file
+  to the page, and a server in a process of its own (`--attach`) has no uploads
+  to the guest.
+- **Pointer:** with `--consoles 2` it goes through the agent. Before anyone logs
+  in, and with one screen, it stays with `usb-tablet`.
+
+With `qemu-vdagent` (`-chardev qemu-vdagent,id=vdagent0,name=vdagent,clipboard=on`),
+the profile's `SELKIES_CLIPBOARD_CRLF` keeps the CRLF line ends of text copied
+on Windows, which a Windows guest needs; for a Linux guest set it to `false`.
+QEMU does not report a copy without text, an image, though it counts it: after
+several in a row, the next few host copies do not reach the guest.
 
 ## Audio and microphone
 
@@ -181,10 +221,11 @@ starting the server via `selkies qemu --print-selkies-env`:
     `--microphone` is requested.
   - Enables `SELKIES_WEBCAM_ENABLED`, as MJPEG, only when QEMU has the character
     device of the guest's [camera](#webcam).
-  - Hides clipboard automatically when `--no-clipboard` is passed, when QEMU
-    lacks `/org/qemu/Display1/Clipboard`, or when QMP `query-chardev` shows no
-    `qemu-vdagent` device. Always locks `SELKIES_ENABLE_BINARY_CLIPBOARD=false|locked`
-    because `selkies-qemu` currently bridges UTF-8 text only.
+  - Hides clipboard automatically when `--no-clipboard` is passed, or when QEMU
+    has neither device of the [guest's agent](#guest-agent). Pictures
+    (`SELKIES_ENABLE_BINARY_CLIPBOARD`) are locked off without the `dbus` one.
+  - Turns uploads on (`SELKIES_FILE_TRANSFERS=upload`) in integrated mode with
+    the `dbus` device of the guest's agent.
   - Offers the primary display's page Ctrl+Alt+Del and the machine's reset and
     power button (`SELKIES_VM_CONTROLS`) only with `--qmp` in integrated mode.
     `--vm-controls=false` takes them away.
@@ -206,8 +247,8 @@ Use `--env-format shell` (default, `export KEY='VALUE'` for `eval`) or
 
 ### Mode 1: Standalone QEMU without a `dbus-daemon` (`--qmp`)
 
-Start QEMU with `-display dbus,p2p=yes`, QMP, audio, and optional `qemu-vdagent`
-clipboard:
+Start QEMU with `-display dbus,p2p=yes`, QMP, audio, and the port of the
+[guest's agent](#guest-agent):
 
 ```sh
 qemu-system-x86_64 \
@@ -219,8 +260,8 @@ qemu-system-x86_64 \
   -device intel-hda -device hda-duplex,audiodev=guest-audio \
   -device qemu-xhci -device usb-tablet -device usb-kbd \
   -device virtio-serial-pci \
-  -chardev qemu-vdagent,id=vdagent0,name=vdagent,clipboard=on \
-  -device virtserialport,chardev=vdagent0,name=com.redhat.spice.0
+  -chardev dbus,id=vdagent,name=com.redhat.spice.0 \
+  -device virtserialport,chardev=vdagent,name=com.redhat.spice.0
 ```
 
 Stream the VM in one command (embedded Wayland Selkies server + QEMU bridge +

@@ -102,7 +102,7 @@ pub mod x11;
 #[cfg(target_os = "linux")]
 pub mod xrandr;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub use capture::{
@@ -113,9 +113,9 @@ pub use capture::{
 pub use dpi::{applied_dpi, desktop_dpi, restore_dpi, set_cursor_size, set_dpi};
 pub use geometry::{
     DPI_FOLLOWS_PRIMARY, RealizedFit, accepts_dpi_sync, align_dims_16, clamp_primary_feedback,
-    compute_dual_layout, cursor_size_for_dpi, dpi_fixed, duplicate_layout, fit_res,
-    is_duplicate_layout, layout_extent, layouts_literal, output_layout_stage, parse_resize_dims,
-    reconcile_realized_layout, surrounding_layout, window_moves,
+    cursor_size_for_dpi, dpi_fixed, extended_layout, fit_res, is_duplicate_layout, layout_extent,
+    layouts_literal, output_layout_stage, parse_resize_dims, reconcile_realized_layout,
+    window_moves,
 };
 pub use monitors::{
     MultiMonitorWindowManager, announce_monitor_change, apply_monitor_layout,
@@ -158,6 +158,49 @@ pub fn displays_without_monitor<'a>(
         .collect()
 }
 
+/// How many displays a session may have, the primary counted: `max_displays`, and no more than
+/// the outputs or monitors of a host whose own they are (`host`). Windows' monitors are there
+/// whatever a page opens, so the setting counts there only where the operator gave it
+/// (`monitors`).
+pub fn display_limit(host: Option<usize>, monitors: bool) -> usize {
+    let s = crate::settings::settings();
+    let configured = usize::try_from(s.max_displays()).unwrap_or(1);
+    match host {
+        Some(count) if monitors && !s.was_provided("max_displays") => count,
+        Some(count) => configured.min(count),
+        None => configured,
+    }
+    .max(1)
+}
+
+/// Why a session of at most `limit` displays is not extended.
+pub fn display_refusal(limit: usize) -> String {
+    let plural = if limit == 1 { "" } else { "s" };
+    format!("This server allows {limit} display{plural}.")
+}
+
+/// Admit a page to `asked`, the one place both transports count a session's displays in.
+///
+/// The caller holds the lock its displays are under from here until `asked` is among them, or
+/// among the ones it chains to `present` as arriving, so that of two pages asking at once the
+/// second is counted against the first. A display the session has already takes no further place.
+///
+/// # Errors
+/// What the page is told where the session has `limit` displays without it.
+pub fn admit_display<'a>(
+    asked: &str,
+    present: impl Iterator<Item = &'a String>,
+    limit: usize,
+) -> Result<(), String> {
+    let others: BTreeSet<&String> = present
+        .filter(|id| *id != crate::core::PRIMARY_DISPLAY && *id != asked)
+        .collect();
+    if others.len() + 2 > limit {
+        return Err(display_refusal(limit));
+    }
+    Ok(())
+}
+
 /// The log's line for the size a display's running capture came to, one text on both transports:
 /// the e2e suites wait for it on Wayland, and read the scale out of it. A capture that says its
 /// size off Wayland is another machine's screen.
@@ -192,6 +235,14 @@ impl Layout {
     /// Whether `(px, py)` lies inside the rectangle.
     pub const fn contains(&self, px: i32, py: i32) -> bool {
         self.x <= px && px < self.x + self.w && self.y <= py && py < self.y + self.h
+    }
+
+    /// Whether the two rectangles share any pixel.
+    pub const fn overlaps(&self, other: &Layout) -> bool {
+        self.x < other.x + other.w
+            && other.x < self.x + self.w
+            && self.y < other.y + other.h
+            && other.y < self.y + self.h
     }
 }
 

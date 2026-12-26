@@ -699,6 +699,10 @@ impl InputHost for WsInputHost {
         self.service.handle_scaling(scale, display_id).await;
     }
 
+    async fn connect_machine_again(&self) {
+        self.service.connect_machine_again().await;
+    }
+
     /// The plane consumes `SETTINGS` itself, ahead of the dialect.
     async fn update_settings(&self, _settings: Json, _display_id: &DisplayId) {}
 

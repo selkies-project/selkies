@@ -211,9 +211,9 @@ minutes, every target for an hour a day) and OSS-Fuzz. `build.sh` builds every t
 and zips its seeds from `fuzz/seeds/<target>/`. The targets are `rtp`, `sctp`, `sdp`, and `stun` for the WebRTC
 stack (`datagrams` is the framing `rtp` and `sctp` split their input with), `sps`, `keyframe`, and `vnc` for pixelflux (the sequence parameter set reads and rewrites, the frame-kind reads
 the webcam uplink runs on a client's bitstream before any decoder, and what a VNC server sends its capture source),
-`webtransport_frame`, `secure_desktop`, and `gamepad_driver` for selkies (the streams a page opens over WebTransport;
-on Windows, what the server sends the helper that runs as SYSTEM, and what a client or a game sends the gamepad
-driver), and `red` for pcmflux. DTLS and SRTP have none:
+`webtransport_frame`, `secure_desktop`, `gamepad_driver`, and `vm_agent` for selkies (the streams a page opens over
+WebTransport; on Windows, what the server sends the helper that runs as SYSTEM, and what a client or a game sends the
+gamepad driver; and what a virtual machine's guest writes to its agent's peer in `selkies-qemu`), and `red` for pcmflux. DTLS and SRTP have none:
 the pinned `rtc-dtls` and `rtc-srtp` crates parse them, and a finding there is theirs to fix.
 Code that parses bytes a peer, a client, or another local account controls gets a target, a seed corpus where valid
 inputs are hard to stumble on, and its source among the workflow's `pull_request` paths. Native fuzz targets compile

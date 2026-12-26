@@ -13,7 +13,7 @@ On Windows the server streams the desktop of the signed-in user through Win32. A
 
 - Windows 10 or 11 on x64. The program of a release brings every library it needs. One you build yourself with MSVC may need the [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 - A sound output for the desktop's audio. A machine without sound hardware needs a virtual one; see [Windows drivers](windows-drivers.md).
-- Nothing else for the screen, the keyboard, the pointer, the clipboard, or file transfer. Virtual monitors and printing each need a driver of their own, and gamepads one that you have to choose; see [Windows drivers](windows-drivers.md).
+- Nothing else for the screen, the keyboard, the pointer, the clipboard, or file transfer. Virtual monitors need a driver of their own, gamepads one that you have to choose, and printing [a command](windows-drivers.md#printing) that uses the driver of Windows; see [Windows drivers](windows-drivers.md).
 
 Run the server in the session whose desktop it streams, by hand or through [the service](#as-a-service). A window of a program running as administrator takes input only from a server that runs as administrator too.
 
@@ -29,7 +29,7 @@ The last page offers to set your password. The server does not start without one
 
 Where you let private networks reach it, the page is at `https://localhost:8080` instead, and for other computers at `https://<name or address of this one>:8080`. Type the `https://`, since plain HTTP gets no answer there. The browser warns that the connection is not private, or that something does not look right, because the server made the certificate itself: choose **Advanced**. On another computer, open the certificate with the link you find there, and compare its SHA-256 fingerprint with the one you see the same way at `https://localhost:8080` on the computer itself. If they differ, something else answers: do not go on. If they are the same, choose **Continue to** or **Proceed to** the address, and sign in.
 
-The files are built from the tagged source by the project's [release workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/release.yaml). The installer is not signed yet, so Windows warns that its publisher is unknown. Check that the file is the one the project built:
+The files are built from the tagged source by the project's [release workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/release.yaml). The installer is not signed yet, so Windows warns that its publisher is unknown. See the [code signing policy](code-signing.md). Check that the file is the one the project built:
 
 ```
 gh attestation verify selkies-<version>-x86_64.msi --repo selkies-project/selkies
@@ -39,13 +39,13 @@ gh attestation verify selkies-<version>-x86_64.msi --repo selkies-project/selkie
 
 Open the installer of a newer version to upgrade. It stops the service, exchanges the programs, and starts the service again; its arguments, the firewall rules as they are by then, and every user's password and settings stay. A server that was started by hand goes on with the old version until you restart it. An older version is refused while a newer one is installed, except that a release and its pre-releases replace one another.
 
-Remove Selkies in Windows' settings under **Apps**. That takes the programs, the service with its helper, one that `selkies.exe service install` made included, and the firewall rules for the program, those Windows made when it asked about it among them. Of the user who removes it, it also takes the server's certificate and key, the password, the logs, and a saved display layout. Your own files in `%LOCALAPPDATA%\Selkies` stay: `rtc.json`, a tokens file, and printed documents.
+Remove Selkies in Windows' settings under **Apps**. That takes the programs, the service with its helper, one that `selkies.exe service install` made included, the firewall rules for the program, those Windows made when it asked about it among them, and the printer of `selkies.exe printer install`. Of the user who removes it, it also takes the server's certificate and key, the password, and the logs, and it puts a saved display layout back. Windows refuses that while it asks for a password or for administrator rights, and the layout's file, `display-layout.txt`, then stays. Your own files in `%LOCALAPPDATA%\Selkies` stay: `rtc.json`, a tokens file, and printed documents.
 
 Once a removal has begun to take these, breaking it off does not bring them back.
 
 What is kept of another user stays too, since the installer does not reach into other profiles. Have each run `"C:\Program Files\Selkies\selkies.exe" service forget` before you remove it, or delete `%LOCALAPPDATA%\Selkies` by hand.
 
-Without the installer, end the server, run `selkies.exe service uninstall` as administrator where the service was installed, then `selkies.exe service forget`, and delete the program.
+Without the installer, end the server, run `selkies.exe service uninstall` as administrator where the service was installed and `selkies.exe printer uninstall` where the printer was, then `selkies.exe service forget`, and delete the program.
 
 ### What it changes on the computer
 
@@ -58,7 +58,7 @@ The installer adds only this:
 | Two inbound firewall rules for this program, in private networks | Only if you tick it, or name `Firewall` | With its removal |
 | `selkies-camera.dll` in the same folder, and its class under `HKLM\Software\Classes\CLSID` | Only if you tick it, or name `Camera` | With its removal |
 
-It installs no driver, no sound or display device, and no certificate into Windows' store. The server, once it runs:
+It installs no driver, no printer, no sound or display device, and no certificate into Windows' store. `selkies.exe printer install`, which you run yourself, makes a printer and its port, and `printer uninstall` removes both. The server, once it runs:
 
 - keeps its own files in `%LOCALAPPDATA%\Selkies` of the user, listed under [Files](#files);
 - keeps the display on while a page streams, and makes a virtual monitor the primary display where a driver for one is installed, until the last page leaves ([Displays](#displays));
@@ -163,14 +163,15 @@ It does not hide the lock screen and the prompts for administrator rights, which
 | Pen | A Windows pen with pressure, tilt, twist, barrel button, and eraser, from Windows 10 version 1809 on; the mouse before it |
 | Touch | A touchscreen of ten contacts, from Windows 10 version 1809 on, while the page is in [direct touch](usage.md#touch); the mouse before it |
 | Clipboard | Text, HTML, and images both ways. What the page uploads can be pasted in Explorer, and files copied from the upload folder are offered to the page as downloads |
-| Gamepads | None by default, which the page says. With the unmaintained kernel driver ViGEmBus, [if you choose it](windows-drivers.md#gamepads), one Xbox 360 controller per slot, with rumble; a DualShock 4 with its gyroscope, accelerometer, touchpad button, and light bar while a page with motion (the touch gamepad of a phone or tablet) drives the slot, from ViGEmBus 1.17 on |
-| Printing | PDF documents a printer writes into the session's spool directory |
+| Gamepads | None by default, which the page says. With the unmaintained kernel driver ViGEmBus, [if you choose it](windows-drivers.md#gamepads), one Xbox 360 controller per slot while a page has a gamepad for it, with rumble; a DualShock 4 with its gyroscope, accelerometer, touchpad button, and light bar while a page with motion (the touch gamepad of a phone or tablet) drives the slot, from ViGEmBus 1.17 on |
+| Printing | What is printed to the printer **Selkies**, once an administrator has made it with [`selkies.exe printer install`](windows-drivers.md#printing). No printer is there by itself |
 | Commands | With `--command-enabled`, what a controller's page sends runs in `cmd` as the user the server runs as, on the desktop, without a console window; `start` gives a program one. It ends with the server |
 | Media players | What Windows' own media controls show, from Windows 10 version 1809 on: the track, its artwork, play, pause, next, previous, seeking, shuffle, and repeat, as far as the application takes them, without its volume |
+| Agent interface | With `--pelorus`, the desktop as text for a model or a script, as on Linux: its windows, their controls as the programs tell them to UI Automation, clicks and keys on them, and the Start menu's applications to start. A program that hangs is named so and holds up no other. What runs as administrator tells nothing to a server without those rights. Windows on another virtual desktop are left out |
 | Recording | One file with picture and sound, over `/api/recording` |
 | Access control | [Secure mode](secure-mode.md) and basic authentication as on Linux |
 
-Not there yet: forwarding of USB devices, the accessibility API, and the dashboard's application catalog.
+Not there yet: forwarding of USB devices and the dashboard's application catalog.
 
 ## Webcam
 
@@ -197,10 +198,10 @@ The displays of a session are the host's monitors: the primary first, then those
 
 A viewer sees a display other than the primary only while a controller streams that display, and the primary at any other time. The link to a display copied for viewing or for control never holds the token of the page it was copied from.
 
-A page's size changes the mode of a virtual monitor alone, to the largest mode the driver offers that fits the page. Where [SudoVDA](windows-drivers.md#virtual-monitors) is installed, the primary display is a virtual monitor made to the size of the page, and made again as that size changes. A physical monitor keeps its mode and its place, and the page shows the whole picture with bars where the shapes differ.
+A page's size changes the mode of a virtual monitor alone, to the largest mode the driver offers that fits the page. Where [SudoVDA](windows-drivers.md#virtual-monitors) is installed, the primary display is a virtual monitor made to the size of the page, and made again as that size changes. A second display gets one of its page's size too where the host has no other monitor for it; it goes with that page. A physical monitor keeps its mode and its place, and the page shows the whole picture with bars where the shapes differ.
 
 The scale of a monitor is the one Windows' display settings give it. No program can change it for a running desktop, so the dashboard offers no interface scaling and `--scaling-dpi` has no effect.
 
 **Manage displays** lists the monitors with the adapter and the size of each. Where a Virtual Display Driver is installed it also changes how many virtual monitors there are and the modes they offer, which rewrites the driver's settings and restarts it. The settings before the change are kept beside them. Only a controller can open it.
 
-While a client is connected, a virtual monitor is the primary display. The layout before that is saved first and restored once the last client leaves, and a monitor made for the page goes then.
+While a client is connected, a virtual monitor is the primary display. The layout before that is saved first and restored once the last client leaves, and a monitor made for the page goes then. If Windows asks for a password or for administrator rights at that moment, it goes on asking on the virtual monitor, and the layout is restored once the desktop is back. Windows drops the change as the session ends, so the next sign-in is on your own monitors.

@@ -33,8 +33,11 @@
 //! redirect the body or the final rename outside the root, and following no link at the staging
 //! leaf does the same for the file itself. Both shapes carry the mode of a file of this user's
 //! they replace onto the replacement ([`dir::replace_file`]) and are refused for
-//! view-only credentials. A chunked transfer is tracked by its destination, so a slice for a
-//! path whose staging file another slice is still writing is refused rather than interleaved.
+//! view-only credentials. Where the uploads are for the guest of a virtual machine
+//! ([`super::Recipient`]), one is refused before it is read while the guest takes none, and is
+//! answered once the guest has it. A chunked transfer is tracked by its destination, so a slice
+//! for a path whose staging file another slice is still writing is refused rather than
+//! interleaved.
 //!
 //! A page's own larger uploads take [`crate::files::upload_socket`] once one posted here wanted a
 //! window past what the kernel sizes and no proxy says it is in front: its answer says so for the
@@ -53,6 +56,7 @@ use selkies_confine::{Handle, dir};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
+use super::Recipient;
 use super::confine::FileRoot;
 use super::confine::WalkError;
 use super::pacing::{
@@ -229,8 +233,31 @@ pub(super) async fn settle(dir_fd: &Arc<Handle>, staging: &str, leaf: &str) -> R
     }
 }
 
-/// Record a finished upload.
-pub(super) fn finished(state: &FilesState, name: &str, bytes: u64) {
+/// Whom uploads under `root` are for, where not this machine's user; a file dialog's folder is.
+fn recipient(state: &FilesState, root: &FileRoot) -> Option<Arc<dyn Recipient>> {
+    let recipient = state.hooks.lock().recipient.clone();
+    recipient.filter(|_| root.base() == state.root.base())
+}
+
+/// Refuse an upload under `root` that whom it is for would not take now.
+pub(super) fn takes(state: &FilesState, root: &FileRoot) -> Result<(), (StatusCode, String)> {
+    recipient(state, root)
+        .map_or(Ok(()), |recipient| recipient.ready())
+        .map_err(|refusal| (StatusCode::SERVICE_UNAVAILABLE, refusal))
+}
+
+/// Hand a finished upload under `root` to whom it is for, and record it; the refusal where it was
+/// not taken.
+pub(super) async fn finished(
+    state: &FilesState,
+    root: &FileRoot,
+    name: &str,
+    bytes: u64,
+) -> Result<(), (StatusCode, String)> {
+    if let Some(recipient) = recipient(state, root) {
+        let delivered = recipient.deliver(name).await;
+        delivered.map_err(|refusal| (StatusCode::BAD_GATEWAY, refusal))?;
+    }
     state.audit(
         "file.upload.end",
         json!({"filename": name, "size_bytes": bytes}),
@@ -239,6 +266,7 @@ pub(super) fn finished(state: &FilesState, name: &str, bytes: u64) {
     if let Some(uploaded) = uploaded {
         uploaded(name);
     }
+    Ok(())
 }
 
 /// The handler (module docs).
@@ -313,6 +341,9 @@ pub async fn upload_into(
         Ok(target) => target,
         Err((status, message)) => return failed(state, &rel, message, status),
     };
+    if let Err((status, message)) = takes(state, root) {
+        return failed(state, &rel, &message, status);
+    }
 
     let upload_id = headers
         .get("x-upload-id")
@@ -403,7 +434,9 @@ pub async fn upload_into(
             return failed(state, &rel, &message, StatusCode::INTERNAL_SERVER_ERROR);
         }
         log::info!(target: "server", "HTTP upload finished: {} ({written} bytes)", dest.display());
-        finished(state, &name, written);
+        if let Err((status, message)) = finished(state, root, &name, written).await {
+            return failed(state, &rel, &message, status);
+        }
         return answered(
             json!({"status": "success", "bytes": written}),
             short && takes_credit,
@@ -534,7 +567,9 @@ pub async fn upload_into(
     }
     state.chunked.lock().remove(&dest);
     log::info!(target: "server", "HTTP chunked upload finished: {} ({received} bytes)", dest.display());
-    finished(state, &name, received);
+    if let Err((status, message)) = finished(state, root, &name, received).await {
+        return failed(state, &rel, &message, status);
+    }
     answered(
         json!({"status": "success", "bytes": received, "complete": true}),
         short && takes_credit,
@@ -832,6 +867,74 @@ mod tests {
         .await;
         assert!(streamed.is_err());
         assert!(!sized(fd), "a failed upload gives it back");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Takes the uploads as a guest does, or refuses them.
+    #[derive(Default)]
+    struct Guest {
+        away: std::sync::atomic::AtomicBool,
+        full: std::sync::atomic::AtomicBool,
+        got: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl Recipient for Guest {
+        fn ready(&self) -> Result<(), String> {
+            let away = self.away.load(std::sync::atomic::Ordering::Relaxed);
+            (!away).then_some(()).ok_or("away".to_string())
+        }
+
+        fn deliver<'a>(
+            &'a self,
+            name: &'a str,
+        ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+            let full = self.full.load(std::sync::atomic::Ordering::Relaxed);
+            self.got.lock().push(name.to_string());
+            Box::pin(async move { (!full).then_some(()).ok_or("full".to_string()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upload_for_a_guest_ends_as_the_guest_says() {
+        use super::super::testing::{Recorder, Who, call, json, scratch, state};
+        use std::sync::atomic::Ordering;
+        let root = scratch("selkies-upload-recipient");
+        let recorder = Arc::new(Recorder::default());
+        let state = state(&root, recorder);
+        let guest = Arc::new(Guest::default());
+        state.set_hooks(super::super::Hooks {
+            recipient: Some(guest.clone()),
+            ..super::super::Hooks::default()
+        });
+        let upload = |who, more: &[(&'static str, &'static str)]| {
+            let headers = [&[("x-upload-path", "dir/a.txt")], more].concat();
+            let state = state.clone();
+            async move {
+                let post = axum::http::Method::POST;
+                let (status, _, body) = call(&state, who, post, "/upload", &headers, "data").await;
+                (status.as_u16(), json(&body)["message"].clone())
+            }
+        };
+        let chunk = [
+            ("x-upload-id", "1"),
+            ("x-upload-offset", "0"),
+            ("x-upload-total", "4"),
+            ("x-upload-final", "1"),
+        ];
+        for shape in [&[][..], &chunk] {
+            assert_eq!(upload(Who::Controller, shape).await.0, 200);
+            guest.full.store(true, Ordering::Relaxed);
+            assert_eq!(upload(Who::Controller, shape).await, (502, json!("full")));
+            guest.full.store(false, Ordering::Relaxed);
+        }
+        assert_eq!(*guest.got.lock(), ["dir/a.txt"; 4]);
+        // Nothing of one that would not be taken, or of a viewer's, is written.
+        std::fs::remove_dir_all(root.join("dir")).unwrap();
+        assert_eq!(upload(Who::Viewer, &[]).await.0, 403);
+        guest.away.store(true, Ordering::Relaxed);
+        assert_eq!(upload(Who::Controller, &[]).await, (503, json!("away")));
+        assert!(!root.join("dir").exists());
+        assert_eq!(guest.got.lock().len(), 4);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

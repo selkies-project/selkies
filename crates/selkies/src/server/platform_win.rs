@@ -89,7 +89,7 @@ pub fn prepare() {
             })
             .ok()
     });
-    crate::display::win32_display::restore_left_layout();
+    crate::display::win32_display::restore_left_layout(true);
     crate::display::sudovda_device::serve();
     if crate::settings::settings().secure_desktop().on {
         crate::secure_desktop::client::start(std::env::var_os(SUPERVISED).is_some());

@@ -45,7 +45,7 @@ Bridge options:
   --audio-source NAME       PulseAudio capture source [server default]
   --pulse-server SERVER     PulseAudio server [PULSE_SERVER]
   --microphone              Enable QEMU AudioInListener in PulseAudio mode
-  --no-clipboard            Disable QEMU D-Bus clipboard bridging
+  --no-clipboard            Keep the guest's clipboard and the page's apart
   --webcam-socket PATH      Selkies webcam socket [XDG_RUNTIME_DIR/selkies_webcam0.sock]
   --no-dmabuf               Disable zero-copy DMA-BUF scanouts
   --no-shm                  Disable zero-copy shared-memory scanouts
