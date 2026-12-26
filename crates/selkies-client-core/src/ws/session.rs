@@ -476,6 +476,12 @@ impl WsTransport {
     /// `SETTINGS` followed by `START_VIDEO` and `START_AUDIO`, and starts the background
     /// reader/writer I/O tasks.
     pub async fn connect(config: ClientConfig) -> Result<Self> {
+        let link = Self::link(&config).await?;
+        Self::over(link, &config).await
+    }
+
+    /// Opens the WebSocket alone, of which the server takes no display yet.
+    pub(crate) async fn link(config: &ClientConfig) -> Result<Link> {
         if !crate::valid_display_id(&config.display_id) {
             return Err(ClientCoreError::Protocol(format!(
                 "invalid display_id '{}'",
@@ -483,8 +489,8 @@ impl WsTransport {
             )));
         }
 
-        let (socket, last) = open_socket(&config, SOCKET_ROUTE).await?;
-        Self::over(Link::socket(socket, last), &config).await
+        let (socket, last) = open_socket(config, SOCKET_ROUTE).await?;
+        Ok(Link::socket(socket, last))
     }
 
     /// Starts a session on an open `link`: capability negotiation, initial `SETTINGS`,

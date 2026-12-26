@@ -73,6 +73,10 @@ const DRAIN: Duration = Duration::from_secs(1);
 const LEAVING: Duration = Duration::from_secs(3);
 /// How long what was sent before a close may take to go, and the close itself.
 const CLOSING: Duration = Duration::from_secs(3);
+/// How long a connection opening beside one that ended may take to be gone over to.
+const HANDING: Duration = Duration::from_secs(5);
+/// How long after one beside it has spoken an end by the server is taken for that one's doing.
+const OURS: Duration = Duration::from_secs(10);
 /// How soon a connection is asked for again beside a silent session.
 const BESIDE_AGAIN: Duration = Duration::from_millis(500);
 /// How many tries in a row WebRTC may find no path, after a session that had one, before that is
@@ -132,8 +136,8 @@ impl Feed {
                 | TransportEvent::JpegStripe(_)
                 | TransportEvent::StillUpdate(_)
                 | TransportEvent::AudioPacket(_) => self.media(number, event),
-                // The carrier's own to say.
-                TransportEvent::ConnectionChanged(_) => {}
+                // The carrier's own to say: a connection killed for the next one is no session's end.
+                TransportEvent::ConnectionChanged(_) | TransportEvent::Notice(_) => {}
                 // Of one gone over from, that it was superseded is no news.
                 _ if self.current.load(Ordering::Acquire) != number => {}
                 TransportEvent::ServerSettings(settings) => {
@@ -203,6 +207,8 @@ struct Current {
     number: u64,
     since: Instant,
     silent: Option<watch::Receiver<bool>>,
+    /// Until when the one beside it is waited for, once this one ended.
+    ended: Option<tokio::time::Instant>,
 }
 
 /// What is opened beside the connection in use.
@@ -272,11 +278,20 @@ impl Lasting {
 struct Opener {
     config: ClientConfig,
     http: Option<SelkiesHttpClient>,
+    /// When one opened beside the connection in use spoke to the server last, which ends the one in
+    /// use for it.
+    begun: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Opener {
+    fn has_begun(&self) -> bool {
+        self.begun.lock().is_some_and(|at| at.elapsed() < OURS)
+    }
+
     async fn socket(&self, outcome: Outcome) -> Result<Open> {
-        let sockets = Arc::new(WsTransport::connect(self.config.clone()).await?);
+        let link = WsTransport::link(&self.config).await?;
+        *self.begun.lock() = Some(Instant::now());
+        let sockets = Arc::new(WsTransport::over(link, &self.config).await?);
         Ok(Open {
             session: Arc::clone(&sockets) as Arc<dyn NativeTransport>,
             sockets: Some(sockets),
@@ -286,6 +301,7 @@ impl Opener {
     }
 
     async fn over(&self, session: wt::Session) -> Result<Open> {
+        *self.begun.lock() = Some(Instant::now());
         let link = session.begin().await;
         let link = link.map_err(|e| ClientCoreError::Transport(e.to_string()))?;
         let sockets = Arc::new(WsTransport::over(link, &self.config).await?);
@@ -532,7 +548,11 @@ impl Carrier {
             switch(http.as_ref(), &mode).await?;
         }
         let choice = config.transport_choice;
-        let opener = Opener { config, http };
+        let opener = Opener {
+            config,
+            http,
+            begun: Arc::default(),
+        };
         let asks = choice != TransportChoice::WebSockets;
         let first = open(&opener, &mode, asks).await?;
         let mut luck = Luck {
@@ -571,6 +591,7 @@ impl Carrier {
                 open: first,
                 number: 1,
                 since: Instant::now(),
+                ended: None,
             },
             mode,
             choice,
@@ -691,7 +712,7 @@ impl Supervisor {
         tokio::select! {
             biased;
             Some(told) = self.told.recv() => match told {
-                Told::Ended(number) if number == self.current.number => return Next::Lost,
+                Told::Ended(number) if number == self.current.number => self.ended().await,
                 Told::Mode(number, mode) if number == self.current.number => {
                     if mode != self.mode {
                         self.mode = mode;
@@ -719,6 +740,10 @@ impl Supervisor {
                         info!("The WebRTC session went silent; opening it again.");
                         return Next::Lost;
                     }
+                    return Next::Go;
+                }
+                // The server has gone over to the one beside it already.
+                if self.beside.is_some() && self.opener.has_begun() {
                     return Next::Go;
                 }
                 self.drop_beside();
@@ -759,8 +784,37 @@ impl Supervisor {
             () = at(self.leaving.as_ref().map(|(_, until)| *until)) => {
                 self.end_leaving();
             }
+            () = at(self.current.ended) => self.drop_beside(),
+        }
+        if self.current.ended.is_some() && self.beside.is_none() {
+            return Next::Lost;
         }
         Next::Go
+    }
+
+    /// How the connection in use ended. That the server ended it for the one beside it says nothing of
+    /// the session.
+    fn ending(&self) -> Ending {
+        let sockets = self.current.open.sockets.as_ref();
+        let ending = sockets.map_or(Ending::Broken, |sockets| sockets.ending());
+        if self.opener.has_begun() && ending.for_good().is_some() {
+            return Ending::Broken;
+        }
+        ending
+    }
+
+    /// The connection in use ended: one beside it, open or opening, is the session's next, unless the
+    /// session itself is over.
+    async fn ended(&mut self) {
+        self.current.ended = Some(tokio::time::Instant::now() + HANDING);
+        self.current.silent = None;
+        if self.ending().for_good().is_some() {
+            self.drop_beside();
+        }
+        let opening = self.beside.as_ref().is_some_and(|b| !b.is_finished());
+        if opening && *self.shared.status.read() != ConnectionStatus::Reconnecting {
+            self.status(ConnectionStatus::Reconnecting).await;
+        }
     }
 
     /// Close the connection gone over from: the one in use has the picture and the sound now.
@@ -846,6 +900,7 @@ impl Supervisor {
         info!("Going over to {:?}.", open.wire);
         self.end_leaving();
         let held = self.current.since.elapsed();
+        let silent = self.current.silent.as_ref().is_some_and(|s| *s.borrow());
         if self.current.open.wire == Wire::WebTransport {
             self.luck.left(held, true);
         } else {
@@ -857,6 +912,10 @@ impl Supervisor {
             self.luck.failed = self.luck.failed.max(1);
         }
         self.take_up(open).await;
+        // It has no picture to bring, and what it still holds is not to reach the server any more.
+        if silent {
+            self.end_leaving();
+        }
         if *self.shared.status.read() != ConnectionStatus::Connected {
             self.status(ConnectionStatus::Connected).await;
         }
@@ -886,8 +945,10 @@ impl Supervisor {
             open,
             number: self.current.number + 1,
             since: Instant::now(),
+            ended: None,
         };
         self.lasting.say(next.open.session.as_ref()).await;
+        self.opener.begun = Arc::default();
         *self.shared.session.write() = Arc::clone(&next.open.session);
         self.feed.current.store(next.number, Ordering::Release);
         let last = std::mem::replace(&mut self.current, next);
@@ -903,8 +964,7 @@ impl Supervisor {
     /// Open the session anew after its connection ended; the end of the carrier where the server said
     /// that there is no coming back, or the application closed it meanwhile.
     async fn reconnect(&mut self) -> Option<Option<oneshot::Sender<()>>> {
-        let sockets = self.current.open.sockets.as_ref();
-        let ending = sockets.map_or(Ending::Broken, |sockets| sockets.ending());
+        let ending = self.ending();
         self.drop_beside();
         self.end_leaving();
         if let Some(why) = ending.for_good() {
@@ -1338,5 +1398,156 @@ mod tests {
             "the connection alone was lost"
         );
         serving.abort();
+    }
+
+    /// A connection to a server that answers nothing, and that server's end of it.
+    async fn connected() -> (Open, Peer) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = ClientConfig::new(format!("http://{}", listener.local_addr().unwrap()));
+        let accepting = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let server = tokio_websockets::ServerBuilder::new();
+            server.accept(stream).await.unwrap().1
+        };
+        let opener = Opener {
+            config,
+            http: None,
+            begun: Arc::default(),
+        };
+        let (open, peer) = tokio::join!(opener.socket(Outcome::None), accepting);
+        (open.unwrap(), peer)
+    }
+
+    type Peer = tokio_websockets::WebSocketStream<tokio::net::TcpStream>;
+
+    /// What the application holds of a supervisor: what it says to it, and what it hears.
+    type Held = (mpsc::Sender<Command>, mpsc::Receiver<TransportEvent>);
+
+    fn supervising(open: Open) -> (Supervisor, Held) {
+        let (commands_tx, commands) = mpsc::channel(1);
+        let (events_tx, events) = mpsc::channel(EVENTS);
+        let (told_tx, told) = mpsc::unbounded_channel();
+        let supervisor = Supervisor {
+            feed: Arc::new(Feed {
+                events: events_tx,
+                told: told_tx,
+                ownerless: AtomicBool::new(false),
+                current: AtomicU64::new(1),
+                streaming: Mutex::new(1),
+                frames: Mutex::default(),
+            }),
+            shared: Arc::new(Shared {
+                status: RwLock::new(ConnectionStatus::Connected),
+                session: RwLock::new(Arc::clone(&open.session)),
+                wire: RwLock::new(open.wire),
+            }),
+            opener: Opener {
+                config: ClientConfig::new("http://127.0.0.1:1"),
+                http: None,
+                begun: Arc::default(),
+            },
+            commands,
+            told,
+            end: watch::channel(false).1,
+            current: Current {
+                silent: None,
+                open,
+                number: 1,
+                since: Instant::now(),
+                ended: None,
+            },
+            mode: "websockets".to_owned(),
+            choice: TransportChoice::Automatic,
+            luck: Luck {
+                opened: false,
+                failed: 0,
+                wait: TRIAL,
+            },
+            lasting: Lasting {
+                settings: Map::new(),
+                verbs: BTreeMap::new(),
+                pipelines: BTreeMap::new(),
+            },
+            beside: None,
+            trial: None,
+            leaving: None,
+            again: AGAIN,
+        };
+        (supervisor, (commands_tx, events))
+    }
+
+    /// Kill the connection in use, and wait until its end is there to be read.
+    async fn killed(supervisor: &mut Supervisor, peer: &mut Peer) {
+        use futures_util::SinkExt as _;
+        supervisor.read();
+        let kill = tokio_websockets::Message::text("KILL a new primary client connected");
+        peer.send(kill).await.unwrap();
+        while supervisor.told.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_end_with_another_connection_beside_it_hands_over_to_that_one() {
+        for ready in [true, false] {
+            let (open, mut peer) = connected().await;
+            let (mut supervisor, (_commands, mut events)) = supervising(open);
+            let (next, _next_peer) = connected().await;
+            let session = Arc::clone(&next.session);
+            // The server ends the one in use as soon as the next one speaks.
+            *supervisor.opener.begun.lock() = Some(Instant::now());
+            supervisor.beside = Some(tokio::spawn(async move {
+                if !ready {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Beside::Opened(Some(next))
+            }));
+            killed(&mut supervisor, &mut peer).await;
+            while ready && !supervisor.beside.as_ref().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+            // Its end, and the next one.
+            for _ in 0..2 {
+                assert!(matches!(supervisor.step().await, Next::Go));
+            }
+            assert_eq!(supervisor.current.number, 2);
+            assert!(Arc::ptr_eq(&supervisor.current.open.session, &session));
+            let status = *supervisor.shared.status.read();
+            assert_eq!(status, ConnectionStatus::Connected);
+            while let Ok(event) = events.try_recv() {
+                assert!(!matches!(event, TransportEvent::Notice(_)), "no news");
+                let changed = matches!(event, TransportEvent::ConnectionChanged(_));
+                assert!(!changed || !ready, "nothing was lost");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_end_is_the_sessions_where_nothing_beside_it_takes_over() {
+        // Killed for somebody else, long after a trial that failed, with one beside it that the server
+        // knows nothing of.
+        let (open, mut peer) = connected().await;
+        let (mut supervisor, (_commands, mut events)) = supervising(open);
+        *supervisor.opener.begun.lock() = Instant::now().checked_sub(OURS);
+        supervisor.beside = Some(tokio::spawn(std::future::pending()));
+        killed(&mut supervisor, &mut peer).await;
+        assert!(matches!(supervisor.step().await, Next::Lost));
+        assert!(matches!(supervisor.reconnect().await, Some(None)));
+        let status = *supervisor.shared.status.read();
+        assert_eq!(status, ConnectionStatus::Failed);
+        let notices = std::iter::from_fn(|| events.try_recv().ok());
+        let notices = notices.filter(|e| matches!(e, TransportEvent::Notice(_)));
+        assert_eq!(notices.count(), 1, "said once");
+
+        // Killed for the one beside it, which came to nothing: it is opened again.
+        let (open, mut peer) = connected().await;
+        let (mut supervisor, _held) = supervising(open);
+        *supervisor.opener.begun.lock() = Some(Instant::now());
+        supervisor.beside = Some(tokio::spawn(async { Beside::Opened(None) }));
+        killed(&mut supervisor, &mut peer).await;
+        // Its end, and then that nothing opened.
+        assert!(matches!(supervisor.step().await, Next::Go));
+        assert!(matches!(supervisor.step().await, Next::Lost));
+        assert_eq!(supervisor.ending(), Ending::Broken);
     }
 }
