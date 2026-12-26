@@ -23,10 +23,10 @@
 use std::array;
 use std::io::Read;
 
-use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
+use zune_jpeg::{JpegDecoder, SampleRatios};
 
 use super::framebuffer::{Framebuffer, PIXEL, Pixel, Rect};
 use super::inflate::{Buffers, Plain, Stream, room_for};
@@ -50,6 +50,8 @@ pub struct Tight {
     buffers: Buffers,
     /// The row above the one a gradient is decoded in.
     above: Vec<[u8; COLOR]>,
+    /// A JPEG came that carries the color at less than the resolution of its pixels.
+    pub coarse_color: bool,
 }
 
 impl Default for Tight {
@@ -58,6 +60,7 @@ impl Default for Tight {
             streams: array::from_fn(|_| Stream::new("Tight")),
             buffers: Buffers::default(),
             above: Vec::new(),
+            coarse_color: false,
         }
     }
 }
@@ -81,7 +84,10 @@ impl Tight {
                 fb.fill(rect, pixel(wire::array(from)?));
                 Ok(())
             }
-            0b1001 => jpeg(from, fb, rect),
+            0b1001 => {
+                self.coarse_color |= jpeg(from, fb, rect)?;
+                Ok(())
+            }
             form @ 0..=0b0111 => {
                 let filter = if form & 0b0100 == 0 {
                     Filter::Copy
@@ -254,7 +260,7 @@ fn length(from: &mut impl Read) -> Result<usize, String> {
 }
 
 /// Decode a JPEG into `rect`.
-fn jpeg(from: &mut impl Read, fb: &mut Framebuffer, rect: Rect) -> Result<(), String> {
+fn jpeg(from: &mut impl Read, fb: &mut Framebuffer, rect: Rect) -> Result<bool, String> {
     if rect.is_empty() || rect.area() > MAX_JPEG {
         return Err(format!("Tight: a JPEG for {}x{} pixels", rect.w, rect.h));
     }
@@ -279,13 +285,16 @@ fn jpeg(from: &mut impl Read, fb: &mut Framebuffer, rect: Rect) -> Result<(), St
             "Tight: a JPEG of another size than its {width}x{height} rectangle"
         ));
     }
+    let coarse_color = decoder
+        .info()
+        .is_some_and(|info| info.sample_ratio != SampleRatios::None);
     let mut pixels = vec![0; width * height * PIXEL];
     decoder.decode_into(&mut pixels).map_err(broken)?;
     let columns = rect.columns();
     for (y, row) in rect.rows().zip(pixels.chunks_exact(width * PIXEL)) {
         fb.row_mut(&columns, y).copy_from_slice(row);
     }
-    Ok(())
+    Ok(coarse_color)
 }
 
 #[cfg(test)]
@@ -572,7 +581,9 @@ mod tests {
     #[test]
     fn a_jpeg_fills_its_rectangle_and_nothing_beside() {
         let rect = Rect::new(2, 3, 16, 8);
-        let decoded = once(rect, &with_jpeg(JPEG)).unwrap();
+        let mut tight = Tight::default();
+        let decoded = decode(&mut tight, rect, &with_jpeg(JPEG)).unwrap();
+        assert!(!tight.coarse_color, "a sample of the color for each pixel");
         for (i, color) in decoded.into_iter().enumerate() {
             let painted = if i % 16 < 8 {
                 [200, 40, 90]

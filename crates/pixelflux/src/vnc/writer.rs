@@ -18,7 +18,9 @@
 //! So where the picture was changing, or input went out that should change it, and nothing came
 //! for a second, every pixel is asked for once ([`Stall`]); the picture's comparison (`screen`)
 //! keeps that from the encoder where nothing was missed. The same request answered by silence
-//! says the connection is dead, which a socket on a vanished host never does.
+//! says the connection is dead, which a socket on a vanished host never does. It also sharpens a
+//! picture at rest: a server whose JPEG carries the color at less than the picture's resolution
+//! does without for that one answer ([`repair`]).
 //!
 //! An update that waits for a request costs a round trip whatever the server and the link could
 //! do. A server with continuous updates is therefore told once to send what changes as it
@@ -75,6 +77,8 @@ pub enum Outbound {
     Fence(Fence),
     /// The encodings anew: whether the client draws the pointer changed.
     Encodings,
+    /// The encodings with JPEG again, after a picture that came without.
+    Jpeg,
     /// The answer to a WebSocket's ping.
     Pong(Vec<u8>),
 }
@@ -95,6 +99,10 @@ pub struct Peer {
     pub changed_ns: AtomicI64,
     /// The picture changed several times within a second.
     pub busy: AtomicBool,
+    /// The server's JPEG carries the color at less than the picture's resolution.
+    pub coarse_color: AtomicBool,
+    /// It was told to do without for the picture that is to come.
+    exact: AtomicBool,
 }
 
 /// Who starts an update.
@@ -193,6 +201,13 @@ impl Peer {
         }
         pacing.continuous = true;
         pacing.told()
+    }
+
+    /// Every pixel came, or the picture is changing again: what to tell a server that was to do
+    /// without JPEG meanwhile.
+    pub fn jpeg_again(&self) -> Option<Outbound> {
+        let exact = self.exact.swap(false, Ordering::Relaxed);
+        exact.then_some(Outbound::Jpeg)
     }
 
     pub fn set_size(&self, width: u16, height: u16) {
@@ -340,7 +355,7 @@ pub fn run(
             Verdict::Fine => {}
             Verdict::Repair => {
                 crate::log::debug!("[VNC] No change for a while; asking for every pixel");
-                if let Err(e) = write(to, &Outbound::Update { whole: true }, peer, false) {
+                if let Err(e) = repair(to, peer, draws_cursor()) {
                     break Some(format!("write: {e}"));
                 }
             }
@@ -349,6 +364,22 @@ pub fn run(
     };
     outbox.cut();
     ended
+}
+
+/// Ask for every pixel of a picture at rest. A server whose JPEG blurs the color is told to do
+/// without until they came ([`Peer::jpeg_again`]), since no later update would bring what was lost.
+/// One whose JPEG has the whole resolution is not: a new picture that looks the same would have the
+/// page start again from a coarse one.
+fn repair(to: &mut Outgoing, peer: &Peer, draws_cursor: bool) -> std::io::Result<()> {
+    if peer.coarse_color.load(Ordering::Relaxed) {
+        peer.exact.store(true, Ordering::Relaxed);
+        to.write_all(&message::set_encodings(
+            draws_cursor,
+            peer.alpha_cursor,
+            false,
+        ))?;
+    }
+    write(to, &Outbound::Update { whole: true }, peer, draws_cursor)
 }
 
 /// Write one message as the server takes it.
@@ -395,8 +426,10 @@ fn write(
         Outbound::Update { whole } => message::update_request(!whole, width, height),
         Outbound::Continuous => message::continuous_updates(width, height),
         Outbound::Fence(fence) => message::fence(fence),
+        Outbound::Jpeg => message::set_encodings(draws_cursor, peer.alpha_cursor, true),
         Outbound::Encodings => {
-            to.write_all(&message::set_encodings(draws_cursor, peer.alpha_cursor))?;
+            let encodings = message::set_encodings(draws_cursor, peer.alpha_cursor, true);
+            to.write_all(&encodings)?;
             // The pointer has to come off the picture, or onto it.
             message::update_request(false, width, height)
         }
