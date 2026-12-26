@@ -3,8 +3,9 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 # Fuzzes the parsers of what a peer sends in selkies-rtc (rtp, sctp, sdp,
-# stun), pixelflux (sps, keyframe, vnc), and pcmflux (red), and of what the
-# server sends its helper and the gamepad driver on Windows (secure_desktop and
+# stun), pixelflux (sps, keyframe, vnc), and pcmflux (red), of what the server
+# sends the native client (server_messages in selkies-client-core), and of what
+# it sends its helper and the gamepad driver on Windows (secure_desktop and
 # gamepad_driver in selkies), with ClusterFuzzLite:
 # changed code for five minutes on a pull request, and every fuzzer for an
 # hour a day, whose corpus is then pruned. Corpora and crashes are kept as artifacts.
@@ -19,6 +20,10 @@ on:
       - "crates/selkies-wt/src/**"
       - "crates/selkies/fuzz/**"
       - "crates/selkies-rtc/fuzz/**"
+      - "crates/selkies-client-core/src/rtc/messages.rs"
+      - "crates/selkies-client-core/src/types.rs"
+      - "crates/selkies-client-core/src/ws/protocol.rs"
+      - "crates/selkies-client-core/fuzz/**"
       - "crates/selkies/src/input/windows_queue.rs"
       - "crates/selkies/src/secure_desktop/**"
       - "crates/selkies-pads/src/**"
