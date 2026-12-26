@@ -10,8 +10,8 @@
 //! move into the room the primary gives up, and the compositor refuses an output rectangle that
 //! overlaps a live one: the layout pass must therefore shrink the primary's screen before it
 //! moves the secondary to its new offset, or the second screen is lost on every primary shrink.
-//! The move keeps the secondary's capture running. Driven with raw WebSocket clients on the websockets transport against the in-process
-//! pixelflux compositor, no browser.
+//! The move keeps the secondary's capture running. Driven with raw WebSocket clients on the
+//! websockets transport against the in-process pixelflux compositor, no browser.
 
 use std::time::Duration;
 

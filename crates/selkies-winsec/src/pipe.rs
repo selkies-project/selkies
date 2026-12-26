@@ -386,8 +386,8 @@ mod tests {
         let listener = Listener::bind(&name, &acl::current_user().unwrap()).unwrap();
         let by = Instant::now() + Duration::from_millis(50);
         assert!(listener.serve_one_until(by, |_| ()).unwrap().is_none());
-        // The system waits in whole milliseconds
-        assert!(Instant::now() + Duration::from_millis(1) >= by);
+        // The system counts a wait in ticks of its clock and may end it up to one early
+        assert!(Instant::now() + Duration::from_millis(16) >= by);
         let server = std::thread::spawn(move || listener.serve_one_until(soon(), |c| c.client()));
         let _client = connect(&name, &[], soon()).unwrap();
         let served = server.join().unwrap().unwrap().unwrap();
