@@ -67,7 +67,7 @@ use winit::window::{
 use crate::aids::{MediaKeys, Picker, Voice, Wanted, Wishes};
 use crate::audio_io::AudioEngine;
 use crate::awake::Awake;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(not(target_os = "android"))]
 use crate::canvas::{Canvas, Small};
 use crate::chrome::{
     ChromeButton, ChromeClickAction, ChromeHit, ChromeState, ResizeEdge, RgbaImageRef,
@@ -89,7 +89,7 @@ use crate::surface;
 use crate::vault::{ClientVault, resolve_data_dir};
 
 mod across;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(not(target_os = "android"))]
 mod apart;
 mod beside;
 mod due;
@@ -154,7 +154,7 @@ pub struct DesktopLaunchConfig {
 /// Active presentation backend for the primary desktop window.
 enum WindowRenderer {
     /// The graphics card, on a thread of its own.
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(not(target_os = "android"))]
     Canvas(Canvas<Presenter>),
     /// Hardware-accelerated OpenGL / OpenGL ES presentation (`glutin` + `glow`).
     Card(Box<Presenter>),
@@ -1036,7 +1036,7 @@ impl DesktopApp {
         let (window, renderer) = self.create_window_and_renderer(event_loop, attrs);
         let painter = Arc::<Painter>::default();
         painter.wake_by(self.waker());
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(not(target_os = "android"))]
         let renderer = renderer.and_then(|renderer| Self::draw_apart(renderer, &painter));
         let Some((window, renderer)) = window.zip(renderer) else {
             log::warn!(target: "desktop", "nothing draws the window of {id}");
@@ -1172,7 +1172,7 @@ impl DesktopApp {
         });
 
         match &mut primary.renderer {
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(not(target_os = "android"))]
             WindowRenderer::Canvas(canvas) => {
                 let bar = chrome_ref.is_some().then(|| Small {
                     pixels: std::mem::take(&mut primary.chrome_rgba),
@@ -1303,7 +1303,7 @@ impl DesktopApp {
             width: cw,
             height: ch,
         });
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(not(target_os = "android"))]
         if matches!(sec.renderer, WindowRenderer::Canvas(_)) {
             let bar = chrome_ref.is_some().then(|| Small {
                 pixels: std::mem::take(&mut sec.chrome_rgba),
@@ -1315,7 +1315,7 @@ impl DesktopApp {
         }
         let newest = sec.newest.lock().clone();
         let surface = match &mut sec.renderer {
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(not(target_os = "android"))]
             WindowRenderer::Canvas(_) => return,
             WindowRenderer::Card(card) => {
                 let drawn = card.present(PresentFrame {
@@ -1371,7 +1371,7 @@ impl DesktopApp {
             WindowEvent::Occluded(covered) => {
                 if let Some(p) = self.primary.as_mut() {
                     p.covered = covered;
-                    #[cfg(any(windows, target_os = "linux"))]
+                    #[cfg(not(target_os = "android"))]
                     if let WindowRenderer::Canvas(canvas) = &p.renderer {
                         canvas.cover(covered);
                     }
@@ -1885,6 +1885,8 @@ impl DesktopApp {
     fn put_away(&mut self) {
         let now = Instant::now();
         self.away = true;
+        #[cfg(not(target_os = "android"))]
+        self.rest(true);
         self.front.seen.gone(now);
         self.front.look(false, None, now);
         self.awake.follow(None, self.front.runtime().handle());
@@ -2012,7 +2014,7 @@ impl DesktopApp {
             }
             WindowEvent::Occluded(covered) => {
                 sec.covered = covered;
-                #[cfg(any(windows, target_os = "linux"))]
+                #[cfg(not(target_os = "android"))]
                 if let WindowRenderer::Canvas(canvas) = &sec.renderer {
                     canvas.cover(covered);
                 }
@@ -2227,6 +2229,8 @@ impl ApplicationHandler for DesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.follow_opened();
         (self.away, self.looked) = (false, None);
+        #[cfg(not(target_os = "android"))]
+        self.rest(false);
         if let Some(p) = &self.primary {
             p.window.request_redraw();
             return;
@@ -2250,7 +2254,7 @@ impl ApplicationHandler for DesktopApp {
         let attrs = opened_at(attrs, place::first(kept.as_ref(), &areas)).with_maximized(maximized);
 
         let (window, renderer) = self.create_window_and_renderer(event_loop, attrs);
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(not(target_os = "android"))]
         let renderer =
             renderer.and_then(|renderer| Self::draw_apart(renderer, &self.front.painter));
         let Some((window, renderer)) = window.zip(renderer) else {
@@ -2486,7 +2490,7 @@ impl ApplicationHandler for DesktopApp {
         self.tend_clipboard(now);
 
         self.process_window_actions(event_loop);
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(not(target_os = "android"))]
         self.guard_camera(now);
         if let Some(p) = &mut self.primary
             && p.chrome.camera != self.front.has_camera()

@@ -55,14 +55,14 @@ use glutin::prelude::*;
 use glutin::surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use glutin_winit::{ApiPreference, DisplayBuilder};
 use raw_window_handle::HasWindowHandle;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(not(target_os = "android"))]
 use raw_window_handle::RawWindowHandle;
 use selkies_client_core::monitors::ViewportRect;
 use selkies_ui::batch::{UiFrame, UiInstance, UiTextureFormat, UiTextureId, UiTextureUpload};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(not(target_os = "android"))]
 use crate::canvas::Draws;
 use crate::chrome::RgbaImageRef;
 use crate::gpu::{
@@ -1468,7 +1468,7 @@ impl GlPresenter {
 // SAFETY: a context that is current nowhere may be made so on any thread, with its surface and with
 // what was made in it, and the window may be asked its size from every one. The device context of
 // Windows is taken back by the thread that got it, which `canvas` sees to.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(not(target_os = "android"))]
 unsafe impl Draws for GlPresenter {
     fn size(&self) -> Option<(u32, u32)> {
         // X11's server is asked, whose answer wakes the window's thread besides.
@@ -1490,6 +1490,13 @@ unsafe impl Draws for GlPresenter {
 
     fn present(&mut self, frame: PresentFrame<'_>) -> Result<(), String> {
         Self::present(self, frame)
+    }
+
+    fn finish(&mut self) {
+        if self.ensure_current().is_ok() {
+            // SAFETY: the context is current on this thread.
+            unsafe { self.gl.finish() };
+        }
     }
 
     fn leave_thread(&self) {

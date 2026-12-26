@@ -41,6 +41,7 @@ use selkies_ui::batch::{UiFrame, UiInstance, UiTextureFormat, UiTextureId, UiTex
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
+use crate::canvas::Draws;
 use crate::gpu::{
     CANVAS_CLEAR_RGBA, LoweredUiFrame, PresentFrame, QuadDrawStyle, StillSource, UI_INSTANCE_BYTES,
     VideoSource, VideoZoomState, compute_cover_uv, env_disables_gl, has_rgba_bytes, levels,
@@ -811,8 +812,10 @@ impl Drawing {
             }
         }
         if let Some(texture) = self.bar.as_ref().filter(|_| bar.is_some()) {
-            let (width, height) = texture.size;
-            let place = [0.0, 0.0, width as f32, height as f32];
+            let height = texture.size.1;
+            // The window may have changed since the bar was made for its width, and what is at the
+            // bar's end is to stay in sight.
+            let place = [0.0, 0.0, size.0 as f32, height as f32];
             let style = QuadDrawStyle::default();
             self.quad(&encoder, Some(&texture.texture), place, size, true, style);
         }
@@ -886,8 +889,8 @@ pub struct MetalPresenter {
     drawing: Drawing,
     renderer_name: String,
     size: (u32, u32),
-    /// Declared last, as the layer is in its view.
-    window: Arc<Window>,
+    /// Declared last, as the layer is in its view. Not to be asked anything while it draws.
+    _window: Arc<Window>,
 }
 
 impl MetalPresenter {
@@ -948,7 +951,7 @@ impl MetalPresenter {
             drawing,
             renderer_name,
             size: (0, 0),
-            window: Arc::clone(&window),
+            _window: Arc::clone(&window),
         };
         Ok((window, presenter))
     }
@@ -991,13 +994,42 @@ impl MetalPresenter {
                 .layer
                 .nextDrawable()
                 .ok_or("Metal: nothing to draw to")?;
-            self.window.pre_present_notify();
             let onto = drawable.texture();
             self.drawing.draw(&frame, &onto, |commands| {
                 commands.presentDrawable(ProtocolObject::from_ref(&*drawable));
             })
         })
     }
+}
+
+// SAFETY: a layer may be drawn to from any thread, and Metal's objects are used by one at a time. The
+// window is only held here: `winit` asks the main thread for whatever it is asked, which may be
+// waiting for this one.
+unsafe impl Draws for MetalPresenter {
+    fn size(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    fn take_textures(&mut self, interface: &UiFrame) -> Result<(), String> {
+        autoreleasepool(|_| {
+            let commands = self.drawing.queue.commandBuffer();
+            let commands = commands.ok_or("Metal: no commands")?;
+            self.drawing.take_textures(&commands, interface);
+            commands.commit();
+            self.drawing.last = Some(commands);
+            Ok(())
+        })
+    }
+
+    fn present(&mut self, frame: PresentFrame<'_>) -> Result<(), String> {
+        Self::present(self, frame)
+    }
+
+    fn finish(&mut self) {
+        self.drawing.settle();
+    }
+
+    fn leave_thread(&self) {}
 }
 
 #[cfg(test)]

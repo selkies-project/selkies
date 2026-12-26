@@ -25,6 +25,12 @@
 //! has to see, that the camera is on, is no longer said by a layout that was handed over but by one
 //! that was drawn: [`Canvas::stands`] tells when one waits for too long, and the camera goes off.
 //!
+//! # When the program is put away
+//!
+//! A phone's program that is put away may give the graphics chip nothing more. The window's thread
+//! waits until the last frame is done ([`Canvas::rest`]), and nothing is drawn until the program is
+//! back.
+//!
 //! # Whose the surface is
 //!
 //! What draws is made on the window's thread, moves here, and goes back there to be dropped, as some
@@ -37,7 +43,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SendError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use selkies_client_core::decode::{DecodedFrame, StillOverlayCompositor};
 use selkies_ui::batch::UiFrame;
 
@@ -58,7 +64,8 @@ const LATE: Duration = Duration::from_secs(1);
 /// # Safety
 /// Once it left a thread ([`Self::leave_thread`]) another may use it.
 pub unsafe trait Draws {
-    /// The window's size now, in pixels, where this program knows it without asking the system.
+    /// The window's size now, in pixels, where this program knows it without asking the system or
+    /// the window's thread.
     fn size(&self) -> Option<(u32, u32)>;
     /// Brings the interface's textures up to date.
     ///
@@ -70,6 +77,8 @@ pub unsafe trait Draws {
     /// # Errors
     /// What the graphics card's driver says.
     fn present(&mut self, frame: PresentFrame<'_>) -> Result<(), String>;
+    /// Waits until the graphics card is done with what it was given.
+    fn finish(&mut self);
     /// Leaves the calling thread, so that another may use it.
     fn leave_thread(&self);
 }
@@ -129,9 +138,24 @@ struct Waiting {
     picture: bool,
     /// Whether nobody can see the window, whose pictures then wait.
     covered: bool,
+    /// Whether nothing may be drawn, and whether that is so by now.
+    rests: bool,
+    rested: bool,
+    /// Whether what the window shows is to be drawn once more.
+    again: bool,
+    /// Whether there was a scene, without which there is nothing to draw.
+    begun: bool,
     /// Since when something waits to be drawn, or is being drawn.
     since: Option<Instant>,
     stay: Stay,
+}
+
+impl Waiting {
+    /// Has what the window shows drawn once more, if there is anything.
+    fn show_again(&mut self) {
+        self.again = self.begun;
+        self.since = self.begun.then(Instant::now);
+    }
 }
 
 /// Where the other threads leave what is to be drawn.
@@ -139,6 +163,8 @@ struct Waiting {
 struct Desk {
     waiting: Mutex<Waiting>,
     bell: Condvar,
+    /// Rung as the thread rests.
+    rested: Condvar,
 }
 
 impl Desk {
@@ -151,6 +177,7 @@ impl Desk {
         let mut old = None;
         self.change(|waiting| {
             old = waiting.scene.replace(scene);
+            waiting.begun = true;
             waiting.since.get_or_insert_with(Instant::now);
             if let Some(interface) = interface {
                 if let Some(last) = waiting.interface.last_mut() {
@@ -164,18 +191,26 @@ impl Desk {
     }
 
     /// Waits until there is something to draw, or returns nothing once the thread is to leave.
-    /// `shows` is whether the stream's picture is to be seen as things are.
-    fn next(&self, shows: bool) -> Option<Waiting> {
+    /// `shows` is whether the stream's picture is to be seen as things are, and `finish` waits for
+    /// what was drawn, as the thread comes to rest.
+    fn next(&self, shows: bool, mut finish: impl FnMut()) -> Option<Waiting> {
         let mut waiting = self.waiting.lock();
         loop {
             if waiting.stay != Stay::Draws {
                 return None;
             }
+            if waiting.rests && !waiting.rested {
+                MutexGuard::unlocked(&mut waiting, &mut finish);
+                waiting.rested = waiting.rests;
+                self.rested.notify_all();
+                continue;
+            }
             // A picture nobody is to see is no reason to draw.
             let covered = waiting.covered;
-            if waiting.scene.is_some() || (waiting.picture && shows && !covered) {
+            let picture = waiting.picture && shows && !covered;
+            if !waiting.rests && (waiting.scene.is_some() || waiting.again || picture) {
                 let taken = std::mem::take(&mut *waiting);
-                waiting.covered = covered;
+                (waiting.covered, waiting.begun) = (covered, taken.begun);
                 waiting.since = taken.since.or_else(|| Some(Instant::now()));
                 return Some(taken);
             }
@@ -246,14 +281,40 @@ impl<D: Draws + 'static> Canvas<D> {
     /// Whether what the window shows is not what was handed over last, and has not been for long: the
     /// driver does not return or does not draw, or the thread is gone.
     pub fn stands(&self, now: Instant) -> bool {
-        let since = self.desk.waiting.lock().since;
+        let waiting = self.desk.waiting.lock();
+        // A window nobody sees may be given nothing to draw to.
+        let since = waiting.since.filter(|_| !waiting.covered && !waiting.rests);
         self.thread.is_finished()
             || since.is_some_and(|since| now.saturating_duration_since(since) >= LATE)
     }
 
     /// Says whether other windows cover this one, or it is minimized.
     pub fn cover(&self, covered: bool) {
-        self.desk.change(|waiting| waiting.covered = covered);
+        self.desk.change(|waiting| {
+            if std::mem::replace(&mut waiting.covered, covered) && !covered {
+                waiting.show_again();
+            }
+        });
+    }
+
+    /// Says whether nothing may be drawn. Where that is so, returns once the last frame is done.
+    pub fn rest(&self, rests: bool) {
+        self.desk.change(|waiting| {
+            if std::mem::replace(&mut waiting.rests, rests) && !rests {
+                waiting.show_again();
+            }
+            waiting.rested &= rests;
+        });
+        let until = Instant::now() + PATIENCE;
+        let mut waiting = self.desk.waiting.lock();
+        while rests && !waiting.rested && !self.thread.is_finished() {
+            let slice = Instant::now() + Duration::from_millis(100);
+            self.desk.rested.wait_until(&mut waiting, slice);
+            if Instant::now() >= until {
+                log::warn!(target: "desktop", "the graphics card does not come to rest");
+                return;
+            }
+        }
     }
 
     /// What tells the thread that a picture came.
@@ -275,7 +336,11 @@ impl<D: Draws + 'static> Drop for Canvas<D> {
 
 fn work<D: Draws>(desk: &Desk, mut carried: Carried<D>, give: &Sender<Carried<D>>) {
     let mut shown = Shown::default();
-    while let Some(waiting) = desk.next(shown.scene.pictures.is_some()) {
+    loop {
+        let shows = shown.scene.pictures.is_some();
+        let Some(waiting) = desk.next(shows, || carried.0.finish()) else {
+            break;
+        };
         match shown.draw(&mut carried.0, waiting) {
             Ok(()) => desk.drawn(),
             Err(why) => log::warn!(target: "desktop", "the graphics card does not draw: {why}"),

@@ -33,6 +33,17 @@ impl DesktopApp {
         }
     }
 
+    /// Has nothing drawn while the program is put away. Returns once that is so.
+    pub(super) fn rest(&self, rests: bool) {
+        let primary = self.primary.as_ref().map(|p| &p.renderer);
+        let others = self.secondaries.values().map(|sec| &sec.renderer);
+        for renderer in primary.into_iter().chain(others) {
+            if let WindowRenderer::Canvas(canvas) = renderer {
+                canvas.rest(rests);
+            }
+        }
+    }
+
     /// Turns the camera off where the window cannot show that it is on.
     pub(super) fn guard_camera(&mut self, now: Instant) {
         let Some(WindowRenderer::Canvas(canvas)) = self.primary.as_ref().map(|p| &p.renderer)

@@ -31,6 +31,8 @@ struct Seen {
     held: AtomicBool,
     /// Whether the driver refuses to draw.
     refuses: AtomicBool,
+    /// How often it was waited for.
+    finished: AtomicUsize,
     dropped: Mutex<Option<ThreadId>>,
 }
 
@@ -84,6 +86,10 @@ unsafe impl Draws for Fake {
         });
         self.0.drawing.store(false, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn finish(&mut self) {
+        self.0.finished.fetch_add(1, Ordering::SeqCst);
     }
 
     fn leave_thread(&self) {}
@@ -269,6 +275,55 @@ fn a_driver_that_does_not_draw_a_layout_is_found_out() {
     seen.refuses.store(false, Ordering::SeqCst);
     canvas.hand(Scene::default(), None);
     seen.until(|_| !canvas.stands(late()));
+}
+
+#[test]
+fn a_program_that_is_put_away_waits_for_the_last_frame_and_draws_no_other() {
+    let (mut canvas, seen) = begin(LONG);
+    let (slot, show) = (LatestPicture::default(), canvas.shower());
+    seen.held.store(true, Ordering::SeqCst);
+    canvas.hand(showing(&slot), None);
+    seen.until(|seen| seen.drawing.load(Ordering::SeqCst));
+    let own = Arc::clone(&seen);
+    let driver = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(own.finished.load(Ordering::SeqCst), 0);
+        own.held.store(false, Ordering::SeqCst);
+    });
+    canvas.rest(true);
+    assert_eq!(seen.finished.load(Ordering::SeqCst), 1);
+    driver.join().expect("the driver");
+    let drawn = seen.frames.lock().len();
+
+    *slot.lock() = Some(picture(1));
+    show();
+    canvas.hand(showing(&slot), Some(interface(1, 1)));
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(seen.frames.lock().len(), drawn);
+    assert!(!canvas.stands(Instant::now() + LATE), "it is to rest");
+
+    canvas.rest(false);
+    seen.until(|seen| seen.drew(Some(1)));
+    assert_eq!(*seen.textures.lock(), [1]);
+}
+
+#[test]
+fn a_covered_window_that_is_given_nothing_to_draw_to_is_drawn_once_it_is_seen() {
+    let (mut canvas, seen) = begin(LONG);
+    canvas.cover(true);
+    canvas.cover(false);
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(seen.frames.lock().is_empty(), "there is no scene yet");
+    assert!(!canvas.stands(Instant::now() + LATE));
+    canvas.cover(true);
+    seen.refuses.store(true, Ordering::SeqCst);
+    canvas.hand(Scene::default(), None);
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(!canvas.stands(Instant::now() + LATE), "nobody sees it");
+    seen.refuses.store(false, Ordering::SeqCst);
+    canvas.cover(false);
+    seen.until(|seen| seen.drew(None));
+    seen.until(|_| !canvas.stands(Instant::now() + LATE));
 }
 
 #[test]

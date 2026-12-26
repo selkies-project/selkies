@@ -26,7 +26,7 @@ pub mod audio_io;
 #[cfg(not(target_family = "wasm"))]
 mod awake;
 pub mod camera;
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 pub mod canvas;
 pub mod chrome;
 pub mod clipboard_io;
