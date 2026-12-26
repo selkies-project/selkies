@@ -1833,6 +1833,8 @@ impl WsService {
         let geom = tokio::task::spawn_blocking(move || capture.realized_geometry(output)).await;
         let (w, h, scale) = match geom {
             Ok(Ok(Some(g))) => g,
+            // Another machine that is not up yet has no size, which is no fault of the read.
+            Ok(Ok(None)) if self.deps.display.remote() => return,
             Ok(Ok(None)) => {
                 warn!(target: "ws", "Wayland realized-geometry read for '{display_id}' timed out; state left unreconciled.");
                 return;

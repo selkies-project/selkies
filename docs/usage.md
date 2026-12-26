@@ -211,7 +211,7 @@ The connection is encrypted by `wss://`, and on a server that has VeNCrypt with 
 
 With `--vnc-username` set, only such an encrypted connection is taken. A Mac with Screen Sharing, or a Windows server with MS-Logon II, asks for a user name without encrypting anything; `--vnc-weak-login=true` (`SELKIES_VNC_WEAK_LOGIN`) gives the user name and the password to such a server all the same. Neither login shows that it is the server that asks, so whoever can answer in its place gets the password, usually that of an account of the machine, and MS-Logon II hides it from nobody who reads the connection. Turn it on only where the connection runs through a tunnel or over a network of your own.
 
-A server that goes away is connected to again, with its last picture shown meanwhile; one that refuses the password is not tried again.
+A machine that is not up yet, or whose server goes away, is tried again for as long as a page is open, after half a second at first and every half a minute at last, with its last picture shown meanwhile where there was one. One that refuses the login, or shows a certificate that is not accepted, is not tried again.
 
 ## Command-Line Options and Environment Variables
 
