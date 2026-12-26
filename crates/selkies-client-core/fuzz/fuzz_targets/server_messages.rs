@@ -25,6 +25,18 @@ mod messages;
 mod protocol;
 #[path = "../../src/types.rs"]
 mod types;
+/// What `types` names of the client's other parts, of which no message here makes any.
+mod input {
+    pub mod clipboard {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct ClipboardPayload;
+    }
+}
+mod decode {
+    #[derive(Debug, thiserror::Error)]
+    #[error("a format")]
+    pub struct StreamFormat;
+}
 mod ws {
     pub(crate) use super::protocol;
 }
