@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::anim::Spring;
+use crate::batch::{UiTextureFormat, UiTextureUpload};
 use crate::contract::{
     ConnectionStatus, DisplayMode, InputOwnership, SessionSnapshot, ShellPolicy, TransportKind,
     UiCommand, UiShellId,
@@ -1175,6 +1176,24 @@ pub struct FilesState {
     pub loading: bool,
     /// Last browse error message, if any.
     pub error: Option<String>,
+    /// Whether hidden dot-prefixed entries are shown.
+    #[serde(default)]
+    pub show_hidden: bool,
+    /// When `true`, renders directory entries as a card grid instead of a details list.
+    #[serde(default)]
+    pub grid_view: bool,
+    /// Case-insensitive filename search query typed inside the Files modal.
+    #[serde(default)]
+    pub search_query: String,
+    /// Whether the inline new-folder creation bar is currently open.
+    #[serde(default)]
+    pub new_folder_open: bool,
+    /// Current folder name typed into the inline new-folder bar.
+    #[serde(default)]
+    pub new_folder_name: String,
+    /// Row or page scroll offset inside the directory listing.
+    #[serde(default)]
+    pub scroll_offset: usize,
 }
 
 /// Single remote desktop application entry advertised by the server apps catalog.
@@ -1192,19 +1211,120 @@ pub struct AppEntry {
     pub installed: bool,
     /// Active install/remove/update job identifier, if one is running.
     pub running_job: Option<String>,
+    /// Icon asset path or URL advertised by the catalog, when available.
+    #[serde(default)]
+    pub icon: String,
+    /// Uploaded GPU texture handle (`>= 100`) registered via [`UiState::register_app_icon`].
+    #[serde(default)]
+    pub icon_tex_id: Option<u32>,
+}
+
+/// Live or completed background application package management job.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AppJobInfo {
+    /// Server-assigned numeric job identifier.
+    pub id: u32,
+    /// Canonical application identifier targeted by this job.
+    pub app: String,
+    /// Operation verb (`"install"`, `"remove"`, or `"update"`).
+    pub op: String,
+    /// Job lifecycle state (`"queued"`, `"running"`, `"done"`, `"failed"`, or `"canceled"`).
+    pub state: String,
+    /// Current human-readable phase label (for example `"downloading"` or `"unpacking"`).
+    #[serde(default)]
+    pub phase: Option<String>,
+    /// Normalized completion progress in `[0.0, 1.0]`, when known.
+    #[serde(default)]
+    pub progress: Option<f32>,
+    /// Process exit code once completed, when reported.
+    #[serde(default)]
+    pub code: Option<i32>,
+    /// Recent console output lines captured from the package operation.
+    #[serde(default)]
+    pub lines: Vec<String>,
+    /// Current live status or in-progress terminal line.
+    #[serde(default)]
+    pub current: String,
+}
+
+impl AppJobInfo {
+    /// Returns `true` when this job is queued or actively running.
+    pub fn is_active(&self) -> bool {
+        self.state.eq_ignore_ascii_case("queued") || self.state.eq_ignore_ascii_case("running")
+    }
 }
 
 /// Live remote application catalog state.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AppsState {
-    /// Applications reported by the server.
+    /// Applications reported by the server or catalog metadata.
     pub entries: Vec<AppEntry>,
+    /// Active and recent application install/update/remove jobs.
+    #[serde(default)]
+    pub jobs: Vec<AppJobInfo>,
     /// `true` while an application list refresh is in flight.
     pub loading: bool,
+    /// Last catalog fetch or protocol error message, if any.
+    #[serde(default)]
+    pub error: Option<String>,
     /// Whether the server permits launching/installing applications from the UI.
     pub command_enabled: bool,
-    /// Active category filter string (empty shows all categories).
+    /// Active category filter string (`""` or `"__all"` shows all categories).
     pub category_filter: String,
+    /// When `true`, limits the catalog view to installed applications only.
+    #[serde(default)]
+    pub installed_only: bool,
+    /// Case-insensitive search query typed inside the Apps modal.
+    #[serde(default)]
+    pub search_query: String,
+    /// Canonical name of the currently opened application detail view, if any.
+    #[serde(default)]
+    pub selected_app: Option<String>,
+    /// Row scroll offset inside the Apps catalog grid.
+    #[serde(default)]
+    pub scroll_offset: usize,
+}
+
+/// Decoded straight-alpha RGBA8 application icon stored for GPU texture upload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UploadedIcon {
+    /// Icon width in pixels.
+    pub width: u32,
+    /// Icon height in pixels.
+    pub height: u32,
+    /// Tightly packed RGBA8 pixel bytes (`width * height * 4`).
+    pub rgba: Vec<u8>,
+    /// GPU upload epoch this texture was last uploaded under (`0` means pending upload).
+    pub uploaded_epoch: u64,
+}
+
+/// Pure-Rust cache of decoded RGBA8 application icon textures queued for GPU upload.
+///
+/// Texture handles start at `100` so they never collide with reserved glyph atlas identifiers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IconTextureCache {
+    /// Uploaded and pending RGBA8 icon textures keyed by stable texture handle (`>= 100`).
+    pub textures: BTreeMap<u32, UploadedIcon>,
+    /// Canonical application name to stable texture handle lookup table.
+    pub by_app: BTreeMap<String, u32>,
+    /// Texture handles queued for [`UiTextureUpload::Full`] emission on the next GPU frame.
+    pub pending_uploads: Vec<u32>,
+    /// Next texture handle to allocate (`>= 100`).
+    pub next_tex_id: u32,
+    /// Monotonic GPU context epoch incremented on context restore.
+    pub epoch: u64,
+}
+
+impl Default for IconTextureCache {
+    fn default() -> Self {
+        Self {
+            textures: BTreeMap::new(),
+            by_app: BTreeMap::new(),
+            pending_uploads: Vec::new(),
+            next_tex_id: 100,
+            epoch: 1,
+        }
+    }
 }
 
 /// Single audio input or output device advertised by the host.
@@ -1546,6 +1666,9 @@ pub struct UiState {
     /// Semantic identifier of the currently pointer-pressed interactive element, if any.
     #[serde(skip)]
     pub pressed_id: Option<String>,
+    /// Cached RGBA8 application icon textures and pending GPU upload queue.
+    #[serde(skip)]
+    pub icon_textures: IconTextureCache,
 }
 
 impl Default for UiState {
@@ -1606,7 +1729,95 @@ impl UiState {
             motion: UiMotion::default(),
             hovered_id: None,
             pressed_id: None,
+            icon_textures: IconTextureCache::default(),
         }
+    }
+
+    /// Registers decoded straight-alpha RGBA8 pixels for `app_name`, assigns a stable GPU texture
+    /// handle (`>= 100`), links [`AppEntry::icon_tex_id`] on matching catalog entries, and queues
+    /// a [`UiTextureUpload::Full`] upload for the next GPU frame.
+    pub fn register_app_icon(
+        &mut self,
+        app_name: &str,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> u32 {
+        let tex_id = if let Some(&existing) = self.icon_textures.by_app.get(app_name) {
+            existing
+        } else {
+            let assigned = self.icon_textures.next_tex_id.max(100);
+            self.icon_textures.next_tex_id = assigned.saturating_add(1);
+            self.icon_textures
+                .by_app
+                .insert(app_name.to_owned(), assigned);
+            assigned
+        };
+
+        self.icon_textures.textures.insert(
+            tex_id,
+            UploadedIcon {
+                width,
+                height,
+                rgba,
+                uploaded_epoch: 0,
+            },
+        );
+        if !self.icon_textures.pending_uploads.contains(&tex_id) {
+            self.icon_textures.pending_uploads.push(tex_id);
+        }
+
+        for entry in &mut self.apps.entries {
+            if entry.name == app_name {
+                entry.icon_tex_id = Some(tex_id);
+            }
+        }
+        tex_id
+    }
+
+    /// Re-links [`AppEntry::icon_tex_id`] from [`Self::icon_textures`] after a catalog refresh.
+    pub fn relink_app_icons(&mut self) {
+        for entry in &mut self.apps.entries {
+            if let Some(&tex_id) = self.icon_textures.by_app.get(&entry.name) {
+                entry.icon_tex_id = Some(tex_id);
+            }
+        }
+    }
+
+    /// Marks every cached icon texture as needing re-upload (for example after WebGL context loss
+    /// and restoration).
+    pub fn invalidate_icon_uploads(&mut self) {
+        self.icon_textures.epoch = self.icon_textures.epoch.saturating_add(1).max(1);
+        self.icon_textures.pending_uploads.clear();
+        for (&tex_id, icon) in &mut self.icon_textures.textures {
+            icon.uploaded_epoch = 0;
+            self.icon_textures.pending_uploads.push(tex_id);
+        }
+    }
+
+    /// Drains queued icon textures into [`UiTextureUpload::Full`] records for GPU upload.
+    pub fn drain_pending_icon_uploads(&mut self) -> Vec<UiTextureUpload> {
+        let pending = std::mem::take(&mut self.icon_textures.pending_uploads);
+        let epoch = self.icon_textures.epoch.max(1);
+        let mut uploads = Vec::with_capacity(pending.len());
+        for tex_id in pending {
+            if let Some(icon) = self.icon_textures.textures.get_mut(&tex_id) {
+                let expected_len = (icon.width as usize)
+                    .saturating_mul(icon.height as usize)
+                    .saturating_mul(4);
+                if icon.width > 0 && icon.height > 0 && icon.rgba.len() == expected_len {
+                    icon.uploaded_epoch = epoch;
+                    uploads.push(UiTextureUpload::Full {
+                        id: tex_id,
+                        width: icon.width,
+                        height: icon.height,
+                        format: UiTextureFormat::Rgba8,
+                        pixels: icon.rgba.clone(),
+                    });
+                }
+            }
+        }
+        uploads
     }
 
     /// Returns the application title advertised by the server's `ui_title` setting, or

@@ -27,8 +27,8 @@ use crate::input::DisplayMetrics;
 use crate::inspect::{ElementRole, RegionKind};
 use crate::settings::{ConditionalContext, ServerSettingState};
 use crate::state::{
-    DropdownOption, DropdownState, HubTab, LaunchProgress, ModalKind, PerfOsdLevel,
-    StatsOverlayMode, ToastLevel, TouchGamepadProfile, UiState, clamp_f32,
+    AppEntry, AppJobInfo, DropdownOption, DropdownState, FileEntry, HubTab, LaunchProgress,
+    ModalKind, PerfOsdLevel, StatsOverlayMode, ToastLevel, TouchGamepadProfile, UiState, clamp_f32,
 };
 use crate::theme::{Color, ShellPalette, ThemeMode, Translucency};
 use crate::ui_kit;
@@ -659,10 +659,15 @@ pub fn draw_modal(
     if safe[2] < 40.0 || safe[3] < 40.0 {
         return;
     }
-    let pad = if metrics.is_compact() { 8.0 } else { 16.0 };
+    let compact_h = safe[3] < 460.0;
+    let pad = if metrics.is_compact() || compact_h {
+        8.0
+    } else {
+        16.0
+    };
     let avail_w = (safe[2] - pad * 2.0).max(180.0_f32.min(safe[2]));
     let avail_h = (safe[3] - pad * 2.0).max(160.0_f32.min(safe[3]));
-    let card_w = avail_w.min(640.0);
+    let card_w = avail_w.min(modal_preferred_width(state.modal));
     let card_h = avail_h.min(modal_preferred_height(state.modal, metrics.touch));
     let card_x = safe[0] + (safe[2] - card_w) * 0.5;
     let card_y = safe[1] + (safe[3] - card_h) * 0.5;
@@ -720,13 +725,49 @@ pub fn draw_modal(
             border_width: 1.25,
             specular_alpha: if state.theme_dark { 44 } else { 96 },
             shadow: Color::rgba(0, 0, 0, if state.theme_dark { 184 } else { 78 }),
-            accent_bar: None,
+            accent_bar: if shell == UiShellId::Vector01 {
+                Some(palette.accent)
+            } else {
+                None
+            },
         },
     );
 
-    let inner = 14.0_f32;
-    let btn_h: f32 = if metrics.touch { 48.0 } else { 36.0 };
-    let close_w = if metrics.touch { 96.0 } else { 88.0 };
+    if shell == UiShellId::Vector01 {
+        canvas.dot_grid(
+            [
+                card_x + 8.0,
+                card_y + 8.0,
+                (card_w - 16.0).max(0.0),
+                (card_h - 16.0).max(0.0),
+            ],
+            22.0,
+            palette
+                .accent
+                .with_alpha(if state.theme_dark { 18 } else { 14 }),
+        );
+    } else if matches!(shell, UiShellId::Pulse | UiShellId::Tactile)
+        && matches!(state.modal, ModalKind::Apps | ModalKind::Files)
+    {
+        let inset = radius.min(card_w * 0.2);
+        let bar_w = (card_w - inset * 2.0).max(0.0);
+        if bar_w > 4.0 {
+            canvas.grad_h(
+                [card_x + inset, card_y + 1.5, bar_w, 2.5],
+                1.25,
+                palette.accent,
+                palette.focus_halo,
+            );
+        }
+    }
+
+    let inner = if compact_h { 10.0_f32 } else { 14.0_f32 };
+    let btn_h: f32 = if metrics.touch {
+        if compact_h { 44.0 } else { 46.0 }
+    } else {
+        36.0
+    };
+    let close_w = if metrics.touch { 92.0 } else { 88.0 };
     let header_y = card_y + inner;
 
     // Modal header Phosphor icon medallion.
@@ -760,16 +801,78 @@ pub fn draw_modal(
     let show_esc_hint = card_w >= 460.0 && !metrics.touch;
     let esc_hint_w = if show_esc_hint { 54.0 } else { 0.0 };
     let title_w = (close_x - esc_hint_w - title_x - 10.0).max(40.0);
-    let title_rect = [title_x, header_y, title_w, btn_h];
-    let fitted_title = fit_text_face(Face::Bold, title, title_rect[2], 16.0);
-    let _ = canvas.text_clipped_face(
-        title_rect,
-        16.0,
-        Face::Bold,
-        palette.text_primary,
-        TextAlign::Left,
-        &fitted_title,
-    );
+
+    let header_subtitle = match state.modal {
+        ModalKind::Apps => {
+            if state.apps.loading && state.apps.entries.is_empty() {
+                Some("Loading catalog...".to_owned())
+            } else {
+                let installed = state.apps.entries.iter().filter(|a| a.installed).count();
+                Some(format!(
+                    "{} catalog \u{00B7} {} installed",
+                    state.apps.entries.len(),
+                    installed
+                ))
+            }
+        }
+        ModalKind::Files => {
+            if state.files.loading {
+                Some("Loading directory...".to_owned())
+            } else {
+                let visible = filtered_file_entries(state);
+                let folders = visible.iter().filter(|e| e.is_dir).count();
+                Some(format!(
+                    "{} items \u{00B7} {} folders",
+                    visible.len(),
+                    folders
+                ))
+            }
+        }
+        _ => None,
+    };
+
+    if let Some(sub) = header_subtitle
+        && title_w >= 210.0
+    {
+        let title_nat_w = (canvas.measure_text_face(Face::Bold, 16.0, title).0 + 10.0)
+            .min(title_w * 0.45)
+            .max(48.0);
+        let fitted_title = fit_text_face(Face::Bold, title, title_nat_w, 16.0);
+        let _ = canvas.text_clipped_face(
+            [title_x, header_y, title_nat_w, btn_h],
+            16.0,
+            Face::Bold,
+            palette.text_primary,
+            TextAlign::Left,
+            &fitted_title,
+        );
+        let sub_x = title_x + title_nat_w + 4.0;
+        let sub_avail = (title_x + title_w - sub_x).max(0.0);
+        if sub_avail >= 80.0 {
+            let pill_h = 22.0_f32;
+            let pill_w = badge_pill_width(canvas, &sub, pill_h).min(sub_avail);
+            let pill_y = header_y + (btn_h - pill_h) * 0.5;
+            ui_kit::badge_pill(
+                canvas,
+                [sub_x, pill_y, pill_w, pill_h],
+                &sub,
+                palette.text_secondary,
+                palette.surface_2.blend_over(palette.bg_canvas),
+                palette.border_subtle,
+            );
+        }
+    } else {
+        let title_rect = [title_x, header_y, title_w, btn_h];
+        let fitted_title = fit_text_face(Face::Bold, title, title_rect[2], 16.0);
+        let _ = canvas.text_clipped_face(
+            title_rect,
+            16.0,
+            Face::Bold,
+            palette.text_primary,
+            TextAlign::Left,
+            &fitted_title,
+        );
+    }
 
     if show_esc_hint {
         let hint_x = close_x - esc_hint_w - 6.0;
@@ -908,6 +1011,16 @@ pub fn draw_modal(
     canvas.end_region();
 }
 
+/// Returns the preferred logical width for `kind` so Apps and Files get generous desktop
+/// workspaces while compact dialogs stay tightly composed.
+const fn modal_preferred_width(kind: ModalKind) -> f32 {
+    match kind {
+        ModalKind::Apps => 960.0,
+        ModalKind::Files => 880.0,
+        _ => 640.0,
+    }
+}
+
 /// Returns the preferred logical height for `kind` so compact dialogs stay tightly composed.
 const fn modal_preferred_height(kind: ModalKind, touch: bool) -> f32 {
     let extra = if touch { 28.0 } else { 0.0 };
@@ -916,7 +1029,8 @@ const fn modal_preferred_height(kind: ModalKind, touch: bool) -> f32 {
         ModalKind::CommandPalette => 456.0 + extra,
         ModalKind::Presets => 340.0 + extra,
         ModalKind::Diagnostics => 352.0 + extra,
-        ModalKind::Files | ModalKind::Apps => 384.0 + extra,
+        ModalKind::Files => 580.0 + extra,
+        ModalKind::Apps => 620.0 + extra,
         ModalKind::PairQr => 272.0 + extra,
         ModalKind::FileDialog | ModalKind::Print | ModalKind::Pelorus => 246.0 + extra,
     }
@@ -929,7 +1043,7 @@ const fn modal_title(kind: ModalKind) -> &'static str {
         ModalKind::Files => "Files",
         ModalKind::FileDialog => "File Dialog",
         ModalKind::Print => "Printing",
-        ModalKind::Apps => "Applications",
+        ModalKind::Apps => "Apps",
         ModalKind::Pelorus => "Pelorus",
         ModalKind::CommandPalette => "Command Palette",
         ModalKind::Diagnostics => "Diagnostics",
@@ -1908,7 +2022,760 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Renders the live remote file manager modal backed by [`UiState::files`].
+/// Formats a catalog category identifier into a clean display label (for example `"WebBrowser"`
+/// becomes `"Web Browser"` and `""` or `"__all"` becomes `"All"`).
+fn format_category_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "__all" {
+        return "All".to_owned();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch == '_' || ch == '-' {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+            continue;
+        }
+        if idx > 0 && ch.is_uppercase() {
+            let prev = chars[idx - 1];
+            let next_lower = chars.get(idx + 1).is_some_and(|c| c.is_lowercase());
+            if (prev.is_lowercase() || prev.is_ascii_digit() || (prev.is_uppercase() && next_lower))
+                && !out.ends_with(' ')
+            {
+                out.push(' ');
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Collects sorted, deduplicated category keys from `entries` with `"All"` (`""`) first.
+fn collect_app_categories(entries: &[AppEntry]) -> Vec<String> {
+    let mut cats: Vec<String> = Vec::new();
+    for entry in entries {
+        let trimmed = entry.category.trim();
+        if !trimmed.is_empty() && !cats.iter().any(|c| c.eq_ignore_ascii_case(trimmed)) {
+            cats.push(trimmed.to_owned());
+        }
+    }
+    cats.sort_by_key(|a| a.to_ascii_lowercase());
+    let mut all = Vec::with_capacity(cats.len() + 1);
+    all.push(String::new());
+    all.extend(cats);
+    all
+}
+
+/// Filters `state.apps.entries` by active category, installed-only toggle, and search query.
+fn filtered_apps(state: &UiState) -> Vec<&AppEntry> {
+    let cat = state.apps.category_filter.trim();
+    let all_cats = cat.is_empty() || cat == "__all";
+    let query = state.apps.search_query.trim().to_ascii_lowercase();
+    state
+        .apps
+        .entries
+        .iter()
+        .filter(|app| {
+            if !all_cats && !app.category.eq_ignore_ascii_case(cat) {
+                return false;
+            }
+            if state.apps.installed_only && !app.installed {
+                return false;
+            }
+            if !query.is_empty() {
+                let matches_any = app.name.to_ascii_lowercase().contains(&query)
+                    || app.full_name.to_ascii_lowercase().contains(&query)
+                    || app.description.to_ascii_lowercase().contains(&query)
+                    || app.category.to_ascii_lowercase().contains(&query);
+                if !matches_any {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+/// Returns the most relevant job for `app_name`, preferring active jobs and falling back to the
+/// newest finished job.
+fn job_for_app<'a>(jobs: &'a [AppJobInfo], app_name: &str) -> Option<&'a AppJobInfo> {
+    jobs.iter()
+        .rev()
+        .find(|j| j.app == app_name && j.is_active())
+        .or_else(|| jobs.iter().rev().find(|j| j.app == app_name))
+}
+
+/// Returns the most relevant banner job across the catalog (active first, else most recent).
+fn active_banner_job(jobs: &[AppJobInfo]) -> Option<&AppJobInfo> {
+    jobs.iter()
+        .rev()
+        .find(|j| j.is_active())
+        .or_else(|| jobs.last())
+}
+
+/// Returns the semantic accent tint and Phosphor icon associated with an application category.
+fn app_category_style(category: &str, name: &str, palette: &ShellPalette) -> (Color, &'static str) {
+    let lower = category.trim().to_ascii_lowercase();
+    if lower.contains("browser") || lower.contains("internet") || lower.contains("network") {
+        (palette.accent, icons::ui::WIFI)
+    } else if lower.contains("game") {
+        (Color::hex(0x9333ea), icons::ui::GAMEPAD)
+    } else if lower.contains("dev") || lower.contains("ide") || lower.contains("code") {
+        (Color::hex(0x0284c7), icons::ui::TERMINAL)
+    } else if lower.contains("creative") || lower.contains("graphic") || lower.contains("design") {
+        (Color::hex(0xdb2777), icons::ui::PALETTE)
+    } else if lower.contains("audio") || lower.contains("video") || lower.contains("media") {
+        (Color::hex(0xd97706), icons::ui::VIDEO)
+    } else if lower == "ai" || lower.contains("machine") {
+        (Color::hex(0x059669), icons::ui::SPARKLE)
+    } else if lower.contains("office") || lower.contains("product") {
+        (Color::hex(0x4f46e5), icons::ui::LIST)
+    } else if lower.contains("util") || lower.contains("system") || lower.contains("tool") {
+        (Color::hex(0x475569), icons::ui::WRENCH)
+    } else {
+        const SWATCHES: [u32; 6] = [0x2563eb, 0x059669, 0x9333ea, 0xd97706, 0xdb2777, 0x0891b2];
+        let hash = name
+            .bytes()
+            .fold(0_usize, |acc, b| acc.wrapping_add(usize::from(b)));
+        (Color::hex(SWATCHES[hash % SWATCHES.len()]), icons::ui::GRID)
+    }
+}
+
+/// Draws a real GPU RGBA8 application icon when available, or a themed color-coded medallion with
+/// a crisp uppercase initial or category icon on CPU surfaces and before icons finish uploading.
+fn draw_app_icon(
+    canvas: &mut Canvas,
+    rect: [f32; 4],
+    entry: &AppEntry,
+    palette: &ShellPalette,
+    shell: UiShellId,
+) {
+    let radius = if shell == UiShellId::Vector01 {
+        4.0
+    } else {
+        (rect[2].min(rect[3]) * 0.24).clamp(6.0, 12.0)
+    };
+    if let Some(tex_id) = entry.icon_tex_id
+        && canvas.is_gpu()
+    {
+        let backing = palette.surface_3.blend_over(palette.bg_canvas);
+        canvas.rounded_rect(rect, radius, backing);
+        canvas.image(rect, tex_id, radius, Color::WHITE);
+        canvas.outline(rect, radius, 1.0, palette.border_subtle);
+        return;
+    }
+
+    let (tint, cat_icon) = app_category_style(&entry.category, &entry.name, palette);
+    let bottom = tint.lerp(palette.bg_canvas, 0.32);
+    if shell == UiShellId::Vector01 {
+        canvas.chamfer_rect(rect, 4.0, tint);
+        canvas.chamfer_outline(rect, 4.0, 1.0, Color::rgba(255, 255, 255, 64));
+    } else {
+        canvas.grad_v(rect, radius, tint.lerp(Color::WHITE, 0.14), bottom);
+        canvas.outline(rect, radius, 1.0, Color::rgba(255, 255, 255, 58));
+    }
+    let ink = contrast_ink(tint, palette);
+    let display = if entry.full_name.is_empty() {
+        entry.name.as_str()
+    } else {
+        entry.full_name.as_str()
+    };
+    if let Some(first) = display.trim().chars().next() {
+        let initial = first.to_uppercase().to_string();
+        let font_sz = clamp_f32(rect[3] * 0.44, 12.0, 22.0);
+        let _ =
+            canvas.text_clipped_face(rect, font_sz, Face::Bold, ink, TextAlign::Center, &initial);
+    } else {
+        let icon_sz = clamp_f32(rect[3] * 0.52, 14.0, 26.0);
+        canvas.icon(rect, icon_sz, cat_icon, ink);
+    }
+}
+
+/// Filters and sorts `state.files.entries` with directories first, then files alphabetically,
+/// honoring `show_hidden` and `search_query`.
+fn filtered_file_entries(state: &UiState) -> Vec<&FileEntry> {
+    let query = state.files.search_query.trim().to_ascii_lowercase();
+    let mut items: Vec<&FileEntry> = state
+        .files
+        .entries
+        .iter()
+        .filter(|entry| {
+            if !state.files.show_hidden && entry.name.starts_with('.') {
+                return false;
+            }
+            if !query.is_empty() && !entry.name.to_ascii_lowercase().contains(&query) {
+                return false;
+            }
+            true
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
+    });
+    items
+}
+
+/// Builds clickable `(label, path)` breadcrumb segments for a remote directory path.
+fn file_breadcrumbs(cwd: &str) -> Vec<(String, String)> {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        let root_path = if trimmed == "/" {
+            "/".to_owned()
+        } else {
+            String::new()
+        };
+        return vec![("Home".to_owned(), root_path)];
+    }
+    let absolute = trimmed.starts_with('/');
+    let mut crumbs = vec![(
+        "Home".to_owned(),
+        if absolute {
+            "/".to_owned()
+        } else {
+            String::new()
+        },
+    )];
+    let mut acc = String::new();
+    for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
+        if absolute {
+            acc.push('/');
+            acc.push_str(seg);
+        } else {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(seg);
+        }
+        crumbs.push((seg.to_owned(), acc.clone()));
+    }
+    crumbs
+}
+
+/// Computes the modal body rectangle `[x, y, w, h]` for `kind` inside `metrics`, matching
+/// [`draw_modal`].
+fn modal_body_rect(kind: ModalKind, metrics: &DisplayMetrics) -> [f32; 4] {
+    let safe = metrics.safe_rect();
+    let compact_h = safe[3] < 460.0;
+    let pad = if metrics.is_compact() || compact_h {
+        8.0
+    } else {
+        16.0
+    };
+    let avail_w = (safe[2] - pad * 2.0).max(180.0_f32.min(safe[2]));
+    let avail_h = (safe[3] - pad * 2.0).max(160.0_f32.min(safe[3]));
+    let card_w = avail_w.min(modal_preferred_width(kind));
+    let card_h = avail_h.min(modal_preferred_height(kind, metrics.touch));
+    let card_x = safe[0] + (safe[2] - card_w) * 0.5;
+    let card_y = safe[1] + (safe[3] - card_h) * 0.5;
+    let inner = if compact_h { 10.0_f32 } else { 14.0_f32 };
+    let btn_h: f32 = if metrics.touch {
+        if compact_h { 44.0 } else { 46.0 }
+    } else {
+        36.0
+    };
+    let body_y = card_y + inner + btn_h + 18.0;
+    let body_w = (card_w - inner * 2.0).max(40.0);
+    let body_h = (card_y + card_h - inner - body_y).max(40.0);
+    [card_x + inner, body_y, body_w, body_h]
+}
+
+/// Computes `(cols, visible_rows, card_h)` for the Apps modal catalog grid.
+fn apps_grid_metrics(body_w: f32, grid_h: f32, touch: bool) -> (usize, usize, f32) {
+    let cols = if body_w >= 820.0 {
+        4
+    } else if body_w >= 600.0 {
+        3
+    } else if body_w >= 410.0 {
+        2
+    } else {
+        1
+    };
+    let gap = 8.0_f32;
+    let target_h = if touch { 92.0 } else { 88.0 };
+    let card_h = if grid_h < target_h {
+        grid_h.clamp(48.0, target_h)
+    } else {
+        target_h
+    };
+    let rows = ((grid_h + gap) / (card_h + gap)).floor().max(1.0) as usize;
+    (cols, rows, card_h)
+}
+
+/// Computes the maximum valid row scroll offset for the Apps catalog grid.
+pub fn apps_max_scroll_offset(state: &UiState, metrics: &DisplayMetrics) -> usize {
+    let body = modal_body_rect(ModalKind::Apps, metrics);
+    let filtered_len = filtered_apps(state).len();
+    if filtered_len == 0 {
+        return 0;
+    }
+    let btn_h = if metrics.touch { 44.0 } else { 32.0 };
+    let gap = 8.0_f32;
+    let toolbar_rows = if body[2] < 540.0 { 2.0 } else { 1.0 };
+    let mut used = toolbar_rows * (btn_h + gap);
+    if active_banner_job(&state.apps.jobs).is_some() {
+        used += btn_h + gap;
+    }
+    if collect_app_categories(&state.apps.entries).len() > 1 {
+        used += btn_h + gap;
+    }
+    let footer_h = btn_h + gap;
+    let grid_h = (body[3] - used - footer_h).max(48.0);
+    let (cols, visible_rows, _) = apps_grid_metrics(body[2], grid_h, metrics.touch);
+    let total_rows = filtered_len.div_ceil(cols);
+    total_rows.saturating_sub(visible_rows)
+}
+
+/// Computes `(cols, visible_rows, item_h)` for the Files modal directory listing.
+fn files_list_metrics(
+    body_w: f32,
+    list_h: f32,
+    grid_view: bool,
+    touch: bool,
+) -> (usize, usize, f32) {
+    let gap = 6.0_f32;
+    if grid_view {
+        let cols = if body_w >= 740.0 {
+            4
+        } else if body_w >= 520.0 {
+            3
+        } else if body_w >= 320.0 {
+            2
+        } else {
+            1
+        };
+        let target_h = if touch { 88.0 } else { 82.0 };
+        let card_h = if list_h < target_h {
+            list_h.clamp(48.0, target_h)
+        } else {
+            target_h
+        };
+        let rows = ((list_h + gap) / (card_h + gap)).floor().max(1.0) as usize;
+        (cols, rows, card_h)
+    } else {
+        let row_h = if touch { 44.0 } else { 36.0 };
+        let rows = ((list_h + gap) / (row_h + gap)).floor().max(1.0) as usize;
+        (1, rows, row_h)
+    }
+}
+
+/// Computes the maximum valid row scroll offset for the Files directory listing.
+pub fn files_max_scroll_offset(state: &UiState, metrics: &DisplayMetrics) -> usize {
+    let body = modal_body_rect(ModalKind::Files, metrics);
+    let filtered_len = filtered_file_entries(state).len();
+    if filtered_len == 0 {
+        return 0;
+    }
+    let btn_h = if metrics.touch { 44.0 } else { 32.0 };
+    let gap = 6.0_f32;
+    let toolbar_rows = if body[2] < 600.0 { 2.0 } else { 1.0 };
+    let mut used = toolbar_rows * (btn_h + gap) + (btn_h + gap);
+    if state.files.new_folder_open {
+        used += btn_h + gap;
+    }
+    let footer_h = btn_h + gap;
+    let list_h = (body[3] - used - footer_h).max(44.0);
+    let (cols, visible_rows, _) =
+        files_list_metrics(body[2], list_h, state.files.grid_view, metrics.touch);
+    let total_rows = filtered_len.div_ceil(cols);
+    total_rows.saturating_sub(visible_rows)
+}
+
+/// Draws a themed recessed search or text input box with optional right-aligned Clear button.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reusable search input helper takes id, clear id, text, placeholder, and layout bounds"
+)]
+fn draw_search_input_box(
+    canvas: &mut Canvas,
+    state: &UiState,
+    palette: &ShellPalette,
+    rect: [f32; 4],
+    input_id: &str,
+    clear_id: Option<&str>,
+    value: &str,
+    placeholder: &str,
+    icon: &str,
+    focused_id: Option<&str>,
+    touch: bool,
+) {
+    let shell = state.active_shell;
+    let surface_3 = palette.surface_3.blend_over(palette.bg_canvas);
+    let clear_w = if clear_id.is_some() && !value.is_empty() {
+        if touch { 44.0 } else { 34.0 }
+    } else {
+        0.0
+    };
+    let clear_gap = if clear_w > 0.0 { 6.0 } else { 0.0 };
+    let input_rect = [
+        rect[0],
+        rect[1],
+        (rect[2] - clear_w - clear_gap).max(44.0),
+        rect[3],
+    ];
+    let is_focused = focused_id == Some(input_id);
+    let radius = if shell == UiShellId::Vector01 {
+        4.0
+    } else {
+        9.0
+    };
+
+    if is_focused {
+        canvas.focus_glow(input_rect, radius, 8.0, palette.focus_halo.with_alpha(140));
+    }
+    draw_elevated_panel(
+        canvas,
+        shell,
+        input_rect,
+        PanelStyle {
+            radius,
+            fill_top: surface_3,
+            fill_bot: surface_3,
+            border: if is_focused {
+                palette.focus_halo
+            } else {
+                palette.border_strong
+            },
+            border_width: if is_focused { 2.0 } else { 1.0 },
+            specular_alpha: 16,
+            shadow: Color::TRANSPARENT,
+            accent_bar: None,
+        },
+    );
+
+    let icon_sz = 15.0_f32;
+    canvas.icon(
+        [
+            input_rect[0] + 10.0,
+            input_rect[1] + (input_rect[3] - icon_sz) * 0.5,
+            icon_sz,
+            icon_sz,
+        ],
+        icon_sz,
+        icon,
+        if is_focused {
+            palette.focus_halo
+        } else {
+            palette.text_muted
+        },
+    );
+
+    let (face, display_text, ink) = if value.is_empty() {
+        (Face::Regular, placeholder, palette.text_muted)
+    } else {
+        (Face::MonoBold, value, palette.text_primary)
+    };
+    let text_x = input_rect[0] + 30.0;
+    let text_w = (input_rect[2] - 38.0).max(12.0);
+    let fitted = fit_text_face(face, display_text, text_w, 12.5);
+    canvas.tag_element(
+        input_id,
+        ElementRole::Input,
+        placeholder,
+        input_rect,
+        is_focused,
+        true,
+        Some(ink),
+        Some(surface_3),
+    );
+    let _ = canvas.text_clipped_face(
+        [
+            text_x,
+            input_rect[1] + 2.0,
+            text_w,
+            (input_rect[3] - 4.0).max(16.0),
+        ],
+        12.5,
+        face,
+        ink,
+        TextAlign::Left,
+        &fitted,
+    );
+
+    if let Some(cid) = clear_id
+        && clear_w > 0.0
+    {
+        let clear_rect = [
+            input_rect[0] + input_rect[2] + clear_gap,
+            rect[1],
+            clear_w,
+            rect[3],
+        ];
+        let clear_focused = focused_id == Some(cid);
+        let bg = if clear_focused || state.hovered_id.as_deref() == Some(cid) {
+            palette.accent_soft.blend_over(surface_3)
+        } else {
+            palette.surface_2.blend_over(palette.bg_canvas)
+        };
+        let cink = contrast_ink(bg, palette);
+        if clear_focused {
+            canvas.focus_glow(clear_rect, radius, 7.0, palette.focus_halo.with_alpha(138));
+        }
+        draw_elevated_panel(
+            canvas,
+            shell,
+            clear_rect,
+            PanelStyle {
+                radius,
+                fill_top: bg,
+                fill_bot: bg,
+                border: if clear_focused {
+                    palette.focus_halo
+                } else {
+                    palette.border_subtle
+                },
+                border_width: if clear_focused { 2.0 } else { 1.0 },
+                specular_alpha: 16,
+                shadow: Color::TRANSPARENT,
+                accent_bar: None,
+            },
+        );
+        canvas.tag_element(
+            cid,
+            ElementRole::Button,
+            "Clear search",
+            clear_rect,
+            clear_focused,
+            true,
+            Some(cink),
+            Some(bg),
+        );
+        canvas.icon(clear_rect, 14.0, icons::ui::CLOSE, cink);
+    }
+}
+
+/// Draws a themed centered empty, loading, or error state panel with an optional action button.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "empty/error state helper accepts icon, tint, title, subtitle, and optional CTA button"
+)]
+fn draw_modal_state_card(
+    canvas: &mut Canvas,
+    state: &UiState,
+    palette: &ShellPalette,
+    rect: [f32; 4],
+    icon: &str,
+    tint: Color,
+    heading: &str,
+    detail: &str,
+    action: Option<(&str, &str)>,
+    focused_id: Option<&str>,
+    touch: bool,
+) {
+    let shell = state.active_shell;
+    let surface_2 = palette.surface_2.blend_over(palette.bg_canvas);
+    let radius = if shell == UiShellId::Vector01 {
+        5.0
+    } else {
+        12.0
+    };
+    draw_elevated_panel(
+        canvas,
+        shell,
+        rect,
+        PanelStyle {
+            radius,
+            fill_top: surface_2.lerp(Color::WHITE, if state.theme_dark { 0.04 } else { 0.22 }),
+            fill_bot: surface_2,
+            border: palette.border_subtle,
+            border_width: 1.0,
+            specular_alpha: 20,
+            shadow: Color::TRANSPARENT,
+            accent_bar: Some(tint),
+        },
+    );
+
+    let btn_h = if touch { 44.0 } else { 34.0 };
+    let pad = 16.0_f32;
+    let inner_w = (rect[2] - pad * 2.0).max(40.0);
+    let has_action = action.is_some();
+    let content_h = if has_action {
+        28.0 + 22.0 + 18.0 + btn_h + 14.0
+    } else {
+        28.0 + 22.0 + 18.0
+    };
+    let mut cy = rect[1] + ((rect[3] - content_h) * 0.5).max(8.0);
+
+    if rect[3] >= 112.0 {
+        let med_sz = 28.0_f32;
+        let med_rect = [rect[0] + (rect[2] - med_sz) * 0.5, cy, med_sz, med_sz];
+        let (ifg, ibg, iborder) = tinted_badge_colors(tint, surface_2, palette);
+        canvas.rounded_rect(med_rect, 8.0, ibg);
+        canvas.outline(med_rect, 8.0, 1.0, iborder);
+        canvas.icon(med_rect, 15.0, icon, ifg);
+        cy += med_sz + 8.0;
+    }
+
+    let h_fit = fit_text_face(Face::Bold, heading, inner_w, 13.5);
+    let _ = canvas.text_clipped_face(
+        [rect[0] + pad, cy, inner_w, 20.0],
+        13.5,
+        Face::Bold,
+        palette.text_primary,
+        TextAlign::Center,
+        &h_fit,
+    );
+    cy += 22.0;
+
+    if !detail.is_empty() && cy + 18.0 <= rect[1] + rect[3] - 6.0 {
+        let d_fit = fit_text(detail, inner_w, 11.5);
+        let _ = canvas.text_clipped_face(
+            [rect[0] + pad, cy, inner_w, 18.0],
+            11.5,
+            Face::Regular,
+            palette.text_secondary,
+            TextAlign::Center,
+            &d_fit,
+        );
+        cy += 22.0;
+    }
+
+    if let Some((aid, alabel)) = action
+        && cy + btn_h <= rect[1] + rect[3] - 4.0
+    {
+        let bw = clamp_f32(inner_w, 112.0, 168.0);
+        let bx = rect[0] + (rect[2] - bw) * 0.5;
+        draw_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id: aid,
+                role: ElementRole::Button,
+                label: alabel,
+                icon: Some(icons::ui::REPEAT),
+                rect: [bx, cy, bw, btn_h],
+                focused: focused_id == Some(aid),
+                active: state.hovered_id.as_deref() == Some(aid),
+                primary: true,
+            },
+        );
+    }
+}
+
+/// Draws a compact Prev / range / Next pagination footer inside `rect`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pagination footer takes prev/next ids, visible range counts, and palette"
+)]
+fn draw_pagination_footer(
+    canvas: &mut Canvas,
+    state: &UiState,
+    palette: &ShellPalette,
+    rect: [f32; 4],
+    prev_id: &str,
+    next_id: &str,
+    first_item: usize,
+    last_item: usize,
+    total_items: usize,
+    can_prev: bool,
+    can_next: bool,
+    focused_id: Option<&str>,
+    touch: bool,
+) {
+    let shell = state.active_shell;
+    let btn_w = (if touch { 84.0_f32 } else { 76.0_f32 }).min((rect[2] * 0.32).max(48.0));
+    if can_prev {
+        draw_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id: prev_id,
+                role: ElementRole::Button,
+                label: "Prev",
+                icon: Some(icons::ui::CHEVRON_LEFT),
+                rect: [rect[0], rect[1], btn_w, rect[3]],
+                focused: focused_id == Some(prev_id),
+                active: state.hovered_id.as_deref() == Some(prev_id),
+                primary: false,
+            },
+        );
+    }
+    if can_next {
+        draw_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id: next_id,
+                role: ElementRole::Button,
+                label: "Next",
+                icon: Some(icons::ui::CHEVRON_RIGHT),
+                rect: [rect[0] + rect[2] - btn_w, rect[1], btn_w, rect[3]],
+                focused: focused_id == Some(next_id),
+                active: state.hovered_id.as_deref() == Some(next_id),
+                primary: false,
+            },
+        );
+    }
+
+    let label = format!("Showing {first_item}-{last_item} of {total_items}");
+    let mid_x = rect[0] + btn_w + 8.0;
+    let mid_w = (rect[2] - btn_w * 2.0 - 16.0).max(40.0);
+    let fitted = fit_text_face(Face::Mono, &label, mid_w, 11.5);
+    let _ = canvas.text_clipped_face(
+        [mid_x, rect[1] + 2.0, mid_w, (rect[3] - 4.0).max(16.0)],
+        11.5,
+        Face::Mono,
+        palette.text_secondary,
+        TextAlign::Center,
+        &fitted,
+    );
+}
+
+/// Splits `text` into up to `max_lines` word-wrapped lines that fit within `max_width`.
+fn wrap_text_lines(
+    canvas: &Canvas,
+    face: Face,
+    font_size: f32,
+    text: &str,
+    max_width: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    if text.trim().is_empty() || max_width <= 8.0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if current.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{current} {word}")
+        };
+        if canvas.measure_text_face(face, font_size, &candidate).0 <= max_width {
+            current = candidate;
+        } else {
+            if !current.is_empty() {
+                lines.push(current);
+                if lines.len() >= max_lines {
+                    return lines;
+                }
+            }
+            current = fit_text_face(face, word, max_width, font_size);
+        }
+    }
+    if !current.is_empty() && lines.len() < max_lines {
+        lines.push(current);
+    }
+    if lines.len() == max_lines
+        && let Some(last) = lines.last_mut()
+    {
+        *last = fit_text_face(face, last, max_width, font_size);
+    }
+    lines
+}
+
+/// Renders the pure-Rust themed remote file manager modal backed by [`UiState::files`].
 fn draw_files_body(
     canvas: &mut Canvas,
     state: &UiState,
@@ -1919,219 +2786,1324 @@ fn draw_files_body(
 ) {
     let shell = state.active_shell;
     let flags = state.renderable();
-    let btn_h: f32 = if metrics.touch { 48.0 } else { 36.0 };
-    let gap = 8.0_f32;
+    let touch = metrics.touch;
+    let btn_h: f32 = if touch { 44.0 } else { 32.0 };
+    let gap = 6.0_f32;
     let surface_2 = palette.surface_2.blend_over(palette.bg_canvas);
+    let mut cursor_y = body[1];
 
-    // Current directory path bar.
-    let path_label = if state.files.cwd.is_empty() {
-        "/"
+    // Row 1: Search box + View toggle + Hidden toggle + New Folder + Upload + Refresh.
+    let view_label = if state.files.grid_view {
+        "List"
     } else {
-        state.files.cwd.as_str()
+        "Grid"
     };
-    let path_h = 20.0_f32;
-    ui_kit::section_kicker(
-        canvas,
-        [body[0], body[1], body[2], path_h],
-        "REMOTE DIRECTORY",
-        Some((path_label, palette.text_secondary)),
-        palette.text_muted,
-    );
+    let view_icon = if state.files.grid_view {
+        icons::ui::LIST
+    } else {
+        icons::ui::GRID
+    };
 
-    // Top action row: Parent Dir (when not root), Upload (when permitted), Refresh.
-    let toolbar_y = body[1] + path_h + 6.0;
-    let can_up = !state.files.cwd.is_empty() && state.files.cwd != "/";
-    let mut actions: Vec<(&str, &str, &str, bool)> = Vec::new();
-    if can_up {
-        actions.push(("files:up", "Up", icons::ui::ARROW_LEFT, false));
-    }
-    if flags.file_upload {
-        actions.push(("files:upload", "Upload", icons::ui::FOLDER, true));
-    }
-    actions.push(("files:open", "Refresh", icons::ui::REPEAT, false));
+    if body[2] >= 600.0 {
+        let refresh_w = if touch { 46.0 } else { 82.0 };
+        let upload_w = if flags.file_upload {
+            if touch { 88.0 } else { 92.0 }
+        } else {
+            0.0
+        };
+        let mkdir_w = if body[2] >= 740.0 { 104.0 } else { 86.0 };
+        let hidden_w = if touch { 82.0 } else { 78.0 };
+        let view_w = if touch { 76.0 } else { 72.0 };
 
-    let count = actions.len().max(1);
-    let action_w = ((body[2] - gap * ((count - 1) as f32)) / (count as f32)).max(60.0);
-    for (idx, (id, label, icon, primary)) in actions.into_iter().enumerate() {
-        let bx = body[0] + (idx as f32) * (action_w + gap);
+        let mut right_w = view_w + hidden_w + mkdir_w + refresh_w + gap * 4.0;
+        if flags.file_upload {
+            right_w += upload_w + gap;
+        }
+        let search_w = (body[2] - right_w).max(120.0);
+        draw_search_input_box(
+            canvas,
+            state,
+            palette,
+            [body[0], cursor_y, search_w, btn_h],
+            "files:search",
+            Some("files:clear_search"),
+            &state.files.search_query,
+            "Type to filter files...",
+            icons::ui::SEARCH,
+            focused_id,
+            touch,
+        );
+
+        let mut bx = body[0] + search_w + gap;
         draw_button(
             canvas,
             palette,
             shell,
             state.theme_dark,
             ModalButtonSpec {
-                id,
+                id: "files:toggle_view",
                 role: ElementRole::Button,
-                label,
-                icon: Some(icon),
-                rect: [bx, toolbar_y, action_w, btn_h],
-                focused: focused_id == Some(id),
-                active: state.hovered_id.as_deref() == Some(id),
-                primary,
+                label: view_label,
+                icon: Some(view_icon),
+                rect: [bx, cursor_y, view_w, btn_h],
+                focused: focused_id == Some("files:toggle_view"),
+                active: state.files.grid_view,
+                primary: false,
             },
         );
-    }
+        bx += view_w + gap;
 
-    let list_y = toolbar_y + btn_h + gap;
-    let list_h = (body[1] + body[3] - list_y).max(0.0);
-    if list_h < 24.0 {
-        return;
-    }
-
-    if state.files.loading {
-        let msg = fit_text("Loading directory...", body[2], 13.0);
-        let _ = canvas.text_clipped_face(
-            [body[0], list_y + 4.0, body[2], 22.0],
-            13.0,
-            Face::Regular,
-            palette.text_muted,
-            TextAlign::Left,
-            &msg,
+        draw_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id: "files:toggle_hidden",
+                role: ElementRole::Toggle,
+                label: "Hidden",
+                icon: Some(icons::ui::EYE),
+                rect: [bx, cursor_y, hidden_w, btn_h],
+                focused: focused_id == Some("files:toggle_hidden"),
+                active: state.files.show_hidden,
+                primary: false,
+            },
         );
-        return;
-    }
+        bx += hidden_w + gap;
 
-    if let Some(err) = &state.files.error {
-        let msg = fit_text(err, body[2], 13.0);
-        let _ = canvas.text_clipped_face(
-            [body[0], list_y + 4.0, body[2], 22.0],
-            13.0,
-            Face::Bold,
-            palette.danger,
-            TextAlign::Left,
-            &msg,
+        draw_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id: "files:mkdir_open",
+                role: ElementRole::Button,
+                label: if body[2] >= 740.0 {
+                    "New Folder"
+                } else {
+                    "Folder"
+                },
+                icon: Some(icons::ui::FOLDER),
+                rect: [bx, cursor_y, mkdir_w, btn_h],
+                focused: focused_id == Some("files:mkdir_open"),
+                active: state.files.new_folder_open,
+                primary: false,
+            },
         );
-        return;
-    }
+        bx += mkdir_w + gap;
 
-    if state.files.entries.is_empty() {
-        let msg = fit_text("No files in this directory.", body[2], 13.0);
-        let _ = canvas.text_clipped_face(
-            [body[0], list_y + 4.0, body[2], 22.0],
-            13.0,
-            Face::Regular,
-            palette.text_muted,
-            TextAlign::Left,
-            &msg,
+        if flags.file_upload {
+            draw_button(
+                canvas,
+                palette,
+                shell,
+                state.theme_dark,
+                ModalButtonSpec {
+                    id: "files:upload",
+                    role: ElementRole::Button,
+                    label: "Upload",
+                    icon: Some(icons::ui::FOLDER),
+                    rect: [bx, cursor_y, upload_w, btn_h],
+                    focused: focused_id == Some("files:upload"),
+                    active: state.hovered_id.as_deref() == Some("files:upload"),
+                    primary: true,
+                },
+            );
+            bx += upload_w + gap;
+        }
+
+        draw_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id: "files:refresh",
+                role: ElementRole::Button,
+                label: if touch { "" } else { "Refresh" },
+                icon: Some(icons::ui::REPEAT),
+                rect: [bx, cursor_y, (body[0] + body[2] - bx).max(44.0), btn_h],
+                focused: focused_id == Some("files:refresh"),
+                active: state.hovered_id.as_deref() == Some("files:refresh"),
+                primary: false,
+            },
         );
-        return;
-    }
-
-    let row_h = if metrics.touch { 48.0 } else { 36.0 };
-    let max_rows = ((list_h + gap) / (row_h + gap)).floor().max(0.0) as usize;
-    let row_radius = if shell == UiShellId::Vector01 {
-        4.0
+        if touch {
+            let rrect = [bx, cursor_y, (body[0] + body[2] - bx).max(44.0), btn_h];
+            canvas.icon(rrect, 15.0, icons::ui::REPEAT, palette.text_primary);
+        }
+        cursor_y += btn_h + gap;
     } else {
-        9.0
-    };
+        // Compact 2-row toolbar for narrow portrait phones so all touch targets stay >= 44px.
+        draw_search_input_box(
+            canvas,
+            state,
+            palette,
+            [body[0], cursor_y, body[2], btn_h],
+            "files:search",
+            Some("files:clear_search"),
+            &state.files.search_query,
+            "Type to filter files...",
+            icons::ui::SEARCH,
+            focused_id,
+            touch,
+        );
+        cursor_y += btn_h + gap;
 
-    for (idx, entry) in state.files.entries.iter().take(max_rows).enumerate() {
-        let y = list_y + (idx as f32) * (row_h + gap);
-        let rect = [body[0], y, body[2], row_h];
-        let action_id = if entry.is_dir {
-            format!("files:cd:{}", entry.path)
-        } else {
-            format!("files:download:{}", entry.path)
-        };
-        let interactive = entry.is_dir || flags.file_download;
-        let is_focused = focused_id == Some(action_id.as_str());
-        let is_hovered = state.hovered_id.as_deref() == Some(action_id.as_str());
-        let bg = if is_focused || is_hovered {
+        let mut row_btns: Vec<(&str, &str, &str, bool, bool)> = vec![
+            (
+                "files:toggle_view",
+                view_label,
+                view_icon,
+                state.files.grid_view,
+                false,
+            ),
+            (
+                "files:toggle_hidden",
+                "Hidden",
+                icons::ui::EYE,
+                state.files.show_hidden,
+                false,
+            ),
+            (
+                "files:mkdir_open",
+                "New",
+                icons::ui::FOLDER,
+                state.files.new_folder_open,
+                false,
+            ),
+        ];
+        if flags.file_upload {
+            row_btns.push(("files:upload", "Upload", icons::ui::FOLDER, false, true));
+        }
+        row_btns.push(("files:refresh", "Sync", icons::ui::REPEAT, false, false));
+
+        let cnt = row_btns.len();
+        let bw = (body[2] - gap * ((cnt - 1) as f32)) / (cnt as f32);
+        for (idx, (id, lbl, icon, active, primary)) in row_btns.into_iter().enumerate() {
+            let bx = body[0] + (idx as f32) * (bw + gap);
+            draw_button(
+                canvas,
+                palette,
+                shell,
+                state.theme_dark,
+                ModalButtonSpec {
+                    id,
+                    role: ElementRole::Button,
+                    label: lbl,
+                    icon: if bw >= 86.0 { Some(icon) } else { None },
+                    rect: [bx, cursor_y, bw, btn_h],
+                    focused: focused_id == Some(id),
+                    active,
+                    primary,
+                },
+            );
+        }
+        cursor_y += btn_h + gap;
+    }
+
+    // Row 2: Breadcrumb navigation bar (`Up` + clickable `Home -> sub -> inner` pills).
+    let crumb_h = if touch { 44.0 } else { 30.0 };
+    let can_up = !state.files.cwd.is_empty() && state.files.cwd != "/";
+    let mut cx = body[0];
+    if can_up {
+        let up_w = if touch { 58.0 } else { 54.0 };
+        draw_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id: "files:up",
+                role: ElementRole::Button,
+                label: "Up",
+                icon: None,
+                rect: [cx, cursor_y, up_w, crumb_h],
+                focused: focused_id == Some("files:up"),
+                active: state.hovered_id.as_deref() == Some("files:up"),
+                primary: false,
+            },
+        );
+        cx += up_w + gap;
+    }
+
+    let crumbs = file_breadcrumbs(&state.files.cwd);
+    let max_right = body[0] + body[2];
+    let min_crumb_w = if touch { 52.0 } else { 44.0 };
+    let sep_w = 12.0_f32;
+    let mut visible_crumbs: Vec<(String, String, f32)> = Vec::new();
+    for (label, path) in &crumbs {
+        let natural =
+            (canvas.measure_text_face(Face::Bold, 11.5, label).0 + 20.0).clamp(min_crumb_w, 150.0);
+        visible_crumbs.push((label.clone(), path.clone(), natural));
+    }
+    // Keep Home + trailing segments if path is deeply nested.
+    while visible_crumbs.len() > 2 {
+        let total: f32 = visible_crumbs.iter().map(|c| c.2).sum::<f32>()
+            + sep_w * ((visible_crumbs.len() - 1) as f32);
+        if cx + total <= max_right {
+            break;
+        }
+        visible_crumbs.remove(1);
+    }
+
+    let crumb_len = visible_crumbs.len();
+    for (idx, (label, path, mut cw)) in visible_crumbs.into_iter().enumerate() {
+        let avail = (max_right - cx).max(0.0);
+        if avail < min_crumb_w {
+            break;
+        }
+        cw = cw.min(avail);
+        let cid = format!("files:cd:{path}");
+        let is_last = idx + 1 == crumb_len;
+        let is_focused = focused_id == Some(cid.as_str());
+        let bg = if is_last || is_focused {
             palette.accent_soft.blend_over(surface_2)
         } else {
             surface_2
         };
         let ink = contrast_ink(bg, palette);
+        let radius = if shell == UiShellId::Vector01 {
+            4.0
+        } else {
+            8.0
+        };
+        let crect = [cx, cursor_y, cw, crumb_h];
         if is_focused {
-            canvas.focus_glow(rect, row_radius, 8.0, palette.focus_halo.with_alpha(138));
+            canvas.focus_glow(crect, radius, 6.0, palette.focus_halo.with_alpha(132));
         }
-        draw_elevated_panel(
-            canvas,
-            shell,
-            rect,
-            PanelStyle {
-                radius: row_radius,
-                fill_top: bg.lerp(Color::WHITE, if state.theme_dark { 0.05 } else { 0.25 }),
-                fill_bot: bg,
-                border: if is_focused {
-                    palette.focus_halo
-                } else {
-                    palette.border_subtle
-                },
-                border_width: if is_focused { 2.0 } else { 1.0 },
-                specular_alpha: 18,
-                shadow: Color::TRANSPARENT,
-                accent_bar: if entry.is_dir {
-                    Some(palette.accent)
-                } else {
-                    None
-                },
+        canvas.rounded_rect(crect, radius, bg);
+        canvas.outline(
+            crect,
+            radius,
+            if is_focused { 2.0 } else { 1.0 },
+            if is_focused {
+                palette.focus_halo
+            } else if is_last {
+                palette.accent
+            } else {
+                palette.border_subtle
             },
         );
-        if interactive {
-            canvas.tag_element(
-                &action_id,
-                ElementRole::ListItem,
-                &entry.name,
+        canvas.tag_element(
+            &cid,
+            ElementRole::Chip,
+            &label,
+            crect,
+            is_focused,
+            true,
+            Some(ink),
+            Some(bg),
+        );
+        let fitted = fit_text_face(
+            if is_last { Face::Bold } else { Face::Regular },
+            &label,
+            (cw - 12.0).max(8.0),
+            11.5,
+        );
+        let _ = canvas.text_clipped_face(
+            [
+                crect[0] + 6.0,
+                crect[1] + 2.0,
+                (cw - 12.0).max(8.0),
+                crumb_h - 4.0,
+            ],
+            11.5,
+            if is_last { Face::Bold } else { Face::Regular },
+            ink,
+            TextAlign::Center,
+            &fitted,
+        );
+        cx += cw;
+        if !is_last && cx + sep_w + min_crumb_w <= max_right {
+            canvas.icon(
+                [cx, cursor_y + (crumb_h - 11.0) * 0.5, sep_w, 11.0],
+                11.0,
+                icons::ui::CHEVRON_RIGHT,
+                palette.text_muted,
+            );
+            cx += sep_w;
+        }
+    }
+    cursor_y += crumb_h + gap;
+
+    // Optional Row 3: Inline New Folder creation bar.
+    if state.files.new_folder_open {
+        let cancel_w = if touch { 80.0 } else { 74.0 };
+        let create_w = if touch { 84.0 } else { 78.0 };
+        let input_w = (body[2] - create_w - cancel_w - gap * 2.0).max(96.0);
+        draw_search_input_box(
+            canvas,
+            state,
+            palette,
+            [body[0], cursor_y, input_w, btn_h],
+            "files:mkdir_input",
+            None,
+            &state.files.new_folder_name,
+            "New folder name...",
+            icons::ui::FOLDER,
+            focused_id,
+            touch,
+        );
+        let create_x = body[0] + input_w + gap;
+        draw_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id: "files:mkdir_confirm",
+                role: ElementRole::Button,
+                label: "Create",
+                icon: None,
+                rect: [create_x, cursor_y, create_w, btn_h],
+                focused: focused_id == Some("files:mkdir_confirm"),
+                active: false,
+                primary: true,
+            },
+        );
+        draw_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id: "files:mkdir_cancel",
+                role: ElementRole::Button,
+                label: "Cancel",
+                icon: None,
+                rect: [create_x + create_w + gap, cursor_y, cancel_w, btn_h],
+                focused: focused_id == Some("files:mkdir_cancel"),
+                active: false,
+                primary: false,
+            },
+        );
+        cursor_y += btn_h + gap;
+    }
+
+    let rem_h = (body[1] + body[3] - cursor_y).max(0.0);
+    if rem_h < 44.0 {
+        return;
+    }
+
+    if state.files.loading {
+        draw_modal_state_card(
+            canvas,
+            state,
+            palette,
+            [body[0], cursor_y, body[2], rem_h],
+            icons::ui::FOLDER,
+            palette.accent,
+            "Loading directory...",
+            "Fetching files from remote session.",
+            None,
+            focused_id,
+            touch,
+        );
+        return;
+    }
+
+    if let Some(err) = &state.files.error {
+        draw_modal_state_card(
+            canvas,
+            state,
+            palette,
+            [body[0], cursor_y, body[2], rem_h],
+            icons::ui::WARNING,
+            palette.danger,
+            "Unable to open directory",
+            err,
+            Some(("files:refresh", "Retry")),
+            focused_id,
+            touch,
+        );
+        return;
+    }
+
+    let visible = filtered_file_entries(state);
+    if visible.is_empty() {
+        let (heading, detail, action) = if !state.files.search_query.trim().is_empty() {
+            (
+                "No matching files",
+                "Adjust or clear your filter to see all directory items.",
+                Some(("files:clear_search", "Clear Filter")),
+            )
+        } else {
+            (
+                "This folder is empty",
+                "Upload files or create a new folder to get started.",
+                Some(("files:refresh", "Refresh")),
+            )
+        };
+        draw_modal_state_card(
+            canvas,
+            state,
+            palette,
+            [body[0], cursor_y, body[2], rem_h],
+            icons::ui::FOLDER,
+            palette.accent,
+            heading,
+            detail,
+            action,
+            focused_id,
+            touch,
+        );
+        return;
+    }
+
+    // Reserve pagination footer when entries exceed one page.
+    let footer_h = if touch { 44.0 } else { 32.0 };
+    let (test_cols, test_rows, _) =
+        files_list_metrics(body[2], rem_h, state.files.grid_view, touch);
+    let needs_paging =
+        visible.len() > test_cols.saturating_mul(test_rows) && rem_h >= footer_h + gap + 48.0;
+    let list_h = if needs_paging {
+        (rem_h - footer_h - gap).max(44.0)
+    } else {
+        rem_h
+    };
+    let (cols, visible_rows, item_h) =
+        files_list_metrics(body[2], list_h, state.files.grid_view, touch);
+    let total_rows = visible.len().div_ceil(cols);
+    let max_offset = total_rows.saturating_sub(visible_rows);
+    let offset = state.files.scroll_offset.min(max_offset);
+    let start_idx = offset.saturating_mul(cols);
+    let page_cap = visible_rows.saturating_mul(cols);
+    let end_idx = (start_idx + page_cap).min(visible.len());
+    let slice = &visible[start_idx..end_idx];
+
+    let row_radius = if shell == UiShellId::Vector01 {
+        4.0
+    } else {
+        10.0
+    };
+
+    if state.files.grid_view {
+        let card_w = (body[2] - gap * ((cols - 1) as f32)) / (cols as f32);
+        let zip_w = if touch { 48.0 } else { 44.0 };
+        for (idx, entry) in slice.iter().enumerate() {
+            let col = idx % cols;
+            let row = idx / cols;
+            let x = body[0] + (col as f32) * (card_w + gap);
+            let y = cursor_y + (row as f32) * (item_h + gap);
+            let show_zip = entry.is_dir && flags.file_download && card_w >= 120.0;
+            let main_w = if show_zip {
+                (card_w - zip_w - 4.0).max(52.0)
+            } else {
+                card_w
+            };
+            let main_rect = [x, y, main_w, item_h];
+            let action_id = if entry.is_dir {
+                format!("files:cd:{}", entry.path)
+            } else {
+                format!("files:download:{}", entry.path)
+            };
+            let interactive = entry.is_dir || flags.file_download;
+            let is_focused = focused_id == Some(action_id.as_str());
+            let is_hovered = state.hovered_id.as_deref() == Some(action_id.as_str());
+            let bg = if is_focused || is_hovered {
+                palette.accent_soft.blend_over(surface_2)
+            } else {
+                surface_2
+            };
+            let ink = contrast_ink(bg, palette);
+            if is_focused {
+                canvas.focus_glow(
+                    main_rect,
+                    row_radius,
+                    8.0,
+                    palette.focus_halo.with_alpha(138),
+                );
+            }
+            draw_elevated_panel(
+                canvas,
+                shell,
+                main_rect,
+                PanelStyle {
+                    radius: row_radius,
+                    fill_top: bg.lerp(Color::WHITE, if state.theme_dark { 0.05 } else { 0.24 }),
+                    fill_bot: bg,
+                    border: if is_focused {
+                        palette.focus_halo
+                    } else {
+                        palette.border_subtle
+                    },
+                    border_width: if is_focused { 2.0 } else { 1.0 },
+                    specular_alpha: 20,
+                    shadow: Color::TRANSPARENT,
+                    accent_bar: if entry.is_dir {
+                        Some(palette.accent)
+                    } else {
+                        None
+                    },
+                },
+            );
+            if interactive {
+                canvas.tag_element(
+                    &action_id,
+                    ElementRole::Card,
+                    &entry.name,
+                    main_rect,
+                    is_focused,
+                    true,
+                    Some(ink),
+                    Some(bg),
+                );
+            }
+            let icon_sz = if item_h >= 72.0 { 26.0 } else { 20.0 };
+            let (ifg, ibg, iborder) = tinted_badge_colors(
+                if entry.is_dir {
+                    palette.accent
+                } else {
+                    palette.focus_halo
+                },
+                bg,
+                palette,
+            );
+            let icon_box = [x + 10.0, y + 8.0, icon_sz, icon_sz];
+            canvas.rounded_rect(icon_box, 6.0, ibg);
+            canvas.outline(icon_box, 6.0, 1.0, iborder);
+            canvas.icon(
+                icon_box,
+                14.0,
+                if entry.is_dir {
+                    icons::ui::FOLDER
+                } else {
+                    icons::ui::LIST
+                },
+                ifg,
+            );
+
+            let name_y = if item_h >= 72.0 { y + 38.0 } else { y + 6.0 };
+            let name_x = if item_h >= 72.0 {
+                x + 10.0
+            } else {
+                x + 14.0 + icon_sz
+            };
+            let name_w = (x + main_w - 8.0 - name_x).max(20.0);
+            let fitted_name = fit_text_face(Face::Bold, &entry.name, name_w, 12.0);
+            let _ = canvas.text_clipped_face(
+                [name_x, name_y, name_w, 17.0],
+                12.0,
+                Face::Bold,
+                ink,
+                TextAlign::Left,
+                &fitted_name,
+            );
+
+            let meta_y = name_y + 18.0;
+            if meta_y + 15.0 <= y + item_h - 4.0 {
+                let meta = if entry.is_dir {
+                    "Folder".to_owned()
+                } else {
+                    let sz = entry.size.map_or_else(String::new, format_bytes);
+                    if flags.file_download {
+                        if sz.is_empty() {
+                            "Download".to_owned()
+                        } else {
+                            format!("{sz} \u{00B7} DL")
+                        }
+                    } else {
+                        sz
+                    }
+                };
+                let fitted_meta = fit_text_face(Face::Mono, &meta, name_w, 10.5);
+                let _ = canvas.text_clipped_face(
+                    [name_x, meta_y, name_w, 15.0],
+                    10.5,
+                    Face::Mono,
+                    palette.text_secondary,
+                    TextAlign::Left,
+                    &fitted_meta,
+                );
+            }
+
+            if show_zip {
+                let zip_id = format!("files:download_zip:{}", entry.path);
+                draw_button(
+                    canvas,
+                    palette,
+                    shell,
+                    state.theme_dark,
+                    ModalButtonSpec {
+                        id: &zip_id,
+                        role: ElementRole::Button,
+                        label: "ZIP",
+                        icon: None,
+                        rect: [x + main_w + 4.0, y, zip_w, item_h],
+                        focused: focused_id == Some(zip_id.as_str()),
+                        active: state.hovered_id.as_deref() == Some(zip_id.as_str()),
+                        primary: false,
+                    },
+                );
+            }
+        }
+    } else {
+        // Details List view.
+        let zip_w = if touch { 68.0 } else { 64.0 };
+        for (idx, entry) in slice.iter().enumerate() {
+            let y = cursor_y + (idx as f32) * (item_h + gap);
+            let show_zip = entry.is_dir && flags.file_download;
+            let row_w = if show_zip {
+                (body[2] - zip_w - gap).max(80.0)
+            } else {
+                body[2]
+            };
+            let rect = [body[0], y, row_w, item_h];
+            let action_id = if entry.is_dir {
+                format!("files:cd:{}", entry.path)
+            } else {
+                format!("files:download:{}", entry.path)
+            };
+            let interactive = entry.is_dir || flags.file_download;
+            let is_focused = focused_id == Some(action_id.as_str());
+            let is_hovered = state.hovered_id.as_deref() == Some(action_id.as_str());
+            let bg = if is_focused || is_hovered {
+                palette.accent_soft.blend_over(surface_2)
+            } else {
+                surface_2
+            };
+            let ink = contrast_ink(bg, palette);
+            if is_focused {
+                canvas.focus_glow(rect, row_radius, 8.0, palette.focus_halo.with_alpha(138));
+            }
+            draw_elevated_panel(
+                canvas,
+                shell,
                 rect,
-                is_focused,
-                true,
-                Some(ink),
-                Some(bg),
+                PanelStyle {
+                    radius: row_radius,
+                    fill_top: bg.lerp(Color::WHITE, if state.theme_dark { 0.05 } else { 0.25 }),
+                    fill_bot: bg,
+                    border: if is_focused {
+                        palette.focus_halo
+                    } else {
+                        palette.border_subtle
+                    },
+                    border_width: if is_focused { 2.0 } else { 1.0 },
+                    specular_alpha: 18,
+                    shadow: Color::TRANSPARENT,
+                    accent_bar: if entry.is_dir {
+                        Some(palette.accent)
+                    } else {
+                        None
+                    },
+                },
+            );
+            if interactive {
+                canvas.tag_element(
+                    &action_id,
+                    ElementRole::ListItem,
+                    &entry.name,
+                    rect,
+                    is_focused,
+                    true,
+                    Some(ink),
+                    Some(bg),
+                );
+            }
+
+            let icon = if entry.is_dir {
+                icons::ui::FOLDER
+            } else {
+                icons::ui::LIST
+            };
+            canvas.icon(
+                [rect[0] + 10.0, rect[1] + (item_h - 15.0) * 0.5, 15.0, 15.0],
+                15.0,
+                icon,
+                if entry.is_dir { palette.accent } else { ink },
+            );
+
+            let mut right_edge = rect[0] + rect[2] - 10.0;
+            if !entry.is_dir && flags.file_download && rect[2] >= 260.0 {
+                let dl_h = 20.0_f32;
+                let dl_w = badge_pill_width(canvas, "Download", dl_h).min(80.0);
+                let (bfg, bbg, bborder) = tinted_badge_colors(palette.accent, bg, palette);
+                ui_kit::badge_pill(
+                    canvas,
+                    [
+                        right_edge - dl_w,
+                        rect[1] + (item_h - dl_h) * 0.5,
+                        dl_w,
+                        dl_h,
+                    ],
+                    "Download",
+                    bfg,
+                    bbg,
+                    bborder,
+                );
+                right_edge -= dl_w + 8.0;
+            }
+
+            let mtime_w = if rect[2] >= 520.0 && !entry.mtime.is_empty() {
+                104.0
+            } else {
+                0.0
+            };
+            if mtime_w > 0.0 {
+                let fitted_date = fit_text_face(Face::Mono, &entry.mtime, mtime_w, 10.5);
+                let _ = canvas.text_clipped_face(
+                    [
+                        right_edge - mtime_w,
+                        rect[1] + 4.0,
+                        mtime_w,
+                        (item_h - 8.0).max(15.0),
+                    ],
+                    10.5,
+                    Face::Mono,
+                    palette.text_muted,
+                    TextAlign::Right,
+                    &fitted_date,
+                );
+                right_edge -= mtime_w + 8.0;
+            }
+
+            let size_text = if entry.is_dir {
+                "Folder".to_owned()
+            } else {
+                entry.size.map_or_else(String::new, format_bytes)
+            };
+            let size_w = if rect[2] >= 240.0 && !size_text.is_empty() {
+                68.0
+            } else {
+                0.0
+            };
+            if size_w > 0.0 {
+                let fitted_sz = fit_text_face(Face::Mono, &size_text, size_w, 11.0);
+                let _ = canvas.text_clipped_face(
+                    [
+                        right_edge - size_w,
+                        rect[1] + 4.0,
+                        size_w,
+                        (item_h - 8.0).max(15.0),
+                    ],
+                    11.0,
+                    Face::Mono,
+                    palette.text_secondary,
+                    TextAlign::Right,
+                    &fitted_sz,
+                );
+                right_edge -= size_w + 8.0;
+            }
+
+            let name_x = rect[0] + 32.0;
+            let name_w = (right_edge - name_x).max(24.0);
+            let name_face = if entry.is_dir {
+                Face::Bold
+            } else {
+                Face::Regular
+            };
+            let fitted_name = fit_text_face(name_face, &entry.name, name_w, 12.5);
+            let _ = canvas.text_clipped_face(
+                [name_x, rect[1] + 4.0, name_w, (item_h - 8.0).max(16.0)],
+                12.5,
+                name_face,
+                ink,
+                TextAlign::Left,
+                &fitted_name,
+            );
+
+            if show_zip {
+                let zip_id = format!("files:download_zip:{}", entry.path);
+                draw_button(
+                    canvas,
+                    palette,
+                    shell,
+                    state.theme_dark,
+                    ModalButtonSpec {
+                        id: &zip_id,
+                        role: ElementRole::Button,
+                        label: "ZIP",
+                        icon: None,
+                        rect: [body[0] + row_w + gap, y, zip_w, item_h],
+                        focused: focused_id == Some(zip_id.as_str()),
+                        active: state.hovered_id.as_deref() == Some(zip_id.as_str()),
+                        primary: false,
+                    },
+                );
+            }
+        }
+    }
+
+    if needs_paging {
+        let footer_y = body[1] + body[3] - footer_h;
+        draw_pagination_footer(
+            canvas,
+            state,
+            palette,
+            [body[0], footer_y, body[2], footer_h],
+            "files:scroll_up",
+            "files:scroll_down",
+            start_idx + 1,
+            end_idx,
+            visible.len(),
+            offset > 0,
+            offset < max_offset,
+            focused_id,
+            touch,
+        );
+    }
+}
+
+/// Draws the compact active/recent job progress banner at the top of the Apps modal.
+fn draw_apps_job_banner(
+    canvas: &mut Canvas,
+    state: &UiState,
+    palette: &ShellPalette,
+    rect: [f32; 4],
+    job: &AppJobInfo,
+    focused_id: Option<&str>,
+    touch: bool,
+) {
+    let shell = state.active_shell;
+    let surface_2 = palette.surface_2.blend_over(palette.bg_canvas);
+    let tint = if job.state.eq_ignore_ascii_case("failed") {
+        palette.danger
+    } else if job.state.eq_ignore_ascii_case("done") {
+        palette.success
+    } else if job.state.eq_ignore_ascii_case("canceled") {
+        palette.warning
+    } else {
+        palette.accent
+    };
+    let radius = if shell == UiShellId::Vector01 {
+        4.0
+    } else {
+        10.0
+    };
+    let action_w = if touch { 84.0 } else { 78.0 };
+    let info_w = (rect[2] - action_w - 6.0).max(80.0);
+    let info_rect = [rect[0], rect[1], info_w, rect[3]];
+
+    draw_elevated_panel(
+        canvas,
+        shell,
+        info_rect,
+        PanelStyle {
+            radius,
+            fill_top: surface_2,
+            fill_bot: surface_2,
+            border: tint.with_alpha(120),
+            border_width: 1.0,
+            specular_alpha: 18,
+            shadow: Color::TRANSPARENT,
+            accent_bar: Some(tint),
+        },
+    );
+
+    let phase_str = job
+        .phase
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .unwrap_or(job.state.as_str());
+    let pct_str = job
+        .progress
+        .map(|p| format!(" {:.0}%", clamp_f32(p * 100.0, 0.0, 100.0)))
+        .unwrap_or_default();
+    let title = format!(
+        "{} {} \u{00B7} {}{}",
+        job.op.to_uppercase(),
+        job.app,
+        phase_str,
+        pct_str
+    );
+    let text_w = (info_w - 20.0).max(24.0);
+    let fitted = fit_text_face(Face::MonoBold, &title, text_w, 11.0);
+    let _ = canvas.text_clipped_face(
+        [info_rect[0] + 10.0, info_rect[1] + 4.0, text_w, 16.0],
+        11.0,
+        Face::MonoBold,
+        palette.text_primary,
+        TextAlign::Left,
+        &fitted,
+    );
+
+    // Compact progress bar along the lower edge of the banner.
+    let bar_rect = [
+        info_rect[0] + 10.0,
+        info_rect[1] + info_rect[3] - 10.0,
+        text_w,
+        5.0,
+    ];
+    canvas.rounded_rect(
+        bar_rect,
+        2.5,
+        palette.surface_3.blend_over(palette.bg_canvas),
+    );
+    let frac = if let Some(p) = job.progress {
+        clamp_f32(p, 0.04, 1.0)
+    } else if job.state.eq_ignore_ascii_case("done") {
+        1.0
+    } else if job.is_active() {
+        0.45
+    } else {
+        1.0
+    };
+    let fill_w = (bar_rect[2] * frac).max(4.0);
+    canvas.grad_h(
+        [bar_rect[0], bar_rect[1], fill_w, bar_rect[3]],
+        2.5,
+        tint,
+        palette.focus_halo,
+    );
+
+    let (btn_id, btn_label) = if job.is_active() {
+        (format!("apps:job_cancel:{}", job.id), "Cancel")
+    } else {
+        (format!("apps:job_clear:{}", job.id), "Clear")
+    };
+    draw_button(
+        canvas,
+        palette,
+        shell,
+        state.theme_dark,
+        ModalButtonSpec {
+            id: &btn_id,
+            role: ElementRole::Button,
+            label: btn_label,
+            icon: None,
+            rect: [rect[0] + info_w + 6.0, rect[1], action_w, rect[3]],
+            focused: focused_id == Some(btn_id.as_str()),
+            active: state.hovered_id.as_deref() == Some(btn_id.as_str()),
+            primary: false,
+        },
+    );
+}
+
+/// Renders the per-application detail view and live package job console inside the Apps modal.
+fn draw_apps_detail_body(
+    canvas: &mut Canvas,
+    state: &UiState,
+    metrics: &DisplayMetrics,
+    palette: &ShellPalette,
+    body: [f32; 4],
+    app: &AppEntry,
+    focused_id: Option<&str>,
+) {
+    let shell = state.active_shell;
+    let touch = metrics.touch;
+    let btn_h: f32 = if touch { 44.0 } else { 34.0 };
+    let gap = 8.0_f32;
+    let surface_2 = palette.surface_2.blend_over(palette.bg_canvas);
+    let surface_3 = palette.surface_3.blend_over(palette.bg_canvas);
+    let mut cursor_y = body[1];
+
+    // Top row: Back to Catalog + category and installed status badges.
+    let back_w = clamp_f32(body[2] * 0.42, 136.0, 176.0);
+    draw_button(
+        canvas,
+        palette,
+        shell,
+        state.theme_dark,
+        ModalButtonSpec {
+            id: "apps:back",
+            role: ElementRole::Button,
+            label: "Back to Catalog",
+            icon: Some(icons::ui::ARROW_LEFT),
+            rect: [body[0], cursor_y, back_w, btn_h],
+            focused: focused_id == Some("apps:back"),
+            active: state.hovered_id.as_deref() == Some("apps:back"),
+            primary: false,
+        },
+    );
+
+    let mut badge_right = body[0] + body[2];
+    let badge_h = 22.0_f32;
+    let badge_y = cursor_y + (btn_h - badge_h) * 0.5;
+    let status_lbl = if app.installed {
+        "INSTALLED"
+    } else {
+        "AVAILABLE"
+    };
+    let status_w = badge_pill_width(canvas, status_lbl, badge_h);
+    if badge_right - status_w >= body[0] + back_w + 8.0 {
+        let (bfg, bbg, bborder) = tinted_badge_colors(
+            if app.installed {
+                palette.success
+            } else {
+                palette.accent
+            },
+            surface_2,
+            palette,
+        );
+        ui_kit::badge_pill(
+            canvas,
+            [badge_right - status_w, badge_y, status_w, badge_h],
+            status_lbl,
+            bfg,
+            bbg,
+            bborder,
+        );
+        badge_right -= status_w + 6.0;
+    }
+    let cat_lbl = format_category_label(&app.category);
+    if !app.category.trim().is_empty() {
+        let cat_w = badge_pill_width(canvas, &cat_lbl, badge_h);
+        if badge_right - cat_w >= body[0] + back_w + 8.0 {
+            ui_kit::badge_pill(
+                canvas,
+                [badge_right - cat_w, badge_y, cat_w, badge_h],
+                &cat_lbl,
+                palette.text_secondary,
+                surface_2,
+                palette.border_subtle,
             );
         }
-        let icon = if entry.is_dir {
-            icons::ui::FOLDER
-        } else {
-            icons::ui::LIST
-        };
-        canvas.icon(
-            [rect[0] + 10.0, rect[1] + (row_h - 15.0) * 0.5, 15.0, 15.0],
-            15.0,
-            icon,
-            if entry.is_dir { palette.accent } else { ink },
-        );
+    }
+    cursor_y += btn_h + gap;
 
-        let meta = if entry.is_dir {
-            "DIR".to_owned()
-        } else {
-            entry.size.map_or_else(String::new, format_bytes)
-        };
-        let meta_w = if rect[2] >= 260.0 && !meta.is_empty() {
-            72.0
-        } else {
-            0.0
-        };
-        let name_w = (rect[2] - 38.0 - meta_w).max(24.0);
-        let fitted_name = fit_text_face(Face::Regular, &entry.name, name_w, 12.5);
-        let _ = canvas.text_clipped_face(
-            [rect[0] + 32.0, rect[1] + 4.0, name_w, row_h - 8.0],
-            12.5,
+    // Hero card: large icon + title + package identifier + wrapped description.
+    let compact_h = body[3] < 320.0;
+    let hero_h = if compact_h { 76.0 } else { 112.0 };
+    let hero_rect = [body[0], cursor_y, body[2], hero_h];
+    let panel_r = if shell == UiShellId::Vector01 {
+        5.0
+    } else {
+        12.0
+    };
+    draw_elevated_panel(
+        canvas,
+        shell,
+        hero_rect,
+        PanelStyle {
+            radius: panel_r,
+            fill_top: surface_2.lerp(Color::WHITE, if state.theme_dark { 0.05 } else { 0.24 }),
+            fill_bot: surface_2,
+            border: palette.border_subtle,
+            border_width: 1.0,
+            specular_alpha: 24,
+            shadow: Color::TRANSPARENT,
+            accent_bar: Some(if app.installed {
+                palette.success
+            } else {
+                palette.accent
+            }),
+        },
+    );
+
+    let icon_sz = if compact_h { 48.0 } else { 64.0 };
+    let icon_rect = [
+        hero_rect[0] + 12.0,
+        hero_rect[1] + (hero_h - icon_sz) * 0.5,
+        icon_sz,
+        icon_sz,
+    ];
+    draw_app_icon(canvas, icon_rect, app, palette, shell);
+
+    let text_x = icon_rect[0] + icon_sz + 14.0;
+    let text_w = (hero_rect[0] + hero_rect[2] - 12.0 - text_x).max(40.0);
+    let title = if app.full_name.is_empty() {
+        app.name.as_str()
+    } else {
+        app.full_name.as_str()
+    };
+    let fitted_title = fit_text_face(Face::Bold, title, text_w, 16.0);
+    let _ = canvas.text_clipped_face(
+        [text_x, hero_rect[1] + 10.0, text_w, 22.0],
+        16.0,
+        Face::Bold,
+        palette.text_primary,
+        TextAlign::Left,
+        &fitted_title,
+    );
+
+    let pkg_line = format!("package: {}", app.name);
+    let fitted_pkg = fit_text_face(Face::Mono, &pkg_line, text_w, 11.0);
+    let _ = canvas.text_clipped_face(
+        [text_x, hero_rect[1] + 34.0, text_w, 16.0],
+        11.0,
+        Face::Mono,
+        palette.text_muted,
+        TextAlign::Left,
+        &fitted_pkg,
+    );
+
+    let desc_y = hero_rect[1] + 52.0;
+    let desc_avail = (hero_rect[1] + hero_rect[3] - 6.0 - desc_y).max(0.0);
+    let max_desc_lines = ((desc_avail / 17.0).floor() as usize).clamp(0, 3);
+    if max_desc_lines > 0 && !app.description.trim().is_empty() {
+        let wrapped = wrap_text_lines(
+            canvas,
             Face::Regular,
-            ink,
-            TextAlign::Left,
-            &fitted_name,
+            12.0,
+            &app.description,
+            text_w,
+            max_desc_lines,
         );
-        if meta_w > 0.0 {
-            let fitted_meta = fit_text_face(Face::Mono, &meta, meta_w, 11.0);
+        for (lidx, line) in wrapped.into_iter().enumerate() {
             let _ = canvas.text_clipped_face(
-                [
-                    rect[0] + rect[2] - meta_w - 10.0,
-                    rect[1] + 4.0,
-                    meta_w,
-                    row_h - 8.0,
-                ],
-                11.0,
-                Face::Mono,
-                palette.text_muted,
-                TextAlign::Right,
-                &fitted_meta,
+                [text_x, desc_y + (lidx as f32) * 17.0, text_w, 17.0],
+                12.0,
+                Face::Regular,
+                palette.text_secondary,
+                TextAlign::Left,
+                &line,
             );
+        }
+    }
+    cursor_y += hero_h + gap;
+
+    // Action buttons gated on `state.apps.command_enabled`.
+    if state.apps.command_enabled {
+        let mut actions: Vec<(String, &str, &str, bool)> = Vec::new();
+        if app.installed {
+            actions.push((
+                format!("apps:launch:{}", app.name),
+                "Launch",
+                icons::ui::PLAY,
+                true,
+            ));
+            actions.push((
+                format!("apps:update:{}", app.name),
+                "Update",
+                icons::ui::REPEAT,
+                false,
+            ));
+            actions.push((
+                format!("apps:remove:{}", app.name),
+                "Remove",
+                icons::ui::CLOSE,
+                false,
+            ));
+        } else {
+            actions.push((
+                format!("apps:install:{}", app.name),
+                "Install",
+                icons::ui::SPARKLE,
+                true,
+            ));
+        }
+        let count = actions.len();
+        let max_btn_w = if count == 1 { 188.0 } else { 164.0 };
+        let bw = ((body[2] - gap * ((count - 1) as f32)) / (count as f32)).min(max_btn_w);
+        for (idx, (aid, label, icon, primary)) in actions.into_iter().enumerate() {
+            let bx = body[0] + (idx as f32) * (bw + gap);
+            draw_button(
+                canvas,
+                palette,
+                shell,
+                state.theme_dark,
+                ModalButtonSpec {
+                    id: &aid,
+                    role: ElementRole::Button,
+                    label,
+                    icon: Some(icon),
+                    rect: [bx, cursor_y, bw, btn_h],
+                    focused: focused_id == Some(aid.as_str()),
+                    active: state.hovered_id.as_deref() == Some(aid.as_str()),
+                    primary,
+                },
+            );
+        }
+    } else {
+        let notice_rect = [body[0], cursor_y, body[2], btn_h];
+        canvas.rounded_rect(notice_rect, panel_r, surface_3);
+        canvas.outline(notice_rect, panel_r, 1.0, palette.border_subtle);
+        canvas.icon(
+            [
+                notice_rect[0] + 12.0,
+                notice_rect[1] + (btn_h - 15.0) * 0.5,
+                15.0,
+                15.0,
+            ],
+            15.0,
+            icons::ui::LOCK,
+            palette.text_muted,
+        );
+        let msg = fit_text(
+            "App install and launch commands are disabled by server policy.",
+            (body[2] - 42.0).max(20.0),
+            12.0,
+        );
+        let _ = canvas.text_clipped_face(
+            [
+                notice_rect[0] + 34.0,
+                notice_rect[1] + 4.0,
+                (body[2] - 42.0).max(20.0),
+                (btn_h - 8.0).max(16.0),
+            ],
+            12.0,
+            Face::Regular,
+            palette.text_secondary,
+            TextAlign::Left,
+            &msg,
+        );
+    }
+    cursor_y += btn_h + gap;
+
+    // Live Job Progress & Monospace Console Box when a job exists for this app.
+    let rem_h = (body[1] + body[3] - cursor_y).max(0.0);
+    if let Some(job) = job_for_app(&state.apps.jobs, &app.name)
+        && rem_h >= btn_h + 12.0
+    {
+        draw_apps_job_banner(
+            canvas,
+            state,
+            palette,
+            [body[0], cursor_y, body[2], btn_h],
+            job,
+            focused_id,
+            touch,
+        );
+        cursor_y += btn_h + gap;
+
+        let console_h = (body[1] + body[3] - cursor_y).max(0.0);
+        if console_h >= 34.0 {
+            let console_rect = [body[0], cursor_y, body[2], console_h];
+            draw_elevated_panel(
+                canvas,
+                shell,
+                console_rect,
+                PanelStyle {
+                    radius: if shell == UiShellId::Vector01 {
+                        4.0
+                    } else {
+                        10.0
+                    },
+                    fill_top: surface_3,
+                    fill_bot: surface_3,
+                    border: palette.border_subtle,
+                    border_width: 1.0,
+                    specular_alpha: 12,
+                    shadow: Color::TRANSPARENT,
+                    accent_bar: Some(palette.accent),
+                },
+            );
+
+            let mut all_lines: Vec<&str> = job.lines.iter().map(String::as_str).collect();
+            if !job.current.trim().is_empty() {
+                all_lines.push(job.current.as_str());
+            }
+            if all_lines.is_empty() {
+                all_lines.push("Waiting for job output...");
+            }
+            let line_h = 16.0_f32;
+            let max_lines = ((console_h - 14.0) / line_h).floor().max(1.0) as usize;
+            let skip = all_lines.len().saturating_sub(max_lines);
+            let inner_w = (console_rect[2] - 24.0).max(20.0);
+            for (idx, line) in all_lines.into_iter().skip(skip).enumerate() {
+                let fitted = fit_text_face(Face::Mono, line, inner_w, 11.0);
+                let _ = canvas.text_clipped_face(
+                    [
+                        console_rect[0] + 12.0,
+                        console_rect[1] + 7.0 + (idx as f32) * line_h,
+                        inner_w,
+                        line_h,
+                    ],
+                    11.0,
+                    Face::Mono,
+                    palette.text_primary,
+                    TextAlign::Left,
+                    &fitted,
+                );
+            }
         }
     }
 }
 
-/// Renders the live remote applications catalog modal backed by [`UiState::apps`].
+/// Renders the pure-Rust themed remote applications catalog modal backed by [`UiState::apps`].
 fn draw_apps_body(
     canvas: &mut Canvas,
     state: &UiState,
@@ -2140,143 +4112,436 @@ fn draw_apps_body(
     body: [f32; 4],
     focused_id: Option<&str>,
 ) {
+    // If an app is selected, render its Detail View + Live Job Console.
+    if let Some(selected_name) = state.apps.selected_app.as_deref()
+        && let Some(app) = state.apps.entries.iter().find(|e| e.name == selected_name)
+    {
+        draw_apps_detail_body(canvas, state, metrics, palette, body, app, focused_id);
+        return;
+    }
+
     let shell = state.active_shell;
-    let btn_h: f32 = if metrics.touch { 48.0 } else { 36.0 };
+    let touch = metrics.touch;
+    let btn_h: f32 = if touch { 44.0 } else { 32.0 };
     let gap = 8.0_f32;
     let surface_2 = palette.surface_2.blend_over(palette.bg_canvas);
+    let mut cursor_y = body[1];
 
-    let count_tag = format!("{} APPS", state.apps.entries.len());
-    let kicker_h = 20.0_f32;
-    ui_kit::section_kicker(
-        canvas,
-        [body[0], body[1], body[2], kicker_h],
-        "SERVER APPLICATIONS",
-        Some((&count_tag, palette.text_secondary)),
-        palette.text_muted,
-    );
-
-    let toolbar_y = body[1] + kicker_h + 6.0;
-    let refresh_w = clamp_f32(body[2], 120.0, 172.0);
-    draw_button(
-        canvas,
-        palette,
-        shell,
-        state.theme_dark,
-        ModalButtonSpec {
-            id: "apps:refresh",
-            role: ElementRole::Button,
-            label: "Refresh Catalog",
-            icon: Some(icons::ui::REPEAT),
-            rect: [body[0], toolbar_y, refresh_w, btn_h],
-            focused: focused_id == Some("apps:refresh"),
-            active: state.hovered_id.as_deref() == Some("apps:refresh"),
-            primary: true,
-        },
-    );
-
-    let list_y = toolbar_y + btn_h + gap;
-    let list_h = (body[1] + body[3] - list_y).max(0.0);
-    if list_h < 24.0 {
-        return;
-    }
-
-    if state.apps.loading {
-        let msg = fit_text("Loading server applications...", body[2], 13.0);
-        let _ = canvas.text_clipped_face(
-            [body[0], list_y + 4.0, body[2], 22.0],
-            13.0,
-            Face::Regular,
-            palette.text_muted,
-            TextAlign::Left,
-            &msg,
+    // Toolbar Row: Live Search input + Installed filter pill + Refresh button.
+    if body[2] >= 540.0 {
+        let refresh_w = if touch { 96.0 } else { 90.0 };
+        let installed_w = if touch { 112.0 } else { 104.0 };
+        let search_w = (body[2] - installed_w - refresh_w - gap * 2.0).max(120.0);
+        draw_search_input_box(
+            canvas,
+            state,
+            palette,
+            [body[0], cursor_y, search_w, btn_h],
+            "apps:search",
+            Some("apps:clear_search"),
+            &state.apps.search_query,
+            "Type to search apps...",
+            icons::ui::SEARCH,
+            focused_id,
+            touch,
         );
-        return;
-    }
-
-    let visible: Vec<_> = state
-        .apps
-        .entries
-        .iter()
-        .filter(|app| {
-            state.apps.category_filter.is_empty()
-                || app
-                    .category
-                    .eq_ignore_ascii_case(&state.apps.category_filter)
-        })
-        .collect();
-
-    if visible.is_empty() {
-        let msg = fit_text(
-            "No remote applications advertised by server.",
-            body[2],
-            13.0,
+        let ix = body[0] + search_w + gap;
+        draw_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id: "apps:installed_only",
+                role: ElementRole::Toggle,
+                label: "Installed",
+                icon: Some(icons::ui::CHECK_CIRCLE),
+                rect: [ix, cursor_y, installed_w, btn_h],
+                focused: focused_id == Some("apps:installed_only"),
+                active: state.apps.installed_only,
+                primary: false,
+            },
         );
-        let _ = canvas.text_clipped_face(
-            [body[0], list_y + 4.0, body[2], 22.0],
-            13.0,
-            Face::Regular,
-            palette.text_muted,
-            TextAlign::Left,
-            &msg,
+        let rx = ix + installed_w + gap;
+        draw_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id: "apps:refresh",
+                role: ElementRole::Button,
+                label: "Refresh",
+                icon: Some(icons::ui::REPEAT),
+                rect: [rx, cursor_y, refresh_w, btn_h],
+                focused: focused_id == Some("apps:refresh"),
+                active: state.hovered_id.as_deref() == Some("apps:refresh"),
+                primary: false,
+            },
         );
-        return;
-    }
-
-    let row_h = if metrics.touch { 52.0 } else { 46.0 };
-    let max_rows = ((list_h + gap) / (row_h + gap)).floor().max(0.0) as usize;
-    let row_radius = if shell == UiShellId::Vector01 {
-        4.0
+        cursor_y += btn_h + gap;
     } else {
-        10.0
+        // Two-row compact toolbar on narrow portrait screens.
+        draw_search_input_box(
+            canvas,
+            state,
+            palette,
+            [body[0], cursor_y, body[2], btn_h],
+            "apps:search",
+            Some("apps:clear_search"),
+            &state.apps.search_query,
+            "Type to search apps...",
+            icons::ui::SEARCH,
+            focused_id,
+            touch,
+        );
+        cursor_y += btn_h + gap;
+        let half_w = (body[2] - gap) * 0.5;
+        draw_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id: "apps:installed_only",
+                role: ElementRole::Toggle,
+                label: "Installed",
+                icon: Some(icons::ui::CHECK_CIRCLE),
+                rect: [body[0], cursor_y, half_w, btn_h],
+                focused: focused_id == Some("apps:installed_only"),
+                active: state.apps.installed_only,
+                primary: false,
+            },
+        );
+        draw_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id: "apps:refresh",
+                role: ElementRole::Button,
+                label: "Refresh",
+                icon: Some(icons::ui::REPEAT),
+                rect: [body[0] + half_w + gap, cursor_y, half_w, btn_h],
+                focused: focused_id == Some("apps:refresh"),
+                active: state.hovered_id.as_deref() == Some("apps:refresh"),
+                primary: false,
+            },
+        );
+        cursor_y += btn_h + gap;
+    }
+
+    // Active / Recent Jobs Banner.
+    if let Some(job) = active_banner_job(&state.apps.jobs)
+        && body[1] + body[3] - cursor_y >= btn_h + gap + 64.0
+    {
+        draw_apps_job_banner(
+            canvas,
+            state,
+            palette,
+            [body[0], cursor_y, body[2], btn_h],
+            job,
+            focused_id,
+            touch,
+        );
+        cursor_y += btn_h + gap;
+    }
+
+    // Dynamic Category Tab Strip.
+    let categories = collect_app_categories(&state.apps.entries);
+    if categories.len() > 1 && body[1] + body[3] - cursor_y >= btn_h + gap + 56.0 {
+        let tab_h = if touch { 44.0 } else { 30.0 };
+        let tab_gap = 6.0_f32;
+        let min_tab_w = if touch { 52.0 } else { 44.0 };
+        let active_cat = if state.apps.category_filter == "__all" {
+            ""
+        } else {
+            state.apps.category_filter.as_str()
+        };
+
+        let mut tabs: Vec<(String, String, f32)> = Vec::new();
+        let mut used_w = 0.0_f32;
+        let mut active_included = false;
+        for cat in &categories {
+            let label = format_category_label(cat);
+            let tw = (canvas.measure_text_face(Face::Bold, 11.5, &label).0 + 22.0)
+                .clamp(min_tab_w, 152.0);
+            let next_w = if tabs.is_empty() {
+                tw
+            } else {
+                used_w + tab_gap + tw
+            };
+            if next_w <= body[2] {
+                if cat.eq_ignore_ascii_case(active_cat) {
+                    active_included = true;
+                }
+                tabs.push((cat.clone(), label, tw));
+                used_w = next_w;
+            }
+        }
+        // Always ensure the currently selected category tab stays visible in the strip.
+        if !active_included && !active_cat.is_empty() && tabs.len() >= 2 {
+            let label = format_category_label(active_cat);
+            let tw = (canvas.measure_text_face(Face::Bold, 11.5, &label).0 + 22.0)
+                .clamp(min_tab_w, 152.0);
+            while tabs.len() > 1 {
+                tabs.pop();
+                let cur_w: f32 =
+                    tabs.iter().map(|t| t.2).sum::<f32>() + tab_gap * (tabs.len() as f32);
+                if cur_w + tw <= body[2] {
+                    tabs.push((active_cat.to_owned(), label, tw));
+                    break;
+                }
+            }
+        }
+
+        let mut tx = body[0];
+        let tab_r = if shell == UiShellId::Vector01 {
+            4.0
+        } else {
+            tab_h * 0.5
+        };
+        for (cat, label, tw) in tabs {
+            let tid = format!("apps:cat:{cat}");
+            let is_active = cat.eq_ignore_ascii_case(active_cat);
+            let is_focused = focused_id == Some(tid.as_str());
+            let trect = [tx, cursor_y, tw, tab_h];
+            let bg = if is_active {
+                palette.accent
+            } else if is_focused || state.hovered_id.as_deref() == Some(tid.as_str()) {
+                palette.accent_soft.blend_over(surface_2)
+            } else {
+                surface_2
+            };
+            let ink = contrast_ink(bg, palette);
+
+            if is_focused {
+                canvas.focus_glow(trect, tab_r, 7.0, palette.focus_halo.with_alpha(145));
+            }
+            if is_active {
+                if shell == UiShellId::Vector01 {
+                    canvas.chamfer_rect(trect, 4.0, palette.accent);
+                    canvas.chamfer_outline(
+                        trect,
+                        4.0,
+                        if is_focused { 2.0 } else { 1.0 },
+                        if is_focused {
+                            palette.focus_halo
+                        } else {
+                            palette.accent
+                        },
+                    );
+                } else {
+                    canvas.grad_h(trect, tab_r, palette.accent, palette.focus_halo);
+                    if is_focused {
+                        canvas.outline(trect, tab_r, 2.0, Color::WHITE);
+                    }
+                }
+            } else if shell == UiShellId::Vector01 {
+                canvas.chamfer_rect(trect, 4.0, bg);
+                canvas.chamfer_outline(
+                    trect,
+                    4.0,
+                    if is_focused { 2.0 } else { 1.0 },
+                    if is_focused {
+                        palette.focus_halo
+                    } else {
+                        palette.border_subtle
+                    },
+                );
+            } else {
+                canvas.rounded_rect(trect, tab_r, bg);
+                canvas.outline(
+                    trect,
+                    tab_r,
+                    if is_focused { 2.0 } else { 1.0 },
+                    if is_focused {
+                        palette.focus_halo
+                    } else {
+                        palette.border_subtle
+                    },
+                );
+            }
+
+            canvas.tag_element(
+                &tid,
+                ElementRole::Tab,
+                &label,
+                trect,
+                is_focused,
+                true,
+                Some(ink),
+                Some(bg),
+            );
+            let tface = if is_active || is_focused {
+                Face::Bold
+            } else {
+                Face::Regular
+            };
+            let fitted = fit_text_face(tface, &label, (tw - 14.0).max(8.0), 11.5);
+            let _ = canvas.text_clipped_face(
+                [tx + 7.0, cursor_y + 2.0, (tw - 14.0).max(8.0), tab_h - 4.0],
+                11.5,
+                tface,
+                ink,
+                TextAlign::Center,
+                &fitted,
+            );
+            tx += tw + tab_gap;
+        }
+        cursor_y += tab_h + gap;
+    }
+
+    let rem_h = (body[1] + body[3] - cursor_y).max(0.0);
+    if rem_h < 48.0 {
+        return;
+    }
+
+    if state.apps.loading && state.apps.entries.is_empty() {
+        draw_modal_state_card(
+            canvas,
+            state,
+            palette,
+            [body[0], cursor_y, body[2], rem_h],
+            icons::ui::GRID,
+            palette.accent,
+            "Loading application catalog...",
+            "Querying remote applications and installed packages.",
+            None,
+            focused_id,
+            touch,
+        );
+        return;
+    }
+
+    if let Some(err) = &state.apps.error {
+        draw_modal_state_card(
+            canvas,
+            state,
+            palette,
+            [body[0], cursor_y, body[2], rem_h],
+            icons::ui::WARNING,
+            palette.danger,
+            "Failed to load applications",
+            err,
+            Some(("apps:retry", "Retry")),
+            focused_id,
+            touch,
+        );
+        return;
+    }
+
+    let visible = filtered_apps(state);
+    if visible.is_empty() {
+        let has_filters = !state.apps.search_query.trim().is_empty()
+            || (!state.apps.category_filter.is_empty() && state.apps.category_filter != "__all")
+            || state.apps.installed_only;
+        let (heading, detail, action) = if has_filters {
+            (
+                "No matching applications",
+                "Try a different search term or reset your active filters.",
+                Some(("apps:clear_filters", "Clear Filters")),
+            )
+        } else {
+            (
+                "No applications in catalog",
+                "Refresh to check for applications advertised by the server.",
+                Some(("apps:retry", "Refresh Catalog")),
+            )
+        };
+        draw_modal_state_card(
+            canvas,
+            state,
+            palette,
+            [body[0], cursor_y, body[2], rem_h],
+            icons::ui::SEARCH,
+            palette.accent,
+            heading,
+            detail,
+            action,
+            focused_id,
+            touch,
+        );
+        return;
+    }
+
+    // Reserve pagination footer when filtered items exceed one viewport page.
+    let footer_h = if touch { 44.0 } else { 32.0 };
+    let (test_cols, test_rows, _) = apps_grid_metrics(body[2], rem_h, touch);
+    let needs_paging =
+        visible.len() > test_cols.saturating_mul(test_rows) && rem_h >= footer_h + gap + 56.0;
+    let grid_h = if needs_paging {
+        (rem_h - footer_h - gap).max(48.0)
+    } else {
+        rem_h
+    };
+    let (cols, visible_rows, card_h) = apps_grid_metrics(body[2], grid_h, touch);
+    let total_rows = visible.len().div_ceil(cols);
+    let max_offset = total_rows.saturating_sub(visible_rows);
+    let offset = state.apps.scroll_offset.min(max_offset);
+    let start_idx = offset.saturating_mul(cols);
+    let page_cap = visible_rows.saturating_mul(cols);
+    let end_idx = (start_idx + page_cap).min(visible.len());
+    let slice = &visible[start_idx..end_idx];
+
+    let card_w = (body[2] - gap * ((cols - 1) as f32)) / (cols as f32);
+    let card_r = if shell == UiShellId::Vector01 {
+        5.0
+    } else {
+        12.0
     };
 
-    for (idx, app) in visible.into_iter().take(max_rows).enumerate() {
-        let y = list_y + (idx as f32) * (row_h + gap);
-        let rect = [body[0], y, body[2], row_h];
-        let (action_id, action_label) = if let Some(job_id) = &app.running_job {
-            (format!("apps:cancel:{job_id}"), "Cancel")
-        } else if app.installed {
-            (format!("apps:launch:{}", app.name), "Launch")
-        } else {
-            (format!("apps:install:{}", app.name), "Install")
-        };
+    for (idx, app) in slice.iter().enumerate() {
+        let col = idx % cols;
+        let row = idx / cols;
+        let x = body[0] + (col as f32) * (card_w + gap);
+        let y = cursor_y + (row as f32) * (card_h + gap);
+        let rect = [x, y, card_w, card_h];
+        let action_id = format!("apps:select:{}", app.name);
         let is_focused = focused_id == Some(action_id.as_str());
         let is_hovered = state.hovered_id.as_deref() == Some(action_id.as_str());
+        let active_job = job_for_app(&state.apps.jobs, &app.name).filter(|j| j.is_active());
+
         let bg = if is_focused || is_hovered {
             palette.accent_soft.blend_over(surface_2)
         } else {
             surface_2
         };
         let ink = contrast_ink(bg, palette);
+        let accent_strip = if active_job.is_some() || app.running_job.is_some() {
+            palette.warning
+        } else if app.installed {
+            palette.success
+        } else {
+            palette.accent
+        };
 
         if is_focused {
-            canvas.focus_glow(rect, row_radius, 8.0, palette.focus_halo.with_alpha(140));
+            canvas.focus_glow(rect, card_r, 9.0, palette.focus_halo.with_alpha(145));
         }
         draw_elevated_panel(
             canvas,
             shell,
             rect,
             PanelStyle {
-                radius: row_radius,
-                fill_top: bg.lerp(Color::WHITE, if state.theme_dark { 0.05 } else { 0.25 }),
+                radius: card_r,
+                fill_top: bg.lerp(Color::WHITE, if state.theme_dark { 0.06 } else { 0.28 }),
                 fill_bot: bg,
                 border: if is_focused {
                     palette.focus_halo
                 } else if app.installed {
-                    palette.border_strong
+                    palette.success.with_alpha(120)
                 } else {
                     palette.border_subtle
                 },
                 border_width: if is_focused { 2.0 } else { 1.0 },
-                specular_alpha: 20,
-                shadow: Color::TRANSPARENT,
-                accent_bar: Some(if app.installed {
-                    palette.success
-                } else {
-                    palette.accent
-                }),
+                specular_alpha: if is_focused { 42 } else { 22 },
+                shadow: Color::rgba(0, 0, 0, if state.theme_dark { 72 } else { 26 }),
+                accent_bar: Some(accent_strip),
             },
         );
+
         let title = if app.full_name.is_empty() {
             app.name.as_str()
         } else {
@@ -2284,7 +4549,7 @@ fn draw_apps_body(
         };
         canvas.tag_element(
             &action_id,
-            ElementRole::ListItem,
+            ElementRole::Card,
             title,
             rect,
             is_focused,
@@ -2293,55 +4558,114 @@ fn draw_apps_body(
             Some(bg),
         );
 
-        let badge_h = 20.0_f32;
-        let badge_w = clamp_f32(badge_pill_width(canvas, action_label, badge_h), 58.0, 96.0);
-        let text_w = (rect[2] - badge_w - 28.0).max(40.0);
-        let fitted_title = fit_text_face(Face::Bold, title, text_w, 13.0);
+        let pad_x = 10.0_f32;
+        let icon_sz = if card_h >= 78.0 { 38.0 } else { 30.0 };
+        let icon_rect = [x + pad_x, y + 10.0, icon_sz, icon_sz];
+        draw_app_icon(canvas, icon_rect, app, palette, shell);
+
+        let tx = icon_rect[0] + icon_sz + 10.0;
+        let tw = (x + card_w - pad_x - tx).max(24.0);
+        let fitted_title = fit_text_face(Face::Bold, title, tw, 12.5);
         let _ = canvas.text_clipped_face(
-            [rect[0] + 12.0, rect[1] + 5.0, text_w, 18.0],
-            13.0,
+            [tx, y + 9.0, tw, 18.0],
+            12.5,
             Face::Bold,
             ink,
             TextAlign::Left,
             &fitted_title,
         );
-        let desc = if app.description.is_empty() {
-            app.category.as_str()
+
+        // Category + Installed badge line.
+        let cat_y = y + 29.0;
+        let (status_lbl, status_tint) = if active_job.is_some() || app.running_job.is_some() {
+            ("RUNNING", palette.warning)
+        } else if app.installed {
+            ("INSTALLED", palette.success)
         } else {
-            app.description.as_str()
+            ("INSTALL", palette.accent)
         };
-        let fitted_desc = fit_text(desc, text_w, 11.0);
-        let _ = canvas.text_clipped_face(
-            [rect[0] + 12.0, rect[1] + 24.0, text_w, 16.0],
-            11.0,
-            Face::Regular,
-            palette.text_secondary,
-            TextAlign::Left,
-            &fitted_desc,
-        );
-        let (bfg, bbg, bborder) = tinted_badge_colors(
-            if app.running_job.is_some() {
-                palette.warning
-            } else if app.installed {
-                palette.success
-            } else {
-                palette.accent
-            },
-            bg,
-            palette,
-        );
+        let badge_h = 17.0_f32;
+        let badge_w = badge_pill_width(canvas, status_lbl, badge_h).min(tw * 0.62);
+        let cat_label = format_category_label(&app.category);
+        let cat_w = (tw - badge_w - 6.0).max(0.0);
+        if cat_w >= 34.0 {
+            let fitted_cat = fit_text_face(Face::Mono, &cat_label, cat_w, 10.0);
+            let _ = canvas.text_clipped_face(
+                [tx, cat_y, cat_w, badge_h],
+                10.0,
+                Face::Mono,
+                palette.text_muted,
+                TextAlign::Left,
+                &fitted_cat,
+            );
+        }
+        let (bfg, bbg, bborder) = tinted_badge_colors(status_tint, bg, palette);
         ui_kit::badge_pill(
             canvas,
-            [
-                rect[0] + rect[2] - badge_w - 10.0,
-                rect[1] + (row_h - badge_h) * 0.5,
-                badge_w,
-                badge_h,
-            ],
-            action_label,
+            [x + card_w - pad_x - badge_w, cat_y, badge_w, badge_h],
+            status_lbl,
             bfg,
             bbg,
             bborder,
+        );
+
+        // Bottom 1-line description (or live job progress bar when running).
+        let desc_y = y + icon_sz + 16.0;
+        if desc_y + 15.0 <= y + card_h - 4.0 {
+            let full_w = (card_w - pad_x * 2.0).max(24.0);
+            if let Some(job) = active_job {
+                let bar_rect = [x + pad_x, desc_y + 5.0, full_w, 5.0];
+                canvas.rounded_rect(
+                    bar_rect,
+                    2.5,
+                    palette.surface_3.blend_over(palette.bg_canvas),
+                );
+                let frac = job.progress.map_or(0.45, |p| clamp_f32(p, 0.08, 1.0));
+                canvas.grad_h(
+                    [bar_rect[0], bar_rect[1], (full_w * frac).max(4.0), 5.0],
+                    2.5,
+                    palette.warning,
+                    palette.accent,
+                );
+            } else {
+                let desc = if app.description.trim().is_empty() {
+                    if app.installed {
+                        "Click to launch or manage"
+                    } else {
+                        "Click to inspect and install"
+                    }
+                } else {
+                    app.description.as_str()
+                };
+                let fitted_desc = fit_text(desc, full_w, 11.0);
+                let _ = canvas.text_clipped_face(
+                    [x + pad_x, desc_y, full_w, 16.0],
+                    11.0,
+                    Face::Regular,
+                    palette.text_secondary,
+                    TextAlign::Left,
+                    &fitted_desc,
+                );
+            }
+        }
+    }
+
+    if needs_paging {
+        let footer_y = body[1] + body[3] - footer_h;
+        draw_pagination_footer(
+            canvas,
+            state,
+            palette,
+            [body[0], footer_y, body[2], footer_h],
+            "apps:scroll_up",
+            "apps:scroll_down",
+            start_idx + 1,
+            end_idx,
+            visible.len(),
+            offset > 0,
+            offset < max_offset,
+            focused_id,
+            touch,
         );
     }
 }
@@ -3614,75 +5938,165 @@ pub fn dispatch_action_with_rect(
             return cmds;
         }
         "files:open" | "modal:files" => {
-            if !state.snapshot.capabilities.is_native {
-                state.open_dropdown = None;
-                state.modal = ModalKind::None;
-                state.dashboard_open = false;
-                state.motion.dropdown_spring.set_target(0.0);
-                state.motion.modal_spring.set_target(0.0);
-                state.motion.open_spring.set_target(0.0);
-                cmds.push(UiCommand::BrowseFiles {
-                    path: "__open_dialog__".to_owned(),
-                });
-            } else {
-                state.modal = ModalKind::Files;
-                state.motion.modal_spring.set_target(1.0);
-                state.files.loading = true;
-                state.files.error = None;
-                cmds.push(UiCommand::BrowseFiles {
-                    path: state.files.cwd.clone(),
-                });
-            }
+            state.open_dropdown = None;
+            state.motion.dropdown_spring.set_target(0.0);
+            state.modal = ModalKind::Files;
+            state.motion.modal_spring.set_target(1.0);
+            state.files.new_folder_open = false;
+            state.files.new_folder_name.clear();
+            state.files.scroll_offset = 0;
+            state.files.loading = true;
+            state.files.error = None;
+            cmds.push(UiCommand::BrowseFiles {
+                path: state.files.cwd.clone(),
+            });
+            return cmds;
+        }
+        "files:refresh" => {
+            state.files.loading = true;
+            state.files.error = None;
+            cmds.push(UiCommand::BrowseFiles {
+                path: state.files.cwd.clone(),
+            });
             return cmds;
         }
         "files:upload" | "modal:action:files_upload" => {
-            cmds.push(UiCommand::UploadFile);
+            cmds.push(UiCommand::UploadFileTo {
+                directory: state.files.cwd.clone(),
+            });
             return cmds;
         }
         "files:up" => {
             let trimmed = state.files.cwd.trim_end_matches('/');
             let parent = match trimmed.rfind('/') {
-                Some(0) | None => "/".to_owned(),
+                Some(0) => "/".to_owned(),
                 Some(pos) => trimmed[..pos].to_owned(),
+                None => String::new(),
             };
             state.files.cwd.clone_from(&parent);
+            state.files.scroll_offset = 0;
+            state.files.new_folder_open = false;
+            state.files.new_folder_name.clear();
             state.files.loading = true;
             state.files.error = None;
             cmds.push(UiCommand::BrowseFiles { path: parent });
             return cmds;
         }
-        "apps:open" | "modal:apps" => {
-            if !state.snapshot.capabilities.is_native {
-                state.open_dropdown = None;
-                state.modal = ModalKind::None;
-                state.dashboard_open = false;
-                state.motion.dropdown_spring.set_target(0.0);
-                state.motion.modal_spring.set_target(0.0);
-                state.motion.open_spring.set_target(0.0);
-                cmds.push(UiCommand::AppsAction {
-                    op: "open_dialog".to_owned(),
-                    app: None,
-                    job_id: None,
-                });
-            } else {
-                state.modal = ModalKind::Apps;
-                state.motion.modal_spring.set_target(1.0);
-                state.apps.loading = true;
-                cmds.push(UiCommand::AppsAction {
-                    op: "refresh".to_owned(),
-                    app: None,
-                    job_id: None,
-                });
+        "files:toggle_hidden" => {
+            state.files.show_hidden = !state.files.show_hidden;
+            state.files.scroll_offset = 0;
+            return cmds;
+        }
+        "files:toggle_view" => {
+            state.files.grid_view = !state.files.grid_view;
+            state.files.scroll_offset = 0;
+            return cmds;
+        }
+        "files:mkdir_open" => {
+            state.files.new_folder_open = !state.files.new_folder_open;
+            if state.files.new_folder_open {
+                state.files.new_folder_name.clear();
             }
             return cmds;
         }
-        "apps:refresh" => {
-            state.apps.loading = true;
+        "files:mkdir_cancel" => {
+            state.files.new_folder_open = false;
+            state.files.new_folder_name.clear();
+            return cmds;
+        }
+        "files:mkdir_confirm" => {
+            let folder = state.files.new_folder_name.trim();
+            if !folder.is_empty()
+                && !folder.contains('/')
+                && !folder.contains('\\')
+                && folder != "."
+                && folder != ".."
+            {
+                let path = if state.files.cwd.is_empty() {
+                    folder.to_owned()
+                } else if state.files.cwd == "/" {
+                    format!("/{folder}")
+                } else {
+                    format!("{}/{}", state.files.cwd.trim_end_matches('/'), folder)
+                };
+                state.files.new_folder_open = false;
+                state.files.new_folder_name.clear();
+                cmds.push(UiCommand::CreateFolder { path });
+            }
+            return cmds;
+        }
+        "files:clear_search" => {
+            state.files.search_query.clear();
+            state.files.scroll_offset = 0;
+            return cmds;
+        }
+        "files:scroll_up" => {
+            state.files.scroll_offset = state.files.scroll_offset.saturating_sub(1);
+            return cmds;
+        }
+        "files:scroll_down" => {
+            state.files.scroll_offset = state.files.scroll_offset.saturating_add(1);
+            return cmds;
+        }
+        "files:search" | "files:mkdir_input" => {
+            return cmds;
+        }
+        "apps:open" | "modal:apps" => {
+            state.open_dropdown = None;
+            state.motion.dropdown_spring.set_target(0.0);
+            state.modal = ModalKind::Apps;
+            state.motion.modal_spring.set_target(1.0);
+            state.apps.selected_app = None;
+            state.apps.scroll_offset = 0;
+            state.apps.error = None;
+            state.apps.loading = state.apps.entries.is_empty();
             cmds.push(UiCommand::AppsAction {
                 op: "refresh".to_owned(),
                 app: None,
                 job_id: None,
             });
+            return cmds;
+        }
+        "apps:refresh" | "apps:retry" => {
+            state.apps.loading = true;
+            state.apps.error = None;
+            cmds.push(UiCommand::AppsAction {
+                op: "refresh".to_owned(),
+                app: None,
+                job_id: None,
+            });
+            return cmds;
+        }
+        "apps:installed_only" => {
+            state.apps.installed_only = !state.apps.installed_only;
+            state.apps.scroll_offset = 0;
+            return cmds;
+        }
+        "apps:clear_search" => {
+            state.apps.search_query.clear();
+            state.apps.scroll_offset = 0;
+            return cmds;
+        }
+        "apps:clear_filters" => {
+            state.apps.search_query.clear();
+            state.apps.category_filter.clear();
+            state.apps.installed_only = false;
+            state.apps.scroll_offset = 0;
+            return cmds;
+        }
+        "apps:back" => {
+            state.apps.selected_app = None;
+            return cmds;
+        }
+        "apps:scroll_up" => {
+            state.apps.scroll_offset = state.apps.scroll_offset.saturating_sub(1);
+            return cmds;
+        }
+        "apps:scroll_down" => {
+            state.apps.scroll_offset = state.apps.scroll_offset.saturating_add(1);
+            return cmds;
+        }
+        "apps:search" => {
             return cmds;
         }
         "apps:clear" => {
@@ -3824,9 +6238,19 @@ pub fn dispatch_action_with_rect(
 
     if let Some(path) = id.strip_prefix("files:cd:") {
         path.clone_into(&mut state.files.cwd);
+        state.files.scroll_offset = 0;
+        state.files.new_folder_open = false;
+        state.files.new_folder_name.clear();
         state.files.loading = true;
         state.files.error = None;
         cmds.push(UiCommand::BrowseFiles {
+            path: path.to_owned(),
+        });
+        return cmds;
+    }
+
+    if let Some(path) = id.strip_prefix("files:download_zip:") {
+        cmds.push(UiCommand::DownloadFolder {
             path: path.to_owned(),
         });
         return cmds;
@@ -3836,6 +6260,21 @@ pub fn dispatch_action_with_rect(
         cmds.push(UiCommand::DownloadFile {
             path: path.to_owned(),
         });
+        return cmds;
+    }
+
+    if let Some(cat) = id.strip_prefix("apps:cat:") {
+        if cat == "__all" {
+            state.apps.category_filter.clear();
+        } else {
+            cat.clone_into(&mut state.apps.category_filter);
+        }
+        state.apps.scroll_offset = 0;
+        return cmds;
+    }
+
+    if let Some(name) = id.strip_prefix("apps:select:") {
+        state.apps.selected_app = Some(name.to_owned());
         return cmds;
     }
 
@@ -3875,9 +6314,24 @@ pub fn dispatch_action_with_rect(
         return cmds;
     }
 
-    if let Some(job_id) = id.strip_prefix("apps:cancel:") {
+    if let Some(job_id) = id
+        .strip_prefix("apps:job_cancel:")
+        .or_else(|| id.strip_prefix("apps:cancel:"))
+    {
         cmds.push(UiCommand::AppsAction {
             op: "cancel".to_owned(),
+            app: None,
+            job_id: Some(job_id.to_owned()),
+        });
+        return cmds;
+    }
+
+    if let Some(job_id) = id.strip_prefix("apps:job_clear:") {
+        if let Ok(parsed_id) = job_id.parse::<u32>() {
+            state.apps.jobs.retain(|j| j.id != parsed_id);
+        }
+        cmds.push(UiCommand::AppsAction {
+            op: "clear".to_owned(),
             app: None,
             job_id: Some(job_id.to_owned()),
         });
@@ -4638,26 +7092,29 @@ mod tests {
         );
 
         // Files, apps, sharing, clipboard, gamepad, media, and second-display commands.
-        // Web hosts delegate files/apps to host portals; native hosts open the built-in modals.
-        assert_eq!(
-            dispatch_action("files:open", &mut state),
-            vec![UiCommand::BrowseFiles {
-                path: "__open_dialog__".to_owned()
-            }]
-        );
-        assert_eq!(
-            dispatch_action("apps:open", &mut state),
-            vec![UiCommand::AppsAction {
-                op: "open_dialog".to_owned(),
-                app: None,
-                job_id: None,
-            }]
-        );
-        state.snapshot.capabilities = ClientCapabilities::desktop_native();
+        // Both web and native hosts open the pure-Rust themed Files and Apps modals directly.
         assert_eq!(
             dispatch_action("files:open", &mut state),
             vec![UiCommand::BrowseFiles {
                 path: String::new()
+            }]
+        );
+        assert_eq!(state.modal, ModalKind::Files);
+        assert_eq!(
+            dispatch_action("apps:open", &mut state),
+            vec![UiCommand::AppsAction {
+                op: "refresh".to_owned(),
+                app: None,
+                job_id: None,
+            }]
+        );
+        assert_eq!(state.modal, ModalKind::Apps);
+        state.snapshot.capabilities = ClientCapabilities::desktop_native();
+        state.files.cwd = "/home/user".to_owned();
+        assert_eq!(
+            dispatch_action("files:open", &mut state),
+            vec![UiCommand::BrowseFiles {
+                path: "/home/user".to_owned()
             }]
         );
         assert_eq!(
@@ -4670,7 +7127,9 @@ mod tests {
         );
         assert_eq!(
             dispatch_action("files:upload", &mut state),
-            vec![UiCommand::UploadFile]
+            vec![UiCommand::UploadFileTo {
+                directory: "/home/user".to_owned()
+            }]
         );
         assert_eq!(
             dispatch_action("apps:launch:firefox", &mut state),
@@ -4776,6 +7235,8 @@ mod tests {
             category: "Internet".to_owned(),
             installed: true,
             running_job: None,
+            icon: String::new(),
+            icon_tex_id: None,
         }];
 
         for shell in UiShellId::ALL {
@@ -4828,5 +7289,350 @@ mod tests {
             draw_screen_placement(&mut pl_canvas, &state, &metrics, None);
             assert!(pl_canvas.into_inspect_tree().lints().is_empty());
         }
+    }
+
+    #[test]
+    fn apps_modal_grid_categories_search_detail_and_job_console_pass_all_shells_and_presets() {
+        use crate::agent::AgentHost;
+        use crate::batch::{UiCmd, UiTextureFormat, UiTextureUpload};
+        use crate::input::{KeyCode, Modifiers, UiInput};
+        use crate::runtime::SelkiesUi;
+
+        let mut state = UiState::new();
+        state.snapshot.capabilities = ClientCapabilities::web();
+        state.modal = ModalKind::Apps;
+        state.apps.command_enabled = true;
+        state.apps.entries = vec![
+            AppEntry {
+                name: "firefox".to_owned(),
+                full_name: "Mozilla Firefox".to_owned(),
+                description: "Fast, privacy-focused web browser for desktop sessions.".to_owned(),
+                category: "WebBrowser".to_owned(),
+                installed: true,
+                running_job: None,
+                icon: "/apps/icons/firefox.png".to_owned(),
+                icon_tex_id: None,
+            },
+            AppEntry {
+                name: "blender".to_owned(),
+                full_name: "Blender 3D".to_owned(),
+                description: "Open-source 3D modeling, animation, and rendering suite.".to_owned(),
+                category: "Creative".to_owned(),
+                installed: false,
+                running_job: Some("7".to_owned()),
+                icon: "/apps/icons/blender.png".to_owned(),
+                icon_tex_id: None,
+            },
+            AppEntry {
+                name: "vscode".to_owned(),
+                full_name: "Visual Studio Code".to_owned(),
+                description: "Extensible source code editor with integrated terminal.".to_owned(),
+                category: "Development".to_owned(),
+                installed: true,
+                running_job: None,
+                icon: String::new(),
+                icon_tex_id: None,
+            },
+            AppEntry {
+                name: "retroarch".to_owned(),
+                full_name: "RetroArch".to_owned(),
+                description: "Cross-platform frontend for emulators and game engines.".to_owned(),
+                category: "Game".to_owned(),
+                installed: false,
+                running_job: None,
+                icon: String::new(),
+                icon_tex_id: None,
+            },
+            AppEntry {
+                name: "obs".to_owned(),
+                full_name: "OBS Studio".to_owned(),
+                description: "Video recording and live streaming studio.".to_owned(),
+                category: "AudioVideo".to_owned(),
+                installed: false,
+                running_job: None,
+                icon: String::new(),
+                icon_tex_id: None,
+            },
+            AppEntry {
+                name: "ollama".to_owned(),
+                full_name: "Ollama".to_owned(),
+                description: "Local large language model runtime.".to_owned(),
+                category: "AI".to_owned(),
+                installed: false,
+                running_job: None,
+                icon: String::new(),
+                icon_tex_id: None,
+            },
+        ];
+        state.apps.jobs = vec![AppJobInfo {
+            id: 7,
+            app: "blender".to_owned(),
+            op: "install".to_owned(),
+            state: "running".to_owned(),
+            phase: Some("downloading".to_owned()),
+            progress: Some(0.64),
+            code: None,
+            lines: vec![
+                "Resolving blender package dependencies...".to_owned(),
+                "Fetching blender-4.2.tar.xz (210 MB)...".to_owned(),
+                "Extracting archive into /opt/blender...".to_owned(),
+            ],
+            current: "Verifying checksums 64%".to_owned(),
+        }];
+
+        // Register a 2x2 RGBA8 icon texture and verify GPU upload flushing + WebGL restore.
+        let tex_id = state.register_app_icon("firefox", 2, 2, vec![255; 16]);
+        assert!(tex_id >= 100);
+        assert_eq!(state.apps.entries[0].icon_tex_id, Some(tex_id));
+
+        let mut gpu_rt = SelkiesUi::new(state.clone(), ViewportPreset::Desktop1080p.metrics());
+        let frame = gpu_rt.draw_gpu();
+        assert!(frame.uploads.iter().any(|u| matches!(
+            u,
+            UiTextureUpload::Full {
+                id,
+                width: 2,
+                height: 2,
+                format: UiTextureFormat::Rgba8,
+                ..
+            } if *id == tex_id
+        )));
+        assert!(frame.commands.iter().any(|c| matches!(
+            c,
+            UiCmd::Image { tex_id: tid, mask: false, .. } if *tid == tex_id
+        )));
+
+        // Second draw without invalidation emits no duplicate icon upload; invalidation re-queues.
+        let frame2 = gpu_rt.draw_gpu();
+        assert!(!frame2.uploads.iter().any(|u| matches!(
+            u,
+            UiTextureUpload::Full { id, .. } if *id == tex_id
+        )));
+        gpu_rt.state.invalidate_icon_uploads();
+        let frame3 = gpu_rt.draw_gpu();
+        assert!(frame3.uploads.iter().any(|u| matches!(
+            u,
+            UiTextureUpload::Full { id, .. } if *id == tex_id
+        )));
+
+        // Category formatting checks.
+        assert_eq!(format_category_label("WebBrowser"), "Web Browser");
+        assert_eq!(format_category_label("AudioVideo"), "Audio Video");
+        assert_eq!(format_category_label("AI"), "AI");
+        assert_eq!(format_category_label("__all"), "All");
+
+        // Verify Grid View and Detail View + Job Console across all 4 shells and all 6 presets.
+        for shell in UiShellId::ALL {
+            for detail_target in [None, Some("blender".to_owned())] {
+                let mut s = state.clone();
+                s.active_shell = shell;
+                s.apps.selected_app = detail_target.clone();
+                for preset in ViewportPreset::ALL {
+                    let metrics = preset.metrics();
+                    let mut rt = SelkiesUi::new(s.clone(), metrics);
+                    let tree = rt.inspect();
+                    let lints = tree.lints();
+                    assert!(
+                        lints.is_empty(),
+                        "Apps modal (shell={shell:?}, detail={detail_target:?}, preset={preset:?}) lints: {lints:?}"
+                    );
+                    let nav = rt.audit_nav();
+                    assert_eq!(
+                        nav.reachable, nav.total_interactive,
+                        "Apps modal unreachable (shell={shell:?}, detail={detail_target:?}, preset={preset:?}): {nav:?}"
+                    );
+                    assert!(nav.dead_ends.is_empty());
+                    assert!(nav.mouse_only.is_empty());
+                    assert_eq!(nav.direction_mismatches, 0);
+                }
+            }
+        }
+
+        // Verify interactive search typing, category filter, installed filter, detail view, and Escape back-out.
+        let mut rt = SelkiesUi::new(state, ViewportPreset::Desktop1080p.metrics());
+        let _ = rt.handle_input(&UiInput::TextInput("fire".to_owned()));
+        assert_eq!(rt.state.apps.search_query, "fire");
+        assert_eq!(filtered_apps(&rt.state).len(), 1);
+        let _ = rt.handle_input(&UiInput::KeyPress {
+            key: KeyCode::Backspace,
+            mods: Modifiers::NONE,
+        });
+        assert_eq!(rt.state.apps.search_query, "fir");
+        let _ = dispatch_action("apps:clear_search", &mut rt.state);
+        assert!(rt.state.apps.search_query.is_empty());
+
+        let _ = dispatch_action("apps:cat:WebBrowser", &mut rt.state);
+        assert_eq!(filtered_apps(&rt.state).len(), 1);
+        let _ = dispatch_action("apps:cat:__all", &mut rt.state);
+        assert_eq!(filtered_apps(&rt.state).len(), 6);
+
+        let _ = dispatch_action("apps:installed_only", &mut rt.state);
+        assert_eq!(filtered_apps(&rt.state).len(), 2);
+        let _ = dispatch_action("apps:installed_only", &mut rt.state);
+
+        let _ = dispatch_action("apps:select:blender", &mut rt.state);
+        assert_eq!(rt.state.apps.selected_app.as_deref(), Some("blender"));
+
+        // First Escape returns from Detail View to Grid; second Escape closes modal.
+        let _ = rt.handle_input(&UiInput::KeyPress {
+            key: KeyCode::Escape,
+            mods: Modifiers::NONE,
+        });
+        assert_eq!(rt.state.apps.selected_app, None);
+        assert_eq!(rt.state.modal, ModalKind::Apps);
+
+        let _ = rt.handle_input(&UiInput::KeyPress {
+            key: KeyCode::Escape,
+            mods: Modifiers::NONE,
+        });
+        assert_eq!(rt.state.modal, ModalKind::None);
+    }
+
+    #[test]
+    fn files_modal_breadcrumbs_mkdir_list_grid_and_downloads_pass_all_shells_and_presets() {
+        use crate::agent::AgentHost;
+        use crate::input::{KeyCode, Modifiers, UiInput};
+        use crate::runtime::SelkiesUi;
+
+        let mut state = UiState::new();
+        state.snapshot.capabilities = ClientCapabilities::web();
+        state.modal = ModalKind::Files;
+        state.files.cwd = "/home/user/Projects".to_owned();
+        state.files.entries = vec![
+            FileEntry {
+                name: ".env".to_owned(),
+                path: "/home/user/Projects/.env".to_owned(),
+                is_dir: false,
+                size: Some(256),
+                mtime: "2026-04-01".to_owned(),
+            },
+            FileEntry {
+                name: "zeta.txt".to_owned(),
+                path: "/home/user/Projects/zeta.txt".to_owned(),
+                is_dir: false,
+                size: Some(1_536_000),
+                mtime: "2026-04-02".to_owned(),
+            },
+            FileEntry {
+                name: "assets".to_owned(),
+                path: "/home/user/Projects/assets".to_owned(),
+                is_dir: true,
+                size: None,
+                mtime: "2026-04-03".to_owned(),
+            },
+            FileEntry {
+                name: "alpha.png".to_owned(),
+                path: "/home/user/Projects/alpha.png".to_owned(),
+                is_dir: false,
+                size: Some(4096),
+                mtime: "2026-04-04".to_owned(),
+            },
+            FileEntry {
+                name: "docs".to_owned(),
+                path: "/home/user/Projects/docs".to_owned(),
+                is_dir: true,
+                size: None,
+                mtime: "2026-04-05".to_owned(),
+            },
+        ];
+
+        // Hidden dotfiles filtered out by default; directories sorted before files alphabetically.
+        let names: Vec<&str> = filtered_file_entries(&state)
+            .into_iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["assets", "docs", "alpha.png", "zeta.txt"]);
+
+        // Verify both Details List and Card Grid (with and without inline New Folder bar) across all 4 shells & 6 presets.
+        for shell in UiShellId::ALL {
+            for (grid_view, new_folder_open) in [(false, false), (true, false), (false, true)] {
+                let mut s = state.clone();
+                s.active_shell = shell;
+                s.files.grid_view = grid_view;
+                s.files.new_folder_open = new_folder_open;
+                s.files.new_folder_name = if new_folder_open {
+                    "Exports".to_owned()
+                } else {
+                    String::new()
+                };
+                for preset in ViewportPreset::ALL {
+                    let metrics = preset.metrics();
+                    let mut rt = SelkiesUi::new(s.clone(), metrics);
+                    let tree = rt.inspect();
+                    let lints = tree.lints();
+                    assert!(
+                        lints.is_empty(),
+                        "Files modal (shell={shell:?}, grid={grid_view}, mkdir={new_folder_open}, preset={preset:?}) lints: {lints:?}"
+                    );
+                    let nav = rt.audit_nav();
+                    assert_eq!(
+                        nav.reachable, nav.total_interactive,
+                        "Files modal unreachable (shell={shell:?}, grid={grid_view}, mkdir={new_folder_open}, preset={preset:?}): {nav:?}"
+                    );
+                    assert!(nav.dead_ends.is_empty());
+                    assert!(nav.mouse_only.is_empty());
+                    assert_eq!(nav.direction_mismatches, 0);
+                }
+            }
+        }
+
+        // Verify interactive typing, New Folder Enter submit, Download/Zip, UploadFileTo, and navigation.
+        let mut rt = SelkiesUi::new(state, ViewportPreset::Desktop1080p.metrics());
+        let _ = dispatch_action("files:toggle_hidden", &mut rt.state);
+        assert_eq!(filtered_file_entries(&rt.state).len(), 5);
+
+        let _ = dispatch_action("files:mkdir_open", &mut rt.state);
+        assert!(rt.state.files.new_folder_open);
+        let _ = rt.handle_input(&UiInput::TextInput("Reports".to_owned()));
+        assert_eq!(rt.state.files.new_folder_name, "Reports");
+        let mkdir_cmds = rt.handle_input(&UiInput::KeyPress {
+            key: KeyCode::Enter,
+            mods: Modifiers::NONE,
+        });
+        assert!(!rt.state.files.new_folder_open);
+        assert_eq!(
+            mkdir_cmds,
+            vec![UiCommand::CreateFolder {
+                path: "/home/user/Projects/Reports".to_owned()
+            }]
+        );
+
+        assert_eq!(
+            dispatch_action("files:download_zip:/home/user/Projects/docs", &mut rt.state),
+            vec![UiCommand::DownloadFolder {
+                path: "/home/user/Projects/docs".to_owned()
+            }]
+        );
+        assert_eq!(
+            dispatch_action(
+                "files:download:/home/user/Projects/alpha.png",
+                &mut rt.state
+            ),
+            vec![UiCommand::DownloadFile {
+                path: "/home/user/Projects/alpha.png".to_owned()
+            }]
+        );
+        assert_eq!(
+            dispatch_action("files:upload", &mut rt.state),
+            vec![UiCommand::UploadFileTo {
+                directory: "/home/user/Projects".to_owned()
+            }]
+        );
+        assert_eq!(
+            dispatch_action("files:up", &mut rt.state),
+            vec![UiCommand::BrowseFiles {
+                path: "/home/user".to_owned()
+            }]
+        );
+
+        // Escape cancels New Folder input before closing modal.
+        let _ = dispatch_action("files:mkdir_open", &mut rt.state);
+        assert!(rt.state.files.new_folder_open);
+        let _ = rt.handle_input(&UiInput::KeyPress {
+            key: KeyCode::Escape,
+            mods: Modifiers::NONE,
+        });
+        assert!(!rt.state.files.new_folder_open);
+        assert_eq!(rt.state.modal, ModalKind::Files);
     }
 }

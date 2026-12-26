@@ -1192,6 +1192,28 @@ impl Canvas {
         clipped
     }
 
+    /// Draws a rounded `Rgba8` textured quad (such as an uploaded application icon) on GPU
+    /// canvases.
+    ///
+    /// On CPU software and headless inspection canvases, this method is a no-op so callers can
+    /// render a styled vector fallback without emitting invalid texture references.
+    pub fn image(&mut self, rect: [f32; 4], tex_id: UiTextureId, radius: f32, tint: Color) {
+        if rect[2] <= 0.0 || rect[3] <= 0.0 || tint.a == 0 {
+            return;
+        }
+        if let CanvasTarget::Gpu(frame) = &mut self.target {
+            frame.push_image(
+                rect,
+                [0.0, 0.0, 1.0, 1.0],
+                radius,
+                rgba_bytes(tint),
+                tex_id,
+                false,
+                [0.0; 4],
+            );
+        }
+    }
+
     /// Draws an optically centered Phosphor Regular vector icon (`Face::Icons`) inside `rect`.
     pub fn icon(&mut self, rect: [f32; 4], size: f32, glyph: &str, color: Color) {
         self.draw_centered_glyph_raw(rect, size, Face::Icons, glyph, color);

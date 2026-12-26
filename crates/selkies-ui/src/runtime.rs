@@ -544,8 +544,8 @@ impl SelkiesUi {
         }
     }
 
-    /// Renders a GPU display list, refreshes [`Self::last_tree`], and clears the dirty flag once
-    /// all animations have settled.
+    /// Renders a GPU display list, flushes queued application icon uploads, refreshes
+    /// [`Self::last_tree`], and clears the dirty flag once all animations have settled.
     pub fn draw_gpu(&mut self) -> UiFrame {
         let mut canvas = Canvas::new_gpu(self.metrics);
         self.draw_into(&mut canvas);
@@ -555,7 +555,12 @@ impl SelkiesUi {
         if !self.clock.is_active() {
             self.dirty = false;
         }
-        frame.unwrap_or_default()
+        let mut frame = frame.unwrap_or_default();
+        let icon_uploads = self.state.drain_pending_icon_uploads();
+        if !icon_uploads.is_empty() {
+            frame.uploads.extend(icon_uploads);
+        }
+        frame
     }
 
     /// Rasterizes a CPU software framebuffer, refreshes [`Self::last_tree`], and clears the dirty
@@ -685,7 +690,42 @@ impl SelkiesUi {
                 Vec::new()
             }
             UiInput::PointerMove { x, y } => self.handle_pointer_move(*x, *y),
-            UiInput::Scroll { .. } => Vec::new(),
+            UiInput::Scroll { dy, .. } => {
+                if dy.is_finite() && dy.abs() > 0.01 {
+                    match self.state.modal {
+                        ModalKind::Apps if self.state.apps.selected_app.is_none() => {
+                            if *dy > 0.0 {
+                                let max_off =
+                                    widgets::apps_max_scroll_offset(&self.state, &self.metrics);
+                                self.state.apps.scroll_offset =
+                                    self.state.apps.scroll_offset.saturating_add(1).min(max_off);
+                            } else {
+                                self.state.apps.scroll_offset =
+                                    self.state.apps.scroll_offset.saturating_sub(1);
+                            }
+                            self.dirty = true;
+                        }
+                        ModalKind::Files => {
+                            if *dy > 0.0 {
+                                let max_off =
+                                    widgets::files_max_scroll_offset(&self.state, &self.metrics);
+                                self.state.files.scroll_offset = self
+                                    .state
+                                    .files
+                                    .scroll_offset
+                                    .saturating_add(1)
+                                    .min(max_off);
+                            } else {
+                                self.state.files.scroll_offset =
+                                    self.state.files.scroll_offset.saturating_sub(1);
+                            }
+                            self.dirty = true;
+                        }
+                        _ => {}
+                    }
+                }
+                Vec::new()
+            }
             UiInput::PointerDown {
                 x,
                 y,
@@ -701,9 +741,26 @@ impl SelkiesUi {
             UiInput::PointerUp { .. } => Vec::new(),
             UiInput::TouchSwipe { from, to } => self.handle_swipe(*from, *to),
             UiInput::TextInput(text) => {
-                if self.state.modal == ModalKind::CommandPalette {
-                    self.state.palette_query.push_str(text);
-                    self.dirty = true;
+                match self.state.modal {
+                    ModalKind::CommandPalette => {
+                        self.state.palette_query.push_str(text);
+                        self.dirty = true;
+                    }
+                    ModalKind::Apps => {
+                        self.state.apps.search_query.push_str(text);
+                        self.state.apps.scroll_offset = 0;
+                        self.dirty = true;
+                    }
+                    ModalKind::Files => {
+                        if self.state.files.new_folder_open {
+                            self.state.files.new_folder_name.push_str(text);
+                        } else {
+                            self.state.files.search_query.push_str(text);
+                            self.state.files.scroll_offset = 0;
+                        }
+                        self.dirty = true;
+                    }
+                    _ => {}
                 }
                 Vec::new()
             }
@@ -1116,29 +1173,92 @@ impl SelkiesUi {
                 Vec::new()
             }
             KeyCode::Backspace => {
-                if self.state.modal == ModalKind::CommandPalette {
-                    self.state.palette_query.pop();
-                    self.dirty = true;
+                match self.state.modal {
+                    ModalKind::CommandPalette => {
+                        self.state.palette_query.pop();
+                        self.dirty = true;
+                    }
+                    ModalKind::Apps => {
+                        self.state.apps.search_query.pop();
+                        self.state.apps.scroll_offset = 0;
+                        self.dirty = true;
+                    }
+                    ModalKind::Files => {
+                        if self.state.files.new_folder_open {
+                            self.state.files.new_folder_name.pop();
+                        } else {
+                            self.state.files.search_query.pop();
+                            self.state.files.scroll_offset = 0;
+                        }
+                        self.dirty = true;
+                    }
+                    _ => {}
                 }
                 Vec::new()
             }
-            KeyCode::Space
-                if self.state.modal == ModalKind::CommandPalette
-                    && self.focused_id.as_deref() == Some("modal:palette_query") =>
+            KeyCode::Enter
+                if self.state.modal == ModalKind::Files
+                    && self.state.files.new_folder_open
+                    && !self.state.files.new_folder_name.trim().is_empty() =>
             {
-                self.state.palette_query.push(' ');
+                let cmds = widgets::dispatch_action("files:mkdir_confirm", &mut self.state);
+                self.dirty = true;
+                self.sync_focus_after_transition();
+                cmds
+            }
+            KeyCode::Space
+                if (self.state.modal == ModalKind::CommandPalette
+                    && self.focused_id.as_deref() == Some("modal:palette_query"))
+                    || (self.state.modal == ModalKind::Apps
+                        && self.focused_id.as_deref() == Some("apps:search"))
+                    || (self.state.modal == ModalKind::Files
+                        && matches!(
+                            self.focused_id.as_deref(),
+                            Some("files:search" | "files:mkdir_input")
+                        )) =>
+            {
+                match self.state.modal {
+                    ModalKind::CommandPalette => self.state.palette_query.push(' '),
+                    ModalKind::Apps => {
+                        self.state.apps.search_query.push(' ');
+                        self.state.apps.scroll_offset = 0;
+                    }
+                    ModalKind::Files => {
+                        if self.state.files.new_folder_open {
+                            self.state.files.new_folder_name.push(' ');
+                        } else {
+                            self.state.files.search_query.push(' ');
+                            self.state.files.scroll_offset = 0;
+                        }
+                    }
+                    _ => {}
+                }
                 self.dirty = true;
                 Vec::new()
             }
             KeyCode::Enter | KeyCode::Space => self.activate_focused(),
-            KeyCode::Char(ch)
-                if self.state.modal == ModalKind::CommandPalette
-                    && !mods.ctrl
-                    && !mods.alt
-                    && !mods.meta =>
-            {
-                self.state.palette_query.push(ch);
-                self.dirty = true;
+            KeyCode::Char(ch) if !mods.ctrl && !mods.alt && !mods.meta => {
+                match self.state.modal {
+                    ModalKind::CommandPalette => {
+                        self.state.palette_query.push(ch);
+                        self.dirty = true;
+                    }
+                    ModalKind::Apps => {
+                        self.state.apps.search_query.push(ch);
+                        self.state.apps.scroll_offset = 0;
+                        self.dirty = true;
+                    }
+                    ModalKind::Files => {
+                        if self.state.files.new_folder_open {
+                            self.state.files.new_folder_name.push(ch);
+                        } else {
+                            self.state.files.search_query.push(ch);
+                            self.state.files.scroll_offset = 0;
+                        }
+                        self.dirty = true;
+                    }
+                    _ => {}
+                }
                 Vec::new()
             }
             _ => Vec::new(),
@@ -1185,6 +1305,19 @@ impl SelkiesUi {
         }
         if self.state.screen_placement.open {
             self.state.screen_placement.open = false;
+            self.dirty = true;
+            self.sync_focus_after_transition();
+            return Vec::new();
+        }
+        if self.state.modal == ModalKind::Apps && self.state.apps.selected_app.is_some() {
+            self.state.apps.selected_app = None;
+            self.dirty = true;
+            self.sync_focus_after_transition();
+            return Vec::new();
+        }
+        if self.state.modal == ModalKind::Files && self.state.files.new_folder_open {
+            self.state.files.new_folder_open = false;
+            self.state.files.new_folder_name.clear();
             self.dirty = true;
             self.sync_focus_after_transition();
             return Vec::new();
@@ -2288,7 +2421,7 @@ mod tests {
     }
 
     #[test]
-    fn web_apps_and_files_actions_delegate_to_host_dialogs_without_opening_modals() {
+    fn web_and_native_apps_and_files_actions_open_pure_rust_modals_directly() {
         let mut ui = SelkiesUi::demo_web();
         ui.state.dashboard_open = true;
         ui.state.motion.open_spring.snap(1.0);
@@ -2306,17 +2439,17 @@ mod tests {
             assert_eq!(
                 cmds,
                 vec![UiCommand::AppsAction {
-                    op: "open_dialog".to_owned(),
+                    op: "refresh".to_owned(),
                     app: None,
                     job_id: None,
                 }]
             );
-            assert_eq!(ui.state.modal, ModalKind::None);
+            assert_eq!(ui.state.modal, ModalKind::Apps);
             assert!(ui.state.open_dropdown.is_none());
-            assert!(!ui.state.dashboard_open);
-            assert_eq!(ui.state.motion.open_spring.target, 0.0);
+            assert!(ui.state.apps.loading);
         }
 
+        ui.state.files.cwd = "/home/user".to_owned();
         for action in ["files:open", "modal:files"] {
             ui.state.dashboard_open = true;
             ui.state.motion.open_spring.snap(1.0);
@@ -2325,21 +2458,18 @@ mod tests {
             assert_eq!(
                 cmds,
                 vec![UiCommand::BrowseFiles {
-                    path: "__open_dialog__".to_owned(),
+                    path: "/home/user".to_owned(),
                 }]
             );
-            assert_eq!(ui.state.modal, ModalKind::None);
+            assert_eq!(ui.state.modal, ModalKind::Files);
             assert!(ui.state.open_dropdown.is_none());
-            assert!(!ui.state.dashboard_open);
-            assert_eq!(ui.state.motion.open_spring.target, 0.0);
+            assert!(ui.state.files.loading);
         }
 
-        // Native clients continue opening the built-in Rust modals and refreshing listings.
+        // Native clients open the exact same built-in Rust modals and refresh listings.
         ui.state.snapshot.capabilities = ClientCapabilities::desktop_native();
-        ui.state.files.cwd = "/home/user".to_owned();
         let native_apps = widgets::dispatch_action("apps:open", &mut ui.state);
         assert_eq!(ui.state.modal, ModalKind::Apps);
-        assert!(ui.state.apps.loading);
         assert_eq!(
             native_apps,
             vec![UiCommand::AppsAction {
@@ -2351,7 +2481,6 @@ mod tests {
 
         let native_files = widgets::dispatch_action("files:open", &mut ui.state);
         assert_eq!(ui.state.modal, ModalKind::Files);
-        assert!(ui.state.files.loading);
         assert_eq!(
             native_files,
             vec![UiCommand::BrowseFiles {

@@ -486,8 +486,23 @@ pub enum UiCommand {
         /// Remote file path to download.
         path: String,
     },
-    /// Triggers the host file upload flow into the remote session.
+    /// Requests downloading the remote directory at `path` as a ZIP archive.
+    DownloadFolder {
+        /// Remote directory path to archive and download.
+        path: String,
+    },
+    /// Requests creating a new directory at `path` in the remote file manager.
+    CreateFolder {
+        /// Full remote path of the directory to create.
+        path: String,
+    },
+    /// Triggers the host file upload flow into the remote session's default directory.
     UploadFile,
+    /// Triggers the host file upload flow targeting a specific remote `directory`.
+    UploadFileTo {
+        /// Destination remote directory path for uploaded files.
+        directory: String,
+    },
     /// Sends an application catalog operation (`refresh`, `launch`, `install`, `remove`,
     /// `update`, `cancel`, or `clear`).
     AppsAction {
@@ -497,6 +512,11 @@ pub enum UiCommand {
         app: Option<String>,
         /// Target background job identifier, when cancelling a running job.
         job_id: Option<String>,
+    },
+    /// Requests the host to fetch, decode, and upload RGBA icons for the named catalog apps.
+    RequestAppIcons {
+        /// Canonical application names whose icons should be loaded.
+        names: Vec<String>,
     },
     /// Copies a session sharing link for `slot` (`"shared"`, `"player2"`, `"player3"`,
     /// `"player4"`).
@@ -812,11 +832,23 @@ mod tests {
             UiCommand::DownloadFile {
                 path: "/home/user/report.pdf".to_string(),
             },
+            UiCommand::DownloadFolder {
+                path: "/home/user/docs".to_string(),
+            },
+            UiCommand::CreateFolder {
+                path: "/home/user/new-folder".to_string(),
+            },
             UiCommand::UploadFile,
+            UiCommand::UploadFileTo {
+                directory: "/home/user/uploads".to_string(),
+            },
             UiCommand::AppsAction {
                 op: "install".to_string(),
                 app: Some("firefox".to_string()),
                 job_id: None,
+            },
+            UiCommand::RequestAppIcons {
+                names: vec!["firefox".to_string(), "blender".to_string()],
             },
             UiCommand::CopyShareLink {
                 slot: "player2".to_string(),
