@@ -28,6 +28,7 @@ import { nextTranslucency, useActions, useBarPrefs, type Action, type BarState }
 import { PANELS, shownFloats, usePanelContext } from "@/panels/catalog";
 import { useDashboard } from "@/state/dashboard";
 import { t } from "@/i18n";
+import { hostDisplayCount } from "@/utils";
 
 /** One button as data: what a layout needs to draw it wherever it places it. */
 export interface ToolSpec {
@@ -49,6 +50,8 @@ export interface ToolSpec {
     key: string;
     label: string;
     run: () => void;
+    /** The entry is the one of the list in use now. */
+    current?: boolean;
     separatorBefore?: boolean;
     /** An icon-only action beside the entry, such as opening the display in a new window. */
     iconAction?: { label: string; icon: React.ReactNode; run: () => void };
@@ -71,8 +74,7 @@ export interface DisplayChoice {
  */
 export function useDisplayChoices(): DisplayChoice[] {
   const d = useDashboard();
-  const reported = Number(d.serverSettings?.display_count?.value);
-  const count = Number.isFinite(reported) && reported >= 1 ? Math.min(8, Math.trunc(reported)) : 2;
+  const count = hostDisplayCount(d.serverSettings);
   if (!d.renderable.secondScreen || !d.renderable.secondScreenDuplicate || (d.isViewer && !d.isViewShare) || count < 2) return [];
   return Array.from({ length: count }, (_, index): DisplayChoice => {
     const number = index + 1;
@@ -99,6 +101,7 @@ export function useDisplayTools(): ToolSpec[] {
     key: `display-${choice.number}`,
     label: choice.label,
     run: () => d.switchDisplay(choice.id),
+    current: !d.gridView && choice.id === d.displayId,
     ...(shareView ? {} : {
       iconAction: {
         label: t('sections.screen.displayOpenWindowTitle', { n: choice.number }),

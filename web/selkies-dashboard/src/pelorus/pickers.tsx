@@ -41,7 +41,7 @@ interface ChoiceProps {
   value: string;
   options: ChoiceOption[];
   onChange: (value: string) => void;
-  /** The control's name, for assistive technology. */
+  /** What is chosen, which names the control together with the choice. */
   label: string;
   /** Shown before the value on the trigger, where the trigger stands without a label of its own. */
   prefix?: string;
@@ -55,7 +55,7 @@ export function Choice({ value, options, onChange, label, prefix, className, id 
   return (
     <Menu>
       <MenuTrigger render={
-        <Button id={id} variant="outline" className={cn(triggerClass, className)} aria-label={label}>
+        <Button id={id} variant="outline" className={cn(triggerClass, className)} aria-label={`${label}: ${current?.label ?? value}`}>
           <span className="truncate">
             {prefix && <span className="text-muted-foreground">{prefix} </span>}
             {current?.label ?? value}
@@ -91,13 +91,17 @@ interface ModelPickerProps {
   id?: string;
 }
 
-/** Renders a button naming the model, which opens a searchable list of the provider's models. */
+/**
+ * Renders a button naming the model, which opens a searchable list of the provider's models. The keyboard stays in
+ * the search field, whose arrows walk the list.
+ */
 export function ModelPicker({ value, onChange, names, defaultModel, className, id }: ModelPickerProps) {
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
   const [highlight, setHighlight] = React.useState(0);
   const search = React.useRef<HTMLInputElement>(null);
   const listRef = React.useRef<HTMLDivElement>(null);
+  const listId = React.useId();
 
   const all = names.listing?.names ?? [];
   const needle = query.trim().toLowerCase();
@@ -121,7 +125,7 @@ export function ModelPicker({ value, onChange, names, defaultModel, className, i
   return (
     <Popover.Root open={open} onOpenChange={(next) => { setOpen(next); setHighlight(0); if (!next) setQuery(""); }}>
       <Popover.Trigger render={
-        <Button id={id} variant="outline" className={cn(triggerClass, className)} aria-label={t("pelorus.model")}>
+        <Button id={id} variant="outline" className={cn(triggerClass, className)} aria-label={`${t("pelorus.model")}: ${shown || t("pelorus.pickModel")}`}>
           <span className={cn("truncate", !shown && "text-muted-foreground")}>{shown || t("pelorus.pickModel")}</span>
           <ChevronDown className="size-4 text-muted-foreground" />
         </Button>
@@ -132,6 +136,7 @@ export function ModelPicker({ value, onChange, names, defaultModel, className, i
             className="allow-native-input flex max-h-[min(28rem,var(--available-height))] w-[max(var(--anchor-width),20rem)] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-lg border bg-popover text-popover-foreground shadow-lg outline-none">
             <div className="flex items-center gap-1 border-b border-border p-1.5">
               <input ref={search} value={query} placeholder={t("pelorus.searchModels")} aria-label={t("pelorus.searchModels")}
+                role="combobox" aria-expanded aria-autocomplete="list" aria-controls={listId} aria-activedescendant={rows[highlight] ? `${listId}-${highlight}` : undefined}
                 className="h-8 min-w-0 flex-1 rounded-md bg-transparent px-2 text-sm outline-none placeholder:text-muted-foreground"
                 onChange={(event) => { setQuery(event.target.value); setHighlight(0); }}
                 onKeyDown={(event) => {
@@ -144,9 +149,9 @@ export function ModelPicker({ value, onChange, names, defaultModel, className, i
                 <RefreshCw className={cn("size-4", names.loading && "animate-spin")} />
               </Button>
             </div>
-            <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto p-1" role="listbox" aria-label={t("pelorus.model")}>
+            <div ref={listRef} id={listId} className="min-h-0 flex-1 overflow-y-auto p-1" role="listbox" aria-label={t("pelorus.model")}>
               {rows.map((row, index) => (
-                <button key={`${row.value}#${index}`} type="button" data-row={index} role="option" aria-selected={row.value === value}
+                <button key={`${row.value}#${index}`} type="button" id={`${listId}-${index}`} data-row={index} tabIndex={-1} role="option" aria-selected={row.value === value}
                   className={cn("flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm", index === highlight && "bg-accent text-accent-foreground")}
                   onMouseMove={() => setHighlight(index)} onClick={() => pick(row.value)}>
                   <Check className={cn("size-4 shrink-0", row.value === value ? "opacity-100" : "opacity-0")} />

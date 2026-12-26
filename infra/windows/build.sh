@@ -4,8 +4,9 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 # Build the Windows programs of a release on Linux: selkies.exe with the web
-# client in it and selkies-display-agent.exe, for x86_64-pc-windows-gnu with
-# mingw-w64, and beside them what else the installer carries (msi.sh).
+# client in it, selkies-display-agent.exe, and selkies-camera.dll, the camera
+# Windows 11 loads, for x86_64-pc-windows-gnu with mingw-w64, and beside them
+# what else the installer carries (msi.sh).
 #
 # The codec libraries are the ones the Linux releases link, built from the same
 # commits with the same patches (infra/packaging/codecs.sh). They, the C++
@@ -21,9 +22,9 @@
 #                      driver (crates/selkies-pads/README.md): the server is built
 #                      to use it, and msi.sh packs it; unset in every release
 #   SELKIES_LINT       set, runs clippy over each program first
-#   SELKIES_TESTS      set, makes the unit tests of the server and of pixelflux in
-#                      place of the programs: selkies-tests.exe and
-#                      pixelflux-tests.exe (scripts/ci/windows-tests.ps1)
+#   SELKIES_TESTS      set, makes the unit tests of the server, of pixelflux, and of
+#                      the camera in place of the programs, a *-tests.exe each, and
+#                      the camera's library (scripts/ci/windows-tests.ps1)
 set -eu
 
 REPO="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
@@ -91,15 +92,63 @@ check_imports() {
         exit 1
     fi
 }
+# Compile the fields of the file $1, which is $2, for the linker to put into it
+resources() {
+    file="$1" what="$2" name="${1%.*}" type=1
+    [ "${file}" = "${name}.exe" ] || type=2
+    cat > "${BUILD}/${name}.rc" << EOF
+1 ICON "${REPO}/docs/assets/logo/favicon.ico"
+1 VERSIONINFO FILEVERSION ${NUMBERS} PRODUCTVERSION ${NUMBERS} FILEOS 0x40004 FILETYPE ${type}
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "Selkies Project"
+      VALUE "ProductName", "Selkies"
+      VALUE "ProductVersion", "${VERSION}"
+      VALUE "FileVersion", "${VERSION}"
+      VALUE "FileDescription", "${what}"
+      VALUE "InternalName", "${name}"
+      VALUE "OriginalFilename", "${file}"
+      VALUE "LegalCopyright", "The Selkies contributors; licenses in THIRD-PARTY-NOTICES.txt"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+EOF
+    "${CROSS}-windres" --codepage=65001 "${BUILD}/${name}.rc" "${BUILD}/${name}.res.o"
+}
+# The camera's library, for the installer or the tests
+build_camera() {
+    resources selkies-camera.dll "Selkies camera"
+    [ -z "${SELKIES_LINT:-}" ] ||
+        cargo clippy --profile "${PROFILE}" --locked --target "${TARGET}" -p selkies-camera --features client,dll --all-targets -- -D warnings
+    cargo rustc --profile "${PROFILE}" --locked --target "${TARGET}" -p selkies-camera --lib --features dll --crate-type cdylib -- \
+        -C link-arg="${BUILD}/selkies-camera.res.o"
+    cp "${CARGO_TARGET_DIR}/${TARGET}/${PROFILE_DIR:-${PROFILE}}/selkies_camera.dll" "${OUT}/selkies-camera.dll"
+    check_imports "${OUT}/selkies-camera.dll"
+    for export in DllGetClassObject DllCanUnloadNow; do
+        "${CROSS}-objdump" -p "${OUT}/selkies-camera.dll" | grep -q " ${export}\$" || {
+            echo "build.sh: selkies-camera.dll does not export ${export}" >&2
+            exit 1
+        }
+    done
+}
 if [ -n "${SELKIES_TESTS:-}" ]; then
     # Unoptimized, as tests are elsewhere, and without what a debugger reads
     export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=symbols
-    cargo test --locked --target "${TARGET}" -p selkies -p pixelflux --lib --no-run --message-format json-render-diagnostics > "${BUILD}/tests.json"
-    for name in selkies pixelflux; do
+    cargo test --locked --target "${TARGET}" -p selkies -p pixelflux -p selkies-camera --features selkies-camera/client,selkies-camera/dll --lib --no-run --message-format json-render-diagnostics > "${BUILD}/tests.json"
+    for name in selkies pixelflux selkies_camera; do
         made="$(jq -r "select(.profile.test and .target.name == \"${name}\") | .executable" "${BUILD}/tests.json")"
         cp "${made}" "${OUT}/${name}-tests.exe"
         check_imports "${OUT}/${name}-tests.exe"
     done
+    PROFILE=dev PROFILE_DIR=debug
+    build_camera
     exit
 fi
 
@@ -112,31 +161,7 @@ for program in selkies selkies-display-agent; do
             ;;
         *) what="Selkies display agent" ;;
     esac
-    cat > "${BUILD}/${program}.rc" << EOF
-1 ICON "${REPO}/docs/assets/logo/favicon.ico"
-1 VERSIONINFO FILEVERSION ${NUMBERS} PRODUCTVERSION ${NUMBERS} FILEOS 0x40004 FILETYPE 1
-BEGIN
-  BLOCK "StringFileInfo"
-  BEGIN
-    BLOCK "040904b0"
-    BEGIN
-      VALUE "CompanyName", "Selkies Project"
-      VALUE "ProductName", "Selkies"
-      VALUE "ProductVersion", "${VERSION}"
-      VALUE "FileVersion", "${VERSION}"
-      VALUE "FileDescription", "${what}"
-      VALUE "InternalName", "${program}"
-      VALUE "OriginalFilename", "${program}.exe"
-      VALUE "LegalCopyright", "The Selkies contributors; licenses in THIRD-PARTY-NOTICES.txt"
-    END
-  END
-  BLOCK "VarFileInfo"
-  BEGIN
-    VALUE "Translation", 0x409, 1200
-  END
-END
-EOF
-    "${CROSS}-windres" --codepage=65001 "${BUILD}/${program}.rc" "${BUILD}/${program}.res.o"
+    resources "${program}.exe" "${what}"
     # shellcheck disable=SC2086  # a list
     [ -z "${SELKIES_LINT:-}" ] ||
         cargo clippy --profile "${PROFILE}" --locked --target "${TARGET}" -p "${program}" ${features} --all-targets -- -D warnings
@@ -146,6 +171,7 @@ EOF
     cp "${CARGO_TARGET_DIR}/${TARGET}/${PROFILE}/${program}.exe" "${OUT}/"
     check_imports "${OUT}/${program}.exe"
 done
+build_camera
 
 if [ -n "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ]; then
     mkdir -p "${OUT}/driver"

@@ -517,6 +517,13 @@ export function useStreamSettings() {
             if (typeof message.scaling_dpi === "number") setSelectedDpi(message.scaling_dpi);
             if (typeof message.use_css_scaling === "boolean") setHidpiEnabled(!message.use_css_scaling);
         }
+        // The page went to another display: what the server's settings do not seed is that one's too.
+        if (message.type === "displayChanged") {
+            setManualWidth(readStored("manual_width") || '');
+            setManualHeight(readStored("manual_height") || '');
+            setPresetValue("");
+            setScaleLocally(readStored("scaleLocallyManual") !== 'false');
+        }
         // Echo of this dashboard's own pick: the picker shows what the core was told.
         if (message.type === "audioDeviceSelected" && message.deviceId) {
             if (message.context === "input") setSelectedInputDeviceId(String(message.deviceId));

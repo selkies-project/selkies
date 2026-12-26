@@ -86,7 +86,7 @@
  */
 
 import { GamepadManager } from './gamepad.ts';
-import { Queue, isMacDesktop } from './util.ts';
+import { Queue, isApplePlatform, isMacDesktop } from './util.ts';
 import { elementByTag, isElement, isRecord, isTag, nodeOr } from './narrow.ts';
 
 /** One relative move sent past the last pointer echo: its sequence number and its deltas. */
@@ -277,6 +277,21 @@ type ModifierEvent = KeyboardEvent | (MouseEvent & { isComposing?: undefined; ke
 
 /** A mouse or pointer event as the button and motion handler reads it; a mouse event predicts nothing. */
 type ButtonMotionEvent = PointerEvent | (MouseEvent & { getPredictedEvents?: undefined });
+
+/**
+ * The stream pixel shown on the device pixel that starts at a position. An
+ * enlarged picture on a dense page, and any picture on a page zoomed by a
+ * pinch, which leaves `devicePixelRatio` alone, spreads a stream pixel over
+ * several device pixels, so the middle of the device pixel decides; elsewhere
+ * it is the nearest one.
+ * @param at Stream pixels from the picture's start, unrounded.
+ * @param scale Stream pixels per CSS pixel.
+ * @returns The pixel, not held to the stream's size.
+ */
+function _streamPixel(at: number, scale: number): number {
+    const dpr = window.devicePixelRatio * (window.visualViewport?.scale ?? 1);
+    return dpr > 1 && scale < dpr ? Math.floor(at + scale / dpr / 2) : Math.round(at);
+}
 
 /** One listener `addListener` registered, as `removeListeners` takes it back. */
 type ListenerRecord = [target: EventTarget, name: string, listener: EventListener, options: AddEventListenerOptions];
@@ -1621,7 +1636,7 @@ const fixedkeys: Record<string, string> = {
 
 /** Platform and engine probes that select keyboard quirks. */
 const browser = {
-    isMac: function(): boolean { return /Mac|iPod|iPhone|iPad/.test(navigator.platform); },
+    isMac: isApplePlatform,
     isIOS: function(): boolean { return /iPod|iPhone|iPad/.test(navigator.platform); },
     isWindows: function(): boolean { return /Win/.test(navigator.platform); },
     isLinux: function(): boolean { return /Linux/.test(navigator.platform); },
@@ -1915,7 +1930,9 @@ const _stopEvent = function (e: Event): void {
  * Captures input on the stream element and sends it to the server.
  *
  * One instance is live per page: `attach` detaches any previous one. Hotkeys:
- * Ctrl+Shift+M opens the dashboard menu (`onmenuhotkey`), Ctrl+Shift+F enters
+ * Ctrl+Shift+M opens the dashboard menu (`onmenuhotkey`), with Alt it leads
+ * the keyboard there and back (with Command as well on a Mac, where
+ * VoiceOver takes the chord with Option), Ctrl+Shift+F enters
  * plain fullscreen (`onfullscreenhotkey`, `enterFullscreen` by default),
  * Ctrl+Shift+X toggles gaming mode (`ongaminghotkey`, `toggleGamingMode` by
  * default), Ctrl+Shift+G toggles the gamepad overlay (`ongamepadhotkey`), and
@@ -1945,6 +1962,7 @@ export class Input {
     use_browser_cursors!: boolean;
     _latestMouseX!: number;
     _latestMouseY!: number;
+    _mousePointer!: PointerEvent | null;
     displayId!: string;
     _echo!: { display: string; x: number; y: number; scale: number; seq: number; maxX: number; maxY: number; } | null;
     _serverCaret!: { x: number; y: number; w: number; h: number; } | null;
@@ -1972,6 +1990,7 @@ export class Input {
     _streamDensity!: number | null;
     m!: PointerMath | null;
     _layout!: DisplayLayout | null;
+    _onPicture!: boolean;
     _anchorX!: number | null;
     _anchorY!: number | null;
     _chromeInsetX!: number | null;
@@ -1999,7 +2018,8 @@ export class Input {
     _rawEvents!: PointerEvent[];
     _frameEvents!: PointerEvent[];
     _frameSentTime!: number;
-    onmenuhotkey!: (() => void) | null;
+    /** The menu hotkey was pressed; `keyboard` where Alt, or Command on a Mac, asks for the keyboard to go to the menu. */
+    onmenuhotkey!: ((keyboard: boolean) => void) | null;
     gamingMode!: boolean;
     _fullscreenKeyboardLock!: boolean;
     shortcutsEnabled!: boolean;
@@ -2137,6 +2157,8 @@ export class Input {
         this.use_browser_cursors = false;
         this._latestMouseX = 0;
         this._latestMouseY = 0;
+        /** The last frame-aligned pointer event that is not a pen's (`_mousePosition`). */
+        this._mousePointer = null;
         /** The display this page renders, which the pointer echo names (`onPointerEcho`). */
         this.displayId = 'primary';
         /**
@@ -2172,6 +2194,8 @@ export class Input {
         this._streamDensity = null;
         this.m = null;
         this._layout = null;
+        /** Whether the pointer was on the picture when a button went down, or has been since (`_mapToLayout`). */
+        this._onPicture = false;
         // Viewport origin on the desktop, and the same relative to the browser
         // window; both null until two events have agreed on one.
         this._anchorX = null;
@@ -2897,10 +2921,13 @@ export class Input {
                                 Math.max(caret.h / box.scaleY, COMPOSITION_LINE_PX / 3));
     }
 
-    /** Focuses the overlay element so the IME composes there, unless a real form field (dashboard inputs) holds focus. */
+    /**
+     * Focuses the overlay element so the IME composes there, unless a real form field (dashboard inputs) holds focus.
+     * Nor in a frame its page made inert, which is a picture there: a frame that focuses takes the keyboard from the page around it all the same.
+     */
     _focusCompositionHost(): void {
         const el = this.element;
-        if (!el || typeof el.focus !== 'function') return;
+        if (!el || typeof el.focus !== 'function' || window.frameElement?.hasAttribute('inert')) return;
         const active = document.activeElement;
         if (active && active !== document.body && active !== el &&
             (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || ('isContentEditable' in active && active.isContentEditable === true))) {
@@ -3213,8 +3240,9 @@ export class Input {
             if (hotkey !== null && this._guac_markEvent(event)) {
                 // call() keeps `this` for the method-style default (enterFullscreen).
                 if (!event.repeat) {
-                    if (hotkey === this.onmenuhotkey) this._takeKeyboardFromFolding();
-                    hotkey.call(this);
+                    const keyboard = event.altKey || (event.metaKey && browser.isMac());
+                    const back = hotkey === this.onmenuhotkey && this._takeKeyboardFromFolding();
+                    if (!(back && keyboard)) hotkey.call(this, keyboard);
                 }
                 _stopEvent(event);
                 return;
@@ -4245,8 +4273,7 @@ export class Input {
                 this.cursorDiv.style.display = 'block';
                 this.element.style.setProperty('cursor', 'none', 'important');
             }
-            let visualClientX = event.clientX;
-            let visualClientY = event.clientY;
+            let { clientX: visualClientX, clientY: visualClientY } = this._mousePosition(event);
             if (event.getPredictedEvents && typeof event.getPredictedEvents === 'function') {
                 const predictedEvents = event.getPredictedEvents();
                 if (predictedEvents.length > 0) {
@@ -4317,7 +4344,8 @@ export class Input {
         } else if (event.type === 'mousemove' || event.type === 'pointermove' || raw ||
                    event.type === 'mousedown' || event.type === 'mouseup' ||
                    event.type === 'pointerdown' || event.type === 'pointerup') {
-            if (this._applySinkCoordinates(event.clientX, event.clientY, canvas, videoEle,
+            const { clientX, clientY } = this._mousePosition(event);
+            if (this._applySinkCoordinates(clientX, clientY, canvas, videoEle,
                                            event.screenX, event.screenY)) {
                 // Mapped through the sink; this.x/this.y are set.
             } else {
@@ -4325,14 +4353,15 @@ export class Input {
                     this._windowMath();
                 }
                 if (this.m) {
-                    const rx = this._clientToServerX(event.clientX) * dpr_for_input_coords;
-                    const ry = this._clientToServerY(event.clientY) * dpr_for_input_coords;
+                    const rx = this._clientToServerX(clientX) * dpr_for_input_coords;
+                    const ry = this._clientToServerY(clientY) * dpr_for_input_coords;
                     if (!this._mapToLayout(rx, ry,
                             this.m.mouseMultiX * dpr_for_input_coords,
                             this.m.mouseMultiY * dpr_for_input_coords,
                             event.screenX, event.screenY)) {
-                        this.x = Math.round(rx);
-                        this.y = Math.round(ry);
+                        this.x = _streamPixel(rx, this.m.mouseMultiX * dpr_for_input_coords);
+                        this.y = _streamPixel(ry, this.m.mouseMultiY * dpr_for_input_coords);
+                        this._holdToDisplay();
                     }
                 } else {
                     this.x = 0; this.y = 0;
@@ -4381,6 +4410,22 @@ export class Input {
             }
             for (const m of missingMods.reverse()) this.send("ku," + m);
         }
+    }
+
+    /**
+     * Where an event has the pointer. A mouse event names whole CSS pixels,
+     * each several of a dense or zoomed page's device pixels, and in Chromium
+     * the pointer event dispatched just ahead of it the exact position: that
+     * is taken while the two are within the same CSS pixel, so a press lands
+     * on the pixel the pointer is on. At a ratio of 1 a CSS pixel is a device
+     * pixel, and an event's own whole position names it.
+     * @param event
+     * @returns The position, in client coordinates.
+     */
+    _mousePosition(event: ButtonMotionEvent): PointerPosition {
+        const exact = this._mousePointer;
+        return exact && window.devicePixelRatio !== 1 && event.type.startsWith('mouse') &&
+            Math.abs(exact.clientX - event.clientX) < 1 && Math.abs(exact.clientY - event.clientY) < 1 ? exact : event;
     }
 
     /**
@@ -4607,9 +4652,10 @@ export class Input {
         }
     }
 
-    /** Pen pointer events feed the mouse path; other pointer types arrive as mouse events. */
+    /** Pen pointer events feed the mouse path; a mouse arrives as mouse events, at the position noted here (`_mousePosition`). */
     _handlePointerDown(event: PointerEvent): void {
         if (event.pointerType !== 'pen') {
+            this._mousePointer = event;
             return;
         }
         event.preventDefault();
@@ -4624,7 +4670,8 @@ export class Input {
      */
     _handlePointerMove(event: PointerEvent): void {
         if (event.pointerType !== 'pen') {
-           return;
+            this._mousePointer = event;
+            return;
         }
         if (!this._rawMotionSeen) this._sendCoalescedContact(event);
         this._mouseButtonMovement(event);
@@ -4633,6 +4680,7 @@ export class Input {
     /** Pen pointer release and cancel, see `_handlePointerDown`. */
     _handlePointerUp(event: PointerEvent): void {
         if (event.pointerType !== 'pen') {
+            this._mousePointer = event;
             return;
         }
         this._mouseButtonMovement(event);
@@ -5078,8 +5126,9 @@ export class Input {
         if (this._mapToLayout(rx, ry, scaleX, scaleY, screenX, screenY)) {
             return true;
         }
-        this.x = Math.max(0, Math.min(box.sinkW, Math.round(rx)));
-        this.y = Math.max(0, Math.min(box.sinkH, Math.round(ry)));
+        this.x = Math.max(0, Math.min(box.sinkW, _streamPixel(rx, scaleX)));
+        this.y = Math.max(0, Math.min(box.sinkH, _streamPixel(ry, scaleY)));
+        this._holdToDisplay();
         return true;
     }
 
@@ -5156,6 +5205,17 @@ export class Input {
                b.originY + 1 < a.originY + a.h / a.scaleY;
     }
 
+    /**
+     * Holds a position that stays on this display to its pixels while it has
+     * a neighbor, whose first column or row is the one after its last.
+     */
+    _holdToDisplay(): void {
+        const L = this._layout;
+        if (!L) return;
+        this.x = Math.max(0, Math.min(L.ownW - 1, this.x));
+        this.y = Math.max(0, Math.min(L.ownH - 1, this.y));
+    }
+
     /** Whether a desktop position sits on the stream box `rect`'s page published. */
     _overNeighbor(rect: LayoutRect, screenX?: number, screenY?: number): boolean {
         if (!rect.crossable || !(rect.scaleX > 0) || !(rect.scaleY > 0) ||
@@ -5186,6 +5246,10 @@ export class Input {
      * its pointer, so an edge with no neighbor still pins and the dead corner
      * beside a shorter display stays unreachable.
      *
+     * Only a drag that has been on the picture leaves it. A pointer that holds
+     * no button past the box is over the bars or the margin beside it, and a
+     * press there stays on this display with the release that follows.
+     *
      * Runs per pointer event; allocation-free.
      * @param rx Own-scale remote X, relative to this display.
      * @param ry Own-scale remote Y.
@@ -5193,14 +5257,16 @@ export class Input {
      * @param syOwn Same for Y.
      * @param [screenX] Desktop position of the same point.
      * @param [screenY]
-     * @returns False inside this display or with no multi-display
-     *     layout, so the caller keeps its single-display behavior.
+     * @returns False where the position stays on this display, or with no
+     *     multi-display layout, so the caller keeps its single-display
+     *     behavior.
      */
     _mapToLayout(rx: number, ry: number, sxOwn: number, syOwn: number, screenX?: number, screenY?: number): boolean {
         const L = this._layout;
-        if (!L || (rx >= 0 && rx <= L.ownW && ry >= 0 && ry <= L.ownH)) {
-            return false;
-        }
+        if (!L) return false;
+        const inside = rx >= 0 && rx <= L.ownW && ry >= 0 && ry <= L.ownH;
+        if (inside || this.buttonMask === 0) this._onPicture = inside;
+        if (inside || !this._onPicture) return false;
         let gx = L.ownX + rx;
         let gy = L.ownY + ry;
         // The display nearest the raw point owns the overshoot's scale.
@@ -5413,8 +5479,9 @@ export class Input {
                         this.m.mouseMultiX * dpr_for_input_coords,
                         this.m.mouseMultiY * dpr_for_input_coords,
                         touchPoint.screenX, touchPoint.screenY)) {
-                    this.x = Math.round(rx);
-                    this.y = Math.round(ry);
+                    this.x = _streamPixel(rx, this.m.mouseMultiX * dpr_for_input_coords);
+                    this.y = _streamPixel(ry, this.m.mouseMultiY * dpr_for_input_coords);
+                    this._holdToDisplay();
                 }
             } else {
                 this.x = Math.round(touchPoint.clientX * dpr_for_input_coords);
@@ -5796,7 +5863,8 @@ export class Input {
 
     /**
      * Direct touch: a tap clicks at the touch point, a drag beyond the tap
-     * threshold holds the left button, a long press right-clicks, two fingers
+     * threshold holds the left button from where the finger landed, so it takes
+     * hold of what was touched, a long press right-clicks, two fingers
      * scroll or pinch with the pointer between them (`_twoFingerMove`), and a
      * third finger releases everything. A drag that more fingers join ends
      * where its own finger is (`_endTouchDrag`), not at the page's pointer
@@ -5960,8 +6028,10 @@ export class Input {
                         this._twoFingerMove(touchData.currentX, touchData.currentY, touchData.currentX, touchData.currentY);
                     } else {
                         this._twoFinger = null;
-                        this._calculateTouchCoordinates({ clientX: touchData.currentX, clientY: touchData.currentY });
+                        this._calculateTouchCoordinates({ clientX: touchData.startX, clientY: touchData.startY });
                         this.buttonMask |= 1; this._sendMouseState();
+                        this._calculateTouchCoordinates({ clientX: touchData.currentX, clientY: touchData.currentY });
+                        this._sendMouseState();
                     }
                     activeTouchMoved = true; preventDefault = true;
                 } else { preventDefault = true; }
@@ -7400,9 +7470,12 @@ export class Input {
      * Hands the keyboard to the stream where a panel the menu hotkey folds has
      * it. The dashboard folds it some frames later, and a key typed until then
      * would go to a control on its way out rather than to the session.
+     * @returns Whether such a panel had it.
      */
-    _takeKeyboardFromFolding(): void {
-        if (this._targetHasClass(document.activeElement, FOLDS_ON_HOTKEY_CLASS)) this.element.focus({ preventScroll: true });
+    _takeKeyboardFromFolding(): boolean {
+        const held = this._targetHasClass(document.activeElement, FOLDS_ON_HOTKEY_CLASS);
+        if (held) this.element.focus({ preventScroll: true });
+        return held;
     }
 
     /**
@@ -7511,9 +7584,8 @@ export class Input {
                 this.cursorDiv.style.display = 'block';
                 this._drawAndScaleCursor();
             } else if (this._cursorBase64Data) {
-                this._cursorBitmapFromBase64(this._cursorBase64Data).then((bitmap: ImageBitmap): void => {
-                    this._cursorImageBitmap = bitmap;
-                    if (this.inputAttached && !this.use_browser_cursors && !this._trackpadMode) {
+                this._loadCursorBitmap(this._cursorBase64Data).then((loaded: boolean): void => {
+                    if (loaded && this.inputAttached && !this.use_browser_cursors && !this._trackpadMode) {
                         this.cursorDiv.style.display = 'block';
                         this._drawAndScaleCursor();
                     }

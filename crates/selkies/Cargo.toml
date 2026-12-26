@@ -127,6 +127,7 @@ selkies-draw = { path = "../selkies-draw" }
 [target.'cfg(target_os = "windows")'.dependencies]
 selkies-display-agent = { path = "../selkies-display-agent" }
 selkies-winsec = { path = "../selkies-winsec" }
+selkies-camera = { path = "../selkies-camera", features = ["client"] }
 socket2 = { version = "0.6", features = ["all"] }
 windows = { version = '0.62', features = [
     'ApplicationModel',

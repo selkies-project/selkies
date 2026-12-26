@@ -157,7 +157,7 @@ for (const canvas of [false, true]) {
 const shape = (name: string): Parameters<Input['updateServerCursor']>[0] => ({ curdata: name, handle: name === '' ? 0 : 1, hotx: 0, hoty: 0 });
 
 // Each shape's PNG decodes on its own time: one that a later update replaced or hid draws nothing.
-for (const mode of ['canvas', 'trackpad', 'canvas again', 'trackpad again']) {
+for (const mode of ['canvas', 'trackpad', 'canvas again', 'trackpad again', 'attached again']) {
     const { input } = fixture({ dpr: 1, manual: false });
     const decodes: Decode[] = [];
     const drawn: string[] = [];
@@ -170,14 +170,22 @@ for (const mode of ['canvas', 'trackpad', 'canvas again', 'trackpad again']) {
         _cursorBitmapFromBase64: (png: string) => new Promise((resolve) => { decodes.push({ png, finish: () => { resolve({ png, width: 16, height: 16 }); } }); }),
     });
     const settle = (): Promise<void> => new Promise((resolve) => { setImmediate(resolve); });
+    // The cursor's part of attaching, which comes before the listeners.
+    const attach = (): void => {
+        input.inputAttached = false;
+        Object.assign(input, { _windowMath: () => {}, _holdTouchAction: () => {}, listeners_context: { push: () => { throw new Error('attached'); } } });
+        try { input.attach_context(); } catch { /* no page to listen on */ }
+        input.inputAttached = true;
+    };
     const finish = async (png: string): Promise<void> => { decodes.filter((d) => d.png === png).forEach((d) => { d.finish(); }); await settle(); };
-    // The switch to a mode that draws the cursor decodes the shape the page already has.
+    // The switch to a mode that draws the cursor decodes the shape the page already has, and so does taking the input again.
     const show = async (png: string): Promise<void> => {
         if (mode === 'canvas again') input.use_browser_cursors = true;
         if (mode === 'trackpad again') input._trackpadMode = false;
         if (mode.endsWith('again')) {
             Object.assign(input, { _cursorBase64Data: png, _cursorImageBitmap: null });
             if (mode === 'canvas again') void input.setUseBrowserCursors(false);
+            else if (mode === 'attached again') attach();
             else input.setTrackpadMode(true);
         } else {
             void input.updateServerCursor(shape(png));

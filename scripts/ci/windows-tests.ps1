@@ -1,4 +1,4 @@
-# Run the unit tests of the server and of pixelflux on a Windows that has none of the tools they are
+# Run the unit tests of the server, pixelflux, and the camera on a Windows that has none of the tools they are
 # built with (windows.yaml):
 #   windows-tests.ps1 <directory with the *-tests.exe>
 #

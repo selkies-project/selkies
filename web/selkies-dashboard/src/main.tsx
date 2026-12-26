@@ -116,8 +116,9 @@ void (async () => {
 
   const dashboard = !embeddedCell
     && (getSessionToken() !== '' || viewOnlyQuery || (!noDashboardModes.includes(currentHash) && !sharedDisplayHash));
-  // Nothing on a page without the dashboard asks for what the core said before.
-  if (!dashboard) delete window.__SELKIES_EARLY__;
+  const player = !embeddedCell && !dashboard && playerClientModes.includes(currentHash);
+  // Nothing on a page with neither asks for what the core said before.
+  if (!dashboard && !player) delete window.__SELKIES_EARLY__;
   if (embeddedCell) return;
   if (dashboard) {
     const dashboardRoot = document.createElement('div');
@@ -139,7 +140,7 @@ void (async () => {
       return;
     }
     ReactDOM.createRoot(mount).render(<React.StrictMode><App dashboardRoot={dashboardRoot} /></React.StrictMode>);
-  } else if (playerClientModes.includes(currentHash)) {
+  } else if (player) {
     const playerRoot = document.createElement('div');
     playerRoot.id = 'player-ui-root';
     document.body.appendChild(playerRoot);

@@ -49,6 +49,8 @@ declare global {
         __SELKIES_DEFER_INITIALIZATION?: boolean;
         /** The page's own request for `/api/status`, begun ahead of the core; undefined where it failed. */
         __SELKIES_STATUS__?: Promise<unknown>;
+        /** The worker in which the page began a WebTransport session ahead of the core, and where it asked for it; null once the core opened its first socket. */
+        __SELKIES_SESSION__?: { worker: Worker; offer: string } | null;
         /** Set once the client started, or failed to. */
         __SELKIES_CORE_STARTED__?: boolean;
         /** The last message of each type posted before the dashboard mounted, which removes it then. */

@@ -22,7 +22,7 @@
  * writes to, which then stays in the session.
  * @module
  */
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -103,8 +103,17 @@ function SessionFiles({ request, onAnswer, footer }: {
   if (saving) action = replacing ? t("fileDialog.replace") : t("fileDialog.saveHere");
   else if (request.directory) action = t("fileDialog.useFolder");
 
+  // What a list box answers beside Tab: the arrows walk the entries, and Enter or Space takes one.
+  const onListKey = (event: KeyboardEvent<HTMLDivElement>) => {
+    const options = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="option"]')];
+    const at = options.findIndex((option) => option === document.activeElement);
+    const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: options.length - 1 }[event.key];
+    if (to === undefined) return;
+    event.preventDefault();
+    options[Math.max(0, Math.min(options.length - 1, to))]?.focus();
+  };
   let listing: ReactNode = null;
-  if (error) listing = <p className="p-2 text-sm text-destructive">{error}</p>;
+  if (error) listing = <p role="alert" className="p-2 text-sm text-destructive">{error}</p>;
   else if (entries?.length === 0) listing = <p className="p-2 text-sm text-muted-foreground">{t("fileDialog.empty")}</p>;
   else if (entries) {
     listing = entries.map((entry) => (
@@ -128,11 +137,11 @@ function SessionFiles({ request, onAnswer, footer }: {
         </Button>
         <span className="truncate">/{dir}</span>
       </div>
-      <div role="listbox" aria-multiselectable={request.multiple} className="max-h-64 overflow-y-auto rounded border">
+      <div role="listbox" aria-label={t("fileDialog.sessionFiles")} onKeyDown={onListKey} aria-multiselectable={request.multiple} className="max-h-64 overflow-y-auto rounded border">
         {listing}
       </div>
       {saving && <Input aria-label={t("fileDialog.fileName")} value={name} onChange={(e) => setName(e.target.value)} />}
-      {replacing && <p className="text-sm text-destructive">{t("fileDialog.replaceWarning", { name: named })}</p>}
+      {replacing && <p role="alert" className="text-sm text-destructive">{t("fileDialog.replaceWarning", { name: named })}</p>}
       <DialogFooter>
         {footer}
         <Button disabled={!ready} onClick={finish}>{action}</Button>

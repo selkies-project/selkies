@@ -769,6 +769,31 @@ async function timedWire(steps: Timed[], opts: { gaming?: boolean; constructed?:
           `${JSON.stringify(calls)} stopped=${stopped} sent=${input.sent.join(' ')}`);
 }
 
+for (const [name, leads] of [['blink-mac', true], ['gecko-mac', true], ['webkit-mac', true], ['blink-pc', false]] as const) {
+    // VoiceOver takes Ctrl+Option+Shift+M for itself, so on a Mac Command leads the keyboard to the dashboard too.
+    setPlatform(ENGINES[name]);
+    const input = makeInput();
+    const calls: string[] = [];
+    Object.assign(input, { shortcutsEnabled: true, onmenuhotkey: (keyboard: boolean) => { calls.push(keyboard ? 'M in' : 'M'); },
+        onfullscreenhotkey: () => { calls.push('F'); }, ongaminghotkey: () => { calls.push('X'); }, ongamepadhotkey: () => { calls.push('G'); } });
+    for (const modifier of ['', 'AltLeft', 'MetaLeft']) {
+        const { alt = modifier === 'AltLeft', altGraph = false } = ENGINES[name].flags(new Set(modifier ? [modifier] : []));
+        for (const letter of ['M', 'F', 'X', 'G']) {
+            input._handleKeyDown(standIn<KeyboardEvent>({
+                code: `Key${letter}`, key: letter, location: 0, keyCode: 0, isComposing: false, timeStamp: 0, repeat: false, isTrusted: true,
+                altKey: alt, ctrlKey: true, metaKey: modifier === 'MetaLeft', shiftKey: true,
+                target: standIn<Element>({ classList: { contains: () => false }, parentElement: null }),
+                getModifierState: (state: string) => state === 'AltGraph' && altGraph,
+                preventDefault() {}, stopPropagation() {},
+            }));
+        }
+    }
+    const [plain, withAlt] = ['M F X G', 'M in F X G'];
+    check(`${name}: Ctrl+Shift+M leads the keyboard in with Alt${leads ? ', and with Command' : ' alone'}, and the other hotkeys are the same with either`,
+          calls.join(' ') === `${plain} ${withAlt} ${leads ? withAlt : plain}` && input.sent.length === 0, `${calls.join(' ')} sent=${input.sent.join(' ')}`);
+    clearTimeout(input._momentaryChordModsTimer);
+}
+
 {
     // The first press of the fullscreen hotkey enters fullscreen, where the chord is the session's.
     setPlatform(ENGINES['blink-pc']);

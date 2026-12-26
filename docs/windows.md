@@ -19,10 +19,11 @@ Run the server in the session whose desktop it streams, by hand or through [the 
 
 ## Download and install
 
-Download `selkies-<version>-x86_64.msi` from the [release](https://github.com/selkies-project/selkies/releases/latest) and open it. It installs Selkies for every user of the computer, in `C:\Program Files\Selkies`, with the [display agent](windows-drivers.md#virtual-monitors) and the licenses beside it, and asks for two things, both off unless you tick them:
+Download `selkies-<version>-x86_64.msi` from the [release](https://github.com/selkies-project/selkies/releases/latest) and open it. It installs Selkies for every user of the computer, in `C:\Program Files\Selkies`, with the [display agent](windows-drivers.md#virtual-monitors) and the licenses beside it, and asks for three things, each off unless you tick it:
 
 - **Start it when somebody signs in** installs [the service](#as-a-service), with the server on port 8080.
 - **Let private networks reach it** adds a rule to Windows' firewall that lets others connect to this program alone, over TCP and UDP, in networks Windows has as private. The service installed with it answers them (`--public`), over HTTPS alone (`--enable-https`), without which a browser plays no stream of another computer. Without the rule only a browser on the same computer reaches the server, until Windows asks about a server you start by hand with `--public`.
+- **Bring a camera for applications** adds what Windows 11 needs to show a client's webcam to the applications of this computer ([Webcam](#webcam)).
 
 The last page offers to set your password. The server does not start without one, and each user who streams has their own: **Selkies password** in the Start menu asks for it again. Within a minute the page is at `http://localhost:8080`. Sign in with the name of your Windows account.
 
@@ -55,12 +56,14 @@ The installer adds only this:
 | `C:\Program Files\Selkies`, **Selkies password** in the Start menu, and the key `HKLM\Software\Selkies` | Always | With its removal |
 | The service `Selkies`, which starts with Windows and starts the server as somebody signs in | Only if you tick it, or name `Service` | With its removal, or `service uninstall` |
 | Two inbound firewall rules for this program, in private networks | Only if you tick it, or name `Firewall` | With its removal |
+| `selkies-camera.dll` in the same folder, and its class under `HKLM\Software\Classes\CLSID` | Only if you tick it, or name `Camera` | With its removal |
 
 It installs no driver, no sound or display device, and no certificate into Windows' store. The server, once it runs:
 
 - keeps its own files in `%LOCALAPPDATA%\Selkies` of the user, listed under [Files](#files);
 - keeps the display on while a page streams, and makes a virtual monitor the primary display where a driver for one is installed, until the last page leaves ([Displays](#displays));
 - changes the settings of a Virtual Display Driver only from **Manage displays**, as administrator;
+- adds a camera to those of the user while a page sends its webcam, where the installer brought it ([Webcam](#webcam));
 - turns the host's monitors black and its keyboard and mouse off only with `--privacy-screen`;
 - shows the prompts for administrator rights only with `--secure-desktop`, and then sets a policy of Windows for the moment of each `Ctrl+Alt+Del` ([more](#the-lock-screen-and-prompts-for-administrator-rights)).
 
@@ -70,15 +73,15 @@ The server has no telemetry and looks for no updates. It answers the browsers th
 
 ### Without a dialog
 
-In a prompt started as administrator, `Service` and `Firewall` name the two choices:
+In a prompt started as administrator, `Service`, `Firewall`, and `Camera` name the choices:
 
 ```
-msiexec /i selkies-<version>-x86_64.msi ADDLOCAL=Selkies,Service,Firewall /qn
+msiexec /i selkies-<version>-x86_64.msi ADDLOCAL=Selkies,Service,Firewall,Camera /qn
 ```
 
 Add `/l*v selkies.log` for a log. Where the service cannot be installed, nothing is, and the Application log of the Event Viewer says why.
 
-An upgrade keeps them and needs no `ADDLOCAL`; `REMOVE=Service` or `REMOVE=Firewall` takes one back. Where the service runs a copy of the program from another folder, the installer stops and says so. For a server with other arguments, leave `Service` out and install the service [with your own](#as-a-service), or change the one that is there: remove it with `service uninstall` and install it again. The rule alone, added to a service that is there, leaves the service answering the same computer only, so install it again with `--public --enable-https`. The installer takes no password, since its log holds what it is given.
+An upgrade keeps them and needs no `ADDLOCAL`; `REMOVE=Service`, `REMOVE=Firewall`, or `REMOVE=Camera` takes one back, and `ADDLOCAL=Camera` adds the camera to a Selkies that is installed. Where the service runs a copy of the program from another folder, the installer stops and says so. For a server with other arguments, leave `Service` out and install the service [with your own](#as-a-service), or change the one that is there: remove it with `service uninstall` and install it again. The rule alone, added to a service that is there, leaves the service answering the same computer only, so install it again with `--public --enable-https`. The installer takes no password, since its log holds what it is given.
 
 The folder is fixed, because the service runs what is in it as SYSTEM. For the same reason the installer refuses a `C:\Program Files\Selkies` that it did not make itself: remove a service that runs from there, move the folder elsewhere, and start again.
 
@@ -155,6 +158,7 @@ It does not hide the lock screen and the prompts for administrator rights, which
 | Streaming modes | [WebSockets, WebTransport, and WebRTC](components/index.md#transport-protocols) as on Linux; the firewall rule of the installer covers the UDP ports of the last two |
 | Desktop audio | What every playback device plays (before Windows 11 and with surround sound the default one alone), or the one alone that `--audio-device-name` names by its endpoint ID |
 | Microphone | Played into a virtual cable, which applications record |
+| Webcam | On Windows 11, a camera that applications find beside the others, [where the installer brought it](#webcam) |
 | Keyboard and pointer | `SendInput`, with Unicode input for characters the layout lacks |
 | Pen | A Windows pen with pressure, tilt, twist, barrel button, and eraser, from Windows 10 version 1809 on; the mouse before it |
 | Touch | A touchscreen of ten contacts, from Windows 10 version 1809 on, while the page is in [direct touch](usage.md#touch); the mouse before it |
@@ -166,7 +170,22 @@ It does not hide the lock screen and the prompts for administrator rights, which
 | Recording | One file with picture and sound, over `/api/recording` |
 | Access control | [Secure mode](secure-mode.md) and basic authentication as on Linux |
 
-Not there yet: a virtual camera for the client's webcam, forwarding of USB devices, the accessibility API, and the dashboard's application catalog.
+Not there yet: forwarding of USB devices, the accessibility API, and the dashboard's application catalog.
+
+## Webcam
+
+On Windows 11 the webcam of a client is a camera of the computer, **Selkies Virtual Camera**, which needs no driver. Two things turn it on:
+
+- Tick **Bring a camera for applications** in the installer. To add it later, run `msiexec /i selkies-<version>-x86_64.msi ADDLOCAL=Camera` with the installer of the version you have, in a prompt started as administrator, and restart the server.
+- Start the server with `--webcam-enabled=true`, and turn the webcam on in the page.
+
+The camera is there while a page sends its webcam, and goes 10 seconds after the last picture or with the server. An application that has it open then finds it unplugged. With `--webcam-on-start=demand` it is always there, and a page is asked for its webcam once an application opens it.
+
+`--webcam-width` and `--webcam-height` set the size of its picture, up to 4096 a side; applications get it as NV12 or YUY2 at 30 pictures a second. `--webcam-pixel-format`, `--webcam-device`, and `--webcam-socket-path` have no effect on Windows.
+
+Only applications of the user the server runs as see the camera, those the camera settings of Windows let use one. There, under **Privacy & security**, **Camera**, desktop apps have to be allowed for the server to make it. Windows' own camera service gets the pictures from the server over a pipe that only that service's account and SYSTEM may open.
+
+The page shows the webcam's switch disabled, as not available on this host, on Windows 10, on an edition without the media features, and where the installer did not bring the camera, as with a server that runs from the single file alone. The log says which.
 
 ## Displays
 

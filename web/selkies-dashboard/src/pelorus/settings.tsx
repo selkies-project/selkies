@@ -214,7 +214,7 @@ function ModelForm({ base, list, form, setForm, onDone, onCancel }: {
         <Toggle id={`${id}-vision`} label={t("pelorus.vision")} checked={draft.vision} onChange={(vision) => set({ vision })} />
         <Toggle id={`${id}-default`} label={t("pelorus.default")} checked={draft.default} onChange={(value) => set({ default: value })} />
       </div>
-      {error && <div className="rounded-lg border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm">{error}</div>}
+      {error && <div role="alert" className="rounded-lg border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm">{error}</div>}
       <div className="flex justify-end gap-2 border-t border-border pt-4">
         {onCancel && <Button type="button" variant="outline" onClick={onCancel}>{t("pelorus.back")}</Button>}
         <Button type="submit" disabled={busy}>{t("pelorus.save")}</Button>
@@ -263,7 +263,7 @@ export function ModelSettings({ base, list, onChanged, onClose }: ModelSettingsP
             <div className="flex min-w-0 flex-1 flex-col gap-1">
               <div className="flex min-w-0 items-center gap-2">
                 <span className="truncate font-medium">{config.name}</span>
-                {config.default && <Star className="size-3.5 shrink-0 fill-current text-amber-500" aria-label={t("pelorus.default")} />}
+                {config.default && <Star className="size-3.5 shrink-0 fill-current text-amber-500" role="img" aria-label={t("pelorus.default")} />}
                 {!config.usable && <Badge variant="destructive">{t("pelorus.incomplete")}</Badge>}
                 {!config.editable && <Badge variant="secondary">{t("pelorus.fromServer")}</Badge>}
                 {config.sealed && <SealedBadge sealed={config.sealed} />}
@@ -276,15 +276,15 @@ export function ModelSettings({ base, list, onChanged, onClose }: ModelSettingsP
             </div>
             {config.editable && (
               <div className="flex shrink-0 gap-1">
-                <Button variant="ghost" size="icon-sm" title={t("pelorus.edit")} aria-label={t("pelorus.edit")} onClick={() => setForm(formFor(config, list))}><Pencil /></Button>
-                <Button variant="ghost" size="icon-sm" className="hover:text-destructive" title={t("pelorus.delete")} aria-label={t("pelorus.delete")}
+                <Button variant="ghost" size="icon-sm" title={t("pelorus.edit")} aria-label={`${t("pelorus.edit")}: ${config.name}`} onClick={() => setForm(formFor(config, list))}><Pencil /></Button>
+                <Button variant="ghost" size="icon-sm" className="hover:text-destructive" title={t("pelorus.delete")} aria-label={`${t("pelorus.delete")}: ${config.name}`}
                   onClick={() => void remove(config)}><Trash2 /></Button>
               </div>
             )}
           </div>
         ))}
       </div>
-      {error && <div className="rounded-lg border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm">{error}</div>}
+      {error && <div role="alert" className="rounded-lg border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm">{error}</div>}
       <div className="flex justify-end gap-2 border-t border-border pt-4">
         {onClose && <Button variant="outline" onClick={onClose}>{t("pelorus.back")}</Button>}
         <Button onClick={() => setForm(newForm())}><Plus />{t("pelorus.add")}</Button>

@@ -697,11 +697,14 @@ test('held-soft-key', async () => {
             const control = page.locator('[data-soft-keys] button', { hasText: 'CTRL' }).first();
             const look = (): Promise<string | null> => control.getAttribute('class');
             const idle = await look();
+            const told = (): Promise<string | null> => control.getAttribute('aria-pressed');
+            const idleTold = await told();
             await control.click();
             await sleep(300);
             const held = await look();
             const holds = async (): Promise<unknown> => js(page, "Object.values(window.webrtcInput._keyDownList).length");
             res.check('the soft Control is held and shows it', held !== idle && (await holds()) === 1, await holds());
+            res.check('and tells a screen reader', idleTold === 'false' && (await told()) === 'true', [idleTold, await told()]);
             await js(page, "window.dispatchEvent(new Event('blur'))");
             await sleep(300);
             res.check('the page losing the focus releases it, and it shows released', (await look()) === idle && (await holds()) === 0, await holds());

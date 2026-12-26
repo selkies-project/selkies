@@ -64,7 +64,8 @@ const RETRY_MAX_MS = 1000;
  * Callbacks are assigned as properties: `onstatus`, `ondebug`, and `onerror`
  * receive messages, `onsdp` an `RTCSessionDescription`, `onice` an
  * `RTCIceCandidate`, `ondisconnect` whether the app should reconnect,
- * `onshowalert` a reason to show the user, `onfatalretry` replaces the
+ * `onshowalert` a reason to show the user and whether it is a verdict on this
+ * client (4000) rather than another's connection, `onfatalretry` replaces the
  * page reload after repeated failures, `resumable` says whether a cut
  * socket's session is worth resuming, and `onresumed` follows a resume.
  */
@@ -174,7 +175,7 @@ export class WebRTCSignaling {
 
     display_position: string;
 
-    onshowalert: ((message: string) => void) | null = null;
+    onshowalert: ((message: string, verdict: boolean) => void) | null = null;
 
     /**
      * @param server Signaling WebSocket URL.
@@ -451,10 +452,10 @@ export class WebRTCSignaling {
         this._intentional_close = false;
         if (this.ondisconnect !== null) {
             if (event.code === 4000) {
-                if (this.onshowalert !== null) this.onshowalert(event.reason);
+                if (this.onshowalert !== null) this.onshowalert(event.reason, true);
             } else if (event.code === 4001) {
                 if (this.onshowalert !== null) {
-                    this.onshowalert(event.reason || 'Session superseded by a new connection. Reload to take over.');
+                    this.onshowalert(event.reason || 'Session superseded by a new connection. Reload to take over.', false);
                 }
             } else if ((event.code === 1000 || event.code === 1001) && intentional) {
                 this.ondisconnect(false);

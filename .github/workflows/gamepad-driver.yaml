@@ -59,6 +59,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # A Windows with nothing installed has no C runtime for the program to find
+          $env:RUSTFLAGS = '-C target-feature=+crt-static'
           $built = cargo test --locked -p selkies-pads --features client --test installed --no-run --message-format json
           if ($LASTEXITCODE -ne 0) { throw 'the tests do not build' }
           $program = $built | ConvertFrom-Json | Where-Object executable | Select-Object -Last 1 -ExpandProperty executable

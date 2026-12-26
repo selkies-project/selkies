@@ -5351,6 +5351,7 @@ dependencies = [
  "regex",
  "rmp-serde",
  "rustls",
+ "selkies-camera",
  "selkies-confine",
  "selkies-display-agent",
  "selkies-draw",
@@ -5416,6 +5417,15 @@ dependencies = [
  "url",
  "winit",
  "zune-jpeg",
+]
+
+[[package]]
+name = "selkies-camera"
+version = "0.0.0"
+dependencies = [
+ "selkies-winsec",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

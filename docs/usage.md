@@ -13,6 +13,8 @@ description: Keyboard shortcuts, clipboard, file transfers, the microphone and w
 
 **Open Side Menu: `Control + Shift + M` or the Side Menu Button**
 
+**Keyboard to the Side Menu and Back: `Control + Alt + Shift + M` (`Control + Command + Shift + M` on a Mac or an iPad)**
+
 **On-Screen Touch Gamepad: `Control + Shift + G`**
 
 Fullscreen mode is available with the shortcut `Control + Shift + F`, or by pressing the fullscreen button in the side menu. It leaves the pointer and the keyboard to the browser, so the side menu and its button stay usable, and `Escape` leaves it.
@@ -23,7 +25,7 @@ The cursor can be locked into the web interface using `Control + Shift + Left Cl
 
 Locked movement is relayed to the remote desktop as-is, so the only acceleration applied to it is your own machine's. The client asks the browser for raw mouse movement to leave that curve out, which is what games and 3D applications expect; browsers offer it on Windows, and refuse it on Linux and Android, where locked movement keeps the local acceleration curve. macOS offers it too but is not asked by default, because its curve is what carries a slow hand across the remote screen and the client has nothing to put in its place, which makes the pointer feel heavy. The **Raw pointer motion** toggle in the screen settings decides either way, on any platform; the choice is kept per browser, and `--raw-pointer-motion` sets the deployment's default or locks it.
 
-The side menu is available by clicking the small button on the right side of the interface, or by using the shortcut `Control + Shift + M`; gaming mode is the one mode that hides both.
+The side menu is available by clicking the small button on the right side of the interface, or by using the shortcut `Control + Shift + M`; gaming mode is the one mode that hides both. The shortcut leaves the keyboard to the session, so you can type on beside the open menu. `Control + Alt + Shift + M` moves the keyboard to the menu, opening it if needed, for use without a mouse; pressed again there, it returns the keyboard to the session. On a Mac or an iPad `Command` in place of `Alt` does the same, since VoiceOver keeps the chord with `Option` for itself.
 
 `Control + Shift + G` toggles the on-screen touch gamepad overlay (the [Universal Touch Gamepad](components/web-client.md#universal-touch-gamepad)), which is also available from the side menu. Where the device reports its motion (a phone or tablet; iOS asks for the permission at the first touch with the gamepad on the screen), the touch gamepad's pad carries it as an accelerometer and a gyroscope, which games read through SDL or evdev the way they read a DualSense's: the device held in front of you is the controller, screen up. This needs the Input Interposer the container images preload; kernel gamepads (`--uinput-gamepad`) have no motion. On Windows the pad is a DualShock 4 meanwhile, and the color a game gives its light bar rings the touch gamepad's settings icon.
 
@@ -183,7 +185,7 @@ A caller drives the desktop with the session user's full authority, so these rou
 Both send a local device into the session, are off by default, and need a secure context (HTTPS, or `localhost`) before the browser hands the device over. Each is toggled from the side menu while the session runs.
 
 - **Microphone** (`--microphone-enabled` / `SELKIES_MICROPHONE_ENABLED`) publishes the browser's microphone as an ordinary PulseAudio source in the session, so applications record it like any capture device. It rides the audio path, so `--audio-enabled=false` disables it as well.
-- **Webcam** (`--webcam-enabled` / `SELKIES_WEBCAM_ENABLED`) publishes the browser's camera as a V4L2 capture device. How applications reach it, and what each of its sinks needs, is in [V4L2 Interposer](components/v4l2-interposer.md).
+- **Webcam** (`--webcam-enabled` / `SELKIES_WEBCAM_ENABLED`) publishes the browser's camera as a V4L2 capture device, or on Windows 11 as [a camera of the computer](windows.md#webcam). How applications reach it, and what each of its sinks needs, is in [V4L2 Interposer](components/v4l2-interposer.md).
 
 ## Media Player
 
@@ -211,7 +213,7 @@ The connection is encrypted by `wss://`, and on a server that has VeNCrypt with 
 
 With `--vnc-username` set, only such an encrypted connection is taken. A Mac with Screen Sharing, or a Windows server with MS-Logon II, asks for a user name without encrypting anything; `--vnc-weak-login=true` (`SELKIES_VNC_WEAK_LOGIN`) gives the user name and the password to such a server all the same. Neither login shows that it is the server that asks, so whoever can answer in its place gets the password, usually that of an account of the machine, and MS-Logon II hides it from nobody who reads the connection. Turn it on only where the connection runs through a tunnel or over a network of your own.
 
-A server that goes away is connected to again, with its last picture shown meanwhile; one that refuses the password is not tried again.
+A machine that is not up yet, or whose server goes away, is tried again for as long as a page is open, after half a second at first and every half a minute at last, with its last picture shown meanwhile where there was one. One that refuses the login, or shows a certificate that is not accepted, is not tried again.
 
 ## Command-Line Options and Environment Variables
 

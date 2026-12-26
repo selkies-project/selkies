@@ -59,7 +59,7 @@ export function NoGamepadsNotice() {
     if (!shown) return null;
     return (
         <p
-            role="status"
+            role="alert"
             className="no-gamepads-notice"
             style={{
                 position: 'fixed',
@@ -107,13 +107,17 @@ export default function PlayerGamepadButton({ touchOnly = false, isActive, onTog
         return () => window.removeEventListener("touchstart", detectTouch);
     }, [hasDetectedTouch]);
 
-    // Without a dashboard around it, the page hears of the host here.
+    // Without a dashboard around it, the page hears of the host here, what the core said before included.
     const [hostGamepads, setHostGamepads] = React.useState(true);
-    React.useEffect(() => onCoreMessage((message) => {
-        if (message.type === "serverSettings") {
-            setHostGamepads(computeRenderableSettings(serverSettingsOf(message.payload)).hostGamepads);
-        }
-    }), []);
+    React.useEffect(() => {
+        const off = onCoreMessage((message) => {
+            if (message.type === "serverSettings") {
+                setHostGamepads(computeRenderableSettings(serverSettingsOf(message.payload)).hostGamepads);
+            }
+        });
+        if (!isControlled) delete window.__SELKIES_EARLY__;
+        return off;
+    }, [isControlled]);
 
     const physicalPad = usePhysicalGamepad();
     const [corner, setCorner] = React.useState(start);

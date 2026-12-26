@@ -24,7 +24,7 @@
  */
 import { join } from 'node:path';
 import vm from 'node:vm';
-import { H264_RTP_MACROBLOCKS, STREAM_SIDE_CAP, capCssForStream, capStreamSize, floorStreamSize } from '../../web/selkies-web-core/lib/stream-density.ts';
+import { H264_RTP_MACROBLOCKS, STREAM_SIDE_CAP, capCssForStream, capStreamSize, centeredOffset, floorStreamSize } from '../../web/selkies-web-core/lib/stream-density.ts';
 import { codecOfEncoder } from '../../web/selkies-web-core/lib/wire-codecs.ts';
 import { CORE, WEB, declaration, literal, readSource } from './core_source.ts';
 import type { StandIn } from './stand_in.ts';
@@ -173,6 +173,7 @@ const noop = (): void => {};
         streamDensity: () => dpr,
         alignResolution: align16,
         videoElement: videoEl,
+        centeredOffset,
         updateVideoImageRendering: noop,
         console: { log: noop },
     });
@@ -196,6 +197,7 @@ const noop = (): void => {};
         isSharedMode: false,
         streamDensity: () => dpr,
         alignResolution: align16,
+        centeredOffset,
         canvasGeomDirty: false,
         lastDrawnJpegStripeFrameId: {},
         syncWireGeom: noop,
@@ -210,6 +212,18 @@ const noop = (): void => {};
         canvasEl.width === 1360 && canvasEl.height === 768
         && Math.abs(wsDeviceW - 1360) < 1e-6 && Math.abs(wsDeviceH - 768) < 1e-6,
         { buf: [canvasEl.width, canvasEl.height], style: canvasStyle, device: [wsDeviceW, wsDeviceH] });
+
+    // A window that leaves an odd number of device pixels around the picture, and one smaller than it.
+    for (const [ratio, clientWidth, clientHeight] of [[1, 1401, 801], [1.5, 1001, 601], [2, 700, 400], [1, 901, 601]]) {
+        Object.assign(container, { clientWidth, clientHeight });
+        Object.assign(window, { devicePixelRatio: ratio });
+        applyManualStyle(1366, 768, false);
+        applyManualCanvasStyle(1366, 768, false);
+        const at = [videoStyle.left, videoStyle.top, canvasStyle.left, canvasStyle.top].map((v) => Number.parseFloat(v) * ratio);
+        const centered = [clientWidth * ratio - 1360, clientHeight * ratio - 768].map((v) => v / 2);
+        check(`an exact manual box in ${clientWidth}x${clientHeight} at a ratio of ${ratio} is centered from a whole device pixel, over both transports`,
+            at.every((v, i) => Math.abs(v - Math.round(v)) < 1e-6 && centered[i % 2] - v >= 0 && centered[i % 2] - v < 1), at);
+    }
 }
 
 // 4. Message ordering on `force_aligned_resolution` toggle: `SETTINGS` must

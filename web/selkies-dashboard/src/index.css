@@ -351,7 +351,7 @@ html[data-embed="1"] #playButton {
 .display-manager-mode-buttons { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; }
 .display-manager-status { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.72rem; color: var(--muted-foreground); }
 .display-manager-status-dot { width: 0.45rem; height: 0.45rem; border-radius: 999px; background: var(--muted-foreground); }
-.display-manager-status.is-online { color: var(--color-green-600, #16a34a); }
+.display-manager-status.is-online { color: var(--stat-good); }
 .display-manager-status.is-online .display-manager-status-dot { background: var(--color-green-500, #22c55e); }
 .display-manager-resolution-list {
   display: grid;
@@ -719,3 +719,46 @@ html[data-translucency="3"] {
 html[data-translucency="1"] :where(.edge-glass, .toolbar, .sidebar, .chrome-panel, [data-slot=card], [data-slot=menu-popup], [data-slot=menu-sub-content], [data-slot=dialog-content], [data-slot=tooltip-content]) { backdrop-filter: blur(6px); }
 html[data-translucency="2"] :where(.edge-glass, .toolbar, .sidebar, .chrome-panel, [data-slot=card], [data-slot=menu-popup], [data-slot=menu-sub-content], [data-slot=dialog-content], [data-slot=tooltip-content]) { backdrop-filter: blur(10px); }
 html[data-translucency="3"] :where(.edge-glass, .toolbar, .sidebar, .chrome-panel, [data-slot=card], [data-slot=menu-popup], [data-slot=menu-sub-content], [data-slot=dialog-content], [data-slot=tooltip-content]) { backdrop-filter: blur(14px); }
+
+/* A user who asked the system for less motion gets each panel, menu, and
+   switch where it ends up, at once. A spinner turns on: it is the sign that
+   something runs. */
+@media (prefers-reduced-motion: reduce) {
+  :is(#dashboard-root, [data-base-ui-portal]) :not(.animate-spin),
+  :is(#dashboard-root, [data-base-ui-portal]) ::before,
+  :is(#dashboard-root, [data-base-ui-portal]) ::after {
+    transition-duration: 0s !important;
+    animation-duration: 0s !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+
+/* A system's high contrast (Windows' contrast themes) draws every surface in
+   its own few colors and drops shadows and fills, which are what marks the
+   focus, a switch that is on, and a slider's track: the focus gets an outline,
+   a choice that is on the system's color for one, and a switch and a slider
+   keep their own. */
+@media (forced-colors: active) {
+  :is(#dashboard-root, [data-base-ui-portal], [data-sonner-toaster]) :focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px;
+  }
+  #dashboard-root .display-grid-cell > :focus-visible {
+    outline-offset: -2px;
+  }
+  .range-slider,
+  [data-slot="switch"],
+  [data-slot="menu-checkbox-item"] [data-checked],
+  [data-slot="menu-checkbox-item"] [data-unchecked] {
+    forced-color-adjust: none;
+  }
+  [aria-pressed="true"],
+  [aria-current]:not([aria-current="false"]),
+  [role="tab"][aria-selected="true"],
+  [role="option"][aria-selected="true"] {
+    forced-color-adjust: none;
+    background: Highlight !important;
+    color: HighlightText !important;
+  }
+}

@@ -33,6 +33,13 @@ use super::pacing::Segments;
 /// stand the client's first hop full beside the session, or, where the clamp found at its
 /// first piece is small, stall it at that clamp: the kernel raises a clamp only as its
 /// tuning grows the buffer, and does not grow one already past what the clamp lets through.
+///
+/// A clamp set while the window stands at zero, where a sender faster than the allowance keeps
+/// it, shuts the socket for good on Linux 5.15 to 6.6 (mended in 6.1.68 and 6.6.7, in no 5.15):
+/// no read opens the window again. So the clamp is set only where the kernel tells that the
+/// window is open ([`Window::offered`]). A kernel that does not tell, before Linux 6.2, has it
+/// raised out of the way instead ([`Window::raise_clamp`]) and the window held by the buffer
+/// alone, half of which is all it advertises, or by the raised clamp where that is less.
 pub(super) struct Window {
     fd: RawFd,
     pub(super) mss: u32,
@@ -138,6 +145,9 @@ impl Window {
         let mut wanted = libc::c_int::try_from(window).unwrap_or(libc::c_int::MAX);
         wanted = self.most.map_or(wanted, |most| wanted.min(most));
         if wanted > 0 && (window != self.set || !self.held) {
+            if !self.held && self.offered().is_none() {
+                self.raise_clamp();
+            }
             // The kernel keeps twice what it is asked for, for its own bookkeeping, and no
             // more than its limit for a process: short of twice, the buffer is that limit,
             // which holds the window there and is not asked past again. A buffer the kernel
@@ -159,6 +169,7 @@ impl Window {
             }
         }
         if self.held
+            && self.offered().is_some_and(|offered| offered > 0)
             && socket_option(self.fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP) != Some(wanted)
         {
             set_socket_option(self.fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, wanted);
@@ -166,8 +177,22 @@ impl Window {
         self.set = window;
     }
 
+    /// Raise the clamp where setting it could shut the window for good. An accepted socket has its
+    /// first buffer's, and keeps it once the process sizes the buffer. A low-water mark takes a
+    /// buffer the process has not sized along with it, the clamp too, and leaves what the socket
+    /// may advertise alone; it is back at one byte before anything waits. The clamp ends at the
+    /// most the kernel's own tuning gives one, half of the greatest `net.ipv4.tcp_rmem`: 3 MiB
+    /// as the kernel comes, past which a hold goes only where `net.core.rmem_max` was raised.
+    fn raise_clamp(&self) {
+        for mark in [libc::c_int::MAX, 1] {
+            set_socket_option(self.fd, libc::SOL_SOCKET, libc::SO_RCVLOWAT, mark);
+        }
+    }
+
     /// Hand the socket back to the kernel: the buffer's sizing, which grows it from where it
-    /// stands for what flows, and the clamp as it was found.
+    /// stands for what flows, and the clamp as it was found, where a hold sets it. Where the
+    /// window stands at zero both are raised instead ([`Window::raise_clamp`]): with the hold's
+    /// clamp left on it, the socket could stay at that window.
     fn loosen(&mut self) {
         if let Some(locks) = socket_option(self.fd, libc::SOL_SOCKET, SO_BUF_LOCK) {
             set_socket_option(
@@ -177,20 +202,27 @@ impl Window {
                 locks & !SOCK_RCVBUF_LOCK,
             );
         }
-        set_socket_option(
-            self.fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_WINDOW_CLAMP,
-            self.was.0,
-        );
+        match self.offered() {
+            // The first hold has raised it.
+            None => {}
+            Some(0) => self.raise_clamp(),
+            Some(_) => {
+                set_socket_option(
+                    self.fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_WINDOW_CLAMP,
+                    self.was.0,
+                );
+            }
+        }
         self.held = false;
     }
 
     /// Give the window back as it was found: the buffer no smaller than it was, or than a
     /// process may size one (`net.core.rmem_max`, past which only the kernel's own tuning
-    /// grows it back), its sizing the kernel's, the clamp its value. A hold loosened since
-    /// leaves the buffer where it sized it, or where the kernel's tuning has grown it from
-    /// there, which is left as it is.
+    /// grows it back), its sizing the kernel's, the clamp its value, or both more where the
+    /// window stands at zero ([`Window::loosen`]). A hold loosened since leaves the buffer where
+    /// it sized it, or where the kernel's tuning has grown it from there, which is left as it is.
     pub(super) fn release(&mut self) {
         if self.set == 0 {
             return;
@@ -229,4 +261,12 @@ pub(super) fn set_socket_option(
     let len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap_or(4);
     // SAFETY: setsockopt reads `len` bytes of the int it is given.
     unsafe { libc::setsockopt(fd, level, option, (&raw const value).cast(), len) == 0 }
+}
+
+/// Whether a hold or a release has left the clamp of the socket `fd` at `at`: past it where the
+/// kernel does not tell the window, the clamp raised out of its way for good there.
+#[cfg(test)]
+pub(super) fn clamped(fd: RawFd, at: libc::c_int) -> bool {
+    let clamp = socket_option(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP);
+    clamp == Some(at) || clamp > Some(at) && tcp_info(fd, [TCPI_RCV_WND]).is_none()
 }

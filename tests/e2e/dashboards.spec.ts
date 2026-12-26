@@ -28,7 +28,9 @@ import {
 } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
+import { standInMonitors } from '../lib/monitors.ts';
 import { WIRE_TAP_JS } from '../lib/page.ts';
+import { type Decoded, decodePng, rgbAt } from '../lib/png.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 const ev = <T>(page: Page, script: string): Promise<T> => within(page.evaluate<T>(script));
@@ -626,6 +628,34 @@ async function clipboardImageCheck(page: Page, res: Checks, dashboard: string): 
 const hidePad = (page: Page): Promise<void> => post(page, { type: 'TOUCH_GAMEPAD_VISIBILITY', payload: { visible: false, targetDivId: 'touch-gamepad-host' } });
 
 /**
+ * A host without a camera for its applications (`webcam_available`, which only a Windows one says)
+ * keeps the webcam's switch, disabled, and the switch says why. The settings come back after it.
+ */
+async function hostWithoutWebcamCheck(page: Page, res: Checks, dashboard: string): Promise<void> {
+    const told = { type: 'serverSettings', payload: await ev<Record<string, unknown>>(page, 'window.__serverSettings') };
+    await post(page, { ...told, payload: { ...told.payload, webcam_enabled: { value: true, locked: false }, webcam_available: { value: false } } });
+    await sleep(500);
+    const missing = 'Webcam not available on this host';
+    let disabled: boolean;
+    if (dashboard === 'default') {
+        const wasOpen = await sidebarIsOpen(page);
+        if (!wasOpen) await toggleDashboard(page, 600);
+        disabled = await page.locator(`.sidebar-action-buttons button[aria-label="${missing}"]`).isDisabled({ timeout: 3000 }).catch(() => false);
+        if (!wasOpen) await toggleDashboard(page, 600);
+    } else {
+        const menu = await barTool(page, 'button[aria-label="Menu"]');
+        await menu?.click();
+        await sleep(600);
+        disabled = (await page.locator(`[role="menuitemcheckbox"][title="${missing}"]`).getAttribute('aria-disabled', { timeout: 3000 }).catch(() => null)) === 'true';
+        await page.keyboard.press('Escape');
+        await sleep(300);
+    }
+    res.check(`${dashboard}: a host without a camera keeps the webcam's switch disabled, and says why`, disabled, disabled);
+    await post(page, told);
+    await sleep(500);
+}
+
+/**
  * A host without a gamepad driver (`gamepads_available` in the server's settings, which only a
  * Windows one says) is said to have none where the pads are set up, and the switches and the touch
  * gamepad, which would do nothing, are gone. The settings the page holds come back after it.
@@ -906,6 +936,7 @@ async function dashBlock(host: Host, dashboard: string): Promise<Checks> {
         }
         await touchGamepadLayerCheck(page, res, dashboard);
         await hostWithoutGamepadsCheck(page, res, dashboard);
+        await hostWithoutWebcamCheck(page, res, dashboard);
         await resizeCheck(page, res, dashboard);
         await clipboardImageCheck(page, res, dashboard);
 
@@ -2508,12 +2539,12 @@ async function layoutToggleBlock(host: Host): Promise<Checks> {
 const tappedSidebar = (host: Host, label: string, run: (page: Page) => Promise<void>): Promise<void> => tapped(host, label, 'default', run);
 
 /** The same in any layout. */
-async function tapped(host: Host, label: string, layout: string, run: (page: Page) => Promise<void>): Promise<void> {
+async function tapped(host: Host, label: string, layout: string, run: (page: Page) => Promise<void>, options: Parameters<Browser['newContext']>[0] = {}): Promise<void> {
     const url = await dashboardServer(host, label, layout);
     try {
         const browser = await launchChromium();
         try {
-            const ctx = await modeContext(browser, 'websockets');
+            const ctx = await modeContext(browser, 'websockets', options);
             await ctx.addInitScript({ content: WIRE_TAP_JS });
             const page = await ctx.newPage();
             await page.goto(url, { waitUntil: 'load' });
@@ -2679,6 +2710,324 @@ async function failedFolderBlock(host: Host): Promise<Checks> {
         await sleep(500);
         res.check('the prompt lists the folder above one that failed', (await denied.count()) === 0 && (await page.getByRole('option').count()) === 4);
     });
+    return res;
+}
+
+/** The keys of the session's file list: the arrows walk it, Home and End go to its ends, and Tab goes on as from any button. */
+async function fileListKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('file-list-keys');
+    await tappedSidebar(host, 'file-list-keys', async (page) => {
+        await standInFolders(page);
+        await post(page, { type: 'fileDialog', request: { id: 'e2e', mode: 'open', title: '', name: '', multiple: false, directory: false, accept: [], accept_label: '' } });
+        await page.getByRole('button', { name: 'Session files' }).click();
+        await page.getByRole('option').first().focus();
+        const steps: string[] = [];
+        for (const key of ['ArrowDown', 'End', 'ArrowDown', 'ArrowUp', 'Home', 'ArrowUp', 'Tab']) {
+            await page.keyboard.press(key);
+            steps.push(await ev<string>(page, 'document.activeElement?.textContent ?? ""'));
+        }
+        res.check('the arrows walk it, Home and End go to its ends, and Tab goes on', steps.join() === 'slow/,constructor/,constructor/,late/,locked/,locked/,slow/', steps);
+    });
+    return res;
+}
+
+/** The diagnostics scroll from the keyboard in WebKit, which makes no scrolling box a stop of Tab by itself. */
+async function scrollKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('scroll-keys');
+    const url = await dashboardServer(host, 'scroll-keys', 'default');
+    try {
+        const browser = await launchBrowser('webkit');
+        try {
+            const page = await (await modeContext(browser, 'websockets', { viewport: { width: 1000, height: 500 } })).newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            await waitWsVideo(page);
+            await sidebarSection(page, 'Stats');
+            await page.locator('.sidebar button:has-text("Export diagnostics")').click();
+            const text = page.getByRole('dialog').locator('pre');
+            await text.filter({ hasText: '{' }).waitFor({ timeout: 15000 });
+            const top = (): Promise<number> => text.evaluate((pre) => pre.parentElement?.scrollTop ?? -1);
+            for (let i = 0; i < 6 && !(await top()); i++) {
+                await page.keyboard.press('Tab');
+                await page.keyboard.press('ArrowDown');
+                await sleep(300);
+            }
+            res.check('Tab comes to the diagnostics, and an arrow scrolls them', await top() > 0, await top());
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
+/**
+ * Keeps in `window.__told` each text that comes up in the page where a screen reader says it by itself: in a live region that is not turned off,
+ * and that was there before the text or is an alert. One that comes up with the text in it goes to `window.__missed`.
+ */
+const TOLD_JS = `(() => {
+    window.__told = [];
+    window.__missed = [];
+    let fresh = new Set();
+    const said = (node) => {
+        const element = node instanceof Element ? node : node.parentElement;
+        const region = element?.closest('[aria-live], [role="alert"], [role="status"]');
+        const text = (node.textContent ?? '').trim();
+        if (!region || region.getAttribute('aria-live') === 'off' || !text || !element.checkVisibility()) return;
+        (fresh.has(region) && !region.matches('[role="alert"]') ? window.__missed : window.__told).push(text);
+    };
+    new MutationObserver((changes) => {
+        fresh = new Set(changes.flatMap((change) => [...change.addedNodes]).flatMap((node) => node instanceof Element ? [node, ...node.querySelectorAll('*')] : []));
+        for (const change of changes) {
+            if (change.type === 'childList') change.addedNodes.forEach((node) => {
+                const own = node instanceof Element ? [node, ...node.querySelectorAll('*')] : [];
+                if (!own.length) said(node);
+                else for (const part of own) for (const text of part.childNodes) if (text.nodeType === Node.TEXT_NODE) said(text);
+            });
+            else if (change.type === 'characterData') said(change.target);
+            else if (change.target.matches('[role="status"]') && /\\bhidden\\b/.test(change.oldValue ?? '') && !change.target.classList.contains('hidden')) said(change.target);
+        }
+    }).observe(document, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class'], attributeOldValue: true });
+})()`;
+
+/** What comes up beside the keyboard is said: an upload as it starts and ends and not at every percent of it, a folder that fails, and the notices of a connection made and lost. */
+async function saidBlock(host: Host, mode: 'websockets' | 'webrtc'): Promise<Checks> {
+    const res = new Checks(`said-${mode}`);
+    const url = await dashboardServer(host, `said-${mode}`, 'default', mode);
+    let up = true;
+    try {
+        const browser = await launchChromium();
+        try {
+            const ctx = await modeContext(browser, mode);
+            await ctx.addInitScript({ content: TOLD_JS });
+            const page = await ctx.newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            await waitVideo(page, mode);
+            const first = await ev<string[]>(page, '[...window.__missed, ...window.__told]');
+            res.check('the page says that it connects', first.some((text) => text.startsWith('Connecting')), first);
+            const told = async (act: () => Promise<unknown>): Promise<string[]> => {
+                await ev(page, 'window.__told.length = 0');
+                await act();
+                await sleep(800);
+                return ev<string[]>(page, 'window.__told');
+            };
+            const upload = (status: string, progress = 0): Promise<void> => post(page, { type: 'fileUpload', payload: { status, fileName: 'a.txt', progress } });
+            const uploaded = await told(async () => {
+                await upload('start');
+                for (let percent = 10; percent <= 100; percent += 10) { await sleep(120); await upload('progress', percent); }
+                await upload('end');
+            });
+            res.check('an upload is said as it starts and as it ends, not at each percent', uploaded.length === 2 && !uploaded.some((text) => text.includes('%')), uploaded);
+            await upload('progress', 40);
+            await sleep(500);
+            const cdp = await ctx.newCDPSession(page);
+            const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+            await cdp.detach();
+            const names = nodes.filter((node) => !node.ignored && /a\.txt/.test(String(node.name?.value))).map((node) => [node.role?.value, node.name?.value, node.value?.value].join());
+            res.check('its percent is a progress bar\'s, with the file\'s name, and no text', names.join('|') === 'progressbar,Uploading a.txt...,40', names);
+            const poor = await told(() => ev(page, `(() => { Object.defineProperty(window.stream_client ??= {}, 'connection', { configurable: true, get: () => 'poor', set: () => undefined });
+                window.dispatchEvent(new Event('selkies-stream-stats')); })()`));
+            res.check('a connection that turns poor is said', poor.includes('Poor connection'), [poor, await ev(page, 'window.__missed')]);
+            await sidebarSection(page, 'Video Settings');
+            const picker = page.locator('#streamModeSelect');
+            const carried = "This page runs over the WebSocket: the network lets no WebTransport (UDP) through.";
+            const noted = await told(() => post(page, { type: 'streamTransport', mode: 'webtransport', reason: 'network' }));
+            res.check('why the stream is not over WebTransport is said once, and described with the picker', noted.join() === carried
+                && await picker.evaluate((select) => document.getElementById(select.getAttribute('aria-describedby') ?? '')?.textContent) === carried, [noted, await ev(page, 'window.__missed')]);
+            await post(page, { type: 'streamTransport', mode });
+            await standInFolders(page);
+            const manager = await openFileManager(page);
+            const denied = await told(() => manager.getByRole('button', { name: 'locked' }).first().click());
+            res.check('a folder that fails to open says why', denied.includes('Permission denied'), denied);
+            await closeDialogs(page);
+            // Over WebRTC the picture goes on without the server's socket, and no notice shows.
+            if (mode === 'webrtc') return res;
+            await ev(page, 'window.__told.length = 0');
+            up = false;
+            await host.stop();
+            const notice = page.locator('#status-display');
+            await notice.waitFor({ state: 'visible', timeout: 20000 });
+            await sleep(500);
+            const lost = await ev<string[]>(page, 'window.__told');
+            res.check('a lost connection is said', lost.length > 0, [lost, await notice.textContent()]);
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        if (up) await host.stop();
+    }
+    return res;
+}
+
+/** Collects in `window.__moved` what a transition or an animation moves. */
+const MOVES_JS = `(() => {
+    window.__moved = {};
+    const look = () => {
+        for (const run of document.getAnimations()) {
+            const target = run.effect?.target;
+            if (!target || target.matches('.animate-spin') || !(run.effect.getComputedTiming().duration > 1)) continue;
+            window.__moved[(run.animationName ?? run.transitionProperty) + ' ' + (target.getAttribute('class') ?? target.tagName).slice(0, 40)] = run.effect.getComputedTiming().duration;
+        }
+        requestAnimationFrame(look);
+    };
+    requestAnimationFrame(look);
+})()`;
+
+/** A user who asked the system for less motion: the dashboard opens and shuts without any, and one who did not sees it move. */
+async function lessMotionBlock(host: Host, layout: string): Promise<Checks> {
+    const res = new Checks(`less-motion-${layout}`);
+    for (const asked of ['reduce', 'no-preference'] as const) {
+        await tapped(host, `less-motion-${layout}-${asked}`, layout, async (page) => {
+            await ev(page, MOVES_JS);
+            if (layout === 'default') {
+                await sidebarOpen(page);
+                await sidebarSection(page, 'Shortcuts');
+                await page.locator('#keyboardShortcutsToggle').click();
+                await sidebarClose(page);
+            } else {
+                await openBarSettingsTab(page, 'Video');
+                // What a pseudo-element would move by moves with its element's state, so its time is read, not waited for.
+                const drawn = await ev<string[]>(page, `[...document.querySelectorAll('[role="tab"]')].map((tab) => getComputedStyle(tab, '::after').transitionDuration)`);
+                res.check(asked === 'reduce' ? 'nor does what is drawn after an element' : 'nor is what is drawn after an element still', drawn.length > 0 && drawn.every((time) => (time === '0s') === (asked === 'reduce')), drawn);
+                await barCloseMenus(page);
+                await (await barTool(page, 'button[aria-label="Menu"]'))?.click();
+            }
+            await sleep(500);
+            const moved = Object.keys(await ev<Record<string, number>>(page, 'window.__moved'));
+            res.check(asked === 'reduce' ? 'nothing moves for a user who asked for less motion' : 'and it moves for one who did not', (moved.length === 0) === (asked === 'reduce'), moved.slice(0, 5));
+        }, { reducedMotion: asked });
+    }
+    return res;
+}
+
+/** How far two colors are apart, in the channel they differ most. */
+const colorsApart = (one: [number, number, number], other: [number, number, number]): number => Math.max(...one.map((channel, i) => Math.abs(channel - other[i])));
+
+/** Under a system's high contrast, which drops shadows and fills: the focus shows, and so do a switch and a tile that are on, a slider's track and the tab in use. */
+async function highContrastBlock(host: Host, colorScheme: 'light' | 'dark'): Promise<Checks> {
+    const res = new Checks(`high-contrast-${colorScheme}`);
+    const shot = async (what: Locator): Promise<Decoded> => decodePng(await what.screenshot());
+    const inside = (image: Decoded): [number, number, number] => rgbAt(image, Math.round(image.width / 2), 5);
+    await tapped(host, `high-contrast-${colorScheme}`, 'default', async (page) => {
+        await sidebarOpen(page);
+        await sleep(500);
+        const [on, off] = [await shot(page.locator('.action-button[aria-pressed="true"]').first()), await shot(page.locator('.action-button[aria-pressed="false"]').first())];
+        res.check('a stream that is on looks unlike one that is off', colorsApart(inside(on), inside(off)) > 48, [inside(on), inside(off)]);
+        await sidebarSection(page, 'Shortcuts');
+        const toggle = page.locator('#keyboardShortcutsToggle');
+        await toggle.scrollIntoViewIfNeeded();
+        const looks: Decoded[] = [];
+        for (let i = 0; i < 2; i++) {
+            await toggle.click();
+            await page.mouse.move(900, 500);
+            await sleep(500);
+            looks.push(await shot(toggle));
+        }
+        const row = Math.round(looks[0].height / 2);
+        const apart = Array.from({ length: looks[0].width }, (_, x) => colorsApart(rgbAt(looks[0], x, row), rgbAt(looks[1], x, row))).filter((far) => far > 48).length;
+        res.check('a switch that is on looks unlike one that is off', apart > looks[0].width / 4, `${apart} of ${looks[0].width} pixels`);
+        await sidebarSection(page, 'Video Settings');
+        const slider = await shot(page.locator('#framerateSlider'));
+        const middle = Math.round(slider.height / 2);
+        const track = Array.from({ length: slider.width }, (_, x) => colorsApart(rgbAt(slider, x, middle), rgbAt(slider, 0, 0))).filter((far) => far > 48).length;
+        res.check('a slider shows its track', track > slider.width * 0.9, `${track} of ${slider.width} pixels`);
+        await page.locator('.sidebar-menu-button').focus();
+        const bare: string[] = [];
+        for (let i = 0; i < 14; i++) {
+            await page.keyboard.press('Tab');
+            const at = await ev<string>(page, `(() => { const e = document.activeElement, c = getComputedStyle(e); return c.outlineStyle !== 'none' && parseFloat(c.outlineWidth) >= 2 ? '' : (e.getAttribute('aria-label') ?? e.id) || e.className; })()`);
+            if (at) bare.push(at);
+        }
+        res.check('the focus is outlined wherever Tab leads', bare.length === 0, bare);
+        const stream = await ev<string>(page, "(() => { const e = document.getElementById('overlayInput'); e.focus(); return getComputedStyle(e).outlineStyle; })()");
+        res.check('and the stream is not, which has the keyboard most of the time', stream === 'none', stream);
+    }, { forcedColors: 'active', colorScheme });
+    await tapped(host, `high-contrast-tabs-${colorScheme}`, 'wish', async (page) => {
+        await openBarSettingsTab(page, 'Video');
+        await sleep(500);
+        const [used, other] = [await shot(page.locator('[role="tab"][aria-selected="true"]')), await shot(page.locator('[role="tab"][aria-selected="false"]').first())];
+        res.check('the settings tab in use looks unlike the others', colorsApart(inside(used), inside(other)) > 48, [inside(used), inside(other)]);
+    }, { forcedColors: 'active', colorScheme });
+    return res;
+}
+
+/** The way into the display switcher of the monitors' page, in the sidebar. */
+const SWITCHER = '.display-switch-trigger';
+
+/** The host's own monitors by the keyboard: the grid takes it and gives it back, and no button of the display manager loses it as it works. */
+async function monitorKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('monitor-keys');
+    const url = await dashboardServer(host, 'monitor-keys', 'default');
+    try {
+        const browser = await launchChromium();
+        try {
+            const ctx = await modeContext(browser, 'websockets');
+            await ctx.addInitScript({ content: WIRE_TAP_JS });
+            await standInMonitors(ctx, { displays: 2, liveCells: true });
+            const page = await ctx.newPage();
+            await page.goto(`${url}/monitors.html`, { waitUntil: 'load' });
+            await waitWsVideo(page);
+            await sleep(800);
+            const at = (): Promise<string> => ev<string>(page, `(() => { const e = document.activeElement; return e?.closest('.display-grid') ? \`grid: \${e.getAttribute('aria-label')}\` : e?.matches('${SWITCHER}') ? 'switcher' : \`\${e?.tagName} \${e?.id}\`; })()`);
+            const grid = page.locator('.display-grid');
+            const openGrid = async (): Promise<void> => {
+                await page.locator(SWITCHER).focus();
+                await page.keyboard.press('Enter');
+                await page.locator('.display-switcher-grid').waitFor({ timeout: 5000 });
+                await page.locator('.display-switcher-grid').focus();
+                await page.keyboard.press('Enter');
+                await grid.waitFor({ timeout: 5000 });
+            };
+            await sidebarOpen(page);
+            await openGrid();
+            await sleep(800);
+            res.check('the grid opened by the keyboard has it, on its first display', (await at()) === 'grid: Display 1', await at());
+            await page.frames().find((frame) => frame.url().includes('embed=1'))?.waitForFunction(() => document.getElementById('overlayInput') !== null, undefined, { timeout: 20000 }).catch(() => undefined);
+            await sleep(3000);
+            res.check('and keeps it as the pages in its cells start', (await at()) === 'grid: Display 1', await at());
+            await page.keyboard.press('Escape');
+            await sleep(500);
+            res.check('Escape closes it and leads back to the switcher', (await grid.count()) === 0 && (await at()) === 'switcher', [await grid.count(), await at()]);
+            if (!(await grid.count())) await openGrid();
+            await page.locator('.display-grid-cell > button').first().focus();
+            await page.keyboard.press('Enter');
+            await sleep(500);
+            res.check('the display it is on already leaves the grid too', (await grid.count()) === 0 && (await at()) === 'switcher', [await grid.count(), await at()]);
+            if (await grid.count()) await page.reload({ waitUntil: 'load' }).then(() => waitWsVideo(page)).then(() => sleep(800)).then(() => sidebarOpen(page));
+            await page.mouse.click(900, 450);
+            await page.locator(SWITCHER).click();
+            await page.locator('.display-switcher-grid').click();
+            await grid.waitFor({ timeout: 5000 });
+            await sleep(500);
+            res.check('opened by the pointer it leaves the keyboard where it was', !(await at()).startsWith('grid'), await at());
+            await page.locator('.display-grid-cell > button').nth(1).click();
+            await grid.waitFor({ state: 'detached', timeout: 5000 });
+
+            await page.locator(SWITCHER).click();
+            await page.locator('.display-switcher-manager').click();
+            const dialog = page.getByRole('dialog');
+            await dialog.getByRole('table').waitFor({ timeout: 5000 });
+            const lost: unknown[] = [];
+            for (const name of ['Add a virtual display', 'Remove a virtual display', 'Remove a virtual display', 'Remove 1920×1080', 'Apply', 'Remove 2560×1440', 'EDID profile', 'Refresh']) {
+                await dialog.getByRole('button', { name, exact: true }).focus({ timeout: 5000 });
+                await page.keyboard.press('Enter');
+                // Once while the host is at work and once after it: either may disable the button.
+                for (const wait of [250, 1200]) {
+                    await sleep(wait);
+                    const has = await ev<string>(page, "document.activeElement?.matches('[role=\"dialog\"] :is(button, input)') ? '' : document.activeElement?.outerHTML.slice(0, 60) ?? 'nothing'");
+                    if (has) lost.push([name, wait, has]);
+                }
+            }
+            res.check('each of its buttons keeps the keyboard in the display manager', lost.length === 0, lost);
+            const chosen = dialog.getByRole('button', { name: 'EDID profile', exact: true });
+            res.check('the source chosen can be reached and is told as chosen', (await chosen.getAttribute('aria-pressed')) === 'true' && await chosen.evaluate((button) => !button.matches(':disabled')), await chosen.getAttribute('aria-pressed'));
+            await page.keyboard.press('Escape');
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
     return res;
 }
 
@@ -3002,6 +3351,267 @@ async function secondScreenKeysBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** Where the keyboard is: the element's name (a control's, or the id of one without), and what holds it. */
+const keyboardAt = (page: Page): Promise<string> => ev<string>(page, `(() => {
+    const e = document.activeElement;
+    const part = [['.toggle-handle', 'handle'], ['.sidebar', 'sidebar'], ['.toolbar', 'toolbar'], ['.edge-button', 'edge button'], ['[data-edge-fan]', 'fan'],
+        ['[role="tablist"]', 'tabs'], ['.stats-overlay', 'stats'], ['[data-drag-handle]', 'panel'], ['#overlayInput', 'stream']].find(([sel]) => e.closest(sel));
+    return part ? part[1] : e.tagName.toLowerCase();
+})()`);
+
+/** The keys that reach the session while `act` runs. */
+async function sentBy(page: Page, act: () => Promise<void>): Promise<string[]> {
+    const mark = (await sentKeys(page)).length;
+    await act();
+    await sleep(400);
+    return (await sentKeys(page)).slice(mark);
+}
+
+/** The way between the stream, which takes every key, and the dashboard: told with the stream, and the hotkey leads in and back with Alt, and leaves the keyboard to the session without. */
+async function hotkeyWayBlock(host: Host, layout: string): Promise<Checks> {
+    const res = new Checks(`hotkey-way-${layout}`);
+    await tapped(host, `hotkey-way-${layout}`, layout, async (page) => {
+        const entry = { default: 'handle', wish: 'toolbar', edge: 'edge button' }[layout];
+        const entries = (): Promise<number> => page.locator('[data-hotkey-entry]').count();
+        const press = async (chord: string): Promise<string> => { await page.keyboard.press(chord); await sleep(700); return keyboardAt(page); };
+        const typed = async (key: string): Promise<string[]> => (await sentBy(page, () => page.keyboard.press(key))).filter((sent) => sent.startsWith('kd'));
+        await ev(page, "document.getElementById('overlayInput').focus()");
+        const cdp = await page.context().newCDPSession(page);
+        const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+        const stream = nodes.find((n) => n.role?.value === 'searchbox');
+        res.check('a screen reader hears the stream by its name', stream?.name?.value === 'Selkies', stream?.name?.value);
+        res.check('and the hotkey that leads out of it', stream?.description?.value === 'Ctrl + Alt + Shift + M: Move the keyboard focus to the dashboard and back', stream?.description?.value);
+        // A bar is out from the start, so its first press folds it.
+        if (layout !== 'default') await press('Control+Shift+M');
+        const [folded, opened] = [await entries(), (await press('Control+Shift+M'), await entries())];
+        const kept = [...await typed('a'), ...await typed('Tab')];
+        res.check('the hotkey opens the dashboard, and what is typed on goes to the session', folded === 0 && opened === 1 && kept.join() === 'kd,97,kd,65289', [folded, opened, kept]);
+        const beside = await press('Control+Alt+Shift+M');
+        res.check('with Alt it leads into the open dashboard', beside === entry && await entries() === 1, beside);
+        const [sent, at] = [await typed('Tab'), await keyboardAt(page)];
+        res.check('where Tab goes on, and not to the session', sent.length === 0 && at !== 'stream' && at !== 'body', [at, sent]);
+        await page.keyboard.press('Shift+Tab');
+        const back = await press('Control+Alt+Shift+M');
+        const after = await typed('a');
+        res.check('pressed again it gives the keyboard back, the dashboard still open', back === 'stream' && await entries() === 1 && after.join() === 'kd,97', [back, after]);
+        await press('Control+Shift+M');
+        const mark = (await sentKeys(page)).length;
+        const into = await press('Control+Alt+Shift+M');
+        res.check('with Alt it opens a folded dashboard too', into === entry && await entries() === 1, into);
+        const chord = (await sentKeys(page)).slice(mark);
+        const down = (kind: string): string[] => chord.filter((key) => key.startsWith(kind)).map((key) => key.slice(3)).sort();
+        res.check('and leaves none of its keys held in the session', down('kd,').join() === down('ku,').join() && !chord.includes('kd,77'), chord);
+        const folding = await press('Control+Shift+M');
+        res.check('the hotkey folds it from inside, back to the session', folding === 'stream' && await entries() === 0, folding);
+    });
+    return res;
+}
+
+/** Which way out of the stream it is told with: on an Apple keyboard the chord VoiceOver leaves alone, which works there; for a viewer none, until it is given the input. */
+async function streamHelpBlock(host: Host): Promise<Checks> {
+    const res = new Checks('stream-help');
+    const url = await dashboardServer(host, 'stream-help', 'default', 'websockets', { SELKIES_ENABLE_SHARING: 'true' });
+    const told = (page: Page): Promise<string | null> => ev<string | null>(page, "document.getElementById(document.getElementById('overlayInput').getAttribute('aria-describedby'))?.textContent ?? null");
+    const open = async (browser: Browser, link: string, script = ''): Promise<Page> => {
+        const ctx = await modeContext(browser, 'websockets');
+        await ctx.addInitScript({ content: script });
+        const page = await ctx.newPage();
+        await page.goto(link, { waitUntil: 'load' });
+        await waitWsVideo(page);
+        await sleep(800);
+        return page;
+    };
+    try {
+        const browser = await launchChromium();
+        try {
+            for (const [name, touches] of [['a Mac', 0], ['an iPad', 5]] as const) {
+                const page = await open(browser, url, `Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' }); Object.defineProperty(navigator, 'maxTouchPoints', { get: () => ${touches} });`);
+                const help = await told(page);
+                await page.keyboard.press('Control+Meta+Shift+M');
+                await sleep(700);
+                res.check(`${name} is told of the chord with Command, which leads to the dashboard`, !!help?.startsWith('Ctrl + Cmd + Shift + M') && await keyboardAt(page) === 'handle', [help, await keyboardAt(page)]);
+                await page.context().close();
+            }
+            const controller = await open(browser, url);
+            const viewer = await open(browser, `${url}/?view=1`);
+            const sidebar = await viewer.locator('.toggle-handle').count();
+            res.check('a viewer, whose stream takes no key, is told of no chord', sidebar === 1 && await told(viewer) === null, [sidebar, await told(viewer)]);
+            await post(viewer, { type: 'viewerGrants', pad: false, input: true });
+            await sleep(400);
+            res.check('and is as the input is given to it', !!(await told(viewer))?.startsWith('Ctrl + Alt + Shift + M'), await told(viewer));
+            await controller.context().close();
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
+/** What a key opens gives the keyboard back as it goes: no press leaves it on the page, where the next key is the session's. */
+async function focusReturnBlock(host: Host, layout: string): Promise<Checks> {
+    const res = new Checks(`focus-return-${layout}`);
+    await tapped(host, `focus-return-${layout}`, layout, async (page) => {
+        const press = async (key: string): Promise<string> => { await page.keyboard.press(key); await sleep(700); return keyboardAt(page); };
+        const tool = async (selector: string): Promise<void> => {
+            const button = page.locator(`${layout === 'edge' ? EDGE_FAN : '.toolbar'} ${selector}`);
+            if (layout === 'edge' && !(await button.count())) {
+                await page.locator(EDGE_BUTTON).focus();
+                await press('Enter');
+            }
+            await button.focus();
+        };
+        const opener = layout === 'edge' ? 'edge button' : 'toolbar';
+        await page.keyboard.press('Shift');
+        const sent = await sentBy(page, async () => {
+            if (layout === 'edge') {
+                await tool('.settings-button');
+                const at = await press('Escape');
+                res.check('Escape shuts the fan and goes back to its button', !(await edgeFanOpen(page)) && at === opener, at);
+            }
+            await tool('.settings-button');
+            const settings = await press('Enter');
+            res.check('the settings button leaves the keyboard on the bar', settings === opener, settings);
+            await page.locator('[role="tab"]').first().focus();
+            const shut = await press('Escape');
+            res.check('Escape shuts the settings and goes back', (await page.locator('[role="tab"]').count()) === 0 && shut === opener, shut);
+            await tool('button[aria-label="Gamepads"]');
+            await press('Enter');
+            await page.locator('[data-drag-handle] button[aria-label="Close"]').focus();
+            const closed = await press('Enter');
+            res.check('a floating panel closed by its button gives it back', (await page.locator('[data-drag-handle] button[aria-label="Close"]').count()) === 0 && closed === opener, closed);
+            await tool('.stats-button');
+            await press('Enter');
+            await page.locator('.stats-overlay button[aria-label="Detailed View"]').focus();
+            const detailed = await press('Enter');
+            res.check("the stats' view switch keeps it", detailed === 'stats', detailed);
+            if (layout === 'wish') {
+                await tool('button[aria-label="Hide toolbar"]');
+                await press('Enter');
+                await page.locator('.toolbar button[aria-label="Show toolbar"]').focus();
+                const shown = await press('Enter');
+                res.check('the tab that brings the toolbar back passes it on', shown === 'toolbar', shown);
+            }
+        });
+        // The bar hidden by its own button hands the keyboard to the stream, and the press ends there.
+        res.check('and the session heard no key', sent.filter((d) => d.startsWith('kd')).length === 0, sent);
+        const box = await page.locator('.stats-overlay').boundingBox();
+        await page.locator('.stats-overlay button[aria-label="Compact View"]').click();
+        await sleep(400);
+        const clicked = await sentBy(page, () => page.keyboard.press('a'));
+        res.check('after a click there the next key is the session\'s, as before', clicked.includes('kd,97'), [box, clicked]);
+        // Escape is a key too, after which a browser shows the focus of what the pointer pressed.
+        for (const [what, field] of [['a tab', undefined], ['a field', '#manualWidthInput']] as const) {
+            await openBarSettingsTab(page, 'Resolution', field);
+            if (field) await page.locator(field).click();
+            await press('Escape');
+            const typed = await sentBy(page, async () => { await page.keyboard.press('a'); await page.keyboard.press('Space'); });
+            res.check(`${what} of the settings pressed by the pointer, then Escape: what is typed is the session's`, typed.includes('kd,97') && typed.includes('kd,32') && !(await page.locator('[role="tab"]').count()), [typed, await keyboardAt(page)]);
+            await barCloseMenus(page);
+        }
+        await openBarSettingsTab(page, 'Resolution', '#manualWidthInput');
+        await page.locator('#manualWidthInput').click();
+        await page.keyboard.press('Tab');
+        const tabbed = await press('Escape');
+        res.check('but a Tab after the press has the keyboard given back', tabbed === opener, tabbed);
+    });
+    return res;
+}
+
+/** A toast's buttons take the keyboard's press, which is not the session's, and are named in the page's language; the pointer's press on a toast leaves the keyboard to the session. */
+async function toastKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('toast-keys');
+    await tappedSidebar(host, 'toast-keys', async (page) => {
+        await post(page, { type: 'fileUpload', payload: { status: 'error', fileName: 'toast.txt', message: 'disk full' } });
+        const toast = page.locator('[data-sonner-toast]');
+        const close = toast.locator('[data-close-button]');
+        await close.waitFor({ timeout: 5000 });
+        res.check('its close button is named by the dictionary', await close.getAttribute('aria-label') === 'Close', await close.getAttribute('aria-label'));
+        await close.focus();
+        const sent = await sentBy(page, () => page.keyboard.press('Enter'));
+        await sleep(600);
+        res.check('Enter on it closes the toast', (await toast.count()) === 0);
+        res.check('and is not the session\'s', sent.length === 0, sent);
+
+        await page.mouse.click(1000, 600);
+        await post(page, { type: 'fileUpload', payload: { status: 'start', fileName: 'toast.txt' } });
+        const title = toast.locator('[data-title]');
+        await title.waitFor({ timeout: 5000 });
+        await sleep(600);
+        await title.click();
+        const typed = await sentBy(page, async () => { await page.keyboard.press('a'); await page.keyboard.press('Space'); });
+        res.check('after a click on a toast\'s text what is typed is the session\'s', typed.includes('kd,97') && typed.includes('kd,32'), [typed, await keyboardAt(page)]);
+        await title.dblclick({ position: { x: 12, y: 8 } });
+        const selected = await ev<string>(page, 'String(getSelection())');
+        const beside = await sentBy(page, () => page.keyboard.press('a'));
+        res.check('and the pointer still selects in it, the keys the session\'s', selected.trim() === 'Uploading' && beside.includes('kd,97'), [selected, beside]);
+        await post(page, { type: 'fileUpload', payload: { status: 'error', fileName: 'toast.txt', message: 'disk full' } });
+        await close.focus();
+        const back = await sentBy(page, () => page.keyboard.press('Enter'));
+        await sleep(600);
+        res.check('and the keyboard\'s press on its button is the toast\'s again', (await toast.count()) === 0 && back.length === 0, back);
+    });
+    return res;
+}
+
+/** The button WebRTC shows where the browser wants a gesture before it plays: it has the keyboard, and Enter on it plays. */
+async function playKeyBlock(host: Host): Promise<Checks> {
+    const res = new Checks('play-key');
+    const url = await dashboardServer(host, 'play-key', 'default', 'webrtc');
+    try {
+        const browser = await launchChromium();
+        try {
+            const ctx = await modeContext(browser, 'webrtc');
+            // As a browser that plays nothing before a gesture: the harness allows autoplay.
+            await ctx.addInitScript({ content: `(() => {
+                const media = HTMLMediaElement.prototype, play = media.play;
+                let clicked = false;
+                window.addEventListener('click', (event) => { clicked ||= event.isTrusted; }, true);
+                Object.defineProperty(media, 'autoplay', { get: () => false, set: () => {} });
+                media.play = function () { return clicked ? play.call(this) : Promise.reject(new DOMException('no gesture', 'NotAllowedError')); };
+            })();` });
+            const page = await ctx.newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            const button = page.locator('#playButton');
+            await button.waitFor({ state: 'visible', timeout: 30_000 });
+            res.check('the button has the keyboard', await button.evaluate((b) => b === document.activeElement));
+            await page.keyboard.press('Enter');
+            res.check('Enter on it plays the stream', await waitWrVideo(page, 15) && !(await button.isVisible()));
+            res.check('which has the keyboard then', await ev<string>(page, 'document.activeElement?.id') === 'overlayInput');
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
+/** The file manager's own dialog over it: Escape shuts it alone, and the focus is back on the button that opened it, not behind both. */
+async function nestedDialogBlock(host: Host): Promise<Checks> {
+    const res = new Checks('nested-dialog');
+    await tappedSidebar(host, 'nested-dialog', async (page) => {
+        await sidebarSection(page, 'Files');
+        await page.locator('#files-content button:has-text("Download Files")').click();
+        const opener = page.getByRole('dialog').getByRole('button', { name: 'New Folder' });
+        await opener.waitFor({ timeout: 5000 });
+        await sleep(500);
+        await opener.focus();
+        const sent = await sentBy(page, async () => {
+            await page.keyboard.press('Enter');
+            await sleep(500);
+            res.check('the folder dialog opens on its field', await ev<string>(page, 'document.activeElement?.id') === 'folder-name', await ev<string>(page, 'document.activeElement?.id'));
+            await page.keyboard.press('Escape');
+            await sleep(700);
+        });
+        res.check('Escape shuts it and leaves the file manager', await page.getByRole('dialog').count() === 1);
+        res.check('the focus is on its button again', await opener.evaluate((button) => button === document.activeElement), await ev<string>(page, 'document.activeElement?.textContent'));
+        res.check('and no key reached the session', sent.length === 0, sent);
+    });
+    return res;
+}
+
 /** The stats floating over a page of the toolbar layout, whose stream moves: `stored` holds the settings of its last visit. */
 async function floatingStats(host: Host, label: string, stored: Record<string, string>, run: (page: Page, panel: Locator) => Promise<void>): Promise<void> {
     const url = await dashboardServer(host, label, 'wish', 'websockets', { SELKIES_VIDEO_STREAMING_MODE: 'true' });
@@ -3121,8 +3731,19 @@ const RUNS: Record<string, Run> = {
     'storage-reload': async (h) => [await reloadWithoutStorageBlock(h, true), await reloadWithoutStorageBlock(h, false)],
     'failed-folder': async (h) => [await failedFolderBlock(h)],
     'folder-loading': async (h) => [await folderLoadingBlock(h)],
+    'file-list-keys': async (h) => [await fileListKeysBlock(h)],
+    'scroll-keys': async (h) => [await scrollKeysBlock(h)],
+    'monitor-keys': async (h) => [await monitorKeysBlock(h)],
+    said: async (h) => [await saidBlock(h, 'websockets'), await saidBlock(h, 'webrtc')],
+    'less-motion': async (h) => [await lessMotionBlock(h, 'default'), await lessMotionBlock(h, 'wish')],
+    'high-contrast': async (h) => [await highContrastBlock(h, 'light'), await highContrastBlock(h, 'dark')],
     'handle-keys': async (h) => [await handleKeysBlock(h)],
     'second-screen-keys': async (h) => [await secondScreenKeysBlock(h)],
+    'toast-keys': async (h) => [await toastKeysBlock(h)],
+    'play-key': async (h) => [await playKeyBlock(h)],
+    'nested-dialog': async (h) => [await nestedDialogBlock(h)],
+    'hotkey-way': async (h) => [...await perLayout(hotkeyWayBlock)(h), await streamHelpBlock(h)],
+    'focus-return': async (h) => [await focusReturnBlock(h, 'wish'), await focusReturnBlock(h, 'edge')],
     'drag-canceled': async (h) => [await dragCanceledBlock(h)],
     'stats-match-display': async (h) => [await statsMatchDisplayBlock(h)],
     'app-name': async (h) => {

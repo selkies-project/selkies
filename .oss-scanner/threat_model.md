@@ -256,6 +256,19 @@
   is no boundary against one who can restart the machine, unplug it, or attach a touchscreen. What Windows puts above
   every window shows over it (the lock screen, prompts, the Start menu, notifications), and no page can turn it on or
   off. A server that ends and leaves the host dark or deaf is a defect.
+- The camera of a Windows 11 host (`crates/selkies-camera`) is a library Windows loads into its Camera Frame Server,
+  which runs as LocalService in session 0, and into that service's monitor. Only the installer registers it, where an
+  administrator asked for it, from the folder administrators alone write. It opens no file and no registry key and
+  serves nothing. What it is told, the attributes of a camera, any user may set: it takes a pipe's name of 32
+  hexadecimal digits and puts it behind a fixed prefix of this machine, lets the server learn who calls and not act as
+  the caller, and refuses a pipe that is not of the account named. The four pipes a server makes for it are each the
+  first and only instance of a random name and let in LocalService and SYSTEM. Any user can list the names and make a
+  camera of this class, whose library is then let in, so a server sends nothing to a client that has not said the
+  secret, 256 random bits that only the camera of its own making carries and that the library gives out to no
+  application. Pictures go one way, each message exactly as long as the size agreed on makes it (`wire.rs`,
+  `picture.rs`). The camera is the server's user's alone, and a picture that reaches another user is a defect. A
+  path, a length, or an index of either side that reaches memory or another object unchecked is a defect, and so is a
+  panic in the library, which would end every camera of the machine.
 - Selkies' own gamepad driver (`crates/selkies-pads`) is in a build with the feature `gamepad-driver` alone, which no
   release is. It runs as LocalService in Windows' host for user-mode drivers, where an administrator installed it (`selkies pads install`, `crates/selkies/src/commands/pads.rs`); no code of Selkies runs
   in the kernel, and no certificate is put into Windows' store. Its one entry point is the device interface
