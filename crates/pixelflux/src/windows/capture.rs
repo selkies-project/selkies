@@ -763,6 +763,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an interactive Windows desktop; draws over its top left corner"]
     fn every_change_of_the_desktop_arrives() {
         every_change_arrives(&settings(Codec::H264, true));
     }
@@ -777,6 +778,7 @@ mod tests {
 
     /// Whatever is retuned, within reason or not, the capture goes on, and its stream with it.
     #[test]
+    #[ignore = "requires an interactive Windows desktop; draws over its top left corner"]
     fn a_retune_never_ends_the_capture() {
         let _turn = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
         let window = Window::open(200);
@@ -828,6 +830,7 @@ mod tests {
     /// A monitor that changes its mode is captured on, at its new size and under running frame
     /// numbers, and so it is in its old mode again.
     #[test]
+    #[ignore = "requires an interactive Windows desktop; changes its size and back"]
     fn a_mode_change_is_followed() {
         let _turn = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
         let window = Window::open(200);
@@ -905,6 +908,7 @@ mod tests {
     /// frames keep their size and count on, each switch has a key frame, and the pictures come from
     /// the helper for as long as that desktop is up.
     #[test]
+    #[ignore = "requires an interactive Windows desktop; draws over its top left corner"]
     fn a_switch_to_windows_own_desktop_and_back_is_followed() {
         let _turn = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
         let helper = Arc::new(Helper {
