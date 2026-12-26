@@ -141,7 +141,7 @@ build_camera() {
 if [ -n "${SELKIES_TESTS:-}" ]; then
     # Unoptimized, as tests are elsewhere, and without what a debugger reads
     export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=symbols
-    cargo test --locked --target "${TARGET}" -p selkies -p pixelflux -p pelorus -p selkies-camera --features selkies-camera/client,selkies-camera/dll --lib --no-run --message-format json-render-diagnostics > "${BUILD}/tests.json"
+    cargo test --locked --target "${TARGET}" -p selkies -p pixelflux -p pelorus -p selkies-camera --features selkies/gamepad-driver,selkies-camera/client,selkies-camera/dll --lib --no-run --message-format json-render-diagnostics > "${BUILD}/tests.json"
     for name in selkies pixelflux pelorus selkies_camera; do
         made="$(jq -r "select(.profile.test and .target.name == \"${name}\") | .executable" "${BUILD}/tests.json")"
         cp "${made}" "${OUT}/${name}-tests.exe"
