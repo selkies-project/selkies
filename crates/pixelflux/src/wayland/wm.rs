@@ -28,6 +28,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::Fourcc;
@@ -39,18 +40,19 @@ use smithay::backend::renderer::element::memory::{
 use smithay::backend::renderer::element::texture::TextureRenderElement;
 use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::backend::renderer::{ImportMem, Renderer, Texture};
-use smithay::desktop::{Window, layer_map_for_output};
+use smithay::desktop::{PopupManager, Window, layer_map_for_output};
 use smithay::input::keyboard::ModifiersState;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
 use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{
     Logical, Physical, Point, Rectangle, Scale, Serial, Transform as OutputTransform,
 };
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
 use smithay::wayland::seat::WaylandFocus;
-use smithay::wayland::shell::wlr_layer::Layer;
+use smithay::wayland::shell::wlr_layer::{Anchor, Layer};
 use smithay::wayland::shell::xdg::SurfaceCachedState;
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 
@@ -59,8 +61,8 @@ use crate::wayland::frontend::{
 };
 use crate::wm::{
     Command, Decoration, DesktopView, Event, Extents, Frame, Image, KeyEvent, Modifiers,
-    OutputInfo, PointerEvent, PointerKind, Rect, Request, Size, States, Transform, Under, Verdict,
-    WindowId, WindowInfo, WindowKind, WindowPolicy, WindowType,
+    OutputInfo, POPUP_IDS, PointerEvent, PointerKind, PopupView, Rect, Request, Size, States,
+    Transform, Under, Verdict, WindowId, WindowInfo, WindowKind, WindowPolicy, WindowType,
 };
 
 /// A frame's parts as render buffers, placed relative to the client area, front to back.
@@ -435,7 +437,101 @@ pub fn view(state: &mut AppState) -> Option<DesktopView> {
             window.origin = (window.rect.x - offset.x, window.rect.y - offset.y);
         }
     }
+    view.popups = popups(state, view.focus);
     Some(view)
+}
+
+/// The number a popup's surface is known by, given at its first sight and kept with the surface.
+struct PopupId(u32);
+
+/// The next surface's number, counted from [`POPUP_IDS`].
+static NEXT_POPUP: AtomicU32 = AtomicU32::new(0);
+
+fn popup_id(surface: &WlSurface) -> u32 {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get_or_insert_threadsafe(|| {
+                PopupId(POPUP_IDS | (NEXT_POPUP.fetch_add(1, Ordering::Relaxed) & 0x0FFF_FFFF))
+            })
+            .0
+    })
+}
+
+/// Every window that places itself, bottom first: the shown windows' xdg popups, the X11
+/// override-redirect windows, which belong to the window they name or else to the focused one,
+/// then the layer surfaces above the windows that hold no edge of their output, as a
+/// notification does and a panel or a screen locker does not.
+fn popups(state: &AppState, focus: Option<WindowId>) -> Vec<PopupView> {
+    let mut xdg = Vec::new();
+    let mut x11 = Vec::new();
+    for window in state.space.elements() {
+        let (Some(root), Some(origin)) =
+            (window.wl_surface(), state.space.element_location(window))
+        else {
+            continue;
+        };
+        let owner = window_id(window);
+        if let Some(surface) = window.x11_surface().filter(|s| s.is_override_redirect()) {
+            let size = window.geometry().size;
+            let info = crate::wayland::xwm::window_info(
+                state,
+                owner.unwrap_or_default(),
+                surface,
+                window_output_id(window),
+                Decoration::Unspecified,
+            );
+            x11.push(PopupView {
+                id: popup_id(&root),
+                window_type: info.window_type,
+                rect: Rect::new(origin.x, origin.y, size.w, size.h),
+                parent: info.parent.or(focus),
+            });
+            continue;
+        }
+        let first = xdg.len();
+        for (popup, at) in PopupManager::popups_for_surface(&root) {
+            let size = popup.geometry().size;
+            let at = origin + at;
+            xdg.push(PopupView {
+                id: popup_id(popup.wl_surface()),
+                window_type: WindowType::PopupMenu,
+                rect: Rect::new(at.x, at.y, size.w, size.h),
+                parent: owner,
+            });
+        }
+        // Smithay lists a window's popups top first.
+        xdg[first..].reverse();
+    }
+    let mut out = xdg;
+    out.append(&mut x11);
+    for node in &state.output_nodes {
+        let map = layer_map_for_output(&node.output);
+        for layer in map.layers() {
+            let anchor = layer.cached_state().anchor;
+            if !matches!(layer.layer(), Layer::Top | Layer::Overlay)
+                || anchor.contains(Anchor::LEFT | Anchor::RIGHT)
+                || anchor.contains(Anchor::TOP | Anchor::BOTTOM)
+            {
+                continue;
+            }
+            if let Some(at) = map.layer_geometry(layer) {
+                out.push(PopupView {
+                    id: popup_id(layer.wl_surface()),
+                    window_type: WindowType::Notification,
+                    rect: Rect::new(
+                        node.pos.0 + at.loc.x,
+                        node.pos.1 + at.loc.y,
+                        at.size.w,
+                        at.size.h,
+                    ),
+                    parent: None,
+                });
+            }
+        }
+    }
+    out.retain(|popup| !popup.rect.is_empty());
+    out
 }
 
 /// Drop the policy and show every window the way the frontend does without one.
@@ -966,6 +1062,15 @@ pub fn desktop_mode(state: &mut AppState, on: bool) -> bool {
         return false;
     }
     dispatch(state, Event::DesktopMode(on));
+    true
+}
+
+/// Tell the policy whether a client shows the windows apart; false where none is installed.
+pub fn shown_apart(state: &mut AppState, on: bool) -> bool {
+    if !active(state) {
+        return false;
+    }
+    dispatch(state, Event::ShownApart(on));
     true
 }
 

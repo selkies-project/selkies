@@ -103,7 +103,7 @@ function localRepository(folder: string): string {
 const spinning = async (page: Page): Promise<boolean> => (await page.locator('[role="dialog"] button:has(svg.animate-spin)').count()) > 0;
 const has = async (page: Page, selector: string): Promise<boolean> => (await page.locator(selector).count()) > 0;
 
-/** The keyboard opens an app: Tab from the search box comes to its tile, named by the app, and Enter shows it. */
+/** The keyboard opens an app: Tab from the search box comes to its tile, named by the app, and Enter shows it. A search without results is said, in a region there before it. */
 async function keyboardOpensTile(page: Page, res: Checks): Promise<void> {
     const dialog = page.locator('[role="dialog"]');
     await dialog.locator('input[type="text"]').first().focus();
@@ -119,6 +119,13 @@ async function keyboardOpensTile(page: Page, res: Checks): Promise<void> {
     const shown = (await back.count()) > 0;
     res.check('and Enter opens it', shown);
     if (shown) await back.click();
+    await sleep(500);
+    await page.evaluate(() => { document.querySelectorAll('[role="dialog"] [aria-live="polite"]').forEach((region) => { region.setAttribute('data-was-there', ''); }); });
+    const search = dialog.locator('input[type="text"]').first();
+    await search.fill('nothing is called so');
+    const said = dialog.locator('[data-was-there]:has-text("No apps found")');
+    res.check('a search that finds nothing is said', await said.waitFor({ timeout: 3000 }).then(() => true, () => false), await dialog.getByText('No apps found').count());
+    await search.fill('');
     await sleep(500);
 }
 
@@ -165,6 +172,8 @@ async function run(host: Host, mode: string, res: Checks): Promise<void> {
             await sleep(200);
         }
         res.check(`${mode}: what the runner prints streams into the console while it runs`, streamed.includes('Installing e2eapp') && streamed.includes('%'), streamed.slice(-200));
+        const state = console.locator('[aria-live]');
+        res.check(`${mode}: and says in words that it runs`, await state.textContent() === 'In progress', await state.textContent());
         res.check(`${mode}: without the status lines the runner adds for the server`, !streamed.includes('##pa'), streamed.slice(-200));
 
         let settled = false;
@@ -180,6 +189,7 @@ async function run(host: Host, mode: string, res: Checks): Promise<void> {
         const finished = await text();
         res.check(`${mode}: the console stays after the job, at its last state`,
             (await console.getAttribute('data-state')) === 'done' && finished.includes('Adding icon') && finished.includes('100.0%') && !finished.includes('40.0%'), finished.slice(-200));
+        res.check(`${mode}: and says in words that it is done`, await state.textContent() === 'Done', await state.textContent());
         await page.locator('[role="dialog"] .app-job-console .app-job-button.clear').first().click();
         let cleared = false;
         for (const until = Date.now() + 5000; Date.now() < until;) {

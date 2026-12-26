@@ -153,6 +153,7 @@ pub async fn take_saved(http: &SelkiesHttpClient, id: &str, to: &Path) -> Result
         .await
         .map_err(|e| e.to_string())?;
     std::fs::write(to, bytes).map_err(|e| e.to_string())?;
+    crate::keep::mark_as_foreign(to);
     Ok(to.to_owned())
 }
 

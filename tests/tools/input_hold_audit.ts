@@ -10,7 +10,7 @@
  * a clock and a socket of the audit's own.
  *
  * Input is held for two seconds from the drop. Pinned past them: the release
- * of a key, a button, or a gamepad's control whose press is among what was held
+ * of a key, a button, a finger, or a gamepad's control whose press is among what was held
  * is held too, since the press goes out and would stay down without it (the
  * server lets a silent pad go only once it had a heartbeat of it); nothing else
  * is.
@@ -69,6 +69,9 @@ check('a key and a button pressed within two seconds are let go after them',
 check("a gamepad's button and stick too, each its own",
   goesOut(2500, [1900, 'js,b,0,7,0.8'], [1950, 'js,a,0,1,-0.9'], [1960, 'js,b,1,7,0'], [2100, 'js,b,0,6,0'], [2150, 'js,b,1,7,0'], [2200, 'js,b,0,7,0.4'], [2250, 'js,b,0,7,0'], [2300, 'js,a,0,1,0'], [2350, 'js,b,0,7,0']),
   ['js,b,0,7,0.8', 'js,a,0,1,-0.9', 'js,b,1,7,0', 'js,b,0,7,0', 'js,a,0,1,0']);
+check('and the fingers a touchscreen takes as contacts, one after the other',
+  goesOut(2500, [1900, 'tc,0,1,10,10,5'], [1950, 'tc,0,1,10,10,2,90,90,6'], [2100, 'tc,0,1,12,10,2,90,90,7'], [2200, 'tc,0,2,90,90,8'], [2300, 'tc,0,9'], [2400, 'tc,0,3,50,50,10']),
+  ['tc,0,1,10,10,5', 'tc,0,1,10,10,2,90,90,6', 'tc,0,2,90,90,8', 'tc,0,9']);
 check('and once each',
   goesOut(2900, [1900, 'kd,97'], [2100, 'ku,97'], [2300, 'kd,97'], [2500, 'ku,97']), ['kd,97', 'ku,97']);
 check('a key pressed and let go after them is not held, nor motion with no button',

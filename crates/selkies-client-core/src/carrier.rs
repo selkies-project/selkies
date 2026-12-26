@@ -1,0 +1,1044 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! The session as the application holds it, whichever transport carries it at the moment.
+//!
+//! [`Carrier`] follows the streaming mode the server is in, as a page does, and [`TransportChoice`]
+//! is what its user wants instead. Where the mode is WebTransport and the network lets no UDP
+//! through, it streams over the WebSocket, and tries a session beside it from time to time; a session
+//! that falls silent has another connection opened beside it, and whichever speaks first is kept. A
+//! move from one to the other keeps the picture and the sound of the old connection until the new
+//! one's begin, and holds the input meanwhile, so that no key overtakes another. A connection that
+//! ended is opened again with what the application had set, until it is closed or the server says that
+//! there is no coming back.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use log::{debug, info};
+use parking_lot::{Mutex, RwLock};
+use selkies_ui::contract::{ConnectionStatus, TelemetrySnapshot, TransportKind};
+use serde_json::{Map, Value};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+
+use crate::http::SelkiesHttpClient;
+use crate::rtc;
+use crate::transport::{BoxFuture, NativeTransport, TransportCapabilities};
+use crate::types::{
+    ClientConfig, ClientCoreError, InUse, Result, TransportChoice, TransportEvent, Wire,
+};
+use crate::ws::WsTransport;
+use crate::ws::session::Ending;
+use crate::wt::{self, Outcome};
+
+/// The events and the commands that may wait.
+const EVENTS: usize = 1024;
+const COMMANDS: usize = 512;
+/// How long the server has to say its mode, and a connection to open.
+const STATUS: Duration = Duration::from_secs(3);
+const OPENING: Duration = Duration::from_secs(12);
+/// How long a connection that ended is left before the next, growing up to the longest wait. The
+/// server refuses one that comes back within half a second.
+const AGAIN: Duration = Duration::from_millis(600);
+const AGAIN_MAX: Duration = Duration::from_secs(5);
+/// A connection that held this long was a good one: the waits begin anew.
+const HELD: Duration = Duration::from_secs(10);
+/// How long after a fallback a session is tried beside the WebSocket, twice as long after each trial
+/// up to the longest wait. Only a session that held for [`TRIAL_HELD`] starts the waits over, so a
+/// network that keeps cutting them moves the client less and less often.
+const TRIAL: Duration = Duration::from_secs(10);
+const TRIAL_MAX: Duration = Duration::from_secs(600);
+const TRIAL_HELD: Duration = Duration::from_secs(300);
+/// How long the connection gone over from may take to say it has read everything, and how long its
+/// stream may run on beside the next one's.
+const DRAIN: Duration = Duration::from_secs(1);
+const LEAVING: Duration = Duration::from_secs(3);
+/// How soon a connection is asked for again beside a silent session.
+const BESIDE_AGAIN: Duration = Duration::from_millis(500);
+/// The frames whose acknowledgment still belongs to the connection in use.
+const FRAMES: usize = 256;
+/// The verbs that set something, by what stands before their first comma: the last of each is said
+/// again on a new connection.
+const LASTING: [&str; 7] = ["s", "vb", "ab", "_arg_fps", "_rc", "_crf", "p"];
+
+enum Command {
+    Control(String),
+    Settings(Map<String, Value>),
+    Ack(u16, f32),
+    Microphone(Bytes),
+    Webcam(u8, u8, Bytes),
+    Choose(TransportChoice, oneshot::Sender<Result<()>>),
+    Close(oneshot::Sender<()>),
+}
+
+/// What the reader of a connection tells of it, by the connection's number.
+enum Told {
+    Mode(u64, String),
+    Ended(u64),
+}
+
+/// What the readers of the connections share.
+struct Feed {
+    events: mpsc::Sender<TransportEvent>,
+    told: mpsc::UnboundedSender<Told>,
+    /// The connection in use, whose every other word is the session's.
+    current: AtomicU64,
+    /// The connection whose picture and sound are the session's.
+    streaming: Mutex<u64>,
+    /// The last frames of the connection in use.
+    frames: Mutex<VecDeque<u16>>,
+}
+
+impl Feed {
+    /// Hand on what connection `number` brings until it ends; of one gone over from, the picture and
+    /// the sound alone, until the next one's picture begins.
+    async fn read(self: Arc<Self>, number: u64, session: Arc<dyn NativeTransport>) {
+        while let Some(event) = session.recv_event().await {
+            match &event {
+                TransportEvent::VideoFrame(_)
+                | TransportEvent::JpegStripe(_)
+                | TransportEvent::StillUpdate(_)
+                | TransportEvent::AudioPacket(_) => self.media(number, event),
+                // The carrier's own to say.
+                TransportEvent::ConnectionChanged(_) => {}
+                // Of one gone over from, that it was superseded is no news.
+                _ if self.current.load(Ordering::Acquire) != number => {}
+                TransportEvent::ServerSettings(settings) => {
+                    let mode = settings.get("mode").and_then(|mode| mode.get("value"));
+                    if let Some(mode) = mode.and_then(Value::as_str) {
+                        let _ = self.told.send(Told::Mode(number, mode.to_owned()));
+                    }
+                    let _ = self.events.send(event).await;
+                }
+                _ => {
+                    let _ = self.events.send(event).await;
+                }
+            }
+        }
+        let _ = self.told.send(Told::Ended(number));
+    }
+
+    fn media(&self, number: u64, event: TransportEvent) {
+        let mut streaming = self.streaming.lock();
+        let picture = match &event {
+            TransportEvent::VideoFrame(frame) => Some(frame.frame_id),
+            TransportEvent::JpegStripe(stripe) => Some(stripe.frame_id),
+            _ => None,
+        };
+        if picture.is_some() && *streaming < number {
+            *streaming = number;
+            self.frames.lock().clear();
+        }
+        if *streaming != number {
+            return;
+        }
+        if let Some(frame) = picture {
+            let mut frames = self.frames.lock();
+            if frames.back() != Some(&frame) {
+                if frames.len() == FRAMES {
+                    frames.pop_front();
+                }
+                frames.push_back(frame);
+            }
+        }
+        if self.events.try_send(event).is_err() {
+            debug!("the session's events wait; a media event is let go");
+        }
+    }
+}
+
+/// A connection that is open.
+struct Open {
+    session: Arc<dyn NativeTransport>,
+    /// Itself again where it is the WebSockets session, which alone moves between links.
+    sockets: Option<Arc<WsTransport>>,
+    wire: Wire,
+    outcome: Outcome,
+}
+
+/// The connection in use.
+struct Current {
+    open: Open,
+    number: u64,
+    since: Instant,
+    silent: Option<watch::Receiver<bool>>,
+}
+
+/// What is opened beside the connection in use.
+enum Beside {
+    /// A session whose path has shown that it holds, or none.
+    Trial(Option<wt::Session>),
+    Opened(Option<Open>),
+}
+
+/// What the application has set, which a new connection does not know.
+struct Lasting {
+    settings: Map<String, Value>,
+    verbs: BTreeMap<&'static str, String>,
+    /// Each of `VIDEO`, `AUDIO` and `MICROPHONE` that was stopped or started last.
+    pipelines: BTreeMap<String, bool>,
+}
+
+impl Lasting {
+    fn note(&mut self, config: &mut ClientConfig, text: &str) {
+        let (verb, rest) = text.split_once(',').unwrap_or((text, ""));
+        if verb == "r"
+            && let Some((width, height)) = rest.split(',').next().and_then(|r| r.split_once('x'))
+            && let (Ok(width), Ok(height)) = (width.parse(), height.parse())
+        {
+            (config.initial_width, config.initial_height) = (width, height);
+        } else if let Some(lasting) = LASTING.iter().find(|lasting| **lasting == verb) {
+            self.verbs.insert(lasting, text.to_owned());
+        } else if let Some(name) = text.strip_prefix("START_") {
+            self.pipelines.insert(name.to_owned(), true);
+        } else if let Some(name) = text.strip_prefix("STOP_") {
+            self.pipelines.insert(name.to_owned(), false);
+        }
+    }
+
+    /// Say it all to a connection just opened, which has asked for picture and sound already.
+    async fn say(&self, session: &dyn NativeTransport) {
+        if !self.settings.is_empty() {
+            let _ = session.send_settings(self.settings.clone()).await;
+        }
+        let stops = self
+            .pipelines
+            .iter()
+            .filter_map(|(name, on)| match (name.as_str(), on) {
+                ("VIDEO" | "AUDIO", true) => None,
+                (_, true) => Some(format!("START_{name}")),
+                (_, false) => Some(format!("STOP_{name}")),
+            });
+        for text in self.verbs.values().cloned().chain(stops) {
+            let _ = session.send_control(text).await;
+        }
+    }
+}
+
+/// What opening a connection takes, for the tasks that open one beside the other.
+#[derive(Clone)]
+struct Opener {
+    config: ClientConfig,
+    http: Option<SelkiesHttpClient>,
+}
+
+impl Opener {
+    async fn socket(&self, outcome: Outcome) -> Result<Open> {
+        let sockets = Arc::new(WsTransport::connect(self.config.clone()).await?);
+        Ok(Open {
+            session: Arc::clone(&sockets) as Arc<dyn NativeTransport>,
+            sockets: Some(sockets),
+            wire: Wire::WebSocket,
+            outcome,
+        })
+    }
+
+    async fn over(&self, session: wt::Session) -> Result<Open> {
+        let link = session.begin().await;
+        let link = link.map_err(|e| ClientCoreError::Transport(e.to_string()))?;
+        let sockets = Arc::new(WsTransport::over(link, &self.config).await?);
+        Ok(Open {
+            session: Arc::clone(&sockets) as Arc<dyn NativeTransport>,
+            sockets: Some(sockets),
+            wire: Wire::WebTransport,
+            outcome: Outcome::Opened,
+        })
+    }
+
+    /// A WebTransport session where the server has one and the network carries it, and why not.
+    async fn session(&self) -> (Option<Open>, Outcome) {
+        let Some(http) = &self.http else {
+            return (None, Outcome::None);
+        };
+        let (session, outcome) = wt::open(http, &self.config.endpoint, false).await;
+        let Some(session) = session else {
+            return (None, outcome);
+        };
+        match self.over(session).await {
+            Ok(open) => (Some(open), outcome),
+            Err(_) => (None, Outcome::Blocked),
+        }
+    }
+
+    /// The session over WebRTC, which has the time of its own for its relays.
+    async fn rtc(&self) -> Result<Open> {
+        let link = rtc::link(&self.config, self.http.as_ref()).await?;
+        let sockets = Arc::new(WsTransport::over(link, &self.config).await?);
+        Ok(Open {
+            session: Arc::clone(&sockets) as Arc<dyn NativeTransport>,
+            sockets: Some(sockets),
+            wire: Wire::WebRtc,
+            outcome: Outcome::None,
+        })
+    }
+
+    /// The WebSockets session on whichever link carries it, a WebTransport session if `asks`.
+    async fn sockets(&self, asks: bool) -> Result<Open> {
+        let mut outcome = Outcome::None;
+        if asks {
+            match self.session().await {
+                (Some(open), _) => return Ok(open),
+                (None, why) => outcome = why,
+            }
+        }
+        self.socket(outcome).await
+    }
+}
+
+/// How the client fares with WebTransport on this network.
+#[derive(Debug)]
+struct Luck {
+    opened: bool,
+    failed: u32,
+    wait: Duration,
+}
+
+impl Luck {
+    /// Whether a session is asked for, rather than tried beside the WebSocket later: not once an offer
+    /// came to nothing for a client that never had one, or twice in a row for one that had.
+    fn asks(&self) -> bool {
+        self.failed < if self.opened { 2 } else { 1 }
+    }
+
+    fn note(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Opened => self.opened = true,
+            Outcome::Blocked => self.failed += 1,
+            Outcome::None | Outcome::Unreached => {}
+        }
+    }
+
+    /// A session ended that had held for `held`.
+    fn left(&mut self, held: Duration, cut: bool) {
+        if held >= HELD {
+            self.failed = 0;
+        } else if cut {
+            self.failed += 1;
+        }
+        if held >= TRIAL_HELD {
+            self.wait = TRIAL;
+        }
+    }
+}
+
+/// How the supervision went on.
+enum Next {
+    Go,
+    /// The connection in use ended.
+    Lost,
+    Closed(Option<oneshot::Sender<()>>),
+}
+
+struct Supervisor {
+    opener: Opener,
+    feed: Arc<Feed>,
+    shared: Arc<Shared>,
+    commands: mpsc::Receiver<Command>,
+    told: mpsc::UnboundedReceiver<Told>,
+    current: Current,
+    /// The mode the server is in.
+    mode: String,
+    choice: TransportChoice,
+    luck: Luck,
+    lasting: Lasting,
+    beside: Option<JoinHandle<Beside>>,
+    trial: Option<tokio::time::Instant>,
+    /// The connection gone over from, and when it ends.
+    leaving: Option<(Arc<dyn NativeTransport>, tokio::time::Instant)>,
+    again: Duration,
+}
+
+/// What the handle reads without asking the supervisor.
+struct Shared {
+    status: RwLock<ConnectionStatus>,
+    session: RwLock<Arc<dyn NativeTransport>>,
+    wire: RwLock<Wire>,
+}
+
+/// The transport the application holds.
+pub struct Carrier {
+    shared: Arc<Shared>,
+    commands: mpsc::Sender<Command>,
+    events: AsyncMutex<mpsc::Receiver<TransportEvent>>,
+}
+
+/// A name for this client by which the server knows it when it comes back, and tells it from another.
+fn client_id() -> String {
+    let mut bytes = [0u8; 16];
+    // Without randomness it is a stranger to itself, which costs it a display it shares.
+    let _ = aws_lc_rs::rand::fill(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The next end of a wait that may not be there.
+async fn at(when: Option<tokio::time::Instant>) {
+    match when {
+        Some(when) => tokio::time::sleep_until(when).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Whether silence of the path begins or ends; for ever where nobody would say so.
+async fn silence(silent: &mut Option<watch::Receiver<bool>>) -> bool {
+    if let Some(told) = silent
+        && told.changed().await.is_ok()
+    {
+        return *told.borrow_and_update();
+    }
+    std::future::pending().await
+}
+
+async fn opened(beside: &mut Option<JoinHandle<Beside>>) -> Beside {
+    match beside {
+        Some(task) => task.await.unwrap_or(Beside::Opened(None)),
+        None => std::future::pending().await,
+    }
+}
+
+/// The server's mode, `None` from one that says none; an error where its certificate is one its user
+/// has not trusted, which the session's connection would only meet again.
+async fn server_mode(http: Option<&SelkiesHttpClient>) -> Result<Option<String>> {
+    let Some(http) = http else {
+        return Ok(None);
+    };
+    match tokio::time::timeout(STATUS, http.status()).await {
+        Ok(Ok(status)) => Ok(Some(status.current_mode).filter(|mode| !mode.is_empty())),
+        Ok(Err(untrusted @ ClientCoreError::Untrusted(_))) => Err(untrusted),
+        Ok(Err(_)) | Err(_) => Ok(None),
+    }
+}
+
+/// Open a connection in `mode`.
+async fn open(opener: &Opener, mode: &str, asks: bool) -> Result<Open> {
+    if mode == "webrtc" {
+        return opener.rtc().await;
+    }
+    let opening = tokio::time::timeout(OPENING, opener.sockets(asks && mode == "webtransport"));
+    let late = |_| ClientCoreError::Transport("the server did not answer in time".to_owned());
+    opening.await.map_err(late)?
+}
+
+impl Carrier {
+    /// Connect as `config` says, in the mode the server is in.
+    pub async fn connect(mut config: ClientConfig) -> Result<Carrier> {
+        if config.client_id.is_empty() {
+            config.client_id = client_id();
+        }
+        let http = SelkiesHttpClient::new(&config).ok();
+        // A server that says none, or one behind a proxy that hides it, is asked for a WebSocket.
+        let mode = server_mode(http.as_ref()).await?;
+        let mode = mode.unwrap_or_else(|| "websockets".to_owned());
+        let choice = config.transport_choice;
+        let opener = Opener { config, http };
+        let asks = choice != TransportChoice::WebSockets;
+        let first = open(&opener, &mode, asks).await?;
+        let mut luck = Luck {
+            opened: false,
+            failed: 0,
+            wait: TRIAL,
+        };
+        luck.note(first.outcome);
+
+        let (events_tx, events) = mpsc::channel(EVENTS);
+        let (commands, commands_rx) = mpsc::channel(COMMANDS);
+        let (told_tx, told) = mpsc::unbounded_channel();
+        let feed = Arc::new(Feed {
+            events: events_tx,
+            told: told_tx,
+            current: AtomicU64::new(1),
+            streaming: Mutex::new(1),
+            frames: Mutex::default(),
+        });
+        let shared = Arc::new(Shared {
+            status: RwLock::new(ConnectionStatus::Connected),
+            session: RwLock::new(Arc::clone(&first.session)),
+            wire: RwLock::new(first.wire),
+        });
+        let supervisor = Supervisor {
+            opener,
+            feed: Arc::clone(&feed),
+            shared: Arc::clone(&shared),
+            commands: commands_rx,
+            told,
+            current: Current {
+                silent: first.sockets.as_ref().and_then(|s| s.silent()),
+                open: first,
+                number: 1,
+                since: Instant::now(),
+            },
+            mode,
+            choice,
+            luck,
+            lasting: Lasting {
+                settings: Map::new(),
+                verbs: BTreeMap::new(),
+                pipelines: BTreeMap::new(),
+            },
+            beside: None,
+            trial: None,
+            leaving: None,
+            again: AGAIN,
+        };
+        tokio::spawn(supervisor.run());
+        Ok(Carrier {
+            shared,
+            commands,
+            events: AsyncMutex::new(events),
+        })
+    }
+
+    /// What carries the session now.
+    pub fn wire(&self) -> Wire {
+        *self.shared.wire.read()
+    }
+
+    async fn command(&self, command: Command) -> Result<()> {
+        let sent = self.commands.send(command).await;
+        sent.map_err(|_| ClientCoreError::Transport("the session is closed".to_owned()))
+    }
+}
+
+impl Supervisor {
+    async fn say(&self, event: TransportEvent) {
+        let _ = self.feed.events.send(event).await;
+    }
+
+    async fn status(&self, status: ConnectionStatus) {
+        *self.shared.status.write() = status;
+        self.say(TransportEvent::ConnectionChanged(status)).await;
+    }
+
+    /// Whether a WebTransport session is wanted.
+    fn wants_session(&self) -> bool {
+        self.mode == "webtransport" && self.choice != TransportChoice::WebSockets
+    }
+
+    /// Say what carries the session, and why not what the server's mode is.
+    async fn say_wire(&self) {
+        let wire = self.current.open.wire;
+        *self.shared.wire.write() = wire;
+        // Nothing is missing yet where one is just being opened.
+        let missing = self.wants_session() && wire == Wire::WebSocket && self.beside.is_none();
+        let reason = missing.then(|| {
+            if self.luck.failed > 0 || self.current.open.outcome == Outcome::Unreached {
+                "network"
+            } else if wt::can_ask(&self.opener.config.endpoint) {
+                "none"
+            } else {
+                "address"
+            }
+        });
+        let in_use = InUse {
+            wire,
+            mode: self.mode.clone(),
+            choice: self.choice,
+            reason: reason.map(str::to_owned),
+        };
+        self.say(TransportEvent::InUse(in_use)).await;
+    }
+
+    fn read(&self) {
+        let session = Arc::clone(&self.current.open.session);
+        tokio::spawn(Arc::clone(&self.feed).read(self.current.number, session));
+    }
+
+    async fn run(mut self) {
+        self.read();
+        self.status(ConnectionStatus::Connected).await;
+        self.say_wire().await;
+        self.plan_trial();
+        loop {
+            let closed = match self.step().await {
+                Next::Go => continue,
+                Next::Lost => match self.reconnect().await {
+                    Some(closed) => closed,
+                    None => continue,
+                },
+                Next::Closed(told) => told,
+            };
+            self.drop_beside();
+            if let Some((left, _)) = self.leaving.take() {
+                let _ = left.close().await;
+            }
+            let _ = self.current.open.session.close().await;
+            if let Some(told) = closed {
+                *self.shared.status.write() = ConnectionStatus::Disconnected;
+                let _ = told.send(());
+            }
+            return;
+        }
+    }
+
+    async fn step(&mut self) -> Next {
+        tokio::select! {
+            biased;
+            Some(told) = self.told.recv() => match told {
+                Told::Ended(number) if number == self.current.number => return Next::Lost,
+                Told::Mode(number, mode) if number == self.current.number => {
+                    if mode != self.mode {
+                        self.mode = mode;
+                        self.luck.failed = 0;
+                        self.follow().await;
+                    }
+                }
+                Told::Ended(_) | Told::Mode(..) => {}
+            },
+            command = self.commands.recv() => match command {
+                None => return Next::Closed(None),
+                Some(Command::Close(told)) => return Next::Closed(Some(told)),
+                Some(command) => self.command(command).await,
+            },
+            silent = silence(&mut self.current.silent) => {
+                // A peer connection has no other beside it: it is opened anew.
+                if self.current.open.wire == Wire::WebRtc {
+                    if silent {
+                        info!("The WebRTC session went silent; opening it again.");
+                        return Next::Lost;
+                    }
+                    return Next::Go;
+                }
+                self.drop_beside();
+                if silent {
+                    info!("The WebTransport session went silent; opening another connection beside it.");
+                    self.replace(self.wants_session() && self.luck.asks(), true);
+                    self.status(ConnectionStatus::Reconnecting).await;
+                } else {
+                    self.status(ConnectionStatus::Connected).await;
+                }
+            }
+            beside = opened(&mut self.beside) => {
+                self.beside = None;
+                match beside {
+                    Beside::Trial(Some(session)) => self.take(session).await,
+                    Beside::Opened(Some(open)) => self.go_over(open).await,
+                    Beside::Trial(None) => self.plan_trial(),
+                    Beside::Opened(None) => {
+                        // Asked for a session at once, and it came to nothing.
+                        self.luck.failed = self.luck.failed.max(1);
+                        self.say_wire().await;
+                        self.plan_trial();
+                    }
+                }
+            }
+            () = at(self.trial) => {
+                self.trial = None;
+                self.luck.wait = (2 * self.luck.wait).min(TRIAL_MAX);
+                let opener = self.opener.clone();
+                self.beside = Some(tokio::spawn(async move {
+                    let Some(http) = &opener.http else {
+                        return Beside::Trial(None);
+                    };
+                    Beside::Trial(wt::open(http, &opener.config.endpoint, true).await.0)
+                }));
+            }
+            () = at(self.leaving.as_ref().map(|(_, until)| *until)) => {
+                self.end_leaving();
+            }
+        }
+        Next::Go
+    }
+
+    /// Close the connection gone over from: the one in use has the picture and the sound now.
+    fn end_leaving(&mut self) {
+        let mut streaming = self.feed.streaming.lock();
+        *streaming = (*streaming).max(self.current.number);
+        if let Some((left, _)) = self.leaving.take() {
+            tokio::spawn(async move { left.close().await });
+        }
+    }
+
+    fn drop_beside(&mut self) {
+        self.trial = None;
+        if let Some(beside) = self.beside.take() {
+            beside.abort();
+        }
+    }
+
+    /// Open a connection beside the one in use, a session first if `asks`; else, or where none
+    /// opened, a WebSocket if `insists`, over and over.
+    fn replace(&mut self, asks: bool, insists: bool) {
+        self.drop_beside();
+        let opener = self.opener.clone();
+        self.beside = Some(tokio::spawn(async move {
+            if !insists {
+                return Beside::Opened(opener.session().await.0);
+            }
+            loop {
+                if let Ok(Ok(open)) = tokio::time::timeout(OPENING, opener.sockets(asks)).await {
+                    return Beside::Opened(Some(open));
+                }
+                tokio::time::sleep(BESIDE_AGAIN).await;
+            }
+        }));
+    }
+
+    /// Plan the trial of a session beside the WebSocket the client fell back to: the network may carry
+    /// UDP by then. Clients that lost it together do not come back together.
+    fn plan_trial(&mut self) {
+        let current = &self.current.open;
+        let waits = self.trial.is_none() && self.beside.is_none();
+        if !waits || current.wire != Wire::WebSocket || !self.wants_session() {
+            return;
+        }
+        if current.outcome == Outcome::None && self.luck.failed == 0 {
+            return;
+        }
+        let mut byte = [0];
+        let _ = aws_lc_rs::rand::fill(&mut byte);
+        let wait = self.luck.wait + self.luck.wait * u32::from(byte[0]) / 1024;
+        self.trial = Some(tokio::time::Instant::now() + wait);
+    }
+
+    /// Go to the link the server's mode and the user's choice name.
+    async fn follow(&mut self) {
+        self.drop_beside();
+        match (self.current.open.wire, self.wants_session()) {
+            (Wire::WebSocket, true) => self.replace(true, false),
+            (Wire::WebTransport, false) => self.replace(false, true),
+            _ => {}
+        }
+        self.say_wire().await;
+    }
+
+    /// Take a trial whose path held, once the WebSocket has read all that was sent before: what the
+    /// application sends meanwhile waits, and goes to the session.
+    async fn take(&mut self, session: wt::Session) {
+        if let Some(sockets) = self.current.open.sockets.clone() {
+            sockets.drained(DRAIN).await;
+        }
+        match self.opener.over(session).await {
+            Ok(open) => self.go_over(open).await,
+            Err(e) => {
+                debug!("the session tried did not begin: {e}");
+                self.plan_trial();
+            }
+        }
+    }
+
+    /// Go over to `open`, the picture and the sound of the connection in use running on until its own
+    /// begin.
+    async fn go_over(&mut self, open: Open) {
+        info!("Going over to {:?}.", open.wire);
+        self.end_leaving();
+        let held = self.current.since.elapsed();
+        if self.current.open.wire == Wire::WebTransport {
+            self.luck.left(held, true);
+        } else {
+            self.luck.failed = 0;
+        }
+        self.luck.note(open.outcome);
+        // The network keeps the client off a session, however long the last one had held.
+        if open.wire == Wire::WebSocket && self.wants_session() {
+            self.luck.failed = self.luck.failed.max(1);
+        }
+        self.take_up(open).await;
+        if *self.shared.status.read() != ConnectionStatus::Connected {
+            self.status(ConnectionStatus::Connected).await;
+        }
+        self.say_wire().await;
+        self.plan_trial();
+    }
+
+    /// Make `open` the connection in use, the last one ending by and by.
+    async fn take_up(&mut self, open: Open) {
+        let next = Current {
+            silent: open.sockets.as_ref().and_then(|s| s.silent()),
+            open,
+            number: self.current.number + 1,
+            since: Instant::now(),
+        };
+        self.lasting.say(next.open.session.as_ref()).await;
+        *self.shared.session.write() = Arc::clone(&next.open.session);
+        self.feed.current.store(next.number, Ordering::Release);
+        let last = std::mem::replace(&mut self.current, next);
+        let until = tokio::time::Instant::now() + LEAVING;
+        self.leaving = Some((last.open.session, until));
+        self.read();
+    }
+
+    /// Open the session anew after its connection ended; the end of the carrier where the server said
+    /// that there is no coming back, or the application closed it meanwhile.
+    async fn reconnect(&mut self) -> Option<Option<oneshot::Sender<()>>> {
+        let sockets = self.current.open.sockets.as_ref();
+        let ending = sockets.map_or(Ending::Broken, |sockets| sockets.ending());
+        self.drop_beside();
+        self.end_leaving();
+        if let Some(why) = ending.for_good() {
+            if !why.is_empty() {
+                self.say(TransportEvent::Notice(why)).await;
+            }
+            self.status(ConnectionStatus::Failed).await;
+            return Some(None);
+        }
+        let held = self.current.since.elapsed();
+        if self.current.open.wire == Wire::WebTransport {
+            self.luck.left(held, matches!(ending, Ending::Broken));
+        }
+        if held >= HELD {
+            self.again = AGAIN;
+        }
+        if *self.shared.status.read() != ConnectionStatus::Reconnecting {
+            self.status(ConnectionStatus::Reconnecting).await;
+        }
+        loop {
+            let wait = self.again;
+            self.again = (2 * self.again).min(AGAIN_MAX);
+            let (opener, mode) = (self.opener.clone(), self.mode.clone());
+            let asks = self.choice != TransportChoice::WebSockets && self.luck.asks();
+            let opening = async move {
+                tokio::time::sleep(wait).await;
+                match server_mode(opener.http.as_ref()).await {
+                    Ok(said) => {
+                        let mode = said.unwrap_or(mode);
+                        (open(&opener, &mode, asks).await, mode)
+                    }
+                    Err(e) => (Err(e), mode),
+                }
+            };
+            tokio::pin!(opening);
+            let (opened, mode) = loop {
+                tokio::select! {
+                    opened = &mut opening => break opened,
+                    command = self.commands.recv() => match command {
+                        None => return Some(None),
+                        Some(Command::Close(told)) => return Some(Some(told)),
+                        // What was typed at a session that is gone is not for the next one.
+                        Some(command) => self.note(&command),
+                    },
+                }
+            };
+            match opened {
+                Ok(open) => {
+                    self.mode = mode;
+                    self.luck.note(open.outcome);
+                    self.take_up(open).await;
+                    self.end_leaving();
+                    self.status(ConnectionStatus::Connected).await;
+                    self.say_wire().await;
+                    self.plan_trial();
+                    return None;
+                }
+                Err(ClientCoreError::Untrusted(certificate)) => {
+                    self.say(TransportEvent::UntrustedCertificate(certificate))
+                        .await;
+                    self.status(ConnectionStatus::Failed).await;
+                    return Some(None);
+                }
+                Err(e @ (ClientCoreError::Auth(_) | ClientCoreError::Tls(_))) => {
+                    self.say(TransportEvent::Notice(e.to_string())).await;
+                    self.status(ConnectionStatus::Failed).await;
+                    return Some(None);
+                }
+                Err(e) => debug!("not connected again yet: {e}"),
+            }
+        }
+    }
+
+    /// Remember what a command sets.
+    fn note(&mut self, command: &Command) {
+        match command {
+            Command::Control(text) => self.lasting.note(&mut self.opener.config, text),
+            Command::Settings(settings) => self.lasting.settings.extend(settings.clone()),
+            _ => {}
+        }
+    }
+
+    async fn command(&mut self, command: Command) {
+        self.note(&command);
+        let session = Arc::clone(&self.current.open.session);
+        let sent = match command {
+            Command::Control(text) => session.send_control(text).await,
+            Command::Settings(settings) => session.send_settings(settings).await,
+            Command::Ack(frame, decode_ms) => {
+                // A frame of the connection gone over from is nothing this one counts.
+                if *self.feed.streaming.lock() != self.current.number
+                    || !self.feed.frames.lock().contains(&frame)
+                {
+                    return;
+                }
+                session.send_frame_ack(frame, decode_ms).await
+            }
+            Command::Microphone(packet) => session.send_mic_opus(packet).await,
+            Command::Webcam(codec, flags, payload) => {
+                session.send_webcam_frame(codec, flags, payload).await
+            }
+            Command::Choose(choice, told) => {
+                let chosen = self.choose(choice).await;
+                let _ = told.send(chosen);
+                return;
+            }
+            Command::Close(_) => return,
+        };
+        if let Err(e) = sent {
+            debug!("not sent: {e}");
+        }
+    }
+
+    /// Take the user's choice. The WebSocket is this client's own to choose in either mode of the
+    /// WebSockets session; anything else the server is asked to switch to, for every client.
+    async fn choose(&mut self, choice: TransportChoice) -> Result<()> {
+        let mode = match choice {
+            TransportChoice::Automatic => None,
+            TransportChoice::WebSockets => (self.mode == "webrtc").then_some("websockets"),
+            TransportChoice::WebTransport => Some("webtransport"),
+            TransportChoice::WebRtc => Some("webrtc"),
+        };
+        if let Some(mode) = mode.filter(|mode| *mode != self.mode) {
+            let Some(http) = &self.opener.http else {
+                return Err(ClientCoreError::Unsupported(
+                    "no HTTP to the server".to_owned(),
+                ));
+            };
+            let switching = tokio::time::timeout(OPENING, http.switch_mode(mode)).await;
+            let late = |_| ClientCoreError::Http("the server did not switch in time".to_owned());
+            switching.map_err(late)??;
+        }
+        self.choice = choice;
+        self.opener.config.transport_choice = choice;
+        self.luck.failed = 0;
+        self.follow().await;
+        Ok(())
+    }
+}
+
+impl NativeTransport for Carrier {
+    fn capabilities(&self) -> TransportCapabilities {
+        self.shared.session.read().capabilities()
+    }
+
+    fn status(&self) -> ConnectionStatus {
+        *self.shared.status.read()
+    }
+
+    fn telemetry(&self) -> TelemetrySnapshot {
+        self.shared.session.read().telemetry()
+    }
+
+    fn recv_event(&self) -> BoxFuture<'_, Option<TransportEvent>> {
+        Box::pin(async move { self.events.lock().await.recv().await })
+    }
+
+    fn send_control(&self, text: String) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.command(Command::Control(text)))
+    }
+
+    fn send_settings(&self, settings: Map<String, Value>) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.command(Command::Settings(settings)))
+    }
+
+    fn send_frame_ack(&self, frame_id: u16, decode_ms: f32) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.command(Command::Ack(frame_id, decode_ms)))
+    }
+
+    fn send_mic_opus(&self, opus_packet: Bytes) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.command(Command::Microphone(opus_packet)))
+    }
+
+    fn send_webcam_frame(
+        &self,
+        codec_byte: u8,
+        flags: u8,
+        payload: Bytes,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.command(Command::Webcam(codec_byte, flags, payload)))
+    }
+
+    fn choose(&self, choice: TransportChoice) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let (told, chosen) = oneshot::channel();
+            self.command(Command::Choose(choice, told)).await?;
+            let gone = |_| ClientCoreError::Transport("the session is closed".to_owned());
+            chosen.await.map_err(gone)?
+        })
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let (told, closed) = oneshot::channel();
+            if self.command(Command::Close(told)).await.is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(3), closed).await;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The transport kind the interface shows for `wire`.
+pub fn kind(wire: Wire) -> TransportKind {
+    match wire {
+        Wire::WebSocket | Wire::WebTransport => TransportKind::WebSockets,
+        Wire::WebRtc => TransportKind::WebRtc,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_connection_is_told_what_was_set_last() {
+        let mut config = ClientConfig::new("http://localhost");
+        let mut lasting = Lasting {
+            settings: Map::new(),
+            verbs: BTreeMap::new(),
+            pipelines: BTreeMap::new(),
+        };
+        for text in [
+            "vb,4000",
+            "r,1280x720",
+            "vb,8000",
+            "kd,65,0",
+            "r,nonsense",
+            "m,1,2,0,0",
+        ] {
+            lasting.note(&mut config, text);
+        }
+        for text in ["STOP_AUDIO", "START_VIDEO", "START_MICROPHONE"] {
+            lasting.note(&mut config, text);
+        }
+        assert_eq!((config.initial_width, config.initial_height), (1280, 720));
+        assert_eq!(
+            lasting.verbs.values().collect::<Vec<_>>(),
+            ["vb,8000"],
+            "no keys"
+        );
+        let on: Vec<_> = lasting
+            .pipelines
+            .iter()
+            .map(|(name, on)| (name.as_str(), *on))
+            .collect();
+        assert_eq!(
+            on,
+            [("AUDIO", false), ("MICROPHONE", true), ("VIDEO", true)]
+        );
+    }
+
+    #[test]
+    fn a_network_without_udp_is_asked_once_and_then_only_tried() {
+        let mut luck = Luck {
+            opened: false,
+            failed: 0,
+            wait: TRIAL_MAX,
+        };
+        assert!(luck.asks());
+        luck.note(Outcome::Unreached);
+        assert!(luck.asks(), "the server was away, not the network's UDP");
+        luck.note(Outcome::Blocked);
+        assert!(!luck.asks());
+        luck.note(Outcome::Opened);
+        assert!(luck.asks(), "one that had a session has another try");
+        luck.left(Duration::from_secs(1), true);
+        assert!(!luck.asks(), "cut at once");
+        luck.left(HELD, true);
+        assert!(luck.asks() && luck.wait == TRIAL_MAX);
+        luck.left(TRIAL_HELD, true);
+        assert_eq!(luck.wait, TRIAL);
+    }
+}

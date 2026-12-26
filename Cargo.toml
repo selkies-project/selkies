@@ -15,6 +15,7 @@ members = [
     "crates/selkies-confine",
     "crates/selkies-winsec",
     "crates/selkies-pads",
+    "crates/selkies-camera",
     "crates/selkies-wm",
     "crates/selkies-draw",
     "crates/selkies-desktop",
@@ -23,6 +24,7 @@ members = [
     "crates/selkies-suites",
     "crates/selkies-qemu",
     "crates/selkies-image-site",
+    "crates/selkies-wt",
     "crates/selkies-ui",
     "crates/selkies-ui-wasm",
     "crates/selkies-client-core",
@@ -73,6 +75,10 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# The parity arithmetic of WebTransport, whose tests rebuild tens of thousands of blocks
+[profile.dev.package.selkies-wt]
+opt-level = 3
 
 # The deflate and digests of the wheel `cargo xtask wheel` writes, two orders slower unoptimized
 [profile.dev.package.zlib-rs]

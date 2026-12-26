@@ -938,6 +938,17 @@ pub struct CertificateAsk {
     pub sure: bool,
 }
 
+/// What carries the session of a native program.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TransportUse {
+    /// The one that was picked, or the one the server is in where none was.
+    pub picked: String,
+    /// The one that carries the session, which is another where the picked one cannot.
+    pub carries: String,
+    /// Whether it was to be WebTransport and is not.
+    pub fell_back: bool,
+}
+
 /// A notice of the page's own, which the page shows and takes away.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1937,6 +1948,9 @@ pub struct UiState {
     /// the dictionary's `seamless`, or `None` where they can.
     #[serde(skip)]
     pub seamless_refusal: Option<String>,
+    /// What carries the session, where the host says so rather than the settings.
+    #[serde(skip)]
+    pub transport_in_use: Option<TransportUse>,
     /// How many displays of the session are open here, and how many it can have.
     #[serde(skip)]
     pub screens: Option<(usize, usize)>,
@@ -2085,6 +2099,7 @@ impl UiState {
             device: Device::default(),
             certificate: None,
             seamless_refusal: None,
+            transport_in_use: None,
             screens: None,
             page_notices: Vec::new(),
             page_tools: Vec::new(),

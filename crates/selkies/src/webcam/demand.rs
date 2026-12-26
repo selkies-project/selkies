@@ -104,9 +104,10 @@ pub trait DemandDevice: Send + Sync {
     async fn reader(&self) -> Option<String>;
 }
 
-/// Whether `subject` (`webcam` or `microphone`) is asked for on demand; a lock-off wins.
+/// Whether `subject` (`webcam` or `microphone`) is asked for on demand; a lock-off wins, and so
+/// does a host that has no camera.
 pub fn on_demand(subject: &str) -> bool {
-    on_demand_in(&settings(), subject)
+    on_demand_in(&settings(), subject) && (subject != "webcam" || super::host_has_camera())
 }
 
 /// [`on_demand`] against an explicit settings table.

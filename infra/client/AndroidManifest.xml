@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  This Source Code Form is subject to the terms of the Mozilla Public
+  License, v. 2.0. If a copy of the MPL was not distributed with this
+  file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+  infra/client/android.sh gives it the versions. The program is a library, which the system's
+  own NativeActivity loads (crates/selkies-client/src/lib.rs), so the package holds no Java.
+  It takes no links and no file types.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.selkies.client">
+  <uses-permission android:name="android.permission.INTERNET" />
+  <!-- For the microphone, which stays off until the user allows it in the system's settings -->
+  <uses-permission android:name="android.permission.RECORD_AUDIO" />
+  <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+  <uses-feature android:name="android.hardware.microphone" android:required="false" />
+  <application android:label="Selkies Client" android:icon="@mipmap/icon" android:hasCode="false"
+      android:allowBackup="false" android:extractNativeLibs="false"
+      android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+    <activity android:name="android.app.NativeActivity" android:exported="true" android:launchMode="singleTask"
+        android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale">
+      <meta-data android:name="android.app.lib_name" android:value="selkies_client" />
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>

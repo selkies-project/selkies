@@ -7,7 +7,7 @@
 /**
  * Bulk messages out of datagrams: the shards of each put together, the lost
  * ones rebuilt from its parity, and what the parity does not cover asked for
- * again (`crates/selkies/src/wt/repair.rs` has the code and the header).
+ * again (`crates/selkies-wt/src/repair.rs` has the code and the header).
  *
  * The socket worker holds this module by source (`?raw`), so it imports
  * nothing and declares every name it uses.
@@ -134,6 +134,11 @@ export class ShardJoiner {
     /** The first number not known to be sent whole: of those under it nothing is on its way any more. */
     _sent = 0;
     _onMessage: (number: number, controls: number, data: ArrayBuffer) => void;
+
+    /** Whether a message is on its way or missing. */
+    get waits(): boolean {
+        return this._messages.size > 0;
+    }
 
     /** @param onMessage Takes each message once it is whole. */
     constructor(onMessage: (number: number, controls: number, data: ArrayBuffer) => void) {

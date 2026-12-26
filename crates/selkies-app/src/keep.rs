@@ -39,10 +39,43 @@ pub fn local_name(remote: &str) -> String {
         .rev()
         .find(|&at| kept.is_char_boundary(at))
         .unwrap_or(0);
-    if end == 0 {
+    // Windows drops these from the end of a name, which would then be another one.
+    let kept = kept[..end].trim_end_matches(['.', ' ']);
+    if kept.is_empty() {
         "download".to_owned()
+    } else if is_device(kept) {
+        format!("_{kept}")
     } else {
-        kept[..end].to_owned()
+        kept.to_owned()
+    }
+}
+
+/// Whether Windows takes a name for a device, whatever ending it has.
+fn is_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let stem = stem.to_ascii_uppercase();
+    let mut port = stem.chars();
+    let numbered = matches!(
+        port.by_ref().take(3).collect::<String>().as_str(),
+        "COM" | "LPT"
+    ) && matches!(
+        port.next(),
+        Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')
+    ) && port.next().is_none();
+    numbered
+        || matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+}
+
+/// Marks a file as one that came from elsewhere, as a browser does, so that Windows asks before it
+/// runs. On a file system that cannot hold the mark, the file is kept without it.
+pub fn mark_as_foreign(path: &Path) {
+    if cfg!(windows) {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
     }
 }
 
@@ -71,6 +104,8 @@ pub fn keep(folder: &Path, remote: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     std::fs::create_dir_all(folder)?;
     let (mut file, path) = open_new(folder, &local_name(remote))?;
     file.write_all(bytes)?;
+    drop(file);
+    mark_as_foreign(&path);
     Ok(path)
 }
 
@@ -84,6 +119,25 @@ mod tests {
         assert_eq!(local_name("a\\..\\report.pdf"), "report.pdf");
         assert_eq!(local_name("gpj\u{202e}.exe\n"), "gpj_.exe_");
         assert_eq!(local_name("docs/"), "download");
+        assert_eq!(local_name("setup.exe. . "), "setup.exe");
+        assert_eq!(
+            local_name(&format!("{}. x", "a".repeat(199))),
+            "a".repeat(199)
+        );
+        for device in [
+            "con",
+            "NUL.txt",
+            "Aux.tar.gz",
+            "com1",
+            "LPT9.log",
+            "COM\u{b9}",
+            "nul .txt",
+        ] {
+            assert_eq!(local_name(device), format!("_{device}"));
+        }
+        for name in ["console.log", "com10", "company", "null"] {
+            assert_eq!(local_name(name), name);
+        }
         assert_eq!(local_name(&"한".repeat(300)).len(), 198);
     }
 

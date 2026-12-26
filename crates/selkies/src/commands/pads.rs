@@ -31,8 +31,11 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiSetDeviceRegistryPropertyW, SetupUninstallOEMInfW, UpdateDriverForPlugAndPlayDevicesW,
 };
 use windows::Win32::Devices::Properties::DEVPKEY_Device_DriverInfPath;
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_AUTHENTICODE_TRUST_NOT_ESTABLISHED};
-use windows::core::{BOOL, Error, HSTRING};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_AUTHENTICODE_PUBLISHER_NOT_TRUSTED,
+    ERROR_AUTHENTICODE_TRUST_NOT_ESTABLISHED,
+};
+use windows::core::{BOOL, Error, HRESULT, HSTRING};
 
 /// The device the driver runs for, as the package names it.
 const HARDWARE_ID: &str = "ROOT\\SelkiesPads";
@@ -78,13 +81,23 @@ pub fn main(args: &[String], prog: &str) -> i32 {
     }
 }
 
+/// What Windows refuses a driver with whose certificate leads to no root it trusts: the lower half
+/// of `CERT_E_UNTRUSTEDROOT`, as an error of Windows' own.
+const UNTRUSTED_ROOT: HRESULT = HRESULT(0x8007_0109_u32.cast_signed());
+
 /// What a failure of Windows' while doing `what` means to whoever asked for it.
 fn explain(what: &str, error: Error) -> String {
     if error.code() == ERROR_ACCESS_DENIED.to_hresult() {
         return "run it in a prompt started as administrator".to_string();
     }
-    if error.code() == ERROR_AUTHENTICODE_TRUST_NOT_ESTABLISHED.to_hresult() {
-        return "Windows does not trust the publisher of the driver, or nobody was there to say so"
+    let distrusted = [
+        // Nobody was there to answer, and somebody answered no.
+        ERROR_AUTHENTICODE_TRUST_NOT_ESTABLISHED.to_hresult(),
+        ERROR_AUTHENTICODE_PUBLISHER_NOT_TRUSTED.to_hresult(),
+        UNTRUSTED_ROOT,
+    ];
+    if distrusted.contains(&error.code()) {
+        return "Windows does not trust the publisher of the driver, and nobody told it to install it"
             .to_string();
     }
     format!("{what}: {error}")

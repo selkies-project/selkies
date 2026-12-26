@@ -12,18 +12,21 @@
 //! `--open-file`, registers or removes opt-in OS URL/MIME handlers via `--register-handlers` /
 //! `--unregister-handlers`, and preserves the headless NDJSON `--agent` UI automation loop.
 
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod console;
+
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use log::{LevelFilter, Log, Metadata, Record};
 use selkies_app::app_info;
 use selkies_app::front::SealSkinLaunchConfig;
 use selkies_app::handlers::{
     HandlerOptions, HandoffIntent, parse_handoff_file, parse_handoff_url, register_handlers,
     unregister_handlers,
 };
-use selkies_client_core::{AuthConfig, ClientConfig};
+use selkies_client_core::{AuthConfig, ClientConfig, TransportChoice};
 use selkies_sealskin::ServerProfile;
 use selkies_ui::agent::{dispatch_line, format_reply_line};
 use selkies_ui::contract::{UI_ABI_VERSION, UiShellId};
@@ -38,6 +41,7 @@ struct LaunchArgs {
     shell: Option<UiShellId>,
     fullscreen: bool,
     grab_shortcut: Option<String>,
+    seamless: bool,
 }
 
 /// Parsed CLI invocation intent for `selkies-client`.
@@ -77,12 +81,16 @@ fn usage_text() -> String {
          \x20 --password <pass>         HTTP Basic password for --connect\n\
          \x20 --token <tok>             Session token for --connect\n\
          \x20 --display <id>            Target display ID (default: primary)\n\
-         \x20 --pin <sha256:...>        Pin exact server TLS certificate SHA-256 fingerprint\n\
+         \x20 --transport <automatic|webtransport|webrtc|websockets>\n\
+         \x20                           Transport wanted for --connect (default: the server's)\n\
+         \x20 --fingerprint <sha256:...> (or --pin)\n\
+         \x20                           Trust the server's certificate with this SHA-256 fingerprint alone\n\
          \x20 --app-key <key>           SealSkin Application Key for --sealskin\n\
          \x20 --key-file <path>         SealSkin Key-File E2EE v2 path for --sealskin\n\
          \x20 --launch <app_id>         SealSkin app ID to launch immediately\n\
          \x20 --shell <tactile|aura|vector01|pulse>\n\
          \x20 --fullscreen              Start directly in borderless fullscreen\n\
+         \x20 --seamless                Show the session's windows as windows of this desktop\n\
          \x20 --grab-shortcut <spec>    Keyboard grab/fullscreen release chord (default: Ctrl+Alt+G)\n\
          \x20 --data-dir <dir>          Override encrypted vault and preferences directory",
         name = info.name,
@@ -128,11 +136,13 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
     let mut token: Option<String> = None;
     let mut display_id: Option<String> = None;
     let mut tls_pin: Option<String> = None;
+    let mut transport: Option<TransportChoice> = None;
     let mut app_key: Option<String> = None;
     let mut key_file: Option<PathBuf> = None;
     let mut launch_app: Option<String> = None;
     let mut shell: Option<UiShellId> = None;
     let mut fullscreen = false;
+    let mut seamless = false;
     let mut grab_shortcut: Option<String> = None;
     let mut data_dir: Option<PathBuf> = None;
     let mut register = false;
@@ -148,6 +158,7 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
             "--unregister-handlers" => unregister = true,
             "--dry-run" => dry_run = true,
             "--fullscreen" => fullscreen = true,
+            "--seamless" => seamless = true,
             "--connect" => {
                 let val = next_value(&mut args, "--connect")?;
                 connect_url = Some(val);
@@ -180,7 +191,13 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
                 }
                 display_id = Some(val);
             }
-            "--pin" => {
+            "--transport" => {
+                let val = next_value(&mut args, "--transport")?;
+                let choice = TransportChoice::parse(&val);
+                transport =
+                    Some(choice.ok_or_else(|| format!("invalid --transport value: {val:?}"))?);
+            }
+            "--pin" | "--fingerprint" => {
                 tls_pin = Some(next_value(&mut args, "--pin")?);
             }
             "--app-key" => {
@@ -327,6 +344,10 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
         }
     }
 
+    if let (Some(cfg), Some(choice)) = (direct_connect.as_mut(), transport) {
+        cfg.transport_choice = choice;
+    }
+
     if let Some(url) = sealskin_url {
         let profile = ServerProfile::new("CLI", url);
         sealskin = Some(SealSkinLaunchConfig {
@@ -345,6 +366,7 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
         shell,
         fullscreen,
         grab_shortcut,
+        seamless,
     })))
 }
 
@@ -355,55 +377,13 @@ fn next_value<'a>(args: &mut impl Iterator<Item = &'a str>, flag: &str) -> Resul
     }
 }
 
-/// Writes what the program has to say of itself to the terminal it was started from: warnings of
-/// every part, and its own notes as well where `RUST_LOG` names a level.
-struct Terminal(LevelFilter);
-
-impl Log for Terminal {
-    fn enabled(&self, metadata: &Metadata) -> bool {
-        // The program's own parts name themselves by a word, the libraries by their path.
-        let own = !metadata.target().contains("::");
-        metadata.level()
-            <= if own {
-                self.0
-            } else {
-                self.0.min(LevelFilter::Warn)
-            }
-    }
-
-    fn log(&self, record: &Record) {
-        if self.enabled(record.metadata()) {
-            // A terminal that is gone is no reason to end.
-            let _ = writeln!(
-                io::stderr(),
-                "{}:{}: {}",
-                record.level(),
-                record.target(),
-                record.args()
-            );
-        }
-    }
-
-    fn flush(&self) {}
-}
-
-/// Starts writing to the terminal.
-fn start_log() {
-    let asked = std::env::var("RUST_LOG").ok();
-    let level = asked.and_then(|word| word.trim().parse().ok());
-    let level = level.unwrap_or(LevelFilter::Warn);
-    if log::set_boxed_logger(Box::new(Terminal(level))).is_ok() {
-        log::set_max_level(level);
-    }
-}
-
 fn main() -> ExitCode {
-    start_log();
+    console::attach();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let action = match parse_cli(args.iter().map(String::as_str)) {
         Ok(a) => a,
         Err(err) => {
-            eprintln!("{err}");
+            console::fail(&err);
             return ExitCode::FAILURE;
         }
     };
@@ -476,37 +456,24 @@ fn main() -> ExitCode {
                 shell,
                 fullscreen,
                 grab_shortcut,
+                seamless,
             } = *launch;
-            #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
-            {
-                let cfg = selkies_app::desktop::DesktopLaunchConfig {
-                    data_dir,
-                    direct_connect,
-                    sealskin,
-                    shell,
-                    fullscreen,
-                    grab_shortcut,
-                };
-                match selkies_app::desktop::run_desktop_app(cfg) {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(err) => {
-                        eprintln!("selkies-client error: {err}");
-                        ExitCode::FAILURE
-                    }
+            console::start_log(&selkies_app::vault::resolve_data_dir(data_dir.as_deref()));
+            let cfg = selkies_app::desktop::DesktopLaunchConfig {
+                data_dir,
+                direct_connect,
+                sealskin,
+                shell,
+                fullscreen,
+                grab_shortcut,
+                seamless,
+            };
+            match selkies_app::desktop::run_desktop_app(cfg) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    console::fail(&format!("selkies-client error: {err}"));
+                    ExitCode::FAILURE
                 }
-            }
-            #[cfg(any(target_os = "android", target_os = "ios", target_family = "wasm"))]
-            {
-                let _ = (
-                    data_dir,
-                    direct_connect,
-                    sealskin,
-                    shell,
-                    fullscreen,
-                    grab_shortcut,
-                );
-                eprintln!("desktop window runner is unavailable on mobile/wasm targets");
-                ExitCode::FAILURE
             }
         }
     }
@@ -558,6 +525,7 @@ mod tests {
                 "--shell",
                 "aura",
                 "--fullscreen",
+                "--seamless",
                 "--grab-shortcut",
                 "Right Ctrl",
                 "--data-dir",
@@ -579,6 +547,7 @@ mod tests {
                 );
                 assert_eq!(args.shell, Some(UiShellId::Aura));
                 assert!(args.fullscreen);
+                assert!(args.seamless);
                 assert_eq!(args.grab_shortcut.as_deref(), Some("Right Ctrl"));
                 assert_eq!(args.data_dir, Some(PathBuf::from("/tmp/selkies-test")));
             }

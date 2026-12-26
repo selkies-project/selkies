@@ -129,6 +129,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "Picking another one switches everybody in the session.",
+            fellBack: "WebTransport cannot be used here, so the session runs over the WebSocket.",
         },
         screens: {
             allOpen: "All {count} displays of the session are open.",
@@ -258,6 +259,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "Elegir otro lo cambia para todos en la sesión.",
+            fellBack: "Aquí no se puede usar WebTransport, así que la sesión va por WebSocket.",
         },
         screens: {
             allOpen: "Las {count} pantallas de la sesión están abiertas.",
@@ -387,6 +389,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "选择其他方式会为会话中的所有人切换。",
+            fellBack: "此处无法使用 WebTransport，因此会话通过 WebSocket 运行。",
         },
         screens: {
             allOpen: "会话的全部 {count} 个显示器均已打开。",
@@ -516,6 +519,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "選擇其他方式會為工作階段中的所有人切換。",
+            fellBack: "此處無法使用 WebTransport，因此工作階段透過 WebSocket 執行。",
         },
         screens: {
             allOpen: "工作階段的全部 {count} 個顯示器都已開啟。",
@@ -645,6 +649,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "दूसरा चुनने पर सत्र के सभी लोगों के लिए बदल जाता है।",
+            fellBack: "यहाँ WebTransport का उपयोग नहीं हो सकता, इसलिए सत्र WebSocket पर चल रहा है।",
         },
         screens: {
             allOpen: "सत्र के सभी {count} डिस्प्ले खुले हैं।",
@@ -774,6 +779,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "Escolher outro muda para todos na sessão.",
+            fellBack: "O WebTransport não pode ser usado aqui, então a sessão usa o WebSocket.",
         },
         screens: {
             allOpen: "As {count} telas da sessão estão abertas.",
@@ -903,6 +909,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "En choisir un autre le change pour toute la session.",
+            fellBack: "WebTransport n'est pas utilisable ici : la session passe par WebSocket.",
         },
         screens: {
             allOpen: "Les {count} écrans de la session sont ouverts.",
@@ -1032,6 +1039,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "Выбор другого переключит всех в сеансе.",
+            fellBack: "WebTransport здесь недоступен, поэтому сеанс идёт через WebSocket.",
         },
         screens: {
             allOpen: "Открыты все экраны сеанса ({count}).",
@@ -1161,6 +1169,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "Eine andere Wahl gilt für alle in der Sitzung.",
+            fellBack: "WebTransport ist hier nicht nutzbar, daher läuft die Sitzung über den WebSocket.",
         },
         screens: {
             allOpen: "Alle {count} Bildschirme der Sitzung sind geöffnet.",
@@ -1290,6 +1299,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "Başka birini seçmek oturumdaki herkes için değiştirir.",
+            fellBack: "WebTransport burada kullanılamıyor; oturum WebSocket üzerinden çalışıyor.",
         },
         screens: {
             allOpen: "Oturumun {count} ekranının tümü açık.",
@@ -1419,6 +1429,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "Sceglierne un altro lo cambia per tutti nella sessione.",
+            fellBack: "Qui WebTransport non è utilizzabile, quindi la sessione usa il WebSocket.",
         },
         screens: {
             allOpen: "Tutti i {count} schermi della sessione sono aperti.",
@@ -1548,6 +1559,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "Een andere keuze geldt voor iedereen in de sessie.",
+            fellBack: "WebTransport is hier niet te gebruiken, dus de sessie loopt via de WebSocket.",
         },
         screens: {
             allOpen: "Alle {count} schermen van de sessie zijn open.",
@@ -1677,6 +1689,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "اختيار غيره يبدّله لكل من في الجلسة.",
+            fellBack: "لا يمكن استخدام WebTransport هنا، لذا تعمل الجلسة عبر WebSocket.",
         },
         screens: {
             allOpen: "كل شاشات الجلسة ({count}) مفتوحة.",
@@ -1806,6 +1819,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "다른 것을 고르면 세션의 모든 사람에게 적용됩니다.",
+            fellBack: "여기서는 WebTransport를 쓸 수 없어 세션이 WebSocket으로 실행됩니다.",
         },
         screens: {
             allOpen: "세션의 화면 {count}개가 모두 열려 있습니다.",
@@ -1935,6 +1949,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "別の方式を選ぶと、セッションの全員が切り替わります。",
+            fellBack: "ここでは WebTransport を使用できないため、セッションは WebSocket で動作しています。",
         },
         screens: {
             allOpen: "セッションの {count} 画面がすべて開いています。",
@@ -2064,6 +2079,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "Chọn cách khác sẽ đổi cho mọi người trong phiên.",
+            fellBack: "Không dùng được WebTransport ở đây nên phiên chạy qua WebSocket.",
         },
         screens: {
             allOpen: "Cả {count} màn hình của phiên đều đang mở.",
@@ -2193,6 +2209,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "การเลือกแบบอื่นจะเปลี่ยนให้ทุกคนในเซสชัน",
+            fellBack: "ใช้ WebTransport ที่นี่ไม่ได้ เซสชันจึงทำงานผ่าน WebSocket",
         },
         screens: {
             allOpen: "จอทั้ง {count} จอของเซสชันเปิดอยู่แล้ว",
@@ -2322,6 +2339,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "Kapag pumili ng iba, lilipat ang lahat sa session.",
+            fellBack: "Hindi magagamit ang WebTransport dito, kaya sa WebSocket tumatakbo ang session.",
         },
         screens: {
             allOpen: "Bukas na ang lahat ng {count} display ng session.",
@@ -2451,6 +2469,7 @@ export const clientTranslations: Record<string, Dictionary> = {
         },
         transport: {
             everybody: "Vælges en anden, skifter alle i sessionen.",
+            fellBack: "WebTransport kan ikke bruges her, så sessionen kører over WebSocket.",
         },
         screens: {
             allOpen: "Alle sessionens {count} skærme er åbne.",

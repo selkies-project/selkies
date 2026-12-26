@@ -1,0 +1,40 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+[package]
+name = "selkies-camera"
+description = "Selkies' virtual camera on Windows 11: the media source Windows' Camera Frame Server loads, and the server's end that hands it pictures."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The server's end: makes the camera and serves its pictures
+client = []
+# The functions COM calls, for the library infra/windows/build.sh makes (`--crate-type cdylib`)
+dll = []
+
+[target.'cfg(windows)'.dependencies]
+selkies-winsec = { path = "../selkies-winsec" }
+# The names the `windows` crate's interface macros write
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }

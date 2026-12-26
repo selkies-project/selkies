@@ -4,12 +4,11 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Transport-agnostic [`NativeTransport`] contract shared by WebSockets and future WebRTC or
-//! WebTransport client implementations.
+//! Transport-agnostic [`NativeTransport`] contract shared by the client's transports.
 //!
 //! All session orchestration, decoding, input routing, and UI telemetry operate strictly through
-//! [`NativeTransport`] and [`TransportEvent`] so adding `selkies-rtc` WebRTC or WebTransport
-//! backends later requires zero changes in decoders, audio, input, or `selkies-app`.
+//! [`NativeTransport`] and [`TransportEvent`], so decoders, audio, input and `selkies-app` know
+//! nothing of what carries a session.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -18,7 +17,7 @@ use bytes::Bytes;
 use selkies_ui::contract::{ConnectionStatus, TelemetrySnapshot, TransportKind};
 use serde_json::Value;
 
-use crate::types::{ClientConfig, Result, TransportEvent};
+use crate::types::{ClientConfig, Result, TransportChoice, TransportEvent};
 
 /// Boxed `Send` future alias used by [`NativeTransport`] methods for clean dynamic dispatch.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -80,24 +79,21 @@ pub trait NativeTransport: Send + Sync {
         payload: Bytes,
     ) -> BoxFuture<'_, Result<()>>;
 
+    /// Takes the user's choice of transport, on a session that can change it.
+    fn choose(&self, _choice: TransportChoice) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async {
+            Err(crate::ClientCoreError::Unsupported(
+                "this session has one transport".to_owned(),
+            ))
+        })
+    }
+
     /// Gracefully closes the transport session and stops all background tasks.
     fn close(&self) -> BoxFuture<'_, Result<()>>;
 }
 
-/// Factory helper opening a [`NativeTransport`] for `config`.
-///
-/// Currently routes [`TransportKind::WebSockets`] to [`crate::ws::WsTransport::connect`];
-/// [`TransportKind::WebRtc`] returns [`crate::ClientCoreError::Unsupported`] until the
-/// dedicated WebRTC/WebTransport client backend is plugged in.
+/// Opens the session `config` describes, on the transport the server is in or the user chose, and
+/// keeps it open ([`crate::carrier`]).
 pub async fn connect_transport(config: ClientConfig) -> Result<Box<dyn NativeTransport>> {
-    match config.transport {
-        TransportKind::WebSockets => {
-            let ws = crate::ws::WsTransport::connect(config).await?;
-            Ok(Box::new(ws))
-        }
-        TransportKind::WebRtc => Err(crate::ClientCoreError::Unsupported(
-            "WebRTC native client transport is not enabled yet; use TransportKind::WebSockets"
-                .to_owned(),
-        )),
-    }
+    Ok(Box::new(crate::carrier::Carrier::connect(config).await?))
 }

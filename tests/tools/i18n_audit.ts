@@ -174,6 +174,10 @@ check("a label ends in a colon in every locale or in none", !Object.keys(punctua
     `${enKeys.length} keys x ${LOCALES.length} locales`);
 check("every stats figure has a label to translate", !tiles.unlabeled.length,
   tiles.unlabeled.slice(0, 4).join(", ") || `${tiles.shown} figures`);
+// A chord written out names keys, which every keyboard labels alike; anything else in one is a word, for the translator.
+const words = [...readFileSync(join(DASHBOARD, "src/panels/shortcuts.tsx"), "utf8").matchAll(/combo: "([^"]*)"/g)]
+  .flatMap(([, combo]) => combo.split(" + ")).filter((key) => !/^(Ctrl|Alt|Shift|Cmd|[A-Z])$/.test(key));
+check("a chord is written in keys and translated words", !words.length, words.join(", "));
 check("a browser tag reads the dictionary written for it", !Object.keys(misrouted).length,
   first(misrouted, (tag, got) => `${tag} -> ${got}`) || `${Object.keys(ROUTES).length} tags`);
 // The page's language is the one on screen: the browser's tag where a dictionary is written for it, else English.

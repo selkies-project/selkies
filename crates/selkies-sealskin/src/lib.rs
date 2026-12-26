@@ -731,7 +731,13 @@ mod tests {
             store: tls_store.clone(),
         };
 
-        // 1. Probe /sealskin-origin over self-signed TOFU HTTPS.
+        // 1. Probe /sealskin-origin over a self-signed certificate, before and after it is trusted.
+        let refused = probe_session_origin("127.0.0.1", addr.port(), &tls_policy).await;
+        let refused = refused.expect_err("nobody has trusted it yet");
+        let new = refused.untrusted().expect("an error of its own").clone();
+        assert_eq!((&new.fingerprint, new.changed), (&cert_fp, false));
+        assert_eq!(tls_store.get_pin(&new.host_key()), None);
+        tls_store.set_pin(&new.host_key(), new.fingerprint);
         let origin_ok = probe_session_origin("127.0.0.1", addr.port(), &tls_policy)
             .await
             .expect("probe_session_origin");

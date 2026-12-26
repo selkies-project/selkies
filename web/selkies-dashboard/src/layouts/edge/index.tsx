@@ -65,8 +65,9 @@ import * as React from "react";
 import { CircleArrowOutUpRight, Ellipsis, ScreenShare } from "lucide-react";
 import { SelkiesLogo } from "@/components/logo";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useFocusReturn } from "@/lib/focus-return";
 import { cn } from "@/lib/utils";
-import { dialogShown } from "@/lib/dialog-shown";
+import { dialogShown, menuShown } from "@/lib/dialog-shown";
 import { useElementSize, useViewport } from "@/panels/anchor";
 import { PANELS, usePanelContext } from "@/panels/catalog";
 import { StreamStats } from "@/panels/stats";
@@ -125,7 +126,7 @@ interface FanProps {
  * outer row, and the pointer must pass through it to the button beneath. It
  * closes on a click outside it or on Escape; a Base UI popup is a body child,
  * so a click in one belongs to the fan, and Escape reaches the menu first
- * while the menu is open.
+ * while a menu is open.
  * @param props Where the button is docked, the page shown, and the state the buttons open things by.
  */
 function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps) {
@@ -139,6 +140,7 @@ function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps)
   const touch = useTouchTools(bar);
   const hasMenu = useToolboxHasItems();
   const item = fanItemSize();
+  useFocusReturn("[data-edge-fan]", anchorRef);
 
   React.useEffect(() => {
     const onDown = (event: MouseEvent) => {
@@ -149,7 +151,7 @@ function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps)
     };
     const onKey = (event: KeyboardEvent) => {
       // A dialog the fan opened (files, apps) takes the Escape first, as it does over the toolbar.
-      if (event.key !== "Escape" || bar.menuOpen || dialogShown()) return;
+      if (event.key !== "Escape" || menuShown() || dialogShown()) return;
       event.preventDefault();
       event.stopPropagation();
       onClose();
@@ -160,7 +162,7 @@ function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps)
       document.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [onClose, anchorRef, bar.menuOpen]);
+  }, [onClose, anchorRef]);
 
   const r = d.renderable;
   const shareView = d.isViewer || d.isViewShare;
@@ -208,7 +210,7 @@ function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps)
           // Above the floating panels, the figures strip, and the button itself, which
           // the fan never overlaps, so an open fan is never covered; the portals'
           // tooltips and menus stay above it.
-          <div key={spec?.key ?? "menu"} data-edge-fan className="fixed z-[2055] animate-in fade-in zoom-in-50 duration-200"
+          <div key={spec?.key ?? "menu"} data-edge-fan className="folds-on-hotkey fixed z-[2055] animate-in fade-in zoom-in-50 duration-200"
             style={{ left: point.x, top: point.y, width: item, height: item, animationDelay: `${index * FAN_STAGGER}ms`, animationFillMode: "backwards" }}>
             {spec
               ? <ToolButton spec={spec} side={side} className={FAN_BUTTON} passive />
@@ -327,12 +329,12 @@ export default function EdgeLayout() {
         <div aria-hidden className="fixed z-[2049]" {...reveal.bind} onClick={onTap}
           style={{ left: at.x, top: at.y, width: size.width, height: size.height, transform: fabShift(dock, false, false) }} />
       )}
-      <button ref={buttonRef} type="button" aria-label={t('topMenu.showToolbar')} title={t('topMenu.showToolbar')} aria-expanded={fanShown}
+      <button ref={buttonRef} type="button" aria-label={t('topMenu.showToolbar')} title={t('topMenu.showToolbar')} aria-expanded={fanShown} data-hotkey-entry={!bar.collapsed || undefined}
         {...drag.handlers}
         {...reveal.bind}
         onClick={onTap}
         className={cn("edge-button edge-glass fixed z-[2050] flex size-[calc(var(--bar-button)*1.4)] touch-none items-center justify-center rounded-full border bg-background text-foreground outline-none select-none cursor-grab focus-visible:ring-[3px] focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-black/70 active:cursor-grabbing",
-          drag.free ? "transition-none" : "transition-[left,top,transform,opacity,box-shadow,border-color] duration-200", out ? "opacity-100" : "opacity-70", glowing ? GLOW : "shadow-lg")}
+          !bar.collapsed && "folds-on-hotkey", drag.free ? "transition-none" : "transition-[left,top,transform,opacity,box-shadow,border-color] duration-200", out ? "opacity-100" : "opacity-70", glowing ? GLOW : "shadow-lg")}
         style={{ left: at.x, top: at.y, transform: fabShift(dock, out, bar.collapsed) }}>
         <CircleArrowOutUpRight className="size-5" style={{ transform: `rotate(${arrowAngle(dock)}deg)` }} />
       </button>

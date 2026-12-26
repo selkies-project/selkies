@@ -208,6 +208,9 @@ pub async fn probe_session_origin(
     let resp = match client.request(req).await {
         Ok(resp) => resp,
         Err(err) => {
+            if let Some(untrusted) = SealSkinError::of_certificate(&err) {
+                return Err(untrusted);
+            }
             let diag = format!("{err:?}");
             if diag.contains("TLS")
                 || diag.contains("TOFU")

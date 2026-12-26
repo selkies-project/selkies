@@ -8,3 +8,8 @@
 export function dialogShown(): boolean {
   return document.querySelector('[data-slot="dialog-content"], .screen-placement-overlay') !== null;
 }
+
+/** Whether a menu is open, which Escape is for before it is for what the menu was opened from. */
+export function menuShown(): boolean {
+  return document.querySelector('[role="menu"]') !== null;
+}

@@ -1,0 +1,140 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  This Source Code Form is subject to the terms of the Mozilla Public
+  License, v. 2.0. If a copy of the MPL was not distributed with this
+  file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+  The Windows installer of the native client, which infra/windows/msi.sh builds with wixl.
+
+  It installs for the user who runs it, under their own profile, so it asks for no
+  administrator and stands beside the server's installer (selkies.wxs), which is
+  another product. It puts in the program, its licenses, and a shortcut in the Start
+  menu. Opening selkies:// links with it is a feature of its own, off unless it is
+  asked for, in the first dialog or with ADDLOCAL=ALL on the command line. Its values are
+  the ones the program writes itself with the option register-handlers
+  (crates/selkies-app/src/handlers.rs).
+
+  A pre-release has the version of its release, whose three numbers are all that
+  Windows Installer compares, so one of the same version is replaced too.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Selkies Client" Manufacturer="Selkies Project" Language="1033" Codepage="1252"
+           Version="$(var.Version)" UpgradeCode="90b841a0-5727-4c0e-bd7b-9da10ef3abf0">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
+             Description="Selkies Client $(var.FullVersion)" Manufacturer="Selkies Project" />
+    <Media Id="1" Cabinet="client.cab" EmbedCab="yes" />
+
+    <Upgrade Id="90b841a0-5727-4c0e-bd7b-9da10ef3abf0">
+      <UpgradeVersion Property="REPLACED" Minimum="0.0.0" Maximum="$(var.Version)" IncludeMaximum="yes"
+                      MigrateFeatures="yes" />
+      <UpgradeVersion Property="NEWER" Minimum="$(var.Version)" IncludeMinimum="no" OnlyDetect="yes" />
+    </Upgrade>
+    <Condition Message="A newer version of Selkies Client is installed. Remove it first to go back to this one.">Installed OR NOT NEWER</Condition>
+    <Condition Message="Selkies Client needs Windows 10 or later.">Installed OR VersionNT64 &gt;= 603</Condition>
+    <Property Id="REBOOT" Value="ReallySuppress" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/selkies-project/selkies" />
+    <Property Id="ARPCOMMENTS" Value="Selkies Client $(var.FullVersion)" />
+    <Icon Id="selkies.ico" SourceFile="$(var.Files)/favicon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="selkies.ico" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsFolder" Name="Programs">
+          <Directory Id="InstallFolder" Name="Selkies Client">
+            <Component Id="Client" Guid="6616a7f7-f5bc-4953-98ed-3ce4b828bfc1" Win64="yes">
+              <RegistryValue Root="HKCU" Key="Software\Selkies\Client" Name="Program" Type="integer" Value="1" KeyPath="yes" />
+              <File Id="client.exe" Name="selkies-client.exe" Source="$(var.Files)/selkies-client.exe" />
+              <File Id="LICENSE.txt" Name="LICENSE.txt" Source="$(var.Files)/LICENSE.txt" />
+              <File Id="NOTICES.txt" Name="THIRD-PARTY-NOTICES.txt" Source="$(var.Files)/THIRD-PARTY-NOTICES.txt" />
+              <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+            </Component>
+            <Component Id="Links" Guid="74255154-dea0-41da-9ffe-b57a621f0ff4" Win64="yes">
+              <RegistryValue Root="HKCU" Key="Software\Selkies\Client" Name="Links" Type="integer" Value="1" KeyPath="yes" />
+              <RegistryValue Root="HKCU" Key="Software\Classes\selkies" Type="string" Value="URL:Selkies Protocol" />
+              <RegistryValue Root="HKCU" Key="Software\Classes\selkies" Name="URL Protocol" Type="string" Value="" />
+              <RegistryValue Root="HKCU" Key="Software\Classes\selkies\shell\open\command" Type="string"
+                             Value="&quot;[#client.exe]&quot; --open-url &quot;%1&quot;" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="Shortcut" Guid="b10b785b-8406-4256-afe5-09d2438f2a9a" Win64="yes">
+          <RegistryValue Root="HKCU" Key="Software\Selkies\Client" Name="Shortcut" Type="integer" Value="1" KeyPath="yes" />
+          <Shortcut Id="ClientShortcut" Name="Selkies Client" Description="Open Selkies desktops"
+                    Target="[#client.exe]" WorkingDirectory="InstallFolder" Icon="selkies.ico" IconIndex="0" />
+        </Component>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Client" Title="Selkies Client" Level="1" Absent="disallow" AllowAdvertise="no">
+      <ComponentRef Id="Client" />
+      <ComponentRef Id="Shortcut" />
+      <Feature Id="Links" Title="selkies:// links" Level="2" AllowAdvertise="no">
+        <ComponentRef Id="Links" />
+      </Feature>
+    </Feature>
+
+    <InstallExecuteSequence>
+      <!-- The old version goes inside the transaction, and comes back where the new one fails -->
+      <RemoveExistingProducts Sequence="1501" />
+    </InstallExecuteSequence>
+    <UIRef Id="SetupUI" />
+  </Product>
+
+  <Fragment>
+    <UI Id="SetupUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <Dialog Id="ChoiceDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="Next">
+          <Publish Event="AddLocal" Value="Links" Condition="WITHLINKS AND NOT REPLACED" />
+          <Publish Event="Remove" Value="Links" Condition="NOT WITHLINKS AND NOT REPLACED" />
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="300" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Title}Selkies Client $(var.FullVersion)" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="290" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="Opens Selkies desktops in a window of their own. Experimental." />
+        <Control Id="Where" Type="Text" X="25" Y="60" Width="320" Height="25" NoPrefix="yes"
+                 Text="It is installed for you alone, in [InstallFolder]" />
+        <Control Id="Kept" Type="Text" X="25" Y="95" Width="320" Height="40" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="REPLACED"
+                 Text="The version that is installed is replaced. Your desktops and settings stay as they are." />
+        <Control Id="Links" Type="CheckBox" X="25" Y="95" Width="320" Height="17" Property="WITHLINKS" CheckBoxValue="1"
+                 HideCondition="REPLACED" Text="Open selkies:// links with it" />
+        <Control Id="LinksText" Type="Text" X="37" Y="113" Width="308" Height="25" NoPrefix="yes" HideCondition="REPLACED"
+                 Text="A web page can then offer to open a desktop in the client. Your browser asks before it does." />
+      </Dialog>
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="ChoiceDlg" Order="1" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed" />
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2000" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2000" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2000" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" Order="1" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+
+      <InstallUISequence>
+        <Show Dialog="ChoiceDlg" Before="ProgressDlg">NOT Installed AND NOT RESUME</Show>
+      </InstallUISequence>
+    </UI>
+    <UIRef Id="WixUI_Common" />
+  </Fragment>
+</Wix>

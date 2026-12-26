@@ -108,6 +108,7 @@ pub const VERBS: &[Verb] = &[
     drives("apps", Need::Controller),
     drives("media", Need::Controller),
     drives("vm", Need::Controller),
+    drives("wm", Need::Controller),
     verb("_ebc", Need::Controller),
     verb("p", Need::Controller),
     verb("SET_NATIVE_CURSOR_RENDERING", Need::Controller),
@@ -443,7 +444,7 @@ mod tests {
         );
         assert_eq!(
             names(|v| v.need == Need::Controller && v.drives_session),
-            ["apps", "cmd", "media", "vm"]
+            ["apps", "cmd", "media", "vm", "wm"]
         );
         let mut seen = std::collections::HashSet::new();
         assert!(

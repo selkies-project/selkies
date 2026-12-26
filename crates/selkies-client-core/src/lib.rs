@@ -6,28 +6,37 @@
 
 //! Transport-agnostic native Selkies streaming client core.
 //!
-//! Houses the [`transport::NativeTransport`] abstraction, the full Selkies WebSockets client
-//! ([`ws`]), shared Trust-On-First-Use SHA-256 TLS pinning ([`tls`]), cross-platform hardware and
+//! Houses the [`transport::NativeTransport`] abstraction, the Selkies session ([`ws`])
+//! over a WebSocket, a WebTransport session ([`wt`]) or a WebRTC peer connection ([`rtc`]), the
+//! [`carrier`] that follows the server between them, TLS trust by the system's roots or by the
+//! user's own word ([`tls`]), cross-platform hardware and
 //! software video decoding + still-screen compositing ([`decode`]), Opus audio playback and
 //! microphone encoding ([`audio`]), input/grab/gamepad/clipboard state machines ([`input`]),
-//! dual-monitor topology ([`monitors`]), and authenticated Selkies REST APIs ([`http`]).
+//! the displays of a session
+//! ([`monitors`]) and the connection of each beside the primary ([`display`]), and authenticated Selkies REST APIs ([`http`]).
 
 pub mod audio;
+pub mod carrier;
 pub mod decode;
+pub mod display;
 pub mod http;
 pub mod input;
+pub mod link;
 pub mod monitors;
+pub mod rtc;
+pub mod seamless;
 pub mod tls;
 pub mod transport;
 pub mod types;
 pub mod ws;
+pub mod wt;
 
 pub use selkies_ui::contract::TransportKind;
 pub use transport::{NativeTransport, TransportCapabilities, connect_transport};
 pub use types::{
     AudioPacket, AuthConfig, ClientConfig, ClientCoreError, DisplayPosition, EncodedJpegStripe,
-    EncodedVideoFrame, MemoryPinStore, PathPacingHint, Result, StillTileUpdate, TlsPinStore,
-    TlsPolicy, TransportEvent, VideoCodec,
+    EncodedVideoFrame, InUse, MemoryPinStore, PathPacingHint, Result, StillTileUpdate, TlsPinStore,
+    TlsPolicy, TransportChoice, TransportEvent, UntrustedCertificate, VideoCodec, Wire,
 };
 
 /// Validates a client-supplied display identifier against the Selkies display-ID rule

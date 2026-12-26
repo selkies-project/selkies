@@ -758,6 +758,13 @@ impl ServerState {
         left.map(|left| *left -= 1).is_some()
     }
 
+    /// Whether a switch of the link sends the pages of `ip` to connect anew at `at`: one that
+    /// closes its connection then means to come back, as one cut off does.
+    pub fn moves(&self, ip: std::net::IpAddr, at: f64) -> bool {
+        let (pages, until) = &self.moving;
+        at < *until && pages.contains_key(&ip)
+    }
+
     /// The stream settings of one display for its page: the display's, where it has an entry.
     pub fn display_settings(&self, display_id: &str) -> Map<String, Json> {
         display_settings(self.displays.get(display_id), &self.seeds)

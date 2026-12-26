@@ -2372,7 +2372,7 @@ mod tests {
     /// A new setting that names a file joins [`SECRET_FILES`], or the ones here that hold none.
     #[test]
     fn a_setting_that_names_a_file_says_whether_a_secret_is_in_it() {
-        let open = ["app_ready_file", "https_cert"];
+        let open = ["app_ready_file", "https_cert", "ui_presets_file"];
         for def in DEFINITIONS {
             let file = ["_file", "_json", "_key", "_cert"]
                 .iter()

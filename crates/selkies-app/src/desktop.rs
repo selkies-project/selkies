@@ -9,8 +9,8 @@
 //!
 //! [`run_desktop_app`] opens a borderless, resizable primary window (`1280x800` default,
 //! `with_decorations(false)`) hosting [`FrontController`], [`ChromeState`], [`AudioEngine`], and
-//! [`GamepadEngine`], and spawns a second borderless OS window for `display2` whenever the user
-//! triggers `LaunchSecondDisplay`. On Linux and Windows, the primary window prefers hardware
+//! [`GamepadEngine`], and another borderless OS window for each display beside the primary
+//! (`LaunchDisplay`). On Linux and Windows, the primary window prefers hardware
 //! OpenGL via [`crate::gpu_gl::GlPresenter`] (driving full GPU animations through
 //! `SelkiesUi::draw_gpu()`, GPU video/still texture compositing, and mipmapped textures) and falls
 //! back seamlessly to `softbuffer` CPU compositing when no hardware OpenGL context is available.
@@ -22,25 +22,23 @@
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use mundy::{Interest, Preferences, Subscription};
-use selkies_client_core::decode::{
-    AutoVideoDecoder, DecodedFrame, StillOverlayCompositor, VideoDecoder as _,
-};
+use selkies_client_core::ClientConfig;
+use selkies_client_core::decode::{DecodedFrame, StillOverlayCompositor};
+use selkies_client_core::display::{DisplayEvent, RemoteDisplay};
 use selkies_client_core::input::{
     GrabAction, GrabKey, GrabKeyEvent, KeyTransition, MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_PRIMARY,
     MOUSE_BUTTON_SECONDARY, ModifierMask, encoder,
 };
-use selkies_client_core::monitors::{DisplayGeometry, PRIMARY_DISPLAY_ID, SECONDARY_DISPLAY_ID};
-use selkies_client_core::transport::NativeTransport;
-use selkies_client_core::ws::WsTransport;
-use selkies_client_core::{
-    ClientConfig, DisplayPosition, StillTileUpdate, TlsPolicy, TransportEvent,
-};
+use selkies_client_core::monitors::{DisplayGeometry, PRIMARY_DISPLAY_ID};
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_family = "wasm"
+)))]
 use selkies_ui::batch::UiFrame;
 #[cfg(not(any(
     target_os = "android",
@@ -49,7 +47,7 @@ use selkies_ui::batch::UiFrame;
     target_family = "wasm"
 )))]
 use selkies_ui::contract::Rect as UiRect;
-use selkies_ui::contract::{ClientCapabilities, InputOwnership, UiShellId};
+use selkies_ui::contract::{InputOwnership, UiShellId};
 use selkies_ui::draw::CpuSurface;
 use selkies_ui::input::{
     DisplayMetrics, KeyCode as UiKeyCode, Modifiers as UiModifiers, MouseButton as UiMouseButton,
@@ -62,7 +60,7 @@ use selkies_ui::runtime::{CursorKind, HitResult};
     target_os = "macos",
     target_family = "wasm"
 )))]
-use selkies_ui::state::{FilePrompt, HubTransitionKind, ModalKind};
+use selkies_ui::state::{HubTransitionKind, ModalKind};
 #[cfg(not(any(
     target_os = "android",
     target_os = "ios",
@@ -71,27 +69,31 @@ use selkies_ui::state::{FilePrompt, HubTransitionKind, ModalKind};
 )))]
 use selkies_ui::theme::{ShellPalette, ThemeMode, Translucency};
 use thiserror::Error;
-use tokio::sync::mpsc;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, Ime, KeyEvent, MouseButton as WinitMouseButton,
     MouseScrollDelta, Touch, TouchPhase, WindowEvent,
 };
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::event_loop::{
+    ActiveEventLoop, ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy,
+};
 use winit::keyboard::{Key, KeyCode as WinitKeyCode, ModifiersState, NamedKey, PhysicalKey};
+#[cfg(target_os = "android")]
+pub use winit::platform::android::activity::AndroidApp;
 use winit::window::{
-    CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, ResizeDirection, Window,
+    CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, Icon, ResizeDirection, Window,
     WindowAttributes, WindowId,
 };
 
+use crate::aids::{MediaKeys, Picker, Voice, Wanted, Wishes};
 use crate::audio_io::{AudioEngine, enumerate_audio_devices};
 use crate::chrome::{
     ChromeButton, ChromeClickAction, ChromeHit, ChromeState, ResizeEdge, RgbaImageRef,
     composite_frame,
 };
 use crate::front::{
-    FrontController, FrontMode, RemoteCursorUpdate, SealSkinLaunchConfig, WindowAction,
+    FrontController, FrontMode, NO_PLACES, RemoteCursorUpdate, SealSkinLaunchConfig, WindowAction,
 };
 use crate::gamepad_io::GamepadEngine;
 #[cfg(not(any(
@@ -101,8 +103,8 @@ use crate::gamepad_io::GamepadEngine;
     target_family = "wasm"
 )))]
 use crate::gpu_gl::{GlPresentFrame, GlPresenter, VideoZoomState};
+use crate::seamless::SeamlessHost;
 use crate::vault::{ClientVault, resolve_data_dir};
-use crate::voice::Voice;
 
 /// Default logical width of the primary desktop window.
 const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
@@ -146,6 +148,8 @@ pub struct DesktopLaunchConfig {
     pub fullscreen: bool,
     /// Optional grab shortcut override (`--grab-shortcut`).
     pub grab_shortcut: Option<String>,
+    /// Show the session's windows as windows of their own once connected (`--seamless`).
+    pub seamless: bool,
 }
 
 /// Active presentation backend for the primary desktop window.
@@ -200,6 +204,12 @@ struct PrimaryWindow {
     window: Arc<Window>,
     renderer: WindowRenderer,
     chrome: ChromeState,
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_family = "wasm"
+    )))]
     cached_ui_frame: Option<UiFrame>,
     ui_surface: Option<CpuSurface>,
     chrome_rgba: Vec<u8>,
@@ -229,50 +239,62 @@ impl PrimaryWindow {
         }
     }
 
-    /// Applies a standard `CursorIcon` and ensures OS cursor visibility, skipping redundant calls.
     fn apply_icon_cursor(&mut self, icon: CursorIcon) {
-        let target = AppliedCursor::Icon(icon);
-        if self.applied_cursor == Some(target) {
-            return;
-        }
-        if self.applied_cursor == Some(AppliedCursor::Hidden) || self.applied_cursor.is_none() {
-            self.window.set_cursor_visible(true);
-        }
-        self.window.set_cursor(icon);
-        self.applied_cursor = Some(target);
+        apply_icon_cursor(&self.window, &mut self.applied_cursor, icon);
     }
 
     /// Applies [`Self::active_remote_cursor`] while the pointer hovers over the remote stream.
     fn apply_remote_cursor(&mut self) {
-        match &self.active_remote_cursor {
-            ActiveRemoteCursor::Default => {
-                self.apply_icon_cursor(CursorIcon::Default);
+        let applied = &mut self.applied_cursor;
+        apply_remote_cursor(&self.window, applied, &self.active_remote_cursor);
+    }
+}
+
+/// Applies a standard `CursorIcon` and ensures OS cursor visibility, skipping redundant calls.
+fn apply_icon_cursor(window: &Window, applied: &mut Option<AppliedCursor>, icon: CursorIcon) {
+    let target = AppliedCursor::Icon(icon);
+    if *applied == Some(target) {
+        return;
+    }
+    if matches!(*applied, Some(AppliedCursor::Hidden) | None) {
+        window.set_cursor_visible(true);
+    }
+    window.set_cursor(icon);
+    *applied = Some(target);
+}
+
+fn apply_remote_cursor(
+    window: &Window,
+    applied: &mut Option<AppliedCursor>,
+    remote: &ActiveRemoteCursor,
+) {
+    match remote {
+        ActiveRemoteCursor::Default => apply_icon_cursor(window, applied, CursorIcon::Default),
+        ActiveRemoteCursor::Hidden => {
+            if *applied != Some(AppliedCursor::Hidden) {
+                window.set_cursor_visible(false);
+                *applied = Some(AppliedCursor::Hidden);
             }
-            ActiveRemoteCursor::Hidden => {
-                if self.applied_cursor != Some(AppliedCursor::Hidden) {
-                    self.window.set_cursor_visible(false);
-                    self.applied_cursor = Some(AppliedCursor::Hidden);
-                }
+        }
+        ActiveRemoteCursor::Custom { key, cursor } => {
+            let target = AppliedCursor::RemoteCustom(*key);
+            if *applied == Some(target) {
+                return;
             }
-            ActiveRemoteCursor::Custom { key, cursor } => {
-                let target = AppliedCursor::RemoteCustom(*key);
-                if self.applied_cursor == Some(target) {
-                    return;
-                }
-                if self.applied_cursor == Some(AppliedCursor::Hidden)
-                    || self.applied_cursor.is_none()
-                {
-                    self.window.set_cursor_visible(true);
-                }
-                self.window.set_cursor(cursor.clone());
-                self.applied_cursor = Some(target);
+            if matches!(*applied, Some(AppliedCursor::Hidden) | None) {
+                window.set_cursor_visible(true);
             }
+            window.set_cursor(cursor.clone());
+            *applied = Some(target);
         }
     }
 }
 
-/// Secondary display (`display2`) window state with its own background WebSocket session.
+/// The window of a display beside the primary.
 struct SecondaryWindow {
+    /// The display's name, as the server has it.
+    id: String,
+    display: RemoteDisplay,
     window: Arc<Window>,
     surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
     chrome: ChromeState,
@@ -282,24 +304,47 @@ struct SecondaryWindow {
     still_scratch: Vec<u8>,
     pointer_logical: (f32, f32),
     mouse_buttons: u32,
-    cmd_tx: mpsc::Sender<String>,
-    video_rx: mpsc::Receiver<DecodedFrame>,
-    still_rx: mpsc::Receiver<StillTileUpdate>,
+    modifiers: ModifiersState,
+    cursor_grabbed: bool,
+    applied_cursor: Option<AppliedCursor>,
 }
 
-/// What files are picked for.
-enum Wanted {
-    /// To go into this folder of the session.
-    Folder(String),
-    /// For an application's dialog.
-    Dialog(FilePrompt),
+impl SecondaryWindow {
+    /// The window's size in points, and its scale.
+    fn size(&self) -> (f32, f32, f32) {
+        let scale = (self.window.scale_factor() as f32).max(0.1);
+        let size = self.window.inner_size();
+        (size.width as f32 / scale, size.height as f32 / scale, scale)
+    }
 }
 
-/// What was picked, and for what.
-type Picked = (Wanted, Vec<PathBuf>);
+/// What each key held was pressed as. A key's release is reported as what it would type by then,
+/// so a `$` whose Shift goes up first ends as a `4`; sent on as that, it would leave the session
+/// holding the `$` and taking the next press of the key for its repeat.
+#[derive(Debug, Default)]
+struct HeldKeys(HashMap<PhysicalKey, (GrabKey, u32)>);
 
-/// A dialog the user has not answered yet.
-type Picking = Pin<Box<dyn Future<Output = Vec<PathBuf>> + Send>>;
+impl HeldKeys {
+    /// What to send a key's change as, `now` being what it types at the moment.
+    fn name(
+        &mut self,
+        key: PhysicalKey,
+        state: ElementState,
+        repeat: bool,
+        now: Option<(GrabKey, u32)>,
+    ) -> Option<(GrabKey, u32)> {
+        match state {
+            ElementState::Pressed if repeat && self.0.contains_key(&key) => {
+                self.0.get(&key).copied()
+            }
+            ElementState::Pressed => {
+                self.0.insert(key, now?);
+                now
+            }
+            ElementState::Released => self.0.remove(&key).or(now),
+        }
+    }
+}
 
 /// `winit` multi-window application handler driving [`FrontController`].
 struct DesktopApp {
@@ -313,19 +358,26 @@ struct DesktopApp {
     last_tick: Instant,
     last_clipboard_poll: Instant,
     prev_mode: FrontMode,
-    /// What the user picks in the system's dialogs, as it is picked.
-    picked_tx: Sender<Picked>,
-    picked_rx: Receiver<Picked>,
+    /// The system's own dialogs for files.
+    picker: Picker,
+    /// How the user asked the system to go easy on them.
+    wishes: Wishes,
+    /// The session's player among the system's media controls.
+    media_keys: MediaKeys,
     /// Whether the input method is let into the window.
     writing: bool,
     /// What a screen reader is told by, once there is a window.
     voice: Option<Voice>,
     /// Wakes the loop from another thread, as it sleeps while nothing happens.
     wake: EventLoopProxy<()>,
-    /// How the user asked the system to go easy on them, as they change it.
-    wishes: Receiver<Preferences>,
-    /// Keeps `wishes` coming.
-    _asking: Subscription,
+    /// What each key held was pressed as.
+    held_keys: HeldKeys,
+    /// The session's windows as local ones, while seamless mode is on.
+    seamless: Option<SeamlessHost>,
+    /// Whether the controls were open, which in seamless mode brings this window back.
+    controls_open: bool,
+    /// Whether the program ends because no window could be made.
+    windowless: bool,
 }
 
 impl DesktopApp {
@@ -339,11 +391,11 @@ impl DesktopApp {
             height: DEFAULT_WINDOW_HEIGHT as u32,
             scale: 1.0,
             insets: [0.0; 4],
-            touch: false,
+            touch: cfg!(any(target_os = "android", target_os = "ios")),
             dark_mode: vault.prefs.theme_dark,
         };
 
-        let mut front = FrontController::new(vault, metrics, ClientCapabilities::desktop_native())
+        let mut front = FrontController::new(vault, metrics, crate::app_info().capabilities)
             .map_err(DesktopError::Init)?;
 
         if let Some(shell) = launch.shell {
@@ -362,14 +414,6 @@ impl DesktopApp {
         }
 
         let prev_mode = front.mode.clone();
-        let (picked_tx, picked_rx) = channel();
-        let (wishes_tx, wishes) = channel();
-        let woken = wake.clone();
-        let what = Interest::ReducedMotion | Interest::Contrast | Interest::ReducedTransparency;
-        let asking = Preferences::subscribe(what, move |now| {
-            let _ = wishes_tx.send(now);
-            let _ = woken.send_event(());
-        });
         Ok(Self {
             launch,
             front,
@@ -381,52 +425,28 @@ impl DesktopApp {
             last_tick: Instant::now(),
             last_clipboard_poll: Instant::now(),
             prev_mode,
-            picked_tx,
-            picked_rx,
+            picker: Picker::new(wake.clone()),
+            wishes: Wishes::new(wake.clone()),
+            media_keys: MediaKeys::new(wake.clone()),
             writing: false,
             voice: None,
             wake,
-            wishes,
-            _asking: asking,
+            held_keys: HeldKeys::default(),
+            seamless: None,
+            controls_open: false,
+            windowless: false,
         })
     }
 
     /// Asks the user, in the system's own dialog, for files or for a place to save one.
     fn pick(&self, wanted: Wanted) {
-        let mut dialog = rfd::AsyncFileDialog::new();
-        if let Some(p) = self.primary.as_ref() {
-            dialog = dialog.set_parent(&*p.window);
-        }
-        let one = |file: rfd::FileHandle| file.path().to_owned();
-        // The dialog is made here, on the thread of the windows, and waited for elsewhere.
-        let picking: Picking = match &wanted {
-            Wanted::Dialog(asked) if asked.save => {
-                let place = dialog.set_file_name(&asked.name).save_file();
-                Box::pin(async move { place.await.map(one).into_iter().collect() })
-            }
-            Wanted::Dialog(asked) if asked.directory => {
-                let folder = dialog.pick_folder();
-                Box::pin(async move { folder.await.map(one).into_iter().collect() })
-            }
-            Wanted::Dialog(asked) if !asked.multiple => {
-                let file = dialog.pick_file();
-                Box::pin(async move { file.await.map(one).into_iter().collect() })
-            }
-            Wanted::Dialog(_) | Wanted::Folder(_) => {
-                let files = dialog.pick_files();
-                Box::pin(async move { files.await.into_iter().flatten().map(one).collect() })
-            }
-        };
-        let (tx, wake) = (self.picked_tx.clone(), self.wake.clone());
-        self.front.runtime().spawn(async move {
-            let _ = tx.send((wanted, picking.await));
-            let _ = wake.send_event(());
-        });
+        let window = self.primary.as_ref().map(|p| &*p.window);
+        self.picker.ask(wanted, window, &self.front.runtime());
     }
 
     /// Does with what the user picked what it was picked for.
     fn take_picked(&mut self) {
-        while let Ok((wanted, mut picked)) = self.picked_rx.try_recv() {
+        while let Some((wanted, mut picked)) = self.picker.take() {
             match wanted {
                 Wanted::Folder(folder) => self.front.send_files(folder, picked),
                 Wanted::Dialog(asked) if asked.save && !picked.is_empty() => {
@@ -434,6 +454,30 @@ impl DesktopApp {
                 }
                 Wanted::Dialog(asked) => self.front.answer_dialog(&asked.id, picked),
             }
+        }
+    }
+
+    /// Shows the session's player to the system, where the user wants its keys to work it, and does
+    /// what they ask.
+    fn work_player(&mut self) {
+        let state = &self.front.ui.state;
+        let wanted = self.front.has_active_session() && state.on("media_keys");
+        let player = state.media_player.as_ref().filter(|_| wanted);
+        let window = self.primary.as_ref().map(|p| &*p.window);
+        self.media_keys.show(player, window);
+        for asked in self.media_keys.take() {
+            self.front.execute_ui_command(asked);
+        }
+    }
+
+    /// Does as the user asked the system to have it done.
+    fn take_wishes(&mut self) {
+        if let Some(wish) = self.wishes.take() {
+            let ui = &mut self.front.ui;
+            ui.set_reduced_motion(wish.less_motion);
+            ui.state.more_contrast = wish.more_contrast;
+            ui.state.less_glass = wish.less_glass;
+            ui.rebuild();
         }
     }
 
@@ -486,6 +530,59 @@ impl DesktopApp {
         }
     }
 
+    /// Opens, follows, and ends the session's own windows as the controller has them.
+    fn sync_seamless(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(primary) = self.primary.as_ref() else {
+            return;
+        };
+        let window = Arc::clone(&primary.window);
+        if self.front.seamless.desktop.is_none() {
+            if let Some(host) = self.seamless.take() {
+                host.end(&window);
+                let size = window.inner_size();
+                self.handle_primary_event(event_loop, WindowEvent::Resized(size));
+            }
+            return;
+        }
+        if self.seamless.is_none() {
+            match SeamlessHost::new(&window, &self.front) {
+                Ok(host) => self.seamless = Some(host),
+                Err(error) => {
+                    log::warn!(target: "desktop", "seamless mode has nothing to draw with: {error}");
+                    self.front.end_seamless();
+                    return;
+                }
+            }
+        }
+        if let Some(host) = self.seamless.as_mut() {
+            host.update(event_loop, &mut self.front);
+        }
+        self.sync_seamless_cursor();
+        let open = self.front.ui.state.dashboard_open;
+        if open && !self.controls_open {
+            window.set_minimized(false);
+            window.focus_window();
+        }
+        self.controls_open = open;
+    }
+
+    /// Gives the session's pointer to its own windows that do not have it yet.
+    fn sync_seamless_cursor(&mut self) {
+        if let (Some(host), Some(primary)) = (self.seamless.as_mut(), self.primary.as_ref()) {
+            host.set_cursor(|window| match &primary.active_remote_cursor {
+                ActiveRemoteCursor::Hidden => window.set_cursor_visible(false),
+                ActiveRemoteCursor::Default => {
+                    window.set_cursor_visible(true);
+                    window.set_cursor(CursorIcon::Default);
+                }
+                ActiveRemoteCursor::Custom { cursor, .. } => {
+                    window.set_cursor_visible(true);
+                    window.set_cursor(cursor.clone());
+                }
+            });
+        }
+    }
+
     fn process_window_actions(&mut self, event_loop: &ActiveEventLoop) {
         let actions = self.front.drain_window_actions();
         for action in actions {
@@ -516,6 +613,9 @@ impl DesktopApp {
                     }
                 }
                 WindowAction::SetRemoteCursor(update) => {
+                    if let Some(host) = self.seamless.as_mut() {
+                        host.cursor_changed();
+                    }
                     if let Some(p) = self.primary.as_mut() {
                         match update {
                             RemoteCursorUpdate::Default => {
@@ -591,8 +691,8 @@ impl DesktopApp {
                         p.window.request_redraw();
                     }
                 }
-                WindowAction::LaunchSecondDisplay { direction, config } => {
-                    self.spawn_secondary_window(event_loop, direction, config);
+                WindowAction::LaunchDisplay(config) => {
+                    self.open_display(event_loop, *config);
                 }
                 WindowAction::PushAudioPacket(pkt) => {
                     self.audio.push_packet(pkt);
@@ -608,9 +708,7 @@ impl DesktopApp {
                 WindowAction::SetVolume(volume) => self.audio.set_volume(volume),
                 WindowAction::SetMuted(muted) => self.audio.set_muted(muted),
                 WindowAction::CopyText(text) => {
-                    if let Err(err) =
-                        arboard::Clipboard::new().and_then(|mut held| held.set_text(text))
-                    {
+                    if let Err(err) = crate::clipboard_io::write_text_once(text) {
                         log::warn!(target: "desktop", "nothing was put on the clipboard: {err}");
                     }
                 }
@@ -711,30 +809,27 @@ impl DesktopApp {
         (Some(window), Some(WindowRenderer::Softbuffer(surface)))
     }
 
-    fn spawn_secondary_window(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        direction: DisplayPosition,
-        mut config: ClientConfig,
-    ) {
-        let attrs = Window::default_attributes()
-            .with_title("Selkies - Display 2")
+    /// Open a window for a display beside the primary, and its connection.
+    fn open_display(&mut self, event_loop: &ActiveEventLoop, mut config: ClientConfig) {
+        let id = config.display_id.clone();
+        let title = format!("Selkies - {id}");
+        let attrs = window_identity(Window::default_attributes())
+            .with_title(&title)
             .with_decorations(false)
             .with_resizable(true)
             .with_inner_size(LogicalSize::new(1280.0, 720.0));
-        let Ok(raw_win) = event_loop.create_window(attrs) else {
-            log::warn!(target: "desktop", "failed to create display2 window");
-            return;
+        let window = match event_loop.create_window(attrs) {
+            Ok(window) => Arc::new(window),
+            Err(err) => {
+                log::warn!(target: "desktop", "no window for {id}: {err}");
+                return;
+            }
         };
-        let window = Arc::new(raw_win);
         if self.softbuffer_ctx.is_none() {
             match softbuffer::Context::new(Arc::clone(&window)) {
                 Ok(ctx) => self.softbuffer_ctx = Some(ctx),
                 Err(err) => {
-                    log::warn!(
-                        target: "desktop",
-                        "failed to create softbuffer context for display2: {err}"
-                    );
+                    log::warn!(target: "desktop", "nothing draws the window of {id}: {err}");
                     return;
                 }
             }
@@ -743,83 +838,19 @@ impl DesktopApp {
             return;
         };
         let Ok(surface) = softbuffer::Surface::new(ctx, Arc::clone(&window)) else {
-            log::warn!(target: "desktop", "failed to create softbuffer surface for display2");
+            log::warn!(target: "desktop", "nothing draws the window of {id}");
             return;
         };
 
         let scale = window.scale_factor() as f32;
         let phys = window.inner_size();
-        let geom =
-            DisplayGeometry::from_physical(SECONDARY_DISPLAY_ID, phys.width, phys.height, scale);
-        let (ew, eh) = geom.aligned_stream_size();
-        self.front.topology.attach_secondary(geom, direction);
-
-        SECONDARY_DISPLAY_ID.clone_into(&mut config.display_id);
-        config.display_position = Some(direction);
-        config.initial_width = ew;
-        config.initial_height = eh;
+        let geom = DisplayGeometry::from_physical(&id, phys.width, phys.height, scale);
+        (config.initial_width, config.initial_height) = geom.aligned_stream_size();
         config.display_scale = scale;
-        if matches!(config.tls_policy, TlsPolicy::SystemRoots) && config.tls_fingerprint.is_none() {
-            config.tls_policy = TlsPolicy::Tofu {
-                store: Arc::clone(&self.front.pin_store)
-                    as Arc<dyn selkies_client_core::TlsPinStore>,
-            };
-        }
+        self.front.topology.attach(geom);
+        let display = RemoteDisplay::open(self.front.runtime().handle(), config);
 
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<String>(128);
-        let (video_tx, video_rx) = mpsc::channel::<DecodedFrame>(4);
-        let (still_tx, still_rx) = mpsc::channel::<StillTileUpdate>(32);
-
-        self.front.runtime().spawn(async move {
-            let Ok(ws) = WsTransport::connect(config).await else {
-                return;
-            };
-            let ws = Arc::new(ws);
-            let rx_ws = Arc::clone(&ws);
-            let reader = tokio::spawn(async move {
-                let mut decoder = AutoVideoDecoder::new();
-                while let Some(ev) = rx_ws.recv_event().await {
-                    match ev {
-                        TransportEvent::VideoFrame(frame) => {
-                            let fid = frame.frame_id;
-                            let t0 = Instant::now();
-                            if let Ok(Some(decoded)) = decoder.decode_video(&frame) {
-                                let ms = t0.elapsed().as_secs_f32() * 1000.0;
-                                let _ = rx_ws.send_frame_ack(fid, ms).await;
-                                let _ = video_tx.try_send(decoded);
-                            }
-                        }
-                        TransportEvent::JpegStripe(stripe) => {
-                            let fid = stripe.frame_id;
-                            let t0 = Instant::now();
-                            if let Ok(decoded) = decoder.decode_jpeg_stripe(&stripe) {
-                                let ms = t0.elapsed().as_secs_f32() * 1000.0;
-                                let _ = rx_ws.send_frame_ack(fid, ms).await;
-                                let _ = video_tx.try_send(decoded);
-                            }
-                        }
-                        TransportEvent::StillUpdate(still) => {
-                            let _ = still_tx.try_send(still);
-                        }
-                        _ => {}
-                    }
-                }
-            });
-
-            while let Some(verb) = cmd_rx.recv().await {
-                if verb == "__CLOSE__" {
-                    break;
-                }
-                let _ = ws.send_control(verb).await;
-            }
-            let _ = ws.close().await;
-            reader.abort();
-        });
-
-        let mut chrome = ChromeState::new(
-            "Selkies - Display 2",
-            self.front.grab.shortcut().display_label(),
-        );
+        let mut chrome = ChromeState::new(&title, self.front.grab.shortcut().display_label());
         chrome.show_hub_button = false;
         chrome.set_in_session(true);
 
@@ -828,6 +859,8 @@ impl DesktopApp {
         self.secondaries.insert(
             win_id,
             SecondaryWindow {
+                id,
+                display,
                 window,
                 surface,
                 chrome,
@@ -837,9 +870,9 @@ impl DesktopApp {
                 still_scratch: Vec::new(),
                 pointer_logical: (0.0, 0.0),
                 mouse_buttons: 0,
-                cmd_tx,
-                video_rx,
-                still_rx,
+                modifiers: ModifiersState::empty(),
+                cursor_grabbed: false,
+                applied_cursor: None,
             },
         );
     }
@@ -1078,9 +1111,7 @@ impl DesktopApp {
         match event {
             WindowEvent::CloseRequested => {
                 self.front.disconnect();
-                for (_, sec) in self.secondaries.drain() {
-                    let _ = sec.cmd_tx.try_send("__CLOSE__".to_owned());
-                }
+                self.secondaries.clear();
                 event_loop.exit();
             }
             WindowEvent::Resized(phys) => {
@@ -1156,6 +1187,7 @@ impl DesktopApp {
                     self.front.ui.state.covered = true;
                     self.front.ui.mark_dirty();
                 }
+                self.held_keys.0.clear();
                 if let Some(kr) = self.front.grab.on_focus_lost() {
                     self.front.send_control(kr);
                 }
@@ -1306,10 +1338,7 @@ impl DesktopApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (-x * 48.0, -y * 48.0),
-                    MouseScrollDelta::PixelDelta(pos) => (-(pos.x as f32), -(pos.y as f32)),
-                };
+                let (dx, dy) = wheel_pixels(delta);
                 let (lx, ly) = self
                     .primary
                     .as_ref()
@@ -1454,7 +1483,12 @@ impl DesktopApp {
         if self.front.mode == FrontMode::Streaming
             && !self.front.ui.wants_keyboard_capture()
             && !(own && event.state == ElementState::Pressed)
-            && let Some((grab_key, keysym)) = map_winit_key_to_grab_and_keysym(event)
+            && let Some((grab_key, keysym)) = self.held_keys.name(
+                event.physical_key,
+                event.state,
+                event.repeat,
+                map_winit_key_to_grab_and_keysym(event),
+            )
         {
             let transition = match event.state {
                 ElementState::Pressed => KeyTransition::Down,
@@ -1512,9 +1546,7 @@ impl DesktopApp {
             && !ui_mods.alt
             && is_paste_key(event)
         {
-            if let Ok(mut cb) = arboard::Clipboard::new()
-                && let Ok(text) = cb.get_text()
-            {
+            if let Some(text) = crate::clipboard_io::read_text_once() {
                 let trimmed = text.trim_matches(['\r', '\n']);
                 if !trimmed.is_empty() {
                     self.front
@@ -1549,148 +1581,247 @@ impl DesktopApp {
         }
     }
 
-    fn handle_secondary_event(&mut self, win_id: WindowId, event: WindowEvent) {
-        let mut close_secondary = false;
-        if let Some(sec) = self.secondaries.get_mut(&win_id) {
-            match event {
-                WindowEvent::CloseRequested => {
-                    close_secondary = true;
-                }
-                WindowEvent::Resized(phys) => {
-                    let scale = sec.window.scale_factor() as f32;
-                    let lw = ((f64::from(phys.width)) / f64::from(scale.max(0.1)))
-                        .round()
-                        .max(1.0) as u32;
-                    let lh = ((f64::from(phys.height)) / f64::from(scale.max(0.1)))
-                        .round()
-                        .max(1.0) as u32;
-                    self.front
-                        .topology
-                        .update_display_size(SECONDARY_DISPLAY_ID, lw, lh, scale);
-                    if let Some(geom) = self.front.topology.secondary() {
-                        let (ew, eh) = geom.aligned_stream_size();
-                        let _ = sec.cmd_tx.try_send(encoder::resize(ew, eh));
-                    }
-                    sec.window.request_redraw();
-                }
-                WindowEvent::CursorMoved { position, .. } => {
-                    let scale = sec.window.scale_factor() as f32;
-                    let lx = (position.x as f32) / scale.max(0.1);
-                    let ly = (position.y as f32) / scale.max(0.1);
-                    let phys = sec.window.inner_size();
-                    let win_w = (phys.width as f32) / scale.max(0.1);
-                    let win_h = (phys.height as f32) / scale.max(0.1);
-                    sec.pointer_logical = (lx, ly);
-                    if sec.chrome.on_pointer_move(lx, ly, win_w, win_h) {
-                        sec.window.request_redraw();
-                    }
-                    if sec.chrome.hit_test(lx, ly, win_w, win_h) == ChromeHit::None
-                        && let Some(pt) = self.front.topology.map_letterboxed_window_to_stream(
-                            SECONDARY_DISPLAY_ID,
-                            lx,
-                            ly,
-                            win_w,
-                            win_h,
-                        )
-                    {
-                        let _ = sec.cmd_tx.try_send(encoder::mouse_absolute(
-                            pt.stream_x,
-                            pt.stream_y,
-                            sec.mouse_buttons,
-                            0,
-                        ));
-                    }
-                }
-                WindowEvent::MouseInput { state, button, .. } => {
-                    let scale = sec.window.scale_factor() as f32;
-                    let phys = sec.window.inner_size();
-                    let win_w = (phys.width as f32) / scale.max(0.1);
-                    let win_h = (phys.height as f32) / scale.max(0.1);
-                    let (lx, ly) = sec.pointer_logical;
+    fn close_display(&mut self, win_id: WindowId) {
+        if let Some(sec) = self.secondaries.remove(&win_id) {
+            self.front.topology.detach(&sec.id);
+        }
+    }
 
-                    if button == WinitMouseButton::Left && state == ElementState::Pressed {
-                        match sec
-                            .chrome
-                            .on_left_press(lx, ly, win_w, win_h, Instant::now())
-                        {
-                            ChromeClickAction::StartResize(edge) => {
-                                let _ = sec.window.drag_resize_window(resize_edge_to_winit(edge));
-                                return;
-                            }
-                            ChromeClickAction::StartDrag => {
-                                let _ = sec.window.drag_window();
-                                return;
-                            }
-                            ChromeClickAction::ToggleMaximize => {
-                                let next = !sec.window.is_maximized();
-                                sec.window.set_maximized(next);
-                                sec.chrome.maximized = next;
-                                return;
-                            }
-                            ChromeClickAction::Button(ChromeButton::ReturnToHub) => {
-                                return;
-                            }
-                            ChromeClickAction::Button(ChromeButton::Close) => {
-                                close_secondary = true;
-                            }
-                            ChromeClickAction::Button(ChromeButton::Minimize) => {
-                                sec.window.set_minimized(true);
-                                return;
-                            }
-                            ChromeClickAction::Button(ChromeButton::Maximize) => {
-                                let next = !sec.window.is_maximized();
-                                sec.window.set_maximized(next);
-                                sec.chrome.maximized = next;
-                                return;
-                            }
-                            ChromeClickAction::Button(ChromeButton::Fullscreen) => {
-                                let next = sec.window.fullscreen().is_none();
-                                sec.window.set_fullscreen(if next {
-                                    Some(Fullscreen::Borderless(None))
-                                } else {
-                                    None
-                                });
-                                sec.chrome.fullscreen = next;
-                                return;
-                            }
-                            ChromeClickAction::None => {}
-                        }
-                    } else if button == WinitMouseButton::Left && state == ElementState::Released {
-                        sec.chrome.on_left_release();
+    /// Take what came of the displays beside the primary, which are there as long as its session is.
+    fn poll_displays(&mut self) {
+        let in_session = self.front.has_active_session();
+        let mut closed = Vec::new();
+        for (win_id, sec) in &mut self.secondaries {
+            if !in_session {
+                closed.push(*win_id);
+                continue;
+            }
+            let mut dirty = false;
+            while let Some(event) = sec.display.try_next() {
+                match event {
+                    DisplayEvent::Picture(picture) => {
+                        let (width, height) = (picture.width, picture.height);
+                        self.front
+                            .topology
+                            .update_stream_size(&sec.id, width, height);
+                        sec.latest_video = Some(picture);
+                        dirty = true;
                     }
-
-                    if !close_secondary {
-                        let bit = winit_button_to_wire_bit(button);
-                        if state == ElementState::Pressed {
-                            sec.mouse_buttons |= bit;
-                        } else {
-                            sec.mouse_buttons &= !bit;
-                        }
-                        if let Some(pt) = self.front.topology.map_letterboxed_window_to_stream(
-                            SECONDARY_DISPLAY_ID,
-                            lx,
-                            ly,
-                            win_w,
-                            win_h,
-                        ) {
-                            let _ = sec.cmd_tx.try_send(encoder::mouse_absolute(
-                                pt.stream_x,
-                                pt.stream_y,
-                                sec.mouse_buttons,
-                                0,
-                            ));
-                        }
+                    DisplayEvent::Still(still) => {
+                        dirty |= sec.still_overlay.apply(&still).is_ok();
+                    }
+                    DisplayEvent::Ended(why) => {
+                        self.front.say_display_ended(&sec.id, &why);
+                        closed.push(*win_id);
                     }
                 }
-                WindowEvent::RedrawRequested => {
-                    self.render_secondary(win_id);
-                }
-                _ => {}
+            }
+            if dirty {
+                sec.window.request_redraw();
             }
         }
-        if close_secondary && let Some(sec) = self.secondaries.remove(&win_id) {
-            let _ = sec.cmd_tx.try_send("__CLOSE__".to_owned());
-            self.front.topology.detach_secondary();
+        for win_id in closed {
+            self.close_display(win_id);
+        }
+    }
+
+    fn handle_secondary_event(&mut self, win_id: WindowId, event: WindowEvent) {
+        let Some(sec) = self.secondaries.get_mut(&win_id) else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => self.close_display(win_id),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                let (width, height, scale) = sec.size();
+                let (width, height) = (width.round().max(1.0), height.round().max(1.0));
+                self.front.topology.update_display_size(
+                    &sec.id,
+                    width as u32,
+                    height as u32,
+                    scale,
+                );
+                if let Some(geom) = self.front.topology.display(&sec.id) {
+                    let (width, height) = geom.aligned_stream_size();
+                    sec.display.say(encoder::resize(width, height));
+                }
+                sec.chrome.maximized = sec.window.is_maximized();
+                sec.chrome.fullscreen = sec.window.fullscreen().is_some();
+                sec.window.request_redraw();
+            }
+            WindowEvent::ModifiersChanged(mods) => sec.modifiers = mods.state(),
+            WindowEvent::Focused(false) => {
+                if let Some(release) = self.front.grab.on_focus_lost() {
+                    sec.display.say(release);
+                }
+                apply_cursor_grab(&sec.window, false, &mut sec.cursor_grabbed);
+                sec.applied_cursor = None;
+                sec.chrome.grabbed = false;
+                sec.window.request_redraw();
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if sec.chrome.on_pointer_leave() {
+                    sec.window.request_redraw();
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let (win_w, win_h, scale) = sec.size();
+                let (lx, ly) = (position.x as f32 / scale, position.y as f32 / scale);
+                sec.pointer_logical = (lx, ly);
+                if sec.chrome.on_pointer_move(lx, ly, win_w, win_h) {
+                    sec.window.request_redraw();
+                }
+                if sec.chrome.hit_test(lx, ly, win_w, win_h) == ChromeHit::None {
+                    self.point(win_id);
+                }
+                self.sync_secondary_cursor(win_id);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let (win_w, win_h, _) = sec.size();
+                let (lx, ly) = sec.pointer_logical;
+                if button == WinitMouseButton::Left {
+                    if state == ElementState::Pressed {
+                        let chrome = &mut sec.chrome;
+                        let action = chrome.on_left_press(lx, ly, win_w, win_h, Instant::now());
+                        if self.handle_secondary_chrome(win_id, action) {
+                            return;
+                        }
+                    } else {
+                        sec.chrome.on_left_release();
+                    }
+                }
+                if let Some(sec) = self.secondaries.get_mut(&win_id) {
+                    let bit = winit_button_to_wire_bit(button);
+                    if state == ElementState::Pressed {
+                        sec.mouse_buttons |= bit;
+                    } else {
+                        sec.mouse_buttons &= !bit;
+                    }
+                }
+                self.point(win_id);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (dx, dy) = wheel_pixels(delta);
+                sec.display.say(encoder::finger_scroll(dx, dy));
+            }
+            WindowEvent::KeyboardInput { event, .. } => self.handle_secondary_key(win_id, &event),
+            WindowEvent::RedrawRequested => self.render_secondary(win_id),
+            _ => {}
+        }
+    }
+
+    /// Say where the pointer is on the display, and which buttons it holds.
+    fn point(&self, win_id: WindowId) {
+        let Some(sec) = self.secondaries.get(&win_id) else {
+            return;
+        };
+        let (win_w, win_h, _) = sec.size();
+        let (lx, ly) = sec.pointer_logical;
+        let topology = &self.front.topology;
+        let point = topology.map_letterboxed_window_to_stream(&sec.id, lx, ly, win_w, win_h);
+        if let Some(at) = point {
+            let buttons = sec.mouse_buttons;
+            sec.display.say(encoder::mouse_absolute(
+                at.stream_x,
+                at.stream_y,
+                buttons,
+                0,
+            ));
+        }
+    }
+
+    /// The cursor over a display beside the primary is the session's, as it is over the primary.
+    fn sync_secondary_cursor(&mut self, win_id: WindowId) {
+        let (Some(sec), Some(primary)) = (self.secondaries.get_mut(&win_id), &self.primary) else {
+            return;
+        };
+        let (win_w, win_h, _) = sec.size();
+        let (lx, ly) = sec.pointer_logical;
+        let (window, applied) = (&sec.window, &mut sec.applied_cursor);
+        match sec.chrome.hit_test(lx, ly, win_w, win_h) {
+            ChromeHit::Resize(edge) => {
+                apply_icon_cursor(window, applied, resize_edge_to_cursor(edge));
+            }
+            ChromeHit::Button(_) => apply_icon_cursor(window, applied, CursorIcon::Pointer),
+            ChromeHit::DragTitleBar => apply_icon_cursor(window, applied, CursorIcon::Default),
+            ChromeHit::None => {
+                apply_remote_cursor(window, applied, &primary.active_remote_cursor);
+            }
+        }
+    }
+
+    /// Do what a press on the window's own bar asks for; whether it was one.
+    fn handle_secondary_chrome(&mut self, win_id: WindowId, action: ChromeClickAction) -> bool {
+        let Some(sec) = self.secondaries.get_mut(&win_id) else {
+            return true;
+        };
+        match action {
+            ChromeClickAction::None => return false,
+            ChromeClickAction::StartResize(edge) => {
+                let _ = sec.window.drag_resize_window(resize_edge_to_winit(edge));
+            }
+            ChromeClickAction::StartDrag => {
+                let _ = sec.window.drag_window();
+            }
+            ChromeClickAction::ToggleMaximize
+            | ChromeClickAction::Button(ChromeButton::Maximize) => {
+                let next = !sec.window.is_maximized();
+                sec.window.set_maximized(next);
+                sec.chrome.maximized = next;
+            }
+            ChromeClickAction::Button(ChromeButton::ReturnToHub) => {}
+            ChromeClickAction::Button(ChromeButton::Close) => self.close_display(win_id),
+            ChromeClickAction::Button(ChromeButton::Minimize) => sec.window.set_minimized(true),
+            ChromeClickAction::Button(ChromeButton::Fullscreen) => {
+                let next = sec.window.fullscreen().is_none();
+                let fullscreen = next.then_some(Fullscreen::Borderless(None));
+                sec.window.set_fullscreen(fullscreen);
+                sec.chrome.fullscreen = next;
+            }
+        }
+        true
+    }
+
+    /// Type a key on the display's own connection, in order with what is pointed at there.
+    fn handle_secondary_key(&mut self, win_id: WindowId, event: &KeyEvent) {
+        let Some(sec) = self.secondaries.get_mut(&win_id) else {
+            return;
+        };
+        let Some((key, keysym)) = map_winit_key_to_grab_and_keysym(event) else {
+            return;
+        };
+        let modifiers = modifier_mask_from_winit(sec.modifiers, event.physical_key, event.state);
+        let transition = match event.state {
+            ElementState::Pressed => KeyTransition::Down,
+            ElementState::Released => KeyTransition::Up,
+        };
+        match self.front.grab.on_key_event(GrabKeyEvent {
+            key,
+            keysym,
+            transition,
+            modifiers,
+        }) {
+            GrabAction::ConsumedToggleGrab {
+                grabbed,
+                exit_fullscreen,
+                release_verbs,
+            } => {
+                for verb in release_verbs {
+                    sec.display.say(verb);
+                }
+                apply_cursor_grab(&sec.window, grabbed, &mut sec.cursor_grabbed);
+                sec.chrome.grabbed = grabbed;
+                if exit_fullscreen {
+                    sec.window.set_fullscreen(None);
+                    sec.chrome.fullscreen = false;
+                }
+                sec.window.request_redraw();
+                if !grabbed {
+                    sec.applied_cursor = None;
+                    self.sync_secondary_cursor(win_id);
+                }
+            }
+            GrabAction::ForwardToRemote { wire_verb } => sec.display.say(wire_verb),
+            GrabAction::ConsumedSilent | GrabAction::PassToLocalOs => {}
         }
     }
 }
@@ -1700,7 +1831,10 @@ impl ApplicationHandler for DesktopApp {
         if self.primary.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        if !places_windows(event_loop) {
+            self.front.seamless.host_refusal = Some(NO_PLACES);
+        }
+        let attrs = window_identity(Window::default_attributes())
             .with_title(self.front.stream_title())
             .with_decorations(false)
             .with_resizable(true)
@@ -1713,6 +1847,7 @@ impl ApplicationHandler for DesktopApp {
 
         let (window, renderer) = self.create_primary_window_and_renderer(event_loop, attrs);
         let Some((window, renderer)) = window.zip(renderer) else {
+            self.windowless = true;
             event_loop.exit();
             return;
         };
@@ -1747,6 +1882,12 @@ impl ApplicationHandler for DesktopApp {
             window,
             renderer,
             chrome,
+            #[cfg(not(any(
+                target_os = "android",
+                target_os = "ios",
+                target_os = "macos",
+                target_family = "wasm"
+            )))]
             cached_ui_frame: None,
             ui_surface: None,
             chrome_rgba: Vec::new(),
@@ -1760,6 +1901,13 @@ impl ApplicationHandler for DesktopApp {
             applied_cursor: None,
             next_custom_cursor_id: 1,
         });
+    }
+
+    /// Android takes the surface of a program it puts in the background; [`Self::resumed`] makes
+    /// the window anew. No other system calls this.
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        self.primary = None;
+        self.softbuffer_ctx = None;
     }
 
     fn window_event(
@@ -1779,6 +1927,19 @@ impl ApplicationHandler for DesktopApp {
             self.handle_primary_event(event_loop, event);
         } else if self.secondaries.contains_key(&window_id) {
             self.handle_secondary_event(window_id, event);
+        } else if let Some(host) = self.seamless.as_mut().filter(|h| h.owns(window_id)) {
+            if matches!(event, WindowEvent::Focused(false)) {
+                self.held_keys.0.clear();
+            }
+            match event {
+                WindowEvent::KeyboardInput { event, .. } => self.handle_primary_key_event(&event),
+                WindowEvent::ModifiersChanged(mods) => {
+                    if let Some(p) = self.primary.as_mut() {
+                        p.modifiers = mods.state();
+                    }
+                }
+                event => host.event(window_id, &event, &mut self.front),
+            }
         }
         self.process_window_actions(event_loop);
     }
@@ -1820,13 +1981,8 @@ impl ApplicationHandler for DesktopApp {
         self.last_tick = now;
 
         self.take_picked();
-        if let Some(now) = self.wishes.try_iter().last() {
-            let ui = &mut self.front.ui;
-            ui.set_reduced_motion(now.reduced_motion.is_reduce());
-            ui.state.more_contrast = now.contrast.is_more();
-            ui.state.less_glass = now.reduced_transparency.is_reduce();
-            ui.rebuild();
-        }
+        self.take_wishes();
+        self.work_player();
         self.sync_input_method();
         if let Some((voice, p)) = self.voice.as_mut().zip(self.primary.as_ref()) {
             let title = self.front.stream_title();
@@ -1868,6 +2024,9 @@ impl ApplicationHandler for DesktopApp {
                 }
             }
             self.prev_mode = self.front.mode.clone();
+            if streaming && self.launch.seamless {
+                self.front.start_seamless();
+            }
             self.sync_primary_cursor();
             primary_dirty = true;
         }
@@ -1893,6 +2052,7 @@ impl ApplicationHandler for DesktopApp {
         }
 
         self.process_window_actions(event_loop);
+        self.sync_seamless(event_loop);
 
         if primary_dirty || self.front.ui.changed() {
             self.sync_primary_cursor();
@@ -1906,22 +2066,7 @@ impl ApplicationHandler for DesktopApp {
             p.window.request_redraw();
         }
 
-        // Drain secondary window decoded frames and still updates.
-        for sec in self.secondaries.values_mut() {
-            let mut dirty = false;
-            while let Ok(frame) = sec.video_rx.try_recv() {
-                sec.latest_video = Some(frame);
-                dirty = true;
-            }
-            while let Ok(still) = sec.still_rx.try_recv() {
-                if sec.still_overlay.apply(&still).is_ok() {
-                    dirty = true;
-                }
-            }
-            if dirty {
-                sec.window.request_redraw();
-            }
-        }
+        self.poll_displays();
 
         // Smooth 8ms cadence while GPU animations are active or streaming; zero-poll when idle.
         if animating || self.front.has_active_session() || !self.secondaries.is_empty() {
@@ -1938,12 +2083,100 @@ impl ApplicationHandler for DesktopApp {
 
 /// Launches the native borderless multi-window desktop Selkies client.
 pub fn run_desktop_app(config: DesktopLaunchConfig) -> Result<(), DesktopError> {
-    let event_loop = EventLoop::new().map_err(|e| DesktopError::EventLoop(e.to_string()))?;
+    let mut builder = EventLoop::builder();
+    if config.seamless {
+        prefer_places(&mut builder);
+    }
+    run(builder, config)
+}
+
+/// Runs the same host in Android's `NativeActivity`, its state in the folder the system gives the
+/// application.
+#[cfg(target_os = "android")]
+pub fn run_android_app(app: AndroidApp) -> Result<(), DesktopError> {
+    use winit::platform::android::EventLoopBuilderExtAndroid as _;
+    let config = DesktopLaunchConfig {
+        data_dir: Some(crate::mobile::android_host_config(&app).data_dir),
+        ..DesktopLaunchConfig::default()
+    };
+    let mut builder = EventLoop::builder();
+    builder.with_android_app(app);
+    run(builder, config)
+}
+
+fn run(mut builder: EventLoopBuilder<()>, config: DesktopLaunchConfig) -> Result<(), DesktopError> {
+    let event_loop = builder
+        .build()
+        .map_err(|e| DesktopError::EventLoop(e.to_string()))?;
     let mut app = DesktopApp::new(config, event_loop.create_proxy())?;
     event_loop
         .run_app(&mut app)
-        .map_err(|e| DesktopError::EventLoop(e.to_string()))
+        .map_err(|e| DesktopError::EventLoop(e.to_string()))?;
+    if app.windowless {
+        return Err(DesktopError::EventLoop(
+            "the system made no window; the log says why".to_owned(),
+        ));
+    }
+    Ok(())
 }
+
+/// Marks a window as the program's, for the taskbar: on Linux the name of its desktop entry
+/// (`infra/client/selkies-client.desktop`), whatever file the program was started as, and the
+/// icon where a window brings its own (X11 and Windows; elsewhere the entry or the bundle has it).
+pub fn window_identity(attrs: WindowAttributes) -> WindowAttributes {
+    #[cfg(target_os = "linux")]
+    let attrs = {
+        // The name is one for X11 and Wayland, whichever trait sets it
+        use winit::platform::x11::WindowAttributesExtX11 as _;
+        attrs.with_name("selkies-client", "selkies-client")
+    };
+    attrs.with_window_icon(window_icon())
+}
+
+fn window_icon() -> Option<Icon> {
+    let icon = include_bytes!("../assets/icon.png");
+    let mut reader = png::Decoder::new(std::io::Cursor::new(&icon[..]))
+        .read_info()
+        .ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    let frame = reader.next_frame(&mut pixels).ok()?;
+    Icon::from_rgba(pixels, frame.width, frame.height).ok()
+}
+
+/// How far a turn of the wheel scrolls.
+const fn wheel_pixels(delta: MouseScrollDelta) -> (f32, f32) {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => (-x * 48.0, -y * 48.0),
+        MouseScrollDelta::PixelDelta(pos) => (-(pos.x as f32), -(pos.y as f32)),
+    }
+}
+
+/// Whether a program may say where on the desktop its windows stand, which seamless mode needs:
+/// everywhere but in a Wayland client.
+#[cfg(target_os = "linux")]
+fn places_windows(event_loop: &ActiveEventLoop) -> bool {
+    use winit::platform::x11::ActiveEventLoopExtX11;
+    event_loop.is_x11()
+}
+
+/// See the Linux form.
+#[cfg(not(target_os = "linux"))]
+fn places_windows(_event_loop: &ActiveEventLoop) -> bool {
+    true
+}
+
+/// On a Wayland desktop with an X server beside it, takes the X server, where windows have places.
+#[cfg(target_os = "linux")]
+fn prefer_places(builder: &mut EventLoopBuilder<()>) {
+    use winit::platform::x11::EventLoopBuilderExtX11;
+    if std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty()) {
+        builder.with_x11();
+    }
+}
+
+/// See the Linux form.
+#[cfg(not(target_os = "linux"))]
+fn prefer_places(_builder: &mut EventLoopBuilder<()>) {}
 
 fn apply_cursor_grab(window: &Window, grabbed: bool, current: &mut bool) {
     if grabbed == *current {
@@ -2158,5 +2391,33 @@ fn map_winit_key_to_grab_and_keysym(event: &KeyEvent) -> Option<(GrabKey, u32)> 
             Some((GrabKey::Char(ch).normalized(), ks))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_has_the_programs_icon() {
+        assert!(window_icon().is_some());
+    }
+
+    #[test]
+    fn a_key_is_released_as_what_it_was_pressed_as() {
+        let key = PhysicalKey::Code(WinitKeyCode::Digit4);
+        let dollar = Some((GrabKey::Char('$'), 0x24));
+        let four = Some((GrabKey::Char('4'), 0x34));
+        let mut held = HeldKeys::default();
+        let (down, up) = (ElementState::Pressed, ElementState::Released);
+        assert_eq!(held.name(key, down, false, dollar), dollar);
+        assert_eq!(held.name(key, down, true, four), dollar);
+        assert_eq!(held.name(key, up, false, four), dollar);
+        assert_eq!(held.name(key, down, false, four), four);
+        assert_eq!(held.name(key, up, false, None), four);
+        assert_eq!(held.name(key, up, false, four), four);
+        // A release that went elsewhere leaves nothing behind.
+        assert_eq!(held.name(key, down, false, dollar), dollar);
+        assert_eq!(held.name(key, down, false, four), four);
     }
 }

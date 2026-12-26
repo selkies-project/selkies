@@ -280,9 +280,23 @@ export function autoStreamBox(input: AutoStreamBoxInput): AutoStreamBox {
     && dh >= -STREAM_FILL_TOLERANCE && dh <= AUTO_ALIGNMENT_MARGIN;
   const width = exact ? streamWidth / dpr : Math.round(targetWidth);
   const height = exact ? streamHeight / dpr : Math.round(targetHeight);
-  const left = Math.max(0, Math.floor(((containerWidth - width) / 2) * dpr + 1e-6) / dpr) || 0;
-  const top = Math.max(0, Math.floor(((containerHeight - height) / 2) * dpr + 1e-6) / dpr) || 0;
+  const left = Math.max(0, centeredOffset(containerWidth, width, dpr)) || 0;
+  const top = Math.max(0, centeredOffset(containerHeight, height, dpr)) || 0;
   return { width, height, left, top, exact };
+}
+
+/**
+ * Where a box shown 1:1 starts so that it is centered in its container on a
+ * whole device pixel, an odd one going to the right and bottom. A browser
+ * draws a box that starts between two pixels from the next one, while the
+ * pointer is mapped from where the box is.
+ * @param container The container's width or height in CSS pixels.
+ * @param box The box's, which may exceed it.
+ * @param dpr Device pixels per CSS pixel.
+ * @returns The offset in CSS pixels, negative for a box past its container.
+ */
+export function centeredOffset(container: number, box: number, dpr: number): number {
+  return Math.floor(((container - box) / 2) * dpr + 1e-6) / dpr;
 }
 
 /** The viewport the primary last fit, before any page zoom. */

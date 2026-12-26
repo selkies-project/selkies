@@ -65,6 +65,13 @@ interface Box {
 const box = (left: number, top: number, width: number, height: number): Box =>
     ({ left, top, right: left + width, bottom: top + height, width, height });
 
+/** An element's own style: its properties, custom ones through the methods a browser has for them. */
+class PageStyle {
+    [name: string]: unknown;
+    setProperty(name: string, value: string): void { this[name] = value; }
+    removeProperty(name: string): void { Reflect.deleteProperty(this, name); }
+}
+
 /** An element of the stand-in page: a tree node with the members the module uses. */
 class PageElement {
     tag: string;
@@ -72,7 +79,7 @@ class PageElement {
     className = '';
     textContent = '';
     markup = '';
-    style: Record<string, string> = {};
+    style = new PageStyle();
     dataset: Record<string, string> = {};
     children: PageElement[] = [];
     parentElement: PageElement | null = null;
@@ -626,6 +633,21 @@ const manager = new GamepadManager(null,
     check('showing it again connects a pad at rest, in the persisted layout',
           dispatched.join() === 'gamepadconnected' && touchPad()?.buttons.every((b) => !b.pressed && b.value === 0) === true &&
           controls('touch-button').length === 13, dispatched);
+}
+
+// --- the light bar of the controller it drives ---------------------------------
+{
+    const light = (color: number[]): void => { post({ type: 'TOUCH_GAMEPAD_LIGHT', payload: { color } }); };
+    const ring = (): unknown => overlay()?.style['--pad-light'];
+    light([10, 20, 30]);
+    const lit = ring();
+    light([0, 0, 0]);
+    check('a game\'s light rings the settings icon, black takes it away', lit === 'rgb(10 20 30)' && ring() === undefined, [lit, ring()]);
+    light([10, 20, 30]);
+    post({ type: 'TOUCH_GAMEPAD_VISIBILITY', payload: { visible: false, targetDivId: HOST } });
+    light([0, 0, 0]);
+    post({ type: 'TOUCH_GAMEPAD_VISIBILITY', payload: { visible: true, targetDivId: HOST } });
+    check('the pad comes back without the light of the one put away', ring() === undefined, ring());
 }
 
 manager.destroy();

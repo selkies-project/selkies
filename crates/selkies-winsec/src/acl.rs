@@ -36,6 +36,8 @@ use crate::os_error;
 
 /// The SYSTEM account.
 pub const SYSTEM: &str = "S-1-5-18";
+/// The account Windows runs services as that need no rights of their own.
+pub const LOCAL_SERVICE: &str = "S-1-5-19";
 /// The local Administrators.
 pub const ADMINISTRATORS: &str = "S-1-5-32-544";
 /// Windows' own installer, which owns what the system brings.

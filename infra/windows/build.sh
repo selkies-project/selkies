@@ -4,8 +4,9 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 # Build the Windows programs of a release on Linux: selkies.exe with the web
-# client in it and selkies-display-agent.exe, for x86_64-pc-windows-gnu with
-# mingw-w64, and beside them what else the installer carries (msi.sh).
+# client in it, selkies-display-agent.exe, and selkies-camera.dll, the camera
+# Windows 11 loads, for x86_64-pc-windows-gnu with mingw-w64, and beside them
+# what else the installer carries (msi.sh).
 #
 # The codec libraries are the ones the Linux releases link, built from the same
 # commits with the same patches (infra/packaging/codecs.sh). They, the C++
@@ -21,9 +22,11 @@
 #                      driver (crates/selkies-pads/README.md): the server is built
 #                      to use it, and msi.sh packs it; unset in every release
 #   SELKIES_LINT       set, runs clippy over each program first
-#   SELKIES_TESTS      set, makes the unit tests of the server and of pixelflux in
-#                      place of the programs: selkies-tests.exe and
-#                      pixelflux-tests.exe (scripts/ci/windows-tests.ps1)
+#   SELKIES_CLIENT     set, makes the native client, selkies-client.exe, in place of
+#                      the server's programs, and takes no web client and no codecs
+#   SELKIES_TESTS      set, makes the unit tests of the server, of pixelflux, and of
+#                      the camera in place of the programs, a *-tests.exe each, and
+#                      the camera's library (scripts/ci/windows-tests.ps1)
 set -eu
 
 REPO="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
@@ -36,12 +39,12 @@ TARGET=x86_64-pc-windows-gnu
 PROFILE="${SELKIES_CARGO_PROFILE:-release}"
 export CROSS=x86_64-w64-mingw32
 
-test -f "${REPO}/dist/web/index.html" || {
+[ -n "${SELKIES_CLIENT:-}" ] || test -f "${REPO}/dist/web/index.html" || {
     echo "no web client in dist/web; build it with scripts/ci/build-web.sh" >&2
     exit 1
 }
 mkdir -p "${BUILD}"
-[ -f "${BUILD}/codecs/done" ] || {
+[ -n "${SELKIES_CLIENT:-}" ] || [ -f "${BUILD}/codecs/done" ] || {
     sh "${REPO}/infra/packaging/codecs.sh" "${BUILD}/codecs" "${REPO}/crates/pixelflux"
     touch "${BUILD}/codecs/done"
 }
@@ -55,8 +58,10 @@ mkdir -p "${SRC}/web/selkies-web-core/lib"
 cp -a "${REPO}/web/selkies-web-core/lib/input.ts" "${SRC}/web/selkies-web-core/lib/"
 sh "${REPO}/infra/packaging/stamp-version.sh" "${SRC}" "${VERSION}"
 
-# shellcheck disable=SC1091  # written by codecs.sh
-. "${BUILD}/codecs/env.sh"
+if [ -z "${SELKIES_CLIENT:-}" ]; then
+    # shellcheck disable=SC1091  # written by codecs.sh
+    . "${BUILD}/codecs/env.sh"
+fi
 export PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_LIBDIR="${BUILD}/codecs/lib/pkgconfig"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CROSS}-gcc"
 export CC_x86_64_pc_windows_gnu="${CROSS}-gcc" CXX_x86_64_pc_windows_gnu="${CROSS}-g++" AR_x86_64_pc_windows_gnu="${CROSS}-ar"
@@ -81,7 +86,7 @@ cd "${SRC}"
 NUMBERS="$(printf '%s' "${VERSION}" | sed -nE 's/^([0-9]+)\.([0-9]+)\.([0-9]+).*$/\1,\2,\3,0/p')"
 [ -n "${NUMBERS}" ] || { echo "build.sh: ${VERSION} does not begin with three numbers" >&2; exit 1; }
 # The libraries of Windows 10 the programs may need; one that is not here is looked up, then added
-SYSTEM='advapi32|avrt|bcrypt|bcryptprimitives|cfgmgr32|combase|crypt32|d3d11|d3dcompiler_47|dwmapi|dxgi|gdi32|iphlpapi|kernel32|ktmw32|mmdevapi|msvcrt|ncrypt|netapi32|newdev|ntdll|ole32|oleaut32|pdh|powrprof|propsys|psapi|rpcrt4|secur32|setupapi|shell32|user32|userenv|winmm|ws2_32|wtsapi32'
+SYSTEM='advapi32|avrt|bcrypt|bcryptprimitives|cfgmgr32|combase|crypt32|d3d11|d3dcompiler_47|dwmapi|dxgi|gdi32|imm32|iphlpapi|kernel32|ktmw32|mmdevapi|msvcrt|ncrypt|netapi32|newdev|ntdll|ole32|oleaut32|opengl32|pdh|powrprof|propsys|psapi|rpcrt4|secur32|setupapi|shell32|user32|userenv|uxtheme|winmm|ws2_32|wtsapi32'
 # Fail for a program that needs any other
 check_imports() {
     imports="$("${CROSS}-objdump" -p "$1" | sed -n 's/^.*DLL Name: //p' | sort -fu)"
@@ -91,30 +96,15 @@ check_imports() {
         exit 1
     fi
 }
-if [ -n "${SELKIES_TESTS:-}" ]; then
-    # Unoptimized, as tests are elsewhere, and without what a debugger reads
-    export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=symbols
-    cargo test --locked --target "${TARGET}" -p selkies -p pixelflux --lib --no-run --message-format json-render-diagnostics > "${BUILD}/tests.json"
-    for name in selkies pixelflux; do
-        made="$(jq -r "select(.profile.test and .target.name == \"${name}\") | .executable" "${BUILD}/tests.json")"
-        cp "${made}" "${OUT}/${name}-tests.exe"
-        check_imports "${OUT}/${name}-tests.exe"
-    done
-    exit
-fi
-
-for program in selkies selkies-display-agent; do
-    features=""
-    case "${program}" in
-        selkies)
-            what="Selkies, streams this desktop to a web browser"
-            [ -z "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ] || features="--features gamepad-driver"
-            ;;
-        *) what="Selkies display agent" ;;
-    esac
-    cat > "${BUILD}/${program}.rc" << EOF
+# Compile the fields of the file $1, which is $2, for the linker to put into it, and the manifest
+# that the line $3 names, where there is one
+resources() {
+    file="$1" what="$2" manifest="${3:-}" name="${1%.*}" type=1
+    [ "${file}" = "${name}.exe" ] || type=2
+    cat > "${BUILD}/${name}.rc" << EOF
 1 ICON "${REPO}/docs/assets/logo/favicon.ico"
-1 VERSIONINFO FILEVERSION ${NUMBERS} PRODUCTVERSION ${NUMBERS} FILEOS 0x40004 FILETYPE 1
+${manifest}
+1 VERSIONINFO FILEVERSION ${NUMBERS} PRODUCTVERSION ${NUMBERS} FILEOS 0x40004 FILETYPE ${type}
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -125,8 +115,8 @@ BEGIN
       VALUE "ProductVersion", "${VERSION}"
       VALUE "FileVersion", "${VERSION}"
       VALUE "FileDescription", "${what}"
-      VALUE "InternalName", "${program}"
-      VALUE "OriginalFilename", "${program}.exe"
+      VALUE "InternalName", "${name}"
+      VALUE "OriginalFilename", "${file}"
       VALUE "LegalCopyright", "The Selkies contributors; licenses in THIRD-PARTY-NOTICES.txt"
     END
   END
@@ -136,7 +126,55 @@ BEGIN
   END
 END
 EOF
-    "${CROSS}-windres" --codepage=65001 "${BUILD}/${program}.rc" "${BUILD}/${program}.res.o"
+    "${CROSS}-windres" --codepage=65001 "${BUILD}/${name}.rc" "${BUILD}/${name}.res.o"
+}
+# The camera's library, for the installer or the tests
+build_camera() {
+    resources selkies-camera.dll "Selkies camera"
+    [ -z "${SELKIES_LINT:-}" ] ||
+        cargo clippy --profile "${PROFILE}" --locked --target "${TARGET}" -p selkies-camera --features client,dll --all-targets -- -D warnings
+    cargo rustc --profile "${PROFILE}" --locked --target "${TARGET}" -p selkies-camera --lib --features dll --crate-type cdylib -- \
+        -C link-arg="${BUILD}/selkies-camera.res.o"
+    cp "${CARGO_TARGET_DIR}/${TARGET}/${PROFILE_DIR:-${PROFILE}}/selkies_camera.dll" "${OUT}/selkies-camera.dll"
+    check_imports "${OUT}/selkies-camera.dll"
+    for export in DllGetClassObject DllCanUnloadNow; do
+        "${CROSS}-objdump" -p "${OUT}/selkies-camera.dll" | grep -q " ${export}\$" || {
+            echo "build.sh: selkies-camera.dll does not export ${export}" >&2
+            exit 1
+        }
+    done
+}
+if [ -n "${SELKIES_TESTS:-}" ]; then
+    # Unoptimized, as tests are elsewhere, and without what a debugger reads
+    export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=symbols
+    cargo test --locked --target "${TARGET}" -p selkies -p pixelflux -p selkies-camera --features selkies-camera/client,selkies-camera/dll --lib --no-run --message-format json-render-diagnostics > "${BUILD}/tests.json"
+    for name in selkies pixelflux selkies_camera; do
+        made="$(jq -r "select(.profile.test and .target.name == \"${name}\") | .executable" "${BUILD}/tests.json")"
+        cp "${made}" "${OUT}/${name}-tests.exe"
+        check_imports "${OUT}/${name}-tests.exe"
+    done
+    PROFILE=dev PROFILE_DIR=debug
+    build_camera
+    exit
+fi
+
+PROGRAMS="selkies selkies-display-agent"
+[ -z "${SELKIES_CLIENT:-}" ] || PROGRAMS=selkies-client
+for program in ${PROGRAMS}; do
+    features=""
+    manifest=""
+    case "${program}" in
+        selkies-client)
+            what="Selkies Client, opens Selkies desktops"
+            manifest="1 24 \"${REPO}/infra/windows/selkies-client.manifest\""
+            ;;
+        selkies)
+            what="Selkies, streams this desktop to a web browser"
+            [ -z "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ] || features="--features gamepad-driver"
+            ;;
+        *) what="Selkies display agent" ;;
+    esac
+    resources "${program}.exe" "${what}" "${manifest}"
     # shellcheck disable=SC2086  # a list
     [ -z "${SELKIES_LINT:-}" ] ||
         cargo clippy --profile "${PROFILE}" --locked --target "${TARGET}" -p "${program}" ${features} --all-targets -- -D warnings
@@ -146,6 +184,7 @@ EOF
     cp "${CARGO_TARGET_DIR}/${TARGET}/${PROFILE}/${program}.exe" "${OUT}/"
     check_imports "${OUT}/${program}.exe"
 done
+[ -n "${SELKIES_CLIENT:-}" ] || build_camera
 
 if [ -n "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ]; then
     mkdir -p "${OUT}/driver"
@@ -155,4 +194,6 @@ if [ -n "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ]; then
 fi
 cp "${REPO}/docs/assets/logo/favicon.ico" "${OUT}/"
 cp "${REPO}/LICENSE" "${OUT}/LICENSE.txt"
-sh "${REPO}/infra/windows/notices.sh" "${BUILD}/codecs/src" "${TARGET}" > "${OUT}/THIRD-PARTY-NOTICES.txt"
+CODECS="${BUILD}/codecs/src"
+[ -z "${SELKIES_CLIENT:-}" ] || CODECS=client
+sh "${REPO}/infra/windows/notices.sh" "${CODECS}" "${TARGET}" > "${OUT}/THIRD-PARTY-NOTICES.txt"

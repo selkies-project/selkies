@@ -28,6 +28,7 @@ pcmflux.workspace = true
 selkies-confine = { path = "../selkies-confine" }
 selkies-pads = { path = "../selkies-pads", features = ["client"], optional = true }
 selkies-rtc = { path = "../selkies-rtc" }
+selkies-wt = { path = "../selkies-wt" }
 log = { version = "0.4", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -126,6 +127,7 @@ selkies-draw = { path = "../selkies-draw" }
 [target.'cfg(target_os = "windows")'.dependencies]
 selkies-display-agent = { path = "../selkies-display-agent" }
 selkies-winsec = { path = "../selkies-winsec" }
+selkies-camera = { path = "../selkies-camera", features = ["client"] }
 socket2 = { version = "0.6", features = ["all"] }
 windows = { version = '0.62', features = [
     'ApplicationModel',

@@ -687,7 +687,7 @@ async fn stream_upload_body(
 mod tests {
     //! What an upload leaves of the socket it was paced on, and whether it is offered credit.
 
-    use super::super::window::{SO_BUF_LOCK, SOCK_RCVBUF_LOCK, socket_option};
+    use super::super::window::{SO_BUF_LOCK, SOCK_RCVBUF_LOCK, clamped, socket_option};
     use super::*;
 
     /// Whether the process sized the socket's receive buffer (`SO_BUF_LOCK`'s receive bit).
@@ -767,10 +767,7 @@ mod tests {
         );
         assert!(sessions.pinged(), "the upload was gauged");
         assert!(!sized(fd), "the buffer's sizing is the kernel's again");
-        assert_eq!(
-            socket_option(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP),
-            clamp
-        );
+        assert!(clamped(fd, clamp.expect("a TCP socket")));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

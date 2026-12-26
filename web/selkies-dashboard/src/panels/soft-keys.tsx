@@ -25,7 +25,7 @@ import { t } from "@/i18n";
 /** A soft key: a mouse press leaves the stream's focus where it is. */
 function Key({ active, className, ...props }: React.ComponentProps<typeof Button> & { active?: boolean }) {
   return (
-    <Button variant={active ? "default" : "secondary"} size="sm" className={`mobile-key-button h-(--soft-key-h) ${className ?? ""}`}
+    <Button variant={active ? "default" : "secondary"} size="sm" aria-pressed={active} className={`mobile-key-button h-(--soft-key-h) ${className ?? ""}`}
       onMouseDown={(event) => event.preventDefault()} {...props} />
   );
 }
@@ -87,7 +87,7 @@ export function SoftKeys({ showTrackpad: trackpadButton = true, showKeyboardButt
               autoCapitalize="off" autoCorrect="off" spellCheck={false} />
             <Button type="submit" variant="secondary" size="sm" className="h-(--soft-key-h)">{t('keyPalette.add')}</Button>
           </form>
-          {refused && <p className="text-xs text-muted-foreground">{t('keyPalette.refused')}</p>}
+          {refused && <p role="alert" className="text-xs text-muted-foreground">{t('keyPalette.refused')}</p>}
         </div>
       )}
       <div className="flex shrink-0 flex-col items-start gap-1.5">

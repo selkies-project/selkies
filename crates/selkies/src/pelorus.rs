@@ -519,6 +519,7 @@ mod tests {
             desktop_count: 1,
             current_desktop: 0,
             menus: Vec::new(),
+            ..DesktopView::default()
         };
         let json = desktop_json(Some((&view, &[])));
         let window = &json["windows"][0];

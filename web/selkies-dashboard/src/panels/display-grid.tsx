@@ -11,12 +11,18 @@
  * on the primary display while the grid is open so the streams never contend
  * for one display; each other cell is a same-origin page with `?embed=1`,
  * which runs the core without its dashboard chrome at the full window size and
- * is scaled into its cell, keeping the remote monitor layouts stable.
+ * is scaled into its cell, keeping the remote monitor layouts stable. That page
+ * is a picture here, so its frame is inert: its core then leaves the keyboard
+ * alone, and it is not read out beside the button over it.
+ *
+ * Opened by the keyboard, the grid takes it, and gives it back to the display
+ * switcher as it closes; Escape in it closes it.
  * @module
  */
 import * as React from "react";
 import { Monitor } from "lucide-react";
 import { sessionPageURL } from "../../../selkies-web-core/lib/page-url.ts";
+import { useFocusReturn } from "@/lib/focus-return";
 import { useDashboard } from "@/state/dashboard";
 import { useDisplayChoices, type DisplayChoice } from "@/panels/tools";
 import { t } from "@/i18n";
@@ -56,7 +62,7 @@ function SecondaryCell({ choice, viewport }: { choice: DisplayChoice; viewport: 
   }, [viewport.w, viewport.h]);
   return (
     <div className="display-grid-cell" ref={cellRef}>
-      <iframe src={src} title={choice.label} allow="autoplay; fullscreen" tabIndex={-1}
+      <iframe src={src} title={choice.label} allow="autoplay; fullscreen" inert
         style={{
           left: "50%",
           top: "50%",
@@ -74,6 +80,13 @@ function SecondaryCell({ choice, viewport }: { choice: DisplayChoice; viewport: 
   );
 }
 
+/** What takes the keyboard as the grid closes: the display switcher, unless the layout has folded it away. */
+const OPENER: React.RefObject<HTMLElement | null> = {
+  get current() {
+    return document.querySelector<HTMLElement>(".display-switch-trigger, .display-switcher-button");
+  },
+};
+
 /**
  * The grid overlay, or nothing while the grid is closed.
  * @returns The grid element while the dashboard's grid view is active.
@@ -81,15 +94,20 @@ function SecondaryCell({ choice, viewport }: { choice: DisplayChoice; viewport: 
 export function DisplayGrid() {
   const d = useDashboard();
   const choices = useDisplayChoices();
+  return d.gridView && choices.length > 0 ? <OpenGrid choices={choices} /> : null;
+}
+
+/** `DisplayGrid` while it is open. */
+function OpenGrid({ choices }: { choices: DisplayChoice[] }) {
+  const d = useDashboard();
   const [viewport, setViewport] = React.useState(() => ({ w: window.innerWidth, h: window.innerHeight }));
   const gridRef = React.useRef<HTMLDivElement | null>(null);
   useEffectWindowSize(setViewport);
-  const count = Math.max(1, choices.length);
+  const count = choices.length;
   const wide = viewport.w >= viewport.h;
   const cols = Math.max(1, wide ? Math.ceil(Math.sqrt(count)) : 1);
   const rows = Math.max(1, Math.ceil(count / cols));
   React.useLayoutEffect(() => {
-    if (!d.gridView) return undefined;
     const grid = gridRef.current;
     const root = document.documentElement;
     if (!grid) return undefined;
@@ -108,11 +126,18 @@ export function DisplayGrid() {
       root.style.removeProperty("--display-grid-cell-w");
       root.style.removeProperty("--display-grid-cell-h");
     };
-  }, [d.gridView, count, cols, rows]);
-  if (!d.gridView || choices.length === 0) return null;
+  }, [count, cols, rows]);
+  useFocusReturn(".display-grid", OPENER);
+  React.useEffect(() => {
+    // The keyboard is in the menu that opened the grid, or back on its button; a pointer's user types on in the session.
+    if (document.activeElement?.closest(".allow-native-input") && document.activeElement.matches(":focus-visible")) {
+      gridRef.current?.querySelector("button")?.focus({ preventScroll: true });
+    }
+  }, []);
   const [primary, ...secondaries] = choices;
   return (
     <div className="display-grid" ref={gridRef} role="group" aria-label={t("sections.screen.displayGridTitle")}
+      onKeyDown={(event) => { if (event.key === "Escape") d.toggleGridView(); }}
       style={{
         gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
         gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))`,

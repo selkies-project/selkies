@@ -38,16 +38,17 @@ cosmic-text = "0.19"
 cpal = "0.18.2"
 gilrs = "0.11.2"
 sys-locale = "0.3"
+winit = "0.30.13"
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+raw-window-handle = "0.6"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))'.dependencies]
 accesskit = "0.25"
 accesskit_winit = { version = "0.34", default-features = false, features = ["accesskit_unix", "rwh_06", "tokio"] }
-winit = "0.30.13"
-softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 arboard = "3.7"
 mundy = { version = "0.2", default-features = false, features = ["callback", "contrast", "reduced-motion", "reduced-transparency", "tokio"] }
 rfd = "0.17"
-raw-window-handle = "0.6"
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos", target_family = "wasm")))'.dependencies]
 glutin = "0.32.3"
@@ -56,5 +57,6 @@ glow = "0.16"
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6.1", features = ["native-activity"] }
+winit = { version = "0.30.13", features = ["android-native-activity"] }
 ndk = { version = "0.9.0", features = ["rwh_06", "audio", "api-level-28"] }
 rqrr = { version = "0.10", default-features = false }

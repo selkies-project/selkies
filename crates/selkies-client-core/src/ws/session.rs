@@ -22,7 +22,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
-use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, COOKIE, HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
 use log::{debug, warn};
@@ -30,20 +29,25 @@ use parking_lot::{Mutex, RwLock};
 use selkies_ui::contract::{ConnectionStatus, TelemetrySnapshot, TransportKind, ViewerGrants};
 use serde_json::{Map, Value};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_websockets::{
     ClientBuilder, CloseCode, Connector, Limits, MaybeTlsStream, Message, WebSocketStream,
 };
 use url::Url;
 
+use crate::link::{Incoming, Link, LinkIn, LinkOut};
+use crate::monitors::PRIMARY_DISPLAY_ID;
 use crate::tls::build_rustls_client_config;
 use crate::transport::{BoxFuture, NativeTransport, TransportCapabilities};
-use crate::types::{AuthConfig, ClientConfig, ClientCoreError, Result, TransportEvent};
+use crate::types::{
+    AuthConfig, ClientConfig, ClientCoreError, Result, TransportEvent, UntrustedCertificate,
+};
 use crate::ws::protocol::{
-    AudioRedExtractor, MAX_INFLATED_BYTES, OPCODE_PADDING, OPCODE_PIECE, ParsedBinaryFrame,
-    PieceReassembler, ServerControlAction, encode_gzip_control_frame, encode_mic_opus_frame,
-    encode_webcam_frame, parse_binary_frame, parse_server_control, should_gzip_control,
+    AudioRedExtractor, MAX_INFLATED_BYTES, OPCODE_JPEG, OPCODE_PADDING, OPCODE_PIECE, OPCODE_VIDEO,
+    ParsedBinaryFrame, PieceReassembler, ServerControlAction, encode_gzip_control_frame,
+    encode_mic_opus_frame, encode_webcam_frame, parse_binary_frame, parse_server_control,
+    should_gzip_control,
 };
 use crate::ws::telemetry::TelemetryTracker;
 
@@ -191,6 +195,9 @@ pub fn build_initial_settings(config: &ClientConfig) -> Map<String, Value> {
         map.insert("video_bitrate".to_owned(), Value::from(bitrate));
     }
     map.insert("audioRedundancy".to_owned(), Value::Bool(true));
+    if !config.client_id.is_empty() {
+        map.insert("tabId".to_owned(), Value::String(config.client_id.clone()));
+    }
     map
 }
 
@@ -319,6 +326,37 @@ fn format_frame_ack(frame_id: u16, held_ms: f32, sent_ms: f64, received_bytes: u
     format!("CLIENT_FRAME_ACK {frame_id} {clamped_held:.1} {sent_ms:.1} {received_bytes}")
 }
 
+/// How a session ended.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Ending {
+    /// Without a word: the network, or a server that died.
+    #[default]
+    Broken,
+    /// With the server's close.
+    Closed { code: u16, reason: String },
+    /// With the server's `KILL`, which says why.
+    Killed(String),
+}
+
+impl Ending {
+    /// Why there is no coming back, where there is none: the session was taken elsewhere or refused.
+    #[must_use]
+    pub fn for_good(&self) -> Option<String> {
+        match self {
+            Self::Killed(reason) => Some(reason.clone()),
+            Self::Closed { code, reason } => {
+                let taken = reason.to_ascii_lowercase().contains("superseded");
+                (*code == 4001 || taken).then(|| reason.clone())
+            }
+            Self::Broken => None,
+        }
+    }
+}
+
+/// The number of the ping by whose echo a session knows that all before it was read; no other ping
+/// has it.
+const DRAIN_PING: u64 = 9_007_199_254_740_991;
+
 /// Shared synchronization and telemetry state accessed by the handle and background tasks.
 struct SessionShared {
     status: RwLock<ConnectionStatus>,
@@ -327,6 +365,10 @@ struct SessionShared {
     telemetry: Mutex<TelemetryTracker>,
     viewer_grants: Mutex<ViewerGrants>,
     frame_ack: Mutex<FrameAckState>,
+    /// Whether the link says when a frame arrived whole, which is then what is acknowledged.
+    tells_arrivals: bool,
+    ending: Mutex<Ending>,
+    drained: Notify,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -353,6 +395,7 @@ pub struct WsTransport {
     outbound_tx: mpsc::Sender<OutboundCommand>,
     event_rx: AsyncMutex<mpsc::Receiver<TransportEvent>>,
     tasks: AsyncMutex<Option<TaskHandles>>,
+    silent: Option<watch::Receiver<bool>>,
 }
 
 impl WsTransport {
@@ -367,98 +410,48 @@ impl WsTransport {
             )));
         }
 
-        let normalized = normalize_ws_endpoint(&config.endpoint, &config.auth)?;
-        let limits = Limits::default().max_payload_len(Some(MAX_INFLATED_BYTES));
+        let socket = open_socket(&config, SOCKET_ROUTE).await?;
+        Self::over(Link::socket(socket), &config).await
+    }
 
-        let connector = if normalized.is_tls {
-            let policy = config.effective_tls_policy();
-            let tls_cfg = build_rustls_client_config(&policy, &normalized.host_key)?;
-            Some(Connector::Rustls(tokio_rustls::TlsConnector::from(tls_cfg)))
-        } else {
-            None
-        };
-
-        let mut builder = ClientBuilder::new()
-            .uri(&normalized.uri)
-            .map_err(|e| ClientCoreError::InvalidUrl(format!("invalid WebSocket URI: {e}")))?
-            .limits(limits)
-            .add_header(
-                SEC_WEBSOCKET_PROTOCOL,
-                HeaderValue::from_static(SELKIES_SUBPROTOCOL),
-            )
-            .map_err(|e| ClientCoreError::Transport(format!("failed to set subprotocol: {e}")))?;
-
-        match &config.auth {
-            AuthConfig::None => {}
-            AuthConfig::Basic { username, password } => {
-                let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
-                let header_val =
-                    HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|e| {
-                        ClientCoreError::Auth(format!("invalid Basic auth header value: {e}"))
-                    })?;
-                builder = builder.add_header(AUTHORIZATION, header_val).map_err(|e| {
-                    ClientCoreError::Transport(format!("failed to set Authorization: {e}"))
-                })?;
-            }
-            AuthConfig::Token { token } => {
-                if !token.is_empty() {
-                    let header_val = HeaderValue::from_str(token).map_err(|e| {
-                        ClientCoreError::Auth(format!("invalid session token header value: {e}"))
-                    })?;
-                    builder = builder
-                        .add_header(HeaderName::from_static(SELKIES_TOKEN_HEADER), header_val)
-                        .map_err(|e| {
-                            ClientCoreError::Transport(format!(
-                                "failed to set {SELKIES_TOKEN_HEADER}: {e}"
-                            ))
-                        })?;
-                }
-            }
-            AuthConfig::Cookie { cookie } => {
-                if !cookie.is_empty() {
-                    let header_val = HeaderValue::from_str(cookie).map_err(|e| {
-                        ClientCoreError::Auth(format!("invalid session Cookie header value: {e}"))
-                    })?;
-                    builder = builder.add_header(COOKIE, header_val).map_err(|e| {
-                        ClientCoreError::Transport(format!("failed to set Cookie header: {e}"))
-                    })?;
-                }
-            }
-        }
-
-        if let Some(ref tls_connector) = connector {
-            builder = builder.connector(tls_connector);
-        }
-
-        let (mut ws_stream, _response) = builder.connect().await.map_err(map_ws_connect_error)?;
+    /// Starts a session on an open `link`: capability negotiation, initial `SETTINGS`,
+    /// `START_VIDEO` and `START_AUDIO`, and the background reader/writer tasks.
+    pub async fn over(link: Link, config: &ClientConfig) -> Result<Self> {
+        let Link {
+            out: mut ws_sink,
+            incoming: ws_reader,
+            tells_arrivals,
+            silent,
+        } = link;
 
         // Negotiate wire capabilities immediately after upgrade.
         for cap in ["_gz,1", "_ping,1", "_frag,1", "_still,1", "_pad,1"] {
-            ws_stream
+            ws_sink
                 .send(Message::text(cap))
                 .await
                 .map_err(|e| ClientCoreError::Transport(format!("capability send failed: {e}")))?;
         }
 
         // Send initial SETTINGS,{...} payload.
-        let initial_settings = build_initial_settings(&config);
+        let initial_settings = build_initial_settings(config);
         let settings_json = serde_json::to_string(&Value::Object(initial_settings))
             .map_err(|e| ClientCoreError::Protocol(format!("serialize initial SETTINGS: {e}")))?;
-        ws_stream
+        ws_sink
             .send(Message::text(format!("SETTINGS,{settings_json}")))
             .await
             .map_err(|e| {
                 ClientCoreError::Transport(format!("initial SETTINGS send failed: {e}"))
             })?;
 
-        // Immediately request video and audio pipelines just like the web client does on ready.
-        for verb in ["START_VIDEO", "START_AUDIO"] {
-            ws_stream.send(Message::text(verb)).await.map_err(|e| {
+        // Immediately request video and audio pipelines just like the web client does on ready. The
+        // sound is the primary's: the server has one switch for it over a WebSocket.
+        let sound = (config.display_id == PRIMARY_DISPLAY_ID).then_some("START_AUDIO");
+        for verb in std::iter::once("START_VIDEO").chain(sound) {
+            ws_sink.send(Message::text(verb)).await.map_err(|e| {
                 ClientCoreError::Transport(format!("initial {verb} send failed: {e}"))
             })?;
         }
 
-        let (ws_sink, ws_reader) = ws_stream.split();
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -470,6 +463,9 @@ impl WsTransport {
             telemetry: Mutex::new(TelemetryTracker::new()),
             viewer_grants: Mutex::new(ViewerGrants::default()),
             frame_ack: Mutex::new(FrameAckState::default()),
+            tells_arrivals,
+            ending: Mutex::default(),
+            drained: Notify::new(),
             shutdown_tx,
         });
 
@@ -496,7 +492,29 @@ impl WsTransport {
             outbound_tx,
             event_rx: AsyncMutex::new(event_rx),
             tasks: AsyncMutex::new(Some(TaskHandles { reader, writer })),
+            silent,
         })
+    }
+
+    /// How the session ended, once it has.
+    #[must_use]
+    pub fn ending(&self) -> Ending {
+        self.shared.ending.lock().clone()
+    }
+
+    /// Waits until the server has read everything sent before, or for `most`.
+    pub async fn drained(&self, most: Duration) {
+        let echoed = self.shared.drained.notified();
+        let ping = OutboundCommand::RawText(format!("_sent,{DRAIN_PING}"));
+        if self.outbound_tx.send(ping).await.is_ok() {
+            let _ = tokio::time::timeout(most, echoed).await;
+        }
+    }
+
+    /// Whether the path has gone silent, on a link that finds that out.
+    #[must_use]
+    pub fn silent(&self) -> Option<watch::Receiver<bool>> {
+        self.silent.clone()
     }
 
     /// Returns whether the server acknowledged `_gz,1` for outbound control compression.
@@ -650,8 +668,88 @@ impl NativeTransport for WsTransport {
     }
 }
 
+/// Where a WebSockets session's socket is.
+const SOCKET_ROUTE: &str = "/api/websockets";
+
+/// Opens a WebSocket to `route` of the server `config` names, with its credentials and its TLS trust.
+pub(crate) async fn open_socket(
+    config: &ClientConfig,
+    route: &str,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    let mut normalized = normalize_ws_endpoint(&config.endpoint, &config.auth)?;
+    if route != SOCKET_ROUTE {
+        normalized.uri = normalized.uri.replacen(SOCKET_ROUTE, route, 1);
+    }
+    let limits = Limits::default().max_payload_len(Some(MAX_INFLATED_BYTES));
+
+    let connector = if normalized.is_tls {
+        let policy = config.effective_tls_policy();
+        let tls_cfg = build_rustls_client_config(&policy, &normalized.host_key)?;
+        Some(Connector::Rustls(tokio_rustls::TlsConnector::from(tls_cfg)))
+    } else {
+        None
+    };
+
+    let mut builder = ClientBuilder::new()
+        .uri(&normalized.uri)
+        .map_err(|e| ClientCoreError::InvalidUrl(format!("invalid WebSocket URI: {e}")))?
+        .limits(limits)
+        .add_header(
+            SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static(SELKIES_SUBPROTOCOL),
+        )
+        .map_err(|e| ClientCoreError::Transport(format!("failed to set subprotocol: {e}")))?;
+
+    match &config.auth {
+        AuthConfig::None => {}
+        AuthConfig::Basic { username, password } => {
+            let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
+            let header_val = HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|e| {
+                ClientCoreError::Auth(format!("invalid Basic auth header value: {e}"))
+            })?;
+            builder = builder.add_header(AUTHORIZATION, header_val).map_err(|e| {
+                ClientCoreError::Transport(format!("failed to set Authorization: {e}"))
+            })?;
+        }
+        AuthConfig::Token { token } => {
+            if !token.is_empty() {
+                let header_val = HeaderValue::from_str(token).map_err(|e| {
+                    ClientCoreError::Auth(format!("invalid session token header value: {e}"))
+                })?;
+                builder = builder
+                    .add_header(HeaderName::from_static(SELKIES_TOKEN_HEADER), header_val)
+                    .map_err(|e| {
+                        ClientCoreError::Transport(format!(
+                            "failed to set {SELKIES_TOKEN_HEADER}: {e}"
+                        ))
+                    })?;
+            }
+        }
+        AuthConfig::Cookie { cookie } => {
+            if !cookie.is_empty() {
+                let header_val = HeaderValue::from_str(cookie).map_err(|e| {
+                    ClientCoreError::Auth(format!("invalid session Cookie header value: {e}"))
+                })?;
+                builder = builder.add_header(COOKIE, header_val).map_err(|e| {
+                    ClientCoreError::Transport(format!("failed to set Cookie header: {e}"))
+                })?;
+            }
+        }
+    }
+
+    if let Some(ref tls_connector) = connector {
+        builder = builder.connector(tls_connector);
+    }
+
+    let (socket, _response) = builder.connect().await.map_err(map_ws_connect_error)?;
+    Ok(socket)
+}
+
 /// Maps `tokio-websockets` connection errors into typed [`ClientCoreError`] variants.
 fn map_ws_connect_error(err: tokio_websockets::Error) -> ClientCoreError {
+    if let Some(untrusted) = UntrustedCertificate::behind(&err) {
+        return untrusted.into();
+    }
     match err {
         tokio_websockets::Error::Rustls(e) => ClientCoreError::Tls(e.to_string()),
         tokio_websockets::Error::InvalidDNSName(e) => ClientCoreError::Tls(e.to_string()),
@@ -675,7 +773,7 @@ fn map_ws_connect_error(err: tokio_websockets::Error) -> ClientCoreError {
 }
 
 async fn run_writer_task(
-    mut ws_sink: SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
+    mut ws_sink: LinkOut,
     mut outbound_rx: mpsc::Receiver<OutboundCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
     shared: Arc<SessionShared>,
@@ -732,7 +830,7 @@ async fn run_writer_task(
 }
 
 async fn run_reader_task(
-    mut ws_reader: SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    mut ws_reader: LinkIn,
     event_tx: mpsc::Sender<TransportEvent>,
     outbound_tx: mpsc::Sender<OutboundCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -778,8 +876,21 @@ async fn run_reader_task(
             }
             frame = ws_reader.next() => {
                 match frame {
-                    Some(Ok(msg)) => {
+                    Some(Ok(Incoming::Arrived { data, newest })) => {
+                        shared
+                            .received_binary_bytes
+                            .fetch_add(data.len() as u64, Ordering::Relaxed);
+                        if newest {
+                            ack_arrival(&data, &shared, &outbound_tx);
+                        }
+                    }
+                    Some(Ok(Incoming::Message(msg))) => {
                         if msg.is_close() {
+                            let said = msg.as_close().map(|(code, reason)| Ending::Closed {
+                                code: code.into(),
+                                reason: reason.to_owned(),
+                            });
+                            *shared.ending.lock() = said.unwrap_or_default();
                             terminal_status = ConnectionStatus::Disconnected;
                             break;
                         }
@@ -810,9 +921,11 @@ async fn run_reader_task(
                             }
                         } else if msg.is_binary() {
                             let bytes = Bytes::from(msg.into_payload());
-                            shared
-                                .received_binary_bytes
-                                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                            if !shared.tells_arrivals {
+                                shared
+                                    .received_binary_bytes
+                                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                            }
                             if bytes.first().copied() == Some(OPCODE_PADDING) {
                                 continue;
                             }
@@ -908,6 +1021,32 @@ fn try_send_media_event(
     }
 }
 
+/// Acknowledges a video frame as it is received, which the server times its path by.
+fn ack_receipt(frame_id: u16, shared: &SessionShared, outbound_tx: &mpsc::Sender<OutboundCommand>) {
+    let now = Instant::now();
+    shared.frame_ack.lock().note_received(frame_id, now);
+    let received = shared.received_binary_bytes.load(Ordering::Relaxed);
+    let ack = format_frame_ack(frame_id, 0.0, wall_clock_ms(), received);
+    if outbound_tx.try_send(OutboundCommand::RawText(ack)).is_ok() {
+        shared.frame_ack.lock().note_receipt_acked(frame_id, now);
+    }
+}
+
+/// Acknowledges the newest message to arrive, ahead of its turn, where it is a picture.
+fn ack_arrival(data: &[u8], shared: &SessionShared, outbound_tx: &mpsc::Sender<OutboundCommand>) {
+    match data {
+        [OPCODE_VIDEO, _, high, low, ..] => {
+            ack_receipt(u16::from_be_bytes([*high, *low]), shared, outbound_tx);
+        }
+        [OPCODE_JPEG, _, high, low, ..] => {
+            let frame_id = u16::from_be_bytes([*high, *low]);
+            let now = Instant::now();
+            shared.frame_ack.lock().note_received(frame_id, now);
+        }
+        _ => {}
+    }
+}
+
 async fn dispatch_binary_frame(
     frame: Bytes,
     shared: &Arc<SessionShared>,
@@ -931,10 +1070,10 @@ async fn dispatch_binary_frame(
             true
         }
         Ok(ParsedBinaryFrame::JpegStripe(stripe)) => {
-            shared
-                .frame_ack
-                .lock()
-                .note_received(stripe.frame_id, Instant::now());
+            if !shared.tells_arrivals {
+                let now = Instant::now();
+                shared.frame_ack.lock().note_received(stripe.frame_id, now);
+            }
             shared
                 .telemetry
                 .lock()
@@ -942,20 +1081,15 @@ async fn dispatch_binary_frame(
             try_send_media_event(event_tx, TransportEvent::JpegStripe(stripe), "jpeg stripe")
         }
         Ok(ParsedBinaryFrame::VideoFrame(video)) => {
-            let now = Instant::now();
             let frame_id = video.frame_id;
-            let received = shared.received_binary_bytes.load(Ordering::Relaxed);
-            shared.frame_ack.lock().note_received(frame_id, now);
             shared.telemetry.lock().note_video_frame(
                 frame_id,
                 raw_len,
                 Some(u32::from(video.width)),
                 Some(u32::from(video.height)),
             );
-            let sent_ms = wall_clock_ms();
-            let ack = format_frame_ack(frame_id, 0.0, sent_ms, received);
-            if outbound_tx.try_send(OutboundCommand::RawText(ack)).is_ok() {
-                shared.frame_ack.lock().note_receipt_acked(frame_id, now);
+            if !shared.tells_arrivals {
+                ack_receipt(frame_id, shared, outbound_tx);
             }
             try_send_media_event(event_tx, TransportEvent::VideoFrame(video), "video frame")
         }
@@ -997,6 +1131,10 @@ async fn handle_control_text(
             {
                 let _ = outbound_tx.send(OutboundCommand::RawText(reply)).await;
             }
+            true
+        }
+        ServerControlAction::SentEcho(DRAIN_PING) => {
+            shared.drained.notify_waiters();
             true
         }
         ServerControlAction::SentEcho(seq) => {
@@ -1100,6 +1238,7 @@ async fn handle_control_text(
                 .is_ok()
         }
         ServerControlAction::ServerKill(reason) => {
+            *shared.ending.lock() = Ending::Killed(reason.clone());
             let _ = event_tx.send(TransportEvent::Notice(reason)).await;
             false
         }
@@ -1855,7 +1994,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wss_tofu_loopback_pins_first_cert_accepts_repeat_and_rejects_substituted_cert() {
+    async fn wss_opens_to_a_trusted_certificate_alone() {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind tls loopback");
@@ -1866,18 +2005,18 @@ mod tests {
         assert_ne!(fp_a, fp_b);
 
         let server_task = tokio::spawn(async move {
-            // Accept connection 1 (cert A), connection 2 (cert A), and connection 3 (cert B).
-            for (idx, acceptor) in [acceptor_a.clone(), acceptor_a, acceptor_b]
+            // Cert A before anybody trusts it, twice after, and then cert B.
+            let trusted = acceptor_a.clone();
+            for (idx, acceptor) in [acceptor_a.clone(), trusted, acceptor_a, acceptor_b]
                 .into_iter()
                 .enumerate()
             {
                 let (tcp, _) = listener.accept().await.expect("accept tls tcp");
                 let tls_res = acceptor.accept(tcp).await;
-                if idx == 2 {
-                    // Client must reject substituted self-signed cert B during TLS handshake.
+                if matches!(idx, 0 | 3) {
                     assert!(
                         tls_res.is_err(),
-                        "server should observe TLS alert on cert B"
+                        "the client ends the handshake, its token unsent"
                     );
                     continue;
                 }
@@ -1947,10 +2086,17 @@ mod tests {
             cfg
         };
 
-        // 1. First connection trusts and pins cert A.
+        // 1. Nobody has trusted cert A yet, and then somebody has.
+        let refused = WsTransport::connect(make_config()).await.err();
+        let Some(ClientCoreError::Untrusted(new)) = refused else {
+            panic!("a new certificate is asked about, not {refused:?}");
+        };
+        assert_eq!((&new.fingerprint, new.changed), (&fp_a, false));
+        assert_eq!(pin_store.get_pin(&addr.to_string()), None);
+        pin_store.set_pin(&new.host_key(), new.fingerprint);
         let t1 = WsTransport::connect(make_config())
             .await
-            .expect("first TOFU connect must succeed and pin cert A");
+            .expect("a trusted certificate");
         assert_eq!(pin_store.get_pin(&addr.to_string()), Some(fp_a.clone()));
         let mut got_mode = false;
         let mut got_video = false;
@@ -1981,8 +2127,8 @@ mod tests {
             Err(err) => err,
         };
         assert!(
-            matches!(err, ClientCoreError::Tls(_)),
-            "expected ClientCoreError::Tls, got {err:?}"
+            matches!(&err, ClientCoreError::Untrusted(cert) if cert.changed),
+            "expected a changed certificate, got {err:?}"
         );
         assert_eq!(pin_store.get_pin(&addr.to_string()), Some(fp_a));
 

@@ -4,12 +4,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-import { Fragment, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { SwitchRow } from "@/panels/controls";
-import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, storeItem } from "@/utils";
+import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, onCoreMessage, storeItem } from "@/utils";
 import { t } from "@/i18n";
 import { PROJECT_URL, useDashboard } from "@/state/dashboard";
+import { isApplePlatform } from "../../../selkies-web-core/lib/util.ts";
 
 /**
  * The keyboard shortcuts: the core-owned chords as dense rows of keys and the
@@ -19,12 +20,16 @@ import { PROJECT_URL, useDashboard } from "@/state/dashboard";
  * @module
  */
 
+/** The chord that leads the keyboard from the stream to the dashboard, and back; on a Mac or an iPad the one VoiceOver leaves alone. */
+const FOCUS_COMBO = isApplePlatform() ? "Ctrl + Cmd + Shift + M" : "Ctrl + Alt + Shift + M";
+
 const shortcuts = [
 	{ label: t('sections.shortcuts.fullscreen'), combo: "Ctrl + Shift + F" },
 	{ label: t('sections.shortcuts.gamingMode'), combo: "Ctrl + Shift + X" },
 	{ label: t('sections.shortcuts.openMenu'), combo: "Ctrl + Shift + M" },
+	{ label: t('sections.shortcuts.focusDashboard'), combo: FOCUS_COMBO },
 	{ label: t('sections.shortcuts.toggleGamepad'), combo: "Ctrl + Shift + G" },
-	{ label: t('sections.shortcuts.pointerLock'), combo: "Ctrl + Shift + Left Click" },
+	{ label: t('sections.shortcuts.pointerLock'), combo: `Ctrl + Shift + ${t('sections.shortcuts.leftClick')}` },
 ];
 
 /** The link to the paper to cite, for the foot of a layout. */
@@ -56,15 +61,33 @@ export function PoweredBy() {
 	);
 }
 
+/** Whether the chords act here: the server's word where it locks it, else the stored pick, else the server's default. */
+function shortcutsOn(): boolean {
+	const server = getLastServerSettings()?.keyboard_shortcuts;
+	if (server?.locked) return !!server.value;
+	const saved = localStorage.getItem(getPrefixedKey("keyboard_shortcuts"));
+	return saved !== null ? saved === 'true' : (server ? !!server.value : true);
+}
+
+/**
+ * What a screen reader says with the stream, which takes every key, Tab with
+ * them: the chord that leads to the dashboard. The core points its input
+ * element at this id (`nameStream`). Nothing while the chords are the
+ * session's; and not for a viewer without input, whose stream takes no key, so
+ * no chord either, and which Tab leaves.
+ */
+export function StreamHelp() {
+	const [enabled, setEnabled] = useState(shortcutsOn);
+	useEffect(() => onCoreMessage((message) => {
+		if (message.type === 'serverSettings' || message.type === 'settings') setEnabled(shortcutsOn());
+	}), []);
+	return enabled ? <p id="selkies-stream-help" hidden>{`${FOCUS_COMBO}: ${t('sections.shortcuts.focusDashboard')}`}</p> : null;
+}
+
 /** Renders the switch and the shortcut list. */
 export function ShortcutsMenu() {
 	const renderableSettings = computeRenderableSettings(getLastServerSettings());
-	const [enabled, setEnabled] = useState(() => {
-		const server = getLastServerSettings()?.keyboard_shortcuts;
-		if (server?.locked) return !!server.value;
-		const saved = localStorage.getItem(getPrefixedKey("keyboard_shortcuts"));
-		return saved !== null ? saved === 'true' : (server ? !!server.value : true);
-	});
+	const [enabled, setEnabled] = useState(shortcutsOn);
 	const toggle = () => {
 		const value = !enabled;
 		setEnabled(value);

@@ -1674,9 +1674,18 @@ impl Connection {
             && (is_primary_owner || !others_hold);
         // A cut (no close frame: an ingress retiring, the network) leaves the page to reconnect
         // in place, still holding what it held: its keys and buttons stay down through the grace
-        // and are let go only if it does not come back.
+        // and are let go only if it does not come back. So they are for one that closes its
+        // connection (1005, or 1000) to go over to the link the server switched to.
         let close_code = self.client.close_code();
-        let hold_input = departing_authority && close_code == Some(1006) && owned_display.is_some();
+        let comes_back = match close_code {
+            Some(1006) => true,
+            Some(1000 | 1005) => {
+                let ip = self.client.remote.ip();
+                service.st.lock().moves(ip, now())
+            }
+            _ => false,
+        };
+        let hold_input = departing_authority && comes_back && owned_display.is_some();
         if departing_authority
             && !hold_input
             && let Some(input) = &input

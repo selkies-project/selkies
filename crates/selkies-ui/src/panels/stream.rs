@@ -18,8 +18,13 @@ pub(super) fn video(make: &Make<'_>) -> Vec<Node> {
     let format = [
         transport(make),
         transport(make).map(|_| {
-            let says = make.t.t("transport.everybody");
-            Node::text("transport:everybody", says, crate::tree::Prose::Body)
+            let in_use = make.s.transport_in_use.as_ref();
+            let says = if in_use.is_some_and(|now| now.fell_back) {
+                "transport.fellBack"
+            } else {
+                "transport.everybody"
+            };
+            Node::text("transport:says", make.t.t(says), crate::tree::Prose::Body)
         }),
         make.choice("encoder", "sections.video.encoderLabel", known_as),
         make.select(
@@ -100,7 +105,9 @@ fn transport(make: &Make<'_>) -> Option<Node> {
     if !make.s.shown("transport") {
         return None;
     }
-    let now = match make.s.word("transport") {
+    let in_use = make.s.transport_in_use.as_ref();
+    let word = in_use.map_or_else(|| make.s.word("transport"), |now| now.picked.clone());
+    let now = match word {
         word if word.is_empty() => match make.s.snapshot.transport {
             crate::contract::TransportKind::WebSockets => "websockets".to_owned(),
             crate::contract::TransportKind::WebRtc => "webrtc".to_owned(),

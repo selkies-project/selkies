@@ -901,6 +901,12 @@ impl GlPresenter {
             )
         };
 
+        // Where no driver is installed Windows has an OpenGL 1.1 of its own, without shaders
+        if gl.version().major < 3 {
+            return Err(format!(
+                "OpenGL {version_string} of {renderer_name} is older than 3.0"
+            ));
+        }
         if is_software_gl_renderer(&renderer_name) {
             return Err(format!(
                 "software OpenGL renderer detected ({renderer_name})"

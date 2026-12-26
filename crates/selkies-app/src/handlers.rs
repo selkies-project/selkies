@@ -149,13 +149,20 @@ struct HandoffFilePayload {
     fullscreen: bool,
 }
 
-/// Resolves the target executable path for OS handler entries.
+/// Resolves the target executable path for OS handler entries. A program in an AppImage runs from
+/// a mount that goes with it, so there it is the image's own file, which its runtime names in
+/// `APPIMAGE`.
 #[must_use]
 pub fn resolve_executable_path(override_exe: Option<&Path>) -> PathBuf {
     if let Some(exe) = override_exe {
         return exe.to_path_buf();
     }
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("selkies-client"))
+    let program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("selkies-client"));
+    // One started from another program's image inherits the variables of that image
+    match (std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR")) {
+        (Some(image), Some(mount)) if program.starts_with(&mount) => PathBuf::from(image),
+        _ => program,
+    }
 }
 
 /// Generates a Freedesktop `.desktop` file registering `x-scheme-handler/selkies` and

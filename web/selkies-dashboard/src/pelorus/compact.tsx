@@ -153,11 +153,11 @@ export function PelorusCompact({ base, popoutHref }: PelorusCompactProps) {
   return (
     <div className="flex w-full min-w-0 flex-col gap-1.5" data-testid="pelorus-compact">
       <div ref={scroller} className={cn("h-[min(55dvh,26rem)] min-h-24 resize-y overflow-y-auto rounded-lg border border-border bg-background/40 p-2", exchanges.length === 0 && "hidden")}>
-        <div ref={content} className="flex flex-col gap-3">
+        <div ref={content} role="log" aria-label={t("pelorus.title")} className="flex flex-col gap-3">
           {exchanges.map((exchange, index) => <CompactExchange key={index} exchange={exchange} />)}
         </div>
       </div>
-      {held === false && <div className="rounded-lg border border-destructive/50 bg-destructive/10 px-2.5 py-1.5 text-xs">{t("pelorus.heldElsewhere")}</div>}
+      {held === false && <div role="alert" className="rounded-lg border border-destructive/50 bg-destructive/10 px-2.5 py-1.5 text-xs">{t("pelorus.heldElsewhere")}</div>}
       <div className="flex flex-col rounded-lg border border-input bg-background/60 focus-within:border-ring">
         <textarea ref={field} rows={1} value={prompt} placeholder={t("pelorus.placeholderShort")} aria-label={t("pelorus.placeholder")}
           className="max-h-none! min-h-0! w-full resize-none! border-0! bg-transparent! px-2.5! pt-2! pb-0.5! font-sans! text-[13px]! leading-[18px]! text-foreground shadow-none! outline-none placeholder:text-muted-foreground"

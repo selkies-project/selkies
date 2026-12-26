@@ -139,7 +139,7 @@ fn numbers(allowed: Option<&Vec<Value>>) -> Vec<u32> {
 /// The reasons a server or this device gives for not showing the session's windows as windows of
 /// their own, each a string of the dictionary's `seamless`.
 const SEAMLESS_REASONS: [&str; 6] = [
-    "no_places",
+    "no_window_places",
     "not_connected",
     "viewer",
     "no_window_manager",
@@ -364,7 +364,6 @@ impl UiState {
                 | "ime_preedit"
                 | "raw_pointer_motion"
                 | "use_browser_cursors"
-                | "media_keys"
                 | "media_artwork"
                 | "keyboard_shortcuts"
                 | "clipboard_seamless"
@@ -374,9 +373,18 @@ impl UiState {
                 | "trackpad_mode"
                 | "trackpad_speed"
                 | "touch_scroll" => device.browser,
+                // The program does this on a desktop alone so far.
+                "media_keys" => !self.is_phone(),
                 "audio_input" => self.renderable().microphone_toggle,
                 _ => true,
             }
+    }
+
+    /// Whether this is the program on a phone, which has no way to pick files or to show what
+    /// plays yet.
+    pub const fn is_phone(&self) -> bool {
+        let can = self.snapshot.capabilities;
+        can.is_native && can.is_mobile
     }
 
     /// Whether the server lets `key` be changed at all.

@@ -121,6 +121,9 @@ pub fn chrome(state: &UiState) -> Vec<Node> {
 
 /// The transport a session runs on, in letters.
 pub fn transport(state: &UiState) -> String {
+    if let Some(now) = &state.transport_in_use {
+        return super::known_as(&now.carries);
+    }
     let word = state.word("transport");
     if !word.is_empty() {
         return super::known_as(&word);

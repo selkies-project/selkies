@@ -4,12 +4,16 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Shared TLS client configuration and Trust-On-First-Use (TOFU) SHA-256 certificate pinning.
+//! Shared TLS client configuration, and the SHA-256 pins of certificates a user trusts by hand.
+//!
+//! The system's roots are asked first, the server's name included, and what they accept needs no pin.
+//! Any other certificate has to be the one trusted for the address: a new or a changed one ends the
+//! handshake, before a login, a cookie or a token is sent, with an error that says which it was
+//! ([`UntrustedCertificate`]). Nothing here writes a pin.
 //!
 //! Both the WebSockets client (`crate::ws`) and the authenticated HTTP REST client (`crate::http`)
 //! build their `rustls::ClientConfig` through [`build_rustls_client_config`] so direct connections
-//! to self-signed HTTPS/WSS servers (such as `linuxserver/webtop` on port `3001`) verify cleanly
-//! with strict SHA-256 pin enforcement and zero insecure certificate skipping.
+//! to self-signed HTTPS/WSS servers (such as `linuxserver/webtop` on port `3001`) go by one rule.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -19,11 +23,11 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
-    ClientConfig as RustlsClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore,
-    SignatureScheme,
+    CertificateError, ClientConfig as RustlsClientConfig, DigitallySignedStruct,
+    Error as RustlsError, OtherError, RootCertStore, SignatureScheme,
 };
 
-use crate::types::{ClientCoreError, Result, TlsPinStore, TlsPolicy};
+use crate::types::{ClientCoreError, Result, TlsPinStore, TlsPolicy, UntrustedCertificate};
 
 /// Computes the canonical lowercase `"sha256:<64-hex>"` fingerprint of a DER-encoded X.509
 /// certificate.
@@ -67,11 +71,32 @@ pub fn aws_lc_provider() -> Arc<CryptoProvider> {
     provider
 }
 
+/// The authorities the system trusts. Android keeps them in a folder of its own, which the usual
+/// search does not know: the newer ones are updated apart from the system, and an older system
+/// has the second folder alone.
+fn system_certs() -> rustls_native_certs::CertificateResult {
+    #[cfg(target_os = "android")]
+    {
+        let folders = [
+            "/apex/com.android.conscrypt/cacerts",
+            "/system/etc/security/cacerts",
+        ];
+        if let Some(folder) = folders
+            .map(std::path::Path::new)
+            .iter()
+            .find(|f| f.is_dir())
+        {
+            return rustls_native_certs::load_certs_from_paths(None, Some(folder));
+        }
+    }
+    rustls_native_certs::load_native_certs()
+}
+
 /// Loads OS native root certificates into a [`RootCertStore`], tolerating partial store warnings.
 #[must_use]
 pub fn load_native_root_store() -> RootCertStore {
     let mut roots = RootCertStore::empty();
-    let result = rustls_native_certs::load_native_certs();
+    let result = system_certs();
     for cert in result.certs {
         let _ = roots.add(cert);
     }
@@ -83,8 +108,16 @@ pub fn build_rustls_client_config(
     policy: &TlsPolicy,
     host_key: &str,
 ) -> Result<Arc<RustlsClientConfig>> {
+    config_with_roots(policy, host_key, load_native_root_store())
+}
+
+fn config_with_roots(
+    policy: &TlsPolicy,
+    host_key: &str,
+    roots: RootCertStore,
+) -> Result<Arc<RustlsClientConfig>> {
     let provider = aws_lc_provider();
-    let roots = Arc::new(load_native_root_store());
+    let roots = Arc::new(roots);
 
     let cfg = match policy {
         TlsPolicy::SystemRoots => RustlsClientConfig::builder_with_provider(provider)
@@ -142,8 +175,8 @@ enum PinMode {
     ExactPin(String),
 }
 
-/// Custom `rustls` verifier implementing Trust-On-First-Use (TOFU) and exact SHA-256 certificate
-/// pinning while preserving full TLS 1.2/1.3 handshake signature verification.
+/// Custom `rustls` verifier for certificates trusted by hand and for exact SHA-256 pins,
+/// while preserving full TLS 1.2/1.3 handshake signature verification.
 #[derive(Debug)]
 struct TofuCertVerifier {
     host_key: String,
@@ -175,38 +208,33 @@ impl ServerCertVerifier for TofuCertVerifier {
                 }
             }
             PinMode::Tofu(store) => {
-                // If an explicit TOFU pin already exists for this host, enforce it strictly first
-                // so a MITM with any different certificate is rejected immediately.
-                if let Some(expected_raw) = store.get_pin(&self.host_key) {
-                    let expected = normalize_sha256_pin(&expected_raw).unwrap_or(expected_raw);
-                    if actual == expected {
-                        return Ok(ServerCertVerified::assertion());
-                    }
-                    // Allow seamless rotation ONLY when the new cert chains cleanly to a trusted
-                    // OS CA root; reject any untrusted self-signed substitution.
-                    if let Some(webpki) = &self.webpki
-                        && webpki
-                            .verify_server_cert(
-                                end_entity,
-                                intermediates,
-                                server_name,
-                                ocsp_response,
-                                now,
-                            )
-                            .is_ok()
-                    {
-                        store.set_pin(&self.host_key, actual);
-                        return Ok(ServerCertVerified::assertion());
-                    }
-                    return Err(RustlsError::General(format!(
-                        "TOFU TLS fingerprint changed for {}: pinned {expected}, received {actual}",
-                        self.host_key
-                    )));
+                let by_roots = self.webpki.as_ref().is_some_and(|webpki| {
+                    let verified = webpki.verify_server_cert(
+                        end_entity,
+                        intermediates,
+                        server_name,
+                        ocsp_response,
+                        now,
+                    );
+                    verified.is_ok()
+                });
+                let pinned = store.get_pin(&self.host_key);
+                let pinned = pinned.map(|pin| normalize_sha256_pin(&pin).unwrap_or(pin));
+                if by_roots || pinned.as_ref() == Some(&actual) {
+                    return Ok(ServerCertVerified::assertion());
                 }
-
-                // First connection to this host: record leaf SHA-256 pin and accept.
-                store.set_pin(&self.host_key, actual);
-                Ok(ServerCertVerified::assertion())
+                let (host, port) = self
+                    .host_key
+                    .rsplit_once(':')
+                    .unwrap_or((&self.host_key, ""));
+                let untrusted = UntrustedCertificate {
+                    host: host.to_owned(),
+                    port: port.parse().unwrap_or(443),
+                    fingerprint: actual,
+                    changed: pinned.is_some(),
+                };
+                let other = CertificateError::Other(OtherError(Arc::new(untrusted)));
+                Err(RustlsError::InvalidCertificate(other))
             }
         }
     }
@@ -269,46 +297,142 @@ mod tests {
         assert_eq!(normalize_sha256_pin("sha256:not-valid"), None);
     }
 
-    #[test]
-    fn tofu_verifier_pins_on_first_use_and_rejects_mismatched_self_signed_cert() {
-        let cert_a = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-            .expect("generate cert A");
-        let cert_b = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-            .expect("generate cert B");
-        let der_a = CertificateDer::from(cert_a.cert.der().to_vec());
-        let der_b = CertificateDer::from(cert_b.cert.der().to_vec());
-
-        let store = Arc::new(MemoryPinStore::new());
-        let verifier = TofuCertVerifier {
-            host_key: "localhost:3001".to_owned(),
-            mode: PinMode::Tofu(store.clone()),
-            webpki: None,
-            provider: aws_lc_provider(),
+    /// A TLS server with `cert` and what a client that connects to `name` by `store` comes to: what it
+    /// was told, and what the server read of it.
+    async fn connects(
+        chain: Vec<CertificateDer<'static>>,
+        key: &rcgen::KeyPair,
+        name: &str,
+        store: &Arc<MemoryPinStore>,
+        roots: RootCertStore,
+    ) -> (std::result::Result<(), UntrustedCertificate>, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+        let server = rustls::ServerConfig::builder_with_provider(aws_lc_provider())
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(chain, key.into())
+            .expect("a certificate");
+        let policy = TlsPolicy::Tofu {
+            store: Arc::clone(store) as Arc<dyn TlsPinStore>,
         };
-        let server_name = ServerName::try_from("localhost").expect("server name");
+        let config = config_with_roots(&policy, &format!("{name}:3001"), roots).expect("a config");
+        let (ours, theirs) = tokio::io::duplex(65_536);
+        let server = tokio::spawn(async move {
+            let mut read = Vec::new();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+            if let Ok(mut tls) = acceptor.accept(theirs).await {
+                let _ = tls.read_to_end(&mut read).await;
+            }
+            read
+        });
+        let connector = tokio_rustls::TlsConnector::from(config);
+        let name = ServerName::try_from(name.to_owned()).expect("a name");
+        let told = match connector.connect(name, ours).await {
+            Ok(mut tls) => {
+                tls.write_all(b"login").await.expect("sent");
+                tls.shutdown().await.expect("closed");
+                // The server's session tickets are on their way: stay until it has read all.
+                let _ = tls.read_to_end(&mut Vec::new()).await;
+                Ok(())
+            }
+            Err(e) => Err(UntrustedCertificate::behind(&e).expect("an error of its own")),
+        };
+        (told, server.await.expect("a server"))
+    }
 
-        // First use succeeds and pins cert A.
-        assert!(
-            verifier
-                .verify_server_cert(&der_a, &[], &server_name, &[], UnixTime::now())
-                .is_ok()
+    /// A root the "system" trusts, and a certificate of its for `name`.
+    fn of_a_root(name: &str) -> (RootCertStore, CertificateDer<'static>, rcgen::KeyPair) {
+        let root_key = rcgen::KeyPair::generate().expect("a key");
+        let mut params = rcgen::CertificateParams::new(Vec::new()).expect("parameters");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let root = params.self_signed(&root_key).expect("a root");
+        let mut roots = RootCertStore::empty();
+        roots.add(root.der().clone()).expect("a root");
+        let issuer = rcgen::Issuer::new(params, root_key);
+        let key = rcgen::KeyPair::generate().expect("a key");
+        let leaf = rcgen::CertificateParams::new(vec![name.to_owned()]).expect("parameters");
+        let leaf = leaf.signed_by(&key, &issuer).expect("a certificate");
+        (roots, leaf.der().clone(), key)
+    }
+
+    #[tokio::test]
+    async fn what_the_systems_roots_accept_passes_without_a_pin() {
+        let store = Arc::new(MemoryPinStore::new());
+        let (roots, cert, key) = of_a_root("desk.example");
+        let went = connects(
+            vec![cert.clone()],
+            &key,
+            "desk.example",
+            &store,
+            roots.clone(),
+        )
+        .await;
+        assert_eq!(went, (Ok(()), b"login".to_vec()));
+        assert_eq!(
+            store.get_pin("desk.example:3001"),
+            None,
+            "nothing is written"
+        );
+        // One that was trusted by hand before gives way to it.
+        store.set_pin("desk.example:3001", format!("sha256:{}", "0".repeat(64)));
+        let went = connects(vec![cert], &key, "desk.example", &store, roots).await;
+        assert_eq!(went.0, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_certificate_nobody_vouched_for_is_sent_nothing() {
+        let store = Arc::new(MemoryPinStore::new());
+        let made =
+            rcgen::generate_simple_self_signed(vec!["desk.example".to_owned()]).expect("made");
+        let cert = made.cert.der().clone();
+        let untrusted = |fingerprint: String, changed| UntrustedCertificate {
+            host: "desk.example".to_owned(),
+            port: 3001,
+            fingerprint,
+            changed,
+        };
+        let connect = |cert: &CertificateDer<'static>, key| {
+            let (chain, store) = (vec![cert.clone()], &store);
+            connects(chain, key, "desk.example", store, RootCertStore::empty())
+        };
+        let new = untrusted(sha256_fingerprint(&cert), false);
+        assert_eq!(
+            connect(&cert, &made.signing_key).await,
+            (Err(new.clone()), Vec::new())
         );
         assert_eq!(
-            store.get_pin("localhost:3001"),
-            Some(sha256_fingerprint(der_a.as_ref()))
+            store.get_pin(&new.host_key()),
+            None,
+            "asking is not trusting"
         );
 
-        // Repeat with cert A succeeds.
+        // Its user trusts it, and it passes; another in its place does not.
+        store.set_pin(&new.host_key(), new.fingerprint);
+        assert_eq!(
+            connect(&cert, &made.signing_key).await,
+            (Ok(()), b"login".to_vec())
+        );
+        let other =
+            rcgen::generate_simple_self_signed(vec!["desk.example".to_owned()]).expect("made");
+        let changed = untrusted(sha256_fingerprint(other.cert.der()), true);
+        let went = connect(&other.cert.der().clone(), &other.signing_key).await;
+        assert_eq!(went, (Err(changed), Vec::new()));
+        assert_eq!(
+            store.get_pin("desk.example:3001"),
+            Some(sha256_fingerprint(&cert))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_good_certificate_of_another_name_is_asked_about() {
+        let store = Arc::new(MemoryPinStore::new());
+        let (roots, cert, key) = of_a_root("other.example");
+        let (told, sent) = connects(vec![cert], &key, "desk.example", &store, roots).await;
         assert!(
-            verifier
-                .verify_server_cert(&der_a, &[], &server_name, &[], UnixTime::now())
-                .is_ok()
+            told.is_err_and(|untrusted| !untrusted.changed && untrusted.host == "desk.example")
         );
-
-        // Different self-signed cert B fails closed!
-        let err = verifier
-            .verify_server_cert(&der_b, &[], &server_name, &[], UnixTime::now())
-            .expect_err("mismatched self-signed cert must be rejected");
-        assert!(err.to_string().contains("TOFU TLS fingerprint changed"));
+        assert_eq!(sent, b"");
     }
 }

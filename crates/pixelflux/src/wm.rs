@@ -484,6 +484,9 @@ pub enum Event {
     /// The server asked for the session as its desktop (`true`) or as its application alone;
     /// what each is, and whether the session allows the switch, is the policy's to decide.
     DesktopMode(bool),
+    /// A client shows each window of the session as one of its own (`true`), or no longer does,
+    /// so a window filling the screen because it is the session's only one has no reason to.
+    ShownApart(bool),
 }
 
 /// The xdg states a configure carries, which the compositor also publishes to taskbars.
@@ -695,6 +698,32 @@ pub struct MenuView {
     pub entries: Vec<MenuEntryView>,
 }
 
+/// The first number a popup without a window's number of its own is given
+/// ([`PopupView::id`]), far above any the backends count windows by.
+pub const POPUP_IDS: u32 = 0x8000_0000;
+
+/// A window that places itself and lies over the managed ones: a client's menu, tooltip, or
+/// combo-box list, a drag's icon, a notification. The policy decides nothing about it, so the
+/// backend that shows it adds it to the view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PopupView {
+    /// Stable while the popup is open and shared with no window.
+    pub id: u32,
+    pub window_type: WindowType,
+    /// In logical layout coordinates, without a shadow the client draws around it.
+    pub rect: Rect,
+    /// The managed window it belongs to, where the client or the focus says so.
+    pub parent: Option<WindowId>,
+}
+
+/// A move or a resize the user holds with the pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DragView {
+    pub window: WindowId,
+    /// The edge a resize pulls; [`ResizeEdge::None`] for a move.
+    pub edge: ResizeEdge,
+}
+
 /// The desktop as the policy holds it at one moment: what a consumer needs to say where every
 /// window is and which one a click at a point reaches.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -708,6 +737,10 @@ pub struct DesktopView {
     pub current_desktop: u32,
     /// The levels of the menu the policy has open, outermost first; empty with none open.
     pub menus: Vec<MenuView>,
+    /// The windows that place themselves, bottom first, over every managed one.
+    pub popups: Vec<PopupView>,
+    /// The drag in progress, if one is.
+    pub drag: Option<DragView>,
 }
 
 /// A window manager's decisions for the compositor; see the module documentation.

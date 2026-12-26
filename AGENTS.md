@@ -411,8 +411,8 @@ native client surfaces obey these rules:
   in the SealSkin web application and is not duplicated in `selkies-sealskin` or the native client.
 - **Server binary isolation**: Keep the server dependency graph free of GUI, windowing, mobile, audio-playback,
   gamepad, and native-client crates (`winit`, `objc2`, `ndk`, `cpal`, `gilrs`, `selkies-ui`, `selkies-ui-wasm`,
-  `selkies-client-core`, `selkies-sealskin`, `selkies-app`, `selkies-client`). Verify with `cargo tree -p selkies`
-  whenever workspace dependencies change.
+  `selkies-client-core`, `selkies-sealskin`, `selkies-app`, `selkies-client`). `cargo xtask licenses` fails where a
+  program of the server links one.
 - **One tree, no control twice**: a control is described once, in `crates/selkies-ui/src/panels`, with its id, name,
   value, and action, and every look draws that node; a look (`look.rs`, `arrange.rs`) holds colors, shapes, and places
   only. Using a control changes the state in `act.rs` alone. In the browser the interface reads and changes the

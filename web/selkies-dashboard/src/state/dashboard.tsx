@@ -33,10 +33,11 @@ import { cleanSessionPageURL, sessionPageURL } from "../../../selkies-web-core/l
 import { showVirtualKeyboard as raiseVirtualKeyboard } from "../../../selkies-web-core/lib/virtual-keyboard.ts";
 import { PALETTE_CHORDS, PALETTE_KEYS, TOUCH_SCROLL_KEY, TRACKPAD_SPEEDS, TRACKPAD_SPEED_KEY, USER_CHORDS_KEY, chordEvents,
   formatChord, parseChord, readUserChords, writeUserChords, type ChordEvent } from "../../../selkies-web-core/lib/touch-controls.ts";
-import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, getPrintJobs, hardwareKeyboard,
+import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, getPrintJobs, hardwareKeyboard, hostDisplayCount,
   displayId as initialDisplayId, isMobileClient, isSecondaryDisplay, isViewerUrlMode, isViewOnlyShare, onCoreMessage, serverSettingsOf,
-  setPageDisplayId, storedBool, type Renderable, type ServerSettings, storeItem } from "@/utils";
-import { getStorageAppName, isDisplayId } from "../../../selkies-web-core/lib/util.ts";
+  storedBool, type Renderable, type ServerSettings, storeItem } from "@/utils";
+import { getStorageAppName, isDisplayId, ownTabId } from "../../../selkies-web-core/lib/util.ts";
+import { dropKept, keepForReload, keptForReload } from "../../../selkies-web-core/lib/page-storage.ts";
 import { LAYOUTS, layoutById, resolveLayout, storeLayout, type LayoutSpec } from "@/layouts";
 import { errorName, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
 import { NO_GRANTS, isViewerGrants, type ViewerGrants } from "../../../selkies-web-core/lib/viewer-grants.ts";
@@ -213,6 +214,12 @@ function sendKeyEvent(type: string, key: string, code: string, state: Partial<He
   }));
 }
 
+/** Marks a page that goes to the primary display to open the grid there. */
+const GRID_ASKED_KEY = `${getStorageAppName()}_grid_asked`;
+/** Whether this load is that page. */
+const gridAsked = !isSecondaryDisplay && keptForReload("sessionStorage", GRID_ASKED_KEY) !== null;
+dropKept("sessionStorage", GRID_ASKED_KEY);
+
 /** Every side, with no screen to place the window on: what the arrows offer when nothing can be measured. */
 const ANY_SIDE: Placements = { up: null, down: null, left: null, right: null };
 
@@ -223,8 +230,11 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const [isViewer, setIsViewer] = React.useState<boolean>(isViewerUrlMode);
   const [currentDisplayId, setCurrentDisplayId] = React.useState<string>(initialDisplayId);
   const [secondaryDisplay, setSecondaryDisplay] = React.useState<boolean>(isSecondaryDisplay);
-  const [gridView, setGridView] = React.useState(false);
+  const [gridView, setGridView] = React.useState(gridAsked);
+  // Asked for on another display's page; kept for the page's next load too, which is how the WebRTC client goes to the primary.
   const pendingGridView = React.useRef(false);
+  // The grid goes with what it shows: the other displays, or this page's control of them.
+  if (gridView && serverSettings && (isViewer || !renderable.secondScreen || hostDisplayCount(serverSettings) < 2)) setGridView(false);
   const [hasDetectedTouch, setHasDetectedTouch] = React.useState(false);
   const [isGamingMode, setIsGamingMode] = React.useState(false);
   const [video, setVideo] = React.useState(true);
@@ -347,7 +357,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
           break;
         case "displayChanged":
           if (typeof message.displayId === "string" && isDisplayId(message.displayId)) {
-            setPageDisplayId(message.displayId);
+            dropKept("sessionStorage", GRID_ASKED_KEY);
             setCurrentDisplayId(message.displayId);
             const targetSecondary = message.displayId !== "primary";
             setSecondaryDisplay(targetSecondary);
@@ -530,6 +540,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
       console.warn("Second display window was blocked; leaving the placement arrows up.");
       return false;
     }
+    ownTabId(opened);
     try { opened.opener = null; } catch { /* already navigated away */ }
     setPlacements(null);
     return true;
@@ -540,7 +551,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     launchWindow("duplicate");
   }, [launchWindow]);
 
-  /** Opens one display in a new window, selecting it for that tab and keeping the URL clean. */
+  /** Opens one display in a new window, selecting it for that tab and keeping the URL clean where the browser has storage for it. */
   const openDisplayWindow = React.useCallback((displayId: string) => {
     if (!isDisplayId(displayId)) return false;
     const opened = window.open("about:blank", "_blank", "resizable=yes,scrollbars=yes");
@@ -548,14 +559,19 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
       console.warn("Display window was blocked by the browser.");
       return false;
     }
+    ownTabId(opened);
+    const url = new URL(cleanSessionPageURL());
     try {
       opened.sessionStorage.setItem(`${getStorageAppName()}_selected_display`, displayId);
-    } catch { /* storage unavailable; the new window opens primary */ }
+    } catch {
+      // No storage to select it through: the address names it.
+      url.searchParams.set("display", displayId);
+    }
     try { opened.opener = null; } catch { /* already navigated away */ }
     try {
-      opened.location.replace(cleanSessionPageURL());
+      opened.location.replace(url.href);
     } catch {
-      opened.location.href = cleanSessionPageURL();
+      opened.location.href = url.href;
     }
     return true;
   }, []);
@@ -565,8 +581,9 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const switchDisplay = React.useCallback((displayId: string) => {
     if (!isDisplayId(displayId)) return;
     const secondary = displayId !== "primary";
-    if (displayId === currentDisplayId) return;
     if (secondary && !renderable.secondScreen) return;
+    // Out of the grid, which the primary's page shows, a press on the primary leads as well.
+    if (displayId === currentDisplayId && !gridView) return;
     if (isViewOnlyShare) {
       const url = new URL(window.location.href);
       if (secondary) url.searchParams.set("display", displayId.replace(/^display/, ""));
@@ -594,6 +611,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     }
     if (secondaryDisplay) {
       pendingGridView.current = true;
+      keepForReload("sessionStorage", GRID_ASKED_KEY, "true");
       post({ type: "switchDisplay", displayId: "primary" });
       return;
     }
