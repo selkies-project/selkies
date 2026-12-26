@@ -271,7 +271,7 @@ pub mod prompt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::font::{Face, has_glyph, rasterize_char};
+    use crate::font::{Face, has_glyph, mark, rasterize};
 
     #[test]
     fn every_phosphor_ui_icon_exists_and_rasterizes_non_empty() {
@@ -285,7 +285,7 @@ mod tests {
                 "ui::{name} (U+{:04X}) missing from Phosphor.ttf",
                 u32::from(ch)
             );
-            let bmp = rasterize_char(Face::Icons, 24.0, ch);
+            let bmp = rasterize(Face::Icons, 24.0, &mark(glyph_str));
             assert!(
                 bmp.width > 0 && bmp.height > 0 && bmp.alpha.iter().any(|&a| a > 0),
                 "ui::{name} (U+{:04X}) rasterized empty bitmap",
@@ -309,7 +309,7 @@ mod tests {
                 "prompt::{name} (U+{:04X}) missing from PromptFont.ttf",
                 u32::from(ch)
             );
-            let bmp = rasterize_char(Face::Prompts, 24.0, ch);
+            let bmp = rasterize(Face::Prompts, 24.0, &mark(glyph_str));
             assert!(
                 bmp.width > 0 && bmp.height > 0 && bmp.alpha.iter().any(|&a| a > 0),
                 "prompt::{name} (U+{:04X}) rasterized empty bitmap",

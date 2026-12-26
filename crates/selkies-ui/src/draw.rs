@@ -523,25 +523,24 @@ impl CpuSurface {
         let mut pen_x = pos[0];
         let mut baseline_y = pos[1] + (size + fm.cap_height) * 0.5;
 
-        for ch in text.chars() {
-            if ch == '\n' {
-                pen_x = pos[0];
-                baseline_y += fm.line_height;
-                continue;
+        for line in text.split('\n') {
+            for piece in font::pieces(line) {
+                let glyph = font::rasterize(face, size, &piece);
+                if glyph.width > 0 && glyph.height > 0 {
+                    let gx = (pen_x + (glyph.left as f32)).round() as i32;
+                    let gy = (baseline_y - (glyph.top as f32)).round() as i32;
+                    self.blit_alpha_bitmap(
+                        [gx, gy],
+                        [glyph.width, glyph.height],
+                        &glyph.alpha,
+                        color,
+                        clip,
+                    );
+                }
+                pen_x += glyph.advance;
             }
-            let glyph = font::rasterize_char(face, size, ch);
-            if glyph.width > 0 && glyph.height > 0 {
-                let gx = (pen_x + (glyph.left as f32)).round() as i32;
-                let gy = (baseline_y - (glyph.top as f32)).round() as i32;
-                self.blit_alpha_bitmap(
-                    [gx, gy],
-                    [glyph.width, glyph.height],
-                    &glyph.alpha,
-                    color,
-                    clip,
-                );
-            }
-            pen_x += glyph.advance;
+            pen_x = pos[0];
+            baseline_y += fm.line_height;
         }
     }
 
@@ -558,10 +557,7 @@ impl CpuSurface {
         if color.a == 0 || size <= 0.0 {
             return;
         }
-        let Some(ch) = glyph_str.chars().next() else {
-            return;
-        };
-        let glyph = font::rasterize_char(face, size, ch);
+        let glyph = font::rasterize(face, size, &font::mark(glyph_str));
         if glyph.width == 0 || glyph.height == 0 {
             return;
         }
@@ -1413,11 +1409,8 @@ impl Canvas {
         let dpr = self.gpu_glyph_scale();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
-                let Some(ch) = glyph_str.chars().next() else {
-                    return;
-                };
-                let phys_size = size * dpr;
-                let entry = font::gpu_glyph_entry(face, phys_size, ch, &mut frame.uploads);
+                let piece = font::mark(glyph_str);
+                let entry = font::gpu_glyph_entry(face, size * dpr, &piece, &mut frame.uploads);
                 if entry.width == 0 || entry.height == 0 {
                     return;
                 }
@@ -1457,29 +1450,20 @@ impl Canvas {
                 let mut pen_x = pos[0];
                 let mut baseline_y = pos[1] + (size + fm.cap_height) * 0.5;
 
-                for ch in text.chars() {
-                    if ch == '\n' {
-                        pen_x = pos[0];
-                        baseline_y += fm.line_height;
-                        continue;
+                for line in text.split('\n') {
+                    for piece in font::pieces(line) {
+                        let entry =
+                            font::gpu_glyph_entry(face, phys_size, &piece, &mut frame.uploads);
+                        if entry.width > 0 && entry.height > 0 {
+                            let gx = ((pen_x + (entry.left as f32) * inv) * dpr).round() * inv;
+                            let gy = ((baseline_y - (entry.top as f32) * inv) * dpr).round() * inv;
+                            let (w, h) = (entry.width as f32 * inv, entry.height as f32 * inv);
+                            frame.push_glyph([gx, gy, w, h], entry.uv, BUILTIN_FONT_ATLAS_ID, rgba);
+                        }
+                        pen_x += entry.advance * inv;
                     }
-                    let entry = font::gpu_glyph_entry(face, phys_size, ch, &mut frame.uploads);
-                    if entry.width > 0 && entry.height > 0 {
-                        let gx = ((pen_x + (entry.left as f32) * inv) * dpr).round() * inv;
-                        let gy = ((baseline_y - (entry.top as f32) * inv) * dpr).round() * inv;
-                        frame.push_glyph(
-                            [
-                                gx,
-                                gy,
-                                (entry.width as f32) * inv,
-                                (entry.height as f32) * inv,
-                            ],
-                            entry.uv,
-                            BUILTIN_FONT_ATLAS_ID,
-                            rgba,
-                        );
-                    }
-                    pen_x += entry.advance * inv;
+                    pen_x = pos[0];
+                    baseline_y += fm.line_height;
                 }
             }
             CanvasTarget::Cpu(surface) => {

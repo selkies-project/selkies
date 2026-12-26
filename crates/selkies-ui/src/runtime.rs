@@ -23,6 +23,7 @@ use crate::batch::UiFrame;
 use crate::contract::{ConnectionStatus, DisplayMode, UiCommand};
 use crate::draw::{Canvas, CpuSurface};
 use crate::field::FieldView;
+use crate::font;
 use crate::input::{
     DisplayMetrics, FocusCandidate, InputSource, KeyCode, Modifiers, MouseButton, NavDir,
     PadButton, UiInput, find_next_focus,
@@ -194,6 +195,7 @@ impl SelkiesUi {
     /// which layer has the focus.
     pub fn rebuild(&mut self) {
         self.look = Look::new(&self.state, &self.metrics);
+        font::set_base_direction(self.state.locale.is_rtl());
         let scrolls = &self.scrolls;
         let at = |id: &str| scrolls.get(id).map_or(0.0, ScrollAxis::visual_offset);
         let scene = arrange::scene(&self.state, &self.metrics, &self.look, &at);

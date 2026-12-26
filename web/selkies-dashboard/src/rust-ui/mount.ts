@@ -27,6 +27,7 @@ import { flattenDictionary } from './dictionary';
 import { FieldInput } from './field';
 import { CpuPicture, InterfacePicture, detectRealGpu } from './interface-picture';
 import type { Session } from './session';
+import { PageType } from './type';
 import {
   CURSOR_DEFAULT,
   CURSOR_EW_RESIZE,
@@ -310,8 +311,9 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   }
   console.info(`[selkies-ui] renderer: ${gpuPicture ? 'webgl2' : 'canvas2d'}`);
 
+  const type = new PageType();
   const [bridge, presetsJson] = await Promise.all([
-    WasmUiBridge.load(),
+    WasmUiBridge.load(type),
     fetchPresetsJson(),
   ]);
 
@@ -563,6 +565,10 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     coreBridge.notifyDisplayMode('fullscreen');
   }
   syncGamepadPolling();
+  const unfollowType = type.follow(() => {
+    bridge.lettersChanged();
+    coreBridge?.scheduleFrame();
+  });
 
   const syncViewport = (): void => {
     if (disposed) return;
@@ -1210,6 +1216,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       gpuPicture?.dispose();
       cpuPicture?.dispose();
       field.dispose();
+      unfollowType();
       canvas.remove();
     },
   };

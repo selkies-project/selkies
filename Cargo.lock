@@ -5673,6 +5673,7 @@ dependencies = [
  "serde",
  "serde_json",
  "swash",
+ "unicode-bidi",
 ]
 
 [[package]]

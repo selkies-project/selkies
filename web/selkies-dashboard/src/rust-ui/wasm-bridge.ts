@@ -19,6 +19,7 @@
 import { getRoutePrefix } from '@/utils';
 import { hasFields, isRecord, parseJson, stringOr } from '../../../selkies-web-core/lib/narrow.ts';
 import type { CpuPicture, InterfacePicture } from './interface-picture';
+import type { PageType } from './type';
 
 /** Expected `selkies_ui_abi_version()` constant matching `crates/selkies-ui`. */
 export const EXPECTED_ABI_VERSION = 1;
@@ -430,6 +431,7 @@ interface WasmUiExports {
   selkies_ui_agent_dispatch: WasmFn2;
   selkies_ui_diagnostics: WasmFn0;
   selkies_ui_field: WasmFn0;
+  selkies_ui_letters_changed: WasmFn0Void;
 }
 
 
@@ -491,6 +493,7 @@ function validateExports(exports: WebAssembly.Exports): WasmUiExports {
     selkies_ui_agent_dispatch: requireExport<WasmFn2>(exports, 'selkies_ui_agent_dispatch', 2),
     selkies_ui_diagnostics: requireExport<WasmFn0>(exports, 'selkies_ui_diagnostics', 0),
     selkies_ui_field: requireExport<WasmFn0>(exports, 'selkies_ui_field', 0),
+    selkies_ui_letters_changed: requireExport<WasmFn0Void>(exports, 'selkies_ui_letters_changed', 0),
   };
 }
 
@@ -511,30 +514,32 @@ export class WasmUiBridge {
   /**
    * Fetches and instantiates `selkies_ui_wasm.wasm` using streaming compilation
    * with an `arrayBuffer` fallback, then verifies its ABI version and exports.
+   * @param type Draws the module's text.
    * @param url Optional override URL for the `.wasm` module.
    * @returns Ready `WasmUiBridge` instance.
    * @throws When the fetch fails, exports are invalid, or the ABI version mismatches.
    */
-  static async load(url = `${getRoutePrefix()}/selkies_ui_wasm.wasm`): Promise<WasmUiBridge> {
+  static async load(type: PageType, url = `${getRoutePrefix()}/selkies_ui_wasm.wasm`): Promise<WasmUiBridge> {
     const response = await fetch(url, { credentials: 'same-origin' });
     if (!response.ok) {
       throw new Error(`Failed to fetch ${url}: HTTP ${response.status}`);
     }
 
+    const imports: WebAssembly.Imports = { type: type.imports };
     let instance: WebAssembly.Instance;
     const contentType = response.headers.get('content-type') ?? '';
     if (typeof WebAssembly.instantiateStreaming === 'function' && contentType.includes('application/wasm')) {
       try {
-        const streamed = await WebAssembly.instantiateStreaming(response.clone(), {});
+        const streamed = await WebAssembly.instantiateStreaming(response.clone(), imports);
         instance = streamed.instance;
       } catch {
         const bytes = await response.arrayBuffer();
-        const compiled = await WebAssembly.instantiate(bytes, {});
+        const compiled = await WebAssembly.instantiate(bytes, imports);
         instance = compiled.instance;
       }
     } else {
       const bytes = await response.arrayBuffer();
-      const compiled = await WebAssembly.instantiate(bytes, {});
+      const compiled = await WebAssembly.instantiate(bytes, imports);
       instance = compiled.instance;
     }
 
@@ -543,6 +548,7 @@ export class WasmUiBridge {
     if (version !== EXPECTED_ABI_VERSION) {
       throw new Error(`selkies-ui WASM ABI version mismatch: got ${version}, expected ${EXPECTED_ABI_VERSION}`);
     }
+    type.attach(api.memory);
     return new WasmUiBridge(api);
   }
 
@@ -786,6 +792,11 @@ export class WasmUiBridge {
     const len = this.callWithUtf8(cmdJson, this.api.selkies_ui_agent_dispatch);
     if (len <= 0) return '';
     return this.readOutUtf8(len);
+  }
+
+  /** Has every text measured and drawn anew, after a font has arrived. */
+  lettersChanged(): void {
+    this.api.selkies_ui_letters_changed();
   }
 
   /**

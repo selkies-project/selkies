@@ -15,6 +15,8 @@
 //! buffer by [`packer::PackedBatch`].
 
 pub mod packer;
+#[cfg(target_family = "wasm")]
+mod page_type;
 
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
@@ -1185,6 +1187,8 @@ pub unsafe extern "C" fn selkies_ui_init(ptr: *const u8, len: usize) -> u32 {
     let Ok(config) = serde_json::from_str::<InitConfig>(raw) else {
         return 0;
     };
+    #[cfg(target_family = "wasm")]
+    selkies_ui::font::set_type(Box::new(page_type::PageType));
     let instance = WasmUi::from_config(config);
     STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
@@ -1590,6 +1594,19 @@ pub extern "C" fn selkies_ui_invalidate_gpu() {
             && let Some(wasm_ui) = guard.as_mut()
         {
             wasm_ui.ui.state.invalidate_icon_uploads();
+            wasm_ui.ui.mark_dirty();
+        }
+    });
+}
+
+/// Has every text measured and drawn anew, after the page got a font it did not have before.
+#[unsafe(no_mangle)]
+pub extern "C" fn selkies_ui_letters_changed() {
+    selkies_ui::font::letters_changed();
+    STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(wasm_ui) = guard.as_mut()
+        {
             wasm_ui.ui.mark_dirty();
         }
     });

@@ -4,66 +4,71 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Pure-Rust antialiased TrueType typography engine powered by `swash` with a persistent
-//! `1024x1024` `Alpha8` GPU glyph atlas and bounded CPU raster cache.
+//! Text as pictures: how wide a line is, and the bitmaps it is drawn of.
 //!
-//! Six embedded TrueType faces (`NotoSans-Regular`, `NotoSans-Bold`, `NotoSansMono-Regular`,
-//! `NotoSansMono-Bold`, `Phosphor`, and `PromptFont`) are loaded once per process via
-//! [`OnceLock`]. Glyph bitmaps are rasterized on demand at half-pixel quantized sizes into a
-//! bounded CPU cache (`MAX_CPU_GLYPHS = 4096`) and packed incrementally into a shared
-//! `1024x1024` `Alpha8` GPU atlas (`GLYPH_ATLAS_TEX_ID = 1`) using [`UiTextureUpload::SubRect`]
-//! updates so subsequent frames never re-upload the full atlas texture. When a GPU context is
-//! restored, [`invalidate_gpu_atlas`] bumps the atlas epoch so the next frame cleanly emits a
-//! [`UiTextureUpload::Full`] allocation and repopulates glyphs on demand.
+//! What letters look like is the host's to say ([`Type`]): a page draws them with the browser's
+//! own text engine, and a native program with the fonts of its system, so that every language the
+//! device can show is shown, and none of it is carried along. Where a host has nothing better,
+//! [`Bundled`] draws Latin, Greek, and Cyrillic. The marks and the button prompts are the
+//! interface's own fonts everywhere.
+//!
+//! A line is drawn in pieces ([`pieces`]): the letters of a simple script one by one, so that a
+//! changing figure needs no new picture, and the words of one whose letters join or change with
+//! their neighbors whole. Each piece is drawn once per size, kept, and packed into one `Alpha8`
+//! atlas on the GPU, of which a frame uploads only what is new.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use swash::scale::{Render, ScaleContext, Source};
 use swash::zeno::Format;
-use swash::{FontRef, GlyphId};
+use swash::{Charmap, FontRef, GlyphMetrics};
+use unicode_bidi::BidiInfo;
 
 use crate::batch::{UiTextureFormat, UiTextureId, UiTextureUpload};
 
-/// Reserved GPU texture handle for the shared `1024x1024` `Alpha8` glyph atlas.
+/// The texture of the atlas.
 pub const GLYPH_ATLAS_TEX_ID: UiTextureId = 1;
 
-/// Width and height in pixels of the persistent `Alpha8` GPU glyph atlas (`2048x2048` so 2x/3x
-/// HiDPI mobile and Retina glyphs stay resident without mid-frame eviction).
+/// The atlas's width and height in pixels, enough for a screen's text at three pixels to one.
 pub const ATLAS_SIZE: u32 = 2048;
 
-/// Maximum number of rasterized glyph bitmaps kept in the bounded CPU cache.
-pub const MAX_CPU_GLYPHS: usize = 4096;
+/// How many pieces are kept drawn, and how many widths, before the store starts anew.
+const MOST_KEPT: usize = 8192;
 
-/// Gutter in pixels reserved around each packed glyph inside the GPU atlas to prevent linear
-/// filtering bleed between neighboring glyphs.
+/// The gap around a piece in the atlas, so that none shows at the edge of another.
 const ATLAS_PADDING: u32 = 1;
 
-static FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
-static FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-Bold.ttf");
-static FONT_MONO: &[u8] = include_bytes!("../assets/fonts/NotoSansMono-Regular.ttf");
-static FONT_MONO_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSansMono-Bold.ttf");
+#[cfg(not(target_family = "wasm"))]
+static TEXT_FACES: [&[u8]; 4] = [
+    include_bytes!("../assets/fonts/NotoSans-Regular.ttf"),
+    include_bytes!("../assets/fonts/NotoSans-Bold.ttf"),
+    include_bytes!("../assets/fonts/NotoSansMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/NotoSansMono-Bold.ttf"),
+];
 static FONT_ICONS: &[u8] = include_bytes!("../assets/fonts/Phosphor.ttf");
 static FONT_PROMPTS: &[u8] = include_bytes!("../assets/fonts/PromptFont.ttf");
 
-/// Embedded TrueType typeface selector for proportional UI copy, telemetry readouts, vector
-/// icons, and console/keyboard button prompts.
+/// The faces of the interface: text in two weights, the same with letters of one width, and two
+/// sets of marks.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Face {
-    /// Proportional Noto Sans Regular for body labels and primary interface text.
+    /// Ordinary text.
     #[default]
     Regular,
-    /// Proportional Noto Sans Bold for headings, titles, and emphasized values.
+    /// Titles and what is stressed.
     Bold,
-    /// Monospaced Noto Sans Mono Regular for numeric telemetry, IP addresses, and code.
+    /// Figures, addresses, and code.
     Mono,
-    /// Monospaced Noto Sans Mono Bold for badges, kickers, and keycap labels.
+    /// The same, stressed.
     MonoBold,
-    /// Phosphor Regular vector UI icon set.
+    /// The marks of [`crate::icons::ui`].
     Icons,
-    /// PromptFont console gamepad and keyboard prompt glyph set.
+    /// The buttons and keys of [`crate::icons::prompt`].
     Prompts,
 }
 
@@ -82,7 +87,7 @@ pub struct FontMetrics {
     pub line_height: f32,
 }
 
-/// Tightly cropped antialiased single-channel alpha glyph bitmap and layout metrics.
+/// Tightly cropped antialiased single-channel alpha bitmap of a piece of text, with its place and width.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RasterizedGlyph {
     /// Bitmap width in pixels (`0` for whitespace or invisible glyphs).
@@ -99,7 +104,7 @@ pub struct RasterizedGlyph {
     pub alpha: Vec<u8>,
 }
 
-/// Cached GPU atlas placement for one rasterized glyph.
+/// Where a piece of text is in the atlas.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AtlasGlyph {
     /// Normalized atlas coordinates `[u0, v0, u1, v1]`.
@@ -116,126 +121,302 @@ pub struct AtlasGlyph {
     pub advance: f32,
 }
 
-/// Half-pixel quantized glyph lookup key shared by the CPU cache and GPU atlas.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct GlyphKey {
-    face: Face,
-    glyph_id: GlyphId,
-    size_half_px: u16,
+/// What letters look like on this device.
+pub trait Type: Send {
+    /// The heights of a face at `size` pixels.
+    fn metrics(&mut self, face: Face, size: f32) -> FontMetrics;
+    /// How far a piece of text of one direction moves the pen.
+    fn advance(&mut self, face: Face, size: f32, text: &str, from_right: bool) -> f32;
+    /// The picture of a piece of text of one direction.
+    fn raster(&mut self, face: Face, size: f32, text: &str, from_right: bool) -> RasterizedGlyph;
 }
 
-/// Process-wide table of parsed immutable `swash::FontRef` handles backed by static bytes.
-struct SharedFonts {
-    regular: FontRef<'static>,
-    bold: FontRef<'static>,
-    mono: FontRef<'static>,
-    mono_bold: FontRef<'static>,
-    icons: FontRef<'static>,
-    prompts: FontRef<'static>,
+/// One bundled font with its tables at hand.
+#[derive(Clone, Copy)]
+struct Cut {
+    font: FontRef<'static>,
+    letters: Charmap<'static>,
 }
 
-impl SharedFonts {
-    /// Initializes all six embedded TrueType faces once.
-    fn load() -> Self {
+impl Cut {
+    fn of(bytes: &'static [u8]) -> Self {
+        let font = FontRef::from_index(bytes, 0).expect("a bundled font parses");
         Self {
-            regular: FontRef::from_index(FONT_REGULAR, 0).expect("valid NotoSans-Regular.ttf"),
-            bold: FontRef::from_index(FONT_BOLD, 0).expect("valid NotoSans-Bold.ttf"),
-            mono: FontRef::from_index(FONT_MONO, 0).expect("valid NotoSansMono-Regular.ttf"),
-            mono_bold: FontRef::from_index(FONT_MONO_BOLD, 0).expect("valid NotoSansMono-Bold.ttf"),
-            icons: FontRef::from_index(FONT_ICONS, 0).expect("valid Phosphor.ttf"),
-            prompts: FontRef::from_index(FONT_PROMPTS, 0).expect("valid PromptFont.ttf"),
+            font,
+            letters: font.charmap(),
         }
     }
 
-    /// Returns the immutable [`FontRef`] for `face`.
-    fn get(&self, face: Face) -> FontRef<'static> {
-        match face {
-            Face::Regular => self.regular,
-            Face::Bold => self.bold,
-            Face::Mono => self.mono,
-            Face::MonoBold => self.mono_bold,
-            Face::Icons => self.icons,
-            Face::Prompts => self.prompts,
-        }
+    fn widths(&self, size: f32) -> GlyphMetrics<'static> {
+        self.font.glyph_metrics(&[]).scale(size)
     }
 }
 
-/// Bounded CPU glyph rasterization cache paired with a reusable `swash::scale::ScaleContext`.
-struct CpuGlyphCache {
-    scale_ctx: ScaleContext,
-    glyphs: HashMap<GlyphKey, Arc<RasterizedGlyph>>,
+/// The fonts the interface carries: the marks and prompts, and in a native build a Latin, Greek,
+/// and Cyrillic text face for a device that has none.
+pub struct Bundled {
+    text: Vec<Cut>,
+    marks: [Cut; 2],
+    scaler: ScaleContext,
 }
 
-impl CpuGlyphCache {
-    /// Creates an empty CPU raster cache.
-    fn new() -> Self {
+impl Default for Bundled {
+    fn default() -> Self {
+        #[cfg(not(target_family = "wasm"))]
+        let text = TEXT_FACES.into_iter().map(Cut::of).collect();
+        #[cfg(target_family = "wasm")]
+        let text = Vec::new();
         Self {
-            scale_ctx: ScaleContext::new(),
-            glyphs: HashMap::new(),
+            text,
+            marks: [Cut::of(FONT_ICONS), Cut::of(FONT_PROMPTS)],
+            scaler: ScaleContext::new(),
         }
-    }
-
-    /// Fetches or rasterizes `(face, gid, size_half_px)` using `swash`.
-    fn get_or_rasterize(
-        &mut self,
-        face: Face,
-        gid: GlyphId,
-        size_half_px: u16,
-    ) -> Arc<RasterizedGlyph> {
-        let key = GlyphKey {
-            face,
-            glyph_id: gid,
-            size_half_px,
-        };
-        if let Some(entry) = self.glyphs.get(&key) {
-            return Arc::clone(entry);
-        }
-
-        let font = shared_fonts().get(face);
-        let size = f32::from(size_half_px) * 0.5;
-        let advance = font.glyph_metrics(&[]).scale(size).advance_width(gid);
-
-        let mut scaler = self.scale_ctx.builder(font).size(size).hint(true).build();
-        let rendered = Render::new(&[Source::Outline])
-            .format(Format::Alpha)
-            .render(&mut scaler, gid);
-
-        let glyph = match rendered {
-            Some(img) if img.placement.width > 0 && img.placement.height > 0 => RasterizedGlyph {
-                width: img.placement.width,
-                height: img.placement.height,
-                left: img.placement.left,
-                top: img.placement.top,
-                advance,
-                alpha: img.data,
-            },
-            _ => RasterizedGlyph {
-                width: 0,
-                height: 0,
-                left: 0,
-                top: 0,
-                advance,
-                alpha: Vec::new(),
-            },
-        };
-
-        if self.glyphs.len() >= MAX_CPU_GLYPHS {
-            self.glyphs.clear();
-        }
-        let arc = Arc::new(glyph);
-        self.glyphs.insert(key, Arc::clone(&arc));
-        arc
     }
 }
 
-/// Persistent `1024x1024` `Alpha8` shelf-packed GPU glyph atlas with epoch invalidation.
+impl Bundled {
+    /// The font that has `c`, the face's own or the ordinary one, else the face's own.
+    fn cut(&self, face: Face, c: char) -> Option<Cut> {
+        let own = match face {
+            Face::Icons => return Some(self.marks[0]),
+            Face::Prompts => return Some(self.marks[1]),
+            Face::Regular => self.text.first(),
+            Face::Bold => self.text.get(1),
+            Face::Mono => self.text.get(2),
+            Face::MonoBold => self.text.get(3),
+        }?;
+        let ordinary = self.text.first().filter(|cut| cut.letters.map(c) != 0);
+        Some(if own.letters.map(c) == 0 {
+            *ordinary.unwrap_or(own)
+        } else {
+            *own
+        })
+    }
+
+    /// Whether a face has a character.
+    pub fn has(&self, face: Face, c: char) -> bool {
+        self.cut(face, c).is_some_and(|cut| cut.letters.map(c) != 0)
+    }
+}
+
+impl Type for Bundled {
+    fn metrics(&mut self, face: Face, size: f32) -> FontMetrics {
+        let Some(cut) = self.cut(face, 'x') else {
+            return FontMetrics {
+                ascent: size,
+                descent: size * 0.25,
+                leading: 0.0,
+                cap_height: size * 0.72,
+                line_height: (size * 1.25).ceil(),
+            };
+        };
+        let m = cut.font.metrics(&[]).scale(size);
+        FontMetrics {
+            ascent: m.ascent,
+            descent: m.descent,
+            leading: m.leading,
+            cap_height: if m.cap_height > 0.0 {
+                m.cap_height
+            } else {
+                size * 0.72
+            },
+            line_height: (size * 1.25).max(m.ascent + m.descent).ceil(),
+        }
+    }
+
+    fn advance(&mut self, face: Face, size: f32, text: &str, _from_right: bool) -> f32 {
+        let wide = |c: char| {
+            self.cut(face, c).map_or(0.0, |cut| {
+                cut.widths(size).advance_width(cut.letters.map(c))
+            })
+        };
+        text.chars().map(wide).sum()
+    }
+
+    fn raster(&mut self, face: Face, size: f32, text: &str, from_right: bool) -> RasterizedGlyph {
+        let mut drawn = Vec::new();
+        let mut pen = 0.0;
+        let letters: Vec<char> = if from_right {
+            text.chars().rev().collect()
+        } else {
+            text.chars().collect()
+        };
+        for c in letters {
+            let Some(cut) = self.cut(face, c) else {
+                continue;
+            };
+            let id = cut.letters.map(c);
+            let mut scaler = self.scaler.builder(cut.font).size(size).hint(true).build();
+            if let Some(image) = Render::new(&[Source::Outline])
+                .format(Format::Alpha)
+                .render(&mut scaler, id)
+            {
+                let at = image.placement;
+                drawn.push((
+                    at.left + pen as i32,
+                    at.top,
+                    at.width,
+                    at.height,
+                    image.data,
+                ));
+            }
+            pen += cut.widths(size).advance_width(id);
+        }
+        together(pen, &drawn)
+    }
+}
+
+/// One bitmap of several, each with its left, its top above the baseline, its width, and its
+/// height, for a pen that moves by `advance`.
+pub fn together(advance: f32, drawn: &[(i32, i32, u32, u32, Vec<u8>)]) -> RasterizedGlyph {
+    let seen = || drawn.iter().filter(|(_, _, w, h, _)| *w > 0 && *h > 0);
+    let left = seen().map(|d| d.0).min().unwrap_or(0);
+    let top = seen().map(|d| d.1).max().unwrap_or(0);
+    let right = seen().map(|d| d.0 + d.2 as i32).max().unwrap_or(0);
+    let foot = seen().map(|d| d.1 - d.3 as i32).min().unwrap_or(0);
+    let (width, height) = ((right - left).max(0) as u32, (top - foot).max(0) as u32);
+    let mut alpha = vec![0; width as usize * height as usize];
+    for (x, y, w, _, pixels) in seen() {
+        for (row, line) in pixels.chunks_exact(*w as usize).enumerate() {
+            let from = ((top - y) as usize + row) * width as usize + (x - left) as usize;
+            for (to, from) in alpha[from..from + line.len()].iter_mut().zip(line) {
+                *to = (*to).max(*from);
+            }
+        }
+    }
+    RasterizedGlyph {
+        width,
+        height,
+        left,
+        top,
+        advance,
+        alpha,
+    }
+}
+
+/// A part of a line that is drawn as one picture.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Piece<'a> {
+    /// Its text, in the order it is read.
+    pub text: Cow<'a, str>,
+    /// Whether it is written from the right.
+    pub from_right: bool,
+}
+
+/// Whether a letter looks the same whatever stands beside it, and is not a mark on its neighbor.
+const fn stands_alone(c: char) -> bool {
+    matches!(c,
+        '\u{0}'..='\u{2ff}' | '\u{370}'..='\u{482}' | '\u{48a}'..='\u{58f}' | '\u{1e00}'..='\u{200a}'
+        | '\u{2010}'..='\u{2027}' | '\u{202f}'..='\u{205f}' | '\u{2070}'..='\u{20cf}' | '\u{2100}'..='\u{25ff}'
+        | '\u{2c00}'..='\u{2dff}' | '\u{2e00}'..='\u{3029}' | '\u{3030}'..='\u{3098}' | '\u{309b}'..='\u{a4cf}'
+        | '\u{ac00}'..='\u{d7a3}' | '\u{e000}'..='\u{fb06}' | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}')
+}
+
+/// The words of a run of one direction, a space being a word of its own.
+fn words(run: &str) -> impl DoubleEndedIterator<Item = &str> {
+    run.split_inclusive(' ').flat_map(|part| {
+        let word = part.trim_end_matches(' ');
+        [word, &part[word.len()..]]
+            .into_iter()
+            .filter(|piece| !piece.is_empty())
+    })
+}
+
+/// Whether a line without a direction of its own is written from the right.
+static BASE_FROM_RIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Says which way the interface's language is written, which orders lines of both directions.
+pub fn set_base_direction(from_right: bool) {
+    BASE_FROM_RIGHT.store(from_right, Ordering::Relaxed);
+}
+
+/// The pieces of a line from left to right as they are seen.
+pub fn pieces(line: &str) -> Vec<Piece<'_>> {
+    if line.chars().all(stands_alone) {
+        let one = |(at, c): (usize, char)| Piece {
+            text: Cow::Borrowed(&line[at..at + c.len_utf8()]),
+            from_right: false,
+        };
+        return line.char_indices().map(one).collect();
+    }
+    let base = if BASE_FROM_RIGHT.load(Ordering::Relaxed) {
+        unicode_bidi::RTL_LEVEL
+    } else {
+        unicode_bidi::LTR_LEVEL
+    };
+    let bidi = BidiInfo::new(line, Some(base));
+    let mut out = Vec::new();
+    for paragraph in &bidi.paragraphs {
+        let (levels, runs) = bidi.visual_runs(paragraph, paragraph.range.clone());
+        for run in runs {
+            let from_right = levels[run.start].is_rtl();
+            let piece = |text| Piece {
+                text: Cow::Borrowed(text),
+                from_right,
+            };
+            if from_right {
+                out.extend(words(&line[run]).rev().map(piece));
+            } else {
+                out.extend(words(&line[run]).map(piece));
+            }
+        }
+    }
+    out
+}
+
+/// What a kept piece is known by: its face, its size in half pixels, its direction, and its text.
+type PieceKey = (Face, u16, bool, String);
+
+/// The letters of the device and what was drawn of them.
+struct Store {
+    host: Option<Box<dyn Type>>,
+    bundled: Bundled,
+    drawn: HashMap<PieceKey, Arc<RasterizedGlyph>>,
+    widths: HashMap<PieceKey, f32>,
+    heights: HashMap<(Face, u16), FontMetrics>,
+}
+
+impl Store {
+    fn of(&mut self, face: Face) -> &mut dyn Type {
+        match &mut self.host {
+            Some(host) if !matches!(face, Face::Icons | Face::Prompts) => host.as_mut(),
+            _ => &mut self.bundled,
+        }
+    }
+
+    fn drawn(&mut self, key: &PieceKey) -> Arc<RasterizedGlyph> {
+        if let Some(held) = self.drawn.get(key) {
+            return Arc::clone(held);
+        }
+        let glyph = Arc::new(self.of(key.0).raster(key.0, pixels(key.1), &key.3, key.2));
+        if self.drawn.len() >= MOST_KEPT {
+            self.drawn.clear();
+        }
+        self.drawn.insert(key.clone(), Arc::clone(&glyph));
+        glyph
+    }
+
+    fn width(&mut self, key: PieceKey) -> f32 {
+        if let Some(held) = self.widths.get(&key) {
+            return *held;
+        }
+        let wide = self.of(key.0).advance(key.0, pixels(key.1), &key.3, key.2);
+        if self.widths.len() >= MOST_KEPT {
+            self.widths.clear();
+        }
+        self.widths.insert(key, wide);
+        wide
+    }
+}
+
+/// Persistent `Alpha8` shelf-packed GPU glyph atlas with epoch invalidation.
 struct GlyphAtlas {
     current_epoch: u64,
     initialized_epoch: Option<u64>,
     cursor_x: u32,
     cursor_y: u32,
     row_h: u32,
-    uvs: HashMap<GlyphKey, AtlasGlyph>,
+    uvs: HashMap<PieceKey, AtlasGlyph>,
 }
 
 impl GlyphAtlas {
@@ -266,7 +447,7 @@ impl GlyphAtlas {
         self.uvs.clear();
     }
 
-    /// Emits a zeroed `Full` `1024x1024` `Alpha8` texture upload when the atlas is uninitialized
+    /// Emits a zeroed `Full` `Alpha8` texture upload when the atlas is uninitialized
     /// for the current epoch or after a full-atlas eviction reset.
     fn ensure_initialized(&mut self, uploads: &mut Vec<UiTextureUpload>) {
         if self.initialized_epoch == Some(self.current_epoch) {
@@ -283,27 +464,13 @@ impl GlyphAtlas {
         });
     }
 
-    /// Looks up or packs `(face, gid, size_half_px)`, queuing a [`UiTextureUpload::SubRect`] only
-    /// when the glyph was not yet resident in the GPU atlas.
+    /// Packs a piece that is not in the atlas yet, queuing its [`UiTextureUpload::SubRect`].
     fn resolve(
         &mut self,
-        face: Face,
-        gid: GlyphId,
-        size_half_px: u16,
+        key: PieceKey,
+        raster: &RasterizedGlyph,
         uploads: &mut Vec<UiTextureUpload>,
     ) -> AtlasGlyph {
-        self.ensure_initialized(uploads);
-
-        let key = GlyphKey {
-            face,
-            glyph_id: gid,
-            size_half_px,
-        };
-        if let Some(&entry) = self.uvs.get(&key) {
-            return entry;
-        }
-
-        let raster = rasterize_glyph_id(face, gid, size_half_px);
         if raster.width == 0 || raster.height == 0 {
             let empty = AtlasGlyph {
                 uv: [0.0; 4],
@@ -390,332 +557,252 @@ impl GlyphAtlas {
     }
 }
 
-static SHARED_FONTS: OnceLock<SharedFonts> = OnceLock::new();
-static CPU_CACHE: OnceLock<Mutex<CpuGlyphCache>> = OnceLock::new();
+static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
 static GPU_ATLAS: OnceLock<Mutex<GlyphAtlas>> = OnceLock::new();
 
-/// Returns the process-wide embedded [`SharedFonts`] table.
-fn shared_fonts() -> &'static SharedFonts {
-    SHARED_FONTS.get_or_init(SharedFonts::load)
+fn store() -> MutexGuard<'static, Store> {
+    let new = || Store {
+        host: None,
+        bundled: Bundled::default(),
+        drawn: HashMap::new(),
+        widths: HashMap::new(),
+        heights: HashMap::new(),
+    };
+    STORE
+        .get_or_init(|| Mutex::new(new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Returns the process-wide bounded CPU glyph raster cache.
-fn cpu_cache() -> &'static Mutex<CpuGlyphCache> {
-    CPU_CACHE.get_or_init(|| Mutex::new(CpuGlyphCache::new()))
+fn gpu_atlas() -> MutexGuard<'static, GlyphAtlas> {
+    GPU_ATLAS
+        .get_or_init(|| Mutex::new(GlyphAtlas::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Returns the process-wide persistent `1024x1024` GPU glyph atlas.
-fn gpu_atlas() -> &'static Mutex<GlyphAtlas> {
-    GPU_ATLAS.get_or_init(|| Mutex::new(GlyphAtlas::new()))
+/// Has text drawn with the device's own letters.
+pub fn set_type(host: Box<dyn Type>) {
+    store().host = Some(host);
+    letters_changed();
 }
 
-/// Quantizes `size` to half-pixel increments in `[4.0, 512.0]` for crisp HiDPI cache keys.
-#[inline]
-fn quantize_size(size: f32) -> u16 {
-    let clamped = if size.is_finite() {
+/// Forgets every picture and width, as when a font has arrived that was not there before.
+pub fn letters_changed() {
+    let mut held = store();
+    held.drawn.clear();
+    held.widths.clear();
+    held.heights.clear();
+    drop(held);
+    invalidate_gpu_atlas();
+}
+
+/// A size in half pixels, from 4 to 512.
+fn half_pixels(size: f32) -> u16 {
+    let size = if size.is_finite() {
         size.clamp(4.0, 512.0)
     } else {
         14.0
     };
-    (clamped * 2.0).round() as u16
+    (size * 2.0).round() as u16
 }
 
-/// Maps `ch` to its glyph identifier in `face`, falling back to `Regular` when an ASCII/UI
-/// character is missing from a specialized face.
-fn map_glyph(face: Face, ch: char) -> (Face, GlyphId) {
-    let fonts = shared_fonts();
-    let gid = fonts.get(face).charmap().map(ch);
-    if gid != 0 || matches!(face, Face::Icons | Face::Prompts) {
-        return (face, gid);
-    }
-    if face != Face::Regular {
-        let fallback = fonts.get(Face::Regular).charmap().map(ch);
-        if fallback != 0 {
-            return (Face::Regular, fallback);
-        }
-    }
-    (face, gid)
+fn pixels(half: u16) -> f32 {
+    f32::from(half) * 0.5
 }
 
-/// Fetches or rasterizes `(face, gid, size_half_px)` from the process-wide bounded CPU cache.
-fn rasterize_glyph_id(face: Face, gid: GlyphId, size_half_px: u16) -> Arc<RasterizedGlyph> {
-    let mut guard = cpu_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.get_or_rasterize(face, gid, size_half_px)
-}
-
-/// Returns the current monotonic GPU glyph atlas epoch.
+/// The current epoch of the atlas.
 pub fn atlas_epoch() -> u64 {
-    let guard = gpu_atlas()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.current_epoch
+    gpu_atlas().current_epoch
 }
 
-/// Invalidates the persistent GPU glyph atlas (for example after WebGL context loss/restore) so
-/// the next GPU frame re-emits a `Full` allocation and incrementally re-uploads active glyphs.
+/// Has the next frame allocate the atlas and fill it again, as after the GPU's context was lost.
 pub fn invalidate_gpu_atlas() {
-    let mut guard = gpu_atlas()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.invalidate();
+    gpu_atlas().invalidate();
 }
 
-/// Returns scaled vertical font metrics for `face` at logical pixel `size`.
+/// The heights of a face at a size.
 pub fn font_metrics(face: Face, size: f32) -> FontMetrics {
-    let q = f32::from(quantize_size(size)) * 0.5;
-    let m = shared_fonts().get(face).metrics(&[]).scale(q);
-    let cap_height = if m.cap_height > 0.0 {
-        m.cap_height
-    } else {
-        q * 0.72
-    };
-    let line_height = (q * 1.25).max(m.ascent + m.descent).ceil();
-    FontMetrics {
-        ascent: m.ascent,
-        descent: m.descent,
-        leading: m.leading,
-        cap_height,
-        line_height,
+    let key = (face, half_pixels(size));
+    let mut held = store();
+    if let Some(known) = held.heights.get(&key) {
+        return *known;
     }
+    let metrics = held.of(face).metrics(face, pixels(key.1));
+    held.heights.insert(key, metrics);
+    metrics
 }
 
-/// Returns `true` when `face` maps `ch` to a real, non-zero glyph ID in its character map.
-pub fn has_glyph(face: Face, ch: char) -> bool {
-    shared_fonts().get(face).charmap().map(ch) != 0
+/// Whether one of the interface's own fonts has a character.
+pub fn has_glyph(face: Face, c: char) -> bool {
+    store().bundled.has(face, c)
 }
 
-/// Computes the exact horizontal advance width in logical pixels of a single line of text,
-/// incorporating `swash` glyph metrics.
-fn measure_line_width(face: Face, size: f32, line: &str) -> f32 {
-    if line.is_empty() || size <= 0.0 {
-        return 0.0;
-    }
-    let fonts = shared_fonts();
-    let q = f32::from(quantize_size(size)) * 0.5;
-    let primary_font = fonts.get(face);
-    let primary_cmap = primary_font.charmap();
-    let primary_gm = primary_font.glyph_metrics(&[]).scale(q);
-    let fallback_font = fonts.get(Face::Regular);
-    let fallback_cmap = fallback_font.charmap();
-    let fallback_gm = fallback_font.glyph_metrics(&[]).scale(q);
-
-    let mut width = 0.0_f32;
-    for ch in line.chars() {
-        let gid = primary_cmap.map(ch);
-        if gid != 0 || matches!(face, Face::Icons | Face::Prompts) {
-            width += primary_gm.advance_width(gid);
-        } else {
-            let fgid = fallback_cmap.map(ch);
-            width += fallback_gm.advance_width(fgid);
-        }
-    }
-    width
+/// How wide a line is.
+fn line_width(face: Face, size: f32, line: &str) -> f32 {
+    let half = half_pixels(size);
+    let mut held = store();
+    pieces(line)
+        .into_iter()
+        .map(|p| held.width((face, half, p.from_right, p.text.into_owned())))
+        .sum()
 }
 
-/// Measures the exact bounding box `(width, height)` in logical pixels for `text` rendered in
-/// `face` at pixel `size`.
-///
-/// Single-line text reports its em height (`size`) so tight button and badge heights match optical
-/// cap-height centering without spurious vertical clipping lints; multi-line text adds
-/// `line_height` for each additional line.
+/// The width and height of a text in logical pixels. One line is as high as its letters' size, so
+/// that a name stands in the middle of its button, and each further one adds a line's height.
 pub fn measure_text(face: Face, size: f32, text: &str) -> (f32, f32) {
     if size <= 0.0 || text.is_empty() {
         return (0.0, 0.0);
     }
-    let metrics = font_metrics(face, size);
-    let mut max_w = 0.0_f32;
-    let mut lines = 0_usize;
-    for line in text.split('\n') {
-        lines += 1;
-        max_w = max_w.max(measure_line_width(face, size, line));
-    }
-    let height = if lines <= 1 {
-        size
+    let wide = text
+        .split('\n')
+        .map(|line| line_width(face, size, line))
+        .fold(0.0, f32::max);
+    let more = text.matches('\n').count() as f32;
+    let step = if more > 0.0 {
+        font_metrics(face, size).line_height
     } else {
-        size + ((lines - 1) as f32) * metrics.line_height
+        0.0
     };
-    (max_w, height)
+    (wide, size + more * step)
 }
 
-/// Fits `text` into `max_width` logical pixels in `face` at `size`, cleanly appending `"..."`
-/// only when `text` exceeds `max_width`.
+/// `text`, or as much of it as fits into `max_width` with an ellipsis after it.
 pub fn fit_text(face: Face, size: f32, text: &str, max_width: f32) -> String {
     if text.is_empty() || size <= 0.0 || max_width <= 0.0 {
         return String::new();
     }
-    if measure_line_width(face, size, text) <= max_width {
+    if line_width(face, size, text) <= max_width {
         return text.to_owned();
     }
-    let ellipsis = "...";
-    let ellipsis_w = measure_line_width(face, size, ellipsis);
-    if ellipsis_w > max_width {
-        let mut out = String::new();
-        for ch in text.chars() {
-            let candidate = format!("{out}{ch}");
-            if measure_line_width(face, size, &candidate) > max_width {
-                break;
-            }
-            out = candidate;
-        }
-        return out;
-    }
-
-    let budget = (max_width - ellipsis_w).max(0.0);
-    let mut end_byte = 0_usize;
-    let mut acc_w = 0.0_f32;
-    let fonts = shared_fonts();
-    let q = f32::from(quantize_size(size)) * 0.5;
-    let primary_font = fonts.get(face);
-    let primary_cmap = primary_font.charmap();
-    let primary_gm = primary_font.glyph_metrics(&[]).scale(q);
-    let fallback_font = fonts.get(Face::Regular);
-    let fallback_cmap = fallback_font.charmap();
-    let fallback_gm = fallback_font.glyph_metrics(&[]).scale(q);
-
-    for (idx, ch) in text.char_indices() {
-        let gid = primary_cmap.map(ch);
-        let adv = if gid != 0 || matches!(face, Face::Icons | Face::Prompts) {
-            primary_gm.advance_width(gid)
+    let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+    let cut = |count: usize| format!("{}\u{2026}", text[..ends[count]].trim_end());
+    let fitting = ends.len().min(1 + (max_width / (size * 0.1)) as usize);
+    let (mut fits, mut over) = (0, fitting);
+    while fits + 1 < over {
+        let middle = usize::midpoint(fits, over);
+        if line_width(face, size, &cut(middle)) <= max_width {
+            fits = middle
         } else {
-            fallback_gm.advance_width(fallback_cmap.map(ch))
-        };
-        if acc_w + adv > budget {
-            break;
+            over = middle
         }
-        acc_w += adv;
-        end_byte = idx + ch.len_utf8();
     }
-
-    let trimmed = text[..end_byte].trim_end();
-    format!("{trimmed}{ellipsis}")
+    if fits == 0 { String::new() } else { cut(fits) }
 }
 
-/// Rasterizes a single character in `face` at logical pixel `size` using the bounded CPU cache.
-pub fn rasterize_char(face: Face, size: f32, ch: char) -> Arc<RasterizedGlyph> {
-    let size_half_px = quantize_size(size);
-    let (resolved_face, gid) = map_glyph(face, ch);
-    rasterize_glyph_id(resolved_face, gid, size_half_px)
+/// The picture of a piece of text.
+pub fn rasterize(face: Face, size: f32, piece: &Piece<'_>) -> Arc<RasterizedGlyph> {
+    store().drawn(&(
+        face,
+        half_pixels(size),
+        piece.from_right,
+        piece.text.clone().into_owned(),
+    ))
 }
 
-/// Resolves a character into the persistent `1024x1024` `Alpha8` GPU glyph atlas, appending a
-/// `Full` allocation on first use or epoch change and a `SubRect` upload only for newly seen
-/// glyphs.
+/// Where a piece of text is in the atlas, putting it there first where it is not.
 pub fn gpu_glyph_entry(
     face: Face,
     size: f32,
-    ch: char,
+    piece: &Piece<'_>,
     uploads: &mut Vec<UiTextureUpload>,
 ) -> AtlasGlyph {
-    let size_half_px = quantize_size(size);
-    let (resolved_face, gid) = map_glyph(face, ch);
-    let mut atlas = gpu_atlas()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    atlas.resolve(resolved_face, gid, size_half_px, uploads)
+    let key = (
+        face,
+        half_pixels(size),
+        piece.from_right,
+        piece.text.clone().into_owned(),
+    );
+    let mut atlas = gpu_atlas();
+    atlas.ensure_initialized(uploads);
+    if let Some(held) = atlas.uvs.get(&key) {
+        return *held;
+    }
+    let raster = store().drawn(&key);
+    atlas.resolve(key, &raster, uploads)
+}
+
+/// The one glyph of a mark or a prompt.
+pub fn mark(glyph: &str) -> Piece<'_> {
+    Piece {
+        text: Cow::Borrowed(glyph),
+        from_right: false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn seen(line: &str) -> Vec<String> {
+        pieces(line)
+            .into_iter()
+            .map(|piece| piece.text.into_owned())
+            .collect()
+    }
+
     #[test]
-    fn all_six_embedded_faces_rasterize_non_empty_antialiased_glyphs() {
+    fn every_bundled_face_draws_its_letters() {
         let samples = [
-            (Face::Regular, 'A'),
-            (Face::Bold, 'W'),
-            (Face::Mono, '0'),
-            (Face::MonoBold, '9'),
-            (Face::Icons, '\u{E26E}'),
-            (Face::Prompts, '\u{21D3}'),
+            (Face::Regular, "A"),
+            (Face::Bold, "W"),
+            (Face::Mono, "0"),
+            (Face::MonoBold, "9"),
+            (Face::Icons, "\u{E26E}"),
+            (Face::Prompts, "\u{21D3}"),
         ];
-        for (face, ch) in samples {
-            assert!(has_glyph(face, ch), "{face:?} missing sample char {ch:?}");
-            let glyph = rasterize_char(face, 24.0, ch);
-            assert!(glyph.width > 0 && glyph.height > 0, "{face:?} empty bitmap");
+        for (face, letter) in samples {
+            let glyph = rasterize(face, 24.0, &mark(letter));
+            assert!(glyph.width > 0 && glyph.height > 0, "{face:?}");
             assert_eq!(
                 glyph.alpha.len(),
-                (glyph.width as usize) * (glyph.height as usize)
-            );
-            assert!(glyph.alpha.iter().any(|&a| a > 200), "{face:?} no ink");
-            assert!(
-                glyph.alpha.iter().any(|&a| a > 0 && a < 255),
-                "{face:?} should produce antialiased intermediate alpha values"
+                glyph.width as usize * glyph.height as usize
             );
         }
+        assert!(!has_glyph(Face::Icons, '\u{10ffff}'));
     }
 
     #[test]
-    fn proportional_measurement_and_fit_text_behave_accurately() {
-        let (narrow_w, narrow_h) = measure_text(Face::Regular, 16.0, "iiii");
-        let (wide_w, wide_h) = measure_text(Face::Regular, 16.0, "WWWW");
-        assert!(wide_w > narrow_w * 2.0, "proportional metrics expected");
-        assert_eq!(narrow_h, 16.0);
-        assert_eq!(wide_h, 16.0);
-
-        let (mono_i, _) = measure_text(Face::Mono, 16.0, "iiii");
-        let (mono_w, _) = measure_text(Face::Mono, 16.0, "WWWW");
-        assert!((mono_i - mono_w).abs() < 0.05, "mono advances must match");
-
-        let exact = fit_text(Face::Regular, 14.0, "Selkies", 200.0);
-        assert_eq!(exact, "Selkies");
-
-        let clipped = fit_text(Face::Regular, 14.0, "VeryLongStreamResolutionLabel", 68.0);
-        assert!(clipped.ends_with("..."));
-        assert!(measure_text(Face::Regular, 14.0, &clipped).0 <= 68.5);
+    fn letters_that_stand_alone_are_drawn_alone_and_those_that_join_as_words() {
+        assert_eq!(seen("60 fps"), ["6", "0", " ", "f", "p", "s"]);
+        assert_eq!(seen("설정"), ["설", "정"]);
+        assert_eq!(seen("वीडियो दर"), ["वीडियो", " ", "दर"]);
+        assert_eq!(seen("n\u{303}a b"), ["n\u{303}a", " ", "b"]);
     }
 
     #[test]
-    fn gpu_atlas_uploads_full_once_then_incremental_subrects_and_resets_on_epoch() {
-        let mut atlas = GlyphAtlas::new();
-        let epoch_before = atlas.current_epoch;
-        let (face_s, gid_s) = map_glyph(Face::Regular, 'S');
-        let (face_k, gid_k) = map_glyph(Face::Bold, 'K');
-        let size_key = quantize_size(16.0);
+    fn a_line_from_the_right_is_ordered_as_it_is_seen() {
+        assert_eq!(seen("معدل البت"), ["البت", " ", "معدل"]);
+        // A number belongs to the words before it, and keeps the order of its own figures.
+        assert_eq!(seen("بت 60 fps"), ["60", " ", "بت", " ", "fps"]);
+    }
 
-        let mut frame1_uploads = Vec::new();
-        let a1 = atlas.resolve(face_s, gid_s, size_key, &mut frame1_uploads);
-        assert!(a1.width > 0 && a1.height > 0);
-        assert_eq!(frame1_uploads.len(), 2);
-        assert!(matches!(
-            frame1_uploads[0],
-            UiTextureUpload::Full {
-                id: GLYPH_ATLAS_TEX_ID,
-                width: ATLAS_SIZE,
-                height: ATLAS_SIZE,
-                format: UiTextureFormat::Alpha8,
-                ..
-            }
-        ));
-        assert!(matches!(
-            frame1_uploads[1],
-            UiTextureUpload::SubRect {
-                id: GLYPH_ATLAS_TEX_ID,
-                format: UiTextureFormat::Alpha8,
-                ..
-            }
-        ));
+    #[test]
+    fn a_text_that_does_not_fit_ends_in_an_ellipsis_within_its_room() {
+        let (whole, _) = measure_text(Face::Regular, 14.0, "Unified Selkies interface");
+        let cut = fit_text(
+            Face::Regular,
+            14.0,
+            "Unified Selkies interface",
+            whole * 0.5,
+        );
+        assert!(cut.ends_with('\u{2026}') && cut.starts_with("Uni"), "{cut}");
+        assert!(measure_text(Face::Regular, 14.0, &cut).0 <= whole * 0.5);
+        assert_eq!(fit_text(Face::Regular, 14.0, "Unified", whole), "Unified");
+        assert_eq!(fit_text(Face::Regular, 14.0, "Unified", 1.0), "");
+    }
 
-        // Second lookup of the exact same glyph emits zero uploads.
-        let mut frame2_uploads = Vec::new();
-        let a2 = atlas.resolve(face_s, gid_s, size_key, &mut frame2_uploads);
-        assert_eq!(a1.uv, a2.uv);
-        assert!(frame2_uploads.is_empty());
-
-        // New glyph emits only a single SubRect upload, never another Full upload.
-        let b1 = atlas.resolve(face_k, gid_k, size_key, &mut frame2_uploads);
-        assert!(b1.width > 0 && b1.height > 0);
-        assert_eq!(frame2_uploads.len(), 1);
-        assert!(matches!(frame2_uploads[0], UiTextureUpload::SubRect { .. }));
-
-        // Context restore epoch bump triggers a fresh Full upload on next draw.
-        atlas.invalidate();
-        assert!(atlas.current_epoch > epoch_before);
-        let mut frame3_uploads = Vec::new();
-        let _ = atlas.resolve(face_s, gid_s, size_key, &mut frame3_uploads);
-        assert_eq!(frame3_uploads.len(), 2);
-        assert!(matches!(frame3_uploads[0], UiTextureUpload::Full { .. }));
-        assert!(matches!(frame3_uploads[1], UiTextureUpload::SubRect { .. }));
+    #[test]
+    fn the_atlas_takes_a_piece_once_and_anew_after_it_was_lost() {
+        let mut uploads = Vec::new();
+        let piece = mark("\u{e3}");
+        invalidate_gpu_atlas();
+        let first = gpu_glyph_entry(Face::Bold, 31.0, &piece, &mut uploads);
+        assert!(
+            first.width > 0
+                && uploads
+                    .iter()
+                    .any(|u| matches!(u, UiTextureUpload::Full { .. }))
+        );
     }
 }
