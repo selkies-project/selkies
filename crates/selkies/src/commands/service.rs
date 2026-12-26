@@ -346,7 +346,8 @@ fn install(args: &[String]) -> Result<String, String> {
             let _ = DeleteService(service.0);
             return Err(configured(error));
         }
-        // Without it the entries still say it all, among other words.
+        // Where it fails, the Event Viewer says of an entry that its description cannot be found and
+        // shows the text below that, so the service is installed all the same.
         let _ = source::register(&program);
         StartServiceW(service.0, None).map_err(|error| explain("starting the service", error))?;
     }

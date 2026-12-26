@@ -54,6 +54,7 @@ The installer adds only this:
 | What | When | Gone |
 | --- | --- | --- |
 | `C:\Program Files\Selkies`, **Selkies password** in the Start menu, and the key `HKLM\Software\Selkies` | Always | With its removal |
+| The key `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\Selkies`, which tells the Event Viewer where the text of the service's entries is | Always | With its removal, or `service uninstall` |
 | The service `Selkies`, which starts with Windows and starts the server as somebody signs in | Only if you tick it, or name `Service` | With its removal, or `service uninstall` |
 | Two inbound firewall rules for this program, in private networks | Only if you tick it, or name `Firewall` | With its removal |
 | `selkies-camera.dll` in the same folder, and its class under `HKLM\Software\Classes\CLSID` | Only if you tick it, or name `Camera` | With its removal |

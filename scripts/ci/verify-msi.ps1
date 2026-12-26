@@ -18,6 +18,7 @@ $folder = Join-Path $env:ProgramFiles 'Selkies'
 $first = (Get-Item "$Media/*.msi").FullName
 $second = (Get-Item "$Later/*.msi").FullName
 $camera = 'HKLM:\Software\Classes\CLSID\{95F8F9F6-9056-4F2E-9038-F9480ABCF663}'
+$source = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\Selkies'
 $log = Join-Path ([IO.Path]::GetTempPath()) 'selkies-msi.log'
 
 function Assert([bool]$holds, [string]$what) {
@@ -43,7 +44,7 @@ function Assert-Gone {
     Assert (-not (Test-Path $camera)) 'the class of the camera is gone'
     Assert ($null -eq (Get-Printer Selkies -ErrorAction SilentlyContinue)) 'no printer is left'
     Assert (@(Get-PrinterPort -ErrorAction SilentlyContinue | Where-Object Name -Like '*\Selkies\print\*').Count -eq 0) 'no port is left'
-    Assert (-not (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\Selkies')) 'no source of events is left'
+    Assert (-not (Test-Path $source)) 'no source of events is left'
     Assert (-not (Test-Path (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Selkies password.lnk'))) 'no shortcut is left'
 }
 
@@ -89,8 +90,8 @@ Assert ($null -ne $made) 'COM makes the camera out of it'
 [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($made)
 # A password among the arguments is refused, which the event log keeps
 & "$folder\selkies.exe" service install --basic-auth-password=secret
-$entry = Get-WinEvent -LogName Application -MaxEvents 50 | Where-Object ProviderName -eq 'Selkies' | Select-Object -First 1
-Assert ($entry.Message -like 'The service was not installed: *') "the Event Viewer has the text of an entry: $($entry.Message)"
+$entries = @(Get-WinEvent -LogName Application -MaxEvents 50 | Where-Object ProviderName -eq 'Selkies' | ForEach-Object Message)
+Assert (@($entries -like 'The service was not installed: *').Count -gt 0) "the Event Viewer has the text of an entry: $($entries -join ' | ')"
 $rules = Get-Rules
 Assert ($rules.Count -eq 2) 'there are two rules, TCP and UDP'
 Assert ($service.PathName -match ' --public --enable-https ') 'the service beside them answers other computers, over HTTPS'
@@ -112,8 +113,10 @@ Assert (Test-Path (Join-Path $folder 'LICENSE.txt')) 'a repair brings a file bac
 Assert ((Get-Installed).ProcessId -eq $service.ProcessId) 'a repair leaves the service running'
 
 & "$folder\selkies.exe" service uninstall
+Assert (-not (Test-Path $source)) 'the program takes the source of events away with the service'
 & "$folder\selkies.exe" service install --port 8099 --basic-auth-password-file AppData\Local\Selkies\password.txt
 Assert ($LASTEXITCODE -eq 0) 'the service is installed with arguments of our own'
+Assert ((Get-Item $source).GetValue('EventMessageFile') -eq "$folder\selkies.exe") 'and the program is the source of its events again'
 $path = (Get-Installed).PathName
 Get-Rules | Where-Object { ($_ | Get-NetFirewallPortFilter).Protocol -eq 'TCP' } | Set-NetFirewallRule -RemoteAddress 192.0.2.1
 Invoke-Installer "/i `"$second`""
