@@ -43,6 +43,9 @@ struct Rows {
     foot: Vec<Node>,
 }
 
+/// The part that says why a control is off, which a screen reader hears from the control.
+pub const WHY: &str = "why";
+
 /// What a scene is made for.
 struct Stage<'a> {
     state: &'a UiState,
@@ -97,6 +100,7 @@ pub fn scene(
         out.covered = out.parts.len();
         out.parts.push(list);
     }
+    out.parts.extend(stage.why(&out));
     out.parts.extend(stage.notices());
     if state.locale.is_rtl() {
         out.mirror(metrics);
@@ -780,6 +784,32 @@ impl Stage<'_> {
                 ..Rows::default()
             },
         ))
+    }
+
+    /// Why the control that was asked about is off, under it, or above it where there is no room.
+    fn why(&self, scene: &Scene) -> Option<Part> {
+        let asked = self.state.asked_why.as_ref()?;
+        let mut off = scene.open().filter(|item| item.node.disabled);
+        let from = off.find(|item| item.node.id == *asked)?;
+        let node = Node::new(WHY, from.node.hint.clone(), What::Status { good: None });
+        let [x, y, w, h] = self.safe;
+        let mut flow = Flow::new(self.look);
+        let width = self.px(280.0).min(w);
+        let height = flow.height(&node, width);
+        let left = (from.rect[0] + (from.rect[2] - width) * 0.5).clamp(x, x + w - width);
+        let gap = self.px(4.0);
+        let under = from.rect[1] + from.rect[3] + gap;
+        let top = if under + height <= y + h {
+            under
+        } else {
+            (from.rect[1] - gap - height).max(y)
+        };
+        let rect = [left, top, width, height];
+        flow.place(node, rect);
+        Some(Part {
+            items: flow.out,
+            ..Part::new(WHY, rect, Ground::Popup)
+        })
     }
 
     /// The notices, the newest at the top.

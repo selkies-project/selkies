@@ -24,6 +24,7 @@ import { listSessionFiles, request as fileManagerRequest } from '@/lib/session-f
 import { controlMedia } from '@/state/media-player';
 import { t } from '@/i18n';
 import {
+  displayLimit,
   getLastClipboardContent,
   getPrefixedKey,
   getRoutePrefix,
@@ -253,6 +254,8 @@ export class CoreBridge {
     this.tell({ type: 'page_tools', tools: pageTools(session) });
     this.tell({ type: 'page_notices', notices: session.notices.list });
     this.tellConnection();
+    const most = displayLimit(d.serverSettings);
+    this.tell({ type: 'screens', open: d.canAddScreen ? 1 : most, most });
     this.tell({
       type: 'audio_devices',
       inputs: s.audioInputDevices.map(({ deviceId, label }) => ({ id: deviceId, label })),

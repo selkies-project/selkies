@@ -81,6 +81,7 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::clipboard_io::ClipboardBridge;
 use crate::keep::{downloads, keep};
+use crate::place::WindowPlace;
 use crate::sent;
 use crate::vault::{
     ActivatorPosition, ClientVault, FilePinStore, SealSkinProfileRecord, SealSkinSecret,
@@ -486,6 +487,8 @@ pub struct FrontController {
     pub certificate_question: Option<CertificateQuestion>,
     /// What carries the session, beside what the user chose, for the interface to show.
     pub transport_in_use: Option<InUse>,
+    /// Whether the interface was open when it was last told of the session.
+    interface_open: bool,
     runtime: Arc<Runtime>,
     session: Option<ActiveSession>,
     sealskin_client: Option<Arc<SealSkinClient>>,
@@ -693,6 +696,7 @@ impl FrontController {
             sealskin_launch: None,
             certificate_question: None,
             transport_in_use: None,
+            interface_open: false,
             runtime,
             session: None,
             sealskin_client: None,
@@ -713,6 +717,14 @@ impl FrontController {
     #[must_use]
     pub fn runtime(&self) -> Arc<Runtime> {
         Arc::clone(&self.runtime)
+    }
+
+    /// Keeps where the window is, for the next start.
+    pub fn keep_window(&mut self, place: Option<WindowPlace>) {
+        if self.vault.prefs.window != place {
+            self.vault.prefs.window = place;
+            let _ = self.vault.save_prefs();
+        }
     }
 
     /// Returns the human-readable window title for borderless chrome.
@@ -1270,6 +1282,13 @@ impl FrontController {
                 sure: before.is_some_and(|asked| asked.sure && asked.fingerprint == *fingerprint),
             }
         });
+        // What the session runs can have changed since the server refused: it is asked anew by who
+        // opens the interface again.
+        let open = self.ui.state.dashboard_open;
+        if open && !std::mem::replace(&mut self.interface_open, open) {
+            self.seamless.server_refusal = None;
+        }
+        self.interface_open = open;
         let refusal = self.seamless_refusal().map(str::to_owned);
         let screens = self.session.is_some().then(|| {
             let most = self.displays_max;

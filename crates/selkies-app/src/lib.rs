@@ -39,6 +39,8 @@ pub mod handlers;
 pub mod keep;
 pub mod mobile;
 #[cfg(not(target_family = "wasm"))]
+pub mod place;
+#[cfg(not(target_family = "wasm"))]
 pub mod seamless;
 pub mod sent;
 #[cfg(not(target_family = "wasm"))]

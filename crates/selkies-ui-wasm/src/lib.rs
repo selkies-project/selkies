@@ -264,6 +264,13 @@ pub enum CoreEvent {
         /// Whether it does.
         poor: bool,
     },
+    /// How many displays the session has, and may have.
+    Screens {
+        /// Those it has, or as many as it may have where no other can be opened.
+        open: usize,
+        /// The most there may be.
+        most: usize,
+    },
     /// What the page itself can do.
     PageTools {
         /// Its tools.
@@ -909,6 +916,11 @@ impl WasmUi {
             }
             CoreEvent::PoorConnection { poor } => {
                 self.ui.state.poor_connection = poor;
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::Screens { open, most } => {
+                self.ui.state.screens = Some((open, most));
                 self.ui.mark_dirty();
                 true
             }

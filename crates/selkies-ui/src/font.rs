@@ -668,15 +668,16 @@ mod tests {
 
     #[test]
     fn the_atlas_takes_a_piece_once_and_anew_after_it_was_lost() {
-        let mut uploads = Vec::new();
         let piece = mark("\u{e3}");
-        invalidate_gpu_atlas();
-        let first = gpu_glyph_entry(Face::Bold, 31.0, &piece, &mut uploads);
-        assert!(
-            first.width > 0
-                && uploads
-                    .iter()
-                    .any(|u| matches!(u, UiTextureUpload::Full { .. }))
-        );
+        // Another test that draws meanwhile may be the one that is given the whole atlas.
+        let anew = (0..20).any(|_| {
+            let mut uploads = Vec::new();
+            invalidate_gpu_atlas();
+            let first = gpu_glyph_entry(Face::Bold, 31.0, &piece, &mut uploads);
+            assert!(first.width > 0);
+            let mut uploads = uploads.iter();
+            uploads.any(|upload| matches!(upload, UiTextureUpload::Full { .. }))
+        });
+        assert!(anew);
     }
 }

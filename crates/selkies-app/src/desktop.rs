@@ -72,7 +72,7 @@ use selkies_ui::state::ToastLevel;
 use selkies_ui::theme::{ShellPalette, ThemeMode, Translucency};
 use thiserror::Error;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, Ime, KeyEvent, MouseButton as WinitMouseButton,
     MouseScrollDelta, Touch, TouchPhase, WindowEvent,
@@ -105,6 +105,7 @@ use crate::gamepad_io::GamepadEngine;
     target_family = "wasm"
 )))]
 use crate::gpu_gl::{GlPresentFrame, GlPresenter, VideoZoomState};
+use crate::place::{self, WindowPlace};
 use crate::seamless::SeamlessHost;
 use crate::vault::{ClientVault, resolve_data_dir};
 
@@ -113,9 +114,6 @@ const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
 
 /// Default logical height of the primary desktop window.
 const DEFAULT_WINDOW_HEIGHT: f64 = 800.0;
-
-/// What a screen has to have beside the default size, or the window opens maximized.
-const ROOM_BESIDE: f64 = 100.0;
 
 /// Polling cadence when a streaming session is live (~120 Hz cap for frame & gamepad drain).
 const STREAMING_POLL_INTERVAL: Duration = Duration::from_millis(8);
@@ -363,6 +361,10 @@ struct DesktopApp {
     last_tick: Instant,
     last_clipboard_poll: Instant,
     prev_mode: FrontMode,
+    /// Where the window was when it was last neither maximized nor out of sight.
+    place: Option<WindowPlace>,
+    /// Whether it was moved or sized since.
+    placed: bool,
     /// The system's own dialogs for files.
     picker: Picker,
     /// How the user asked the system to go easy on them.
@@ -402,6 +404,7 @@ impl DesktopApp {
 
         let mut front = FrontController::new(vault, metrics, crate::app_info().capabilities)
             .map_err(DesktopError::Init)?;
+        let kept = front.vault.prefs.window;
 
         if let Some(shell) = launch.shell {
             front.set_active_shell(shell);
@@ -430,6 +433,9 @@ impl DesktopApp {
             last_tick: Instant::now(),
             last_clipboard_poll: Instant::now(),
             prev_mode,
+            place: kept,
+            // The first look at it is due once it is there.
+            placed: true,
             picker: Picker::new(wake.clone()),
             wishes: Wishes::new(wake.clone()),
             media_keys: MediaKeys::new(wake.clone()),
@@ -821,6 +827,33 @@ impl DesktopApp {
         (Some(window), Some(WindowRenderer::Softbuffer(surface)))
     }
 
+    /// Where a window for another display opens: on a monitor the first one is not on, where there
+    /// is one, and else beside its corner.
+    fn beside_primary(&self, event_loop: &ActiveEventLoop) -> Option<place::Opening> {
+        let window = &self.primary.as_ref()?.window;
+        let here = window.current_monitor();
+        let free = event_loop
+            .available_monitors()
+            .find(|m| self.secondaries.is_empty() && here.is_some() && Some(m) != here.as_ref());
+        let others = self.secondaries.values().map(|other| &other.window);
+        let there = std::iter::once(window).chain(others);
+        let corners: Vec<_> = there
+            .filter_map(|window| window.outer_position().ok())
+            .map(|at| (at.x, at.y))
+            .collect();
+        let area = place::area_of(&free.or(here)?);
+        Some(area.beside(&corners))
+    }
+
+    /// Keeps where the window is for the next start, as it is about to go or to be left.
+    fn keep_place(&mut self) {
+        let Some(p) = self.primary.as_ref() else {
+            return;
+        };
+        let place = place::now(&p.window, self.place);
+        self.front.keep_window(place);
+    }
+
     /// Open a window for a display beside the primary, and its connection.
     fn open_display(&mut self, event_loop: &ActiveEventLoop, mut config: ClientConfig) {
         let id = config.display_id.clone();
@@ -829,7 +862,8 @@ impl DesktopApp {
             .with_title(&title)
             .with_decorations(false)
             .with_resizable(true)
-            .with_inner_size(LogicalSize::new(1280.0, 720.0));
+            .with_min_inner_size(LogicalSize::<f64>::from(place::LEAST));
+        let attrs = opened_at(attrs, self.beside_primary(event_loop));
         let window = match event_loop.create_window(attrs) {
             Ok(window) => Arc::new(window),
             Err(err) => {
@@ -1126,7 +1160,9 @@ impl DesktopApp {
                 self.secondaries.clear();
                 event_loop.exit();
             }
+            WindowEvent::Moved(_) => self.placed = true,
             WindowEvent::Resized(phys) => {
+                self.placed = true;
                 if let Some(p) = self.primary.as_mut() {
                     #[cfg(not(any(
                         target_os = "android",
@@ -1194,6 +1230,7 @@ impl DesktopApp {
                 self.front.send_files(folder, vec![path]);
             }
             WindowEvent::Focused(false) => {
+                self.keep_place();
                 let hides = self.front.ui.state.on("hide_on_blur");
                 if hides && self.front.mode == FrontMode::Streaming {
                     self.front.ui.state.covered = true;
@@ -1851,8 +1888,15 @@ impl ApplicationHandler for DesktopApp {
             .with_decorations(false)
             .with_resizable(true)
             // It is shown once a screen reader can be told of it.
-            .with_visible(false);
-        let attrs = first_size(event_loop, attrs);
+            .with_visible(false)
+            .with_min_inner_size(LogicalSize::<f64>::from(place::LEAST));
+        let kept = self.front.vault.prefs.window;
+        let areas = place::areas(event_loop);
+        let maximized = kept.map_or_else(
+            || areas.first().is_some_and(place::Area::is_small),
+            |kept| kept.maximized,
+        );
+        let attrs = opened_at(attrs, place::first(kept.as_ref(), &areas)).with_maximized(maximized);
 
         let (window, renderer) = self.create_primary_window_and_renderer(event_loop, attrs);
         let Some((window, renderer)) = window.zip(renderer) else {
@@ -1862,6 +1906,10 @@ impl ApplicationHandler for DesktopApp {
         };
         self.voice = Some(Voice::new(event_loop, &window, &self.wake));
         window.set_visible(true);
+        // A window manager of X11 does not hear it of a window that is not shown.
+        if maximized && !window.is_maximized() {
+            window.set_maximized(true);
+        }
 
         let mut chrome = ChromeState::new(
             self.front.stream_title(),
@@ -1982,6 +2030,10 @@ impl ApplicationHandler for DesktopApp {
         }
     }
 
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.keep_place();
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let dt_ms = u32::try_from(now.saturating_duration_since(self.last_tick).as_millis())
@@ -1989,6 +2041,11 @@ impl ApplicationHandler for DesktopApp {
             .min(100);
         self.last_tick = now;
 
+        if std::mem::take(&mut self.placed)
+            && let Some(p) = self.primary.as_ref()
+        {
+            self.place = place::now(&p.window, self.place);
+        }
         self.take_picked();
         self.take_wishes();
         self.work_player();
@@ -2140,33 +2197,17 @@ fn run(mut builder: EventLoopBuilder<()>, config: DesktopLaunchConfig) -> Result
     Ok(())
 }
 
-/// Gives the window the size it opens at: the default, or on a screen with little room beside
-/// that the whole of it, maximized. The window draws its own frame, so one that hangs over the
-/// edge has its buttons out of reach, and a system places a window some way in from the corner.
-fn first_size(event_loop: &ActiveEventLoop, attrs: WindowAttributes) -> WindowAttributes {
-    let screen = event_loop
-        .primary_monitor()
-        .or_else(|| event_loop.available_monitors().next())
-        .map(|screen| screen.size().to_logical::<f64>(screen.scale_factor()));
-    let (size, maximized) = fit_screen(screen);
-    attrs.with_inner_size(size).with_maximized(maximized)
-}
-
-/// The size for a screen, and whether to maximize the window. The size stays within the screen
-/// where nothing maximizes windows. A screen without a size is one that does not know it.
-fn fit_screen(screen: Option<LogicalSize<f64>>) -> (LogicalSize<f64>, bool) {
-    let wanted = LogicalSize::new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
-    match screen {
-        Some(screen) if screen.width > 0.0 && screen.height > 0.0 => (
-            LogicalSize::new(
-                wanted.width.min(screen.width),
-                wanted.height.min(screen.height),
-            ),
-            screen.width < wanted.width + ROOM_BESIDE
-                || screen.height < wanted.height + ROOM_BESIDE,
-        ),
-        _ => (wanted, false),
-    }
+/// Has a window open where it is told to, or where the system puts it.
+fn opened_at(attrs: WindowAttributes, opening: Option<place::Opening>) -> WindowAttributes {
+    let Some(place::Opening { at, size }) = opening else {
+        return attrs.with_inner_size(LogicalSize::new(
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+        ));
+    };
+    attrs
+        .with_inner_size(PhysicalSize::new(size.0, size.1))
+        .with_position(PhysicalPosition::new(at.0, at.1))
 }
 
 /// Marks a window as the program's, for the taskbar: on Linux the name of its desktop entry
@@ -2446,15 +2487,6 @@ fn map_winit_key_to_grab_and_keysym(event: &KeyEvent) -> Option<(GrabKey, u32)> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_first_window_is_maximized_where_the_screen_is_small() {
-        let on = |width, height| fit_screen(Some(LogicalSize::new(width, height)));
-        assert_eq!(on(1920.0, 1080.0), (LogicalSize::new(1280.0, 800.0), false));
-        assert_eq!(on(1366.0, 768.0), (LogicalSize::new(1280.0, 768.0), true));
-        assert_eq!(on(1024.0, 768.0), (LogicalSize::new(1024.0, 768.0), true));
-        assert_eq!(on(0.0, 0.0), fit_screen(None));
-    }
 
     #[test]
     fn a_window_has_the_programs_icon() {

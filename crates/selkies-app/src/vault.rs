@@ -29,6 +29,8 @@ use selkies_ui::state::{ActivatorEdge, SavedHost, SealSkinAuthKind};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::place::WindowPlace;
+
 /// Default directory leaf appended to `dirs::config_dir()` when no `--data-dir` is given.
 pub const DEFAULT_DATA_DIR_NAME: &str = "selkies-client";
 
@@ -133,6 +135,9 @@ pub struct ClientPreferences {
     /// Saved SealSkin server profile descriptors.
     #[serde(default)]
     pub sealskin_profiles: Vec<SealSkinProfileRecord>,
+    /// Where the window was left.
+    #[serde(default)]
+    pub window: Option<WindowPlace>,
     /// The settings the user picked, by key, for the next session as well.
     #[serde(default)]
     pub picks: serde_json::Map<String, serde_json::Value>,
@@ -156,6 +161,7 @@ impl Default for ClientPreferences {
             transport_choice: TransportChoice::Automatic,
             saved_hosts: Vec::new(),
             sealskin_profiles: Vec::new(),
+            window: None,
             picks: serde_json::Map::new(),
         }
     }
