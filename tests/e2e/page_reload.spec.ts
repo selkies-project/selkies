@@ -101,16 +101,20 @@ async function lostFiles(res: Checks, browser: Browser, url: string, label: stri
     }
 }
 
-/** Opens a page until the server, its first frames out, has none more to send. */
-async function stillScreen(browser: Browser, url: string): Promise<void> {
+/** Opens a page until the server, its first frames out, has none more to send, and says whether that came. */
+async function stillScreen(browser: Browser, url: string): Promise<boolean> {
     const { page } = await open(browser, url, async () => {});
     const chunks = (): Promise<number> => within(page.evaluate(() => Number(Reflect.get(window, 'videoChunksReceived')) || 0));
     await waitWsVideo(page, 15);
-    for (let last = -1, now = await chunks(), until = Date.now() + 20_000; now !== last && Date.now() < until; now = await chunks()) {
-        last = now;
+    let still = false;
+    for (let last = await chunks(), until = Date.now() + 20_000; !still && Date.now() < until;) {
         await sleep(1500);
+        const now = await chunks();
+        still = now === last;
+        last = now;
     }
     await page.context().close();
+    return still;
 }
 
 /**
@@ -121,7 +125,7 @@ async function stillScreen(browser: Browser, url: string): Promise<void> {
 async function lostBehindStream(res: Checks, browser: Browser, url: string): Promise<void> {
     const file = (await filesOf(url)).filter((f) => f.endsWith('.js') && f !== 'selkies-core.js').at(-1);
     let streamed = false;
-    await stillScreen(browser, url);
+    res.check(`${file} lost behind the stream: the screen stands still`, await stillScreen(browser, url), '');
     const { page, loads, loaded } = await open(browser, url, async (context) => {
         await context.route(`**/${file}`, async (route) => {
             streamed = await waitWsVideo(context.pages()[0], 15) !== null;
