@@ -4176,7 +4176,6 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-native-certs",
- "selkies-rtc",
  "selkies-ui",
  "serde",
  "serde_json",

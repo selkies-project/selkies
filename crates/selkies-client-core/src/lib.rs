@@ -30,10 +30,14 @@ pub use types::{
     TlsPolicy, TransportEvent, VideoCodec,
 };
 
-/// Validates a client-supplied display identifier against the authoritative `selkies-rtc` rule.
+/// Validates a client-supplied display identifier against the Selkies display-ID rule
+/// (`1..=32` ASCII alphanumeric, `-`, or `_` bytes, matching `selkies-rtc::signaling`).
 #[must_use]
 pub fn valid_display_id(id: &str) -> bool {
-    selkies_rtc::signaling::valid_display_id(id)
+    (1..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 #[cfg(test)]
@@ -49,10 +53,12 @@ mod tests {
     }
 
     #[test]
-    fn valid_display_id_delegates_to_rtc_signaling_validator() {
+    fn valid_display_id_matches_selkies_wire_rule() {
         assert!(valid_display_id("primary"));
         assert!(valid_display_id("display2"));
+        assert!(valid_display_id("display_2-main"));
         assert!(!valid_display_id(""));
         assert!(!valid_display_id("../escape"));
+        assert!(!valid_display_id("a".repeat(33).as_str()));
     }
 }

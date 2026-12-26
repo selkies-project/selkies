@@ -70,6 +70,7 @@ fn probe_runtime_symbol(library: &'static str, symbol: &[u8]) -> std::result::Re
 }
 
 /// Standard hardware-accelerated codec list for modern desktop and mobile decode pipelines.
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
 fn standard_hw_codecs() -> Vec<VideoCodec> {
     vec![
         VideoCodec::H264,
