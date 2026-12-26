@@ -1578,7 +1578,6 @@ mod tests {
     use smithay::input::keyboard::xkb;
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
-    use std::sync::atomic::AtomicU64;
     use std::sync::mpsc;
     use std::thread::JoinHandle;
     use std::time::Duration;
@@ -1769,6 +1768,10 @@ mod tests {
     /// soon as what it waits for comes.
     const PATIENCE: Duration = Duration::from_secs(10);
 
+    /// How long the late refusal test holds input for each keymap change: past what a loaded
+    /// machine starves the fake's thread for, and well inside [`PATIENCE`].
+    const LATE_REFUSAL_LIMIT: Duration = Duration::from_secs(2);
+
     /// What a fake Mutter was asked: each `SetKeymap`, its keymap (none for a reset) and
     /// layout index, and what its keyboards typed, read as a client reads keys: through the
     /// keymap of the keyboard each key arrived on, at its layout.
@@ -1799,23 +1802,26 @@ mod tests {
     struct FakeSetter {
         ctl: mpsc::Sender<Ctl>,
         refuse: Arc<AtomicBool>,
-        stall_ms: Arc<AtomicU64>,
+        hold: Arc<AtomicBool>,
+        let_go: Arc<AtomicBool>,
         die: Arc<AtomicBool>,
         seen: Arc<Mutex<Mutter>>,
     }
 
     impl KeymapSetter for FakeSetter {
-        /// The call: refused at once while `refuse` is set; the next one after `stall_ms` is
-        /// set refused that late, Mutter never asked; the next one after `die` is set ends the
-        /// thread making it.
+        /// The call: refused at once while `refuse` is set; the next one after `hold` is set
+        /// refused once `let_go` is set, Mutter never asked; the next one after `die` is set
+        /// ends the thread making it.
         fn set(&self, keymap: Option<&str>, layout: u32) -> Result<(), String> {
             assert!(
                 !self.die.swap(false, Ordering::Relaxed),
                 "the keymap thread ends"
             );
-            let stall = self.stall_ms.swap(0, Ordering::Relaxed);
-            if stall > 0 {
-                std::thread::sleep(Duration::from_millis(stall));
+            if self.hold.swap(false, Ordering::Relaxed) {
+                let deadline = std::time::Instant::now() + PATIENCE;
+                while !self.let_go.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 return Err("timed out".into());
             }
             if self.refuse.load(Ordering::Relaxed) {
@@ -1843,7 +1849,8 @@ mod tests {
         seen: Arc<Mutex<Mutter>>,
         ctl: mpsc::Sender<Ctl>,
         refuse: Arc<AtomicBool>,
-        stall_ms: Arc<AtomicU64>,
+        hold: Arc<AtomicBool>,
+        let_go: Arc<AtomicBool>,
         die: Arc<AtomicBool>,
         client: Option<OwnedFd>,
     }
@@ -1859,7 +1866,8 @@ mod tests {
                 seen,
                 ctl,
                 refuse: Arc::new(AtomicBool::new(false)),
-                stall_ms: Arc::new(AtomicU64::new(0)),
+                hold: Arc::new(AtomicBool::new(false)),
+                let_go: Arc::new(AtomicBool::new(false)),
                 die: Arc::new(AtomicBool::new(false)),
                 client: Some(OwnedFd::from(client)),
             }
@@ -1885,7 +1893,8 @@ mod tests {
             let setter = FakeSetter {
                 ctl: self.ctl.clone(),
                 refuse: self.refuse.clone(),
-                stall_ms: self.stall_ms.clone(),
+                hold: self.hold.clone(),
+                let_go: self.let_go.clone(),
                 die: self.die.clone(),
                 seen: self.seen.clone(),
             };
@@ -2394,16 +2403,27 @@ mod tests {
     }
 
     /// The refusal of a keymap change given up on, coming late, does not end the wait for the
-    /// change asked for after it.
+    /// change asked for after it. The first call is held until the second text has been handed
+    /// over, so the refusal lands while the second change waits, and each change gets
+    /// [`LATE_REFUSAL_LIMIT`]: a loaded machine can starve the fake's thread for longer than
+    /// [`KEYMAP_CYCLE_LIMIT`] once the setter is free.
     #[test]
     fn a_late_refusal_of_a_change_given_up_on_leaves_the_next_one_alone() {
         let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
-        mutter.stall_ms.store(1000, Ordering::Relaxed);
-        let injector =
-            mutter.injector_tuned(IDLE_RESET, KEYMAP_CYCLE_LIMIT, Duration::from_millis(10));
+        mutter.hold.store(true, Ordering::Relaxed);
+        let injector = mutter.injector_tuned(IDLE_RESET, LATE_REFUSAL_LIMIT, Duration::ZERO);
         injector.type_text("é");
-        std::thread::sleep(KEYMAP_CYCLE_LIMIT + Duration::from_millis(150));
+        let deadline = std::time::Instant::now() + PATIENCE;
+        while !injector.warned.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            injector.warned.load(Ordering::Relaxed),
+            "the first change is given up"
+        );
         injector.type_text("é");
+        std::thread::sleep(Duration::from_millis(100));
+        mutter.let_go.store(true, Ordering::Relaxed);
         assert_eq!(mutter.wait_typed("é"), "é");
     }
 
