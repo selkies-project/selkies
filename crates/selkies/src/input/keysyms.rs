@@ -13,12 +13,12 @@
 //! context get the bare Latin-1 byte out of `XmbLookupString`, which a UTF-8 client drops, so
 //! XWayland apps would lose exactly the accented characters. The legacy planes (Cyrillic,
 //! Greek, Arabic, ...) decode through libxkbcommon on Linux and through the complete mapping
-//! the browser already carries on other platforms. A character takes its universal
-//! (Latin-1 or Unicode-plane) spelling as its layout keysym, and no keysym is named. An
-//! overlay bind is a key the server
-//! invents, so any keysym that spells one character is bound in its universal (Latin-1 or
-//! Unicode-plane) form, since the toolkits' tables for legacy national keysyms disagree across
-//! versions while those two forms translate algorithmically everywhere.
+//! the browser already carries on other platforms. On a layout's own key a character has the
+//! keysym the browser names it by: its legacy one where there is one, else its universal
+//! (Latin-1 or Unicode-plane) one. An overlay bind is a key the server invents, so any keysym
+//! that spells one character is bound in its universal form, since the toolkits' tables for
+//! legacy national keysyms disagree across versions while the universal ones translate
+//! algorithmically everywhere.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -257,14 +257,17 @@ fn decode_character(keysym: u32) -> Option<char> {
 /// The canonical keysym for a character (the one a physical keyboard layout binds:
 /// `Cyrillic_ef` for ф, not its Unicode-plane alias), so text typed onto a seat whose layout
 /// carries the script lands on real layout keys instead of overlay binds. Falls back to the
-/// Latin-1/Unicode-plane encoding, which is what every character gets on Windows, where no
-/// libxkbcommon is linked to ask for the layout's own spelling.
+/// Latin-1/Unicode-plane encoding. Where no libxkbcommon is linked to ask, as on Windows, the
+/// browser's table answers, whose spelling the page's own key events have.
 pub fn character_to_layout_keysym(ch: char) -> u32 {
     let codepoint = ch as u32;
     #[cfg(target_os = "linux")]
     let keysym = xkb::utf32_to_keysym(codepoint).raw();
     #[cfg(not(target_os = "linux"))]
-    let keysym = 0;
+    let keysym = LEGACY_UNICODE
+        .iter()
+        .find(|(known, _)| *known == codepoint)
+        .map_or(0, |(_, legacy)| *legacy);
     if keysym != 0 {
         return keysym;
     }

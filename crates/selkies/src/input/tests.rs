@@ -2509,6 +2509,33 @@ async fn a_digit_is_held_where_the_link_holds_signs() {
     );
 }
 
+/// A letter outside Latin-1 goes down with the Shift that its key has it at, as one of Latin-1
+/// does: the page keeps Caps Lock to itself and names the capital.
+#[tokio::test]
+async fn a_letter_outside_latin_1_takes_the_shift_of_its_level() {
+    let (small, capital) = (0x6C6, 0x6E6);
+    let mut keymap = us_core_keymap();
+    keymap.insert(38, vec![small, capital]);
+    let link = Arc::new(FakeLink::new(keymap, vec![50, 62, 37, 108]));
+    let (h, _) = x11(link.clone());
+    h.state.lock().key_repeat_enabled = false;
+    let key = |verb: &str, keysym: u32| format!("{verb},{keysym}");
+    send(&h, &[&key("kd", capital), &key("ku", capital)], A).await;
+    assert_eq!(
+        link.presses(),
+        [(50, true), (38, true), (38, false), (50, false)],
+        "the capital without a Shift at the page"
+    );
+
+    link.clear();
+    send(&h, &[&key("kd", SHIFT_L), &key("kd", small)], A).await;
+    assert_eq!(
+        link.presses(),
+        [(50, true), (50, false), (38, true), (50, true)],
+        "the small one with it"
+    );
+}
+
 /// The Cyrillic chord translation, atomic keys, and the Alt+Arrow mouse buttons on X11.
 #[tokio::test]
 async fn x11_key_classification() {
