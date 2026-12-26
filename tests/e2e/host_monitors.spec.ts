@@ -176,6 +176,33 @@ async function managerBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** A player's page of a host without gamepads says so, though it hears of the host before its own script is there. */
+async function playerBlock(host: Host): Promise<Checks> {
+    const res = new Checks('host-player');
+    const { browser, context, url } = await open(host, { label: 'player' });
+    try {
+        await context.addInitScript({ content: `{ const post = window.postMessage.bind(window);
+            window.postMessage = (message, ...rest) => {
+                if (message && message.type === 'serverSettings') { window.__told = true; message = { ...message, payload: { ...message.payload, gamepads_available: { value: false } } }; }
+                return post(message, ...rest);
+            }; }` });
+        const player = await context.newPage();
+        const told: boolean[] = [];
+        await player.route('**/assets/*.js', async (route) => {
+            await player.waitForFunction('window.__told === true', null, { timeout: 20_000 }).then(() => told.push(true), () => told.push(false));
+            await route.continue();
+        });
+        await player.goto(`${url}/monitors.html#player2`, { waitUntil: 'commit' });
+        const said = await player.locator('.no-gamepads-notice').waitFor({ timeout: 30_000 }).then(() => true, () => false);
+        const buttons = await player.locator('#player-ui-root button').count();
+        res.check('a player on a host without gamepads is told, and has no button for one', said && buttons === 0 && told.length > 0 && !told.includes(false), [said, buttons, told]);
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
 /** Escape shuts the menu a button of the edge's fan opened, and the fan stays. */
 async function fanMenuBlock(host: Host): Promise<Checks> {
     const res = new Checks('host-monitors-fan');
@@ -229,6 +256,7 @@ const RUNS: Record<string, (host: Host) => Promise<Checks[]>> = {
     grid: async (h) => [await gridBlock(h)],
     'webrtc-grid': async (h) => [await gridReloadBlock(h)],
     manager: async (h) => [await managerBlock(h)],
+    player: async (h) => [await playerBlock(h)],
     'fan-menu': async (h) => [await fanMenuBlock(h)],
 };
 
