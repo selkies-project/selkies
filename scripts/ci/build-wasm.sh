@@ -9,7 +9,7 @@
 #
 # Where there is a rustup it takes the pin of infra/packaging/rust.sh and its
 # wasm32-unknown-unknown target, installing what is missing, so every channel
-# compiles the same module whatever toolchain the host defaults to. A cargo
+# compiles with the same compiler whatever toolchain the host defaults to. A cargo
 # without a rustup has to have that target.
 #
 # Usage: build-wasm.sh <file>
