@@ -185,7 +185,12 @@ async function run(host: Host, mode: string, res: Checks): Promise<void> {
             await sleep(300);
         }
         res.check(`${mode}: the job ending stops the spinner`, settled);
-        res.check(`${mode}: the panel then offers the app as installed`, await has(page, '[role="dialog"] button:has-text("Remove")'));
+        // The server asks the runner what is installed once the job has ended.
+        let offered = false;
+        for (const until = Date.now() + 5000; !offered && Date.now() < until; await sleep(200)) {
+            offered = await has(page, '[role="dialog"] button:has-text("Remove")');
+        }
+        res.check(`${mode}: the panel then offers the app as installed`, offered);
         const finished = await text();
         res.check(`${mode}: the console stays after the job, at its last state`,
             (await console.getAttribute('data-state')) === 'done' && finished.includes('Adding icon') && finished.includes('100.0%') && !finished.includes('40.0%'), finished.slice(-200));
