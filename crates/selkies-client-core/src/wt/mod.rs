@@ -16,6 +16,9 @@
 pub mod session;
 
 mod reader;
+#[cfg(test)]
+#[path = "tests.rs"]
+mod session_tests;
 
 use std::time::Duration;
 

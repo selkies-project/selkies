@@ -215,39 +215,35 @@ struct Ends {
     connect: Option<SendStream>,
 }
 
+/// End the session with `code`, and give that a moment to arrive.
+async fn end(conn: Connection, mut connect: SendStream, code: u32) {
+    let _ = tokio::time::timeout(ENDING, async {
+        if connect.write_chunk(goodbye(code)).await.is_ok() && connect.finish().is_ok() {
+            conn.closed().await;
+        }
+    })
+    .await;
+    conn.close(NO_ERROR, b"");
+}
+
 impl Ends {
-    /// Say `code`, and give it a moment to arrive.
     async fn end(&mut self, code: u32) {
-        let Some(mut connect) = self.connect.take() else {
-            return;
-        };
-        let conn = self.conn.clone();
-        let _ = tokio::time::timeout(ENDING, async {
-            if connect.write_chunk(goodbye(code)).await.is_ok() && connect.finish().is_ok() {
-                conn.closed().await;
-            }
-        })
-        .await;
-        self.conn.close(NO_ERROR, b"");
+        if let Some(connect) = self.connect.take() {
+            end(self.conn.clone(), connect, code).await;
+        }
     }
 }
 
 impl Drop for Ends {
-    /// A session let go without a word is one its client comes back from.
+    /// A session let go without a word is one its client comes back from. The task that says so holds
+    /// nothing that would start another: a runtime that shuts down drops it as it is spawned.
     fn drop(&mut self) {
         let Some(connect) = self.connect.take() else {
             return;
         };
-        let mut ends = Ends {
-            conn: self.conn.clone(),
-            connect: Some(connect),
-        };
         match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn(async move { ends.end(CODE_CUT).await })),
-            Err(_) => {
-                ends.connect = None;
-                self.conn.close(NO_ERROR, b"");
-            }
+            Ok(runtime) => drop(runtime.spawn(end(self.conn.clone(), connect, CODE_CUT))),
+            Err(_) => self.conn.close(NO_ERROR, b""),
         }
     }
 }
@@ -337,9 +333,7 @@ impl Session {
 
     /// Give up a session that was not begun.
     pub async fn cut(self) {
-        let connect = Some(self.connect.0);
-        let conn = self.conn;
-        Ends { conn, connect }.end(CODE_CUT).await;
+        end(self.conn, self.connect.0, CODE_CUT).await;
     }
 
     /// Open the control stream, by which the server takes this end for a client.

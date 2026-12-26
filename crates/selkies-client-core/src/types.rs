@@ -170,6 +170,68 @@ impl DisplayPosition {
     }
 }
 
+/// Which transport the user wants the session carried by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransportChoice {
+    /// The one the server is in, as a page takes it.
+    #[default]
+    Automatic,
+    /// The WebSockets session over QUIC, on the WebSocket where the network carries no UDP.
+    WebTransport,
+    WebRtc,
+    /// The WebSocket, whether or not the server offers WebTransport.
+    WebSockets,
+}
+
+impl TransportChoice {
+    /// The choice of a setting's or an option's value.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let is = |name: &str| value.trim().eq_ignore_ascii_case(name);
+        [
+            Self::Automatic,
+            Self::WebTransport,
+            Self::WebRtc,
+            Self::WebSockets,
+        ]
+        .into_iter()
+        .find(|choice| is(choice.as_str()))
+    }
+
+    /// The value by which [`Self::parse`] and a saved preference know the choice.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::WebTransport => "webtransport",
+            Self::WebRtc => "webrtc",
+            Self::WebSockets => "websockets",
+        }
+    }
+}
+
+/// What carries a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Wire {
+    WebSocket,
+    WebTransport,
+    WebRtc,
+}
+
+/// What carries the session now, for the interface to show beside the choice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InUse {
+    pub wire: Wire,
+    /// The streaming mode the server is in: `websockets`, `webtransport` or `webrtc`.
+    pub mode: String,
+    pub choice: TransportChoice,
+    /// Why a session that was to go over WebTransport does not: `network` where none opened or held,
+    /// `address` where this one is neither TLS nor this machine's, `none` where the server had none.
+    pub reason: Option<String>,
+}
+
 /// Session configuration for connecting a native client to a Selkies server.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClientConfig {
@@ -177,6 +239,12 @@ pub struct ClientConfig {
     pub endpoint: String,
     /// Transport protocol used for the session (WebSockets by default).
     pub transport: TransportKind,
+    /// The transport the user wants; [`Self::transport`] is the last one a session was seen on.
+    #[serde(default)]
+    pub transport_choice: TransportChoice,
+    /// By which the server knows this client when it comes back; one is made where it is empty.
+    #[serde(skip)]
+    pub client_id: String,
     /// Authentication mode and credentials.
     #[serde(default)]
     pub auth: AuthConfig,
@@ -232,6 +300,7 @@ impl PartialEq for ClientConfig {
     fn eq(&self, other: &Self) -> bool {
         self.endpoint == other.endpoint
             && self.transport == other.transport
+            && self.transport_choice == other.transport_choice
             && self.auth == other.auth
             && self.display_id == other.display_id
             && self.display_position == other.display_position
@@ -253,6 +322,8 @@ impl ClientConfig {
         Self {
             endpoint: endpoint.into(),
             transport: TransportKind::WebSockets,
+            transport_choice: TransportChoice::Automatic,
+            client_id: String::new(),
             auth: AuthConfig::None,
             display_id: default_display_id(),
             display_position: None,
@@ -441,6 +512,8 @@ pub struct PathPacingHint {
 pub enum TransportEvent {
     /// Connection lifecycle state changed.
     ConnectionChanged(ConnectionStatus),
+    /// What carries the session, or what is wanted, changed.
+    InUse(InUse),
     /// Server reported the client's effective session role.
     RoleChanged(SessionRole),
     /// Server updated this viewer's interactive input/gamepad grants.
@@ -486,4 +559,28 @@ pub enum TransportEvent {
     ControlText(String),
     /// Non-fatal diagnostic notice or server warning.
     Notice(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_choice_is_known_by_the_name_it_is_saved_under() {
+        for choice in [
+            TransportChoice::Automatic,
+            TransportChoice::WebTransport,
+            TransportChoice::WebRtc,
+            TransportChoice::WebSockets,
+        ] {
+            assert_eq!(TransportChoice::parse(choice.as_str()), Some(choice));
+            let saved = serde_json::to_value(choice).expect("a value");
+            assert_eq!(saved, choice.as_str());
+        }
+        assert_eq!(
+            TransportChoice::parse(" WebRTC"),
+            Some(TransportChoice::WebRtc)
+        );
+        assert_eq!(TransportChoice::parse("udp"), None);
+    }
 }

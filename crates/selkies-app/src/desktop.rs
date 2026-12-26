@@ -25,6 +25,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use selkies_client_core::carrier::Carrier;
 use selkies_client_core::decode::{
     AutoVideoDecoder, DecodedFrame, StillOverlayCompositor, VideoDecoder as _,
 };
@@ -34,7 +35,6 @@ use selkies_client_core::input::{
 };
 use selkies_client_core::monitors::{DisplayGeometry, PRIMARY_DISPLAY_ID, SECONDARY_DISPLAY_ID};
 use selkies_client_core::transport::NativeTransport;
-use selkies_client_core::ws::WsTransport;
 use selkies_client_core::{
     ClientConfig, DisplayPosition, StillTileUpdate, TlsPolicy, TransportEvent,
 };
@@ -651,7 +651,7 @@ impl DesktopApp {
         let (still_tx, still_rx) = mpsc::channel::<StillTileUpdate>(32);
 
         self.front.runtime().spawn(async move {
-            let Ok(ws) = WsTransport::connect(config).await else {
+            let Ok(ws) = Carrier::connect(config).await else {
                 return;
             };
             let ws = Arc::new(ws);

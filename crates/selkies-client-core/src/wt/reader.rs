@@ -218,6 +218,7 @@ impl Reader {
                     let silent = now - heard >= if was { QUIET } else { SILENT };
                     self.silence.send_if_modified(|said| std::mem::replace(said, silent) != silent);
                 }
+                () = self.inbox.closed() => return Err(Ended.into()),
                 // The CONNECT stream ends with the session.
                 ended = connect.read_chunk(1024, true) => {
                     if !matches!(ended, Ok(Some(_))) {

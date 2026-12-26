@@ -13,6 +13,7 @@
 //! dual-monitor topology ([`monitors`]), and authenticated Selkies REST APIs ([`http`]).
 
 pub mod audio;
+pub mod carrier;
 pub mod decode;
 pub mod http;
 pub mod input;
@@ -28,8 +29,8 @@ pub use selkies_ui::contract::TransportKind;
 pub use transport::{NativeTransport, TransportCapabilities, connect_transport};
 pub use types::{
     AudioPacket, AuthConfig, ClientConfig, ClientCoreError, DisplayPosition, EncodedJpegStripe,
-    EncodedVideoFrame, MemoryPinStore, PathPacingHint, Result, StillTileUpdate, TlsPinStore,
-    TlsPolicy, TransportEvent, VideoCodec,
+    EncodedVideoFrame, InUse, MemoryPinStore, PathPacingHint, Result, StillTileUpdate, TlsPinStore,
+    TlsPolicy, TransportChoice, TransportEvent, VideoCodec, Wire,
 };
 
 /// Validates a client-supplied display identifier against the Selkies display-ID rule

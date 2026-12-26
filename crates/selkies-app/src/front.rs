@@ -32,6 +32,7 @@ use png::{
     ColorType as PngColorType, Decoder as PngDecoder, Limits as PngLimits,
     Transformations as PngTransformations,
 };
+use selkies_client_core::carrier::{self, Carrier};
 use selkies_client_core::decode::{
     AutoVideoDecoder, DecodedFrame, PixelFormat, StillOverlayCompositor, VideoDecoder as _,
 };
@@ -41,10 +42,9 @@ use selkies_client_core::input::{
 };
 use selkies_client_core::monitors::{DisplayGeometry, DualMonitorTopology, PRIMARY_DISPLAY_ID};
 use selkies_client_core::transport::NativeTransport;
-use selkies_client_core::ws::WsTransport;
 use selkies_client_core::{
     AudioPacket, AuthConfig, ClientConfig, DisplayPosition, EncodedJpegStripe, EncodedVideoFrame,
-    PathPacingHint, TlsPinStore, TlsPolicy, TransportEvent,
+    InUse, PathPacingHint, TlsPinStore, TlsPolicy, TransportChoice, TransportEvent,
 };
 use selkies_sealskin::{
     Application, ApplicationKey, LaunchRequest, LaunchSimpleRequest, LaunchUrlRequest,
@@ -242,6 +242,7 @@ enum SessionCommand {
         catalog_url: Option<String>,
     },
     SetRecording(bool),
+    ChooseTransport(TransportChoice),
     Disconnect,
 }
 
@@ -263,6 +264,7 @@ enum SessionUpdate {
     },
     ConnectionFailed(String),
     ConnectionChanged(ConnectionStatus),
+    InUse(InUse),
     RoleChanged(SessionRole),
     ViewerGrantsChanged(ViewerGrants),
     ServerSettings(Map<String, Value>),
@@ -324,7 +326,7 @@ enum SealSkinUpdate {
     LaunchReady {
         app_id: String,
         session_id: Option<String>,
-        config: ClientConfig,
+        config: Box<ClientConfig>,
     },
     LaunchFailed {
         app_id: String,
@@ -402,6 +404,8 @@ pub struct FrontController {
     pub latest_video: Option<DecodedFrame>,
     /// Pending SealSkin launch configuration when started via `--sealskin` or handoff.
     pub sealskin_launch: Option<SealSkinLaunchConfig>,
+    /// What carries the session, beside what the user chose, for the interface to show.
+    pub transport_in_use: Option<InUse>,
     runtime: Arc<Runtime>,
     session: Option<ActiveSession>,
     sealskin_client: Option<Arc<SealSkinClient>>,
@@ -517,6 +521,7 @@ impl FrontController {
             pin_store,
             latest_video: None,
             sealskin_launch: None,
+            transport_in_use: None,
             runtime,
             session: None,
             sealskin_client: None,
@@ -995,7 +1000,7 @@ impl FrontController {
                                 .send(SealSkinUpdate::LaunchReady {
                                     app_id,
                                     session_id,
-                                    config: cfg,
+                                    config: Box::new(cfg),
                                 })
                                 .await;
                         }
@@ -1021,7 +1026,7 @@ impl FrontController {
         });
     }
 
-    /// Starts an asynchronous WebSockets streaming session using `config` with persistent TOFU
+    /// Starts an asynchronous streaming session using `config` with persistent TOFU
     /// certificate pinning via [`Self::pin_store`].
     pub fn connect_direct(&mut self, mut config: ClientConfig) {
         self.disconnect();
@@ -1042,6 +1047,11 @@ impl FrontController {
         config.initial_width = aligned_w;
         config.initial_height = aligned_h;
         config.display_scale = self.topology.primary().scale_factor;
+
+        if config.transport_choice == TransportChoice::Automatic {
+            config.transport_choice = self.vault.prefs.transport_choice;
+        }
+        self.transport_in_use = None;
 
         let endpoint_label = config.endpoint.clone();
         self.stream_title = format!("Selkies - {endpoint_label}");
@@ -1410,7 +1420,7 @@ impl FrontController {
                                         .send(SealSkinUpdate::LaunchReady {
                                             app_id: label,
                                             session_id: Some(sid),
-                                            config: cfg,
+                                            config: Box::new(cfg),
                                         })
                                         .await;
                                 }
@@ -1579,6 +1589,16 @@ impl FrontController {
                         format!("SealSkin launch queued for {app_id}"),
                         2500,
                     );
+                }
+            }
+            "transport" => {
+                if let Some(choice) = value.as_str().and_then(TransportChoice::parse) {
+                    self.vault.prefs.transport_choice = choice;
+                    let _ = self.vault.save_prefs();
+                    if let Some(session) = &self.session {
+                        let command = SessionCommand::ChooseTransport(choice);
+                        let _ = session.cmd_tx.try_send(command);
+                    }
                 }
             }
             "framerate" => {
@@ -1796,7 +1816,7 @@ impl FrontController {
                     format!("SealSkin session ready for {app_id}"),
                     2500,
                 );
-                self.connect_direct(config);
+                self.connect_direct(*config);
                 self.active_sealskin_session_id = session_id;
                 true
             }
@@ -1940,6 +1960,12 @@ impl FrontController {
                     }
                     ConnectionStatus::Connecting | ConnectionStatus::Reconnecting => {}
                 }
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::InUse(in_use) => {
+                self.ui.state.snapshot.transport = carrier::kind(in_use.wire);
+                self.transport_in_use = Some(in_use);
                 self.ui.mark_dirty();
                 true
             }
@@ -3127,7 +3153,7 @@ fn run_video_decode_thread(
     }
 }
 
-/// Background Tokio task owning `WsTransport`, `SelkiesHttpClient`, and the dedicated OS video
+/// Background Tokio task owning the [`Carrier`], `SelkiesHttpClient`, and the dedicated OS video
 /// decode thread handle.
 async fn run_background_session(
     config: ClientConfig,
@@ -3138,8 +3164,8 @@ async fn run_background_session(
 ) {
     let endpoint = config.endpoint.clone();
     let http_client = SelkiesHttpClient::new(&config).ok();
-    let transport = match WsTransport::connect(config).await {
-        Ok(ws) => Arc::new(ws),
+    let transport = match Carrier::connect(config).await {
+        Ok(carrier) => Arc::new(carrier),
         Err(err) => {
             let _ = update_tx
                 .send(SessionUpdate::ConnectionFailed(err.to_string()))
@@ -3238,6 +3264,9 @@ async fn run_background_session(
                         .send(SessionUpdate::ConnectionChanged(status))
                         .await;
                 }
+                TransportEvent::InUse(in_use) => {
+                    let _ = rx_updates.send(SessionUpdate::InUse(in_use)).await;
+                }
                 TransportEvent::RoleChanged(role) => {
                     let _ = rx_updates.send(SessionUpdate::RoleChanged(role)).await;
                 }
@@ -3296,6 +3325,14 @@ async fn run_background_session(
                     }
                     Some(SessionCommand::SendSettings(map)) => {
                         let _ = transport.send_settings(map).await;
+                    }
+                    Some(SessionCommand::ChooseTransport(choice)) => {
+                        let (chooser, tx) = (Arc::clone(&transport), update_tx.clone());
+                        tokio::spawn(async move {
+                            if let Err(err) = chooser.choose(choice).await {
+                                let _ = tx.send(SessionUpdate::Notice(err.to_string())).await;
+                            }
+                        });
                     }
                     Some(SessionCommand::BrowseFiles(path)) => {
                         if let Some(http) = http_client.clone() {

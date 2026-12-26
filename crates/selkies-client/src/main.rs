@@ -22,7 +22,7 @@ use selkies_app::handlers::{
     HandlerOptions, HandoffIntent, parse_handoff_file, parse_handoff_url, register_handlers,
     unregister_handlers,
 };
-use selkies_client_core::{AuthConfig, ClientConfig};
+use selkies_client_core::{AuthConfig, ClientConfig, TransportChoice};
 use selkies_sealskin::ServerProfile;
 use selkies_ui::agent::{dispatch_line, format_reply_line};
 use selkies_ui::contract::{UI_ABI_VERSION, UiShellId};
@@ -76,6 +76,8 @@ fn usage_text() -> String {
          \x20 --password <pass>         HTTP Basic password for --connect\n\
          \x20 --token <tok>             Session token for --connect\n\
          \x20 --display <id>            Target display ID (default: primary)\n\
+         \x20 --transport <automatic|webtransport|webrtc|websockets>\n\
+         \x20                           Transport wanted for --connect (default: the server's)\n\
          \x20 --pin <sha256:...>        Pin exact server TLS certificate SHA-256 fingerprint\n\
          \x20 --app-key <key>           SealSkin Application Key for --sealskin\n\
          \x20 --key-file <path>         SealSkin Key-File E2EE v2 path for --sealskin\n\
@@ -127,6 +129,7 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
     let mut token: Option<String> = None;
     let mut display_id: Option<String> = None;
     let mut tls_pin: Option<String> = None;
+    let mut transport: Option<TransportChoice> = None;
     let mut app_key: Option<String> = None;
     let mut key_file: Option<PathBuf> = None;
     let mut launch_app: Option<String> = None;
@@ -178,6 +181,12 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
                     return Err(format!("invalid --display value: {val:?}"));
                 }
                 display_id = Some(val);
+            }
+            "--transport" => {
+                let val = next_value(&mut args, "--transport")?;
+                let choice = TransportChoice::parse(&val);
+                transport =
+                    Some(choice.ok_or_else(|| format!("invalid --transport value: {val:?}"))?);
             }
             "--pin" => {
                 tls_pin = Some(next_value(&mut args, "--pin")?);
@@ -324,6 +333,10 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
         if tls_pin.is_some() {
             cfg.tls_fingerprint = tls_pin;
         }
+    }
+
+    if let (Some(cfg), Some(choice)) = (direct_connect.as_mut(), transport) {
+        cfg.transport_choice = choice;
     }
 
     if let Some(url) = sealskin_url {

@@ -23,7 +23,7 @@ use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use aws_lc_rs::rand as lc_rand;
 use parking_lot::RwLock;
 use selkies_client_core::input::{GrabKey, GrabPreset, GrabShortcut};
-use selkies_client_core::{AuthConfig, TlsPinStore};
+use selkies_client_core::{AuthConfig, TlsPinStore, TransportChoice};
 use selkies_ui::contract::UiShellId;
 use selkies_ui::state::{ActivatorEdge, SavedHost, SealSkinAuthKind};
 use serde::{Deserialize, Serialize};
@@ -124,6 +124,9 @@ pub struct ClientPreferences {
     /// User-dragged activator position, if customized.
     #[serde(default)]
     pub activator_pos: Option<ActivatorPosition>,
+    /// Transport the user wants sessions carried by.
+    #[serde(default)]
+    pub transport_choice: TransportChoice,
     /// Saved direct Selkies host bookmarks.
     #[serde(default)]
     pub saved_hosts: Vec<SavedHost>,
@@ -147,6 +150,7 @@ impl Default for ClientPreferences {
             theme_dark: true,
             grab_shortcut: default_grab_shortcut(),
             activator_pos: None,
+            transport_choice: TransportChoice::Automatic,
             saved_hosts: Vec::new(),
             sealskin_profiles: Vec::new(),
         }

@@ -28,7 +28,7 @@ use log::{debug, warn};
 use parking_lot::{Mutex, RwLock};
 use selkies_ui::contract::{ConnectionStatus, TelemetrySnapshot, TransportKind, ViewerGrants};
 use serde_json::{Map, Value};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_websockets::{ClientBuilder, CloseCode, Connector, Limits, Message};
 use url::Url;
@@ -189,6 +189,9 @@ pub fn build_initial_settings(config: &ClientConfig) -> Map<String, Value> {
         map.insert("video_bitrate".to_owned(), Value::from(bitrate));
     }
     map.insert("audioRedundancy".to_owned(), Value::Bool(true));
+    if !config.client_id.is_empty() {
+        map.insert("tabId".to_owned(), Value::String(config.client_id.clone()));
+    }
     map
 }
 
@@ -317,6 +320,37 @@ fn format_frame_ack(frame_id: u16, held_ms: f32, sent_ms: f64, received_bytes: u
     format!("CLIENT_FRAME_ACK {frame_id} {clamped_held:.1} {sent_ms:.1} {received_bytes}")
 }
 
+/// How a session ended.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Ending {
+    /// Without a word: the network, or a server that died.
+    #[default]
+    Broken,
+    /// With the server's close.
+    Closed { code: u16, reason: String },
+    /// With the server's `KILL`, which says why.
+    Killed(String),
+}
+
+impl Ending {
+    /// Why there is no coming back, where there is none: the session was taken elsewhere or refused.
+    #[must_use]
+    pub fn for_good(&self) -> Option<String> {
+        match self {
+            Self::Killed(reason) => Some(reason.clone()),
+            Self::Closed { code, reason } => {
+                let taken = reason.to_ascii_lowercase().contains("superseded");
+                (*code == 4001 || taken).then(|| reason.clone())
+            }
+            Self::Broken => None,
+        }
+    }
+}
+
+/// The number of the ping by whose echo a session knows that all before it was read; no other ping
+/// has it.
+const DRAIN_PING: u64 = 9_007_199_254_740_991;
+
 /// Shared synchronization and telemetry state accessed by the handle and background tasks.
 struct SessionShared {
     status: RwLock<ConnectionStatus>,
@@ -327,6 +361,8 @@ struct SessionShared {
     frame_ack: Mutex<FrameAckState>,
     /// Whether the link says when a frame arrived whole, which is then what is acknowledged.
     tells_arrivals: bool,
+    ending: Mutex<Ending>,
+    drained: Notify,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -483,6 +519,8 @@ impl WsTransport {
             viewer_grants: Mutex::new(ViewerGrants::default()),
             frame_ack: Mutex::new(FrameAckState::default()),
             tells_arrivals,
+            ending: Mutex::default(),
+            drained: Notify::new(),
             shutdown_tx,
         });
 
@@ -511,6 +549,21 @@ impl WsTransport {
             tasks: AsyncMutex::new(Some(TaskHandles { reader, writer })),
             silent,
         })
+    }
+
+    /// How the session ended, once it has.
+    #[must_use]
+    pub fn ending(&self) -> Ending {
+        self.shared.ending.lock().clone()
+    }
+
+    /// Waits until the server has read everything sent before, or for `most`.
+    pub async fn drained(&self, most: Duration) {
+        let echoed = self.shared.drained.notified();
+        let ping = OutboundCommand::RawText(format!("_sent,{DRAIN_PING}"));
+        if self.outbound_tx.send(ping).await.is_ok() {
+            let _ = tokio::time::timeout(most, echoed).await;
+        }
     }
 
     /// Whether the path has gone silent, on a link that finds that out.
@@ -808,6 +861,11 @@ async fn run_reader_task(
                     }
                     Some(Ok(Incoming::Message(msg))) => {
                         if msg.is_close() {
+                            let said = msg.as_close().map(|(code, reason)| Ending::Closed {
+                                code: code.into(),
+                                reason: reason.to_owned(),
+                            });
+                            *shared.ending.lock() = said.unwrap_or_default();
                             terminal_status = ConnectionStatus::Disconnected;
                             break;
                         }
@@ -1050,6 +1108,10 @@ async fn handle_control_text(
             }
             true
         }
+        ServerControlAction::SentEcho(DRAIN_PING) => {
+            shared.drained.notify_waiters();
+            true
+        }
         ServerControlAction::SentEcho(seq) => {
             shared.telemetry.lock().note_pong_received(seq);
             true
@@ -1151,6 +1213,7 @@ async fn handle_control_text(
                 .is_ok()
         }
         ServerControlAction::ServerKill(reason) => {
+            *shared.ending.lock() = Ending::Killed(reason.clone());
             let _ = event_tx.send(TransportEvent::Notice(reason)).await;
             false
         }
