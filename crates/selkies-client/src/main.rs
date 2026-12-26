@@ -12,6 +12,10 @@
 //! `--open-file`, registers or removes opt-in OS URL/MIME handlers via `--register-handlers` /
 //! `--unregister-handlers`, and preserves the headless NDJSON `--agent` UI automation loop.
 
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod console;
+
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -355,11 +359,12 @@ fn next_value<'a>(args: &mut impl Iterator<Item = &'a str>, flag: &str) -> Resul
 }
 
 fn main() -> ExitCode {
+    console::attach();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let action = match parse_cli(args.iter().map(String::as_str)) {
         Ok(a) => a,
         Err(err) => {
-            eprintln!("{err}");
+            console::fail(&err);
             return ExitCode::FAILURE;
         }
     };
@@ -446,7 +451,7 @@ fn main() -> ExitCode {
                 match selkies_app::desktop::run_desktop_app(cfg) {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(err) => {
-                        eprintln!("selkies-client error: {err}");
+                        console::fail(&format!("selkies-client error: {err}"));
                         ExitCode::FAILURE
                     }
                 }

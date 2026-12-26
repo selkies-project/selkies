@@ -38,6 +38,12 @@ use selkies_client_core::ws::WsTransport;
 use selkies_client_core::{
     ClientConfig, DisplayPosition, StillTileUpdate, TlsPolicy, TransportEvent,
 };
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_family = "wasm"
+)))]
 use selkies_ui::batch::UiFrame;
 #[cfg(not(any(
     target_os = "android",
@@ -78,7 +84,7 @@ use winit::event::{
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode as WinitKeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{
-    CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, ResizeDirection, Window,
+    CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, Icon, ResizeDirection, Window,
     WindowAttributes, WindowId,
 };
 
@@ -196,6 +202,7 @@ struct PrimaryWindow {
     window: Arc<Window>,
     renderer: WindowRenderer,
     chrome: ChromeState,
+    #[cfg(not(target_os = "macos"))]
     cached_ui_frame: Option<UiFrame>,
     ui_surface: Option<CpuSurface>,
     chrome_rgba: Vec<u8>,
@@ -597,7 +604,7 @@ impl DesktopApp {
         direction: DisplayPosition,
         mut config: ClientConfig,
     ) {
-        let attrs = Window::default_attributes()
+        let attrs = window_identity(Window::default_attributes())
             .with_title("Selkies - Display 2")
             .with_decorations(false)
             .with_resizable(true)
@@ -1542,7 +1549,7 @@ impl ApplicationHandler for DesktopApp {
         if self.primary.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        let attrs = window_identity(Window::default_attributes())
             .with_title(self.front.stream_title())
             .with_decorations(false)
             .with_resizable(true)
@@ -1585,6 +1592,7 @@ impl ApplicationHandler for DesktopApp {
             window,
             renderer,
             chrome,
+            #[cfg(not(target_os = "macos"))]
             cached_ui_frame: None,
             ui_surface: None,
             chrome_rgba: Vec::new(),
@@ -1762,6 +1770,29 @@ pub fn run_desktop_app(config: DesktopLaunchConfig) -> Result<(), DesktopError> 
     event_loop
         .run_app(&mut app)
         .map_err(|e| DesktopError::EventLoop(e.to_string()))
+}
+
+/// Marks a window as the program's, for the taskbar: on Linux the name of its desktop entry
+/// (`infra/client/selkies-client.desktop`), whatever file the program was started as, and the
+/// icon where a window brings its own (X11 and Windows; elsewhere the entry or the bundle has it).
+pub fn window_identity(attrs: WindowAttributes) -> WindowAttributes {
+    #[cfg(target_os = "linux")]
+    let attrs = {
+        // The name is one for X11 and Wayland, whichever trait sets it
+        use winit::platform::x11::WindowAttributesExtX11 as _;
+        attrs.with_name("selkies-client", "selkies-client")
+    };
+    attrs.with_window_icon(window_icon())
+}
+
+fn window_icon() -> Option<Icon> {
+    let icon = include_bytes!("../assets/icon.png");
+    let mut reader = png::Decoder::new(std::io::Cursor::new(&icon[..]))
+        .read_info()
+        .ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    let frame = reader.next_frame(&mut pixels).ok()?;
+    Icon::from_rgba(pixels, frame.width, frame.height).ok()
 }
 
 fn apply_cursor_grab(window: &Window, grabbed: bool, current: &mut bool) {
@@ -1976,5 +2007,15 @@ fn map_winit_key_to_grab_and_keysym(event: &KeyEvent) -> Option<(GrabKey, u32)> 
             Some((GrabKey::Char(ch).normalized(), ks))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_has_the_programs_icon() {
+        assert!(window_icon().is_some());
     }
 }
