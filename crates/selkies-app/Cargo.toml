@@ -81,7 +81,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Memory",
     "Win32_System_Power",
     "Win32_System_Threading",
+    "Win32_UI_Controls",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Pointer",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -103,7 +105,17 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "UIApplication", "UIPasteboard", "UIResponder"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSPasteboard", "NSResponder"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSEvent",
+    "NSPasteboard",
+    "NSResponder",
+    "NSView",
+    "NSWindow",
+    "block2",
+    "objc2-core-foundation",
+] }
 block2 = "0.6"
 dispatch2 = "0.3"
 objc2-av-foundation = { version = "0.3", default-features = false, features = [
@@ -121,10 +133,11 @@ objc2-av-foundation = { version = "0.3", default-features = false, features = [
     "objc2-core-video",
 ] }
 objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMSampleBuffer", "objc2-core-video"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSDictionary", "NSEnumerator", "NSError", "NSObject", "NSProcessInfo", "NSString", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSObject", "NSProcessInfo", "NSString", "NSValue"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["event"] }
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 x11-dl = "2.21"

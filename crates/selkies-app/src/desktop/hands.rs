@@ -16,8 +16,9 @@
 //! interface or which display ([`across`]) the pointer is over by then, and a window that loses the
 //! focus lets go of it.
 //!
-//! A pen is what winit makes of it: on Windows a finger, whose pressure a finger may have too, on X11
-//! the pointer, and on Wayland nothing, as winit knows no tablets there.
+//! A pen is one where the session has a tablet ([`pens`]). Elsewhere it is what winit makes of it, a
+//! finger on Windows and the pointer on X11 and macOS, and on Wayland the pointer that [`pens`]
+//! makes of it, as winit knows no tablets there.
 
 use std::collections::{HashMap, HashSet};
 
@@ -25,6 +26,7 @@ use selkies_client_core::input::fingers::Point;
 use selkies_client_core::input::{FingerPhase, Fingers, Turn, Way, Wheel};
 
 use super::across::{Pane, across};
+use super::pens::Pens;
 use super::*;
 
 /// The hands in every window.
@@ -34,13 +36,14 @@ pub(super) struct Hands {
     /// The fingers that are not the interface's, by window, until the system says they are gone.
     landed: HashSet<(WindowId, u64)>,
     wheels: HashMap<WindowId, Wheel>,
+    pub(super) pens: Pens,
 }
 
 /// A window that shows a display.
-struct View {
+pub(super) struct View {
     /// Its size in points, and its scale.
-    size: (f32, f32),
-    scale: f32,
+    pub(super) size: (f32, f32),
+    pub(super) scale: f32,
     /// Where the pointer is, in points, and the buttons it holds in the session.
     pointer: Point,
     buttons: u32,
@@ -57,7 +60,7 @@ pub(crate) const fn turned(delta: MouseScrollDelta, phase: TouchPhase) -> Turn {
 
 impl DesktopApp {
     /// The window `id` as it shows a display; `None` for the primary while it shows no session.
-    fn view(&self, id: WindowId) -> Option<View> {
+    pub(super) fn view(&self, id: WindowId) -> Option<View> {
         let (window, pointer, buttons) = match (&self.primary, self.secondaries.get(&id)) {
             (_, Some(sec)) => (&sec.window, sec.pointer_logical, sec.mouse_buttons),
             (Some(p), None) if p.window.id() == id && self.front.mode == FrontMode::Streaming => {
@@ -125,7 +128,7 @@ impl DesktopApp {
     }
 
     /// The pixel of its display a point of window `id` is on, or a neighbor's where a drag left it.
-    fn pixel(&self, id: WindowId, view: &View, at: Point) -> Option<(i32, i32)> {
+    pub(super) fn pixel(&self, id: WindowId, view: &View, at: Point) -> Option<(i32, i32)> {
         if let Some(on) = self.crossed(id, view, at) {
             return Some(on);
         }
@@ -171,7 +174,7 @@ impl DesktopApp {
     }
 
     /// Tell the server on the connection of window `id`'s display.
-    fn say(&self, id: WindowId, verbs: impl IntoIterator<Item = String>) {
+    pub(super) fn say(&self, id: WindowId, verbs: impl IntoIterator<Item = String>) {
         for verb in verbs {
             match self.secondaries.get(&id) {
                 Some(sec) => self.front.tell(&sec.id, &sec.display, verb),
@@ -196,7 +199,7 @@ impl DesktopApp {
     }
 
     /// Whether the interface or the window's bar has what is at `at`.
-    fn covered(&self, id: WindowId, at: Point) -> bool {
+    pub(super) fn covered(&self, id: WindowId, at: Point) -> bool {
         !self.secondaries.contains_key(&id)
             && self.front.ui.hit_test(at.0, at.1) != HitResult::PassThrough
     }
@@ -221,6 +224,9 @@ impl DesktopApp {
         id: WindowId,
         event: &WindowEvent,
     ) -> bool {
+        if self.made_by_pen(id, event) {
+            return true;
+        }
         match event {
             WindowEvent::Touch(touch) => self.finger(event_loop, id, touch),
             WindowEvent::CursorMoved { position, .. } => {
@@ -287,6 +293,7 @@ impl DesktopApp {
 
     /// Let go of all that window `id` holds in the session.
     fn let_go(&mut self, id: WindowId) {
+        self.lift_pen(id);
         if let Some(fingers) = self.hands.fingers.get_mut(&id) {
             let said = fingers.cancel();
             self.say(id, said);
@@ -302,6 +309,7 @@ impl DesktopApp {
     pub(super) fn leave(&mut self, id: WindowId) {
         let fingers = self.hands.fingers.get(&id).is_some_and(Fingers::any);
         let holds = fingers || self.view(id).is_some_and(|view| view.buttons != 0);
+        self.forget_pen(id);
         self.let_go(id);
         self.hands.fingers.remove(&id);
         self.hands.wheels.remove(&id);
@@ -390,7 +398,8 @@ impl DesktopApp {
     }
 
     /// Say what the fingers owe by `now`: the end of a click, a long press, the contacts again.
-    pub(super) fn tick_hands(&mut self, now: Instant) {
+    pub(super) fn tick_hands(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
+        self.tick_pens(event_loop);
         // Without a picture to hold anything on, what was held is let go of where the pointer is.
         if self.front.mode != FrontMode::Streaming
             && let Some(p) = self.primary.as_mut()

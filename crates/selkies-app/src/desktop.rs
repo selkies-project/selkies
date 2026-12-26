@@ -91,6 +91,7 @@ mod beside;
 mod due;
 mod gaming;
 pub(crate) mod hands;
+mod pens;
 
 /// Default logical width of the primary desktop window.
 const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
@@ -2314,6 +2315,7 @@ impl ApplicationHandler for DesktopApp {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.keep_place();
+        self.hands.pens.close();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -2433,7 +2435,7 @@ impl ApplicationHandler for DesktopApp {
         if let Some(why) = self.audio.take_unheard() {
             self.front.say_unheard(&why);
         }
-        self.tick_hands(now);
+        self.tick_hands(event_loop, now);
         self.tick_game();
 
         event_loop.set_control_flow(self.next_turn(now, steps));
