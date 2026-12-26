@@ -149,10 +149,7 @@ impl Keymap {
             num_lock: 0,
             scroll_lock: 0,
         };
-        keymap.read_modifier_map(
-            &modifiers.keycodes,
-            modifiers.keycodes_per_modifier() as usize,
-        );
+        keymap.read_modifier_map(&modifiers.keycodes, modifiers.keycodes_per_modifier() as usize);
         Ok(keymap)
     }
 
