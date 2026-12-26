@@ -448,6 +448,7 @@ type SocketWorkerMessage =
   | { type: 'audioTick' | 'open' | 'error' }
   | { type: 'pagePong'; key: number }
   | { type: 'webtransport'; outcome: WebTransportOutcome }
+  | { type: 'silence'; silent: boolean }
   | ({ type: 'close' } & SocketClose);
 
 /** A decoded JPEG stripe: a frame or a bitmap, closed once drawn, or an image, which has nothing to close. */
@@ -455,6 +456,9 @@ type StripeImage =
   | (VideoFrame & { width?: undefined; height?: undefined })
   | (ImageBitmap & { displayWidth?: undefined; displayHeight?: undefined })
   | (HTMLImageElement & { displayWidth?: undefined; displayHeight?: undefined; close?: undefined });
+
+/** The number of the ping `WorkerWebSocket.drained` sends, which no page's has. */
+const DRAIN_PING = -1;
 
 /** What the socket worker asks the server for a WebTransport session with (`openWebTransport`). */
 interface WebTransportAsk {
@@ -465,6 +469,8 @@ interface WebTransportAsk {
   patience: number;
   /** Whether this page has had one: a server not reached is then waited for rather than asked for a WebSocket. */
   again: boolean;
+  /** Whether the session is a trial beside the socket in use: it has to show that its path holds, then waits for `take`, and no WebSocket is opened for it. */
+  trial?: boolean;
 }
 
 /**
@@ -491,6 +497,24 @@ let changingTransport = false;
 const WEBTRANSPORT_PATIENCE_MS = 1500;
 /** The longest an attempt at one takes, its offer and twice that patience (`openWebTransport`). */
 const WEBTRANSPORT_ATTEMPT_MS = 6000;
+/**
+ * How long a page that fell back to the WebSocket waits before it tries a
+ * session beside it (`planTrial`), twice as long after each trial up to the
+ * longest wait. Only a session that held for WEBTRANSPORT_HELD_MS starts the
+ * waits over, so a network that keeps cutting them has the page go over less
+ * and less often.
+ */
+const WEBTRANSPORT_TRIAL_MS = 10_000;
+const WEBTRANSPORT_TRIAL_MAX_MS = 600_000;
+const WEBTRANSPORT_HELD_MS = 300_000;
+let webTransportWait = WEBTRANSPORT_TRIAL_MS;
+/** How long the socket gone over from may take to say it has nothing more to send, and how long its stream may run on beside the next one's. */
+const GO_OVER_DRAIN_MS = 1000;
+const GO_OVER_MS = 3000;
+/** How soon a socket is asked for again beside a silent session, where the server was not reached. */
+const BESIDE_AGAIN_MS = 500;
+/** The clipboard contents being sent, whose pieces all have to go down one socket. */
+let clipboardSends = 0;
 
 /**
  * The session socket as the client drives it: a `WebSocket`, or the
@@ -525,6 +549,8 @@ interface SessionSocket {
   resetVideoAck?(): void;
   /** Has the worker send a page's ping, numbered on its own counter. */
   ping?(key: number): void;
+  /** Told that a WebTransport session went silent, or speaks again. */
+  onsilence?: ((silent: boolean) => void) | null;
 }
 let websocket: SessionSocket | null;
 const pagePings = createPagePings();
@@ -865,6 +891,8 @@ const AUDIO_RELAY_CEILING_MS = 80;
  */
 type AudioPath = 'wide' | 'narrowed' | 'starved';
 const AUDIO_PATH_HOLD_MS = 1000;
+/** How long a socket's sound has to be still before the next one's is taken whatever its packets say. */
+const AUDIO_LINE_OVER_MS = 60;
 const AUDIO_STARVED_CEILING_MS = 270;
 /** When the page's own reader last joined a piece marked starved, and narrowed (the socket worker keeps its own). */
 let pageStarvedAt = -Infinity, pageNarrowedAt = -Infinity;
@@ -3024,13 +3052,19 @@ self.onmessage = (e) => {
     wireChromium = !!m.chromium;
     wireAvcc = !!m.avcc;
     wireFullRange = !!m.fullRange;
-    // Another socket: the last one's port is let go, its frames stale, and the
-    // counts start over under the page's generation for this wiring.
-    if (wirePort && wirePort !== m.port) wirePort.onmessage = null;
+    // Another socket: the counts start over under the page's generation for
+    // this wiring, and the last one's port is let go, its frames stale, with
+    // the first message of the new one, up to which its stream may run on.
     wireGen = m.gen || 0;
     wireChunks = 0; wireFrames = 0; wireLastId = -1; presentedFrames = 0;
-    wirePort = m.port;
-    m.port.onmessage = (ev) => onWire(ev.data);
+    wirePort ??= m.port;
+    m.port.onmessage = (ev) => {
+      if (wirePort !== m.port) {
+        if (wirePort) wirePort.onmessage = null;
+        wirePort = m.port;
+      }
+      onWire(ev.data);
+    };
     startWireStats();
     return;
   }
@@ -6850,6 +6884,7 @@ async function sendClipboardData(data: string | ArrayBuffer | Uint8Array, mimeTy
         return;
     }
     let transferAborted = false;
+    clipboardSends++;
     await sendClipboardChunked(dataBytes, mimeType, {
         worker: clipboardWorker,
         send: (m: string): void => websocket!.send(m),
@@ -6865,7 +6900,7 @@ async function sendClipboardData(data: string | ArrayBuffer | Uint8Array, mimeTy
         },
         chunkRawBytes: CLIPBOARD_CHUNK_SIZE,
         nextTid: (): number => ++clipboardTransferCounter,
-    });
+    }).finally((): void => { clipboardSends--; });
     if (!isNewest()) {
         skip('replaced by a newer copy', 'clipboardSkipSendFailed');
     } else if (!transferAborted && websocket.readyState === WebSocket.OPEN) {
@@ -7771,6 +7806,8 @@ let pieces = [];
 // acked as they arrive (onarrival) rather than in their turn; and whether the
 // page closed the socket while one was still being opened.
 let apart = false, closed = false;
+// A trial beside the page's socket, which waits for the page to take it.
+let trial = null;
 let sentSeq = 0, probeSeq = 0, probeMark = -1, probeAt = 0;
 const pings = new Map();
 function send(data) {
@@ -7937,25 +7974,31 @@ self.onmessage = (e) => {
     // The WebSocket is opened once the session is given up, never beside it:
     // each would claim the display.
     const { offer, headers, patience, again } = m.webtransport;
-    openWebTransport(offer, headers, patience).then(({ session, outcome }) => {
+    const lost = () => { self.postMessage({ type: 'close', code: 1006, reason: '', wasClean: false }); };
+    openWebTransport(offer, headers, patience, !!m.webtransport.trial).then(({ session, outcome }) => {
       if (closed) { if (session) session.close(); return; }
-      self.postMessage({ type: 'webtransport', outcome });
-      if (outcome === 'unreached' && again) {
-        self.postMessage({ type: 'close', code: 1006, reason: '', wasClean: false });
-        return;
+      if (session && m.webtransport.trial) {
+        trial = session;
+        session.onclose = lost;
       }
+      self.postMessage({ type: 'webtransport', outcome });
+      if (trial) return;
+      if ((outcome === 'unreached' && again) || m.webtransport.trial) { lost(); return; }
       if (!session) { connect(); return; }
-      ws = session;
-      apart = true;
-      attach();
-      ws.onopen();
-      session.listen();
+      start(session);
     });
+    return;
+  }
+  if (m.type === 'take') {
+    if (!trial) return;
+    const session = trial;
+    session.begin().then(() => { trial = null; start(session); }).catch(() => { if (session.onclose) session.onclose(); });
     return;
   }
   if (!ws) {
     if (m.type === 'close' && !closed) {
       closed = true;
+      if (trial) { trial.onclose = null; trial.close(); }
       self.postMessage({ type: 'close', code: 1006, reason: '', wasClean: false });
     }
     return;
@@ -7973,6 +8016,13 @@ self.onmessage = (e) => {
   }
   if (m.type === 'close') { try { ws.close(m.code, m.reason); } catch (err) {} return; }
 };
+function start(session) {
+  ws = session;
+  apart = true;
+  attach();
+  ws.onopen();
+  session.listen();
+}
 function attach() {
     ws.binaryType = 'arraybuffer';
     sentBytes = 0; gone = 0; busySince = -1; probeMark = -1; receivedBytes = 0; pieces = [];
@@ -7983,10 +8033,13 @@ function attach() {
       self.postMessage({ type: 'close', code: ev.code, reason: ev.reason, wasClean: ev.wasClean });
       ws = null;
     };
-    if (apart) ws.onarrival = (d, newest) => {
-      receivedBytes += d.byteLength;
-      if (newest) noteVideo(d);
-    };
+    if (apart) {
+      ws.onarrival = (d, newest) => {
+        receivedBytes += d.byteLength;
+        if (newest) noteVideo(d);
+      };
+      ws.onsilence = (silent) => { self.postMessage({ type: 'silence', silent }); };
+    }
     ws.onmessage = (ev) => {
       let d = ev.data;
       if (d instanceof ArrayBuffer) {
@@ -8062,6 +8115,12 @@ class WorkerWebSocket {
   onmessage: ((ev: SocketMessage) => void) | null;
   onerror: ((ev: object) => void) | null;
   onclose: ((ev: SocketClose) => void) | null;
+  onsilence: ((silent: boolean) => void) | null = null;
+  /** What became of asking for a WebTransport session, and who is told of it in the page's place, as of a socket beside the one in use. */
+  outcome: WebTransportOutcome | null = null;
+  onoutcome: ((outcome: WebTransportOutcome) => void) | null = null;
+  /** Settles `drained`. */
+  _drained: (() => void) | null = null;
   /** Listeners by event type. */
   _listeners: Record<string, ((ev: object) => void)[]>;
   _buffered: number;
@@ -8105,15 +8164,19 @@ class WorkerWebSocket {
         return;
       }
       if (m.type === 'buffered') { this._buffered = m.amount; return; }
-      if (m.type === 'pagePong') { pagePings.answered(m.key); return; }
-      if (m.type === 'webtransport') {
-        webTransportOutcome = m.outcome;
-        webTransportOn = m.outcome === 'opened';
-        webTransportOpened ||= webTransportOn;
-        if (m.outcome === 'blocked') webTransportFailed++;
-        console.log(`[websockets] ${m.outcome === 'opened' ? 'Connected over WebTransport' : `No WebTransport session (${m.outcome})`}.`);
+      if (m.type === 'pagePong') {
+        if (m.key === DRAIN_PING) this._drained?.();
+        else pagePings.answered(m.key);
         return;
       }
+      if (m.type === 'webtransport') {
+        this.outcome = m.outcome;
+        if (this.onoutcome) { this.onoutcome(m.outcome); return; }
+        noteOutcome(m.outcome);
+        webTransportOn = m.outcome === 'opened';
+        return;
+      }
+      if (m.type === 'silence') { this.onsilence?.(m.silent); return; }
       if (m.type === 'audioTick') {
         if (audioContext && audioContext.state !== 'running' && !playbackPaused()) {
           audioContext.resume().catch((): void => {});
@@ -8282,6 +8345,18 @@ class WorkerWebSocket {
    * @param key The ping's number on the page.
    */
   ping(key: number): void { this._worker.postMessage({ type: 'pagePing', key }); }
+
+  /**
+   * Waits until the server has taken everything sent before, at most
+   * `GO_OVER_DRAIN_MS`: its echo of a ping comes behind it.
+   */
+  async drained(): Promise<void> {
+    this.ping(DRAIN_PING);
+    await new Promise<void>((resolve) => { this._drained = resolve; setTimeout(resolve, GO_OVER_DRAIN_MS); });
+  }
+
+  /** Takes a trial whose path held: it opens as a page's connection now. */
+  take(): void { this._worker.postMessage({ type: 'take' }); }
 
   /**
    * Queues one message on the socket. An ArrayBuffer is transferred rather
@@ -8960,17 +9035,19 @@ class WorkerWebSocket {
    * What to ask for a WebTransport session with: nothing in the server's
    * other mode, on a page that can have none (`webTransportBar`), or once the
    * network is known not to carry it: an offer came to nothing on a page that
-   * never had a session, or two attempts in a row did on one that had.
+   * never had a session, or two attempts in a row did on one that had. A
+   * `trial` is what finds that the network carries it after all.
    */
-  const webTransportAsk = (): WebTransportAsk | undefined => {
-    webTransportAsked = false;
-    if (!webTransportWanted || webTransportBar() !== null || webTransportFailed >= (webTransportOpened ? 2 : 1)) return undefined;
+  const webTransportAsk = (trial = false): WebTransportAsk | undefined => {
+    if (!trial) webTransportAsked = false;
+    if (!webTransportWanted || webTransportBar() !== null) return undefined;
+    if (!trial && webTransportFailed >= (webTransportOpened ? 2 : 1)) return undefined;
     const offer = new URL(websocketEndpointURL.href);
     offer.protocol = location.protocol;
     offer.pathname = offer.pathname.replace(/websockets$/, 'webtransport');
     offer.searchParams.delete('token');
-    webTransportAsked = true;
-    return { offer: offer.href, headers: sessionAuthHeaders(), patience: WEBTRANSPORT_PATIENCE_MS, again: webTransportOpened };
+    if (!trial) webTransportAsked = true;
+    return { offer: offer.href, headers: sessionAuthHeaders(), patience: WEBTRANSPORT_PATIENCE_MS, again: webTransportOpened, trial };
   };
   /**
    * Tells the dashboard the server's mode and, where that is WebTransport and
@@ -9001,6 +9078,7 @@ class WorkerWebSocket {
     webTransportWanted = wanted;
     webTransportFailed = 0;
     webTransportOutcome = null;
+    dropBeside();
     window.__SELKIES_STREAMING_MODE__ = mode;
     storeStreamMode(mode);
     const moves = wanted ? webTransportBar() === null && websocket instanceof WorkerWebSocket : webTransportOn;
@@ -9008,6 +9086,162 @@ class WorkerWebSocket {
     console.log(`[websockets] The server streams over ${wanted ? 'WebTransport' : 'the WebSocket'} now; going over to it.`);
     changingTransport = true;
     websocket!.close();
+  };
+  /** Keeps what the user chose of the pipelines for the next socket (`resumeCarriedPipelines`), an uplink still starting among it. */
+  const carryPipelines = (): void => {
+    carriedPipelines ??= {
+      // What a hidden tab paused, the user left on.
+      toggled: new Set(pipelinesToggledByUser), video: isVideoPipelineActive || videoPausedForHiddenTab, audio: isAudioPipelineActive,
+      microphone: isMicrophoneActive || (micPending !== null && !micPending.withdrawn && pipelinesToggledByUser.has('microphone')),
+      webcam: isWebcamActive || (webcamCapture !== null && pipelinesToggledByUser.has('webcam')),
+    };
+  };
+  /** What an attempt at a session came to. */
+  const noteOutcome = (outcome: WebTransportOutcome): void => {
+    webTransportOutcome = outcome;
+    webTransportOpened ||= outcome === 'opened';
+    if (outcome === 'blocked') webTransportFailed++;
+    console.log(`[websockets] ${outcome === 'opened' ? 'Connected over WebTransport' : `No WebTransport session (${outcome})`}.`);
+  };
+  /** A socket being opened beside the one in use, and the timer of the next. */
+  let beside: WorkerWebSocket | null = null;
+  let besideTimer: number | null = null;
+  /** The socket gone over from, whose stream runs on until the next one's begins. */
+  let leaving: SessionSocket | null = null;
+  let leavingTimer: number | null = null;
+  /** Lets go of the socket being opened beside the one in use, and of the plan for one. */
+  const dropBeside = (): void => {
+    if (besideTimer !== null) clearTimeout(besideTimer);
+    besideTimer = null;
+    const last = beside;
+    beside = null;
+    if (last) {
+      last.onopen = last.onclose = last.onoutcome = null;
+      last.close();
+    }
+    // Held for a socket that is not coming.
+    if (inputHeldSince && !reconnectingInPlace && websocket?.readyState === WebSocket.OPEN) flushHeldInput();
+  };
+  /** Ends the socket gone over from. */
+  const endLeaving = (): void => {
+    if (leavingTimer !== null) clearTimeout(leavingTimer);
+    leavingTimer = null;
+    const last = leaving;
+    leaving = null;
+    if (!last) return;
+    last.onmessage = null;
+    last.close();
+  };
+  /**
+   * Opens a socket beside the one in use, which the page goes over to as it opens.
+   * @param ask What to ask for a WebTransport session with; without, it is a WebSocket.
+   * @param missed Called where none opened.
+   */
+  const openBeside = (ask: WebTransportAsk | undefined, missed: () => void): WorkerWebSocket => {
+    const next = new WorkerWebSocket(websocketEndpointURL.href, playsAudio(), tokenProtocols, undefined, ask);
+    beside = next;
+    // Not where another page has taken the session meanwhile.
+    next.onopen = (): void => { if (sessionOver) dropBeside(); else goOver(next); };
+    next.onclose = (): void => { dropBeside(); missed(); };
+    return next;
+  };
+  /**
+   * Plans the trial of a session beside the WebSocket a page fell back to: the
+   * network may carry UDP by then. It touches nothing until it has shown that
+   * its path holds; the input is then held for as long as the WebSocket takes
+   * to hand over what was sent before, so that nothing overtakes it.
+   */
+  const planTrial = (): void => {
+    if (besideTimer !== null || beside || webTransportOn || !webTransportWanted || webTransportBar() !== null || sessionOver) return;
+    // The server offers none, or was not asked yet.
+    if (webTransportOutcome === null || webTransportOutcome === 'none' || webTransportOutcome === 'opened' && !webTransportFailed) return;
+    // Pages of one address that lost it together do not come back together.
+    besideTimer = setTimeout((): void => {
+      besideTimer = null;
+      const last = websocket;
+      if (document.hidden || clipboardSends || reconnectingInPlace || !(last instanceof WorkerWebSocket) || last.readyState !== WebSocket.OPEN) { planTrial(); return; }
+      const ask = webTransportAsk(true);
+      if (!ask) return;
+      webTransportWait = Math.min(2 * webTransportWait, WEBTRANSPORT_TRIAL_MAX_MS);
+      const next = openBeside(ask, planTrial);
+      next.onoutcome = (outcome: WebTransportOutcome): void => {
+        console.log(`[websockets] WebTransport tried again: ${outcome}.`);
+        if (outcome !== 'opened') return;
+        inputHeldSince = performance.now();
+        void last.drained().then((): void => { if (beside === next && !sessionOver) next.take(); });
+      };
+    }, webTransportWait * (1 + Math.random() / 4));
+  };
+  /**
+   * Opens a socket beside a session gone silent, a session where the network
+   * still carries one and else a WebSocket, and lets it go where the session
+   * speaks again first.
+   */
+  const onSilence = (silent: boolean): void => {
+    dropBeside();
+    if (!silent) return;
+    console.log('[websockets] The WebTransport session went silent; opening another connection beside it.');
+    const open = (): void => {
+      openBeside(webTransportAsk(), (): void => { besideTimer = setTimeout((): void => { besideTimer = null; open(); }, BESIDE_AGAIN_MS); }).onoutcome = noteOutcome;
+    };
+    open();
+  };
+  /**
+   * Goes over to a socket that opened beside the one in use, whose picture and
+   * sound run on until the new stream begins (`endLeaving`); its messages are
+   * the new socket's from here on. The microphone and the webcam stop and start
+   * again there, as over a reconnect.
+   */
+  const goOver = (next: WorkerWebSocket): void => {
+    const last = websocket!;
+    beside = null;
+    if (webTransportOn) sessionLeft(1006);
+    else webTransportFailed = 0;
+    webTransportOn = next.outcome === 'opened';
+    webTransportOpened ||= webTransportOn;
+    if (webTransportOn) webTransportOutcome = 'opened';
+    // The network keeps the page off a session, however long the last one had held.
+    else webTransportFailed ||= 1;
+    console.log(`[websockets] Going over to ${webTransportOn ? 'WebTransport' : 'the WebSocket'}.`);
+    endLeaving();
+    leaving = last;
+    leavingTimer = setTimeout(endLeaving, GO_OVER_MS);
+    last.onopen = last.onerror = last.onclose = null;
+    last.onsilence = null;
+    last.onmessage = (event: SocketMessage): void => {
+      const kind = event.data instanceof ArrayBuffer && event.data.byteLength > 0 ? new Uint8Array(event.data, 0, 1)[0] : 0;
+      if (kind === 0x01 || kind === 0x03 || kind === 0x04) onSocketMessage(event);
+    };
+    pageVisibilityWanted = false;
+    pagePings.closed();
+    streamStats.disconnected();
+    incomingClipboard.reset();
+    if (!inputHeldSince) inputHeldSince = performance.now();
+    carryPipelines();
+    if (!isSharedMode) { stopMicrophoneCapture(); stopWebcamCapture(); }
+    modeSinceOpen = false;
+    wsGzTx = false;
+    streamStarted = false;
+    reconnectingInPlace = true;
+    if (reconnectNoticeTimer !== null) clearTimeout(reconnectNoticeTimer);
+    reconnectNoticeTimer = setTimeout((): void => {
+      reconnectNoticeTimer = null;
+      if (streamStarted) return;
+      endReconnectInPlace();
+      if (isVideoPipelineActive && statusDisplayElement) statusDisplayElement.classList.remove('hidden');
+    }, RECONNECT_NOTICE_MS);
+    websocket = next;
+    wireSessionSocket();
+    bindSessionSocket();
+    websocket.onopen!();
+  };
+  /** Counts how long the session that ended had held: one cut at once counts as failed. */
+  const sessionLeft = (code?: number): void => {
+    webTransportOn = false;
+    const held = performance.now() - socketOpenedAt;
+    if (held >= RECONNECT_STABLE_MS) webTransportFailed = 0;
+    else if (code === 1006) webTransportFailed++;
+    if (held >= WEBTRANSPORT_HELD_MS) webTransportWait = WEBTRANSPORT_TRIAL_MS;
   };
   /** Wires the decoders' lines into the socket just opened. */
   const wireSessionSocket = (): void => {
@@ -9065,7 +9299,8 @@ class WorkerWebSocket {
     // While the divert runs, the socket worker acks the newest id itself, on
     // this same cadence, through a stalled page in Chromium; Gecko and
     // WebKit's Linux ports hold its acks with the page (SOCKET_WORKER_SRC).
-    if (videoDivertOn) return;
+    // The frames of a socket gone over from are nothing the next one counts.
+    if (videoDivertOn || leaving) return;
     if (websocket && websocket.readyState === WebSocket.OPEN) {
       try {
         const fromPresent = currentEncoderMode === 'jpeg' && lastPresentedVideoFrameId !== null;
@@ -9941,8 +10176,11 @@ class WorkerWebSocket {
             initializeInput();
         }
 
-        clearAllVncStripeDecoders();
-        cleanupJpegStripeQueue();
+        // The last socket's stream may still run, up to the reset of this one's.
+        if (!leaving) {
+            clearAllVncStripeDecoders();
+            cleanupJpegStripeQueue();
+        }
 
         if (!isSharedMode) {
             stopMicrophoneCapture();
@@ -10465,6 +10703,7 @@ class WorkerWebSocket {
             const resetDisplayId = parts.length > 1 ? parts[1] : 'primary';
             console.log(`[websockets] Received PIPELINE_RESETTING for display '${resetDisplayId}'.`);
             if (isSharedMode || resetDisplayId === displayId) {
+                endLeaving();
                 performServerInitiatedVideoReset(`PIPELINE_RESETTING from server for display '${resetDisplayId}'`);
 
                 if (isSharedMode) {
@@ -10666,11 +10905,9 @@ class WorkerWebSocket {
   const onSocketClose = (event: SocketClose): void => {
     console.log('[websockets] Connection closed', event);
     const wasOver = webTransportOn ? 'WebTransport' : 'WebSocket';
-    if (webTransportOn) {
-      webTransportOn = false;
-      if (performance.now() - socketOpenedAt >= RECONNECT_STABLE_MS) webTransportFailed = 0;
-      else if (event.code === 1006) webTransportFailed++;
-    }
+    dropBeside();
+    endLeaving();
+    if (webTransportOn) sessionLeft(event.code);
     pageVisibilityWanted = false;
     stillOverlay.reset();
     pagePings.closed();
@@ -10717,12 +10954,7 @@ class WorkerWebSocket {
     // this page came back over (`followTransport`): with the settings not here yet, what the last
     // drop carried stands, and an uplink the user turned on may still be starting.
     if (inPlace && socketOpenedAt) {
-      carriedPipelines ??= {
-        // What a hidden tab paused, the user left on.
-        toggled: new Set(pipelinesToggledByUser), video: isVideoPipelineActive || videoPausedForHiddenTab, audio: isAudioPipelineActive,
-        microphone: isMicrophoneActive || (micPending !== null && !micPending.withdrawn && pipelinesToggledByUser.has('microphone')),
-        webcam: isWebcamActive || (webcamCapture !== null && pipelinesToggledByUser.has('webcam')),
-      };
+      carryPipelines();
       reconnectingInPlace = true;
       inputHeldSince = performance.now();
     }
@@ -10800,10 +11032,11 @@ class WorkerWebSocket {
   const bindSessionSocket = (): void => {
     gzipTextSends(websocket!);
     audioSocketNew = true;
-    websocket!.onopen = (): void => { void onSocketOpen(); };
+    websocket!.onopen = (): void => { void onSocketOpen(); planTrial(); };
     websocket!.onmessage = onSocketMessage;
     websocket!.onerror = onSocketError;
     websocket!.onclose = onSocketClose;
+    websocket!.onsilence = onSilence;
   };
   bindSessionSocket();
   reopenSessionSocket = (): void => {
@@ -11052,6 +11285,9 @@ ${opusModuleSource.replace(/^export /gm, '')}
   // go back through the page, which is also the path a worklet-less build takes.
   let pcmPort = null;
   let audioIn = null;
+  // The line the sound comes down, and when it last did: a new socket's takes
+  // over from the last one's with its first packet.
+  let audioLine = null, audioLineAt = -Infinity;
   let lastAudioTs = null;
   // Set with each socket's port, for the first RED packet off it.
   let audioSocketNew = false;
@@ -11441,9 +11677,21 @@ ${opusModuleSource.replace(/^export /gm, '')}
       case 'reinitialize': await initializeDecoderInWorker(); break;
       case 'pcmPort': pcmPort = event.data.port; break;
       case 'audioIn':
-        audioIn = event.data.port;
+        const line = event.data.port;
+        audioIn = line;
         audioSocketNew = true;
         audioIn.onmessage = (m) => {
+          // The last socket's sound runs on until this one's can be told from
+          // it, by the time its packets name, or it has ended.
+          if (audioLine !== line) {
+            const over = performance.now() - audioLineAt >= ${AUDIO_LINE_OVER_MS};
+            const timed = m.data.buffer.byteLength > 2 && (new Uint8Array(m.data.buffer, 1, 1)[0] & ~${AUDIO_QUIET}) !== 0;
+            if (audioLine && !over && !timed) return;
+            if (audioLine) audioLine.onmessage = null;
+            audioLine = line;
+            audioSocketNew = over;
+          }
+          audioLineAt = performance.now();
           if (m.data.path !== undefined) notePath(m.data.path);
           if (!decoderAudio || decoderAudio.state !== 'configured') {
             if (decoderAudio && decoderAudio.state === 'closed' && performance.now() - decoderStartedAt >= DECODER_RESTART_MS) void initializeDecoderInWorker();

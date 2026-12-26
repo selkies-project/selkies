@@ -65,12 +65,12 @@ const WT_CODE_CUT = 1;
 /** How long nothing may come before the server is pinged, how often it is then, and how long before the session counts as silent, in ms. */
 const WT_QUIET_MS = 1000;
 const WT_LOOK_MS = 250;
-const WT_SILENT_MS = 3000;
-/** How much longer a silent session has once the server answered another way: what brought that answer back may bring the session's too. */
-const WT_GRACE_MS = 500;
-/** How long the server has for its offer, and to answer whether it can be reached at all, in ms. */
+const WT_SILENT_MS = 2000;
+/** The pings a trial sends, and how many of them have to be answered: a path that lets a handshake through may carry little after it. */
+const WT_TRIAL_PINGS = 8;
+const WT_TRIAL_ANSWERS = 5;
+/** How long the server has for its offer, in ms. */
 const WT_OFFER_MS = 3000;
-const WT_REACH_MS = 1000;
 /** First bytes of the messages that leave another way than the control stream. */
 const WT_OPCODE_MIC = 0x02;
 const WT_OPCODE_WEBCAM = 0x06;
@@ -281,6 +281,14 @@ export class WebTransportSocket {
      * lost packet of an earlier one.
      */
     onarrival: ((data: ArrayBuffer, newest: boolean) => void) | null = null;
+    /**
+     * Called with true where an open session went silent, and with false where
+     * it speaks again. A session outlives an outage, so its owner ends it, once
+     * another connection has opened where this one says nothing.
+     */
+    onsilence: ((silent: boolean) => void) | null = null;
+    /** Called as a trial's connection stands, whose control stream waits for `begin`. */
+    onready: (() => void) | null = null;
     _session: WebTransport;
     _order: LaneOrder;
     _control: WritableStreamDefaultWriter<Uint8Array> | null = null;
@@ -294,22 +302,24 @@ export class WebTransportSocket {
     _closing: { code: number; reason: string } | null = null;
     /** Reads what the open session brings, until `listen` has started it. */
     _read: (() => void) | null = null;
-    /** When anything last came, and when the silence was last looked at and `_reach` asked. */
+    /** When anything last came, when that was last looked at, and whether the session was silent then. */
     _heard = 0;
     _looked = 0;
-    _reached = 0;
-    /** The silence the server answered another way in, by when it began, and when it did. */
-    _answered = { heard: -1, at: 0 };
+    _silent = false;
     _watching: ReturnType<typeof setInterval> | null = null;
-    _reach: () => Promise<boolean>;
+    _trial: boolean;
+    /** The answers a trial's pings had. */
+    _answers = 0;
 
     /**
      * @param url The session's address.
      * @param hashes The certificates' SHA-256 hashes, in hex.
-     * @param reach Asks whether the server answers by another way than this session.
+     * @param trial Whether the path is tried first (`holds`): the server takes a
+     *     session for a page's connection from its control stream on, which is
+     *     then opened by `begin`.
      */
-    constructor(url: string, hashes: string[], reach: () => Promise<boolean>) {
-        this._reach = reach;
+    constructor(url: string, hashes: string[], trial = false) {
+        this._trial = trial;
         this._session = new WebTransport(url, {
             serverCertificateHashes: hashes.map((hash) => ({ algorithm: 'sha-256', value: wtFromHex(hash) })),
             congestionControl: 'low-latency',
@@ -368,13 +378,33 @@ export class WebTransportSocket {
         this._control.write(this._framed(WT_CLOSE, payload)).then(end, end);
     }
 
-    /** Opens the control stream, and leaves the reading of all three ways in to `listen`. */
+    /** Sets the datagrams up, and opens the control stream unless this is a trial. */
     async _open(): Promise<void> {
         const datagrams: WtDatagrams = this._session.datagrams;
         if ('incomingMaxBufferedDatagrams' in datagrams) datagrams.incomingMaxBufferedDatagrams = WT_DATAGRAMS_KEPT;
         else datagrams.incomingHighWaterMark = WT_DATAGRAMS_KEPT;
         const writable = datagrams.createWritable ? datagrams.createWritable() : datagrams.writable;
         this._datagrams = writable ? writable.getWriter() : null;
+        if (!this._trial) { await this.begin(); return; }
+        this._readDatagrams(datagrams.readable).catch(() => {});
+        if (this.onready) this.onready();
+    }
+
+    /**
+     * Whether the path of a trial carries what is sent on it, both ways.
+     * @returns True where enough of its pings were answered, after two seconds.
+     */
+    async holds(): Promise<boolean> {
+        for (let sent = 0; sent < WT_TRIAL_PINGS && this.readyState === 0; sent++) {
+            this._ping();
+            await new Promise((resolve) => { setTimeout(resolve, WT_LOOK_MS); });
+        }
+        return this.readyState === 0 && this._answers >= WT_TRIAL_ANSWERS;
+    }
+
+    /** Opens the control stream, and leaves the reading of what comes to `listen`. */
+    async begin(): Promise<void> {
+        const datagrams: WtDatagrams = this._session.datagrams;
         const control: { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } = await this._session.createBidirectionalStream();
         this._control = control.writable.getWriter();
         // The server learns of the stream from its first bytes, and speaks first on it.
@@ -386,7 +416,7 @@ export class WebTransportSocket {
         this._read = () => {
             this._readControl(control.readable).catch(() => this._fail());
             this._readStreams().catch(() => {});
-            this._readDatagrams(datagrams.readable).catch(() => {});
+            if (!this._trial) this._readDatagrams(datagrams.readable).catch(() => {});
         };
         if (this.onopen) this.onopen();
     }
@@ -401,12 +431,15 @@ export class WebTransportSocket {
         if (read) read();
     }
 
+    /** Asks the server for a sign of life. */
+    _ping(): void {
+        if (this._datagrams) this._datagrams.write(Uint8Array.of(WT_OPCODE_HERE)).catch(() => {});
+    }
+
     /**
-     * Ends a session whose path died without a word, which QUIC itself takes the
+     * Says so where the path died without a word, which QUIC itself takes the
      * idle limit to say. A still screen is quiet too, so the server is pinged
-     * first, more often than a lossy path loses. A session outlives an outage, so
-     * one that stays silent ends only once the server answers another way, and
-     * it stays so a little longer: a new session then works where this one does not.
+     * first, more often than a lossy path loses.
      * @param now The time in ms.
      */
     _look(now: number): void {
@@ -414,20 +447,12 @@ export class WebTransportSocket {
         if (now - this._looked > WT_SILENT_MS / 2) this._heard = now;
         this._looked = now;
         const quiet = now - this._heard;
-        if (this.readyState !== 1 || quiet < WT_QUIET_MS) return;
-        if (this._datagrams) this._datagrams.write(Uint8Array.of(WT_OPCODE_HERE)).catch(() => {});
-        if (quiet < WT_SILENT_MS) return;
-        if (this._answered.heard === this._heard) {
-            if (now - this._answered.at >= WT_GRACE_MS) this._end(false);
-            return;
-        }
-        // Each asking is over by the next.
-        if (now - this._reached < WT_REACH_MS) return;
-        this._reached = now;
-        const heard = this._heard;
-        void this._reach().catch(() => false).then((there) => {
-            if (there) this._answered = { heard, at: this._looked };
-        });
+        if (this.readyState !== 1) return;
+        if (quiet >= WT_QUIET_MS) this._ping();
+        const silent = quiet >= (this._silent ? WT_QUIET_MS : WT_SILENT_MS);
+        if (silent === this._silent) return;
+        this._silent = silent;
+        if (this.onsilence) this.onsilence(silent);
     }
 
     /** Reads the control stream to its end, which is the session's. */
@@ -534,7 +559,7 @@ export class WebTransportSocket {
                 if (!this._shards.push(value, now)) this._fail();
                 continue;
             }
-            if (value[0] === WT_OPCODE_HERE) continue;
+            if (value[0] === WT_OPCODE_HERE) { this._answers++; continue; }
             const copy = new Uint8Array(value.byteLength);
             copy.set(value);
             this._deliver(copy.buffer);
@@ -620,9 +645,10 @@ export type WebTransportOutcome = 'opened' | 'none' | 'blocked' | 'unreached';
  * @param patience How long the session may take to open once offered, in ms;
  *     up to twice as long where the offer was long in coming, as a handshake
  *     that lost a packet takes more round trips.
- * @returns The open socket, which hands over nothing until `listen`, or none, and why.
+ * @param trial Whether the session has to show first that its path carries it (`WebTransportSocket.holds`).
+ * @returns The open socket, which hands over nothing until `listen`, a trial's to be begun before that, or none, and why.
  */
-export async function openWebTransport(offerUrl: string, headers: Record<string, string>, patience: number): Promise<{ session: WebTransportSocket | null; outcome: WebTransportOutcome }> {
+export async function openWebTransport(offerUrl: string, headers: Record<string, string>, patience: number, trial = false): Promise<{ session: WebTransportSocket | null; outcome: WebTransportOutcome }> {
     if (typeof WebTransport === 'undefined') return { session: null, outcome: 'blocked' };
     const asked = performance.now();
     let offer: WebTransportOffer | null;
@@ -637,19 +663,22 @@ export async function openWebTransport(offerUrl: string, headers: Record<string,
     const took = performance.now() - asked;
     const page = new URL(offerUrl);
     const host = offer.port === null ? page.host : `${page.hostname}:${offer.port}`;
-    const status = offerUrl.replace(/webtransport(\?.*)?$/, 'status');
-    const reach = (): Promise<boolean> => fetch(status, { headers, cache: 'no-store', signal: wtWithin(WT_REACH_MS) }).then((answer) => answer.status < 500);
     try {
-        const socket = new WebTransportSocket(`https://${host}/${offer.ticket}`, offer.hashes, reach);
+        const socket = new WebTransportSocket(`https://${host}/${offer.ticket}`, offer.hashes, trial);
         const session = await new Promise<WebTransportSocket | null>((resolve) => {
             const late = setTimeout(() => {
-                socket.onopen = socket.onclose = null;
+                socket.onopen = socket.onready = socket.onclose = null;
                 socket.close();
                 resolve(null);
             }, patience + Math.min(6 * took, patience));
-            socket.onopen = () => { clearTimeout(late); socket.onopen = null; resolve(socket); };
+            socket.onopen = socket.onready = () => { clearTimeout(late); socket.onopen = socket.onready = null; resolve(socket); };
             socket.onclose = () => { clearTimeout(late); resolve(null); };
         });
+        if (session && trial && !await session.holds()) {
+            session.onclose = null;
+            session.close();
+            return { session: null, outcome: 'blocked' };
+        }
         return { session, outcome: session ? 'opened' : 'blocked' };
     } catch (e) {
         return { session: null, outcome: 'blocked' };

@@ -176,69 +176,49 @@ function framed(kind: number, mark: number, payload: Uint8Array): Uint8Array {
     }
     close(info?: object): void { ends.push(info); }
   }
-  let answers: () => Promise<Response> = () => Promise.resolve(new Response('{}'));
-  const asked: string[] = [];
   const offered = (): Promise<Response> => Promise.resolve(new Response(JSON.stringify({ port: null, hashes: [], ticket: 't' })));
   Object.assign(globalThis, {
     WebTransport: Session,
-    fetch: (url: string, init?: RequestInit) => {
-      asked.push(`${init?.method ?? 'GET'} ${url}`);
-      return init?.method === 'POST' ? offered() : answers();
-    },
+    fetch: offered,
   });
   const quiet = async (session: WebTransportSocket, ms: number): Promise<void> => {
     // A quarter of a second a look, as its timer has it, in whole ms: a fraction may round a second to just under it.
     const from = Math.ceil(performance.now());
     session._heard = session._looked = from;
-    session._reached = 0;
     for (let t = 250; t <= ms; t += 250) { session._look(from + t); await RESOLVED(); }
   };
-  const start = async (): Promise<{ session: WebTransportSocket; closes: number[] }> => {
+  const start = async (): Promise<{ session: WebTransportSocket; closes: number[]; silences: boolean[] }> => {
     const { session } = await openWebTransport('https://desk.example/api/webtransport?role=viewer', {}, 1000);
     if (!session) throw new Error('no session');
     if (session._watching !== null) clearInterval(session._watching);
     const closes: number[] = [];
     session.onclose = (ev): void => { closes.push(ev.code); };
+    const silences: boolean[] = [];
+    session.onsilence = (silent): void => { silences.push(silent); };
     session.listen();
     await RESOLVED();
-    return { session, closes };
+    return { session, closes, silences };
   };
   const pings = (): number => datagrams.filter((first) => first === 0x0B).length;
 
   const still = await start();
   await quiet(still.session, 750);
   check('a pause of a frame or two asks nothing', pings() === 0);
-  await quiet(still.session, 2750);
-  check('a session that goes quiet is pinged, more than once', pings() === 8, pings());
-  check('and is left alone for three', still.closes.length === 0 && !asked.some((a) => a.endsWith('status')), asked);
+  await quiet(still.session, 1750);
+  check('a session that goes quiet is pinged, more than once', pings() === 4, pings());
+  check('and is not called silent for two seconds', still.silences.length === 0);
   arrive!(Uint8Array.of(0x0B));
   await RESOLVED();
-  await quiet(still.session, 2750);
-  check('the answer to a ping reaches no handler and starts the wait anew', still.closes.length === 0);
-
-  answers = (): Promise<Response> => Promise.reject(new TypeError('no route'));
+  await quiet(still.session, 1750);
+  check('the answer to a ping reaches no handler and starts the wait anew', still.silences.length === 0);
   await quiet(still.session, 9000);
-  check('an outage is outlived', still.closes.length === 0 && asked.includes('GET https://desk.example/api/status'), asked);
-  answers = (): Promise<Response> => Promise.resolve(new Response('', { status: 502 }));
-  await quiet(still.session, 4000);
-  check('nor does a proxy without its server say the server is there', still.closes.length === 0);
-  answers = async (): Promise<Response> => { arrive!(Uint8Array.of(0x0B)); await new Promise((r) => { setTimeout(r, 2); }); return new Response('{}'); };
-  await quiet(still.session, 3000);
-  check('what comes while the server is asked keeps the session', still.closes.length === 0);
-  answers = (): Promise<Response> => Promise.resolve(new Response('{}'));
-  still.session._heard = still.session._looked = performance.now();
-  still.session._look(performance.now() + 60_000);
-  await RESOLVED();
-  check('a machine that slept gives the server its time anew', still.closes.length === 0);
-  await quiet(still.session, 3250);
-  check('a session has a moment more once the server answers another way', still.closes.length === 0);
+  check('a silent session says so once, and outlives an outage', still.silences.join() === 'true' && still.closes.length === 0, [still.silences, still.closes]);
   arrive!(Uint8Array.of(0x0B));
   await RESOLVED();
-  await quiet(still.session, 3250);
-  check('and goes on if it speaks up in that', still.closes.length === 0);
-  await quiet(still.session, 3500);
-  check('and ends if it stays silent', still.closes.join() === '1006', still.closes);
-  check('and says that the page comes back', JSON.stringify(ends) === '[{"closeCode":1,"reason":""}]', ends);
+  await quiet(still.session, 250);
+  check('and says that it speaks again', still.silences.join() === 'true,false', still.silences);
+  still.session._look(performance.now() + 60_000);
+  check('a machine that slept gives the server its time anew', still.silences.length === 2, still.silences);
 
   const lost = await start();
   const far = new Uint8Array(20);
@@ -293,6 +273,26 @@ function framed(kind: number, mark: number, payload: Uint8Array): Uint8Array {
     await outcome(offered, Mute),
     await outcome(offered, undefined),
   ].join() === 'unreached,none,blocked,blocked');
+
+  // A trial: the server hears of a page once its control stream opens, which waits for the path to have shown that it holds.
+  const tried = async (answered: number): Promise<[string, number, number]> => {
+    let streams = 0;
+    let left = answered;
+    let answer: (() => void) | null = null;
+    class Tried extends Session {
+      createBidirectionalStream(): Promise<object> { streams++; return super.createBidirectionalStream(); }
+      datagrams = { ...new Session().datagrams, readable: new ReadableStream({ start: (c): void => { answer = (): void => c.enqueue(Uint8Array.of(0x0B)); } }), writable: new WritableStream({ write: (): void => { if (left-- > 0) answer!(); } }) };
+    }
+    Object.assign(globalThis, { WebTransport: Tried, fetch: offered });
+    const { session, outcome } = await openWebTransport('https://desk.example/api/webtransport', {}, 1000, true);
+    const before = streams;
+    if (session) await session.begin();
+    return [outcome, before, streams];
+  };
+  const holding = await tried(8);
+  const failing = await tried(3);
+  check('a trial opens nothing of its own until it is begun', holding.join() === 'opened,0,1', holding);
+  check('and is given up where few of its pings are answered', failing.join() === 'blocked,0,0', failing);
 
   const timeout = Object.getOwnPropertyDescriptor(AbortSignal, 'timeout');
   Reflect.deleteProperty(AbortSignal, 'timeout');

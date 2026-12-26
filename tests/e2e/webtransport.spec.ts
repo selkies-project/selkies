@@ -26,6 +26,14 @@
 //           coming, which nothing else tells of, is opened anew in a few
 //           seconds, over WebTransport while the network still carries it and
 //           over the WebSocket once it does not.
+// back:     a page that lost UDP runs over the WebSocket, and goes back to a
+//           session by itself once UDP is back: the picture and the sound run on
+//           through it, keys typed meanwhile arrive once and in order, a key held
+//           stays held; a viewer goes back too, and the server ends up with those two pages.
+// crowd:    a page that leaves a dead path as others of its address connect, whose
+//           first sockets the server turns away for that, loses no key typed then.
+// taken:    a page whose session another takes over while it tries the way back
+//           stays ended, and leaves the other alone.
 // switch:   the third streaming mode, on a server started without it: nothing
 //           is bound on UDP until the dashboard chooses it, and nothing after it
 //           is left; every page goes over in place, both ways, its document, the
@@ -42,6 +50,7 @@
 //           the server runs it, Safari and a page whose network loses it say in a
 //           line why they stream over the WebSocket; a server that forbids
 //           changing the mode shows no choice and refuses the switch.
+import { spawn } from 'node:child_process';
 import { createSocket, type Socket } from 'node:dgram';
 
 import type { BrowserContext, Page } from '@playwright/test';
@@ -49,11 +58,11 @@ import { chromium, test } from '@playwright/test';
 
 import { BROWSER_ARGS, launchBrowser } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
-import { CutRelay, post } from '../lib/cut.ts';
+import { CutRelay, cutState, HOOKS, keycodes, longestSilence, longestStall, pageNow, post } from '../lib/cut.ts';
 import { openVideoSettings } from '../lib/dashboard.ts';
 import { pulseSine, pulseUnload } from '../lib/desktop.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
-import { Host } from '../lib/host.ts';
+import { Host, suitesBin, type InputWatch } from '../lib/host.ts';
 import { closeBrowser, waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 import { fields } from '../../web/selkies-web-core/lib/narrow.ts';
 
@@ -71,6 +80,9 @@ const SHIFT_L = 0xffe1;
 const PACKET = 480;
 /** A viewport under the still screen's own size, so every page's first frame is a whole one. */
 const VIEWPORT = { width: 1280, height: 720 };
+/** Longer than a socket gone over from lives on. */
+const GONE_OVER_MS = 3500;
+const LETTERS = 'abcdefgh';
 const SAFARI = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Safari/605.1.15';
 
 declare global {
@@ -121,6 +133,9 @@ class Relay {
     /** Lets nothing through any more. */
     shut(): void { this._closed = true; }
 
+    /** Lets everything through again. */
+    open(): void { this._closed = false; }
+
     close(): void {
         this._front.close();
         for (const { up } of this._flows.values()) up.close();
@@ -128,7 +143,7 @@ class Relay {
 }
 
 /** Points the page's session at `port`, whatever the server's offer names. */
-const pointAt = (context: BrowserContext, port: number, asked: string[] = []): Promise<unknown> => context.route('**/api/webtransport', async (route) => {
+const pointAt = (context: BrowserContext, port: number, asked: string[] = []): Promise<unknown> => context.route(/\/api\/webtransport(\?|$)/, async (route) => {
     asked.push(route.request().url());
     const answer = await route.fetch();
     await route.fulfill({ response: answer, body: (await answer.text()).replace(/"port":(\d+|null)/, `"port":${port}`) });
@@ -307,6 +322,158 @@ test.describe('webtransport', () => {
             const cut = Date.now();
             res.check('and over the WebSocket where UDP ended', await until(() => Promise.resolve(said.length > 2), 12_000) && said[2] === BLOCKED, [said, `${Date.now() - cut} ms`]);
             res.check('with its input too', await moves(page, 320, 240, 8000));
+            await context.close();
+        } finally {
+            relay.close();
+        }
+        res.finish();
+    });
+
+    test('back', async () => {
+        const res = new Checks('webtransport-back');
+        const { url, port } = await host.start({ label: 'back', ...ON });
+        const relay = new Relay();
+        await relay.start(port);
+        const painter = spawn(suitesBin('motion-scene'), [process.env.E2E_DISPLAY ?? '', String(VIEWPORT.width), String(VIEWPORT.height), '60'], { stdio: 'ignore' });
+        const tone = pulseSine();
+        let watch: InputWatch | null = null;
+        try {
+            const context = await browser.newContext({ viewport: VIEWPORT });
+            await context.addInitScript({ content: HOOKS });
+            await pointAt(context, relay.port);
+            const page = await context.newPage();
+            const said: [string, number][] = [];
+            page.on('console', (m) => { if (m.text().startsWith('[websockets] ')) said.push([m.text(), Date.now()]); });
+            const over = (to: string): boolean => said.some(([text]) => text === `[websockets] Going over to ${to}.`);
+            await page.goto(url);
+            res.check('a page streams through the relay', await waitWsVideo(page, 30) !== null && said.some(([text]) => text === OPENED));
+            // In a window of its own: a tab behind another is let run slowly.
+            const beside = await browser.newContext({ viewport: VIEWPORT });
+            await pointAt(beside, relay.port);
+            const eye = await beside.newPage();
+            const seen: string[] = [];
+            eye.on('console', (m) => { if (m.text().startsWith('[websockets] ')) seen.push(m.text()); });
+            await eye.goto(`${url}/#shared`);
+            res.check('and a viewer beside it', await waitWsVideo(eye, 30) !== null);
+            await until(async () => await within(page.evaluate(() => window.currentAudioBufferDuration ?? 0)) !== 0);
+            // In the middle of the display, over the scene.
+            watch = await host.watchInput();
+            await page.mouse.move(VIEWPORT.width / 2, VIEWPORT.height / 2);
+            await page.mouse.click(VIEWPORT.width / 2, VIEWPORT.height / 2);
+            relay.shut();
+            const cut = Date.now();
+            const fell = await until(() => Promise.resolve(over('the WebSocket')), 12_000);
+            res.check('without UDP it goes over to the WebSocket within six seconds', fell && Date.now() - cut < 6000, `${Date.now() - cut} ms`);
+            await sleep(1000);
+            relay.open();
+            await page.keyboard.down('Shift');
+            let moved = 0;
+            const typed: string[] = [];
+            // Up to two waits and the trial itself; letters all the while.
+            for (const end = Date.now() + 45_000; Date.now() < end && (!moved || Date.now() - moved < 3000); await sleep(100)) {
+                const key = LETTERS[typed.length % LETTERS.length];
+                await page.keyboard.press(`Key${key.toUpperCase()}`);
+                typed.push(key);
+                if (!moved && over('WebTransport')) moved = Date.now();
+            }
+            res.check('with UDP back it goes over to a session by itself', moved > 0, said.map(([text]) => text).slice(-6));
+            const now = await pageNow(page);
+            const at = now - (Date.now() - moved);
+            const state = await cutState(page);
+            const [stall, silence] = [longestStall(state.frames, at - 500), longestSilence(state.levels, at - 500)];
+            res.check('the picture runs on', stall < 250, `${Math.round(stall)} ms`);
+            res.check('and the sound', silence < 100, `${Math.round(silence)} ms`);
+            res.check('no notice shows', !state.overlay.some(([t, shown]) => shown && t > at - 500), state.overlay.slice(-2));
+            const codes = await keycodes(host, LETTERS);
+            const presses = (await watch.events()).filter((e) => e.kind === 'KeyPress' && codes.has(e.detail)).map((e) => codes.get(e.detail));
+            res.check('every key arrives, once and in order', presses.join('') === typed.join(''), [typed.length, presses.length, typed.findIndex((key, i) => key !== presses[i])]);
+            res.check('a key held through it is held still', await host.keyHeld(0xffe1) === true);
+            await page.keyboard.up('Shift');
+            res.check('until it is let go', await until(async () => await host.keyHeld(0xffe1) === false));
+            const back = await until(() => Promise.resolve(seen.includes('[websockets] Going over to WebTransport.')), 30_000);
+            const count = await within(eye.evaluate(() => window.videoChunksReceived ?? 0));
+            res.check('the viewer goes back too, and its picture goes on', back && await until(async () => await within(eye.evaluate(() => window.videoChunksReceived ?? 0)) > count + 30), seen);
+            await sleep(GONE_OVER_MS);
+            const { sessions } = fields(await (await fetch(`${url}/api/sessions`)).json());
+            const there = Array.isArray(sessions) ? sessions.map((s) => String(fields(s).transport)).join() : '';
+            res.check('and the server has those two pages', there === 'webtransport,webtransport', there);
+            await beside.close();
+            await context.close();
+        } finally {
+            await watch?.release();
+            painter.kill();
+            pulseUnload(tone);
+            relay.close();
+        }
+        res.finish();
+    });
+
+    test('crowd', async () => {
+        const res = new Checks('webtransport-crowd');
+        const { url, port } = await host.start({ label: 'crowd', ...ON });
+        const relay = new Relay();
+        await relay.start(port);
+        let watch: InputWatch | null = null;
+        const others: WebSocket[] = [];
+        try {
+            const context = await browser.newContext({ viewport: VIEWPORT });
+            await pointAt(context, relay.port);
+            const page = await context.newPage();
+            const said: string[] = [];
+            page.on('console', (m) => { if (m.text().startsWith('[websockets] ')) said.push(m.text()); });
+            await page.goto(url);
+            res.check('a page streams through the relay', await waitWsVideo(page, 30) !== null && said.includes(OPENED), said.length);
+            watch = await host.watchInput();
+            await page.mouse.move(VIEWPORT.width / 2, VIEWPORT.height / 2);
+            await page.mouse.click(VIEWPORT.width / 2, VIEWPORT.height / 2);
+            const mark = await host.mark();
+            relay.shut();
+            // The server takes one socket of an address in half a second, and these stand in line before the page's.
+            const over = '[websockets] Going over to the WebSocket.';
+            for (const end = Date.now() + 12_000; Date.now() < end && !said.includes(over); await sleep(40)) others.push(new WebSocket(`${url.replace('http', 'ws')}/api/websockets?role=viewer`));
+            const typed: string[] = [];
+            for (let i = 0; i < 30; i++) {
+                await sleep(100);
+                const key = LETTERS[typed.length % LETTERS.length];
+                await page.keyboard.press(`Key${key.toUpperCase()}`);
+                typed.push(key);
+            }
+            const again = said.slice(said.indexOf(over)).filter((text) => text.includes('Reconnecting in place')).length;
+            res.check('the server turns it away at first', again > 0 && await host.saw('reconnecting too quickly', 5, mark), again);
+            const codes = await keycodes(host, LETTERS);
+            const pressed = async (): Promise<string> => ((await watch?.events()) ?? []).filter((e) => e.kind === 'KeyPress' && codes.has(e.detail)).map((e) => codes.get(e.detail)).join('');
+            await until(async () => await pressed() === typed.join(''), 5000);
+            res.check('and every key arrives, once and in order', await pressed() === typed.join(''), [typed.join(''), await pressed()]);
+            await context.close();
+        } finally {
+            for (const other of others) other.close();
+            await watch?.release();
+            relay.close();
+        }
+        res.finish();
+    });
+
+    test('taken', async () => {
+        const res = new Checks('webtransport-taken');
+        const { url, port } = await host.start({ label: 'taken', ...ON, env: { ...DASHBOARD, SELKIES_ENABLE_SHARING: 'false' } });
+        const relay = new Relay();
+        await relay.start(port);
+        try {
+            const context = await browser.newContext({ viewport: VIEWPORT });
+            const asked: string[] = [];
+            await pointAt(context, relay.port, asked);
+            relay.shut();
+            const page = await context.newPage();
+            const said: string[] = [];
+            page.on('console', (m) => { if (m.text().startsWith('[websockets] ')) said.push(m.text()); });
+            await page.goto(url);
+            res.check('a page without UDP streams over the WebSocket', await waitWsVideo(page, 30) !== null && said.includes(BLOCKED));
+            relay.open();
+            res.check('and tries a session', await until(() => Promise.resolve(asked.length === 2), 20_000), asked.length);
+            const other = await open(url);
+            res.check('another page takes the session from it meanwhile', await waitWsVideo(other.page, 30) !== null);
+            await sleep(5000);
+            res.check('which it does not take back', !said.some((text) => text.includes('Going over')) && await moves(other.page, 222, 111), said.slice(-3));
             await context.close();
         } finally {
             relay.close();
