@@ -183,7 +183,8 @@ pub enum ThreadCommand {
     },
     /// Resolve keysyms to `(keycode, level)` against the seat keymap, overlay-binding every
     /// keysym the base cannot produce — ONE keymap swap for the whole batch, and a keycode that
-    /// is currently pressed is never recycled. `(0, 0)` marks an unbindable keysym. Serves
+    /// is currently pressed is never recycled. `(0, 0)` marks an unbindable keysym. On a host
+    /// whose keymap reads the keys ([`Self::GetSeatKeymap`]) they are placed there, none bound. Serves
     /// computer-use only; selkies resolves its own keysyms and injects plain keycodes.
     BindKeysyms {
         keysyms: Vec<u32>,

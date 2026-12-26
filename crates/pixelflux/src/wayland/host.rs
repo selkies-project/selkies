@@ -2183,6 +2183,14 @@ impl HostSession {
         })
     }
 
+    /// The keycode and level (bit 0 Shift, bit 1 AltGr) of each keysym in the keymap a live EIS
+    /// keyboard reads keys through, `(0, 0)` for one it lacks; `None` where keys go through the
+    /// seat's.
+    pub(crate) fn place_keysyms(&self, keysyms: &[u32]) -> Option<Vec<(u32, u32)>> {
+        let at = self.key_keymap()?;
+        Some(place_keysyms(&at.text, at.layout, keysyms))
+    }
+
     /// Run `f` with the portal session while one is live, once it is known to have no EIS.
     fn with_portal(&self, f: impl FnOnce(&PortalSession)) {
         if let Some(live) = self.portal.as_ref().and_then(|c| c.live())
@@ -3444,6 +3452,17 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
         }
         ctl.changed.notify_all();
     }
+}
+
+/// [`HostSession::place_keysyms`] in the keymap `text` with `layout` active.
+fn place_keysyms(text: &str, layout: u32, keysyms: &[u32]) -> Vec<(u32, u32)> {
+    let Some(keymap) = crate::wayland::eikeymap::TextKeymap::new(text.to_string()) else {
+        return vec![(0, 0); keysyms.len()];
+    };
+    keysyms
+        .iter()
+        .map(|&sym| keymap.place(sym, layout).unwrap_or((0, 0)))
+        .collect()
 }
 
 /// Ask the portal for an EIS socket and bring an injector up on it, or `None` when the backend
@@ -6020,5 +6039,20 @@ mod tests {
         assert!(!inner.reopen);
         assert!(inner.reopen_deadline.is_none());
         assert!(!inner.reopen_logged);
+    }
+
+    /// Computer use names characters, and its keys go to a host as they are: an `a` is the key a
+    /// French keyboard has it on, at the level it is on, and not the one a US keyboard has.
+    #[test]
+    fn an_agents_characters_are_placed_in_the_hosts_keymap() {
+        let compiled = |layouts| {
+            crate::wayland::keymap::compile_rmlvo("", "pc105", layouts, "", "")
+                .expect("the xkb data files are in the sandbox")
+        };
+        let typed = [0x61, 0x41, 0x5e, 0x0100_65e5];
+        let french = [(24, 0), (24, 1), (18, 2), (0, 0)];
+        assert_eq!(place_keysyms(&compiled("fr"), 0, &typed), french);
+        assert_eq!(place_keysyms(&compiled("us,fr"), 1, &typed), french);
+        assert_eq!(place_keysyms(&compiled("us,fr"), 0, &typed)[0], (38, 0));
     }
 }

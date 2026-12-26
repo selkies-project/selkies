@@ -126,17 +126,20 @@ impl TextKeymap {
         self.spares.len()
     }
 
+    /// The key (xkb keycode) and level of `sym` on `layout`, where Shift and AltGr reach it: a
+    /// level's bit 0 is Shift, its bit 1 AltGr.
+    pub(crate) fn place(&self, sym: u32, layout: u32) -> Option<(u32, u32)> {
+        let layout = usize::try_from(layout).ok()?;
+        self.layouts.get(layout)?.get(&sym).copied()
+    }
+
     /// The key (xkb keycode) that types `sym` with `layout` active, and the modifier keys its
     /// level needs: a key of that layout at a level Shift and AltGr reach, else a spare key
     /// bound to it. Only keys an X client can receive count, at most 255: every evdev layout
     /// also has `€` and `$` past that, which would type nothing in an X11 program, so `€` on a
     /// layout that has it nowhere else is bound like any character the layout lacks.
     pub(crate) fn key(&self, sym: u32, layout: u32) -> Option<(u32, Vec<u32>)> {
-        let own = usize::try_from(layout)
-            .ok()
-            .and_then(|l| self.layouts.get(l))
-            .and_then(|m| m.get(&sym));
-        if let Some(&(kc, level)) = own {
+        if let Some((kc, level)) = self.place(sym, layout) {
             let mods = match level {
                 0 => Some(Vec::new()),
                 1 => self.shift.map(|s| vec![s]),

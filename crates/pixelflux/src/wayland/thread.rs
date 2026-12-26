@@ -7311,7 +7311,9 @@ pub(crate) fn run_wayland_thread(cfg: WaylandThreadConfig) {
                 }
             }
             ThreadCommand::BindKeysyms { keysyms, reply } => {
-                let _ = reply.send(state.bind_keysyms(&keysyms));
+                // A host reads the keys through its own keymap, where nothing is bound.
+                let on_host = state.host.as_ref().and_then(|h| h.place_keysyms(&keysyms));
+                let _ = reply.send(on_host.unwrap_or_else(|| state.bind_keysyms(&keysyms)));
             }
             ThreadCommand::SetKeymapOverlay { binds } => {
                 if state.keymap_policy.has_base() {
