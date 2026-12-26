@@ -110,4 +110,10 @@ The [docker-selkies-egl-desktop](https://github.com/selkies-project/docker-selki
 
 ## Without a container
 
+On Linux, one command installs the package for your distribution and says how to start:
+
+```bash
+curl -fsSL https://docs.selkies.io/install.sh | sh
+```
+
 [Native Install](native.md) covers the native packages and the AppImage, how to attach Selkies to a display and audio server you already run, and the full session script for a standalone machine.

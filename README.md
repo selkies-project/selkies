@@ -24,7 +24,17 @@ The HTML5 client runs on Chromium, Firefox, and Safari, with two-way clipboard (
 
 ## Quick Start
 
-The desktop container carries a desktop, a browser, and an audio stack, so without a GPU this is the whole command:
+**Linux**, on the machine itself. One command finds the package for your distribution, checks it, installs it, and says how to start:
+
+```bash
+curl -fsSL https://docs.selkies.io/install.sh | sh
+```
+
+It gives you a desktop of your own at <https://localhost:8080>, for this machine alone until you open it to others. Running it again upgrades. The [packages, the AppImage, and `pip install selkies`](https://docs.selkies.io/native) can be had by hand too.
+
+**Windows** 10 and 11 (experimental): open the `.msi` from the [releases](https://github.com/selkies-project/selkies/releases), whose newest pre-release has one, and follow it. The [Windows guide](https://docs.selkies.io/main/windows) has the rest.
+
+**A container**, with nothing to install:
 
 ```bash
 docker run --name selkies -it -d --rm --shm-size=2g -p 8080:8080 \

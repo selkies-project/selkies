@@ -3,6 +3,24 @@ title: Native Install
 description: Install Selkies as a wheel, a package, an AppImage, a single file, or the bundle, and run its own desktop or attach it to a display you already run.
 ---
 
+## One command
+
+```bash
+curl -fsSL https://docs.selkies.io/install.sh | sh
+```
+
+It takes the newest release's package for the machine's package manager (apt, dnf, yum, rpm on openSUSE, apk, or pacman), checks it against the release's `SHA256SUMS`, installs it with `sudo` or `doas`, writes a password of its own to `~/.config/selkies/password` where there is none, and prints the command that starts [your own desktop in a browser](#your-own-desktop-in-a-browser). Where `/usr` is read-only, as on an ostree system or SteamOS, or there is no such package manager, it puts [the AppImage](#the-appimage) at `~/.local/bin/selkies`, which needs no root. It adds no repository and opens no port. Run it again to upgrade. To read it first, open [the script](https://docs.selkies.io/install.sh).
+
+`SELKIES_VERSION` names another release than the newest and `SELKIES_FORMAT` another format (`deb`, `rpm`, `apk`, `arch`, or `appimage`):
+
+```bash
+curl -fsSL https://docs.selkies.io/install.sh | SELKIES_FORMAT=appimage sh
+```
+
+To remove it, use the package manager (`sudo apt-get remove selkies`, `sudo dnf remove selkies`, `sudo apk del selkies`, `sudo pacman -R selkies`), or delete `~/.local/bin/selkies`. The session's own files are in `~/.local/state/selkies` and `~/.config/selkies`.
+
+## What it brings
+
 Selkies also ships outside a container: the bundle, a directory you unpack anywhere, and the same bundle repackaged as the wheel (`pip install selkies`), native packages, an AppImage, and a single executable file. Each brings the whole session with it: the server and its desktop shell, XLibre's Xvfb with Selkies' patches, Xwayland, `xkbcomp` and the xkb data, PulseAudio, `dbus-daemon`, the CUPS scheduler the print queue runs, the GPU front end (libglvnd, on glibc), a UI font, and the interposers. A host provides its C library (glibc 2.17 or newer on x86_64 and 2.28 or newer on aarch64, or musl 1.2), the kernel, and, for the GPU, its driver: the driver's own libraries, `libgbm` among them, which a desktop machine already has. Every block below uses the release version, which is the release's tag, so paste this line first (set `SELKIES_VERSION` yourself for a release other than the latest):
 
 ```bash
