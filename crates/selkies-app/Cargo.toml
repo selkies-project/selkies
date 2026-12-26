@@ -4,7 +4,7 @@
 
 [package]
 name = "selkies-app"
-description = "Native Selkies client application shell hosting the pure-Rust selkies-ui layer."
+description = "Cross-platform native Selkies application runtime combining selkies-ui, selkies-client-core, and selkies-sealskin with borderless desktop windowing, audio, gamepad, clipboard, credential vault, and mobile hooks."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,3 +17,31 @@ workspace = true
 
 [dependencies]
 selkies-ui = { path = "../selkies-ui" }
+selkies-client-core = { path = "../selkies-client-core" }
+selkies-sealskin = { path = "../selkies-sealskin" }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+base64 = "0.23"
+bytes = "1"
+dirs = "6"
+log = { version = "0.4", features = ["std"] }
+parking_lot = "0.12"
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+url = "2"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+winit = "0.30.13"
+cpal = "0.18.2"
+gilrs = "0.11.2"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))'.dependencies]
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+arboard = "3.7"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+ndk = { version = "0.9.0", features = ["rwh_06", "audio", "api-level-28"] }
+rqrr = { version = "0.10", default-features = false }

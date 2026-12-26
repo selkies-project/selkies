@@ -4,7 +4,7 @@
 
 [package]
 name = "selkies-client"
-description = "Standalone native Selkies client executable combining the application shell, streaming core, Sealskin launcher, and pure-Rust UI."
+description = "Standalone native Selkies client executable combining the application shell, streaming core, Sealskin launcher, credential vault, MIME/URL handler, and pure-Rust UI."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,3 +24,8 @@ selkies-app = { path = "../selkies-app" }
 selkies-client-core = { path = "../selkies-client-core" }
 selkies-sealskin = { path = "../selkies-sealskin" }
 selkies-ui = { path = "../selkies-ui" }
+log = { version = "0.4", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+url = "2"
