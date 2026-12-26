@@ -1,0 +1,87 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/**
+ * What the page can do that is its own rather than a setting of the session:
+ * showing another of the host's displays, the keys a phone's keyboard lacks,
+ * and the Pelorus page. The interface lists them by name in the card each
+ * belongs to, and a press comes back by the name.
+ * @module
+ */
+import { t } from '@/i18n';
+import { hostMonitorPanels } from '@/panels/host-monitors';
+import { pelorusPageURL } from '@/pelorus/page-url';
+import { PALETTE_CHORDS, PALETTE_KEYS } from '@/state/dashboard';
+import { getRoutePrefix } from '@/utils';
+import type { Session } from './session';
+import type { WasmPageTool } from './wasm-bridge';
+
+/** One of the page's tools with what it does. */
+interface Tool extends WasmPageTool { run: () => void }
+
+/** The keys that stay down until pressed again or used. */
+const HELD = [['Control', 'ControlLeft', 'CTRL'], ['Alt', 'AltLeft', 'ALT'], ['Meta', 'MetaLeft', 'WIN']] as const;
+
+/** Whatever shows or arranges the host's displays. */
+function displayTools({ dashboard: d, displays }: Session): Tool[] {
+  if (displays.length === 0) return [];
+  const card = 'displays';
+  const tools: Tool[] = displays.map(({ id, label }) => ({
+    card, id: `display:${id}`, name: label, on: !d.gridView && id === d.displayId, run: () => { d.switchDisplay(id); },
+  }));
+  if (d.isViewer || d.isViewShare) return tools;
+  tools.push({ card, id: 'display:grid', name: t('sections.screen.displayGridMenu'), on: d.gridView, run: d.toggleGridView });
+  tools.push({
+    card, id: 'display:window', name: t('sections.screen.displayOpenWindowTitle', { n: displays.findIndex(({ id }) => id === d.displayId) + 1 }),
+    on: null, run: () => { d.openDisplayWindow(d.displayId); },
+  });
+  if (d.renderable.secondScreenDuplicate && hostMonitorPanels()) {
+    tools.push({ card, id: 'display:manager', name: t('sections.screen.displayManagerMenu'), on: null, run: () => { d.openDialog('displays'); } });
+  }
+  return tools;
+}
+
+/** The keys a touch client lacks. */
+function keyTools({ dashboard: d }: Session): Tool[] {
+  if (!d.isTouch || !d.renderable.softButtons) return [];
+  const card = 'keys';
+  const chord = (words: string): Tool => ({ card, id: `chord:${words}`, name: words, on: null, run: () => { d.playChord(words); } });
+  return [
+    ...HELD.map(([key, code, name]): Tool => ({ card, id: `hold:${code}`, name, on: d.heldKeys[key], run: () => { d.holdKey(key, code); } })),
+    ...[['TAB', 'Tab', 'Tab'], ['ESC', 'Escape', 'Escape'], ...PALETTE_KEYS].map(([name, key, code]): Tool => (
+      { card, id: `key:${code}`, name, on: null, run: () => { d.pressKey(key, code); } })),
+    ...[...new Set([...PALETTE_CHORDS, ...d.userChords])].map(chord),
+  ];
+}
+
+/** The page of the Pelorus chat. */
+function pelorusTools({ dashboard: d }: Session): Tool[] {
+  if (window.__SELKIES_PELORUS__ !== true || d.isViewer || d.isViewShare) return [];
+  return [{
+    card: 'pelorus', id: 'pelorus:open', name: t('pelorus.popout'), on: null,
+    run: () => { window.open(pelorusPageURL(getRoutePrefix()), '_blank', 'noopener'); },
+  }];
+}
+
+const all = (session: Session): Tool[] => [...displayTools(session), ...keyTools(session), ...pelorusTools(session)];
+
+/**
+ * The page's tools as they are now.
+ * @param session The page's state.
+ * @returns Them, without what they do.
+ */
+export function pageTools(session: Session): WasmPageTool[] {
+  return all(session).map(({ card, id, name, on }) => ({ card, id, name, on }));
+}
+
+/**
+ * Uses one of them.
+ * @param session The page's state.
+ * @param id Its id.
+ */
+export function runPageTool(session: Session, id: string): void {
+  all(session).find((tool) => tool.id === id)?.run();
+}

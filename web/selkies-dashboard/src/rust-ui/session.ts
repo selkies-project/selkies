@@ -15,6 +15,7 @@
  * go by the names `crates/selkies-ui` gives them.
  * @module
  */
+import type { DisplayChoice } from '@/panels/tools';
 import type { DashboardState } from '@/state/dashboard';
 import type { StreamSettings } from '@/state/settings';
 import { setHideOnBlur } from '@/state/hide-on-blur';
@@ -33,6 +34,8 @@ export interface Session {
   setTheme: (theme: 'dark' | 'light') => void;
   player: PlayerState | null;
   players: PlayerChoice[];
+  /** The host's displays, where the page can switch between them. */
+  displays: DisplayChoice[];
 }
 
 /** The frame rate that follows the display, as it is stored and sent. */
@@ -149,7 +152,7 @@ export function deviceOf({ dashboard: d, settings: s }: Session): WasmDevice {
     barred,
     full_color: s.show.fullColor,
     ten_bit: s.show.tenBit,
-    webcam: s.show.webcamEncoder,
+    webcam: navigator.mediaDevices !== undefined,
     speakers: s.isOutputSelectionSupported,
     touch: d.isTouch,
   };

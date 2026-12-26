@@ -24,6 +24,7 @@ import { oneOf } from '../../../selkies-web-core/lib/narrow.ts';
 import { TOUCH_GAMEPAD_ID } from '../../../universal-touch-gamepad/universalTouchGamepad.ts';
 import { CoreBridge, fetchPresetsJson, resolveRustShell } from './core-bridge';
 import { flattenDictionary } from './dictionary';
+import { SpokenInterface } from './access';
 import { FieldInput } from './field';
 import { CpuPicture, InterfacePicture, detectRealGpu } from './interface-picture';
 import type { Session } from './session';
@@ -367,6 +368,8 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
 
   const field = new FieldInput(bridge, canvas, (input) => { coreBridge?.dispatchInput(input); });
 
+  const spoken = new SpokenInterface(bridge, canvas, (input) => { coreBridge?.dispatchInput(input); });
+
   // Manage body cursor override strictly while hovering or dragging overlay controls.
   let appliedCursor = '';
   const syncCursor = (active: boolean): void => {
@@ -555,7 +558,10 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     gpuPicture,
     cpuPicture,
     allowedShells,
-    onSettled: () => { field.sync(); },
+    onSettled: () => {
+      field.sync();
+      spoken.sync();
+    },
     onCaptureChange: (captured) => {
       syncRootTouchAction(captured);
       syncGamepadPolling();
@@ -966,7 +972,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onMouseEvent = (event: MouseEvent): void => {
-    if (isFields(event)) return;
+    if (isFields(event) || spoken.takes(event)) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     const overUi =
       activePointerId !== null ||
@@ -1091,6 +1097,8 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onKeyDown = (event: KeyboardEvent): void => {
+    // A soft key is the page's own event, and for the session.
+    if (!event.isTrusted) return;
     const mods = {
       ctrl: event.ctrlKey,
       shift: event.shiftKey,
@@ -1216,6 +1224,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       gpuPicture?.dispose();
       cpuPicture?.dispose();
       field.dispose();
+      spoken.dispose();
       unfollowType();
       canvas.remove();
     },

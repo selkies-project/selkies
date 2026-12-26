@@ -177,6 +177,9 @@ pub fn overview(state: &UiState) -> Vec<Node> {
     }
     let mut out = vec![first];
     if state.snapshot.role != SessionRole::Viewer {
+        // The keys a phone lacks are what it is opened for most.
+        out.extend(make.tools("keys", "keyPalette.title"));
+        out.extend(make.tools("displays", "sections.screen.displaySwitcherTitle"));
         out.extend(stream::presets(&make));
         let mut sound: Vec<Node> = make
             .slider("audio_volume", "audio.volume")

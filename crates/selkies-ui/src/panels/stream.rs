@@ -226,9 +226,10 @@ pub(super) fn display(make: &Make<'_>) -> Vec<Node> {
         "",
     ));
     let mut out: Vec<Node> = make
-        .card("display", "settingsSections.display", shown)
+        .tools("displays", "sections.screen.displaySwitcherTitle")
         .into_iter()
         .collect();
+    out.extend(make.card("display", "settingsSections.display", shown));
     out.extend(
         make.card("resolution", "settingsSections.resolution", size)
             .map(|card| {

@@ -27,6 +27,7 @@
 //! [`i18n`] has every text in 19 languages, and [`agent`] and [`audit`] drive the interface
 //! without a screen.
 
+pub mod access;
 pub mod act;
 pub mod agent;
 pub mod anim;

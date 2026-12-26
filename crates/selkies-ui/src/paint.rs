@@ -119,11 +119,11 @@ impl Painter<'_> {
             ui_kit::draw_scrollbar(
                 self.canvas,
                 area.view,
+                self.state.locale.is_rtl(),
                 at,
                 pulled,
                 area.height,
                 p.text_muted.with_alpha(150),
-                Color::TRANSPARENT,
             );
         }
         self.canvas.end_region();

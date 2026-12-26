@@ -923,6 +923,21 @@ pub enum ModalKind {
     Diagnostics,
 }
 
+/// Something the page itself can do, rather than the session: showing another display, or
+/// pressing a key a phone's keyboard lacks.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PageTool {
+    /// The card it belongs to: `displays`, `keys`, or `pelorus`.
+    pub card: String,
+    /// Its id, by which it is used.
+    pub id: String,
+    /// What it is called, in the user's language.
+    pub name: String,
+    /// Whether it is on, or `None` where it only does something.
+    pub on: Option<bool>,
+}
+
 /// A file, or a place for one, that an application in the session asks for.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1883,6 +1898,9 @@ pub struct UiState {
     /// What the host's device can do.
     #[serde(default)]
     pub device: Device,
+    /// What the page itself can do.
+    #[serde(default)]
+    pub page_tools: Vec<PageTool>,
     /// The media players there are to pick from.
     #[serde(default)]
     pub media_players: Vec<AudioDeviceEntry>,
@@ -1907,6 +1925,9 @@ pub struct UiState {
     /// Whether the server finds this connection poor.
     #[serde(default)]
     pub poor_connection: bool,
+    /// Whether the picture is hidden while the window has not got the keyboard.
+    #[serde(skip)]
+    pub covered: bool,
     /// The stream's figures as a page has them, or `None` in a native program, which has its own.
     #[serde(default)]
     pub told: Option<PageFigures>,
@@ -2011,6 +2032,7 @@ impl UiState {
             toasts: Vec::new(),
             locale: Locale::En,
             device: Device::default(),
+            page_tools: Vec::new(),
             media_players: Vec::new(),
             asked: String::new(),
             file_prompts: Vec::new(),
@@ -2020,6 +2042,7 @@ impl UiState {
             open_list: String::new(),
             poor_connection: false,
             told: None,
+            covered: false,
             activator: ActivatorState::default(),
             stats_overlay: StatsOverlayState::default(),
             stream_info: StreamPipelineInfo::default(),

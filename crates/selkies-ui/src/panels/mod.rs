@@ -18,11 +18,11 @@ pub mod stream;
 
 use serde_json::json;
 
-use crate::contract::SessionRole;
+use crate::contract::{SessionRole, UiCommand};
 use crate::i18n::Translator;
 use crate::icons::ui as icon;
-use crate::state::UiState;
-use crate::tree::{Act, Node, Tone, What};
+use crate::state::{PageTool, UiState};
+use crate::tree::{Act, Node, Tone, What, clean};
 
 /// One of the views the panels are split over.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -158,6 +158,28 @@ impl<'a> Make<'a> {
     /// A card, or nothing where `rows` is empty.
     fn card(&self, id: &str, title: &str, rows: Vec<Node>) -> Option<Node> {
         (!rows.is_empty()).then(|| Node::card(format!("card:{id}"), self.words(title), rows))
+    }
+
+    /// The page's own tools that belong to a card, the ones with a short name by themselves.
+    fn tools(&self, card: &str, title: &str) -> Option<Node> {
+        let tool = |tool: &PageTool, least| {
+            let id = format!("tool:{}", tool.id);
+            let act = Act::Run(UiCommand::PageTool(tool.id.clone()));
+            let node = match tool.on {
+                Some(on) => Node::chip(id, clean(&tool.name), on, act),
+                None => Node::button(id, clean(&tool.name), act),
+            };
+            node.sharing(least)
+        };
+        let tools = self.s.page_tools.iter().filter(|tool| tool.card == card);
+        let (short, long): (Vec<_>, Vec<_>) = tools.partition(|tool| tool.name.chars().count() < 6);
+        let row = |name: &str, tools: Vec<&PageTool>, least| {
+            let shown = tools.into_iter().map(|one| tool(one, least)).collect();
+            Node::group(format!("tools:{card}:{name}"), shown)
+        };
+        let rows = [row("short", short, 64.0), row("long", long, 120.0)];
+        let rows = rows.into_iter().filter(|row| !row.children.is_empty());
+        self.card(card, title, rows.collect())
     }
 
     /// The switch of a setting, where it shows.

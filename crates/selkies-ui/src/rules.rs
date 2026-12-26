@@ -330,7 +330,8 @@ impl UiState {
                                 || (ten && b.ten_bit_in_software(cpu, full) == Some(true))
                         })
                 }
-                "hidpi" | "force_aligned_resolution" | "scaling_dpi" => primary,
+                "hidpi" => primary && device.browser,
+                "force_aligned_resolution" | "scaling_dpi" => primary,
                 "resolution" => {
                     !self
                         .settings
@@ -341,11 +342,21 @@ impl UiState {
                 "mac_cmd_as_ctrl" | "mac_ctrl_click_as_right_click" | "mac_option_as_alt" => {
                     device.macos
                 }
+                // What only a page has to be told, or to do.
                 "keyboard_keys_only"
                 | "ime_preedit"
                 | "raw_pointer_motion"
-                | "use_browser_cursors" => device.browser,
-                "media_keys" => device.browser,
+                | "use_browser_cursors"
+                | "media_keys"
+                | "media_artwork"
+                | "keyboard_shortcuts"
+                | "clipboard_seamless"
+                | "enable_binary_clipboard"
+                | "anti_aliasing"
+                | "scaleLocallyManual"
+                | "trackpad_mode"
+                | "trackpad_speed"
+                | "touch_scroll" => device.browser,
                 "audio_input" => self.renderable().microphone_toggle,
                 _ => true,
             }

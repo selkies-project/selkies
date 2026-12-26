@@ -142,7 +142,29 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         res.check('a switch of the page\'s own is stored', (await stored(page, 'hide_on_blur')) === 'true');
         await press(page, 'set:hide_on_blur');
 
-        await press(page, 'files:open');
+        // What a screen reader has of it: the same controls as elements, used through them.
+        const words = page.locator('.selkies-ui-words');
+        const bitrate = words.locator('[data-id="set:video_bitrate"]');
+        await press(page, 'tab:0');
+        await bitrate.waitFor({ state: 'attached', timeout: 5000 });
+        res.check('a slider is an element with its name and value', (await bitrate.getAttribute('aria-label') ?? '') !== ''
+            && /\d/.test(await bitrate.getAttribute('aria-valuetext') ?? ''));
+        await bitrate.evaluate((element: HTMLInputElement) => {
+            element.value = '20';
+            element.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await sleep(400);
+        const slid = Number(await stored(page, 'video_bitrate'));
+        res.check('moving the element moves the setting', slid > 0 && slid !== rate, [rate, slid]);
+        await press(page, 'set:video_bitrate', 0.5);
+        await words.getByRole('button', { name: /close/i }).first().waitFor({ state: 'attached', timeout: 5000 });
+        await page.keyboard.press('Tab');
+        await sleep(400);
+        const focus = await ev<string | null>(page, "document.activeElement?.closest('.selkies-ui-words') ? document.activeElement.dataset.id : null");
+        const ring = (await controls(page)).find((c) => c.focused)?.id;
+        res.check('the page\'s focus follows the interface\'s', focus !== null && focus === ring, [focus, ring]);
+
+        await words.locator('[data-id="files:open"]').evaluate((element: HTMLElement) => { element.click(); });
         res.check('the files of the session are listed', await shows(page, 'file:letter.txt') && await shows(page, 'file:inside'));
         await press(page, 'files:find');
         await page.keyboard.type('pict');
@@ -169,6 +191,41 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         const values = await ev<string>(page, 'window.__selkiesUiAgent(\'{"cmd":"layout"}\')');
         res.check('after a reload the pick is there again', Number(await stored(page, 'video_bitrate')) === rate && values.includes('set:video_bitrate'));
         res.check('nothing failed in the page', errors.length === 0, errors);
+        await ctx.close();
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
+/** A phone types with the keys its own keyboard lacks, held ones with the next. */
+async function phone(host: Host): Promise<Checks> {
+    const res = new Checks('rust-interface-phone');
+    const { url } = await host.start({ label: 'phone', mode: 'websockets', env: { SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true' } });
+    const browser = await launchBrowser('chromium');
+    try {
+        const ctx = await browser.newContext({ viewport: { width: 430, height: 860 }, hasTouch: true, isMobile: true, locale: 'en-US' });
+        await ctx.addInitScript({ content: WIRE_TAP_JS });
+        const page = await ctx.newPage();
+        await page.goto(`${url}/`, { waitUntil: 'load' });
+        res.check('video flowing', Boolean(await waitWsVideo(page, 45, 300)));
+        await page.touchscreen.tap(200, 300);
+        const handle = await find(page, 'activator');
+        const [x, y, w, h] = handle?.rect ?? [0, 0, 0, 0];
+        await page.touchscreen.tap(x + w / 2, y + h / 2);
+        res.check('a tap on the handle opens it', await shows(page, 'close_dashboard'));
+        const tap = async (id: string): Promise<void> => {
+            const [left, top, width, height] = (await find(page, id))?.rect ?? [0, 0, 0, 0];
+            await page.touchscreen.tap(left + width / 2, top + height / 2);
+        };
+        res.check('the soft keys are there', await shows(page, 'tool:hold:ControlLeft'));
+        await tap('tool:hold:ControlLeft');
+        res.check('one is held', await sent(page, 'kd,65507'));
+        await tap('tool:key:Tab');
+        res.check('and the next goes with it', await sent(page, 'kd,65289') && await sent(page, 'ku,65289'));
+        await tap('tool:hold:ControlLeft');
+        res.check('until it is let go', await sent(page, 'ku,65507'));
         await ctx.close();
     } finally {
         await browser.close();
@@ -211,6 +268,15 @@ for (const engine of ENGINES) {
         });
     }
 }
+
+test('phone', async () => {
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        (await phone(host)).finish();
+    } finally {
+        await host.close();
+    }
+});
 
 test('viewer', async () => {
     const host = new Host(suiteOf(import.meta.filename));

@@ -356,3 +356,24 @@ fn every_word_on_the_screen_is_in_the_dictionary() {
         }
     }
 }
+
+#[test]
+fn a_screen_reader_is_told_the_name_of_all_that_can_be_used() {
+    for look in LOOKS {
+        for view in 0..View::ALL.len() {
+            let ui = open_at(look, ViewportPreset::Desktop1080p.metrics(), view);
+            let said = ui.words().said;
+            for node in &said {
+                let told = !node.usable || !node.name.trim().is_empty();
+                assert!(told, "{look} view {view}: {} has no name", node.id);
+            }
+            for item in ui.scene().open().filter(|item| item.node.is_control()) {
+                let id = &item.node.id;
+                assert!(
+                    said.iter().any(|node| node.id == *id),
+                    "{look}: {id} is not told of"
+                );
+            }
+        }
+    }
+}

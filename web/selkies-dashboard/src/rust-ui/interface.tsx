@@ -15,6 +15,7 @@ import { TOUCH_GAMEPAD_HOST_DIV_ID, useDashboard } from "@/state/dashboard";
 import { useHideOnBlur } from "@/state/hide-on-blur";
 import { useMediaPlayer, usePlayerChoices } from "@/state/media-player";
 import { useSettings } from "@/state/settings-context";
+import { useDisplayChoices } from "@/panels/tools";
 import { mountRustUi, type MountedRustUi } from "./mount";
 
 /** Mounts the interface and hands it the state after every render. */
@@ -28,6 +29,7 @@ export default function RustInterface() {
     hideOnBlur: useHideOnBlur(),
     player: useMediaPlayer(),
     players: usePlayerChoices(),
+    displays: useDisplayChoices(),
     dark: resolvedTheme === "dark",
     setTheme,
   };

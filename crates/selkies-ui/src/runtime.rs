@@ -16,6 +16,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::access::{self, Words};
 use crate::act;
 use crate::anim::AnimClock;
 use crate::arrange;
@@ -35,7 +36,9 @@ use crate::paint::{Painter, field_box, note_turns, track_of};
 use crate::panels::View;
 use crate::scroll::ScrollAxis;
 use crate::state::{ActivatorEdge, ActivatorState, HubTab, ModalKind, StatsOverlayMode, UiState};
+use crate::theme::Color;
 use crate::tree::{Act, What};
+use crate::ui_kit;
 
 /// How far a pointer moves before a press on the handle is a drag, in logical pixels.
 const DRAG_AFTER: f32 = 8.0;
@@ -405,6 +408,21 @@ impl SelkiesUi {
         })
     }
 
+    /// The interface as a screen reader is told of it.
+    pub fn words(&self) -> Words {
+        Words {
+            focus: self.seen_focus().map(str::to_owned),
+            said: access::words(&self.scene),
+        }
+    }
+
+    /// The control that shows it has the focus, which is for those who move it by key or button.
+    fn seen_focus(&self) -> Option<&str> {
+        let source = self.last_input_source;
+        let moved = matches!(source, InputSource::Keyboard | InputSource::Gamepad);
+        self.focused_id.as_deref().filter(|_| moved)
+    }
+
     /// Whether there is something to draw.
     pub fn changed(&self) -> bool {
         self.dirty || self.clock.is_active()
@@ -489,12 +507,7 @@ impl SelkiesUi {
                 .get(id)
                 .map_or((0.0, 0.0), |axis| (axis.pos, axis.overscroll.offset))
         };
-        // The ring of the focus is for those who move it by key or button.
-        let seen = matches!(
-            self.last_input_source,
-            InputSource::Keyboard | InputSource::Gamepad
-        );
-        let focus = self.focused_id.as_deref().filter(|_| seen);
+        let focus = self.seen_focus();
         Painter {
             canvas: &mut canvas,
             look: &self.look,
@@ -503,6 +516,13 @@ impl SelkiesUi {
             focus,
         }
         .scene(&self.scene);
+        if self.state.covered {
+            let [_, _, w, h] = self.metrics.viewport_rect();
+            canvas.fill_rect([0.0, 0.0, w, h], Color::BLACK);
+            let [from, to] = self.look.gradient;
+            let mark = [w * 0.5 - 36.0, h * 0.5 - 36.0, 72.0, 72.0];
+            ui_kit::draw_selkies_mark(&mut canvas, mark, from, to, Color::WHITE);
+        }
         canvas
     }
 

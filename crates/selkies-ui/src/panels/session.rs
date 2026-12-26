@@ -35,17 +35,20 @@ pub(super) fn input(make: &Make<'_>) -> Vec<Node> {
 
     let mut pads = Vec::new();
     if r.gamepads && !s.is_secondary_display {
-        pads.push(
-            Node::new(
-                "gamepad:touch_toggle",
-                make.words("topMenu.touchGamepad"),
-                What::Switch {
-                    on: s.touch_gamepad_open,
-                },
-            )
-            .acting(Act::named("gamepad:touch_toggle"))
-            .sharing(200.0),
-        );
+        // The pad on the screen is the page's.
+        if s.device.browser {
+            pads.push(
+                Node::new(
+                    "gamepad:touch_toggle",
+                    make.words("topMenu.touchGamepad"),
+                    What::Switch {
+                        on: s.touch_gamepad_open,
+                    },
+                )
+                .acting(Act::named("gamepad:touch_toggle"))
+                .sharing(200.0),
+            );
+        }
         pads.push(
             Node::new(
                 "gamepad:rumble_toggle",
@@ -82,6 +85,7 @@ pub(super) fn input(make: &Make<'_>) -> Vec<Node> {
     }
     out.extend(make.card("gamepads", "sections.gamepads.title", pads));
 
+    out.extend(make.tools("keys", "keyPalette.title"));
     let mut touch = Vec::new();
     if r.trackpad {
         touch.extend(make.switch("trackpad_mode", "trackpadModeTitle", ""));
@@ -182,6 +186,8 @@ pub(super) fn input(make: &Make<'_>) -> Vec<Node> {
         rows.extend(
             CHORDS
                 .iter()
+                // A native window has the interface's chord, and the system's for the rest.
+                .filter(|(name, _)| s.device.browser || *name == "sections.shortcuts.openMenu")
                 .map(|&(name, chord)| line(make, name, chord.to_owned(), None)),
         );
         out.extend(make.card("shortcuts", "sections.shortcuts.title", rows));
@@ -220,6 +226,7 @@ pub(super) fn session(make: &Make<'_>) -> Vec<Node> {
     if primary && r.recording {
         out.extend(make.card("recording", "recording.title", recording(make)));
     }
+    out.extend(make.tools("pelorus", "pelorus.title"));
     out.extend(make.card("appearance", "client.appearance", appearance(make)));
     if !viewer {
         out.extend(make.card("leave", "client.session", leave(make)));

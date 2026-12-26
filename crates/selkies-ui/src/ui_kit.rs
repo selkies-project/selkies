@@ -400,16 +400,16 @@ pub fn live_gamepad_visualizer(
     }
 }
 
-/// Draws a sleek right-edge vertical scrollbar thumb inside `viewport` when `content_height`
+/// Draws the thumb of a scroll bar at the far edge of `viewport` as it is read when `content_height`
 /// exceeds `viewport[3]`, compressing cleanly during rubber-band overscroll.
 pub fn draw_scrollbar(
     canvas: &mut Canvas,
     viewport: [f32; 4],
+    from_right: bool,
     scroll_pos: f32,
     overscroll_offset: f32,
     content_height: f32,
     thumb_color: Color,
-    track_color: Color,
 ) {
     let vp_h = viewport[3];
     if vp_h <= 24.0 || content_height <= vp_h + 1.0 {
@@ -417,13 +417,13 @@ pub fn draw_scrollbar(
     }
     let bar_w = 5.0_f32;
     let margin = 2.5_f32;
-    let track_x = viewport[0] + viewport[2] - bar_w - margin;
+    let track_x = if from_right {
+        viewport[0] + margin
+    } else {
+        viewport[0] + viewport[2] - bar_w - margin
+    };
     let track_y = viewport[1] + 4.0;
     let track_h = (vp_h - 8.0).max(16.0);
-    if track_color.a > 0 {
-        canvas.rounded_rect([track_x, track_y, bar_w, track_h], bar_w * 0.5, track_color);
-    }
-
     let max_scroll = (content_height - vp_h).max(1.0);
     let min_thumb = 28.0_f32.min(track_h);
     let base_thumb_h = ((vp_h / content_height) * track_h).clamp(min_thumb, track_h);

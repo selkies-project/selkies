@@ -22,6 +22,7 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
 use std::ptr;
 
+use selkies_ui::access::Words;
 use selkies_ui::agent::{AgentReply, dispatch_line, format_reply_line};
 use selkies_ui::contract::{
     ClientCapabilities, ConnectionStatus, DisplayMode, InputOwnership, SessionRole,
@@ -35,9 +36,9 @@ use selkies_ui::runtime::{CursorKind, HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
     ActivatorEdge, AppEntry, AppJobInfo, AudioDeviceEntry, AudioDevicesState, ClipboardState,
-    Device, FileEntry, GamepadSnapshot, MediaPlayerInfo, ModalKind, PageFigures, StatsOverlayMode,
-    StreamPipelineInfo, TelemetrySample, ToastLevel, Told, TouchGamepadProfile, UiState,
-    ViewerGrantEntry,
+    Device, FileEntry, GamepadSnapshot, MediaPlayerInfo, ModalKind, PageFigures, PageTool,
+    StatsOverlayMode, StreamPipelineInfo, TelemetrySample, ToastLevel, Told, TouchGamepadProfile,
+    UiState, ViewerGrantEntry,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -252,6 +253,11 @@ pub enum CoreEvent {
     Picks {
         /// The values by the settings' keys.
         values: Map<String, Value>,
+    },
+    /// What the page itself can do.
+    PageTools {
+        /// Its tools.
+        tools: Vec<PageTool>,
     },
     /// The media players there are to pick from.
     MediaPlayers {
@@ -566,6 +572,8 @@ struct WasmUi {
     batch: PackedBatch,
     cpu_buf: Vec<u8>,
     out_buf: Vec<u8>,
+    /// The interface in words as the page has them.
+    said: Option<Words>,
     pending_commands: Vec<UiCommand>,
     elapsed_ms: u64,
     last_telemetry_ms: u64,
@@ -653,6 +661,7 @@ impl WasmUi {
             batch: PackedBatch::new(),
             cpu_buf: Vec::new(),
             out_buf: Vec::new(),
+            said: None,
             pending_commands: Vec::new(),
             elapsed_ms: 0,
             last_telemetry_ms: 0,
@@ -876,6 +885,11 @@ impl WasmUi {
                 for (key, value) in values {
                     self.ui.state.settings.set_client_override(key, value, true);
                 }
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::PageTools { tools } => {
+                self.ui.state.page_tools = tools;
                 self.ui.mark_dirty();
                 true
             }
@@ -1425,6 +1439,27 @@ pub extern "C" fn selkies_ui_field() -> usize {
             .field()
             .and_then(|field| serde_json::to_vec(&field).ok());
         wasm_ui.out_buf = written.unwrap_or_default();
+        wasm_ui.out_buf.len()
+    })
+}
+
+/// Writes the interface in words as JSON into the output buffer, returning its length, or `0`
+/// where they are those it wrote last.
+#[unsafe(no_mangle)]
+pub extern "C" fn selkies_ui_words() -> usize {
+    STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return 0;
+        };
+        let Some(wasm_ui) = guard.as_mut() else {
+            return 0;
+        };
+        let words = wasm_ui.ui.words();
+        if wasm_ui.said.as_ref() == Some(&words) {
+            return 0;
+        }
+        wasm_ui.out_buf = serde_json::to_vec(&words).unwrap_or_default();
+        wasm_ui.said = Some(words);
         wasm_ui.out_buf.len()
     })
 }

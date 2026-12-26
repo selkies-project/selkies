@@ -39,6 +39,7 @@ import { AppsFeed } from './apps';
 import { figureEvents } from './figures';
 import type { CpuPicture, InterfacePicture } from './interface-picture';
 import { applyPick, deviceOf, picksOf, restoreVolume, type Session } from './session';
+import { pageTools, runPageTool } from './page-tools';
 import {
   RUST_SHELL_IDS,
   type RustShellId,
@@ -81,6 +82,19 @@ export interface CoreBridgeOptions {
   onCaptureChange: (captured: boolean) => void;
   /** Called whenever the interface may have changed what is written in. */
   onSettled: () => void;
+}
+
+/**
+ * How much larger than usual the browser is set to show text, apart from its zoom.
+ * @returns The scale, 1 as browsers come.
+ */
+function textScale(): number {
+  const probe = document.createElement('span');
+  probe.style.cssText = 'position:absolute;visibility:hidden;font:medium sans-serif';
+  document.body.append(probe);
+  const size = parseFloat(getComputedStyle(probe).fontSize);
+  probe.remove();
+  return size > 0 ? size / 16 : 1;
 }
 
 /** Posts a same-origin control message to `selkies-web-core`. */
@@ -161,6 +175,8 @@ export class CoreBridge {
   /** What was last told of each kind, so that what did not change is not told again. */
   private readonly told = new Map<string, string>();
   private lastCaptured = false;
+  /** Whether the user asked the device for less motion. */
+  private readonly stillness = window.matchMedia('(prefers-reduced-motion: reduce)');
   private lastStatsActive = false;
   private lastMediaPanelOpen = false;
   private filesCwd = '';
@@ -194,12 +210,14 @@ export class CoreBridge {
 
     this.unsubCoreMessage = onCoreMessage((message) => { this.hear(message); });
     window.addEventListener(STATS_EVENT, this.tellFigures);
+    this.stillness.addEventListener('change', this.tellEase);
     window.__selkiesUiAgent = (cmd: string): string => {
       const reply = this.bridge.agentDispatch(cmd);
       this.settle();
       return reply;
     };
 
+    this.tellEase();
     this.restorePersistedPrefs();
     restoreVolume();
     const clipboard = getLastClipboardContent();
@@ -230,6 +248,7 @@ export class CoreBridge {
     this.tell({ type: 'theme', dark: session.dark });
     this.tell({ type: 'place_screen', open: d.placements !== null });
     this.tell({ type: 'touch_gamepad', open: d.touchGamepad });
+    this.tell({ type: 'page_tools', tools: pageTools(session) });
     this.tell({
       type: 'audio_devices',
       inputs: s.audioInputDevices.map(({ deviceId, label }) => ({ id: deviceId, label })),
@@ -335,12 +354,19 @@ export class CoreBridge {
     this.unsubCoreMessage();
     this.apps.dispose();
     window.removeEventListener(STATS_EVENT, this.tellFigures);
+    this.stillness.removeEventListener('change', this.tellEase);
     if (this.lastStatsActive) postToCore({ type: 'statsOpen', open: false });
     if (this.lastMediaPanelOpen) postToCore({ type: 'mediaPanelOpen', open: false });
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
     if (this.wakeTimerId !== null) clearTimeout(this.wakeTimerId);
     delete window.__selkiesUiAgent;
   }
+
+  /** Says how the user asked the device to go easy on them. */
+  private readonly tellEase = (): void => {
+    this.tell({ type: 'ease', reduced_motion: this.stillness.matches, text_scale: textScale() });
+    this.scheduleFrame();
+  };
 
   private restorePersistedPrefs(): void {
     const prefs: Extract<WasmEvent, { type: 'restore_prefs' }> = {
@@ -520,6 +546,7 @@ export class CoreBridge {
       case 'copy_share_link':
         this.copy(`${shareablePageURL()}#${word('slot')}`);
         break;
+      case 'page_tool': if (this.session) runPageTool(this.session, stringOr(data) ?? ''); break;
       case 'copy_text': this.copy(stringOr(data) ?? ''); break;
       case 'diagnostics': this.handDiagnostics(data === 'copy'); break;
       case 'select_audio_device':

@@ -255,6 +255,49 @@ function isField(value: unknown): value is WasmField {
   }) && 'rect' in value && Array.isArray(value.rect) && value.rect.length === 4;
 }
 
+/** Something the page itself can do (`PageTool` in `crates/selkies-ui/src/state.rs`). */
+export interface WasmPageTool {
+  /** The card it belongs to. */
+  card: 'displays' | 'keys' | 'pelorus';
+  id: string;
+  name: string;
+  /** Whether it is on, or null where it only does something. */
+  on: boolean | null;
+}
+
+/** One node of the interface in words (`Said` in `crates/selkies-ui/src/access.rs`). */
+export interface WasmSaid {
+  id: string;
+  role: string;
+  name: string;
+  /** What it stands at, where that is not a matter of on and off. */
+  value: string;
+  hint: string;
+  /** Where it is on the canvas, in CSS pixels. */
+  rect: [number, number, number, number];
+  /** How deep it is: it is in the last one before it that is less deep. */
+  depth: number;
+  on: boolean | null;
+  at: number | null;
+  disabled: boolean;
+  usable: boolean;
+}
+
+/** The interface in words. */
+export interface WasmWords {
+  focus: string | null;
+  said: WasmSaid[];
+}
+
+/** Whether what the module wrote is the interface in words. */
+function isWords(value: unknown): value is WasmWords {
+  return typeof value === 'object' && value !== null && 'focus' in value && 'said' in value && Array.isArray(value.said)
+    && value.said.every((node) => hasFields(node, {
+      id: 'string', role: 'string', name: 'string', value: 'string', hint: 'string', depth: 'number', disabled: 'boolean',
+      usable: 'boolean',
+    }));
+}
+
 /** What this device can do (`Device` in `crates/selkies-ui/src/state.rs`). */
 export interface WasmDevice {
   browser: boolean;
@@ -328,6 +371,8 @@ export type WasmEvent =
   | { type: 'media_players'; players: WasmAudioDeviceEntry[] }
   | { type: 'place_screen'; open: boolean }
   | { type: 'touch_gamepad'; open: boolean }
+  | { type: 'page_tools'; tools: WasmPageTool[] }
+  | { type: 'ease'; reduced_motion: boolean; text_scale: number }
   | {
       type: 'recording';
       active: boolean;
@@ -431,6 +476,7 @@ interface WasmUiExports {
   selkies_ui_agent_dispatch: WasmFn2;
   selkies_ui_diagnostics: WasmFn0;
   selkies_ui_field: WasmFn0;
+  selkies_ui_words: WasmFn0;
   selkies_ui_letters_changed: WasmFn0Void;
 }
 
@@ -493,6 +539,7 @@ function validateExports(exports: WebAssembly.Exports): WasmUiExports {
     selkies_ui_agent_dispatch: requireExport<WasmFn2>(exports, 'selkies_ui_agent_dispatch', 2),
     selkies_ui_diagnostics: requireExport<WasmFn0>(exports, 'selkies_ui_diagnostics', 0),
     selkies_ui_field: requireExport<WasmFn0>(exports, 'selkies_ui_field', 0),
+    selkies_ui_words: requireExport<WasmFn0>(exports, 'selkies_ui_words', 0),
     selkies_ui_letters_changed: requireExport<WasmFn0Void>(exports, 'selkies_ui_letters_changed', 0),
   };
 }
@@ -797,6 +844,16 @@ export class WasmUiBridge {
   /** Has every text measured and drawn anew, after a font has arrived. */
   lettersChanged(): void {
     this.api.selkies_ui_letters_changed();
+  }
+
+  /**
+   * The interface in words.
+   * @returns It, or null where it is what this returned last.
+   */
+  words(): WasmWords | null {
+    const length = this.api.selkies_ui_words();
+    const words = length > 0 ? parseJson(this.readOutUtf8(length)) : null;
+    return isWords(words) ? words : null;
   }
 
   /**
