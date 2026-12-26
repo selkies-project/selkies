@@ -2288,7 +2288,7 @@ pub fn encode_cpu_from(
     #[cfg(feature = "gpl")]
     let h264_threads = crate::encoders::session::h264_fullframe_threads(settings, width, height);
     #[cfg(feature = "gpl")]
-    let cleanup_vbv = cleanup_vbv_kbit(settings, video_bitrate, h264_threads).max(video_vbv);
+    let cleanup_vbv = cleanup_vbv_kbit(settings, video_bitrate, video_vbv, h264_threads);
     // A frame of x264's slices, one a thread, that refines nothing.
     #[cfg(feature = "gpl")]
     let empty_bytes = crate::encoders::codec::VIDEO_HEADER_LEN
@@ -3137,12 +3137,18 @@ pub fn stripe_count(height: i32, codec: Codec) -> usize {
 const CLEANUP_VBV_FRAMES: f64 = 4.0;
 
 /// The buffer, in kbit, of an x264 session of `threads` slices at `bitrate_kbps` while it is
-/// cleaned up (`CLEANUP_VBV_FRAMES`), smaller by as much as the slices are more than
-/// `X264_RATE_THREADS`: each may run over its plan by what one of four may, and together they go
-/// as many times further past it. In the whole buffer a 3840x2160 page at rest at 8 Mbit/s in
-/// 4:4:4 queued for up to 95 ms on a link of that rate in eight slices and 48 in four.
+/// cleaned up (`CLEANUP_VBV_FRAMES`, and the `session_vbv` it moves in at least), smaller by as
+/// much as the slices are more than `X264_RATE_THREADS`: each may run over its plan by what one
+/// of four may, and together they go as many times further past it. In the whole buffer a
+/// 3840x2160 page at rest at 8 Mbit/s in 4:4:4 queued for up to 95 ms on a link of that rate in
+/// eight slices and 48 in four, and in a buffer no smaller than the session's own for 60 to 72.
 #[cfg(feature = "gpl")]
-fn cleanup_vbv_kbit(settings: &CaptureSettings, bitrate_kbps: i32, threads: i32) -> i32 {
+fn cleanup_vbv_kbit(
+    settings: &CaptureSettings,
+    bitrate_kbps: i32,
+    session_vbv: i32,
+    threads: i32,
+) -> i32 {
     let frames = crate::encoders::vbv_bits(
         (bitrate_kbps as u32).saturating_mul(1000),
         settings.target_fps,
@@ -3151,7 +3157,7 @@ fn cleanup_vbv_kbit(settings: &CaptureSettings, bitrate_kbps: i32, threads: i32)
     ) / 1000;
     let seconds =
         (f64::from(bitrate_kbps.max(0)) * crate::pipeline::CLEANUP_FRAME_S).round() as u32;
-    let most = frames.max(seconds).max(1) as i32;
+    let most = (frames.max(seconds).max(1) as i32).max(session_vbv);
     most.saturating_mul(X264_RATE_THREADS) / threads.max(X264_RATE_THREADS)
 }
 
@@ -4971,7 +4977,8 @@ mod qp_bound_sweep {
         let mut picture = vec![0u8; W * H];
         for i in 0..SCROLL + STILL {
             if i == SCROLL {
-                enc.reconfigure_rate(KBPS, super::cleanup_vbv_kbit(&settings, KBPS, 4), 60.0);
+                let vbv = super::cleanup_vbv_kbit(&settings, KBPS, session_vbv, 4);
+                enc.reconfigure_rate(KBPS, vbv, 60.0);
             }
             let y = if i < SCROLL {
                 text_luma(i)
@@ -5039,7 +5046,7 @@ mod qp_bound_sweep {
             let mut sizes = Vec::with_capacity(STILL);
             for i in 0..SCROLL + STILL {
                 if i == SCROLL {
-                    let vbv = super::cleanup_vbv_kbit(&settings, KBPS, threads).max(session_vbv);
+                    let vbv = super::cleanup_vbv_kbit(&settings, KBPS, session_vbv, threads);
                     enc.reconfigure_rate(KBPS, vbv, 60.0);
                 }
                 let scrolled = (i < SCROLL).then(|| text_luma(i));
@@ -5068,6 +5075,23 @@ mod qp_bound_sweep {
             eight * 10 < four * 13,
             "a page at rest takes frames of {eight} bytes in eight slices and of {four} in four"
         );
+    }
+
+    /// Eight slices are cleaned up in half the buffer four take, whether the cleanup's own or the
+    /// session's is the larger one.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn x264_cleans_up_in_a_buffer_half_as_large_in_eight_slices_as_in_four() {
+        const KBPS: i32 = 8000;
+        let settings = CaptureSettings {
+            target_fps: 60.0,
+            ..Default::default()
+        };
+        let buffer =
+            |session_vbv, threads| super::cleanup_vbv_kbit(&settings, KBPS, session_vbv, threads);
+        assert_eq!((buffer(200, 4), buffer(200, 8)), (1600, 800));
+        assert_eq!((buffer(1066, 4), buffer(1066, 8)), (1600, 800));
+        assert_eq!((buffer(4000, 4), buffer(4000, 8)), (4000, 2000));
     }
 
     /// A rate and a floor moved before the same frame both reach it: x264 stages a reconfigure on
