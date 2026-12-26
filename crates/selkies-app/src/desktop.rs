@@ -1469,6 +1469,10 @@ impl DesktopApp {
                     let win_w = (phys.width as f32) / scale.max(0.1);
                     let win_h = (phys.height as f32) / scale.max(0.1);
                     p.pointer_logical = (lx, ly);
+                    if p.chrome.drags(lx, ly) {
+                        let _ = p.window.drag_window();
+                        return;
+                    }
                     let changed = p.chrome.on_pointer_move(lx, ly, win_w, win_h);
                     let hit = p.chrome.hit_test(lx, ly, win_w, win_h);
                     (lx, ly, win_w, win_h, p.mouse_buttons, changed, hit)
@@ -1679,10 +1683,7 @@ impl DesktopApp {
                 let _ = p.window.drag_resize_window(resize_edge_to_winit(edge));
                 true
             }
-            ChromeClickAction::StartDrag => {
-                let _ = p.window.drag_window();
-                true
-            }
+            ChromeClickAction::Hold => true,
             ChromeClickAction::ToggleMaximize => {
                 let next = !p.window.is_maximized();
                 p.window.set_maximized(next);
@@ -2004,6 +2005,10 @@ impl DesktopApp {
                 let (win_w, win_h, scale) = sec.size();
                 let (lx, ly) = (position.x as f32 / scale, position.y as f32 / scale);
                 sec.pointer_logical = (lx, ly);
+                if sec.chrome.drags(lx, ly) {
+                    let _ = sec.window.drag_window();
+                    return;
+                }
                 if sec.chrome.on_pointer_move(lx, ly, win_w, win_h) {
                     sec.window.request_redraw();
                 }
@@ -2114,9 +2119,7 @@ impl DesktopApp {
             ChromeClickAction::StartResize(edge) => {
                 let _ = sec.window.drag_resize_window(resize_edge_to_winit(edge));
             }
-            ChromeClickAction::StartDrag => {
-                let _ = sec.window.drag_window();
-            }
+            ChromeClickAction::Hold => {}
             ChromeClickAction::ToggleMaximize
             | ChromeClickAction::Button(ChromeButton::Maximize) => {
                 let next = !sec.window.is_maximized();

@@ -48,6 +48,10 @@ const HUB_BTN_H: f32 = 22.0;
 /// Double-click interval on the title bar to toggle maximize/restore.
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(380);
 
+/// How far the pointer goes with the bar held before the window goes with it, in logical pixels, and
+/// how far apart two clicks are at most that are one double click.
+const DRAG_AFTER: f32 = 4.0;
+
 /// Borrowed straight-alpha RGBA8 image slice passed to [`composite_frame`].
 #[derive(Clone, Copy, Debug)]
 pub struct RgbaImageRef<'a> {
@@ -117,8 +121,8 @@ pub enum ChromeClickAction {
     None,
     /// Begin OS window resize along `ResizeEdge`.
     StartResize(ResizeEdge),
-    /// Begin OS window drag (`Window::drag_window`).
-    StartDrag,
+    /// The bar is held: the window goes with the pointer once that moves ([`ChromeState::drags`]).
+    Hold,
     /// Double-click on the title bar toggled maximize/restore.
     ToggleMaximize,
     /// User clicked one of the window control buttons.
@@ -153,7 +157,9 @@ pub struct ChromeState {
     pub dragging: bool,
     /// Whether the session has the user's camera.
     pub camera: bool,
-    last_title_click: Option<Instant>,
+    last_title_click: Option<(Instant, f32, f32)>,
+    /// Where the bar was pressed, while it is held and the window has not moved.
+    held_at: Option<(f32, f32)>,
 }
 
 impl Default for ChromeState {
@@ -180,6 +186,7 @@ impl ChromeState {
             dragging: false,
             camera: false,
             last_title_click: None,
+            held_at: None,
         }
     }
 
@@ -302,23 +309,48 @@ impl ChromeState {
                 ChromeClickAction::Button(btn)
             }
             ChromeHit::DragTitleBar => {
-                if let Some(prev) = self.last_title_click
+                if let Some((prev, px, py)) = self.last_title_click.take()
                     && now.saturating_duration_since(prev) <= DOUBLE_CLICK_WINDOW
+                    && (x - px).hypot(y - py) <= DRAG_AFTER
                 {
-                    self.last_title_click = None;
-                    self.dragging = false;
-                    return ChromeClickAction::ToggleMaximize;
+                    self.on_left_release();
+                    return if self.fullscreen {
+                        ChromeClickAction::Button(ChromeButton::Fullscreen)
+                    } else {
+                        ChromeClickAction::ToggleMaximize
+                    };
                 }
-                self.last_title_click = Some(now);
+                self.last_title_click = Some((now, x, y));
+                self.held_at = Some((x, y));
                 self.dragging = true;
-                ChromeClickAction::StartDrag
+                ChromeClickAction::Hold
             }
         }
     }
 
-    /// Ends any active drag gesture on mouse release.
+    /// Whether the system is to move the window now, as the pointer went to `(x, y)` with the bar
+    /// held. From then on the button is the system's, which may not tell of its release.
+    pub fn drags(&mut self, x: f32, y: f32) -> bool {
+        let far = |(px, py): (f32, f32)| (x - px).hypot(y - py) >= DRAG_AFTER;
+        if self.fullscreen || !self.held_at.is_some_and(far) {
+            return false;
+        }
+        self.last_title_click = None;
+        self.on_left_release();
+        true
+    }
+
+    /// Whether the bar is at `(x, y)`, one of its buttons included.
+    #[must_use]
+    pub fn has(&self, x: f32, y: f32, win_w: f32, win_h: f32) -> bool {
+        let hit = self.hit_test(x, y, win_w, win_h);
+        matches!(hit, ChromeHit::Button(_) | ChromeHit::DragTitleBar)
+    }
+
+    /// Lets go of the bar.
     pub fn on_left_release(&mut self) {
         self.dragging = false;
+        self.held_at = None;
     }
 
     /// Renders the floating dark translucent top bar directly into `out_rgba` (`width * bar_h * 4`
@@ -1184,6 +1216,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_window_goes_with_the_pointer_and_not_with_a_click() {
+        let mut chrome = ChromeState::new("t", "g");
+        let now = Instant::now();
+        let press = |chrome: &mut ChromeState, x: f32, ms: u64| {
+            let at = now + Duration::from_millis(ms);
+            chrome.on_left_press(x, 16.0, 1280.0, 800.0, at)
+        };
+        chrome.on_pointer_move(300.0, 8.0, 1280.0, 800.0);
+        assert!(!chrome.drags(400.0, 16.0), "nothing holds the bar");
+        assert_eq!(press(&mut chrome, 300.0, 0), ChromeClickAction::Hold);
+        assert!(!chrome.drags(302.0, 17.0), "a hand is never quite still");
+        assert!(chrome.drags(304.0, 16.0));
+        // The system has the button now and says nothing of its release: the bar goes all the same.
+        assert!(!chrome.drags(400.0, 16.0));
+        chrome.pinned_visible = false;
+        chrome.on_pointer_move(400.0, 200.0, 1280.0, 800.0);
+        assert!(!chrome.is_bar_shown());
+
+        // A press soon after a move, or somewhere else, is no double click.
+        chrome.on_pointer_move(300.0, 8.0, 1280.0, 800.0);
+        assert_eq!(press(&mut chrome, 304.0, 100), ChromeClickAction::Hold);
+        chrome.on_left_release();
+        assert_eq!(press(&mut chrome, 500.0, 200), ChromeClickAction::Hold);
+        chrome.on_left_release();
+        let twice = press(&mut chrome, 501.0, 300);
+        assert_eq!(twice, ChromeClickAction::ToggleMaximize);
+
+        // What fills the screen is not moved, and two clicks give it back.
+        chrome.fullscreen = true;
+        assert_eq!(press(&mut chrome, 300.0, 1000), ChromeClickAction::Hold);
+        assert!(!chrome.drags(400.0, 30.0));
+        chrome.on_left_release();
+        let twice = press(&mut chrome, 300.0, 1100);
+        assert_eq!(twice, ChromeClickAction::Button(ChromeButton::Fullscreen));
+    }
+
+    #[test]
     fn borderless_chrome_hover_reveal_resize_edges_and_double_click_maximize() {
         let mut chrome = ChromeState::new("Workstation", "Ctrl+Alt+G");
         chrome.pinned_visible = false;
@@ -1244,7 +1313,7 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(
             chrome.on_left_press(300.0, 16.0, 1280.0, 800.0, t0),
-            ChromeClickAction::StartDrag
+            ChromeClickAction::Hold
         );
         chrome.on_left_release();
         assert_eq!(

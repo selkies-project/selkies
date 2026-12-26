@@ -211,6 +211,30 @@ impl DesktopApp {
             && self.front.ui.hit_test(at.0, at.1) != HitResult::PassThrough
     }
 
+    /// Whether the pointer of window `id` is on its bar, which has every button and the wheel there.
+    fn is_on_bar(&self, id: WindowId) -> bool {
+        self.view(id).is_some_and(|view| {
+            let ((x, y), (width, height)) = (view.pointer, view.size);
+            match (self.secondaries.get(&id), &self.primary) {
+                (Some(sec), _) => sec.chrome.has(x, y, width, height),
+                (None, Some(p)) => p.chrome.has(x, y, width, height),
+                (None, None) => false,
+            }
+        })
+    }
+
+    /// Opens the system's own menu of window `id` at the pointer, where the system has one for it.
+    fn show_menu(&self, id: WindowId) {
+        let window = match (self.secondaries.get(&id), &self.primary) {
+            (Some(sec), _) => &sec.window,
+            (None, Some(p)) => &p.window,
+            (None, None) => return,
+        };
+        if let Some(view) = self.view(id) {
+            window.show_window_menu(LogicalPosition::new(view.pointer.0, view.pointer.1));
+        }
+    }
+
     /// The window beside `id` whose drag is under way. An X server tells a window the pointer is dragged
     /// into of that too, and the session would take it for a pointer that holds nothing.
     fn holding_beside(&self, id: WindowId) -> Option<WindowId> {
@@ -288,7 +312,13 @@ impl DesktopApp {
                     self.let_go(other);
                 }
                 let Some(view) = self.view(id).filter(|view| view.buttons != 0) else {
-                    return false;
+                    // The bar takes the left button itself, and nothing on it is the session's.
+                    let bars = *button != WinitMouseButton::Left && self.is_on_bar(id);
+                    if bars && *button == WinitMouseButton::Right && *state == ElementState::Pressed
+                    {
+                        self.show_menu(id);
+                    }
+                    return bars;
                 };
                 let button = winit_button_to_wire_bit(*button);
                 let buttons = match state {
@@ -300,6 +330,9 @@ impl DesktopApp {
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 let view = self.view(id);
+                if view.as_ref().is_some_and(|view| view.buttons == 0) && self.is_on_bar(id) {
+                    return true;
+                }
                 let Some(view) = view.filter(|view| !self.covered(id, view.pointer)) else {
                     return false;
                 };
@@ -312,6 +345,9 @@ impl DesktopApp {
             }
             WindowEvent::PinchGesture { delta, .. } => {
                 let view = self.view(id);
+                if view.as_ref().is_some_and(|view| view.buttons == 0) && self.is_on_bar(id) {
+                    return true;
+                }
                 let Some(view) = view.filter(|view| !self.covered(id, view.pointer)) else {
                     return false;
                 };
@@ -431,8 +467,8 @@ impl DesktopApp {
         } else if chrome.on_pointer_move(x, y, width, height) {
             window.request_redraw();
         }
-        // The system moves a window with the pointer alone.
-        if on_bar && action != ChromeClickAction::StartDrag {
+        // The system moves a window with the pointer alone, so a finger that holds the bar does nothing.
+        if on_bar {
             if self.secondaries.contains_key(&id) {
                 self.handle_secondary_chrome(id, action);
             } else {
