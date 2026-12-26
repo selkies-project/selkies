@@ -546,6 +546,16 @@ const ctrlE: Step[] = [['down', 'ControlLeft'], ['down', 'Digit2', 'é'], ['up',
 const ctrlEOff = wire('blink-pc', ctrlE);
 const ctrlEOn = wire('blink-pc', ctrlE.map(([a, c, k, f]): Step => [a, c, k, { ...f, ...CAPS }]));
 check('a Ctrl chord is sent the same with Caps Lock on', ctrlEOn === ctrlEOff, `${ctrlEOn} / ${ctrlEOff}`);
+for (const mod of ['ControlLeft', 'AltLeft', 'MetaLeft']) {
+    const chord: Step[] = [['down', mod], ['down', 'KeyA', 'q'], ['up', 'KeyA', 'q'], ['up', mod]];
+    const off = wire('blink-pc', chord);
+    const on = wire('blink-pc', chord.map(([a, c, k, f]): Step => [a, c, k, { ...f, ...CAPS }]));
+    check(`${mod}+q is sent the same with Caps Lock on where Chrome reports q`, on === off, `${on} / ${off}`);
+}
+caps = wire('blink-pc', [['down', 'AltRight', undefined, CAPS], ['down', 'KeyO', 'ø', CAPS],
+                         ['up', 'KeyO', 'ø', CAPS], ['up', 'AltRight', undefined, CAPS]]);
+check('AltGr+o types the capital where Chrome reports ø, as under caps:internal_nocancel',
+      caps.includes('kd,216 ku,216'), caps);
 
 // macOS dead keys: Option+E then E types an e-acute. The steps are the events
 // Chrome 154 and Safari 26 were recorded delivering for it from a HID keyboard,

@@ -1883,11 +1883,12 @@ impl ApplicationHandler for DesktopApp {
             .with_visible(false)
             .with_min_inner_size(LogicalSize::<f64>::from(place::LEAST));
         let kept = self.front.vault.prefs.window;
-        let attrs = opened_at(
-            attrs,
-            place::first(kept.as_ref(), &place::areas(event_loop)),
-        )
-        .with_maximized(kept.is_some_and(|kept| kept.maximized));
+        let areas = place::areas(event_loop);
+        let maximized = kept.map_or_else(
+            || areas.first().is_some_and(place::Area::is_small),
+            |kept| kept.maximized,
+        );
+        let attrs = opened_at(attrs, place::first(kept.as_ref(), &areas)).with_maximized(maximized);
 
         let (window, renderer) = self.create_primary_window_and_renderer(event_loop, attrs);
         let Some((window, renderer)) = window.zip(renderer) else {
@@ -1897,6 +1898,10 @@ impl ApplicationHandler for DesktopApp {
         };
         self.voice = Some(Voice::new(event_loop, &window, &self.wake));
         window.set_visible(true);
+        // A window manager of X11 does not hear it of a window that is not shown.
+        if maximized && !window.is_maximized() {
+            window.set_maximized(true);
+        }
 
         let mut chrome = ChromeState::new(
             self.front.stream_title(),

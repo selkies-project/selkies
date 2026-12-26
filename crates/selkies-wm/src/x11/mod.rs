@@ -412,6 +412,8 @@ pub struct Manager {
     grabbed_keys: Vec<(u8, u16)>,
     grabbed: bool,
     outputs: Vec<OutputInfo>,
+    /// The name of every monitor seen, whose place here is its output's id ([`output_id`]).
+    output_names: Vec<String>,
     wake_at: Option<Instant>,
     last_time: u32,
     /// The time the event being handled carries; `CurrentTime` while handling one that carries
@@ -723,6 +725,7 @@ impl Manager {
             grabbed_keys: Vec::new(),
             grabbed: false,
             outputs: Vec::new(),
+            output_names: Vec::new(),
             wake_at: None,
             last_time: x11rb::CURRENT_TIME,
             event_time: x11rb::CURRENT_TIME,
@@ -1013,9 +1016,9 @@ impl Manager {
     // ---- outputs -------------------------------------------------------------------------------
 
     /// The outputs from RandR's monitors in logical units, the workarea each shrunk by the
-    /// docks' struts.
-    fn read_outputs(&self) -> Vec<OutputInfo> {
-        let mut rects: Vec<(Rect, bool)> = self
+    /// docks' struts. An output keeps its id as others come and go ([`output_id`]).
+    fn read_outputs(&mut self) -> Vec<OutputInfo> {
+        let mut rects: Vec<(Rect, bool, u32)> = self
             .conn
             .randr_get_monitors(self.root, true)
             .ok()
@@ -1032,9 +1035,10 @@ impl Manager {
                                 i32::from(m.height),
                             )),
                             m.primary,
+                            m.name,
                         )
                     })
-                    .filter(|(r, _)| !r.is_empty())
+                    .filter(|(r, _, _)| !r.is_empty())
                     .collect()
             })
             .unwrap_or_default();
@@ -1048,13 +1052,23 @@ impl Manager {
                     i32::from(screen.height_in_pixels),
                 )),
                 true,
+                0,
             ));
         }
-        if !rects.iter().any(|(_, p)| *p) {
+        if !rects.iter().any(|(_, p, _)| *p) {
             rects[0].1 = true;
         }
-        let screen_w = rects.iter().map(|(r, _)| r.right()).max().unwrap_or(0);
-        let screen_h = rects.iter().map(|(r, _)| r.bottom()).max().unwrap_or(0);
+        let screen_w = rects.iter().map(|(r, _, _)| r.right()).max().unwrap_or(0);
+        let screen_h = rects.iter().map(|(r, _, _)| r.bottom()).max().unwrap_or(0);
+        let ids: Vec<u32> = rects
+            .iter()
+            .map(|(_, _, atom)| {
+                let name = self.conn.get_atom_name(*atom).ok();
+                let name = name.and_then(|c| c.reply().ok()).map(|r| r.name);
+                let name = String::from_utf8_lossy(name.as_deref().unwrap_or_default()).into_owned();
+                output_id(&mut self.output_names, &name)
+            })
+            .collect();
         let struts: Vec<props::Reservation> = self
             .clients
             .values()
@@ -1073,8 +1087,8 @@ impl Manager {
             .collect();
         rects
             .into_iter()
-            .enumerate()
-            .map(|(i, (rect, primary))| {
+            .zip(ids)
+            .map(|((rect, primary, _), id)| {
                 let mut area = rect;
                 for reservation in &struts {
                     let strut = reservation.strut;
@@ -1117,7 +1131,7 @@ impl Manager {
                     }
                 }
                 OutputInfo {
-                    id: i as u32,
+                    id,
                     rect,
                     workarea: area,
                     scale: f64::from(self.scale),
@@ -2842,9 +2856,34 @@ impl Manager {
     }
 }
 
+/// The id of the output a RandR monitor called `name` is: its place among the names seen so far,
+/// `known`, which the name joins. An id by the monitor's place in the list RandR gives would pass
+/// to the next monitor when one before it goes, and its windows with it. A name's part after an
+/// `@` is the geometry the server gave a logical monitor, not the monitor's own.
+fn output_id(known: &mut Vec<String>, name: &str) -> u32 {
+    let name = name.split('@').next().unwrap_or_default();
+    let at = known.iter().position(|seen| seen == name).unwrap_or_else(|| {
+        known.push(name.to_string());
+        known.len() - 1
+    });
+    u32::try_from(at).unwrap_or(u32::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The second of three monitors goes and comes back: the third is the same output throughout.
+    #[test]
+    fn a_monitor_keeps_its_id_as_another_goes() {
+        let mut known = Vec::new();
+        let mut ids =
+            |names: &[&str]| -> Vec<u32> { names.iter().map(|name| output_id(&mut known, name)).collect() };
+        assert_eq!(ids(&["screen", "screen_1", "screen_2"]), [0, 1, 2]);
+        assert_eq!(ids(&["screen", "screen_2"]), [0, 2]);
+        assert_eq!(ids(&["screen", "screen_1", "screen_2"]), [0, 1, 2]);
+        assert_eq!(ids(&["selkies-display2", "selkies-display2@800x600+0+0"]), [3, 3]);
+    }
 
     /// The keymap resolves modifier masks from the modifier map and matches binds' keysyms
     /// case aside.

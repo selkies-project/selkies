@@ -5508,6 +5508,10 @@ impl WsService {
                 }
             }
         }
+        for display_id in &outcome.restart {
+            keep.remove(display_id);
+            self.stop_capture_for_display(display_id).await;
+        }
         for dropped in &outcome.dropped {
             keep.remove(&dropped.display_id);
         }

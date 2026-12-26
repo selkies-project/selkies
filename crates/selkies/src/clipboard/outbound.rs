@@ -10,11 +10,12 @@
 //! A payload under `CHUNK_SIZE` goes as one `clipboard,<base64>` or
 //! `clipboard_binary,<mime>,<base64>` frame; a larger one as `clipboard_start,<mime>,<size>`,
 //! `clipboard_data,<base64>` per chunk, and `clipboard_finish`. A secret's frames follow a
-//! `clipboard_secret` frame and an answer to a client's fetch a `clipboard_reply,<verb>`
-//! frame, both on the same ordered socket, so the client needs no time heuristics. Each
-//! chunk waits for the host's bulk window, which is the end-to-end gauge and the local send
-//! queue together, so the audio and input sharing the connection are never queued behind more
-//! than one of them.
+//! `clipboard_secret` frame, an answer to a client's fetch a `clipboard_reply,<verb>` frame, and a
+//! copy someone made just now a `clipboard_copied` frame, which tells it from the session's
+//! clipboard merely repeated, all on the same ordered socket, so the client needs no time
+//! heuristics. Each chunk waits for the host's bulk window, which is the end-to-end gauge and the
+//! local send queue together, so the audio and input sharing the connection are never queued behind
+//! more than one of them.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -76,6 +77,15 @@ pub(crate) struct Sends {
     latest: HashMap<ClientId, u64>,
 }
 
+/// What a payload is, where that is not plain from its bytes.
+#[derive(Clone, Copy)]
+enum Mark<'a> {
+    /// The answer to a client's request, by its verb.
+    Reply(&'a str),
+    /// A copy someone made in the session just now.
+    Copied,
+}
+
 impl Clipboard {
     /// Send clipboard content to the session's clients, multipart when large.
     ///
@@ -95,6 +105,22 @@ impl Clipboard {
     /// client drops a payload whose chunks stop at the next start. A tagged reply is neither
     /// superseded nor supersedes, since its payload is only cached and never pasted.
     pub async fn send(&self, payload: Payload, reply_to: Option<&str>, client: Option<ClientId>) {
+        self.send_marked(payload, reply_to.map(Mark::Reply), client)
+            .await;
+    }
+
+    /// Announce a copy someone made in the session, the same content as before or not.
+    pub async fn send_copied(&self, payload: Payload) {
+        self.send_marked(payload, Some(Mark::Copied), None).await;
+    }
+
+    /// [`Self::send`], with the frame that precedes the payload.
+    async fn send_marked(
+        &self,
+        payload: Payload,
+        mark: Option<Mark<'_>>,
+        client: Option<ClientId>,
+    ) {
         let clients = self.host.clients();
         if clients.is_empty() {
             warn!(target: "ws", "Cannot send clipboard: no clients or server not ready.");
@@ -123,8 +149,7 @@ impl Clipboard {
                 .map(|(id, _)| *id)
                 .collect(),
         };
-        let announcement = reply_to
-            .is_none()
+        let announcement = (!matches!(mark, Some(Mark::Reply(_))))
             .then(|| self.announcements.fetch_add(1, Ordering::Relaxed) + 1);
         let locks: Vec<(ClientId, Arc<tokio::sync::Mutex<()>>)> = {
             let mut sends = self.sends.lock();
@@ -149,7 +174,7 @@ impl Clipboard {
             let payload = payload.clone();
             async move {
                 let _serial = lock.lock().await;
-                self.deliver(id, &payload, reply_to, announcement).await;
+                self.deliver(id, &payload, mark, announcement).await;
             }
         });
         futures::future::join_all(deliveries).await;
@@ -172,17 +197,18 @@ impl Clipboard {
         &self,
         client: ClientId,
         payload: &Payload,
-        reply_to: Option<&str>,
+        mark: Option<Mark<'_>>,
         announcement: Option<u64>,
     ) {
         if self.superseded(client, announcement) {
             return;
         }
-        if let Some(verb) = reply_to
-            && !self
-                .host
-                .send_text(client, format!("clipboard_reply,{verb}"))
-                .await
+        let mark = mark.map(|mark| match mark {
+            Mark::Reply(verb) => format!("clipboard_reply,{verb}"),
+            Mark::Copied => "clipboard_copied".into(),
+        });
+        if let Some(mark) = mark
+            && !self.host.send_text(client, mark).await
         {
             return;
         }

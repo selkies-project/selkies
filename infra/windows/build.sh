@@ -86,7 +86,7 @@ cd "${SRC}"
 NUMBERS="$(printf '%s' "${VERSION}" | sed -nE 's/^([0-9]+)\.([0-9]+)\.([0-9]+).*$/\1,\2,\3,0/p')"
 [ -n "${NUMBERS}" ] || { echo "build.sh: ${VERSION} does not begin with three numbers" >&2; exit 1; }
 # The libraries of Windows 10 the programs may need; one that is not here is looked up, then added
-SYSTEM='advapi32|avrt|bcrypt|bcryptprimitives|cfgmgr32|combase|crypt32|d3d11|d3dcompiler_47|dwmapi|dxgi|gdi32|imm32|iphlpapi|kernel32|ktmw32|mmdevapi|msvcrt|ncrypt|netapi32|newdev|ntdll|ole32|oleaut32|opengl32|pdh|powrprof|propsys|psapi|rpcrt4|secur32|setupapi|shell32|user32|userenv|uxtheme|winmm|ws2_32|wtsapi32'
+SYSTEM='advapi32|avrt|bcrypt|bcryptprimitives|cfgmgr32|combase|crypt32|d3d11|d3dcompiler_47|dwmapi|dxgi|gdi32|imm32|iphlpapi|kernel32|ktmw32|mmdevapi|msvcrt|ncrypt|netapi32|newdev|ntdll|ole32|oleaut32|opengl32|pdh|powrprof|propsys|psapi|rpcrt4|secur32|setupapi|shell32|uiautomationcore|user32|userenv|uxtheme|winmm|ws2_32|wtsapi32'
 # Fail for a program that needs any other
 check_imports() {
     imports="$("${CROSS}-objdump" -p "$1" | sed -n 's/^.*DLL Name: //p' | sort -fu)"
@@ -96,14 +96,13 @@ check_imports() {
         exit 1
     fi
 }
-# Compile the fields of the file $1, which is $2, for the linker to put into it, and the manifest
-# that the line $3 names, where there is one
+# Compile the fields of the file $1, which is $2, for the linker to put into it, with the resources $3
 resources() {
-    file="$1" what="$2" manifest="${3:-}" name="${1%.*}" type=1
+    file="$1" what="$2" more="${3:-}" name="${1%.*}" type=1
     [ "${file}" = "${name}.exe" ] || type=2
     cat > "${BUILD}/${name}.rc" << EOF
 1 ICON "${REPO}/docs/assets/logo/favicon.ico"
-${manifest}
+${more}
 1 VERSIONINFO FILEVERSION ${NUMBERS} PRODUCTVERSION ${NUMBERS} FILEOS 0x40004 FILETYPE ${type}
 BEGIN
   BLOCK "StringFileInfo"
@@ -158,23 +157,28 @@ if [ -n "${SELKIES_TESTS:-}" ]; then
     exit
 fi
 
+# What the service writes to the event log: one message that is the text of the entry
+# (crates/selkies/src/commands/service/source.rs), with the bit of a program's own messages
+printf 'MessageId=1\nLanguage=English\n%%1\n.\n' > "${BUILD}/events.mc"
+"${CROSS}-windmc" --customflag --headerdir="${BUILD}" --rcdir="${BUILD}" "${BUILD}/events.mc"
+
 PROGRAMS="selkies selkies-display-agent"
 [ -z "${SELKIES_CLIENT:-}" ] || PROGRAMS=selkies-client
 for program in ${PROGRAMS}; do
-    features=""
-    manifest=""
+    features="" more=""
     case "${program}" in
         selkies-client)
             what="Selkies Client, opens Selkies desktops"
-            manifest="1 24 \"${REPO}/infra/windows/selkies-client.manifest\""
+            more="1 24 \"${REPO}/infra/windows/selkies-client.manifest\""
             ;;
         selkies)
             what="Selkies, streams this desktop to a web browser"
+            more="1 MESSAGETABLE \"${BUILD}/MSG00001.bin\""
             [ -z "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ] || features="--features gamepad-driver"
             ;;
         *) what="Selkies display agent" ;;
     esac
-    resources "${program}.exe" "${what}" "${manifest}"
+    resources "${program}.exe" "${what}" "${more}"
     # shellcheck disable=SC2086  # a list
     [ -z "${SELKIES_LINT:-}" ] ||
         cargo clippy --profile "${PROFILE}" --locked --target "${TARGET}" -p "${program}" ${features} --all-targets -- -D warnings

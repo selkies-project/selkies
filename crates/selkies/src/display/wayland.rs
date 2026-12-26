@@ -13,8 +13,7 @@
 //! (`wayland_output_id`), so the session has as many monitors as the client is shown
 //! displays and lays its windows and panels out per monitor. The compositor refuses any
 //! placement that overlaps a live output, so a relayout removes, shrinks, and moves before
-//! it grows (`shrink_output`, `reposition_primary`, `size_screen`), and a secondary that
-//! moves is destroyed and recreated by the capture start that follows. A DPI realizes here
+//! it grows (`shrink_output`, `move_output`, `size_screen`). A DPI realizes here
 //! as the output's scale, never as Xft resources (`dpi`), and the cursor theme is resized on
 //! the compositor (`set_cursor_size`).
 //!
@@ -177,13 +176,16 @@ impl WaylandOutputs {
     /// the view its capture binds to, its windows, and the input offset live; the capture
     /// follows without a restart. False when the compositor refuses the move.
     pub async fn reposition_primary(&self, x: i32, y: i32) -> bool {
-        match self
-            .blocking(move |c| c.reposition_output(WAYLAND_SCREEN_OUTPUT_ID, x, y))
-            .await
-        {
+        self.move_output(WAYLAND_SCREEN_OUTPUT_ID, x, y).await
+    }
+
+    /// Move a live output, with its windows, its input offset, and its capture, which goes on
+    /// without a restart. False when the compositor refuses the move.
+    pub async fn move_output(&self, oid: u32, x: i32, y: i32) -> bool {
+        match self.blocking(move |c| c.reposition_output(oid, x, y)).await {
             Some(Ok(moved)) => moved,
             Some(Err(e)) => {
-                error!(target: "display", "Wayland primary reposition to +{x}+{y} failed: {e}");
+                error!(target: "display", "Wayland output {oid} could not move to +{x}+{y}: {e}");
                 false
             }
             None => false,
@@ -304,21 +306,6 @@ impl WaylandOutputs {
         }
     }
 
-    /// Retire every secondary display's compositor screen except those of `keep`. The
-    /// primary's screen (output 0) and the view its capture binds to always persist: the
-    /// primary is the session, not an extension of it.
-    pub async fn destroy_secondary_outputs(&self, keep: &[&str]) -> Vec<u32> {
-        let mut kept: Vec<u32> = vec![WAYLAND_SCREEN_OUTPUT_ID, wayland_output_id(None)];
-        kept.extend(keep.iter().map(|d| wayland_output_id(Some(d))));
-        let mut destroyed = Vec::new();
-        for oid in self.list().await.keys().copied() {
-            if !kept.contains(&oid) && self.destroy_output(oid).await {
-                destroyed.push(oid);
-            }
-        }
-        destroyed
-    }
-
     /// Recreate the compositor's cursor theme at `size` pixels, live: the Wayland
     /// counterpart of the X11 per-DPI cursor resize, with no capture restart.
     pub async fn set_cursor_size(&self, size: i32) -> bool {
@@ -352,28 +339,6 @@ impl WaylandOutputs {
     }
 }
 
-/// Why a secondary output in place is not kept as it is for a new layout.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SecondaryAction {
-    /// The output sits at its layout origin and fits: keep it.
-    Keep,
-    /// The output moves: a reposition is a destroy and recreate.
-    Recreate(String),
-    /// The output stays put but has to give room up before the primary moves.
-    Shrink,
-}
-
-/// What a relayout does with a secondary's output already in the compositor.
-pub fn secondary_action(existing: &OutputDesc, layout: &super::Layout) -> SecondaryAction {
-    if (existing.1, existing.2) != (layout.x, layout.y) {
-        return SecondaryAction::Recreate(format!("moves to +{}+{}", layout.x, layout.y));
-    }
-    if existing.3 > layout.w || existing.4 > layout.h {
-        return SecondaryAction::Shrink;
-    }
-    SecondaryAction::Keep
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,26 +358,5 @@ mod tests {
             2,
             "ten digits are no suffix"
         );
-    }
-
-    #[test]
-    fn secondary_outputs_keep_shrink_or_recreate() {
-        let layout = super::super::Layout::new(1280, 0, 800, 600);
-        assert_eq!(
-            secondary_action(&(2, 1280, 0, 800, 600, 1.0, true), &layout),
-            SecondaryAction::Keep
-        );
-        assert_eq!(
-            secondary_action(&(2, 1280, 0, 600, 400, 1.0, true), &layout),
-            SecondaryAction::Keep
-        );
-        assert_eq!(
-            secondary_action(&(2, 1280, 0, 1024, 768, 1.0, true), &layout),
-            SecondaryAction::Shrink
-        );
-        assert!(matches!(
-            secondary_action(&(2, 0, 0, 800, 600, 1.0, true), &layout),
-            SecondaryAction::Recreate(_)
-        ));
     }
 }

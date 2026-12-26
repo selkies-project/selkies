@@ -9,13 +9,17 @@
 // takes its input there. One leaves and comes back under the others, which
 // close the gap and make room again; a viewer follows the third display; the
 // clipboard is the session's from any of them; and a fifth page is told why it
-// gets none. `two_displays.spec.ts` covers what a second display does to the
+// gets none. Under the server's window manager the windows stay with their
+// display as another one goes, which takes three displays to tell. `two_displays.spec.ts` covers what a second display does to the
 // window manager and the framebuffer, and the picture of each capture is
 // proven without a browser by crates/selkies-suites/tests/two_display_pixels.rs.
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+
 import type { BrowserContext, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
 import { Checks } from '../lib/checks.ts';
+import { onPath } from '../lib/desktop.ts';
 import { sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 import { launchClient, newPage, sendClipboardFromClient } from '../lib/page.ts';
@@ -135,6 +139,7 @@ for (const [selector, mode, wayland] of BLOCKS) {
                 }
 
                 // The second goes, and the third takes its place until it is back.
+                const leaves = await host.mark();
                 await pages.display2.close();
                 res.check('the third closes the gap one that left leaves',
                     await until(async () => await placeOf(pages.display3) === `${W},0,${W},${H}`, 30_000), await placeOf(pages.display3));
@@ -143,6 +148,12 @@ for (const [selector, mode, wayland] of BLOCKS) {
                 res.check('one that comes back streams', await video(pages.display2) !== null);
                 wrong = await standing(all);
                 res.check('in its old place', wrong.length === 0, wrong);
+                if (wayland) {
+                    const moves = (await host.log(leaves)).split('\n');
+                    res.check('the third moved both times with its capture running', moves.filter((line) => line.includes('Output 3 repositioned to')).length === 2
+                        && !moves.some((line) => line.includes('recreating') || line.includes("Capture started for 'display3'")),
+                        moves.filter((line) => /Output 3|recreating|'display3'/.test(line)).slice(0, 6));
+                }
                 if (!wayland) res.check('with its input, and the third with its own', await drives('display2', 333, 222) && await drives('display3', 321, 123));
             } finally {
                 await browser.close().catch(() => undefined);
@@ -187,3 +198,63 @@ for (const mode of ['websockets', 'webrtc'] as const) {
         res.finish();
     });
 }
+
+test('windows', async () => {
+    const res = new Checks('several-displays-windows');
+    if (!onPath('xterm') || !onPath('wmctrl')) {
+        res.skip('windows stay with their display', 'xterm or wmctrl is not installed');
+        res.finish();
+        return;
+    }
+    const env = { ...process.env, DISPLAY: process.env.E2E_DISPLAY };
+    const wmctrl = (...args: string[]): string => spawnSync('wmctrl', args, { env, encoding: 'utf8' }).stdout;
+    /** The place of the window called `title`, as [x, y, w, h], or null. */
+    const frame = (title: string): number[] | null => {
+        const line = wmctrl('-lG').split('\n').find((one) => one.endsWith(title));
+        return line ? line.trim().split(/\s+/).slice(2, 6).map(Number) : null;
+    };
+    /** Whether the window called `title` comes to lie on the display that begins at `left`. */
+    const on = (title: string, left: number): Promise<boolean> => until(() => {
+        const [x, , w] = frame(title) ?? [-1, 0, 0];
+        return Promise.resolve(x >= left && x + w <= left + W);
+    }, 8000);
+    const host = new Host(suiteOf(import.meta.filename));
+    const windows: ChildProcess[] = [];
+    try {
+        const { url } = await host.start({ label: 'windows', mode: 'websockets', env: { SELKIES_WM: 'true' } });
+        const { browser, context, page } = await launchClient(url, { mode: 'websockets' });
+        try {
+            const opened = async (hash: string): Promise<Page> => {
+                const next = await newPage(context, url, { mode: 'websockets', hash });
+                await waitWsVideo(next, 40);
+                return next;
+            };
+            await waitWsVideo(page, 40);
+            const second = await opened('#display2-right');
+            const third = await opened('#display3-right');
+            // Each opens under the pointer.
+            for (const [at, title] of ['win-first', 'win-second', 'win-third'].entries()) {
+                await host.warp(at * W + 300, 300);
+                await sleep(300);
+                windows.push(spawn('xterm', ['-T', title, '-geometry', '50x12'], { env, stdio: 'ignore' }));
+                res.check(`${title} is on its display`, await on(title, at * W), frame(title));
+                wmctrl('-r', title, '-b', 'remove,maximized_vert,maximized_horz');
+            }
+            wmctrl('-r', 'win-third', '-b', 'add,maximized_vert,maximized_horz');
+            res.check('a maximized window fills its display alone', await until(() => Promise.resolve(frame('win-third')?.[2] === W)) && await on('win-third', 2 * W), frame('win-third'));
+            await second.close();
+            res.check('as the second goes the third keeps its window', await on('win-third', W), frame('win-third'));
+            res.check("and the primary takes the second's", await on('win-second', 0), frame('win-second'));
+            await opened('#display2-right');
+            res.check('the third takes its window along as the second returns', await on('win-third', 2 * W), frame('win-third'));
+            await third.close();
+            res.check('and leaves it to the primary as it goes', await on('win-third', 0), frame('win-third'));
+        } finally {
+            await browser.close().catch(() => undefined);
+        }
+    } finally {
+        for (const one of windows) one.kill();
+        await host.close();
+    }
+    res.finish();
+});

@@ -20,6 +20,9 @@ const FIRST: (f64, f64) = (1280.0, 800.0);
 /// The size below which the interface has no room, in logical pixels.
 pub const LEAST: (f64, f64) = (320.0, 240.0);
 
+/// The room a screen has beside a window of the first size, or it is maximized.
+const ROOM_BESIDE: f64 = 100.0;
+
 /// How far a window opens from one it would cover, in logical pixels.
 const BESIDE: f64 = 32.0;
 
@@ -90,6 +93,13 @@ impl Area {
             along(at.0, size.0, self.at.0, self.size.0),
             along(at.1, size.1, self.at.1, self.size.1),
         )
+    }
+
+    /// Whether a window of the first size has little or no room beside it, so that it is better
+    /// maximized, which keeps to what the system's panels leave.
+    pub fn is_small(&self) -> bool {
+        let narrow = |size: f64, room: u32| f64::from(room) < (size + ROOM_BESIDE) * self.scale;
+        narrow(FIRST.0, self.size.0) || narrow(FIRST.1, self.size.1)
     }
 
     /// A window in the middle, of the first size or what there is room for.
@@ -281,7 +291,7 @@ mod tests {
         let small = area((0, 0), (1024, 720), 1.0, true);
         let opening = first(None, &[small]).expect("a place");
         assert_eq!(opening.size, (1024, 720));
-        assert!(whole(&opening, &small));
+        assert!(whole(&opening, &small) && small.is_small());
         // The same screen, where the system does not tell of its panels.
         let untold = area((0, 0), (1024, 768), 1.0, false);
         let opening = first(None, &[untold]).expect("a place");
@@ -289,6 +299,7 @@ mod tests {
         let large = area((0, 0), (3840, 2160), 2.0, true);
         let opening = first(None, &[large]).expect("a place");
         assert_eq!((opening.at, opening.size), ((640, 280), (2560, 1600)));
+        assert!(!large.is_small());
         assert_eq!(first(None, &[]), None);
     }
 

@@ -48,6 +48,31 @@ The window opens where you left it, whole on a screen that is there. It has no t
 
 It takes no links from other programs unless you ask: `selkies-client --register-handlers` has your system open `selkies://` links with it, as the box in the Windows installer does, and `--unregister-handlers` undoes that. The macOS application cannot take them yet.
 
+## What works where
+
+*Tested* means that the program did it on that system, with a running server where it takes one. *Built* means that the code is in the program there and nobody has tried it yet. *Missing* means that the program does not do it there.
+
+| | Linux | Windows | macOS | Android | iOS |
+| --- | --- | --- | --- | --- | --- |
+| Starts and shows its hub | tested | tested | tested | built | built |
+| Connects | tested | built ¹ | built | built | built |
+| Picture | tested | built ¹ | built | built | built |
+| Sound | tested | built ¹ | built | built | built |
+| Keyboard and mouse | tested | built ¹ | built | built ² | built ² |
+| Touch | missing ³ | missing ³ | missing ³ | missing ³ | missing ³ |
+| Files | tested | built | built | missing | missing |
+| Camera | missing | missing | missing | missing | missing |
+| Printing ⁴ | built | built | built | missing | missing |
+| Several displays | tested ⁵ | built | built | missing | missing |
+| Windows of the session as your own | tested ⁶ | built | built | missing | missing |
+
+1. The program for Windows does this on Linux under Wine. It was not tried on Windows itself.
+2. With a keyboard and a mouse attached. The one on the screen writes in the client's own fields and not in the desktop.
+3. A tap reaches the client's own controls and not the desktop.
+4. A document printed in the session is put among your downloads, and you print it from there.
+5. Two displays. No more were tried.
+6. On an X11 desktop under KWin. Wayland desktops and other window managers were not tried.
+
 ## What it can do
 
 - **Picture**: H.264 and JPEG with nothing installed. Where the system has FFmpeg's libraries it decodes H.264, H.265, VP8, VP9, and AV1 through them, on an NVIDIA GPU where it can. Still pictures become lossless as they do in a browser.
@@ -62,6 +87,6 @@ It takes no links from other programs unless you ask: `selkies-client --register
 
 ## What is missing
 
-- Trial elsewhere than on Linux: files, media keys, screen readers, and the session's windows were tried there alone so far.
+- Trial elsewhere than on Linux: media keys and screen readers were tried there alone so far, and the rest as the table says.
+- The camera, and touch in the desktop, on every system.
 - Hardware decoding without FFmpeg, so a high resolution takes much of the processor on Windows, macOS, and phones.
-- On Android and iOS, touch reaches the client's own controls and not yet the desktop.

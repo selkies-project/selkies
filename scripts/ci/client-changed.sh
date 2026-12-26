@@ -4,7 +4,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 # Print `true` where the tree differs from a commit in what the native client is
-# built from, and `false` where it does not (.github/workflows/client.yaml): the
+# built from, and `false` where it does not (.github/workflows/ci.yaml): the
 # crates of this repository that selkies-client and the browser's build of its
 # interface depend on, the lock file, and the scripts that build and check them.
 # Without a commit to compare with, or one that cannot be fetched, it prints
@@ -26,7 +26,8 @@ crates="$(cargo tree --quiet --locked --target all -e all --prefix none -f '{p}'
 # shellcheck disable=SC2086  # a list of folders without spaces
 if git diff --quiet "${BASE}" HEAD -- ${crates} Cargo.toml Cargo.lock infra/client infra/windows infra/appimage \
     infra/packaging infra/bundle/toolchain.sh infra/bundle/Dockerfile scripts/ci/build-wasm.sh 'scripts/ci/*client*' \
-    .github/workflows/client.yaml; then
+    scripts/ci/android-emulator.sh addons/base/fetch-verified \
+    '.github/workflows/client*.yaml'; then
     echo false
 else
     echo true

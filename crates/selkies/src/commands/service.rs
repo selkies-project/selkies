@@ -33,8 +33,8 @@
 //! shows it (`secure_desktop`): this program with the service's own token, in the server's session.
 //! Only the arguments decide, which only an administrator sets; the user's environment and settings
 //! do not. Of the helper the service reads one byte ([`helper::PRESS`]), which says that Ctrl+Alt+Del
-//! was asked for, and presses it, since Windows lets a service do so and no program of a session. A
-//! helper that says anything else is ended.
+//! was asked for at the console, and presses it, since the console takes it from a service and from no
+//! program of its session. A helper that says anything else is ended.
 
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -90,6 +90,7 @@ use selkies_winsec::acl::{Descriptor, SYSTEM, token_user};
 use selkies_winsec::files::{Others, check_for_one_user};
 
 use crate::secure_desktop::helper;
+use crate::secure_desktop::wire::Refusal;
 use crate::server::SUPERVISED;
 use crate::server::job::Job;
 use crate::settings::{SECRET_FILES, Settings, refuse_open_args, scan_args};
@@ -97,6 +98,7 @@ use crate::settings::{SECRET_FILES, Settings, refuse_open_args, scan_args};
 mod attention;
 mod forget;
 mod password;
+mod source;
 
 /// The service's name, for the service control manager and the event log.
 const NAME: PCWSTR = w!("Selkies");
@@ -344,6 +346,8 @@ fn install(args: &[String]) -> Result<String, String> {
             let _ = DeleteService(service.0);
             return Err(configured(error));
         }
+        // Without it the entries still say it all, among other words.
+        let _ = source::register(&program);
         StartServiceW(service.0, None).map_err(|error| explain("starting the service", error))?;
     }
     Ok("installed and started; the server runs in the session of whoever is signed in".to_string())
@@ -421,6 +425,7 @@ fn uninstall() -> Result<String, String> {
         }
         DeleteService(service.0).map_err(failed)?;
     }
+    source::forget();
     Ok("removed".to_string())
 }
 
@@ -669,6 +674,8 @@ impl Drop for Helper {
                 HELPER_ORDERLY.as_millis() as u32,
             )
         };
+        // One that ended while it pressed Ctrl+Alt+Del has left the policy for that set.
+        attention::recover();
     }
 }
 
@@ -868,7 +875,7 @@ impl Windows {
         }
     }
 
-    /// Start the helper of the server whose process is `server`, and press Ctrl+Alt+Del in `session`
+    /// Start the helper of the server whose process is `server`, and press Ctrl+Alt+Del for `session`
     /// whenever it says so.
     fn help(&self, session: u32, server: u32) -> Result<Helper, String> {
         let token = Self::own_token(session)
@@ -892,19 +899,7 @@ impl Windows {
         let answers = input.clone();
         std::thread::spawn(move || {
             let heard = hear(&mut asked, || {
-                let done = attention::press(HANDLE(token.as_raw_handle()));
-                let (kind, outcome) = match done {
-                    Ok(()) => (EVENTLOG_INFORMATION_TYPE, "was pressed".to_string()),
-                    Err(refusal) => (
-                        EVENTLOG_WARNING_TYPE,
-                        format!("was asked for and not pressed: {refusal}"),
-                    ),
-                };
-                note(
-                    kind,
-                    &format!("Ctrl+Alt+Del {outcome}, for the server of session {session}."),
-                );
-                let answer = done.map_or_else(|refusal| refusal as u8, |()| 0);
+                let answer = press_attention(session).map_or_else(|refusal| refusal as u8, |()| 0);
                 let mut input = answers.lock().unwrap_or_else(|e| e.into_inner());
                 input
                     .as_mut()
@@ -1022,6 +1017,24 @@ impl Host for Windows {
     }
 }
 
+/// Press Ctrl+Alt+Del and write it to the system's event log. `session` is the one that the call of
+/// this process reaches: for the service the one at the console, for its helper its own.
+pub(crate) fn press_attention(session: u32) -> Result<(), Refusal> {
+    let done = attention::press();
+    let (kind, outcome) = match done {
+        Ok(()) => (EVENTLOG_INFORMATION_TYPE, "was pressed".to_string()),
+        Err(refusal) => (
+            EVENTLOG_WARNING_TYPE,
+            format!("was asked for and not pressed: {refusal}"),
+        ),
+    };
+    note(
+        kind,
+        &format!("Ctrl+Alt+Del {outcome}, for the server of session {session}."),
+    );
+    done
+}
+
 /// Write the warning `text` to the system's event log.
 pub(crate) fn note_warning(text: &str) {
     note(EVENTLOG_WARNING_TYPE, text);
@@ -1039,7 +1052,7 @@ fn note(kind: REPORT_EVENT_TYPE, text: &str) {
             log,
             kind,
             0,
-            1,
+            source::MESSAGE,
             None,
             0,
             Some(&[PCWSTR(text.as_ptr())]),

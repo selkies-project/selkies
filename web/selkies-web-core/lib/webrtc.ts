@@ -91,6 +91,8 @@ export interface ClipboardChannelMessage {
 		total_size?: number;
 		/** Whether the text is a secret. */
 		secret?: boolean;
+		/** Whether someone copied it in the session just now. */
+		copied?: boolean;
 		/** The request this answers, `cr` for the connect-time fetch. */
 		reply_to?: string;
 	} | null;

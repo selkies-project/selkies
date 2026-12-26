@@ -28,9 +28,10 @@ CODE="$(printf '%s' "${VERSION}" | sed -nE 's/^([0-9]+)\.([0-9]+)\.([0-9]+).*$/\
     | awk '{ print $1 * 1000000 + $2 * 10000 + $3 * 100 + 1 }')"
 [ -n "${CODE}" ] || { echo "android.sh: ${VERSION} does not begin with three numbers" >&2; exit 1; }
 NDK="${ANDROID_NDK_HOME:?names no Android NDK}"
-newest() { find "${ANDROID_HOME:?names no Android SDK}/$1" -mindepth 1 -maxdepth 1 -name "$2" | sort -V | tail -n 1; }
-TOOLS="$(newest build-tools '[0-9]*')"
-PLATFORM="$(newest platforms 'android-[0-9]*')/android.jar"
+# The newest that is finished: a preview's name ends in letters or a beta's number
+newest() { find "${ANDROID_HOME:?names no Android SDK}/$1" -mindepth 1 -maxdepth 1 | grep -E "/$2[0-9.]+\$" | sort -V | tail -n 1; }
+TOOLS="$(newest build-tools '')"
+PLATFORM="$(newest platforms android-)/android.jar"
 LLVM="${NDK}/toolchains/llvm/prebuilt/linux-x86_64"
 WORK="${SELKIES_BUILD_DIR:-${PWD}/build}/client-android"
 PROFILE="${SELKIES_CARGO_PROFILE:-release}"
@@ -81,7 +82,7 @@ if [ -z "${KEYSTORE}" ]; then
     KEYSTORE="${WORK}/for-one-run.p12"
     rm -f "${KEYSTORE}"
     keytool -genkeypair -keystore "${KEYSTORE}" -storetype PKCS12 -storepass:env KEYSTORE_PASSWORD -alias selkies \
-        -keyalg EC -groupname secp256r1 -validity 365 -dname "CN=Selkies, for one run of its tests"
+        -keyalg EC -groupname secp256r1 -validity 365 -dname "CN=Selkies for one run of its tests"
 fi
 "${TOOLS}/apksigner" sign --ks "${KEYSTORE}" --ks-pass env:KEYSTORE_PASSWORD "${APK}"
 "${TOOLS}/apksigner" verify "${APK}"

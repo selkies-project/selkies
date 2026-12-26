@@ -89,6 +89,8 @@ interface IncomingTransfer {
     cacheOnly: boolean;
     /** Whether the text is a secret. */
     secret: boolean;
+    /** Whether someone copied it in the session just now. */
+    copied: boolean;
     /** The transfer's generation. */
     gen: number;
     /** The write issued ahead of the content, if one was. */
@@ -959,6 +961,8 @@ export interface IncomingClipboard {
   single: (mime: string, b64: string, cacheOnly: boolean, secret?: boolean) => void;
   /** Marks the next payload secret, for a */
   markSecret: () => void;
+  /** Marks the next payload as copied in the session just now, not merely repeated. */
+  markCopied: () => void;
   /** Writes the session's secret to */
   copySecret: () => Promise<boolean>;
   /** Drops a payload in progress. */
@@ -992,7 +996,11 @@ export interface IncomingClipboard {
  * included: the newer one carries the session's clipboard, and a repeat of the
  * dropped content would otherwise read as already held and never land.
  * `cacheOnly` marks the reply to the connect-time fetch, which fills the cache
- * and preview but never the local clipboard.
+ * and preview but never the local clipboard. The same content copied in the
+ * session afterwards (`markCopied`) does land, though the cache holds it
+ * already; content the session merely repeats, for a Ctrl+C that copied
+ * nothing or a page that just came, does not, as the user may have copied
+ * something else here since.
  *
  * A `secret` payload is text a password manager copied in the session. Its
  * preview reaches the dashboards masked, never as the text, and nothing of it
@@ -1033,6 +1041,9 @@ export function createIncomingClipboard({
     let sessionSecret: string | null = null;
     /** Settles once every write asked of the browser so far is over. */
     let writesOver: Promise<unknown> = Promise.resolve();
+    let copiedNext = false;
+    /** The signature of content the cache was given and the local clipboard was not. */
+    let onlyCached: string | null = null;
     const guard = createSecretClipboardGuard({
         isChromium,
         writer,
@@ -1174,10 +1185,12 @@ export function createIncomingClipboard({
     function land(t: IncomingTransfer, decoded: DecodedClipboard): void {
         if (t.gen !== generation && t.landing && t.landing.withdrawn) return;
         let fresh: boolean;
+        let sig: string;
         let content: LandingContent;
         if (t.kind === 'text') {
             const text = typeof decoded.result === 'string' ? decoded.result : new TextDecoder().decode(decoded.result);
             fresh = clipboardSync.shouldSend(text, 'text/plain');
+            sig = clipboardSync.sig(text);
             clipboardSync.resolveServer(text, null, 'text/plain');
             sessionSecret = t.secret && text ? text : null;
             onPreview(text, !!sessionSecret);
@@ -1197,6 +1210,7 @@ export function createIncomingClipboard({
             guard.retract();
             const digest = digestedPayload(decoded.byteLength, decoded.hash!);
             fresh = clipboardSync.shouldSend(digest, t.mime);
+            sig = clipboardSync.sig(digest, t.mime);
             if (t.kind === 'flavours') {
                 const flavours = unpackClipboardFlavours(bytesOf(decoded.result));
                 clipboardSync.resolveServer(flavours.text || flavours.html, null, t.mime, digest);
@@ -1208,8 +1222,11 @@ export function createIncomingClipboard({
                 content = { blob, mime: t.mime };
             }
         }
-        if (fresh && !t.cacheOnly) clipboardSync.startSend();
-        if (!fresh || !wanted(t.kind, t.cacheOnly)) {
+        const news = fresh || (t.copied && onlyCached === sig);
+        const lands = wanted(t.kind, t.cacheOnly);
+        if (news) onlyCached = lands ? null : sig;
+        if (news && !t.cacheOnly) clipboardSync.startSend();
+        if (!news || !lands) {
             withdraw(t.landing, 'unchanged');
             return;
         }
@@ -1240,6 +1257,8 @@ export function createIncomingClipboard({
     function open(mime: string, cacheOnly: boolean, secret?: boolean): IncomingTransfer | null {
         const marked = secretNext;
         secretNext = false;
+        const copied = copiedNext;
+        copiedNext = false;
         if (current) {
             withdraw(current.landing, 'superseded');
             multipart.reset();
@@ -1247,7 +1266,7 @@ export function createIncomingClipboard({
         }
         const kind = kindOf(mime);
         if (!kind || (kind === 'image' && !binaryEnabled())) return null;
-        return { kind, mime, cacheOnly, secret: kind === 'text' && !!(secret || marked),
+        return { kind, mime, cacheOnly, secret: kind === 'text' && !!(secret || marked), copied,
                  gen: ++generation, landing: null };
     }
 
@@ -1300,6 +1319,9 @@ export function createIncomingClipboard({
         markSecret(): void {
             secretNext = true;
         },
+        markCopied(): void {
+            copiedNext = true;
+        },
         copySecret(): Promise<boolean> {
             if (!sessionSecret || typeof navigator === 'undefined' || !navigator.clipboard) {
                 return Promise.resolve(false);
@@ -1309,6 +1331,7 @@ export function createIncomingClipboard({
         reset(): void {
             if (current) withdraw(current.landing, 'dropped');
             secretNext = false;
+            copiedNext = false;
             clearTimeout(stallTimer);
             multipart.reset();
             current = null;

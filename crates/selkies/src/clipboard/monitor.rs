@@ -249,6 +249,9 @@ impl Clipboard {
         // arm is not a copy anyone made.
         let mut wl_native_armed = wl_native_queue.is_some();
         let mut app_watch: Option<(Arc<Delivery<Vec<String>>>, String)> = None;
+        // A watch likewise reports the selection it finds before any change to it.
+        let mut app_watch_armed = false;
+        let mut found_by_watch = false;
         let mut last_separate_display: Option<String> = None;
         let mut was_separate = false;
         let mut discover_wait = APP_WATCH_RETRY_INITIAL;
@@ -278,6 +281,7 @@ impl Clipboard {
                     && let Some(queue) = self.arm_app_compositor_watch().await
                 {
                     app_watch = Some((queue, display));
+                    app_watch_armed = true;
                     app_watch_wait = APP_WATCH_RETRY_INITIAL;
                 }
             } else if wayland && !separate {
@@ -420,11 +424,14 @@ impl Clipboard {
                 tokio::select! {
                     item = queue.recv(TICK) => match item {
                         // No mimes is a cleared selection: nothing to settle and re-read.
-                        Some(mimes) => Pass {
-                            changed: true,
-                            from_edge: !mimes.is_empty(),
-                            native: None,
-                        },
+                        Some(mimes) => {
+                            found_by_watch = std::mem::take(&mut app_watch_armed);
+                            Pass {
+                                changed: true,
+                                from_edge: !mimes.is_empty(),
+                                native: None,
+                            }
+                        }
                         None => {
                             // A watch on a dead compositor never fires again; a dead socket drops
                             // the detection so the loop re-arms.
@@ -547,7 +554,7 @@ impl Clipboard {
             } else if let Some(monitor) = &x11 {
                 pass.from_edge && !monitor.owns_selection()
             } else if let Some(self_write) = self_write {
-                self_write.as_ref() != Some(&payload.bytes)
+                !found_by_watch && self_write.as_ref() != Some(&payload.bytes)
             } else {
                 false
             };
@@ -562,7 +569,13 @@ impl Clipboard {
                 self.set_baseline(&payload);
                 secret_out = payload.secret && !payload.is_empty();
                 let me = self.clone();
-                tokio::spawn(async move { me.send(payload, None, None).await });
+                tokio::spawn(async move {
+                    if recopied {
+                        me.send_copied(payload).await;
+                    } else {
+                        me.send(payload, None, None).await;
+                    }
+                });
             }
         }
     }
