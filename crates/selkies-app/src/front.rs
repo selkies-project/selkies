@@ -981,6 +981,7 @@ impl FrontController {
     /// origin rectangle, switches input ownership to [`InputOwnership::Hub`], releases local
     /// cursor/keyboard grab while emitting `kr`, and refreshes SealSkin sessions and screenshots.
     pub fn return_to_hub(&mut self) {
+        self.end_seamless();
         let origin_rect = self.ui.state.hub.transition.origin_rect;
         let active_session_id = self
             .active_sealskin_session_id
@@ -2312,6 +2313,7 @@ impl FrontController {
                 true
             }
             SessionUpdate::UntrustedCertificate(certificate) => {
+                self.end_seamless();
                 if let Some(session) = self.session.take() {
                     self.ask_about(CertificateQuestion {
                         certificate,
@@ -2352,6 +2354,10 @@ impl FrontController {
             SessionUpdate::InUse(in_use) => {
                 self.ui.state.snapshot.transport = carrier::kind(in_use.wire);
                 self.transport_in_use = Some(in_use);
+                // The server tells a connection of the windows, and this may be another one.
+                if self.seamless.wanted {
+                    self.send_wm_action(WmAction::SetMode(DisplayMode::Seamless));
+                }
                 self.ui.mark_dirty();
                 true
             }
@@ -4295,6 +4301,96 @@ mod tests {
         assert_eq!((jw, jh), (8, 8));
         assert_eq!(jrgba.len(), 8 * 8 * 4);
         assert!(jrgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    }
+
+    /// Seamless mode is asked for once it can be had, over again on another connection or where a
+    /// change is missing, and says why where it cannot be.
+    #[test]
+    fn seamless_mode_follows_the_server_and_says_why_it_cannot() {
+        const FULL: &str =
+            r#"{"kind":"full","frame_seq":1,"size":[1280,720],"windows":[],"drag":null}"#;
+        let dir = TempDirGuard::new("seamless");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        assert_eq!(front.seamless_refusal(), Some("not_connected"));
+        front.execute_ui_command(UiCommand::SetDisplayMode(DisplayMode::Seamless));
+        assert!(!front.seamless.wanted);
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
+        let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
+        let (_update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
+        front.session = Some(ActiveSession {
+            config: ClientConfig::new("wss://host.example/websockets"),
+            cmd_tx,
+            mic_tx,
+            update_rx,
+            latest_video: Arc::new(Mutex::new(None)),
+        });
+        front.mode = FrontMode::Streaming;
+        let mut asked = move || {
+            let mut verbs = Vec::new();
+            while let Ok(command) = cmd_rx.try_recv() {
+                if let SessionCommand::SendControl(verb) = command
+                    && verb.starts_with("wm,")
+                {
+                    verbs.push(verb);
+                }
+            }
+            verbs
+        };
+        let on = r#"wm,{"action":"set_mode","data":"seamless"}"#;
+        let off = r#"wm,{"action":"set_mode","data":"windowed"}"#;
+        let told = |front: &mut FrontController, json: &str| {
+            let text = serde_json::json!({ "action": format!("windows,{json}") });
+            front.handle_control_text(&format!("system,{text}"));
+        };
+
+        front.execute_ui_command(UiCommand::SetDisplayMode(DisplayMode::Seamless));
+        assert_eq!(asked(), [on]);
+        assert!(
+            front.seamless.desktop.is_none(),
+            "nothing opens before the list"
+        );
+        told(&mut front, FULL);
+        assert!(front.seamless.desktop.is_some());
+        front.apply_session_update(SessionUpdate::InUse(InUse {
+            wire: selkies_client_core::types::Wire::WebSocket,
+            mode: "websockets".to_owned(),
+            choice: TransportChoice::default(),
+            reason: None,
+        }));
+        assert_eq!(asked(), [on]);
+        told(
+            &mut front,
+            r#"{"kind":"delta","frame_seq":9,"upsert":[],"remove":[],"drag":null}"#,
+        );
+        assert_eq!(asked(), [on]);
+        front.execute_ui_command(UiCommand::SetDisplayMode(DisplayMode::Windowed));
+        assert_eq!(asked(), [off]);
+        assert!(front.seamless.desktop.is_none());
+        told(&mut front, FULL);
+        assert!(
+            front.seamless.desktop.is_none(),
+            "a late list opens nothing"
+        );
+
+        front.start_seamless();
+        told(
+            &mut front,
+            r#"{"kind":"unavailable","reason":"no_window_manager"}"#,
+        );
+        assert_eq!(front.seamless_refusal(), Some("no_window_manager"));
+        assert_eq!(front.ui.state.snapshot.display_mode, DisplayMode::Windowed);
+        front.start_seamless();
+        assert!(front.seamless.wanted, "it may be asked for again");
+        front.apply_session_update(SessionUpdate::RoleChanged(SessionRole::Viewer));
+        assert!(!front.seamless.wanted);
+        assert_eq!(front.seamless_refusal(), Some("viewer"));
     }
 
     #[test]
