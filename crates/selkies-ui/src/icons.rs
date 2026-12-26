@@ -282,7 +282,7 @@ mod tests {
             assert!(chars.next().is_none(), "ui::{name} must be a single char");
             assert!(
                 has_glyph(Face::Icons, ch),
-                "ui::{name} (U+{:04X}) missing from Phosphor.ttf",
+                "ui::{name} (U+{:04X}) is not in Phosphor.ttf (assets/fonts/README.md)",
                 u32::from(ch)
             );
             let bmp = rasterize(Face::Icons, 24.0, &mark(glyph_str));
@@ -306,7 +306,7 @@ mod tests {
             );
             assert!(
                 has_glyph(Face::Prompts, ch),
-                "prompt::{name} (U+{:04X}) missing from PromptFont.ttf",
+                "prompt::{name} (U+{:04X}) is not in PromptFont.ttf (assets/fonts/README.md)",
                 u32::from(ch)
             );
             let bmp = rasterize(Face::Prompts, 24.0, &mark(glyph_str));

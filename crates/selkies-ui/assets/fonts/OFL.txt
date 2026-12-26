@@ -1,6 +1,10 @@
 Noto Sans (NotoSans-Regular.ttf, NotoSans-Bold.ttf), from Debian's fonts-noto-core 20201225.
 Copyright 2010, 2012-2020 Google Inc. and 2015-2020 Google LLC.
 
+PromptFont (PromptFont.ttf), version 1.0, cut to the glyphs the interface uses.
+Copyright 2018-2026, Yukari Hafner
+Copyright 2011-2016, Severin Meyer
+
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at: https://openfontlicense.org
 
