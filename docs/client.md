@@ -60,6 +60,7 @@ On a computer it takes no links from other programs unless you ask: `selkies-cli
 | Sound | tested | tested | built | built | built |
 | Keyboard and mouse | tested | tested ¹ | built | tested ² | built ² |
 | Touch | tested ³ | built | built | tested ⁷ | built |
+| Pen, with its pressure | tested ³ | built | built | missing | missing |
 | Files | tested | tested | built | missing | missing |
 | Camera | tested | built | built | missing | missing |
 | Printing ⁴ | tested | built | built | missing | missing |
@@ -68,7 +69,7 @@ On a computer it takes no links from other programs unless you ask: `selkies-cli
 
 1. On Windows 11 an earlier build typed some characters wrong, let held keys go, and took no input method. That was changed since, and not tried there again.
 2. On Android typed text was tried, and no mouse. The keyboard on the screen, which the session's panel shows, was not tried on either.
-3. With the touchscreen an X server can be given, and not with a real one.
+3. With the touchscreen and the pen an X server can be given, and not with real ones.
 4. When a document is printed in the session, a notice names it. Once you open it, it is put among your downloads and opened in your system's PDF viewer, and you print it from there.
 5. Two displays. No more were tried.
 6. On an X11 desktop under KWin. Wayland desktops and other window managers were not tried.
@@ -87,6 +88,7 @@ On a computer it takes no links from other programs unless you ask: `selkies-cli
 - **Printing**: what you print in the session is offered to you, and nothing of it is fetched before you say so. It is then kept in your downloads folder, or in the program's own where that is full, and opened in your system's PDF viewer, to print from there. If you close the notice you are not asked again for ten minutes; what waits is among the session's files meanwhile. Over HTTPS you can let one server's documents open without asking, in the menu of the session. On an address of your own computer, where a forwarded port may lead to another server tomorrow, that takes a certificate you trusted yourself.
 - **Files**, on the desktop systems: what you drop on the window goes into the session, the Files panel downloads and uploads, and an application there that asks for a file, or saves one, gets your system's own dialog.
 - **Touch**, as in a browser: a tap clicks, a drag holds the button, a long press is a right click, two fingers scroll, and a pinch zooms. On a phone the Input tab makes the glass a trackpad instead, at the speed you pick, or has one finger scroll.
+- **A pen**, as in a browser: it draws in the session with its pressure, its tilt, its eraser, and its buttons where the server has a tablet for it, as the images do, and is a mouse or a finger elsewhere and in seamless mode.
 - **More displays**, each in a window, as many as the server allows, on the desktop systems. A new one opens on a monitor of its own where there is one, and what you drag goes from one window into the next. Where the server runs on Windows, *Displays* lists its monitors: a press opens one in a window, or brings its window to the front.
 - **The session's windows** as windows of your own desktop, where the server runs Selkies' window manager.
 - **What plays** in the session, with its controls. *Control media with this device's media keys* puts it among your system's media controls, on the desktop systems.
@@ -95,5 +97,5 @@ On a computer it takes no links from other programs unless you ask: `selkies-cli
 ## What is missing
 
 - Trial elsewhere than on Linux: media keys and screen readers were tried there alone so far, and the rest as the table says.
-- The camera on phones, and in seamless mode. A pen counts as a finger or a mouse, without its pressure.
+- The camera on phones, and in seamless mode. A pen on a phone counts as a finger, without its pressure.
 - Trial of the graphics card's decoders on real devices: on Windows they were tried under Wine alone so far, and through VA-API on NVIDIA's cards alone.

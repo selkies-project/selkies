@@ -66,6 +66,8 @@ All native clients share `selkies-client-core` and `selkies-ui`, differing only 
 
 Mobile clients omit Seamless mode completely (`supports_seamless == false`) and gate display mode transitions through `ClientCapabilities::allows_display_mode`. Input ownership transitions cleanly across `Hub`, `Streaming`, `GamingLock`, and `OsdCaptured` so touch overlays, connection hubs, and relative gaming pointer locks never fight over events.
 
+Pens reach a window beside `winit`, which knows none: a module for each system hears of them ([`desktop/pens`](../../crates/selkies-app/src/desktop/pens.rs)) and drops the pointer or the finger `winit` makes of one, and [`input::pen`](../../crates/selkies-client-core/src/input/pen.rs) holds the rules of what the server is told.
+
 ## Native Client Transports
 
 A native client streams over whichever transport the server is in the mode of, as a page does:
