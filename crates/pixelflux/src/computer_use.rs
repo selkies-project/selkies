@@ -443,6 +443,12 @@ pub trait CuBackend {
             Err(format!("Unknown display: {display}"))
         }
     }
+    /// What the pointer reaches, as x, y, width, and height: the primary's framebuffer, unless the
+    /// backend's coordinates go on over other monitors.
+    fn reach(&self) -> Result<(i32, i32, i32, i32), String> {
+        let (width, height) = self.fb_size()?;
+        Ok((0, 0, width, height))
+    }
     fn key(&self, scancode: u32, pressed: bool);
     fn mouse_move(&self, x: f64, y: f64);
     fn button(&self, btn: CuButton, pressed: bool);
@@ -652,8 +658,8 @@ fn handle_action(req: CuActionRequest, backend: &dyn CuBackend) -> String {
 /// bridge that lets an external AI agent see and drive the session.
 ///
 /// Every action ultimately becomes a backend input primitive or a framebuffer read, so this is
-/// where the API's vocabulary meets the running desktop. Coordinates are clamped to the current
-/// framebuffer so a mistaken agent click cannot address off-screen pixels; keyboard and pointer
+/// where the API's vocabulary meets the running desktop. Coordinates are clamped to what the
+/// pointer reaches so a mistaken agent click cannot address off-screen pixels; keyboard and pointer
 /// actions translate into input events; and actions that must look at the screen (`screenshot`,
 /// `zoom`) request a fresh capture first, so the agent reasons about the current frame rather than
 /// a stale one. Returns the JSON response, or an error string explaining why the action could not
@@ -661,12 +667,12 @@ fn handle_action(req: CuActionRequest, backend: &dyn CuBackend) -> String {
 fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String, String> {
     let sleep_ms = |ms: u64| thread::sleep(Duration::from_millis(ms));
 
-    let (fb_w, fb_h) = b.fb_size()?;
+    let (left, top, width, height) = b.reach()?;
 
     let handle_coord = |coord: [f64; 2]| -> (f64, f64) {
         (
-            clamp(coord[0], 0.0, f64::from(fb_w - 1)),
-            clamp(coord[1], 0.0, f64::from(fb_h - 1)),
+            clamp(coord[0], f64::from(left), f64::from(left + width - 1)),
+            clamp(coord[1], f64::from(top), f64::from(top + height - 1)),
         )
     };
 
@@ -1516,8 +1522,11 @@ mod tests {
         assert!(admission.acquire(0).is_ok());
     }
 
+    /// A primary monitor of 1280x720 between one of 1920x1080 and one of 1400x900.
+    #[derive(Default)]
     struct StubBackend {
         screenshots: std::sync::atomic::AtomicUsize,
+        pointer: std::sync::Mutex<(f64, f64)>,
     }
 
     impl super::CuBackend for StubBackend {
@@ -1527,8 +1536,13 @@ mod tests {
         fn fb_size(&self) -> Result<(i32, i32), String> {
             Ok((1280, 720))
         }
+        fn reach(&self) -> Result<(i32, i32, i32, i32), String> {
+            Ok((-1920, 0, 4600, 1080))
+        }
         fn key(&self, _scancode: u32, _pressed: bool) {}
-        fn mouse_move(&self, _x: f64, _y: f64) {}
+        fn mouse_move(&self, x: f64, y: f64) {
+            *self.pointer.lock().unwrap() = (x, y);
+        }
         fn button(&self, _btn: super::CuButton, _pressed: bool) {}
         fn scroll(&self, _dx: f64, _dy: f64) {}
         fn screenshot_png(&self, _display: u32) -> Result<Vec<u8>, String> {
@@ -1543,14 +1557,32 @@ mod tests {
         }
     }
 
+    /// A point on a monitor beside the primary is left as it is, and one beyond them all is held
+    /// to the last pixel.
+    #[test]
+    fn a_point_is_held_to_what_the_pointer_reaches() {
+        let backend = StubBackend::default();
+        for (at, held) in [
+            ([1838, 206], (1838.0, 206.0)),
+            ([-1900, 1040], (-1900.0, 1040.0)),
+            ([9000, -5], (2679.0, 0.0)),
+        ] {
+            let req = serde_json::from_value(serde_json::json!({
+                "action": "mouse_move",
+                "coordinate": at,
+            }))
+            .unwrap();
+            super::handle_action(req, &backend);
+            assert_eq!(*backend.pointer.lock().unwrap(), held);
+        }
+    }
+
     /// Plain `wait` keeps sleeping for compatibility; `wait_for_change` and `wait` with `since`
     /// return at once on prior changes, and `screenshot` with matching `since` skips encoding.
     #[test]
     fn change_wait_and_conditional_screenshot_use_the_change_counter() {
         use super::{CuActionRequest, clamp_wait_seconds, handle_action};
-        let backend = StubBackend {
-            screenshots: std::sync::atomic::AtomicUsize::new(0),
-        };
+        let backend = StubBackend::default();
         let display = 77;
         let start = crate::screen_change::global().counter(display);
 
