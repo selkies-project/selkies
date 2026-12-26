@@ -21,18 +21,26 @@ use tokio::sync::Notify;
 
 use crate::agent::protocol::{Copied, Kind};
 
-/// Pixman's 32-bit little-endian xRGB format code used by QEMU.
+// Pixman's codes of the 32-bit formats QEMU sends (`PIXMAN_FORMAT`: bits, order, and the bits of
+// each channel). Each names its channels from a pixel's highest byte down, so in memory the last
+// one comes first.
+
+/// Blue, green, red, unused in memory.
 pub const PIXMAN_X8R8G8B8: u32 = 0x2002_0888;
-/// Pixman's 32-bit little-endian ARGB format code used by QEMU.
+/// Blue, green, red, alpha in memory.
 pub const PIXMAN_A8R8G8B8: u32 = 0x2002_8888;
-/// Pixman's 32-bit BGRx format code, accepted by the inline conversion path.
-pub const PIXMAN_B8G8R8X8: u32 = 0x2003_0888;
-/// Pixman's 32-bit BGRA format code, accepted by the inline conversion path.
-pub const PIXMAN_B8G8R8A8: u32 = 0x2003_8888;
-/// Pixman's 32-bit RGBx format code, accepted by the inline conversion path.
-pub const PIXMAN_R8G8B8X8: u32 = 0x2005_0888;
-/// Pixman's 32-bit RGBA format code, accepted by the inline conversion path.
-pub const PIXMAN_R8G8B8A8: u32 = 0x2005_8888;
+/// Red, green, blue, unused in memory.
+pub const PIXMAN_X8B8G8R8: u32 = 0x2003_0888;
+/// Red, green, blue, alpha in memory.
+pub const PIXMAN_A8B8G8R8: u32 = 0x2003_8888;
+/// Unused, red, green, blue in memory.
+pub const PIXMAN_B8G8R8X8: u32 = 0x2008_0888;
+/// Alpha, red, green, blue in memory.
+pub const PIXMAN_B8G8R8A8: u32 = 0x2008_8888;
+/// Unused, blue, green, red in memory.
+pub const PIXMAN_R8G8B8X8: u32 = 0x2009_0888;
+/// Alpha, blue, green, red in memory.
+pub const PIXMAN_R8G8B8A8: u32 = 0x2009_8888;
 
 /// Largest display side accepted from a peer.
 pub const MAX_DISPLAY_SIDE: u32 = 16_384;
@@ -59,6 +67,8 @@ pub fn is_supported_inline_format(format: u32) -> bool {
         format,
         PIXMAN_X8R8G8B8
             | PIXMAN_A8R8G8B8
+            | PIXMAN_X8B8G8R8
+            | PIXMAN_A8B8G8R8
             | PIXMAN_B8G8R8X8
             | PIXMAN_B8G8R8A8
             | PIXMAN_R8G8B8X8
