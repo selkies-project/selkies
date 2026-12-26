@@ -37,7 +37,8 @@ pub const SHELL_SURFACES: u32 = 0xFFFF_0000;
 
 /// Whether a number names something listed here rather than a window.
 pub fn is_surface(id: u32) -> bool {
-    id >= MENU_WINDOW
+    // On Windows nothing is listed here, and a window's number may be any.
+    cfg!(target_os = "linux") && id >= MENU_WINDOW
 }
 
 /// The desktop shell's description of itself and its process.
@@ -231,7 +232,7 @@ mod tests {
         let listed = surfaces(&view(vec![level]), None);
         assert_eq!(listed.len(), 1);
         let menu = &listed[0];
-        assert!(is_surface(menu.id));
+        assert_eq!(is_surface(menu.id), cfg!(target_os = "linux"));
         assert_eq!(menu.title, "Desktop menu");
         let rows = &menu.tree.children[0].children;
         assert_eq!(

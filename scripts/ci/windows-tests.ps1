@@ -1,5 +1,5 @@
-# Run the unit tests of the server, pixelflux, and the camera on a Windows that has none of the tools they are
-# built with (windows.yaml):
+# Run the unit tests of the server, pixelflux, pelorus, and the camera on a Windows that has none of
+# the tools they are built with (windows.yaml):
 #   windows-tests.ps1 <directory with the *-tests.exe>
 #
 # infra/windows/build.sh makes the programs with SELKIES_TESTS set. Their tests run one at a time, so

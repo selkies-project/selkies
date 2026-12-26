@@ -57,6 +57,9 @@ const SETTLE: Duration = Duration::from_millis(300);
 const SETTLE_AGAIN: Duration = Duration::from_millis(200);
 const SETTLE_LONGEST: Duration = Duration::from_millis(1500);
 
+/// How long a launch waits for the application's window.
+const LAUNCH_WAIT: Duration = Duration::from_secs(6);
+
 /// The most characters of a command's output returned, its end kept.
 const SHELL_OUTPUT: usize = 6000;
 
@@ -246,6 +249,32 @@ pub(super) async fn settled(before: &[WindowLine]) -> Option<Vec<WindowLine>> {
     Some(last)
 }
 
+/// What to tell of the application `name`, started where the windows were `before`: the window it
+/// opened, or that it has opened none yet.
+pub(super) async fn started(name: &str, before: &[WindowLine]) -> Output {
+    log::info!(target: "pelorus", "launched {name}");
+    let deadline = tokio::time::Instant::now() + LAUNCH_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after = desktop()
+            .await
+            .map(|(windows, _)| windows)
+            .unwrap_or_default();
+        if after.iter().any(|w| !before.iter().any(|b| b.id == w.id)) {
+            let after = settled(&after).await.unwrap_or(after);
+            let screen = screen_counter().await;
+            return Output::ok(format!(
+                "Started {name}. [screen {screen}]\n{}",
+                summary::changes(before, &after)
+            ));
+        }
+    }
+    let screen = screen_counter().await;
+    Output::ok(format!(
+        "Started {name}; it has opened no window yet. Wait a moment and look at the window list. [screen {screen}]"
+    ))
+}
+
 /// One Computer Use action, its reply's error where it has one.
 async fn computer(action: Json) -> Result<Json, String> {
     let body = action.to_string();
@@ -407,9 +436,10 @@ async fn look(args: &Json) -> Output {
                 "{}\n[screen {screen}]",
                 summary::write(bounds, &windows)
             )),
-            None => {
-                Output::fail("No window manager runs in this session, so windows cannot be listed.")
-            }
+            None => Output::fail(format!(
+                "{}, so windows cannot be listed.",
+                session::NO_VIEW
+            )),
         };
     };
     let Some(id) = id.as_u64().and_then(|id| u32::try_from(id).ok()) else {
@@ -599,7 +629,7 @@ async fn window(args: &Json) -> Output {
 
 /// The end of a command's output, cut to the bound on a character boundary.
 fn tail(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
+    let text = crate::input::command::printed(bytes);
     let count = text.chars().count();
     if count <= SHELL_OUTPUT {
         return text.into_owned();
@@ -714,9 +744,10 @@ async fn screenshot(args: &Json) -> Output {
         return Output::fail("`window` must be a window number from the window list");
     };
     let Some((windows, _)) = desktop().await else {
-        return Output::fail(
-            "No window manager runs in this session; take a screenshot of the screen.",
-        );
+        return Output::fail(format!(
+            "{}; take a screenshot of the screen.",
+            session::NO_VIEW
+        ));
     };
     let Some(window) = windows.iter().find(|w| u64::from(w.id) == id) else {
         return Output::fail(format!("There is no window #{id}."));

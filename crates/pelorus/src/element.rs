@@ -163,6 +163,8 @@ pub enum Miss {
     Bare,
     /// The application is on the bus and none of its windows matches this one.
     Unmatched,
+    /// The application did not answer in time.
+    Hung,
 }
 
 #[cfg(test)]

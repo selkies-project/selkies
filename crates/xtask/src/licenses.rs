@@ -198,7 +198,7 @@ const ROLES: &[Role] = &[
     },
     Role {
         crates: &["pelorus"],
-        how: "the desktop described as text for `--pelorus`, over the accessibility bus, in this \
+        how: "the desktop described as text for `--pelorus`, over the accessibility API, in this \
               repository under `crates/pelorus`",
         notes: "",
     },

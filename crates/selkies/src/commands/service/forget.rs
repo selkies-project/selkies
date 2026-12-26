@@ -19,10 +19,11 @@ use selkies_winsec::files::state_dir_in;
 /// The files the server and its commands make in the state directory, but for the saved display
 /// layout, which goes as it is put back: a server that still runs holds it, and needs it yet, and
 /// one that Windows refuses is the only record of how the user had the displays.
-const MADE: [&str; 6] = [
+const MADE: [&str; 7] = [
     "selkies.pem",
     "selkies.key",
     super::password::FILE,
+    crate::pelorus::configs::FILE,
     "server.log",
     "server.old.log",
     "display-layout.lock",

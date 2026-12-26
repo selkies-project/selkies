@@ -8,16 +8,11 @@
 //! applications menu starts them.
 
 use std::process::Stdio;
-use std::time::Duration;
 
-use ::pelorus::summary;
 use selkies_draw::apps::{self, Apps, Entry};
 use serde_json::Value as Json;
 
-use super::tools::{Output, desktop, screen_counter, settled};
-
-/// How long a launch waits for the application's window.
-const LAUNCH_WAIT: Duration = Duration::from_secs(6);
+use super::tools::{Output, desktop, started};
 
 /// The entries a name picks: one whose id or name is the text, else the best-ranked of those
 /// that match it.
@@ -131,27 +126,7 @@ pub async fn launch(args: &Json) -> Output {
         }
         Err(e) => return Output::fail(format!("{name} could not be started: {e}")),
     }
-    log::info!(target: "pelorus", "launched {name}");
-    let deadline = tokio::time::Instant::now() + LAUNCH_WAIT;
-    while tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let after = desktop()
-            .await
-            .map(|(windows, _)| windows)
-            .unwrap_or_default();
-        if after.iter().any(|w| !before.iter().any(|b| b.id == w.id)) {
-            let after = settled(&after).await.unwrap_or(after);
-            let screen = screen_counter().await;
-            return Output::ok(format!(
-                "Started {name}. [screen {screen}]\n{}",
-                summary::changes(&before, &after)
-            ));
-        }
-    }
-    let screen = screen_counter().await;
-    Output::ok(format!(
-        "Started {name}; it has opened no window yet. Wait a moment and look at the window list. [screen {screen}]"
-    ))
+    started(&name, &before).await
 }
 
 #[cfg(test)]

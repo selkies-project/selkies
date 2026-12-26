@@ -26,6 +26,8 @@ path = "src/main.rs"
 pixelflux.workspace = true
 pcmflux.workspace = true
 selkies-confine = { path = "../selkies-confine" }
+# The desktop described as text for `--pelorus`, over each system's accessibility API
+pelorus = { path = "../pelorus" }
 selkies-pads = { path = "../selkies-pads", features = ["client"], optional = true }
 selkies-rtc = { path = "../selkies-rtc" }
 log = { version = "0.4", features = ["std"] }
@@ -78,12 +80,11 @@ shlex = "2"
 tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 
-# The Linux session: its window manager and the rasterizer that draws the frames, the accessibility
-# bridge, the client of a QEMU virtual machine, the X server and its keymaps, the PulseAudio control
-# plane, and the session bus.
+# The Linux session: its window manager and the rasterizer that draws the frames, the client of a
+# QEMU virtual machine, the X server and its keymaps, the PulseAudio control plane, and the session
+# bus.
 [target.'cfg(target_os = "linux")'.dependencies]
 selkies-wm = { path = "../selkies-wm" }
-pelorus = { path = "../pelorus" }
 selkies-draw = { path = "../selkies-draw" }
 selkies-qemu = { path = "../selkies-qemu" }
 nix = { version = "0.32", features = ["fs", "socket", "net", "hostname", "signal", "process", "user", "poll", "ioctl"] }
@@ -140,6 +141,7 @@ windows = { version = '0.62', features = [
     'Win32_Devices_DeviceAndDriverInstallation',
     'Win32_Foundation',
     'Win32_Globalization',
+    'Win32_Graphics_Dwm',
     'Win32_Graphics_Gdi',
     'Win32_Networking_WinSock',
     'Win32_Security',
@@ -166,6 +168,8 @@ windows = { version = '0.62', features = [
     'Win32_UI_HiDpi',
     'Win32_UI_Input_KeyboardAndMouse',
     'Win32_UI_Input_Pointer',
+    'Win32_UI_Shell',
+    'Win32_UI_Shell_Common',
     'Win32_UI_WindowsAndMessaging',
 ] }
 

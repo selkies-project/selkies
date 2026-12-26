@@ -20,6 +20,12 @@ use pixelflux::wm::{DesktopView, Request, WindowId, WindowView};
 use super::surfaces::Shell;
 use super::{TREE_BUDGET, Unreadable};
 
+/// Why there is no view of the desktop, as a caller is told.
+pub const NO_VIEW: &str = "No window manager runs in this session";
+
+/// What a caller could change about it.
+pub const NO_VIEW_HINT: &str = " (--wm is off)";
+
 /// How long the shell may take to answer.
 const SHELL_TIMEOUT: Duration = Duration::from_millis(800);
 

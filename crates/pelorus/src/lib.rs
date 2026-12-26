@@ -30,5 +30,8 @@ pub mod outline;
 pub mod shell;
 pub mod summary;
 pub mod tools;
+pub mod uia;
+#[cfg(windows)]
+pub mod uia_win;
 
 pub use element::{Element, Miss, Placement, Protocol, Rect, States, Toolkit};

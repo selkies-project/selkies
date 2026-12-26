@@ -19,7 +19,8 @@
 //! as an outline, the text a model reads, or as the tree it was written from. What Selkies draws
 //! itself, the window manager's menus and the desktop shell's bar, popups, and windows, is
 //! described by them directly instead ([`surfaces`]). What asks the window manager, the bus, and the
-//! shell is [`session`] alone; the rest works from their answers.
+//! shell is [`session`] alone; the rest works from their answers. On Windows it asks the desktop and
+//! UI Automation instead, and no shell of Selkies' own runs there.
 //!
 //! Everything is in the pixels the Computer Use actions take: the window manager's logical
 //! layout coordinates multiplied by the output's scale. A caller here holds what the session's
@@ -32,9 +33,11 @@
 
 mod agent;
 pub mod apps;
-mod configs;
+pub mod configs;
+#[cfg_attr(windows, path = "pelorus/launch_win.rs")]
 mod launch;
 mod model;
+#[cfg_attr(windows, path = "pelorus/session_win.rs")]
 mod session;
 mod surfaces;
 mod tools;
@@ -147,8 +150,10 @@ enum Unreadable {
     /// The window manager knows no window of that id.
     NoWindow,
     /// The window's process is unknown, so no application can be matched to it.
+    #[cfg(target_os = "linux")]
     NoProcess,
     /// The accessibility bus could not be reached.
+    #[cfg(target_os = "linux")]
     NoBus(String),
     /// The application gave no tree.
     Miss(Miss),
@@ -160,17 +165,21 @@ impl Unreadable {
         match self {
             Unreadable::NoWindowManager => (
                 StatusCode::CONFLICT,
-                "No window manager runs in this session (--wm is off), so windows cannot be located; \
-                 use screenshots."
-                    .to_string(),
+                format!(
+                    "{}{}, so windows cannot be located; use screenshots.",
+                    session::NO_VIEW,
+                    session::NO_VIEW_HINT
+                ),
             ),
             Unreadable::NoWindow => (StatusCode::NOT_FOUND, "No such window.".to_string()),
+            #[cfg(target_os = "linux")]
             Unreadable::NoProcess => (
                 StatusCode::CONFLICT,
                 "The window's process is not known, so its controls cannot be read; use a screenshot \
                  of the window."
                     .to_string(),
             ),
+            #[cfg(target_os = "linux")]
             Unreadable::NoBus(why) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("The accessibility bus is not reachable ({why}); use screenshots."),
@@ -186,6 +195,12 @@ impl Unreadable {
                 StatusCode::CONFLICT,
                 "This application describes its windows, but none of them could be matched to this \
                  one; use a screenshot of the window."
+                    .to_string(),
+            ),
+            Unreadable::Miss(Miss::Hung) => (
+                StatusCode::GATEWAY_TIMEOUT,
+                "This application did not answer in time, so it is busy or hangs. Wait and look again, \
+                 or use a screenshot of the window."
                     .to_string(),
             ),
             Unreadable::Miss(_) => (

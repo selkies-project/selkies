@@ -167,10 +167,11 @@ It does not hide the lock screen and the prompts for administrator rights, which
 | Printing | PDF documents a printer writes into the session's spool directory |
 | Commands | With `--command-enabled`, what a controller's page sends runs in `cmd` as the user the server runs as, on the desktop, without a console window; `start` gives a program one. It ends with the server |
 | Media players | What Windows' own media controls show, from Windows 10 version 1809 on: the track, its artwork, play, pause, next, previous, seeking, shuffle, and repeat, as far as the application takes them, without its volume |
+| Agent interface | With `--pelorus`, the desktop as text for a model or a script, as on Linux: its windows, their controls as the programs tell them to UI Automation, clicks and keys on them, and the Start menu's applications to start. A program that hangs is named so and holds up no other. What runs as administrator tells nothing to a server without those rights. Windows on another virtual desktop are left out |
 | Recording | One file with picture and sound, over `/api/recording` |
 | Access control | [Secure mode](secure-mode.md) and basic authentication as on Linux |
 
-Not there yet: forwarding of USB devices, the accessibility API, and the dashboard's application catalog.
+Not there yet: forwarding of USB devices and the dashboard's application catalog.
 
 ## Webcam
 
