@@ -17,7 +17,8 @@ use windows::Win32::Media::MediaFoundation::{
     IMFSourceReader, MEMediaSample, MENewStream, MESourceStarted, MESourceStopped, MEStreamStarted,
     MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_E_INVALIDREQUEST, MF_E_NO_EVENTS_AVAILABLE,
-    MF_E_SHUTDOWN, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_TYPE,
+    MF_E_SHUTDOWN, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_TYPE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+    MFVideoPrimaries_SMPTE170M, MFVideoTransferMatrix_BT601,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
@@ -246,6 +247,38 @@ fn a_stopped_source_starts_again_and_one_shut_down_does_not() {
             started.stream.RequestSample(None).unwrap_err().code(),
             MF_E_SHUTDOWN
         );
+    }
+}
+
+/// The matrix alone is not enough: Windows' Camera app goes by the primaries.
+#[test]
+fn each_type_names_the_matrix_and_the_primaries_of_its_colors() {
+    if !ready() {
+        return;
+    }
+    let activate: IMFActivate = Activate::new().unwrap().into();
+    // SAFETY: calls on objects of this test.
+    unsafe {
+        let source: IMFMediaSource = activate.ActivateObject().unwrap();
+        let presentation = source.CreatePresentationDescriptor().unwrap();
+        let (mut selected, mut stream) = (false.into(), None);
+        presentation
+            .GetStreamDescriptorByIndex(0, &mut selected, &mut stream)
+            .unwrap();
+        let types = stream.unwrap().GetMediaTypeHandler().unwrap();
+        for index in 0..Format::ALL.len() as u32 {
+            let kind = types.GetMediaTypeByIndex(index).unwrap();
+            let named = |key| kind.GetUINT32(key).ok();
+            let matrix = MFVideoTransferMatrix_BT601.0 as u32;
+            let primaries = MFVideoPrimaries_SMPTE170M.0 as u32;
+            assert_eq!(named(&MF_MT_YUV_MATRIX), Some(matrix), "type {index}");
+            assert_eq!(
+                named(&MF_MT_VIDEO_PRIMARIES),
+                Some(primaries),
+                "type {index}"
+            );
+        }
+        source.Shutdown().unwrap();
     }
 }
 
