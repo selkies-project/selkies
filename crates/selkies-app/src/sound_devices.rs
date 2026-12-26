@@ -27,15 +27,29 @@ const AGAIN: Duration = Duration::from_secs(1);
 const STILL: Duration = Duration::from_secs(2);
 /// How long it may say nothing but errors: one may be as it begins, before its delay is known.
 const FAILS: Duration = Duration::from_millis(200);
+/// So many times within so long it may run dry, before more is to be asked for at a time.
+const DRY: (u32, Duration) = (4, Duration::from_secs(10));
 
-/// What an open device's own thread says of it: that it is lost, and how often it had its turn.
+/// What an open device's own thread says of it: that it is lost, how often it had its turn, and
+/// that it runs dry over and over.
 #[derive(Clone, Default)]
 pub struct Alive {
     lost: Arc<AtomicBool>,
     turns: Arc<AtomicU32>,
+    dry: Arc<AtomicBool>,
+    /// Whether it can be opened with more room, so that one that runs dry is given up.
+    has_deeper: bool,
 }
 
 impl Alive {
+    /// One that is given up for running dry where it `has_deeper` ways to be opened.
+    pub fn of_depth(has_deeper: bool) -> Self {
+        Self {
+            has_deeper,
+            ..Self::default()
+        }
+    }
+
     /// The device took or gave sound.
     pub fn turn(&self) {
         self.turns.fetch_add(1, Ordering::Relaxed);
@@ -50,7 +64,21 @@ impl Alive {
         let alive = self.clone();
         // The turns it had when it began to fail, and since when that is.
         let mut fails: Option<(u32, Instant)> = None;
+        // How often it ran dry, and since when that is counted.
+        let mut dry: Option<(u32, Instant)> = None;
         move |err| {
+            if err.kind() == ErrorKind::Xrun && alive.has_deeper {
+                let now = Instant::now();
+                dry = dry.filter(|(_, since)| now.saturating_duration_since(*since) <= DRY.1);
+                let (times, _) = dry.get_or_insert((0, now));
+                *times += 1;
+                if *times == DRY.0 {
+                    log::info!(target: "audio", "the {kind} runs dry; it is opened with more room");
+                    alive.dry.store(true, Ordering::Relaxed);
+                    alive.lose();
+                }
+                return;
+            }
             let is_gone = match err.kind() {
                 ErrorKind::DeviceNotAvailable
                 | ErrorKind::StreamInvalidated
@@ -118,6 +146,12 @@ impl<S> InUse<S> {
     /// Lets go of the device; the next one may be opened at once.
     pub fn close(&mut self) {
         *self = Self::default();
+    }
+
+    /// Whether the one in use is given up for running dry.
+    pub fn is_dry(&self) -> bool {
+        let open = self.open.as_ref();
+        open.is_some_and(|open| open.alive.dry.load(Ordering::Relaxed))
     }
 
     /// Keeps the device the user `picked` open, or the system's own where that is not among those
@@ -357,5 +391,30 @@ mod tests {
         let alive = Alive::default();
         alive.listener("sound output")(ErrorKind::DeviceNotAvailable.into());
         assert!(alive.lost.load(Ordering::Relaxed), "it is gone by its word");
+    }
+
+    #[test]
+    fn a_device_that_runs_dry_over_and_over_is_opened_with_more_room() {
+        let mut bench = Bench::default();
+        let now = Instant::now();
+        bench.tend(&[], "", now);
+        bench.alive.turn();
+        let runs_dry = |alive: &Alive, times: u32| {
+            let mut says = alive.listener("sound output");
+            (0..times).for_each(|_| says(ErrorKind::Xrun.into()));
+        };
+        runs_dry(&bench.alive, 2 * DRY.0);
+        assert!(!bench.device.is_dry(), "there is no more to be had");
+
+        let (mut device, alive) = (InUse::default(), Alive::of_depth(true));
+        let open = |_: Option<&str>| Ok(((), alive.clone()));
+        assert!(device.tend(&[], "", now, open).is_some());
+        runs_dry(&alive, DRY.0 - 1);
+        assert!(!device.is_dry(), "now and then is nothing");
+        runs_dry(&alive, DRY.0);
+        assert!(device.is_dry());
+        let deeper = |_: Option<&str>| Ok(((), Alive::default()));
+        assert!(device.tend(&[], "", at(now, 1100), deeper).is_some());
+        assert!(!device.is_dry());
     }
 }

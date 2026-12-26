@@ -40,6 +40,9 @@ use crate::sound_session::SoundSession;
 /// What Linux's devices are asked to take at a time: left to themselves some take 100 ms.
 #[cfg(not(target_family = "wasm"))]
 const LINUX_PERIOD: u32 = OPUS_SAMPLE_RATE / 100;
+/// The most they are asked for once they ran dry with less.
+#[cfg(not(target_family = "wasm"))]
+const LINUX_PERIOD_MAX: u32 = 4 * LINUX_PERIOD;
 /// How much of the full level the sound gets louder or quieter by with each frame: a step is heard
 /// as a click, and 2 ms are not.
 const GLIDE: f32 = 500.0 / OPUS_SAMPLE_RATE as f32;
@@ -141,6 +144,9 @@ pub struct AudioEngine {
     /// The channels of the sound the output was opened for.
     #[cfg(not(target_family = "wasm"))]
     channels: usize,
+    /// What Linux's device is asked to take at a time in this session.
+    #[cfg(not(target_family = "wasm"))]
+    period: u32,
     #[cfg(not(target_family = "wasm"))]
     input: InUse<Stream>,
     /// Why no output is open, until somebody was told ([`Self::take_silence`]).
@@ -196,6 +202,8 @@ impl AudioEngine {
             output: InUse::default(),
             #[cfg(not(target_family = "wasm"))]
             channels: 2,
+            #[cfg(not(target_family = "wasm"))]
+            period: LINUX_PERIOD,
             #[cfg(not(target_family = "wasm"))]
             input: InUse::default(),
             silence: None,
@@ -293,6 +301,7 @@ impl AudioEngine {
         if !in_session {
             self.output.close();
             self.input.close();
+            self.period = LINUX_PERIOD;
             return changed;
         }
         #[cfg(target_os = "ios")]
@@ -302,17 +311,25 @@ impl AudioEngine {
         if std::mem::replace(&mut self.channels, channels) != channels {
             self.output.close();
         }
+        let period = if self.output.is_dry() {
+            (2 * self.period).min(LINUX_PERIOD_MAX)
+        } else {
+            self.period
+        };
         let (ear, level) = (&self.ear, &self.level);
         // One that is picked and does not open is stood in for by the system's own.
         let output = &mut self.output;
         let tried = output.tend(&known.outputs, &known.selected_output, now, |id| {
-            let opened = output_of(id, channels, ear, level);
+            let opened = output_of(id, channels, period, ear, level);
             if id.is_some() {
-                opened.or_else(|_| output_of(None, channels, ear, level))
+                opened.or_else(|_| output_of(None, channels, period, ear, level))
             } else {
                 opened
             }
         });
+        if tried.is_some() {
+            self.period = period;
+        }
         match tried {
             Some(Ok(())) => (self.silence, self.is_silent) = (None, false),
             Some(Err(reason)) if !self.is_silent => {
@@ -352,6 +369,7 @@ impl AudioEngine {
 fn output_of(
     asked: Option<&str>,
     channels: usize,
+    period: u32,
     ear: &Ear,
     level: &Arc<Level>,
 ) -> Result<(Stream, Alive), String> {
@@ -363,7 +381,7 @@ fn output_of(
         output_config(&host, &device, channels).map_err(|err| format!("{device}: {err}"))?;
     let format = config.sample_format();
     let (rate, count) = (config.sample_rate(), config.channels());
-    let alive = Alive::default();
+    let alive = Alive::of_depth(cfg!(target_os = "linux") && period < LINUX_PERIOD_MAX);
     let build = |buffer_size: BufferSize| {
         let config = StreamConfig {
             buffer_size,
@@ -391,9 +409,8 @@ fn output_of(
             _ => Err(cpal::Error::new(ErrorKind::UnsupportedConfig)),
         }
     };
-    let period = BufferSize::Fixed(LINUX_PERIOD);
     let stream = if cfg!(target_os = "linux") {
-        build(period).or_else(|_| build(BufferSize::Default))
+        build(BufferSize::Fixed(period)).or_else(|_| build(BufferSize::Default))
     } else {
         build(BufferSize::Default)
     };
