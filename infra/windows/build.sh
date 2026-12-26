@@ -51,9 +51,9 @@ SRC="${BUILD}/src"
 rm -rf "${SRC}"
 mkdir -p "${SRC}"
 cp -a "${REPO}/Cargo.toml" "${REPO}/Cargo.lock" "${REPO}/crates" "${SRC}/"
-# The names of the keys come out of the web client's source, and a test reads the page's words there
+# The names of the keys come out of the web client's source, and tests read words of the page there
 mkdir -p "${SRC}/web/selkies-web-core/lib"
-cp -a "${REPO}/web/selkies-web-core/lib/input.ts" "${REPO}/web/selkies-web-core/lib/machine-trouble.ts" "${SRC}/web/selkies-web-core/lib/"
+cp -a "${REPO}"/web/selkies-web-core/lib/*.ts "${SRC}/web/selkies-web-core/lib/"
 sh "${REPO}/infra/packaging/stamp-version.sh" "${SRC}" "${VERSION}"
 
 # shellcheck disable=SC1091  # written by codecs.sh
