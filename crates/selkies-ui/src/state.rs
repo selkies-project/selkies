@@ -647,6 +647,9 @@ pub struct SealSkinAppCard {
     /// Whether the application supports DRI3 hardware rendering.
     #[serde(default)]
     pub dri3_support: bool,
+    /// Whether a session of it can keep its files in a home folder.
+    #[serde(default)]
+    pub keeps_home: bool,
 }
 
 /// Active SealSkin session that can be monitored or reattached from the Session Hub.
@@ -694,6 +697,38 @@ pub struct SealSkinWorkspace {
     pub running: Vec<RunningSessionCard>,
     /// Active application launch progress, if any.
     pub active_launch: Option<LaunchProgress>,
+    /// The account's home folders, or `None` where it keeps none.
+    #[serde(default)]
+    pub homes: Option<Homes>,
+}
+
+/// The folders in which a workspace keeps what its applications write.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Homes {
+    /// Those the user named.
+    pub names: Vec<String>,
+    /// The one the next launch takes: `auto` for the application's own, `cleanroom` for one that goes
+    /// with the session, or a name.
+    pub picked: String,
+}
+
+/// A question about a home folder. The host takes it out again with the answer, the setting
+/// `home_ask`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum HomeAsk {
+    /// A launch would share it with a session that runs: `open` that, `launch` all the same, or
+    /// `cancel`.
+    InUse {
+        /// The folder.
+        home: String,
+        /// The application that has it.
+        app: String,
+    },
+    /// Whether to `delete` it and all it holds, or `cancel`.
+    Delete {
+        /// The folder.
+        home: String,
+    },
 }
 
 /// Active section tab inside the native Session Hub.
@@ -2001,6 +2036,8 @@ pub struct UiState {
     /// The link the user is asked about.
     #[serde(skip)]
     pub link: Option<LinkAsk>,
+    /// A question about a home folder of the workspace.
+    pub home_ask: Option<HomeAsk>,
     /// Why the session's windows cannot be windows of their own now, as the last part of a key of
     /// the dictionary's `seamless`, or `None` where they can.
     #[serde(skip)]
@@ -2167,6 +2204,7 @@ impl UiState {
             device: Device::default(),
             certificate: None,
             link: None,
+            home_ask: None,
             seamless_refusal: None,
             transport_in_use: None,
             prints_always: None,

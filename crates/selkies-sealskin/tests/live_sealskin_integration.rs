@@ -25,6 +25,7 @@ use selkies_client_core::decode::{AutoVideoDecoder, VideoDecoder as _};
 use selkies_client_core::transport::NativeTransport as _;
 use selkies_client_core::ws::WsTransport;
 use selkies_client_core::{MemoryPinStore, TlsPinStore as _, TlsPolicy, TransportEvent};
+use selkies_sealskin::homes::{Home, own_home};
 use selkies_sealskin::{
     ApplicationKey, LaunchFileRequest, LaunchRequest, LaunchSimpleRequest, ParsedKeyFile,
     SealSkinClient, SealSkinError, ServerProfile,
@@ -295,6 +296,27 @@ async fn live_sealskin_homes_links_and_files() {
             .open_url_in_session(&sessions[0], "https://selkies.io")
             .await
     );
+
+    // What a launch is given: the picked one, the application's own, a temporary one, or none.
+    let settled = async |app: &str, pick: &str, shares| {
+        client.home_for(app, pick, shares).await.expect("settled")
+    };
+    let Home::InUse(session) = settled("web", home, false).await else {
+        panic!("a session has it");
+    };
+    assert_eq!(session.session_id, sessions[0]);
+    let named = |home: &str| Home::Named(home.to_owned());
+    assert_eq!(settled("web", home, true).await, named(home));
+    assert_eq!(settled("web", "cleanroom", false).await, named("cleanroom"));
+    assert_eq!(settled("plain", "auto", false).await, Home::Unkept);
+    let own = own_home("Office", &[]);
+    assert_eq!(settled("office", "gone", false).await, named(&own));
+    let homes = client.kept_homes().await.expect("the homes");
+    assert!(
+        homes.expect("an account with storage").contains(&own),
+        "it was made"
+    );
+    client.delete_homedir(&own).await.expect("deleted");
 
     for size in [0, 5, 2_500_000u32] {
         let file: Vec<u8> = (0..size).map(|at| (at % 251) as u8).collect();

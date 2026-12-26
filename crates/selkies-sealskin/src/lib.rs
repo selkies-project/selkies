@@ -23,6 +23,7 @@ pub mod auth;
 pub mod client;
 pub mod e2ee;
 pub mod error;
+pub mod homes;
 pub mod qr;
 pub mod session_origin;
 

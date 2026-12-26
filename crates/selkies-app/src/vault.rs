@@ -145,6 +145,10 @@ pub struct ClientPreferences {
     /// The settings the user picked, by key, for the next session as well.
     #[serde(default)]
     pub picks: serde_json::Map<String, serde_json::Value>,
+    /// Where launches keep their files, by the address of the SealSkin server, where the user picked
+    /// something else than the application's own home.
+    #[serde(default)]
+    pub sealskin_homes: BTreeMap<String, String>,
     /// The servers whose printed documents the user lets in and open by themselves.
     #[serde(default)]
     pub takes_prints_of: BTreeSet<Server>,
@@ -177,6 +181,7 @@ impl Default for ClientPreferences {
             sealskin_profiles: Vec::new(),
             window: None,
             picks: serde_json::Map::new(),
+            sealskin_homes: BTreeMap::new(),
             takes_prints_of: BTreeSet::new(),
             plays_midi_to: BTreeSet::new(),
             midi_left_out: BTreeSet::new(),

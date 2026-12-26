@@ -118,15 +118,21 @@ pub struct Application {
     /// Whether this application accepts file launch handoffs.
     #[serde(default)]
     pub supports_file: bool,
+    /// Whether a session of it can keep its files in a home directory.
+    #[serde(default)]
+    pub home_directories: bool,
+    /// Whether it starts from a template of its own, and then has no home but its own.
+    #[serde(default)]
+    pub is_meta_app: bool,
+    /// The endings of the files it opens.
+    #[serde(default)]
+    pub extensions: Vec<String>,
     /// Whether this application supports NVIDIA GPU acceleration.
     #[serde(default)]
     pub nvidia_support: bool,
     /// Whether this application supports DRI3 GPU acceleration.
     #[serde(default)]
     pub dri3_support: bool,
-    /// Whether this application supports persistent home directories.
-    #[serde(default)]
-    pub home_directories: bool,
     /// Optional MIME types accepted by this application.
     #[serde(default)]
     pub mime_types: Vec<String>,

@@ -230,6 +230,9 @@ impl SelkiesUi {
         if let Some(asked) = &self.state.link {
             return format!("link:{}", asked.address);
         }
+        if let Some(asked) = &self.state.home_ask {
+            return format!("home_ask:{asked:?}");
+        }
         if let Some(asked) = self.state.file_prompts.first() {
             return format!("prompt:{}", asked.id);
         }
@@ -299,6 +302,8 @@ impl SelkiesUi {
         } else if front.starts_with("link:") {
             // The same goes for a link nobody here asked for.
             first(&|item: &Placed| item.node.id == "link:cancel")
+        } else if front.starts_with("home_ask:") {
+            first(&|item: &Placed| item.node.id == "home_ask:cancel")
         } else if front.starts_with("list:") {
             first(&picked).or_else(|| first(&body))
         } else if matches!(front.as_str(), "open" | "hub") {
@@ -1209,6 +1214,10 @@ impl SelkiesUi {
         } else if state.link.is_some() {
             if !beside {
                 return vec![act::refuse_link()];
+            }
+        } else if state.home_ask.is_some() {
+            if !beside {
+                return vec![act::leave_home()];
             }
         } else if let Some(asked) = state.file_prompts.first() {
             // An application waits for the answer: beside its question nothing is answered.
