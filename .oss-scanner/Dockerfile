@@ -32,8 +32,9 @@ RUN scripts/ci/server-build-deps.sh && sh crates/pixelflux/scripts/build-kvazaar
 RUN for dir in addons/input-interposer addons/v4l2-interposer addons/fake-udev tests/tools; do \
       make -C "$dir" CFLAGS="-O1 -g -fno-omit-frame-pointer" || exit 1; \
     done
-# The npm dependencies of both packages, and the bundle in dist/web the server's build embeds and its tests check
-RUN scripts/ci/build-web.sh
+# The npm dependencies of both packages, and the bundle in dist/web the server's build embeds and its tests check;
+# the unprivileged user builds on in the target folder the bundle's WebAssembly module made
+RUN scripts/ci/build-web.sh && chown -R tester:tester target /opt/cargo
 RUN runuser -u tester -- cargo test --offline --locked --workspace --no-run \
     && runuser -u tester -- cargo test --offline --locked -p pixelflux --lib --features python --no-run \
     && runuser -u tester -- cargo test --offline --locked -p pixelflux --lib --no-default-features --features openh264 --no-run \

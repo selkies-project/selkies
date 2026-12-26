@@ -10,15 +10,15 @@ set -e
 
 cd "${WORKSPACE_FOLDER:-/workspaces/selkies}"
 
-# The same script every channel builds the bundle with, so the bundle in
-# dist/web, which a server built from this checkout embeds, is the one every
-# channel ships
-./scripts/ci/build-web.sh
-
-# The toolchain and the libraries the server links, then the server the suites
-# start (target/release/selkies)
+# The toolchain and the libraries the server links, which the web client's
+# WebAssembly module is built with too
 ./scripts/ci/server-build-deps.sh
 PATH="${CARGO_HOME:-${HOME}/.cargo}/bin:${PATH}"
+
+# The same script every channel builds the bundle with, so the bundle in
+# dist/web, which a server built from this checkout embeds, is the one every
+# channel ships; then the server the suites start (target/release/selkies)
+./scripts/ci/build-web.sh
 cargo build --release --locked -p selkies
 
 # The browser suites' package, and for the soak tier the pixelflux and pcmflux

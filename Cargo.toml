@@ -24,6 +24,7 @@ members = [
     "crates/selkies-suites",
     "crates/selkies-qemu",
     "crates/selkies-image-site",
+    "crates/selkies-wt",
     "crates/selkies-ui",
     "crates/selkies-ui-wasm",
     "crates/selkies-client-core",
@@ -75,6 +76,10 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
+# The parity arithmetic of WebTransport, whose tests rebuild tens of thousands of blocks
+[profile.dev.package.selkies-wt]
+opt-level = 3
+
 # The deflate and digests of the wheel `cargo xtask wheel` writes, two orders slower unoptimized
 [profile.dev.package.zlib-rs]
 opt-level = 3
@@ -101,6 +106,7 @@ rtc-ice = { path = "crates/selkies-rtc/vendor/rtc-ice" }
 rtc-sctp = { path = "crates/selkies-rtc/vendor/rtc-sctp" }
 rtc-srtp = { path = "crates/selkies-rtc/vendor/rtc-srtp" }
 rtc-turn = { path = "crates/selkies-rtc/vendor/rtc-turn" }
+winit = { path = "crates/selkies-app/vendor/winit" }
 
 # What CodSpeed builds the benchmarks with (.github/workflows/codspeed.yaml): release's
 # optimization with thin LTO in place of fat. With the debug info `cargo codspeed` adds, fat LTO's

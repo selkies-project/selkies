@@ -41,6 +41,8 @@ The [**code signing policy**](code-signing.md) says who may sign the release fil
 
 [**Usage**](usage.md)
 
+[**Native client**](client.md) (experimental)
+
 [**Settings Reference**](settings.md)
 
 [**Troubleshooting and FAQs**](faq.md)

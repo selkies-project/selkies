@@ -1,0 +1,97 @@
+---
+title: Native client
+description: The Selkies client as a program of its own on Linux, Windows, macOS, and Android, where to get it, and what it can do.
+---
+
+# Native client
+
+The native client is experimental and in no release. The [web client](usage.md) stays the way to use Selkies.
+
+It opens a Selkies desktop in a window of its own, with nothing of a browser around it, and keeps the desktops you use in one place, its hub. The server is the same one a browser opens.
+
+## Get it
+
+Every change to the client on `main` builds its programs. Open the newest successful run of [the CI workflow](https://github.com/selkies-project/selkies/actions/workflows/ci.yaml?query=branch%3Amain+is%3Asuccess) that has them, signed in to GitHub, and download the artifact of your system at the bottom of the page. GitHub deletes them after 14 days.
+
+| Artifact | What is in it |
+| --- | --- |
+| `client-linux-x86_64`, `client-linux-aarch64` | An AppImage, and a `.tar.gz` to unpack anywhere or over a prefix such as `~/.local` |
+| `client-windows-x86_64` | An installer for you alone, which asks for no administrator, and the bare program |
+| `client-macos` | A disk image with the application, for Apple silicon and Intel |
+| `client-android` | A package for arm64 and x86_64 devices |
+| `client-ios-simulator` | A build for the simulator of Xcode. There is none for a device yet |
+
+Nothing is signed yet, so each system asks before it runs the program:
+
+- **Windows** 10 and later shows *Windows protected your PC*. Choose **More info**, then **Run anyway**.
+- **macOS** 11 and later refuses to open it. Open **System Settings**, **Privacy & Security**, and choose **Open Anyway** there.
+- **Android** 9 and later asks to allow installing from the program you opened the package with. A package of another run has another key: remove the one you have first, which removes its saved desktops too.
+
+On Linux the program needs what a desktop has: glibc 2.17 on x86_64 or 2.28 on aarch64, ALSA's library, udev's, and the libraries of X11 or Wayland. Make the AppImage executable and run it:
+
+```bash
+chmod +x selkies-client-*.AppImage
+./selkies-client-*.AppImage
+```
+
+## Open a desktop
+
+Started without arguments it shows its hub, where you add a server, or a [SealSkin](https://github.com/selkies-project/sealskin) server with its applications. From a command line it opens a server at once:
+
+```bash
+selkies-client --connect https://192.168.0.10:8080 --username ubuntu --password mypasswd
+```
+
+`selkies-client --help` lists the rest. A certificate that no authority vouches for is refused until you trust it: the program shows its fingerprint, which you compare with the server's, as `openssl x509 -noout -fingerprint -sha256 -in <certificate>` prints it there, and nothing is sent before you agree. One that takes the place of a certificate you trusted is a warning, and takes a second step to trust. `--fingerprint` trusts one from the command line. It takes the transport the server asks for, WebRTC, WebSockets, or WebTransport, unless `--transport` names one. The passwords and keys it saves are encrypted with a key that lies beside them, in your profile or in the folder `--data-dir` names, so keep that folder to yourself. It holds the log too, `client.log`.
+
+The window opens where you left it, whole on a screen that is there. It has no title bar: the hub's header moves it and has the buttons to minimize, maximize, and close, and while you are in a desktop a bar with the same buttons comes down as the pointer touches the upper edge.
+
+It takes no links from other programs unless you ask: `selkies-client --register-handlers` has your system open `selkies://` links with it, as the box in the Windows installer does, and `--unregister-handlers` undoes that. A link, or a `.selkies` file, says where it leads and connects only once you agree, unless it leads to a server you have saved. The macOS application cannot take them yet.
+
+## What works where
+
+*Tested* means that the program did it on that system, with a running server where it takes one. *Built* means that the code is in the program there and nobody has tried it yet. *Missing* means that the program does not do it there.
+
+| | Linux | Windows | macOS | Android | iOS |
+| --- | --- | --- | --- | --- | --- |
+| Starts and shows its hub | tested | tested | tested | tested ⁷ | tested ⁷ |
+| Connects | tested | tested | built | tested ⁷ | built |
+| Picture | tested | tested | built | tested ⁷ | built |
+| Sound | tested | tested | built | built | built |
+| Keyboard and mouse | tested | tested ¹ | built | tested ² | built ² |
+| Touch | tested ³ | built | built | tested ⁷ | built |
+| Files | tested | tested | built | missing | missing |
+| Camera | missing | missing | missing | missing | missing |
+| Printing ⁴ | built | built | built | missing | missing |
+| Several displays | tested ⁵ | built | built | missing | missing |
+| Windows of the session as your own | tested ⁶ | built | built | missing | missing |
+
+1. On Windows 11 an earlier build typed some characters wrong, let held keys go, and took no input method. That was changed since, and not tried there again.
+2. On Android typed text was tried, and no mouse. The keyboard on the screen, which the session's panel shows, was not tried on either.
+3. With the touchscreen an X server can be given, and not with a real one.
+4. A document printed in the session is put among your downloads, and you print it from there.
+5. Two displays. No more were tried.
+6. On an X11 desktop under KWin. Wayland desktops and other window managers were not tried.
+7. On an Android emulator and in the iPhone simulator. Neither was tried on a device.
+
+## What it can do
+
+- **Picture**: H.264 and JPEG with nothing installed. On Windows its own decoders show H.264, and H.265, VP9, and AV1 where their extensions are installed, on the graphics card where its driver decodes them. macOS and iOS decode H.264 and H.265, and AV1 and VP9 where the chip does, and Android what the device has a decoder for. On Linux an NVIDIA graphics card decodes what its driver takes, with nothing else installed, and an Intel or AMD one what its VA-API driver takes, for which FFmpeg's libraries have to be there. Where the system has those it decodes H.264, H.265, VP8, VP9, and AV1 through them, in full color and at 10 bits too. What it cannot decode it does not offer, and a stream it cannot show is changed to one it can, or the client says why there is no picture. `selkies-client --decoders` lists what this device decodes and how. Still pictures become lossless as they do in a browser. A decoder that cannot keep up has the server send fewer frames. A window nobody can see, minimized, covered, or put away on a phone, has no picture sent to it and has it back at once when it is seen; the sound goes on. While a window shows a session the screen stays on. Where the frame rate follows the display, it is that of the screen the window is on.
+- **Sound** and the **microphone** on the devices you pick. Android asks you before the client hears the microphone for the first time. The lists follow what is plugged in, and a device that goes is left for the system's own until it is back.
+- **Keyboard, mouse, and gamepads**, on any layout, and with your system's input method: what it has not finished shows at the desktop's text caret where the server knows it, and else where you last clicked. Ctrl+Alt+G gives the desktop the pointer and your system's own shortcuts too, such as Alt+Tab and the Windows key, and takes both back, as opening the controls does. On macOS only switching programs stops, and what no program may have stays your system's: Ctrl+Alt+Del and Windows+L.
+- **Gaming mode** (the interface's button, or Ctrl+Shift+X): the whole screen, with every key and the mouse the desktop's, so that a game's view goes on turning past the edge. The same chord ends it, and so do three quick presses of Escape. Ctrl+Shift+click locks the mouse alone, until you press Escape.
+- **Chords of its own**: Ctrl+Shift+M opens and closes the controls, and Ctrl+Shift+F fills the screen and gives it back. *Shortcuts active* turns them off, with gaming mode's, and the desktop gets them; then the handle at the window's edge opens the controls.
+- **Soft keys**: chords your own system would keep, such as Alt+Tab, Alt+F4, Ctrl+Alt+Del, and Ctrl+Shift+Esc, at one press under *Input*, and up to 24 of your own beside them.
+- **Clipboard**, for text, formatted text, and pictures; on Android pictures do not cross. Copies cross while you are at one of the session's windows; the last one made meanwhile crosses as you come back, and what you copied elsewhere wins over what the session copied in that time. What a password manager marks as secret stays where it is. A phone tells you when the client reads what another program copied: Android shows a line, and iOS asks. A paste waits for its copy, for ten seconds at most, and is left out where the copy does not arrive. Files copied in a Windows session are offered with their number and size, up to 4 GiB of them, and once you take them they are on your clipboard, for as long as the program runs.
+- **Files**, on the desktop systems: what you drop on the window goes into the session, the Files panel downloads and uploads, and an application there that asks for a file, or saves one, gets your system's own dialog.
+- **Touch**, as in a browser: a tap clicks, a drag holds the button, a long press is a right click, two fingers scroll, and a pinch zooms. On a phone the Input tab makes the glass a trackpad instead, at the speed you pick, or has one finger scroll.
+- **More displays**, each in a window, as many as the server allows, on the desktop systems. A new one opens on a monitor of its own where there is one, and what you drag goes from one window into the next.
+- **The session's windows** as windows of your own desktop, where the server runs Selkies' window manager.
+- **What plays** in the session, with its controls. *Control media with this device's media keys* puts it among your system's media controls, on the desktop systems.
+- **Your language, and what your system is set to**: the interface is in the system's language, one of 19, reads out to a screen reader, and follows less motion, more contrast, and less transparency. Its translations beyond the web dashboard's were not read by native speakers yet; [corrections](https://github.com/selkies-project/selkies/issues) are welcome.
+
+## What is missing
+
+- Trial elsewhere than on Linux: media keys and screen readers were tried there alone so far, and the rest as the table says.
+- The camera, on every system. A pen counts as a finger or a mouse, without its pressure.
+- Trial of the graphics card's decoders on real devices: on Windows they were tried under Wine alone so far, and through VA-API on NVIDIA's cards alone.

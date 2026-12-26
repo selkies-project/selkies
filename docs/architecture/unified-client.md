@@ -13,17 +13,18 @@ The unified client initiative adds six crates under `crates/` alongside the exis
 
 | Crate | Responsibility | Target Platforms |
 | --- | --- | --- |
-| `crates/selkies-ui` | Platform-agnostic UI contracts (`contract`), file-driven preset catalog (`presets`), GPU display-list ABI (`batch`), and pure-Rust UI shells (`Tactile`, `Aura`, `Vector01`, `Pulse`) | All (native + `wasm32`) |
+| `crates/selkies-ui` | The interface: one tree of panels and controls (`tree`, `panels`), drawn in four looks (`look`, `arrange`, `paint`), with its texts in 19 languages (`i18n`), the file-driven preset catalog (`presets`), the contract with its hosts (`contract`), and the GPU display-list ABI (`batch`) | All (native + `wasm32`) |
 | `crates/selkies-ui-wasm` | Opt-in WebAssembly ABI bridge (`cdylib`, `rlib`) exposing `selkies-ui` and WebGL 2 instanced rendering to `web/selkies-web-core` | `wasm32-unknown-unknown` |
-| `crates/selkies-client-core` | Shared native streaming core: WebSockets and `selkies-rtc` WebRTC transports, signaling, media decode pipeline, input routing, settings resolution, and Seamless window reconciliation | Linux, Windows, macOS, Android, iOS |
+| `crates/selkies-client-core` | Shared native streaming core: WebSockets, WebTransport (`selkies-wt`), and WebRTC (`selkies-rtc`) transports, signaling, media decode pipeline, input routing, settings resolution, and Seamless window reconciliation | Linux, Windows, macOS, Android, iOS |
 | `crates/selkies-sealskin` | Sealskin server discovery, connection profiles, pairing/QR metadata, and launcher session state | Linux, Windows, macOS, Android, iOS |
 | `crates/selkies-app` | Native client application shell hosting `selkies-ui`, GPU presentation (OpenGL / Metal), input ownership, and chromeless Seamless window hosting on desktop | Linux, Windows, macOS, Android, iOS |
-| `crates/selkies-client` | Standalone native client executable wiring `selkies-app`, `selkies-client-core`, `selkies-sealskin`, and `selkies-ui` | Linux, Windows, macOS |
+| `crates/selkies-client` | Standalone native client executable wiring `selkies-app`, `selkies-client-core`, `selkies-sealskin`, and `selkies-ui`, and the library Android's `NativeActivity` loads in its place | Linux, Windows, macOS, Android, iOS |
 
 Server isolation is enforced at the dependency graph boundary:
 
 - `crates/selkies`, `crates/pixelflux`, `crates/pcmflux`, `crates/selkies-rtc`, `crates/selkies-wm`, `crates/selkies-desktop`, and `crates/selkies-draw` do not depend on `selkies-ui`, `selkies-ui-wasm`, `selkies-client-core`, `selkies-sealskin`, `selkies-app`, or `selkies-client`.
 - `default-members` in the workspace `Cargo.toml` remains `["crates/selkies", "crates/selkies-rtc", "crates/selkies-desktop"]`, keeping the server executable headless-first with zero client windowing, GPU UI shader, or mobile SDK dependencies in its build graph or container images.
+- `crates/selkies-wt`, the wire of a WebTransport session, links neither, and the server and `selkies-client-core` both use it, as they both use `selkies-rtc`.
 - `crates/selkies-ui` depends only on `std`, `serde`, and `serde_json` at the contract, preset, and batch layer so it compiles cleanly on `wasm32` and every native target without system graphics headers.
 
 ## Web Coexistence and Shell Policy
@@ -31,9 +32,27 @@ Server isolation is enforced at the dependency graph boundary:
 The browser deployment keeps `web/selkies-dashboard` as the default web UI and the end-to-end suite baseline:
 
 - **Untouched streaming core:** `web/selkies-web-core` remains the single browser transport, WebCodecs decode, audio, gamepad, and input engine. Both `web/selkies-dashboard` and the opt-in Rust WASM UI (`selkies-ui-wasm`) talk to it rather than duplicating browser media code.
-- **Opt-in Rust WASM UI:** Deployments opt into `selkies-ui-wasm` explicitly through configuration. When active, the browser bridge forwards [`SessionSnapshot`](../../crates/selkies-ui/src/contract.rs) updates into the WASM module and dispatches [`UiCommand`](../../crates/selkies-ui/src/contract.rs) messages back into `selkies-web-core`.
+- **Opt-in Rust WASM UI:** Deployments opt into `selkies-ui-wasm` explicitly through configuration. When active, `web/selkies-dashboard` mounts it as one more of its layouts (`src/rust-ui`): it reads the state the other layouts read and changes it through the same actions, so what is stored, derived, and sent to `selkies-web-core` is the same under each, and what the interface asks for beyond that arrives as [`UiCommand`](../../crates/selkies-ui/src/contract.rs) messages.
 - **Zero cross-engine hot-swap:** A browser session boots into either legacy `selkies-dashboard` or Rust `selkies-ui`. Runtime hot-swapping between the two engines is intentionally unsupported to avoid dual DOM/canvas input owners and duplicated state machines.
 - **Allow-listed Rust shell switching:** Inside `selkies-ui`, [`ShellPolicy`](../../crates/selkies-ui/src/contract.rs) defines `default_shell` and a deduplicated `allowed` list over `UiShellId` (`tactile`, `aura`, `vector01`, `pulse`). Normalization guarantees `default_shell` is always admitted and falls back to `[default_shell]` when `allowed` is empty. `ShellPolicy::can_switch()` returns `true` only when `allowed.len() > 1`; configuring a single allowed shell locks the session and disables live shell switching in every shell and host bridge.
+
+## One Tree, Four Looks
+
+The interface is described once and drawn four times. A frame goes through these modules of `crates/selkies-ui`, each knowing only the ones before it:
+
+1. **What there is:** `state` and `settings` hold what the session and the user said; `rules` says which settings are offered now, with which values, and why one is not.
+2. **The tree:** `panels` builds nodes (`tree::Node`), each with an id, a role, a name in the user's language, a value, and what using it does (`tree::Act`). The same node has the same id in every look, on every device.
+3. **The look:** `look` holds the colors, shapes, and faces of Tactile, Aura, Vector-01, and Pulse, and `arrange` which panels each puts where. A new look is a table of values and an arrangement; it describes no control again.
+4. **The scene:** `layout` gives every node its place, mirrored for a language written from the right. Input, focus, and the list of controls are read from the scene, so what can be seen, pressed, and reached by keyboard is the same thing.
+5. **The picture:** `paint` draws the scene for a GPU, without one, or for the headless inspector.
+
+`act` is the one place where using a control changes the state and yields commands for the host. While nothing changes, no scene is built, nothing is drawn, and the host is not woken.
+
+A field that is written in has a real element in the browser over the drawn one, so input methods, on-screen keyboards, and the clipboard are the browser's own. A native window hands the field's place to the system's input method.
+
+**Text** is drawn by whoever has the letters (`font::Type`): in a page the browser's own text engine, natively a bundled face for Latin, Greek, and Cyrillic and the system's fonts for the rest. A line is ordered by the Unicode bidirectional algorithm, and drawn letter by letter where letters stand alone, and word by word where they join or stack. The WebAssembly module therefore holds no font and no rasterizer.
+
+**Screen readers** are told of the same scene in words (`access`): a page keeps an unseen element for each control beside the canvas, and a native program hands the nodes to the system through AccessKit. What is done with one comes back by the control's id, as a press or a key does.
 
 ## Native Clients Across Desktop and Mobile
 
@@ -43,9 +62,22 @@ All native clients share `selkies-client-core` and `selkies-ui`, differing only 
 | --- | --- | --- | --- | --- | --- |
 | Web (`selkies-ui-wasm`) | `ClientCapabilities::web()` | `false` | `false` | `false` | `false` |
 | Linux, Windows, macOS (`selkies-client` / `selkies-app`) | `ClientCapabilities::desktop_native()` | `true` | `true` | `true` | `false` |
-| Android, iOS (`selkies-app` + `selkies-client-core` mobile hosts) | `ClientCapabilities::mobile_native()` | `false` | `false` | `true` | `true` |
+| Android, iOS (`selkies-client`, the same window host with the mobile capabilities) | `ClientCapabilities::mobile_native()` | `false` | `false` | `true` | `true` |
 
 Mobile clients omit Seamless mode completely (`supports_seamless == false`) and gate display mode transitions through `ClientCapabilities::allows_display_mode`. Input ownership transitions cleanly across `Hub`, `Streaming`, `GamingLock`, and `OsdCaptured` so touch overlays, connection hubs, and relative gaming pointer locks never fight over events.
+
+## Native Client Transports
+
+A native client streams over whichever transport the server is in the mode of, as a page does:
+
+- **One session, three links.** [`ws::session`](../../crates/selkies-client-core/src/ws/session.rs) reads and writes the messages of the WebSockets session, and a [`Link`](../../crates/selkies-client-core/src/link.rs) carries them: a WebSocket, a WebTransport session ([`wt`](../../crates/selkies-client-core/src/wt/mod.rs)), or a peer connection ([`rtc`](../../crates/selkies-client-core/src/rtc/mod.rs)), whose tracks and data channel are read as the messages a WebSocket would have brought.
+- **One connection to the application.** [`Carrier`](../../crates/selkies-client-core/src/carrier.rs) follows the server's mode, falls back to the WebSocket where the network carries no UDP and tries WebTransport again beside it, and opens a lost connection again with what the application had set.
+- **The user's choice** is the setting `transport` (`automatic`, `webtransport`, `webrtc`, `websockets`), or `--transport` on the command line. WebSockets in the webtransport mode is the client's own choice; any other mode the server is asked to switch to, which moves every client.
+- **Displays.** Each display beside the primary has a window and a connection of its own ([`display`](../../crates/selkies-client-core/src/display.rs)), as each page of a browser has: its picture, and the pointer and keys of its window. The sound, the clipboard, the gamepads, and the settings are the primary's. A new one takes the lowest free number from `display2` up to the server's `max_displays`, or two where the server names none, and the server lays them out.
+- **Copies.** The device's clipboard is read and written on a thread of its own ([`clipboard_io`](../../crates/selkies-app/src/clipboard_io.rs)) once the system says that it changed. What goes up waits until the server has read the parts before it, so that keys and the pointer do not wait behind a picture ([`copies`](../../crates/selkies-client-core/src/input/copies.rs)). A paste typed meanwhile does wait, for ten seconds at most, and the keys, clicks, and touches after it with it; where the copy does not arrive it is dropped ([`front::paste`](../../crates/selkies-app/src/front/paste.rs)). Copies cross while a window of the session has the focus. The last one made meanwhile crosses as one gets it, the user's own before the session's. Copies of files and what a password manager marks are left alone.
+- **What a session hands over.** It is written as it comes, and has its name once it is whole ([`keep`](../../crates/selkies-app/src/keep.rs)). Files copied in the session are offered by a number and taken by the notice that has it, into a folder that goes with the program ([`copied`](../../crates/selkies-app/src/copied.rs)); they are put on the clipboard unless something else was copied while they came.
+- **What is the user's.** For the clipboard, printed documents, the camera, and the microphone a server's settings only ever take away: each happens where the server allows it and the user wants it, a locked setting included ([`consent`](../../crates/selkies-app/src/consent.rs)).
+- **Certificates.** A certificate the system's roots accept for the address passes. Any other ends the connection before anything is sent, and is trusted by its user alone, from the fingerprint shown; `--fingerprint` names it on the command line.
 
 ## File-Driven Quality Presets
 
@@ -58,12 +90,15 @@ Quality presets are externalized from Day 1 through [`PresetCatalog`](../../crat
 
 ## Virtual-Carved Seamless Mode
 
-Desktop native clients support Seamless mode without encoding separate video streams per window:
+Desktop native clients can show each window of the session as a window of the user's own desktop, without a video stream per window. The switch in the interface or `selkies-client --seamless` turns it on; it is off otherwise.
 
-1. **Single full-frame encode with black clear:** The server continues capturing and encoding one full-frame video stream over a black cleared background, preserving hardware encoder throughput, single-stream bitrate control, and low-latency pacing.
-2. **Authoritative `DesktopView` push diffs:** `selkies-wm` already maintains the full window tree (`pixelflux::wm::DesktopView`). In Seamless mode, the server streams monotonic [`SeamlessWindowEvent`](../../crates/selkies-ui/src/contract.rs) messages (`Full` snapshots and `Delta` upserts/removals) carrying `SeamlessWindowMeta` for every `Toplevel`, `Popup`, `OverrideRedirect`, and `Notification` surface, including geometry, z-order, parent links, focus, icon hash, and state flags.
-3. **Chromeless local OS windows:** For each visible remote window, the native client creates a chromeless local OS window with zero native OS title bars. Each surface carves its `rect` directly out of the single decoded GPU video frame texture so remote server-side frames, client-side decorations, dropdown menus, and notifications render seamlessly without double title bars or frame-to-frame sync drift.
-4. **Bidirectional window actions:** Local moves, resizes, focus changes, raises, minimize/maximize toggles, and close requests emit [`WmAction`](../../crates/selkies-ui/src/contract.rs) commands back to `selkies-wm`.
+1. **One picture:** the server captures and encodes the whole desktop as always. The session is sized to the monitor the client is on, so each window lies on that monitor where it lies in the session.
+2. **The window list:** a controller sends `wm,{"action":"set_mode","data":"seamless"}` and its connection alone is answered with the system action `windows,{json}`: a `full` list, then numbered `delta` messages for what changed (`crates/selkies/src/seamless.rs`). Each entry names a window's rectangle in pixels of the stream with the window manager's frame, its stacking, title, state, and parent. Windows that place themselves are in the list too: menus, tooltips, and notifications. A client that misses a number asks for the whole list again. The list is bounded, and nothing is read or sent until a client asks.
+3. **Local windows:** the client opens a borderless window for each entry and cuts its pixels from the picture (`crates/selkies-client-core/src/seamless.rs`). It takes only what shows of a window and keeps the rest from before, so a window covered in the session stays whole. The list arrives ahead of the picture, so a window that moved is looked for where the picture still holds it, and a new one opens once the picture shows it.
+4. **Actions back:** `wm,{json}` carries activate, raise, geometry, minimize, maximize, and close. A drag begun on the session's title bar or edge is handed to the local window manager, so it follows the hand and not the network. A change is told to the other side once, and for a moment after a local change the server's word on that window is its answer (`crates/selkies-app/src/seamless.rs`).
+5. **Where it cannot be had:** only Selkies' own window manager (`--wm`, `--desktop`) knows the windows. A session of another desktop, a remote machine, a Windows host, a second display, and a viewer are told why instead. The local desktop has to let a program place its windows, which Wayland does not: there the client has to be started with `--seamless`, and then runs on the desktop's X server.
+
+A session of the application alone opens its windows maximized; while a client shows them apart they open at a size of their own, except under a locked `--wm-maximize`.
 
 ## GPU Display-List and 80-Byte `UiInstance` ABI
 
