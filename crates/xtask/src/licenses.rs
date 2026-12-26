@@ -16,7 +16,8 @@
 //! packages' lockfiles records, so it needs no `npm ci`. It fails on a copyleft component in a
 //! configuration not allowed to carry it, on a crate or package without usable license
 //! metadata, on a native binding, a direct dependency, or a vendored crate this file does not
-//! describe, and on a `docs/licensing.md` whose generated sections differ from what the
+//! describe, on a crate of the native client in a program of the server ([`client_in_server`]),
+//! and on a `docs/licensing.md` whose generated sections differ from what the
 //! graphs yield.
 //!
 //! ```text
@@ -92,6 +93,25 @@ const SETS: [&str; 2] = ["gpl", "non-gpl"];
 /// The workspace crates whose executables are shipped: the server, and the TURN REST service
 /// of the `turn-rest` image.
 const SHIPPED: [&str; 2] = ["selkies", "selkies-turn-rest"];
+
+/// The executables that run where a desktop is streamed from, none of which holds a crate of
+/// [`CLIENT`].
+const SERVER: [&str; 3] = ["selkies", "selkies-desktop", "selkies-display-agent"];
+/// The native client's crates and what only a client has: windows, sound, and gamepads to play.
+const CLIENT: [&str; 12] = [
+    "selkies-ui",
+    "selkies-ui-wasm",
+    "selkies-client-core",
+    "selkies-sealskin",
+    "selkies-app",
+    "selkies-client",
+    "winit",
+    "glutin",
+    "softbuffer",
+    "cpal",
+    "gilrs",
+    "arboard",
+];
 
 /// Copyleft components and the configurations allowed to contain them. Anything copyleft (or
 /// LGPL, which a statically linked crate cannot honor) that is not listed here fails in every
@@ -590,6 +610,29 @@ impl<'a> Graph<'a> {
             .map(|dep| self.name(dep).to_string())
             .collect()
     }
+}
+
+/// The crates of [`CLIENT`] a program of [`SERVER`] links on any system: `meta` is resolved for
+/// every target, so a dependency of one system alone counts.
+fn client_in_server(meta: &Value) -> Vec<String> {
+    let graph = Graph::new(meta);
+    let mut problems = Vec::new();
+    for server in SERVER {
+        let root = graph.members.iter().copied();
+        let root: Vec<&str> = root.filter(|id| graph.name(id) == server).collect();
+        if root.is_empty() {
+            problems.push(format!("the workspace has no {server}"));
+        }
+        problems.extend(
+            graph
+                .normal_closure(root)
+                .iter()
+                .filter_map(|package| package["name"].as_str())
+                .filter(|name| CLIENT.contains(name))
+                .map(|name| format!("{server} links {name}, which is the client's")),
+        );
+    }
+    problems
 }
 
 /// Rank every crate of one configuration of `scope`'s graph and collect the violations.
@@ -1173,6 +1216,15 @@ pub fn run(args: &[String]) -> Result<bool, String> {
         return Ok(!failed);
     }
 
+    let mingled = client_in_server(&resolve("gpl", &[])?);
+    for problem in &mingled {
+        println!("FAIL server: {problem}");
+    }
+    failed |= !mingled.is_empty();
+    if mingled.is_empty() && !options.markdown {
+        println!("PASS server: no crate of the native client in a program of the server");
+    }
+
     let mut problems = Vec::new();
     let sections = page_sections(&graphs, &direct, &mut problems)?;
     for problem in &problems {
@@ -1270,6 +1322,28 @@ mod tests {
         assert_eq!(
             table(&["A", "B"], &[vec!["x|y".into(), "z".into()]]),
             "| A | B |\n| --- | --- |\n| x\\|y | z |"
+        );
+    }
+
+    #[test]
+    fn a_crate_of_the_client_in_the_server_is_named() {
+        let meta = |dependency: &str| -> Value {
+            serde_json::from_str(&format!(
+                r#"{{"workspace_members": ["s", "d", "a"], "packages": [
+                    {{"id": "s", "name": "selkies"}}, {{"id": "d", "name": "selkies-desktop"}},
+                    {{"id": "a", "name": "selkies-display-agent"}}, {{"id": "x", "name": "between"}},
+                    {{"id": "y", "name": "{dependency}"}}],
+                  "resolve": {{"nodes": [
+                    {{"id": "s", "deps": [{{"pkg": "x", "dep_kinds": [{{"kind": null, "target": "cfg(windows)"}}]}}]}},
+                    {{"id": "x", "deps": [{{"pkg": "y", "dep_kinds": [{{"kind": null}}]}}]}},
+                    {{"id": "d", "deps": [{{"pkg": "y", "dep_kinds": [{{"kind": "dev"}}]}}]}}]}}}}"#
+            ))
+            .unwrap()
+        };
+        assert!(client_in_server(&meta("log")).is_empty());
+        assert_eq!(
+            client_in_server(&meta("winit")),
+            ["selkies links winit, which is the client's"]
         );
     }
 
