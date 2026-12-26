@@ -197,6 +197,42 @@ async function settingsBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** What the user switched on the primary can be switched back on the display the page went to: the video off, and a microphone on. */
+async function switchesBlock(host: Host): Promise<Checks> {
+    const res = new Checks('host-monitors-switches');
+    const { browser, context, page, url } = await open(host, {
+        label: 'monitors-switches', script: SWITCHING_JS, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
+    });
+    const tiles = (): Promise<string[]> => page.locator('.sidebar .sidebar-action-buttons:not(.display-switcher) .action-button').evaluateAll((all) => all.map((one) => `${one.getAttribute('aria-label')} ${one.getAttribute('aria-pressed')}`));
+    const tile = (name: string): Promise<void> => page.locator(`.sidebar .sidebar-action-buttons:not(.display-switcher) .action-button[aria-label="${name}"]`).click({ timeout: 5000 });
+    try {
+        await context.grantPermissions(['microphone'], { origin: url });
+        await sidebarOpen(page);
+        await tile('Microphone');
+        await sleep(1500);
+        await tile('Video Stream');
+        await sleep(800);
+        const primary = await tiles();
+        await pickDisplay(page, 'Display 2');
+        await sleep(1000);
+        const moved = await tiles();
+        res.check('the display it went to has the two switches', moved.join() === 'Video Stream false,Microphone true', [primary, moved]);
+        if (moved.length === 2) {
+            await tile('Microphone');
+            await tile('Video Stream');
+            await sleep(1500);
+        }
+        await pickDisplay(page, 'Display 1');
+        await sleep(1000);
+        const back = await tiles();
+        res.check('which turn them back', back.includes('Video Stream true') && back.includes('Microphone false'), back);
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
 /** A window opened for a display leaves the page it came from its own, and finds its display without the browser's storage. */
 async function windowsBlock(host: Host, engine: Engine): Promise<Checks> {
     const res = new Checks(`host-monitors-windows-${engine}`);
@@ -408,6 +444,7 @@ const RUNS: Record<string, (host: Host) => Promise<Checks[]>> = {
     grid: async (h) => [await gridBlock(h)],
     'webrtc-grid': async (h) => [await gridReloadBlock(h)],
     settings: async (h) => [await settingsBlock(h)],
+    switches: async (h) => [await switchesBlock(h)],
     windows: async (h) => [await windowsBlock(h, 'chromium'), await windowsBlock(h, 'firefox')],
     manager: async (h) => [await managerBlock(h)],
     'copied-files': async (h) => [await copiedFilesBlock(h, 'chromium'), await copiedFilesBlock(h, 'firefox'), await copiedFilesBlock(h, 'webkit')],

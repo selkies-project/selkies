@@ -630,6 +630,7 @@ pub static SUITES: &[Suite] = &[
             "grid",
             "webrtc-grid",
             "settings",
+            "switches",
             "windows",
             "manager",
             "copied-files",

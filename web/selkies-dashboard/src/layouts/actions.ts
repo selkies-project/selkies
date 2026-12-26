@@ -20,7 +20,7 @@ import * as React from "react";
 import { flushSync } from "react-dom";
 import { Crosshair, Gamepad2, Gauge, Hand, Keyboard, Maximize, Touchpad } from "lucide-react";
 import { STREAMS, type StreamSpec } from "@/panels/catalog";
-import { useDashboard } from "@/state/dashboard";
+import { useDashboard, type DashboardState } from "@/state/dashboard";
 import { getPrefixedKey, onCoreMessage, storeItem } from "@/utils";
 import { t } from "@/i18n";
 
@@ -48,7 +48,7 @@ export interface Action {
 
 /** What every layout may place. A control the session or the client rules out is null, or left out. */
 export interface Actions {
-  /** The stream switches this page may use; none on a second display's page. */
+  /** The stream switches this page may use; on a second display's page, those `carriedOver` alone. */
   streams: StreamSpec[];
   /** A touch client's own, once the page has seen a touch: the touch gamepad (on the primary's page, where the host has gamepads). */
   touchGamepad: Action | null;
@@ -68,6 +68,15 @@ export interface Actions {
   cite: boolean;
 }
 
+/**
+ * Whether a page that went to another of a host's monitors in place took along
+ * a switch the user turned on the primary: the video off, or a capture on,
+ * which would otherwise have no way back there.
+ */
+function carriedOver({ id, on }: StreamSpec, d: DashboardState): boolean {
+  return d.renderable.secondScreenDuplicate && (id === "video" ? !on(d) : (id === "microphone" || id === "webcam") && on(d));
+}
+
 /** The controls this page offers now; see `Actions`. */
 export function useActions(): Actions {
   const d = useDashboard();
@@ -77,7 +86,7 @@ export function useActions(): Actions {
   const touch = d.isTouch && interactive;
   const gaming = t("gamingModeTitle");
   return {
-    streams: primary && interactive && r.coreButtons ? STREAMS.filter((stream) => stream.allowed(r)) : [],
+    streams: interactive && r.coreButtons ? STREAMS.filter((stream) => stream.allowed(r) && (primary || carriedOver(stream, d))) : [],
     touchGamepad: touch && primary && r.hostGamepads ? {
       className: "touch-gamepad-button", label: t("topMenu.touchGamepad"), title: t("topMenu.touchGamepad"),
       icon: Gamepad2, active: d.touchGamepad, run: d.toggleTouchGamepad,
