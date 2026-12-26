@@ -25,6 +25,8 @@ const LOOK: Duration = Duration::from_secs(2);
 const AGAIN: Duration = Duration::from_secs(1);
 /// How long a device may take nothing before it is held to be gone: not every one says so.
 const STILL: Duration = Duration::from_secs(2);
+/// How long it may say nothing but errors: one may be as it begins, before its delay is known.
+const FAILS: Duration = Duration::from_millis(200);
 
 /// What an open device's own thread says of it: that it is lost, and how often it had its turn.
 #[derive(Clone, Default)]
@@ -46,20 +48,30 @@ impl Alive {
     /// What hears the errors of the device, of the `kind` that is named.
     pub fn listener(&self, kind: &'static str) -> impl FnMut(cpal::Error) + Send + 'static {
         let alive = self.clone();
+        // The turns it had when it began to fail, and since when that is.
+        let mut fails: Option<(u32, Instant)> = None;
         move |err| {
-            let is_gone = matches!(
-                err.kind(),
+            let is_gone = match err.kind() {
                 ErrorKind::DeviceNotAvailable
-                    | ErrorKind::StreamInvalidated
-                    | ErrorKind::HostUnavailable
-                    | ErrorKind::PermissionDenied
-                    | ErrorKind::BackendError
-            );
-            if is_gone {
-                log::warn!(target: "audio", "the {kind} is lost: {err}");
-                alive.lose();
-            } else {
+                | ErrorKind::StreamInvalidated
+                | ErrorKind::HostUnavailable
+                | ErrorKind::PermissionDenied => true,
+                ErrorKind::BackendError => {
+                    let (turns, now) = (alive.turns.load(Ordering::Relaxed), Instant::now());
+                    fails = fails.filter(|(at, _)| *at == turns);
+                    let (_, since) = *fails.get_or_insert((turns, now));
+                    now.saturating_duration_since(since) > FAILS
+                }
+                _ => false,
+            };
+            if !is_gone {
                 log::debug!(target: "audio", "the {kind} says: {err}");
+                if err.kind() == ErrorKind::BackendError {
+                    // Its thread asks again at once.
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            } else if !alive.lost.swap(true, Ordering::Relaxed) {
+                log::warn!(target: "audio", "the {kind} is lost: {err}");
             }
         }
     }
@@ -325,5 +337,25 @@ mod tests {
             bench.tend(&[], "", at(now, ms));
         }
         assert_eq!(bench.asked().len(), 5, "once a second");
+    }
+
+    #[test]
+    fn a_device_is_lost_by_errors_that_go_on_and_not_by_one() {
+        let alive = Alive::default();
+        let is_lost = || alive.lost.load(Ordering::Relaxed);
+        let mut says = alive.listener("sound output");
+        says(ErrorKind::BackendError.into());
+        std::thread::sleep(FAILS + Duration::from_millis(20));
+        alive.turn();
+        says(ErrorKind::BackendError.into());
+        says(ErrorKind::Xrun.into());
+        assert!(!is_lost(), "it played between them");
+        std::thread::sleep(FAILS + Duration::from_millis(20));
+        says(ErrorKind::BackendError.into());
+        assert!(is_lost());
+
+        let alive = Alive::default();
+        alive.listener("sound output")(ErrorKind::DeviceNotAvailable.into());
+        assert!(alive.lost.load(Ordering::Relaxed), "it is gone by its word");
     }
 }
