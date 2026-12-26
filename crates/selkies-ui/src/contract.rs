@@ -518,6 +518,20 @@ pub enum UiCommand {
         /// Canonical application names whose icons should be loaded.
         names: Vec<String>,
     },
+    /// Presses the virtual machine's `keys` (Ctrl+Alt+Del), or its `reset` or `power` button.
+    Machine(String),
+    /// Answers a file an application in the session asks for: `device` picks it on this device,
+    /// `cancel` refuses.
+    AnswerFilePrompt {
+        /// The prompt's name.
+        id: String,
+        /// The answer.
+        answer: String,
+    },
+    /// Copies (`copy`) or saves (`download`) the stream's figures and settings as JSON.
+    Diagnostics(String),
+    /// Puts text on this device's clipboard.
+    CopyText(String),
     /// Copies a session sharing link for `slot` (`"shared"`, `"player2"`, `"player3"`,
     /// `"player4"`).
     CopyShareLink {
@@ -560,6 +574,21 @@ pub enum UiCommand {
         /// Optional username or account hint for authentication.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
+    },
+    /// Keeps a host among the saved ones, or changes the one with its `id`; `connect` opens a
+    /// session on it as well.
+    HubSaveHost {
+        /// The host: `id`, `name`, `url`, `username`, and `password`.
+        host: serde_json::Value,
+        /// Whether it is kept.
+        save: bool,
+        /// Whether a session is opened on it.
+        connect: bool,
+    },
+    /// Forgets a saved host and its password.
+    HubRemoveHost {
+        /// The host's name in the program.
+        id: String,
     },
     /// Requests launching a SealSkin catalog application from the native Session Hub.
     HubLaunchApp {

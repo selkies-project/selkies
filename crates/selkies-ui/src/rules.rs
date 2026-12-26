@@ -1,0 +1,561 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+//! What each setting offers now: whether it shows, whether it is fixed, which values it has, and
+//! what setting it does.
+//!
+//! The rules are the web dashboard's (`web/selkies-dashboard/src/state/settings.ts` and
+//! `selkies-web-core/lib/conditional-settings.ts`), kept here so that a native program has them
+//! too. A setting is known by the server's key for it; what only the client holds
+//! (`audio_volume`, `anti_aliasing`) has a key of its own. `hidpi` is the one that reads the other
+//! way round: it is on while `use_css_scaling` is off.
+//!
+//! [`crate::settings`] decides which value holds among the server's, the user's, and the derived
+//! ones; nothing here keeps a value.
+
+use serde_json::{Value, json};
+
+use crate::contract::{TransportKind, UiCommand};
+use crate::settings::{ConditionalContext, DPI_STOPS, ServerSettingState};
+use crate::state::UiState;
+
+/// The frame rates the slider stops at.
+const FRAME_RATES: &[u32] = &[
+    8, 10, 12, 15, 18, 20, 24, 25, 30, 36, 40, 45, 48, 50, 60, 72, 75, 80, 90, 100, 120, 144, 165,
+    180, 200, 240,
+];
+
+/// The audio bitrates the server takes, in bits per second.
+const AUDIO_RATES: &[u32] = &[
+    32_000, 48_000, 64_000, 96_000, 128_000, 192_000, 256_000, 320_000, 384_000, 510_000,
+];
+
+/// The sizes offered for the desktop.
+pub const RESOLUTIONS: &[&str] = &[
+    "1920x1080",
+    "1280x720",
+    "1366x768",
+    "1920x1200",
+    "2560x1440",
+    "3840x2160",
+    "1024x768",
+    "800x600",
+    "640x480",
+    "320x240",
+];
+
+/// The codecs a webcam is sent in.
+const WEBCAM_ENCODERS: &[&str] = &["auto", "h264", "h265", "vp8", "vp9", "av1", "mjpeg"];
+
+/// The value of `framerate` that follows the display.
+pub const FOLLOW_DISPLAY: &str = "display";
+
+/// The encoders with a rate control.
+const VIDEO_ENCODERS: &[&str] = &["h264enc", "h265enc", "vp8enc", "vp9enc", "av1enc"];
+
+/// The codec an encoder's name stands for, as the server's `encoder_backends` table names it.
+fn codec(encoder: &str) -> &str {
+    match encoder {
+        "x264enc" => "h264",
+        other => other.strip_suffix("enc").unwrap_or(other),
+    }
+}
+
+/// How a codec is encoded on the server, from its `encoder_backends` entry.
+#[derive(Clone, Copy)]
+struct Backends<'a>(&'a Value);
+
+impl Backends<'_> {
+    /// Whether the codec has an encoder on this side, `hardware` or `software`.
+    fn has(self, side: &str) -> bool {
+        self.0
+            .get(side)
+            .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+    }
+
+    /// What the table says of a side's 4:4:4, where it says anything.
+    fn full_color(self, side: &str) -> Option<bool> {
+        self.0.get("fullcolor")?.get(side)?.as_bool()
+    }
+
+    /// Whether 4:4:4 is asked of an engine that lacks it, so that the software encoder takes over.
+    fn full_color_in_software(self, asked: bool) -> bool {
+        asked
+            && self.full_color("hardware") == Some(false)
+            && self.full_color("software") == Some(true)
+    }
+
+    /// Which side a 10-bit stream runs on, `Some(true)` for software, or `None` where it is 8 bits.
+    fn ten_bit_in_software(self, use_cpu: bool, full_color: bool) -> Option<bool> {
+        let table = self.0.get("ten_bit")?;
+        let carries = |side: &str| {
+            let chroma = if full_color && self.full_color(side) == Some(true) {
+                "444"
+            } else {
+                "420"
+            };
+            table
+                .get(side)
+                .and_then(|t| t.get(chroma))
+                .and_then(Value::as_bool)
+                == Some(true)
+        };
+        if use_cpu || !self.has("hardware") || self.full_color_in_software(full_color) {
+            return carries("software").then_some(true);
+        }
+        if carries("hardware") {
+            return Some(false);
+        }
+        carries("software").then_some(true)
+    }
+}
+
+/// The stops of `all` within what the server takes, or its lowest where none is.
+fn within(all: impl Iterator<Item = u32>, server: Option<&ServerSettingState>) -> Vec<u32> {
+    let least = server.and_then(|s| s.min).unwrap_or(0.0);
+    let most = server.and_then(|s| s.max).unwrap_or(f64::INFINITY);
+    let stops: Vec<u32> = all
+        .filter(|&stop| f64::from(stop) >= least && f64::from(stop) <= most)
+        .collect();
+    if stops.is_empty() {
+        vec![least.max(0.0) as u32]
+    } else {
+        stops
+    }
+}
+
+/// The numbers a server lists as allowed, which it may write as strings.
+fn numbers(allowed: Option<&Vec<Value>>) -> Vec<u32> {
+    allowed
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .filter_map(|n| u32::try_from(n).ok())
+        .collect()
+}
+
+impl UiState {
+    /// What the derived settings are derived from, now.
+    pub fn context(&self) -> ConditionalContext {
+        let own = |key: &str| {
+            self.settings
+                .server_setting(key)
+                .filter(|s| s.locked || s.overridden)
+                .map(|s| s.value.clone())
+                .or_else(|| self.settings.client_override(key).cloned())
+        };
+        let size = |key| {
+            own(key)
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0)
+        };
+        let mode = self
+            .settings
+            .client_override("rate_control_mode")
+            .filter(|_| self.settings.is_explicit("rate_control_mode"))
+            .or_else(|| {
+                self.settings
+                    .server_setting("rate_control_mode")
+                    .map(|s| &s.value)
+            })
+            .and_then(Value::as_str)
+            .unwrap_or("cbr")
+            .to_owned();
+        ConditionalContext {
+            manual_resolution: own("manual_resolution") == Some(Value::Bool(true)),
+            width: size("manual_width"),
+            height: size("manual_height"),
+            dpr: self.device.density,
+            rate_control: mode,
+            is_macos: self.device.macos,
+            transport: self.snapshot.transport,
+        }
+    }
+
+    /// The value a setting has now.
+    pub fn value(&self, key: &str) -> Value {
+        self.settings.resolve(key, &self.context()).value
+    }
+
+    /// Whether a switch is on.
+    pub fn on(&self, key: &str) -> bool {
+        if key == "hidpi" {
+            return !self.on("use_css_scaling");
+        }
+        if key == "ime_preedit" {
+            return self.word(key) == "page";
+        }
+        self.value(key).as_bool().unwrap_or(matches!(
+            key,
+            "video_enabled"
+                | "audio_enabled"
+                | "gamepad_enabled"
+                | "clipboard_seamless"
+                | "clipboard_send"
+                | "clipboard_receive"
+                | "keyboard_shortcuts"
+        ))
+    }
+
+    /// The word a setting has now, what it starts from where nothing has said, or an empty one.
+    pub fn word(&self, key: &str) -> String {
+        let start = match key {
+            "encoder" => "h264enc",
+            "webcam_encoder" => "auto",
+            _ => "",
+        };
+        self.value(key).as_str().unwrap_or(start).to_owned()
+    }
+
+    /// The number a setting has now, or what it starts from where nothing has said.
+    pub fn number(&self, key: &str) -> f64 {
+        let value = self.value(key);
+        if key == "framerate" && value.as_str() == Some(FOLLOW_DISPLAY) {
+            return f64::from(self.device.refresh.unwrap_or(60));
+        }
+        value
+            .as_f64()
+            .or_else(|| value.as_str()?.parse().ok())
+            .unwrap_or(match key {
+                "framerate" => 60.0,
+                "video_bitrate" => 8_000.0,
+                "video_crf" => 25.0,
+                "video_paintover_crf" => 18.0,
+                "video_paintover_burst_frames" => 5.0,
+                "jpeg_quality" => 40.0,
+                "paint_over_jpeg_quality" => 90.0,
+                "audio_bitrate" => 128_000.0,
+                "audio_volume" => 100.0,
+                "trackpad_speed" => 1.0,
+                "scaling_dpi" => 96.0,
+                _ => 0.0,
+            })
+    }
+
+    /// The encoder in use.
+    pub fn encoder(&self) -> String {
+        self.word("encoder")
+    }
+
+    /// Whether the encoder in use has a rate control.
+    fn is_video_encoder(&self) -> bool {
+        VIDEO_ENCODERS.contains(&self.encoder().as_str())
+    }
+
+    /// Whether the encoder in use runs at a constant bitrate.
+    pub fn is_constant_rate(&self) -> bool {
+        self.is_video_encoder() && self.word("rate_control_mode") != "crf"
+    }
+
+    /// Whether the server's switch `key` is on, or missing.
+    fn allows(&self, key: &str) -> bool {
+        self.settings.policy_flag(key, true)
+    }
+
+    /// Whether a setting is shown: the server lets it be changed, and it does something with the
+    /// encoder, transport, and device in use.
+    pub fn shown(&self, key: &str) -> bool {
+        let device = &self.device;
+        let encoder = self.encoder();
+        let video = self.is_video_encoder();
+        let jpeg = encoder == "jpeg" && self.snapshot.transport != TransportKind::WebRtc;
+        let table = self
+            .settings
+            .server_setting("encoder_backends")
+            .map(|s| &s.value)
+            .filter(|v| v.is_object());
+        let backends = table.and_then(|t| t.get(codec(&encoder))).map(Backends);
+        let (cpu, full, ten) = (
+            self.on("use_cpu"),
+            self.on("video_fullcolor"),
+            self.on("video_10bit"),
+        );
+        let constant = self.is_constant_rate();
+        let lossless = video
+            && !full
+            && self.offered("video_lossless_still")
+            && self.on("video_lossless_still");
+        let paints = (constant || self.on("use_paint_over_quality")) && video && !lossless;
+        let primary = !self.is_secondary_display;
+        self.offered(key)
+            && match key {
+                "transport" => self.allows("enable_dual_mode") && self.device.modes.len() > 1,
+                "webcam_encoder" => {
+                    self.snapshot.transport != TransportKind::WebRtc && device.webcam
+                }
+                "video_fullcolor" => {
+                    video
+                        && matches!(codec(&encoder), "h264" | "h265" | "vp9" | "av1")
+                        && device.full_color
+                }
+                "video_10bit" => {
+                    video
+                        && device.ten_bit
+                        && backends.is_some_and(|b| b.ten_bit_in_software(cpu, full).is_some())
+                }
+                "rate_control_mode" => video && self.allows("enable_rate_control"),
+                "video_bitrate" => constant,
+                "video_crf" => video && !constant,
+                "video_streaming_mode" => {
+                    video
+                        && !(constant
+                            && !cpu
+                            && backends.is_some_and(|b| {
+                                b.has("hardware")
+                                    && b.0.get("cbr_streams") == Some(&Value::Bool(true))
+                                    && !b.full_color_in_software(full)
+                                    && !(ten && b.ten_bit_in_software(cpu, full) == Some(true))
+                            }))
+                }
+                "jpeg_quality" => jpeg,
+                "use_paint_over_quality" => (video && !constant) || encoder == "jpeg",
+                "video_lossless_still" => video && !full,
+                "video_paintover_crf" | "video_paintover_burst_frames" => paints,
+                "paint_over_jpeg_quality" => jpeg && self.on("use_paint_over_quality"),
+                "use_cpu" => match (encoder.as_str(), table) {
+                    ("jpeg", _) => false,
+                    (name, None) => name == "h264enc",
+                    _ => backends.is_some_and(|b| b.has("hardware") && b.has("software")),
+                },
+                "cpu_encode_threading" => {
+                    encoder == "jpeg"
+                        || table.is_none()
+                        || backends.is_none_or(|b| {
+                            !b.has("hardware")
+                                || (cpu && b.has("software"))
+                                || b.full_color_in_software(full)
+                                || (ten && b.ten_bit_in_software(cpu, full) == Some(true))
+                        })
+                }
+                "hidpi" | "force_aligned_resolution" | "scaling_dpi" => primary,
+                "resolution" => {
+                    !self
+                        .settings
+                        .server_setting("manual_resolution")
+                        .is_some_and(|s| s.locked)
+                        && (!primary || self.allows("enable_resize"))
+                }
+                "mac_cmd_as_ctrl" | "mac_ctrl_click_as_right_click" | "mac_option_as_alt" => {
+                    device.macos
+                }
+                "keyboard_keys_only"
+                | "ime_preedit"
+                | "raw_pointer_motion"
+                | "use_browser_cursors" => device.browser,
+                "media_keys" => device.browser,
+                "audio_input" => self.renderable().microphone_toggle,
+                _ => true,
+            }
+    }
+
+    /// Whether the server lets `key` be changed at all.
+    fn offered(&self, key: &str) -> bool {
+        let key = if key == "hidpi" {
+            "use_css_scaling"
+        } else {
+            key
+        };
+        self.settings.is_renderable(key)
+    }
+
+    /// Whether a setting that shows cannot be moved, with the key of the string that says why.
+    pub fn fixed(&self, key: &str) -> Option<&'static str> {
+        match key {
+            "hidpi" if !self.allows("enable_resize") => {
+                Some("sections.screen.hidpiDisabledNoResizeTitle")
+            }
+            "hidpi" if self.context().manual_resolution => {
+                Some("sections.screen.hidpiDisabledManualTitle")
+            }
+            "scaling_dpi"
+                if self
+                    .settings
+                    .server_setting(key)
+                    .is_some_and(|s| s.overridden) =>
+            {
+                Some("client.setByServer")
+            }
+            _ => None,
+        }
+    }
+
+    /// The stops of a setting that is a slider, from its left end.
+    pub fn stops(&self, key: &str) -> Vec<u32> {
+        let server = self.settings.server_setting(key);
+        let allowed = numbers(server.and_then(|s| s.allowed.as_ref()));
+        match key {
+            "framerate" => {
+                let mut stops = within(FRAME_RATES.iter().copied(), server);
+                if let Some(rate) = self.device.refresh
+                    && let Err(at) = stops.binary_search(&rate)
+                    && server.is_none_or(|s| s.accepts(&json!(rate)))
+                {
+                    stops.insert(at, rate);
+                }
+                stops
+            }
+            "video_bitrate" => within(
+                [100, 250, 500, 750]
+                    .into_iter()
+                    .chain((1..=100).map(|m| m * 1_000))
+                    .chain([
+                        150_000, 200_000, 300_000, 400_000, 500_000, 750_000, 1_000_000,
+                    ]),
+                server,
+            ),
+            "video_crf" | "video_paintover_crf" => within((5..=50).rev(), server),
+            "audio_bitrate" if !allowed.is_empty() => allowed,
+            "audio_bitrate" => within(AUDIO_RATES.iter().copied(), server),
+            "video_paintover_burst_frames" => within(1..=30, server),
+            "audio_volume" => (0..=100).collect(),
+            _ => within(1..=100, server),
+        }
+    }
+
+    /// Where a slider stands, from 0 to 1.
+    pub fn slide(&self, key: &str) -> f32 {
+        if key == "trackpad_speed" {
+            return ((self.number(key) - 0.25) / 3.75).clamp(0.0, 1.0) as f32;
+        }
+        let (stops, now) = (self.stops(key), self.number(key));
+        let nearest = stops
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (f64::from(**a) - now)
+                    .abs()
+                    .total_cmp(&(f64::from(**b) - now).abs())
+            })
+            .map_or(0, |(at, _)| at);
+        if stops.len() < 2 {
+            1.0
+        } else {
+            nearest as f32 / (stops.len() - 1) as f32
+        }
+    }
+
+    /// A slider's value in words.
+    pub fn figure(&self, key: &str) -> String {
+        let n = self.number(key);
+        match key {
+            "framerate" if self.word(key) == FOLLOW_DISPLAY => format!("{n:.0} fps \u{2022}"),
+            "framerate" => format!("{n:.0} fps"),
+            "video_bitrate" if n >= 1_000.0 => format!("{} Mbps", n / 1_000.0),
+            "video_bitrate" => format!("{n:.0} kbps"),
+            "audio_bitrate" => format!("{:.0} kbps", n / 1_000.0),
+            "audio_volume" => format!("{n:.0}%"),
+            "trackpad_speed" => format!("{n:.2}\u{d7}"),
+            _ => format!("{n:.0}"),
+        }
+    }
+
+    /// The words a setting is picked from.
+    pub fn choices(&self, key: &str) -> Vec<String> {
+        let allowed = self
+            .settings
+            .server_setting(key)
+            .and_then(|s| s.allowed.as_ref());
+        let words: Vec<String> = allowed
+            .into_iter()
+            .flatten()
+            .filter_map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .collect();
+        if !words.is_empty() {
+            return words;
+        }
+        let own: &[&str] = match key {
+            "encoder" if self.snapshot.transport == TransportKind::WebRtc => VIDEO_ENCODERS,
+            "encoder" => &["h264enc", "h265enc", "vp8enc", "vp9enc", "av1enc", "jpeg"],
+            "rate_control_mode" => &["cbr", "crf"],
+            "webcam_encoder" => WEBCAM_ENCODERS,
+            "scaling_dpi" => return DPI_STOPS.iter().map(u32::to_string).collect(),
+            _ => &[],
+        };
+        own.iter().map(|&s| s.to_owned()).collect()
+    }
+
+    /// Gives a setting a value as the user's pick, with what follows from it, and returns what the
+    /// host is to be told. Nothing happens where the server refuses the value.
+    pub fn set(&mut self, key: &str, value: Value) -> Vec<UiCommand> {
+        let (key, value) = if key == "hidpi" {
+            ("use_css_scaling", json!(value != Value::Bool(true)))
+        } else {
+            (key, value)
+        };
+        let follows = key == "framerate" && value == json!(FOLLOW_DISPLAY);
+        if !follows
+            && self
+                .settings
+                .server_setting(key)
+                .is_some_and(|s| s.locked || !s.accepts(&value))
+        {
+            return Vec::new();
+        }
+        self.set_setting(key, value).into_iter().collect()
+    }
+
+    /// Turns a switch over.
+    pub fn flip(&mut self, key: &str) -> Vec<UiCommand> {
+        let on = !self.on(key);
+        let value = match key {
+            "ime_preedit" if on => json!("page"),
+            "ime_preedit" => json!("remote"),
+            _ => json!(on),
+        };
+        self.set(key, value)
+    }
+
+    /// Moves a slider to `at` of its track.
+    pub fn slide_to(&mut self, key: &str, at: f32) -> Vec<UiCommand> {
+        let at = if at.is_finite() {
+            at.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if key == "trackpad_speed" {
+            let quarter = (f64::from(at) * 15.0).round() / 4.0;
+            return self.set(key, json!(0.25 + quarter));
+        }
+        let stops = self.stops(key);
+        let stop = stops[(at * (stops.len() - 1) as f32).round() as usize];
+        let value = if key == "framerate" && self.device.refresh == Some(stop) {
+            json!(FOLLOW_DISPLAY)
+        } else {
+            json!(stop)
+        };
+        if self.value(key) == value {
+            Vec::new()
+        } else {
+            self.set(key, value)
+        }
+    }
+
+    /// Sets the desktop to a size, or back to the window's with `None`.
+    pub fn set_resolution(&mut self, size: Option<(u32, u32)>) -> Vec<UiCommand> {
+        let Some((width, height)) = size.map(|(w, h)| (w / 2 * 2, h / 2 * 2)) else {
+            for key in [
+                "manual_width",
+                "manual_height",
+                "use_css_scaling",
+                "scaling_dpi",
+            ] {
+                self.settings.clear_client_override(key);
+            }
+            return self.set("manual_resolution", json!(false));
+        };
+        if width == 0 || height == 0 {
+            return Vec::new();
+        }
+        let mut out = self.set("manual_width", json!(width));
+        out.extend(self.set("manual_height", json!(height)));
+        out.extend(self.set("manual_resolution", json!(true)));
+        out
+    }
+}

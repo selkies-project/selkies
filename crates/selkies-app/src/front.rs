@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -63,10 +63,10 @@ use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
     AppEntry, AppJobInfo, FileEntry, HubTransitionKind, LaunchProgress as UiLaunchProgress,
     RunningSessionCard, SavedHost, SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace,
-    TelemetrySample, ToastLevel, UiState,
+    StatsOverlayMode, TelemetrySample, ToastLevel, UiState,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::mpsc;
 use zune_jpeg::JpegDecoder;
@@ -75,6 +75,7 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::clipboard_io::ClipboardBridge;
+use crate::keep::{downloads, keep};
 use crate::vault::{
     ActivatorPosition, ClientVault, FilePinStore, SealSkinProfileRecord, SealSkinSecret,
     parse_grab_shortcut,
@@ -196,6 +197,12 @@ pub enum WindowAction {
     AudioPacingHint(PathPacingHint),
     /// Enable or mute local audio playback.
     SetAudioPlayback(bool),
+    /// Set how loud the session plays, from 0 to 1.
+    SetVolume(f32),
+    /// Silence the session without stopping its stream.
+    SetMuted(bool),
+    /// Put text on this device's clipboard.
+    CopyText(String),
     /// Enable or disable microphone uplink capture.
     SetMicCapture {
         /// Target capture state.
@@ -254,6 +261,7 @@ enum SessionCommand {
     BrowseFiles(String),
     CreateFolder(String),
     DownloadFile(String),
+    DownloadFolder(String),
     FetchAppsCatalog {
         catalog_url: Option<String>,
     },
@@ -311,10 +319,7 @@ enum SessionUpdate {
         path: String,
         result: std::result::Result<(), String>,
     },
-    FileDownloaded {
-        path: String,
-        result: std::result::Result<usize, String>,
-    },
+    FileDownloaded(std::result::Result<PathBuf, String>),
     AppsCatalogLoaded(std::result::Result<Vec<CatalogAppRecord>, String>),
     AppIconDecoded {
         name: String,
@@ -456,6 +461,35 @@ impl std::fmt::Debug for FrontController {
     }
 }
 
+/// What passes with the session, or is kept elsewhere, and so is not a setting to keep.
+const PASSING: [&str; 7] = [
+    "color_scheme",
+    "gaming_mode",
+    "grab_shortcut",
+    "theme_dark",
+    "viewer_grant_input",
+    "viewer_grant_pad",
+    "show_virtual_keyboard",
+];
+
+/// Gives the interface a setting the user picked in an earlier session.
+fn restore_pick(state: &mut UiState, key: &str, value: &Value) {
+    let part = |at: usize| value.get(at).and_then(Value::as_f64).unwrap_or(0.0);
+    match key {
+        "translucency" => {
+            let percent = value.as_u64().and_then(|v| u8::try_from(v).ok());
+            state.translucency = percent.unwrap_or(state.translucency);
+        }
+        "activator_auto_hide" => state.activator.auto_hide = value == &Value::Bool(true),
+        "stats_overlay" => {
+            state.stats_overlay.mode = StatsOverlayMode::from_u8(part(0) as u8);
+            state.stats_overlay.x_frac = part(1).clamp(0.0, 1.0) as f32;
+            state.stats_overlay.y_frac = part(2).clamp(0.0, 1.0) as f32;
+        }
+        _ => state.settings.set_client_override(key, value.clone(), true),
+    }
+}
+
 impl FrontController {
     /// Initializes a [`FrontController`] from an already-opened [`ClientVault`], initial
     /// [`DisplayMetrics`], and platform [`ClientCapabilities`].
@@ -523,6 +557,11 @@ impl FrontController {
             telemetry: TelemetrySnapshot::default(),
         };
         ui_state.recording.available = capabilities.supports_recording;
+
+        ui_state.device.macos = cfg!(target_os = "macos");
+        for (key, value) in &vault.prefs.picks {
+            restore_pick(&mut ui_state, key, value);
+        }
 
         let ui = SelkiesUi::new(ui_state, metrics);
         let primary_geom = DisplayGeometry::from_logical(
@@ -1386,11 +1425,30 @@ impl FrontController {
                 }
             }
             UiCommand::DownloadFolder { path } => {
-                self.ui.state.push_toast(
-                    ToastLevel::Info,
-                    format!("Folder archive download requested for {path}"),
-                    2500,
-                );
+                if let Some(session) = &self.session {
+                    let _ = session
+                        .cmd_tx
+                        .try_send(SessionCommand::DownloadFolder(path));
+                }
+            }
+            UiCommand::Machine(what) => self.send_control(format!("vm,{what}")),
+            UiCommand::CopyText(text) => self.pending_actions.push(WindowAction::CopyText(text)),
+            UiCommand::Diagnostics(what) => self.hand_diagnostics(&what),
+            UiCommand::AnswerFilePrompt { id, .. } => {
+                self.ui.state.file_prompts.retain(|asked| asked.id != id);
+            }
+            UiCommand::HubSaveHost {
+                host,
+                save,
+                connect,
+            } => self.keep_host(&host, save, connect),
+            UiCommand::HubRemoveHost { id } => {
+                if let Err(err) = self.vault.remove_host(&id) {
+                    self.ui
+                        .state
+                        .push_toast(ToastLevel::Error, err.to_string(), 5_000);
+                }
+                self.list_hosts();
             }
             UiCommand::CreateFolder { path } => {
                 if let Some(session) = &self.session {
@@ -1439,7 +1497,13 @@ impl FrontController {
                     self.send_control(verb);
                 }
             }
-            UiCommand::SetStatsOverlay { .. } => {}
+            UiCommand::SetStatsOverlay {
+                mode,
+                x_frac,
+                y_frac,
+            } => {
+                self.keep_pick("stats_overlay", json!([mode, x_frac, y_frac]));
+            }
             UiCommand::SaveActivatorPosition {
                 x_frac,
                 y_frac,
@@ -1628,8 +1692,172 @@ impl FrontController {
         }
     }
 
+    /// Keeps a setting the user picked for the next session as well.
+    fn keep_pick(&mut self, key: &str, value: Value) {
+        self.vault.prefs.picks.insert(key.to_owned(), value);
+        let _ = self.vault.save_prefs();
+    }
+
+    /// Shows the hosts the vault has.
+    fn list_hosts(&mut self) {
+        self.ui
+            .state
+            .hub
+            .saved_hosts
+            .clone_from(&self.vault.prefs.saved_hosts);
+        self.ui.mark_dirty();
+    }
+
+    /// Keeps the host that was typed, opens a session on it, or both.
+    fn keep_host(&mut self, typed: &Value, save: bool, connect: bool) {
+        let word = |key: &str| {
+            typed
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        let url = word("url");
+        if !url::Url::parse(&url)
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+        {
+            let message = self.ui.state.translator().t("client.badAddress").to_owned();
+            self.ui.state.push_toast(ToastLevel::Error, message, 5_000);
+            return;
+        }
+        let (id, user) = (word("id"), word("username"));
+        let password = typed
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let known = self
+            .vault
+            .prefs
+            .saved_hosts
+            .iter()
+            .find(|host| host.id == id)
+            .cloned();
+        // A host that is changed without its password typed again keeps the one it has.
+        let auth = if user.is_empty() && password.is_empty() {
+            known
+                .as_ref()
+                .map(|host| self.vault.host_auth(&host.id))
+                .unwrap_or_default()
+        } else {
+            AuthConfig::Basic {
+                username: user,
+                password,
+            }
+        };
+        let transport = known
+            .as_ref()
+            .map_or(self.ui.state.snapshot.transport, |host| host.transport);
+        // The certificate that was trusted was the old address's.
+        let pinned = known
+            .as_ref()
+            .filter(|host| host.url == url)
+            .and_then(|host| host.tls_fingerprint.clone());
+        if save {
+            let taken = |n: &usize| {
+                self.vault
+                    .prefs
+                    .saved_hosts
+                    .iter()
+                    .any(|host| host.id == format!("host-{n}"))
+            };
+            let id = known.as_ref().map_or_else(
+                || format!("host-{}", (1..).find(|n| !taken(n)).unwrap_or_default()),
+                |host| host.id.clone(),
+            );
+            let host = SavedHost {
+                id,
+                name: word("name"),
+                url: url.clone(),
+                transport,
+                tls_fingerprint: pinned.clone(),
+                last_connected_ms: known.and_then(|host| host.last_connected_ms),
+            };
+            if let Err(err) = self.vault.upsert_host(host, Some(auth.clone())) {
+                self.ui
+                    .state
+                    .push_toast(ToastLevel::Error, err.to_string(), 5_000);
+            }
+            self.list_hosts();
+        }
+        if connect {
+            let mut config = ClientConfig::new(url);
+            config.auth = auth;
+            config.transport = transport;
+            config.tls_fingerprint = pinned;
+            self.connect_direct(config);
+        }
+    }
+
+    /// Copies the stream's figures and settings, or puts them in a file.
+    fn hand_diagnostics(&mut self, what: &str) {
+        let text = format!("{:#}", self.ui.state.diagnostics());
+        if what == "copy" {
+            self.pending_actions.push(WindowAction::CopyText(text));
+            return;
+        }
+        match keep(&downloads(), "selkies-diagnostics.json", text.as_bytes()) {
+            Ok(path) => self.tell_kept(&path),
+            Err(err) => {
+                let _ = self
+                    .ui
+                    .state
+                    .push_toast(ToastLevel::Error, err.to_string(), 5_000);
+            }
+        }
+    }
+
+    /// Says where a file was put.
+    fn tell_kept(&mut self, path: &Path) {
+        let _ = self
+            .ui
+            .state
+            .push_toast(ToastLevel::Success, path.display().to_string(), 5_000);
+    }
+
+    /// Hands a session the settings the user picked in earlier ones, where the server takes them.
+    fn send_picks(&self) {
+        let settings = &self.ui.state.settings;
+        let picks: Map<String, Value> = self
+            .vault
+            .prefs
+            .picks
+            .iter()
+            .filter(|(key, value)| {
+                settings.server_setting(key).is_some_and(|held| {
+                    !held.locked && held.accepts(value) && held.value != **value
+                })
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if !picks.is_empty() {
+            self.send_settings(picks);
+        }
+    }
+
     fn handle_setting_command(&mut self, key: &str, value: Value) {
+        if !PASSING.contains(&key) {
+            self.keep_pick(key, value.clone());
+        }
         match key {
+            "color_scheme" => {
+                self.vault.prefs.theme_dark = self.ui.state.theme_dark;
+                let _ = self.vault.save_prefs();
+            }
+            "audio_volume" => {
+                let percent = value.as_f64().unwrap_or(100.0) as f32;
+                self.pending_actions
+                    .push(WindowAction::SetVolume(percent / 100.0));
+            }
+            "audio_muted" => self
+                .pending_actions
+                .push(WindowAction::SetMuted(value == Value::Bool(true))),
             "grab_shortcut" => {
                 if let Some(spec) = value.as_str() {
                     self.set_grab_shortcut_spec(spec);
@@ -1744,7 +1972,11 @@ impl FrontController {
         }
     }
 
+    /// Hands the server a setting of its own; one that is this program's alone stays here.
     fn forward_single_setting(&self, key: &str, value: Value) {
+        if self.ui.state.settings.server_setting(key).is_none() {
+            return;
+        }
         let mut map = Map::new();
         map.insert(key.to_owned(), value);
         self.send_settings(map);
@@ -2090,8 +2322,12 @@ impl FrontController {
                 true
             }
             SessionUpdate::ServerSettings(map) => {
+                let first = self.ui.state.settings.server_setting("encoder").is_none();
                 let parsed = parse_server_settings_map(&map);
                 self.ui.state.settings.apply_server_settings(parsed);
+                if first {
+                    self.send_picks();
+                }
                 self.ui.state.apps.command_enabled =
                     self.ui.state.settings.policy_flag("command_enabled", false);
                 self.ui.mark_dirty();
@@ -2227,15 +2463,9 @@ impl FrontController {
                 self.ui.mark_dirty();
                 true
             }
-            SessionUpdate::FileDownloaded { path, result } => {
+            SessionUpdate::FileDownloaded(result) => {
                 match result {
-                    Ok(bytes) => {
-                        self.ui.state.push_toast(
-                            ToastLevel::Success,
-                            format!("Downloaded {path} ({bytes} bytes)"),
-                            3000,
-                        );
-                    }
+                    Ok(path) => self.tell_kept(&path),
                     Err(err) => {
                         self.ui.state.push_toast(
                             ToastLevel::Error,
@@ -3472,12 +3702,24 @@ async fn run_background_session(
                         if let Some(http) = http_client.clone() {
                             let tx = update_tx.clone();
                             tokio::spawn(async move {
-                                let res = http
-                                    .download_file(&path)
-                                    .await
-                                    .map(|b| b.len())
-                                    .map_err(|e| e.to_string());
-                                let _ = tx.send(SessionUpdate::FileDownloaded { path, result: res }).await;
+                                let taken = http.download_file(&path).await.map_err(|e| e.to_string());
+                                let kept = taken.and_then(|bytes| {
+                                    keep(&downloads(), &path, &bytes).map_err(|e| e.to_string())
+                                });
+                                let _ = tx.send(SessionUpdate::FileDownloaded(kept)).await;
+                            });
+                        }
+                    }
+                    Some(SessionCommand::DownloadFolder(path)) => {
+                        if let Some(http) = http_client.clone() {
+                            let tx = update_tx.clone();
+                            tokio::spawn(async move {
+                                let taken = http.download_folder(&path).await.map_err(|e| e.to_string());
+                                let name = format!("{}.zip", path.trim_matches('/'));
+                                let kept = taken.and_then(|bytes| {
+                                    keep(&downloads(), &name, &bytes).map_err(|e| e.to_string())
+                                });
+                                let _ = tx.send(SessionUpdate::FileDownloaded(kept)).await;
                             });
                         }
                     }

@@ -974,7 +974,7 @@ impl Canvas {
 
     /// Draws an axis-aligned solid rectangle.
     pub fn fill_rect(&mut self, rect: [f32; 4], color: Color) {
-        self.inspect.record_fill(rect, color);
+        self.note_fill(rect, color);
         let clip = self.current_clip();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
@@ -988,7 +988,7 @@ impl Canvas {
 
     /// Draws a solid rounded rectangle.
     pub fn rounded_rect(&mut self, rect: [f32; 4], radius: f32, color: Color) {
-        self.inspect.record_fill(rect, color);
+        self.note_fill(rect, color);
         let clip = self.current_clip();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
@@ -1002,7 +1002,7 @@ impl Canvas {
 
     /// Draws a rectangle with 45-degree chamfered corners (used by the Vector-01 technical shell).
     pub fn chamfer_rect(&mut self, rect: [f32; 4], chamfer: f32, color: Color) {
-        self.inspect.record_fill(rect, color);
+        self.note_fill(rect, color);
         let clip = self.current_clip();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
@@ -1036,7 +1036,7 @@ impl Canvas {
 
     /// Draws a rounded rectangle with a vertical linear gradient from `top` to `bottom`.
     pub fn grad_v(&mut self, rect: [f32; 4], radius: f32, top: Color, bottom: Color) {
-        self.inspect.record_fill(rect, top.lerp(bottom, 0.5));
+        self.note_fill(rect, top.lerp(bottom, 0.5));
         let clip = self.current_clip();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
@@ -1055,9 +1055,17 @@ impl Canvas {
         }
     }
 
+    /// Tells the inspector of a fill, as far as the clip lets it show.
+    fn note_fill(&mut self, rect: [f32; 4], color: Color) {
+        let seen = self
+            .current_clip()
+            .map_or(rect, |clip| intersect_rects(rect, clip));
+        self.inspect.record_fill(seen, color);
+    }
+
     /// Draws a rounded rectangle with a horizontal linear gradient from `left` to `right`.
     pub fn grad_h(&mut self, rect: [f32; 4], radius: f32, left: Color, right: Color) {
-        self.inspect.record_fill(rect, left.lerp(right, 0.5));
+        self.note_fill(rect, left.lerp(right, 0.5));
         let clip = self.current_clip();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
@@ -1134,13 +1142,6 @@ impl Canvas {
         self.shadow(rect, radius, spread, 0.0, color);
     }
 
-    /// Draws a soft outer glow halo behind `rect` on GPU surfaces only.
-    ///
-    /// Preserves compatibility with existing shell callers by delegating to [`Self::focus_glow`].
-    pub fn glow_rect(&mut self, rect: [f32; 4], radius: f32, color: Color) {
-        self.focus_glow(rect, radius, 10.0, color);
-    }
-
     /// Draws a subtle procedural dot grid across `rect` at `spacing` pixel steps.
     ///
     /// Emits [`crate::batch::UiCmd::DotGrid`] on GPU, crisp 1px dots on CPU, and is a no-op in
@@ -1205,7 +1206,7 @@ impl Canvas {
             radius * 2.0,
             radius * 2.0,
         ];
-        self.inspect.record_fill(rect, color);
+        self.note_fill(rect, color);
         let clip = self.current_clip();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
@@ -1736,11 +1737,6 @@ impl Canvas {
     }
 }
 
-/// Deterministic TrueType text measurement shared by layout math and [`Canvas::measure_text`].
-pub fn measure_text_metrics(size: f32, text: &str) -> (f32, f32) {
-    font::measure_text(Face::Regular, size, text)
-}
-
 /// Computes aspect-preserving center-crop UV bounds `[u0, v0, u1, v1]` fitting a source image of
 /// size `(src_w, src_h)` into destination size `(dst_w, dst_h)` without stretching.
 fn cover_crop_uv(dst_w: f32, dst_h: f32, src_w: f32, src_h: f32) -> [f32; 4] {
@@ -1925,7 +1921,6 @@ mod tests {
         canvas.shadow([10.0, 10.0, 40.0, 20.0], 4.0, 12.0, 4.0, Color::WHITE);
         canvas.radial_glow([30.0, 20.0], 25.0, Color::WHITE);
         canvas.focus_glow([10.0, 10.0, 40.0, 20.0], 4.0, 10.0, Color::WHITE);
-        canvas.glow_rect([10.0, 10.0, 40.0, 20.0], 4.0, Color::WHITE);
         let surface_check = canvas.clone().into_cpu_surface().expect("cpu surface");
         assert_eq!(surface_check.pixel(12, 12), Some(Color::BLACK));
 
@@ -2011,10 +2006,6 @@ mod tests {
 
     #[test]
     fn text_clipping_and_measurement_are_deterministic() {
-        let (w, h) = measure_text_metrics(14.0, "Selkies");
-        assert!(w > 35.0);
-        assert_eq!(h, 14.0);
-
         let metrics = DisplayMetrics::preset(ViewportPreset::Desktop720p);
         let mut canvas = Canvas::new_inspect(metrics);
         let fit = canvas.text_clipped(

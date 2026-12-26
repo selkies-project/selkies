@@ -385,7 +385,8 @@ impl InspectCollector {
             }
         }
         let ref_id = format!("@e{}", self.elements.len() + 1);
-        let inferred_bg = spec.bg.or_else(|| self.sample_background(spec.rect));
+        let seen = clip.map_or(spec.rect, |c| intersect_rects_inspect(spec.rect, c));
+        let inferred_bg = spec.bg.or_else(|| self.sample_background(seen));
 
         let mut inferred_fg = spec.fg;
         let mut text_clipped = false;
@@ -447,18 +448,6 @@ impl InspectCollector {
             scroll_areas: self.scroll_areas,
         }
     }
-
-    /// Clones the current state into an [`InspectTree`] without consuming the collector.
-    pub fn snapshot_tree(&self) -> InspectTree {
-        InspectTree {
-            viewport: [self.metrics.width as f32, self.metrics.height as f32],
-            insets: self.metrics.insets,
-            touch: self.metrics.touch,
-            elements: self.elements.clone(),
-            regions: self.regions.clone(),
-            scroll_areas: self.scroll_areas.clone(),
-        }
-    }
 }
 
 /// Complete, serializable inspection snapshot emitted by one UI frame.
@@ -486,14 +475,6 @@ impl InspectTree {
         self.elements.iter().rev().find(|el| {
             el.interactive
                 && rect_contains_point(el.rect, x, y)
-                && el.clip.is_none_or(|c| rect_contains_point(c, x, y))
-        })
-    }
-
-    /// Returns the topmost element (interactive or static) covering `(x, y)` within its clip rect.
-    pub fn hit_test_any(&self, x: f32, y: f32) -> Option<&InspectElement> {
-        self.elements.iter().rev().find(|el| {
-            rect_contains_point(el.rect, x, y)
                 && el.clip.is_none_or(|c| rect_contains_point(c, x, y))
         })
     }

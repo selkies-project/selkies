@@ -45,6 +45,7 @@ struct PlaybackState {
     last_frame_lr: [f32; 2],
     curr_frame_lr: [f32; 2],
     has_curr_frame: bool,
+    gain: f32,
 }
 
 impl PlaybackState {
@@ -65,6 +66,7 @@ impl PlaybackState {
             last_frame_lr: [0.0; 2],
             curr_frame_lr: [0.0; 2],
             has_curr_frame: false,
+            gain: 1.0,
         }
     }
 
@@ -127,8 +129,8 @@ impl PlaybackState {
         if self.pcm_fifo.len() < 2 {
             self.refill_one_frame();
         }
-        let l = self.pcm_fifo.pop_front().unwrap_or(0.0);
-        let r = self.pcm_fifo.pop_front().unwrap_or(0.0);
+        let l = self.pcm_fifo.pop_front().unwrap_or(0.0) * self.gain;
+        let r = self.pcm_fifo.pop_front().unwrap_or(0.0) * self.gain;
         [l, r]
     }
 
@@ -195,6 +197,8 @@ fn write_frame_to_channels(dst: &mut [f32], lr: [f32; 2]) {
 pub struct AudioEngine {
     playback: Arc<Mutex<PlaybackState>>,
     playback_enabled: Arc<AtomicBool>,
+    volume: f32,
+    muted: bool,
     #[cfg(not(target_family = "wasm"))]
     output_stream: Option<Stream>,
     #[cfg(not(target_family = "wasm"))]
@@ -245,6 +249,8 @@ impl AudioEngine {
         Self {
             playback: Arc::new(Mutex::new(PlaybackState::new())),
             playback_enabled: Arc::new(AtomicBool::new(true)),
+            volume: 1.0,
+            muted: false,
             #[cfg(not(target_family = "wasm"))]
             output_stream: None,
             #[cfg(not(target_family = "wasm"))]
@@ -288,6 +294,26 @@ impl AudioEngine {
         if !enabled {
             self.playback.lock().pcm_fifo.clear();
         }
+    }
+
+    /// Sets how loud the session plays, from 0 to 1.
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.apply_volume();
+    }
+
+    /// Silences the session, or lets it be heard at the volume it had.
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        self.apply_volume();
+    }
+
+    fn apply_volume(&self) {
+        self.playback.lock().gain = if self.muted { 0.0 } else { self.volume };
     }
 
     /// Resets jitter buffer and Opus decoder state (for example on disconnect or reconnect).

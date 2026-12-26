@@ -16,7 +16,7 @@ of its own that shares none of the server's code, `crates/selkies-suites` the in
 server as a black box and the harness they share, and `crates/xtask` the repository's own tooling (`cargo xtask`: the
 generated pages, fragments, and images, and the license gate); neither of the last two depends on a crate of the
 workspace. The unified pure-Rust UI and native multi-platform client stack lives beside them in six crates:
-`crates/selkies-ui` (the shared pure-Rust UI engine, layout, widgets, shells, presets, localization, and headless
+`crates/selkies-ui` (the shared pure-Rust interface: its tree of panels, looks, presets, localization, and headless
 `--agent` audit surface), `crates/selkies-ui-wasm` (the WebAssembly frontend mounting `selkies-ui` over
 `web/selkies-web-core` behind an opt-in server setting), `crates/selkies-client-core` (transport-agnostic native
 client core for WebSockets, native `selkies-rtc` WebRTC, media decode, audio, input, clipboard, gamepad, multi-monitor
@@ -374,7 +374,7 @@ boundary. Everywhere else, they hold.
   on Windows. `selkies-pads`: the virtual gamepads of Windows, their driver and its messages. `selkies-qemu`: QEMU D-Bus scanouts, input,
   clipboard, and audio, presented through
   the session compositor and integrated into the `selkies` executable under `selkies qemu`.
-  `selkies-ui`: the state, layout, widgets, shells, presets, and texts of the Rust interface, and its headless
+  `selkies-ui`: the state, panels, looks, presets, and texts of the Rust interface, and its headless
   `--agent` audits. `selkies-ui-wasm`: its bridge to `web/selkies-web-core`. `selkies-client-core`: the native client's
   transports, decoding, input, sound, clipboard, gamepads, and pinned certificates. `selkies-sealskin`: the client of
   Sealskin's API. `selkies-app`: the native program, its hub, windows, and drawing. `selkies-client`: its executable.
@@ -413,6 +413,12 @@ native client surfaces obey these rules:
   gamepad, and native-client crates (`winit`, `objc2`, `ndk`, `cpal`, `gilrs`, `selkies-ui`, `selkies-ui-wasm`,
   `selkies-client-core`, `selkies-sealskin`, `selkies-app`, `selkies-client`). `cargo xtask licenses` fails where a
   program of the server links one.
+- **One tree, no control twice**: a control is described once, in `crates/selkies-ui/src/panels`, with its id, name,
+  value, and action, and every look draws that node; a look (`look.rs`, `arrange.rs`) holds colors, shapes, and places
+  only. Using a control changes the state in `act.rs` alone. In the browser the interface reads and changes the
+  dashboard's own state (`web/selkies-dashboard/src/rust-ui/session.ts`), so a new setting of the dashboard is added
+  there and in a panel, and its strings, in `translations.ts` or for the interface alone `translations-client.ts`,
+  reach the Rust side with `npm run locales`.
 - **File-driven presets and terse UI copy**: UI quality and experience presets (`PresetCatalog`) load from a
   configurable file setting (falling back to bounded placeholder defaults when unconfigured) rather than hard-coding
   operator profiles into widgets. Keep UI copy concise across all 19 locales so controls, status badges, and preset

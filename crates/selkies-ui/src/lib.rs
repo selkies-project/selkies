@@ -4,42 +4,54 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Platform-agnostic pure-Rust UI engine, display-list renderer, state model, 19-locale
-//! localization, headless inspector, and shell contracts shared by both WebAssembly and native
-//! Selkies clients.
+//! The Selkies interface: one description of its panels, drawn in four looks, for the page in a
+//! browser and for the native program alike.
 //!
-//! This crate has no windowing, graphics, or transport runtime dependencies. [`contract`] freezes
-//! the snapshot, command, capability, shell-policy, and Seamless window-carving types exchanged
-//! between a UI shell and its host (`selkies-web-core` in a browser or `selkies-client-core` in a
-//! native binary). [`presets`] parses bounded, file-driven quality preset catalogs and exposes
-//! placeholder defaults when no external catalog file is configured. [`batch`], [`font`],
-//! [`icons`], [`draw`], and [`ui_kit`] provide the six-kind 80-byte instanced GPU ABI, `swash`
-//! TrueType typography engine with persistent `1024x1024` `Alpha8` glyph atlas, verified Phosphor
-//! and PromptFont constants, dual GPU/CPU/Inspect canvas, and shared PS5 widget primitives.
-//! [`inspect`] and [`agent`] provide deterministic headless layout/navigation verification and
-//! NDJSON automation. [`i18n`], [`settings`], [`controls`], and [`state`] implement the 19-locale
-//! translator, 5-tier setting precedence ladder, 94-control catalog, and unified session/hub state
-//! store.
+//! The host hands in what happened and what the session said, and gets back commands
+//! ([`contract::UiCommand`]) and pictures; this crate has no windowing, graphics, or transport
+//! dependency, and builds for WebAssembly.
+//!
+//! A frame goes through these, each knowing only the ones before it:
+//!
+//! - [`state`] and [`settings`] hold what is, and [`rules`] says what of it is offered now, with
+//!   which values, and why not.
+//! - [`panels`] describes the interface as a [`tree`] of named nodes, each with what it is and
+//!   what using it does, once for every look.
+//! - [`look`] is a look's colors, shapes, and faces, and [`arrange`] where on the screen it puts
+//!   the panels; [`layout`] gives every node its place.
+//! - [`paint`] draws the placed nodes on a [`draw::Canvas`], for a GPU, without one, or for
+//!   [`inspect`], which only takes note of what is where.
+//! - [`runtime`] resolves input against what is placed and hands it to [`act`], the one place
+//!   where using something changes the state.
+//!
+//! [`i18n`] has every text in 19 languages, and [`agent`] and [`audit`] drive the interface
+//! without a screen.
 
+pub mod act;
 pub mod agent;
 pub mod anim;
+pub mod arrange;
+pub mod audit;
 pub mod batch;
 pub mod contract;
-pub mod controls;
+pub mod demo;
 pub mod draw;
+pub mod field;
 pub mod font;
-pub mod hub;
 pub mod i18n;
-pub mod i18n_data;
 pub mod icons;
 pub mod input;
 pub mod inspect;
+pub mod layout;
+pub mod look;
+pub mod paint;
+pub mod panels;
 pub mod presets;
+pub mod rules;
 pub mod runtime;
 pub mod scroll;
 pub mod settings;
-pub mod shells;
 pub mod state;
 pub mod theme;
+pub mod tree;
 pub mod ui_kit;
-pub mod widgets;

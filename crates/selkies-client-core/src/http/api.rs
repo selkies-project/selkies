@@ -394,6 +394,21 @@ impl SelkiesHttpClient {
         .await
     }
 
+    /// Downloads a folder as a zip archive from `GET /api/file-manager/zip?path=<path>`.
+    pub async fn download_folder(&self, path: &str) -> Result<Bytes> {
+        let mut url = self.api_url("/api/file-manager/zip")?;
+        url.query_pairs_mut().append_pair("path", path);
+        self.send_bytes(
+            Method::GET,
+            &url,
+            None,
+            Bytes::new(),
+            &[],
+            MAX_DOWNLOAD_BYTES,
+        )
+        .await
+    }
+
     /// Uploads a file via `POST /api/upload` with the URL-encoded target path in `X-Upload-Path`.
     pub async fn upload_file(&self, dir: &str, filename: &str, bytes: Bytes) -> Result<()> {
         let clean_name = filename.trim();

@@ -47,6 +47,18 @@ pub mod ui {
     pub const SKIP_FWD: &str = "\u{E5A6}";
     /// Close / dismiss cross icon (`x`).
     pub const CLOSE: &str = "\u{E4F6}";
+    /// A minus.
+    pub const MINUS: &str = "\u{E32A}";
+    /// An arrow into a tray.
+    pub const DOWNLOAD: &str = "\u{E20C}";
+    /// An arrow out of a tray.
+    pub const UPLOAD: &str = "\u{E4C0}";
+    /// A sheet of paper.
+    pub const FILE: &str = "\u{E230}";
+    /// A pencil.
+    pub const PENCIL: &str = "\u{E3B4}";
+    /// A bin.
+    pub const TRASH: &str = "\u{E4A6}";
     /// Checkmark icon (`check`).
     pub const CHECK: &str = "\u{E182}";
     /// Circled checkmark icon (`check-circle`).
