@@ -2476,6 +2476,36 @@ async fn ime_binds_keep_the_runtime_free() {
     );
 }
 
+/// Where the link holds signs, a digit is down as long as the page's key is, through a Shift that
+/// comes and goes, and goes up with a page that leaves. A sign that wants Shift is typed whole.
+#[tokio::test]
+async fn a_digit_is_held_where_the_link_holds_signs() {
+    let link = Arc::new(FakeLink {
+        holds_signs: true,
+        ..FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108])
+    });
+    let (h, _) = x11(link.clone());
+    h.state.lock().key_repeat_enabled = false;
+    let shift = [format!("kd,{SHIFT_L}"), format!("ku,{SHIFT_L}")];
+    send(&h, &["kd,49", &shift[0], &shift[1]], A).await;
+    assert_eq!(link.presses(), [(10, true), (50, true), (50, false)]);
+    send(&h, &["ku,49"], A).await;
+    assert_eq!(link.presses().last(), Some(&(10, false)));
+
+    link.clear();
+    send(&h, &["kd,49", "kr"], A).await;
+    let ups = |link: &FakeLink| link.presses().contains(&(10, false));
+    assert!(ups(&link), "a page that leaves lets go of it");
+
+    link.clear();
+    send(&h, &["kd,33"], A).await;
+    assert_eq!(
+        link.presses(),
+        [(50, true), (10, true), (10, false), (50, false)],
+        "the sign above it"
+    );
+}
+
 /// The Cyrillic chord translation, atomic keys, and the Alt+Arrow mouse buttons on X11.
 #[tokio::test]
 async fn x11_key_classification() {

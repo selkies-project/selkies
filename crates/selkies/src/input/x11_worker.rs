@@ -125,6 +125,9 @@ impl<T: XLink + ?Sized> XLink for Arc<T> {
     fn fake_button(&self, button: u8, down: bool) {
         (**self).fake_button(button, down)
     }
+    fn holds_signs(&self) -> bool {
+        (**self).holds_signs()
+    }
     fn turns_wheel_in_fractions(&self) -> bool {
         (**self).turns_wheel_in_fractions()
     }
@@ -284,6 +287,17 @@ impl XWorker {
     /// Whether the connection has broken, read without a job, so a hung thread cannot hide it.
     pub fn broken(&self) -> bool {
         self.link.broken()
+    }
+
+    /// Whether the digit or sign `keysym` is held: the server holds them, and the layout has it on a
+    /// key without Shift. One the layout has with Shift alone, sent by a page whose keyboard has it
+    /// without, is typed whole: a Shift nobody pressed would be held along with it.
+    pub fn holds_sign(&self, keysym: u32) -> bool {
+        self.link.holds_signs()
+            && self
+                .link
+                .keycode_to_keysym(self.link.keysym_to_keycode(keysym), 0)
+                == keysym
     }
 
     /// Whether the server's wheel turns by less than a notch.

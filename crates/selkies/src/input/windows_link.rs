@@ -96,6 +96,11 @@ pub trait XLink: Send + Sync {
     fn fake_key(&self, keycode: u8, down: bool);
     fn fake_motion(&self, x: i16, y: i16, relative: bool);
     fn fake_button(&self, button: u8, down: bool);
+    /// Whether a digit or a sign is held as long as the page's key is, as a letter is, rather than
+    /// typed whole as it goes down.
+    fn holds_signs(&self) -> bool {
+        false
+    }
     /// Whether [`Self::turn_wheel`] turns it: a wheel that takes less than a notch.
     fn turns_wheel_in_fractions(&self) -> bool {
         false
@@ -857,6 +862,11 @@ impl XLink for X11Link {
         if down {
             self.enqueue(Event::Wheel { horizontal, delta });
         }
+    }
+
+    /// A game looks at which keys are down, and misses one that is up again at once.
+    fn holds_signs(&self) -> bool {
+        true
     }
 
     fn turns_wheel_in_fractions(&self) -> bool {
