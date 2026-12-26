@@ -20,6 +20,9 @@ use super::*;
 use crate::core::Role;
 use crate::http::auth::principal_for_tests;
 use crate::ws::client::Frame as Out;
+use crate::ws::clock_tests::{advance, reset_clock};
+use crate::ws::now;
+use crate::ws::server::{RETURNS_FREE, RETURNS_WINDOW_S};
 use crate::ws::testkit::*;
 use crate::wt::frame::{HEADER, Kind, Reader, header};
 use crate::wt::repair::OPCODE_SHARD;
@@ -621,6 +624,63 @@ async fn a_session_taken_at_once_is_debounced() {
     page.text("MODE").await;
     assert_eq!(other.begin().await.close_code().await, 4029);
     assert_eq!(served.rig.service.clients().len(), 1);
+}
+
+/// That a page tried its session is its own word: one that reloads in a loop and says so passes the
+/// guard a few times a minute.
+#[tokio::test]
+async fn a_loop_that_tries_its_sessions_is_debounced() {
+    let served = served();
+    let reload = async || {
+        let trial = served.trial(Role::Controller).await;
+        trial.ping().await;
+        // The last connection a moment ago, however slow the machine.
+        let just = |(_, at): &mut (String, f64)| *at = now();
+        let service = &served.rig.service;
+        service.st.lock().last_connections.iter_mut().for_each(just);
+        let mut page = trial.begin().await;
+        let passed = loop {
+            match page.next().await.expect("a word") {
+                (Kind::Close, code) => {
+                    assert_eq!(code[..2], 4029u16.to_be_bytes());
+                    break false;
+                }
+                (Kind::Text, text) if text.starts_with(b"MODE") => break true,
+                _ => {}
+            }
+        };
+        drop(page);
+        for _ in 0..500 {
+            if service.clients().is_empty() {
+                return passed;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the page is still there");
+    };
+    assert!(reload().await, "the first of its address");
+    for _ in 0..RETURNS_FREE {
+        assert!(reload().await);
+    }
+    assert!(!reload().await);
+    advance(RETURNS_WINDOW_S);
+    assert!(reload().await, "a minute later");
+    reset_clock();
+}
+
+/// A room of pages behind one address goes back together: one for each that is connected passes.
+#[tokio::test]
+async fn as_many_return_as_an_address_has_pages() {
+    let rig = Rig::new();
+    let mut state = rig.service.st.lock();
+    let (room, other) = ([192, 0, 2, 1].into(), [192, 0, 2, 2].into());
+    // Each has let go of its WebSocket, and those before it are back.
+    for _ in 0..30 {
+        assert!(state.takes_return(room, 1.0, 29));
+    }
+    assert!(state.takes_return(other, 1.0, 0), "another address");
+    assert!(!state.takes_return(room, 1.0, 0));
+    assert!(state.takes_return(room, 1.0 + RETURNS_WINDOW_S, 0));
 }
 
 /// After a switch of the link each page is awaited once. One that comes back on a session it tried

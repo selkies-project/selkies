@@ -106,7 +106,11 @@ pub const SECOND_SCREEN_UNAVAILABLE: &str = "Second screen unavailable";
 pub const VIEWER_RESUME_MIN_INTERVAL_S: f64 = 1.0;
 /// A second connection from one address this soon is closed 4029.
 pub const RECONNECT_DEBOUNCE_MS: f64 = 500.0;
-/// The reconnect debounce's table is bounded.
+/// How many pages of one address that tried their session first pass the debounce in this many
+/// seconds, beside one for each it has connected.
+pub const RETURNS_FREE: usize = 4;
+pub const RETURNS_WINDOW_S: f64 = 60.0;
+/// The reconnect debounce's tables are bounded.
 pub const MAX_RECENT_CLIENTS: usize = 1000;
 /// How long after one `LOST_FRAME` reaches a display's encoder the display takes the next.
 const LOST_FRAME_FLOOR_S: f64 = 0.005;

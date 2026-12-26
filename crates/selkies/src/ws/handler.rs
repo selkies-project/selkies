@@ -215,8 +215,8 @@ pub struct Handshake {
     pub token: String,
     pub role: String,
     pub slot: Option<String>,
-    /// Whether the page tried the session's path before it took it, which one that reloads in a
-    /// loop never does.
+    /// Whether the page tried the session's path before it took it, as one that comes back to
+    /// WebTransport does. It is the page's own word.
     pub tried: bool,
 }
 
@@ -575,18 +575,20 @@ impl Connection {
         // A peer with no address (a Unix socket) is every local page: the debounce says nothing.
         let debounced = !self.client.remote.ip().is_unspecified()
             && {
+                let pages = service.reg.lock().connected_from(ip);
                 let mut st = service.st.lock();
-                // Asked first, as it counts the return off. Pages of one address that lost UDP
-                // together try it again at about the same time, and one that goes over to its
-                // session has let go of the WebSocket by now.
-                let awaited = st.comes_back(ip, at) || tried;
+                // Asked first, as it counts the return off.
+                let awaited = st.comes_back(ip, at);
                 let last = st
                     .last_connections
                     .iter()
                     .find(|(a, _)| *a == from && !awaited)
                     .map(|(_, t)| *t);
                 match last {
-                    Some(last) if (at - last) * 1000.0 < RECONNECT_DEBOUNCE_MS => {
+                    Some(last)
+                        if (at - last) * 1000.0 < RECONNECT_DEBOUNCE_MS
+                            && !(tried && st.takes_return(ip, at, pages)) =>
+                    {
                         warn!(target: "ws", "Client {ip} reconnecting too quickly ({:.1}ms). Rejecting connection.", (at - last) * 1000.0);
                         true
                     }

@@ -35,6 +35,7 @@ use crate::ws::host::CaptureHandle;
 use crate::ws::link::DisplayLink;
 use crate::ws::protocol::ClientSettings;
 use crate::ws::relay::VideoRelay;
+use crate::ws::server::{MAX_RECENT_CLIENTS, RETURNS_FREE, RETURNS_WINDOW_S};
 use crate::ws::uplink::Gauge;
 
 /// A setting's value as the sanitizer answers for no client value: the operator's, else the
@@ -670,6 +671,12 @@ impl Registry {
             .collect()
     }
 
+    /// How many pages of `ip` are connected.
+    pub fn connected_from(&self, ip: std::net::IpAddr) -> usize {
+        let clients = self.clients.values();
+        clients.filter(|c| c.remote.ip() == ip).count()
+    }
+
     pub fn snapshot(&self) -> Vec<Arc<Client>> {
         self.clients.values().cloned().collect()
     }
@@ -705,6 +712,9 @@ pub struct ServerState {
     /// The pages a switch of the link sends to connect anew, by address, and until when: each
     /// passes the debounce once, or those behind one address would come back one by one.
     pub moving: (HashMap<std::net::IpAddr, usize>, f64),
+    /// The pages let past the debounce as they came back to WebTransport, by address and when,
+    /// oldest first ([`ServerState::takes_return`]).
+    pub returns: VecDeque<(std::net::IpAddr, f64)>,
     pub last_cursor: Option<Json>,
     pub host_output_capacity: Option<i64>,
     /// The monitors of the host, where the displays are those ([`super::host::Display`]).
@@ -744,6 +754,7 @@ impl ServerState {
             keyframe_log_suppressed: HashMap::new(),
             last_connections: VecDeque::new(),
             moving: Default::default(),
+            returns: VecDeque::new(),
             last_cursor: None,
             host_output_capacity: None,
             host_monitor_count: None,
@@ -759,6 +770,24 @@ impl ServerState {
         let (pages, until) = &mut self.moving;
         let left = pages.get_mut(&ip).filter(|left| **left > 0 && at < *until);
         left.map(|left| *left -= 1).is_some()
+    }
+
+    /// Whether a page of `ip` that tried its session first passes the debounce at `at`: one that
+    /// goes over to its session has let go of the WebSocket by then, and those of an address that
+    /// lost UDP together try it again at about the same time. That it tried is the page's word
+    /// alone, so [`RETURNS_FREE`] pass in [`RETURNS_WINDOW_S`], and one more for each of the
+    /// `pages` the address has connected.
+    pub fn takes_return(&mut self, ip: std::net::IpAddr, at: f64, pages: usize) -> bool {
+        self.returns.retain(|(_, t)| at - t < RETURNS_WINDOW_S);
+        let passed = self.returns.iter().filter(|(a, _)| *a == ip).count();
+        if passed >= RETURNS_FREE + pages {
+            return false;
+        }
+        self.returns.push_back((ip, at));
+        if self.returns.len() > MAX_RECENT_CLIENTS {
+            self.returns.pop_front();
+        }
+        true
     }
 
     /// Whether a switch of the link sends the pages of `ip` to connect anew at `at`: one that
