@@ -48,27 +48,30 @@ impl ClickThrough {
     /// Updates the window's OS input region to `rects` (physical pixel `(x, y, w, h)` tuples), or
     /// restores full-window input when `rects` is `None`.
     ///
-    /// Skips the OS call whenever the requested region matches what was last applied.
-    pub fn apply(&mut self, window: &Window, rects: Option<&[(i32, i32, i32, i32)]>) {
+    /// Skips the OS call whenever the requested region matches what was last applied. Returns
+    /// `true` when a new region was submitted to the host windowing system (callers on Wayland
+    /// should request a redraw so the draw thread's swap commits the double-buffered input region).
+    pub fn apply(&mut self, window: &Window, rects: Option<&[(i32, i32, i32, i32)]>) -> bool {
         match (self.applied.as_deref(), rects) {
-            (None, None) => return,
-            (Some(prev), Some(next)) if prev == next => return,
+            (None, None) => return false,
+            (Some(prev), Some(next)) if prev == next => return false,
             _ => {}
         }
         if let Err(err) = apply_platform(window, rects) {
             log::debug!(target: "desktop", "click-through input region not updated: {err}");
-            return;
+            return false;
         }
         self.applied = rects.map(<[(i32, i32, i32, i32)]>::to_vec);
         #[cfg(target_os = "macos")]
         if self.applied.is_none() {
             set_macos_ignores_mouse_events(window, false, &mut self.macos_ignoring);
         }
+        true
     }
 
     /// Resets the window back to full-window input if a click-through mask is active.
-    pub fn clear(&mut self, window: &Window) {
-        self.apply(window, None);
+    pub fn clear(&mut self, window: &Window) -> bool {
+        self.apply(window, None)
     }
 
     /// Synchronizes dynamic pointer pass-through on platforms whose hardware compositor layers do
@@ -171,10 +174,13 @@ fn apply_wayland(window: &Window, rects: Option<&[(i32, i32, i32, i32)]>) -> Res
     use wayland_client::protocol::wl_compositor::WlCompositor;
 
     let asked = crate::compositor::Asked::of(window)?;
+    // `wl_surface.set_input_region` is double-buffered state latched by the next surface commit.
+    // Never call `wl_surface.commit()` from the main thread: the Canvas draw thread owns EGL swaps
+    // on this surface, and a concurrent commit races with `wp_linux_drm_syncobj_surface_v1`
+    // explicit-sync acquire/release points inside `eglSwapBuffers`.
     match rects {
         None => {
             asked.surface.set_input_region(None);
-            asked.surface.commit();
         }
         Some(slice) => {
             let compositor: WlCompositor = asked.bind()?;
@@ -210,7 +216,6 @@ fn apply_wayland(window: &Window, rects: Option<&[(i32, i32, i32, i32)]>) -> Res
             }
             asked.surface.set_input_region(Some(&region));
             region.destroy();
-            asked.surface.commit();
         }
     }
     let _ = asked.sent()?;

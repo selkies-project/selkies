@@ -859,7 +859,9 @@ impl DesktopApp {
                 || self.front.ui.state.modal != ModalKind::None
                 || self.front.mode != FrontMode::Streaming;
             if ui_modal_open {
-                p.click_through.clear(&p.window);
+                if p.click_through.clear(&p.window) {
+                    p.window.request_redraw();
+                }
             } else if let Some(frame) = self.front.latest_video.as_ref()
                 && let Some(mask) = frame.chop.as_deref()
             {
@@ -925,7 +927,9 @@ impl DesktopApp {
                         )
                     })
                     .collect();
-                p.click_through.apply(&p.window, Some(&final_rects));
+                if p.click_through.apply(&p.window, Some(&final_rects)) {
+                    p.window.request_redraw();
+                }
             }
             p.click_through
                 .sync_pointer_passthrough(&p.window, p.mouse_buttons != 0);
@@ -977,7 +981,9 @@ impl DesktopApp {
                         )
                     })
                     .collect();
-                sec.click_through.apply(&sec.window, Some(&final_rects));
+                if sec.click_through.apply(&sec.window, Some(&final_rects)) {
+                    sec.window.request_redraw();
+                }
             }
             sec.click_through
                 .sync_pointer_passthrough(&sec.window, sec.mouse_buttons != 0);
@@ -2848,7 +2854,9 @@ impl ApplicationHandler for DesktopApp {
         if self.front.has_camera() {
             self.front.turn_camera(false);
         }
-        // While the system's connection stands, over which the windows are drawn.
+        // Release Wayland idle-inhibit proxies and windows while the event loop's display
+        // connection is still alive.
+        self.awake.follow(None, self.front.runtime().handle());
         self.secondaries.clear();
         self.leave_primary();
     }
@@ -3034,9 +3042,13 @@ fn run(
         .build()
         .map_err(|e| DesktopError::EventLoop(e.to_string()))?;
     let mut app = DesktopApp::new(config, event_loop.create_proxy())?;
-    event_loop
-        .run_app(&mut app)
-        .map_err(|e| DesktopError::EventLoop(e.to_string()))?;
+    let run_result = event_loop.run_app(&mut app);
+    // Drop foreign Wayland proxies (idle inhibitor) and windows before `event_loop` disconnects
+    // its display on return, even if `run_app` exited with a protocol error without `exiting()`.
+    app.awake.follow(None, app.front.runtime().handle());
+    app.secondaries.clear();
+    app.leave_primary();
+    run_result.map_err(|e| DesktopError::EventLoop(e.to_string()))?;
     if app.windowless {
         return Err(DesktopError::EventLoop(
             "the system made no window; the log says why".to_owned(),
