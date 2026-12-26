@@ -25,6 +25,11 @@
 //! 4. **Hover chrome pass**: uploads and alpha-blends the optional top-edge floating hover bar at
 //!    physical `(0, 0)` only when `chrome_rgba` is present and non-empty.
 //!
+//! During an active Hub-to-session zoom transition ([`GlPresentFrame::video_zoom`] is `Some`),
+//! [`GlPresenter::present`] reorders composition to `Hub UI -> darkening scrim -> rounded video
+//! card` so the live stream (or cached session preview) morphs smoothly out of or back into its
+//! originating Hub tile with hardware SDF rounded corners and a subtle shell-accent rim highlight.
+//!
 //! Software-emulated OpenGL drivers (`llvmpipe`, `softpipe`, `swrast`, `SwiftShader`, and
 //! `Microsoft Basic Render`) are rejected during [`GlPresenter::new`] so [`crate::desktop`]
 //! transparently falls back to its pure-CPU `softbuffer` presenter without software GL overhead.
@@ -69,34 +74,78 @@ const UI_ATTRIBS: [(u32, usize); 5] = [
 /// Deep slate canvas clear color (`#0B0F19`) behind letterbox pillars and idle sessions.
 const CANVAS_CLEAR_RGBA: [f32; 4] = [11.0 / 255.0, 15.0 / 255.0, 25.0 / 255.0, 1.0];
 
-/// Textured screen-space quad vertex shader shared by video, still overlay, and hover chrome.
+/// Textured screen-space quad vertex shader shared by video, still overlay, scrim, and hover chrome.
 const QUAD_VERT_BODY: &str = r"
 uniform vec2 u_fb_size;
 uniform vec4 u_dst_rect;
+uniform vec4 u_uv_rect;
 
 out vec2 v_uv;
+out vec2 v_local;
 
 void main() {
     vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
     vec2 pos = u_dst_rect.xy + corner * u_dst_rect.zw;
     vec2 ndc = (pos / max(u_fb_size, vec2(1.0))) * 2.0 - 1.0;
     gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
-    v_uv = corner;
+    v_local = corner;
+    v_uv = mix(u_uv_rect.xy, u_uv_rect.zw, corner);
 }
 ";
 
-/// Textured screen-space quad fragment shader supporting opaque video and straight-alpha layers.
+/// Textured screen-space quad fragment shader supporting opaque video, straight-alpha layers,
+/// solid darkening scrims, and optional SDF rounded-corner clipping with an anti-aliased rim glow.
 const QUAD_FRAG_BODY: &str = r"
 uniform sampler2D u_tex;
 uniform float u_force_opaque;
+uniform vec2 u_rect_size;
+uniform float u_corner_radius;
+uniform float u_opacity;
+uniform vec4 u_border_color;
+uniform float u_border_width;
+uniform vec4 u_solid_color;
 
 in vec2 v_uv;
+in vec2 v_local;
 
 out vec4 frag_color;
 
+float quad_sdf_rounded_box(vec2 p, vec2 half_size, float radius) {
+    float r = clamp(radius, 0.0, min(half_size.x, half_size.y));
+    vec2 q = abs(p) - half_size + vec2(r);
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
 void main() {
-    vec4 sampled = texture(u_tex, v_uv);
-    frag_color = vec4(sampled.rgb, mix(sampled.a, 1.0, u_force_opaque));
+    vec4 base;
+    if (u_solid_color.a > 0.0) {
+        base = u_solid_color;
+    } else {
+        vec4 sampled = texture(u_tex, v_uv);
+        base = vec4(sampled.rgb, mix(sampled.a, 1.0, u_force_opaque));
+    }
+
+    vec3 rgb = base.rgb;
+    float alpha = base.a * clamp(u_opacity, 0.0, 1.0);
+    float edge_cov = 1.0;
+
+    if (u_corner_radius > 0.001 || u_border_width > 0.001) {
+        vec2 size = max(u_rect_size, vec2(1.0));
+        vec2 half_size = size * 0.5;
+        vec2 p = (v_local - 0.5) * size;
+        float d = quad_sdf_rounded_box(p, half_size, u_corner_radius);
+        float aa = max(fwidth(d), 0.75);
+        edge_cov = clamp(0.5 - d / aa, 0.0, 1.0);
+        if (edge_cov <= 0.001) discard;
+
+        if (u_border_width > 0.001 && u_border_color.a > 0.001) {
+            float inner_cov = clamp(0.5 - (d + u_border_width) / aa, 0.0, 1.0);
+            float rim = clamp(edge_cov - inner_cov, 0.0, 1.0) * u_border_color.a;
+            rgb = mix(rgb, u_border_color.rgb, rim);
+        }
+    }
+
+    frag_color = vec4(rgb, alpha * edge_cov);
 }
 ";
 
@@ -531,6 +580,128 @@ fn env_disables_gl() -> bool {
     })
 }
 
+/// Animated GPU zoom-in / zoom-out video card transform layered above the fading Session Hub.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoZoomState {
+    /// Target video card rectangle `[x, y, w, h]` in logical UI coordinates.
+    pub dst_rect_logical: [f32; 4],
+    /// Corner rounding radius in logical pixels (`18.0 -> 0.0` on zoom-in, `0.0 -> 18.0` on zoom-out).
+    pub corner_radius_logical: f32,
+    /// Overall card opacity in `[0.0, 1.0]`.
+    pub opacity: f32,
+    /// Fullscreen darkening scrim opacity in `[0.0, 1.0]` rendered between the Hub and the card.
+    pub scrim_alpha: f32,
+    /// Subtle shell accent rim highlight color `[r, g, b, a]` in normalized `0.0..=1.0` RGBA.
+    pub accent_rgba: [f32; 4],
+}
+
+impl VideoZoomState {
+    /// Converts [`Self::dst_rect_logical`] into physical framebuffer pixel coordinates `[x, y, w, h]`.
+    #[must_use]
+    pub fn physical_rect(&self, logical_size: (u32, u32), fb_size: (u32, u32)) -> [f32; 4] {
+        let (fb_w, fb_h) = fb_size;
+        if fb_w == 0 || fb_h == 0 {
+            return [0.0; 4];
+        }
+        let scale_x = f64::from(fb_w) / f64::from(logical_size.0.max(1));
+        let scale_y = f64::from(fb_h) / f64::from(logical_size.1.max(1));
+        let clean = |v: f32| if v.is_finite() { f64::from(v) } else { 0.0 };
+        let x = (clean(self.dst_rect_logical[0]) * scale_x) as f32;
+        let y = (clean(self.dst_rect_logical[1]) * scale_y) as f32;
+        let w = (clean(self.dst_rect_logical[2]).max(0.0) * scale_x) as f32;
+        let h = (clean(self.dst_rect_logical[3]).max(0.0) * scale_y) as f32;
+        [x, y, w, h]
+    }
+
+    /// Converts [`Self::corner_radius_logical`] into physical pixels clamped to half the minimum
+    /// physical card dimension.
+    #[must_use]
+    pub fn clamped_corner_radius_px(
+        &self,
+        logical_size: (u32, u32),
+        fb_size: (u32, u32),
+        phys_rect: [f32; 4],
+    ) -> f32 {
+        let scale_x = f64::from(fb_size.0) / f64::from(logical_size.0.max(1));
+        let scale_y = f64::from(fb_size.1) / f64::from(logical_size.1.max(1));
+        let scale = ((scale_x + scale_y) * 0.5) as f32;
+        let raw_px = if self.corner_radius_logical.is_finite() {
+            self.corner_radius_logical * scale.max(0.0)
+        } else {
+            0.0
+        };
+        let max_radius = phys_rect[2].max(0.0).min(phys_rect[3].max(0.0)) * 0.5;
+        raw_px.clamp(0.0, max_radius)
+    }
+
+    /// Returns [`Self::opacity`] clamped safely into `[0.0, 1.0]`.
+    #[must_use]
+    pub fn clamped_opacity(&self) -> f32 {
+        if self.opacity.is_finite() {
+            self.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Returns [`Self::scrim_alpha`] clamped safely into `[0.0, 1.0]`.
+    #[must_use]
+    pub fn clamped_scrim_alpha(&self) -> f32 {
+        if self.scrim_alpha.is_finite() {
+            self.scrim_alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns [`Self::accent_rgba`] with every channel clamped safely into `[0.0, 1.0]`.
+    #[must_use]
+    pub fn clamped_accent_rgba(&self) -> [f32; 4] {
+        let clamp_ch = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        [
+            clamp_ch(self.accent_rgba[0]),
+            clamp_ch(self.accent_rgba[1]),
+            clamp_ch(self.accent_rgba[2]),
+            clamp_ch(self.accent_rgba[3]),
+        ]
+    }
+}
+
+/// Computes normalized texture UV crop `[u0, v0, u1, v1]` that cover-fills a destination
+/// rectangle of `(dst_w, dst_h)` without distorting a source image of `(src_w, src_h)`.
+#[must_use]
+pub fn compute_cover_uv(dst_w: f32, dst_h: f32, src_w: u32, src_h: u32) -> [f32; 4] {
+    if !dst_w.is_finite()
+        || !dst_h.is_finite()
+        || dst_w <= 0.0
+        || dst_h <= 0.0
+        || src_w == 0
+        || src_h == 0
+    {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let dst_aspect = f64::from(dst_w) / f64::from(dst_h);
+    let src_aspect = f64::from(src_w) / f64::from(src_h);
+    if (src_aspect - dst_aspect).abs() < 1e-4 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    if src_aspect > dst_aspect {
+        let visible_u = (dst_aspect / src_aspect).clamp(0.0, 1.0);
+        let pad_u = ((1.0 - visible_u) * 0.5) as f32;
+        [pad_u, 0.0, 1.0 - pad_u, 1.0]
+    } else {
+        let visible_v = (src_aspect / dst_aspect).clamp(0.0, 1.0);
+        let pad_v = ((1.0 - visible_v) * 0.5) as f32;
+        [0.0, pad_v, 1.0, 1.0 - pad_v]
+    }
+}
+
 /// All inputs submitted to [`GlPresenter::present`] for one hardware-accelerated composition pass.
 #[derive(Clone, Copy, Debug)]
 pub struct GlPresentFrame<'a> {
@@ -550,6 +721,35 @@ pub struct GlPresentFrame<'a> {
     pub ui_frame: Option<&'a UiFrame>,
     /// Optional straight-RGBA8 top-edge hover chrome bar drawn at physical `(0, 0)`.
     pub chrome_rgba: Option<RgbaImageRef<'a>>,
+    /// Optional animated Hub-to-session zoom card state. When `Some`, the Hub UI renders behind a
+    /// darkening scrim and the rounded-corner video quad renders on top.
+    pub video_zoom: Option<VideoZoomState>,
+}
+
+/// Screen-space quad draw styling passed to [`GlPresenter::draw_quad`].
+#[derive(Clone, Copy, Debug)]
+struct QuadDrawStyle {
+    uv_rect: [f32; 4],
+    force_opaque: bool,
+    corner_radius: f32,
+    opacity: f32,
+    border_color: [f32; 4],
+    border_width: f32,
+    solid_color: [f32; 4],
+}
+
+impl Default for QuadDrawStyle {
+    fn default() -> Self {
+        Self {
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            force_opaque: false,
+            corner_radius: 0.0,
+            opacity: 1.0,
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            solid_color: [0.0; 4],
+        }
+    }
 }
 
 /// Cached GPU texture entry owned by the instanced UI pipeline.
@@ -560,6 +760,21 @@ struct UiGlTexture {
     has_mipmaps: bool,
 }
 
+/// Cached uniform locations for the shared screen-space quad program.
+struct QuadUniforms {
+    fb_size: Option<glow::UniformLocation>,
+    dst_rect: Option<glow::UniformLocation>,
+    uv_rect: Option<glow::UniformLocation>,
+    tex: Option<glow::UniformLocation>,
+    force_opaque: Option<glow::UniformLocation>,
+    rect_size: Option<glow::UniformLocation>,
+    corner_radius: Option<glow::UniformLocation>,
+    opacity: Option<glow::UniformLocation>,
+    border_color: Option<glow::UniformLocation>,
+    border_width: Option<glow::UniformLocation>,
+    solid_color: Option<glow::UniformLocation>,
+}
+
 /// Hardware-accelerated OpenGL / OpenGL ES window presenter hosting video blitting, lossless still
 /// overlay blending, six-kind instanced `selkies-ui` rendering, and floating hover chrome.
 pub struct GlPresenter {
@@ -568,10 +783,7 @@ pub struct GlPresenter {
     version_string: String,
     surface_size: (u32, u32),
     quad_program: glow::Program,
-    quad_fb_size_loc: Option<glow::UniformLocation>,
-    quad_dst_rect_loc: Option<glow::UniformLocation>,
-    quad_tex_loc: Option<glow::UniformLocation>,
-    quad_force_opaque_loc: Option<glow::UniformLocation>,
+    quad_uniforms: QuadUniforms,
     quad_vao: glow::VertexArray,
     video_tex: glow::Texture,
     video_tex_size: (u32, u32),
@@ -701,10 +913,7 @@ impl GlPresenter {
         // in `Drop` (or on early initialization error).
         let (
             quad_program,
-            quad_fb_size_loc,
-            quad_dst_rect_loc,
-            quad_tex_loc,
-            quad_force_opaque_loc,
+            quad_uniforms,
             quad_vao,
             video_tex,
             still_tex,
@@ -724,10 +933,19 @@ impl GlPresenter {
                 }
             };
 
-            let quad_fb_size_loc = gl.get_uniform_location(quad_program, "u_fb_size");
-            let quad_dst_rect_loc = gl.get_uniform_location(quad_program, "u_dst_rect");
-            let quad_tex_loc = gl.get_uniform_location(quad_program, "u_tex");
-            let quad_force_opaque_loc = gl.get_uniform_location(quad_program, "u_force_opaque");
+            let quad_uniforms = QuadUniforms {
+                fb_size: gl.get_uniform_location(quad_program, "u_fb_size"),
+                dst_rect: gl.get_uniform_location(quad_program, "u_dst_rect"),
+                uv_rect: gl.get_uniform_location(quad_program, "u_uv_rect"),
+                tex: gl.get_uniform_location(quad_program, "u_tex"),
+                force_opaque: gl.get_uniform_location(quad_program, "u_force_opaque"),
+                rect_size: gl.get_uniform_location(quad_program, "u_rect_size"),
+                corner_radius: gl.get_uniform_location(quad_program, "u_corner_radius"),
+                opacity: gl.get_uniform_location(quad_program, "u_opacity"),
+                border_color: gl.get_uniform_location(quad_program, "u_border_color"),
+                border_width: gl.get_uniform_location(quad_program, "u_border_width"),
+                solid_color: gl.get_uniform_location(quad_program, "u_solid_color"),
+            };
 
             let ui_viewport_loc = gl.get_uniform_location(ui_program, "u_viewport");
             let ui_tex_loc = gl.get_uniform_location(ui_program, "u_tex");
@@ -753,10 +971,7 @@ impl GlPresenter {
 
             (
                 quad_program,
-                quad_fb_size_loc,
-                quad_dst_rect_loc,
-                quad_tex_loc,
-                quad_force_opaque_loc,
+                quad_uniforms,
                 quad_vao,
                 video_tex,
                 still_tex,
@@ -779,10 +994,7 @@ impl GlPresenter {
             version_string,
             surface_size: (init_w.get(), init_h.get()),
             quad_program,
-            quad_fb_size_loc,
-            quad_dst_rect_loc,
-            quad_tex_loc,
-            quad_force_opaque_loc,
+            quad_uniforms,
             quad_vao,
             video_tex,
             video_tex_size: (0, 0),
@@ -868,24 +1080,66 @@ impl GlPresenter {
             );
             self.gl.clear(glow::COLOR_BUFFER_BIT);
 
-            // 1. Video & lossless PNG still-screen overlay GPU pass.
-            self.draw_video_and_still(
-                frame.video_rgba,
-                frame.still_overlay,
-                frame.fb_width,
-                frame.fb_height,
-            );
+            if let Some(zoom) = frame.video_zoom {
+                // Pass 1: Render the fading/blooming themed Hub UI first behind the zooming card.
+                if let Some(ui) = frame.ui_frame {
+                    self.draw_ui_frame(
+                        ui,
+                        (frame.logical_width, frame.logical_height),
+                        (frame.fb_width, frame.fb_height),
+                    );
+                }
 
-            // 2. Instanced six-kind `UiFrame` GPU pass (zero draw calls when `frame.is_empty()`).
-            if let Some(ui) = frame.ui_frame {
-                self.draw_ui_frame(
-                    ui,
+                // Pass 2: Fullscreen darkening scrim between the Hub and the zooming video card.
+                let scrim_alpha = zoom.clamped_scrim_alpha();
+                if scrim_alpha > 0.001 {
+                    self.gl.disable(glow::SCISSOR_TEST);
+                    self.gl.enable(glow::BLEND);
+                    self.gl.blend_func_separate(
+                        glow::SRC_ALPHA,
+                        glow::ONE_MINUS_SRC_ALPHA,
+                        glow::ZERO,
+                        glow::ONE,
+                    );
+                    self.draw_quad(
+                        None,
+                        [0.0, 0.0, frame.fb_width as f32, frame.fb_height as f32],
+                        frame.fb_width,
+                        frame.fb_height,
+                        QuadDrawStyle {
+                            solid_color: [0.02, 0.03, 0.06, scrim_alpha],
+                            ..QuadDrawStyle::default()
+                        },
+                    );
+                }
+
+                // Pass 3: Rounded-corner live GPU video (or preview) card with accent rim glow.
+                self.draw_zoomed_video_card(
+                    zoom,
+                    frame.video_rgba,
+                    frame.still_overlay,
                     (frame.logical_width, frame.logical_height),
                     (frame.fb_width, frame.fb_height),
                 );
+            } else {
+                // Standard 4-pass order: Video -> Still -> In-session UI -> Hover Chrome.
+                self.draw_video_and_still(
+                    frame.video_rgba,
+                    frame.still_overlay,
+                    frame.fb_width,
+                    frame.fb_height,
+                );
+
+                if let Some(ui) = frame.ui_frame {
+                    self.draw_ui_frame(
+                        ui,
+                        (frame.logical_width, frame.logical_height),
+                        (frame.fb_width, frame.fb_height),
+                    );
+                }
             }
 
-            // 3. Optional top-edge hover chrome bar GPU pass.
+            // Optional top-edge hover chrome bar GPU pass.
             if let Some(chrome) = frame.chrome_rgba
                 && chrome.width > 0
                 && chrome.height > 0
@@ -914,6 +1168,169 @@ impl GlPresenter {
         self.context
             .make_current(&self.surface)
             .map_err(|err| format!("failed to make OpenGL context current: {err}"))
+    }
+
+    /// Uploads and draws the rounded-corner zooming video card (or dark accented placeholder card
+    /// when no video or preview texture is available yet) during a Hub-to-session zoom transition.
+    ///
+    /// # Safety
+    /// The OpenGL context owned by `self` must be current on the calling thread.
+    unsafe fn draw_zoomed_video_card(
+        &mut self,
+        zoom: VideoZoomState,
+        video_rgba: Option<RgbaImageRef<'_>>,
+        still_overlay: Option<&StillOverlayCompositor>,
+        logical_size: (u32, u32),
+        fb_size: (u32, u32),
+    ) {
+        let dst_rect = zoom.physical_rect(logical_size, fb_size);
+        if dst_rect[2] < 1.0 || dst_rect[3] < 1.0 {
+            return;
+        }
+        let opacity = zoom.clamped_opacity();
+        if opacity <= 0.001 {
+            return;
+        }
+        let corner_radius = zoom.clamped_corner_radius_px(logical_size, fb_size, dst_rect);
+        let accent = zoom.clamped_accent_rgba();
+        let scale = ((f64::from(fb_size.0) / f64::from(logical_size.0.max(1))
+            + f64::from(fb_size.1) / f64::from(logical_size.1.max(1)))
+            * 0.5) as f32;
+        let max_border = dst_rect[2].min(dst_rect[3]) * 0.25;
+        let border_width = if corner_radius > 0.25 && accent[3] > 0.001 {
+            (1.5 * scale.max(1.0)).min(max_border)
+        } else {
+            0.0
+        };
+
+        // SAFETY: caller guarantees `self.gl` context is current.
+        unsafe {
+            self.gl.disable(glow::SCISSOR_TEST);
+            self.gl.enable(glow::BLEND);
+            self.gl.blend_func_separate(
+                glow::SRC_ALPHA,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ZERO,
+                glow::ONE,
+            );
+
+            if let Some(vid) = video_rgba
+                && vid.width > 0
+                && vid.height > 0
+                && has_rgba_bytes(vid)
+            {
+                upload_rgba_texture(
+                    &self.gl,
+                    self.video_tex,
+                    &mut self.video_tex_size,
+                    vid.width,
+                    vid.height,
+                    vid.pixels,
+                );
+                let uv_rect = compute_cover_uv(dst_rect[2], dst_rect[3], vid.width, vid.height);
+                let has_still = self.prepare_still_texture(still_overlay);
+                let video_border_w = if has_still { 0.0 } else { border_width };
+                self.draw_quad(
+                    Some(self.video_tex),
+                    dst_rect,
+                    fb_size.0,
+                    fb_size.1,
+                    QuadDrawStyle {
+                        uv_rect,
+                        force_opaque: true,
+                        corner_radius,
+                        opacity,
+                        border_color: accent,
+                        border_width: video_border_w,
+                        solid_color: [0.0; 4],
+                    },
+                );
+
+                if has_still {
+                    self.draw_quad(
+                        Some(self.still_tex),
+                        dst_rect,
+                        fb_size.0,
+                        fb_size.1,
+                        QuadDrawStyle {
+                            uv_rect,
+                            force_opaque: false,
+                            corner_radius,
+                            opacity,
+                            border_color: accent,
+                            border_width,
+                            solid_color: [0.0; 4],
+                        },
+                    );
+                }
+            } else {
+                self.draw_quad(
+                    None,
+                    dst_rect,
+                    fb_size.0,
+                    fb_size.1,
+                    QuadDrawStyle {
+                        uv_rect: [0.0, 0.0, 1.0, 1.0],
+                        force_opaque: true,
+                        corner_radius,
+                        opacity,
+                        border_color: accent,
+                        border_width,
+                        solid_color: CANVAS_CLEAR_RGBA,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Uploads the active lossless PNG still-screen overlay into `self.still_tex` when dirty,
+    /// returning `true` if a valid still texture is ready to blend.
+    ///
+    /// # Safety
+    /// The OpenGL context owned by `self` must be current on the calling thread.
+    unsafe fn prepare_still_texture(
+        &mut self,
+        still_overlay: Option<&StillOverlayCompositor>,
+    ) -> bool {
+        let Some(still) = still_overlay else {
+            return false;
+        };
+        if !still.has_active_overlay() {
+            return false;
+        }
+        let (sw, sh) = still.dimensions();
+        if sw == 0 || sh == 0 {
+            return false;
+        }
+        let stamp = still.last_stamp();
+        let active_count = still.active_pixel_count();
+        let still_dirty = self.still_last_stamp != Some(stamp)
+            || self.still_last_active_count != active_count
+            || self.still_tex_size != (sw, sh);
+        if still_dirty {
+            let byte_len = (sw as usize).saturating_mul(sh as usize).saturating_mul(4);
+            self.still_rgba_scratch.clear();
+            self.still_rgba_scratch.resize(byte_len, 0);
+            if still
+                .composite_onto(&mut self.still_rgba_scratch, sw, sh)
+                .is_ok()
+            {
+                // SAFETY: caller guarantees `self.gl` context is current.
+                unsafe {
+                    upload_rgba_texture(
+                        &self.gl,
+                        self.still_tex,
+                        &mut self.still_tex_size,
+                        sw,
+                        sh,
+                        &self.still_rgba_scratch,
+                    );
+                }
+                self.still_last_stamp = Some(stamp);
+                self.still_last_active_count = active_count;
+            }
+        }
+        self.still_tex_size.0 > 0 && self.still_tex_size.1 > 0
     }
 
     /// Uploads and draws the letterboxed video frame and optional still-screen overlay.
@@ -950,54 +1367,15 @@ impl GlPresenter {
             self.gl.disable(glow::BLEND);
             self.draw_textured_quad(self.video_tex, dst_rect, fb_width, fb_height, true);
 
-            if let Some(still) = still_overlay
-                && still.has_active_overlay()
-            {
-                let (sw, sh) = still.dimensions();
-                if sw > 0 && sh > 0 {
-                    let stamp = still.last_stamp();
-                    let active_count = still.active_pixel_count();
-                    let still_dirty = self.still_last_stamp != Some(stamp)
-                        || self.still_last_active_count != active_count
-                        || self.still_tex_size != (sw, sh);
-                    if still_dirty {
-                        let byte_len = (sw as usize).saturating_mul(sh as usize).saturating_mul(4);
-                        self.still_rgba_scratch.clear();
-                        self.still_rgba_scratch.resize(byte_len, 0);
-                        if still
-                            .composite_onto(&mut self.still_rgba_scratch, sw, sh)
-                            .is_ok()
-                        {
-                            upload_rgba_texture(
-                                &self.gl,
-                                self.still_tex,
-                                &mut self.still_tex_size,
-                                sw,
-                                sh,
-                                &self.still_rgba_scratch,
-                            );
-                            self.still_last_stamp = Some(stamp);
-                            self.still_last_active_count = active_count;
-                        }
-                    }
-
-                    if self.still_tex_size.0 > 0 && self.still_tex_size.1 > 0 {
-                        self.gl.enable(glow::BLEND);
-                        self.gl.blend_func_separate(
-                            glow::SRC_ALPHA,
-                            glow::ONE_MINUS_SRC_ALPHA,
-                            glow::ZERO,
-                            glow::ONE,
-                        );
-                        self.draw_textured_quad(
-                            self.still_tex,
-                            dst_rect,
-                            fb_width,
-                            fb_height,
-                            false,
-                        );
-                    }
-                }
+            if self.prepare_still_texture(still_overlay) {
+                self.gl.enable(glow::BLEND);
+                self.gl.blend_func_separate(
+                    glow::SRC_ALPHA,
+                    glow::ONE_MINUS_SRC_ALPHA,
+                    glow::ZERO,
+                    glow::ONE,
+                );
+                self.draw_textured_quad(self.still_tex, dst_rect, fb_width, fb_height, false);
             }
         }
     }
@@ -1035,7 +1413,7 @@ impl GlPresenter {
         }
     }
 
-    /// Issues one screen-space textured quad draw call.
+    /// Issues one unrounded screen-space textured quad draw call.
     ///
     /// # Safety
     /// The OpenGL context owned by `self` must be current on the calling thread.
@@ -1049,26 +1427,88 @@ impl GlPresenter {
     ) {
         // SAFETY: caller guarantees `self.gl` context is current.
         unsafe {
+            self.draw_quad(
+                Some(tex),
+                dst_rect,
+                fb_width,
+                fb_height,
+                QuadDrawStyle {
+                    force_opaque,
+                    ..QuadDrawStyle::default()
+                },
+            );
+        }
+    }
+
+    /// Issues one screen-space quad draw call with optional texture, UV crop, rounded-corner SDF
+    /// clipping, rim highlight, or solid scrim color.
+    ///
+    /// # Safety
+    /// The OpenGL context owned by `self` must be current on the calling thread.
+    unsafe fn draw_quad(
+        &self,
+        tex: Option<glow::Texture>,
+        dst_rect: [f32; 4],
+        fb_width: u32,
+        fb_height: u32,
+        style: QuadDrawStyle,
+    ) {
+        // SAFETY: caller guarantees `self.gl` context is current.
+        unsafe {
             self.gl.use_program(Some(self.quad_program));
             self.gl.uniform_2_f32(
-                self.quad_fb_size_loc.as_ref(),
+                self.quad_uniforms.fb_size.as_ref(),
                 fb_width as f32,
                 fb_height as f32,
             );
             self.gl.uniform_4_f32(
-                self.quad_dst_rect_loc.as_ref(),
+                self.quad_uniforms.dst_rect.as_ref(),
                 dst_rect[0],
                 dst_rect[1],
                 dst_rect[2],
                 dst_rect[3],
             );
-            self.gl.uniform_1_i32(self.quad_tex_loc.as_ref(), 0);
+            self.gl.uniform_4_f32(
+                self.quad_uniforms.uv_rect.as_ref(),
+                style.uv_rect[0],
+                style.uv_rect[1],
+                style.uv_rect[2],
+                style.uv_rect[3],
+            );
+            self.gl.uniform_1_i32(self.quad_uniforms.tex.as_ref(), 0);
             self.gl.uniform_1_f32(
-                self.quad_force_opaque_loc.as_ref(),
-                if force_opaque { 1.0 } else { 0.0 },
+                self.quad_uniforms.force_opaque.as_ref(),
+                if style.force_opaque { 1.0 } else { 0.0 },
+            );
+            self.gl.uniform_2_f32(
+                self.quad_uniforms.rect_size.as_ref(),
+                dst_rect[2],
+                dst_rect[3],
+            );
+            self.gl.uniform_1_f32(
+                self.quad_uniforms.corner_radius.as_ref(),
+                style.corner_radius,
+            );
+            self.gl
+                .uniform_1_f32(self.quad_uniforms.opacity.as_ref(), style.opacity);
+            self.gl.uniform_4_f32(
+                self.quad_uniforms.border_color.as_ref(),
+                style.border_color[0],
+                style.border_color[1],
+                style.border_color[2],
+                style.border_color[3],
+            );
+            self.gl
+                .uniform_1_f32(self.quad_uniforms.border_width.as_ref(), style.border_width);
+            self.gl.uniform_4_f32(
+                self.quad_uniforms.solid_color.as_ref(),
+                style.solid_color[0],
+                style.solid_color[1],
+                style.solid_color[2],
+                style.solid_color[3],
             );
             self.gl.active_texture(glow::TEXTURE0);
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            self.gl.bind_texture(glow::TEXTURE_2D, tex);
             self.gl.bind_vertex_array(Some(self.quad_vao));
             self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         }
@@ -1792,5 +2232,87 @@ mod tests {
         assert!(!is_software_gl_renderer(
             "Mesa Intel(R) Xe Graphics (TGL GT2)"
         ));
+    }
+
+    #[test]
+    fn video_zoom_state_converts_logical_rect_to_physical_pixels() {
+        let zoom = VideoZoomState {
+            dst_rect_logical: [100.0, 50.0, 320.0, 180.0],
+            corner_radius_logical: 18.0,
+            opacity: 0.9,
+            scrim_alpha: 0.45,
+            accent_rgba: [0.0, 0.9, 1.0, 0.7],
+        };
+
+        // 1x DPI preserves coordinates verbatim.
+        assert_eq!(
+            zoom.physical_rect((1280, 800), (1280, 800)),
+            [100.0, 50.0, 320.0, 180.0]
+        );
+        // 2x HiDPI scales all four components cleanly.
+        assert_eq!(
+            zoom.physical_rect((1280, 800), (2560, 1600)),
+            [200.0, 100.0, 640.0, 360.0]
+        );
+        // Zero framebuffer produces empty rect.
+        assert_eq!(zoom.physical_rect((1280, 800), (0, 800)), [0.0; 4]);
+    }
+
+    #[test]
+    fn video_zoom_state_clamps_corner_radius_opacity_scrim_and_accent() {
+        let oversized = VideoZoomState {
+            dst_rect_logical: [0.0, 0.0, 40.0, 20.0],
+            corner_radius_logical: 50.0,
+            opacity: 1.8,
+            scrim_alpha: -0.25,
+            accent_rgba: [2.0, -0.5, f32::NAN, 0.5],
+        };
+        let phys = oversized.physical_rect((1000, 500), (2000, 1000));
+        assert_eq!(phys, [0.0, 0.0, 80.0, 40.0]);
+        // Radius clamps to half of the shorter physical side (40 / 2 = 20).
+        assert_eq!(
+            oversized.clamped_corner_radius_px((1000, 500), (2000, 1000), phys),
+            20.0
+        );
+        assert_eq!(oversized.clamped_opacity(), 1.0);
+        assert_eq!(oversized.clamped_scrim_alpha(), 0.0);
+        assert_eq!(oversized.clamped_accent_rgba(), [1.0, 0.0, 0.0, 0.5]);
+
+        let non_finite = VideoZoomState {
+            dst_rect_logical: [f32::NAN, f32::INFINITY, -10.0, 30.0],
+            corner_radius_logical: f32::NAN,
+            opacity: f32::NAN,
+            scrim_alpha: f32::INFINITY,
+            accent_rgba: [0.2, 0.4, 0.6, 0.8],
+        };
+        let deg_phys = non_finite.physical_rect((100, 100), (100, 100));
+        assert_eq!(deg_phys, [0.0, 0.0, 0.0, 30.0]);
+        assert_eq!(
+            non_finite.clamped_corner_radius_px((100, 100), (100, 100), deg_phys),
+            0.0
+        );
+        assert_eq!(non_finite.clamped_opacity(), 1.0);
+        assert_eq!(non_finite.clamped_scrim_alpha(), 0.0);
+    }
+
+    #[test]
+    fn compute_cover_uv_preserves_aspect_ratio_without_distortion() {
+        // Identical aspect ratio uses full texture coordinates.
+        assert_eq!(
+            compute_cover_uv(320.0, 180.0, 1920, 1080),
+            [0.0, 0.0, 1.0, 1.0]
+        );
+
+        // Wider 16:9 source in a 1:1 square destination crops horizontally.
+        let wide = compute_cover_uv(200.0, 200.0, 1600, 900);
+        assert!(wide[0] > 0.2 && wide[2] < 0.8);
+        assert_eq!(wide[1], 0.0);
+        assert_eq!(wide[3], 1.0);
+
+        // Taller 4:3 source in a 16:9 destination crops vertically.
+        let tall = compute_cover_uv(320.0, 180.0, 800, 600);
+        assert_eq!(tall[0], 0.0);
+        assert_eq!(tall[2], 1.0);
+        assert!(tall[1] > 0.1 && tall[3] < 0.9);
     }
 }

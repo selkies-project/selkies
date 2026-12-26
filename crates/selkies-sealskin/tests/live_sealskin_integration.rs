@@ -62,9 +62,27 @@ async fn live_sealskin_app_key_catalog_launch_handoff_and_stream_decode() {
     println!("SealSkin catalog ({} apps):", apps.len());
     for app in &apps {
         println!(
-            "  - id={:?} name={:?} category={:?} image={:?}",
-            app.id, app.name, app.category, app.image
+            "  - id={:?} name={:?} category={:?} logo={:?} nvenc={} dri3={} url={}",
+            app.id,
+            app.name,
+            app.category,
+            app.icon,
+            app.nvidia_support,
+            app.dri3_support,
+            app.supports_url
         );
+        if let Some(logo_path) = app.icon.as_deref() {
+            let logo_bytes = client
+                .fetch_asset(logo_path)
+                .await
+                .expect("fetch_asset for SealSkin app logo");
+            assert!(
+                !logo_bytes.is_empty(),
+                "expected non-empty logo bytes for {}",
+                app.name
+            );
+            println!("    fetched logo {logo_path}: {} bytes", logo_bytes.len());
+        }
     }
     assert!(
         !apps.is_empty(),
@@ -134,36 +152,62 @@ async fn live_sealskin_app_key_catalog_launch_handoff_and_stream_decode() {
         ws_cfg.endpoint, ws_cfg.auth
     );
 
-    let stream_outcome = tokio::time::timeout(Duration::from_secs(20), async {
+    // Fetch a live screenshot preview of the running session.
+    match client.session_screenshot(&launch_result.session_id).await {
+        Ok(shot) => println!(
+            "Fetched live session screenshot ({}): {} bytes",
+            launch_result.session_id,
+            shot.len()
+        ),
+        Err(err) => println!(
+            "Session screenshot note ({}): {err}",
+            launch_result.session_id
+        ),
+    }
+
+    let stream_outcome = tokio::time::timeout(Duration::from_secs(25), async {
         let ws = WsTransport::connect(ws_cfg).await?;
         let mut decoder = AutoVideoDecoder::new();
+        let mut decoded_count = 0u32;
         while let Some(ev) = ws.recv_event().await {
             match ev {
                 TransportEvent::VideoFrame(frame) => {
+                    let fid = frame.frame_id;
                     if let Ok(Some(decoded)) = decoder.decode_video(&frame) {
-                        println!(
-                            "Decoded live SealSkin H.264/video frame {}x{} via {:?}",
-                            decoded.width, decoded.height, decoded.backend
-                        );
-                        ws.close().await?;
-                        return Ok::<(), selkies_client_core::ClientCoreError>(());
+                        let _ = ws.send_frame_ack(fid, 1.5).await;
+                        decoded_count += 1;
+                        if decoded_count == 1 || decoded_count >= 5 {
+                            println!(
+                                "Decoded live SealSkin H.264/video frame #{decoded_count} {}x{} via {:?}",
+                                decoded.width, decoded.height, decoded.backend
+                            );
+                        }
+                        if decoded_count >= 5 {
+                            ws.close().await?;
+                            return Ok::<(), selkies_client_core::ClientCoreError>(());
+                        }
                     }
                 }
                 TransportEvent::JpegStripe(stripe) => {
+                    let fid = stripe.frame_id;
                     if let Ok(decoded) = decoder.decode_jpeg_stripe(&stripe) {
-                        println!(
-                            "Decoded live SealSkin JPEG stripe {}x{} (y={})",
-                            decoded.width, decoded.height, stripe.stripe_y
-                        );
-                        ws.close().await?;
-                        return Ok::<(), selkies_client_core::ClientCoreError>(());
+                        let _ = ws.send_frame_ack(fid, 1.0).await;
+                        decoded_count += 1;
+                        if decoded_count >= 5 {
+                            println!(
+                                "Decoded live SealSkin JPEG frame #{decoded_count} {}x{} (y={})",
+                                decoded.width, decoded.height, stripe.stripe_y
+                            );
+                            ws.close().await?;
+                            return Ok::<(), selkies_client_core::ClientCoreError>(());
+                        }
                     }
                 }
                 _ => {}
             }
         }
         Err(selkies_client_core::ClientCoreError::Transport(
-            "stream ended before decoding a frame".to_owned(),
+            "stream ended before decoding 5 frames".to_owned(),
         ))
     })
     .await;

@@ -14,11 +14,16 @@
 //! runtime without ever blocking the UI/window event loop.
 
 use std::collections::BTreeMap;
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use png::{
+    ColorType as PngColorType, Decoder as PngDecoder, Limits as PngLimits,
+    Transformations as PngTransformations,
+};
 use selkies_client_core::decode::{
     AutoVideoDecoder, DecodedFrame, StillOverlayCompositor, VideoDecoder as _,
 };
@@ -47,19 +52,42 @@ use selkies_ui::input::{DisplayMetrics, UiInput};
 use selkies_ui::runtime::SelkiesUi;
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
-    FileEntry, LaunchProgress as UiLaunchProgress, RunningSessionCard, SavedHost, SealSkinAppCard,
-    SealSkinAuthKind, SealSkinWorkspace, TelemetrySample, ToastLevel, UiState,
+    FileEntry, HubTransitionKind, LaunchProgress as UiLaunchProgress, RunningSessionCard,
+    SavedHost, SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace, TelemetrySample, ToastLevel,
+    UiState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::mpsc;
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::clipboard_io::ClipboardBridge;
 use crate::vault::{
     ActivatorPosition, ClientVault, FilePinStore, SealSkinProfileRecord, SealSkinSecret,
     parse_grab_shortcut,
 };
+
+/// Interval between background live session screenshot refreshes while the Hub is visible.
+const HUB_PREVIEW_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Minimum cooldown between automatic `REQUEST_KEYFRAME` recovery messages after decode errors.
+const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Maximum allowed width or height (in pixels) for decoded Hub logos and session screenshots.
+const MAX_PREVIEW_IMAGE_DIMENSION: u32 = 2048;
+
+/// Maximum decoded image memory budget (32 MiB) for a single SealSkin logo or preview image.
+const MAX_PREVIEW_DECODE_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Eight-byte PNG signature header.
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// Two-byte JPEG Start-Of-Image (SOI) marker.
+const JPEG_MAGIC: &[u8; 2] = &[0xFF, 0xD8];
 
 /// High-level lifecycle mode of [`FrontController`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -144,6 +172,12 @@ pub enum WindowAction {
     SetGamepadRumble(bool),
     /// Trigger a dual-motor rumble effect on a physical gamepad slot.
     TriggerRumble(RumbleCommand),
+    /// Minimize the primary desktop window.
+    Minimize,
+    /// Toggle maximized state on the primary desktop window.
+    ToggleMaximize,
+    /// Initiate an OS window move drag from an integrated Hub title-bar press.
+    StartDrag,
     /// Request closing the host window.
     RequestClose,
 }
@@ -207,8 +241,21 @@ enum SealSkinUpdate {
         sessions: Vec<SessionInfo>,
     },
     WorkspaceError(String),
+    AppLogoDecoded {
+        app_id: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    SessionPreviewDecoded {
+        session_id: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
     LaunchReady {
         app_id: String,
+        session_id: Option<String>,
         config: ClientConfig,
     },
     LaunchFailed {
@@ -259,6 +306,8 @@ pub struct FrontController {
     session: Option<ActiveSession>,
     sealskin_client: Option<Arc<SealSkinClient>>,
     sealskin_sessions: Vec<SessionInfo>,
+    active_sealskin_session_id: Option<String>,
+    last_preview_refresh: Instant,
     sealskin_tx: mpsc::Sender<SealSkinUpdate>,
     sealskin_rx: mpsc::Receiver<SealSkinUpdate>,
     pending_actions: Vec<WindowAction>,
@@ -354,7 +403,7 @@ impl FrontController {
             metrics.scale,
         );
 
-        let (sealskin_tx, sealskin_rx) = mpsc::channel::<SealSkinUpdate>(64);
+        let (sealskin_tx, sealskin_rx) = mpsc::channel::<SealSkinUpdate>(128);
 
         Ok(Self {
             mode: FrontMode::Hub,
@@ -372,6 +421,8 @@ impl FrontController {
             session: None,
             sealskin_client: None,
             sealskin_sessions: Vec::new(),
+            active_sealskin_session_id: None,
+            last_preview_refresh: Instant::now(),
             sealskin_tx,
             sealskin_rx,
             pending_actions: Vec::new(),
@@ -587,6 +638,187 @@ impl FrontController {
         });
     }
 
+    fn spawn_app_logo_fetches(&self, client: &Arc<SealSkinClient>, apps: &[SealSkinAppCard]) {
+        for app in apps {
+            let Some(logo_path) = app
+                .logo_path
+                .as_deref()
+                .filter(|path| !path.trim().is_empty())
+            else {
+                continue;
+            };
+            if self.ui.state.hub_app_logo(&app.id).is_some() {
+                continue;
+            }
+            let client = Arc::clone(client);
+            let tx = self.sealskin_tx.clone();
+            let app_id = app.id.clone();
+            let path = logo_path.to_owned();
+            self.runtime.spawn(async move {
+                let Ok(bytes) = client.fetch_asset(&path).await else {
+                    return;
+                };
+                match decode_image_to_rgba8(&bytes) {
+                    Ok((width, height, rgba)) => {
+                        let _ = tx
+                            .send(SealSkinUpdate::AppLogoDecoded {
+                                app_id,
+                                width,
+                                height,
+                                rgba,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        log::debug!(target: "front", "failed to decode app logo for {app_id}: {err}");
+                    }
+                }
+            });
+        }
+    }
+
+    fn spawn_session_previews_fetch(&self, client: &Arc<SealSkinClient>) {
+        for sess in &self.sealskin_sessions {
+            if sess.status.eq_ignore_ascii_case("stopped") {
+                continue;
+            }
+            let client = Arc::clone(client);
+            let tx = self.sealskin_tx.clone();
+            let session_id = sess.session_id.clone();
+            self.runtime.spawn(async move {
+                let Ok(bytes) = client.session_screenshot(&session_id).await else {
+                    return;
+                };
+                match decode_image_to_rgba8(&bytes) {
+                    Ok((width, height, rgba)) => {
+                        let _ = tx
+                            .send(SealSkinUpdate::SessionPreviewDecoded {
+                                session_id,
+                                width,
+                                height,
+                                rgba,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        log::debug!(
+                            target: "front",
+                            "failed to decode screenshot for session {session_id}: {err}"
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    /// Periodically refreshes live SealSkin session preview screenshots every 15 seconds while
+    /// the Session Hub is active and running sessions exist.
+    pub fn poll_hub_preview_refresh(&mut self) {
+        if self.mode != FrontMode::Hub {
+            return;
+        }
+        let Some(client) = self.sealskin_client.clone() else {
+            return;
+        };
+        if self.sealskin_sessions.is_empty() {
+            return;
+        }
+        if self.last_preview_refresh.elapsed() < HUB_PREVIEW_REFRESH_INTERVAL {
+            return;
+        }
+        self.last_preview_refresh = Instant::now();
+        self.spawn_session_previews_fetch(&client);
+    }
+
+    /// Returns to the Session Hub without disconnecting the active remote streaming session.
+    ///
+    /// Starts a [`HubTransitionKind::ZoomOut`] animation preserving any previously recorded card
+    /// origin rectangle, switches input ownership to [`InputOwnership::Hub`], releases local
+    /// cursor/keyboard grab while emitting `kr`, and refreshes SealSkin sessions and screenshots.
+    pub fn return_to_hub(&mut self) {
+        let origin_rect = self.ui.state.hub.transition.origin_rect;
+        let active_session_id = self
+            .active_sealskin_session_id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| self.ui.state.hub.transition.session_id_or_app_id.clone());
+        self.ui
+            .state
+            .hub
+            .transition
+            .start_zoom_out(origin_rect, active_session_id);
+        self.ui.state.hub_transition.set_target(1.0);
+        self.mode = FrontMode::Hub;
+        self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
+        self.ui.state.dashboard_open = false;
+        self.ui.mark_dirty();
+
+        let release_verb = self
+            .grab
+            .on_focus_lost()
+            .unwrap_or_else(encoder::key_release_all);
+        self.send_control(release_verb);
+        self.pending_actions.push(WindowAction::SetGrab(false));
+
+        if let Some(client) = self.sealskin_client.clone() {
+            self.last_preview_refresh = Instant::now();
+            self.spawn_sealskin_refresh(client);
+        }
+    }
+
+    /// Resumes an already-connected background streaming session from the Session Hub without
+    /// tearing down or reconnecting the underlying WebSocket transport.
+    pub fn resume_active_session(&mut self) {
+        if !self.has_active_session() {
+            return;
+        }
+        self.mode = FrontMode::Streaming;
+        self.ui.state.snapshot.input_ownership = InputOwnership::Streaming;
+        self.ui.state.dashboard_open = false;
+        self.ui.state.hub_transition.set_target(0.0);
+        if self.ui.state.hub.transition.kind != HubTransitionKind::ZoomIn {
+            let origin_rect = self.ui.state.hub.transition.origin_rect;
+            let target = self
+                .active_sealskin_session_id
+                .clone()
+                .filter(|id| !id.is_empty())
+                .or_else(|| {
+                    let prev = &self.ui.state.hub.transition.session_id_or_app_id;
+                    (!prev.is_empty()).then(|| prev.clone())
+                })
+                .unwrap_or_else(|| "active_session".to_owned());
+            self.ui
+                .state
+                .hub
+                .transition
+                .start_zoom_in(origin_rect, target);
+        }
+        self.ui.mark_dirty();
+    }
+
+    /// Synchronizes the primary display's physical stream resolution in [`Self::topology`] with
+    /// incoming decoded video frame dimensions so absolute pointer mapping stays pixel-accurate.
+    pub fn sync_primary_stream_size(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let primary = self.topology.primary();
+        if primary.physical_width == width && primary.physical_height == height {
+            return;
+        }
+        let scale = primary.scale_factor;
+        let dpi = primary.scaling_dpi;
+        let secondary = self.topology.secondary().cloned();
+        let secondary_pos = self.topology.secondary_position();
+        let mut updated = DisplayGeometry::from_physical(PRIMARY_DISPLAY_ID, width, height, scale);
+        updated.scaling_dpi = dpi;
+        let mut topology = DualMonitorTopology::new(updated);
+        if let Some(sec) = secondary {
+            topology.attach_secondary(sec, secondary_pos);
+        }
+        self.topology = topology;
+    }
+
     fn spawn_sealskin_launch(
         &mut self,
         client: Arc<SealSkinClient>,
@@ -625,12 +857,14 @@ impl FrontController {
                 .await
             {
                 Ok(result) => {
+                    let session_id = Some(result.session_id.clone());
                     let handoff = client.launch_result_handoff(&result, None);
                     match client.prepare_session_config(&handoff).await {
                         Ok(cfg) => {
                             let _ = tx
                                 .send(SealSkinUpdate::LaunchReady {
                                     app_id,
+                                    session_id,
                                     config: cfg,
                                 })
                                 .await;
@@ -668,6 +902,12 @@ impl FrontController {
             };
         }
 
+        self.topology.update_display_size(
+            PRIMARY_DISPLAY_ID,
+            self.ui.metrics.width,
+            self.ui.metrics.height,
+            self.ui.metrics.scale,
+        );
         let (aligned_w, aligned_h) = self.topology.primary().aligned_stream_size();
         config.initial_width = aligned_w;
         config.initial_height = aligned_h;
@@ -709,6 +949,7 @@ impl FrontController {
         if let Some(session) = self.session.take() {
             let _ = session.cmd_tx.try_send(SessionCommand::Disconnect);
         }
+        self.active_sealskin_session_id = None;
         self.latest_video = None;
         self.still_overlay.clear();
         self.mode = FrontMode::Hub;
@@ -855,7 +1096,11 @@ impl FrontController {
                             self.pending_actions.push(WindowAction::SetGrab(false));
                         }
                     }
-                    InputOwnership::Streaming => {}
+                    InputOwnership::Streaming => {
+                        if self.mode == FrontMode::Hub && self.has_active_session() {
+                            self.resume_active_session();
+                        }
+                    }
                 }
             }
             UiCommand::WmAction(action) => {
@@ -1014,7 +1259,11 @@ impl FrontController {
                 }
             }
             UiCommand::HubAttachSession { session_id } => {
-                if let Some(client) = self.sealskin_client.clone() {
+                if self.has_active_session()
+                    && self.active_sealskin_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    self.resume_active_session();
+                } else if let Some(client) = self.sealskin_client.clone() {
                     if let Some(info) = self
                         .sealskin_sessions
                         .iter()
@@ -1023,6 +1272,7 @@ impl FrontController {
                     {
                         let tx = self.sealskin_tx.clone();
                         let label = info.app_name.clone().unwrap_or_else(|| session_id.clone());
+                        let sid = info.session_id.clone();
                         self.runtime.spawn(async move {
                             let handoff = client.session_handoff(&info, None);
                             match client.prepare_session_config(&handoff).await {
@@ -1030,6 +1280,7 @@ impl FrontController {
                                     let _ = tx
                                         .send(SealSkinUpdate::LaunchReady {
                                             app_id: label,
+                                            session_id: Some(sid),
                                             config: cfg,
                                         })
                                         .await;
@@ -1074,25 +1325,23 @@ impl FrontController {
                 }
             }
             UiCommand::ReturnToHub => {
-                self.mode = FrontMode::Hub;
-                self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
-                self.ui.mark_dirty();
-                if let Some(kr) = self.grab.on_focus_lost() {
-                    self.send_control(kr);
-                }
-                self.pending_actions.push(WindowAction::SetGrab(false));
-                if let Some(client) = self.sealskin_client.clone() {
-                    self.spawn_sealskin_refresh(client);
-                }
+                self.return_to_hub();
             }
-            UiCommand::WindowMinimize
-            | UiCommand::WindowToggleMaximize
-            | UiCommand::WindowStartDrag => {}
+            UiCommand::WindowMinimize => {
+                self.pending_actions.push(WindowAction::Minimize);
+            }
+            UiCommand::WindowToggleMaximize => {
+                self.pending_actions.push(WindowAction::ToggleMaximize);
+            }
+            UiCommand::WindowStartDrag => {
+                self.pending_actions.push(WindowAction::StartDrag);
+            }
             UiCommand::WindowClose => {
                 self.pending_actions.push(WindowAction::RequestClose);
             }
             UiCommand::HubRefresh => {
                 if let Some(client) = self.sealskin_client.clone() {
+                    self.last_preview_refresh = Instant::now();
                     self.spawn_sealskin_refresh(client);
                 }
             }
@@ -1280,6 +1529,7 @@ impl FrontController {
         }
 
         if let Some(frame) = newest_frame {
+            self.sync_primary_stream_size(frame.width, frame.height);
             self.latest_video = Some(frame);
             needs_redraw = true;
         }
@@ -1350,12 +1600,49 @@ impl FrontController {
                         can_reattach: !sess.status.eq_ignore_ascii_case("stopped"),
                     })
                     .collect();
+                let previous_ids: Vec<String> = self
+                    .sealskin_sessions
+                    .iter()
+                    .map(|s| s.session_id.clone())
+                    .collect();
+                for old_id in previous_ids {
+                    if !sessions.iter().any(|s| s.session_id == old_id) {
+                        self.ui.state.remove_hub_session_preview(&old_id);
+                    }
+                }
                 self.sealskin_sessions = sessions;
+                self.last_preview_refresh = Instant::now();
+                if let Some(client) = self.sealskin_client.clone() {
+                    self.spawn_app_logo_fetches(&client, &app_cards);
+                    self.spawn_session_previews_fetch(&client);
+                }
                 if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
                     ws.connected = true;
                     ws.apps = app_cards;
                     ws.running = running_cards;
                 }
+                self.ui.mark_dirty();
+                true
+            }
+            SealSkinUpdate::AppLogoDecoded {
+                app_id,
+                width,
+                height,
+                rgba,
+            } => {
+                self.ui.state.set_hub_app_logo(&app_id, width, height, rgba);
+                self.ui.mark_dirty();
+                true
+            }
+            SealSkinUpdate::SessionPreviewDecoded {
+                session_id,
+                width,
+                height,
+                rgba,
+            } => {
+                self.ui
+                    .state
+                    .set_hub_session_preview(&session_id, width, height, rgba);
                 self.ui.mark_dirty();
                 true
             }
@@ -1369,7 +1656,11 @@ impl FrontController {
                 self.ui.mark_dirty();
                 true
             }
-            SealSkinUpdate::LaunchReady { app_id, config } => {
+            SealSkinUpdate::LaunchReady {
+                app_id,
+                session_id,
+                config,
+            } => {
                 if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
                     ws.active_launch = None;
                 }
@@ -1379,6 +1670,7 @@ impl FrontController {
                     2500,
                 );
                 self.connect_direct(config);
+                self.active_sealskin_session_id = session_id;
                 true
             }
             SealSkinUpdate::LaunchFailed { app_id, error } => {
@@ -1442,6 +1734,19 @@ impl FrontController {
                 self.mode = FrontMode::Streaming;
                 self.ui.state.snapshot.status = ConnectionStatus::Connected;
                 self.ui.state.snapshot.input_ownership = InputOwnership::Streaming;
+                if self.ui.state.hub.transition.kind == HubTransitionKind::Idle
+                    && !self.ui.state.hub.transition.origin_rect.is_empty()
+                {
+                    let origin = self.ui.state.hub.transition.origin_rect;
+                    let target = self
+                        .active_sealskin_session_id
+                        .clone()
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or_else(|| {
+                            self.ui.state.hub.transition.session_id_or_app_id.clone()
+                        });
+                    self.ui.state.hub.transition.start_zoom_in(origin, target);
+                }
                 self.ui.state.push_toast(
                     ToastLevel::Success,
                     format!("Connected to {endpoint}"),
@@ -1717,6 +2022,164 @@ fn parse_server_settings_map(raw: &Map<String, Value>) -> BTreeMap<String, Serve
     out
 }
 
+/// Decodes a PNG or JPEG image payload into tightly packed straight-alpha RGBA8 pixels.
+///
+/// Detects PNG via its 8-byte signature (`\x89PNG\r\n\x1a\n`, expanding indexed palettes,
+/// grayscale, grayscale+alpha, and RGB into RGBA8 via `png::Decoder`) and JPEG via its SOI marker
+/// (`0xFF 0xD8`, decoding directly into RGBA8 via `zune_jpeg::JpegDecoder`). Rejects empty,
+/// unrecognized, zero-dimension, and oversized (`> 2048px`) images before allocating buffers.
+pub fn decode_image_to_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.is_empty() {
+        return Err("empty image payload".to_owned());
+    }
+
+    if bytes.starts_with(PNG_MAGIC) {
+        return decode_png_preview_rgba8(bytes);
+    }
+
+    if bytes.starts_with(JPEG_MAGIC) {
+        return decode_jpeg_preview_rgba8(bytes);
+    }
+
+    Err("unsupported image format (expected PNG or JPEG)".to_owned())
+}
+
+fn validate_preview_dimensions(width: u32, height: u32) -> Result<usize, String> {
+    if width == 0 || height == 0 {
+        return Err(format!("invalid zero image dimensions {width}x{height}"));
+    }
+    if width > MAX_PREVIEW_IMAGE_DIMENSION || height > MAX_PREVIEW_IMAGE_DIMENSION {
+        return Err(format!(
+            "image dimensions {width}x{height} exceed maximum {MAX_PREVIEW_IMAGE_DIMENSION}px"
+        ));
+    }
+    let pixel_count = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .ok_or_else(|| "image pixel count overflow".to_owned())?;
+    let rgba_bytes = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| "image RGBA byte size overflow".to_owned())?;
+    if rgba_bytes > MAX_PREVIEW_DECODE_MEMORY_BYTES {
+        return Err(format!(
+            "decoded RGBA size {rgba_bytes} exceeds limit {MAX_PREVIEW_DECODE_MEMORY_BYTES}"
+        ));
+    }
+    Ok(pixel_count)
+}
+
+fn decode_png_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let limits = PngLimits {
+        bytes: MAX_PREVIEW_DECODE_MEMORY_BYTES,
+    };
+    let mut decoder = PngDecoder::new_with_limits(Cursor::new(bytes), limits);
+    decoder.set_transformations(PngTransformations::EXPAND | PngTransformations::STRIP_16);
+
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| format!("PNG header decode error: {err}"))?;
+    let info = reader.info();
+    let _ = validate_preview_dimensions(info.width, info.height)?;
+
+    let out_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| "PNG output buffer size overflow".to_owned())?;
+    if out_size > MAX_PREVIEW_DECODE_MEMORY_BYTES {
+        return Err(format!(
+            "PNG decoded buffer size {out_size} exceeds limit {MAX_PREVIEW_DECODE_MEMORY_BYTES}"
+        ));
+    }
+
+    let mut raw = vec![0u8; out_size];
+    let frame = reader
+        .next_frame(&mut raw)
+        .map_err(|err| format!("PNG frame decode error: {err}"))?;
+    let pixel_count = validate_preview_dimensions(frame.width, frame.height)?;
+    let data = &raw[..frame.buffer_size()];
+    let rgba_len = pixel_count * 4;
+
+    let rgba = match frame.color_type {
+        PngColorType::Rgba => {
+            if data.len() != rgba_len {
+                return Err("PNG RGBA output length mismatch".to_owned());
+            }
+            data.to_vec()
+        }
+        PngColorType::Rgb => {
+            if data.len() != pixel_count * 3 {
+                return Err("PNG RGB output length mismatch".to_owned());
+            }
+            let mut out = Vec::with_capacity(rgba_len);
+            for rgb in data.as_chunks::<3>().0 {
+                out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            out
+        }
+        PngColorType::Grayscale => {
+            if data.len() != pixel_count {
+                return Err("PNG grayscale output length mismatch".to_owned());
+            }
+            let mut out = Vec::with_capacity(rgba_len);
+            for &g in data {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        PngColorType::GrayscaleAlpha => {
+            if data.len() != pixel_count * 2 {
+                return Err("PNG grayscale-alpha output length mismatch".to_owned());
+            }
+            let mut out = Vec::with_capacity(rgba_len);
+            for ga in data.as_chunks::<2>().0 {
+                out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
+            }
+            out
+        }
+        PngColorType::Indexed => {
+            return Err("unexpected unexpanded indexed PNG payload".to_owned());
+        }
+    };
+
+    Ok((frame.width, frame.height, rgba))
+}
+
+fn decode_jpeg_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let max_dim = usize::try_from(MAX_PREVIEW_IMAGE_DIMENSION)
+        .map_err(|_| "preview dimension limit exceeds usize".to_owned())?;
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGBA)
+        .set_max_width(max_dim)
+        .set_max_height(max_dim);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder
+        .decode_headers()
+        .map_err(|err| format!("JPEG header decode error: {err}"))?;
+    if let Some((w, h)) = decoder.dimensions() {
+        let width = u32::try_from(w).map_err(|_| "JPEG width exceeds u32".to_owned())?;
+        let height = u32::try_from(h).map_err(|_| "JPEG height exceeds u32".to_owned())?;
+        let _ = validate_preview_dimensions(width, height)?;
+    }
+
+    let rgba = decoder
+        .decode()
+        .map_err(|err| format!("JPEG pixel decode error: {err}"))?;
+    let (w, h) = decoder
+        .dimensions()
+        .ok_or_else(|| "JPEG decoder returned no dimensions".to_owned())?;
+    let width = u32::try_from(w).map_err(|_| "JPEG width exceeds u32".to_owned())?;
+    let height = u32::try_from(h).map_err(|_| "JPEG height exceeds u32".to_owned())?;
+    let pixel_count = validate_preview_dimensions(width, height)?;
+    if rgba.len() != pixel_count * 4 {
+        return Err(format!(
+            "JPEG RGBA length mismatch: got {}, expected {}",
+            rgba.len(),
+            pixel_count * 4
+        ));
+    }
+
+    Ok((width, height, rgba))
+}
+
 /// Parses a UI direction string (`"left"`, `"right"`, `"up"`, `"down"`) into [`DisplayPosition`].
 #[must_use]
 pub fn parse_display_position(direction: &str) -> DisplayPosition {
@@ -1758,6 +2221,7 @@ async fn run_background_session(
     let rx_updates = update_tx.clone();
     let reader_task = tokio::spawn(async move {
         let mut decoder = AutoVideoDecoder::new();
+        let mut last_keyframe_req: Option<Instant> = None;
         while let Some(ev) = rx_transport.recv_event().await {
             match ev {
                 TransportEvent::VideoFrame(frame) => {
@@ -1772,6 +2236,13 @@ async fn run_background_session(
                         Ok(None) => {}
                         Err(err) => {
                             log::debug!(target: "decode", "video frame decode error: {err}");
+                            if last_keyframe_req
+                                .is_none_or(|prev| prev.elapsed() >= KEYFRAME_REQUEST_COOLDOWN)
+                            {
+                                last_keyframe_req = Some(Instant::now());
+                                let _ =
+                                    rx_transport.send_control(encoder::request_keyframe()).await;
+                            }
                         }
                     }
                 }
@@ -2054,5 +2525,221 @@ mod tests {
             secret: false,
         }));
         assert_eq!(front.ui.state.clipboard.text, "hello remote");
+    }
+
+    fn encode_test_png(width: u32, height: u32, color_type: PngColorType, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, width, height);
+            enc.set_color(color_type);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().expect("write PNG header");
+            writer.write_image_data(data).expect("write PNG pixels");
+        }
+        out
+    }
+
+    /// Synthesizes a valid minimal 8x8 baseline YCbCr 4:4:4 JPEG for unit tests.
+    fn encode_test_solid_jpeg_8x8() -> Vec<u8> {
+        let mut out = Vec::with_capacity(512);
+        // SOI + APP0 (JFIF 1.01)
+        out.extend_from_slice(&[0xFF, 0xD8]);
+        out.extend_from_slice(&[
+            0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+            0x00, 0x01, 0x00, 0x00,
+        ]);
+        // DQT table 0 (all 1s)
+        out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        out.extend_from_slice(&[1u8; 64]);
+        // SOF0: 8x8, 3 components (Y, Cb, Cr), 1x1 sampling each
+        out.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03, 0x01, 0x11, 0x00, 0x02,
+            0x11, 0x00, 0x03, 0x11, 0x00,
+        ]);
+        // DHT DC table 0: symbol 0 -> 1-bit code 0
+        out.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        // DHT AC table 0: symbol 0x00 (EOB) -> 1-bit code 0
+        out.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        // SOS: 3 components using DC0/AC0, followed by 6 zero bits (DC=0, EOB for Y/Cb/Cr) + EOI
+        out.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3F, 0x00,
+            0x00, 0xFF, 0xD9,
+        ]);
+        out
+    }
+
+    #[test]
+    fn decode_image_to_rgba8_decodes_png_jpeg_and_rejects_invalid_or_oversized() {
+        // Empty and unknown bytes fail cleanly.
+        assert!(decode_image_to_rgba8(&[]).is_err());
+        assert!(decode_image_to_rgba8(b"not-an-image").is_err());
+
+        // PNG RGB expands to opaque RGBA8.
+        let rgb_png = encode_test_png(2, 1, PngColorType::Rgb, &[10, 20, 30, 40, 50, 60]);
+        let (w, h, rgba) = decode_image_to_rgba8(&rgb_png).expect("decode RGB PNG");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+
+        // PNG Grayscale expands to opaque RGBA8.
+        let gray_png = encode_test_png(1, 2, PngColorType::Grayscale, &[128, 255]);
+        let (gw, gh, grgba) = decode_image_to_rgba8(&gray_png).expect("decode grayscale PNG");
+        assert_eq!((gw, gh), (1, 2));
+        assert_eq!(grgba, vec![128, 128, 128, 255, 255, 255, 255, 255]);
+
+        // Oversized (> 2048px) PNG header is rejected cleanly before pixel allocation.
+        let mut oversized_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut oversized_png, 2049, 1);
+            enc.set_color(PngColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().expect("write oversized header");
+            writer
+                .write_image_data(&vec![0u8; 2049 * 4])
+                .expect("write oversized row");
+        }
+        assert!(decode_image_to_rgba8(&oversized_png).is_err());
+
+        // Baseline JPEG decodes directly into RGBA8.
+        let jpeg = encode_test_solid_jpeg_8x8();
+        let (jw, jh, jrgba) = decode_image_to_rgba8(&jpeg).expect("decode 8x8 JPEG");
+        assert_eq!((jw, jh), (8, 8));
+        assert_eq!(jrgba.len(), 8 * 8 * 4);
+        assert!(jrgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn return_to_hub_keeps_session_alive_and_triggers_zoom_out_and_resume() {
+        let dir = TempDirGuard::new("return-hub");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+
+        // Attach a mock active session + latest video frame.
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
+        let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
+        let (_update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
+        let (_video_tx, video_rx) = mpsc::channel::<DecodedFrame>(4);
+        front.session = Some(ActiveSession {
+            config: ClientConfig::new("wss://host.example/websockets"),
+            cmd_tx,
+            mic_tx,
+            update_rx,
+            video_rx,
+        });
+        front.active_sealskin_session_id = Some("sess-42".to_owned());
+        front.mode = FrontMode::Streaming;
+        front.ui.state.snapshot.status = ConnectionStatus::Connected;
+        front.ui.state.snapshot.input_ownership = InputOwnership::Streaming;
+        front.ui.state.hub.transition.origin_rect =
+            selkies_ui::contract::Rect::new(40, 80, 320, 180);
+        front.latest_video = Some(DecodedFrame {
+            width: 1920,
+            height: 1080,
+            stride: 1920 * 4,
+            format: selkies_client_core::decode::PixelFormat::Rgba8,
+            pixels: vec![0u8; 1920 * 1080 * 4],
+            frame_id: 7,
+            pts_us: 0,
+            backend: selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
+        });
+
+        front.return_to_hub();
+
+        assert_eq!(front.mode, FrontMode::Hub);
+        assert_eq!(front.ui.state.snapshot.input_ownership, InputOwnership::Hub);
+        assert!(front.has_active_session());
+        assert!(front.latest_video.is_some());
+        assert_eq!(
+            front.ui.state.hub.transition.kind,
+            HubTransitionKind::ZoomOut
+        );
+        assert_eq!(
+            front.ui.state.hub.transition.origin_rect,
+            selkies_ui::contract::Rect::new(40, 80, 320, 180)
+        );
+        assert_eq!(
+            front.ui.state.hub.transition.session_id_or_app_id,
+            "sess-42"
+        );
+
+        // Verify `kr` release was queued and cursor grab was released.
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(SessionCommand::SendControl(ref verb)) if verb == "kr"
+        ));
+        let actions = front.drain_window_actions();
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, WindowAction::SetGrab(false)))
+        );
+
+        // Resuming via `UiCommand::SetInputOwnership(Streaming)` switches back with ZoomIn.
+        front.execute_ui_command(UiCommand::SetInputOwnership(InputOwnership::Streaming));
+        assert_eq!(front.mode, FrontMode::Streaming);
+        assert_eq!(
+            front.ui.state.hub.transition.kind,
+            HubTransitionKind::ZoomIn
+        );
+        assert!(front.has_active_session());
+    }
+
+    #[test]
+    fn poll_session_events_syncs_topology_stream_size_from_decoded_frames() {
+        let dir = TempDirGuard::new("stream-size-sync");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<SessionCommand>(4);
+        let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
+        let (_update_tx, update_rx) = mpsc::channel::<SessionUpdate>(4);
+        let (video_tx, video_rx) = mpsc::channel::<DecodedFrame>(4);
+        front.session = Some(ActiveSession {
+            config: ClientConfig::new("wss://host.example/websockets"),
+            cmd_tx,
+            mic_tx,
+            update_rx,
+            video_rx,
+        });
+
+        video_tx
+            .try_send(DecodedFrame {
+                width: 1920,
+                height: 1080,
+                stride: 1920 * 4,
+                format: selkies_client_core::decode::PixelFormat::Rgba8,
+                pixels: vec![0u8; 1920 * 1080 * 4],
+                frame_id: 1,
+                pts_us: 0,
+                backend: selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
+            })
+            .expect("enqueue frame");
+
+        assert!(front.poll_session_events());
+        assert_eq!(front.topology.primary().physical_width, 1920);
+        assert_eq!(front.topology.primary().physical_height, 1080);
+
+        // Center of a 1280x720 window now maps directly to the center of the 1920x1080 stream.
+        let center = front
+            .topology
+            .map_letterboxed_window_to_stream(PRIMARY_DISPLAY_ID, 640.0, 360.0, 1280.0, 720.0)
+            .expect("map window center");
+        assert!((center.stream_x - 960).abs() <= 1);
+        assert!((center.stream_y - 540).abs() <= 1);
     }
 }

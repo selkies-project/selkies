@@ -39,6 +39,13 @@ use selkies_client_core::{
     ClientConfig, DisplayPosition, StillTileUpdate, TlsPolicy, TransportEvent,
 };
 use selkies_ui::batch::UiFrame;
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_family = "wasm"
+)))]
+use selkies_ui::contract::Rect as UiRect;
 use selkies_ui::contract::{ClientCapabilities, InputOwnership, UiShellId};
 use selkies_ui::draw::CpuSurface;
 use selkies_ui::input::{
@@ -46,6 +53,20 @@ use selkies_ui::input::{
     UiInput,
 };
 use selkies_ui::runtime::{CursorKind, HitResult};
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_family = "wasm"
+)))]
+use selkies_ui::state::HubTransitionKind;
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_family = "wasm"
+)))]
+use selkies_ui::theme::{ShellPalette, ThemeMode, Translucency};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use winit::application::ApplicationHandler;
@@ -73,7 +94,7 @@ use crate::gamepad_io::GamepadEngine;
     target_os = "macos",
     target_family = "wasm"
 )))]
-use crate::gpu_gl::{GlPresentFrame, GlPresenter};
+use crate::gpu_gl::{GlPresentFrame, GlPresenter, VideoZoomState};
 use crate::vault::{ClientVault, resolve_data_dir};
 
 /// Default logical width of the primary desktop window.
@@ -308,6 +329,24 @@ impl DesktopApp {
                 WindowAction::TriggerRumble(cmd) => {
                     self.gamepad.apply_rumble(cmd);
                 }
+                WindowAction::Minimize => {
+                    if let Some(p) = self.primary.as_ref() {
+                        p.window.set_minimized(true);
+                    }
+                }
+                WindowAction::ToggleMaximize => {
+                    if let Some(p) = self.primary.as_mut() {
+                        let next = !p.window.is_maximized();
+                        p.window.set_maximized(next);
+                        p.chrome.maximized = next;
+                        p.window.request_redraw();
+                    }
+                }
+                WindowAction::StartDrag => {
+                    if let Some(p) = self.primary.as_ref() {
+                        let _ = p.window.drag_window();
+                    }
+                }
                 WindowAction::RequestClose => {
                     self.front.disconnect();
                     event_loop.exit();
@@ -499,7 +538,70 @@ impl DesktopApp {
         );
     }
 
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_family = "wasm"
+    )))]
+    fn build_video_zoom_state(&self) -> Option<VideoZoomState> {
+        let viewport = UiRect::new(
+            0,
+            0,
+            i32::try_from(self.front.ui.metrics.width).unwrap_or(i32::MAX),
+            i32::try_from(self.front.ui.metrics.height).unwrap_or(i32::MAX),
+        );
+        let transition = &self.front.ui.state.hub.transition;
+        let rect = transition.active_video_rect(viewport)?;
+        let eased = transition.eased_progress();
+        let (corner_radius_logical, scrim_alpha, opacity) = match transition.kind {
+            HubTransitionKind::ZoomIn => (
+                18.0 * (1.0 - eased),
+                0.55 * eased,
+                (0.25 + 0.75 * eased).clamp(0.0, 1.0),
+            ),
+            HubTransitionKind::ZoomOut => (
+                18.0 * eased,
+                0.55 * (1.0 - eased),
+                (1.0 - 0.15 * eased).clamp(0.0, 1.0),
+            ),
+            HubTransitionKind::Idle => return None,
+        };
+        let mode = if self.front.ui.state.theme_dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        let accent = ShellPalette::for_shell(
+            self.front.ui.state.active_shell,
+            mode,
+            Translucency::Balanced,
+        )
+        .accent;
+        let rim_alpha = 0.75 * (corner_radius_logical / 18.0).clamp(0.0, 1.0);
+        Some(VideoZoomState {
+            dst_rect_logical: rect.to_f32(),
+            corner_radius_logical,
+            opacity,
+            scrim_alpha,
+            accent_rgba: [
+                f32::from(accent.r) / 255.0,
+                f32::from(accent.g) / 255.0,
+                f32::from(accent.b) / 255.0,
+                rim_alpha,
+            ],
+        })
+    }
+
     fn render_primary(&mut self) {
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "macos",
+            target_family = "wasm"
+        )))]
+        let video_zoom = self.build_video_zoom_state();
+
         let Some(primary) = self.primary.as_mut() else {
             return;
         };
@@ -513,11 +615,6 @@ impl DesktopApp {
             .chrome
             .render_bar_rgba(size.width, scale, &mut primary.chrome_rgba);
 
-        let video_ref = self.front.latest_video.as_ref().map(|frame| RgbaImageRef {
-            pixels: &frame.pixels,
-            width: frame.width,
-            height: frame.height,
-        });
         let chrome_ref = (cw > 0 && ch > 0).then_some(RgbaImageRef {
             pixels: &primary.chrome_rgba,
             width: cw,
@@ -535,15 +632,40 @@ impl DesktopApp {
                 if self.front.ui.changed() || primary.cached_ui_frame.is_none() {
                     primary.cached_ui_frame = Some(self.front.ui.draw_gpu());
                 }
+                let live_video_ref = self.front.latest_video.as_ref().map(|frame| RgbaImageRef {
+                    pixels: &frame.pixels,
+                    width: frame.width,
+                    height: frame.height,
+                });
+                let gl_video_ref =
+                    if self.front.mode == FrontMode::Streaming || video_zoom.is_some() {
+                        live_video_ref.or_else(|| {
+                            video_zoom.as_ref()?;
+                            let (_, preview) = self.front.ui.state.hub_session_preview(
+                                &self.front.ui.state.hub.transition.session_id_or_app_id,
+                            )?;
+                            Some(RgbaImageRef {
+                                pixels: &preview.rgba,
+                                width: preview.width,
+                                height: preview.height,
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                let still_ref = (self.front.mode == FrontMode::Streaming
+                    || (video_zoom.is_some() && self.front.latest_video.is_some()))
+                .then_some(&self.front.still_overlay);
                 let present_res = gl.present(GlPresentFrame {
                     fb_width: size.width,
                     fb_height: size.height,
                     logical_width: self.front.ui.metrics.width,
                     logical_height: self.front.ui.metrics.height,
-                    video_rgba: video_ref,
-                    still_overlay: Some(&self.front.still_overlay),
+                    video_rgba: gl_video_ref,
+                    still_overlay: still_ref,
                     ui_frame: primary.cached_ui_frame.as_ref(),
                     chrome_rgba: chrome_ref,
+                    video_zoom,
                 });
                 if let Err(err) = present_res {
                     log::warn!(target: "desktop", "OpenGL present error: {err}");
@@ -572,12 +694,23 @@ impl DesktopApp {
                     width: surf.width,
                     height: surf.height,
                 });
+                let video_ref = (self.front.mode == FrontMode::Streaming)
+                    .then(|| {
+                        self.front.latest_video.as_ref().map(|frame| RgbaImageRef {
+                            pixels: &frame.pixels,
+                            width: frame.width,
+                            height: frame.height,
+                        })
+                    })
+                    .flatten();
+                let still_ref =
+                    (self.front.mode == FrontMode::Streaming).then_some(&self.front.still_overlay);
                 let Ok(mut buffer) = surface.buffer_mut() else {
                     return;
                 };
                 composite_frame(
                     video_ref,
-                    Some(&self.front.still_overlay),
+                    still_ref,
                     ui_ref,
                     chrome_ref,
                     size.width,
@@ -941,20 +1074,9 @@ impl DesktopApp {
             ChromeClickAction::Button(btn) => {
                 match btn {
                     ChromeButton::ReturnToHub => {
-                        // Return to the Session Hub without tearing down the active remote session.
-                        let release_verb = self
-                            .front
-                            .grab
-                            .on_focus_lost()
-                            .unwrap_or_else(encoder::key_release_all);
-                        self.front.send_control(release_verb);
-                        apply_cursor_grab(&p.window, false, &mut p.cursor_grabbed);
-                        p.chrome.grabbed = false;
+                        self.front.return_to_hub();
                         p.chrome.set_in_session(false);
-                        self.front.mode = FrontMode::Hub;
-                        self.front.ui.state.snapshot.input_ownership = InputOwnership::Hub;
-                        self.front.ui.mark_dirty();
-                        self.prev_mode = FrontMode::Hub;
+                        p.chrome.grabbed = false;
                         p.window.request_redraw();
                     }
                     ChromeButton::Fullscreen => {
@@ -1048,7 +1170,30 @@ impl DesktopApp {
             }
         }
 
-        // 2. Route pressed keys and committed text to `selkies-ui`.
+        // 2. Support Ctrl+V pasting from the local OS clipboard in Hub mode or while `selkies-ui`
+        // captures keyboard focus (for example pasting SealSkin `ssk_...` App Keys).
+        if event.state == ElementState::Pressed
+            && (self.front.mode != FrontMode::Streaming || self.front.ui.wants_keyboard_capture())
+            && ui_mods.ctrl
+            && !ui_mods.alt
+            && is_paste_key(event)
+        {
+            if let Ok(mut cb) = arboard::Clipboard::new()
+                && let Ok(text) = cb.get_text()
+            {
+                let trimmed = text.trim_matches(['\r', '\n']);
+                if !trimmed.is_empty() {
+                    self.front
+                        .handle_ui_input(&UiInput::TextInput(trimmed.to_owned()));
+                    if let Some(p) = self.primary.as_ref() {
+                        p.window.request_redraw();
+                    }
+                }
+            }
+            return;
+        }
+
+        // 3. Route pressed keys and committed text to `selkies-ui`.
         if event.state == ElementState::Pressed {
             if let Some(ui_key) = map_winit_key_to_ui(&event.logical_key) {
                 self.front.handle_ui_input(&UiInput::KeyPress {
@@ -1335,21 +1480,22 @@ impl ApplicationHandler for DesktopApp {
             primary_dirty = true;
         }
 
-        // Sync Hub-vs-Session CSD split and automatic keyboard grab on Hub <-> Streaming change.
+        // Sync Hub-vs-Session CSD split and keep keyboard grab disengaged by default when entering
+        // a live stream so normal desktop typing works immediately while Alt+Tab and Super stay
+        // local until the user explicitly presses the grab chord (Ctrl+Alt+G).
         if self.front.mode != self.prev_mode {
             let streaming = self.front.mode == FrontMode::Streaming;
             if let Some(p) = self.primary.as_mut() {
                 p.chrome.show_hub_button = true;
                 p.chrome.set_in_session(streaming);
                 if streaming {
-                    // Enable keyboard capture by default when entering a live stream so typing
-                    // works immediately and Ctrl+Alt+G cleanly releases it.
                     let shortcut = self.front.grab.shortcut();
                     let fs = self.front.grab.is_fullscreen();
                     self.front.grab =
-                        selkies_client_core::input::GrabController::new(shortcut, true);
+                        selkies_client_core::input::GrabController::new(shortcut, false);
                     self.front.grab.set_fullscreen(fs);
-                    p.chrome.grabbed = true;
+                    apply_cursor_grab(&p.window, false, &mut p.cursor_grabbed);
+                    p.chrome.grabbed = false;
                 } else {
                     apply_cursor_grab(&p.window, false, &mut p.cursor_grabbed);
                     p.chrome.grabbed = false;
@@ -1360,6 +1506,11 @@ impl ApplicationHandler for DesktopApp {
             }
             self.prev_mode = self.front.mode.clone();
             primary_dirty = true;
+        }
+
+        // Refresh running SealSkin session preview screenshots periodically while in Hub mode.
+        if self.front.mode == FrontMode::Hub {
+            self.front.poll_hub_preview_refresh();
         }
 
         // Poll physical gamepads and OS clipboard while streaming.
@@ -1379,7 +1530,8 @@ impl ApplicationHandler for DesktopApp {
 
         self.process_window_actions(event_loop);
 
-        let animating = self.front.ui.clock.is_active();
+        let animating =
+            self.front.ui.clock.is_active() || self.front.ui.state.hub.transition.is_active();
         if (primary_dirty || self.front.ui.changed() || animating)
             && let Some(p) = self.primary.as_ref()
         {
@@ -1519,6 +1671,11 @@ fn modifier_mask_from_winit(
         }
     }
     mask
+}
+
+fn is_paste_key(event: &KeyEvent) -> bool {
+    matches!(&event.logical_key, Key::Character(ch) if ch.eq_ignore_ascii_case("v"))
+        || matches!(event.physical_key, PhysicalKey::Code(WinitKeyCode::KeyV))
 }
 
 fn map_winit_key_to_ui(key: &Key) -> Option<UiKeyCode> {
