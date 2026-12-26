@@ -124,10 +124,12 @@ const EXTENDED: &[u8] = &[
     0x90, 0xa3, 0xa5,
 ];
 
-/// The scan codes of the input method keys, which `MapVirtualKeyEx` knows only under a Korean or a
-/// Japanese layout. Virtual keys 0x15 and 0x19 are read as the Korean keys, the ones whose layout
-/// may put them elsewhere.
-const IME_SCANS: &[(u8, u8)] = &[
+/// The scan codes `MapVirtualKeyEx` does not give. It knows the input method keys' only under a
+/// Korean or a Japanese layout; virtual keys 0x15 and 0x19 are read as the Korean keys, the ones
+/// whose layout may put them elsewhere. Pause's begins with a prefix no event can say, `0xe1`, and
+/// is the left Control key's without it: it has the one a window is told at a keyboard.
+const SCANS: &[(u8, u8)] = &[
+    (0x13, 0x45),
     (0x15, 0x72),
     (0x19, 0x71),
     (0x1c, 0x79),
@@ -147,7 +149,7 @@ pub struct Physical {
     pub extended: bool,
     /// The key is the keypad's twin, whose flag is as `extended` says whatever the scan code.
     pub twin: bool,
-    /// The scan code where the layout has none.
+    /// The scan code where the layout has none an event can say.
     pub scan: u8,
 }
 
@@ -200,7 +202,7 @@ pub fn physical(code: u8) -> Physical {
         vk: code,
         extended: EXTENDED.contains(&code),
         twin: false,
-        scan: IME_SCANS
+        scan: SCANS
             .iter()
             .find(|(vk, _)| *vk == code)
             .map_or(0, |(_, scan)| *scan),
@@ -341,6 +343,12 @@ mod tests {
             assert_eq!(key.vk, vk, "{keysym:#x}");
             assert_ne!(key.scan, 0, "{keysym:#x}");
         }
+    }
+
+    #[test]
+    fn pause_has_the_scan_code_a_window_is_told() {
+        let pause = press(0xff13);
+        assert_eq!((pause.vk, pause.extended, pause.scan), (0x13, false, 0x45));
     }
 
     #[test]

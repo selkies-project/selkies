@@ -646,7 +646,11 @@ fn key_press(code: u8, layout: HKL) -> Event {
     let [prefix, mapped] = mapped.to_be_bytes();
     Event::Key {
         vk,
-        scan: if mapped == 0 { scan } else { mapped },
+        scan: if mapped == 0 || prefix == 0xe1 {
+            scan
+        } else {
+            mapped
+        },
         extended: extended || (!twin && prefix == 0xe0),
         down: true,
     }
@@ -1071,6 +1075,19 @@ mod tests {
             let code = link.keysym_to_keycode(u32::from(*character));
             assert!(!windows_keys::on_keypad(code), "{}", *character as char);
         }
+    }
+
+    #[test]
+    fn pause_is_not_pressed_as_the_left_control_key() {
+        let link = X11Link::connect(None).expect("Windows input connection");
+        link.fake_key(link.keysym_to_keycode(0xff13), true);
+        let pause = Event::Key {
+            vk: 0x13,
+            scan: 0x45,
+            extended: false,
+            down: true,
+        };
+        assert_eq!(queued(&link), [pause]);
     }
 
     #[test]
