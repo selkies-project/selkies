@@ -347,6 +347,19 @@ impl ChromeState {
         matches!(hit, ChromeHit::Button(_) | ChromeHit::DragTitleBar)
     }
 
+    /// Where the Maximize button takes a press, as left, top, right, and bottom in logical pixels, while
+    /// the bar is shown and the window does not fill the screen.
+    #[cfg(any(windows, test))]
+    #[must_use]
+    pub fn maximize_place(&self, win_w: f32, win_h: f32) -> Option<[f32; 4]> {
+        let (left, right) = (win_w - BUTTON_W * 2.0, win_w - BUTTON_W);
+        // The window's edge lies over the top of the bar.
+        let edge = if self.maximized { 0.0 } else { RESIZE_BORDER };
+        let hit = self.hit_test((left + right) / 2.0, BAR_H / 2.0, win_w, win_h);
+        let shown = hit == ChromeHit::Button(ChromeButton::Maximize) && !self.fullscreen;
+        shown.then_some([left, edge, right, BAR_H])
+    }
+
     /// Lets go of the bar.
     pub fn on_left_release(&mut self) {
         self.dragging = false;
@@ -1214,6 +1227,28 @@ mod tests {
     use selkies_client_core::StillTileUpdate;
 
     use super::*;
+
+    #[test]
+    fn the_maximize_button_is_said_where_it_takes_a_press() {
+        let (w, h) = (1280.0, 720.0);
+        let mut chrome = ChromeState::new("t", "g");
+        (chrome.visible, chrome.pinned_visible) = (false, false);
+        assert_eq!(chrome.maximize_place(w, h), None);
+        chrome.visible = true;
+        for maximized in [false, true] {
+            chrome.maximized = maximized;
+            let [left, top, right, bottom] = chrome.maximize_place(w, h).expect("a shown bar");
+            let button = ChromeHit::Button(ChromeButton::Maximize);
+            for (x, y) in [(left + 0.5, top + 0.5), (right - 0.5, bottom - 0.5)] {
+                assert_eq!(chrome.hit_test(x, y, w, h), button);
+            }
+            for x in [left - 1.0, right + 1.0] {
+                assert_ne!(chrome.hit_test(x, bottom - 1.0, w, h), button);
+            }
+        }
+        chrome.fullscreen = true;
+        assert_eq!(chrome.maximize_place(w, h), None, "it snaps nowhere");
+    }
 
     #[test]
     fn the_window_goes_with_the_pointer_and_not_with_a_click() {

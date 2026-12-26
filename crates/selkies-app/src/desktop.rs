@@ -90,6 +90,8 @@ mod due;
 mod gaming;
 pub(crate) mod hands;
 mod pens;
+#[cfg(windows)]
+mod snaps;
 
 /// Default logical width of the primary desktop window.
 const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
@@ -2311,6 +2313,8 @@ impl ApplicationHandler for DesktopApp {
         }
         self.tick_hands(event_loop, now);
         self.tick_game();
+        #[cfg(windows)]
+        self.tell_snaps();
 
         event_loop.set_control_flow(self.next_turn(now, steps));
     }
