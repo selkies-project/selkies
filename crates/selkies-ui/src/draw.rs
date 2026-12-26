@@ -24,6 +24,7 @@ use crate::font::{self, Face, GLYPH_ATLAS_TEX_ID};
 use crate::input::DisplayMetrics;
 use crate::inspect::{ElementRole, ElementSpec, InspectCollector, InspectTree, RegionKind};
 use crate::theme::Color;
+use std::ops::Range;
 
 /// Reserved texture handle for the shared `1024x1024` `Alpha8` TrueType glyph atlas.
 pub const BUILTIN_FONT_ATLAS_ID: UiTextureId = GLYPH_ATLAS_TEX_ID;
@@ -170,28 +171,84 @@ impl CpuSurface {
 
     /// Fills an axis-aligned rectangle using an opaque span fast path when `color.a == 255`.
     pub fn fill_rect(&mut self, rect: [f32; 4], color: Color, clip: Option<[f32; 4]>) {
-        if color.a == 0 {
-            return;
-        }
         let Some((x0, y0, x1, y1)) = self.clipped_bounds(rect, clip) else {
             return;
         };
-        let stride = (self.width as usize) * 4;
+        for y in y0..y1 {
+            self.blend_span(y, x0..x1, color);
+        }
+    }
+
+    /// Lays one color over a part of a row. What is under it is mostly of few colors, so a result
+    /// is kept for as long as it is asked for again.
+    fn blend_span(&mut self, y: u32, across: Range<u32>, color: Color) {
+        if color.a == 0 || across.is_empty() {
+            return;
+        }
+        let row = y as usize * self.width as usize;
+        let cells = (row + across.start as usize) * 4..(row + across.end as usize) * 4;
+        let (cells, _) = self.pixels[cells].as_chunks_mut::<4>();
         if color.a == 255 {
-            let rgba = [color.r, color.g, color.b, 255];
-            for y in y0..y1 {
-                let row_start = (y as usize) * stride + (x0 as usize) * 4;
-                let row_end = (y as usize) * stride + (x1 as usize) * 4;
-                let (chunks, _) = self.pixels[row_start..row_end].as_chunks_mut::<4>();
-                for px in chunks {
-                    *px = rgba;
+            cells.fill([color.r, color.g, color.b, 255]);
+            return;
+        }
+        let mut known: Option<([u8; 4], [u8; 4])> = None;
+        for cell in cells {
+            let over = match known {
+                Some((under, over)) if under == *cell => over,
+                _ => {
+                    let [r, g, b, a] = *cell;
+                    rgba_bytes(color.blend_over(Color::rgba(r, g, b, a)))
+                }
+            };
+            known = Some((*cell, over));
+            *cell = over;
+        }
+    }
+
+    /// Fills a shape whose corners are within `corner` of its box, or the `ring` along its edge,
+    /// from the distance a point has to that edge. Between the corners a row has one coverage, so
+    /// only what is near the left and the right edge is worked out point by point.
+    fn fill_shape(
+        &mut self,
+        shape: Shape,
+        distance: impl Fn(f32, f32) -> f32,
+        clip: Option<[f32; 4]>,
+        ink: impl Fn(u32, u32) -> Color,
+    ) {
+        let Some((x0, y0, x1, y1)) = self.clipped_bounds(shape.rect, clip) else {
+            return;
+        };
+        let deep = shape.ring.unwrap_or(0.0) + 0.5;
+        let margin = shape.corner + deep * 1.5 + 1.0;
+        let [left, _, width, _] = shape.rect;
+        let from = ((left + margin).ceil().max(0.0) as u32).clamp(x0, x1);
+        let to = ((left + width - margin).floor().max(0.0) as u32).clamp(from, x1);
+        let cover = |x: f32, y: u32| {
+            let outer = distance(x, y as f32 + 0.5);
+            let edge = shape.ring.map_or(outer, |ring| outer.max(-(outer + ring)));
+            (0.5 - edge).clamp(0.0, 1.0)
+        };
+        for y in y0..y1 {
+            for x in (x0..from).chain(to..x1) {
+                let cover = cover(x as f32 + 0.5, y);
+                if cover > 0.0 {
+                    self.blend_pixel_unchecked(x, y, scale_alpha(ink(x, y), cover));
                 }
             }
-        } else {
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    self.blend_pixel_unchecked(x, y, color);
+            if from == to {
+                continue;
+            }
+            let cover = cover(left + width * 0.5, y);
+            if cover <= 0.0 {
+                continue;
+            }
+            if shape.across {
+                for x in from..to {
+                    self.blend_pixel_unchecked(x, y, scale_alpha(ink(x, y), cover));
                 }
+            } else {
+                self.blend_span(y, from..to, scale_alpha(ink(from, y), cover));
             }
         }
     }
@@ -208,24 +265,10 @@ impl CpuSurface {
             self.fill_rect(rect, color, clip);
             return;
         }
-        if color.a == 0 {
-            return;
-        }
-        let Some((x0, y0, x1, y1)) = self.clipped_bounds(rect, clip) else {
-            return;
-        };
-        let r = radius.min(rect[2] * 0.5).min(rect[3] * 0.5);
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            for x in x0..x1 {
-                let px = x as f32 + 0.5;
-                let d = sdf_rounded_box(px, py, rect, r);
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    self.blend_pixel_unchecked(x, y, scale_alpha(color, cov));
-                }
-            }
-        }
+        let corner = radius.min(rect[2] * 0.5).min(rect[3] * 0.5);
+        let shape = Shape::of(rect, corner);
+        let edge = |x: f32, y: f32| sdf_rounded_box(x, y, rect, corner);
+        self.fill_shape(shape, edge, clip, |_, _| color);
     }
 
     /// Rasterizes an octagonally chamfered rectangle with 45-degree beveled corners.
@@ -240,24 +283,9 @@ impl CpuSurface {
             self.fill_rect(rect, color, clip);
             return;
         }
-        if color.a == 0 {
-            return;
-        }
-        let Some((x0, y0, x1, y1)) = self.clipped_bounds(rect, clip) else {
-            return;
-        };
-        let c = chamfer.min(rect[2] * 0.5).min(rect[3] * 0.5);
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            for x in x0..x1 {
-                let px = x as f32 + 0.5;
-                let d = sdf_chamfer_box(px, py, rect, c);
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    self.blend_pixel_unchecked(x, y, scale_alpha(color, cov));
-                }
-            }
-        }
+        let corner = chamfer.min(rect[2] * 0.5).min(rect[3] * 0.5);
+        let edge = |x: f32, y: f32| sdf_chamfer_box(x, y, rect, corner);
+        self.fill_shape(Shape::of(rect, corner), edge, clip, |_, _| color);
     }
 
     /// Rasterizes an inner chamfered-rectangle border stroke of thickness `width`.
@@ -272,23 +300,13 @@ impl CpuSurface {
         if width <= 0.0 || color.a == 0 {
             return;
         }
-        let Some((x0, y0, x1, y1)) = self.clipped_bounds(rect, clip) else {
-            return;
+        let corner = chamfer.max(0.0).min(rect[2] * 0.5).min(rect[3] * 0.5);
+        let shape = Shape {
+            ring: Some(width),
+            ..Shape::of(rect, corner)
         };
-        let c = chamfer.max(0.0).min(rect[2] * 0.5).min(rect[3] * 0.5);
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            for x in x0..x1 {
-                let px = x as f32 + 0.5;
-                let outer_d = sdf_chamfer_box(px, py, rect, c);
-                let inner_d = -(outer_d + width);
-                let ring_d = outer_d.max(inner_d);
-                let cov = (0.5 - ring_d).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    self.blend_pixel_unchecked(x, y, scale_alpha(color, cov));
-                }
-            }
-        }
+        let edge = |x: f32, y: f32| sdf_chamfer_box(x, y, rect, corner);
+        self.fill_shape(shape, edge, clip, |_, _| color);
     }
 
     /// Rasterizes a smooth anti-aliased solid circle centered at `center`.
@@ -350,27 +368,18 @@ impl CpuSurface {
         if top.a == 0 && bottom.a == 0 {
             return;
         }
-        let Some((x0, y0, x1, y1)) = self.clipped_bounds(rect, clip) else {
-            return;
+        let corner = radius.max(0.0).min(rect[2] * 0.5).min(rect[3] * 0.5);
+        let high = rect[3].max(1.0);
+        let ink = |_: u32, y: u32| {
+            let at = (y as f32 + 0.5 - rect[1]) / high;
+            top.lerp(bottom, at.clamp(0.0, 1.0))
         };
-        let r = radius.max(0.0).min(rect[2] * 0.5).min(rect[3] * 0.5);
-        let h = rect[3].max(1.0);
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            let t = ((py - rect[1]) / h).clamp(0.0, 1.0);
-            let row_color = top.lerp(bottom, t);
-            for x in x0..x1 {
-                let px = x as f32 + 0.5;
-                let cov = if r > 0.5 {
-                    (0.5 - sdf_rounded_box(px, py, rect, r)).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                if cov > 0.0 {
-                    self.blend_pixel_unchecked(x, y, scale_alpha(row_color, cov));
-                }
-            }
-        }
+        self.fill_shape(
+            Shape::of(rect, corner),
+            gradient_edge(rect, corner),
+            clip,
+            ink,
+        );
     }
 
     /// Rasterizes a rounded rectangle filled with a horizontal linear gradient from `left` to `right`.
@@ -385,27 +394,17 @@ impl CpuSurface {
         if left.a == 0 && right.a == 0 {
             return;
         }
-        let Some((x0, y0, x1, y1)) = self.clipped_bounds(rect, clip) else {
-            return;
+        let corner = radius.max(0.0).min(rect[2] * 0.5).min(rect[3] * 0.5);
+        let wide = rect[2].max(1.0);
+        let ink = |x: u32, _: u32| {
+            let at = (x as f32 + 0.5 - rect[0]) / wide;
+            left.lerp(right, at.clamp(0.0, 1.0))
         };
-        let r = radius.max(0.0).min(rect[2] * 0.5).min(rect[3] * 0.5);
-        let w = rect[2].max(1.0);
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            for x in x0..x1 {
-                let px = x as f32 + 0.5;
-                let t = ((px - rect[0]) / w).clamp(0.0, 1.0);
-                let col = left.lerp(right, t);
-                let cov = if r > 0.5 {
-                    (0.5 - sdf_rounded_box(px, py, rect, r)).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                if cov > 0.0 {
-                    self.blend_pixel_unchecked(x, y, scale_alpha(col, cov));
-                }
-            }
-        }
+        let shape = Shape {
+            across: true,
+            ..Shape::of(rect, corner)
+        };
+        self.fill_shape(shape, gradient_edge(rect, corner), clip, ink);
     }
 
     /// Rasterizes an inner rounded-rectangle stroke of thickness `width`.
@@ -420,23 +419,13 @@ impl CpuSurface {
         if width <= 0.0 || color.a == 0 {
             return;
         }
-        let Some((x0, y0, x1, y1)) = self.clipped_bounds(rect, clip) else {
-            return;
+        let corner = radius.max(0.0).min(rect[2] * 0.5).min(rect[3] * 0.5);
+        let shape = Shape {
+            ring: Some(width),
+            ..Shape::of(rect, corner)
         };
-        let r = radius.max(0.0).min(rect[2] * 0.5).min(rect[3] * 0.5);
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            for x in x0..x1 {
-                let px = x as f32 + 0.5;
-                let outer_d = sdf_rounded_box(px, py, rect, r);
-                let inner_d = -(outer_d + width);
-                let ring_d = outer_d.max(inner_d);
-                let cov = (0.5 - ring_d).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    self.blend_pixel_unchecked(x, y, scale_alpha(color, cov));
-                }
-            }
-        }
+        let edge = |x: f32, y: f32| sdf_rounded_box(x, y, rect, corner);
+        self.fill_shape(shape, edge, clip, |_, _| color);
     }
 
     /// Blits a single antialiased `Alpha8` glyph bitmap at integer destination `origin = [x, y]`
@@ -1765,6 +1754,43 @@ fn scale_alpha(color: Color, factor: f32) -> Color {
     color.with_alpha(a)
 }
 
+/// A shape as the software renderer fills it.
+#[derive(Clone, Copy)]
+struct Shape {
+    /// The box it is in.
+    rect: [f32; 4],
+    /// How far its corners reach into the box.
+    corner: f32,
+    /// How wide the line along its edge is, where only that is drawn.
+    ring: Option<f32>,
+    /// Whether its color changes from left to right.
+    across: bool,
+}
+
+impl Shape {
+    /// A shape filled with a color that is the same all along a row.
+    const fn of(rect: [f32; 4], corner: f32) -> Self {
+        Self {
+            rect,
+            corner,
+            ring: None,
+            across: false,
+        }
+    }
+}
+
+/// How far a point is from the edge of a box with a gradient, whose square corners fill every
+/// pixel they touch.
+fn gradient_edge(rect: [f32; 4], corner: f32) -> impl Fn(f32, f32) -> f32 {
+    move |x, y| {
+        if corner > 0.5 {
+            sdf_rounded_box(x, y, rect, corner)
+        } else {
+            f32::MIN
+        }
+    }
+}
+
 /// Signed distance from `(px, py)` to a rounded rectangle (`< 0` inside, `> 0` outside).
 fn sdf_rounded_box(px: f32, py: f32, rect: [f32; 4], radius: f32) -> f32 {
     let hx = rect[2] * 0.5;
@@ -1798,6 +1824,65 @@ mod tests {
     use crate::batch::{UiCmd, UiTextureUpload};
     use crate::icons;
     use crate::input::ViewportPreset;
+
+    /// A picture with something of its own under every shape.
+    fn ground() -> CpuSurface {
+        let mut out = CpuSurface::new(90, 70);
+        for (at, cell) in out.pixels.iter_mut().enumerate() {
+            *cell = (at / 4 % 90 / 9 * 28) as u8;
+        }
+        out
+    }
+
+    #[test]
+    fn a_shape_filled_by_rows_is_the_one_its_formula_gives_point_by_point() {
+        let ink = Color::rgba(200, 90, 30, 140);
+        let boxes = [
+            [4.0, 3.0, 80.0, 60.0],
+            [10.3, 7.7, 41.4, 23.9],
+            [-20.0, 30.5, 200.0, 11.0],
+            [5.0, 5.0, 6.5, 50.0],
+            [50.0, 40.0, 3.0, 2.0],
+        ];
+        for (rect, corner) in boxes
+            .into_iter()
+            .flat_map(|r| [0.8, 3.0, 9.5, 40.0].map(|c| (r, c)))
+        {
+            for clip in [None, Some([12.0, 9.0, 30.0, 40.0])] {
+                for ring in [None, Some(1.0), Some(2.5)] {
+                    for cut in [false, true] {
+                        let mut quick = ground();
+                        match (ring, cut) {
+                            (None, false) => quick.rounded_rect(rect, corner, ink, clip),
+                            (None, true) => quick.chamfer_rect(rect, corner, ink, clip),
+                            (Some(w), false) => quick.outline(rect, corner, w, ink, clip),
+                            (Some(w), true) => quick.chamfer_outline(rect, corner, w, ink, clip),
+                        }
+                        let mut plain = ground();
+                        let r = corner.min(rect[2] * 0.5).min(rect[3] * 0.5);
+                        let (x0, y0, x1, y1) = plain.clipped_bounds(rect, clip).unwrap_or_default();
+                        for (x, y) in (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))) {
+                            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                            let edge = if cut {
+                                sdf_chamfer_box
+                            } else {
+                                sdf_rounded_box
+                            };
+                            let outer = edge(px, py, rect, r);
+                            let edge = ring.map_or(outer, |ring| outer.max(-(outer + ring)));
+                            let cover = (0.5 - edge).clamp(0.0, 1.0);
+                            plain.blend_pixel_unchecked(x, y, scale_alpha(ink, cover));
+                        }
+                        let same = quick.pixels == plain.pixels;
+                        assert!(
+                            same,
+                            "{rect:?} corner {corner} ring {ring:?} cut {cut} in {clip:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn gpu_canvas_emits_ps5_commands_and_incremental_glyph_atlas() {
