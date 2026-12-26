@@ -72,7 +72,8 @@ interface Processor {
   audioBufferQueue: Float32Array[];
   droppedSamples: number;
   DEEPEN: number;
-  CLEAN_MIN: number;
+  CLEAN: number;
+  CLEAN_LONG: number;
   cleanNeeded: number;
   RESERVE_MIN: number;
   RESERVE_MAX: number;
@@ -293,7 +294,7 @@ let lossStats: string;
   const lossy = steady(60, (n) => 256 * Math.floor(n / 500));
   out.lostSoundAddsNoDelay = lossy.held <= clean.held + 256;
   const late = steady(20, (n) => (n === 1800 ? 1200 : 0));
-  out.latePacketDeepens = late.q.underrunSamples > 0 && late.q.reserve === late.q.RESERVE_MIN + late.q.underrunSamples && late.q.cleanNeeded === 2 * late.q.CLEAN_MIN;
+  out.latePacketDeepens = late.q.underrunSamples > 0 && late.q.reserve === late.q.RESERVE_MIN + late.q.underrunSamples && late.q.cleanNeeded === late.q.CLEAN;
   lossStats = `clean=${clean.q.reserve}/${clean.held} lossy=${lossy.q.reserve}/${lossy.held} late=${late.q.reserve}`;
 }
 

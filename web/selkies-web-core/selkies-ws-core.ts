@@ -8766,11 +8766,12 @@ class WorkerWebSocket {
                 this.cleanCount = 0;
                 this.cleanMargin = Infinity;
                 // Calls a stretch must stay clean for its reserve to shrink:
-                // twice as many after an underrun, so a path with a rare late
-                // packet is probed more rarely.
-                this.CLEAN_MIN = 6000;
-                this.CLEAN_MAX = 12000;
-                this.cleanNeeded = this.CLEAN_MIN;
+                // four times as many once an underrun has followed a shrinking,
+                // which tells of a path that needs the reserve now and then.
+                this.CLEAN = 12000;
+                this.CLEAN_LONG = 48000;
+                this.cleanNeeded = this.CLEAN;
+                this.shrunk = false;
                 // The first calls that play are the page loading: how long the
                 // queue is dry among them is no measure of the path.
                 this.settling = 1000;
@@ -8961,8 +8962,10 @@ class WorkerWebSocket {
                     // Shrinks only over proven slack, by all of it in one seam:
                     // every arrival must have left it spare, else a smaller
                     // reserve is a periodic audible probe rather than a reclaim.
+                    // Less than a step is given back only with the last of it.
                     const spare = Math.min(this.cleanMargin, this.reserve) - this.RESERVE_MIN;
-                    if (spare >= this.FADE) {
+                    if (spare >= this.STEP || (spare >= this.FADE && this.reserve - spare <= this.RESERVE_MIN)) {
+                        this.shrunk = true;
                         this.reserve -= spare;
                         this._cut(spare);
                         this._restartTrim();
@@ -9058,7 +9061,8 @@ class WorkerWebSocket {
                 this.underrunSamples += this.pendingUnderrunSamples;
                 this.underrunPending = false;
                 this.pendingUnderrunSamples = 0;
-                if (this.settling === 0) this.cleanNeeded = Math.min(2 * this.cleanNeeded, this.CLEAN_MAX);
+                if (this.shrunk) this.cleanNeeded = this.CLEAN_LONG;
+                this.shrunk = false;
                 this.cleanCount = 0;
                 this.cleanMargin = Infinity;
             }
@@ -9165,7 +9169,8 @@ class WorkerWebSocket {
                 this._restartTrim();
                 this.cleanCount = 0;
                 this.cleanMargin = Infinity;
-                this.cleanNeeded = this.CLEAN_MIN;
+                this.cleanNeeded = this.CLEAN;
+                this.shrunk = false;
                 this.futile = 0;
                 this.limit = Infinity;
             }

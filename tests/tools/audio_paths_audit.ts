@@ -8,13 +8,13 @@
  * How often the client's playback runs dry, and the delay it holds, on uneven paths.
  *
  * AudioFrameProcessor, the source the WebSockets core hands `addModule`, plays
- * three streams of three minutes on each path: Wi-Fi's jitter, stalls, packets a
- * retransmission holds up, a client whose sound clock runs fast or slow, and an
- * application that pauses, with an output device that asks for its sound in
- * blocks of one, four, or eight render quanta. The arrivals are drawn from
- * fixed seeds, so a run is the same every time. A path passes with no more gaps
- * than its bound and no more delay from a sample's capture to its output: a
- * player that buys either with the other fails.
+ * three streams of three minutes on each path: Wi-Fi's jitter and swings,
+ * stalls, packets a retransmission holds up, a client whose sound clock runs
+ * fast or slow, and an application that pauses, with an output device that asks
+ * for its sound in blocks of one, four, or eight render quanta. The arrivals are
+ * drawn from fixed seeds, so a run is the same every time. A path passes with
+ * no more gaps than its bound and no more delay from a sample's capture to its
+ * output: a player that buys either with the other fails.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -74,6 +74,8 @@ const stall = (length: number, period: number): Path => (ms) => Math.max(0, leng
 const steady: Path = () => 0;
 const jitter: Path = (_ms, draw) => draw() * 4;
 const wifi: Path = (_ms, draw) => wait(draw, 2) + (draw() < 0.05 ? 20 : 0);
+/** The path's own delay swings by 24 ms and back every 8 s, as Wi-Fi's does on the move. */
+const swing: Path = (ms, draw) => 12 * (1 - Math.cos(ms * Math.PI / 4000)) + wait(draw, 1);
 /** One in so many packets comes `late` ms late, and holds up those behind it. */
 const resent = (share: number, late: number): Path => (_ms, draw) => (draw() < share ? late : 0);
 
@@ -164,6 +166,8 @@ const CASES: Case[] = [
   { name: 'a 30 ms stall every 4 s', path: stall(30, 4000), block: 4, gaps: 4, delay: 42 },
   { name: 'a 60 ms stall every 10 s', path: stall(60, 10000), block: 4, gaps: 53, delay: 56 },
   { name: 'a 15 ms stall every 23 s', path: stall(15, 23000), block: 4, gaps: 4, delay: 36 },
+  { name: 'a 15 ms stall every 23 s', path: stall(15, 23000), block: 8, gaps: 4, delay: 47 },
+  { name: 'Wi-Fi whose delay swings', path: swing, block: 4, gaps: 7, delay: 56 },
   { name: 'one packet in 333 resent, 45 ms late', path: resent(0.003, 45), block: 4, gaps: 20, delay: 66 },
   { name: 'one packet in 100 resent, 25 ms late', path: resent(0.01, 25), block: 4, gaps: 9, delay: 53 },
   { name: 'a sound clock 100 ppm fast', path: jitter, block: 4, drift: 100, gaps: 5, delay: 30 },
