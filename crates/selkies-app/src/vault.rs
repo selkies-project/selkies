@@ -148,6 +148,12 @@ pub struct ClientPreferences {
     /// The servers whose printed documents the user lets in and open by themselves.
     #[serde(default)]
     pub takes_prints_of: BTreeSet<Server>,
+    /// The servers whose sessions the user plays the MIDI devices of this machine in.
+    #[serde(default)]
+    pub plays_midi_to: BTreeSet<Server>,
+    /// The names of the devices the user keeps from all of them.
+    #[serde(default)]
+    pub midi_left_out: BTreeSet<String>,
 }
 
 const fn default_true() -> bool {
@@ -172,6 +178,8 @@ impl Default for ClientPreferences {
             window: None,
             picks: serde_json::Map::new(),
             takes_prints_of: BTreeSet::new(),
+            plays_midi_to: BTreeSet::new(),
+            midi_left_out: BTreeSet::new(),
         }
     }
 }
@@ -366,6 +374,17 @@ impl ClientVault {
         self.save_prefs()
     }
 
+    /// Keeps whether the user plays the MIDI devices in the sessions of `server`, and forgets another
+    /// that was at its address.
+    pub fn play_midi_to(&mut self, server: Server, on: bool) -> VaultResult<()> {
+        let known = &mut self.prefs.plays_midi_to;
+        known.retain(|known| known.address != server.address);
+        if on {
+            known.insert(server);
+        }
+        self.save_prefs()
+    }
+
     /// Has the user asked again about what any server at `address` prints, as [`Server::address`]
     /// says it.
     pub fn ask_about_prints_of(&mut self, address: &str) -> VaultResult<()> {
@@ -443,6 +462,8 @@ impl ClientVault {
         for address in gone.filter_map(|host| address_of(&host.url)) {
             let prints = &mut self.prefs.takes_prints_of;
             prints.retain(|known| known.address != address);
+            let midi = &mut self.prefs.plays_midi_to;
+            midi.retain(|known| known.address != address);
         }
         self.secrets.host_auth.remove(host_id);
         // The login first: what fails in between leaves a host without one, and none without a host

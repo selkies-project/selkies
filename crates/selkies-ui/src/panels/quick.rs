@@ -188,6 +188,7 @@ pub fn overview(state: &UiState) -> Vec<Node> {
             out.extend(make.tools("keys", "keyPalette.title"));
         }
         out.extend(make.tools("displays", "sections.screen.displaySwitcherTitle"));
+        out.extend(make.tools("midi", "topMenu.midi"));
         out.extend(stream::presets(&make));
         let mut sound: Vec<Node> = make
             .slider("audio_volume", "audio.volume")

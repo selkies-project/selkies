@@ -27,7 +27,7 @@ and desktop Seamless mode), and `crates/selkies-client` (the thin native executa
 macOS, Android, and iOS).
 
 Server binary isolation is a hard rule: GUI, windowing, mobile, audio-playback, gamepad, and native-client crates
-(`winit`, `objc2`, `ndk`, `cpal`, `gilrs`, and the six client/UI crates above) must never enter `crates/selkies`'s
+(`winit`, `objc2`, `ndk`, `cpal`, `gilrs`, `midir`, and the six client/UI crates above) must never enter `crates/selkies`'s
 dependency graph. `crates/selkies` may embed compiled static web assets (including the opt-in WASM bundle from
 `crates/selkies-ui-wasm`) without linking any client GUI or platform-windowing runtime into the server binary.
 
@@ -410,7 +410,7 @@ native client surfaces obey these rules:
   with downgrade pinning, application catalog, session launch, and open-URL handoff). SealSkin administrative UI stays
   in the SealSkin web application and is not duplicated in `selkies-sealskin` or the native client.
 - **Server binary isolation**: Keep the server dependency graph free of GUI, windowing, mobile, audio-playback,
-  gamepad, and native-client crates (`winit`, `objc2`, `ndk`, `cpal`, `gilrs`, `selkies-ui`, `selkies-ui-wasm`,
+  gamepad, and native-client crates (`winit`, `objc2`, `ndk`, `cpal`, `gilrs`, `midir`, `selkies-ui`, `selkies-ui-wasm`,
   `selkies-client-core`, `selkies-sealskin`, `selkies-app`, `selkies-client`). `cargo xtask licenses` fails where a
   program of the server links one.
 - **One tree, no control twice**: a control is described once, in `crates/selkies-ui/src/panels`, with its id, name,

@@ -82,6 +82,7 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 mod heard;
+mod midi;
 mod palette;
 mod playing;
 mod pointer;
@@ -622,6 +623,7 @@ pub struct FrontController {
     assistant: Option<String>,
     /// The places of the modifiers the palette holds.
     pub(crate) soft_held: Vec<&'static str>,
+    midi: midi::Devices,
     /// When the chord of the palette that is held is let go of, and by what.
     chord_end: Option<(Instant, Vec<String>)>,
     /// Whether a window of the session has the focus.
@@ -907,6 +909,7 @@ impl FrontController {
             interface_open: false,
             chord_end: None,
             soft_held: Vec::new(),
+            midi: midi::Devices::default(),
             assistant: None,
             focused: false,
             held_keys: Mutex::default(),
@@ -1694,6 +1697,7 @@ impl FrontController {
             mic_tx: None,
         });
         self.end_capture();
+        self.end_midi();
         self.pending_actions
             .push(WindowAction::UpdateWindowTitle(self.stream_title.clone()));
     }
@@ -2952,6 +2956,7 @@ impl FrontController {
         self.ask_figures();
         self.tend_pointer(Instant::now());
         needs_redraw |= self.tend_capture();
+        self.tend_midi();
         let awaits = self.settling.is_some() || self.seen.has_stopped();
         self.painter.await_picture(awaits);
         // After all that was heard, as the loop may sleep from here on.
@@ -3164,6 +3169,7 @@ impl FrontController {
 
     fn apply_session_update(&mut self, update: SessionUpdate) -> bool {
         self.capture_hears(&update);
+        self.midi_hears(&update);
         match update {
             SessionUpdate::Carried(_) => false,
             SessionUpdate::Assistant(page) => {
@@ -3682,6 +3688,10 @@ impl FrontController {
         }
         if let Some(mime) = action.strip_prefix("video_declined,") {
             self.video_declined(mime);
+            return true;
+        }
+        if action == "midi_unavailable" {
+            self.midi_unavailable();
             return true;
         }
         if let Some(payload) = action.strip_prefix("windows,") {

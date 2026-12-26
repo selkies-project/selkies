@@ -91,7 +91,7 @@ const SAID: &[(&str, Arm)] = &[
     ("m", Does),
     ("m2", Does),
     ("media", Does),
-    ("midi", Missing("the MIDI devices of this machine")),
+    ("midi", Does),
     ("p", Does),
     ("pn", Does),
     ("pong", Does),

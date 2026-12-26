@@ -5,7 +5,8 @@
  */
 
 //! What the program itself can do beside the session: play chords in it, the user's own among them,
-//! show one more of the monitors its host has, and open its assistant in a browser.
+//! show one more of the monitors its host has, hand over the MIDI devices, and open its assistant in a
+//! browser.
 
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ use selkies_ui::contract::SessionRole;
 use selkies_ui::state::{PageTool, ToastLevel};
 use serde_json::Value;
 
-use super::{DisplayPosition, FrontController, WindowAction};
+use super::{DisplayPosition, FrontController, WindowAction, midi};
 
 /// How long a chord is held, as the page holds it.
 const HELD: Duration = Duration::from_millis(50);
@@ -55,7 +56,13 @@ fn verbs(chord: &Chord, held: &[&str]) -> (Vec<String>, Vec<String>) {
 impl FrontController {
     /// What there is of it now.
     pub(super) fn tools(&self) -> Vec<PageTool> {
-        [self.monitors(), self.chords(), self.assistants()].concat()
+        [
+            self.monitors(),
+            self.chords(),
+            self.assistants(),
+            self.midi_tools(),
+        ]
+        .concat()
     }
 
     /// The page of the server's assistant, which is a controller's.
@@ -151,6 +158,14 @@ impl FrontController {
         if let Some(code) = id.strip_prefix("hold:") {
             let action = WindowAction::HoldKey(code.to_owned());
             self.pending_actions.push(action);
+            return;
+        }
+        if id == midi::SWITCH {
+            self.turn_midi();
+            return;
+        }
+        if let Some(device) = id.strip_prefix(midi::DEVICE) {
+            self.turn_midi_device(device);
             return;
         }
         if id == "pelorus:open" {

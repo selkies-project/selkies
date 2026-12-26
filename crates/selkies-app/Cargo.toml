@@ -136,6 +136,11 @@ objc2-av-foundation = { version = "0.3", default-features = false, features = [
 objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMSampleBuffer", "objc2-core-video"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSObject", "NSProcessInfo", "NSString", "NSValue"] }
 
+[target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
+# Without `avoid_timestamping`, though its stamps are not used: with it the ALSA side panics at the first
+# message.
+midir = "0.11.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 rustix = { version = "1", features = ["event"] }

@@ -60,6 +60,7 @@ mod hold;
 pub mod keep;
 #[cfg(not(target_family = "wasm"))]
 pub mod keys;
+pub mod midi_io;
 pub mod mobile;
 #[cfg(target_os = "linux")]
 mod motion_x11;
