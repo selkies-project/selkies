@@ -621,6 +621,14 @@ const PASSING: [&str; 12] = [
     "show_virtual_keyboard",
 ];
 
+/// What has the program sound as the user left it.
+fn sound_as_left(state: &UiState) -> Vec<WindowAction> {
+    vec![
+        WindowAction::SetVolume(state.number("audio_volume") as f32 / 100.0),
+        WindowAction::SetMuted(state.on("audio_muted")),
+    ]
+}
+
 /// Gives the interface a setting the user picked in an earlier session.
 fn restore_pick(state: &mut UiState, key: &str, value: &Value) {
     let part = |at: usize| value.get(at).and_then(Value::as_f64).unwrap_or(0.0);
@@ -723,6 +731,7 @@ impl FrontController {
             restore_pick(&mut ui_state, key, value);
         }
 
+        let pending_actions = sound_as_left(&ui_state);
         let ui = SelkiesUi::new(ui_state, metrics);
         let primary_geom = DisplayGeometry::from_logical(
             PRIMARY_DISPLAY_ID,
@@ -776,7 +785,7 @@ impl FrontController {
             last_preview_refresh: Instant::now(),
             sealskin_tx,
             sealskin_rx,
-            pending_actions: Vec::new(),
+            pending_actions,
             stream_title: "Selkies Hub".to_owned(),
             started_at: Instant::now(),
             next_session_id: 1,
@@ -5373,6 +5382,46 @@ mod tests {
         front.apply_session_update(SessionUpdate::RoleChanged(SessionRole::Viewer));
         assert!(!front.seamless.wanted);
         assert_eq!(front.seamless_refusal(), Some("viewer"));
+    }
+
+    /// The sound was left muted, and a program that starts anew plays none of it.
+    #[test]
+    fn the_sound_starts_as_it_was_left() {
+        let sound = |front: &mut FrontController| {
+            let mut left = (None, None);
+            for action in front.drain_window_actions() {
+                match action {
+                    WindowAction::SetVolume(volume) => left.0 = Some(volume),
+                    WindowAction::SetMuted(muted) => left.1 = Some(muted),
+                    _ => {}
+                }
+            }
+            left
+        };
+        let open = |dir: &TempDirGuard| {
+            FrontController::new(
+                ClientVault::open(&dir.0).expect("open vault"),
+                ViewportPreset::Desktop720p.metrics(),
+                ClientCapabilities::desktop_native(),
+            )
+            .expect("create front controller")
+        };
+        let dir = TempDirGuard::new("sound");
+        let mut front = open(&dir);
+        assert_eq!(sound(&mut front), (Some(1.0), Some(false)));
+        front
+            .vault
+            .prefs
+            .picks
+            .insert("audio_muted".into(), json!(true));
+        front
+            .vault
+            .prefs
+            .picks
+            .insert("audio_volume".into(), json!(40));
+        front.vault.save_prefs().expect("save");
+        drop(front);
+        assert_eq!(sound(&mut open(&dir)), (Some(0.4), Some(true)));
     }
 
     #[test]
