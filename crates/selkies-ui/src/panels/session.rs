@@ -41,7 +41,13 @@ pub(super) fn input(make: &Make<'_>) -> Vec<Node> {
     let mut out = Vec::new();
 
     let mut pads = Vec::new();
-    if r.gamepads && !s.is_secondary_display {
+    if r.gamepads && !s.is_secondary_display && !r.host_gamepads {
+        pads.push(Node::text(
+            "gamepad:unavailable",
+            make.t.t("sections.gamepads.unavailable"),
+            Prose::Body,
+        ));
+    } else if r.gamepads && !s.is_secondary_display {
         // The pad on the screen is the page's.
         if s.device.browser {
             pads.push(

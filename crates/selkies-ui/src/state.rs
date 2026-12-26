@@ -1065,6 +1065,10 @@ pub struct RenderableFlags {
     pub stats: bool,
     /// Whether the clipboard panel is shown.
     pub clipboard: bool,
+    /// Whether the host can take gamepads; one without a driver for them says so.
+    pub host_gamepads: bool,
+    /// Whether the host can take a camera; one that has none for its applications says so.
+    pub host_webcam: bool,
     /// Whether the file manager entry is shown.
     pub files: bool,
     /// Whether uploading files to the remote desktop is permitted.
@@ -2485,6 +2489,8 @@ impl UiState {
             clipboard: shown("ui_sidebar_show_clipboard")
                 && shown("clipboard_enabled")
                 && shown("enable_clipboard"),
+            host_gamepads: shown("gamepads_available"),
+            host_webcam: shown("webcam_available"),
             files: shown("ui_sidebar_show_files"),
             file_upload,
             file_download,
@@ -2517,7 +2523,9 @@ impl UiState {
             webcam_toggle: shown("enable_webcam")
                 && shown("ui_sidebar_show_webcam")
                 && setting_ok("webcam_enabled"),
-            gamepad_toggle: shown("enable_gamepad") && setting_ok("gamepad_enabled"),
+            gamepad_toggle: shown("enable_gamepad")
+                && shown("gamepads_available")
+                && setting_ok("gamepad_enabled"),
             is_secondary_display: self.is_secondary_display,
         }
     }

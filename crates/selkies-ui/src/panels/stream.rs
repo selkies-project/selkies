@@ -416,11 +416,16 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
     let mut out = Vec::new();
     let mut add = |shown: bool, id: &str, name: &str, on: bool, mark: &'static str, act: Act| {
         if shown {
-            out.push(
-                Node::chip(id, make.words(name), on, act)
-                    .with_icon(mark)
-                    .sharing(76.0),
-            );
+            let mut chip = Node::chip(id, make.words(name), on, act)
+                .with_icon(mark)
+                .sharing(76.0);
+            // It can still be turned off.
+            if id == "stream:webcam" && !r.host_webcam {
+                chip = chip
+                    .with_hint(make.t.t("buttons.webcamMissing"))
+                    .disabled_if(!on);
+            }
+            out.push(chip);
         }
     };
     let video = on("video_enabled");

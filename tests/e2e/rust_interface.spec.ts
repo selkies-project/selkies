@@ -205,9 +205,11 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         res.check('but not where pictures are off', await shows(page, 'tool:clipboard:picture', true));
         await press(page, 'set:enable_binary_clipboard');
 
-        // What a host that streams its own monitors has.
+        // What a host that streams its own monitors says, and what it lacks.
         await ev(page, `window.postMessage({ ...window.__settings, payload: { ...window.__settings.payload, server_os: { value: 'windows' },
-            second_screen: { value: true } } }, window.location.origin)`);
+            second_screen: { value: true }, gamepads_available: { value: false } } }, window.location.origin)`);
+        await press(page, 'tab:3');
+        res.check('a host without a gamepad driver says so', await shows(page, 'gamepad:unavailable') && !(await find(page, 'gamepad:touch_toggle')));
         await press(page, 'tab:1');
         res.check('a second screen can show the same picture', await shows(page, 'tool:display:duplicate'));
         await ev(page, 'window.postMessage(window.__settings, window.location.origin)');

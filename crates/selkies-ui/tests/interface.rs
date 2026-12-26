@@ -498,6 +498,31 @@ fn a_size_typed_by_hand_is_set_and_one_no_desktop_has_is_not() {
 }
 
 #[test]
+fn a_host_without_a_driver_says_so_where_its_switch_would_be() {
+    let mut ui = open_at(
+        UiShellId::Tactile,
+        ViewportPreset::Desktop1080p.metrics(),
+        3,
+    );
+    assert!(ui.scene().find("gamepad:unavailable").is_none());
+    for key in ["gamepads_available", "webcam_available"] {
+        let none = ServerSettingState {
+            value: json!(false),
+            ..Default::default()
+        };
+        ui.state.settings.set_server_setting(key, none);
+    }
+    ui.rebuild();
+    assert!(ui.scene().find("gamepad:unavailable").is_some());
+    assert!(ui.scene().find("gamepad:touch_toggle").is_none());
+    ui.state.active_tab = 0;
+    ui.rebuild();
+    assert!(ui.scene().find("stream:gamepad").is_none());
+    let webcam = &ui.scene().find("stream:webcam").expect("the webcam").node;
+    assert!(webcam.disabled && !webcam.hint.is_empty());
+}
+
+#[test]
 fn a_job_half_done_says_so() {
     let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop1080p.metrics());
     let _ = press(&mut ui, "apps:open");
