@@ -993,6 +993,7 @@ pub static SUITES: &[Suite] = &[
             "told-default",
             "told-wish",
             "told-edge",
+            "told-monitors",
             "spacing",
         ],
         name: None,

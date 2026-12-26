@@ -750,6 +750,7 @@ html[data-translucency="3"] :where(.edge-glass, .toolbar, .sidebar, .chrome-pane
     forced-color-adjust: none;
   }
   [aria-pressed="true"],
+  [aria-current]:not([aria-current="false"]),
   [role="tab"][aria-selected="true"],
   [role="option"][aria-selected="true"] {
     forced-color-adjust: none;

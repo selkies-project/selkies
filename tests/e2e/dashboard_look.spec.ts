@@ -35,6 +35,10 @@
 // press does; no hidden control is a stop of Tab; and a dialog that closes
 // gives the keyboard back to something on screen. About two minutes a layout.
 //
+// told-monitors: the same of what only a host with monitors of its own or a
+// virtual machine shows, stood in for (`lib/monitors.ts`): the display switcher's menu, the grid, the display
+// manager, and the machine's panel with its question.
+//
 // spacing: the rows of a panel keep one rhythm. A label sits one field gap
 // above its control and a row one stack gap below the last, the sidebar's
 // sections end as far under their last row as each other, and a bar layout's
@@ -58,6 +62,7 @@ import {
 } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
+import { standInMonitors } from '../lib/monitors.ts';
 import { decodePng, rgbAt } from '../lib/png.ts';
 import { within } from '../lib/stream.ts';
 
@@ -117,20 +122,24 @@ const TOASTS: readonly (readonly [string, string, boolean])[] = [
     ['warning', "{type: 'fileUpload', payload: {status: 'warning', fileName: 'look-warn', message: 'not allowed'}}", false],
     ['transport advice', "{type: 'transportAdvice', offer: 'websockets'}", false],
     ['print', "{type: 'printDocument', url: 'about:blank', name: 'look.pdf'}", true],
+    ['copied files', "{type: 'clipboardFiles', files: [{path: 'look/one.txt', directory: false}, {path: 'look/two', directory: true}]}", false],
 ];
 
 // A desktop, a touch tablet and a phone: the phone's layout is the narrow one (max-sm), with its own controls.
 const CLIENTS: readonly (readonly [string, BrowserContextOptions, boolean])[] = [['desk', DESK, false], ['tablet', TOUCH, true], ['phone', PHONE, true]];
 // The views a walk has to reach in each client, so a view that stops opening fails here instead of going unread.
 const MUST: Record<string, readonly string[]> = {
-    default: ['sidebar shut', 'sidebar', 'Video Settings', 'Shortcuts', 'files dialog', 'stats strip', 'toast upload', 'toast uploaded', 'toast upload failed', 'toast warning', 'toast transport advice', 'poor connection'],
+    default: ['sidebar shut', 'sidebar', 'Video Settings', 'Shortcuts', 'files dialog', 'stats strip', 'toast upload', 'toast uploaded', 'toast upload failed', 'toast warning', 'toast transport advice', 'toast copied files', 'poor connection'],
     wish: ['toolbar', 'Video card 1', 'Resolution card 1', 'Audio card 1', 'menu', 'menu Shortcuts', 'menu Clipboard', 'Files dialog', 'gamepads panel', 'stats', 'toolbar folded', 'toast upload', 'toast uploaded',
-        'toast upload failed', 'toast warning', 'toast transport advice', 'poor connection'],
+        'toast upload failed', 'toast warning', 'toast transport advice', 'toast copied files', 'poor connection'],
     edge: ['edge button', 'fan', 'Video card 1', 'Resolution card 1', 'Audio card 1', 'menu', 'menu Shortcuts', 'menu Clipboard', 'Files dialog', 'gamepads panel', 'stats', 'edge button folded', 'toast upload',
-        'toast uploaded', 'toast upload failed', 'toast warning', 'toast transport advice', 'poor connection'],
+        'toast uploaded', 'toast upload failed', 'toast warning', 'toast transport advice', 'toast copied files', 'poor connection'],
 };
 // A touch client's own views; its tools are more than a fan holds, so the edge fan has a second page there.
 const MUST_TOUCH: Record<string, readonly string[]> = { default: ['soft keys', 'touch gamepad', 'toast print'], wish: ['soft keys', 'touch gamepad', 'toast print'], edge: ['fan page 2', 'soft keys', 'touch gamepad', 'toast print'] };
+
+// What the walk of the host's own monitors has to reach, in each layout.
+const MUST_MONITORS = ['display menu', 'display manager dialog', 'display grid', 'machine panel', 'machine question dialog'];
 
 // The roles whose element a screen reader's user lands on or is sent into, so each has to have a name.
 const NAMED = new Set(['button', 'checkbox', 'combobox', 'dialog', 'alertdialog', 'link', 'listbox', 'menu', 'menuitem', 'menuitemcheckbox', 'option', 'progressbar', 'searchbox', 'slider', 'spinbutton', 'switch', 'tab', 'textbox']);
@@ -472,13 +481,53 @@ async function barViews(page: Page, tag: string, w: Walk): Promise<void> {
     }
 }
 
-async function pageFor(browser: Browser, url: string, theme: string, client: BrowserContextOptions): Promise<Page> {
+/** What a host with monitors of its own shows, from the page it serves, and a virtual machine's panel: the switcher's menu, what its last two entries open, and the machine's question. */
+async function monitorViews(page: Page, tag: string, layout: string, w: Walk): Promise<void> {
+    const menu = async (): Promise<Locator> => {
+        await barCloseMenus(page);
+        if (layout === 'default') await sidebarOpen(page);
+        else await barShow(page);
+        const trigger = layout === 'default' ? page.locator('.display-switch-trigger') : await barTool(page, '.display-switcher-button');
+        await trigger?.click();
+        await page.locator('[role="menu"]').waitFor({ timeout: 4000 });
+        return page.locator('[role="menu"] [role="menuitem"]');
+    };
+    const items = await menu();
+    await audit(page, `${tag} display menu`, w);
+    await items.last().click();
+    if (await waitFor(page, '[role="dialog"] table')) await audit(page, `${tag} display manager dialog`, w);
+    await closeDialogs(page);
+    await w.closed?.(`${tag} display manager dialog`);
+    await (await menu()).nth(-2).click();
+    if (await waitFor(page, '.display-grid')) await audit(page, `${tag} display grid`, w);
+    await (await menu()).nth(-2).click();
+    await sleep(400);
+    const open = async (): Promise<void> => {
+        if (layout === 'default') {
+            await sidebarSection(page, 'Virtual Machine', true);
+            return;
+        }
+        await barCloseMenus(page);
+        await (await barTool(page, 'button[aria-label="Menu"]'))?.click();
+        await sleep(500);
+        await page.locator('[role="menu"] [aria-haspopup="menu"]:has-text("Virtual Machine")').focus();
+        await page.keyboard.press('ArrowRight');
+        await sleep(700);
+    };
+    await open();
+    await audit(page, `${tag} machine panel`, w);
+    await dialogView(page, page.locator('[data-machine-button="reset"]'), tag, 'machine question', w);
+}
+
+/** A page of the look on `url`; with `monitors`, the one a host with its own monitors serves. */
+async function pageFor(browser: Browser, url: string, theme: string, client: BrowserContextOptions, monitors = false): Promise<Page> {
     const ctx = await browser.newContext(client);
+    if (monitors) await standInMonitors(ctx, { machine: true });
     await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = 'websockets'; try { localStorage.setItem('theme', '${theme}'); } catch (e) {}` });
     const page = await ctx.newPage();
     await page.route('**/proot-apps/**', (route) => (route.request().url().endsWith('/metadata.yml')
         ? route.fulfill({ status: 200, contentType: 'text/yaml', body: CATALOG }) : route.abort()));
-    await page.goto(`${url}/`, { waitUntil: 'load' });
+    await page.goto(`${url}/${monitors ? 'monitors.html' : ''}`, { waitUntil: 'load' });
     await waitChunk(page, 30);
     const size = client.viewport;
     if (client.hasTouch && size) await page.touchscreen.tap(Math.floor(size.width / 2), Math.floor(size.height / 2));
@@ -492,7 +541,7 @@ function dump(rows: Row[]): void {
     if (file && /^\/[^\0]*$/.test(file) && !file.split('/').includes('..')) rows.forEach((row) => { appendFileSync(file, `${r(row)}\n`); });
 }
 
-async function contrastBlock(host: Host, res: Checks, layout: string): Promise<void> {
+async function contrastBlock(host: Host, res: Checks, layout: string, monitors = false): Promise<void> {
     const { url } = await host.start({ label: `contrast-${layout}`, mode: 'websockets', env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: layout } });
     try {
         const browser = await launchBrowser('chromium');
@@ -500,13 +549,16 @@ async function contrastBlock(host: Host, res: Checks, layout: string): Promise<v
             for (const theme of THEMES) {
                 const found: Row[] = [];
                 for (const [name, client, touch] of CLIENTS) {
-                    const page = await pageFor(browser, url, theme, client);
+                    const page = await pageFor(browser, url, theme, client, monitors);
                     const tag = `${theme} ${name}`;
                     const w: Walk = { found, views: [], touch };
-                    await (layout === 'default' ? sidebarViews : barViews)(page, tag, w);
-                    await noticeViews(page, tag, w);
+                    if (monitors) await monitorViews(page, tag, layout, w);
+                    else {
+                        await (layout === 'default' ? sidebarViews : barViews)(page, tag, w);
+                        await noticeViews(page, tag, w);
+                    }
                     await page.context().close();
-                    const want = [...MUST[layout], ...(touch ? MUST_TOUCH[layout] : [])];
+                    const want = monitors ? MUST_MONITORS : [...MUST[layout], ...(touch ? MUST_TOUCH[layout] : [])];
                     const missing = want.filter((v) => !w.views.includes(`${tag} ${v}`));
                     res.check(`${layout} ${theme} ${name}: every view opens for the audit (${w.views.length} views)`, missing.length === 0, missing);
                 }
@@ -548,8 +600,10 @@ async function toldBadly(page: Page): Promise<[Told, string][]> {
         if (NAMED.has(role) && !name) bad.push(['name', role]);
         if (property('pressed') !== undefined && /^(Enable|Disable|Hide) /.test(name)) bad.push(['state', `${name}: pressed ${String(property('pressed'))}`]);
         // Two ways to the same end may share a name: a dialog's corner and its foot, the menu's foot and the fan.
-        if (['button', 'link', 'switch'].includes(role) && !['Close', 'Translucent panels'].includes(name) && met.has(`${role} ${name}`)) bad.push(['alike', `${role} ${name}`]);
-        met.add(`${role} ${name}`);
+        // Nor are those of a list's rows alike which each say the row they are for.
+        const whole = `${role} ${name} ${String(node.description?.value ?? '')}`.trim();
+        if (['button', 'link', 'switch'].includes(role) && !['Close', 'Translucent panels'].includes(name) && met.has(whole)) bad.push(['alike', whole]);
+        met.add(whole);
     }
     const inPage = await within(page.evaluate(() => {
         const label = (el: Element): string => (el.getAttribute('aria-label') ?? el.textContent ?? '').trim().slice(0, 30) || el.tagName;
@@ -563,10 +617,16 @@ async function toldBadly(page: Page): Promise<[Told, string][]> {
             const paint = all.map((el) => getComputedStyle(el).backgroundColor);
             return all.filter((el, i) => paint.filter((other) => other === paint[i]).length === 1 && !el.matches('[aria-pressed], [aria-selected], [aria-current], [aria-checked]')).map(label);
         });
+        // Nor is an entry of a menu set apart by its weight alone.
+        const items = [...document.querySelectorAll('[role="menuitem"]')].filter((el) => el.checkVisibility());
+        const heavy = items.filter((el) => Number(getComputedStyle(el).fontWeight) >= 600 && !el.matches('[aria-current], [aria-haspopup]'));
+        if (heavy.length < items.length) untold.push(...heavy.map(label));
         // The stream's own input is told by its name and drawn by nothing; a focus guard sends the focus on, so nothing behind a dialog is a stop.
+        // What a box that scrolls sideways has out of view comes into it with the focus.
+        const scrolls = (el: Element | null): boolean => !!el && (el.scrollWidth > el.clientWidth && /auto|scroll/.test(getComputedStyle(el).overflowX) || scrolls(el.parentElement));
         const hidden = [...document.querySelectorAll<HTMLElement>('a[href], button, input, select, textarea, [tabindex]')]
             .filter((el) => el.tabIndex >= 0 && !el.matches(':disabled, #overlayInput, [data-base-ui-focus-guard]') && !el.closest('[inert], [data-base-ui-inert]') && el.checkVisibility({ visibilityProperty: true }))
-            .filter((el) => el.closest('[aria-hidden="true"]') || !el.checkVisibility({ opacityProperty: true }) || el.getBoundingClientRect().right <= 0 || el.getBoundingClientRect().left >= innerWidth).map(label);
+            .filter((el) => el.closest('[aria-hidden="true"]') || !el.checkVisibility({ opacityProperty: true }) || !scrolls(el) && (el.getBoundingClientRect().right <= 0 || el.getBoundingClientRect().left >= innerWidth)).map((el) => label(el) === el.tagName ? `${el.tagName} ${el.id}` : label(el));
         return { untold: [...untold.map((what) => `${what}: painted as chosen`), ...sliders], hidden };
     }));
     inPage.untold.forEach((what) => bad.push(['state', what]));
@@ -592,13 +652,13 @@ async function promptViews(page: Page, tag: string, layout: string, w: Walk): Pr
     await page.keyboard.press('Escape');
 }
 
-async function toldBlock(host: Host, res: Checks, layout: string): Promise<void> {
+async function toldBlock(host: Host, res: Checks, layout: string, monitors = false): Promise<void> {
     const { url } = await host.start({ label: `told-${layout}`, mode: 'websockets', env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: layout } });
     try {
         const browser = await launchBrowser('chromium');
         try {
             for (const [name, client, touch] of CLIENTS.filter(([kind]) => kind !== 'tablet')) {
-                const page = await pageFor(browser, url, 'light', client);
+                const page = await pageFor(browser, url, 'light', client, monitors);
                 const bad = { name: new Map<string, string>(), alike: new Map<string, string>(), back: new Map<string, string>(), state: new Map<string, string>(), hidden: new Map<string, string>() } satisfies Record<Told, Map<string, string>>;
                 const w: Walk = { found: [], views: [], touch, read: async (view) => {
                     for (const [check, what] of await toldBadly(page)) if (!bad[check].has(what)) bad[check].set(what, view.slice(name.length + 1));
@@ -606,11 +666,14 @@ async function toldBlock(host: Host, res: Checks, layout: string): Promise<void>
                     const at = await within(page.evaluate(() => (document.activeElement === document.body || !document.activeElement?.checkVisibility({ visibilityProperty: true }) ? document.activeElement?.tagName ?? 'nothing' : '')));
                     if (at) bad.back.set(view.slice(name.length + 1), at);
                 } };
-                await (layout === 'default' ? sidebarViews : barViews)(page, name, w);
-                await noticeViews(page, name, w);
-                await promptViews(page, name, layout, w);
+                if (monitors) await monitorViews(page, name, layout, w);
+                else {
+                    await (layout === 'default' ? sidebarViews : barViews)(page, name, w);
+                    await noticeViews(page, name, w);
+                    await promptViews(page, name, layout, w);
+                }
                 await page.context().close();
-                const want = [...MUST[layout], ...(touch ? MUST_TOUCH[layout] : []), 'file prompt', ...(layout === 'default' ? ['diagnostics dialog', 'second screen'] : [])];
+                const want = monitors ? MUST_MONITORS : [...MUST[layout], ...(touch ? MUST_TOUCH[layout] : []), 'file prompt', ...(layout === 'default' ? ['diagnostics dialog', 'second screen'] : [])];
                 const missing = want.filter((view) => !w.views.includes(`${name} ${view}`));
                 res.check(`${layout} ${name}: every view opens for a screen reader (${w.views.length} views)`, missing.length === 0, missing);
                 TOLD_KEYS.forEach((key) => { res.check(`${layout} ${name}: ${TOLD[key]}`, bad[key].size === 0, Object.fromEntries(bad[key])); });
@@ -715,18 +778,20 @@ async function spacingBlock(host: Host, res: Checks, layout: string): Promise<vo
     }
 }
 
-for (const which of ['contrast-default', 'contrast-wish', 'contrast-edge', 'told-default', 'told-wish', 'told-edge', 'spacing']) {
+for (const which of ['contrast-default', 'contrast-wish', 'contrast-edge', 'told-default', 'told-wish', 'told-edge', 'told-monitors', 'spacing']) {
     test(which, async () => {
         const [kind, only] = which.split('-');
-        const layouts = only ? [only] : [...LAYOUTS];
+        const monitors = only === 'monitors';
+        // The two bar layouts draw the monitors' menu, and everybody the same manager and grid.
+        const layouts = monitors ? ['default', 'wish'] : only ? [only] : [...LAYOUTS];
         const host = new Host(suiteOf(import.meta.filename));
         const blocks: Checks[] = [];
         try {
             for (const layout of layouts) {
-                const res = new Checks(`look-${kind}-${layout}`);
+                const res = new Checks(`look-${kind}-${layout}${monitors ? '-monitors' : ''}`);
                 blocks.push(res);
-                if (kind === 'contrast') await contrastBlock(host, res, layout);
-                else if (kind === 'told') await toldBlock(host, res, layout);
+                if (kind === 'contrast') await contrastBlock(host, res, layout, monitors);
+                else if (kind === 'told') await toldBlock(host, res, layout, monitors);
                 else await spacingBlock(host, res, layout);
             }
         } finally {

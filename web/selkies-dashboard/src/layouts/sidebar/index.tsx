@@ -236,7 +236,7 @@ export default function SidebarLayout() {
             <div className="sidebar-action-buttons display-switcher">
               {displayChoices.length > 0 && (
                 <Menu>
-                  <MenuTrigger className="action-button display-switch-trigger" aria-label={t('sections.screen.displaySwitcherTitle')} title={t('sections.screen.displaySwitcherTitle')}>
+                  <MenuTrigger className="action-button display-switch-trigger" aria-label={`${t('sections.screen.displaySwitcherTitle')}: ${label}`} title={t('sections.screen.displaySwitcherTitle')}>
                     <span className="display-switch-content">
                       {d.gridView ? <LayoutGrid className="size-4" /> : <Monitor className="size-4" />}
                       <span>{label}</span>
@@ -250,7 +250,7 @@ export default function SidebarLayout() {
                       return (
                         <div key={choice.id} className="display-switcher-row">
                           <MenuItem className={active ? "display-switcher-item is-active" : "display-switcher-item"}
-                            title={choice.label} onClick={() => d.switchDisplay(choice.id)}>
+                            aria-current={active || undefined} title={choice.label} onClick={() => d.switchDisplay(choice.id)}>
                             <Monitor className="size-4" />
                             <Clip>{choice.label}</Clip>
                           </MenuItem>

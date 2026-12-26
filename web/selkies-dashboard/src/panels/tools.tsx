@@ -49,6 +49,8 @@ export interface ToolSpec {
     key: string;
     label: string;
     run: () => void;
+    /** The entry is the one of the list in use now. */
+    current?: boolean;
     separatorBefore?: boolean;
     /** An icon-only action beside the entry, such as opening the display in a new window. */
     iconAction?: { label: string; icon: React.ReactNode; run: () => void };
@@ -99,6 +101,7 @@ export function useDisplayTools(): ToolSpec[] {
     key: `display-${choice.number}`,
     label: choice.label,
     run: () => d.switchDisplay(choice.id),
+    current: !d.gridView && choice.id === d.displayId,
     ...(shareView ? {} : {
       iconAction: {
         label: t('sections.screen.displayOpenWindowTitle', { n: choice.number }),

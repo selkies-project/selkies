@@ -180,9 +180,10 @@ async function requestDisplays(body?: unknown): Promise<ManagerState> {
   return state;
 }
 
-/** One detected display row with its switch, separate-window and share actions. */
+/** One detected display row with its switch, separate-window and share actions, each described by the display it is for. */
 function DisplayRow({ display, shareAvailable }: { display: ManagerDisplay; shareAvailable: boolean }) {
   const d = useDashboard();
+  const nameId = React.useId();
   const label = t("sections.screen.displayButton", { n: display.number });
   const openLabel = t("sections.screen.displayOpenWindowTitle", { n: display.number });
   const current = display.id === d.displayId && !d.gridView;
@@ -205,7 +206,7 @@ function DisplayRow({ display, shareAvailable }: { display: ManagerDisplay; shar
   return (
     <tr className={current ? "display-manager-display-row is-current" : "display-manager-display-row"} data-display-id={display.id}>
       <td>
-        <div className="display-manager-display-cell">
+        <div className="display-manager-display-cell" id={nameId}>
           <Monitor className="size-4 shrink-0" aria-hidden />
           <span className="display-manager-display-name">
             <span className="font-medium">{label}</span>
@@ -224,7 +225,7 @@ function DisplayRow({ display, shareAvailable }: { display: ManagerDisplay; shar
       <td className="whitespace-nowrap tabular-nums">{display.x}, {display.y}</td>
       <td>
         <div className="display-manager-row-actions">
-          <Button variant={current ? "default" : "outline"} size="xs"
+          <Button variant={current ? "default" : "outline"} size="xs" aria-describedby={nameId}
             onClick={() => { d.switchDisplay(display.id); d.closeDialog(); }}>
             {t("sections.screen.displaySwitchButton")}
           </Button>
@@ -235,11 +236,11 @@ function DisplayRow({ display, shareAvailable }: { display: ManagerDisplay; shar
           {shareAvailable ? (
             <>
               <Button variant="outline" size="icon-xs" onClick={() => { void copyShareLink("view"); }}
-                aria-label={viewShareLabel} title={viewShareLabel}>
+                aria-label={viewShareLabel} aria-describedby={nameId} title={viewShareLabel}>
                 <Eye className="size-3.5" aria-hidden />
               </Button>
               <Button variant="outline" size="icon-xs" onClick={() => { void copyShareLink("access"); }}
-                aria-label={accessShareLabel} title={accessShareLabel}>
+                aria-label={accessShareLabel} aria-describedby={nameId} title={accessShareLabel}>
                 <Share2 className="size-3.5" aria-hidden />
               </Button>
             </>
@@ -411,8 +412,8 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
                     {t("sections.screen.displaySwitcherTitle")}
                   </h3>
                   {driver?.supported ? (
-                    <div className="display-manager-count-control">
-                      <span className="display-manager-label">{t("sections.screen.displayCountLabel")}</span>
+                    <div className="display-manager-count-control" role="group" aria-labelledby="display-manager-count-label">
+                      <span className="display-manager-label" id="display-manager-count-label">{t("sections.screen.displayCountLabel")}</span>
                       <Button variant="outline" size="icon-xs" className={HELD} focusableWhenDisabled={editable} aria-label={t("sections.screen.displayDecrease")}
                         title={t("sections.screen.displayDecrease")}
                         onClick={() => changeCount(-1)} disabled={!canEditDriver || driver.count <= driver.minCount}>

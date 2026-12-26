@@ -113,7 +113,7 @@ export function ToolButton({ spec, side, className, passive }: { spec: ToolSpec;
               {item.separatorBefore && <MenuSeparator />}
               {item.iconAction ? (
                 <div className="tool-menu-row">
-                  <MenuItem className="screen-mode-item" onClick={item.run} title={item.label}>
+                  <MenuItem className="screen-mode-item" aria-current={item.current || undefined} onClick={item.run} title={item.label}>
                     <Clip>{item.label}</Clip>
                   </MenuItem>
                   <MenuItem className="screen-mode-item tool-menu-icon-action size-(--menu-item-h) min-w-(--menu-item-h) justify-center p-0"
@@ -122,7 +122,7 @@ export function ToolButton({ spec, side, className, passive }: { spec: ToolSpec;
                   </MenuItem>
                 </div>
               ) : (
-                <MenuItem className="screen-mode-item" onClick={item.run} title={item.label}>
+                <MenuItem className="screen-mode-item" aria-current={item.current || undefined} onClick={item.run} title={item.label}>
                   <Clip>{item.label}</Clip>
                 </MenuItem>
               )}
