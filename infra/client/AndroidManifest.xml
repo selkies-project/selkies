@@ -33,7 +33,7 @@
     </activity>
     <!-- Any program may open a link with it, so it is the only other thing one may start -->
     <activity android:name="org.selkies.client.Opened" android:exported="true"
-        android:theme="@android:style/Theme.NoDisplay" android:noHistory="true"
+        android:theme="@android:style/Theme.Translucent.NoTitleBar" android:noHistory="true"
         android:excludeFromRecents="true" android:taskAffinity="">
       <intent-filter>
         <action android:name="android.intent.action.VIEW" />

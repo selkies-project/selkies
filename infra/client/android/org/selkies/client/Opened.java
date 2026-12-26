@@ -11,20 +11,33 @@ import android.app.NativeActivity;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Takes the links and the files that other programs open. NativeActivity hands on nothing of a link
  * that comes while it runs. This shows nothing, keeps what came for crates/selkies-app/src/opened.rs,
  * which fetches it, and brings the program to the screen. Any program may start it, so it does
  * nothing else: whether a link is followed is asked there.
+ *
+ * <p>A file is read beside the program's own thread, which a running session needs, and may take a
+ * few seconds: the program that hands it over may never answer. The leave to read ends with this
+ * activity, which waits as long.
  */
 public final class Opened extends Activity {
     /** More than a file that names a session is long. */
     private static final int MOST = 64 * 1024;
+
+    /** How long a file may take, in milliseconds. */
+    private static final long PATIENCE = 4000;
+    /** How many readings that never ended are put up with. */
+    private static final int STUCK = 4;
+    private static final AtomicInteger READINGS = new AtomicInteger();
 
     private static String last;
 
@@ -43,8 +56,32 @@ public final class Opened extends Activity {
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         Uri link = getIntent().getData();
-        if (link != null) {
-            keep("content".equals(link.getScheme()) ? "\n" + read(link) : link.toString());
+        if (link == null || !"content".equals(link.getScheme())) {
+            hand(link == null ? null : link.toString());
+            return;
+        }
+        if (READINGS.incrementAndGet() > STUCK) {
+            READINGS.decrementAndGet();
+            hand("\n");
+            return;
+        }
+        Thread reading = new Thread(() -> {
+            String text = "\n" + read(link);
+            READINGS.decrementAndGet();
+            runOnUiThread(() -> hand(text));
+        }, "selkies-opened");
+        reading.setDaemon(true);
+        reading.start();
+        new Handler(Looper.getMainLooper()).postDelayed(() -> hand("\n"), PATIENCE);
+    }
+
+    /** Keeps what came and brings the program to the screen, the first time it is called. */
+    private void hand(String came) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        if (came != null) {
+            keep(came);
         }
         startActivity(new Intent(this, NativeActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         finish();

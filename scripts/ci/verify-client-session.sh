@@ -382,20 +382,23 @@ if [ "${WHERE}" = android ]; then
     # leads to no server before its user says so
     link() {
         adb logcat -c
-        adb shell "am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d 'selkies://connect?url=http://10.0.2.2:${CLIENTS_PORT}'"
+        adb shell "am start -W -a android.intent.action.VIEW $2"
         sleep 10
-        look "${OUT}/link-$1"
+        look "${OUT}/link-${1%% *}"
         if adb logcat -d | grep -q 'another program opened a link'; then
             echo "ok: a link reaches the program as it $1"
         else
             fail link "a link did not reach the program as it $1"
         fi
     }
-    link runs
+    address="-c android.intent.category.BROWSABLE -d 'selkies://connect?url=http://10.0.2.2:${CLIENTS_PORT}'"
+    link runs "${address}"
     adb shell am force-stop "${NAME}"
     adb shell "setprop debug.selkies.open ''"
-    link starts
+    link starts "${address}"
     ! adb logcat -d | grep -q 'the session runs over' || fail link "a link was followed without a question"
+    # A file that nobody hands over is one that says nothing, and stops nothing
+    link "asks for a file" "-t application/x-selkies-session -d content://org.selkies.nowhere/a.selkies"
 fi
 if [ -n "${failed}" ]; then
     echo "the client says:"

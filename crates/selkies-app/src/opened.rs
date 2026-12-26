@@ -88,16 +88,18 @@ mod system {
 #[cfg(target_os = "ios")]
 mod system {
     use std::cell::OnceCell;
+    use std::fs::{self, File};
+    use std::io::Read as _;
 
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
     use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
-    use objc2_foundation::{NSData, NSDictionary, NSFileManager, NSString, NSURL};
+    use objc2_foundation::{NSDictionary, NSString, NSURL};
     use objc2_ui_kit::{UIApplication, UIApplicationDelegate};
     use parking_lot::Mutex;
 
     /// More than a file that names a session is long.
-    const MOST: usize = 64 * 1024;
+    const MOST: u64 = 64 * 1024;
 
     static LAST: Mutex<Option<String>> = Mutex::new(None);
 
@@ -139,10 +141,12 @@ mod system {
     /// The text of a file, a copy the system made for the program, which goes with the reading: it
     /// may hold a password.
     fn read(file: &NSURL) -> Option<String> {
-        let data = NSData::dataWithContentsOfURL(file)?;
-        let _ = NSFileManager::defaultManager().removeItemAtURL_error(file);
-        let text = (data.length() <= MOST).then(|| data.to_vec())?;
-        String::from_utf8(text).ok()
+        let path = file.path()?.to_string();
+        let mut text = String::new();
+        // No more than a byte past what it may have is looked at.
+        let read = File::open(&path).and_then(|file| file.take(MOST + 1).read_to_string(&mut text));
+        let _ = fs::remove_file(&path);
+        (read.ok()? as u64 <= MOST).then_some(text)
     }
 
     pub fn take() -> Option<String> {
