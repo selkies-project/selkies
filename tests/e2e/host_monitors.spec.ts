@@ -18,11 +18,53 @@ import { test } from '@playwright/test';
 
 import { launchBrowser, launchChromium, type Engine } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
-import { sidebarOpen } from '../lib/dashboard.ts';
+import { sidebarOpen, sidebarSection } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 import { standInMonitors } from '../lib/monitors.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
+
+declare global {
+    interface Window {
+        /** The `SETTINGS` the page sent, and whether the host leaves a page's going to another display unanswered. */
+        __switches: { sent: Record<string, unknown>[]; silent: boolean };
+    }
+}
+
+/**
+ * What a host with monitors says on the page's own socket as the page goes
+ * from one to another, which the server behind it, of a Linux session, does
+ * not: the core publishes the socket as `selkiesTransport` before it binds its
+ * handlers, so it is said there. The session itself stays on the primary.
+ */
+const SWITCHING_JS = `(() => {
+  const host = window.__switches = { sent: [], silent: false };
+  let transport;
+  Object.defineProperty(window, 'selkiesTransport', { configurable: true, get: () => transport, set: (socket) => {
+    transport = socket;
+    if (!socket) return;
+    let take = null, last = null, current = null;
+    const settings = () => JSON.stringify({ ...last, displayId: current ?? 'primary', settings: { ...last.settings, server_os: { value: 'windows' }, second_screen: { value: true } } });
+    Object.defineProperty(socket, 'onmessage', { configurable: true, get: () => take, set: (handler) => {
+      take = handler && ((event) => {
+        if (typeof event.data !== 'string' || !event.data.startsWith('{') || !event.data.includes('"server_settings"')) return handler(event);
+        last = JSON.parse(event.data);
+        return handler({ data: settings(), at: event.at });
+      });
+    } });
+    const send = socket.send.bind(socket);
+    socket.send = (message) => {
+      if (typeof message !== 'string' || !message.startsWith('SETTINGS,')) return send(message);
+      const asked = JSON.parse(message.slice(9));
+      host.sent.push(asked);
+      if (!asked.displayId) return send(message);
+      const went = current !== null && asked.displayId !== current;
+      current = asked.displayId;
+      if (went && !host.silent) setTimeout(() => { take({ data: settings() }); setTimeout(() => take({ data: 'DISPLAY_SWITCHED ' + current }), 200); }, 50);
+      return send('SETTINGS,' + JSON.stringify({ ...asked, displayId: 'primary' }));
+    };
+  } });
+})()`;
 
 /** Text the page evaluates to. */
 const ev = <T>(page: Page, script: string): Promise<T> => within(page.evaluate<T>(script));
@@ -110,6 +152,44 @@ async function gridBlock(host: Host): Promise<Checks> {
         await sleep(500);
         const back = await gridState(page);
         res.check('and stays so as its monitors come back', !back.up && !back.marked, back);
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
+/** The settings panels show what is picked for the display the page streams, as it goes from one to another. */
+async function settingsBlock(host: Host): Promise<Checks> {
+    const res = new Checks('host-monitors-settings');
+    const picks = { framerate: '30', framerate_display2: '120', manual_width: '1280', manual_height: '720' };
+    const stored = `{ const app = (location.origin + location.pathname).replace(/[^a-zA-Z0-9._-]/g, '_');
+        for (const [name, value] of Object.entries(${JSON.stringify(picks)})) localStorage.setItem(app + '_' + name, value); }`;
+    const { browser, page } = await open(host, { label: 'monitors-settings', script: `${stored}\n${SWITCHING_JS}` });
+    const shown = async (): Promise<string[]> => {
+        await sidebarSection(page, 'Screen');
+        await sidebarSection(page, 'Video');
+        return [await page.locator('label[for="framerateSlider"]').innerText(), await page.locator('#manualWidthInput').inputValue(), await page.locator('#manualHeightInput').inputValue()];
+    };
+    const current = (): Promise<string> => page.locator('.display-switch-trigger').innerText();
+    try {
+        const first = await shown();
+        await pickDisplay(page, 'Display 2');
+        await sleep(1000);
+        const second = await shown();
+        await pickDisplay(page, 'Display 1');
+        await sleep(1000);
+        const again = await shown();
+        const asked = (await page.evaluate(() => window.__switches.sent)).map(({ displayId, framerate }) => `${String(displayId)} ${String(framerate)}`);
+        res.check('they show the picks of the display it opened on', first[0].includes('30') && first[1] === '1280' && first[2] === '720', first);
+        res.check('and those of the one it went to', second[0].includes('120') && second[1] === '' && second[2] === '', second);
+        res.check('which the host is asked for', asked.includes('display2 120') && !asked.includes('display2 30'), asked);
+        res.check('and coming back takes nothing over', again.join() === first.join() && asked.at(-1) === 'primary 30', [again, asked.at(-1)]);
+        await page.evaluate(() => { window.__switches.silent = true; });
+        await pickDisplay(page, 'Display 2');
+        await page.evaluate(() => { window.selkiesTransport?.close(); });
+        await sleep(4000);
+        res.check('a page cut off as it went is known to stream the display it comes back on', (await current()).includes('2'), await current());
     } finally {
         await browser.close();
         await host.stop();
@@ -327,6 +407,7 @@ async function gridReloadBlock(host: Host): Promise<Checks> {
 const RUNS: Record<string, (host: Host) => Promise<Checks[]>> = {
     grid: async (h) => [await gridBlock(h)],
     'webrtc-grid': async (h) => [await gridReloadBlock(h)],
+    settings: async (h) => [await settingsBlock(h)],
     windows: async (h) => [await windowsBlock(h, 'chromium'), await windowsBlock(h, 'firefox')],
     manager: async (h) => [await managerBlock(h)],
     'copied-files': async (h) => [await copiedFilesBlock(h, 'chromium'), await copiedFilesBlock(h, 'firefox'), await copiedFilesBlock(h, 'webkit')],

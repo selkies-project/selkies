@@ -35,7 +35,7 @@ import { PALETTE_CHORDS, PALETTE_KEYS, TOUCH_SCROLL_KEY, TRACKPAD_SPEEDS, TRACKP
   formatChord, parseChord, readUserChords, writeUserChords, type ChordEvent } from "../../../selkies-web-core/lib/touch-controls.ts";
 import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, getPrintJobs, hardwareKeyboard, hostDisplayCount,
   displayId as initialDisplayId, isMobileClient, isSecondaryDisplay, isViewerUrlMode, isViewOnlyShare, onCoreMessage, serverSettingsOf,
-  setPageDisplayId, storedBool, type Renderable, type ServerSettings, storeItem } from "@/utils";
+  storedBool, type Renderable, type ServerSettings, storeItem } from "@/utils";
 import { getStorageAppName, isDisplayId, ownTabId } from "../../../selkies-web-core/lib/util.ts";
 import { dropKept, keepForReload, keptForReload } from "../../../selkies-web-core/lib/page-storage.ts";
 import { LAYOUTS, layoutById, resolveLayout, storeLayout, type LayoutSpec } from "@/layouts";
@@ -357,7 +357,6 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
           break;
         case "displayChanged":
           if (typeof message.displayId === "string" && isDisplayId(message.displayId)) {
-            setPageDisplayId(message.displayId);
             dropKept("sessionStorage", GRID_ASKED_KEY);
             setCurrentDisplayId(message.displayId);
             const targetSecondary = message.displayId !== "primary";

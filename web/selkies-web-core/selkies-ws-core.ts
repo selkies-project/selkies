@@ -417,7 +417,7 @@ function asSessionSocket(socket: unknown): unknown {
 type ServerMessage =
   | { type: 'stream_info'; info: StreamInfo }
   | { type: 'stream_stats'; stats: StreamSample }
-  | { type: 'display_settings' | 'server_settings'; settings: Record<string, ServerSettingEntry> }
+  | { type: 'display_settings' | 'server_settings'; displayId?: string; settings: Record<string, ServerSettingEntry> }
   | { type: 'server_apps'; apps?: unknown }
   | ({ type: 'print_document' } & PrintDocument)
   | { type: 'file_dialog'; id: string }
@@ -4349,6 +4349,19 @@ function reloadDisplayScopedSettings(): void {
   scalingDPI = getStringParam('scaling_dpi', null) === null
     ? autoDeriveDpi()
     : getIntParam('scaling_dpi', 96);
+}
+
+/** The display the dashboards know the page to stream. */
+let announcedDisplay = displayId;
+
+/**
+ * Tells the dashboards that the page streams another display, once.
+ * @param switched The display the server names, which counts where it is the one the page asked for last.
+ */
+function announceDisplay(switched: string | undefined): void {
+  if (isSharedMode || switched !== displayId || switched === announcedDisplay) return;
+  announcedDisplay = displayId;
+  window.postMessage({ type: 'displayChanged', displayId }, window.location.origin);
 }
 
 /**
@@ -9325,6 +9338,8 @@ class WorkerWebSocket {
         const message = `SETTINGS,${settingsJson}`;
         websocket!.send(message);
         initialSettingsSent = true;
+        // The socket may have been cut before the answer to a switch.
+        announceDisplay(displayId);
         // A new socket starts the display unpaced; the pace follows the settings that claim it.
         if (decodePace !== null) sendDecodePace();
         console.log('[websockets] Sent initial settings (resolutions are physical) to server:', settingsToSend);
@@ -9742,10 +9757,7 @@ class WorkerWebSocket {
         return;
       }
       if (event.data.startsWith('DISPLAY_SWITCHED ')) {
-        const switched = event.data.substring('DISPLAY_SWITCHED '.length).trim();
-        if (!isSharedMode && switched === displayId) {
-          window.postMessage({ type: 'displayChanged', displayId }, window.location.origin);
-        }
+        announceDisplay(event.data.substring('DISPLAY_SWITCHED '.length).trim());
         return;
       }
       if (event.data === 'PAGE_VISIBILITY') {
@@ -10152,6 +10164,8 @@ class WorkerWebSocket {
               // After the gates above, so the one-time initial push honors them.
               void maybeSendInitialClipboard();
               titleFromSettings(obj.settings);
+              // Ahead of its settings, which the dashboards lay the user's picks for the display over.
+              announceDisplay(obj.displayId);
               window.postMessage({ type: 'serverSettings', payload: obj.settings }, window.location.origin);
               followTransport(obj.settings.mode?.value);
               if (Object.keys(changes).length > 0) {

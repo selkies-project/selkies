@@ -61,7 +61,7 @@ export let displayId: string =
 export let isSecondaryDisplay = displayId !== 'primary';
 
 /** Updates the display-scoped storage keys and visibility flags after an in-place switch. */
-export function setPageDisplayId(next: string): void {
+function setPageDisplayId(next: string): void {
   if (!isDisplayId(next)) return;
   displayId = next;
   isSecondaryDisplay = next !== 'primary';
@@ -153,6 +153,9 @@ if (typeof window !== 'undefined') {
   onCoreMessage((message) => {
     if (message.type === 'serverSettings') {
       lastServerSettings = serverSettingsOf(message.payload);
+    } else if (message.type === 'displayChanged' && typeof message.displayId === 'string') {
+      // Before any panel reads what is stored for the display.
+      setPageDisplayId(message.displayId);
     } else if (message.type === 'clipboardContentUpdate' && typeof message.text === 'string') {
       lastClipboardContent = { text: message.text, truncated: message.truncated === true,
         secret: message.secret === true };
