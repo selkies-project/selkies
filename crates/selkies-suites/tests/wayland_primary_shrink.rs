@@ -9,8 +9,8 @@
 //! Each display is a screen of the session compositor's own, so the secondary's output has to
 //! move into the room the primary gives up, and the compositor refuses an output rectangle that
 //! overlaps a live one: the layout pass must therefore shrink the primary's screen before it
-//! recreates the secondary at its new offset, or the second screen is dropped on every primary
-//! shrink. Driven with raw WebSocket clients on the websockets transport against the in-process
+//! moves the secondary to its new offset, or the second screen is lost on every primary shrink.
+//! The move keeps the secondary's capture running. Driven with raw WebSocket clients on the websockets transport against the in-process
 //! pixelflux compositor, no browser.
 
 use std::time::Duration;
@@ -78,25 +78,28 @@ async fn wayland_primary_shrink() {
     let texts = secondary.texts();
     primary.send("r,1280x720,primary");
     checks.check(
-        "the shrink recreates the secondary output at its new offset",
+        "the shrink moves the secondary output to its new offset",
         server
             .saw(
                 mark,
-                "Wayland output 2 moves to +1280+0; recreating it.",
+                "Output 2 repositioned to (1280, 0)",
                 Duration::from_secs(30),
             )
             .await,
         "",
     );
     checks.check(
-        "secondary capture comes back after the shrink",
+        "the secondary's capture goes on without a restart",
         server
             .saw(
                 mark,
-                "Capture started for 'display2'",
+                "Capture 'display2' followed the new layout live (no restart).",
                 Duration::from_secs(45),
             )
-            .await,
+            .await
+            && !server
+                .log_from(mark)
+                .contains("Capture started for 'display2'"),
         "",
     );
     let killed = secondary

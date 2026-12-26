@@ -20,13 +20,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use super::app_jobs::JobOp;
 use super::apps::runner_env;
-use super::layout::{self, PrimaryCapture};
+use super::layout;
 use super::testing::{PrivateLabwc, Scratch, isolated, run_isolated, script};
 use super::*;
 use crate::display::wayland::CompositorOutputs;
 use crate::display::{Layout, WaylandOutputs};
 use crate::settings::Settings;
 use crate::ws::host::CaptureHandle;
+use crate::ws::host::LayoutOutcome;
 use crate::ws::testkit::{FakeCapture, settings_installed};
 
 const SESSION: &str = "wayland-0";
@@ -1268,29 +1269,14 @@ fn outputs_over(compositor: &Arc<FakeCompositor>) -> WaylandOutputs {
     WaylandOutputs::new(compositor.clone())
 }
 
-/// A primary capture whose fit is recorded.
-#[derive(Default)]
-struct FakePrimary {
-    fits: Mutex<Vec<(i32, i32, i32, i32)>>,
+async fn first_half(compositor: &Arc<FakeCompositor>, layouts: &Layouts) -> LayoutOutcome {
+    let mut layouts = layouts.clone();
+    let outputs = outputs_over(compositor);
+    layout::before_primary(&outputs, None, &mut layouts, &keep_both(), 1.0).await
 }
 
-#[async_trait]
-impl PrimaryCapture for FakePrimary {
-    async fn fit(&self, x: i32, y: i32, width: i32, height: i32) {
-        self.fits.lock().push((x, y, width, height));
-    }
-}
-
-async fn extension(compositor: &Arc<FakeCompositor>, layouts: &Layouts) -> Result<(), String> {
-    layout::apply_extension(
-        &outputs_over(compositor),
-        None,
-        "display2",
-        layouts,
-        "96",
-        &FakePrimary::default(),
-    )
-    .await
+fn standing_at(entries: &[(&str, Layout)]) -> Layouts {
+    entries.iter().map(|(d, l)| (d.to_string(), *l)).collect()
 }
 
 fn keep_both() -> HashSet<String> {
@@ -1301,31 +1287,7 @@ fn keep_both() -> HashSet<String> {
 }
 
 #[tokio::test]
-async fn a_shrinking_secondary_gives_its_room_up_before_the_primary_moves_webrtc() {
-    let comp = before();
-    assert_eq!(
-        extension(&comp, &shrunk()).await,
-        Ok(()),
-        "the secondary is kept"
-    );
-    assert_eq!(
-        comp.calls(),
-        ["resize 2 1512 882", "move 0 1512 0"],
-        "it shrinks before the primary moves into its old room"
-    );
-    let outputs = comp.outputs.lock();
-    assert_eq!(
-        (
-            (outputs[&0].0, outputs[&0].1),
-            (outputs[&2].2, outputs[&2].3)
-        ),
-        ((1512, 0), (1512, 882)),
-        "the primary sits at the new offset beside the shrunken output"
-    );
-}
-
-#[tokio::test]
-async fn a_shrinking_secondary_gives_its_room_up_before_the_primary_moves_websockets() {
+async fn a_shrinking_secondary_gives_its_room_up_before_the_primary_moves() {
     let comp = before();
     let mut layouts = shrunk();
     let outcome =
@@ -1346,7 +1308,7 @@ async fn a_mixed_change_shrinks_only_the_axis_that_gives_way() {
     let mut layouts = shrunk();
     layouts.insert("display2".into(), Layout::new(0, 0, 1512, 2000));
     let comp = before();
-    assert_eq!(extension(&comp, &layouts).await, Ok(()));
+    first_half(&comp, &layouts).await;
     assert_eq!(comp.calls()[..2], ["resize 2 1512 1764", "move 0 1512 0"]);
 }
 
@@ -1364,14 +1326,6 @@ async fn a_growing_secondary_is_moved_away_from_not_resized() {
     grown.insert("display2".into(), Layout::new(0, 0, 3024, 1764));
 
     let comp = small();
-    assert_eq!(extension(&comp, &grown).await, Ok(()));
-    assert_eq!(
-        comp.calls(),
-        ["move 0 3024 0"],
-        "it waits for the move and its capture start"
-    );
-
-    let comp = small();
     let outcome =
         layout::before_primary(&outputs_over(&comp), None, &mut grown, &keep_both(), 1.0).await;
     assert_eq!(comp.calls(), ["move 0 3024 0", "resize 0 1920 992"]);
@@ -1382,27 +1336,13 @@ async fn a_growing_secondary_is_moved_away_from_not_resized() {
 async fn a_refused_shrink_recreates_the_output() {
     let comp = before();
     *comp.refuse_resize.lock() = true;
-    assert_eq!(extension(&comp, &shrunk()).await, Ok(()));
-    assert_eq!(
-        comp.calls(),
-        [
-            "resize 2 1512 882",
-            "destroy 2",
-            "move 0 1512 0",
-            "create 2 1512 882 0 0 1"
-        ],
-        "[webrtc] after the move"
-    );
-
-    let comp = before();
-    *comp.refuse_resize.lock() = true;
     let mut layouts = shrunk();
     let outcome =
         layout::before_primary(&outputs_over(&comp), None, &mut layouts, &keep_both(), 1.0).await;
     assert_eq!(
         outcome.restart,
         ["display2"],
-        "[websockets] and leaves it to the start loop"
+        "it is left to the start loop"
     );
     assert_eq!(
         comp.calls()[..3],
@@ -1416,8 +1356,8 @@ async fn an_unchanged_layout_touches_no_output() {
     let mut same = Layouts::new();
     same.insert("primary".into(), Layout::new(3024, 0, 1920, 992));
     same.insert("display2".into(), Layout::new(0, 0, 3024, 1764));
-    assert_eq!(extension(&comp, &same).await, Ok(()));
-    assert!(comp.calls().is_empty(), "{:?}", comp.calls());
+    first_half(&comp, &same).await;
+    assert_eq!(comp.calls(), ["resize 0 1920 992"], "but the screen's own");
 }
 
 #[tokio::test]
@@ -1438,10 +1378,7 @@ async fn an_output_in_the_primarys_way_is_recreated_and_an_impossible_move_reanc
         ["display2"],
         "it blocks the primary's move"
     );
-    assert_eq!(
-        comp.calls()[..3],
-        ["move 0 1000 0", "destroy 2", "move 0 1000 0"]
-    );
+    assert_eq!(comp.calls()[..2], ["destroy 2", "move 0 1000 0"],);
     assert!(!outcome.reanchored);
 
     // A stale output the pass does not own is destroyed first, so nothing is left in the way.
@@ -1641,48 +1578,81 @@ async fn a_display_either_compositor_refuses_is_dropped_and_the_primary_returns_
     let mut layouts = Layouts::new();
     layouts.insert("primary".into(), Layout::new(0, 0, 1920, 992));
     layouts.insert("display2".into(), Layout::new(1920, 0, 800, 600));
-    let refusal = layout::apply_extension(
-        &outputs_over(&comp),
-        Some(&screens),
-        "display2",
-        &layouts,
-        "96",
-        &FakePrimary::default(),
-    )
-    .await;
+    let outputs = outputs_over(&comp);
+    let after =
+        layout::after_primary(&outputs, Some(&screens), &mut layouts, &HashMap::new()).await;
     assert_eq!(
-        refusal,
-        Err("The session compositor cannot add a screen for this display.".to_string())
+        after.dropped[0].reason,
+        "The session compositor cannot add a screen for this display."
     );
+    assert!(!layouts.contains_key("display2"));
 }
 
+/// A display added on the left shifts the row to its right from its far end, and the row shifts
+/// back from its near one as that display leaves: every output keeps its capture throughout.
 #[tokio::test]
-async fn a_secondary_dropping_into_a_shrinking_primarys_room_waits_for_its_capture() {
-    let comp = FakeCompositor::with(&[(0, (0, 0, 1920, 1080, 1.5)), (1, (0, 0, 1920, 1080, 1.5))]);
-    let mut layouts = Layouts::new();
-    layouts.insert("primary".into(), Layout::new(0, 0, 1000, 1080));
-    layouts.insert("display2".into(), Layout::new(1000, 0, 800, 600));
-    let primary = FakePrimary::default();
-    let placed = layout::apply_extension(
-        &outputs_over(&comp),
-        None,
-        "display2",
-        &layouts,
-        "144",
-        &primary,
-    )
-    .await;
-    assert_eq!(placed, Ok(()));
-    assert_eq!(
-        *primary.fits.lock(),
-        [(0, 0, 1000, 1080)],
-        "the capture takes the rectangle first"
-    );
-    assert_eq!(
-        comp.calls(),
-        ["resize 0 1000 1080", "create 2 800 600 1000 0 1.5"],
-        "then the screen gives the room up, before the secondary is placed"
-    );
+async fn a_row_of_displays_shifts_without_a_restart() {
+    let comp = FakeCompositor::with(&[
+        (0, (0, 0, 1280, 720, 1.0)),
+        (1, (0, 0, 1280, 720, 1.0)),
+        (2, (1280, 0, 800, 600, 1.0)),
+        (3, (2080, 0, 800, 600, 1.0)),
+    ]);
+    let row = |x: i32| {
+        standing_at(&[
+            ("primary", Layout::new(x, 0, 1280, 720)),
+            ("display2", Layout::new(x + 1280, 0, 800, 600)),
+            ("display3", Layout::new(x + 2080, 0, 800, 600)),
+        ])
+    };
+    let mut wider = row(800);
+    wider.insert("display4".into(), Layout::new(0, 0, 800, 600));
+    let outcome = first_half(&comp, &wider).await;
+    assert!(outcome.restart.is_empty() && outcome.dropped.is_empty());
+    let outward = ["move 3 2880 0", "move 2 2080 0", "move 0 800 0"];
+    assert_eq!(comp.calls()[..3], outward);
+
+    comp.calls.lock().clear();
+    let outcome = first_half(&comp, &row(0)).await;
+    assert!(outcome.restart.is_empty() && outcome.dropped.is_empty());
+    let back = ["move 0 0 0", "move 2 1280 0", "move 3 2080 0"];
+    assert_eq!(comp.calls()[..3], back);
+}
+
+/// The room a narrower primary leaves is there only once its capture took the size: the displays
+/// beside it wait where they are, and move up live after that.
+#[tokio::test]
+async fn displays_beside_a_shrinking_primary_move_up_after_it() {
+    let comp = FakeCompositor::with(&[
+        (0, (0, 0, 1920, 1080, 1.0)),
+        (1, (0, 0, 1920, 1080, 1.0)),
+        (2, (1920, 0, 800, 600, 1.0)),
+        (3, (2720, 0, 800, 600, 1.0)),
+    ]);
+    let mut layouts = standing_at(&[
+        ("primary", Layout::new(0, 0, 1280, 720)),
+        ("display2", Layout::new(1280, 0, 800, 600)),
+        ("display3", Layout::new(2080, 0, 800, 600)),
+    ]);
+    let outcome = first_half(&comp, &layouts).await;
+    assert!(outcome.restart.is_empty());
+    assert_eq!(comp.calls(), ["resize 0 1920 1080"], "nothing moves yet");
+
+    let outputs = outputs_over(&comp);
+    outputs.size_screen(1280, 720, 1.0, false).await;
+    comp.calls.lock().clear();
+    let outcome = layout::after_primary(&outputs, None, &mut layouts, &HashMap::new()).await;
+    assert!(outcome.restart.is_empty() && outcome.dropped.is_empty());
+    assert_eq!(comp.calls(), ["move 2 1280 0", "move 3 2080 0"]);
+
+    // Where the primary's screen kept its size, the display is recreated, which its place refuses.
+    comp.outputs.lock().insert(0, (0, 0, 1920, 1080, 1.0));
+    comp.outputs.lock().insert(2, (1920, 0, 800, 600, 1.0));
+    comp.outputs.lock().remove(&3);
+    layouts.remove("display3");
+    let outcome = layout::after_primary(&outputs, None, &mut layouts, &HashMap::new()).await;
+    assert_eq!(outcome.restart, ["display2"]);
+    assert_eq!(outcome.dropped[0].display_id, "display2");
 }
 
 #[tokio::test]
@@ -1698,10 +1668,12 @@ async fn a_teardown_retires_every_secondary_and_its_screen() {
         (2, (1920, 0, 800, 600, 1.0)),
     ]);
     pf.take();
-    layout::retire_outputs(&outputs_over(&comp), Some(&screens), None).await;
+    let mut alone = standing_at(&[("primary", Layout::new(0, 0, 1920, 992))]);
+    let outputs = outputs_over(&comp);
+    layout::before_primary(&outputs, Some(&screens), &mut alone, &HashSet::new(), 1.0).await;
     assert_eq!(
         comp.calls(),
-        ["destroy 2"],
+        ["destroy 2", "resize 0 1920 992"],
         "the primary's screen and its view persist"
     );
     assert!(pf.asked("remove SELKIES-2"));
