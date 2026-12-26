@@ -266,6 +266,11 @@ impl Keys {
         self.board.beat(now)
     }
 
+    /// Lets go of Control for a click that is to come without it.
+    pub fn let_go_control(&mut self) -> Vec<String> {
+        self.board.let_go_control()
+    }
+
     /// Forgets what is held: the window lost the keyboard, or its session ended.
     pub fn clear(&mut self) {
         self.board.clear();

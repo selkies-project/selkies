@@ -233,7 +233,7 @@ impl DesktopApp {
     }
 
     /// Whether the pointer is over the picture, and may be locked to it.
-    fn on_picture(&self) -> bool {
+    pub(super) fn on_picture(&self) -> bool {
         self.may_lock()
             && self.primary.as_ref().is_some_and(|p| {
                 let (x, y) = p.pointer_logical;

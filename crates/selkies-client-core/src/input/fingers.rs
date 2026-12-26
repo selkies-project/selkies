@@ -252,6 +252,8 @@ pub struct Fingers {
     buttons: u32,
     /// The buttons a click lets go of, and when.
     click: Option<(Instant, u32)>,
+    /// The part of a notch a touchpad's pinch has gone.
+    pinched: f32,
     /// When the Control a pinch holds is let go of.
     control: Option<Instant>,
     /// When the contacts were said last, and the number of that message.
@@ -260,6 +262,30 @@ pub struct Fingers {
 }
 
 impl Fingers {
+    /// Two fingers on a touchpad, which the system follows itself, changed the size of what they hold
+    /// to `scale` times what it was, while the mouse holds `buttons`.
+    pub fn pinch(&mut self, scale: f32, buttons: u32, now: Instant) -> Vec<String> {
+        let mut said = Vec::new();
+        if scale.is_finite() && scale > 0.0 {
+            self.pinched += (scale.ln() / PINCH.ln()).clamp(-100.0, 100.0);
+            let steps = notches(&mut self.pinched, 1.0);
+            self.zoom(steps, buttons, now, &mut said);
+        }
+        said
+    }
+
+    /// Zooms in by `steps`: the wheel with Control held, which outlives the last of them a little.
+    fn zoom(&mut self, steps: i32, buttons: u32, now: Instant, said: &mut Vec<String>) {
+        if steps == 0 {
+            return;
+        }
+        if self.control.is_none() {
+            said.push(key_down(CONTROL_KEY, 0));
+        }
+        self.control = Some(now + CONTROL);
+        turn(buttons, -steps, 0, said);
+    }
+
     /// What the fingers are from now on; what they did another way ends.
     pub fn set_way(&mut self, way: Way) -> Vec<String> {
         if self.way == way {
@@ -793,13 +819,7 @@ impl Fingers {
                     pair.zoom += (span / pair.span).ln() / PINCH.ln();
                 }
                 let steps = notches(&mut pair.zoom, 1.0);
-                if steps != 0 {
-                    if self.control.is_none() {
-                        said.push(key_down(CONTROL_KEY, 0));
-                    }
-                    self.control = Some(now + CONTROL);
-                    turn(self.buttons, -steps, 0, said);
-                }
+                self.zoom(steps, self.buttons, now, said);
             }
             Kind::Scroll { across, down } => {
                 if down {
@@ -969,6 +989,26 @@ mod tests {
         glass.touch(Moved, 2, 200.0, 100.0);
         assert_eq!(glass.touch(Lifted, 2, 200.0, 100.0), ["ku,65507,0"]);
         assert_eq!(glass.touch(Lifted, 1, 100.0, 100.0), NOTHING);
+    }
+
+    #[test]
+    fn a_touchpads_pinch_is_the_same_wheel() {
+        let mut glass = Glass::new();
+        let now = glass.now;
+        // What a touchpad tells of are small steps: ten of these are a notch and a half.
+        let mut said = Vec::new();
+        for _ in 0..10 {
+            said.extend(glass.fingers.pinch(1.02, 0, now));
+        }
+        assert_eq!(said, ["kd,65507,0", "m2,0,0,16,1", "m2,0,0,0,1"]);
+        assert_eq!(
+            glass.fingers.pinch(0.75, 1, now),
+            ["m2,0,0,9,1", "m2,0,0,1,1"]
+        );
+        for nothing in [0.0, -1.0, f32::NAN, f32::INFINITY, 1.0] {
+            assert_eq!(glass.fingers.pinch(nothing, 0, now), NOTHING);
+        }
+        assert_eq!(glass.wait(200), ["ku,65507,0"]);
     }
 
     #[test]

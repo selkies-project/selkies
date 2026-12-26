@@ -2303,6 +2303,7 @@ impl ApplicationHandler for DesktopApp {
         if is_primary && let Some((voice, p)) = self.voice.as_mut().zip(self.primary.as_ref()) {
             voice.window_event(&p.window, &event);
         }
+        let event = self.as_clicked(window_id, event);
         if self.take_by_game(window_id, &event) || self.take_by_hand(event_loop, window_id, &event)
         {
             // It was the session's.

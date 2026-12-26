@@ -435,6 +435,19 @@ impl Keyboard {
         }
     }
 
+    /// Lets go of all that is Control to the session, for a click that is to come without it.
+    pub fn let_go_control(&mut self) -> Vec<String> {
+        let control = [key::Control_L, key::Control_R];
+        let held = self.held.iter();
+        let held = held.filter(|(_, keysym)| control.contains(keysym));
+        let codes: Vec<String> = held.map(|(code, _)| code.clone()).collect();
+        let mut out = Vec::new();
+        for code in codes {
+            self.let_go(&code, &mut out);
+        }
+        out
+    }
+
     /// Lets modifiers go whose release never came, as the system took it.
     fn let_go_lost(&mut self, down: Down, out: &mut Vec<String>) {
         let lost = self.held.iter().filter(|(code, keysym)| {
@@ -982,6 +995,26 @@ mod tests {
                 ),
             ],
         );
+    }
+
+    #[test]
+    fn control_is_let_go_of_for_a_click_and_once() {
+        let mut keyboard = Keyboard::new(Apple);
+        let down = Down {
+            ctrl: true,
+            ..Down::default()
+        };
+        let press = Press {
+            code: "ControlLeft",
+            key: "Control",
+            side: Side::Left,
+            down,
+            ..Press::default()
+        };
+        assert_eq!(keyboard.press(&press), [press_of(key::Control_L)]);
+        assert_eq!(keyboard.let_go_control(), [release_of(key::Control_L)]);
+        assert!(keyboard.let_go_control().is_empty());
+        assert!(keyboard.release("ControlLeft", Down::default()).is_empty());
     }
 
     #[test]

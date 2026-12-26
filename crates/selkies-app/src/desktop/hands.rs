@@ -37,6 +37,13 @@ pub(super) struct Hands {
     landed: HashSet<(WindowId, u64)>,
     wheels: HashMap<WindowId, Wheel>,
     pub(super) pens: Pens,
+    /// Whether the button that is held is a click with Control, which is the right button's.
+    control_click: bool,
+}
+
+/// Whether a press of the left button with these modifiers is what macOS takes for a right click.
+fn is_control_click(held: ModifiersState) -> bool {
+    held == ModifiersState::CONTROL
 }
 
 /// A window that shows a display.
@@ -217,6 +224,39 @@ impl DesktopApp {
         })
     }
 
+    /// The event as it is to the session: on macOS a click with Control may be a right click, as the
+    /// system has it. The session's Control is let go of, or an application would take it for more.
+    pub(super) fn as_clicked(&mut self, id: WindowId, mut event: WindowEvent) -> WindowEvent {
+        if let WindowEvent::MouseInput { state, button, .. } = &mut event
+            && *button == WinitMouseButton::Left
+        {
+            let ours = match state {
+                ElementState::Pressed => self.clicks_with_control(id),
+                ElementState::Released => self.hands.control_click,
+            };
+            self.hands.control_click = ours && *state == ElementState::Pressed;
+            if ours {
+                *button = WinitMouseButton::Right;
+                let said = self.keys.let_go_control();
+                self.say(id, said);
+            }
+        }
+        event
+    }
+
+    /// Whether a press of the left button in window `id` now is a right click in the session.
+    fn clicks_with_control(&self, id: WindowId) -> bool {
+        let state = &self.front.ui.state;
+        if !state.device.macos || !state.on("mac_ctrl_click_as_right_click") {
+            return false;
+        }
+        match (self.secondaries.get(&id), &self.primary) {
+            (Some(sec), _) => is_control_click(sec.modifiers),
+            (None, Some(p)) => is_control_click(p.modifiers) && self.on_picture(),
+            (None, None) => false,
+        }
+    }
+
     /// Take `event` where it is of a hand in the session; whether it was.
     pub(super) fn take_by_hand(
         &mut self,
@@ -267,6 +307,16 @@ impl DesktopApp {
                 let fine = self.front.host.finger_scroll;
                 let wheel = self.hands.wheels.entry(id).or_default();
                 let said = wheel.turn(turned, view.buttons, fine);
+                self.say(id, said);
+                true
+            }
+            WindowEvent::PinchGesture { delta, .. } => {
+                let view = self.view(id);
+                let Some(view) = view.filter(|view| !self.covered(id, view.pointer)) else {
+                    return false;
+                };
+                let fingers = self.hands.fingers.entry(id).or_default();
+                let said = fingers.pinch(1.0 + *delta as f32, view.buttons, Instant::now());
                 self.say(id, said);
                 true
             }
