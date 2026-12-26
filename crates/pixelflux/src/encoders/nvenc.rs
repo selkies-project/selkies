@@ -8419,7 +8419,8 @@ pub(crate) mod gpu_tests {
 
     /// A frame that names no blocks to refine or defer, coded after one that did, codes at the
     /// session's quantizer: the QP delta map of the frame before leaves no block of it coarser
-    /// or finer. Ignored by default.
+    /// or finer. The sizes tell, since a driver may report a mapped frame at the quantizer its
+    /// map moved it from. Ignored by default.
     #[test]
     #[ignore]
     fn gpu_a_frame_without_a_block_map_codes_at_the_session_quantizer() {
@@ -8428,18 +8429,19 @@ pub(crate) mod gpu_tests {
             video_bitrate_kbps: 1_000_000,
             ..settings(w as i32, h as i32, 60.0)
         };
-        let qp = Codec::H264.hardware_quantizer(Hardware::Nvenc, s.video_crf);
         let mut ledger = crate::ledger::BlockLedger::new(w as i32, h as i32);
         ledger.frame([]);
         let plan = ledger.plan(0, usize::MAX, usize::MAX).expect("every block");
         for deferring in [false, true] {
             let mut enc = host_session(&s).expect("NVENC init");
-            let frame = |i: usize| crate::encoders::scrolled_text(w, h, i);
-            enc.encode_cpu_argb(&frame(0), w * 4, 0, 25, true)
-                .expect("key frame");
-            enc.encode_cpu_argb(&frame(1), w * 4, 1, 25, false)
-                .expect("plain frame");
-            assert_eq!(enc.last_avg_qp, qp, "a plain frame codes at the quantizer");
+            let code = |enc: &mut NvencEncoder, i: usize| {
+                let frame = crate::encoders::scrolled_text(w, h, i);
+                enc.encode_cpu_argb(&frame, w * 4, i as u64, 25, i == 0)
+                    .expect("a frame")
+                    .len()
+            };
+            code(&mut enc, 0);
+            let plain = code(&mut enc, 1);
             if deferring {
                 enc.defer_blocks(Some(&plan));
             } else {
@@ -8450,20 +8452,20 @@ pub(crate) mod gpu_tests {
                     reach: u32::MAX,
                 });
             }
-            enc.encode_cpu_argb(&frame(2), w * 4, 2, 25, false)
-                .expect("mapped frame");
-            let mapped = enc.last_avg_qp;
-            enc.encode_cpu_argb(&frame(3), w * 4, 3, 25, false)
-                .expect("frame after");
+            let mapped = code(&mut enc, 2);
+            let after = code(&mut enc, 3);
             println!(
-                "{}: mapped frame at {mapped}, the frame after at {}, the session at {qp}",
-                if deferring { "deferred" } else { "refined" },
-                enc.last_avg_qp
+                "{}: a plain frame of {plain} bytes, a mapped one of {mapped}, the frame after of {after}",
+                if deferring { "deferred" } else { "refined" }
             );
-            assert_ne!(mapped, qp, "the map moved the mapped frame's quantizer");
-            assert_eq!(
-                enc.last_avg_qp, qp,
-                "the frame after a mapped one codes at the session's quantizer"
+            let (small, large) = if deferring {
+                (mapped, plain.min(after))
+            } else {
+                (plain.max(after), mapped)
+            };
+            assert!(
+                small * 4 < large,
+                "the map moved the mapped frame alone from the session's quantizer"
             );
         }
     }
