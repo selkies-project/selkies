@@ -211,6 +211,13 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
     && limits.length === 1 && limits[0] >= 5000, JSON.stringify([bundle?.server, limits]));
 }
 
+// 6. An engine without AbortSignal.timeout (Chrome before 103) has the server's half too.
+{
+  Reflect.deleteProperty(AbortSignal, 'timeout');
+  const bundle = await collectDiagnosticsBundle({ fetchFn: (): Promise<Response> => Promise.resolve(new Response('{"version":"1"}')) });
+  check("an engine without AbortSignal.timeout has the server's half", JSON.stringify(bundle.server) === '{"version":"1"}', JSON.stringify(bundle.server));
+}
+
 console.warn = originalWarn;
 console.error = originalError;
 

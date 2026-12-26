@@ -157,7 +157,8 @@ export async function collectDiagnosticsBundle(options?: {
         const url = `${prefix}/api/diagnostics`;
         try {
             const headers: Record<string, string> = { Accept: 'application/json', ...sessionAuthHeaders() };
-            const res = await doFetch(url, { method: 'GET', headers, credentials: 'same-origin', signal: AbortSignal.timeout(SERVER_TIMEOUT_MS) });
+            const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(SERVER_TIMEOUT_MS) : undefined;
+            const res = await doFetch(url, { method: 'GET', headers, credentials: 'same-origin', signal });
             if (res.ok) {
                 server = await res.json();
             } else {
