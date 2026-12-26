@@ -3216,6 +3216,7 @@ async fn the_x11_session_moves_copies_both_ways_without_an_echo() {
 /// later is taken up, and a nested compositor without data-control never takes the bridge.
 #[tokio::test]
 async fn host_capture_takes_the_xwayland_bridge_only_without_data_control() {
+    let _serial = SERIAL.lock().await;
     let handler = |session: Arc<FakeSession>, dc_error: Option<&str>| {
         let comp = FakeCompositor::new();
         *comp.dc_error.lock() = dc_error.map(str::to_string);
@@ -3286,6 +3287,7 @@ async fn host_capture_takes_the_xwayland_bridge_only_without_data_control() {
 /// is not left on it.
 #[tokio::test]
 async fn host_capture_takes_mutters_session_below_the_xwayland_bridge_and_asks_again() {
+    let _serial = SERIAL.lock().await;
     let host = FakeSession::host_wayland(true, "wayland-0");
     let comp = FakeCompositor::new();
     *comp.dc_error.lock() = Some(NO_DC.into());
