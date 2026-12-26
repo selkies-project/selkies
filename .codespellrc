@@ -1,10 +1,10 @@
 [codespell]
 # npm dependencies, lockfiles, local build output (Cargo's target among it),
 # generated bundles (the web client's dist/web among them), the translation
-# catalogs of the web client and the desktop shell, the TypeScript build
-# caches, the vendored Wayland protocols and crates, upstream-native codec
+# catalogs of the web client, the desktop shell, and the Rust interface, the
+# TypeScript build caches, the vendored Wayland protocols and crates, upstream-native codec
 # patches, and the fuzzers' seed inputs are not ours to spell-check.
-skip = ./.git,./build,./dist,./target,./crates/selkies-desktop/locales,./tests/tools/protocols,./crates/selkies-rtc/vendor,./crates/selkies/vendor,./crates/pixelflux/vendor,./crates/selkies-rtc/fuzz/seeds,./crates/selkies/fuzz/seeds,./crates/pixelflux/fuzz/seeds,./crates/pcmflux/fuzz/seeds,./crates/pixelflux/va-sys/headers,./crates/pixelflux/va-sys/src/bindgen,./crates/pixelflux/codec-sys/headers,./crates/pixelflux/nvcodec-sys/headers,./crates/pixelflux/nvcodec-sys/src/bindgen,./web/*/node_modules,./web/*/dist,./tests/node_modules,./tests/browserstack/node_modules,./tests/browserstack/browserstack-out,./website/node_modules,./website/out,./website/.next,./website/public,*.lock,*.patch,package-lock.json,*.tsbuildinfo,*.min.js,selkies-core.js,translations.ts,translations-monitors.ts,*.svg,*.png,*.ico,*.woff,*.woff2
+skip = ./.git,./build,./dist,./target,./crates/selkies-desktop/locales,./tests/tools/protocols,./crates/selkies-rtc/vendor,./crates/selkies/vendor,./crates/pixelflux/vendor,./crates/selkies-rtc/fuzz/seeds,./crates/selkies/fuzz/seeds,./crates/pixelflux/fuzz/seeds,./crates/pcmflux/fuzz/seeds,./crates/pixelflux/va-sys/headers,./crates/pixelflux/va-sys/src/bindgen,./crates/pixelflux/codec-sys/headers,./crates/pixelflux/nvcodec-sys/headers,./crates/pixelflux/nvcodec-sys/src/bindgen,./web/*/node_modules,./web/*/dist,./tests/node_modules,./tests/browserstack/node_modules,./tests/browserstack/browserstack-out,./website/node_modules,./website/out,./website/.next,./website/public,*.lock,*.patch,package-lock.json,*.tsbuildinfo,*.min.js,selkies-core.js,translations.ts,translations-monitors.ts,./crates/selkies-ui/src/i18n_data.rs,*.svg,*.png,*.ico,*.woff,*.woff2
 # renderD: DRM render node prefix (renderD128). requestor: X11 selection
 # protocol field name. currentY/initialY: pointer coordinate variables.
 # chage: the shadow-utils command. anc: SDI ancillary-data region.
@@ -15,5 +15,7 @@ skip = ./.git,./build,./dist,./target,./crates/selkies-desktop/locales,./tests/t
 # doubleclick: Openbox's DoubleClick mouse action.
 # pevents: the MFT_OUTPUT_DATA_BUFFER member of Media Foundation.
 # bu: the access lists' name of the local Users group.
+# trough: the groove a slider's knob runs in. pres: short for the presentation of a frame.
+# te: the time of an event in a scroll test.
 # fo: the /fo switch of the Windows compilers, the object to write.
-ignore-words-list = renderd,requestor,requestors,currenty,initialy,chage,anc,zink,parm,datas,propertyst,notin,ue,rightt,doubleclick,trun,re-declares,retuned,pevents,bu,fo
+ignore-words-list = renderd,requestor,requestors,currenty,initialy,chage,anc,zink,parm,datas,propertyst,notin,ue,rightt,doubleclick,trun,re-declares,retuned,pevents,bu,fo,trough,pres,te

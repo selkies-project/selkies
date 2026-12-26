@@ -3,10 +3,10 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-# Install what building the server from this checkout takes on an apt-based
+# Install what building the workspace of this checkout takes on an apt-based
 # host, for clippy and `cargo test --workspace` outside a package build: the
-# toolchain the bundle builds it with, with rustfmt and clippy, and the headers
-# of every library it links.
+# toolchain the bundle builds the server with, with rustfmt and clippy, and the
+# headers of every library the server and the native client link.
 #
 # The toolchain is read from infra/packaging/rust.sh's PIN, the pin
 # the bundle's build installs, so this cannot drift from what ships. A host with
@@ -35,7 +35,7 @@ ${SUDO} apt-get install -y --no-install-recommends \
     libdav1d-dev libde265-dev libopus-dev \
     libva-dev libdrm-dev libgbm-dev libegl-dev libgles-dev libwayland-dev libinput-dev \
     libudev-dev libxkbcommon-dev libpixman-1-dev libxcb1-dev libxcb-shm0-dev \
-    libxcb-xfixes0-dev libpulse-dev
+    libxcb-xfixes0-dev libpulse-dev libasound2-dev
 
 PATH="${CARGO_HOME:-${HOME}/.cargo}/bin:${PATH}"
 if command -v rustup > /dev/null; then

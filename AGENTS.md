@@ -411,8 +411,8 @@ native client surfaces obey these rules:
   in the SealSkin web application and is not duplicated in `selkies-sealskin` or the native client.
 - **Server binary isolation**: Keep the server dependency graph free of GUI, windowing, mobile, audio-playback,
   gamepad, and native-client crates (`winit`, `objc2`, `ndk`, `cpal`, `gilrs`, `selkies-ui`, `selkies-ui-wasm`,
-  `selkies-client-core`, `selkies-sealskin`, `selkies-app`, `selkies-client`). Verify with `cargo tree -p selkies`
-  whenever workspace dependencies change.
+  `selkies-client-core`, `selkies-sealskin`, `selkies-app`, `selkies-client`). `cargo xtask licenses` fails where a
+  program of the server links one.
 - **File-driven presets and terse UI copy**: UI quality and experience presets (`PresetCatalog`) load from a
   configurable file setting (falling back to bounded placeholder defaults when unconfigured) rather than hard-coding
   operator profiles into widgets. Keep UI copy concise across all 19 locales so controls, status badges, and preset

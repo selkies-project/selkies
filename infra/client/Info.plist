@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  This Source Code Form is subject to the terms of the Mozilla Public
+  License, v. 2.0. If a copy of the MPL was not distributed with this
+  file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+  infra/client/macos.sh writes the version. The system takes the address schemes and file types
+  a bundle names here as soon as it sees the bundle, without asking, so there are none.
+-->
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>org.selkies.client</string>
+  <key>CFBundleName</key>
+  <string>Selkies Client</string>
+  <key>CFBundleDisplayName</key>
+  <string>Selkies Client</string>
+  <key>CFBundleExecutable</key>
+  <string>selkies-client</string>
+  <key>CFBundleIconFile</key>
+  <string>selkies-client</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleShortVersionString</key>
+  <string>@NUMBERS@</string>
+  <key>CFBundleVersion</key>
+  <string>@NUMBERS@</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>11.0</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.utilities</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>The desktop you open hears your microphone when you turn it on there.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Selkies Client connects to the desktops on your network that you open.</string>
+</dict>
+</plist>

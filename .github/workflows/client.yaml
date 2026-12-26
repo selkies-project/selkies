@@ -1,0 +1,283 @@
+name: Native client
+# The native client (crates/selkies-client and the crates under it) on every
+# system it is for, and its interface built for the browser. `changes` looks
+# whether the commits touch anything the client is built from
+# (scripts/ci/client-changed.sh), and the rest is skipped where they do not:
+#
+# - `tests` lints and tests its crates on Linux, Windows, and macOS, with the
+#   toolchain each system's developers build with, and type-checks iOS';
+#   `android` and `wasm` check the two targets that need no machine of their own.
+# - `linux`, `windows`, and `macos` build the programs people start, each through
+#   the script that is run by hand too (infra/client/build.sh,
+#   infra/windows/build.sh with SELKIES_CLIENT, infra/client/macos.sh), and prove
+#   them on a machine without the build's tools. Each keeps its programs in an
+#   artifact `client-<system>` of the run, and a picture of the window.
+#
+# The client is experimental: ci.yaml calls this, and neither a pre-release nor a
+# release takes anything from it. The artifacts' names keep clear of the patterns
+# those collect their files by.
+#
+# Nothing here signs with a developer's identity. infra/client/README.md says
+# what each system asks for and where it goes.
+on:
+  workflow_call:
+    inputs:
+      package_version:
+        description: Version string stamped into the programs
+        type: string
+        default: 0.0.0.dev0
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CRATES: -p selkies-client -p selkies-app -p selkies-client-core -p selkies-sealskin -p selkies-ui -p selkies-ui-wasm
+  SELKIES_VERSION: ${{ inputs.package_version || '0.0.0.dev0' }}
+
+jobs:
+  changes:
+    name: Whether the client changed
+    runs-on: ubuntu-latest
+    outputs:
+      client: ${{ steps.compare.outputs.client }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare with the commit before
+        id: compare
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          client="$(scripts/ci/client-changed.sh "${BASE}")"
+          echo "client=${client}" | tee -a "$GITHUB_OUTPUT"
+
+  tests:
+    name: Lint and test (${{ matrix.system }})
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: Linux
+            runner: ubuntu-latest
+          - system: Windows
+            runner: windows-latest
+          - system: macOS
+            runner: macos-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      # aws-lc's assembly comes prebuilt, so Windows needs no assembler
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        # The pin the server's bundle is built with
+        run: |
+          pin="$(sed -n 's/^PIN="\(.*\)"$/\1/p' infra/packaging/rust.sh)"
+          scripts/ci/retry.sh 5 60 rustup toolchain install "${pin}" --profile minimal --component clippy
+          rustup default "${pin}"
+      - name: Install ALSA's and udev's headers
+        if: matrix.system == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+      - name: Clippy
+        run: |
+          # shellcheck disable=SC2086  # a list
+          cargo clippy --locked ${CRATES} --all-targets -- -D warnings
+      - name: Test
+        run: |
+          # shellcheck disable=SC2086  # a list
+          cargo test --locked ${CRATES} --no-fail-fast
+      - name: Clippy for iOS
+        if: matrix.system == 'macOS'
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo clippy --locked -p selkies-app -p selkies-sealskin --target aarch64-apple-ios -- -D warnings
+
+  android:
+    name: Lint for Android
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        run: |
+          pin="$(sed -n 's/^PIN="\(.*\)"$/\1/p' infra/packaging/rust.sh)"
+          scripts/ci/retry.sh 5 60 rustup toolchain install "${pin}" --profile minimal --component clippy --target aarch64-linux-android
+          rustup default "${pin}"
+      - name: Clippy, with the kit the runner's image carries
+        run: |
+          kit="${ANDROID_NDK_LATEST_HOME:?the image names no Android NDK}"
+          tools="${kit}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export ANDROID_NDK_HOME="${kit}" ANDROID_NDK_ROOT="${kit}" PATH="${tools}:${PATH}"
+          export CC_aarch64_linux_android=aarch64-linux-android28-clang CXX_aarch64_linux_android=aarch64-linux-android28-clang++
+          export AR_aarch64_linux_android=llvm-ar CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=aarch64-linux-android28-clang
+          cargo clippy --locked -p selkies-app -p selkies-sealskin --target aarch64-linux-android -- -D warnings
+
+  wasm:
+    name: WebAssembly module
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the module
+        run: scripts/ci/build-wasm.sh selkies_ui_wasm.wasm
+      - name: Clippy
+        run: |
+          pin="$(sed -n 's/^PIN="\(.*\)"$/\1/p' infra/packaging/rust.sh)"
+          rustup component add clippy --toolchain "${pin}"
+          cargo "+${pin}" clippy --locked -p selkies-ui-wasm --target wasm32-unknown-unknown -- -D warnings
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: client-wasm
+          path: selkies_ui_wasm.wasm
+          if-no-files-found: error
+          retention-days: 7
+
+  linux:
+    name: Linux programs (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            floor: centos:7
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+            floor: almalinux:8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install what packs the AppImage
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends squashfs-tools jq
+      - name: Build the program and pack it
+        run: infra/client/build.sh out
+      - name: Start it on bare hosts
+        env:
+          FLOOR: ${{ matrix.floor }}
+        run: |
+          mkdir -p unpacked pictures && tar -C unpacked --strip-components=1 -xzf out/selkies-client-*.tar.gz
+          check() {
+            scripts/ci/retry.sh 5 60 docker pull -q "$1"
+            docker run --rm -v "${PWD}:/repo" "$1" sh /repo/scripts/ci/verify-client.sh "/repo/$2" ${3:+"/repo/$3"}
+          }
+          check "${FLOOR}" unpacked
+          check debian:stable-slim unpacked pictures/linux.png
+          check debian:stable-slim "$(echo out/*.AppImage)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: client-linux-${{ matrix.arch }}
+          path: |
+            out/*
+            pictures/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    name: Windows program
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
+    # The release windows.yaml builds the server's on
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix cmake nasm jq
+          pin="$(sed -n 's/^PIN="\(.*\)"$/\1/p' infra/packaging/rust.sh)"
+          scripts/ci/retry.sh 5 60 rustup toolchain install "${pin}" --profile minimal --target x86_64-pc-windows-gnu
+          rustup default "${pin}"
+      - name: Build the program
+        env:
+          SELKIES_CLIENT: "1"
+        run: |
+          infra/windows/build.sh out
+          rm out/favicon.ico
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: client-windows-x86_64
+          path: out/*
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-check:
+    name: Start the Windows program
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: client-windows-x86_64
+          path: client
+      - name: Start it
+        shell: pwsh
+        run: scripts/ci/verify-client.ps1 client/selkies-client.exe windows.png
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: client-windows-picture
+          path: windows.png
+          if-no-files-found: ignore
+          retention-days: 14
+
+  macos:
+    name: macOS program
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        run: |
+          pin="$(sed -n 's/^PIN="\(.*\)"$/\1/p' infra/packaging/rust.sh)"
+          scripts/ci/retry.sh 5 60 rustup toolchain install "${pin}" --profile minimal \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          rustup default "${pin}"
+      - name: Build the bundle and its disk image
+        run: infra/client/macos.sh out
+      - name: Open it
+        run: scripts/ci/verify-client-macos.sh out/selkies-client-*.dmg out/macos.png
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: client-macos
+          path: out/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
