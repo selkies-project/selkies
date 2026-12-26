@@ -179,6 +179,12 @@ const ROLES: &[Role] = &[
         notes: "",
     },
     Role {
+        crates: &["selkies-wt"],
+        how: "the wire of a WebTransport session, which the native client reads too, in this \
+              repository under `crates/selkies-wt`",
+        notes: "",
+    },
+    Role {
         crates: &["selkies-wm"],
         how: "the window manager and desktop session `--wm` and `--desktop` run, in this \
               repository under `crates/selkies-wm`",
