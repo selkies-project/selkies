@@ -1067,6 +1067,7 @@ fn note(kind: REPORT_EVENT_TYPE, text: &str) {
 /// the supervisor hears, and the handle its state is told by.
 static ARGS: OnceLock<Vec<String>> = OnceLock::new();
 static EVENTS: OnceLock<Sender<Event>> = OnceLock::new();
+static STATUS: OnceLock<usize> = OnceLock::new();
 
 /// Be the service, until the service control manager stops it.
 fn run(args: &[String]) -> Result<String, String> {
@@ -1116,6 +1117,7 @@ unsafe extern "system" fn service_main(_count: u32, _args: *mut PWSTR) {
     let Ok(status) = (unsafe { RegisterServiceCtrlHandlerExW(NAME, Some(handler), None) }) else {
         return;
     };
+    let _ = STATUS.set(status.0.addr());
     let program = match program() {
         Ok(program) => program,
         Err(error) => {
@@ -1157,6 +1159,14 @@ unsafe extern "system" fn handler(
         SERVICE_CONTROL_INTERROGATE => return NO_ERROR.0,
         _ => return windows::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED.0,
     };
+    // Said before the server is asked to end, which takes a while: a service that seems to run on after
+    // a stop is given up by who asked for one, and a restart then never starts it again.
+    if event == Event::Stop
+        && let Some(status) = STATUS.get()
+    {
+        let status = SERVICE_STATUS_HANDLE(std::ptr::without_provenance_mut(*status));
+        tell(status, SERVICE_STOP_PENDING, NO_ERROR);
+    }
     if let Some(events) = EVENTS.get() {
         let _ = events.send(event);
     }
