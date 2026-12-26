@@ -7,10 +7,11 @@ name: Windows
 # with none of the build's tools runs the program, and installs, upgrades, and
 # removes it (scripts/ci/verify-msi.ps1).
 #
-# With `tests` the same build makes the unit tests of the server and of pixelflux
-# too, a program each, and a second Windows host runs them
-# (scripts/ci/windows-tests.ps1). ci.yaml asks for them; a release is cut from a
-# commit whose run had them, and takes neither their time nor their failures.
+# With `tests` it makes the unit tests of the server and of pixelflux in place of
+# all that, a program each, and a Windows host runs them
+# (scripts/ci/windows-tests.ps1). ci.yaml calls it once for each, so that a test
+# that fails, or does not build, leaves the installer's check and the files of a
+# pre-release alone. A release is cut from a commit whose run had them.
 #
 # Nothing here signs. A signing service fits between the two jobs and leaves the
 # build as it is: a job that hands the artifact `windows-x86_64` over, the
@@ -31,14 +32,14 @@ on:
         type: string
         default: 0.0.0.dev0
       tests:
-        description: Whether to run the unit tests of the server and of pixelflux on Windows
+        description: Run the unit tests of the server and of pixelflux, in place of building the release media
         type: boolean
         default: false
 permissions:
   contents: read
 jobs:
   build:
-    name: Programs and installer
+    name: ${{ inputs.tests && 'Test programs' || 'Programs and installer' }}
     # The release whose mingw-w64 and msitools infra/windows was written with
     runs-on: ubuntu-26.04
     steps:
@@ -66,10 +67,12 @@ jobs:
       - name: Unpack the web client into dist/web
         run: mkdir -p dist && tar -C dist -xf selkies-web-client.tar && rm selkies-web-client.tar
       - name: Build the programs
+        if: ${{ !inputs.tests }}
         env:
           SELKIES_VERSION: ${{ inputs.package_version }}
         run: infra/windows/build.sh out
       - name: Pack the installer
+        if: ${{ !inputs.tests }}
         # And one of a later version around the same programs, to upgrade to
         env:
           VERSION: ${{ inputs.package_version }}
@@ -82,6 +85,7 @@ jobs:
           cp out/selkies.exe "media/selkies-${VERSION}-x86_64.exe"
           ls -la media/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !inputs.tests }}
         with:
           name: windows-x86_64
           path: media/*
@@ -89,6 +93,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !inputs.tests }}
         with:
           name: later-windows-installer
           path: later/*
@@ -96,7 +101,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Build the unit tests
-        # Last, so that what they lack holds back neither file above
         if: inputs.tests
         env:
           SELKIES_TESTS: "1"
@@ -112,6 +116,7 @@ jobs:
   check:
     name: Install, upgrade, and remove
     needs: build
+    if: ${{ !inputs.tests }}
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
