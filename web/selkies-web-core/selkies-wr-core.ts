@@ -1051,11 +1051,15 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		resumeWatchdogTimer = setTimeout((): void => checkResumed(mark, healed), healed ? HEALED_WATCHDOG_MS : RESUME_WATCHDOG_MS);
 	}
 
-	/** The video packets `pc` has taken so far. */
+	/**
+	 * The video packets `pc` has taken so far, without the parity ones: those
+	 * are numbered apart, so they still count where no picture's packet does.
+	 */
 	async function videoPackets(pc: RTCPeerConnection): Promise<number> {
 		let packets = 0;
 		(await pc.getStats()).forEach((report: RTCInboundRtpStreamStats): void => {
-			if (report.type === 'inbound-rtp' && report.kind === 'video') packets += report.packetsReceived || 0;
+			if (report.type !== 'inbound-rtp' || report.kind !== 'video') return;
+			packets += (report.packetsReceived || 0) - (report.fecPacketsReceived || 0);
 		});
 		return packets;
 	}
