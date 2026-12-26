@@ -1,0 +1,450 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+//! The hub a native program opens on: saved hosts, a workspace's apps and sessions, and adding
+//! one or the other.
+
+use serde_json::json;
+
+use super::Make;
+use super::known_as;
+use crate::contract::{ConnectionStatus, TransportKind, UiCommand};
+use crate::icons::ui as icon;
+use crate::state::{HubTab, SavedHost, SealSkinWorkspace, UiState};
+use crate::tree::{Act, Node, Picture, Prose, Tone, What, Width, clean};
+
+/// The tabs of the hub, each with how many things it holds.
+pub fn tabs(state: &UiState) -> Vec<Node> {
+    let make = Make::new(state);
+    let workspace = state.hub.sealskin.as_ref();
+    let counted = |name: &str, count: usize| {
+        let name = make.words(name);
+        if count > 0 {
+            format!("{name} ({count})")
+        } else {
+            name
+        }
+    };
+    [
+        (
+            HubTab::DirectHosts,
+            counted("client.hosts", state.hub.saved_hosts.len()),
+            icon::MONITOR,
+        ),
+        (
+            HubTab::SealSkinApps,
+            counted("sections.apps.title", workspace.map_or(0, |w| w.apps.len())),
+            icon::GRID,
+        ),
+        (
+            HubTab::RunningSessions,
+            counted("client.sessions", workspace.map_or(0, |w| w.running.len())),
+            icon::PLAY,
+        ),
+        (HubTab::PairConnect, make.words("client.add"), icon::PLUG),
+    ]
+    .into_iter()
+    .map(|(tab, name, mark)| {
+        let id = format!("hub:tab:{}", tab.index());
+        Node::new(
+            id.clone(),
+            name,
+            What::Tab {
+                on: state.hub.active_tab == tab,
+            },
+        )
+        .with_icon(mark)
+        .acting(Act::Named(id))
+        .sharing(64.0)
+    })
+    .collect()
+}
+
+/// The buttons at the end of the hub's header.
+pub fn tools(state: &UiState) -> Vec<Node> {
+    let make = Make::new(state);
+    let caps = state.snapshot.capabilities;
+    let mut out = Vec::new();
+    let button = |id: &str, name: &str, mark| {
+        Node::button(id, make.words(name), Act::named(id)).with_icon(mark)
+    };
+    if matches!(
+        state.snapshot.status,
+        ConnectionStatus::Connected | ConnectionStatus::Reconnecting
+    ) {
+        out.push(button("hub:resume", "client.resume", icon::PLAY).with_tone(Tone::Primary));
+    }
+    if state.hub.sealskin.is_some() {
+        out.push(button("hub:refresh", "client.refresh", icon::REPEAT));
+    }
+    out.push(button(
+        "theme:toggle",
+        "toggleThemeTitle",
+        if state.theme_dark {
+            icon::SUN
+        } else {
+            icon::MOON
+        },
+    ));
+    if caps.is_native && !caps.is_mobile {
+        out.push(button("hub:win_min", "client.minimize", icon::MINUS));
+        out.push(button("hub:win_max", "client.maximize", icon::FULLSCREEN));
+        out.push(button("hub:win_close", "common.close", icon::CLOSE).with_tone(Tone::Danger));
+    }
+    out
+}
+
+/// What the tab in front shows.
+pub fn body(state: &UiState) -> Vec<Node> {
+    let make = Make::new(state);
+    let mut out = Vec::new();
+    if let Some(launch) = state
+        .hub
+        .sealskin
+        .as_ref()
+        .and_then(|w| w.active_launch.as_ref())
+    {
+        let what = match &launch.error {
+            Some(error) => Node::text("launch:error", clean(error), Prose::Alarm),
+            None => Node::new(
+                "launch:progress",
+                format!(
+                    "{} \u{b7} {}",
+                    clean(&launch.app_name),
+                    clean(&launch.stage)
+                ),
+                What::Meter {
+                    at: f32::from(launch.pct) / 100.0,
+                    value: format!("{}%", launch.pct),
+                },
+            ),
+        };
+        out.push(what);
+    }
+    match state.hub.active_tab {
+        HubTab::DirectHosts => out.extend(hosts(&make)),
+        HubTab::SealSkinApps => out.extend(apps(&make)),
+        HubTab::RunningSessions => out.extend(sessions(&make)),
+        HubTab::PairConnect => out.extend(add(&make)),
+    }
+    out
+}
+
+/// A hint with the button that leads to adding something.
+fn nothing(make: &Make<'_>, says: &str) -> Vec<Node> {
+    vec![
+        Node::text("hub:nothing", make.t.t(says), Prose::Body),
+        Node::button(
+            "hub:tab:3:go",
+            make.words("client.add"),
+            Act::named("hub:tab:3"),
+        )
+        .with_icon(icon::PLUG)
+        .with_tone(Tone::Primary)
+        .sharing(200.0),
+    ]
+}
+
+/// The hosts that were saved.
+fn hosts(make: &Make<'_>) -> Vec<Node> {
+    if make.s.hub.saved_hosts.is_empty() {
+        return nothing(make, "client.noHosts");
+    }
+    make.s
+        .hub
+        .saved_hosts
+        .iter()
+        .map(|host| one_host(make, host))
+        .collect()
+}
+
+/// One saved host.
+fn one_host(make: &Make<'_>, host: &SavedHost) -> Node {
+    let transport = match host.transport {
+        TransportKind::WebSockets => "websockets",
+        TransportKind::WebRtc => "webrtc",
+    };
+    let mut badges = vec![(known_as(transport), false)];
+    if host.tls_fingerprint.is_some() {
+        badges.push((make.words("client.pinned"), true));
+    }
+    let what = What::Item {
+        sub: clean(&host.url),
+        badges,
+        picture: Picture::Mark(icon::MONITOR),
+        tile: true,
+    };
+    let mut node = Node::new(format!("host:{}", host.id), clean(&host.name), what)
+        .acting(Act::Named(format!("hub:connect:{}", host.id)))
+        .sharing(300.0);
+    let removing = format!("host:{}", host.id);
+    node.children = if make.s.asked == removing {
+        vec![
+            Node::button(
+                "ask:none",
+                make.words("files.cancel"),
+                Act::Ask(String::new()),
+            )
+            .sharing(90.0),
+            Node::button(
+                format!("host:forget:{}", host.id),
+                make.words("client.remove"),
+                Act::Run(UiCommand::HubRemoveHost {
+                    id: host.id.clone(),
+                }),
+            )
+            .with_tone(Tone::Danger)
+            .sharing(90.0),
+        ]
+    } else {
+        vec![
+            Node::button(
+                format!("host:connect:{}", host.id),
+                make.words("hub.connect"),
+                Act::Named(format!("hub:connect:{}", host.id)),
+            )
+            .with_icon(icon::PLAY)
+            .with_tone(Tone::Primary)
+            .sharing(90.0),
+            Node::button(
+                format!("host:edit:{}", host.id),
+                make.words("client.edit"),
+                Act::Named(format!("hub:edit:{}", host.id)),
+            )
+            .with_icon(icon::PENCIL)
+            .sharing(90.0),
+            Node::button(
+                format!("host:remove:{}", host.id),
+                make.words("client.remove"),
+                Act::Ask(removing),
+            )
+            .with_icon(icon::CLOSE)
+            .sharing(90.0),
+        ]
+    };
+    node
+}
+
+/// The workspace's name and whether it answers.
+fn workspace(make: &Make<'_>, held: &SealSkinWorkspace) -> Node {
+    let (words, good) = if held.connected {
+        ("client.connected", true)
+    } else {
+        ("client.disconnected", false)
+    };
+    Node::new(
+        "workspace",
+        clean(&held.server_url),
+        What::Line {
+            value: make.words(words),
+            good: Some(good),
+        },
+    )
+}
+
+/// The apps the workspace offers.
+fn apps(make: &Make<'_>) -> Vec<Node> {
+    let Some(held) = &make.s.hub.sealskin else {
+        return nothing(make, "client.noWorkspace");
+    };
+    let words = make.s.text("hub:search").to_lowercase();
+    let mut out = vec![
+        workspace(make, held),
+        Node::field(
+            "hub:search",
+            make.words("client.search"),
+            make.s.text("hub:search"),
+            Act::None,
+        )
+        .saying_while_empty(make.t.t("client.search")),
+    ];
+    for app in held.apps.iter().filter(|a| {
+        a.name.to_lowercase().contains(&words) || a.category.to_lowercase().contains(&words)
+    }) {
+        let picture = make
+            .s
+            .hub_app_logo(&app.id)
+            .map_or(Picture::Letter, |(id, icon)| {
+                Picture::Texture(id, [icon.width, icon.height])
+            });
+        let mut badges = Vec::new();
+        if app.running_count > 0 {
+            badges.push((format!("{} \u{25b6}", app.running_count), true));
+        }
+        if app.nvidia_support || app.dri3_support {
+            badges.push(("GPU".to_owned(), false));
+        }
+        let what = What::Item {
+            sub: clean(&app.category),
+            badges,
+            picture,
+            tile: true,
+        };
+        out.push(
+            Node::new(format!("hub:app:{}", app.id), clean(&app.name), what)
+                .acting(Act::Named(format!("hub:launch:{}", app.id)))
+                .sharing(180.0),
+        );
+    }
+    out
+}
+
+/// The sessions that run in the workspace.
+fn sessions(make: &Make<'_>) -> Vec<Node> {
+    let Some(held) = &make.s.hub.sealskin else {
+        return nothing(make, "client.noWorkspace");
+    };
+    let mut out = vec![workspace(make, held)];
+    if held.running.is_empty() {
+        out.push(Node::text(
+            "hub:none",
+            make.t.t("client.noSessions"),
+            Prose::Body,
+        ));
+    }
+    for session in &held.running {
+        let id = &session.session_id;
+        let picture = make
+            .s
+            .hub_session_preview(id)
+            .or_else(|| make.s.hub_app_logo(&session.app_id))
+            .map_or(Picture::Mark(icon::MONITOR), |(tex, icon)| {
+                Picture::Texture(tex, [icon.width, icon.height])
+            });
+        let what = What::Item {
+            sub: clean(&session.status),
+            badges: Vec::new(),
+            picture,
+            tile: true,
+        };
+        let mut node =
+            Node::new(format!("hub:session:{id}"), clean(&session.app_name), what).sharing(280.0);
+        if session.can_reattach {
+            node.act = Act::Named(format!("hub:reattach:{id}"));
+            node.children.push(
+                Node::button(
+                    format!("hub:reattach:{id}"),
+                    make.words("client.resume"),
+                    node.act.clone(),
+                )
+                .with_icon(icon::PLAY)
+                .with_tone(Tone::Primary)
+                .sharing(90.0),
+            );
+        }
+        node.children.push(
+            Node::button(
+                format!("hub:stop:{id}"),
+                make.words("sections.media.stop"),
+                Act::Named(format!("hub:stop:{id}")),
+            )
+            .with_icon(icon::STOP)
+            .with_tone(Tone::Danger)
+            .sharing(90.0),
+        );
+        out.push(node);
+    }
+    out
+}
+
+/// The forms that add a host or a workspace.
+fn add(make: &Make<'_>) -> Vec<Node> {
+    let s = make.s;
+    let field = |id: &str, name: &str, empty: &str, secret: bool| {
+        let mut node = Node::field(
+            id,
+            make.words(name),
+            s.text(id),
+            Act::named("hub:host:connect"),
+        )
+        .saying_while_empty(empty);
+        if let What::Field {
+            secret: covered, ..
+        } = &mut node.what
+        {
+            *covered = secret;
+        }
+        node.sharing(220.0)
+    };
+    let ready = !s.text("host:url").trim().is_empty();
+    let editing = !s.text("host:id").is_empty();
+    let host = vec![
+        field("host:url", "client.address", "https://", false),
+        field("host:name", "files.name", "", false),
+        field("host:user", "client.user", "", false),
+        field("host:password", "client.password", "", true),
+        Node::button(
+            "hub:host:save",
+            make.words(if editing {
+                "client.save"
+            } else {
+                "client.saveHost"
+            }),
+            Act::named("hub:host:save"),
+        )
+        .with_icon(icon::CHECK)
+        .disabled_if(!ready)
+        .sharing(140.0),
+        Node::button(
+            "hub:host:connect",
+            make.words("hub.connect"),
+            Act::named("hub:host:connect"),
+        )
+        .with_icon(icon::PLAY)
+        .with_tone(Tone::Primary)
+        .disabled_if(!ready)
+        .sharing(140.0),
+    ];
+    let code = s.text("pair:code");
+    let pair = vec![
+        Node::text("pair:says", make.t.t("client.pairSays"), Prose::Body),
+        Node::field(
+            "pair:code",
+            make.words("client.pairCode"),
+            code,
+            Act::named("hub:pair"),
+        )
+        .saying_while_empty("sealskin://"),
+        Node::button(
+            "hub:pair",
+            make.words("client.pair"),
+            Act::Run(UiCommand::HubPairSealSkin {
+                target: code.trim().to_owned(),
+            }),
+        )
+        .with_icon(icon::PLUG)
+        .with_tone(Tone::Primary)
+        .disabled_if(code.trim().is_empty()),
+    ];
+    [
+        make.card("host", "client.host", host),
+        make.card("pair", "client.workspace", pair),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|card| Node {
+        width: Width::Share(360.0),
+        ..card
+    })
+    .collect()
+}
+
+/// The host the form describes, as the host program takes it.
+pub fn typed_host(state: &UiState) -> serde_json::Value {
+    let url = state.text("host:url").trim().to_owned();
+    let url = if url.contains("://") {
+        url
+    } else {
+        format!("https://{url}")
+    };
+    let name = state.text("host:name").trim();
+    json!({
+        "id": state.text("host:id"),
+        "url": url,
+        "name": if name.is_empty() { url.as_str() } else { name },
+        "username": state.text("host:user"),
+        "password": state.text("host:password"),
+    })
+}

@@ -130,6 +130,9 @@ pub struct ClientPreferences {
     /// Saved SealSkin server profile descriptors.
     #[serde(default)]
     pub sealskin_profiles: Vec<SealSkinProfileRecord>,
+    /// The settings the user picked, by key, for the next session as well.
+    #[serde(default)]
+    pub picks: serde_json::Map<String, serde_json::Value>,
 }
 
 const fn default_true() -> bool {
@@ -149,6 +152,7 @@ impl Default for ClientPreferences {
             activator_pos: None,
             saved_hosts: Vec::new(),
             sealskin_profiles: Vec::new(),
+            picks: serde_json::Map::new(),
         }
     }
 }
@@ -366,6 +370,13 @@ impl ClientVault {
                 self.secrets.host_auth.insert(id, creds);
             }
         }
+        self.save_all()
+    }
+
+    /// Forgets a host and what signs in to it.
+    pub fn remove_host(&mut self, host_id: &str) -> VaultResult<()> {
+        self.prefs.saved_hosts.retain(|host| host.id != host_id);
+        self.secrets.host_auth.remove(host_id);
         self.save_all()
     }
 

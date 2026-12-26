@@ -37,7 +37,7 @@ import { HideOnBlur } from "@/panels/hide-on-blur";
 import { hostMonitorPanels } from "@/panels/host-monitors";
 
 /** The layout and what sits beside it, read from the shared state. */
-function Chrome() {
+function Chrome({ interface: Interface }: Pick<AppProps, "interface">) {
   const d = useDashboard();
   // Mirrored on the document so the surface tokens tint (`index.css` rules)
   // ahead of whichever panel the layout draws next.
@@ -49,6 +49,16 @@ function Chrome() {
   const monitors = hostMonitorPanels();
   if (d.isViewer && !d.isViewShare) return <ViewerControls />;
   if (!d.renderable.chrome) return null;
+  if (Interface) {
+    return (
+      <>
+        <Interface />
+        {d.isViewer && <ViewerControls />}
+        <VirtualKeyboardButton />
+        {monitors && d.dialog === "displays" && !d.isViewer && !d.isViewShare && <monitors.Manager open onClose={d.closeDialog} />}
+      </>
+    );
+  }
   return (
     <>
       <Layout />
@@ -66,10 +76,12 @@ function Chrome() {
 interface AppProps {
   /** Element the dashboard chrome is portaled into. */
   dashboardRoot: Element;
+  /** What draws the dashboard in place of a layout, where the server chose the Rust interface. */
+  interface?: React.ComponentType;
 }
 
 /** Wraps the chrome in the providers every panel relies on. */
-export default function App({ dashboardRoot }: AppProps) {
+export default function App({ dashboardRoot, interface: Interface }: AppProps) {
   const monitors = hostMonitorPanels();
   // Every panel listens to the core by now, its effects having run ahead of this one.
   React.useEffect(() => { delete window.__SELKIES_EARLY__; }, []);
@@ -80,7 +92,7 @@ export default function App({ dashboardRoot }: AppProps) {
       <DashboardProvider>
         <SettingsProvider>
           <TooltipProvider>
-            {ReactDOM.createPortal(<><Chrome />{monitors && <monitors.Grid />}</>, dashboardRoot)}
+            {ReactDOM.createPortal(<><Chrome interface={Interface} />{monitors && <monitors.Grid />}</>, dashboardRoot)}
             <ConnectionIndicator />
             <Notices />
             <FileDialogPrompt />

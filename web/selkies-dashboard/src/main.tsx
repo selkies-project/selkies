@@ -13,8 +13,8 @@
  * `window.__SELKIES_UI_RUST_SHELL__`, `window.__SELKIES_UI_RUST_SHELL_ALLOWED__`, and `window.__SELKIES_PELORUS__`
  * (whether the server serves Pelorus, which decides whether its panel is
  * offered), waits for the runtime-served core script to have started, then
- * mounts the dashboard: the Rust interface in `#dashboard-root` where the
- * server chose it, else the full `App` under `#root`, for
+ * mounts the dashboard, the full `App` under `#root` with the Rust interface as
+ * its layout where the server chose it, for
  * the primary display and for any page holding a session token, whose role
  * and grants the server's verdict decides; without a token, only the floating
  * gamepad button for the `#player2` to `#player4` hashes, and nothing for
@@ -28,7 +28,6 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import PlayerGamepadButton from './panels/player-gamepad-button';
-import { mountRustUi } from './rust-ui/mount';
 import './index.css';
 import { queryViewOnly, urlFragmentKeyword } from '../../selkies-web-core/lib/page-url.ts';
 import { getSessionToken } from '../../selkies-web-core/lib/session-token.ts';
@@ -127,18 +126,15 @@ void (async () => {
     // under an allow-native-input ancestor.
     dashboardRoot.classList.add('allow-native-input');
     document.body.appendChild(dashboardRoot);
-    if (window.__SELKIES_UI_RUST__ === true) {
-      void mountRustUi(dashboardRoot).catch((err: unknown) => {
-        console.error('Failed to mount pure-Rust UI overlay:', err);
-      });
-      return;
-    }
     const mount = document.getElementById('root');
     if (!mount) {
       console.error("CRITICAL: Dashboard mount point #root not found. Primary dashboard will not render.");
       return;
     }
-    ReactDOM.createRoot(mount).render(<React.StrictMode><App dashboardRoot={dashboardRoot} /></React.StrictMode>);
+    const rust = window.__SELKIES_UI_RUST__ === true ? await import('./rust-ui/interface') : null;
+    // Its canvas and its module are made once, which the double effects of strict mode would undo.
+    const app = <App dashboardRoot={dashboardRoot} interface={rust?.default} />;
+    ReactDOM.createRoot(mount).render(rust ? app : <React.StrictMode>{app}</React.StrictMode>);
   } else if (playerClientModes.includes(currentHash)) {
     const playerRoot = document.createElement('div');
     playerRoot.id = 'player-ui-root';

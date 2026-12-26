@@ -1,0 +1,668 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+//! What opens over everything else: the files, the apps, finding a control, a file an application
+//! asks for, the side a second screen goes, and the diagnostics.
+
+use super::{Make, View};
+use crate::contract::UiCommand;
+use crate::icons::ui as icon;
+use crate::state::{AppEntry, AppJobInfo, FileEntry, ModalKind, UiState};
+use crate::tree::{Act, Node, Picture, Prose, Tone, What, Width, clean};
+
+/// What is open over the interface.
+pub struct Dialog {
+    /// What it is called.
+    pub title: String,
+    /// The widest and tallest it gets.
+    pub size: [f32; 2],
+    /// The rows that stay above what scrolls.
+    pub head: Vec<Node>,
+    /// What scrolls.
+    pub body: Vec<Node>,
+    /// The buttons that stay below it.
+    pub foot: Vec<Node>,
+}
+
+/// The dialog that is open, if one is.
+pub fn dialog(state: &UiState) -> Option<Dialog> {
+    let make = Make::new(state);
+    if state.screen_placement.open {
+        return Some(sides(&make));
+    }
+    if let Some(asked) = state.file_prompts.first() {
+        return Some(file_prompt(&make, asked));
+    }
+    match state.modal {
+        ModalKind::None => None,
+        ModalKind::Files => Some(files(&make)),
+        ModalKind::Apps => Some(apps(&make)),
+        ModalKind::CommandPalette => Some(find(&make)),
+        ModalKind::Diagnostics => Some(diagnostics(&make)),
+    }
+}
+
+/// The controls of every view whose name or hint has the words typed, usable where they are found.
+fn find(make: &Make<'_>) -> Dialog {
+    let words = make.s.text("find").to_lowercase();
+    let field = Node::field(
+        "find",
+        make.words("client.search"),
+        make.s.text("find"),
+        Act::None,
+    )
+    .saying_while_empty(make.t.t("palette.placeholder"));
+    let mut body = Vec::new();
+    for (_, view) in View::available(make.s) {
+        for card in view.cards(make.s) {
+            let hits: Vec<Node> = card
+                .children
+                .into_iter()
+                .filter(|node| {
+                    (node.is_control() || !node.children.is_empty())
+                        && (node.name.to_lowercase().contains(&words)
+                            || node.hint.to_lowercase().contains(&words))
+                })
+                .collect();
+            if !hits.is_empty() {
+                body.push(Node {
+                    width: Width::Full,
+                    children: hits,
+                    ..Node::card(format!("found:{}", card.id), card.name, Vec::new())
+                });
+            }
+        }
+    }
+    Dialog {
+        title: make.words("client.search"),
+        size: [560.0, 620.0],
+        head: vec![field],
+        body,
+        foot: Vec::new(),
+    }
+}
+
+/// The four sides a second screen can go to.
+fn sides(make: &Make<'_>) -> Dialog {
+    let sides = [
+        ("up", "sections.screen.sideUp"),
+        ("left", "sections.screen.sideLeft"),
+        ("right", "sections.screen.sideRight"),
+        ("down", "sections.screen.sideDown"),
+    ];
+    let body = sides
+        .into_iter()
+        .zip(make.s.screen_placement.available_sides)
+        .filter(|(_, open)| *open)
+        .map(|((side, name), _)| {
+            let id = format!("display2:launch:{side}");
+            Node::button(id.clone(), make.words(name), Act::Named(id))
+                .with_icon(icon::MONITOR)
+                .sharing(150.0)
+        })
+        .collect();
+    Dialog {
+        title: make.words("sections.screen.addScreenTitle"),
+        size: [380.0, 260.0],
+        head: Vec::new(),
+        body,
+        foot: Vec::new(),
+    }
+}
+
+/// An application of the session asks for a file, or for a place to save one.
+fn file_prompt(make: &Make<'_>, asked: &crate::state::FilePrompt) -> Dialog {
+    let answer = |what: &str| {
+        Act::Run(UiCommand::AnswerFilePrompt {
+            id: asked.id.clone(),
+            answer: what.to_owned(),
+        })
+    };
+    let name = clean(&asked.name);
+    let (title, says, choose) = match (asked.save, asked.directory) {
+        (true, _) => (
+            "fileDialog.saveTitle",
+            make.t
+                .t_fmt("fileDialog.saveDescription", &[("name", &name)]),
+            "fileDialog.save",
+        ),
+        (false, true) => (
+            "fileDialog.openTitle",
+            make.t.t("fileDialog.openDescription").to_owned(),
+            "fileDialog.chooseFolder",
+        ),
+        (false, false) => (
+            "fileDialog.openTitle",
+            make.t.t("fileDialog.openDescription").to_owned(),
+            "fileDialog.choose",
+        ),
+    };
+    Dialog {
+        title: make.words(title),
+        size: [440.0, 280.0],
+        head: Vec::new(),
+        body: vec![Node::text("prompt:says", says, Prose::Body)],
+        foot: vec![
+            Node::button(
+                "prompt:cancel",
+                make.words("fileDialog.cancel"),
+                answer("cancel"),
+            )
+            .sharing(100.0),
+            Node::button("prompt:choose", make.words(choose), answer("device"))
+                .with_tone(Tone::Primary)
+                .sharing(180.0),
+        ],
+    }
+}
+
+/// The stream's figures and settings as text to hand on.
+fn diagnostics(make: &Make<'_>) -> Dialog {
+    let mut body = vec![Node::text(
+        "diagnostics:privacy",
+        make.t.t("sections.stats.diagnosticsPrivacyNote"),
+        Prose::Body,
+    )];
+    let mut cards = View::Stats.cards(make.s);
+    cards.retain(|card| {
+        matches!(
+            card.id.as_str(),
+            "card:pipeline" | "card:figures" | "card:host"
+        )
+    });
+    body.extend(cards.into_iter().map(|card| Node {
+        width: Width::Full,
+        ..card
+    }));
+    let button = |what: &str, name: &str, mark| {
+        Node::button(
+            format!("diagnostics:{what}"),
+            make.words(name),
+            Act::Run(UiCommand::Diagnostics(what.to_owned())),
+        )
+        .with_icon(mark)
+        .sharing(150.0)
+    };
+    Dialog {
+        title: make.words("sections.stats.diagnosticsTitle"),
+        size: [640.0, 640.0],
+        head: Vec::new(),
+        body,
+        foot: vec![
+            button("copy", "sections.stats.diagnosticsCopy", icon::CLIPBOARD),
+            button(
+                "download",
+                "sections.stats.diagnosticsDownload",
+                icon::DOWNLOAD,
+            )
+            .with_tone(Tone::Primary),
+        ],
+    }
+}
+
+/// A size in the unit that keeps it short.
+fn size(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    for unit in ["B", "KB", "MB", "GB"] {
+        if value < 1_000.0 {
+            return if unit == "B" {
+                format!("{bytes} B")
+            } else {
+                format!("{value:.1} {unit}")
+            };
+        }
+        value /= 1_000.0;
+    }
+    format!("{value:.1} TB")
+}
+
+/// The files of the session that the listing, the search, and the switch for hidden ones leave.
+fn listed(state: &UiState) -> Vec<&FileEntry> {
+    let words = state.text("files:find").to_lowercase();
+    let mut out: Vec<&FileEntry> = state
+        .files
+        .entries
+        .iter()
+        .filter(|f| state.files.show_hidden || !f.name.starts_with('.'))
+        .filter(|f| f.name.to_lowercase().contains(&words))
+        .collect();
+    out.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    out
+}
+
+/// The session's files.
+fn files(make: &Make<'_>) -> Dialog {
+    let s = make.s;
+    let r = s.renderable();
+    let held = &s.files;
+    let named = |id: &str, name: &str, mark: &'static str| {
+        Node::button(id, make.words(name), Act::named(id)).with_icon(mark)
+    };
+
+    let mut path = vec![
+        named("files:up", "files.goBack", icon::ARROW_LEFT)
+            .disabled_if(held.cwd.trim_matches('/').is_empty())
+            .sharing(44.0),
+        Node::button(
+            "files:cd:",
+            make.words("files.rootLabel"),
+            Act::named("files:cd:"),
+        )
+        .sharing(44.0),
+    ];
+    let parts: Vec<&str> = held
+        .cwd
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    for (at, part) in parts.iter().enumerate().skip(parts.len().saturating_sub(3)) {
+        let to = format!("files:cd:{}", parts[..=at].join("/"));
+        path.push(Node::button(to.clone(), clean(part), Act::Named(to)).sharing(44.0));
+    }
+
+    let mut tools = vec![
+        Node::field(
+            "files:find",
+            make.words("client.search"),
+            s.text("files:find"),
+            Act::None,
+        )
+        .saying_while_empty(make.t.t("client.search"))
+        .sharing(120.0),
+    ];
+    if r.file_upload {
+        tools.push(
+            named("files:upload", "files.upload", icon::UPLOAD)
+                .with_tone(Tone::Primary)
+                .sharing(120.0),
+        );
+        tools.push(named("files:mkdir_open", "files.newFolder", icon::FOLDER).sharing(120.0));
+    }
+    tools.push(
+        Node::chip(
+            "files:toggle_hidden",
+            make.words("files.showHidden"),
+            held.show_hidden,
+            Act::named("files:toggle_hidden"),
+        )
+        .with_icon(icon::EYE)
+        .sharing(120.0),
+    );
+    let mut head = vec![
+        Node::group("files:path", path),
+        Node::group("files:tools", tools),
+    ];
+    if held.new_folder_open {
+        head.push(Node::group(
+            "files:new",
+            vec![
+                Node::field(
+                    "files:name",
+                    make.words("files.folderName"),
+                    s.text("files:name"),
+                    Act::named("files:mkdir_confirm"),
+                )
+                .saying_while_empty(make.t.t("files.folderNamePlaceholder"))
+                .sharing(120.0),
+                named("files:mkdir_cancel", "files.cancel", icon::CLOSE).sharing(120.0),
+                named("files:mkdir_confirm", "files.create", icon::CHECK)
+                    .with_tone(Tone::Primary)
+                    .sharing(120.0),
+            ],
+        ));
+    }
+
+    let entries = listed(s);
+    let mut body: Vec<Node> = entries
+        .iter()
+        .map(|file| file_row(make, file, r.file_download))
+        .collect();
+    if let Some(error) = &held.error {
+        body.insert(0, Node::text("files:error", clean(error), Prose::Alarm));
+    } else if body.is_empty() {
+        let key = if held.loading {
+            "files.loading"
+        } else {
+            "files.emptyFolder"
+        };
+        body.push(Node::text("files:none", make.t.t(key), Prose::Body));
+    }
+    let count = entries.len().to_string();
+    let counted = if entries.len() == 1 {
+        "files.itemCountOne"
+    } else {
+        "files.itemCount"
+    };
+    Dialog {
+        title: make.words("sections.files.title"),
+        size: [820.0, 680.0],
+        head,
+        body,
+        foot: vec![
+            Node::text(
+                "files:count",
+                make.t.t_fmt(counted, &[("count", &count)]),
+                Prose::Body,
+            )
+            .sharing(120.0),
+            named("files:refresh", "client.refresh", icon::REPEAT).sharing(120.0),
+        ],
+    }
+}
+
+/// One file or folder.
+fn file_row(make: &Make<'_>, file: &FileEntry, download: bool) -> Node {
+    let mut about: Vec<String> = file
+        .size
+        .filter(|_| !file.is_dir)
+        .map(size)
+        .into_iter()
+        .collect();
+    if !file.mtime.is_empty() {
+        about.push(clean(&file.mtime));
+    }
+    let what = What::Item {
+        sub: about.join(" \u{b7} "),
+        badges: Vec::new(),
+        picture: Picture::Mark(if file.is_dir {
+            icon::FOLDER
+        } else {
+            icon::FILE
+        }),
+        tile: false,
+    };
+    let mut node = Node::new(format!("file:{}", file.path), clean(&file.name), what);
+    let get = if file.is_dir {
+        "files:download_zip"
+    } else {
+        "files:download"
+    };
+    if file.is_dir {
+        node.act = Act::Named(format!("files:cd:{}", file.path));
+    } else if download {
+        node.act = Act::Named(format!("{get}:{}", file.path));
+    }
+    if download {
+        let id = format!("{get}:{}", file.path);
+        node.children.push(Node::button(
+            id.clone(),
+            make.words("files.download"),
+            Act::Named(id),
+        ));
+    }
+    node
+}
+
+/// The apps the listing, the search, the category, and the switch for installed ones leave.
+fn offered(state: &UiState) -> Vec<&AppEntry> {
+    let words = state.text("apps:find").to_lowercase();
+    let held = &state.apps;
+    held.entries
+        .iter()
+        .filter(|app| !held.installed_only || app.installed)
+        .filter(|app| held.category_filter.is_empty() || app.category == held.category_filter)
+        .filter(|app| {
+            [&app.name, &app.full_name, &app.description]
+                .iter()
+                .any(|text| text.to_lowercase().contains(&words))
+        })
+        .collect()
+}
+
+/// An app's picture.
+fn app_picture(state: &UiState, app: &AppEntry) -> Picture {
+    app.icon_tex_id
+        .or_else(|| state.icon_textures.by_app.get(&app.name).copied())
+        .and_then(|id| {
+            state
+                .icon_textures
+                .textures
+                .get(&id)
+                .map(|icon| Picture::Texture(id, [icon.width, icon.height]))
+        })
+        .unwrap_or(Picture::Letter)
+}
+
+/// What an app is called.
+fn app_name(app: &AppEntry) -> String {
+    clean(if app.full_name.is_empty() {
+        &app.name
+    } else {
+        &app.full_name
+    })
+}
+
+/// A job's state in a word, with how far it is.
+fn job_words(make: &Make<'_>, job: &AppJobInfo) -> String {
+    let phase = job.phase.as_deref().unwrap_or(&job.state);
+    match job.progress {
+        Some(share) if job.is_active() => {
+            format!("{} {:.0}%", clean(phase), share.clamp(0.0, 100.0))
+        }
+        _ if job.state.eq_ignore_ascii_case("failed") => make.words("client.failed"),
+        _ => clean(phase),
+    }
+}
+
+/// The apps that can be put into the session.
+fn apps(make: &Make<'_>) -> Dialog {
+    let s = make.s;
+    let held = &s.apps;
+    if let Some(app) = held
+        .selected_app
+        .as_ref()
+        .and_then(|name| held.entries.iter().find(|app| app.name == *name))
+    {
+        return one_app(make, app);
+    }
+    let mut categories: Vec<&str> = held
+        .entries
+        .iter()
+        .map(|app| app.category.as_str())
+        .filter(|c| !c.is_empty())
+        .collect();
+    categories.sort_unstable();
+    categories.dedup();
+    let every = make.words("client.all");
+    let mut picks = vec![make.pick(
+        "apps:cat:__all".to_owned(),
+        every.clone(),
+        held.category_filter.is_empty(),
+    )];
+    picks.extend(categories.iter().map(|c| {
+        make.pick(
+            format!("apps:cat:{c}"),
+            clean(c),
+            held.category_filter == *c,
+        )
+    }));
+    let now = if held.category_filter.is_empty() {
+        every
+    } else {
+        clean(&held.category_filter)
+    };
+    let head = vec![Node::group(
+        "apps:tools",
+        vec![
+            Node::field(
+                "apps:find",
+                make.words("client.search"),
+                s.text("apps:find"),
+                Act::None,
+            )
+            .saying_while_empty(make.t.t("client.search"))
+            .sharing(150.0),
+            make.list("list:apps", make.words("client.category"), now, picks)
+                .sharing(150.0),
+            Node::chip(
+                "apps:installed_only",
+                make.words("client.installed"),
+                held.installed_only,
+                Act::named("apps:installed_only"),
+            )
+            .with_icon(icon::CHECK_CIRCLE)
+            .sharing(150.0),
+        ],
+    )];
+
+    let mut body = Vec::new();
+    if !held.command_enabled {
+        body.push(Node::text(
+            "apps:off",
+            make.t.t("client.appsOff"),
+            Prose::Alarm,
+        ));
+    }
+    if let Some(error) = &held.error {
+        body.push(Node::text("apps:error", clean(error), Prose::Alarm));
+    }
+    body.extend(held.jobs.iter().map(|job| {
+        let what = What::Item {
+            sub: job_words(make, job),
+            badges: Vec::new(),
+            picture: Picture::Mark(icon::DOTS),
+            tile: false,
+        };
+        let mut node = Node::new(format!("job:{}", job.id), clean(&job.app), what)
+            .acting(Act::Named(format!("apps:select:{}", job.app)));
+        let (id, name) = if job.is_active() {
+            ("job_cancel", "files.cancel")
+        } else {
+            ("job_clear", "common.close")
+        };
+        let id = format!("apps:{id}:{}", job.id);
+        node.children
+            .push(Node::button(id.clone(), make.words(name), Act::Named(id)));
+        node
+    }));
+    let offered = offered(s);
+    if offered.is_empty() {
+        body.push(Node::text(
+            "apps:none",
+            make.t.t(if held.loading {
+                "files.loading"
+            } else {
+                "client.nothingFound"
+            }),
+            Prose::Body,
+        ));
+    }
+    body.extend(offered.into_iter().map(|app| {
+        let badges = if app.installed {
+            vec![(make.words("client.installed"), true)]
+        } else {
+            Vec::new()
+        };
+        let what = What::Item {
+            sub: clean(&app.description),
+            badges,
+            picture: app_picture(s, app),
+            tile: true,
+        };
+        Node::new(format!("app:{}", app.name), app_name(app), what)
+            .acting(Act::Named(format!("apps:select:{}", app.name)))
+            .sharing(180.0)
+    }));
+    Dialog {
+        title: make.words("sections.apps.title"),
+        size: [920.0, 720.0],
+        head,
+        body,
+        foot: Vec::new(),
+    }
+}
+
+/// One app: what it is, what can be done with it, and what its job says.
+fn one_app(make: &Make<'_>, app: &AppEntry) -> Dialog {
+    let held = &make.s.apps;
+    let job = held.jobs.iter().find(|job| job.app == app.name);
+    let busy = job.is_some_and(AppJobInfo::is_active) || !held.command_enabled;
+    let button = |op: &str, name: &str, mark| {
+        let id = format!("apps:{op}:{}", app.name);
+        Node::button(id.clone(), make.words(name), Act::Named(id))
+            .with_icon(mark)
+            .disabled_if(busy)
+            .sharing(110.0)
+    };
+    let foot = if app.installed {
+        vec![
+            button("remove", "client.remove", icon::TRASH).with_tone(Tone::Danger),
+            button("update", "client.update", icon::REPEAT),
+            button("launch", "client.launch", icon::PLAY).with_tone(Tone::Primary),
+        ]
+    } else {
+        vec![button("install", "client.install", icon::DOWNLOAD).with_tone(Tone::Primary)]
+    };
+    let what = What::Item {
+        sub: clean(&app.category),
+        badges: if app.installed {
+            vec![(make.words("client.installed"), true)]
+        } else {
+            Vec::new()
+        },
+        picture: app_picture(make.s, app),
+        tile: false,
+    };
+    let mut body = vec![Node::new("app:about", app_name(app), what)];
+    if !app.description.is_empty() {
+        body.push(Node::text(
+            "app:description",
+            clean(&app.description),
+            Prose::Body,
+        ));
+    }
+    if let Some(job) = job {
+        let mut said: Vec<Node> = Vec::new();
+        if let Some(share) = job.progress.filter(|_| job.is_active()) {
+            said.push(Node::new(
+                "job:progress",
+                job_words(make, job),
+                What::Meter {
+                    at: share / 100.0,
+                    value: format!("{share:.0}%"),
+                },
+            ));
+        }
+        let from = job.lines.len().saturating_sub(200);
+        said.extend(
+            job.lines[from..].iter().enumerate().map(|(at, line)| {
+                Node::text(format!("job:line:{at}"), clean(line), Prose::Console)
+            }),
+        );
+        if !job.current.is_empty() {
+            said.push(Node::text(
+                "job:current",
+                clean(&job.current),
+                Prose::Console,
+            ));
+        }
+        body.push(Node {
+            width: Width::Full,
+            ..Node::card("card:job", job_words(make, job), said)
+        });
+    }
+    Dialog {
+        title: make.words("sections.apps.title"),
+        size: [640.0, 640.0],
+        head: vec![Node::group(
+            "apps:head",
+            vec![
+                Node::button(
+                    "apps:back",
+                    make.words("files.goBack"),
+                    Act::named("apps:back"),
+                )
+                .with_icon(icon::ARROW_LEFT)
+                .sharing(120.0),
+            ],
+        )],
+        body,
+        foot,
+    }
+}

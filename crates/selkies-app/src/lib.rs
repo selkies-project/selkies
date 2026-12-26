@@ -31,6 +31,7 @@ pub mod gamepad_io;
 )))]
 pub mod gpu_gl;
 pub mod handlers;
+pub mod keep;
 pub mod mobile;
 pub mod vault;
 

@@ -5,92 +5,52 @@
  */
 
 /**
- * Bidirectional runtime bridge between `selkies-web-core` and the pure-Rust
- * `selkies-ui` WebAssembly overlay.
+ * Joins the Rust interface with the page.
  *
- * Inbound (`selkies-web-core` to WASM): listens to same-origin `window`
- * messages (`serverSettings`, `clientRoleUpdate`, `viewerGrants`,
- * `pipelineStatusUpdate`, `sidebarButtonStatusUpdate`, `gamingModeUpdate`,
- * `toggleDashboard`, `fileUpload`, `clipboardContentUpdate`, `transportAdvice`,
- * `mediaPlayer`, `gamepadButtonUpdate`, `gamepadAxisUpdate`,
- * `audioDeviceSelected`, `toggleTouchGamepad`), `appsEvent` store updates, and
- * `selkies-stream-stats` updates, translating them into typed `WasmEvent`
- * payloads.
+ * What the page has comes in through `update`, the dashboard's own state
+ * (`session.ts`), of which only what changed is told; the figures
+ * (`figures.ts`), the applications (`apps.ts`), and what the core says that no
+ * dashboard state holds come as they happen. What the interface asks for is
+ * done in `run`, inside the DOM event that caused it, since leaving fullscreen,
+ * raising the keyboard, picking files, and opening a window need the user's
+ * own gesture.
  *
- * Outbound (WASM to `selkies-web-core`): dispatches every `UiCommand` emitted
- * by the active Rust shell. User-gesture-gated actions (exiting fullscreen,
- * raising the virtual keyboard, triggering the file upload picker, downloading
- * files, and opening a `#display2` window) run synchronously inside the DOM
- * input callback that produced them.
- *
- * Zero-poll rendering: `requestAnimationFrame` is scheduled only when
- * `bridge.changed()` is true or `bridge.tick()` returns a near wakeup; delayed
- * wakeups (such as toast expiration) sleep on `setTimeout`, and settled idle
- * frames schedule neither.
+ * A frame is asked for only when the interface has something to draw or says
+ * when it next will, so nothing runs while nothing changes.
  * @module
  */
-import * as yaml from 'js-yaml';
+import { copyText } from '@/lib/copy-text';
 import { listSessionFiles, request as fileManagerRequest } from '@/lib/session-files';
+import { controlMedia } from '@/state/media-player';
+import { t } from '@/i18n';
 import {
-  getLastAudioDevices,
   getLastClipboardContent,
-  getLastServerSettings,
   getPrefixedKey,
   getRoutePrefix,
   getStorageAppName,
-  isViewerUrlMode,
   onCoreMessage,
-  serverSettingsOf,
 } from '@/utils';
-import {
-  appsCatalog,
-  appsSnapshot,
-  jobFinished,
-  jobForApp,
-  sendAppsRequest,
-  subscribeApps,
-} from '../../../selkies-web-core/lib/app-commands.ts';
-import { isPlayerState, trackPosition } from '../../../selkies-web-core/lib/media-player.ts';
-import { switchStreamMode } from '../../../selkies-web-core/lib/mode-switch.ts';
-import {
-  errorMessage,
-  errorName,
-  fields,
-  hasFields,
-  isRecord,
-  numberOr,
-  oneOf,
-  parseJson,
-  stringOr,
-} from '../../../selkies-web-core/lib/narrow.ts';
-import { sessionPageURL, shareablePageURL } from '../../../selkies-web-core/lib/page-url.ts';
+import { trackPosition } from '../../../selkies-web-core/lib/media-player.ts';
+import { errorMessage, fields, isRecord, numberOr, oneOf, parseJson, stringOr } from '../../../selkies-web-core/lib/narrow.ts';
+import { shareablePageURL } from '../../../selkies-web-core/lib/page-url.ts';
 import { sessionAuthHeaders, withSessionToken } from '../../../selkies-web-core/lib/session-token.ts';
 import { STATS_EVENT } from '../../../selkies-web-core/lib/stream-stats.ts';
-import { NO_GRANTS, isViewerGrants, type ViewerGrants } from '../../../selkies-web-core/lib/viewer-grants.ts';
-import { showVirtualKeyboard } from '../../../selkies-web-core/lib/virtual-keyboard.ts';
+import { AppsFeed } from './apps';
+import { figureEvents } from './figures';
 import type { CpuPicture, InterfacePicture } from './interface-picture';
+import { applyPick, deviceOf, picksOf, restoreVolume, type Session } from './session';
 import {
   RUST_SHELL_IDS,
   type RustShellId,
   type UiCommand,
-  type WasmAppEntry,
-  type WasmAppJobInfo,
-  type WasmAudioDeviceEntry,
   type WasmDisplayMode,
   type WasmEvent,
   type WasmFileEntry,
-  type WasmTransportKind,
   type WasmUiBridge,
   type WasmUiInput,
 } from './wasm-bridge';
 
 declare global {
-  interface Document {
-    mozCancelFullScreen?: () => Promise<void>;
-    webkitExitFullscreen?: () => Promise<void>;
-    msExitFullscreen?: () => Promise<void>;
-  }
-
   interface Window {
     __selkiesUiAgent?: (cmd: string) => string;
   }
@@ -98,9 +58,6 @@ declare global {
 
 /** Storage key suffix for persisting the active Rust UI shell per origin+path namespace. */
 export const RUST_SHELL_STORAGE_SUFFIX = '_ui_rust_shell';
-
-/** Host element ID expected by `universalTouchGamepad`. */
-const TOUCH_GAMEPAD_HOST_DIV_ID = 'touch-gamepad-host';
 
 /** Prefixed localStorage keys for Rust UI overlay preferences. */
 const PREF_ACTIVATOR_KEY = 'rust_ui_activator';
@@ -113,137 +70,22 @@ const PREF_GAMEPAD_RUMBLE_KEY = 'gamepad_rumble';
 const MAX_TICK_DT_MS = 100;
 /** Threshold below which a scheduled wakeup stays on `requestAnimationFrame` instead of `setTimeout`. */
 const RAF_WAKE_THRESHOLD_MS = 32;
-/** Fetch timeout for remote or local proot-apps metadata catalogs. */
-const APPS_CATALOG_TIMEOUT_MS = 10_000;
-/** Fetch timeout for individual application icon assets. */
-const APP_ICON_TIMEOUT_MS = 8_000;
-/** Square pixel resolution for decoded RGBA8 application icons uploaded to GPU. */
-const APP_ICON_SIZE = 48;
-/** Maximum number of concurrent application icon fetch/decode operations. */
-const MAX_CONCURRENT_ICON_LOADS = 6;
-
-const ROLES = ['controller', 'collaborator', 'viewer'] as const;
-const TRANSPORTS: readonly WasmTransportKind[] = ['websockets', 'webrtc'] as const;
-const EXPLICIT_DIRECTIONS = ['up', 'down', 'left', 'right'] as const;
-
-const PERSISTED_SERVER_SETTINGS: ReadonlySet<string> = new Set([
-  'scaling_dpi',
-  'video_bitrate',
-  'framerate',
-  'encoder',
-  'rate_control_mode',
-  'video_crf',
-  'audio_bitrate',
-  'webcam_encoder',
-]);
-
-/** Parsed subset of a `QualityPreset` entry used as a fallback if `apply_preset` arrives alone. */
-interface PresetEntry {
-  id: string;
-  video_bitrate_kbps?: number;
-  framerate?: number;
-  crf?: number;
-  encoder?: string;
-  use_paint_over_quality?: boolean;
-  ten_bit?: boolean;
-  chroma_444?: boolean;
-}
-
-/** One entry of the proot-apps metadata YAML catalog. */
-interface CatalogApp {
-  name: string;
-  full_name: string;
-  description: string;
-  icon?: string;
-  category?: string;
-  disabled?: boolean;
-}
 
 /** Configuration passed when constructing `CoreBridge`. */
 export interface CoreBridgeOptions {
   bridge: WasmUiBridge;
-  dashboardRoot: HTMLElement;
   canvas: HTMLCanvasElement;
   gpuPicture: InterfacePicture | null;
   cpuPicture: CpuPicture | null;
   allowedShells: readonly RustShellId[];
-  initialTransport: WasmTransportKind;
-  initialPresetsJson: string | null;
   onCaptureChange: (captured: boolean) => void;
+  /** Called whenever the interface may have changed what is written in. */
+  onSettled: () => void;
 }
 
 /** Posts a same-origin control message to `selkies-web-core`. */
 function postToCore(message: Record<string, unknown>): void {
   window.postMessage(message, window.location.origin);
-}
-
-/** Narrowing helper for optional boolean fields. */
-function booleanOr(value: unknown): boolean | undefined {
-  return typeof value === 'boolean' ? value : undefined;
-}
-
-/** Runtime guard validating one catalog app entry from `metadata.yml`. */
-function isCatalogApp(entry: unknown): entry is CatalogApp {
-  return hasFields(entry, {
-    name: 'string',
-    full_name: 'string',
-    description: 'string',
-    icon: ['string', 'undefined'],
-    category: ['string', 'undefined'],
-    disabled: ['boolean', 'undefined'],
-  });
-}
-
-/** Loads an image blob via an `HTMLImageElement` fallback (used for SVG icons). */
-function loadImageFromBlob(blob: Blob): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const objectUrl = URL.createObjectURL(blob);
-    const img = new Image();
-    img.decoding = 'async';
-    img.onload = () => {
-      URL.revokeObjectURL(objectUrl);
-      resolve(img);
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(objectUrl);
-      reject(new Error('Image decode failed'));
-    };
-    img.src = objectUrl;
-  });
-}
-
-/** Rounds a positive pixel dimension down to the nearest even integer. */
-function roundDownToEven(value: number): number {
-  const n = Math.floor(value);
-  return n >= 2 ? n - (n % 2) : 2;
-}
-
-/** Leaves fullscreen synchronously using the standard or vendor-prefixed API. */
-function exitFullscreenSync(): void {
-  if (!document.fullscreenElement) return;
-  let promise: Promise<void> | undefined;
-  if (typeof document.exitFullscreen === 'function') {
-    promise = document.exitFullscreen();
-  } else if (typeof document.mozCancelFullScreen === 'function') {
-    promise = document.mozCancelFullScreen();
-  } else if (typeof document.webkitExitFullscreen === 'function') {
-    promise = document.webkitExitFullscreen();
-  } else if (typeof document.msExitFullscreen === 'function') {
-    promise = document.msExitFullscreen();
-  }
-  if (promise) {
-    void Promise.resolve(promise).catch((err: unknown) => {
-      console.error('Error exiting fullscreen:', err);
-    });
-  }
-}
-
-/** Parses `"WxH"` resolution strings published on `window.stream_client.resolution`. */
-function parseResolution(text: string | undefined): [number, number] {
-  if (!text) return [0, 0];
-  const match = /^(\d+)x(\d+)$/.exec(text.trim());
-  if (!match) return [0, 0];
-  return [Number.parseInt(match[1], 10) || 0, Number.parseInt(match[2], 10) || 0];
 }
 
 /** Safely reads a localStorage item, returning null when storage is unavailable. */
@@ -262,39 +104,6 @@ function safeSetStorage(key: string, value: string): void {
   } catch {
     // Storage unavailable in restricted browser contexts.
   }
-}
-
-/** Safely removes a localStorage item, ignoring privacy restrictions. */
-function safeRemoveStorage(key: string): void {
-  try {
-    localStorage.removeItem(key);
-  } catch {
-    // Storage unavailable in restricted browser contexts.
-  }
-}
-
-/** Parses a preset catalog JSON string into lookup records for `apply_preset`. */
-function parsePresetCatalog(rawJson: string | null): Map<string, PresetEntry> {
-  const map = new Map<string, PresetEntry>();
-  if (!rawJson) return map;
-  const parsed = parseJson(rawJson);
-  if (!isRecord(parsed) || !Array.isArray(parsed.presets)) return map;
-  for (const item of parsed.presets) {
-    if (!isRecord(item)) continue;
-    const id = stringOr(item.id);
-    if (!id) continue;
-    map.set(id, {
-      id,
-      video_bitrate_kbps: numberOr(item.video_bitrate_kbps),
-      framerate: numberOr(item.framerate),
-      crf: numberOr(item.crf),
-      encoder: stringOr(item.encoder),
-      use_paint_over_quality: booleanOr(item.use_paint_over_quality),
-      ten_bit: booleanOr(item.ten_bit),
-      chroma_444: booleanOr(item.chroma_444),
-    });
-  }
-  return map;
 }
 
 /**
@@ -336,56 +145,26 @@ export function resolveRustShell(
   return admitted[0];
 }
 
-/**
- * Connects `WasmUiBridge` to `selkies-web-core`, driving the zero-poll render
- * scheduler, live telemetry/media/gamepad/files/apps/audio integration,
- * command dispatch, and `window.__selkiesUiAgent`.
- */
+/** Joins the interface with the page. */
 export class CoreBridge {
   private readonly bridge: WasmUiBridge;
-  private readonly dashboardRoot: HTMLElement;
   private readonly canvas: HTMLCanvasElement;
   private readonly gpuPicture: InterfacePicture | null;
   private readonly cpuPicture: CpuPicture | null;
   private readonly isGpu: boolean;
   private readonly allowedShells: readonly RustShellId[];
   private readonly onCaptureChange: (captured: boolean) => void;
+  private readonly onSettled: () => void;
+  private readonly apps: AppsFeed;
 
-  private presets: Map<string, PresetEntry>;
-  private transport: WasmTransportKind;
-  private isViewer: boolean = isViewerUrlMode;
-  private viewerGrants: ViewerGrants;
+  private session: Session | null = null;
+  /** What was last told of each kind, so that what did not change is not told again. */
+  private readonly told = new Map<string, string>();
   private lastCaptured = false;
   private lastStatsActive = false;
   private lastMediaPanelOpen = false;
-  private lastStreamInfoSig = '';
-  private disposed = false;
-
-  private touchGamepadSetup = false;
-  private touchGamepadVisible = false;
-  private touchGamepadHost: HTMLDivElement | null = null;
-
-  private audioDevicesLoaded = false;
-  private audioInputs: WasmAudioDeviceEntry[] = [];
-  private audioOutputs: WasmAudioDeviceEntry[] = [];
-  private selectedAudioInput = '';
-  private selectedAudioOutput = '';
-
   private filesCwd = '';
-  private filesBrowsed = false;
-
-  private appsCatalogEntries: CatalogApp[] = [];
-  private appsCatalogUrl: string | null = null;
-  private appsCatalogIconUrl: ((name: string) => string) | null = null;
-  private appsCatalogLocal = true;
-  private appsCatalogError: string | null = null;
-  private appsCatalogFetching = false;
-  private readonly uploadedIcons = new Set<string>();
-  private readonly iconQueuedNames = new Set<string>();
-  private readonly iconQueue: CatalogApp[] = [];
-  private iconActiveLoads = 0;
-  private iconCanvas: HTMLCanvasElement | null = null;
-  private iconCtx: CanvasRenderingContext2D | null = null;
+  private disposed = false;
 
   private rafId: number | null = null;
   private wakeTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -393,123 +172,147 @@ export class CoreBridge {
   private wakeScheduledAt: number | null = null;
 
   private readonly unsubCoreMessage: () => void;
-  private readonly unsubApps: () => void;
-  private readonly handleStatsEvent = (): void => {
-    this.syncStreamStats();
-  };
-  private readonly handleDeviceChange = (): void => {
-    void this.enumerateAudioDevices();
+  private readonly tellFigures = (): void => {
+    figureEvents().forEach((event) => { this.tell(event); });
   };
 
   /**
-   * Starts listening to `selkies-web-core` events, restores persisted
-   * preferences, seeds cached startup state, and exposes
-   * `window.__selkiesUiAgent`.
-   * @param options Bridge wiring dependencies and initial policy state.
+   * Starts listening to the page, restores what the interface keeps, and
+   * exposes `window.__selkiesUiAgent`.
+   * @param options What it joins.
    */
   constructor(options: CoreBridgeOptions) {
     this.bridge = options.bridge;
-    this.dashboardRoot = options.dashboardRoot;
     this.canvas = options.canvas;
     this.gpuPicture = options.gpuPicture;
     this.cpuPicture = options.cpuPicture;
     this.isGpu = options.gpuPicture !== null;
     this.allowedShells = options.allowedShells;
     this.onCaptureChange = options.onCaptureChange;
-    this.transport = options.initialTransport;
-    this.presets = parsePresetCatalog(options.initialPresetsJson);
-    this.viewerGrants = isViewerGrants(window.selkiesViewerGrants) ? window.selkiesViewerGrants : NO_GRANTS;
+    this.onSettled = options.onSettled;
+    this.apps = new AppsFeed(this.bridge, () => { this.scheduleFrame(); });
 
-    const cachedAudio = getLastAudioDevices();
-    this.selectedAudioInput = cachedAudio.input ?? '';
-    this.selectedAudioOutput = cachedAudio.output ?? '';
-
-    this.unsubCoreMessage = onCoreMessage((message) => {
-      this.handleCoreMessage(message);
-    });
-    this.unsubApps = subscribeApps(() => {
-      this.pushAppsList();
-    });
-    window.addEventListener(STATS_EVENT, this.handleStatsEvent);
-    navigator.mediaDevices?.addEventListener?.('devicechange', this.handleDeviceChange);
-
+    this.unsubCoreMessage = onCoreMessage((message) => { this.hear(message); });
+    window.addEventListener(STATS_EVENT, this.tellFigures);
     window.__selkiesUiAgent = (cmd: string): string => {
-      try {
-        const reply = this.bridge.agentDispatch(cmd);
-        this.drainCommands();
-        this.syncInputCapture();
-        this.syncOverlaySubscriptions();
-        this.scheduleFrame();
-        return reply;
-      } catch (err) {
-        console.error('[selkies-ui] runtime error:', err);
-        return JSON.stringify({ reply: 'error', message: errorMessage(err) });
-      }
+      const reply = this.bridge.agentDispatch(cmd);
+      this.settle();
+      return reply;
     };
 
-    this.seedInitialState();
-    this.syncInputCapture();
-    this.syncOverlaySubscriptions();
-    this.scheduleFrame();
-
-    if (options.initialPresetsJson === null) {
-      void fetchPresetsJson().then((json) => {
-        if (this.disposed || json === null) return;
-        this.presets = parsePresetCatalog(json);
-        this.bridge.pushEvent({ type: 'presets', json });
-        this.scheduleFrame();
-      });
-    }
+    this.restorePersistedPrefs();
+    restoreVolume();
+    const clipboard = getLastClipboardContent();
+    if (clipboard) this.tell({ type: 'clipboard', ...clipboard });
+    this.tellFigures();
+    this.settle();
   }
 
   /**
-   * Delivers one DOM-originated UI input event synchronously, draining and
-   * executing resulting commands inside the active user gesture.
-   * @param input Normalized `WasmUiInput` payload.
-   * @returns True when the WASM engine accepted the input payload.
+   * Takes the page's state as it is now and tells the interface what changed.
+   * @param session The state.
+   */
+  update(session: Session): void {
+    if (this.disposed) return;
+    const { dashboard: d, settings: s, player } = session;
+    const settingsChanged = this.session?.dashboard.serverSettings !== d.serverSettings;
+    this.session = session;
+    if (d.serverSettings) {
+      this.tell({ type: 'server_settings', settings: d.serverSettings });
+      if (settingsChanged) this.apps.settingsChanged();
+    }
+    this.tell({ type: 'role', role: d.isViewer ? 'viewer' : 'controller' });
+    this.tell({ type: 'viewer_grants', input: d.viewerGrants.input, pad: d.viewerGrants.pad });
+    this.tell({ type: 'transport', transport: s.isWebrtc ? 'webrtc' : 'websockets' });
+    this.tell({ type: 'device', device: deviceOf(session) });
+    this.tell({ type: 'picks', values: picksOf(session) });
+    this.tell({ type: 'gaming_mode', active: d.isGamingMode });
+    this.tell({ type: 'theme', dark: session.dark });
+    this.tell({ type: 'place_screen', open: d.placements !== null });
+    this.tell({ type: 'touch_gamepad', open: d.touchGamepad });
+    this.tell({
+      type: 'audio_devices',
+      inputs: s.audioInputDevices.map(({ deviceId, label }) => ({ id: deviceId, label })),
+      outputs: s.audioOutputDevices.map(({ deviceId, label }) => ({ id: deviceId, label })),
+      selected_input: s.selectedInputDeviceId,
+      selected_output: s.selectedOutputDeviceId,
+    });
+    this.tell({ type: 'media_players', players: session.players.map(({ id, name }) => ({ id, label: name })) });
+    this.tell({
+      type: 'media_player',
+      player: player && {
+        id: player.id,
+        state: player.state,
+        title: player.title,
+        artist: player.artist,
+        album: player.album,
+        can_next: player.canNext,
+        can_previous: player.canPrevious,
+        can_seek: player.canSeek,
+        shuffle: player.shuffle,
+        repeat: player.repeat,
+        volume: player.volume,
+        length_secs: player.length,
+        position_secs: trackPosition(player),
+      },
+    });
+    this.settle();
+  }
+
+  /**
+   * Delivers one input from the DOM and does what comes of it, inside the
+   * user's own gesture.
+   * @param input The input.
+   * @returns Whether the interface took it.
    */
   dispatchInput(input: WasmUiInput): boolean {
     if (this.disposed) return false;
-    try {
-      const accepted = this.bridge.sendInput(input) !== 0;
-      this.drainCommands();
-      this.syncInputCapture();
-      this.syncOverlaySubscriptions();
-      this.scheduleFrame();
-      return accepted;
-    } catch (err) {
-      console.error('[selkies-ui] runtime error:', err);
-      return false;
-    }
+    const accepted = this.bridge.sendInput(input) !== 0;
+    this.settle();
+    return accepted;
   }
 
   /**
-   * Pushes a host event (such as a theme change) and schedules a redraw.
-   * @param dark Whether dark appearance is active.
-   */
-  notifyTheme(dark: boolean): void {
-    if (this.disposed) return;
-    try {
-      this.bridge.pushEvent({ type: 'theme', dark });
-      this.scheduleFrame();
-    } catch (err) {
-      console.error('[selkies-ui] runtime error:', err);
-    }
-  }
-
-  /**
-   * Pushes a host display-mode transition (such as `fullscreenchange`) into
-   * WASM so the active shell's display mode state stays accurate.
-   * @param mode Active display presentation mode.
+   * Tells the interface that the page went to fullscreen or left it.
+   * @param mode How the page is shown now.
    */
   notifyDisplayMode(mode: WasmDisplayMode): void {
+    this.tell({ type: 'display_mode', mode });
+  }
+
+  /**
+   * Hands the interface the server's presets.
+   * @param json The catalog as the server sent it.
+   */
+  setPresets(json: string): void {
+    this.tell({ type: 'presets', json });
+  }
+
+  /** Tells the interface something it was not told before. */
+  private tell(event: WasmEvent): void {
     if (this.disposed) return;
-    try {
-      this.bridge.pushEvent({ type: 'display_mode', mode });
-      this.scheduleFrame();
-    } catch (err) {
-      console.error('[selkies-ui] runtime error:', err);
-    }
+    const text = JSON.stringify(event);
+    if (this.told.get(event.type) === text) return;
+    this.told.set(event.type, text);
+    this.bridge.pushEvent(event);
+    this.scheduleFrame();
+  }
+
+  /** Tells the interface something that happened, which it is told every time. */
+  private happen(event: WasmEvent): void {
+    if (this.disposed) return;
+    this.bridge.pushEvent(event);
+    this.scheduleFrame();
+  }
+
+  /** Does what the interface asks for, and follows whether it has the keyboard, the figures, and the player on screen. */
+  private settle(): void {
+    if (this.disposed) return;
+    this.bridge.takeCommands().forEach((command) => { this.run(command); });
+    this.syncInputCapture();
+    this.syncOverlaySubscriptions();
+    this.onSettled();
+    if (this.bridge.changed()) this.scheduleFrame();
   }
 
   /** Schedules a render pass if one is not already queued. */
@@ -525,68 +328,18 @@ export class CoreBridge {
     });
   }
 
-  /** Tears down listeners, timers, subscriptions, and `window.__selkiesUiAgent`. */
+  /** Stops listening and drawing. */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.unsubCoreMessage();
-    this.unsubApps();
-    window.removeEventListener(STATS_EVENT, this.handleStatsEvent);
-    navigator.mediaDevices?.removeEventListener?.('devicechange', this.handleDeviceChange);
-    if (this.lastStatsActive) {
-      this.lastStatsActive = false;
-      postToCore({ type: 'statsOpen', open: false });
-    }
-    if (this.lastMediaPanelOpen) {
-      this.lastMediaPanelOpen = false;
-      postToCore({ type: 'mediaPanelOpen', open: false });
-    }
-    if (this.touchGamepadVisible && this.touchGamepadSetup) {
-      postToCore({
-        type: 'TOUCH_GAMEPAD_VISIBILITY',
-        payload: { visible: false, targetDivId: TOUCH_GAMEPAD_HOST_DIV_ID },
-      });
-    }
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
-    if (this.wakeTimerId !== null) {
-      clearTimeout(this.wakeTimerId);
-      this.wakeTimerId = null;
-    }
-    if (window.__selkiesUiAgent) {
-      delete window.__selkiesUiAgent;
-    }
-  }
-
-  private seedInitialState(): void {
-    this.restorePersistedPrefs();
-
-    const cachedSettings = getLastServerSettings();
-    if (cachedSettings) {
-      this.bridge.pushEvent({ type: 'server_settings', settings: cachedSettings });
-    }
-    if (this.isViewer) {
-      this.bridge.pushEvent({ type: 'role', role: 'viewer' });
-    }
-    if (this.viewerGrants.input || this.viewerGrants.pad) {
-      this.bridge.pushEvent({
-        type: 'viewer_grants',
-        input: this.viewerGrants.input,
-        pad: this.viewerGrants.pad,
-      });
-    }
-    const cachedClipboard = getLastClipboardContent();
-    if (cachedClipboard) {
-      this.bridge.pushEvent({
-        type: 'clipboard',
-        text: cachedClipboard.text,
-        truncated: cachedClipboard.truncated,
-        secret: cachedClipboard.secret,
-      });
-    }
-    this.syncStreamStats();
+    this.apps.dispose();
+    window.removeEventListener(STATS_EVENT, this.tellFigures);
+    if (this.lastStatsActive) postToCore({ type: 'statsOpen', open: false });
+    if (this.lastMediaPanelOpen) postToCore({ type: 'mediaPanelOpen', open: false });
+    if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+    if (this.wakeTimerId !== null) clearTimeout(this.wakeTimerId);
+    delete window.__selkiesUiAgent;
   }
 
   private restorePersistedPrefs(): void {
@@ -629,9 +382,7 @@ export class CoreBridge {
     }
 
     const rawRumble = safeGetStorage(getPrefixedKey(PREF_GAMEPAD_RUMBLE_KEY));
-    if (rawRumble === 'true' || rawRumble === 'false') {
-      prefs.gamepad_rumble = rawRumble === 'true';
-    }
+    if (rawRumble !== null) prefs.gamepad_rumble = rawRumble === 'true';
 
     this.bridge.pushEvent(prefs);
   }
@@ -649,9 +400,7 @@ export class CoreBridge {
       this.lastFrameAt = now;
 
       const nextWake = this.bridge.tick(dtMs, this.isGpu);
-      this.drainCommands();
-      this.syncInputCapture();
-      this.syncOverlaySubscriptions();
+      this.settle();
 
       if (this.bridge.changed()) {
         if (this.gpuPicture) {
@@ -682,890 +431,165 @@ export class CoreBridge {
     }
   }
 
-  private handleCoreMessage(message: Record<string, unknown>): void {
-    if (this.disposed) return;
-    try {
-      this.handleCoreMessageInner(message);
-    } catch (err) {
-      console.error('[selkies-ui] runtime error:', err);
-    }
-  }
-
-  private handleCoreMessageInner(message: Record<string, unknown>): void {
-    const type = stringOr(message.type);
-    if (!type) return;
-
-    switch (type) {
-      case 'serverSettings': {
-        const payload = serverSettingsOf(message.payload);
-        if (payload) {
-          this.bridge.pushEvent({ type: 'server_settings', settings: payload });
-          const nextCatalog = appsCatalog(payload, withSessionToken);
-          if (this.appsCatalogUrl !== null && nextCatalog.metadata !== this.appsCatalogUrl) {
-            void this.ensureAppsCatalog(true);
-          } else if (this.appsCatalogEntries.length > 0 || this.appsCatalogError !== null) {
-            this.pushAppsList();
-          }
-          this.scheduleFrame();
-        }
+  /** Takes what the core says that the dashboard's state does not hold. */
+  private hear(message: Record<string, unknown>): void {
+    switch (message.type) {
+      case 'toggleDashboard':
+        this.happen({ type: 'toggle_dashboard' });
+        this.settle();
         break;
-      }
-      case 'clientRoleUpdate': {
-        const role = oneOf(message.role, ROLES) ?? 'viewer';
-        this.isViewer = role === 'viewer';
-        this.bridge.pushEvent({ type: 'role', role });
-        if (this.isViewer && !this.viewerGrants.pad && this.touchGamepadVisible) {
-          this.setTouchGamepadVisible(false);
-        }
-        this.scheduleFrame();
-        break;
-      }
-      case 'viewerGrants': {
-        if (isViewerGrants(message)) {
-          this.viewerGrants = { input: message.input, pad: message.pad };
-          this.bridge.pushEvent({
-            type: 'viewer_grants',
-            input: message.input,
-            pad: message.pad,
-          });
-          if (this.isViewer && !message.pad && this.touchGamepadVisible) {
-            this.setTouchGamepadVisible(false);
-          }
-          this.scheduleFrame();
-        }
-        break;
-      }
-      case 'pipelineStatusUpdate':
-      case 'sidebarButtonStatusUpdate': {
-        const video = booleanOr(message.video);
-        const audio = booleanOr(message.audio);
-        const microphone = booleanOr(message.microphone);
-        const webcam = booleanOr(message.webcam);
-        const gamepad = booleanOr(message.gamepad);
-        if (gamepad === false && this.touchGamepadVisible) {
-          this.setTouchGamepadVisible(false);
-        }
-        if (
-          video !== undefined ||
-          audio !== undefined ||
-          microphone !== undefined ||
-          webcam !== undefined ||
-          gamepad !== undefined
-        ) {
-          this.bridge.pushEvent({
-            type: 'pipeline_status',
-            video,
-            audio,
-            microphone,
-            webcam,
-            gamepad,
-          });
-          this.scheduleFrame();
-        }
-        break;
-      }
-      case 'gamingModeUpdate': {
-        this.bridge.pushEvent({ type: 'gaming_mode', active: message.active === true });
-        this.scheduleFrame();
-        break;
-      }
-      case 'toggleDashboard': {
-        this.bridge.pushEvent({ type: 'toggle_dashboard' });
-        this.drainCommands();
-        this.syncInputCapture();
-        this.syncOverlaySubscriptions();
-        this.scheduleFrame();
-        break;
-      }
-      case 'toggleTouchGamepad': {
-        const next = !this.touchGamepadVisible;
-        this.setTouchGamepadVisible(next);
-        this.bridge.pushEvent({ type: 'restore_prefs', touch_gamepad: next });
-        this.scheduleFrame();
-        break;
-      }
-      case 'mediaPlayer': {
-        if (message.player === null) {
-          this.bridge.pushEvent({ type: 'media_player', player: null });
-          this.syncOverlaySubscriptions();
-          this.scheduleFrame();
-        } else if (isPlayerState(message.player)) {
-          const p = message.player;
-          this.bridge.pushEvent({
-            type: 'media_player',
-            player: {
-              id: p.id,
-              state: p.state,
-              title: p.title,
-              artist: p.artist,
-              album: p.album,
-              can_next: p.canNext,
-              can_previous: p.canPrevious,
-              can_seek: p.canSeek,
-              shuffle: p.shuffle,
-              repeat: p.repeat,
-              volume: p.volume,
-              length_secs: p.length,
-              position_secs: trackPosition(p),
-            },
-          });
-          this.syncOverlaySubscriptions();
-          this.scheduleFrame();
-        }
-        break;
-      }
       case 'gamepadButtonUpdate': {
-        const index = numberOr(message.gamepadIndex);
-        const button = numberOr(message.buttonIndex);
-        const value = numberOr(message.value);
+        const [index, button, value] = [message.gamepadIndex, message.buttonIndex, message.value].map((n) => numberOr(n));
         if (index !== undefined && button !== undefined && value !== undefined) {
-          this.bridge.pushEvent({
-            type: 'gamepad_button',
-            index: Math.max(0, Math.round(index)),
-            button: Math.max(0, Math.min(255, Math.round(button))),
-            value,
-          });
-          this.scheduleFrame();
+          this.happen({ type: 'gamepad_button', index, button, value });
         }
         break;
       }
       case 'gamepadAxisUpdate': {
-        const index = numberOr(message.gamepadIndex);
-        const axis = numberOr(message.axisIndex);
-        const value = numberOr(message.value);
+        const [index, axis, value] = [message.gamepadIndex, message.axisIndex, message.value].map((n) => numberOr(n));
         if (index !== undefined && axis !== undefined && value !== undefined) {
-          this.bridge.pushEvent({
-            type: 'gamepad_axis',
-            index: Math.max(0, Math.round(index)),
-            axis: Math.max(0, Math.min(255, Math.round(axis))),
-            value,
-          });
-          this.scheduleFrame();
+          this.happen({ type: 'gamepad_axis', index, axis, value });
         }
         break;
       }
-      case 'clipboardContentUpdate': {
-        if (typeof message.text === 'string' || message.secret === true) {
-          this.bridge.pushEvent({
-            type: 'clipboard',
-            text: stringOr(message.text) ?? '',
-            truncated: message.truncated === true,
-            secret: message.secret === true,
-          });
-          this.scheduleFrame();
-        }
-        break;
-      }
-      case 'audioDeviceSelected': {
-        const deviceId = stringOr(message.deviceId);
-        if (deviceId !== undefined) {
-          if (message.context === 'input') {
-            this.selectedAudioInput = deviceId;
-          } else if (message.context === 'output') {
-            this.selectedAudioOutput = deviceId;
-          }
-          if (this.audioDevicesLoaded) {
-            this.pushAudioDevices();
-          }
-        }
-        break;
-      }
-      case 'fileUpload': {
-        this.handleFileUploadToast(message.payload);
-        break;
-      }
-      case 'transportAdvice': {
-        if (message.offer === 'websockets') {
-          this.bridge.pushEvent({
-            type: 'toast',
-            level: 'warn',
-            message: 'WebRTC media path failed. Switch to WebSockets if enabled.',
-          });
-          this.scheduleFrame();
-        }
-        break;
-      }
-      default:
-        break;
-    }
-  }
-
-  private handleFileUploadToast(payload: unknown): void {
-    const upload = fields(payload);
-    const status = stringOr(upload.status);
-    const fileName = stringOr(upload.fileName) ?? '';
-    const progress = numberOr(upload.progress) ?? 0;
-    const errMsg = stringOr(upload.message);
-    if (!status) return;
-
-    if (status === 'start') {
-      this.bridge.pushEvent({
-        type: 'toast',
-        level: 'info',
-        message: fileName ? `Uploading ${fileName}` : 'Uploading file',
-      });
-      this.scheduleFrame();
-    } else if (status === 'progress') {
-      this.bridge.pushEvent({
-        type: 'toast',
-        level: 'info',
-        message: fileName ? `Uploading ${fileName} (${Math.round(progress)}%)` : `Uploading (${Math.round(progress)}%)`,
-      });
-      this.scheduleFrame();
-    } else if (status === 'end') {
-      this.bridge.pushEvent({
-        type: 'toast',
-        level: 'success',
-        message: fileName ? `Uploaded ${fileName}` : 'Upload complete',
-      });
-      if (this.filesBrowsed) {
-        void this.browseFiles(this.filesCwd);
-      }
-      this.scheduleFrame();
-    } else if (status === 'error') {
-      const detail = errMsg ? `: ${errMsg}` : '';
-      this.bridge.pushEvent({
-        type: 'toast',
-        level: 'error',
-        message: fileName ? `Upload failed for ${fileName}${detail}` : `Upload failed${detail}`,
-      });
-      this.scheduleFrame();
-    } else if (status === 'warning') {
-      this.bridge.pushEvent({
-        type: 'toast',
-        level: 'warn',
-        message: errMsg ?? (fileName ? `Warning: ${fileName}` : 'Session warning'),
-      });
-      this.scheduleFrame();
-    }
-  }
-
-  private syncStreamStats(): void {
-    const client = window.stream_client;
-    const info = window.stream_info;
-    const latest = window.stream_stats?.latest;
-
-    if (client) {
-      const nextTransport = oneOf(client.transport, TRANSPORTS);
-      if (nextTransport && nextTransport !== this.transport) {
-        this.transport = nextTransport;
-        this.bridge.pushEvent({ type: 'transport', transport: nextTransport });
-      }
-      this.bridge.pushEvent({
-        type: 'connection',
-        status: 'connected',
-      });
-    }
-
-    if (info || client) {
-      const backend = info?.backend ?? '';
-      const capture = info?.capture ?? '';
-      const zeroCopy = info?.zero_copy === true;
-      const encoderName = info
-        ? [info.encoder, info.codec ? info.codec.toUpperCase() : ''].filter(Boolean).join(' ')
-        : '';
-      const hardwareEncode = info?.hardware === true;
-      const decoderName = client
-        ? [client.decoder_evidence || client.decoder, client.decode_path].filter(Boolean).join(' · ')
-        : '';
-      const hardwareDecode = client?.decoder === 'hardware';
-      const gpuName = info?.gpu || info?.render_gpu || '';
-      const resolutionLabel = client?.resolution ?? '';
-      const sig = `${backend}|${capture}|${String(zeroCopy)}|${encoderName}|${String(hardwareEncode)}|${decoderName}|${String(hardwareDecode)}|${gpuName}|${resolutionLabel}`;
-      if (sig !== this.lastStreamInfoSig) {
-        this.lastStreamInfoSig = sig;
-        this.bridge.pushEvent({
-          type: 'stream_info',
-          backend,
-          capture,
-          zero_copy: zeroCopy,
-          encoder_name: encoderName,
-          hardware_encode: hardwareEncode,
-          decoder_name: decoderName,
-          hardware_decode: hardwareDecode,
-          gpu_name: gpuName,
-          resolution_label: resolutionLabel,
+      case 'clipboardContentUpdate':
+        this.tell({
+          type: 'clipboard',
+          text: stringOr(message.text) ?? '',
+          truncated: message.truncated === true,
+          secret: message.secret === true,
         });
-      }
-    }
-
-    if (!latest && !client && !info) return;
-
-    const sample = isRecord(latest) ? latest : {};
-    const [resW, resH] = parseResolution(client?.resolution);
-    const fps = numberOr(sample.fps) ?? numberOr(window.fps) ?? 0;
-    const rttMs = numberOr(sample.rtt_ms) ?? numberOr(sample.rtt) ?? 0;
-    const jitterMs =
-      numberOr(sample.jitter_buffer_ms) ??
-      numberOr(sample.audio_buffer_ms) ??
-      numberOr(sample.jitter_ms) ??
-      numberOr(sample.jitter) ??
-      0;
-    const decodeMs = numberOr(sample.decode_ms) ?? 0;
-    const encodeMs = numberOr(sample.encode_ms);
-    const pipeMs = numberOr(sample.pipeline_ms) ?? numberOr(sample.pipe_ms);
-    const captureMs =
-      numberOr(sample.capture_ms) ??
-      (pipeMs !== undefined && encodeMs !== undefined ? Math.max(0, pipeMs - encodeMs) : undefined);
-    const presentMs = numberOr(sample.present_ms);
-    const mbps = numberOr(sample.video_mbps) ?? numberOr(sample.mbps);
-    const videoBitrateKbps =
-      numberOr(sample.video_bitrate_kbps) ?? (mbps !== undefined ? Math.round(mbps * 1000) : 0);
-    const audioBitrateKbps = numberOr(sample.audio_bitrate_kbps) ?? 0;
-    const packetLossPct =
-      numberOr(sample.packet_loss_percent) ?? numberOr(sample.packet_loss_pct) ?? numberOr(sample.loss_pct) ?? 0;
-
-    const cpuPct = numberOr(sample.cpu_percent) ?? numberOr(sample.cpu_pct);
-    const gpuPct = numberOr(sample.gpu_percent) ?? numberOr(sample.gpu_pct);
-    const memUsed = numberOr(sample.mem_used);
-    const memTotal = numberOr(sample.mem_total);
-    const memPct =
-      numberOr(sample.mem_pct) ??
-      (memUsed !== undefined && memTotal !== undefined && memTotal > 0
-        ? Math.min(100, (100 * memUsed) / memTotal)
-        : undefined);
-
-    this.bridge.pushEvent({
-      type: 'stream_stats',
-      fps,
-      rtt_ms: rttMs,
-      jitter_ms: jitterMs,
-      decode_ms: decodeMs,
-      video_bitrate_kbps: Math.max(0, Math.round(videoBitrateKbps)),
-      audio_bitrate_kbps: Math.max(0, Math.round(audioBitrateKbps)),
-      packet_loss_pct: packetLossPct,
-      width: resW,
-      height: resH,
-      encode_ms: encodeMs,
-      capture_ms: captureMs,
-      present_ms: presentMs,
-      lost_frames: Math.max(0, Math.round(numberOr(sample.lost_frames) ?? 0)),
-      frames_dropped: Math.max(
-        0,
-        Math.round(
-          numberOr(sample.frames_dropped) ??
-            numberOr(sample.frames_not_shown) ??
-            numberOr(sample.dropped_frames) ??
-            0,
-        ),
-      ),
-      freezes: Math.max(0, Math.round(numberOr(sample.freezes) ?? 0)),
-      nacks: Math.max(0, Math.round(numberOr(sample.nacks) ?? numberOr(sample.keyframe_requests) ?? 0)),
-      gpu_pct: gpuPct,
-      cpu_pct: cpuPct,
-      mem_pct: memPct,
-    });
-    this.scheduleFrame();
-  }
-
-  private drainCommands(): void {
-    const commands = this.bridge.takeCommands();
-    if (commands.length === 0) return;
-
-    const pendingSettings: Record<string, unknown> = {};
-    let hasExplicitSettings = false;
-    const appliedPresetIds: string[] = [];
-    const resolutionBatch: { manual?: boolean; width?: number; height?: number } = {};
-
-    for (const cmd of commands) {
-      if (cmd.kind === 'set_setting') {
-        hasExplicitSettings = true;
-      }
-      this.executeCommand(cmd, pendingSettings, appliedPresetIds, resolutionBatch);
-    }
-
-    if (resolutionBatch.manual === false) {
-      safeRemoveStorage(getPrefixedKey('manual_width'));
-      safeRemoveStorage(getPrefixedKey('manual_height'));
-      postToCore({ type: 'resetResolutionToWindow' });
-    } else if (
-      resolutionBatch.manual === true &&
-      resolutionBatch.width !== undefined &&
-      resolutionBatch.height !== undefined &&
-      resolutionBatch.width > 0 &&
-      resolutionBatch.height > 0
-    ) {
-      const evenW = roundDownToEven(resolutionBatch.width);
-      const evenH = roundDownToEven(resolutionBatch.height);
-      safeSetStorage(getPrefixedKey('manual_width'), String(evenW));
-      safeSetStorage(getPrefixedKey('manual_height'), String(evenH));
-      postToCore({ type: 'setManualResolution', width: evenW, height: evenH });
-    }
-
-    // If an ApplyPreset command arrived without accompanying SetSetting entries,
-    // expand it from the cached preset catalog so all preset settings post cleanly.
-    if (!hasExplicitSettings && appliedPresetIds.length > 0) {
-      for (const presetId of appliedPresetIds) {
-        this.mergePresetSettings(presetId, pendingSettings);
-      }
-    }
-
-    if (Object.keys(pendingSettings).length > 0) {
-      postToCore({ type: 'settings', settings: pendingSettings });
+        break;
     }
   }
 
-  private executeCommand(
-    cmd: UiCommand,
-    pendingSettings: Record<string, unknown>,
-    appliedPresetIds: string[],
-    resolutionBatch: { manual?: boolean; width?: number; height?: number },
-  ): void {
-    switch (cmd.kind) {
+  /** Does one thing the interface asks for. */
+  private run({ kind, data }: UiCommand): void {
+    const session = this.session;
+    const given = fields(data);
+    const word = (key: string): string => stringOr(given[key]) ?? '';
+    switch (kind) {
       case 'switch_shell': {
-        if (this.allowedShells.includes(cmd.data)) {
-          safeSetStorage(`${getStorageAppName()}${RUST_SHELL_STORAGE_SUFFIX}`, cmd.data);
-        }
+        const shell = oneOf(data, this.allowedShells);
+        if (shell) safeSetStorage(`${getStorageAppName()}${RUST_SHELL_STORAGE_SUFFIX}`, shell);
         break;
       }
-      case 'set_display_mode': {
-        if (cmd.data === 'fullscreen') {
-          postToCore({ type: 'requestFullscreen' });
-        } else if (cmd.data === 'windowed') {
-          exitFullscreenSync();
-        }
+      case 'set_display_mode':
+        if ((data === 'fullscreen') !== (document.fullscreenElement !== null)) session?.dashboard.toggleFullscreen();
         break;
-      }
-      case 'apply_preset': {
-        appliedPresetIds.push(cmd.data);
-        break;
-      }
-      case 'set_setting': {
-        this.applySettingCommand(cmd.data.key, cmd.data.value, pendingSettings, resolutionBatch);
-        break;
-      }
-      case 'toggle_stream': {
-        const { kind, enabled } = cmd.data;
-        if (kind === 'video' || kind === 'audio' || kind === 'microphone') {
-          postToCore({ type: 'pipelineControl', pipeline: kind, enabled });
-        } else if (kind === 'gamepad') {
-          postToCore({ type: 'gamepadControl', enabled });
-          if (!enabled && this.touchGamepadVisible) {
-            this.setTouchGamepadVisible(false);
-          }
-        } else if (kind === 'clipboard') {
-          pendingSettings.clipboard_enabled = enabled;
-        }
-        break;
-      }
-      case 'set_recording': {
-        void this.toggleRecording(cmd.data);
-        break;
-      }
-      case 'set_input_ownership': {
-        const captured = cmd.data === 'osd_captured' || cmd.data === 'hub';
-        this.applyInputCapture(captured);
-        break;
-      }
-      case 'wm_action':
-        // Seamless multi-window actions apply only to desktop native clients.
-        break;
+      case 'set_setting': this.set(word('key'), given.value); break;
+      case 'toggle_stream': this.toggleStream(word('kind'), given.enabled === true); break;
+      case 'set_recording': void this.toggleRecording(data === true); break;
       case 'disconnect': {
-        postToCore({ type: 'pipelineControl', pipeline: 'video', enabled: false });
-        postToCore({ type: 'pipelineControl', pipeline: 'audio', enabled: false });
-        postToCore({ type: 'pipelineControl', pipeline: 'microphone', enabled: false });
-        postToCore({ type: 'gamepadControl', enabled: false });
-        if (this.touchGamepadVisible) {
-          this.setTouchGamepadVisible(false);
-        }
-        this.bridge.pushEvent({ type: 'connection', status: 'disconnected' });
-        this.bridge.pushEvent({
-          type: 'toast',
-          level: 'info',
-          message: 'Session disconnected',
-        });
+        const d = session?.dashboard;
+        if (d?.video) d.toggleVideo();
+        if (d?.audio) d.toggleAudio();
+        if (d?.microphone) d.toggleMicrophone();
+        if (d?.gamepad) d.toggleGamepad();
         break;
       }
       case 'media_control': {
-        const payload: Record<string, unknown> = {
-          type: 'mediaControl',
-          action: cmd.data.action,
-        };
-        if (cmd.data.value !== undefined && cmd.data.value !== null) {
-          payload.value = cmd.data.value;
-        }
-        postToCore(payload);
+        const value = given.value;
+        controlMedia(word('action'), typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' ? value : undefined);
         break;
       }
       case 'launch_second_display': {
-        this.launchSecondDisplay(cmd.data.direction);
+        const d = session?.dashboard;
+        const side = oneOf(given.direction, ['up', 'down', 'left', 'right'] as const);
+        if (side) d?.launchWindow(side, d.placements?.[side]);
+        else void d?.addScreen();
         break;
       }
-      case 'set_touch_gamepad': {
-        this.setTouchGamepadVisible(cmd.data);
+      case 'set_touch_gamepad':
+        if (session && session.dashboard.touchGamepad !== data) session.dashboard.toggleTouchGamepad();
         break;
-      }
-      case 'set_gamepad_rumble': {
-        safeSetStorage(getPrefixedKey(PREF_GAMEPAD_RUMBLE_KEY), String(cmd.data));
-        postToCore({ type: 'setGamepadRumble', value: cmd.data });
-        break;
-      }
-      case 'browse_files': {
-        void this.browseFiles(cmd.data.path);
-        break;
-      }
-      case 'download_file': {
-        this.downloadFile(cmd.data.path);
-        break;
-      }
-      case 'download_folder': {
-        this.downloadFolder(cmd.data.path);
-        break;
-      }
-      case 'create_folder': {
-        void this.createFolder(cmd.data.path);
-        break;
-      }
-      case 'upload_file': {
-        window.dispatchEvent(new CustomEvent('requestFileUpload', { detail: { directory: this.filesCwd } }));
-        break;
-      }
+      case 'set_gamepad_rumble': postToCore({ type: 'setGamepadRumble', value: data === true }); break;
+      case 'browse_files': void this.browseFiles(word('path')); break;
+      case 'download_file': this.downloadFile(word('path')); break;
+      case 'download_folder': this.downloadFolder(word('path')); break;
+      case 'create_folder': void this.createFolder(word('path')); break;
       case 'upload_file_to': {
-        const directory = cmd.data.directory.replace(/^\/+|\/+$/g, '');
+        const directory = word('directory').replace(/^\/+|\/+$/g, '');
         window.dispatchEvent(new CustomEvent('requestFileUpload', { detail: { directory } }));
         break;
       }
-      case 'apps_action': {
-        this.executeAppsAction(cmd.data.op, cmd.data.app, cmd.data.job_id);
+      case 'apps_action': this.apps.act(word('op'), stringOr(given.app), stringOr(given.job_id)); break;
+      case 'request_app_icons':
+        if (Array.isArray(given.names)) this.apps.wantIcons(given.names.filter((name): name is string => typeof name === 'string'));
         break;
-      }
-      case 'request_app_icons': {
-        this.prioritizeAppIcons(cmd.data.names);
+      case 'copy_share_link':
+        this.copy(`${shareablePageURL()}#${word('slot')}`);
         break;
-      }
-      case 'copy_share_link': {
-        this.copyShareLink(cmd.data.slot);
+      case 'copy_text': this.copy(stringOr(data) ?? ''); break;
+      case 'diagnostics': this.handDiagnostics(data === 'copy'); break;
+      case 'select_audio_device':
+        session?.settings.selectAudioDevice(given.kind === 'input' ? 'input' : 'output', word('device_id'));
         break;
-      }
-      case 'select_audio_device': {
-        if (cmd.data.kind === 'input') {
-          this.selectedAudioInput = cmd.data.device_id;
-        } else {
-          this.selectedAudioOutput = cmd.data.device_id;
-        }
-        postToCore({
-          type: 'audioDeviceSelected',
-          context: cmd.data.kind,
-          deviceId: cmd.data.device_id,
-        });
+      case 'machine': postToCore({ type: 'machineButton', value: data }); break;
+      case 'copy_clipboard_secret': postToCore({ type: 'clipboardCopySecret' }); break;
+      case 'set_clipboard_text': postToCore({ type: 'clipboardUpdateFromUI', text: data }); break;
+      case 'set_stats_overlay':
+        safeSetStorage(getPrefixedKey(PREF_STATS_OVERLAY_KEY), JSON.stringify({ mode: given.mode, x: given.x_frac, y: given.y_frac }));
         break;
-      }
-      case 'copy_clipboard_secret': {
-        postToCore({ type: 'clipboardCopySecret' });
+      case 'save_activator_position':
+        safeSetStorage(getPrefixedKey(PREF_ACTIVATOR_KEY), JSON.stringify({ x: given.x_frac, y: given.y_frac, edge: given.edge }));
         break;
-      }
-      case 'set_clipboard_text': {
-        postToCore({ type: 'clipboardUpdateFromUI', text: cmd.data });
-        break;
-      }
-      case 'set_stats_overlay': {
-        safeSetStorage(
-          getPrefixedKey(PREF_STATS_OVERLAY_KEY),
-          JSON.stringify({
-            mode: cmd.data.mode,
-            x: cmd.data.x_frac,
-            y: cmd.data.y_frac,
-          }),
-        );
-        this.syncOverlaySubscriptions();
-        break;
-      }
-      case 'save_activator_position': {
-        safeSetStorage(
-          getPrefixedKey(PREF_ACTIVATOR_KEY),
-          JSON.stringify({
-            x: cmd.data.x_frac,
-            y: cmd.data.y_frac,
-            edge: cmd.data.edge,
-          }),
-        );
-        break;
-      }
     }
   }
 
-  private applySettingCommand(
-    key: string,
-    value: unknown,
-    pendingSettings: Record<string, unknown>,
-    resolutionBatch: { manual?: boolean; width?: number; height?: number },
-  ): void {
+  /** The size the interface is asking for, whose parts come one by one. */
+  private readonly size = { width: 0, height: 0 };
+
+  /** Gives a setting its value. */
+  private set(key: string, value: unknown): void {
+    const session = this.session;
+    if (!session) return;
     switch (key) {
-      case 'activator_auto_hide': {
-        safeSetStorage(getPrefixedKey(PREF_ACTIVATOR_AUTO_HIDE_KEY), String(value === true));
-        return;
-      }
-      case 'translucency': {
-        const pct = numberOr(value);
-        if (pct !== undefined) {
-          safeSetStorage(getPrefixedKey(PREF_TRANSLUCENCY_KEY), String(Math.round(pct)));
-        }
-        return;
-      }
-      case 'resolution': {
-        if (value === 'auto') {
-          safeRemoveStorage(getPrefixedKey('manual_width'));
-          safeRemoveStorage(getPrefixedKey('manual_height'));
-          postToCore({ type: 'resetResolutionToWindow' });
-        } else if (typeof value === 'string') {
-          const [w, h] = parseResolution(value);
-          if (w > 0 && h > 0) {
-            const evenW = roundDownToEven(w);
-            const evenH = roundDownToEven(h);
-            safeSetStorage(getPrefixedKey('manual_width'), String(evenW));
-            safeSetStorage(getPrefixedKey('manual_height'), String(evenH));
-            postToCore({ type: 'setManualResolution', width: evenW, height: evenH });
-          }
-        }
-        return;
-      }
-      case 'manual_resolution': {
-        const flag = booleanOr(value);
-        if (flag !== undefined) resolutionBatch.manual = flag;
-        return;
-      }
-      case 'manual_width': {
-        const width = numberOr(value);
-        if (width !== undefined) resolutionBatch.width = width;
-        return;
-      }
-      case 'manual_height': {
-        const height = numberOr(value);
-        if (height !== undefined) resolutionBatch.height = height;
-        return;
-      }
-      case 'use_css_scaling':
-        postToCore({ type: 'setUseCssScaling', value: value === true });
-        return;
-      case 'hidpi':
-        postToCore({ type: 'setUseCssScaling', value: value !== true });
-        return;
-      case 'use_browser_cursors':
-        postToCore({ type: 'setUseBrowserCursors', value: value === true });
-        return;
-      case 'raw_pointer_motion':
-        postToCore({ type: 'setRawPointerMotion', value: value === true });
-        return;
-      case 'mac_cmd_as_ctrl':
-        postToCore({ type: 'setMacCmdAsCtrl', value: value === true });
-        return;
-      case 'mac_ctrl_click_as_right_click':
-        postToCore({ type: 'setMacCtrlClickAsRightClick', value: value === true });
-        return;
-      case 'mac_option_as_alt':
-        postToCore({ type: 'setMacOptionAsAlt', value: value === true });
-        return;
-      case 'keyboard_keys_only':
-        postToCore({ type: 'setKeyboardKeysOnly', value: value === true });
-        return;
-      case 'ime_preedit':
-        postToCore({ type: 'setImePreedit', value });
-        return;
-      case 'media_artwork':
-        postToCore({ type: 'setMediaArtwork', value: value === true });
-        return;
-      case 'media_keys':
-        postToCore({ type: 'setMediaKeys', value: value === true });
-        return;
-      case 'anti_aliasing':
-        postToCore({ type: 'setAntiAliasing', value: value === true });
-        return;
-      case 'scaleLocallyManual':
-        postToCore({ type: 'setScaleLocally', value: value === true });
-        return;
-      case 'trackpad_speed':
-      case 'input.trackpad_speed':
-        postToCore({ type: 'setTrackpadSpeed', value: numberOr(value) ?? 1 });
-        return;
-      case 'touch_scroll':
-      case 'input.touch_scroll':
-        postToCore({ type: 'setTouchScroll', value: value === true });
-        return;
-      case 'trackpad_mode':
-      case 'input.trackpad_mode':
-        postToCore({ type: value === true ? 'touchinput:trackpad' : 'touchinput:touch' });
-        return;
-      case 'gamepad_rumble':
-      case 'gamepad.rumble': {
-        const enabled = value === true;
-        safeSetStorage(getPrefixedKey(PREF_GAMEPAD_RUMBLE_KEY), String(enabled));
-        postToCore({ type: 'setGamepadRumble', value: enabled });
-        return;
-      }
-      case 'audio.volume':
-        postToCore({ type: 'setVolume', value: numberOr(value) ?? 100 });
-        return;
-      case 'audio.mute':
-        postToCore({ type: 'setMute', value: value === true });
-        return;
-      case 'webcam_enabled':
-        postToCore({ type: 'pipelineControl', pipeline: 'webcam', enabled: value === true });
-        return;
-      case 'stats_open':
-      case 'statsOpen':
-        postToCore({ type: 'statsOpen', open: value === true });
-        return;
-      case 'color_scheme':
-      case 'theme':
-      case 'telemetry.theme': {
-        const scheme =
-          value === 'light' || value === 'dark'
-            ? value
-            : value === true
-              ? 'dark'
-              : value === false
-                ? 'light'
-                : null;
-        if (scheme) {
-          safeSetStorage('theme', scheme);
-        }
-        postToCore({ type: 'setColorScheme', value: scheme });
-        return;
-      }
-      case 'mode':
-      case 'transport':
-      case 'enable_dual_mode':
-      case 'telemetry.transport_switch': {
-        const requested = oneOf(value, TRANSPORTS);
-        const target: WasmTransportKind = requested ?? (this.transport === 'websockets' ? 'webrtc' : 'websockets');
-        void switchStreamMode(target);
-        return;
-      }
-      case 'gaming_mode':
-      case 'input.gaming_mode': {
-        if (document.fullscreenElement) {
-          exitFullscreenSync();
-        } else {
-          postToCore({ type: 'requestGamingMode' });
-        }
-        return;
-      }
-      case 'show_virtual_keyboard':
-      case 'showVirtualKeyboard':
-      case 'input.keyboard_button': {
-        if (this.isViewer && !this.viewerGrants.input) return;
-        showVirtualKeyboard(document.getElementById('overlayInput'));
-        return;
-      }
-      case 'request_file_upload':
-      case 'requestFileUpload':
-      case 'modal_action_upload':
-      case 'files.upload': {
-        window.dispatchEvent(new CustomEvent('requestFileUpload'));
-        return;
-      }
-      case 'second_screen':
-      case 'display.multi_display_add': {
-        this.launchSecondDisplay('auto');
-        return;
-      }
-      default: {
-        if (PERSISTED_SERVER_SETTINGS.has(key) && (typeof value === 'string' || typeof value === 'number')) {
-          safeSetStorage(getPrefixedKey(key), String(value));
-        }
-        pendingSettings[key] = value;
-      }
+      case 'manual_width': this.size.width = numberOr(value) ?? 0; break;
+      case 'manual_height': this.size.height = numberOr(value) ?? 0; break;
+      case 'manual_resolution':
+        if (value === true) session.settings.choosePreset(`${this.size.width}x${this.size.height}`);
+        else session.settings.resetResolution();
+        break;
+      case 'activator_auto_hide': safeSetStorage(getPrefixedKey(PREF_ACTIVATOR_AUTO_HIDE_KEY), String(value === true)); break;
+      case 'translucency': safeSetStorage(getPrefixedKey(PREF_TRANSLUCENCY_KEY), String(value)); break;
+      default:
+        if (!applyPick(session, key, value)) postToCore({ type: 'settings', settings: { [key]: value } });
     }
   }
 
-  private setTouchGamepadVisible(visible: boolean): void {
-    this.touchGamepadVisible = visible;
-    if (visible && !this.touchGamepadHost) {
-      const existing = document.getElementById(TOUCH_GAMEPAD_HOST_DIV_ID);
-      if (existing instanceof HTMLDivElement) {
-        this.touchGamepadHost = existing;
-      } else {
-        const host = document.createElement('div');
-        host.id = TOUCH_GAMEPAD_HOST_DIV_ID;
-        document.body.appendChild(host);
-        this.touchGamepadHost = host;
-      }
-    }
-    if (visible && !this.touchGamepadSetup) {
-      postToCore({
-        type: 'TOUCH_GAMEPAD_SETUP',
-        payload: { targetDivId: TOUCH_GAMEPAD_HOST_DIV_ID, visible: true },
-      });
-      this.touchGamepadSetup = true;
-    } else if (this.touchGamepadSetup) {
-      postToCore({
-        type: 'TOUCH_GAMEPAD_VISIBILITY',
-        payload: { visible, targetDivId: TOUCH_GAMEPAD_HOST_DIV_ID },
-      });
-    }
+  /** Turns a stream on or off, unless it already is. */
+  private toggleStream(kind: string, enabled: boolean): void {
+    const d = this.session?.dashboard;
+    if (!d) return;
+    if (kind === 'video' && d.video !== enabled) d.toggleVideo();
+    else if (kind === 'audio' && d.audio !== enabled) d.toggleAudio();
+    else if (kind === 'microphone' && d.microphone !== enabled) d.toggleMicrophone();
+    else if (kind === 'gamepad' && d.gamepad !== enabled) d.toggleGamepad();
   }
 
-  private openSecondDisplayWindow(direction: string, screen?: ScreenDetailed | null): boolean {
-    const url = sessionPageURL(`display2-${direction}`);
-    let features = 'resizable=yes,scrollbars=yes';
-    if (screen) {
-      features += `,left=${screen.availLeft},top=${screen.availTop},width=${screen.availWidth},height=${screen.availHeight}`;
-    }
-    const opened = window.open(url, '_blank', features);
-    if (!opened) {
-      this.bridge.pushEvent({
-        type: 'toast',
-        level: 'warn',
-        message: 'Second display window was blocked by the browser.',
-      });
-      this.scheduleFrame();
-      return false;
-    }
-    try {
-      opened.opener = null;
-    } catch {
-      // Already navigated away.
-    }
-    return true;
+  /** Puts text on this device's clipboard, and says so. */
+  private copy(text: string): void {
+    void copyText(text, '', t('notifications.copyFailedError')).then((copied) => {
+      if (copied) this.happen({ type: 'toast', level: 'success', message: t('files.pathCopied') });
+    });
   }
 
-  private launchSecondDisplay(direction: string): void {
-    const explicit = oneOf(direction.trim().toLowerCase(), EXPLICIT_DIRECTIONS);
-    if (explicit) {
-      this.openSecondDisplayWindow(explicit);
+  /** Copies the stream's figures and settings, or saves them. */
+  private handDiagnostics(copies: boolean): void {
+    const text = this.bridge.diagnostics();
+    if (copies) {
+      this.copy(text);
       return;
     }
-    if ('getScreenDetails' in window && typeof window.getScreenDetails === 'function') {
-      void this.launchAutoSecondDisplay();
-      return;
-    }
-    this.openSecondDisplayWindow('right');
-  }
-
-  private async launchAutoSecondDisplay(): Promise<void> {
-    try {
-      const details = await window.getScreenDetails();
-      if (this.disposed) return;
-      const current = details.currentScreen;
-      const others = details.screens.filter((s) => s !== current);
-      const found: Partial<Record<'up' | 'down' | 'left' | 'right', ScreenDetailed>> = {};
-      for (const s of others) {
-        if (!found.right && s.left >= current.left + current.width) found.right = s;
-        if (!found.left && s.left + s.width <= current.left) found.left = s;
-        if (!found.down && s.top >= current.top + current.height) found.down = s;
-        if (!found.up && s.top + s.height <= current.top) found.up = s;
-      }
-      for (const side of EXPLICIT_DIRECTIONS) {
-        const target = found[side];
-        if (target) {
-          this.openSecondDisplayWindow(side, target);
-          return;
-        }
-      }
-    } catch (err) {
-      if (errorName(err) !== 'NotAllowedError') {
-        console.error('Error querying Window Management API:', err);
-      }
-    }
-    if (!this.disposed) {
-      this.openSecondDisplayWindow('right');
-    }
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    this.triggerDownload(url, 'selkies-diagnostics.json');
+    setTimeout(() => { URL.revokeObjectURL(url); }, 60_000);
   }
 
   private async browseFiles(path: string): Promise<void> {
     const normalized = path.replace(/^\/+|\/+$/g, '');
     this.filesCwd = normalized;
-    this.filesBrowsed = true;
     try {
       const items = await listSessionFiles(normalized);
       if (this.disposed) return;
@@ -1576,7 +600,7 @@ export class CoreBridge {
         size: item.size,
         mtime: item.mtime,
       }));
-      this.bridge.pushEvent({
+      this.happen({
         type: 'files_list',
         cwd: normalized,
         entries,
@@ -1584,7 +608,7 @@ export class CoreBridge {
       });
     } catch (err) {
       if (this.disposed) return;
-      this.bridge.pushEvent({
+      this.happen({
         type: 'files_list',
         cwd: normalized,
         entries: [],
@@ -1602,18 +626,18 @@ export class CoreBridge {
       const url = new URL('api/file-manager/mkdir', window.location.href).href;
       await fileManagerRequest(url, { path: normalized });
       if (this.disposed) return;
-      this.bridge.pushEvent({
+      this.happen({
         type: 'toast',
         level: 'success',
-        message: `Created folder ${folderName}`,
+        message: folderName,
       });
       await this.browseFiles(this.filesCwd);
     } catch (err) {
       if (this.disposed) return;
-      this.bridge.pushEvent({
+      this.happen({
         type: 'toast',
         level: 'error',
-        message: `Failed to create folder: ${errorMessage(err)}`,
+        message: errorMessage(err),
       });
       this.scheduleFrame();
     }
@@ -1636,341 +660,13 @@ export class CoreBridge {
     this.triggerDownload(url);
   }
 
-  private triggerDownload(url: string): void {
+  private triggerDownload(url: string, name = ''): void {
     const anchor = document.createElement('a');
     anchor.href = url;
-    anchor.download = '';
+    anchor.download = name;
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
-  }
-
-  private executeAppsAction(op: string, app?: string, jobId?: string): void {
-    if (op === 'refresh' || op === 'list') {
-      const commandEnabled = getLastServerSettings()?.command_enabled?.value === true;
-      if (commandEnabled) {
-        sendAppsRequest('list');
-      }
-      const needsRefetch = this.appsCatalogEntries.length === 0 || this.appsCatalogError !== null;
-      void this.ensureAppsCatalog(needsRefetch);
-      return;
-    }
-    if (op === 'launch' || op === 'install' || op === 'remove' || op === 'update') {
-      if (app) sendAppsRequest(op, app);
-      return;
-    }
-    if (op === 'cancel' || op === 'clear') {
-      const parsedId = jobId !== undefined ? Number.parseInt(jobId, 10) : undefined;
-      sendAppsRequest(op, undefined, parsedId !== undefined && Number.isFinite(parsedId) ? parsedId : undefined);
-    }
-  }
-
-  private async ensureAppsCatalog(force: boolean): Promise<void> {
-    const serverSettings = getLastServerSettings();
-    const catalog = appsCatalog(serverSettings, withSessionToken);
-    if (!force && this.appsCatalogUrl === catalog.metadata && this.appsCatalogEntries.length > 0) {
-      this.pushAppsList();
-      this.enqueueAppIcons(this.appsCatalogEntries);
-      return;
-    }
-    if (this.appsCatalogFetching) return;
-    this.appsCatalogFetching = true;
-    try {
-      const resp = await fetch(catalog.metadata, {
-        credentials: catalog.local ? 'same-origin' : 'omit',
-        headers: catalog.local ? sessionAuthHeaders() : undefined,
-        signal: AbortSignal.timeout(APPS_CATALOG_TIMEOUT_MS),
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const text = await resp.text();
-      const loaded: unknown = yaml.load(text);
-      const listed = fields(loaded).include;
-      const entries = Array.isArray(listed) ? listed.filter(isCatalogApp).filter((item) => !item.disabled) : [];
-      if (this.disposed) return;
-      if (this.appsCatalogUrl !== catalog.metadata) {
-        this.uploadedIcons.clear();
-        this.iconQueuedNames.clear();
-        this.iconQueue.length = 0;
-      }
-      this.appsCatalogEntries = entries;
-      this.appsCatalogUrl = catalog.metadata;
-      this.appsCatalogIconUrl = catalog.icon;
-      this.appsCatalogLocal = catalog.local;
-      this.appsCatalogError = null;
-    } catch (err) {
-      console.warn('Failed to fetch apps catalog:', err);
-      if (!this.disposed) {
-        this.appsCatalogUrl = catalog.metadata;
-        this.appsCatalogError = `Failed to load apps catalog: ${errorMessage(err)}`;
-      }
-    } finally {
-      this.appsCatalogFetching = false;
-    }
-    if (!this.disposed) {
-      this.pushAppsList();
-      if (this.appsCatalogEntries.length > 0) {
-        this.enqueueAppIcons(this.appsCatalogEntries);
-      }
-    }
-  }
-
-  private prioritizeAppIcons(names: readonly string[]): void {
-    if (names.length === 0 || this.appsCatalogEntries.length === 0) return;
-    const requested = new Set(names);
-    const matching = this.appsCatalogEntries.filter((entry) => requested.has(entry.name));
-    if (matching.length > 0) {
-      this.enqueueAppIcons(matching, true);
-    }
-  }
-
-  private enqueueAppIcons(entries: readonly CatalogApp[], prioritize = false): void {
-    if (!this.appsCatalogIconUrl || entries.length === 0) return;
-    for (const entry of entries) {
-      if (!entry.icon) continue;
-      if (this.uploadedIcons.has(entry.name) || this.iconQueuedNames.has(entry.name)) continue;
-      this.iconQueuedNames.add(entry.name);
-      if (prioritize) {
-        this.iconQueue.unshift(entry);
-      } else {
-        this.iconQueue.push(entry);
-      }
-    }
-    this.pumpIconQueue();
-  }
-
-  private pumpIconQueue(): void {
-    while (!this.disposed && this.iconActiveLoads < MAX_CONCURRENT_ICON_LOADS && this.iconQueue.length > 0) {
-      const entry = this.iconQueue.shift();
-      if (!entry) break;
-      this.iconActiveLoads += 1;
-      void this.loadAndUploadAppIcon(entry).finally(() => {
-        this.iconActiveLoads -= 1;
-        this.pumpIconQueue();
-      });
-    }
-  }
-
-  private getIconCanvasCtx(): CanvasRenderingContext2D | null {
-    if (!this.iconCanvas) {
-      const canvas = document.createElement('canvas');
-      canvas.width = APP_ICON_SIZE;
-      canvas.height = APP_ICON_SIZE;
-      this.iconCanvas = canvas;
-      this.iconCtx = canvas.getContext('2d', { willReadFrequently: true });
-    }
-    return this.iconCtx;
-  }
-
-  private async loadAndUploadAppIcon(entry: CatalogApp): Promise<void> {
-    if (this.disposed || !entry.icon || !this.appsCatalogIconUrl || this.uploadedIcons.has(entry.name)) {
-      return;
-    }
-    const url = this.appsCatalogIconUrl(entry.icon);
-    if (!url) return;
-
-    try {
-      const resp = await fetch(url, {
-        credentials: this.appsCatalogLocal ? 'same-origin' : 'omit',
-        headers: this.appsCatalogLocal ? sessionAuthHeaders() : undefined,
-        mode: this.appsCatalogLocal ? 'same-origin' : 'cors',
-        signal: AbortSignal.timeout(APP_ICON_TIMEOUT_MS),
-      });
-      if (!resp.ok || this.disposed) return;
-      const blob = await resp.blob();
-      if (this.disposed || blob.size === 0) return;
-
-      const ctx = this.getIconCanvasCtx();
-      if (!ctx) return;
-
-      let bitmap: ImageBitmap | null = null;
-      let source: CanvasImageSource;
-      let srcW = 0;
-      let srcH = 0;
-      try {
-        if (typeof createImageBitmap === 'function') {
-          try {
-            bitmap = await createImageBitmap(blob);
-            source = bitmap;
-            srcW = bitmap.width;
-            srcH = bitmap.height;
-          } catch {
-            const img = await loadImageFromBlob(blob);
-            source = img;
-            srcW = img.naturalWidth || img.width;
-            srcH = img.naturalHeight || img.height;
-          }
-        } else {
-          const img = await loadImageFromBlob(blob);
-          source = img;
-          srcW = img.naturalWidth || img.width;
-          srcH = img.naturalHeight || img.height;
-        }
-        if (this.disposed || srcW <= 0 || srcH <= 0) return;
-
-        const scale = Math.min(APP_ICON_SIZE / srcW, APP_ICON_SIZE / srcH);
-        const dw = Math.max(1, Math.round(srcW * scale));
-        const dh = Math.max(1, Math.round(srcH * scale));
-        const dx = Math.floor((APP_ICON_SIZE - dw) / 2);
-        const dy = Math.floor((APP_ICON_SIZE - dh) / 2);
-
-        ctx.clearRect(0, 0, APP_ICON_SIZE, APP_ICON_SIZE);
-        ctx.drawImage(source, dx, dy, dw, dh);
-        const imageData = ctx.getImageData(0, 0, APP_ICON_SIZE, APP_ICON_SIZE);
-        const rgba = new Uint8Array(imageData.data.buffer, imageData.data.byteOffset, imageData.data.byteLength);
-        const texId = this.bridge.uploadIcon(entry.name, APP_ICON_SIZE, APP_ICON_SIZE, rgba);
-        if (texId > 0) {
-          this.uploadedIcons.add(entry.name);
-          this.scheduleFrame();
-        }
-      } finally {
-        bitmap?.close();
-      }
-    } catch {
-      // Fall back silently to the pure-Rust initial medallion on CORS/404/decode errors.
-    }
-  }
-
-  private pushAppsList(): void {
-    if (this.disposed) return;
-    const snap = appsSnapshot();
-    const installedSet = new Set(snap.installed ?? []);
-    const commandEnabled = getLastServerSettings()?.command_enabled?.value === true;
-    const entries: WasmAppEntry[] = [];
-    const seen = new Set<string>();
-
-    for (const item of this.appsCatalogEntries) {
-      seen.add(item.name);
-      const job = jobForApp(snap, item.name);
-      const pending = job && !jobFinished(job) ? job : null;
-      entries.push({
-        name: item.name,
-        full_name: item.full_name,
-        description: item.description,
-        category: item.category ?? '',
-        icon: item.icon ?? '',
-        installed: installedSet.has(item.name),
-        running_job: pending ? String(pending.id) : null,
-      });
-    }
-
-    for (const installedName of installedSet) {
-      if (seen.has(installedName)) continue;
-      const job = jobForApp(snap, installedName);
-      const pending = job && !jobFinished(job) ? job : null;
-      entries.push({
-        name: installedName,
-        full_name: installedName,
-        description: '',
-        category: '',
-        icon: '',
-        installed: true,
-        running_job: pending ? String(pending.id) : null,
-      });
-    }
-
-    const jobs: WasmAppJobInfo[] = snap.jobs.map((job) => ({
-      id: job.id,
-      app: job.app,
-      op: job.op,
-      state: job.state,
-      phase: job.phase,
-      progress: job.progress === null ? null : Math.max(0, Math.min(1, job.progress / 100)),
-      code: job.code,
-      lines: job.lines,
-      current: job.current,
-    }));
-
-    this.bridge.pushEvent({
-      type: 'apps_list',
-      entries,
-      jobs,
-      error: this.appsCatalogError,
-      command_enabled: commandEnabled,
-    });
-    this.scheduleFrame();
-  }
-
-  private copyShareLink(slot: string): void {
-    const url = `${shareablePageURL()}#${slot}`;
-    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
-      this.bridge.pushEvent({
-        type: 'toast',
-        level: 'error',
-        message: 'Clipboard API unavailable',
-      });
-      this.scheduleFrame();
-      return;
-    }
-    void navigator.clipboard.writeText(url).then(
-      () => {
-        if (this.disposed) return;
-        this.bridge.pushEvent({
-          type: 'toast',
-          level: 'success',
-          message: `Copied ${slot} link`,
-        });
-        this.scheduleFrame();
-      },
-      (err: unknown) => {
-        if (this.disposed) return;
-        this.bridge.pushEvent({
-          type: 'toast',
-          level: 'error',
-          message: `Copy failed: ${errorMessage(err)}`,
-        });
-        this.scheduleFrame();
-      },
-    );
-  }
-
-  private async enumerateAudioDevices(): Promise<void> {
-    if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') return;
-    try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      if (this.disposed) return;
-      const inputs: WasmAudioDeviceEntry[] = [];
-      const outputs: WasmAudioDeviceEntry[] = [];
-      devices.forEach((device, idx) => {
-        if (!device.deviceId) return;
-        if (device.kind === 'audioinput') {
-          inputs.push({ id: device.deviceId, label: device.label || `Microphone ${idx + 1}` });
-        } else if (device.kind === 'audiooutput') {
-          outputs.push({ id: device.deviceId, label: device.label || `Speaker ${idx + 1}` });
-        }
-      });
-      this.audioInputs = inputs;
-      this.audioOutputs = outputs;
-      this.audioDevicesLoaded = true;
-      this.pushAudioDevices();
-    } catch {
-      // Permission or device enumeration unavailable.
-    }
-  }
-
-  private pushAudioDevices(): void {
-    if (this.disposed) return;
-    this.bridge.pushEvent({
-      type: 'audio_devices',
-      inputs: this.audioInputs,
-      outputs: this.audioOutputs,
-      selected_input: this.selectedAudioInput,
-      selected_output: this.selectedAudioOutput,
-    });
-    this.scheduleFrame();
-  }
-
-  private mergePresetSettings(presetId: string, pendingSettings: Record<string, unknown>): void {
-    const preset = this.presets.get(presetId);
-    if (!preset) return;
-    if (preset.video_bitrate_kbps !== undefined) pendingSettings.video_bitrate = preset.video_bitrate_kbps;
-    if (preset.framerate !== undefined) pendingSettings.framerate = preset.framerate;
-    if (preset.crf !== undefined) pendingSettings.video_crf = preset.crf;
-    if (preset.encoder !== undefined) pendingSettings.encoder = preset.encoder;
-    if (preset.use_paint_over_quality !== undefined) {
-      pendingSettings.use_paint_over_quality = preset.use_paint_over_quality;
-    }
-    if (preset.ten_bit !== undefined) pendingSettings.video_10bit = preset.ten_bit;
-    if (preset.chroma_444 !== undefined) pendingSettings.video_fullcolor = preset.chroma_444;
   }
 
   private async toggleRecording(enabled: boolean): Promise<void> {
@@ -1982,16 +678,16 @@ export class CoreBridge {
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       if (this.disposed) return;
-      this.bridge.pushEvent({ type: 'recording', active: enabled, available: true });
-      this.bridge.pushEvent({
+      this.happen({ type: 'recording', active: enabled, available: true });
+      this.happen({
         type: 'toast',
         level: 'info',
         message: enabled ? 'Recording started' : 'Recording stopped',
       });
     } catch (err) {
       if (this.disposed) return;
-      this.bridge.pushEvent({ type: 'recording', active: !enabled });
-      this.bridge.pushEvent({
+      this.happen({ type: 'recording', active: !enabled });
+      this.happen({
         type: 'toast',
         level: 'error',
         message: `Recording request failed: ${String(err)}`,
@@ -2006,7 +702,7 @@ export class CoreBridge {
       this.lastStatsActive = statsActive;
       postToCore({ type: 'statsOpen', open: statsActive });
       if (statsActive) {
-        this.syncStreamStats();
+        this.tellFigures();
       }
     }
 
@@ -2018,29 +714,13 @@ export class CoreBridge {
   }
 
   private syncInputCapture(): void {
-    this.applyInputCapture(this.bridge.inputCaptured());
-  }
-
-  private applyInputCapture(captured: boolean): void {
+    const captured = this.bridge.inputCaptured();
     if (captured === this.lastCaptured) return;
     this.lastCaptured = captured;
-    // Always keep pointerEvents = 'none' so pass-through hits reach the live stream canvas directly.
-    this.canvas.style.pointerEvents = 'none';
-    this.dashboardRoot.classList.toggle('allow-native-input', true);
-    if (captured) {
-      const activeEl = document.activeElement;
-      const textProxyFocused =
-        activeEl instanceof HTMLInputElement && this.dashboardRoot.contains(activeEl);
-      if (!textProxyFocused && !this.bridge.wantsTextInput()) {
-        this.canvas.focus({ preventScroll: true });
-      }
-      if (!this.audioDevicesLoaded) {
-        void this.enumerateAudioDevices();
-      }
-    } else if (document.activeElement === this.canvas) {
-      this.canvas.blur();
-    }
-    postToCore({ type: 'sidebarVisibilityChanged', isOpen: captured });
+    if (captured) this.session?.settings.ensureAudioDevices();
+    if (captured && !this.bridge.wantsTextInput()) this.canvas.focus({ preventScroll: true });
+    else if (!captured && document.activeElement === this.canvas) this.canvas.blur();
+    this.session?.dashboard.reportChromeOpen(captured);
     this.onCaptureChange(captured);
   }
 }

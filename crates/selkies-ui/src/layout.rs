@@ -1,0 +1,693 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+//! Placing a tree: how tall each node is at a width, and where it goes.
+//!
+//! Nodes go down a column. Neighbors that share a row ([`Width::Share`]) stand beside each other,
+//! as many as have room, at one width and one height; cards stand in columns instead, each under
+//! the shortest one so far, so that a tall card leaves no hole beside a short one. [`Flow::height`]
+//! and [`Flow::place`] are the only code that knows how large anything is; both walk the rows
+//! [`Flow::rows`] makes, so what is measured is what is placed. In a language written from the
+//! right, [`Scene::mirror`] turns the finished scene over.
+
+use crate::font::{self, Face};
+use crate::input::DisplayMetrics;
+use crate::look::{Cards, Look, Track};
+use crate::tree::{Node, Prose, What, Width};
+
+/// A rectangle: left, top, width, height.
+pub type Rect = [f32; 4];
+
+/// A node in its place, without its children, which have places of their own.
+#[derive(Clone, Debug)]
+pub struct Placed {
+    /// The node.
+    pub node: Node,
+    /// Where it is.
+    pub rect: Rect,
+    /// What of it shows: the scrolling region it is in.
+    pub clip: Option<Rect>,
+    /// How deep it is in the tree, which says what is in what.
+    pub depth: u8,
+}
+
+/// What a part of the interface stands on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ground {
+    /// A panel.
+    Panel,
+    /// A bar along an edge.
+    Bar,
+    /// The whole window.
+    Page,
+    /// A dialog, with what is under it dimmed.
+    Dialog,
+    /// A list or notice over everything.
+    Popup,
+    /// Nothing of its own.
+    Bare,
+}
+
+/// A region that scrolls.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Area {
+    /// Its name, which its position is kept by.
+    pub id: &'static str,
+    /// What of it shows.
+    pub view: Rect,
+    /// How tall all of it is.
+    pub height: f32,
+}
+
+/// One part of the interface: what it stands on and what is on it.
+#[derive(Clone, Debug)]
+pub struct Part {
+    /// Its name in the program.
+    pub id: &'static str,
+    /// Where it is.
+    pub rect: Rect,
+    /// What it stands on.
+    pub ground: Ground,
+    /// What is on it, a node before what is in it.
+    pub items: Vec<Placed>,
+    /// Its regions that scroll.
+    pub areas: Vec<Area>,
+}
+
+impl Part {
+    /// An empty part.
+    pub const fn new(id: &'static str, rect: Rect, ground: Ground) -> Self {
+        Self {
+            id,
+            rect,
+            ground,
+            items: Vec::new(),
+            areas: Vec::new(),
+        }
+    }
+}
+
+/// Everything there is to see, from the back to the front.
+#[derive(Clone, Debug, Default)]
+pub struct Scene {
+    /// The parts.
+    pub parts: Vec<Part>,
+    /// How many of the first parts are covered: a dialog or a list over them has the input.
+    pub covered: usize,
+}
+
+/// Whether a point is in a rectangle.
+pub fn contains(rect: Rect, x: f32, y: f32) -> bool {
+    x >= rect[0] && y >= rect[1] && x < rect[0] + rect[2] && y < rect[1] + rect[3]
+}
+
+impl Placed {
+    /// Whether a point is on it where it shows.
+    pub fn is_at(&self, x: f32, y: f32) -> bool {
+        contains(self.rect, x, y) && self.clip.is_none_or(|clip| contains(clip, x, y))
+    }
+}
+
+impl Scene {
+    /// Every node in reading order, those under a cover included.
+    pub fn items(&self) -> impl Iterator<Item = &Placed> {
+        self.parts.iter().flat_map(|part| &part.items)
+    }
+
+    /// The nodes that can be reached: those of the parts nothing covers.
+    pub fn open(&self) -> impl DoubleEndedIterator<Item = &Placed> {
+        self.parts[self.covered..]
+            .iter()
+            .flat_map(|part| &part.items)
+    }
+
+    /// The node with this id, the one in front first.
+    pub fn find(&self, id: &str) -> Option<&Placed> {
+        self.parts
+            .iter()
+            .rev()
+            .flat_map(|part| &part.items)
+            .find(|item| item.node.id == id)
+    }
+
+    /// The control a press at a point reaches.
+    pub fn control_at(&self, x: f32, y: f32) -> Option<&Placed> {
+        for part in self.parts[self.covered..].iter().rev() {
+            if let Some(hit) = part
+                .items
+                .iter()
+                .rev()
+                .find(|item| item.node.is_control() && item.is_at(x, y))
+            {
+                return Some(hit);
+            }
+            if part.ground != Ground::Bare && contains(part.rect, x, y) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// The part a point is on, of those nothing covers.
+    pub fn part_at(&self, x: f32, y: f32) -> Option<&Part> {
+        self.parts[self.covered..].iter().rev().find(|part| {
+            if part.ground == Ground::Bare {
+                part.items.iter().any(|item| item.is_at(x, y))
+            } else {
+                contains(part.rect, x, y)
+            }
+        })
+    }
+
+    /// The scrolling region a point is in.
+    pub fn area_at(&self, x: f32, y: f32) -> Option<&Area> {
+        self.part_at(x, y)?
+            .areas
+            .iter()
+            .find(|area| contains(area.view, x, y))
+    }
+
+    /// The scrolling region a node is in.
+    pub fn area_of(&self, id: &str) -> Option<&Area> {
+        let part = self
+            .parts
+            .iter()
+            .rev()
+            .find(|part| part.items.iter().any(|item| item.node.id == id))?;
+        let clip = part.items.iter().find(|item| item.node.id == id)?.clip?;
+        part.areas.iter().find(|area| area.view == clip)
+    }
+
+    /// Turns the scene over from left to right within a window of `metrics`.
+    pub fn mirror(&mut self, metrics: &DisplayMetrics) {
+        let width = metrics.width as f32;
+        let turn = |rect: &mut Rect| rect[0] = width - rect[0] - rect[2];
+        for part in &mut self.parts {
+            turn(&mut part.rect);
+            part.areas.iter_mut().for_each(|area| turn(&mut area.view));
+            for item in &mut part.items {
+                turn(&mut item.rect);
+                if let Some(clip) = &mut item.clip {
+                    turn(clip);
+                }
+            }
+        }
+    }
+}
+
+/// The nodes from one to another that stand in one row, and how wide each is.
+struct Row {
+    from: usize,
+    to: usize,
+    width: f32,
+}
+
+/// The lines `words` take in `width`, no more than `most`; the last one is cut short to fit.
+pub fn lines(face: Face, size: f32, words: &str, width: f32, most: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut line = String::new();
+    let fits = |text: &str| font::measure_text(face, size, text).0 <= width;
+    // Chinese and Japanese break between any two characters, the others at their spaces.
+    for word in words.split_inclusive(|c: char| c == ' ' || ('\u{3000}'..='\u{9fff}').contains(&c))
+    {
+        if !line.is_empty() && !fits(&format!("{line}{}", word.trim_end())) {
+            out.push(std::mem::take(&mut line));
+            if out.len() == most {
+                let last = format!("{}{word}\u{2026}", out[most - 1]);
+                out[most - 1] = font::fit_text(face, size, &last, width);
+                return out;
+            }
+        }
+        line.push_str(word);
+    }
+    if !line.trim().is_empty() || out.is_empty() {
+        out.push(if fits(line.trim_end()) {
+            line
+        } else {
+            font::fit_text(face, size, &line, width)
+        });
+    }
+    out.iter_mut()
+        .for_each(|line| line.truncate(line.trim_end().len()));
+    out
+}
+
+/// Places nodes of one look.
+pub struct Flow<'a> {
+    /// The look they are placed in.
+    pub look: &'a Look,
+    /// What has been placed.
+    pub out: Vec<Placed>,
+    /// The scrolling region they are in.
+    pub clip: Option<Rect>,
+    /// How deep the next node is.
+    depth: u8,
+}
+
+impl<'a> Flow<'a> {
+    /// Places nodes of `look`.
+    pub const fn new(look: &'a Look) -> Self {
+        Self {
+            look,
+            out: Vec::new(),
+            clip: None,
+            depth: 0,
+        }
+    }
+
+    /// Splits nodes into the rows they stand in at `width`.
+    fn rows(&self, nodes: &[Node], width: f32) -> Vec<Row> {
+        let gap = self.look.gap();
+        let mut rows = Vec::new();
+        let mut from = 0;
+        while from < nodes.len() {
+            let run = nodes[from..]
+                .iter()
+                .take_while(|node| matches!(node.width, Width::Share(_)))
+                .count();
+            if run == 0 {
+                rows.push(Row {
+                    from,
+                    to: from + 1,
+                    width,
+                });
+                from += 1;
+                continue;
+            }
+            let widest = nodes[from..from + run]
+                .iter()
+                .map(|node| {
+                    if let Width::Share(least) = node.width {
+                        self.look.px(least)
+                    } else {
+                        0.0
+                    }
+                })
+                .fold(1.0, f32::max);
+            let most = (((width + gap) / (widest + gap)) as usize).clamp(1, run);
+            let count = run.div_ceil(most);
+            let each = run.div_ceil(count);
+            for start in (from..from + run).step_by(each) {
+                let to = (start + each).min(from + run);
+                let n = (to - start) as f32;
+                rows.push(Row {
+                    from: start,
+                    to,
+                    width: (width - gap * (n - 1.0)) / n,
+                });
+            }
+            from += run;
+        }
+        rows
+    }
+
+    /// How many columns cards stand in at `width`, or none where the nodes are not all cards.
+    fn columns(&self, nodes: &[Node], width: f32) -> Option<usize> {
+        let cards = nodes
+            .iter()
+            .filter(|node| matches!(node.width, Width::Share(_)))
+            .count();
+        let least = nodes
+            .iter()
+            .filter_map(|node| match (&node.what, node.width) {
+                (What::Card { .. }, Width::Share(least)) => Some(self.look.px(least)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if cards < 2 || least.len() != cards {
+            return None;
+        }
+        let widest = least.into_iter().fold(1.0, f32::max);
+        let gap = self.gap_between(nodes);
+        let count = (((width + gap) / (widest + gap)) as usize).clamp(1, cards);
+        (count > 1).then_some(count)
+    }
+
+    /// The gap between two of these nodes that stand under each other.
+    fn gap_between(&self, nodes: &[Node]) -> f32 {
+        let cards = nodes
+            .iter()
+            .any(|node| matches!(node.what, What::Card { .. }));
+        self.look.gap()
+            * if cards && self.look.cards == Cards::Headed {
+                2.0
+            } else if cards {
+                1.4
+            } else {
+                1.0
+            }
+    }
+
+    /// How tall nodes are, one under another at `width`.
+    pub fn stack_height(&self, nodes: &[Node], width: f32) -> f32 {
+        let gap = self.gap_between(nodes);
+        if let Some(count) = self.columns(nodes, width) {
+            return self.in_columns(nodes, width, count).1;
+        }
+        let rows = self.rows(nodes, width);
+        let heights: f32 = rows.iter().map(|row| self.row_height(nodes, row)).sum();
+        heights + gap * rows.len().saturating_sub(1) as f32
+    }
+
+    /// The height of a row: that of its tallest.
+    fn row_height(&self, nodes: &[Node], row: &Row) -> f32 {
+        nodes[row.from..row.to]
+            .iter()
+            .map(|node| self.height(node, row.width))
+            .fold(0.0, f32::max)
+    }
+
+    /// Where each node goes when cards stand in columns, and how tall all of it is. A node that
+    /// takes the whole width starts below every column.
+    fn in_columns(&self, nodes: &[Node], width: f32, count: usize) -> (Vec<Rect>, f32) {
+        let gap = self.gap_between(nodes);
+        let each = (width - gap * (count - 1) as f32) / count as f32;
+        let mut ends = vec![0.0_f32; count];
+        let mut places = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            if node.width == Width::Full {
+                let top = ends.iter().copied().fold(0.0, f32::max);
+                let height = self.height(node, width);
+                places.push([0.0, top, width, height]);
+                ends.fill(top + height + gap);
+                continue;
+            }
+            let height = self.height(node, each);
+            let at = (0..count)
+                .min_by(|&a, &b| ends[a].total_cmp(&ends[b]))
+                .unwrap_or(0);
+            places.push([(each + gap) * at as f32, ends[at], each, height]);
+            ends[at] += height + gap;
+        }
+        (
+            places,
+            (ends.into_iter().fold(0.0, f32::max) - gap).max(0.0),
+        )
+    }
+
+    /// Places nodes one under another from `(x, y)` down, and returns how tall they are.
+    pub fn stack(&mut self, nodes: Vec<Node>, x: f32, y: f32, width: f32) -> f32 {
+        if let Some(count) = self.columns(&nodes, width) {
+            let (places, height) = self.in_columns(&nodes, width, count);
+            for (node, place) in nodes.into_iter().zip(places) {
+                self.place(node, [x + place[0], y + place[1], place[2], place[3]]);
+            }
+            return height;
+        }
+        let gap = self.gap_between(&nodes);
+        let rows = self.rows(&nodes, width);
+        let mut top = y;
+        let mut nodes = nodes.into_iter();
+        let heights: Vec<f32> = rows
+            .iter()
+            .map(|row| {
+                self.row_height(
+                    nodes.as_slice(),
+                    &Row {
+                        from: row.from,
+                        to: row.to,
+                        width: row.width,
+                    },
+                )
+            })
+            .collect();
+        for (row, height) in rows.iter().zip(heights) {
+            for at in 0..row.to - row.from {
+                if let Some(node) = nodes.next() {
+                    let left = x + (row.width + self.look.gap()) * at as f32;
+                    self.place(node, [left, top, row.width, height]);
+                }
+            }
+            top += height + gap;
+        }
+        (top - gap - y).max(0.0)
+    }
+
+    /// How wide each node on one line is.
+    fn on_a_line(&self, nodes: &[Node], width: f32) -> Vec<f32> {
+        let gap = self.look.gap();
+        let own = |node: &Node| match node.width {
+            Width::Own(wide) => Some(self.look.px(wide)),
+            Width::Words => {
+                let words = self.look.case(&node.name);
+                let mark = if node.icon.is_empty() && !matches!(node.what, What::Prompt(_)) {
+                    0.0
+                } else {
+                    26.0
+                };
+                Some(
+                    font::measure_text(Face::Bold, self.look.body(), &words).0
+                        + self.look.px(mark + 22.0),
+                )
+            }
+            _ => None,
+        };
+        let widths: Vec<Option<f32>> = nodes.iter().map(own).collect();
+        let taken: f32 =
+            widths.iter().flatten().sum::<f32>() + gap * nodes.len().saturating_sub(1) as f32;
+        let sharing = widths.iter().filter(|wide| wide.is_none()).count().max(1) as f32;
+        let rest = ((width - taken) / sharing).max(0.0);
+        // Where they do not fit, those with a width give way together.
+        let less = if taken > width { width / taken } else { 1.0 };
+        widths
+            .into_iter()
+            .map(|wide| wide.map_or(rest, |wide| wide * less))
+            .collect()
+    }
+
+    /// The height of the line a card's or a choice's name stands on, with the room under it.
+    fn title(&self, name: &str) -> f32 {
+        if name.is_empty() {
+            0.0
+        } else {
+            self.look.px(26.0)
+        }
+    }
+
+    /// The width left of a row's name by the switch or list button at its end.
+    fn name_width(&self, node: &Node, width: f32) -> f32 {
+        let end = match node.what {
+            What::Switch { .. } => 62.0,
+            _ => 0.0,
+        };
+        (width - self.look.px(26.0 + end)).max(20.0)
+    }
+
+    /// How tall a node is at `width`.
+    pub fn height(&self, node: &Node, width: f32) -> f32 {
+        let look = self.look;
+        let control = look.control();
+        match &node.what {
+            What::Card { aside } => {
+                let title = if aside.is_empty() {
+                    self.title(&node.name)
+                } else {
+                    look.px(26.0)
+                };
+                look.pad() * 2.0
+                    + title
+                    + self.stack_height(&node.children, width - look.pad() * 2.0)
+            }
+            What::Group => self.stack_height(&node.children, width),
+            What::Bar => {
+                let widths = self.on_a_line(&node.children, width);
+                node.children
+                    .iter()
+                    .zip(widths)
+                    .map(|(child, wide)| self.height(child, wide))
+                    .fold(0.0, f32::max)
+            }
+            What::Prompt(_) => look.px(26.0),
+            What::Handle { .. } => control,
+            What::Button { sub } | What::Chip { sub, .. } => {
+                if sub.is_empty() {
+                    control
+                } else {
+                    control.max(look.px(46.0))
+                }
+            }
+            What::Pick { sub, .. } => {
+                if sub.is_empty() {
+                    control
+                } else {
+                    look.px(58.0)
+                }
+            }
+            // A tab too narrow for its name beside its neighbors has its mark above it.
+            What::Tab { .. } => {
+                if look.marked_tabs || width < look.px(84.0) {
+                    control.max(look.px(48.0))
+                } else {
+                    control
+                }
+            }
+            What::Choice => {
+                let label = if node.name.is_empty() {
+                    0.0
+                } else {
+                    look.px(20.0)
+                };
+                label + self.stack_height(&node.children, width)
+            }
+            What::Switch { .. } => {
+                let lines = lines(
+                    look.faces[0],
+                    look.body(),
+                    &node.name,
+                    self.name_width(node, width),
+                    2,
+                )
+                .len();
+                control.max(look.body() * 1.35 * lines as f32 + look.px(12.0))
+            }
+            What::Slider { .. } => {
+                let track = if look.track == Track::Bar { 46.0 } else { 50.0 };
+                look.px(track)
+                    .max(if look.touch { look.px(58.0) } else { 0.0 })
+            }
+            What::Select { .. } => control,
+            What::Text(prose) => {
+                let (face, size) = self.prose(*prose);
+                lines(
+                    face,
+                    size,
+                    &node.name,
+                    width,
+                    if *prose == Prose::Console { 1 } else { 8 },
+                )
+                .len() as f32
+                    * size
+                    * 1.4
+            }
+            What::Figure { .. } => look.px(48.0),
+            What::Line { .. } => look.px(26.0),
+            What::Meter { .. } => look.px(38.0),
+            What::Graph { .. } => look.px(76.0),
+            What::Parts(parts) => {
+                let each = (width / look.px(110.0)).floor().max(1.0);
+                look.px(40.0) + (parts.len() as f32 / each).ceil() * look.px(18.0)
+            }
+            What::Ring { .. } => look.px(60.0),
+            What::Pad(_) => (width * 0.5).clamp(look.px(110.0), look.px(170.0)),
+            What::Brand { .. } => look.px(40.0),
+            What::Field { lines, .. } => {
+                let label = if node.name.is_empty()
+                    || matches!(node.width, Width::Share(least) if least < 200.0)
+                {
+                    0.0
+                } else {
+                    look.px(20.0)
+                };
+                label + control.max(f32::from(*lines) * look.body() * 1.4 + look.px(14.0))
+            }
+            What::Item { tile, .. } => {
+                if *tile {
+                    let own = if node.children.is_empty() {
+                        0.0
+                    } else {
+                        self.stack_height(&node.children, width - look.px(24.0)) + look.gap()
+                    };
+                    look.px(84.0) + own
+                } else {
+                    look.px(if look.touch { 60.0 } else { 48.0 })
+                }
+            }
+            What::Status { .. } => {
+                let lines = lines(
+                    Face::Regular,
+                    look.body(),
+                    &node.name,
+                    width - look.px(48.0),
+                    4,
+                )
+                .len();
+                let own = if node.children.is_empty() {
+                    0.0
+                } else {
+                    control + look.gap()
+                };
+                (lines as f32 * look.body() * 1.4 + look.px(20.0)).max(look.px(40.0)) + own
+            }
+            What::Code { .. } => width.min(look.px(240.0)),
+        }
+    }
+
+    /// The face and size of a text.
+    pub fn prose(&self, prose: Prose) -> (Face, f32) {
+        match prose {
+            Prose::Heading => (Face::Bold, self.look.body() + self.look.px(1.0)),
+            Prose::Body | Prose::Alarm => (Face::Regular, self.look.body()),
+            Prose::Console => (Face::Mono, self.look.small()),
+        }
+    }
+
+    /// Places a node, and what is in it, in `rect`.
+    pub fn place(&mut self, mut node: Node, rect: Rect) {
+        let look = self.look;
+        let [x, y, w, h] = rect;
+        // A list's picks are placed where the list opens.
+        let keep = matches!(node.what, What::Select { .. });
+        let children = if keep {
+            Vec::new()
+        } else {
+            std::mem::take(&mut node.children)
+        };
+        let title = match &node.what {
+            What::Card { aside } if !aside.is_empty() => look.px(26.0),
+            What::Card { .. } => self.title(&node.name),
+            _ => 0.0,
+        };
+        let what = node.what.clone();
+        self.out.push(Placed {
+            node,
+            rect,
+            clip: self.clip,
+            depth: self.depth,
+        });
+        self.depth += 1;
+        match what {
+            What::Card { .. } => {
+                self.stack(
+                    children,
+                    x + look.pad(),
+                    y + look.pad() + title,
+                    w - look.pad() * 2.0,
+                );
+            }
+            What::Bar => {
+                let widths = self.on_a_line(&children, w);
+                let mut left = x;
+                for (child, wide) in children.into_iter().zip(widths) {
+                    let height = self.height(&child, wide).min(h);
+                    self.place(child, [left, y + (h - height) * 0.5, wide, height]);
+                    left += wide + look.gap();
+                }
+            }
+            What::Choice => {
+                let own = self.stack_height(&children, w);
+                self.stack(children, x, y + h - own, w);
+            }
+            What::Item { tile: true, .. } | What::Status { .. } if !children.is_empty() => {
+                let inset = look.px(12.0);
+                let own = self.stack_height(&children, w - inset * 2.0);
+                self.stack(children, x + inset, y + h - own - inset, w - inset * 2.0);
+            }
+            What::Item { .. } if !children.is_empty() => {
+                let each = look.px(112.0);
+                let height = look.control().min(h - look.px(8.0));
+                let mut left =
+                    x + w - look.px(8.0) - (each + look.gap()) * children.len() as f32 + look.gap();
+                for child in children {
+                    self.place(child, [left, y + (h - height) * 0.5, each, height]);
+                    left += each + look.gap();
+                }
+            }
+            _ => {
+                self.stack(children, x, y, w);
+            }
+        }
+        self.depth -= 1;
+    }
+}

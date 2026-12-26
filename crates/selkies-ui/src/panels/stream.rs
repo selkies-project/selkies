@@ -1,0 +1,433 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+//! The settings of the stream: its picture, the desktop it shows, and its sound.
+
+use serde_json::json;
+
+use super::{Make, known_as};
+use crate::icons::ui as icon;
+use crate::presets::QualityPreset;
+use crate::rules::RESOLUTIONS;
+use crate::tree::{Act, Node, What, clean};
+
+/// The picture: presets, its format, and what it costs.
+pub(super) fn video(make: &Make<'_>) -> Vec<Node> {
+    let format = [
+        transport(make),
+        make.choice("encoder", "sections.video.encoderLabel", known_as),
+        make.select(
+            "webcam_encoder",
+            "sections.video.webcamEncoderLabel",
+            |word| match word {
+                "auto" => make.words("sections.media.automatic"),
+                other => known_as(other),
+            },
+        ),
+        make.switch("video_fullcolor", "sections.video.fullColorLabel", ""),
+        make.switch("video_10bit", "sections.video.tenBitLabel", ""),
+    ];
+    let performance = [
+        make.slider("framerate", "sections.video.framerateLabel"),
+        make.choice(
+            "rate_control_mode",
+            "sections.video.rateControlLabel",
+            known_as,
+        ),
+        make.slider("video_bitrate", "sections.video.bitrateLabel"),
+        make.slider("video_crf", "sections.video.crfLabel"),
+        make.slider("jpeg_quality", "sections.video.jpegQualityLabel"),
+        make.switch(
+            "video_streaming_mode",
+            "sections.video.streamingModeLabel",
+            "sections.video.streamingModeDetails",
+        ),
+        make.switch("use_cpu", "sections.video.useCpuLabel", ""),
+        make.switch(
+            "cpu_encode_threading",
+            "sections.video.cpuEncodeThreadingLabel",
+            "",
+        ),
+    ];
+    let still = [
+        make.switch(
+            "use_paint_over_quality",
+            "sections.video.usePaintOverQualityLabel",
+            "",
+        ),
+        make.switch(
+            "video_lossless_still",
+            "sections.video.losslessStillLabel",
+            "",
+        ),
+        make.slider("video_paintover_crf", "sections.video.paintoverCrfLabel"),
+        make.slider(
+            "video_paintover_burst_frames",
+            "sections.video.paintoverBurstLabel",
+        ),
+        make.slider(
+            "paint_over_jpeg_quality",
+            "sections.video.paintOverJpegQualityLabel",
+        ),
+    ];
+    let mut out: Vec<Node> = presets(make).into_iter().collect();
+    out.extend(make.card(
+        "format",
+        "settingsSections.format",
+        format.into_iter().flatten().collect(),
+    ));
+    out.extend(make.card(
+        "performance",
+        "settingsSections.performance",
+        performance.into_iter().flatten().collect(),
+    ));
+    out.extend(make.card(
+        "still",
+        "client.stillPicture",
+        still.into_iter().flatten().collect(),
+    ));
+    out
+}
+
+/// The transports the server offers, where there is a choice.
+fn transport(make: &Make<'_>) -> Option<Node> {
+    if !make.s.shown("transport") {
+        return None;
+    }
+    let now = match make.s.word("transport") {
+        word if word.is_empty() => match make.s.snapshot.transport {
+            crate::contract::TransportKind::WebSockets => "websockets".to_owned(),
+            crate::contract::TransportKind::WebRtc => "webrtc".to_owned(),
+        },
+        word => word,
+    };
+    let picks = make
+        .s
+        .device
+        .modes
+        .iter()
+        .map(|mode| {
+            let why = make
+                .s
+                .device
+                .barred
+                .get(mode)
+                .map_or("", |key| make.t.t(key));
+            make.pick(
+                format!("set:transport:{mode}"),
+                known_as(mode),
+                *mode == now,
+            )
+            .acting(Act::Set("transport", json!(mode)))
+            .disabled_if(!why.is_empty() && *mode != now)
+            .with_hint(why)
+            .sharing(96.0)
+        })
+        .collect();
+    make.choose("transport", make.words("streamingModeTitle"), picks)
+}
+
+/// What a preset sets, in short.
+fn summary(preset: &QualityPreset) -> String {
+    let rate = |kbps: u32| {
+        if kbps >= 1_000 {
+            format!("{}M", f64::from(kbps) / 1_000.0)
+        } else {
+            format!("{kbps}k")
+        }
+    };
+    [
+        preset
+            .chroma_444
+            .filter(|&on| on)
+            .map(|_| "4:4:4".to_owned()),
+        preset.ten_bit.filter(|&on| on).map(|_| "10-bit".to_owned()),
+        preset.video_bitrate_kbps.map(rate),
+        preset.crf.map(|crf| format!("CRF {crf}")),
+        preset.framerate.map(|fps| format!("{fps} fps")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" \u{b7} ")
+}
+
+/// The quality presets, or nothing without any.
+pub(super) fn presets(make: &Make<'_>) -> Option<Node> {
+    let mut picks = Vec::new();
+    for preset in &make.s.presets.presets {
+        let on = make.s.active_preset_id.as_ref() == Some(&preset.id);
+        picks.push(
+            make.pick(format!("preset:{}", preset.id), clean(&preset.label), on)
+                .with_sub(summary(preset))
+                .with_hint(clean(&preset.summary))
+                .with_icon(match picks.len() % 4 {
+                    0 => icon::SPARKLE,
+                    1 => icon::SLIDERS,
+                    2 => icon::WIFI,
+                    _ => icon::PLAY,
+                })
+                .sharing(150.0),
+        );
+    }
+    let choice = make.choose("preset", "", picks)?;
+    let mut card = make.card("presets", "presets.title", vec![choice])?;
+    card.width = crate::tree::Width::Full;
+    Some(card)
+}
+
+/// The desktop's size, what is shown of it, and its second screen.
+pub(super) fn display(make: &Make<'_>) -> Vec<Node> {
+    let mut shown: Vec<Node> = [
+        make.select("scaling_dpi", "sections.screen.uiScalingLabel", |dpi| {
+            format!("{:.0}%", dpi.parse::<f64>().unwrap_or(96.0) / 96.0 * 100.0)
+        }),
+        make.switch("hidpi", "sections.screen.hidpiLabel", ""),
+        make.switch("anti_aliasing", "sections.screen.antiAliasingLabel", ""),
+        make.switch(
+            "force_aligned_resolution",
+            "sections.screen.forceAlignedResolutionLabel",
+            "sections.screen.forceAlignedResolutionDetails",
+        ),
+        make.switch(
+            "hide_on_blur",
+            "sections.screen.hideOnBlurLabel",
+            "sections.screen.hideOnBlurTitle",
+        ),
+        make.switch(
+            "use_browser_cursors",
+            "sections.screen.useNativeCursorStylesLabel",
+            "",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if make.s.renderable().second_screen && !make.s.is_secondary_display {
+        shown.push(
+            Node::button(
+                "display2:open_picker",
+                make.words("sections.screen.addScreenButton"),
+                Act::named("display2:open_picker"),
+            )
+            .with_hint(make.t.t("sections.screen.addScreenTitle"))
+            .with_icon(icon::MONITOR),
+        );
+    }
+    let mut size = Vec::new();
+    if make.s.shown("resolution") {
+        size.push(resolution(make));
+    }
+    size.extend(make.switch(
+        "scaleLocallyManual",
+        "sections.screen.scaleLocallyLabel",
+        "",
+    ));
+    let mut out: Vec<Node> = make
+        .card("display", "settingsSections.display", shown)
+        .into_iter()
+        .collect();
+    out.extend(
+        make.card("resolution", "settingsSections.resolution", size)
+            .map(|card| {
+                let latest = &make.s.snapshot.telemetry;
+                if latest.width > 0 {
+                    card.with_sub(format!("{}x{}", latest.width, latest.height))
+                } else {
+                    card
+                }
+            }),
+    );
+    out
+}
+
+/// The sizes the desktop can be set to.
+fn resolution(make: &Make<'_>) -> Node {
+    let context = make.s.context();
+    let now = if context.manual_resolution {
+        format!("{}x{}", context.width, context.height)
+    } else {
+        String::new()
+    };
+    let window = make.words("sections.screen.resetButton");
+    let mut picks = vec![make.pick(
+        "set:resolution:auto".to_owned(),
+        window.clone(),
+        now.is_empty(),
+    )];
+    picks.extend(
+        RESOLUTIONS
+            .iter()
+            .map(|&size| make.pick(format!("set:resolution:{size}"), size, now == size)),
+    );
+    let value = if now.is_empty() { window } else { now };
+    make.list(
+        "list:resolution",
+        make.words("sections.screen.presetLabel"),
+        value,
+        picks,
+    )
+}
+
+/// The sound's quality and the devices it comes from and goes to.
+pub(super) fn audio(make: &Make<'_>) -> Vec<Node> {
+    let r = make.s.renderable();
+    let mut quality = Vec::new();
+    if r.audio_toggle {
+        quality.extend(make.slider("audio_volume", "audio.volume"));
+        quality.extend(make.switch("audio_muted", "audio.mute", ""));
+    }
+    quality.extend(make.slider("audio_bitrate", "sections.audio.bitrateLabel"));
+    let mut out: Vec<Node> = make
+        .card("quality", "settingsSections.quality", quality)
+        .into_iter()
+        .collect();
+    out.extend(make.card("devices", "settingsSections.devices", devices(make)));
+    out
+}
+
+/// The pickers of the microphone and the speakers.
+pub(super) fn devices(make: &Make<'_>) -> Vec<Node> {
+    let held = &make.s.audio_devices;
+    let default = make.words("audio.defaultDevice");
+    let picker = |kind: &str, name: &str, list: &[crate::state::AudioDeviceEntry], now: &str| {
+        let mut picks: Vec<Node> = list
+            .iter()
+            .map(|d| {
+                make.pick(
+                    format!("set:audio_{kind}:{}", d.id),
+                    clean(&d.label),
+                    d.id == now,
+                )
+            })
+            .collect();
+        if !list.iter().any(|d| d.id == now) {
+            picks.insert(
+                0,
+                make.pick(format!("set:audio_{kind}:{now}"), default.clone(), true),
+            );
+        }
+        let value = list
+            .iter()
+            .find(|d| d.id == now)
+            .map_or_else(|| default.clone(), |d| clean(&d.label));
+        make.list(
+            &format!("list:audio_{kind}"),
+            make.words(name),
+            value,
+            picks,
+        )
+    };
+    let mut out = Vec::new();
+    if make.s.shown("audio_input") {
+        out.push(
+            picker(
+                "input",
+                "sections.audio.inputLabel",
+                &held.inputs,
+                &held.selected_input,
+            )
+            .with_icon(icon::MIC),
+        );
+    }
+    if make.s.device.speakers {
+        out.push(
+            picker(
+                "output",
+                "sections.audio.outputLabel",
+                &held.outputs,
+                &held.selected_output,
+            )
+            .with_icon(icon::SPEAKER),
+        );
+    } else {
+        out.push(Node::text(
+            "audio:no_output_choice",
+            make.t.t("sections.audio.outputNotSupported"),
+            crate::tree::Prose::Body,
+        ));
+    }
+    out
+}
+
+/// The streams as buttons that stay down while they run.
+pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
+    use crate::contract::StreamKind::{Audio, Gamepad, Microphone, Video};
+    let r = make.s.renderable();
+    if !r.core_buttons || make.s.is_secondary_display {
+        return Vec::new();
+    }
+    let on = |key: &str| make.s.on(key);
+    let mut out = Vec::new();
+    let mut add = |shown: bool, id: &str, name: &str, on: bool, mark: &'static str, act: Act| {
+        if shown {
+            out.push(
+                Node::chip(id, make.words(name), on, act)
+                    .with_icon(mark)
+                    .sharing(76.0),
+            );
+        }
+    };
+    let video = on("video_enabled");
+    add(
+        r.video_toggle,
+        "stream:video",
+        "settingsTabs.video",
+        video,
+        icon::VIDEO,
+        Act::Stream(Video, !video),
+    );
+    let audio = on("audio_enabled");
+    add(
+        r.audio_toggle,
+        "stream:audio",
+        "settingsTabs.audio",
+        audio,
+        icon::SPEAKER,
+        Act::Stream(Audio, !audio),
+    );
+    let mic = on("microphone_enabled");
+    add(
+        r.microphone_toggle,
+        "stream:microphone",
+        "client.microphone",
+        mic,
+        icon::MIC,
+        Act::Stream(Microphone, !mic),
+    );
+    let webcam = r.webcam_toggle && make.s.device.webcam;
+    add(
+        webcam,
+        "stream:webcam",
+        "topMenu.webcam",
+        on("webcam_enabled"),
+        icon::CAMERA,
+        Act::Flip("webcam_enabled"),
+    );
+    let pad = on("gamepad_enabled");
+    add(
+        r.gamepad_toggle,
+        "stream:gamepad",
+        "client.gamepad",
+        pad,
+        icon::GAMEPAD,
+        Act::Stream(Gamepad, !pad),
+    );
+    out
+}
+
+/// A slider that belongs to no setting.
+pub(super) fn track(id: &str, name: String, at: f32, step: f32, value: String) -> Node {
+    Node::new(
+        id,
+        name,
+        What::Slider {
+            at: at.clamp(0.0, 1.0),
+            step,
+            value,
+        },
+    )
+    .acting(Act::named(id))
+}

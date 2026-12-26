@@ -1,0 +1,61 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/**
+ * The Rust interface as a layout of the dashboard: it draws on a canvas of its
+ * own, and reads and changes the state every other layout does.
+ * @module
+ */
+import * as React from "react";
+import { useTheme } from "@/components/ui/theme-provider";
+import { TOUCH_GAMEPAD_HOST_DIV_ID, useDashboard } from "@/state/dashboard";
+import { useHideOnBlur } from "@/state/hide-on-blur";
+import { useMediaPlayer, usePlayerChoices } from "@/state/media-player";
+import { useSettings } from "@/state/settings-context";
+import { mountRustUi, type MountedRustUi } from "./mount";
+
+/** Mounts the interface and hands it the state after every render. */
+export default function RustInterface() {
+  const place = React.useRef<HTMLDivElement>(null);
+  const [mounted, setMounted] = React.useState<MountedRustUi | null>(null);
+  const { resolvedTheme, setTheme } = useTheme();
+  const session = {
+    dashboard: useDashboard(),
+    settings: useSettings(),
+    hideOnBlur: useHideOnBlur(),
+    player: useMediaPlayer(),
+    players: usePlayerChoices(),
+    dark: resolvedTheme === "dark",
+    setTheme,
+  };
+
+  React.useEffect(() => {
+    if (!place.current) return undefined;
+    let gone = false;
+    let held: MountedRustUi | null = null;
+    mountRustUi(place.current).then((made) => {
+      if (gone) {
+        made.dispose();
+        return;
+      }
+      held = made;
+      setMounted(made);
+    }).catch((err: unknown) => { console.error("The Rust interface did not start:", err); });
+    return () => {
+      gone = true;
+      held?.dispose();
+    };
+  }, []);
+
+  // The interface tells apart what changed; a render without a change costs it a comparison.
+  React.useEffect(() => { mounted?.update(session); });
+
+  return (
+    <div ref={place}>
+      <div id={TOUCH_GAMEPAD_HOST_DIV_ID} />
+    </div>
+  );
+}

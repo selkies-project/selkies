@@ -1,0 +1,377 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+//! What the interface offers over a session, described once for every look.
+//!
+//! Each module describes panels as [`Node`]s from the [`UiState`]: [`stream`] the settings of the
+//! stream, [`session`] what the session itself has, [`quick`] what a look keeps in reach
+//! beside them, [`dialogs`] what opens over them, and [`hub`] what there is before a session. A panel lists only what does something here and now ([`crate::rules`]), and a card
+//! with nothing in it is left out.
+
+pub mod dialogs;
+pub mod hub;
+pub mod quick;
+pub mod session;
+pub mod stream;
+
+use serde_json::json;
+
+use crate::contract::SessionRole;
+use crate::i18n::Translator;
+use crate::icons::ui as icon;
+use crate::state::UiState;
+use crate::tree::{Act, Node, Tone, What};
+
+/// One of the views the panels are split over.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum View {
+    /// The picture's encoding.
+    Video,
+    /// The desktop's size and how it is shown.
+    Display,
+    /// Sound and its devices.
+    Audio,
+    /// Gamepads, touch, keyboard, and pointer.
+    Input,
+    /// What the session has besides its picture, and how the interface looks.
+    Session,
+    /// The stream's figures.
+    Stats,
+}
+
+impl View {
+    /// Every view, in the order of their tabs.
+    pub const ALL: [View; 6] = [
+        View::Video,
+        View::Display,
+        View::Audio,
+        View::Input,
+        View::Session,
+        View::Stats,
+    ];
+
+    /// The key of its name and its mark.
+    const fn title(self) -> (&'static str, &'static str) {
+        match self {
+            View::Video => ("settingsTabs.video", icon::PLAY),
+            View::Display => ("settingsSections.display", icon::MONITOR),
+            View::Audio => ("settingsTabs.audio", icon::SPEAKER),
+            View::Input => ("category.input", icon::GAMEPAD),
+            View::Session => ("client.session", icon::WRENCH),
+            View::Stats => ("sections.stats.title", icon::ACTIVITY),
+        }
+    }
+
+    /// Whether the server and the session's role leave it anything to show.
+    fn shown(self, state: &UiState) -> bool {
+        let r = state.renderable();
+        let controls = state.snapshot.role != SessionRole::Viewer;
+        match self {
+            View::Video => controls && r.video_settings,
+            View::Display => controls && r.screen_settings,
+            View::Audio => controls && r.audio_settings,
+            View::Input => controls,
+            View::Session => true,
+            View::Stats => r.stats,
+        }
+    }
+
+    /// The views there are now, each with its place in [`View::ALL`].
+    pub fn available(state: &UiState) -> Vec<(usize, View)> {
+        View::ALL
+            .into_iter()
+            .enumerate()
+            .filter(|(_, view)| view.shown(state))
+            .collect()
+    }
+
+    /// The view that shows: the one picked, or the first there is.
+    pub fn current(state: &UiState) -> View {
+        let views = Self::available(state);
+        views
+            .iter()
+            .find(|(at, _)| *at == state.active_tab)
+            .or(views.first())
+            .map_or(View::Session, |(_, view)| *view)
+    }
+
+    /// Its cards.
+    pub fn cards(self, state: &UiState) -> Vec<Node> {
+        let make = Make::new(state);
+        match self {
+            View::Video => stream::video(&make),
+            View::Display => stream::display(&make),
+            View::Audio => stream::audio(&make),
+            View::Input => session::input(&make),
+            View::Session => session::session(&make),
+            View::Stats => session::stats(&make),
+        }
+    }
+}
+
+/// The tabs of the views there are.
+pub fn tabs(state: &UiState) -> Vec<Node> {
+    let t = state.translator();
+    let current = View::current(state);
+    View::available(state)
+        .into_iter()
+        .map(|(at, view)| {
+            let (name, mark) = view.title();
+            Node::new(
+                format!("tab:{at}"),
+                t.t(name),
+                What::Tab {
+                    on: view == current,
+                },
+            )
+            .with_icon(mark)
+            .acting(Act::named(format!("tab:{at}")))
+            .sharing(44.0)
+        })
+        .collect()
+}
+
+/// Makes the nodes of one state in its language.
+pub struct Make<'a> {
+    /// The state described.
+    pub s: &'a UiState,
+    /// Its language.
+    pub t: Translator,
+}
+
+impl<'a> Make<'a> {
+    /// The maker of `state`'s nodes.
+    pub const fn new(state: &'a UiState) -> Self {
+        Self {
+            s: state,
+            t: state.translator(),
+        }
+    }
+
+    /// The string `key` names, without the colon a form's label ends in.
+    fn words(&self, key: &str) -> String {
+        self.t.tl(key)
+    }
+
+    /// A card, or nothing where `rows` is empty.
+    fn card(&self, id: &str, title: &str, rows: Vec<Node>) -> Option<Node> {
+        (!rows.is_empty()).then(|| Node::card(format!("card:{id}"), self.words(title), rows))
+    }
+
+    /// The switch of a setting, where it shows.
+    fn switch(&self, key: &'static str, name: &str, hint: &str) -> Option<Node> {
+        if !self.s.shown(key) {
+            return None;
+        }
+        let fixed = self.s.fixed(key);
+        let hint = fixed.unwrap_or(hint);
+        Some(
+            Node::new(
+                format!("set:{key}"),
+                self.t.name(name),
+                What::Switch { on: self.s.on(key) },
+            )
+            .acting(Act::Flip(key))
+            .with_hint(if hint.is_empty() { "" } else { self.t.t(hint) })
+            .disabled_if(fixed.is_some())
+            .sharing(230.0),
+        )
+    }
+
+    /// The slider of a setting, where it shows.
+    fn slider(&self, key: &'static str, name: &str) -> Option<Node> {
+        if !self.s.shown(key) {
+            return None;
+        }
+        let stops = self.s.stops(key).len().max(2);
+        Some(
+            Node::new(
+                format!("set:{key}"),
+                self.t.name(name),
+                What::Slider {
+                    at: self.s.slide(key),
+                    step: 1.0 / (stops - 1) as f32,
+                    value: self.s.figure(key),
+                },
+            )
+            .acting(Act::Slide(key))
+            .disabled_if(self.s.fixed(key).is_some()),
+        )
+    }
+
+    /// The picks of a setting, each with its word as `label` words it.
+    fn picks(&self, key: &'static str, now: &str, label: impl Fn(&str) -> String) -> Vec<Node> {
+        self.s
+            .choices(key)
+            .iter()
+            .map(|word| {
+                let value = if key == "scaling_dpi" {
+                    word.parse::<u32>()
+                        .map_or_else(|_| json!(word), |dpi| json!(dpi))
+                } else {
+                    json!(word)
+                };
+                let what = What::Pick {
+                    on: word == now,
+                    sub: String::new(),
+                };
+                Node::new(format!("set:{key}:{word}"), label(word), what)
+                    .acting(Act::Set(key, value))
+                    .sharing(58.0)
+            })
+            .collect()
+    }
+
+    /// A setting picked from a few, all in sight.
+    fn choice(
+        &self,
+        key: &'static str,
+        name: &str,
+        label: impl Fn(&str) -> String,
+    ) -> Option<Node> {
+        if !self.s.shown(key) {
+            return None;
+        }
+        let mut node = Node::new(format!("choice:{key}"), self.t.name(name), What::Choice);
+        node.children = self.picks(key, &self.s.word(key), label);
+        (node.children.len() > 1).then_some(node)
+    }
+
+    /// A setting picked from a list that opens.
+    fn select(
+        &self,
+        key: &'static str,
+        name: &str,
+        label: impl Fn(&str) -> String,
+    ) -> Option<Node> {
+        if !self.s.shown(key) {
+            return None;
+        }
+        let now = if key == "scaling_dpi" {
+            format!("{:.0}", self.s.number(key))
+        } else {
+            self.s.word(key)
+        };
+        let picks = self.picks(key, &now, &label);
+        let fixed = self.s.fixed(key);
+        (picks.len() > 1).then(|| {
+            self.list(
+                &format!("list:{key}"),
+                self.t.name(name),
+                label(&now),
+                picks,
+            )
+            .disabled_if(fixed.is_some())
+            .with_hint(fixed.map_or("", |why| self.t.t(why)))
+        })
+    }
+
+    /// One of many, whose list opens on a press.
+    fn list(
+        &self,
+        id: &str,
+        name: impl Into<String>,
+        value: impl Into<String>,
+        picks: Vec<Node>,
+    ) -> Node {
+        let mut node = Node::new(
+            id,
+            name,
+            What::Select {
+                value: value.into(),
+            },
+        )
+        .acting(Act::List(id.to_owned()))
+        .sharing(230.0);
+        node.children = picks
+            .into_iter()
+            .map(|pick| Node {
+                width: crate::tree::Width::Full,
+                ..pick
+            })
+            .collect();
+        node
+    }
+
+    /// One pick of a choice that is not a setting's, by the shared dispatcher's name for it.
+    fn pick(&self, id: String, name: impl Into<String>, on: bool) -> Node {
+        let act = Act::named(id.clone());
+        Node::new(
+            id,
+            name,
+            What::Pick {
+                on,
+                sub: String::new(),
+            },
+        )
+        .acting(act)
+        .sharing(72.0)
+    }
+
+    /// A choice of `picks`, or nothing where there is nothing to choose.
+    fn choose(&self, id: &str, name: impl Into<String>, picks: Vec<Node>) -> Option<Node> {
+        (picks.len() > 1).then(|| Node {
+            children: picks,
+            ..Node::new(format!("choice:{id}"), name, What::Choice)
+        })
+    }
+}
+
+/// An encoder, codec, or mode in the letters it is known by.
+pub fn known_as(word: &str) -> String {
+    match word {
+        "h264enc" | "h264" | "x264enc" => "H.264",
+        "h265enc" | "h265" => "H.265",
+        "vp8enc" | "vp8" => "VP8",
+        "vp9enc" | "vp9" => "VP9",
+        "av1enc" | "av1" => "AV1",
+        "jpeg" => "JPEG",
+        "mjpeg" => "MJPEG",
+        "cbr" => "CBR",
+        "crf" => "CRF",
+        "vbr" => "VBR",
+        "websockets" => "WebSocket",
+        "webrtc" => "WebRTC",
+        "webtransport" => "WebTransport",
+        other => return crate::tree::clean(other),
+    }
+    .to_owned()
+}
+
+/// The buttons that leave the session.
+pub fn leaving(state: &UiState) -> Vec<Node> {
+    if state.snapshot.role == SessionRole::Viewer {
+        Vec::new()
+    } else {
+        leave(&Make::new(state))
+    }
+}
+
+/// The button that ends the session, or leaves it for the hub where there is one.
+fn leave(make: &Make<'_>) -> Vec<Node> {
+    let mut out = Vec::new();
+    if make.s.snapshot.capabilities.supports_sealskin_hub {
+        out.push(
+            Node::button(
+                "session:return_hub",
+                make.words("hub.title"),
+                Act::named("session:return_hub"),
+            )
+            .with_icon(icon::GRID)
+            .sharing(120.0),
+        );
+    }
+    out.push(
+        Node::button(
+            "disconnect",
+            make.words("hub.disconnect"),
+            Act::named("disconnect"),
+        )
+        .with_icon(icon::POWER)
+        .with_tone(Tone::Danger)
+        .sharing(120.0),
+    );
+    out
+}

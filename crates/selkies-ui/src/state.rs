@@ -25,8 +25,7 @@ use crate::contract::{
 };
 use crate::i18n::{Locale, Translator};
 use crate::presets::PresetCatalog;
-use crate::scroll::ScrollAxis;
-use crate::settings::{DPI_STOPS, ServerSettingState, SettingsStore};
+use crate::settings::{ServerSettingState, SettingsStore};
 
 /// Fixed ring-buffer sample capacity (10 minutes at 1 Hz) for [`TelemetryHistory`].
 pub const TELEMETRY_HISTORY_CAPACITY: usize = 600;
@@ -119,8 +118,6 @@ pub struct TelemetryTile {
 pub struct PipelineStage {
     /// Stage identifier (`"capture"`, `"encode"`, `"wire"`, `"decode"`, `"present"`).
     pub key: &'static str,
-    /// Short display label.
-    pub label: &'static str,
     /// Stage duration in milliseconds.
     pub duration_ms: f32,
 }
@@ -447,27 +444,22 @@ impl TelemetryHistory {
         [
             PipelineStage {
                 key: "capture",
-                label: "Capture",
                 duration_ms: latest.capture_ms,
             },
             PipelineStage {
                 key: "encode",
-                label: "Encode",
                 duration_ms: latest.encode_ms,
             },
             PipelineStage {
                 key: "wire",
-                label: "Wire",
                 duration_ms: latest.wire_ms,
             },
             PipelineStage {
                 key: "decode",
-                label: "Decode",
                 duration_ms: latest.decode_ms,
             },
             PipelineStage {
                 key: "present",
-                label: "Present",
                 duration_ms: latest.present_ms,
             },
         ]
@@ -864,15 +856,6 @@ impl HubTransition {
             lerp_i32(from.h, to.h).max(1),
         ))
     }
-
-    /// Returns the Hub layer opacity (`0.0..=1.0`) for the current zoom transition state.
-    pub fn hub_opacity(&self) -> f32 {
-        match self.kind {
-            HubTransitionKind::Idle => 1.0,
-            HubTransitionKind::ZoomIn => (1.0 - self.eased_progress()).clamp(0.0, 1.0),
-            HubTransitionKind::ZoomOut => self.eased_progress().clamp(0.0, 1.0),
-        }
-    }
 }
 
 /// Complete state of the native Session Hub launcher.
@@ -882,13 +865,8 @@ pub struct HubState {
     pub saved_hosts: Vec<SavedHost>,
     /// Configured SealSkin workspace, when linked.
     pub sealskin: Option<SealSkinWorkspace>,
-    /// Currently highlighted list or card index for keyboard/gamepad navigation.
-    pub selected_index: usize,
     /// Active hub navigation tab.
     pub active_tab: HubTab,
-    /// Live search query or pasted quick-launch URL typed into the Session Hub filter bar.
-    #[serde(default)]
-    pub search_query: String,
     /// Active GPU zoom-in / zoom-out transition between a Hub card and a live streaming session.
     #[serde(skip)]
     pub transition: HubTransition,
@@ -909,8 +887,11 @@ pub enum ToastLevel {
     Error,
 }
 
+/// How many notices show at once.
+const MOST_TOASTS: usize = 4;
+
 /// Transient toast notification queued for display by the active UI shell.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Toast {
     /// Monotonic toast identifier.
     pub id: u64,
@@ -920,40 +901,56 @@ pub struct Toast {
     pub message: String,
     /// Remaining display lifetime in milliseconds.
     pub ttl_ms: u32,
+    /// What can be done about it: the key of the button's name, and what it does.
+    #[serde(default)]
+    pub offer: Option<(String, UiCommand)>,
 }
 
-/// Active modal dialog overlay presented above the current UI shell.
+/// The dialog that is open over the interface.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModalKind {
-    /// No modal overlay is open.
+    /// None.
     #[default]
     None,
-    /// Remote file browser and transfer manager.
+    /// The session's files.
     Files,
-    /// Native or portal file selection dialog.
-    FileDialog,
-    /// Printed document queue and print dialog.
-    Print,
-    /// Remote desktop application launcher.
+    /// The apps that can be put into the session.
     Apps,
-    /// Pelorus desktop agent dialog.
-    Pelorus,
-    /// Keyboard-driven Command Palette control search.
+    /// Finding a control by its name.
     CommandPalette,
-    /// Session diagnostics viewer and JSON exporter.
+    /// The stream's figures and settings as text.
     Diagnostics,
-    /// Pairing QR code display or camera scan modal.
-    PairQr,
-    /// Quality preset picker modal.
-    Presets,
 }
 
-/// Default WebSockets encoder list offered before the server advertises its `encoder` allow-list.
-const DEFAULT_WS_ENCODERS: [&str; 6] = ["h264enc", "h265enc", "vp8enc", "vp9enc", "av1enc", "jpeg"];
+/// A file, or a place for one, that an application in the session asks for.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilePrompt {
+    /// The dialog's name, which its answer carries.
+    pub id: String,
+    /// Whether a file is to be saved rather than opened.
+    pub save: bool,
+    /// Whether a folder is asked for.
+    pub directory: bool,
+    /// Whether several may be picked.
+    pub multiple: bool,
+    /// The name the file would be saved under.
+    pub name: String,
+}
 
-/// Default WebRTC encoder list offered before the server advertises its `encoder` allow-list.
-const DEFAULT_WEBRTC_ENCODERS: [&str; 5] = ["h264enc", "h265enc", "vp8enc", "vp9enc", "av1enc"];
+/// The field that is written in.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Editing {
+    /// The field's id.
+    pub id: String,
+    /// Where the caret is, in bytes from the start of the text.
+    pub caret: usize,
+    /// Where the selection started, the caret's place where nothing is selected.
+    pub anchor: usize,
+    /// What an input method is still composing at the caret.
+    pub composing: String,
+}
 
 /// Derived UI visibility and capability flags mirroring Selkies' `computeRenderableSettings`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -994,8 +991,6 @@ pub struct RenderableFlags {
     pub trackpad: bool,
     /// Whether the on-screen keyboard trigger button is shown.
     pub keyboard_button: bool,
-    /// Whether soft action buttons are shown.
-    pub soft_buttons: bool,
     /// Whether core media toggle buttons are shown.
     pub core_buttons: bool,
     /// Whether keyboard shortcut buttons are shown.
@@ -1004,8 +999,6 @@ pub struct RenderableFlags {
     pub gamepads: bool,
     /// Whether the primary UI chrome and activator are shown.
     pub chrome: bool,
-    /// Whether the idle connection health indicator is shown.
-    pub connection_indicator: bool,
     /// Whether remote MPRIS media player controls are enabled.
     pub media: bool,
     /// Whether virtual-machine power controls are available.
@@ -1112,18 +1105,6 @@ pub struct ActivatorState {
     /// `true` while a pointer drag gesture is active on the activator.
     #[serde(skip)]
     pub dragging: bool,
-    /// `true` once the active pointer drag exceeded the click-vs-drag threshold.
-    #[serde(skip)]
-    pub drag_moved: bool,
-    /// Pointer coordinates `[x, y]` where the current drag began.
-    #[serde(skip)]
-    pub drag_start: [f32; 2],
-    /// Activator center coordinates `[x, y]` in logical pixels when the drag began.
-    #[serde(skip)]
-    pub drag_origin_px: [f32; 2],
-    /// Most recently rendered bounding rectangle `[x, y, w, h]` of the activator.
-    #[serde(skip)]
-    pub last_rect: [f32; 4],
 }
 
 impl Default for ActivatorState {
@@ -1137,10 +1118,6 @@ impl Default for ActivatorState {
             idle_ms: 0,
             visibility: 1.0,
             dragging: false,
-            drag_moved: false,
-            drag_start: [0.0; 2],
-            drag_origin_px: [0.0; 2],
-            last_rect: [0.0; 4],
         }
     }
 }
@@ -1233,16 +1210,6 @@ impl ActivatorState {
         matches!(edge, ActivatorEdge::Left | ActivatorEdge::Right)
     }
 
-    /// Determines which viewport edge to snap the activator to from normalized safe-area
-    /// coordinates `(x_frac, y_frac)`.
-    ///
-    /// Coordinates within the left (`< 0.12`), right (`> 0.88`), top (`< 0.12`), or bottom
-    /// (`> 0.88`) bands snap to the nearest matching edge; interior positions stay
-    /// [`ActivatorEdge::Free`].
-    pub fn snap_edge_from_position(x_frac: f32, y_frac: f32) -> ActivatorEdge {
-        Self::snap_edge_with_bands(x_frac, y_frac, 0.12, 0.12)
-    }
-
     /// Determines which viewport edge to snap the activator to given explicit safe-area pixel
     /// dimensions `(safe_w, safe_h)`, ensuring a consistent minimum `48 px` magnetic snap band on
     /// wide desktop monitors as well as narrow phones.
@@ -1329,15 +1296,6 @@ pub struct StatsOverlayState {
     /// `true` while the user is dragging the stats overlay header.
     #[serde(skip)]
     pub dragging: bool,
-    /// Pointer offset `[dx, dy]` from the overlay origin captured at drag start.
-    #[serde(skip)]
-    pub drag_offset: [f32; 2],
-    /// Most recently rendered drag-handle rectangle `[x, y, w, h]`.
-    #[serde(skip)]
-    pub last_header_rect: [f32; 4],
-    /// Most recently rendered full overlay bounding rectangle `[x, y, w, h]`.
-    #[serde(skip)]
-    pub last_rect: [f32; 4],
 }
 
 impl Default for StatsOverlayState {
@@ -1347,9 +1305,6 @@ impl Default for StatsOverlayState {
             x_frac: 0.02,
             y_frac: 0.03,
             dragging: false,
-            drag_offset: [0.0; 2],
-            last_header_rect: [0.0; 4],
-            last_rect: [0.0; 4],
         }
     }
 }
@@ -1382,6 +1337,9 @@ pub struct StreamPipelineInfo {
 pub struct MediaPlayerInfo {
     /// Stable player bus or instance identifier.
     pub id: String,
+    /// Whether it is the current one because the user picked it.
+    #[serde(default)]
+    pub picked: bool,
     /// Playback state (`"playing"`, `"paused"`, or `"stopped"`).
     pub state: String,
     /// Current track title.
@@ -1461,21 +1419,9 @@ pub struct FilesState {
     /// Whether hidden dot-prefixed entries are shown.
     #[serde(default)]
     pub show_hidden: bool,
-    /// When `true`, renders directory entries as a card grid instead of a details list.
-    #[serde(default)]
-    pub grid_view: bool,
-    /// Case-insensitive filename search query typed inside the Files modal.
-    #[serde(default)]
-    pub search_query: String,
     /// Whether the inline new-folder creation bar is currently open.
     #[serde(default)]
     pub new_folder_open: bool,
-    /// Current folder name typed into the inline new-folder bar.
-    #[serde(default)]
-    pub new_folder_name: String,
-    /// Row or page scroll offset inside the directory listing.
-    #[serde(default)]
-    pub scroll_offset: usize,
 }
 
 /// Single remote desktop application entry advertised by the server apps catalog.
@@ -1556,15 +1502,9 @@ pub struct AppsState {
     /// When `true`, limits the catalog view to installed applications only.
     #[serde(default)]
     pub installed_only: bool,
-    /// Case-insensitive search query typed inside the Apps modal.
-    #[serde(default)]
-    pub search_query: String,
     /// Canonical name of the currently opened application detail view, if any.
     #[serde(default)]
     pub selected_app: Option<String>,
-    /// Row scroll offset inside the Apps catalog grid.
-    #[serde(default)]
-    pub scroll_offset: usize,
 }
 
 /// Decoded straight-alpha RGBA8 application icon stored for GPU texture upload.
@@ -1698,34 +1638,6 @@ impl Default for ScreenPlacementState {
     }
 }
 
-/// Single selectable option inside an open floating [`DropdownState`] popover.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DropdownOption {
-    /// Wire/setting value emitted when selected.
-    pub value: String,
-    /// Primary human-readable label.
-    pub label: String,
-    /// Optional right-aligned secondary metadata tag.
-    pub detail: Option<String>,
-    /// Whether the option is currently disabled.
-    pub disabled: bool,
-}
-
-/// Open floating dropdown menu anchored to a trigger control.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct DropdownState {
-    /// Setting or control key this dropdown updates (for example `"encoder"` or `"scaling_dpi"`).
-    pub setting_key: String,
-    /// Popover header title.
-    pub title: String,
-    /// Anchor trigger rectangle `[x, y, w, h]` in logical viewport pixels.
-    pub anchor: [f32; 4],
-    /// Selectable options shown in the popover list.
-    pub options: Vec<DropdownOption>,
-    /// Currently selected option value.
-    pub selected: String,
-}
-
 /// GPU-animated spring and hover motion state shared across all four shells and shared overlays.
 ///
 /// On CPU software surfaces, [`UiMotion::tick`] snaps every spring directly to its target and
@@ -1736,16 +1648,6 @@ pub struct UiMotion {
     pub open_spring: Spring,
     /// Activator hover glow (`0.0` resting -> `1.0` hovered; stiffness 320, damping 26).
     pub activator_hover: Spring,
-    /// Side/bottom drawer expansion (`0.0` -> `1.0`; stiffness 260, damping 26).
-    pub drawer_spring: Spring,
-    /// Modal dialog reveal (`0.0` -> `1.0`; stiffness 300, damping 26).
-    pub modal_spring: Spring,
-    /// Floating dropdown popover reveal (`0.0` -> `1.0`; stiffness 360, damping 28).
-    pub dropdown_spring: Spring,
-    /// Floating stats overlay reveal (`0.0` -> `1.0`; stiffness 260, damping 26).
-    pub stats_spring: Spring,
-    /// Active dashboard tab index (`0.0..4.0`) for sliding tab indicator pills.
-    pub tab_spring: Spring,
     /// Per-setting toggle thumb slide springs (`0.0` off -> `1.0` on).
     pub toggle_springs: BTreeMap<String, Spring>,
     /// Per-element hover glow springs (`0.0` resting -> `1.0` hovered).
@@ -1756,53 +1658,17 @@ pub struct UiMotion {
 
 impl Default for UiMotion {
     fn default() -> Self {
-        Self::new(false, false, false, false, 0)
-    }
-}
-
-impl UiMotion {
-    /// Creates a settled [`UiMotion`] matching the provided initial UI flags.
-    pub fn new(
-        dashboard_open: bool,
-        drawer_open: bool,
-        modal_open: bool,
-        stats_open: bool,
-        active_tab: usize,
-    ) -> Self {
         Self {
-            open_spring: Spring::with_tuning(if dashboard_open { 1.0 } else { 0.0 }, 240.0, 24.0),
+            open_spring: Spring::with_tuning(0.0, 240.0, 24.0),
             activator_hover: Spring::with_tuning(0.0, 320.0, 26.0),
-            drawer_spring: Spring::with_tuning(if drawer_open { 1.0 } else { 0.0 }, 260.0, 26.0),
-            modal_spring: Spring::with_tuning(if modal_open { 1.0 } else { 0.0 }, 300.0, 26.0),
-            dropdown_spring: Spring::with_tuning(0.0, 360.0, 28.0),
-            stats_spring: Spring::with_tuning(if stats_open { 1.0 } else { 0.0 }, 260.0, 26.0),
-            tab_spring: Spring::with_tuning(active_tab as f32, 300.0, 28.0),
             toggle_springs: BTreeMap::new(),
             hover_springs: BTreeMap::new(),
             pulse_secs: 0.0,
         }
     }
+}
 
-    /// Snaps every primary spring immediately to match `state` without triggering motion frames.
-    pub fn snap_to_flags(
-        &mut self,
-        dashboard_open: bool,
-        drawer_open: bool,
-        modal_open: bool,
-        dropdown_open: bool,
-        stats_open: bool,
-        active_tab: usize,
-    ) {
-        self.open_spring
-            .snap(if dashboard_open { 1.0 } else { 0.0 });
-        self.drawer_spring.snap(if drawer_open { 1.0 } else { 0.0 });
-        self.modal_spring.snap(if modal_open { 1.0 } else { 0.0 });
-        self.dropdown_spring
-            .snap(if dropdown_open { 1.0 } else { 0.0 });
-        self.stats_spring.snap(if stats_open { 1.0 } else { 0.0 });
-        self.tab_spring.snap(active_tab as f32);
-    }
-
+impl UiMotion {
     /// Returns the smooth thumb slide position (`0.0..=1.0`) for toggle `key`, falling back to
     /// `target_on` when no spring has been animated yet.
     pub fn toggle_value(&self, key: &str, target_on: bool) -> f32 {
@@ -1857,11 +1723,6 @@ impl UiMotion {
 
         moving |= self.open_spring.tick(dt, is_gpu);
         moving |= self.activator_hover.tick(dt, is_gpu);
-        moving |= self.drawer_spring.tick(dt, is_gpu);
-        moving |= self.modal_spring.tick(dt, is_gpu);
-        moving |= self.dropdown_spring.tick(dt, is_gpu);
-        moving |= self.stats_spring.tick(dt, is_gpu);
-        moving |= self.tab_spring.tick(dt, is_gpu);
 
         for spring in self.toggle_springs.values_mut() {
             moving |= spring.tick(dt, is_gpu);
@@ -1883,6 +1744,11 @@ impl UiMotion {
     }
 }
 
+/// One, for a scale nobody set.
+const fn one() -> f32 {
+    1.0
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -1895,8 +1761,82 @@ fn default_hub_transition_spring() -> Spring {
     Spring::with_tuning(0.0, 260.0, 26.0)
 }
 
-fn default_hub_tab_indicator_spring() -> Spring {
-    Spring::with_tuning(0.0, 320.0, 28.0)
+/// A figure, a row, or a meter of the stream as the page words it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Told {
+    /// Which it is.
+    pub key: String,
+    /// Its name, where it brings one.
+    #[serde(default)]
+    pub name: String,
+    /// What it reads.
+    pub value: String,
+    /// What there is to say of it.
+    #[serde(default)]
+    pub detail: String,
+    /// Whether it is as it should be, where that can be said.
+    #[serde(default)]
+    pub good: Option<bool>,
+    /// How much of a meter is full, from 0 to 1.
+    #[serde(default)]
+    pub share: Option<f32>,
+}
+
+/// The stream's figures as the page gathers and words them for all its layouts.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PageFigures {
+    /// What the stream runs on.
+    pub rows: Vec<Told>,
+    /// Its figures.
+    pub tiles: Vec<Told>,
+    /// The host's load.
+    pub meters: Vec<Told>,
+}
+
+/// What the host's device can do and is, which decides what some settings offer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Device {
+    /// Whether the host is a page in a browser.
+    pub browser: bool,
+    /// Whether it is a Mac.
+    pub macos: bool,
+    /// Physical pixels per logical one.
+    pub density: f64,
+    /// The display's refresh in whole frames per second, once measured.
+    pub refresh: Option<u32>,
+    /// The transports the server offers, as the `transport` setting names them.
+    pub modes: Vec<String>,
+    /// Those of [`Self::modes`] this device cannot use, each with the key of the string that says why.
+    pub barred: BTreeMap<String, String>,
+    /// Whether it shows a 4:4:4 picture of the stream's codec.
+    pub full_color: bool,
+    /// Whether it shows a 10-bit picture of the stream's codec.
+    pub ten_bit: bool,
+    /// Whether it can send a webcam.
+    pub webcam: bool,
+    /// Whether it lets the speakers be chosen.
+    pub speakers: bool,
+    /// Whether it is used by touch.
+    pub touch: bool,
+}
+
+impl Default for Device {
+    fn default() -> Self {
+        Self {
+            browser: false,
+            macos: false,
+            density: 1.0,
+            refresh: None,
+            modes: vec!["websockets".to_owned(), "webrtc".to_owned()],
+            barred: BTreeMap::new(),
+            full_color: true,
+            ten_bit: true,
+            webcam: true,
+            speakers: true,
+            touch: false,
+        }
+    }
 }
 
 /// Root unified UI state shared by TACTILE, AURA, VECTOR-01, PULSE, and the Session Hub.
@@ -1912,7 +1852,7 @@ pub struct UiState {
     pub presets: PresetCatalog,
     /// Identifier of the currently applied quality preset, if any.
     pub active_preset_id: Option<String>,
-    /// Server policy flags, client overrides, and debounced setting queue.
+    /// Server policy flags, and client overrides.
     pub settings: SettingsStore,
     /// 600-sample ring buffer of live stream telemetry.
     pub telemetry: TelemetryHistory,
@@ -1920,8 +1860,6 @@ pub struct UiState {
     pub viewer_grants: Vec<ViewerGrantEntry>,
     /// Live session recording status.
     pub recording: RecordingState,
-    /// Active performance overlay verbosity level.
-    pub perf_osd: PerfOsdLevel,
     /// Active virtual touch-gamepad layout profile.
     pub touch_gamepad: TouchGamepadProfile,
     /// Whether dark theme styling is enabled.
@@ -1934,8 +1872,6 @@ pub struct UiState {
     pub drawer_open: bool,
     /// Currently selected category tab index.
     pub active_tab: usize,
-    /// Current search filter text in the Command Palette or Knob Matrix.
-    pub palette_query: String,
     /// Native Session Hub state.
     pub hub: HubState,
     /// Currently open modal dialog, if any.
@@ -1944,6 +1880,36 @@ pub struct UiState {
     pub toasts: Vec<Toast>,
     /// Active display language.
     pub locale: Locale,
+    /// What the host's device can do.
+    #[serde(default)]
+    pub device: Device,
+    /// The media players there are to pick from.
+    #[serde(default)]
+    pub media_players: Vec<AudioDeviceEntry>,
+    /// The question that waits for its answer, or empty.
+    #[serde(default)]
+    pub asked: String,
+    /// The files applications in the session ask for, the first of which shows.
+    #[serde(default)]
+    pub file_prompts: Vec<FilePrompt>,
+    /// What stands in each field, by its id.
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
+    /// The field that is written in, if one is.
+    #[serde(skip)]
+    pub editing: Option<Editing>,
+    /// How much larger than usual the user wants text, 1 for as usual.
+    #[serde(default = "one")]
+    pub text_scale: f32,
+    /// The id of the choice whose list is open, or empty.
+    #[serde(default)]
+    pub open_list: String,
+    /// Whether the server finds this connection poor.
+    #[serde(default)]
+    pub poor_connection: bool,
+    /// The stream's figures as a page has them, or `None` in a native program, which has its own.
+    #[serde(default)]
+    pub told: Option<PageFigures>,
     /// Position and drag tracking for the shell activator handle.
     #[serde(default)]
     pub activator: ActivatorState,
@@ -1980,9 +1946,6 @@ pub struct UiState {
     /// Directional placement picker for launching `#display2`.
     #[serde(default)]
     pub screen_placement: ScreenPlacementState,
-    /// Active floating dropdown popover, if any.
-    #[serde(default)]
-    pub open_dropdown: Option<DropdownState>,
     /// Whether the Pelorus desktop assistant is enabled for this session.
     #[serde(default)]
     pub pelorus_enabled: bool,
@@ -1998,9 +1961,6 @@ pub struct UiState {
     /// Semantic identifier of the currently pointer-hovered interactive element, if any.
     #[serde(skip)]
     pub hovered_id: Option<String>,
-    /// Semantic identifier of the currently pointer-pressed interactive element, if any.
-    #[serde(skip)]
-    pub pressed_id: Option<String>,
     /// Cached RGBA8 application icon textures and pending GPU upload queue.
     #[serde(skip)]
     pub icon_textures: IconTextureCache,
@@ -2010,24 +1970,6 @@ pub struct UiState {
     /// Smooth GPU spring blending between Streaming (`0.0`) and Session Hub (`1.0`).
     #[serde(skip, default = "default_hub_transition_spring")]
     pub hub_transition: Spring,
-    /// Smooth GPU spring sliding the active Session Hub tab indicator across `0.0..=3.0`.
-    #[serde(skip, default = "default_hub_tab_indicator_spring")]
-    pub hub_tab_indicator: Spring,
-    /// Per-card hover and focus elevation springs (`0.0` resting ..= `1.0` lifted) inside the Hub.
-    #[serde(skip)]
-    pub hub_card_elevation: BTreeMap<String, Spring>,
-    /// Vertical kinetic scroll and rubber-band overscroll axis for the active shell body.
-    #[serde(skip)]
-    pub shell_scroll: ScrollAxis,
-    /// Vertical kinetic scroll and rubber-band overscroll axis for the Apps Catalog modal.
-    #[serde(skip)]
-    pub apps_scroll: ScrollAxis,
-    /// Vertical kinetic scroll and rubber-band overscroll axis for the File Manager modal.
-    #[serde(skip)]
-    pub files_scroll: ScrollAxis,
-    /// Vertical kinetic scroll and rubber-band overscroll axis for long dropdown popovers.
-    #[serde(skip)]
-    pub dropdown_scroll: ScrollAxis,
 }
 
 impl Default for UiState {
@@ -2058,18 +2000,26 @@ impl UiState {
                 file_name: None,
                 available: recording_available,
             },
-            perf_osd: PerfOsdLevel::Off,
             touch_gamepad: TouchGamepadProfile::Off,
             theme_dark: true,
             translucency: 85,
             dashboard_open: false,
             drawer_open: false,
             active_tab: 0,
-            palette_query: String::new(),
             hub: HubState::default(),
             modal: ModalKind::None,
             toasts: Vec::new(),
             locale: Locale::En,
+            device: Device::default(),
+            media_players: Vec::new(),
+            asked: String::new(),
+            file_prompts: Vec::new(),
+            fields: BTreeMap::new(),
+            editing: None,
+            text_scale: 1.0,
+            open_list: String::new(),
+            poor_connection: false,
+            told: None,
             activator: ActivatorState::default(),
             stats_overlay: StatsOverlayState::default(),
             stream_info: StreamPipelineInfo::default(),
@@ -2082,22 +2032,14 @@ impl UiState {
             audio_devices: AudioDevicesState::default(),
             clipboard: ClipboardState::default(),
             screen_placement: ScreenPlacementState::default(),
-            open_dropdown: None,
             pelorus_enabled: false,
             is_secondary_display: false,
             grab_shortcut: DEFAULT_GRAB_SHORTCUT.to_owned(),
             motion: UiMotion::default(),
             hovered_id: None,
-            pressed_id: None,
             icon_textures: IconTextureCache::default(),
             hub_images: HubImageCache::default(),
             hub_transition: Spring::with_tuning(0.0, 260.0, 26.0),
-            hub_tab_indicator: Spring::with_tuning(0.0, 320.0, 28.0),
-            hub_card_elevation: BTreeMap::new(),
-            shell_scroll: ScrollAxis::default(),
-            apps_scroll: ScrollAxis::default(),
-            files_scroll: ScrollAxis::default(),
-            dropdown_scroll: ScrollAxis::default(),
         }
     }
 
@@ -2291,17 +2233,6 @@ impl UiState {
         (img.width > 0 && img.height > 0 && img.rgba.len() == expected).then_some((tex_id, img))
     }
 
-    /// Marks every cached Hub logo and session preview texture for GPU re-upload after context
-    /// loss or restoration.
-    pub fn invalidate_hub_image_uploads(&mut self) {
-        self.hub_images.epoch = self.hub_images.epoch.saturating_add(1).max(1);
-        self.hub_images.pending_uploads.clear();
-        for (&tex_id, img) in &mut self.hub_images.textures {
-            img.uploaded_epoch = 0;
-            self.hub_images.pending_uploads.push(tex_id);
-        }
-    }
-
     /// Drains queued Hub logo and session screenshot textures into [`UiTextureUpload::Full`]
     /// records for the active GPU frame.
     pub fn drain_pending_hub_image_uploads(&mut self) -> Vec<UiTextureUpload> {
@@ -2333,48 +2264,13 @@ impl UiState {
         std::mem::take(&mut self.hub_images.pending_releases)
     }
 
-    /// Returns the smooth hover/focus elevation factor (`0.0..=1.0`) for Hub card `card_id`.
-    pub fn hub_card_elevation_value(&self, card_id: &str) -> f32 {
-        self.hub_card_elevation
-            .get(card_id)
-            .map_or(0.0, |spring| clamp_f32(spring.current, 0.0, 1.0))
-    }
-
-    /// Updates Hub card hover elevation spring targets so `active_card` rises toward `1.0` and
-    /// all other cards settle back to `0.0`.
-    pub fn set_hub_elevated_card(&mut self, active_card: Option<&str>) {
-        for (id, spring) in &mut self.hub_card_elevation {
-            let target = if active_card == Some(id.as_str()) {
-                1.0
-            } else {
-                0.0
-            };
-            spring.set_target(target);
-        }
-        if let Some(id) = active_card
-            && id.starts_with("hub:")
-        {
-            self.hub_card_elevation
-                .entry(id.to_owned())
-                .or_insert_with(|| Spring::with_tuning(0.0, 340.0, 26.0))
-                .set_target(1.0);
-        }
-    }
-
-    /// Advances Session Hub GPU springs (`hub_transition`, `hub_tab_indicator`, card elevation
-    /// springs, and the Hub <-> Session zoom transition) by `dt_ms`, returning `true` while any
-    /// GPU animation is still moving.
+    /// Moves the hub's coming and going, and the zoom between it and a session, on by `dt_ms`, and
+    /// returns whether either still moves.
     pub fn tick_hub_springs(&mut self, dt_ms: u32, is_gpu: bool) -> bool {
         let dt = dt_ms as f32;
         let mut moving = false;
         moving |= self.hub_transition.tick(dt, is_gpu);
-        moving |= self.hub_tab_indicator.tick(dt, is_gpu);
         moving |= self.hub.transition.tick(dt_ms, is_gpu);
-        for spring in self.hub_card_elevation.values_mut() {
-            moving |= spring.tick(dt, is_gpu);
-        }
-        self.hub_card_elevation
-            .retain(|_, spring| !(spring.is_settled() && spring.target == 0.0));
         is_gpu && moving
     }
 
@@ -2441,12 +2337,10 @@ impl UiState {
             gaming_mode: shown("ui_sidebar_show_gaming_mode"),
             trackpad: shown("ui_sidebar_show_trackpad"),
             keyboard_button: shown("ui_sidebar_show_keyboard_button"),
-            soft_buttons: shown("ui_sidebar_show_soft_buttons"),
             core_buttons: shown("ui_show_core_buttons"),
             shortcuts: shown("ui_sidebar_show_shortcuts"),
             gamepads: shown("ui_sidebar_show_gamepads"),
             chrome: shown("ui_show_sidebar"),
-            connection_indicator: shown("ui_show_connection_indicator"),
             media: shown("media_player"),
             machine: enabled_explicit("vm_controls"),
             pelorus: self.pelorus_enabled || enabled_explicit("pelorus"),
@@ -2466,93 +2360,9 @@ impl UiState {
         }
     }
 
-    /// Returns the ordered list of allowed encoder identifiers for the active transport.
-    pub fn allowed_encoders(&self) -> Vec<String> {
-        if let Some(allowed) = self
-            .settings
-            .server_setting("encoder")
-            .and_then(|s| s.allowed.as_ref())
-        {
-            let list: Vec<String> = allowed
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-            if !list.is_empty() {
-                return list;
-            }
-        }
-        match self.snapshot.transport {
-            TransportKind::WebRtc => DEFAULT_WEBRTC_ENCODERS
-                .iter()
-                .map(|&s| s.to_owned())
-                .collect(),
-            TransportKind::WebSockets => {
-                DEFAULT_WS_ENCODERS.iter().map(|&s| s.to_owned()).collect()
-            }
-        }
-    }
-
-    /// Returns the ordered list of allowed rate-control modes (`cbr`, `crf`, ...).
-    pub fn allowed_rate_controls(&self) -> Vec<String> {
-        if let Some(allowed) = self
-            .settings
-            .server_setting("rate_control_mode")
-            .and_then(|s| s.allowed.as_ref())
-        {
-            let list: Vec<String> = allowed
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-            if !list.is_empty() {
-                return list;
-            }
-        }
-        vec!["cbr".to_owned(), "crf".to_owned()]
-    }
-
-    /// Returns the ordered list of allowed desktop DPI scaling stops.
-    pub fn allowed_dpi_stops(&self) -> Vec<u32> {
-        if let Some(allowed) = self
-            .settings
-            .server_setting("scaling_dpi")
-            .and_then(|s| s.allowed.as_ref())
-        {
-            let list: Vec<u32> = allowed
-                .iter()
-                .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
-                .collect();
-            if !list.is_empty() {
-                return list;
-            }
-        }
-        DPI_STOPS.to_vec()
-    }
-
     /// Updates the live MPRIS media player state and pushes a `"Now Playing"` toast whenever an
     /// active playing track changes to a new non-empty title.
     pub fn update_media_player(&mut self, next: Option<MediaPlayerInfo>) {
-        if let Some(ref info) = next
-            && info.state.eq_ignore_ascii_case("playing")
-            && !info.title.trim().is_empty()
-        {
-            let track_changed = self.media_player.as_ref().is_none_or(|prev| {
-                prev.title != info.title
-                    || prev.artist != info.artist
-                    || !prev.state.eq_ignore_ascii_case("playing")
-            });
-            if track_changed {
-                let message = if info.artist.trim().is_empty() {
-                    format!("Now Playing: {}", info.title.trim())
-                } else {
-                    format!(
-                        "Now Playing: {} - {}",
-                        info.title.trim(),
-                        info.artist.trim()
-                    )
-                };
-                self.push_toast(ToastLevel::Info, message, 4200);
-            }
-        }
         self.media_player = next;
     }
 
@@ -2608,20 +2418,6 @@ impl UiState {
     pub fn replace_gamepads(&mut self, mut pads: Vec<GamepadSnapshot>) {
         pads.sort_by_key(|p| p.index);
         self.live_gamepads = pads;
-    }
-
-    /// Synchronizes this UI state with a fresh host [`SessionSnapshot`].
-    ///
-    /// Enforces [`ShellPolicy`] admission on the active shell and keeps recording availability and
-    /// active preset state aligned with the snapshot.
-    pub fn apply_snapshot(&mut self, snapshot: SessionSnapshot) {
-        self.shell_policy = snapshot.shell_policy.normalized();
-        self.active_shell = self.shell_policy.admit(snapshot.active_shell);
-        self.recording.active = snapshot.recording_active;
-        self.recording.available = snapshot.capabilities.supports_recording;
-        self.active_preset_id.clone_from(&snapshot.active_preset);
-        self.snapshot = snapshot;
-        self.snapshot.active_shell = self.active_shell;
     }
 
     /// Switches the active UI shell to `id` when permitted by [`ShellPolicy`].
@@ -2735,19 +2531,6 @@ impl UiState {
                 .any(|&preset| preset.eq_ignore_ascii_case(trimmed))
     }
 
-    /// Formats the active grab/release chord for section headers and status badges, annotating
-    /// non-preset user chords with a `"Custom:"` prefix.
-    pub fn grab_shortcut_badge(&self) -> String {
-        let trimmed = self.grab_shortcut.trim();
-        if trimmed.is_empty() {
-            DEFAULT_GRAB_SHORTCUT.to_owned()
-        } else if self.is_custom_grab_shortcut() {
-            format!("Custom: {trimmed}")
-        } else {
-            trimmed.to_owned()
-        }
-    }
-
     /// Updates [`UiState::grab_shortcut`] and client overrides unless locked by server policy,
     /// returning the outbound [`UiCommand::SetSetting`] command.
     pub fn set_grab_shortcut(&mut self, shortcut: &str) -> Option<UiCommand> {
@@ -2787,28 +2570,6 @@ impl UiState {
         })
     }
 
-    /// Replaces the server settings table and synchronizes mirrored state fields such as
-    /// [`UiState::grab_shortcut`].
-    pub fn apply_server_settings(&mut self, settings: BTreeMap<String, ServerSettingState>) {
-        self.settings.apply_server_settings(settings);
-        self.sync_grab_shortcut_from_settings();
-    }
-
-    /// Synchronizes [`UiState::grab_shortcut`] from the resolved `"grab_shortcut"` setting in
-    /// [`UiState::settings`].
-    pub fn sync_grab_shortcut_from_settings(&mut self) {
-        let ctx = crate::settings::ConditionalContext {
-            transport: self.snapshot.transport,
-            ..Default::default()
-        };
-        let resolved = self.settings.resolve("grab_shortcut", &ctx);
-        if let Some(val) = resolved.value.as_str().map(str::trim)
-            && !val.is_empty()
-        {
-            val.clone_into(&mut self.grab_shortcut);
-        }
-    }
-
     /// Returns `true` when the Session Hub should be shown instead of the active stream shell.
     ///
     /// Always `false` on hosts without hub support (such as browser WebAssembly builds). On native
@@ -2826,6 +2587,35 @@ impl UiState {
     /// Returns a [`Translator`] configured for the active [`UiState::locale`].
     pub const fn translator(&self) -> Translator {
         Translator::new(self.locale)
+    }
+
+    /// The stream's figures and settings, to hand to who looks for a fault. Neither the address nor
+    /// a name, a file, or what is on the clipboard is in it.
+    pub fn diagnostics(&self) -> Value {
+        const PRIVATE: [&str; 3] = ["token", "password", "ui_title"];
+        let settings: serde_json::Map<String, Value> = self
+            .settings
+            .server_settings()
+            .filter(|(key, _)| !PRIVATE.iter().any(|word| key.contains(word)))
+            .map(|(key, held)| {
+                (
+                    key.clone(),
+                    self.settings
+                        .client_override(key)
+                        .unwrap_or(&held.value)
+                        .clone(),
+                )
+            })
+            .collect();
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "status": self.snapshot.status,
+            "transport": self.snapshot.transport,
+            "device": self.device,
+            "stream": self.stream_info,
+            "telemetry": self.snapshot.telemetry,
+            "settings": settings,
+        })
     }
 
     /// Appends a transient toast notification and returns its assigned identifier.
@@ -2847,8 +2637,20 @@ impl UiState {
             level,
             message: message.into(),
             ttl_ms,
+            offer: None,
         });
+        // A server that sends notices without end shows the last few.
+        let over = self.toasts.len().saturating_sub(MOST_TOASTS);
+        self.toasts.drain(..over);
         next_id
+    }
+
+    /// Shows a notice with a button called by the string `name` that does `command`.
+    pub fn push_offer(&mut self, message: impl Into<String>, name: &str, command: UiCommand) {
+        let id = self.push_toast(ToastLevel::Info, message, 20_000);
+        if let Some(toast) = self.toasts.iter_mut().find(|toast| toast.id == id) {
+            toast.offer = Some((name.to_owned(), command));
+        }
     }
 
     /// Advances toast lifetimes by `delta_ms` and removes expired entries.
@@ -3057,72 +2859,11 @@ mod tests {
             },
         );
         assert!(!state.is_setting_visible("video_crf"));
-
-        // Transport fallback encoder lists (6 WS, 5 WebRTC) and server allowed override.
-        state.snapshot.transport = TransportKind::WebSockets;
-        assert_eq!(state.allowed_encoders().len(), 6);
-        assert!(state.allowed_encoders().contains(&"jpeg".to_owned()));
-        state.snapshot.transport = TransportKind::WebRtc;
-        assert_eq!(state.allowed_encoders().len(), 5);
-        assert!(!state.allowed_encoders().contains(&"jpeg".to_owned()));
-
-        state.settings.set_server_setting(
-            "encoder",
-            ServerSettingState {
-                value: json!("av1enc"),
-                allowed: Some(vec![json!("h264enc"), json!("av1enc")]),
-                ..Default::default()
-            },
-        );
-        assert_eq!(
-            state.allowed_encoders(),
-            vec!["h264enc".to_owned(), "av1enc".to_owned()]
-        );
-        assert_eq!(state.allowed_rate_controls(), vec!["cbr", "crf"]);
-        assert_eq!(
-            state.allowed_dpi_stops(),
-            vec![96, 120, 144, 168, 192, 216, 240, 264, 288]
-        );
     }
 
     #[test]
-    fn mpris_media_updates_push_track_change_toasts_and_live_gamepads_clamp_inputs() {
+    fn live_gamepads_clamp_inputs_and_stay_sorted() {
         let mut state = UiState::new();
-        assert!(state.media_player.is_none());
-
-        state.update_media_player(Some(MediaPlayerInfo {
-            id: "spotify".to_owned(),
-            state: "playing".to_owned(),
-            title: "Nightcall".to_owned(),
-            artist: "Kavinsky".to_owned(),
-            can_next: true,
-            can_previous: true,
-            can_seek: true,
-            length_secs: 258.0,
-            position_secs: 12.0,
-            ..Default::default()
-        }));
-        assert_eq!(state.toasts.len(), 1);
-        assert_eq!(state.toasts[0].message, "Now Playing: Nightcall - Kavinsky");
-        assert_eq!(state.toasts[0].ttl_ms, 4200);
-
-        // Same track playing again does not spam duplicate toasts.
-        let mut same = state.media_player.clone().expect("media");
-        same.position_secs = 24.0;
-        state.update_media_player(Some(same));
-        assert_eq!(state.toasts.len(), 1);
-
-        // New track triggers a fresh toast.
-        state.update_media_player(Some(MediaPlayerInfo {
-            id: "spotify".to_owned(),
-            state: "playing".to_owned(),
-            title: "Resonance".to_owned(),
-            artist: "Home".to_owned(),
-            ..Default::default()
-        }));
-        assert_eq!(state.toasts.len(), 2);
-        assert_eq!(state.toasts[1].message, "Now Playing: Resonance - Home");
-
         // Live gamepad updates clamp ranges and stay sorted by index.
         state.upsert_gamepad_button(1, 0, 1.5);
         state.upsert_gamepad_axis(0, 0, -2.0);
@@ -3171,31 +2912,6 @@ mod tests {
         assert!(!ActivatorState::is_vertical_edge(ActivatorEdge::Bottom));
         assert!(!ActivatorState::is_vertical_edge(ActivatorEdge::Free));
 
-        assert_eq!(
-            ActivatorState::snap_edge_from_position(0.04, 0.5),
-            ActivatorEdge::Left
-        );
-        assert_eq!(
-            ActivatorState::snap_edge_from_position(0.96, 0.5),
-            ActivatorEdge::Right
-        );
-        assert_eq!(
-            ActivatorState::snap_edge_from_position(0.5, 0.08),
-            ActivatorEdge::Top
-        );
-        assert_eq!(
-            ActivatorState::snap_edge_from_position(0.5, 0.92),
-            ActivatorEdge::Bottom
-        );
-        assert_eq!(
-            ActivatorState::snap_edge_from_position(0.5, 0.5),
-            ActivatorEdge::Free
-        );
-        assert_eq!(
-            ActivatorState::snap_edge_from_position(f32::NAN, 0.5),
-            ActivatorEdge::Left
-        );
-
         assert_eq!(clamp_f32(5.0, 10.0, 2.0), 10.0);
         assert_eq!(clamp_f32(f32::NAN, 1.0, 5.0), 1.0);
         assert_eq!(clamp_f32(f32::INFINITY, 1.0, 5.0), 5.0);
@@ -3209,7 +2925,6 @@ mod tests {
         assert_eq!(state.grab_shortcut, "Ctrl+Alt+G");
         assert!(state.is_grab_shortcut_preset_active("Ctrl+Alt+G"));
         assert!(!state.is_custom_grab_shortcut());
-        assert_eq!(state.grab_shortcut_badge(), "Ctrl+Alt+G");
 
         // Hidden on web and mobile; shown on desktop native.
         state.snapshot.capabilities = ClientCapabilities::web();
@@ -3239,7 +2954,6 @@ mod tests {
             .expect("custom grab shortcut");
         assert_eq!(state.grab_shortcut, "Ctrl+Alt+F12");
         assert!(state.is_custom_grab_shortcut());
-        assert_eq!(state.grab_shortcut_badge(), "Custom: Ctrl+Alt+F12");
         assert_eq!(
             custom_cmd,
             UiCommand::SetSetting {
@@ -3247,22 +2961,5 @@ mod tests {
                 value: json!("Ctrl+Alt+F12"),
             }
         );
-
-        // apply_server_settings locks and overrides when server locks grab_shortcut.
-        let mut server = BTreeMap::new();
-        server.insert(
-            "grab_shortcut".to_owned(),
-            ServerSettingState {
-                value: json!("Scroll Lock"),
-                locked: true,
-                overridden: true,
-                ..Default::default()
-            },
-        );
-        state.apply_server_settings(server);
-        assert_eq!(state.grab_shortcut, "Scroll Lock");
-        assert!(!state.show_grab_shortcut_selector());
-        assert!(state.set_grab_shortcut("Right Ctrl").is_none());
-        assert_eq!(state.grab_shortcut, "Scroll Lock");
     }
 }

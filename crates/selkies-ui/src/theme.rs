@@ -61,24 +61,6 @@ impl Color {
         Self { a, ..self }
     }
 
-    /// Returns a copy of this color with its alpha channel set from a normalized `[0.0, 1.0]`
-    /// opacity factor.
-    pub fn with_alpha_f32(self, alpha: f32) -> Self {
-        let clamped = alpha.clamp(0.0, 1.0);
-        let a = (clamped * 255.0).round() as u8;
-        self.with_alpha(a)
-    }
-
-    /// Converts this color into normalized `[r, g, b, a]` floats in `0.0..=1.0` for GPU upload.
-    pub fn to_f32_array(self) -> [f32; 4] {
-        [
-            f32::from(self.r) / 255.0,
-            f32::from(self.g) / 255.0,
-            f32::from(self.b) / 255.0,
-            f32::from(self.a) / 255.0,
-        ]
-    }
-
     /// Linearly interpolates each RGBA channel from `self` toward `other` by `t` in `[0.0, 1.0]`.
     pub fn lerp(self, other: Self, t: f32) -> Self {
         let k = t.clamp(0.0, 1.0);
@@ -204,17 +186,6 @@ impl Translucency {
     /// Returns the numeric tier level (`0..=3`).
     pub const fn level(self) -> u8 {
         self as u8
-    }
-
-    /// Maps a numeric tier level to a [`Translucency`] variant, clamping out-of-range values to
-    /// [`Translucency::Airy`].
-    pub const fn from_level(level: u8) -> Self {
-        match level {
-            0 => Translucency::Opaque,
-            1 => Translucency::Subtle,
-            2 => Translucency::Balanced,
-            _ => Translucency::Airy,
-        }
     }
 
     /// Returns the surface alpha byte (`0..=255`) corresponding to this tier.
@@ -510,15 +481,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn translucency_level_round_trips() {
-        for (idx, tier) in Translucency::ALL.into_iter().enumerate() {
-            let level = u8::try_from(idx).expect("tier index fits u8");
-            assert_eq!(tier.level(), level);
-            assert_eq!(Translucency::from_level(level), tier);
-        }
-        assert_eq!(Translucency::from_level(99), Translucency::Airy);
     }
 }

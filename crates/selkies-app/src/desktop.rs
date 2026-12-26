@@ -494,6 +494,15 @@ impl DesktopApp {
                 WindowAction::SetAudioPlayback(enabled) => {
                     self.audio.set_playback_enabled(enabled);
                 }
+                WindowAction::SetVolume(volume) => self.audio.set_volume(volume),
+                WindowAction::SetMuted(muted) => self.audio.set_muted(muted),
+                WindowAction::CopyText(text) => {
+                    if let Err(err) =
+                        arboard::Clipboard::new().and_then(|mut held| held.set_text(text))
+                    {
+                        log::warn!(target: "desktop", "nothing was put on the clipboard: {err}");
+                    }
+                }
                 WindowAction::SetMicCapture { enabled, mic_tx } => {
                     self.audio.set_mic_enabled(enabled, mic_tx);
                 }
@@ -1815,6 +1824,7 @@ const fn cursor_kind_to_winit(kind: CursorKind) -> CursorIcon {
         CursorKind::Grabbing => CursorIcon::Grabbing,
         CursorKind::EwResize => CursorIcon::EwResize,
         CursorKind::NsResize => CursorIcon::NsResize,
+        CursorKind::Text => CursorIcon::Text,
     }
 }
 

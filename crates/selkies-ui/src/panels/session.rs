@@ -1,0 +1,888 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+//! What the session has besides its picture: input, media, clipboard, sharing, printing, the
+//! machine, recording, how the interface looks, and the stream's figures.
+
+use serde_json::json;
+
+use super::{Make, known_as, leave, stream};
+use crate::contract::{SessionRole, UiCommand, UiShellId};
+use crate::icons::ui as icon;
+use crate::state::{GRAB_SHORTCUT_PRESETS, MediaPlayerInfo, StatsOverlayMode, Told};
+use crate::theme::Translucency;
+use crate::tree::{Act, Node, Prose, Tone, What, clean};
+
+/// The chords the client keeps to itself, with the key of what each does.
+const CHORDS: [(&str, &str); 5] = [
+    ("sections.shortcuts.fullscreen", "Ctrl + Shift + F"),
+    ("sections.shortcuts.gamingMode", "Ctrl + Shift + X"),
+    ("sections.shortcuts.openMenu", "Ctrl + Shift + M"),
+    ("sections.shortcuts.toggleGamepad", "Ctrl + Shift + G"),
+    (
+        "sections.shortcuts.pointerLock",
+        "Ctrl + Shift + Left Click",
+    ),
+];
+
+/// Gamepads, touch, keyboard, pointer, and the chords.
+pub(super) fn input(make: &Make<'_>) -> Vec<Node> {
+    let s = make.s;
+    let r = s.renderable();
+    let mut out = Vec::new();
+
+    let mut pads = Vec::new();
+    if r.gamepads && !s.is_secondary_display {
+        pads.push(
+            Node::new(
+                "gamepad:touch_toggle",
+                make.words("topMenu.touchGamepad"),
+                What::Switch {
+                    on: s.touch_gamepad_open,
+                },
+            )
+            .acting(Act::named("gamepad:touch_toggle"))
+            .sharing(200.0),
+        );
+        pads.push(
+            Node::new(
+                "gamepad:rumble_toggle",
+                make.words("topMenu.rumble"),
+                What::Switch {
+                    on: s.gamepad_rumble,
+                },
+            )
+            .acting(Act::named("gamepad:rumble_toggle"))
+            .with_hint(make.t.t("sections.gamepads.rumbleTitle"))
+            .sharing(200.0),
+        );
+        for pad in &s.live_gamepads {
+            let number = (pad.index + 1).to_string();
+            let name = if pad.name.is_empty() {
+                make.t
+                    .t_fmt("sections.gamepads.gamepadTitle", &[("index", &number)])
+            } else {
+                clean(&pad.name)
+            };
+            pads.push(Node::new(
+                format!("pad:{}", pad.index),
+                name,
+                What::Pad(Box::new(pad.clone())),
+            ));
+        }
+        if s.live_gamepads.is_empty() {
+            pads.push(Node::text(
+                "pads:none",
+                make.t.t("sections.gamepads.noActivity"),
+                Prose::Body,
+            ));
+        }
+    }
+    out.extend(make.card("gamepads", "sections.gamepads.title", pads));
+
+    let mut touch = Vec::new();
+    if r.trackpad {
+        touch.extend(make.switch("trackpad_mode", "trackpadModeTitle", ""));
+        if s.on("trackpad_mode") {
+            touch.extend(make.slider("trackpad_speed", "trackpadSpeedLabel"));
+        } else {
+            touch.extend(make.switch("touch_scroll", "touchScrollTitle", ""));
+        }
+    }
+    if r.keyboard_button {
+        touch.push(
+            Node::button(
+                "keyboard:show",
+                make.words("topMenu.virtualKeyboard"),
+                Act::Set("show_virtual_keyboard", json!(true)),
+            )
+            .with_icon(icon::KEYBOARD),
+        );
+    }
+    if s.device.touch {
+        out.extend(make.card("touch", "client.touch", touch));
+    }
+
+    let mut keys: Vec<Node> = [
+        make.switch(
+            "raw_pointer_motion",
+            "sections.screen.rawPointerMotionLabel",
+            "sections.screen.rawPointerMotionEnableTitle",
+        ),
+        make.switch(
+            "keyboard_keys_only",
+            "sections.screen.keyboardKeysOnlyLabel",
+            "sections.screen.keyboardKeysOnlyEnableTitle",
+        ),
+        make.switch(
+            "ime_preedit",
+            "sections.screen.preeditOnPageLabel",
+            "sections.screen.preeditOnPageEnableTitle",
+        ),
+        make.switch(
+            "mac_cmd_as_ctrl",
+            "sections.screen.macCmdAsCtrlLabel",
+            "sections.screen.macCmdAsCtrlEnableTitle",
+        ),
+        make.switch(
+            "mac_ctrl_click_as_right_click",
+            "sections.screen.macCtrlClickAsRightClickLabel",
+            "sections.screen.macCtrlClickAsRightClickEnableTitle",
+        ),
+        make.switch(
+            "mac_option_as_alt",
+            "sections.screen.macOptionAsAltLabel",
+            "sections.screen.macOptionAsAltEnableTitle",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if s.show_grab_shortcut_selector() {
+        let mut picks: Vec<Node> = GRAB_SHORTCUT_PRESETS
+            .iter()
+            .map(|&chord| {
+                make.pick(
+                    format!("set:grab_shortcut:{chord}"),
+                    chord,
+                    s.is_grab_shortcut_preset_active(chord),
+                )
+            })
+            .collect();
+        if s.is_custom_grab_shortcut() {
+            picks.insert(
+                0,
+                make.pick(
+                    format!("set:grab_shortcut:{}", s.grab_shortcut),
+                    clean(&s.grab_shortcut),
+                    true,
+                ),
+            );
+        }
+        keys.push(make.list(
+            "list:grab_shortcut",
+            make.words("client.grabShortcut"),
+            clean(&s.grab_shortcut),
+            picks,
+        ));
+    }
+    out.extend(make.card("keys", "client.keyboardAndPointer", keys));
+
+    if r.shortcuts {
+        let mut rows: Vec<Node> = make
+            .switch(
+                "keyboard_shortcuts",
+                "sections.shortcuts.enabledLabel",
+                "sections.shortcuts.enabledDetails",
+            )
+            .into_iter()
+            .collect();
+        rows.extend(
+            CHORDS
+                .iter()
+                .map(|&(name, chord)| line(make, name, chord.to_owned(), None)),
+        );
+        out.extend(make.card("shortcuts", "sections.shortcuts.title", rows));
+    }
+    out
+}
+
+/// A figure on the line of its name.
+fn line(make: &Make<'_>, name: &str, value: String, good: Option<bool>) -> Node {
+    Node::new(
+        format!("line:{name}"),
+        make.words(name),
+        What::Line { value, good },
+    )
+}
+
+/// Everything else of the session.
+pub(super) fn session(make: &Make<'_>) -> Vec<Node> {
+    let s = make.s;
+    let r = s.renderable();
+    let viewer = s.snapshot.role == SessionRole::Viewer;
+    let primary = !viewer && !s.is_secondary_display;
+    let mut out = Vec::new();
+    if primary && r.media {
+        out.extend(make.card("media", "sections.media.title", media(make)));
+    }
+    if primary && r.clipboard {
+        out.extend(make.card("clipboard", "sections.clipboard.title", clipboard(make)));
+    }
+    if primary && r.sharing {
+        out.extend(make.card("sharing", "sections.sharing.title", sharing(make)));
+    }
+    if primary && r.machine {
+        out.extend(make.card("machine", "sections.machine.title", machine(make)));
+    }
+    if primary && r.recording {
+        out.extend(make.card("recording", "recording.title", recording(make)));
+    }
+    out.extend(make.card("appearance", "client.appearance", appearance(make)));
+    if !viewer {
+        out.extend(make.card("leave", "client.session", leave(make)));
+    }
+    out
+}
+
+/// A time in minutes and seconds.
+pub fn clock(seconds: f32) -> String {
+    let seconds = seconds.max(0.0) as u32;
+    if seconds >= 3_600 {
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3_600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    } else {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+/// The session's media player.
+pub(super) fn media(make: &Make<'_>) -> Vec<Node> {
+    let mut out = match &make.s.media_player {
+        Some(player) => playing(make, player),
+        None => vec![Node::text(
+            "media:nothing",
+            make.t.t("sections.media.nothing"),
+            Prose::Body,
+        )],
+    };
+    if !make.s.media_players.is_empty() {
+        let picked = make
+            .s
+            .media_player
+            .as_ref()
+            .filter(|p| p.picked)
+            .map_or("", |p| p.id.as_str());
+        let pick = |id: &str, name: String| {
+            make.pick(format!("media:pick:{id}"), name, id == picked)
+                .acting(Act::Run(UiCommand::MediaControl {
+                    action: "pick".to_owned(),
+                    value: Some(json!(id)),
+                }))
+        };
+        let automatic = make.words("sections.media.automatic");
+        let mut picks = vec![pick("", automatic.clone())];
+        picks.extend(
+            make.s
+                .media_players
+                .iter()
+                .map(|p| pick(&p.id, clean(&p.label))),
+        );
+        let value = make
+            .s
+            .media_players
+            .iter()
+            .find(|p| p.id == picked)
+            .map_or(automatic, |p| clean(&p.label));
+        out.push(make.list(
+            "list:media",
+            make.words("sections.media.playerLabel"),
+            value,
+            picks,
+        ));
+    }
+    out.extend(make.switch(
+        "media_keys",
+        "sections.media.keysLabel",
+        "sections.media.keysTitle",
+    ));
+    out.extend(make.switch(
+        "media_artwork",
+        "sections.media.artworkLabel",
+        "sections.media.artworkTitle",
+    ));
+    out
+}
+
+/// What plays, and its controls.
+fn playing(make: &Make<'_>, player: &MediaPlayerInfo) -> Vec<Node> {
+    let run = |action: &str, value| {
+        Act::Run(UiCommand::MediaControl {
+            action: action.to_owned(),
+            value,
+        })
+    };
+    let title = if player.title.is_empty() {
+        make.words("sections.media.untitled")
+    } else {
+        clean(&player.title)
+    };
+    let by: Vec<String> = [&player.artist, &player.album]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| clean(s))
+        .collect();
+    let mut out = vec![Node::text("media:title", title, Prose::Heading)];
+    if !by.is_empty() {
+        out.push(Node::text("media:by", by.join(" \u{b7} "), Prose::Body));
+    }
+    if player.length_secs > 0.0 {
+        let at = player.position_secs / player.length_secs;
+        let words = format!(
+            "{} / {}",
+            clock(player.position_secs),
+            clock(player.length_secs)
+        );
+        out.push(
+            stream::track(
+                "slider:media_seek",
+                make.words("sections.media.positionLabel"),
+                at,
+                5.0 / player.length_secs,
+                words,
+            )
+            .disabled_if(!player.can_seek),
+        );
+    }
+    let playing = player.state.eq_ignore_ascii_case("playing");
+    let button = |name: &str, mark, act, off: bool| {
+        Node::button(
+            format!("media:{name}"),
+            make.words(&format!("sections.media.{name}")),
+            act,
+        )
+        .with_icon(mark)
+        .disabled_if(off)
+        .sharing(64.0)
+    };
+    let mut row = vec![button(
+        "previous",
+        icon::SKIP_BACK,
+        run("previous", None),
+        !player.can_previous,
+    )];
+    row.push(if playing {
+        button("pause", icon::PAUSE, run("pause", None), false).with_tone(Tone::Primary)
+    } else {
+        button("play", icon::PLAY, run("play", None), false).with_tone(Tone::Primary)
+    });
+    row.push(button(
+        "stop",
+        icon::STOP,
+        run("stop", None),
+        player.state.eq_ignore_ascii_case("stopped"),
+    ));
+    row.push(button(
+        "next",
+        icon::SKIP_FWD,
+        run("next", None),
+        !player.can_next,
+    ));
+    if let Some(on) = player.shuffle {
+        row.push(
+            Node::chip(
+                "media:shuffle",
+                make.words("sections.media.shuffle"),
+                on,
+                run("shuffle", Some(json!(!on))),
+            )
+            .with_icon(icon::SHUFFLE)
+            .sharing(64.0),
+        );
+    }
+    if let Some(repeat) = player.repeat.as_deref() {
+        let (name, next) = match repeat {
+            "playlist" => ("sections.media.repeatPlaylist", "track"),
+            "track" => ("sections.media.repeatTrack", "none"),
+            _ => ("sections.media.repeatNone", "playlist"),
+        };
+        row.push(
+            Node::chip(
+                "media:repeat",
+                make.words(name),
+                repeat != "none",
+                run("repeat", Some(json!(next))),
+            )
+            .with_icon(icon::REPEAT)
+            .sharing(64.0),
+        );
+    }
+    out.push(Node::group("media:controls", row));
+    if let Some(volume) = player.volume {
+        let words = format!("{:.0}%", volume * 100.0);
+        out.push(stream::track(
+            "slider:media_volume",
+            make.words("sections.media.volumeLabel"),
+            volume,
+            0.05,
+            words,
+        ));
+    }
+    out
+}
+
+/// The clipboard the session and the device share.
+fn clipboard(make: &Make<'_>) -> Vec<Node> {
+    let held = &make.s.clipboard;
+    let mut out: Vec<Node> = [
+        make.switch(
+            "clipboard_send",
+            "sections.clipboard.upLabel",
+            "sections.clipboard.upDetails",
+        ),
+        make.switch(
+            "clipboard_receive",
+            "sections.clipboard.downLabel",
+            "sections.clipboard.downDetails",
+        ),
+        make.switch(
+            "clipboard_seamless",
+            "sections.clipboard.seamlessLabel",
+            "sections.clipboard.seamlessDetails",
+        ),
+        make.switch(
+            "enable_binary_clipboard",
+            "sections.clipboard.binaryModeLabel",
+            "sections.clipboard.binaryModeDetails",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if held.secret {
+        out.push(Node::text(
+            "clipboard:hidden",
+            make.t.t("sections.clipboard.hiddenNotice"),
+            Prose::Body,
+        ));
+        out.push(
+            Node::button(
+                "clipboard:copy_local",
+                make.words("sections.clipboard.copyHidden"),
+                Act::named("clipboard:copy_local"),
+            )
+            .with_icon(icon::CLIPBOARD),
+        );
+    } else if !held.text.is_empty() {
+        out.push(Node::text("clipboard:text", clean(&held.text), Prose::Body));
+    }
+    out
+}
+
+/// The links that let others in, and what each who came may do.
+fn sharing(make: &Make<'_>) -> Vec<Node> {
+    let r = make.s.renderable();
+    let slots = [
+        ("shared", r.enable_shared),
+        ("player2", r.enable_player2),
+        ("player3", r.enable_player3),
+        ("player4", r.enable_player4),
+    ];
+    let mut out: Vec<Node> = slots
+        .into_iter()
+        .filter(|(_, open)| *open)
+        .map(|(slot, _)| {
+            let name = match slot.strip_prefix("player") {
+                Some(number) => make.t.t_fmt("sharing.controllerLabel", &[("n", number)]),
+                None => make.words("sharing.viewerLabel"),
+            };
+            let hint = make.t.t_fmt("sharing.copyAria", &[("label", &name)]);
+            Node::button(
+                format!("share:copy:{slot}"),
+                name,
+                Act::named(format!("share:copy:{slot}")),
+            )
+            .with_icon(icon::SHARE)
+            .with_hint(hint)
+            .sharing(120.0)
+        })
+        .collect();
+    for viewer in &make.s.viewer_grants {
+        let id = &viewer.client_id;
+        out.push(Node::text(
+            format!("viewer:{id}"),
+            clean(&viewer.label),
+            Prose::Heading,
+        ));
+        for (kind, name, on) in [
+            ("grant_input", "grants.input", viewer.has_input),
+            ("grant_pad", "grants.gamepad", viewer.has_pad),
+        ] {
+            out.push(
+                Node::new(
+                    format!("{kind}:{id}"),
+                    make.words(name),
+                    What::Switch { on },
+                )
+                .acting(Act::named(format!("{kind}:{id}")))
+                .sharing(160.0),
+            );
+        }
+    }
+    out
+}
+
+/// The virtual machine's keys and buttons. A button that takes the machine down asks first.
+fn machine(make: &Make<'_>) -> Vec<Node> {
+    if let Some(name) = make.s.asked.strip_prefix("machine:") {
+        let (label, question) = match name {
+            "power" => ("sections.machine.power", "sections.machine.powerQuestion"),
+            _ => ("sections.machine.reset", "sections.machine.resetQuestion"),
+        };
+        return vec![
+            Node::text("machine:question", make.t.t(question), Prose::Body),
+            Node::button(
+                "ask:none",
+                make.words("fileDialog.cancel"),
+                Act::Ask(String::new()),
+            )
+            .sharing(100.0),
+            Node::button(
+                "machine:confirm",
+                make.words(label),
+                Act::Run(UiCommand::Machine(name.to_owned())),
+            )
+            .with_tone(Tone::Danger)
+            .sharing(100.0),
+        ];
+    }
+    let ask = |name: &str, label: &str, mark| {
+        Node::button(
+            format!("machine:{name}"),
+            make.words(label),
+            Act::Ask(format!("machine:{name}")),
+        )
+        .with_icon(mark)
+        .sharing(120.0)
+    };
+    vec![
+        Node::button(
+            "machine:keys",
+            "Ctrl+Alt+Del",
+            Act::Run(UiCommand::Machine("keys".to_owned())),
+        )
+        .with_icon(icon::KEYBOARD)
+        .with_hint(make.t.t("sections.machine.keysTitle")),
+        ask("reset", "sections.machine.reset", icon::REPEAT),
+        ask("power", "sections.machine.power", icon::POWER),
+    ]
+}
+
+/// The switch of the recording.
+fn recording(make: &Make<'_>) -> Vec<Node> {
+    let state = &make.s.recording;
+    let name = if state.active {
+        "recording.stop"
+    } else {
+        "recording.start"
+    };
+    let time = if state.active {
+        clock(state.elapsed_secs as f32)
+    } else {
+        String::new()
+    };
+    vec![
+        Node::chip(
+            "recording:toggle",
+            make.words(name),
+            state.active,
+            Act::named("recording:toggle"),
+        )
+        .with_icon(icon::RECORD)
+        .with_sub(time),
+    ]
+}
+
+/// How the interface looks and where its figures are.
+pub(super) fn appearance(make: &Make<'_>) -> Vec<Node> {
+    let s = make.s;
+    let mut out = Vec::new();
+    if s.shell_policy.can_switch() {
+        let picks = s
+            .shell_policy
+            .normalized()
+            .allowed
+            .into_iter()
+            .map(|shell| {
+                make.pick(
+                    format!("shell:{shell}"),
+                    look_name(make, shell),
+                    shell == s.active_shell,
+                )
+            })
+            .collect();
+        out.extend(make.choose("shell", make.words("layout.title"), picks));
+    }
+    let clear = crate::look::grade_of(s.translucency);
+    let picks = Translucency::ALL
+        .into_iter()
+        .zip([
+            "client.solid",
+            "client.light",
+            "client.medium",
+            "client.strong",
+        ])
+        .map(|(level, name)| {
+            make.pick(
+                format!("set:translucency:{}", level.level()),
+                make.words(name),
+                level == clear,
+            )
+        })
+        .collect();
+    out.extend(make.choose(
+        "translucency",
+        make.words("topMenu.translucentPanels"),
+        picks,
+    ));
+    out.extend(overlay(make));
+    out.push(
+        Node::new(
+            "theme:toggle",
+            make.words("client.darkTheme"),
+            What::Switch { on: s.theme_dark },
+        )
+        .acting(Act::named("theme:toggle"))
+        .sharing(200.0),
+    );
+    out.push(
+        Node::new(
+            "activator:auto_hide",
+            make.words("client.hideHandle"),
+            What::Switch {
+                on: s.activator.auto_hide,
+            },
+        )
+        .acting(Act::named("activator:auto_hide"))
+        .sharing(200.0),
+    );
+    out
+}
+
+/// The figures over the stream: none, a strip, or a panel.
+pub(super) fn overlay(make: &Make<'_>) -> Option<Node> {
+    let r = make.s.renderable();
+    if !r.stats {
+        return None;
+    }
+    let mode = make.s.stats_overlay.mode;
+    let picks = [
+        (StatsOverlayMode::Off, "client.off"),
+        (StatsOverlayMode::CompactStrip, "stats.compactView"),
+        (StatsOverlayMode::FullPanel, "stats.detailedView"),
+    ]
+    .into_iter()
+    .map(|(m, name)| {
+        make.pick(
+            format!("set:stats_overlay:{}", m.as_u8()),
+            make.words(name),
+            m == mode,
+        )
+    })
+    .collect();
+    make.choose(
+        "stats_overlay",
+        make.words("sections.stats.stripLabel"),
+        picks,
+    )
+}
+
+/// What a look is called.
+fn look_name(make: &Make<'_>, shell: UiShellId) -> String {
+    make.words(match shell {
+        UiShellId::Tactile => "shell.tactile",
+        UiShellId::Aura => "shell.aura",
+        UiShellId::Vector01 => "shell.vector01",
+        UiShellId::Pulse => "shell.pulse",
+    })
+}
+
+/// The stream's figures: over time, along the pipeline, and one by one.
+pub(super) fn stats(make: &Make<'_>) -> Vec<Node> {
+    let s = make.s;
+    let history = &s.telemetry;
+    let latest = history.latest().copied().unwrap_or_default();
+    let graph = |id: &str, name: &str, series: Vec<f32>, value: String| {
+        Node::new(id, make.words(name), What::Graph { series, value }).sharing(180.0)
+    };
+    let mbps = |kbps: u32| kbps as f32 / 1_000.0;
+    let graphs = vec![
+        graph(
+            "graph:fps",
+            "sections.stats.fpsLabel",
+            history.fps_series(),
+            format!("{:.0}", latest.fps),
+        ),
+        graph(
+            "graph:latency",
+            "sections.stats.latencyLabel",
+            history.latency_series(),
+            format!("{:.0} ms", latest.rtt_ms),
+        ),
+        graph(
+            "graph:bandwidth",
+            "sections.stats.bandwidthLabel",
+            history
+                .samples()
+                .iter()
+                .map(|x| mbps(x.video_bitrate_kbps))
+                .collect(),
+            format!("{:.1} Mbps", mbps(latest.video_bitrate_kbps)),
+        ),
+    ];
+
+    let stages = history.pipeline_waterfall();
+    let total: f32 = stages.iter().map(|stage| stage.duration_ms).sum();
+    let info = &s.stream_info;
+    let names = [
+        "sections.stats.captureLabel",
+        "sections.stats.encoderLabel",
+        "client.network",
+        "sections.stats.decoderLabel",
+        "settingsSections.display",
+    ];
+    let parts = stages
+        .iter()
+        .zip(names)
+        .map(|(stage, name)| (make.words(name), stage.duration_ms))
+        .collect();
+    let mut pipeline = vec![Node::new(
+        "pipeline:parts",
+        format!("{total:.1} ms"),
+        What::Parts(parts),
+    )];
+    for row in s
+        .told
+        .iter()
+        .flat_map(|told| &told.rows)
+        .filter(|row| !row.value.is_empty())
+    {
+        let name = match row.key.as_str() {
+            "capture" => "sections.stats.captureLabel",
+            "encoder" => "sections.stats.encoderLabel",
+            "decoder" => "sections.stats.decoderLabel",
+            _ => "sections.stats.connectionLabel",
+        };
+        pipeline.push(line(make, name, clean(&row.value), row.good).with_hint(clean(&row.detail)));
+    }
+    let mut add = |name: &str, value: String, good: Option<bool>| {
+        if s.told.is_some() {
+            return;
+        }
+        if !value.trim().is_empty() {
+            pipeline.push(line(make, name, clean(&value), good));
+        }
+    };
+    add(
+        "sections.stats.captureLabel",
+        [info.backend.as_str(), info.capture.as_str()]
+            .join(" ")
+            .trim()
+            .to_owned(),
+        Some(info.zero_copy),
+    );
+    let encoder = if info.encoder_name.is_empty() {
+        known_as(&s.encoder())
+    } else {
+        info.encoder_name.clone()
+    };
+    add(
+        "sections.stats.encoderLabel",
+        encoder,
+        Some(info.hardware_encode),
+    );
+    add(
+        "sections.stats.decoderLabel",
+        info.decoder_name.clone(),
+        Some(info.hardware_decode),
+    );
+    add("client.graphics", info.gpu_name.clone(), None);
+
+    let told = |tile: &Told| {
+        let value = What::Figure {
+            value: clean(&tile.value),
+            bad: tile.good == Some(false),
+        };
+        Node::new(format!("stat:{}", tile.key), clean(&tile.name), value)
+            .with_hint(clean(&tile.detail))
+            .sharing(104.0)
+    };
+    let mut tiles: Vec<Node> = s
+        .told
+        .iter()
+        .flat_map(|page| &page.tiles)
+        .map(told)
+        .collect();
+    let own = history
+        .tiles_for_transport(s.snapshot.transport)
+        .into_iter()
+        .map(|tile| {
+            Node::new(
+                format!("stat:{}", tile.key),
+                make.words(tile.label_key),
+                What::Figure {
+                    value: format!("{} {}", tile.value, tile.unit).trim().to_owned(),
+                    bad: tile.warn,
+                },
+            )
+            .sharing(104.0)
+        })
+        .filter(|_| s.told.is_none());
+    tiles.extend(own);
+
+    let meter = |held: &Told| {
+        let name = match held.key.as_str() {
+            "cpu" => "CPU",
+            "gpu" => "GPU",
+            "gpumem" => "VRAM",
+            _ => "RAM",
+        };
+        let what = What::Meter {
+            at: held.share.unwrap_or(0.0).clamp(0.0, 1.0),
+            value: clean(&held.value),
+        };
+        Node::new(format!("meter:{}", held.key), name, what).sharing(90.0)
+    };
+    let mut host: Vec<Node> = s
+        .told
+        .iter()
+        .flat_map(|page| &page.meters)
+        .map(meter)
+        .collect();
+    let own = [
+        ("cpu", "CPU", latest.cpu_pct),
+        ("gpu", "GPU", latest.gpu_pct),
+        ("memory", "RAM", latest.mem_pct),
+    ]
+    .into_iter()
+    .filter(|(_, _, share)| *share > 0.0)
+    .map(|(id, name, share)| {
+        Node::new(
+            format!("meter:{id}"),
+            name,
+            What::Meter {
+                at: share / 100.0,
+                value: format!("{share:.0}%"),
+            },
+        )
+        .sharing(90.0)
+    })
+    .filter(|_| s.told.is_none());
+    host.extend(own);
+
+    let mut head: Vec<Node> = overlay(make).into_iter().collect();
+    head.push(
+        Node::button(
+            "modal:diagnostics",
+            make.words("sections.stats.diagnosticsLabel"),
+            Act::named("modal:diagnostics"),
+        )
+        .with_icon(icon::TERMINAL),
+    );
+    [
+        make.card("graphs", "stats.graphs", graphs),
+        make.card("pipeline", "stats.pipeline", pipeline),
+        make.card("host", "sections.stats.server", host),
+        make.card("figures", "stats.figures", tiles),
+        make.card("overlay", "client.moreFigures", head),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}

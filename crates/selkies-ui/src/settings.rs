@@ -4,7 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Client settings scoping, five-tier precedence resolution, policy gating, and debounced syncing.
+//! Client settings scoping, five-tier precedence resolution, and policy gating.
 //!
 //! This module mirrors Selkies' real client settings contracts from
 //! `web/selkies-web-core/lib/conditional-settings.ts`, `lib/screen-scaling.ts`,
@@ -20,8 +20,6 @@
 //!   3. [`SettingPrecedence::ServerOverride`] (operator CLI/environment override)
 //!   4. [`SettingPrecedence::Conditional`] (derived default such as HiDPI or DPI formulas)
 //!   5. [`SettingPrecedence::ServerDefault`] (baseline server or built-in fallback)
-//! - [`SettingsStore`] tracks server policy flags, client overrides, renderability, and a 500 ms
-//!   trailing debounce queue for outbound setting updates.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,9 +27,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::contract::{SettingPrecedence, TransportKind};
-
-/// Default trailing debounce interval in milliseconds before dirty settings flush to the host.
-pub const DEFAULT_DEBOUNCE_MS: u64 = 500;
 
 /// Supported `scaling_dpi` stops in 25% increments from 96 DPI up to 288 DPI.
 pub const DPI_STOPS: [u32; 9] = [96, 120, 144, 168, 192, 216, 240, 264, 288];
@@ -228,6 +223,13 @@ pub fn resolution_scaling_dpi(width: u32, height: u32, fallback_dpr: f64) -> u32
 }
 
 /// Server-published state and constraints for a single setting.
+/// Whether two values are the same, a number and the string that writes it included: a server
+/// lists the numbers it allows as strings.
+fn same_value(a: &Value, b: &Value) -> bool {
+    let words = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+    a == b || (!a.is_null() && !b.is_null() && words(a) == words(b))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ServerSettingState {
     /// Current or default value reported by the server.
@@ -274,7 +276,7 @@ impl ServerSettingState {
             return false;
         }
         if let Some(allowed) = &self.allowed
-            && !allowed.iter().any(|entry| entry == candidate)
+            && !allowed.iter().any(|entry| same_value(entry, candidate))
         {
             return false;
         }
@@ -481,15 +483,12 @@ pub fn resolve_setting(
     }
 }
 
-/// Client-side store for server policy flags, client overrides, resolution, and debounced syncing.
+/// Client-side store for server policy flags, client overrides, and resolution.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SettingsStore {
     server: BTreeMap<String, ServerSettingState>,
     client: BTreeMap<String, Value>,
     explicit_markers: BTreeSet<String>,
-    pending_dirty: BTreeMap<String, Value>,
-    last_dirty_ms: Option<u64>,
-    debounce_ms: u64,
 }
 
 impl Default for SettingsStore {
@@ -499,15 +498,12 @@ impl Default for SettingsStore {
 }
 
 impl SettingsStore {
-    /// Creates an empty store with the standard 500 ms trailing debounce interval.
+    /// Creates an empty store.
     pub fn new() -> Self {
         Self {
             server: BTreeMap::new(),
             client: BTreeMap::new(),
             explicit_markers: BTreeSet::new(),
-            pending_dirty: BTreeMap::new(),
-            last_dirty_ms: None,
-            debounce_ms: DEFAULT_DEBOUNCE_MS,
         }
     }
 
@@ -519,6 +515,11 @@ impl SettingsStore {
     /// Replaces the entire server settings table from a fresh `server_settings` payload.
     pub fn apply_server_settings(&mut self, settings: BTreeMap<String, ServerSettingState>) {
         self.server = settings;
+    }
+
+    /// Every setting the server named, by key.
+    pub fn server_settings(&self) -> impl Iterator<Item = (&String, &ServerSettingState)> {
+        self.server.iter()
     }
 
     /// Returns the server state for `key`, if advertised.
@@ -546,6 +547,21 @@ impl SettingsStore {
             self.explicit_markers.remove(&key);
         }
         self.client.insert(key, value);
+    }
+
+    /// The user's own value of `key`, whether or not it holds.
+    pub fn client_override(&self, key: &str) -> Option<&Value> {
+        self.client
+            .get(key)
+            .or_else(|| self.client.get(storage_key_for_server_key(key)))
+    }
+
+    /// Whether the user picked the value of `key` rather than having it derived.
+    pub fn is_explicit(&self, key: &str) -> bool {
+        self.explicit_markers.contains(key)
+            || self
+                .explicit_markers
+                .contains(storage_key_for_server_key(key))
     }
 
     /// Removes any stored client override and explicit-choice marker for `key`.
@@ -652,39 +668,6 @@ impl SettingsStore {
             "media_artwork" | "media_keys" => shown("media_player") && setting_ok(key),
             other => setting_ok(other),
         }
-    }
-
-    /// Queues a client setting update under the 500 ms trailing debounce window.
-    ///
-    /// Subsequent edits within the window overwrite the queued value for `key` and reset the
-    /// trailing timer to `now_ms`.
-    pub fn mark_dirty(&mut self, key: impl Into<String>, value: Value, now_ms: u64) {
-        self.pending_dirty.insert(key.into(), value);
-        self.last_dirty_ms = Some(now_ms);
-    }
-
-    /// Returns `true` when at least one dirty setting is waiting to flush.
-    pub fn has_pending_dirty(&self) -> bool {
-        !self.pending_dirty.is_empty()
-    }
-
-    /// Flushes all queued dirty settings once at least 500 ms have elapsed since the latest edit.
-    pub fn flush_due(&mut self, now_ms: u64) -> Option<BTreeMap<String, Value>> {
-        let last_ms = self.last_dirty_ms?;
-        if self.pending_dirty.is_empty() || now_ms.saturating_sub(last_ms) < self.debounce_ms {
-            return None;
-        }
-        self.last_dirty_ms = None;
-        Some(std::mem::take(&mut self.pending_dirty))
-    }
-
-    /// Immediately drains all queued dirty settings regardless of the debounce timer.
-    pub fn flush_now(&mut self) -> Option<BTreeMap<String, Value>> {
-        if self.pending_dirty.is_empty() {
-            return None;
-        }
-        self.last_dirty_ms = None;
-        Some(std::mem::take(&mut self.pending_dirty))
     }
 }
 
@@ -868,7 +851,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_store_policy_flags_and_trailing_debounce() {
+    fn settings_store_policy_flags() {
         let mut store = SettingsStore::new();
         store.set_server_setting(
             "enable_recording",
@@ -888,15 +871,5 @@ mod tests {
         assert!(!store.is_renderable("enable_recording"));
         assert!(!store.is_renderable("encoder"));
         assert!(store.is_renderable("framerate"));
-
-        store.mark_dirty("video_bitrate", json!(6000), 1000);
-        assert!(store.flush_due(1499).is_none());
-        store.mark_dirty("video_bitrate", json!(8000), 1300);
-        assert!(store.flush_due(1799).is_none());
-        let flushed = store
-            .flush_due(1800)
-            .expect("500 ms trailing window elapsed");
-        assert_eq!(flushed.get("video_bitrate"), Some(&json!(8000)));
-        assert!(!store.has_pending_dirty());
     }
 }

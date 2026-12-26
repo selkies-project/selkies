@@ -26,15 +26,16 @@ use selkies_ui::contract::{
     SessionSnapshot, ShellPolicy, TelemetrySnapshot, TransportKind, UI_ABI_VERSION, UiCommand,
     UiShellId, ViewerGrants,
 };
-use selkies_ui::i18n::Locale;
+use selkies_ui::i18n::{Locale, install};
 use selkies_ui::input::{DisplayMetrics, KeyCode, Modifiers, MouseButton, PadButton, UiInput};
 use selkies_ui::presets::PresetCatalog;
 use selkies_ui::runtime::{CursorKind, HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
     ActivatorEdge, AppEntry, AppJobInfo, AudioDeviceEntry, AudioDevicesState, ClipboardState,
-    FileEntry, GamepadSnapshot, MediaPlayerInfo, ModalKind, StatsOverlayMode, StreamPipelineInfo,
-    TelemetrySample, ToastLevel, TouchGamepadProfile, UiState, ViewerGrantEntry,
+    Device, FileEntry, GamepadSnapshot, MediaPlayerInfo, ModalKind, PageFigures, StatsOverlayMode,
+    StreamPipelineInfo, TelemetrySample, ToastLevel, Told, TouchGamepadProfile, UiState,
+    ViewerGrantEntry,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -58,6 +59,9 @@ pub struct InitConfig {
     /// Optional BCP-47 or underscore language tag (defaults to English).
     #[serde(default)]
     pub locale: Option<String>,
+    /// The language's strings, a flat JSON table of dotted keys.
+    #[serde(default)]
+    pub strings: Option<String>,
     /// Logical viewport width in pixels.
     pub width: u32,
     /// Logical viewport height in pixels.
@@ -237,6 +241,47 @@ pub enum CoreEvent {
     },
     /// Toggles the main dashboard overlay open or closed.
     ToggleDashboard,
+    /// What the device can do.
+    Device {
+        /// The device.
+        device: Device,
+    },
+    /// The settings the user picked before, which the page keeps.
+    Picks {
+        /// The values by the settings' keys.
+        values: Map<String, Value>,
+    },
+    /// The media players there are to pick from.
+    MediaPlayers {
+        /// The players.
+        players: Vec<AudioDeviceEntry>,
+    },
+    /// The stream's rows, tiles, and meters, worded by the page.
+    Told {
+        /// What it runs on.
+        rows: Vec<Told>,
+        /// Its figures.
+        tiles: Vec<Told>,
+        /// The host's load.
+        meters: Vec<Told>,
+    },
+    /// Whether the page asks on which side a second screen goes.
+    PlaceScreen {
+        /// Whether it does.
+        open: bool,
+    },
+    /// Whether the touch gamepad is on the screen.
+    TouchGamepad {
+        /// Whether it is.
+        open: bool,
+    },
+    /// How the user asked the device to go easy on them.
+    Ease {
+        /// Whether nothing is to move that need not.
+        reduced_motion: bool,
+        /// How much larger than usual text is to be.
+        text_scale: f32,
+    },
     /// Enqueues a transient toast banner in the active UI shell.
     Toast {
         /// Severity level (`"info"`, `"success"`, `"warn"`, or `"error"`).
@@ -409,18 +454,74 @@ pub enum CoreEvent {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum WasmInput {
-    PointerMove { x: f32, y: f32 },
-    PointerDown { x: f32, y: f32, button: MouseButton },
-    PointerUp { x: f32, y: f32, button: MouseButton },
-    Scroll { x: f32, y: f32, dx: f32, dy: f32 },
-    ScrollEnd { x: f32, y: f32 },
-    TouchDown { x: f32, y: f32 },
-    KeyPress { key: KeyCode, mods: Modifiers },
-    TextInput { text: String },
-    TouchTap { x: f32, y: f32 },
-    TouchSwipe { from: (f32, f32), to: (f32, f32) },
-    PadPress { button: PadButton },
-    Resize { metrics: DisplayMetrics },
+    PointerMove {
+        x: f32,
+        y: f32,
+    },
+    PointerDown {
+        x: f32,
+        y: f32,
+        button: MouseButton,
+    },
+    PointerUp {
+        x: f32,
+        y: f32,
+        button: MouseButton,
+    },
+    Scroll {
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    },
+    ScrollEnd {
+        x: f32,
+        y: f32,
+    },
+    TouchDown {
+        x: f32,
+        y: f32,
+    },
+    KeyPress {
+        key: KeyCode,
+        mods: Modifiers,
+    },
+    TextInput {
+        text: String,
+    },
+    Compose {
+        text: String,
+    },
+    EditField {
+        id: String,
+        text: String,
+        caret: usize,
+        anchor: usize,
+    },
+    Use {
+        id: String,
+    },
+    SlideTo {
+        id: String,
+        at: f32,
+    },
+    FocusOn {
+        id: String,
+    },
+    TouchTap {
+        x: f32,
+        y: f32,
+    },
+    TouchSwipe {
+        from: (f32, f32),
+        to: (f32, f32),
+    },
+    PadPress {
+        button: PadButton,
+    },
+    Resize {
+        metrics: DisplayMetrics,
+    },
 }
 
 impl From<WasmInput> for UiInput {
@@ -434,6 +535,21 @@ impl From<WasmInput> for UiInput {
             WasmInput::TouchDown { x, y } => Self::TouchDown { x, y },
             WasmInput::KeyPress { key, mods } => Self::KeyPress { key, mods },
             WasmInput::TextInput { text } => Self::TextInput(text),
+            WasmInput::Compose { text } => Self::Compose(text),
+            WasmInput::EditField {
+                id,
+                text,
+                caret,
+                anchor,
+            } => Self::EditField {
+                id,
+                text,
+                caret,
+                anchor,
+            },
+            WasmInput::Use { id } => Self::Use { id },
+            WasmInput::SlideTo { id, at } => Self::SlideTo { id, at },
+            WasmInput::FocusOn { id } => Self::FocusOn { id },
             WasmInput::TouchTap { x, y } => Self::TouchTap { x, y },
             WasmInput::TouchSwipe { from, to } => Self::TouchSwipe { from, to },
             WasmInput::PadPress { button } => Self::PadPress(button),
@@ -474,6 +590,10 @@ impl WasmUi {
             .locale
             .as_deref()
             .map_or(Locale::En, Locale::from_tag);
+        if let Some(strings) = &config.strings {
+            // A table that does not parse leaves the interface in English.
+            let _ = install(locale, strings);
+        }
         let presets = config
             .presets_json
             .as_deref()
@@ -740,33 +860,57 @@ impl WasmUi {
                 true
             }
             CoreEvent::ToggleDashboard => {
-                self.ui.state.dashboard_open = !self.ui.state.dashboard_open;
-                self.ui.keyboard_captured = self.ui.state.dashboard_open;
-                if !self.ui.state.dashboard_open {
-                    self.ui.state.drawer_open = false;
-                    self.ui.state.modal = ModalKind::None;
-                    self.ui.state.open_dropdown = None;
-                    self.ui.state.screen_placement.open = false;
-                    self.ui.state.motion.drawer_spring.set_target(0.0);
-                    self.ui.state.motion.modal_spring.set_target(0.0);
-                    self.ui.state.motion.dropdown_spring.set_target(0.0);
-                }
-                self.ui
-                    .state
-                    .motion
-                    .open_spring
-                    .set_target(if self.ui.state.dashboard_open {
-                        1.0
-                    } else {
-                        0.0
-                    });
-                self.ui.state.snapshot.input_ownership = if self.ui.state.dashboard_open {
-                    InputOwnership::OsdCaptured
-                } else {
-                    InputOwnership::Streaming
-                };
+                let commands = self.ui.toggle();
+                self.pending_commands.extend(commands);
+                self.ui.rebuild();
+                true
+            }
+            CoreEvent::Device { device } => {
+                self.ui.state.device = device;
                 self.ui.mark_dirty();
-                let _ = self.ui.inspect();
+                true
+            }
+            CoreEvent::Picks { values } => {
+                for (key, value) in values {
+                    self.ui.state.settings.set_client_override(key, value, true);
+                }
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::MediaPlayers { players } => {
+                self.ui.state.media_players = players;
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::Told {
+                rows,
+                tiles,
+                meters,
+            } => {
+                self.ui.state.told = Some(PageFigures {
+                    rows,
+                    tiles,
+                    meters,
+                });
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::PlaceScreen { open } => {
+                self.ui.state.screen_placement.open = open;
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::TouchGamepad { open } => {
+                self.ui.state.touch_gamepad_open = open;
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::Ease {
+                reduced_motion,
+                text_scale,
+            } => {
+                self.ui.set_reduced_motion(reduced_motion);
+                self.ui.state.text_scale = text_scale;
                 true
             }
             CoreEvent::Toast { level, message } => {
@@ -867,9 +1011,6 @@ impl WasmUi {
                 entries,
                 error,
             } => {
-                if self.ui.state.files.cwd != cwd {
-                    self.ui.state.files.scroll_offset = 0;
-                }
                 self.ui.state.files.cwd = cwd;
                 self.ui.state.files.entries = entries;
                 self.ui.state.files.loading = false;
@@ -945,17 +1086,7 @@ impl WasmUi {
                     self.ui.state.activator.wake();
                 }
                 if let Some(mode_num) = stats_mode {
-                    let mode = StatsOverlayMode::from_u8(mode_num);
-                    self.ui.state.stats_overlay.mode = mode;
-                    self.ui
-                        .state
-                        .motion
-                        .stats_spring
-                        .snap(if mode == StatsOverlayMode::Off {
-                            0.0
-                        } else {
-                            1.0
-                        });
+                    self.ui.state.stats_overlay.mode = StatsOverlayMode::from_u8(mode_num);
                 }
                 if let Some(x) = stats_x
                     && x.is_finite()
@@ -1137,7 +1268,10 @@ pub unsafe extern "C" fn selkies_ui_push_event(ptr: *const u8, len: usize) -> u3
         let Some(wasm_ui) = guard.as_mut() else {
             return 0;
         };
-        u32::from(wasm_ui.apply_event(event))
+        let taken = wasm_ui.apply_event(event);
+        // What is asked next (what a point is on, whether the player shows) is asked of the scene.
+        wasm_ui.ui.rebuild();
+        u32::from(taken)
     })
 }
 
@@ -1266,7 +1400,43 @@ pub extern "C" fn selkies_ui_cursor() -> u32 {
             CursorKind::Grabbing => 3,
             CursorKind::EwResize => 4,
             CursorKind::NsResize => 5,
+            CursorKind::Text => 6,
         }
+    })
+}
+
+/// Writes the field that is written in as JSON into the output buffer, returning its length, or
+/// `0` where none is.
+#[unsafe(no_mangle)]
+pub extern "C" fn selkies_ui_field() -> usize {
+    STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return 0;
+        };
+        let Some(wasm_ui) = guard.as_mut() else {
+            return 0;
+        };
+        let written = wasm_ui
+            .ui
+            .field()
+            .and_then(|field| serde_json::to_vec(&field).ok());
+        wasm_ui.out_buf = written.unwrap_or_default();
+        wasm_ui.out_buf.len()
+    })
+}
+
+/// Writes the stream's figures and settings as JSON into the output buffer, returning its length.
+#[unsafe(no_mangle)]
+pub extern "C" fn selkies_ui_diagnostics() -> usize {
+    STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return 0;
+        };
+        let Some(wasm_ui) = guard.as_mut() else {
+            return 0;
+        };
+        wasm_ui.out_buf = format!("{:#}", wasm_ui.ui.state.diagnostics()).into_bytes();
+        wasm_ui.out_buf.len()
     })
 }
 
@@ -1706,11 +1876,7 @@ mod tests {
         let activator_center = STATE.with(|cell| {
             let guard = cell.borrow();
             let wasm_ui = guard.as_ref().expect("initialized");
-            let el = wasm_ui
-                .ui
-                .last_tree()
-                .find_id("activator")
-                .expect("idle activator element");
+            let el = wasm_ui.ui.scene().find("activator").expect("the handle");
             (el.rect[0] + el.rect[2] * 0.5, el.rect[1] + el.rect[3] * 0.5)
         });
         assert_eq!(
@@ -1968,11 +2134,7 @@ mod tests {
         let (act_x, act_y) = STATE.with(|cell| {
             let guard = cell.borrow();
             let wasm_ui = guard.as_ref().expect("initialized");
-            let el = wasm_ui
-                .ui
-                .last_tree()
-                .find_id("activator")
-                .expect("idle activator element");
+            let el = wasm_ui.ui.scene().find("activator").expect("the handle");
             (el.rect[0] + el.rect[2] * 0.5, el.rect[1] + el.rect[3] * 0.5)
         });
         let hover_json = serde_json::json!({
@@ -2006,26 +2168,27 @@ mod tests {
             assert_eq!(wasm_ui.ui.state.motion.open_spring.current, 1.0);
         });
 
-        // Media player event sets media_panel_open() == 1 while dashboard is open and triggers toast.
+        // Media player event sets media_panel_open() == 1 while dashboard is open.
         assert_eq!(
             push_event_json(
                 r#"{"type":"media_player","player":{"id":"vlc","state":"playing","title":"Track A","artist":"Artist B","album":"Album","can_next":true,"can_previous":true,"can_seek":true,"shuffle":false,"repeat":"none","volume":0.8,"length_secs":180.0,"position_secs":10.0}}"#
             ),
             1
         );
-        assert_eq!(selkies_ui_media_panel_open(), 1);
+        assert_eq!(selkies_ui_media_panel_open(), 0);
+        assert_eq!(send_input_json(r#"{"kind":"use","id":"tab:4"}"#), 1);
+        assert_eq!(
+            selkies_ui_media_panel_open(),
+            0,
+            "a second screen leaves the player to the first"
+        );
         STATE.with(|cell| {
-            let guard = cell.borrow();
-            let wasm_ui = guard.as_ref().expect("initialized");
-            assert!(
-                wasm_ui
-                    .ui
-                    .state
-                    .toasts
-                    .iter()
-                    .any(|t| t.message.contains("Now Playing: Track A"))
-            );
+            let mut guard = cell.borrow_mut();
+            let wasm_ui = guard.as_mut().expect("initialized");
+            wasm_ui.ui.state.is_secondary_display = false;
+            wasm_ui.ui.rebuild();
         });
+        assert_eq!(selkies_ui_media_panel_open(), 1);
     }
 
     #[test]
