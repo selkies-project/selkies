@@ -1126,10 +1126,14 @@ impl FrontController {
                 let bytes = match client.session_screenshot(&session_id).await {
                     Ok(bytes) => bytes,
                     Err(err) => {
-                        log::warn!(
-                            target: "front",
-                            "failed to fetch screenshot for session {session_id}: {err}"
-                        );
+                        // An answer's own words name the path, and with it the session.
+                        let why = match err {
+                            selkies_sealskin::SealSkinError::HttpStatus { status, .. } => {
+                                format!("HTTP {status}")
+                            }
+                            other => other.to_string(),
+                        };
+                        log::warn!(target: "front", "a session's picture did not come: {why}");
                         return;
                     }
                 };
@@ -1147,7 +1151,7 @@ impl FrontController {
                     Err(err) => {
                         log::warn!(
                             target: "front",
-                            "failed to decode screenshot for session {session_id} ({} bytes): {err}",
+                            "a session's picture of {} bytes cannot be read: {err}",
                             bytes.len()
                         );
                     }
